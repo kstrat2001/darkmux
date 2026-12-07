@@ -110,16 +110,27 @@ The kit is applied by `git apply` inside `mods.gate`, so its shape is load-beari
   mount path, never an absolute path.
 - **Context lines copied exactly** as they appear in the file you read, including
   indentation. One hunk per changed region; correct `@@` counts.
+- **Each `@@ -N` names the line the hunk's first old line is really on.** A
+  gate-passed kit becomes a one-click GitHub suggestion anchored at that line,
+  so the gate refuses a hunk that git can only apply somewhere else (#3758).
 - **Plain text, not inside a code fence.** The kit is stored byte for byte.
 - **Ends with a newline.**
 - **Smallest change that resolves the finding.** Touch nothing the finding does
   not name; do not reformat, do not "while I'm here".
 
-Verify before recording — this is cheap and catches every shape mistake:
+Verify before recording, with the gate's own check. It is cheap and catches
+every shape mistake:
 
 ```bash
-git -C "$CHECKOUT" apply --check /tmp/kit.diff && echo applies
+LC_ALL=C git -C "$CHECKOUT" apply --check --recount -v /tmp/kit.diff && echo applies
 ```
+
+It must exit 0 **and** print no `Hunk #N succeeded at M (offset K lines)` line.
+git applies a hunk wherever its context matches, so an offset line means the
+`@@` header names the wrong line: set that hunk's `-N` to the line git
+reported, move its `+N` by the same amount, and check again. The gate records
+a kit that applies only at an offset as not applied, naming the hunk and both
+lines.
 
 ## Step 5 — Record it
 

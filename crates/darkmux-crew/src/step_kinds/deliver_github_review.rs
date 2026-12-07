@@ -1237,7 +1237,9 @@ fn unverified_scope_suffix(unverified: &[(String, String)]) -> Option<String> {
 /// HUNK whose OLD range sits ENTIRELY inside the PR diff's own touched
 /// lines becomes a suggestion (the OLD side names the lines it replaces in
 /// the file's CURRENT state, which is the same coordinate space the PR
-/// diff's NEW side already occupies). Every other case — `kit_kind` unset
+/// diff's NEW side already occupies; `mods.gate` refuses a kit git applies
+/// away from its headers, so a gate-passed hunk's `-N` is where it really
+/// lands, #3758). Every other case — `kit_kind` unset
 /// or not `"unified-diff"`, unparseable text, a pure-insertion hunk with
 /// no OLD range to anchor a replacement against, or a hunk outside the PR
 /// diff — falls back to the fenced body block this branch has always

@@ -70,6 +70,14 @@
 //! recorded (`builtins::resolve_shell_cwd`): that error means this gate
 //! never runs, which is the loud signal, not a silent one.
 //!
+//! **(#3758) A kit must apply where its hunk headers say.** `git apply`
+//! lands a hunk wherever its context matches, even lines away from its
+//! `@@ -N`, and delivery anchors a gate-passed hunk's one-click suggestion
+//! at that `-N`. So the `--check` runs verbose and a kit git reports
+//! applying at an offset is refused (`passed: false`, `applied: false`),
+//! its reason naming the hunk, the line it really applies at and the line
+//! its header named ([`offset_refusal`]).
+//!
 //! A kit that DOES apply and whose `test_command` DOES run is the only
 //! path that ever produces a real `GateOutcome` — `passed: true` (the
 //! patched checkout's own test run exited 0) or `passed: false` (kit
@@ -277,7 +285,7 @@ fn gate_one_mod(
                 command: command.to_string(),
                 exit_code: None,
                 applied: Some(false),
-                reason: Some(reason.to_string()),
+                reason: Some(reason),
             }),
             None,
         ),
@@ -300,10 +308,10 @@ fn gate_one_mod(
 /// Whether the mod's kit changed the scratch checkout. A kit that does not
 /// apply is DATA about the mod (`passed: false`, `applied: false`), never
 /// an infra skip; the reason says which way it failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum KitApplied {
     Yes,
-    No(&'static str),
+    No(String),
 }
 
 /// [`gate_one_mod`]'s steps up to its `test_command`: the kit and the one
@@ -420,24 +428,10 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
     let ceiling = scratch.to_string_lossy().to_string();
 
     // `git apply --check` first — a dry run that never touches the
-    // checkout, so a kit that fails to apply is detected before anything
-    // is mutated.
-    let check = darkmux_types::host_git::HostGit::trusted(scratch_checkout)
-        .command(&["apply", "--check", "--recount", &patch_path.to_string_lossy()])
-        .env("GIT_CEILING_DIRECTORIES", &ceiling)
-        // `--recount` (both calls): a model-written hunk header's line counts
-        // are wrong often enough (`@@ -1,7 +1,5 @@` over an 8/9-line body —
-        // 1 of 3 failed kits in the third live run) that git's "corrupt
-        // patch" was sinking correct bodies. Recounting trusts the body,
-        // which is the part the model actually looked at; wrong CONTEXT still
-        // fails as "patch does not apply", honestly.
-        .output();
-    let applied_cleanly = check.map_err(|e| format!("could not run `git apply --check`: {e}"))?.status.success();
-    if !applied_cleanly {
-        // (#2310 P4c-2b PR #2357 review MUST FIX A) A kit that does not
-        // apply is DATA about the mod, not an infrastructure failure —
-        // `passed: false`, `applied: false`, never a skip.
-        return Ok(KitApplied::No("kit did not apply"));
+    // checkout, so a kit that fails to apply, or (#3758) applies only away
+    // from the line its header names, is refused before anything is mutated.
+    if let Some(refused) = check_kit(scratch_checkout, patch_path, &ceiling)? {
+        return Ok(KitApplied::No(refused));
     }
 
     // (#2310 P4c-2b PR #2357 round-2 review item 2) A fingerprint BEFORE
@@ -457,7 +451,7 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
         // a race on the scratch dir, a disk error) — same "kit did not
         // apply" data outcome, not a skip: the reviewer asked for the
         // kit's OWN applicability to be the signal, and this IS that.
-        return Ok(KitApplied::No("kit did not apply"));
+        return Ok(KitApplied::No(KIT_DID_NOT_APPLY.to_string()));
     }
     let after = tree_fingerprint(scratch_checkout)
         .map_err(|_| "could not fingerprint the scratch checkout after applying".to_string())?;
@@ -467,9 +461,74 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
         // reported applying to is byte-identical to before. Never a
         // false `applied: true` — this IS "the kit did not apply",
         // stated with the precise reason a reader can act on.
-        return Ok(KitApplied::No("apply reported success but changed nothing"));
+        return Ok(KitApplied::No("apply reported success but changed nothing".to_string()));
     }
     Ok(KitApplied::Yes)
+}
+
+/// A kit git refuses outright.
+const KIT_DID_NOT_APPLY: &str = "kit did not apply";
+
+/// `git apply --check` of `patch_path` in `scratch_checkout`: `Ok(None)` when
+/// every hunk applies at the line its header names, `Ok(Some(why))` when the
+/// kit is refused, `Err` when git could not run (an infra skip).
+fn check_kit(scratch_checkout: &Path, patch_path: &Path, ceiling: &str) -> Result<Option<String>, String> {
+    let out = darkmux_types::host_git::HostGit::trusted(scratch_checkout)
+        // `--recount` (both calls): a model-written hunk header's line counts
+        // are wrong often enough (`@@ -1,7 +1,5 @@` over an 8/9-line body —
+        // 1 of 3 failed kits in the third live run) that git's "corrupt
+        // patch" was sinking correct bodies. Recounting trusts the body,
+        // which is the part the model actually looked at; wrong CONTEXT still
+        // fails as "patch does not apply", honestly.
+        //
+        // (#3758) `-v` in the C locale: git applies a hunk wherever its
+        // context matches, and says so only verbosely ("Hunk #1 succeeded at
+        // 5 (offset 3 lines)."), in its own words, which `offset_refusal`
+        // reads.
+        .command(&["apply", "--check", "--recount", "-v", &patch_path.to_string_lossy()])
+        .env("GIT_CEILING_DIRECTORIES", ceiling)
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("could not run `git apply --check`: {e}"))?;
+    if !out.status.success() {
+        // (#2310 P4c-2b PR #2357 review MUST FIX A) A kit that does not
+        // apply is DATA about the mod, not an infrastructure failure —
+        // `passed: false`, `applied: false`, never a skip.
+        return Ok(Some(KIT_DID_NOT_APPLY.to_string()));
+    }
+    Ok(offset_refusal(&String::from_utf8_lossy(&out.stderr)))
+}
+
+/// (#3758) Why a kit is refused when git reports (in `git_verbose`, `git
+/// apply -v`'s stderr) applying a hunk away from its header, or `None` when
+/// every hunk lands where its header says.
+///
+/// Delivery turns a gate-passed hunk into a one-click GitHub suggestion
+/// anchored at its header's `-N` line (`deliver_github_review::
+/// render_gated_mod`). A hunk git could only apply at an offset would put
+/// that suggestion on lines the change never touches, and "Commit
+/// suggestion" would delete them. Refusing is safer than re-anchoring: the
+/// stored kit stays the one artifact, and every reader of it (delivery,
+/// `mod show`, a human applying it) can trust its headers. The reason is
+/// built from git's numbers only, never the kit's own text, because it is
+/// rendered into the review body.
+fn offset_refusal(git_verbose: &str) -> Option<String> {
+    let (hunk, at, offset) = git_verbose.lines().find_map(offset_hunk)?;
+    Some(format!(
+        "hunk #{hunk} applies at line {at}, not at line {} where its @@ header puts it, so a suggestion anchored at \
+         the header would replace the wrong lines; the gate did not apply it (correct the header)",
+        at - offset
+    ))
+}
+
+/// `(hunk, line, offset)` from git's `Hunk #<n> succeeded at <line> (offset
+/// <k> line[s]).`, or `None` for any other line.
+fn offset_hunk(line: &str) -> Option<(u32, i64, i64)> {
+    let rest = line.trim().strip_prefix("Hunk #")?;
+    let (hunk, rest) = rest.split_once(" succeeded at ")?;
+    let (at, rest) = rest.split_once(" (offset ")?;
+    let offset = rest.split_once(' ')?.0;
+    Some((hunk.parse().ok()?, at.parse().ok()?, offset.parse().ok()?))
 }
 
 /// Why no mod in this step is run at all, or `None` when each is gated:
@@ -1458,9 +1517,14 @@ mod tests {
     /// proof 2026-09-05): each one is a shape a real coder seat wrote for a
     /// correct change that `git apply` refused verbatim.
     fn gate_kit(key: &str, kit: &str) -> GateOutcome {
+        gate_kit_on(key, kit, "wrong\n")
+    }
+
+    /// [`gate_kit`] against an `answer.txt` holding `content`.
+    fn gate_kit_on(key: &str, kit: &str, content: &str) -> GateOutcome {
         let mods_dir = TempDir::new().unwrap();
         let _guard = ModsDirGuard::set(mods_dir.path());
-        let (_fixture, tree_root) = fixture_tree("wrong\n");
+        let (_fixture, tree_root) = fixture_tree(content);
         mods::materialize(mods_dir.path(), &a_mod_kit(key, "sess-a/1", kit, Some("unified-diff"))).unwrap();
         ModsGateStepKind
             .run(
@@ -1516,6 +1580,65 @@ mod tests {
         let kit = one_line_kit("wrong", "right").replace("@@ -1 +1 @@", "@@ -1,3 +1,4 @@");
         let gate = gate_kit("mod-recount", &kit);
         assert_eq!(gate.applied, Some(true), "a miscounted header must not sink a correct body: {gate:?}");
+        assert!(gate.passed, "{gate:?}");
+    }
+
+    /// (#3758) Six lines; the line the kits below change is line 5.
+    const OFFSET_FIXTURE: &str = "a\nb\nc\nx\nwrong\ny\n";
+
+    /// A kit replacing `wrong` (with `x` above and `y` below as context),
+    /// its hunk header naming `old_start`.
+    fn context_kit_at(old_start: u32) -> String {
+        format!("--- a/answer.txt\n+++ b/answer.txt\n@@ -{old_start},3 +{old_start},3 @@\n x\n-wrong\n+right\n y\n")
+    }
+
+    /// (#3758, proven by the 2026-12-07 swarm) git applies a hunk wherever
+    /// its context matches, so a kit whose header names line 2 for lines that
+    /// sit at 4-6 applies ("succeeded at 4 (offset 2 lines)"). Delivery
+    /// anchors the one-click suggestion at the HEADER's line, so a pass here
+    /// posted a suggestion replacing lines 2-4. The gate refuses it, naming
+    /// both lines.
+    #[test]
+    #[serial_test::serial]
+    fn a_kit_whose_hunk_header_is_off_by_a_few_lines_is_refused_naming_where_it_applies() {
+        let gate = gate_kit_on("mod-offset", &context_kit_at(2), OFFSET_FIXTURE);
+        assert!(!gate.passed, "a hunk away from its header must never gate passed: {gate:?}");
+        assert_eq!(gate.applied, Some(false), "{gate:?}");
+        let reason = gate.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("line 4") && reason.contains("line 2"), "the reason names both lines: {reason}");
+    }
+
+    /// The header-too-late direction (git reports a negative offset).
+    #[test]
+    #[serial_test::serial]
+    fn a_kit_whose_hunk_header_is_too_late_is_refused_too() {
+        let gate = gate_kit_on("mod-offset-late", &context_kit_at(6), OFFSET_FIXTURE);
+        assert!(!gate.passed, "{gate:?}");
+        assert_eq!(gate.applied, Some(false), "{gate:?}");
+        let reason = gate.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("line 4") && reason.contains("line 6"), "{reason}");
+    }
+
+    /// git's verbose report, read: a clean check names no hunk, and the
+    /// first hunk away from its header (here the second, after one that
+    /// landed) is the one refused, with the line its header named.
+    #[test]
+    fn git_s_offset_report_is_read_into_a_refusal_naming_both_lines() {
+        assert_eq!(offset_refusal("Checking patch answer.txt...\n"), None);
+        assert_eq!(offset_refusal("Checking patch answer.txt...\nApplied patch answer.txt cleanly.\n"), None);
+        let report = "Checking patch a.ts...\nHunk #2 succeeded at 40 (offset 1 line).\nHunk #3 succeeded at 90 (offset -7 lines).\n";
+        let why = offset_refusal(report).expect("an offset hunk is refused");
+        assert!(why.starts_with("hunk #2 applies at line 40, not at line 39 where its @@ header puts it"), "{why}");
+        assert_eq!(offset_hunk("Hunk #3 succeeded at 90 (offset -7 lines)."), Some((3, 90, -7)));
+        assert_eq!(offset_hunk("Hunk #x succeeded at 90 (offset -7 lines)."), None);
+    }
+
+    /// The control: the same kit with its header on the right line passes.
+    #[test]
+    #[serial_test::serial]
+    fn a_kit_whose_hunk_header_names_its_lines_still_passes() {
+        let gate = gate_kit_on("mod-exact", &context_kit_at(4), OFFSET_FIXTURE);
+        assert_eq!(gate.applied, Some(true), "{gate:?}");
         assert!(gate.passed, "{gate:?}");
     }
 
