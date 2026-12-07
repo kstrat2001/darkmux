@@ -2,12 +2,16 @@ use super::*;
 use crate::phase_review::git::ReviewGit;
 
 /// A throwaway repository with one commit on `main` holding `a.txt`,
-/// set up without the operator's global or system config.
+/// set up without the operator's global or system config. Auto
+/// maintenance is off: `git commit` otherwise starts a detached `git
+/// maintenance run --auto` (seen in a trace2 run), which can still be
+/// writing in `.git` (its `objects/maintenance.lock`) while a test reads it.
 fn committed_repo() -> tempfile::TempDir {
     let repo = tempfile::TempDir::new().unwrap();
     for args in [&["init", "-q"][..], &["commit", "-q", "--allow-empty", "-m", "seed"]] {
         let out = std::process::Command::new("git")
             .args(["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(args)
             .current_dir(repo.path())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -134,21 +138,40 @@ fn a_nested_repository_is_named_not_shown() {
     assert!(shown.note.contains("sub/ (a nested repository"), "{}", shown.note);
 }
 
-/// The listing reads only: the repository's index is not rewritten.
+/// The listing reads only: no path anywhere in `.git` is added or removed
+/// (no object, lock, cache or refreshed index file), and the index's bytes
+/// are unchanged. A failure names every path that appeared or went.
 #[test]
 fn listing_writes_nothing_to_the_repository() {
     let repo = committed_repo();
     std::fs::write(repo.path().join("n.rs"), "n\n").unwrap();
-    let index = repo.path().join(".git").join("index");
-    let before = std::fs::read(&index).ok();
-    let objects = count_entries(&repo.path().join(".git").join("objects"));
+    std::fs::create_dir(repo.path().join("sub")).unwrap();
+    std::fs::write(repo.path().join("sub").join(".gitignore"), "*\n").unwrap();
+    let git_dir = repo.path().join(".git");
+    let index_before = std::fs::read(git_dir.join("index")).ok();
+    let before = paths_under(&git_dir);
     listed(repo.path());
-    assert_eq!(std::fs::read(&index).ok(), before);
-    assert_eq!(count_entries(&repo.path().join(".git").join("objects")), objects);
+    let after = paths_under(&git_dir);
+    let added: Vec<_> = after.difference(&before).collect();
+    let removed: Vec<_> = before.difference(&after).collect();
+    assert!(added.is_empty() && removed.is_empty(), "the listing changed .git: added {added:?}, removed {removed:?}");
+    assert_eq!(std::fs::read(git_dir.join("index")).ok(), index_before, "the listing rewrote the index");
 }
 
-fn count_entries(dir: &Path) -> usize {
-    std::fs::read_dir(dir).map(|d| d.flatten().map(|e| if e.path().is_dir() { 1 + count_entries(&e.path()) } else { 1 }).sum()).unwrap_or(0)
+/// Every path under `dir`, relative to it.
+fn paths_under(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(path.clone());
+            }
+            out.insert(path.strip_prefix(dir).unwrap().to_path_buf());
+        }
+    }
+    out
 }
 
 /// A git that cannot list (no repository at the git dir) is an error,

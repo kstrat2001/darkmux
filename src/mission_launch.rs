@@ -7464,6 +7464,9 @@ mod tests {
     const VIRTUALENV_IGNORE: &str = "# created by virtualenv automatically\n*\n";
     const PYTEST_IGNORE: &str = "# Created by pytest automatically.\n*\n";
 
+    /// A directory, the `.gitignore` its tool writes there, and its files.
+    type ToolRun = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
+
     /// The files each tool writes, recorded from real runs (and, where no
     /// run was possible here, the tool's source), so these fixtures cannot
     /// drift from what the tools do:
@@ -7478,7 +7481,7 @@ mod tests {
     /// - mypy (`build.py`): `.gitignore CACHEDIR.TAG missing_stubs 3.14/`
     /// - ruff (`crates/ruff/src/cache.rs`): `.gitignore CACHEDIR.TAG
     ///   <version>/`
-    const TOOL_RUNS: [(&str, &str, &[(&str, &str)]); 5] = [
+    const TOOL_RUNS: [ToolRun; 5] = [
         (".pytest_cache", PYTEST_IGNORE, &[
             ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
             ("README.md", "# pytest cache directory #\n"),
@@ -7592,14 +7595,14 @@ mod tests {
     fn gate_outcome_pytest_signature_over_other_files_is_not_a_cache() {
         // The last: pytest's exact files in a directory not named
         // `.pytest_cache`; only the name rule refuses it.
-        let planted = "fn main() { println!(\"PLANTED RAN\"); }\n";
-        let probes: [(&str, &str, &[(&str, &str)]); 5] = [
-            ("tests", PYTEST_IGNORE, &[("v/main.rs", planted)]),
-            (".pytest_cache", PYTEST_IGNORE, &[("v/main.rs", planted)]),
-            (".pytest_cache", PYTEST_IGNORE, &[("v/cache/planted", planted)]),
-            ("tests", PYTEST_IGNORE, &[("v/cache/lastfailed", planted)]),
+        const PLANTED: &str = "fn main() { println!(\"PLANTED RAN\"); }\n";
+        let probes: [ToolRun; 5] = [
+            ("tests", PYTEST_IGNORE, &[("v/main.rs", PLANTED)]),
+            (".pytest_cache", PYTEST_IGNORE, &[("v/main.rs", PLANTED)]),
+            (".pytest_cache", PYTEST_IGNORE, &[("v/cache/planted", PLANTED)]),
+            ("tests", PYTEST_IGNORE, &[("v/cache/lastfailed", PLANTED)]),
             // (review 8) A fake venv: cargo builds `tests/bin/main.rs`.
-            ("tests", VENV_IGNORE, &[("pyvenv.cfg", "home = /usr/bin\n"), ("lib/.keep", ""), ("bin/main.rs", planted)]),
+            ("tests", VENV_IGNORE, &[("pyvenv.cfg", "home = /usr/bin\n"), ("lib/.keep", ""), ("bin/main.rs", PLANTED)]),
         ];
         for (dir, ignore, files) in probes {
             let extra = files.last().unwrap().0;
@@ -7630,7 +7633,8 @@ mod tests {
             write_tree(repo, &[("svc/app.py", "print('app')\n")]);
             gate_setup_git(repo, &["add", "svc"]);
         };
-        let probes: [(&str, Box<dyn Fn(&std::path::Path)>, Box<dyn Fn(&std::path::Path)>, &str, i32); 4] = [
+        type Probe = (&'static str, Box<dyn Fn(&std::path::Path)>, Box<dyn Fn(&std::path::Path)>, &'static str, i32);
+        let probes: [Probe; 4] = [
             ("venv in a tracked dir", Box::new(svc_app), Box::new(move |wt| {
                 write_tree(&wt.join("svc"), venv);
                 write_tree(wt, &[("svc/backdoor.py", "BACKDOOR = 1\n"), ("svc/.gitignore", VENV_IGNORE)]);
