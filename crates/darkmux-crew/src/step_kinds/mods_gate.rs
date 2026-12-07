@@ -142,7 +142,7 @@ use crate::types::{Step, Task};
 use darkmux_types::session_id::SessionScope;
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -477,7 +477,7 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
     // version, a different ambient-repo shape): `git apply` reporting
     // exit 0 is not proof the checkout changed; comparing the tree itself
     // is.
-    let before = tree_fingerprint(scratch_checkout)
+    let before = tree_snapshot(scratch_checkout)
         .map_err(|_| "could not fingerprint the scratch checkout before applying".to_string())?;
     let apply = darkmux_types::host_git::HostGit::trusted(scratch_checkout)
         .command(&["apply", &patch_path.to_string_lossy()])
@@ -490,7 +490,7 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
         // kit's OWN applicability to be the signal, and this IS that.
         return Ok(KitApplied::No(KIT_DID_NOT_APPLY.to_string()));
     }
-    let after = tree_fingerprint(scratch_checkout)
+    let after = tree_snapshot(scratch_checkout)
         .map_err(|_| "could not fingerprint the scratch checkout after applying".to_string())?;
     if before == after {
         // (#2310 P4c-2b PR #2357 round-2 review item 2, proven live) The
@@ -500,14 +500,20 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
         // stated with the precise reason a reader can act on.
         return Ok(KitApplied::No("apply reported success but changed nothing".to_string()));
     }
-    // (#3758) What git wrote must be, byte for byte, the kit's hunks applied
-    // as delivery reads them: any way the two ever diverge (a file system
-    // that folds two of the kit's names into one file, a git version) fails
-    // closed here.
-    if let Some(refused) = applied_differs(scratch_checkout, &expected) {
+    if let Some(refused) = applied_refusal(scratch_checkout, &before, &after, &expected) {
         return Ok(KitApplied::No(refused));
     }
     Ok(KitApplied::Yes)
+}
+
+/// (#3758) Why what git wrote is refused, or `None`: it must have changed
+/// exactly the files the kit names, nothing else ([`changed_paths_refusal`]),
+/// and each of them must hold, byte for byte, the kit's hunks applied as
+/// delivery reads them ([`applied_differs`]). Any way git and the parser
+/// ever diverge (a file system folding two of the kit's names into one
+/// file, a git version) fails closed here.
+fn applied_refusal(checkout: &Path, before: &TreeSnapshot, after: &TreeSnapshot, expected: &ExpectedFiles) -> Option<String> {
+    changed_paths_refusal(before, after, expected).or_else(|| applied_differs(checkout, expected))
 }
 
 /// Each file the kit names, with the bytes it must hold once applied.
@@ -1086,39 +1092,84 @@ fn skipped_entries_warning(src: &Path, report: &crate::contained_file::TreeCopyR
     ))
 }
 
-/// A content fingerprint of a directory tree — every regular file's
-/// path (relative to `dir`) plus its bytes, hashed together in a
-/// deterministic (sorted-path) order. (#2310 P4c-2b PR #2357 round-2
-/// review item 2) The backstop against `git apply` reporting success
-/// while changing nothing: comparing this before/after the real apply is
-/// what actually proves the checkout changed, independent of the
-/// process's own exit code.
-fn tree_fingerprint(dir: &Path) -> std::io::Result<blake3::Hash> {
-    let mut files: Vec<PathBuf> = Vec::new();
-    collect_files(dir, &mut files)?;
-    files.sort();
+/// Every non-directory entry under `dir`, by its `/`-joined path relative
+/// to `dir`, with a digest of its kind and contents: a file's mode and
+/// bytes, a link's target. (#2310 P4c-2b PR #2357 round-2 review item 2)
+/// Two snapshots equal means `git apply` changed nothing, whatever its exit
+/// code said; (#3758) where they differ is every path it changed.
+fn tree_snapshot(dir: &Path) -> std::io::Result<TreeSnapshot> {
+    let mut out = TreeSnapshot::new();
+    snapshot_into(dir, dir, &mut out)?;
+    Ok(out)
+}
+
+type TreeSnapshot = BTreeMap<String, blake3::Hash>;
+
+fn snapshot_into(root: &Path, dir: &Path, out: &mut TreeSnapshot) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            snapshot_into(root, &path, out)?;
+            continue;
+        }
+        out.insert(snapshot_key(root, &path), entry_digest(&entry, file_type)?);
+    }
+    Ok(())
+}
+
+/// `path`'s components below `root`, `/`-joined.
+fn snapshot_key(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+/// A non-directory entry's kind and contents, hashed: a link's target, a
+/// file's mode and bytes, and for a FIFO or device only its kind (a FIFO
+/// would block a read).
+fn entry_digest(entry: &std::fs::DirEntry, file_type: std::fs::FileType) -> std::io::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    for path in files {
-        let rel = path.strip_prefix(dir).unwrap_or(&path);
-        hasher.update(rel.to_string_lossy().as_bytes());
-        hasher.update(b"\0");
-        hasher.update(&std::fs::read(&path)?);
-        hasher.update(b"\0");
+    if file_type.is_symlink() {
+        hasher.update(b"link\0").update(std::fs::read_link(entry.path())?.to_string_lossy().as_bytes());
+    } else if file_type.is_file() {
+        hasher.update(b"file\0").update(&file_mode(&entry.metadata()?).to_le_bytes()).update(&std::fs::read(entry.path())?);
+    } else {
+        hasher.update(b"other\0");
     }
     Ok(hasher.finalize())
 }
 
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            collect_files(&entry.path(), out)?;
-        } else if file_type.is_file() {
-            out.push(entry.path());
-        }
+/// A file's permission bits (just read-only where there are no modes).
+fn file_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        u32::from(meta.permissions().readonly())
+    }
+}
+
+/// (#3758) Why the applied checkout is refused: the paths whose entry
+/// differs between `before` and `after` are not exactly the files the kit
+/// names (`expected`), so git changed a file the kit does not name (or left
+/// one it names untouched). The reason carries counts only.
+fn changed_paths_refusal(before: &TreeSnapshot, after: &TreeSnapshot, expected: &ExpectedFiles) -> Option<String> {
+    let changed: BTreeSet<&str> =
+        before.keys().chain(after.keys()).filter(|p| before.get(*p) != after.get(*p)).map(String::as_str).collect();
+    let named: BTreeSet<&str> = expected.iter().map(|(path, _)| path.as_str()).collect();
+    (changed != named).then(|| {
+        format!(
+            "git changed {} path(s) in the checkout, {} of them among the {} file(s) the kit names; the files changed must \
+             be exactly the files the kit names, so the gate refused it",
+            changed.len(),
+            changed.intersection(&named).count(),
+            named.len()
+        )
+    })
 }
 
 /// Register `mods.gate` — same opt-in shape
@@ -2248,6 +2299,42 @@ mod tests {
         assert_eq!(applied_differs(dir.path(), &vec![("a.txt".to_string(), b"y\n".to_vec())]), None);
         assert!(applied_differs(dir.path(), &vec![("a.txt".to_string(), b"y".to_vec())]).is_some());
         assert!(applied_differs(dir.path(), &vec![("gone.txt".to_string(), Vec::new())]).is_some());
+    }
+
+    /// (#3758) The files git changed must be exactly the files the kit names:
+    /// a snapshot diff sees an extra file, a deleted one, a mode change and a
+    /// new link, and a named file left unchanged.
+    #[test]
+    fn the_files_git_changed_must_be_exactly_the_files_the_kit_names() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a.txt"), "a\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        let named = vec![("sub/a.txt".to_string(), b"A\n".to_vec())];
+        let before = tree_snapshot(root).unwrap();
+        assert_eq!(before.keys().collect::<Vec<_>>(), ["b.txt", "sub/a.txt"]);
+        assert!(applied_refusal(root, &before, &before, &named).is_some(), "a named file left unchanged");
+        std::fs::write(root.join("sub/a.txt"), "A\n").unwrap();
+        let after = tree_snapshot(root).unwrap();
+        assert_eq!(applied_refusal(root, &before, &after, &named), None, "exactly the named file");
+        let refused_after = |change: &dyn Fn()| {
+            change();
+            let why = applied_refusal(root, &before, &tree_snapshot(root).unwrap(), &named);
+            assert!(why.as_deref().is_some_and(|w| w.contains("exactly the files the kit names")), "{why:?}");
+        };
+        // git writing a file the kit does not name.
+        refused_after(&|| std::fs::write(root.join("extra.txt"), "x").unwrap());
+        std::fs::remove_file(root.join("extra.txt")).unwrap();
+        refused_after(&|| std::fs::remove_file(root.join("b.txt")).unwrap());
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            refused_after(&|| std::fs::set_permissions(root.join("b.txt"), std::fs::Permissions::from_mode(0o755)).unwrap());
+            std::fs::set_permissions(root.join("b.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+            refused_after(&|| std::os::unix::fs::symlink("b.txt", root.join("link")).unwrap());
+        }
     }
 
     /// The control: the same kit with its header on the right line passes.
