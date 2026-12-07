@@ -5552,16 +5552,19 @@ async fn local_only_lines(flows_dir: &std::path::Path, date: &str) -> impl Strea
     })
 }
 
-/// The SSE events of a flow-line stream, each line redacted first when the
-/// reader is remote (`Some`). The ONE place the file tail and the Redis tail
-/// meet a reader.
+/// The SSE events of a flow-line stream, each line redacted as JSON first when
+/// the reader is remote (`Some`); a line that is not JSON is not sent to that
+/// reader ([`redaction::Redaction::for_reader`]). The ONE place the file tail
+/// and the Redis tail meet a reader.
 fn redacted_events(
     lines: futures::stream::BoxStream<'static, String>,
     redaction: Option<Arc<redaction::Redaction>>,
 ) -> futures::stream::BoxStream<'static, Result<Event, std::convert::Infallible>> {
     use futures::stream::StreamExt;
     lines
-        .map(move |line| Ok(Event::default().data(redaction::Redaction::for_reader(redaction.as_deref(), line))))
+        .filter_map(move |line| {
+            std::future::ready(redaction::Redaction::for_reader(redaction.as_ref(), line).map(|data| Ok(Event::default().data(data))))
+        })
         .boxed()
 }
 /// Long-poll Redis `XREAD BLOCK` and yield each matching record as a

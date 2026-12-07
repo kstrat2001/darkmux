@@ -15,7 +15,7 @@
 //! - [`redact_panel_stdout`] is for a console panel's terminal output, which needs
 //!   its escape sequences split out first (see [`classify_escape`]).
 //!
-//! The streams redact each event line with [`Redaction::line`]. Local callers
+//! The streams redact each event line as JSON with [`Redaction::for_reader`]. Local callers
 //! and token holders see every value unchanged
 //! ([`crate::caller_is_local_or_holds_token`]).
 
@@ -788,23 +788,27 @@ impl Redaction {
     pub(crate) fn dirs(&self) -> Vec<(&str, &str)> {
         self.needles.iter().filter(|n| n.with != ADDRESS_HIDDEN).map(|n| (n.text.as_str(), n.with)).collect()
     }
+
+    /// One run of plain text, redacted.
+    pub(crate) fn line(&self, line: &str) -> String {
+        redact_text(line, self).into_owned()
+    }
 }
 
 impl Redaction {
-    /// An event line for the reader the stream was opened for: redacted when
-    /// the reader is remote (`Some`), as built otherwise.
-    pub(crate) fn for_reader(r: Option<&Redaction>, line: String) -> String {
+    /// An event line (an SSE `data:` payload: a flow record or a live sample,
+    /// each one JSON line) for the reader the stream was opened for: as built
+    /// for this machine or a token holder (`None`). For a remote reader
+    /// (`Some`) it is redacted as JSON, by the same redactor as every JSON
+    /// route, never as text over the raw line, where an escape (`\n`, `\t`)
+    /// hides the fact after it from the matchers (#3748) and a rewrite can
+    /// split an escape (#3749). A line that is not JSON is withheld (`None`):
+    /// fail closed, as on a JSON route (#3073).
+    pub(crate) fn for_reader(r: Option<&std::sync::Arc<Redaction>>, line: String) -> Option<String> {
         match r {
-            Some(r) => r.line(&line),
-            None => line,
+            Some(r) => crate::redaction_stream::redact_json_text(&line, r),
+            None => Some(line),
         }
-    }
-
-    /// One event line (an SSE `data:` payload, a JSON record) or any other
-    /// text for a remote caller. A replacement carries no quote or backslash,
-    /// so a JSON line stays JSON.
-    pub(crate) fn line(&self, line: &str) -> String {
-        redact_text(line, self).into_owned()
     }
 }
 
@@ -1661,5 +1665,114 @@ mod tests {
         let resp = axum::response::IntoResponse::into_response(body);
         let seen = read_until(resp.into_body().into_data_stream(), "end-of-line").await;
         assert!(seen.contains("end-of-line") && !seen.contains("fixture-home") && !seen.contains("fd7a") && !seen.contains(PEER_IP), "{seen}");
+    }
+
+    // ── facts after an escape, and strings that hold JSON (#3748, #3749, #3750) ──
+
+    /// A record whose text is multi-line: each fact sits first on a line or
+    /// after a tab, so in the raw JSON line it follows an escape (`\n`, `\t`),
+    /// and a tailnet name first on a line.
+    fn multiline_record(marker: &str) -> String {
+        serde_json::json!({
+            "action": "dispatch.tool",
+            "payload": {"result": format!("total 2\n{HOME}/client/keys.txt\n{PEER_IP}   peerone\tfd7a:115c:a1e0::53\n{TAILNET_NAME}")},
+            "marker": marker,
+        })
+        .to_string()
+    }
+
+    const AFTER_ESCAPE_SECRETS: [&str; 4] = ["fixture-home", PEER_IP, "fd7a", "example-hub"];
+
+    /// The `data:` payloads of an SSE body that carry `marker`.
+    fn sse_payloads<'a>(seen: &'a str, marker: &str) -> Vec<&'a str> {
+        seen.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| d.contains(marker)).collect()
+    }
+
+    /// Every payload is JSON and shows the reader exactly what it should.
+    fn assert_events(seen: &str, marker: &str, from: &str, hidden: bool) {
+        let payloads = sse_payloads(seen, marker);
+        assert!(!payloads.is_empty(), "{from}: the event arrived: {seen}");
+        for data in payloads {
+            assert!(serde_json::from_str::<serde_json::Value>(data).is_ok(), "{from}: the event is JSON: {data}");
+            for secret in AFTER_ESCAPE_SECRETS {
+                assert_eq!(!data.contains(secret), hidden, "{from}: `{secret}` in {data}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_flow_stream_hides_a_fact_that_follows_an_escape_and_stays_json() {
+        darkmux_types::run_in_own_process!();
+        let _facts = HostFacts::set();
+        unsafe { std::env::remove_var("DARKMUX_REDIS_URL") };
+        for (from, hidden) in [(REMOTE, true), (LOCAL, false)] {
+            let flows = tempfile::tempdir().unwrap();
+            let body = open_stream(from, flows.path()).await;
+            append_flow_line(flows.path(), &multiline_record("escape-marker"));
+            let seen = read_until(body, "escape-marker").await;
+            assert_events(&seen, "escape-marker", from, hidden);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_live_channel_hides_a_fact_that_follows_an_escape_and_stays_json() {
+        darkmux_types::run_in_own_process!();
+        let _facts = HostFacts::set();
+        unsafe { std::env::remove_var("DARKMUX_REDIS_URL") };
+        for (from, hidden) in [(REMOTE, true), (LOCAL, false)] {
+            let flows = tempfile::tempdir().unwrap();
+            let body = open_stream(from, flows.path()).await;
+            crate::live_hub::hub().send(std::sync::Arc::from(multiline_record("live-escape-marker").as_str())).ok();
+            let seen = read_until(body, "live-escape-marker").await;
+            assert_events(&seen, "live-escape-marker", from, hidden);
+        }
+    }
+
+    /// A tool call's arguments are a string holding JSON: its own strings are
+    /// redacted unescaped, so a fact first on a line inside them is hidden, and
+    /// the arguments still read as JSON.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_json_route_hides_a_fact_inside_a_string_that_holds_json() {
+        darkmux_types::run_in_own_process!();
+        let _facts = HostFacts::set();
+        unsafe { std::env::remove_var("DARKMUX_REDIS_URL") };
+        let flows = tempfile::tempdir().unwrap();
+        let today = darkmux_flow::day_utc_now();
+        let content = format!("x\n{HOME}/client/b.txt\n{PEER_IP}\tfd7a:115c:a1e0::53\n{TAILNET_NAME}");
+        let args = serde_json::json!({"path": "b.txt", "content": content}).to_string();
+        let rec = serde_json::json!({
+            "ts": format!("{today}T10:00:00Z"), "schema_version": "2.0.0", "action": "dispatch.tool",
+            "machine_id": "laptop", "session_id": "s-1", "mission_id": "m-1", "source": "darkmux",
+            "payload": {"tool": "write_file", "args": args},
+        });
+        std::fs::write(flows.path().join(format!("{today}.jsonl")), format!("{rec}\n")).unwrap();
+        for (from, hidden) in [(REMOTE, true), (LOCAL, false)] {
+            let (status, body) = get(crate::build_router(flows.path().to_path_buf()), &format!("/flow/{today}"), from).await;
+            assert_eq!(status, 200, "{body}");
+            for secret in AFTER_ESCAPE_SECRETS {
+                assert_eq!(!body.contains(secret), hidden, "{from}: `{secret}` in {body}");
+            }
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{from}: {e}: {body}"));
+            let args = v["records"][0]["payload"]["args"].as_str().unwrap_or_else(|| panic!("{from}: args is a string: {body}"));
+            let inner: serde_json::Value = serde_json::from_str(args).unwrap_or_else(|e| panic!("{from}: args still JSON: {e}: {args}"));
+            assert_eq!(inner["path"], "b.txt", "{from}: {inner}");
+            assert_eq!(inner["content"].as_str().unwrap().contains(ADDRESS_HIDDEN), hidden, "{from}: hidden, not dropped: {inner}");
+        }
+    }
+
+    /// A remote reader is never sent an event line that is not JSON: it is
+    /// withheld, not read as text. This machine gets every line as built.
+    #[test]
+    fn an_event_line_that_is_not_json_is_withheld_from_a_remote_reader() {
+        let r = Arc::new(rules());
+        for line in [format!("not json at {PEER_IP}"), format!(r#"{{"a":"{PEER_IP}""#), format!(r#"{{"a":1}} {PEER_IP}"#)] {
+            assert_eq!(Redaction::for_reader(Some(&r), line.clone()), None, "{line}");
+            assert_eq!(Redaction::for_reader(None, line.clone()), Some(line));
+        }
+        let ok = format!(r#"{{"a":"x\n{PEER_IP}"}}"#);
+        assert_eq!(Redaction::for_reader(Some(&r), ok), Some(format!(r#"{{"a":"x\n{ADDRESS_HIDDEN}"}}"#)));
     }
 }
