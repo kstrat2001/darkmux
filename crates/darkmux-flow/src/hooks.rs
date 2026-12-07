@@ -6964,6 +6964,77 @@ mod tests {
         );
     }
 
+    /// One forced compaction: a line is appended, counted delivered, and the
+    /// outbox repacked (so its path names a new file after every pass).
+    fn append_deliver_and_compact(outbox: &Path, cursor_path: &Path) {
+        append_outbox_line(outbox, "{}").unwrap();
+        write_cursor(cursor_path, std::fs::metadata(outbox).unwrap().len()).unwrap();
+        compact_outbox(outbox, cursor_path, 1).unwrap();
+    }
+
+    /// (#3734) The counter sidecars' read-modify-write is serialized by the
+    /// outbox's lock. An updater granted the lock on the file a compaction
+    /// had just renamed away ran in parallel with one holding the new file's
+    /// lock, and one increment overwrote the other.
+    #[test]
+    fn counter_updates_racing_compaction_lose_no_increment() {
+        const UPDATERS: u64 = 4;
+        const PER_UPDATER: u64 = 150;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let outbox = tmp.path().join("0-x.outbox.jsonl");
+        let cursor_path = tmp.path().join("0-x.cursor");
+        let counter = tmp.path().join("0-x.dropped");
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let updaters: Vec<_> = (0..UPDATERS)
+            .map(|_| {
+                let (outbox, counter, finished) = (outbox.clone(), counter.clone(), finished.clone());
+                std::thread::spawn(move || {
+                    (0..PER_UPDATER).for_each(|_| {
+                        add_counter_sidecar(&outbox, &counter, 1, "test");
+                    });
+                    finished.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                })
+            })
+            .collect();
+        let mut passes = 0;
+        while finished.load(std::sync::atomic::Ordering::Acquire) < UPDATERS {
+            append_deliver_and_compact(&outbox, &cursor_path);
+            passes += 1;
+        }
+        updaters.into_iter().for_each(|h| h.join().unwrap());
+        let expected = UPDATERS * PER_UPDATER;
+        let got = read_counter_sidecar(&counter);
+        assert_eq!(got, expected, "{} of {expected} increments lost across {passes} compaction passes", expected - got);
+    }
+
+    /// (#3734) The trailing-newline fixup run at sink start used to be granted
+    /// the lock on the file a compaction had just renamed away: its newline
+    /// went into the unlinked file, and the repacked outbox kept its torn,
+    /// newline-less tail for the next append to glue onto.
+    #[test]
+    fn the_trailing_newline_fixup_racing_compaction_lands_in_the_live_outbox() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let outbox = tmp.path().join("0-x.outbox.jsonl");
+        let cursor_path = tmp.path().join("0-x.cursor");
+        for round in 0..200 {
+            std::fs::write(&outbox, b"{\"n\":0}\n{\"torn\"").unwrap();
+            write_cursor(&cursor_path, 8).unwrap();
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let fixer = {
+                let (outbox, start) = (outbox.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    ensure_trailing_newline(&outbox).unwrap();
+                })
+            };
+            start.wait();
+            compact_outbox(&outbox, &cursor_path, 1).unwrap();
+            fixer.join().unwrap();
+            let content = std::fs::read(&outbox).unwrap();
+            assert_eq!(content.last(), Some(&b'\n'), "round {round}: the live outbox kept its torn tail: {content:?}");
+        }
+    }
+
     /// (#3074) A cursor reset that fails (or a crash) between the rename and
     /// the cursor write used to leave a stale cursor over the repacked file;
     /// the next pass then seeked past the new content and rewrote the outbox
