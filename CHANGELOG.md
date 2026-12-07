@@ -14,6 +14,17 @@ darkmux release.
 
 ## [Unreleased]
 
+## [5.13.0] - 2026-12-07
+
+**A paired app runs plain git on its work copy, and a run that loops is ended.** Mux Bot and other
+paired apps get a fixed git route (status, fetch, push, merge into main, revert, diff) with one lock
+per work copy, a read-only workspace for roles that cannot write, work copies shared by all the
+owner's devices, and a next task that starts from the merged project. A dispatch now records what
+its workspace actually changed, and a model repeating one call with one result is stopped
+(`escalation_cycle_unbroken`) instead of running until someone notices. rec is found where it
+installs itself when a daemon's `PATH` lacks it. Schema bumps: flow 2.10.0, run stats 2.6.0 (both
+additive).
+
 ### Added
 
 - **A paired app runs plain git on its workspace (#3681).** `POST /client/workspaces/{name}/git` takes
@@ -41,8 +52,39 @@ darkmux release.
 - **The next task after a merge starts from the merged project (#3684).** The git route's `new_task`
   moves the work copy onto a new branch from the remote's main once it holds the merge, carrying any
   change made after the merge; on any device, a second call changes nothing. Capability `new_task`.
+- **A dispatch records what its workspace actually changed (#3236).** A coder dispatch whose model
+  claimed a fix it never made used to end `stop` with exit 0 and no trace of the untouched workspace.
+  `dispatch.complete` and `dispatch.error` now carry `workspace_changes` (counts only: files changed,
+  lines added and removed, how it was measured and what it skipped), and the envelope also lists the
+  files (up to 100). `0` means measured and unchanged; `null` with `not_measured` means it could not be
+  read. darkmux never parses the model's claim and never changes the result. A repository is only
+  read: the git path uses a scratch index and object store. Flow 2.10.0, run stats 2.6.0 (additive).
+- **A run that repeats one call is ended (#3707).** The cycle detector warned once per repeated call
+  and then stayed quiet, so a model that kept making the same call (measured: 298 and 3,604 identical
+  calls in a row, each stopped by hand) ran until someone noticed. A call that returns the same result
+  on ten turns in a row, with no other call in between, now ends the dispatch with
+  `escalation_cycle_unbroken`, after the warning was raised. Any other call, a different result, or
+  different edit content restarts the count, so an edit-and-test cycle is never ended. Known limit: a
+  poll whose output never changes is ended after ten identical polls.
 
 ### Fixed
+
+- **rec is found when a daemon's `PATH` lacks `~/.local/bin` (#3706).** `engines.flint.bin` defaults to
+  the bare name `rec`, and a daemon started by launchd has no `~/.local/bin` on its `PATH`, so every
+  Flint profile read as `engine_unavailable` there while a shell found rec. The bare `rec`, from any
+  tier, now falls back to rec's own install at `~/.local/bin/rec`, as `lms` falls back to
+  `~/.lmstudio/bin/lms`. A path is still used as given.
+
+- **An endpoint's refusal of a request too big for its window leads with darkmux's reason (#3679).**
+  A first request estimated far past the declared window was sent, refused by the engine, and the
+  dispatch ended on the engine's own wording. The error now starts with darkmux's estimate, the
+  declared window and what to shrink, then the engine's text. The request is still sent, since the
+  estimate counts bytes and would refuse briefs that fit.
+
+- **`darkmux doctor` asks GitHub for the latest release at most once an hour (#1603).** Its version
+  check used the unauthenticated releases API on every run, so doctor in a loop or the panel used up
+  the 60-an-hour budget for every darkmux on that address. The tag is now reused for an hour; a failed
+  fetch is never cached.
 
 - **The viewer's "N ago" labels no longer go blank when another machine's clock is ahead (#2382).**
   A time stamped by the daemon host or a fleet peer that reads later than the browser's clock rendered
@@ -70,6 +112,11 @@ darkmux release.
   does not touch gets no note. One case is not covered: `lab loop`'s `context_window` override with
   a utility binding that declares no window, which already warns on every dispatch. The notes also
   read without a stray ` : `.
+
+### Security
+
+- **`url` 2.5.9 (RUSTSEC-2026-0592).** `url` 2.5.8 overflowed the stack in `Url::origin()` on nested
+  `blob:` URLs; bumped in all three lockfiles.
 
 ## [5.12.0] - 2026-11-21
 
@@ -5543,6 +5590,7 @@ hand are in the one-time upgrade skill (`docs/upgrade/darkmux-upgrade/SKILL.md`)
   does. `FLOW_SCHEMA_VERSION` unchanged at 1.52.0; `RULES_SCHEMA_VERSION`
   unchanged at 3.0.0.
 
+[5.13.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.0
 [5.12.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.12.0
 [5.11.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.11.0
 [5.10.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.10.0
