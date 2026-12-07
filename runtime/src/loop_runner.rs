@@ -508,8 +508,8 @@ pub enum EscalationReason {
     /// QUIETER, so it needs its own explicit bound rather than relying on
     /// an operator noticing a repeating detector line.
     MalformedToolCallsExhausted,
-    /// (#3707) The model made the same call and got the same result
-    /// [`crate::cycle_detector::UNBROKEN_REPEAT_LIMIT`] times in a row, with
+    /// (#3707) The model made the same call and got the same result on
+    /// [`crate::cycle_detector::UNBROKEN_REPEAT_LIMIT`] turns in a row, with
     /// no other call in between. The cycle detector's warning already
     /// reached it (at the third repeat) and did not change course, and no
     /// default bound ends such a run: measured live at 298 and then 3,604
@@ -658,18 +658,18 @@ fn saturating_u32(n: u64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// (#3013) The operator-visible line for the re-read loop escalation. The
-/// caller escalates, which records it and carries the turn's pending answer
-/// out as every other escalation does.
 /// (#3707) The stderr line for an unbroken repeat's escalation.
 fn announce_cycle_unbroken(tool: &str, repeats: usize) {
     eprintln!(
-        "darkmux-runtime: tool `{tool}` returned the same result {repeats} times in a row \
+        "darkmux-runtime: tool `{tool}` returned the same result on {repeats} turns in a row \
          with no other call in between, after the cycle warning reached the model. \
          ESCALATING rather than repeating the loop. (#3707)"
     );
 }
 
+/// (#3013) The operator-visible line for the re-read loop escalation. The
+/// caller escalates, which records it and carries the turn's pending answer
+/// out as every other escalation does.
 fn announce_reread_loop(repeats: u32) {
     eprintln!(
         "darkmux-runtime: {repeats} compactions in a row were followed by a turn that \
@@ -9204,12 +9204,26 @@ mod tests {
             assert_ne!(s, ESCALATION_UNLISTED, "{r:?} has no wire spelling");
             assert!(s.starts_with("escalation_"), "{r:?}: {s}");
         }
+        // Each spelling is a wire contract clients read: pinned literally.
+        for (r, wire) in [
+            (R::CompactionLimitReached, "escalation_compaction_limit_reached"),
+            (R::CompactionUnproductive, "escalation_compaction_unproductive"),
+            (R::CompactionRereadLoop, "escalation_compaction_reread_loop"),
+            (R::CumulativeTokensExceeded, "escalation_cumulative_tokens_exceeded"),
+            (R::IntraTurnStallExhausted, "escalation_intra_turn_stall_exhausted"),
+            (R::EmptyToolCallsExhausted, "escalation_empty_tool_calls"),
+            (R::GenerationCheckpointBudgetExhausted, "escalation_generation_checkpoint_budget_exhausted"),
+            (R::TurnContinuationsExhausted, "escalation_turn_continuations_exhausted"),
+            (R::MalformedToolCallsExhausted, "escalation_malformed_tool_calls"),
+            (R::CycleUnbroken, "escalation_cycle_unbroken"),
+        ] {
+            assert_eq!(escalation_reason_str(r), wire, "{r:?}");
+        }
         assert_eq!(ESCALATION_REASON_STRS.len(), all.len(), "the table lists each reason once");
         let mut spellings: Vec<_> = ESCALATION_REASON_STRS.iter().map(|(_, s)| *s).collect();
         spellings.sort_unstable();
         spellings.dedup();
         assert_eq!(spellings.len(), all.len(), "no two reasons share a spelling");
-        assert_eq!(escalation_reason_str(R::CycleUnbroken), "escalation_cycle_unbroken");
     }
 
     /// (#3707) These tests drive the loop with a mock that repeats one call

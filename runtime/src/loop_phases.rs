@@ -1970,7 +1970,7 @@ impl<'a> AgentLoop<'a> {
         }
         self.track_cadence(&call);
         self.watch_for_failure_cascade(&call, &result);
-        if let Some(repeats) = self.unbroken_repeat.record(&call.function.name, &call.function.arguments, &result) {
+        if let Some(repeats) = self.unbroken_repeat.record(self.state.turns, &call.function.name, &call.function.arguments, &result) {
             self.cycle_unbroken.get_or_insert((call.function.name.clone(), repeats));
         }
         self.push_tool_result(call.id, call.function.name, result);
