@@ -950,6 +950,19 @@ pub fn kit_in_repo_coords(record: &ModRecord) -> Option<String> {
     })
 }
 
+/// The source fields a gate fills on a record that arrived without them:
+/// the checkout it resolved and where the sandbox saw it. (#3758) Public so
+/// the gate can map a kit as delivery will read it ([`kit_in_repo_coords`])
+/// before it records anything.
+pub fn fill_gate_source(record: &mut ModRecord, resolved_source: Option<&str>, source_root: Option<&str>) {
+    if record.source_root.is_none() {
+        record.source_root = crate::findings::host_root(source_root).map(str::to_string);
+    }
+    if record.source.is_none() {
+        record.source = resolved_source.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    }
+}
+
 /// [`record_gate_with_source`] with a crash-injection seam between the temp write and the rename.
 fn record_gate_with(
     root: &Path,
@@ -969,12 +982,7 @@ fn record_gate_with(
     }
     record.gate = outcome;
     record.gate_skipped_reason = skipped_reason.map(str::to_string);
-    if record.source_root.is_none() {
-        record.source_root = crate::findings::host_root(source_root).map(str::to_string);
-    }
-    if record.source.is_none() {
-        record.source = resolved_source.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    }
+    fill_gate_source(&mut record, resolved_source, source_root);
     let body = serde_json::to_string_pretty(&record)? + "\n";
     crate::lifecycle::replace_atomic(&path, body.as_bytes(), before_commit)
         .with_context(|| format!("writing gated mod {}", path.display()))?;
