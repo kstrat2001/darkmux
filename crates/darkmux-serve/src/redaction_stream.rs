@@ -15,8 +15,9 @@
 //!
 //! What is bounded: the buffer is the largest single string or bare token,
 //! times the levels of JSON stringified inside it (each level redacts a copy
-//! of its string, and text redaction keeps up to four decoded copies of one
-//! string), and the nesting state is one bit per level plus, per open object, a small record
+//! of its string, and text redaction keeps up to 16 decoded copies of one
+//! string, twice when `\0` and digits make it ambiguous), and the nesting
+//! state is one bit per level plus, per open object, a small record
 //! and 8 bytes per distinct key it has emitted (so two keys that redact alike
 //! both survive). The response itself is never held, so no body is too big.
 //!

@@ -414,9 +414,19 @@ fn tailnet_name_spans(text: &str, out: &mut Vec<Span>) {
             continue;
         }
         let label = text.as_bytes()[..dot].iter().rev().take_while(|c| c.is_ascii_alphanumeric() || **c == b'.' || **c == b'-').count();
-        if label > 0 {
-            out.push(Span { start: dot - label, end, with: ADDRESS_HIDDEN });
+        let start = after_escape(text.as_bytes(), dot - label).min(dot);
+        if start < dot {
+            out.push(Span { start, end, with: ADDRESS_HIDDEN });
         }
+    }
+}
+
+/// `at`, or past the escape that a backslash just before it starts there
+/// (a name right after `\n` starts after the `n`), so an escape is never split.
+fn after_escape(b: &[u8], at: usize) -> usize {
+    match at.checked_sub(1).filter(|&i| b[i] == b'\\').and_then(|i| decode_escape(&b[i..], true)) {
+        Some((_, len)) => at - 1 + len,
+        None => at,
     }
 }
 
@@ -464,7 +474,7 @@ fn needle_spans(text: &str, n: &Needle, out: &mut Vec<Span>) {
 }
 
 /// Apply the spans: earliest first, the longer of two starting together, and a
-/// span inside an earlier one dropped.
+/// span inside an earlier one dropped (one that runs past it extends it).
 fn apply_spans<'a>(text: &'a str, mut spans: Vec<Span>) -> std::borrow::Cow<'a, str> {
     if spans.is_empty() {
         return std::borrow::Cow::Borrowed(text);
@@ -473,7 +483,10 @@ fn apply_spans<'a>(text: &'a str, mut spans: Vec<Span>) -> std::borrow::Cow<'a, 
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     for s in spans.iter() {
+        // A span that starts inside one already applied (a match from another
+        // layer, [`redact_text`]) extends it: its tail is hidden too.
         if s.start < at {
+            at = at.max(s.end);
             continue;
         }
         out.push_str(&text[at..s.start]);
@@ -488,36 +501,119 @@ fn apply_spans<'a>(text: &'a str, mut spans: Vec<Span>) -> std::borrow::Cow<'a, 
 /// collected against the original text and applied together.
 /// Unchanged text is returned borrowed.
 ///
-/// The rules match the text with its escapes decoded ([`Unescaped`]), so a fact
-/// right after a JSON or Rust escape (`\n/Users/x`, `\t100.64.7.7`) or spelled
-/// with percent-encoding (`/Users%2Fx`) is found, and each span is mapped back
-/// to the original, so the escapes outside a fact are kept as written (#3748,
-/// #3750).
+/// The rules match the text as written AND each layer of it with one more
+/// level of escapes decoded ([`Unescaped`]), and every span found is mapped
+/// back to the text as written, so a fact right after an escape
+/// (`\n/Users/x`, `\t100.64.7.7`, `\x1b[1m10.0.0.1`), spelled with escapes
+/// (`\x2fUsers\x2fx`, `/Users%2Fx`) or escaped many times over is found, and
+/// the escapes outside a fact are kept as written (#3748, #3750). Matching the
+/// text as written too keeps every match the plain rules make: decoding can
+/// only add to what is hidden (`%100.64.7.7` decodes to a control byte and
+/// `0.64.7.7`).
 pub(crate) fn redact_text<'a>(text: &'a str, r: &Redaction) -> std::borrow::Cow<'a, str> {
-    let mut layers: Vec<Unescaped> = Vec::new();
-    while layers.len() < MAX_UNESCAPE_PASSES {
-        let Some(next) = Unescaped::pass(layers.last().map_or(text, |l| l.text.as_str())) else { break };
-        layers.push(next);
-    }
-    let mut spans = fact_spans(layers.last().map_or(text, |l| l.text.as_str()), r);
-    for layer in layers.iter().rev() {
-        for s in &mut spans {
-            s.start = layer.to_source(s.start);
-            s.end = layer.to_source(s.end);
-        }
+    let mut spans = fact_spans(text, r);
+    let octal = unescape_layers(text, true);
+    layer_spans(&octal, r, &mut spans);
+    // `\0` then digits is octal in C (`\057` is `/`) and NUL then digits in
+    // Rust Debug (`\0100.64.7.7`): when a layer holds one, both readings are
+    // matched.
+    if std::iter::once(text).chain(octal.iter().map(|l| l.text.as_str())).any(has_octal_escape) {
+        layer_spans(&unescape_layers(text, false), r, &mut spans);
     }
     apply_spans(text, spans)
 }
 
-/// Every span a rule finds in `text`, as written.
+/// The spans found in each layer, as spans of the original text.
+fn layer_spans(layers: &[Unescaped], r: &Redaction, out: &mut Vec<Span>) {
+    for k in 0..layers.len() {
+        let found = fact_spans(&layers[k].text, r);
+        out.extend(found.into_iter().map(|s| to_original(&layers[..=k], s)));
+    }
+}
+
+/// Whether `text` holds a backslash before an octal digit.
+fn has_octal_escape(text: &str) -> bool {
+    text.as_bytes().windows(2).any(|w| w[0] == b'\\' && (b'0'..=b'7').contains(&w[1]))
+}
+
+/// How many levels of escaping are decoded at most. Decoding stops at a
+/// fixpoint, when a pass decodes nothing; each pass is linear in the text and
+/// holds one copy of it, so this bounds the cost at this many passes. A flow
+/// record's strings are escaped a few levels at most (a tool argument holding
+/// Debug output of JSON), and every backslash level doubles the backslashes.
+const MAX_UNESCAPE_PASSES: usize = 16;
+
+/// The layers of `text`, each with one more level of escapes decoded, up to the
+/// fixpoint or [`MAX_UNESCAPE_PASSES`], reading `\NNN` as octal or not.
+fn unescape_layers(text: &str, octal: bool) -> Vec<Unescaped> {
+    let mut layers: Vec<Unescaped> = Vec::new();
+    while layers.len() < MAX_UNESCAPE_PASSES {
+        let Some(next) = Unescaped::pass(layers.last().map_or(text, |l| l.text.as_str()), octal) else { break };
+        layers.push(next);
+    }
+    layers
+}
+
+/// A span found in the last of `layers`, as a span of the original text.
+fn to_original(layers: &[Unescaped], mut s: Span) -> Span {
+    for layer in layers.iter().rev() {
+        s.start = layer.to_source(s.start);
+        s.end = layer.to_source(s.end);
+    }
+    s
+}
+
+/// Every span a rule finds in `text`, as written. A terminal escape sequence
+/// is a boundary, as on a panel ([`redact_panel_stdout`]): the `m` that ends a
+/// color code (`ESC [ 1 m`) must not read as part of the word after it.
 fn fact_spans(text: &str, r: &Redaction) -> Vec<Span> {
     let mut spans = Vec::new();
+    let (mut run, mut i) = (0, 0);
+    while let Some(off) = text[i..].find(['\x1b', '\u{9b}']) {
+        let at = i + off;
+        run_spans(&text[run..at], run, r, &mut spans);
+        i = at + terminal_escape_len(&text[at..]);
+        run = i;
+    }
+    run_spans(&text[run..], run, r, &mut spans);
+    spans
+}
+
+/// The bytes of the terminal escape sequence at the start of `rest` (an ESC
+/// or a C1 CSI): a CSI with its parameters and final byte, a charset
+/// designation (`ESC ( B`), another two-byte escape, or the lone ESC.
+fn terminal_escape_len(rest: &str) -> usize {
+    let b = rest.as_bytes();
+    if rest.starts_with('\u{9b}') || b.get(1) == Some(&b'[') {
+        return csi_len(&b[2..]) + 2;
+    }
+    match b.get(1) {
+        Some(b'(' | b')' | b'*' | b'+') if b.get(2).is_some_and(u8::is_ascii_alphanumeric) => 3,
+        Some(c) if (0x40..=0x5f).contains(c) => 2,
+        _ => 1,
+    }
+}
+
+/// The parameters and final byte of a CSI after its introducer: parameter
+/// bytes (`0-9 : ; < = > ?`), then a final byte (`@` to `~`); 0 when it does
+/// not end that way, so only the introducer is a boundary.
+fn csi_len(body: &[u8]) -> usize {
+    let params = body.iter().take_while(|c| (0x30..=0x3f).contains(*c)).count();
+    match body.get(params) {
+        Some(c) if (0x40..=0x7e).contains(c) => params + 1,
+        _ => 0,
+    }
+}
+
+/// The spans of one run between escape sequences, `at` bytes into the text.
+fn run_spans(text: &str, at: usize, r: &Redaction, out: &mut Vec<Span>) {
     // Every host fact has a `.`, a `:`, a `/` or an `@` in or beside it (a name
     // that is only a word is a fact solely as `host:port` or `://host`),
     // unless a renderer cut one short with `…` and that punctuation went.
     if text.len() < 4 || !(text.bytes().any(|b| matches!(b, b'.' | b':' | b'/' | b'@')) || text.contains(CUT)) {
-        return spans;
+        return;
     }
+    let mut spans = Vec::new();
     if text.contains('.') {
         ipv4_spans(text, &mut spans);
         tailnet_name_spans(text, &mut spans);
@@ -533,17 +629,14 @@ fn fact_spans(text: &str, r: &Redaction) -> Vec<Span> {
         cut_needle_spans(text, r, &mut spans);
         cut_tailnet_spans(text, &mut spans);
     }
-    spans
+    out.extend(spans.into_iter().map(|s| Span { start: s.start + at, end: s.end + at, with: s.with }));
 }
 
-/// How many levels of escaping are decoded for matching: a string stringified
-/// within a string within a string, which is deeper than a flow record nests.
-const MAX_UNESCAPE_PASSES: usize = 4;
-
-/// A text with one level of escapes decoded, for matching only: a JSON or Rust
-/// escape (`\n`, `\t`, `\r`, `\b`, `\f`, `\"`, `\\`, `\/`, `\u00XX`) or a
-/// percent-encoding (`%2F`) that stands for an ASCII character becomes that
-/// character. Every other byte is copied, so the text stays UTF-8.
+/// A text with one level of escapes decoded, for matching only: a backslash
+/// escape (JSON, Rust, Python and C: `\n`, `\t`, `\0`, `\e`, `\"`, `\\`, `\/`,
+/// `\u00XX`, `\u{XX}`, `\xXX`, octal `\NNN`) or a percent-encoding (`%2F`)
+/// that stands for an ASCII character becomes that character. Every other
+/// byte is copied, so the text stays UTF-8.
 struct Unescaped {
     text: String,
     /// Per decoded escape: the decoded byte it became, and the source bytes
@@ -553,14 +646,14 @@ struct Unescaped {
 
 impl Unescaped {
     /// One pass over `source`; `None` when it holds no escape.
-    fn pass(source: &str) -> Option<Self> {
+    fn pass(source: &str, octal: bool) -> Option<Self> {
         let b = source.as_bytes();
         if !b.iter().any(|c| matches!(c, b'\\' | b'%')) {
             return None;
         }
         let (mut out, mut shifts, mut i, mut extra) = (Vec::with_capacity(b.len()), Vec::new(), 0, 0);
         while i < b.len() {
-            match decode_escape(&b[i..]) {
+            match decode_escape(&b[i..], octal) {
                 Some((byte, len)) => {
                     extra += len - 1;
                     shifts.push((out.len(), extra));
@@ -585,18 +678,50 @@ impl Unescaped {
 }
 
 /// The ASCII byte an escape at the start of `rest` stands for, and its length.
-fn decode_escape(rest: &[u8]) -> Option<(u8, usize)> {
+fn decode_escape(rest: &[u8], octal: bool) -> Option<(u8, usize)> {
     match rest {
-        [b'\\', b'u', hex @ ..] => ascii_from_hex(hex.get(..4)?).map(|c| (c, 6)),
-        [b'\\', c, ..] => short_escape(*c).map(|byte| (byte, 2)),
+        [b'\\', after @ ..] => backslash_escape(after, octal).map(|(c, n)| (c, n + 1)),
         [b'%', hex @ ..] => ascii_from_hex(hex.get(..2)?).map(|c| (c, 3)),
         _ => None,
     }
 }
 
+/// What follows a backslash, and how many bytes of it the escape takes.
+fn backslash_escape(after: &[u8], octal: bool) -> Option<(u8, usize)> {
+    if octal {
+        if let Some(c) = octal_escape(after) {
+            return Some((c, 3));
+        }
+    }
+    match after {
+        [b'u', b'{', rest @ ..] => braced_hex(rest).map(|(c, n)| (c, n + 2)),
+        [b'u', hex @ ..] => ascii_from_hex(hex.get(..4)?).map(|c| (c, 5)),
+        [b'x', hex @ ..] => ascii_from_hex(hex.get(..2)?).map(|c| (c, 3)),
+        [c, ..] => short_escape(*c).map(|byte| (byte, 1)),
+        [] => None,
+    }
+}
+
+/// The ASCII character of a Rust `\u{..}` escape's one to six hex digits and
+/// closing brace, and how many bytes those take.
+fn braced_hex(rest: &[u8]) -> Option<(u8, usize)> {
+    let close = rest.iter().take(7).position(|c| *c == b'}').filter(|n| *n > 0)?;
+    ascii_from_hex(&rest[..close]).map(|c| (c, close + 1))
+}
+
+/// The ASCII character three octal digits spell (`057` is `/`).
+fn octal_escape(after: &[u8]) -> Option<u8> {
+    let digits = after.get(..3).filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)))?;
+    let v = digits.iter().fold(0u32, |v, c| v * 8 + u32::from(c - b'0'));
+    u8::try_from(v).ok().filter(u8::is_ascii)
+}
+
 /// The byte a two-character escape (a backslash and this character) stands for.
 fn short_escape(c: u8) -> Option<u8> {
-    const ESCAPES: [(u8, u8); 8] = [(b'n', b'\n'), (b't', b'\t'), (b'r', b'\r'), (b'b', 0x08), (b'f', 0x0c), (b'"', b'"'), (b'\\', b'\\'), (b'/', b'/')];
+    const ESCAPES: [(u8, u8); 10] = [
+        (b'n', b'\n'), (b't', b'\t'), (b'r', b'\r'), (b'b', 0x08), (b'f', 0x0c),
+        (b'0', 0x00), (b'e', 0x1b), (b'"', b'"'), (b'\\', b'\\'), (b'/', b'/'),
+    ];
     ESCAPES.iter().find(|(letter, _)| *letter == c).map(|(_, byte)| *byte)
 }
 
@@ -1952,5 +2077,121 @@ mod tests {
         assert_eq!(redact_text("open file:///Users%2Fsomeone%2Fnotes.txt", &r), "open file://~%2Fnotes.txt");
         assert_eq!(redact_text(&format!("peer%20{PEER_IP}%3A8765"), &r), format!("peer%20{ADDRESS_HIDDEN}%3A8765"));
         assert_eq!(redact_text("100%25 done, 50%20off", &r), "100%25 done, 50%20off");
+    }
+
+    // ── second review: color codes, deep escaping, more escape spellings ──
+
+    /// No fact, nor a fragment of one, in `out`.
+    fn assert_no_fact(out: &str, what: &str) {
+        for frag in ["someone", "100.64", "64.7.7", "fd7a", "box.example", "10.0.0.1", "192.168.1.5"] {
+            assert!(!out.contains(frag), "{what}: `{frag}` in {out}");
+        }
+    }
+
+    /// `text` hides every fact as text, and as a string in an event a remote
+    /// reader gets, which stays JSON.
+    fn assert_hidden_everywhere(text: &str, what: &str) {
+        let r = Arc::new(rules());
+        assert_no_fact(&redact_text(text, &r), &format!("{what} (text)"));
+        let line = serde_json::json!({"payload": {"result": text}}).to_string();
+        let out = Redaction::for_reader(Some(&r), line).unwrap_or_else(|| panic!("{what}: withheld"));
+        assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok(), "{what}: JSON: {out}");
+        assert_no_fact(&out, &format!("{what} (event)"));
+    }
+
+    #[test]
+    fn a_fact_after_a_color_code_is_hidden() {
+        let color = "\x1b[35m\x1b[K/Users/someone/x.rs\x1b[m\x1b[K:12: at \x1b[1m100.64.7.7\x1b[0m and \x1b[?25lfd7a:115c:a1e0::53";
+        assert_hidden_everywhere(color, "raw ESC");
+        assert_hidden_everywhere(&format!("Some({color:?})"), "Rust Debug");
+        assert_hidden_everywhere("'\\x1b[0m/Users/someone/x \\x1b[1m100.64.7.7'", "Python repr");
+        assert_hidden_everywhere("\\033[0m/Users/someone/x \\e[1m100.64.7.7", "octal and \\e");
+        assert_hidden_everywhere("\x1b(B/Users/someone/x", "charset designation");
+    }
+
+    #[test]
+    fn a_fact_after_any_escape_spelling_is_hidden() {
+        for text in [
+            "\\0/Users/someone/x",
+            "\\u{2f}Users\\u{2f}someone\\u{2f}x",
+            "\\x2fUsers\\x2fsomeone",
+            "\\057Users\\057someone",
+            "\\u002fUsers\\u002fsomeone",
+            "a\\0100.64.7.7",
+        ] {
+            assert_hidden_everywhere(text, text);
+        }
+    }
+
+    /// Debug applied `depth` times to text holding the facts, inside a prefix.
+    fn debug_times(depth: usize) -> String {
+        let mut t = multiline_text().replace(HOME, "/Users/someone").replace(TAILNET_NAME, concat!("box.example", ".ts", ".net"));
+        for _ in 0..depth {
+            t = format!("{t:?}");
+        }
+        format!("arg: {t}")
+    }
+
+    #[test]
+    fn a_fact_under_many_levels_of_escaping_is_hidden() {
+        for depth in [1, 4, 5, 6, 8] {
+            assert_hidden_everywhere(&debug_times(depth), &format!("Debug x{depth}"));
+        }
+        let mut pct = "x /Users/someone/y at 100.64.7.7:22".to_string();
+        for level in 1..=6 {
+            pct = pct.replace('%', "%25").replace('/', "%2F").replace(' ', "%20").replace(':', "%3A");
+            assert_hidden_everywhere(&pct, &format!("percent x{level}"));
+        }
+    }
+
+    /// A `%` before an address: the raw text is matched too, as before
+    /// decoding was added, so decoding `%10` cannot hide `100.64.7.7`.
+    #[test]
+    fn a_percent_sign_before_an_address_does_not_hide_it_from_the_rules() {
+        for text in ["%100.64.7.7", "50%100.64.7.7:22", "at %10.0.0.1", "%192.168.1.5 up"] {
+            assert_hidden_everywhere(text, text);
+        }
+    }
+
+    /// Escaping does not change what is hidden: random mixes of escapes,
+    /// color codes, multibyte text and facts, escaped one to three times by
+    /// random encoders, never show a fact or a fragment of one, and the event
+    /// stays JSON.
+    #[test]
+    fn random_escape_mixes_never_show_a_fact() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let facts = ["/Users/someone/w", "100.64.7.7", "fd7a:115c:a1e0::53", concat!("box.example", ".ts", ".net"), "10.0.0.1:22"];
+        let seps = ["\n", "\t", " ", "\x1b[1m", "\x1b[0m\x1b[K", "é", "日本", "\"", "\\", "(", "\r\n", ": "];
+        for case in 0..400 {
+            let mut t = String::new();
+            for _ in 0..1 + next(5) {
+                t.push_str(seps[next(seps.len())]);
+                t.push_str(facts[next(facts.len())]);
+                t.push_str(seps[next(seps.len())]);
+            }
+            for _ in 0..1 + next(3) {
+                t = match next(4) {
+                    0 => serde_json::to_string(&t).unwrap(),
+                    1 => format!("{t:?}"),
+                    2 => t.replace('\\', "\\\\").replace('\x1b', "\\x1b").replace('\n', "\\n").replace('\t', "\\t"),
+                    _ => t.replace('%', "%25").replace('/', "%2F").replace(' ', "%20"),
+                };
+            }
+            assert_hidden_everywhere(&format!("case {case}: {t}"), &format!("case {case}"));
+        }
+    }
+
+    /// Two spans that overlap (matches from different layers) hide their union.
+    #[test]
+    fn overlapping_spans_hide_their_union() {
+        let span = |start, end| Span { start, end, with: ADDRESS_HIDDEN };
+        assert_eq!(apply_spans("abcdefghij", vec![span(3, 8), span(0, 5)]), format!("{ADDRESS_HIDDEN}ij"));
+        assert_eq!(apply_spans("abcdefghij", vec![span(0, 5), span(2, 4)]), format!("{ADDRESS_HIDDEN}fghij"));
     }
 }
