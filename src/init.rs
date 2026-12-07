@@ -97,6 +97,9 @@ pub struct InitReport {
     /// (#1927) `darkmux-*` skills from `skills_protected` that `--force`
     /// overwrote anyway. Always a subset of `skills_overwritten`.
     pub skills_force_overwrote_modified: Vec<String>,
+    /// (#3795) Skills the on-disk source offered outside the `darkmux-*`
+    /// namespace. Never installed, even with `--force`.
+    pub skills_ignored: Vec<String>,
     pub hook_added: Option<PathBuf>,
     pub hook_already_present: bool,
     pub claude_md_path: Option<PathBuf>,
@@ -218,9 +221,13 @@ fn install_skills_step(opts: &InitOptions, report: &mut InitReport) -> Result<()
     // 3) Skills install. `refresh_darkmux: true` (#1426) makes a re-run after a
     //    binary upgrade refresh an installed darkmux-* skill (idempotent
     //    refresh) — but only an unmodified one (#1927); a locally-edited copy
-    //    is protected and needs `--force` to overwrite. The installer only
-    //    ever writes darkmux-* names, so the operator's own skills are never
-    //    touched regardless.
+    //    is protected and needs `--force` to overwrite. (#3795) The source
+    //    is one the operator placed or named (`DARKMUX_SKILLS_DIR` /
+    //    `dirs.skills`, `~/.darkmux/skills`, the system path) or the embedded
+    //    copy, never the working directory, and only darkmux-* names are
+    //    installed from it, so a repository `init` runs in cannot add a skill
+    //    or replace a shipped one, and the operator's own skills are never
+    //    touched.
     let skills_report = skills::install_skills(&skills::InstallOptions {
         target: None,
         force: opts.force,
@@ -233,6 +240,7 @@ fn install_skills_step(opts: &InitOptions, report: &mut InitReport) -> Result<()
     report.skills_skipped = skills_report.skipped;
     report.skills_protected = skills_report.protected;
     report.skills_force_overwrote_modified = skills_report.force_overwrote_modified;
+    report.skills_ignored = skills_report.ignored;
     Ok(())
 }
 

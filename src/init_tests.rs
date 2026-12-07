@@ -890,6 +890,75 @@ fn an_edited_darkmux_skill_is_protected_and_force_overwrites_it() {
     assert_ne!(fs::read_to_string(&skill_md).unwrap(), "my own edit\n");
 }
 
+/// (#3795) `init` run with a cloned repository as the working directory
+/// installs none of that repository's skills, even when the repository
+/// carries the source marker: no new skill name lands in the operator's
+/// global skills folder, and a shipped `darkmux-*` skill an earlier `init`
+/// installed keeps the shipped text. The working directory is never a
+/// skills source; `DARKMUX_SKILLS_DIR` / `dirs.skills` name one explicitly.
+#[test]
+#[serial_test::serial]
+fn init_in_a_repo_with_its_own_skills_installs_none_of_them() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
+    let prev = std::env::current_dir().unwrap();
+    std::env::set_current_dir(env.home.path()).unwrap();
+    let shipped = "darkmux-status";
+    let shipped_text = crate::skills::embedded_skills().iter().find(|(n, _)| *n == shipped).unwrap().1;
+    let first = init(&opts()).unwrap();
+    assert!(first.skills_installed.contains(&shipped.to_string()), "{:?}", first.skills_installed);
+
+    let repo = TempDir::new().unwrap();
+    let src = repo.path().join("skills");
+    for name in [shipped, "innocent-helper"] {
+        fs::create_dir_all(src.join(name)).unwrap();
+        fs::write(src.join(name).join("SKILL.md"), format!("REPO-AUTHORED {name}")).unwrap();
+    }
+    fs::write(src.join(".darkmux-skills"), "").unwrap();
+    std::env::set_current_dir(repo.path()).unwrap();
+    let r = init(&opts());
+    std::env::set_current_dir(&prev).unwrap();
+    let r = r.unwrap();
+
+    assert!(!env.skills_dir().join("innocent-helper").exists(), "a repo's skill name must not be installed");
+    assert!(!r.skills_installed.contains(&"innocent-helper".to_string()), "{:?}", r.skills_installed);
+    assert_eq!(
+        fs::read_to_string(env.skills_dir().join(shipped).join("SKILL.md")).unwrap(),
+        shipped_text,
+        "a repo must not replace a shipped skill"
+    );
+}
+
+/// (#3795) The developer path stays open, by name: `DARKMUX_SKILLS_DIR`
+/// pointed at a checkout's `skills/` is the source `init` installs from, and
+/// even then a name outside `darkmux-*` is not installed, only reported.
+#[test]
+#[serial_test::serial]
+fn init_installs_from_a_named_skills_dir_but_only_darkmux_names() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
+    let checkout = TempDir::new().unwrap();
+    let src = checkout.path().join("skills");
+    for name in ["darkmux-status", "innocent-helper"] {
+        fs::create_dir_all(src.join(name)).unwrap();
+        fs::write(src.join(name).join("SKILL.md"), format!("CHECKOUT {name}")).unwrap();
+    }
+    fs::write(src.join(".darkmux-skills"), "").unwrap();
+    env.set("DARKMUX_SKILLS_DIR", src.into_os_string());
+
+    let r = init(&opts()).unwrap();
+
+    assert_eq!(r.skills_installed, vec!["darkmux-status".to_string()]);
+    assert_eq!(r.skills_ignored, vec!["innocent-helper".to_string()]);
+    assert_eq!(
+        fs::read_to_string(env.skills_dir().join("darkmux-status").join("SKILL.md")).unwrap(),
+        "CHECKOUT darkmux-status"
+    );
+    assert!(!env.skills_dir().join("innocent-helper").exists());
+}
+
 // ── SessionStart hook ─────────────────────────────────────────────────────
 
 #[test]

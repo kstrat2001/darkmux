@@ -53,6 +53,8 @@ CLAUDE.md's "Testing — run the area, not the world" for the reasoning.
 
 If you modify the embedded workload manifests under `templates/builtin/workloads/`, you must rebuild; `include_str!` resolves at compile time.
 
+The same holds for the bundled skills under `skills/`. To install a checkout's skills without rebuilding, name the folder: `DARKMUX_SKILLS_DIR=$PWD/skills darkmux init`. `init` never takes skills from the working directory, and installs only `darkmux-*` names from any source.
+
 **Testing:** `cargo nextest run -p <crate>` is the iteration loop (the
 `darkmux-serve` suite is ~5s); `cargo nextest run --workspace` is the pre-push
 gate (2600+ tests in ~75s, against ~10 minutes for `cargo test --workspace`).
