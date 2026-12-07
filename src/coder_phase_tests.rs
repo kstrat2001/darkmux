@@ -1655,7 +1655,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
     #[serial_test::serial]
     fn mission_verify_step_kind_fails_when_the_diff_fails() {
         let (outcome, taken) = run_verify_step("no-such-base");
-        let err = outcome.err().expect("a failed diff passed the verify step").to_string();
+        let err = outcome.expect_err("a failed diff passed the verify step").to_string();
         assert!(err.contains("git diff no-such-base failed"), "{err}");
         match taken {
             Some(Err(msg)) => assert!(msg.contains("git diff no-such-base failed"), "{msg}"),
