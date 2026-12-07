@@ -1457,7 +1457,10 @@ pub fn structured_compactor_system_prompt_with_custom(custom_instructions: Optio
 
 /// Helper: make the chat call, parse the assistant content as
 /// StructuredCompactionOutput. Returns Err on HTTP failure, missing
-/// content, or JSON parse failure.
+/// content, JSON parse failure, or (#3745) a reply that parsed but carries
+/// no summary content ([`carries_summary_content`]). Each is retried once by
+/// `structured_compact` and then refused, which the loop records as
+/// `compaction.skipped` with the thread untouched.
 ///
 /// (#401) Two-layer recovery:
 ///
@@ -1493,7 +1496,49 @@ fn call_and_parse(
         .map(|c| c.message)
         .ok_or_else(|| anyhow!("compactor returned no choice"))?;
     let content = extract_compactor_content(message)?;
-    parse_compactor_response_content(&content)
+    let parsed = parse_compactor_response_content(&content)?;
+    if !carries_summary_content(&parsed) {
+        return Err(anyhow!(
+            "the compactor reply parsed but carried no summary content: every content \
+             slot was missing or blank, so installing it would erase the middle of the \
+             thread (#3745)"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// (#3745) True when a parsed structured reply says something about the
+/// conversation: at least one content slot holds non-blank text the MODEL
+/// wrote. A reply that fails this is a failed compaction, not a small one.
+///
+/// What counts, from the schema: `objective`, the three `current_truth`
+/// sub-slots, `completed_decisions`, `errors_to_preserve`,
+/// `next_concrete_actions` and `verify_criteria`, the slots the renderer turns
+/// into working memory. What does not: `compaction_metadata` (provenance the
+/// compactor copies from the request, not a summary), `phase_id` (a label),
+/// unknown extra keys (serde drops them; nothing renders them), and an
+/// `objective` equal to [`PATCHED_OBJECTIVE_SENTINEL`], which the #401 layer-2
+/// patcher wrote, not the model. So `{}`, `{"summary":"ok"}` and a reply cut
+/// right after `{"objective":"` all fail, while any partly filled reply (one
+/// real slot, even with the rest patched in) passes: the #401 partial salvage
+/// is kept, and no length floor is applied, for the reason `structured_compact`
+/// gives for leaving the floor off this path.
+fn carries_summary_content(out: &StructuredCompactionOutput) -> bool {
+    let truth = &out.current_truth;
+    let objective = Some(out.objective.as_str()).filter(|o| *o != PATCHED_OBJECTIVE_SENTINEL);
+    [
+        objective,
+        truth.active_files.as_deref(),
+        truth.test_outcomes.as_deref(),
+        truth.external_state.as_deref(),
+        out.completed_decisions.as_deref(),
+        out.errors_to_preserve.as_deref(),
+        out.next_concrete_actions.as_deref(),
+        out.verify_criteria.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|slot| !slot.trim().is_empty())
 }
 
 pub(crate) fn parse_compactor_response_content(content: &str) -> Result<StructuredCompactionOutput> {
@@ -1546,6 +1591,12 @@ pub(crate) fn parse_compactor_response_content(content: &str) -> Result<Structur
     Ok(out)
 }
 
+/// (#401 layer 2) The `objective` the patcher inserts when the model emitted
+/// none. Model-facing: it is rendered into the installed summary, so its bytes
+/// are unchanged from the literal it replaced.
+const PATCHED_OBJECTIVE_SENTINEL: &str =
+    "(compaction output truncated; objective slot not emitted by model)";
+
 /// (#401 layer 2) Procedural patch for missing required schema fields
 /// on a JSON Value that parses successfully but doesn't match
 /// [`StructuredCompactionOutput`]'s typed shape.
@@ -1585,9 +1636,7 @@ fn patch_missing_required_fields(mut value: serde_json::Value) -> (serde_json::V
     if !obj.contains_key("objective") {
         obj.insert(
             "objective".to_string(),
-            serde_json::Value::String(
-                "(compaction output truncated; objective slot not emitted by model)".to_string(),
-            ),
+            serde_json::Value::String(PATCHED_OBJECTIVE_SENTINEL.to_string()),
         );
         was_patched = true;
     }
@@ -4998,6 +5047,55 @@ mod tests {
         let (out, was_patched) = patch_missing_required_fields(arr.clone());
         assert!(!was_patched);
         assert_eq!(out, arr);
+    }
+
+    /// (#3745) Which parsed replies carry a summary. Each row is a compactor
+    /// reply as `parse_compactor_response_content` would see it.
+    #[test]
+    fn a_reply_carries_a_summary_only_when_a_content_slot_has_model_text() {
+        let rows: &[(&str, &str, bool)] = &[
+            ("empty object", "{}", false),
+            ("unrelated key only", r#"{"summary":"ok"}"#, false),
+            ("cut right after the first key", r#"{"objective":""#, false),
+            ("blank slots", r#"{"objective":"  ","current_truth":{"active_files":"\n"},"compaction_metadata":{"schema_version":"0.1","generation":1,"source_message_count":3}}"#, false),
+            ("metadata and a phase label only", r#"{"objective":"","current_truth":{},"compaction_metadata":{"schema_version":"0.1","generation":1,"source_message_count":3},"phase_id":"p1"}"#, false),
+            ("objective only", r#"{"objective":"finish the audit"}"#, true),
+            ("#401 salvage: objective patched, one sub-slot real", r#"{"current_truth":{"active_files":"src/a.rs"}}"#, true),
+            ("one optional slot", r#"{"objective":"","current_truth":{},"compaction_metadata":{"schema_version":"0.1","generation":1,"source_message_count":3},"completed_decisions":"use the cache"}"#, true),
+        ];
+        for (label, content, expected) in rows {
+            let out = parse_compactor_response_content(content)
+                .unwrap_or_else(|e| panic!("{label}: parses: {e}"));
+            assert_eq!(carries_summary_content(&out), *expected, "{label}");
+        }
+    }
+
+    /// (#3745) The guard sits inside `call_and_parse`, so an empty reply takes
+    /// the same retry-once-then-fail path as a malformed one, and the thread is
+    /// left as it was.
+    #[test]
+    #[serial_test::serial]
+    fn structured_compact_retries_then_refuses_a_reply_with_no_summary() {
+        let server = GuardedMockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST).path("/v1/chat/completions");
+            then.status(200).json_body(chat_response_with_json_content("{}"));
+        });
+        let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
+        let mut messages = dummy_messages_long_enough_to_compact();
+        let before = messages.clone();
+        let cfg = CompactionConfig::never_compact_with_model();
+
+        let err = structured_compact(&client, &mut messages, 1, &cfg, None, &mut Vec::new())
+            .expect_err("a reply with no summary content is a failed compaction");
+
+        assert_eq!(mock.hits(), 2, "one attempt plus the one retry");
+        assert!(err.to_string().contains("no summary content"), "{err}");
+        assert_eq!(
+            messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>(),
+            before.iter().map(|m| m.content.clone()).collect::<Vec<_>>(),
+            "the thread is untouched"
+        );
     }
 
     #[test]
