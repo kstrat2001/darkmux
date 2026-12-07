@@ -340,10 +340,10 @@ fn install_from_disk(
     target: &Path,
     opts: &InstallOptions,
 ) -> Result<InstallReport> {
-    let (skills, ignored) = read_disk_skills(source)?;
-    let entries = skills.iter().map(|(name, body)| (name.as_str(), body.as_str()));
+    let disk = read_disk_skills(source)?;
+    let entries = disk.installable.iter().map(|(name, body)| (name.as_str(), body.as_str()));
     let mut report = install_entries(source.to_path_buf(), target, entries, opts)?;
-    report.ignored = ignored;
+    report.ignored = disk.ignored;
     Ok(report)
 }
 
@@ -351,10 +351,17 @@ fn install_from_embedded(target: &Path, opts: &InstallOptions) -> Result<Install
     install_entries(PathBuf::from("<embedded>"), target, EMBEDDED_SKILLS.iter().copied(), opts)
 }
 
-/// The skills an on-disk source offers, as `(name, SKILL.md body)` sorted by
-/// name, and the names it offers outside the `darkmux-*` namespace, which are
-/// never installed (#3795). A directory without a `SKILL.md` is not a skill.
-fn read_disk_skills(source: &Path) -> Result<(Vec<(String, String)>, Vec<String>)> {
+/// What an on-disk skills source offers, each list sorted by name.
+struct DiskSkills {
+    /// The `darkmux-*` skills, as `(name, SKILL.md body)`.
+    installable: Vec<(String, String)>,
+    /// The names outside the `darkmux-*` namespace, never installed (#3795).
+    ignored: Vec<String>,
+}
+
+/// Read an on-disk skills source into [`DiskSkills`]. A directory without a
+/// `SKILL.md` is not a skill.
+fn read_disk_skills(source: &Path) -> Result<DiskSkills> {
     let mut skills = Vec::new();
     let mut ignored = Vec::new();
     for entry in fs::read_dir(source).with_context(|| format!("reading {}", source.display()))? {
@@ -372,7 +379,7 @@ fn read_disk_skills(source: &Path) -> Result<(Vec<(String, String)>, Vec<String>
     }
     skills.sort();
     ignored.sort();
-    Ok((skills, ignored))
+    Ok(DiskSkills { installable: skills, ignored })
 }
 
 /// The skill name of a source entry: a directory holding a `SKILL.md`, with a
