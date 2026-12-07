@@ -68,20 +68,23 @@ impl ReviewGit {
 
     /// `git <args>`, its filter drivers read now under the bound.
     fn command(&self, sub: &str, args: &[&str]) -> Result<Command> {
-        let drivers = match run_bounded(self.git.filter_drivers_command(), self.left(sub)?) {
-            Bounded::Finished { success: true, stdout, .. } => darkmux_types::host_git::filter_drivers_in(&stdout),
-            Bounded::Finished { .. } => Vec::new(),
-            other => return Err(self.failure(sub, other)),
-        };
+        let drivers = self.drivers(sub)?;
         Ok(self.git.command_with_drivers(args, &drivers))
     }
 
+    /// The filter drivers the repository's config defines, read under the
+    /// bound for `sub`.
+    fn drivers(&self, sub: &str) -> Result<Vec<String>> {
+        let read = run_bounded(self.git.filter_drivers_command(), self.left(sub)?);
+        drivers_from(read).map_err(|how| self.failure(sub, how))
+    }
+
+    /// The error for a git call that did not finish well: past the
+    /// deadline, or as [`unfinished_words`] says.
     fn failure(&self, sub: &str, how: Bounded) -> anyhow::Error {
         match how {
             Bounded::TimedOut { .. } => self.timed_out(sub),
-            Bounded::Interrupted => anyhow::anyhow!("git {sub} was stopped by a signal"),
-            Bounded::SpawnFailed(e) => anyhow::anyhow!("running git {sub}: {e}"),
-            Bounded::Finished { code, .. } => anyhow::anyhow!("git {sub} failed (exit {code:?})"),
+            other => anyhow::anyhow!(unfinished_words(sub, other)),
         }
     }
 
@@ -95,10 +98,8 @@ impl ReviewGit {
     /// [`ReviewGit::output`] keeping at most `cap` bytes of stdout.
     pub(crate) fn output_capped(&self, args: &[&str], cap: usize) -> Result<Finished> {
         let sub = args.first().copied().unwrap_or("(none)");
-        match run_bounded_capped(self.command(sub, args)?, self.left(sub)?, cap) {
-            (Bounded::Finished { success, code, stdout, stderr }, cut) => Ok(Finished { success, code, stdout, stderr, cut: cut.stdout > 0 }),
-            (other, _) => Err(self.failure(sub, other)),
-        }
+        let ran = run_bounded_capped(self.command(sub, args)?, self.left(sub)?, cap);
+        finished(ran).map_err(|how| self.failure(sub, how))
     }
 
     /// Whether the index holds a gitlink (submodule), from `ls-files
@@ -128,6 +129,43 @@ impl ReviewGit {
             anyhow::bail!("git {sub} failed (exit {code})");
         }
         Ok(split_entries(&out.stdout, out.cut, max))
+    }
+}
+
+/// The driver names a finished `git config` read printed (none when it
+/// found none, its exit 1); a read that did not finish, back as it was.
+fn drivers_from(read: Bounded) -> std::result::Result<Vec<String>, Bounded> {
+    let Bounded::Finished { success, stdout, .. } = read else { return Err(read) };
+    Ok(driver_names(success, &stdout))
+}
+
+/// The driver names a `git config` read printed; none when it failed.
+fn driver_names(success: bool, stdout: &[u8]) -> Vec<String> {
+    if success { darkmux_types::host_git::filter_drivers_in(stdout) } else { Vec::new() }
+}
+
+/// A bounded run that finished, as [`Finished`]; one that did not, back as
+/// it was.
+fn finished((ran, cut): (Bounded, darkmux_crew::bounded_command::OutputCut)) -> std::result::Result<Finished, Bounded> {
+    let Bounded::Finished { success, code, stdout, stderr } = ran else { return Err(ran) };
+    Ok(Finished { success, code, stdout, stderr, cut: cut.stdout > 0 })
+}
+
+/// What happened to a git call that did not finish within the bound's
+/// terms, other than the deadline: it could not start, or [`exit_words`].
+fn unfinished_words(sub: &str, how: Bounded) -> String {
+    match how {
+        Bounded::SpawnFailed(e) => format!("running git {sub}: {e}"),
+        other => exit_words(sub, other),
+    }
+}
+
+/// A git call that exited (with its code), or one a signal stopped.
+fn exit_words(sub: &str, how: Bounded) -> String {
+    if let Bounded::Finished { code, .. } = how {
+        format!("git {sub} failed (exit {code:?})")
+    } else {
+        format!("git {sub} was stopped by a signal")
     }
 }
 
