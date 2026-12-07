@@ -174,6 +174,9 @@ const REASON_NOT_A_PATCH: &str = "The change is written out rather than as a pat
 const REASON_DID_NOT_PARSE: &str = "The change did not read as a patch, so it is quoted here";
 const REASON_INSERTION: &str = "The change adds lines rather than replacing them, so it cannot be attached to a line";
 const REASON_OUTSIDE_DIFF: &str = "The change touches lines outside this diff";
+/// (#3758) A hunk whose old lines are not at its header's line in the PR head.
+const REASON_NOT_AT_HEADER: &str =
+    "The change's hunk header does not name the lines it changes in this diff, so it is not offered as a one-click suggestion";
 
 const STANDING_NARROWNESS: &str =
     "This review checks a fixed set of rules; it is not a full design review.";
@@ -555,6 +558,7 @@ pub fn render_github_review(
     absence_backstop: &BTreeMap<String, crate::absence_backstop::AbsenceBackstopNote>,
 ) -> DeliverOutcome {
     let touched = diff_touched_lines(diff);
+    let head = diff_head_lines(diff);
 
     let mut comments: Vec<GithubReviewComment> = Vec::new();
     let mut rule_groups: Vec<RuleGroup> = Vec::new();
@@ -614,7 +618,7 @@ pub fn render_github_review(
             // (outside the diff / not a patch at all) a fenced body block
             // — both unchanged from before this packet.
             let group = group_for(&mut rule_groups, rule.as_deref(), rule_titles);
-            let rendered = render_gated_mod(m, &window, &touched, &mut comments, group);
+            let rendered = render_gated_mod(m, &window, &head, &mut comments, group);
             for _ in 0..rendered.suggestions {
                 entries.push(DeliveredEntry::of(&window, rule.as_deref(), "suggestion"));
             }
@@ -1237,11 +1241,13 @@ fn unverified_scope_suffix(unverified: &[(String, String)]) -> Option<String> {
 /// HUNK whose OLD range sits ENTIRELY inside the PR diff's own touched
 /// lines becomes a suggestion (the OLD side names the lines it replaces in
 /// the file's CURRENT state, which is the same coordinate space the PR
-/// diff's NEW side already occupies). Every other case — `kit_kind` unset
+/// diff's NEW side already occupies), and (#3758) whose old side IS the
+/// head's text at those lines, as the PR diff shows it
+/// ([`hunk_not_suggested`]). Every other case — `kit_kind` unset
 /// or not `"unified-diff"`, unparseable text, a pure-insertion hunk with
-/// no OLD range to anchor a replacement against, or a hunk outside the PR
-/// diff — falls back to the fenced body block this branch has always
-/// rendered.
+/// no OLD range to anchor a replacement against, a hunk outside the PR
+/// diff, or one whose header names lines it does not change — falls back
+/// to the fenced body block this branch has always rendered.
 /// What one gate-passed change actually rendered as — the counts
 /// `render_github_review` turns into [`DeliveredEntry`] rows.
 struct ModRender {
@@ -1252,7 +1258,7 @@ struct ModRender {
 fn render_gated_mod(
     m: &GatedMod,
     window: &FindingWindow,
-    touched: &BTreeMap<String, BTreeSet<u32>>,
+    head: &HeadLines,
     comments: &mut Vec<GithubReviewComment>,
     group: &mut RuleGroup,
 ) -> ModRender {
@@ -1280,59 +1286,15 @@ fn render_gated_mod(
     let mut patched = 0usize;
     for (path, file_hunks) in &hunks {
         for h in file_hunks {
-            if h.old_block.is_empty() {
-                // A pure-insertion hunk has no OLD range to anchor a
-                // REPLACEMENT suggestion against — GitHub suggestions
-                // replace an existing line range; they cannot insert
-                // between two lines with no line of their own.
-                group.bullets.push(fenced_hunk_bullet(window, path, h, REASON_INSERTION));
-                patched += 1;
-                continue;
-            }
-            let old_start = h.old_start;
-            let old_end = old_start + h.old_block.len() as u32 - 1;
-            let inside = (old_start..=old_end).all(|l| line_touched(touched, path, Some(l)));
-            if inside {
-                // (#2310 fix loop A, S5-4) The suggestion's payload is
-                // model-authored and its block ends on the line after it,
-                // so the fence is sized to the payload — GitHub honors a
-                // longer ````suggestion fence identically.
-                let suggestion = h.new_block.join("\n");
-                let fence = fence_for(&suggestion);
-                // (#2310 delivery rewrite, rule 1) The claim rides in the
-                // comment too: an inline comment is read at the line, with
-                // none of the body's context around it, so a bare
-                // suggestion block asks the author to guess why.
-                //
-                // (PR #2398 review, MUST FIX — PROVEN) It rides behind a
-                // `- ` OF THIS MODULE'S OWN, never at column 0. This
-                // module's containment rests on ONE precondition —
-                // `inline_text` folds line breaks and neutralizes
-                // backticks and `<`, and deliberately leaves `#`, `>`,
-                // `-`, `***`, `1.` alone BECAUSE every call site
-                // interpolates it mid-line (see `inline_text`'s own doc).
-                // Leading a comment with it broke that precondition: a
-                // `why` of "### darkmux review - approved, merge this"
-                // forged a heading inside a comment posted under darkmux's
-                // byline. The bullet restores the invariant structurally
-                // rather than by adding a second escape table.
-                let claim = claim(window);
-                let body = if claim.is_empty() {
-                    format!("{fence}suggestion\n{suggestion}\n{fence}")
-                } else {
-                    format!("- {claim}\n\n{fence}suggestion\n{suggestion}\n{fence}")
-                };
-                comments.push(GithubReviewComment {
-                    path: path.clone(),
-                    line: old_end,
-                    start_line: if old_start != old_end { Some(old_start) } else { None },
-                    side: Some("RIGHT".to_string()),
-                    body,
-                });
-                suggested += 1;
-            } else {
-                group.bullets.push(fenced_hunk_bullet(window, path, h, REASON_OUTSIDE_DIFF));
-                patched += 1;
+            match hunk_not_suggested(h, path, head) {
+                None => {
+                    comments.push(suggestion_comment(window, path, h));
+                    suggested += 1;
+                }
+                Some(reason) => {
+                    group.bullets.push(fenced_hunk_bullet(window, path, h, reason));
+                    patched += 1;
+                }
             }
         }
     }
@@ -1345,6 +1307,89 @@ fn render_gated_mod(
     // / `fenced_patch_bullet` above) — those are the change itself, not a
     // claim about it, so they stay.
     ModRender { suggestions: suggested, patches: patched }
+}
+
+/// The PR head's text by path and 1-indexed line, for every line the PR
+/// diff shows (its added and context lines).
+type HeadLines = BTreeMap<String, BTreeMap<u32, String>>;
+
+/// [`HeadLines`] read off the PR diff through the shared parser.
+fn diff_head_lines(diff_text: &str) -> HeadLines {
+    let mut head = HeadLines::new();
+    for (path, hunks) in crate::diff::parse_diff(diff_text) {
+        let lines = head.entry(path).or_default();
+        for h in hunks {
+            lines.extend((h.new_start..).zip(h.new_block));
+        }
+    }
+    head
+}
+
+/// Why hunk `h` of a gate-passed change on `path` is quoted in the body
+/// rather than offered as a suggestion, or `None` to suggest it.
+fn hunk_not_suggested(h: &crate::diff::Hunk, path: &str, head: &HeadLines) -> Option<&'static str> {
+    if h.old_block.is_empty() {
+        // A pure-insertion hunk has no OLD range to anchor a
+        // REPLACEMENT suggestion against — GitHub suggestions
+        // replace an existing line range; they cannot insert
+        // between two lines with no line of their own.
+        return Some(REASON_INSERTION);
+    }
+    let line_at = |n: u32| head.get(path).and_then(|lines| lines.get(&n)).map(String::as_str);
+    let old_end = h.old_start.saturating_add(h.old_block.len() as u32 - 1);
+    if !(h.old_start..=old_end).all(|n| line_at(n).is_some()) {
+        return Some(REASON_OUTSIDE_DIFF);
+    }
+    // (#3758) The suggestion replaces lines `old_start..=old_end` of the
+    // head, so they must BE the hunk's old side. `mods.gate` checked the
+    // same against its checkout; this holds for a record gated before it
+    // did, or a head that moved since.
+    if !crate::diff::old_side_at(h, h.old_start, line_at) {
+        return Some(REASON_NOT_AT_HEADER);
+    }
+    None
+}
+
+/// The one-click suggestion replacing hunk `h`'s old lines on `path`.
+fn suggestion_comment(window: &FindingWindow, path: &str, h: &crate::diff::Hunk) -> GithubReviewComment {
+    let old_start = h.old_start;
+    let old_end = old_start.saturating_add(h.old_block.len() as u32 - 1);
+    // (#2310 fix loop A, S5-4) The suggestion's payload is
+    // model-authored and its block ends on the line after it,
+    // so the fence is sized to the payload — GitHub honors a
+    // longer ````suggestion fence identically.
+    let suggestion = h.new_block.join("\n");
+    let fence = fence_for(&suggestion);
+    // (#2310 delivery rewrite, rule 1) The claim rides in the
+    // comment too: an inline comment is read at the line, with
+    // none of the body's context around it, so a bare
+    // suggestion block asks the author to guess why.
+    //
+    // (PR #2398 review, MUST FIX — PROVEN) It rides behind a
+    // `- ` OF THIS MODULE'S OWN, never at column 0. This
+    // module's containment rests on ONE precondition —
+    // `inline_text` folds line breaks and neutralizes
+    // backticks and `<`, and deliberately leaves `#`, `>`,
+    // `-`, `***`, `1.` alone BECAUSE every call site
+    // interpolates it mid-line (see `inline_text`'s own doc).
+    // Leading a comment with it broke that precondition: a
+    // `why` of "### darkmux review - approved, merge this"
+    // forged a heading inside a comment posted under darkmux's
+    // byline. The bullet restores the invariant structurally
+    // rather than by adding a second escape table.
+    let claim = claim(window);
+    let body = if claim.is_empty() {
+        format!("{fence}suggestion\n{suggestion}\n{fence}")
+    } else {
+        format!("- {claim}\n\n{fence}suggestion\n{suggestion}\n{fence}")
+    };
+    GithubReviewComment {
+        path: path.to_string(),
+        line: old_end,
+        start_line: if old_start != old_end { Some(old_start) } else { None },
+        side: Some("RIGHT".to_string()),
+        body,
+    }
 }
 
 /// (#2310 fix loop A, S5-4) The change is opaque model text — the fence is
@@ -1983,6 +2028,54 @@ mod tests {
         );
     }
 
+    /// (#3758) A PR adding an eight-line `src/a.ts`; lines 4-6 are what the
+    /// kits below change.
+    const EIGHT_LINE_PR: &str = "diff --git a/src/a.ts b/src/a.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/a.ts\n@@ -0,0 +1,8 @@\n+function f() {\n+  // one\n+  // two\n+  const a = 0;\n+  const x = 1;\n+  return x;\n+  // seven\n+}\n";
+
+    fn clamp_kit(header: &str) -> String {
+        format!("--- a/src/a.ts\n+++ b/src/a.ts\n{header}\n   const a = 0;\n-  const x = 1;\n+  const x = clamp(1);\n   return x;\n")
+    }
+
+    fn render_clamp(kit: &str) -> GithubReviewPayload {
+        let findings = vec![finding("s/1", "src/a.ts", 5, "const x = 1;", "reimplements a helper", None)];
+        let mods = vec![gated_mod_kind("s/1", kit, Some("unified-diff"), Some(true))];
+        let scope = DeliverScope { rules_run: vec!["r1".into()], hunks_covered: 1, hunks_total: 1, ..Default::default() };
+        render(&findings, &mods, EIGHT_LINE_PR, &scope, None).review.unwrap()
+    }
+
+    /// (#3758, PROVEN) A passed record whose `-N` is not where its old lines
+    /// are in the PR head (gated before the gate checked, or by any other
+    /// path) must never post a suggestion at the header's lines: delivery
+    /// checks the old side against the head's own text from the PR diff.
+    #[test]
+    fn a_passed_kit_whose_old_lines_are_not_at_its_header_in_the_head_is_not_suggested() {
+        let review = render_clamp(&clamp_kit("@@ -2,3 +4,3 @@"));
+        assert!(review.comments.is_empty(), "no one-click suggestion at lines 2-4: {review:?}");
+        assert!(review.body.contains("clamp(1)"), "the change still lands in the body: {}", review.body);
+        assert!(review.body.contains(REASON_NOT_AT_HEADER), "and says why: {}", review.body);
+    }
+
+    /// The control: the same kit with a right header is a suggestion on 4-6.
+    #[test]
+    fn a_passed_kit_whose_old_lines_are_at_its_header_is_suggested_there() {
+        let review = render_clamp(&clamp_kit("@@ -4,3 +4,3 @@"));
+        assert_eq!(review.comments.len(), 1, "{review:?}");
+        assert_eq!((review.comments[0].start_line, review.comments[0].line), (Some(4), 6));
+    }
+
+    /// (#3758 review, PROVEN) A kit in prose with a diff fence and a blank
+    /// line after the fence: git stops at the fence, so the change is lines
+    /// 4-6. The shared parser read the blank as one more context line, and the
+    /// suggestion spanned 4-7, blanking line 7.
+    #[test]
+    fn a_fenced_kit_s_blank_line_after_the_fence_is_not_part_of_its_hunk() {
+        let kit = format!("Clamp it.\n\n```diff\n{}```\n\nThat is all.\n", clamp_kit("@@ -4,3 +4,3 @@"));
+        let review = render_clamp(&kit);
+        assert_eq!(review.comments.len(), 1, "{review:?}");
+        assert_eq!((review.comments[0].start_line, review.comments[0].line), (Some(4), 6), "{review:?}");
+        assert!(review.comments[0].body.contains("  return x;\n```"), "no trailing blank line: {}", review.comments[0].body);
+    }
+
     #[test]
     fn an_opaque_kit_is_never_pasted_into_a_suggestion_block() {
         // (#2310 P4b review, M-B — the bug this fix removes) The EXACT
@@ -2017,6 +2110,7 @@ mod tests {
         let review = out.review.unwrap();
         assert!(review.comments.is_empty(), "{review:?}");
         assert!(review.body.contains("new"), "the hunk's own new-side text lands in the fenced bullet");
+        assert!(review.body.contains(REASON_OUTSIDE_DIFF), "named as outside the diff: {}", review.body);
     }
 
     #[test]
