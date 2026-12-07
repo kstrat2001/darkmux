@@ -508,6 +508,13 @@ pub enum EscalationReason {
     /// QUIETER, so it needs its own explicit bound rather than relying on
     /// an operator noticing a repeating detector line.
     MalformedToolCallsExhausted,
+    /// (#3707) The model made the same call and got the same result on
+    /// [`crate::cycle_detector::UNBROKEN_REPEAT_LIMIT`] turns in a row, with
+    /// no other call in between. The cycle detector's warning already
+    /// reached it (at the third repeat) and did not change course, and no
+    /// default bound ends such a run: measured live at 298 and then 3,604
+    /// identical calls, each stopped by hand.
+    CycleUnbroken,
 }
 
 /// (#2190) The exact snake_case `escalation_*` string `lib.rs` emits as the
@@ -519,23 +526,34 @@ pub enum EscalationReason {
 /// a match over the enum belongs next to the enum, not duplicated at every
 /// consumer.
 pub fn escalation_reason_str(reason: EscalationReason) -> &'static str {
-    match reason {
-        EscalationReason::CompactionLimitReached => "escalation_compaction_limit_reached",
-        EscalationReason::CompactionUnproductive => "escalation_compaction_unproductive",
-        EscalationReason::CompactionRereadLoop => "escalation_compaction_reread_loop",
-        EscalationReason::CumulativeTokensExceeded => "escalation_cumulative_tokens_exceeded",
-        EscalationReason::IntraTurnStallExhausted => "escalation_intra_turn_stall_exhausted",
-        // (#2190) Deliberately NOT `..._exhausted` — the issue's own spec
-        // names this exact string, and it reads better than the suffix:
-        // the model didn't exhaust anything, it just returned nothing.
-        EscalationReason::EmptyToolCallsExhausted => "escalation_empty_tool_calls",
-        EscalationReason::GenerationCheckpointBudgetExhausted => {
-            "escalation_generation_checkpoint_budget_exhausted"
-        }
-        EscalationReason::TurnContinuationsExhausted => "escalation_turn_continuations_exhausted",
-        EscalationReason::MalformedToolCallsExhausted => "escalation_malformed_tool_calls",
-    }
+    ESCALATION_REASON_STRS.iter().find(|(r, _)| *r == reason).map_or(ESCALATION_UNLISTED, |(_, s)| s)
 }
+
+/// (#3707) Each [`EscalationReason`]'s one wire spelling, as data: a table,
+/// not a match arm per reason, so the lookup stays one line however many
+/// reasons there are. `every_escalation_reason_has_one_wire_spelling` fails
+/// to compile when a reason is added to the enum, and fails when one is
+/// missing here.
+const ESCALATION_REASON_STRS: [(EscalationReason, &str); 10] = [
+    (EscalationReason::CompactionLimitReached, "escalation_compaction_limit_reached"),
+    (EscalationReason::CompactionUnproductive, "escalation_compaction_unproductive"),
+    (EscalationReason::CompactionRereadLoop, "escalation_compaction_reread_loop"),
+    (EscalationReason::CumulativeTokensExceeded, "escalation_cumulative_tokens_exceeded"),
+    (EscalationReason::IntraTurnStallExhausted, "escalation_intra_turn_stall_exhausted"),
+    // (#2190) Deliberately NOT `..._exhausted`: the issue's own spec names
+    // this exact string, and it reads better than the suffix: the model
+    // didn't exhaust anything, it just returned nothing.
+    (EscalationReason::EmptyToolCallsExhausted, "escalation_empty_tool_calls"),
+    (EscalationReason::GenerationCheckpointBudgetExhausted, "escalation_generation_checkpoint_budget_exhausted"),
+    (EscalationReason::TurnContinuationsExhausted, "escalation_turn_continuations_exhausted"),
+    (EscalationReason::MalformedToolCallsExhausted, "escalation_malformed_tool_calls"),
+    (EscalationReason::CycleUnbroken, "escalation_cycle_unbroken"),
+];
+
+/// What [`escalation_reason_str`] returns for a reason missing from
+/// [`ESCALATION_REASON_STRS`]: still an `escalation_*`, so every consumer
+/// reads it as an escalation. A test proves no reason reaches it.
+const ESCALATION_UNLISTED: &str = "escalation_unlisted";
 
 /// Outcome of a completed loop run.
 #[derive(Debug)]
@@ -638,6 +656,15 @@ fn resolve_turn_delay_ms(configured_ms: u64, budget_secs: u64) -> (u64, Option<S
 /// A reported token count as the loop's `u32` counters hold it.
 fn saturating_u32(n: u64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// (#3707) The stderr line for an unbroken repeat's escalation.
+fn announce_cycle_unbroken(tool: &str, repeats: usize) {
+    eprintln!(
+        "darkmux-runtime: tool `{tool}` returned the same result on {repeats} turns in a row \
+         with no other call in between, after the cycle warning was raised. \
+         ESCALATING rather than repeating the loop. (#3707)"
+    );
 }
 
 /// (#3013) The operator-visible line for the re-read loop escalation. The
@@ -9050,8 +9077,10 @@ mod tests {
     fn loop_escalates_when_cumulative_completion_tokens_exceeds_cap() {
         let server = crate::test_support::GuardedMockServer::start();
         // Each turn reports 10000 completion tokens (the per-call
-        // cap). After 25 turns cumulative = 250000 == cap → next
-        // iteration's pre-loop check trips the escalation.
+        // cap). After 5 turns cumulative = 50000 == cap → next
+        // iteration's pre-loop check trips the escalation. (#3707) The
+        // mock repeats one call, so the cap must be reached before that
+        // repeat reaches `UNBROKEN_REPEAT_LIMIT` and ends the run first.
         let _bail_mock = server.mock(|when, then| {
             when.method(POST).path("/v1/chat/completions");
             then.status(200).json_body(chat_response_json(
@@ -9081,9 +9110,8 @@ mod tests {
         // After the cap became operator-opt-in (default None = unlimited),
         // we have to pass an explicit Some() here or the loop runs
         // unbounded against a mock that returns infinite identical
-        // length-finish responses. 250000 matches the prior hardcoded
-        // default value the test was originally written against.
-        let outcome = run(&client, &client, "test-model", initial, &tools, &mut traj, false, &cfg, Some(100), Some(250_000), None, None, std::collections::BTreeMap::new(), None)
+        // length-finish responses.
+        let outcome = run(&client, &client, "test-model", initial, &tools, &mut traj, false, &cfg, Some(100), Some(50_000), None, None, std::collections::BTreeMap::new(), None)
             .expect("cumulative-budget escalation returns Ok(outcome)");
 
         assert_eq!(
@@ -9100,8 +9128,8 @@ mod tests {
         );
         // The cumulative-tokens sum must have crossed the cap.
         assert!(
-            crate::trajectory::recorded(tmp.path()).tokens.completion >= 250_000,
-            "cumulative bail fires when sum >= 250000; got {}",
+            crate::trajectory::recorded(tmp.path()).tokens.completion >= 50_000,
+            "cumulative bail fires when sum >= 50000; got {}",
             crate::trajectory::recorded(tmp.path()).tokens.completion
         );
     }
@@ -9142,6 +9170,69 @@ mod tests {
         assert!(crate::trajectory::recorded(tmp.path()).tokens.completion < 250_000);
     }
 
+    #[test]
+    fn every_escalation_reason_has_one_wire_spelling() {
+        use EscalationReason as R;
+        // Compiles only while this arm names every reason, so a new one
+        // must be added here, to `all` and to `ESCALATION_REASON_STRS`.
+        let named = |r: R| match r {
+            R::CompactionLimitReached
+            | R::CompactionUnproductive
+            | R::CompactionRereadLoop
+            | R::CumulativeTokensExceeded
+            | R::IntraTurnStallExhausted
+            | R::EmptyToolCallsExhausted
+            | R::GenerationCheckpointBudgetExhausted
+            | R::TurnContinuationsExhausted
+            | R::MalformedToolCallsExhausted
+            | R::CycleUnbroken => r,
+        };
+        let all = [
+            R::CompactionLimitReached,
+            R::CompactionUnproductive,
+            R::CompactionRereadLoop,
+            R::CumulativeTokensExceeded,
+            R::IntraTurnStallExhausted,
+            R::EmptyToolCallsExhausted,
+            R::GenerationCheckpointBudgetExhausted,
+            R::TurnContinuationsExhausted,
+            R::MalformedToolCallsExhausted,
+            R::CycleUnbroken,
+        ];
+        for r in all {
+            let s = escalation_reason_str(named(r));
+            assert_ne!(s, ESCALATION_UNLISTED, "{r:?} has no wire spelling");
+            assert!(s.starts_with("escalation_"), "{r:?}: {s}");
+        }
+        // Each spelling is a wire contract clients read: pinned literally.
+        for (r, wire) in [
+            (R::CompactionLimitReached, "escalation_compaction_limit_reached"),
+            (R::CompactionUnproductive, "escalation_compaction_unproductive"),
+            (R::CompactionRereadLoop, "escalation_compaction_reread_loop"),
+            (R::CumulativeTokensExceeded, "escalation_cumulative_tokens_exceeded"),
+            (R::IntraTurnStallExhausted, "escalation_intra_turn_stall_exhausted"),
+            (R::EmptyToolCallsExhausted, "escalation_empty_tool_calls"),
+            (R::GenerationCheckpointBudgetExhausted, "escalation_generation_checkpoint_budget_exhausted"),
+            (R::TurnContinuationsExhausted, "escalation_turn_continuations_exhausted"),
+            (R::MalformedToolCallsExhausted, "escalation_malformed_tool_calls"),
+            (R::CycleUnbroken, "escalation_cycle_unbroken"),
+        ] {
+            assert_eq!(escalation_reason_str(r), wire, "{r:?}");
+        }
+        assert_eq!(ESCALATION_REASON_STRS.len(), all.len(), "the table lists each reason once");
+        let mut spellings: Vec<_> = ESCALATION_REASON_STRS.iter().map(|(_, s)| *s).collect();
+        spellings.sort_unstable();
+        spellings.dedup();
+        assert_eq!(spellings.len(), all.len(), "no two reasons share a spelling");
+    }
+
+    /// (#3707) These tests drive the loop with a mock that repeats one call
+    /// and one result every turn. Such a run now ends at
+    /// [`crate::cycle_detector::UNBROKEN_REPEAT_LIMIT`] with
+    /// `escalation_cycle_unbroken`, so a test that means to reach `max_turns`
+    /// sets it below that limit.
+    const BELOW_UNBROKEN_REPEAT: u32 = crate::cycle_detector::UNBROKEN_REPEAT_LIMIT as u32 - 1;
+
     /// This test pairs with the existing
     /// `loop_runs_against_mock_and_terminates_on_stop` (Stop case)
     /// to lock both terminal reasons. MaxTurns specifically asserts
@@ -9152,7 +9243,7 @@ mod tests {
     fn loop_returns_maxturns_terminal_reason_when_cap_hit() {
         let server = crate::test_support::GuardedMockServer::start();
         // Primary mock: every call returns finish_reason=tool_calls.
-        // The loop will never see stop; will run MAX_TURNS=100 turns
+        // The loop will never see stop; will run max_turns (BELOW_UNBROKEN_REPEAT) turns
         // and bail with the structured terminal_reason.
         let _primary = server.mock(|when, then| {
             when.method(POST).path("/v1/chat/completions");
@@ -9181,7 +9272,7 @@ mod tests {
         let cfg = compaction::CompactionConfig::never_compact();
         // (#457) Test exercises the MaxTurns terminal — needs Some(N)
         // for the cap to fire. 100 matches the prior hardcoded default.
-        let outcome = run(&client, &client, "test-model", initial, &tools, &mut traj, false, &cfg, Some(100), None, None, None, std::collections::BTreeMap::new(), None)
+        let outcome = run(&client, &client, "test-model", initial, &tools, &mut traj, false, &cfg, Some(BELOW_UNBROKEN_REPEAT), None, None, None, std::collections::BTreeMap::new(), None)
             .expect("MAX_TURNS path returns Ok(outcome), not Err");
 
         assert_eq!(
@@ -9191,7 +9282,7 @@ mod tests {
         );
         // Sanity: hit the cap.
         assert!(
-            crate::trajectory::recorded(tmp.path()).turns() >= 100,
+            crate::trajectory::recorded(tmp.path()).turns() >= BELOW_UNBROKEN_REPEAT,
             "expected >= MAX_TURNS turns; got {}",
             crate::trajectory::recorded(tmp.path()).turns()
         );
@@ -9490,7 +9581,7 @@ mod tests {
         let tools = [Tool::Read];
 
         let cfg = compaction::CompactionConfig::never_compact();
-        let outcome = run(&client, &client, "test-model", initial, &tools, &mut traj, false, &cfg, Some(100), None, None, None, std::collections::BTreeMap::new(), None)
+        let outcome = run(&client, &client, "test-model", initial, &tools, &mut traj, false, &cfg, Some(BELOW_UNBROKEN_REPEAT), None, None, None, std::collections::BTreeMap::new(), None)
             .expect("promoted XML tool call should drive the loop, not error");
 
         assert!(
@@ -11332,7 +11423,7 @@ mod tests {
         let tools = [Tool::Read];
 
         let cfg = compaction::CompactionConfig::never_compact();
-        let outcome = run(&client, &client, "test-model", initial, &tools, &mut traj, false, &cfg, Some(100), None, None, None, std::collections::BTreeMap::new(), None)
+        let outcome = run(&client, &client, "test-model", initial, &tools, &mut traj, false, &cfg, Some(BELOW_UNBROKEN_REPEAT), None, None, None, std::collections::BTreeMap::new(), None)
             .expect("promoted XML tool call from reasoning_content should drive the loop");
 
         assert!(
@@ -12433,7 +12524,7 @@ mod tests {
         // Loop hits MAX_TURNS (mock loops forever). The key
         // assertion: terminal_reason must be MaxTurns, NOT
         // EscalationTriggered, even though compactions fired.
-        let outcome = run(&client, &client, "test-primary", initial, &tools, &mut traj, false, &cfg, Some(100), None, None, None, std::collections::BTreeMap::new(), None)
+        let outcome = run(&client, &client, "test-primary", initial, &tools, &mut traj, false, &cfg, Some(BELOW_UNBROKEN_REPEAT), None, None, None, std::collections::BTreeMap::new(), None)
             .expect("loop should hit MAX_TURNS, not error");
 
         assert_eq!(

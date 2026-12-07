@@ -465,6 +465,41 @@ fn repeated_failing_calls_fire_the_cycle_and_cascade_nudges() {
     assert_golden(Scenario::new("cycle_and_cascade", replies));
 }
 
+/// (#3707) A model that repeats one call and gets one result, with nothing
+/// else in between, is ended with `escalation_cycle_unbroken` on the call
+/// that reaches [`crate::cycle_detector::UNBROKEN_REPEAT_LIMIT`], not left to
+/// run to `max_turns`. Measured live before this: 298 and 3,604 identical
+/// calls in a row, each run stopped by hand.
+#[test]
+#[serial_test::serial]
+fn an_unbroken_repeat_of_one_call_escalates() {
+    let limit = crate::cycle_detector::UNBROKEN_REPEAT_LIMIT as u32;
+    let replies: Vec<_> = (0..limit + 5).map(|i| reply(None, Some(read_x()), "tool_calls", 100 + i, 20)).collect();
+    let mut s = Scenario::new("unbroken_repeat", replies);
+    s.max_turns = Some(limit + 3);
+    let ran = run_scenario(s);
+    let outcome = ran.result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(outcome.terminal_reason, TerminalReason::EscalationTriggered(EscalationReason::CycleUnbroken));
+    assert_eq!(ran.requests.len(), limit as usize, "the run ends after the call that reaches the limit, with no further model call");
+    let escalations =
+        render_events(ran.out_dir.path()).iter().filter(|e| e.contains("\"dispatch.escalation.triggered\"")).count();
+    assert_eq!(escalations, 1, "the escalation is recorded once");
+}
+
+/// (#3707 review) Identical calls inside ONE turn are not a stuck run: the
+/// warning has not reached the model yet. A turn of ten identical reads,
+/// then a stop, ends as `Stop`.
+#[test]
+#[serial_test::serial]
+fn identical_calls_in_one_turn_do_not_end_the_run() {
+    let ten = calls(&[("read", READ_X); crate::cycle_detector::UNBROKEN_REPEAT_LIMIT]);
+    let replies = vec![reply(None, Some(ten), "tool_calls", 100, 20), reply(Some("done"), None, "stop", 200, 5)];
+    let ran = run_scenario(Scenario::new("one_turn_duplicates", replies));
+    let outcome = ran.result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(outcome.terminal_reason, TerminalReason::Stop);
+    assert_eq!(ran.requests.len(), 2);
+}
+
 #[test]
 #[serial_test::serial]
 fn three_edits_to_one_file_fire_the_cadence_nudge() {

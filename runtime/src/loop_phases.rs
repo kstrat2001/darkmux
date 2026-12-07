@@ -53,6 +53,10 @@ pub(super) struct AgentLoop<'a> {
     // stamped onto the outcome/envelope as the verifier-fabrication backstop.
     failed_to_run: Vec<FailedExec>,
     cycle_detector: CycleDetector,
+    // (#3707) The same call returning the same result, unbroken; and the
+    // streak that reached the limit during this turn's dispatch, if any.
+    unbroken_repeat: crate::cycle_detector::UnbrokenRepeat,
+    cycle_unbroken: Option<(String, usize)>,
     failure_rate_detector: FailureRateDetector,
     reasoning_loop_detector: ReasoningLoopDetector,
     feedback_injector: FeedbackInjector,
@@ -255,10 +259,12 @@ impl<'a> AgentLoop<'a> {
             turn,
             last_proof_of_work,
             failed_to_run: Vec::new(),
-            // (#418) Per-dispatch cycle detector — warns on repeated tool
-            // calls within a sliding window. Observability-only in the MVP;
-            // bail-on-cycle is a follow-up if warn alone proves insufficient.
+            // (#418) Per-dispatch cycle detector: warns on repeated tool
+            // calls within a sliding window. (#3707) `unbroken_repeat` below
+            // is what ends a run the warning does not change.
             cycle_detector: CycleDetector::new(),
+            unbroken_repeat: crate::cycle_detector::UnbrokenRepeat::new(),
+            cycle_unbroken: None,
             // (#419) Per-dispatch tool-failure-rate detector — warns on
             // repeated failures of one `(tool, args)` signature (e.g., agent
             // retrying gcc inside sandbox where it doesn't exist). Sibling to the cycle
@@ -1781,6 +1787,13 @@ impl<'a> AgentLoop<'a> {
             return Some(self.escalate(EscalationReason::MalformedToolCallsExhausted, final_answer));
         }
         self.dispatch_calls(calls);
+        // (#3707) A call repeated unbroken to the limit ends the dispatch:
+        // the cycle warning already reached the model and changed nothing.
+        if let Some((tool, repeats)) = self.cycle_unbroken.take() {
+            announce_cycle_unbroken(&tool, repeats);
+            let final_answer = self.turn.pending_answer();
+            return Some(self.escalate(EscalationReason::CycleUnbroken, final_answer));
+        }
         // Loop back and call chat() again, unless compaction ends the dispatch.
         self.compact_if_needed()
     }
@@ -1957,6 +1970,9 @@ impl<'a> AgentLoop<'a> {
         }
         self.track_cadence(&call);
         self.watch_for_failure_cascade(&call, &result);
+        if let Some(repeats) = self.unbroken_repeat.record(self.state.turns, &call.function.name, &call.function.arguments, &result) {
+            self.cycle_unbroken.get_or_insert((call.function.name.clone(), repeats));
+        }
         self.push_tool_result(call.id, call.function.name, result);
         // (#2114 finding 2) Per-tool-result checkpoint. Written
         // after EVERY tool result, not just at the turn
