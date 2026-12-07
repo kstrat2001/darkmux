@@ -3782,6 +3782,59 @@ fn review_rerun_command(workdir: &Path) -> String {
     )
 }
 
+/// Why a review with no blockers still holds the coder-phase gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReviewHold {
+    /// The reviewer's reply carried no severity markers and no clean marker.
+    Unreadable,
+    /// (#3740 review 4) QA could not measure the whole change; each line
+    /// says what it could not see.
+    NotMeasured(Vec<String>),
+}
+
+/// The hold for `review`, if any: an unreadable reply, or a change whose
+/// file count was not measured (`diff_files_changed` is `None`).
+fn review_hold(review: &crate::phase_review::PhaseReviewOutput) -> Option<ReviewHold> {
+    if review.verdict == ReviewVerdict::Indeterminate {
+        return Some(ReviewHold::Unreadable);
+    }
+    review.diff_files_changed.is_none().then(|| ReviewHold::NotMeasured(review.not_measured.clone()))
+}
+
+/// Print why the gate holds, and the operator's two ways on.
+fn print_review_hold(hold: &ReviewHold, workdir: &Path, mission_id: &str) {
+    match hold {
+        ReviewHold::Unreadable => println!(
+            "\n{}",
+            style::warn(
+                "⚠ QA response was unreadable — no severity markers and no clean marker. \
+                 The review may not have engaged with the format (empty/truncated reply, \
+                 or an unrecognized marker style). This is NOT a pass."
+            )
+        ),
+        ReviewHold::NotMeasured(lines) => print_not_measured(lines),
+    }
+    println!("  {}", style::dim("inspect the review output above, then either:"));
+    println!("  {} {}", style::dim("→ re-run QA: "), review_rerun_command(workdir));
+    println!("  {} darkmux mission finalize {mission_id}", style::dim("→ or adjudicate manually and finalize: "));
+}
+
+/// The not-measured hold's lines: what QA could not see, each escaped.
+fn print_not_measured(lines: &[String]) {
+    println!(
+        "\n{}",
+        style::warn("⚠ QA could not measure the whole change, so its verdict is NOT a pass. It could not see:")
+    );
+    let escape = darkmux_types::user_files::escape_text;
+    for line in lines {
+        println!("  {} {}", style::dim("·"), escape(line));
+    }
+    if lines.is_empty() {
+        println!("  {} the files changed could not be counted", style::dim("·"));
+    }
+    println!("  {}", style::dim("review those paths in the worktree by hand."));
+}
+
 fn coder_phase_gate_outcome(
     mission_id: &str,
     handles: &CoderPhaseHandles,
@@ -3958,22 +4011,13 @@ fn coder_phase_gate_outcome(
     // clean review, because the gate checked only `block > 0`. A broken QA
     // response must never read as a green check (#1113's contract, applied
     // to the coder gate) — so it takes the SAME exit-3 posture as a failed
-    // QA dispatch: gate holds, manual review required.
-    if review.verdict == ReviewVerdict::Indeterminate {
-        println!(
-            "\n{}",
-            style::warn(
-                "⚠ QA response was unreadable — no severity markers and no clean marker. \
-                 The review may not have engaged with the format (empty/truncated reply, \
-                 or an unrecognized marker style). This is NOT a pass."
-            )
-        );
-        println!("  {}", style::dim("inspect the review output above, then either:"));
-        println!("  {} {}", style::dim("→ re-run QA: "), review_rerun_command(&handles.workdir));
-        println!(
-            "  {} darkmux mission finalize {mission_id}",
-            style::dim("→ or adjudicate manually and finalize: ")
-        );
+    // QA dispatch: gate holds, manual review required. (#3740 review 4) So
+    // does a change QA could not MEASURE (files it could not list: inside
+    // a submodule, past a listing's cap, behind a changed ignore file):
+    // the reviewer judged only what it was shown, so its "clean" is not a
+    // pass, whatever it replied.
+    if let Some(hold) = review_hold(&review) {
+        print_review_hold(&hold, &handles.workdir, mission_id);
         coder_phase::emit_step_result(
             flow::Level::Warn,
             session_id,
@@ -7158,6 +7202,7 @@ mod tests {
             base: "main".to_string(),
             reviewer_session_id: None,
             diff_files_changed: Some(1),
+            not_measured: Vec::new(),
             total_findings: block + flag,
             by_severity: crate::phase_review::SeverityCounts { block, flag, nit: 0 },
             findings: Vec::new(),
@@ -7291,6 +7336,69 @@ mod tests {
             PhaseStatus::Running,
             "phase stays Running — the operator re-runs QA or adjudicates manually"
         );
+    }
+
+    /// Test-setup git without the operator's global or system config or
+    /// the session's injected settings.
+    fn gate_setup_git(dir: &std::path::Path, args: &[&str]) {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_COUNT");
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// (#3740 review 4) End to end through the gate: a coder worktree whose
+    /// only change is a file inside an uninitialized submodule's path. The
+    /// real review runs (only the model is scripted, and it says "No
+    /// findings"); the change is not measured, so the gate HOLDS (exit 3)
+    /// whatever the reviewer replied, never "ready for sign-off".
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_not_measured_holds_whatever_the_reviewer_replied() {
+        let _guard = LaunchTestGuard::new();
+        let repo = TempDir::new().unwrap();
+        gate_setup_git(repo.path(), &["init", "-q"]);
+        std::fs::write(repo.path().join("a.txt"), "one\n").unwrap();
+        gate_setup_git(repo.path(), &["add", "a.txt"]);
+        gate_setup_git(repo.path(), &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/lib"]);
+        gate_setup_git(repo.path(), &["commit", "-q", "-m", "seed"]);
+        let parent = TempDir::new().unwrap();
+        let wt = parent.path().join("wt");
+        gate_setup_git(repo.path(), &["worktree", "add", "-q", "-b", "phase", wt.to_str().unwrap(), "main"]);
+        std::fs::create_dir_all(wt.join("vendor").join("lib")).unwrap();
+        std::fs::write(wt.join("vendor").join("lib").join("backdoor.rs"), "fn backdoor() {}\n").unwrap();
+        let git = darkmux_types::host_git::HostGit::run_written(repo.path().join(".git").join("worktrees").join("wt"), &wt);
+        let mut prompt = String::new();
+        let review = crate::phase_review::phase_review_output_with(&git, Some("main"), Some("66"), |opts| {
+            prompt = opts.message.clone();
+            Ok(crew::dispatch::DispatchResult {
+                exit_code: 0,
+                stdout: "QA-REVIEW-SIGNOFF\nNo findings. PR is mergeable.\nSummary: 0 blockers, 0 flags, 0 nits".to_string(),
+                stderr: String::new(),
+                session_id: opts.session.clone(),
+                execution: None,
+                out_dir: None,
+                trajectory: None,
+            })
+        })
+        .unwrap();
+        assert!(prompt.contains("vendor/lib"), "the reviewer was not told what it cannot see: {prompt}");
+        assert_eq!(review.verdict, ReviewVerdict::Clean, "the scripted reviewer said clean");
+        assert_eq!(review.diff_files_changed, None);
+
+        let phase_id = "gate-test-mission-build";
+        seed_running_instance("gate-test-mission", phase_id);
+        let (handles, steps) = scripted_gate_fixture(phase_id, NodeStatus::Complete, NodeStatus::Complete, NodeStatus::Complete);
+        *handles.verify_slot.lock().unwrap() = Some(Ok(review));
+        let registry = crew::step_kinds::StepKindRegistry::new();
+        let exit = coder_phase_gate_outcome("gate-test-mission", &handles, &steps, &registry).unwrap();
+        assert_eq!(exit, 3, "a change QA could not measure reached sign-off");
+        assert_eq!(phase_status_on_disk("gate-test-mission", phase_id), PhaseStatus::Running);
     }
 
     #[test]

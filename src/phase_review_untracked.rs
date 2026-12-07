@@ -81,6 +81,19 @@ impl UntrackedListing {
         }
     }
 
+    /// Why the review is not measured, for the gate: the reasons, then the
+    /// paths not listed (escaped), at most 20 lines.
+    pub(crate) fn not_measured(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.incomplete.iter().map(|w| w.to_string()).collect();
+        lines.extend(self.unlisted.iter().map(|(p, why)| format!("{} ({why})", shown(p))));
+        if lines.len() > 20 {
+            let more = lines.len() - 19;
+            lines.truncate(19);
+            lines.push(format!("and {more} more"));
+        }
+        lines
+    }
+
     /// Every file is known by name: the listing may be counted.
     pub(crate) fn is_complete(&self) -> bool {
         self.unlisted.is_empty() && self.incomplete.is_empty()
@@ -91,30 +104,80 @@ const TOO_MANY_FILES: &str = "more new files than darkmux lists: the rest are no
 
 /// The `--others` listing: untracked, not-ignored entries.
 const OTHERS: [&str; 5] = ["ls-files", "-z", "--others", "--exclude-standard", "--"];
-/// The ignored entries, an ignored directory named once and not walked.
+/// The ignored entries, an ignored directory named once and not walked;
+/// pathspecs follow.
 const IGNORED: [&str; 7] = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--"];
 
+/// Every ignore file in any case, as a pathspec.
+const ANY_IGNORE_FILE: &str = ":(glob,icase)**/.gitignore";
+
+/// The most bytes of `ls-files --stage` read to name submodules: about
+/// 500,000 index entries, so a large repository is read whole.
+const STAGE_CAP: usize = 32 * 1024 * 1024;
+
 /// The review's new files: the untracked, not-ignored ones, and the ignored
-/// ones under an ignore file the change touched. `tracked` is the paths
-/// `git diff --name-only` lists, `None` when they could not be read. An
-/// error when git could not list in time: an unlisted tree is not an empty
-/// one. Every way the listing can be short is recorded before anything is
-/// decided from it.
+/// ones under an ignore file the change added, edited, deleted or hid.
+/// `tracked` is the paths `git diff --name-only` lists, `None` when they
+/// could not be read. An error when git could not list in time: an
+/// unlisted tree is not an empty one. Every way the listing can be short
+/// is recorded before anything is decided from it.
+///
+/// (#3740 review 4) Ignored entries are read only under a CHANGED ignore
+/// file's directory: build output the unchanged rules already ignored is
+/// not the change hiding anything, however much of it there is.
 pub(crate) fn list(git: &ReviewGit, tracked: Option<&[Vec<u8>]>) -> anyhow::Result<UntrackedListing> {
     let mut listing = read_listing(git.entries(&OTHERS, MAX_LISTED)?);
-    let ignored = git.entries(&IGNORED, MAX_LISTED)?;
-    if ignored.truncated {
-        listing.incomplete.push("more ignored entries than darkmux lists: an ignore file past them may hide new files");
-    }
     if tracked.is_none() {
         listing.incomplete.push("the tracked files changed could not be listed: an edited ignore file may hide new files");
     }
-    let dirs = gitignore_dirs(tracked.unwrap_or_default().iter().chain(&listing.files).chain(&ignored.kept));
-    for entry in ignored.kept.into_iter().filter(|e| dirs.iter().any(|d| may_be_under(e, d))) {
-        add_hidden(&mut listing, entry);
+    let hidden = ignored_ignore_files(git, &mut listing)?;
+    let dirs = gitignore_dirs(tracked.unwrap_or_default().iter().chain(&listing.files).chain(&hidden));
+    if !dirs.is_empty() {
+        add_ignored_under(git, &dirs, &mut listing)?;
     }
     add_submodules(git, &mut listing)?;
     Ok(listing)
+}
+
+/// The ignore files git itself ignores (a new `.gitignore` holding `*`
+/// hides itself). One inside an ignored directory is left out: it can only
+/// ignore what was ignored already.
+fn ignored_ignore_files(git: &ReviewGit, listing: &mut UntrackedListing) -> anyhow::Result<Vec<Vec<u8>>> {
+    let mut args = IGNORED.to_vec();
+    args.push(ANY_IGNORE_FILE);
+    let found = git.entries(&args, MAX_LISTED)?;
+    if found.truncated {
+        listing.incomplete.push("more ignored ignore files than darkmux lists: one past them may hide new files");
+    }
+    Ok(found.kept.into_iter().filter(|e| !e.ends_with(b"/") && is_ignore_file(e)).collect())
+}
+
+/// Every ignored entry under the changed ignore files' `dirs` joins the
+/// review: a file is shown, a directory git did not walk is named and makes
+/// the review not measured. A directory git also listed the contents of is
+/// covered by them. Listed by pathspec (`literal,icase`) when every dir is
+/// a plain ASCII subdirectory; otherwise the whole tree, filtered.
+fn add_ignored_under(git: &ReviewGit, dirs: &[Vec<u8>], listing: &mut UntrackedListing) -> anyhow::Result<()> {
+    let restrict = dirs.iter().all(|d| !d.is_empty() && d.is_ascii());
+    let specs: Vec<String> = if restrict { dirs.iter().map(|d| format!(":(literal,icase){}", String::from_utf8_lossy(d))).collect() } else { Vec::new() };
+    let mut args = IGNORED.to_vec();
+    args.extend(specs.iter().map(String::as_str));
+    let ignored = git.entries(&args, MAX_LISTED)?;
+    if ignored.truncated {
+        listing.incomplete.push("more ignored entries under a changed ignore file than darkmux lists: the rest may hide new files");
+    }
+    let under: Vec<Vec<u8>> = ignored.kept.into_iter().filter(|e| dirs.iter().any(|d| may_be_under(e, d))).collect();
+    for entry in &under {
+        if !(entry.ends_with(b"/") && covered(entry, &under)) {
+            add_hidden(listing, entry.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Whether git also listed something inside directory `dir`.
+fn covered(dir: &[u8], entries: &[Vec<u8>]) -> bool {
+    entries.iter().any(|e| e.len() > dir.len() && e.starts_with(dir))
 }
 
 /// Whether `entry` may lie under directory `dir` (with its `/`). (#3740
@@ -139,13 +202,13 @@ fn add_submodules(git: &ReviewGit, listing: &mut UntrackedListing) -> anyhow::Re
     if !git.has_gitlinks()? {
         return Ok(());
     }
-    let index = git.entries(&["ls-files", "-z", "--stage"], usize::MAX)?;
+    let index = git.entries_capped(&["ls-files", "-z", "--stage"], usize::MAX, STAGE_CAP)?;
     if index.truncated {
         listing.incomplete.push("the index is too large to name every submodule: one may hold new files");
     }
     let root = git.dir().to_path_buf();
     for path in index.kept.iter().filter_map(|e| gitlink_path(e)) {
-        if holds_anything(&root.join(rel_path(path))) {
+        if holds_anything(&root, &rel_path(path)) {
             listing.unlisted.push((path.to_vec(), "a submodule: files inside it are not reviewed"));
         }
     }
@@ -159,15 +222,22 @@ fn gitlink_path(entry: &[u8]) -> Option<&[u8]> {
     entry.starts_with(b"160000 ").then(|| &entry[tab + 1..])
 }
 
-/// Whether `dir` holds anything: an absent path holds nothing, an empty
-/// directory nothing; anything else (entries, an unreadable directory, a
-/// file or link where the submodule should be) may hold work.
-fn holds_anything(dir: &Path) -> bool {
-    match std::fs::symlink_metadata(dir) {
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-        Ok(m) if m.is_dir() => std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_some()),
-        Ok(_) => true,
+/// Whether `root/rel` holds anything: an absent path holds nothing, an
+/// empty directory nothing; anything else (entries, an unreadable
+/// directory, a file or link where the submodule should be) may hold work.
+/// Each component is checked with `lstat`: a link anywhere on the way is
+/// never followed, and reads as holding work.
+fn holds_anything(root: &Path, rel: &Path) -> bool {
+    let mut path = root.to_path_buf();
+    for part in rel.components() {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+            Ok(m) if !m.is_dir() => return true,
+            Ok(_) => {}
+        }
     }
+    std::fs::read_dir(&path).map_or(true, |mut d| d.next().is_some())
 }
 
 /// An ignored entry a changed `.gitignore` may hide: a file is reviewed, a

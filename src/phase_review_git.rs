@@ -13,7 +13,7 @@
 //! failed review, never a `clean` one.
 
 use anyhow::Result;
-use darkmux_crew::bounded_command::{run_bounded, run_bounded_with_cuts, Bounded};
+use darkmux_crew::bounded_command::{run_bounded, run_bounded_capped, Bounded};
 use darkmux_types::host_git::HostGit;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -89,8 +89,13 @@ impl ReviewGit {
     /// not start or did not finish; a git that exited non-zero is
     /// `Finished` with `success: false`, for the caller to word.
     pub(crate) fn output(&self, args: &[&str]) -> Result<Finished> {
+        self.output_capped(args, darkmux_crew::bounded_command::OUTPUT_CAP_BYTES)
+    }
+
+    /// [`ReviewGit::output`] keeping at most `cap` bytes of stdout.
+    pub(crate) fn output_capped(&self, args: &[&str], cap: usize) -> Result<Finished> {
         let sub = args.first().copied().unwrap_or("(none)");
-        match run_bounded_with_cuts(self.command(sub, args)?, self.left(sub)?) {
+        match run_bounded_capped(self.command(sub, args)?, self.left(sub)?, cap) {
             (Bounded::Finished { success, code, stdout, stderr }, cut) => Ok(Finished { success, code, stdout, stderr, cut: cut.stdout > 0 }),
             (other, _) => Err(self.failure(sub, other)),
         }
@@ -111,8 +116,13 @@ impl ReviewGit {
     /// process group, killed whole past the deadline, its output capped).
     /// An error when git failed or did not finish.
     pub(crate) fn entries(&self, args: &[&str], max: usize) -> Result<Entries> {
+        self.entries_capped(args, max, darkmux_crew::bounded_command::OUTPUT_CAP_BYTES)
+    }
+
+    /// [`ReviewGit::entries`] keeping at most `cap` bytes of output.
+    pub(crate) fn entries_capped(&self, args: &[&str], max: usize, cap: usize) -> Result<Entries> {
         let sub = args.first().copied().unwrap_or("(none)");
-        let out = self.output(args)?;
+        let out = self.output_capped(args, cap)?;
         if !out.success {
             let code = out.code.map_or("by signal".to_string(), |c| c.to_string());
             anyhow::bail!("git {sub} failed (exit {code})");

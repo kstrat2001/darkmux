@@ -296,3 +296,19 @@ fn directory_prefixes_compare_without_case_and_fail_closed_on_non_ascii() {
     assert!(may_be_under("a\u{301}/x".as_bytes(), "\u{e1}/".as_bytes()));
     assert!(may_be_under(b"anything", b""));
 }
+
+/// (#3740 review 4) A submodule path whose parent is a link (to an empty
+/// directory outside) is never followed: a link on the way reads as
+/// holding work. An absent path and an empty directory hold nothing.
+#[cfg(unix)]
+#[test]
+fn a_submodule_path_under_a_link_reads_as_holding_work() {
+    let repo = committed_repo();
+    let outside = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(outside.path().join("lib")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), repo.path().join("vendor")).unwrap();
+    assert!(holds_anything(repo.path(), Path::new("vendor/lib")));
+    assert!(!holds_anything(repo.path(), Path::new("absent/lib")));
+    std::fs::create_dir_all(repo.path().join("empty").join("lib")).unwrap();
+    assert!(!holds_anything(repo.path(), Path::new("empty/lib")));
+}
