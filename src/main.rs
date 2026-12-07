@@ -2037,27 +2037,8 @@ fn print_init_config(report: &init::InitReport, dry_run: bool) {
     }
 }
 
-fn cmd_init(opts: init::InitOptions) -> Result<i32> {
-    let dry_run = opts.dry_run;
-    let report = init::init(&opts)?;
-    print_init_engine(&report, dry_run);
-    let add_refused = print_init_detected(&report);
-    if let Some(p) = report.profile_registry_path.as_ref() {
-        if report.profile_registry_already_present {
-            println!("profile registry: already present at {}", p.display());
-        } else if report.profile_registry_created {
-            println!("profile registry: created at {}", p.display());
-        }
-        // (#2038) The worker model: filled from the engine, or say why not.
-        let has_it = report.models_engine.as_deref().map_or("LM Studio has it".to_string(), |n| format!("`{n}` lists it"));
-        if let Some(id) = report.worker_model_filled.as_deref() {
-            println!("worker model: `{id}` ({has_it}; every worker profile now names it, edit {} to change)", p.display());
-        } else if let Some(reason) = report.worker_model_unfilled_reason.as_deref() {
-            println!("worker model: not set. {reason}");
-        }
-        print_init_utility_model(&report, p);
-    }
-    print_init_config(&report, dry_run);
+/// `init`'s skills lines: where they went and what happened to each.
+fn print_init_skills(report: &init::InitReport) {
     println!(
         "skills targets: {}",
         report
@@ -2086,6 +2067,14 @@ fn cmd_init(opts: init::InitOptions) -> Result<i32> {
             "  skipped ({}): {}",
             report.skills_skipped.len(),
             report.skills_skipped.join(", ")
+        );
+    }
+    if !report.skills_ignored.is_empty() {
+        // (#3795) Only darkmux-* names are ever installed, from any source.
+        println!(
+            "  not installed, outside the darkmux-* namespace ({}): {}",
+            report.skills_ignored.len(),
+            report.skills_ignored.join(", ")
         );
     }
     if !report.skills_protected.is_empty() {
@@ -2147,6 +2136,30 @@ fn cmd_init(opts: init::InitOptions) -> Result<i32> {
             "    stale one), so it could not tell an edit from a copy an older darkmux installed."
         );
     }
+}
+
+fn cmd_init(opts: init::InitOptions) -> Result<i32> {
+    let dry_run = opts.dry_run;
+    let report = init::init(&opts)?;
+    print_init_engine(&report, dry_run);
+    let add_refused = print_init_detected(&report);
+    if let Some(p) = report.profile_registry_path.as_ref() {
+        if report.profile_registry_already_present {
+            println!("profile registry: already present at {}", p.display());
+        } else if report.profile_registry_created {
+            println!("profile registry: created at {}", p.display());
+        }
+        // (#2038) The worker model: filled from the engine, or say why not.
+        let has_it = report.models_engine.as_deref().map_or("LM Studio has it".to_string(), |n| format!("`{n}` lists it"));
+        if let Some(id) = report.worker_model_filled.as_deref() {
+            println!("worker model: `{id}` ({has_it}; every worker profile now names it, edit {} to change)", p.display());
+        } else if let Some(reason) = report.worker_model_unfilled_reason.as_deref() {
+            println!("worker model: not set. {reason}");
+        }
+        print_init_utility_model(&report, p);
+    }
+    print_init_config(&report, dry_run);
+    print_init_skills(&report);
     if let Some(p) = report.hook_added {
         if report.hook_already_present {
             println!("hook: already present in {}", p.display());

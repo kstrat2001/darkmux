@@ -15320,11 +15320,12 @@ fn init_force_over_a_malformed_block_fails_and_names_the_missing_marker() {
 
 #[cfg(unix)]
 #[test]
-fn init_lists_a_skill_that_is_not_darkmux_s_as_skipped_and_leaves_it_alone() {
+fn init_lists_a_skill_that_is_not_darkmux_s_as_not_installed_and_leaves_it_alone() {
     let (home, dm) = isolated_roots();
     let lms = init_lms_stub(&home.join("stub"), "[]");
     // A skills source holding one skill that is not a `darkmux-*` name, and the
-    // operator's own copy of it already installed.
+    // operator's own copy of it already installed. (#3795) Only `darkmux-*`
+    // names are installed from any source, so `init` names it as not installed.
     let source = home.join("skills-src");
     fs::create_dir_all(source.join("my-skill")).unwrap();
     fs::write(source.join(".darkmux-skills"), "").unwrap();
@@ -15338,7 +15339,8 @@ fn init_lists_a_skill_that_is_not_darkmux_s_as_skipped_and_leaves_it_alone() {
     cmd.env("DARKMUX_TEST_INIT_SERVERS", "").env_remove("DARKMUX_DEFAULT_ENGINE").env_remove("DARKMUX_PROFILES");
     let out = stdout_of(&cmd.arg("init").output().unwrap());
 
-    assert!(out.contains("  skipped (1): my-skill\n"), "{out}");
+    assert!(out.contains("  not installed, outside the darkmux-* namespace (1): my-skill\n"), "{out}");
+    assert!(!out.contains("skipped"), "{out}");
     assert_eq!(fs::read_to_string(&installed).unwrap(), "the operator's\n");
 }
 

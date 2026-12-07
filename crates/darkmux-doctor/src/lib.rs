@@ -286,6 +286,7 @@ fn run_on(
         check_role_tool_vocab_typos(),
         check_ignored_project_darkmux(),
         check_relative_home(),
+        check_relative_skills_dir(),
         check_mission_envelope_readability(),
     ]);
     let checks = [checks, check_enum_settings(), check_numeric_env(), check_user_file_keys(), check_hooks(), eureka_checks()].concat();
@@ -418,6 +419,22 @@ fn relative_home_status(problem: Option<String>) -> Check {
     match problem {
         Some(message) => Check { name, status: Status::Fail, message, hint: None },
         None => Check { name, status: Status::Pass, message: "unset or absolute".into(), hint: None },
+    }
+}
+
+/// (#3795) A relative `DARKMUX_SKILLS_DIR` or `dirs.skills` names a
+/// different skills source in every directory, so `init` would install the
+/// skills of the repository it runs in; `init` and `config set` refuse it,
+/// doctor reports it.
+fn check_relative_skills_dir() -> Check {
+    relative_skills_dir_status(darkmux_types::config_access::relative_skills_dir_problem())
+}
+
+fn relative_skills_dir_status(problem: Option<String>) -> Check {
+    let name = "skills source".to_string();
+    match problem {
+        Some(message) => Check { name, status: Status::Fail, message, hint: None },
+        None => Check { name, status: Status::Pass, message: "no override, or an absolute one".into(), hint: None },
     }
 }
 
@@ -13545,8 +13562,11 @@ mod tests {
         // the sandbox's own rows.
         //
         // 86: `check_flows_dir_writable`, before the audit rows.
+        //
+        // (#3795) 87: `check_relative_skills_dir` joined beside the
+        // DARKMUX_HOME row.
         let expected =
-            86 + darkmux_types::config_enum::ENUM_SETTINGS.len() + darkmux_eureka::all_rules().len();
+            87 + darkmux_types::config_enum::ENUM_SETTINGS.len() + darkmux_eureka::all_rules().len();
         assert_eq!(r.checks.len(), expected);
     }
 
@@ -15714,6 +15734,16 @@ mod tests {
     /// Runs `check_ignored_project_darkmux` from a fresh cwd holding `files`
     /// (paths relative to it; a trailing `/` makes a directory), with
     /// `DARKMUX_HOME` set to `home_rel` under it when given.
+    /// (#3795) doctor reports a relative skills-source override as a failure
+    /// (`init` and `config set` refuse it), and passes otherwise.
+    #[test]
+    fn a_relative_skills_dir_fails_the_skills_source_check() {
+        let fail = relative_skills_dir_status(Some("dirs.skills is a relative path (skills) ...".into()));
+        assert_eq!(fail.status, Status::Fail);
+        assert!(fail.message.contains("(skills)"), "{}", fail.message);
+        assert_eq!(relative_skills_dir_status(None).status, Status::Pass);
+    }
+
     /// (#2664) doctor reports a relative `DARKMUX_HOME` as a failure (every
     /// other command refuses to start on it), and passes otherwise.
     #[test]

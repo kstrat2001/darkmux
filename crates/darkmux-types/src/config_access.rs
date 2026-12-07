@@ -2773,19 +2773,18 @@ pub fn identity_path_override() -> Option<std::path::PathBuf> {
 /// The operator-override candidates for a **search-path** dir (templates,
 /// skills) — `env` first, then the config tier, each highest-priority entries a
 /// search caller prepends to its built-in candidate list (~/.darkmux/…,
-/// /usr/local/…, and — for callers that still search it — cwd). Not every
-/// caller's candidate tree matches: neither `mission_config::load::
-/// builtin_dirs` (#2432) nor `lab::workloads::load::builtin_dirs` (#2553)
-/// includes cwd any more; `skills::locate_on_disk_skills_source` still
-/// does. Unlike the single-value override
-/// accessors, BOTH tiers are
-/// returned (in precedence order) since a search path layers candidates rather
-/// than picking one. Empty when neither is set. Env is raw (shell-expanded);
-/// config is tilde-expanded; empty/whitespace values fall through.
+/// /usr/local/…). No caller searches cwd any more: `mission_config::load::
+/// builtin_dirs` (#2432), `lab::workloads::load::builtin_dirs` (#2553) and
+/// `skills::locate_on_disk_skills_source` (#3795) all dropped it. Unlike the
+/// single-value override accessors, BOTH tiers are returned (in precedence
+/// order) since a search path layers candidates rather than picking one.
+/// Empty when neither is set. Both tiers are tilde-expanded (#3795: a quoted
+/// `~/…` env value is not expanded by the shell, and would otherwise name a
+/// `~` folder in the working directory); empty/whitespace values fall through.
 fn override_dirs(env_value: Option<String>, cfg: Option<&str>) -> Vec<std::path::PathBuf> {
     let mut v = Vec::new();
     if let Some(s) = env_value {
-        v.push(std::path::PathBuf::from(s));
+        v.push(crate::paths::expand_tilde(&s));
     }
     if let Some(s) = cfg.filter(|s| !s.trim().is_empty()) {
         v.push(crate::paths::expand_tilde(s));
@@ -2808,12 +2807,51 @@ pub fn templates_override_dirs() -> Vec<std::path::PathBuf> {
 
 /// Skills-source override candidates (`env(DARKMUX_SKILLS_DIR)` then
 /// `config.dirs.skills`). The caller (`skills::locate_on_disk_skills_source`)
-/// prepends these ahead of cwd/home/system candidates.
+/// prepends these ahead of the home/system candidates; the working directory
+/// is never one (#3795), so these are how a checkout's `skills/` is named.
 pub fn skills_override_dirs() -> Vec<std::path::PathBuf> {
     override_dirs(
         env_str("DARKMUX_SKILLS_DIR"),
         config().dirs.as_ref().and_then(|d| d.skills.as_deref()),
     )
+}
+
+/// (#3795) Why a set skills-source override cannot be used, or `None` when it
+/// can (unset, blank, absolute, or `~`-rooted). A relative value names a
+/// different source in every working directory, which makes the repository
+/// `darkmux init` runs in the source of the skills it installs into the
+/// operator's global skills folder: the hole the working-directory removal
+/// closed. The same rule as a relative `DARKMUX_HOME` (#2664): the message
+/// names the setting and the value, and gives the absolute form it meant here.
+pub fn relative_skills_dir_problem() -> Option<String> {
+    relative_skills_dir_problem_for(
+        env_str("DARKMUX_SKILLS_DIR").as_deref(),
+        config().dirs.as_ref().and_then(|d| d.skills.as_deref()),
+        std::env::current_dir().ok().as_deref(),
+    )
+}
+
+/// [`relative_skills_dir_problem`] over given values: `env` is
+/// `DARKMUX_SKILLS_DIR`, `cfg` is `dirs.skills` (what `config set` checks
+/// before writing), `cwd` the directory the relative value would resolve in.
+pub fn relative_skills_dir_problem_for(env: Option<&str>, cfg: Option<&str>, cwd: Option<&std::path::Path>) -> Option<String> {
+    let env_fix = |meant: &str| format!("export DARKMUX_SKILLS_DIR={meant}");
+    let cfg_fix = |meant: &str| format!("darkmux config set dirs.skills {meant}");
+    relative_dir_problem("DARKMUX_SKILLS_DIR", env, cwd, env_fix).or_else(|| relative_dir_problem("dirs.skills", cfg, cwd, cfg_fix))
+}
+
+fn relative_dir_problem(setting: &str, raw: Option<&str>, cwd: Option<&std::path::Path>, fix: impl Fn(&str) -> String) -> Option<String> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if crate::paths::expand_tilde(raw).is_absolute() {
+        return None;
+    }
+    let meant = cwd.map(|c| c.join(raw).display().to_string()).unwrap_or_else(|| format!("/path/to/{raw}"));
+    Some(format!(
+        "{setting} is a relative path ({raw}), which names a different skills source in every directory, \
+         so `darkmux init` would install the skills of whatever repository it runs in; \
+         set it to an absolute path, e.g. {}",
+        fix(&meant)
+    ))
 }
 
 // ── (5.0) Every location the settings resolve to ──
@@ -2916,6 +2954,10 @@ location_accessors!(
     identity_path_override,
     templates_override_dirs,
     skills_override_dirs,
+    // (#3795) The refusal names the absolute path the relative value meant
+    // here (the working directory joined), which no other accessor returns;
+    // the whole message is withheld from a remote viewer.
+    relative_skills_dir_problem,
 );
 
 /// Every address, path and URL the settings resolve to right now (`env >
@@ -2948,6 +2990,7 @@ mod location_guard {
         ("sandbox_memory_with_source", "a memory size and its tier"),
         ("sandbox_memory_problem", "a bad memory size, where it was set and the accepted form"),
         ("sandbox_memory_problem_of", "a bad memory size, where it was set and the accepted form"),
+        ("relative_skills_dir_problem_for", "the same check over values it is given; the message for the values in effect is read through `relative_skills_dir_problem`"),
         ("fleet_mode", "an enum value"),
         ("declared_fleet_mode", "an enum value"),
         ("fleet_busy_policy", "an enum value (withheld where printed, as the execution surface)"),
@@ -4704,12 +4747,12 @@ mod tests {
         }
     }
 
-    // ── override_dirs: [env (raw), config (tilde-expanded)] in precedence order ──
+    // ── override_dirs: [env, config] in precedence order, both tilde-expanded ──
     #[test]
     fn override_dirs_orders_env_before_config_and_tilde_expands() {
         use std::path::PathBuf;
         let home = dirs::home_dir().expect("home dir");
-        // both → env first (raw), then config (tilde-expanded)
+        // both → env first, then config (tilde-expanded)
         assert_eq!(
             override_dirs(Some("/env".to_string()), Some("~/cfg")),
             vec![PathBuf::from("/env"), home.join("cfg")]
@@ -4720,6 +4763,25 @@ mod tests {
         assert_eq!(override_dirs(None, Some("  ")), Vec::<PathBuf>::new());
         // neither set → no override candidates (caller uses its built-ins)
         assert_eq!(override_dirs(None, None), Vec::<PathBuf>::new());
+        // (#3795) a quoted `~/…` env value the shell did not expand
+        assert_eq!(override_dirs(Some("~/env".to_string()), None), vec![home.join("env")]);
+    }
+
+    /// (#3795) A relative skills-source override is refused from either tier,
+    /// naming the setting and the value and the absolute form meant here; an
+    /// absolute, `~`-rooted, blank or unset one is fine.
+    #[test]
+    fn a_relative_skills_dir_is_a_problem_from_either_tier() {
+        let cwd = std::path::Path::new("/work/repo");
+        let env = relative_skills_dir_problem_for(Some("skills"), None, Some(cwd)).expect("relative env");
+        assert!(env.contains("DARKMUX_SKILLS_DIR is a relative path (skills)"), "{env}");
+        assert!(env.contains("export DARKMUX_SKILLS_DIR=/work/repo/skills"), "{env}");
+        let cfg = relative_skills_dir_problem_for(None, Some("./skills"), Some(cwd)).expect("relative config");
+        assert!(cfg.contains("dirs.skills is a relative path (./skills)"), "{cfg}");
+        assert!(cfg.contains("darkmux config set dirs.skills /work/repo/./skills"), "{cfg}");
+        for ok in [None, Some(""), Some("  "), Some("/abs/skills"), Some("~/skills"), Some("~")] {
+            assert_eq!(relative_skills_dir_problem_for(ok, ok, Some(cwd)), None, "{ok:?}");
+        }
     }
 
     #[serial_test::serial]

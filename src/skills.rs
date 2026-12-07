@@ -4,16 +4,24 @@
 //! `darkmux doctor` flags stale darkmux-* skills and points back at it).
 //!
 //! Source priority:
-//!   1. On-disk `skills/` dir (if found via the search path) — preserved for
-//!      developers iterating on skills without rebuilding.
+//!   1. An on-disk skills source the operator placed or named (see
+//!      [`locate_on_disk_skills_source`]): `DARKMUX_SKILLS_DIR` /
+//!      `dirs.skills`, then `~/.darkmux/skills`, then the system path. A
+//!      developer iterating on skills in a checkout names it explicitly:
+//!      `DARKMUX_SKILLS_DIR=$PWD/skills darkmux init`.
 //!   2. Compiled-in embedded skills (the `EMBEDDED_SKILLS` const) — the
-//!      default for users installing via `cargo install --path .` from
-//!      anywhere outside the source tree.
+//!      default for every `brew` / `cargo install` user.
+//!
+//! (#3795) The working directory is never a source, and only `darkmux-*`
+//! names are installed from any source. The target is the operator's global
+//! skills folder, which every later agent session loads as instructions, so
+//! a repository the shell happens to stand in must not be able to add a
+//! skill there or replace a shipped one. This is the same trust boundary
+//! `darkmux_types::paths` draws for a repo's `.darkmux/`.
 //!
 //! Destination: `~/.claude/skills/<skill-name>/SKILL.md` by default.
 
 use anyhow::{Context, Result};
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -141,8 +149,8 @@ pub struct InstallOptions {
     /// `force` is false. `darkmux init` sets this so a re-run after a binary
     /// upgrade refreshes the bundled skills (the doctor freshness fix_hint
     /// depends on the refresh happening). Only ever affects `darkmux-*` names,
-    /// and the installer only ever writes `darkmux-*` skills, so user skills
-    /// are never touched regardless.
+    /// and the installer only ever writes `darkmux-*` skills (#3795), so user
+    /// skills are never touched regardless.
     pub refresh_darkmux: bool,
 }
 
@@ -164,6 +172,10 @@ pub struct InstallReport {
     /// `overwritten` — surfaced separately so callers can say plainly what a
     /// forced install just discarded.
     pub force_overwrote_modified: Vec<String>,
+    /// (#3795) Skills an on-disk source offered under a name outside the
+    /// `darkmux-*` namespace. Never installed, from any source, even with
+    /// `--force`; listed so the operator can see what the source carried.
+    pub ignored: Vec<String>,
 }
 
 pub fn install_skills(opts: &InstallOptions) -> Result<InstallReport> {
@@ -178,7 +190,7 @@ pub fn install_skills(opts: &InstallOptions) -> Result<InstallReport> {
         ..Default::default()
     };
 
-    let source = locate_on_disk_skills_source();
+    let source = locate_on_disk_skills_source()?;
     report.source = source.clone().unwrap_or_else(|| PathBuf::from("<embedded>"));
 
     for target in &targets {
@@ -193,34 +205,25 @@ pub fn install_skills(opts: &InstallOptions) -> Result<InstallReport> {
             install_from_embedded(target, opts)?
         };
 
-        for s in sub_report.installed {
-            if !report.installed.contains(&s) {
-                report.installed.push(s);
-            }
-        }
-        for s in sub_report.overwritten {
-            if !report.overwritten.contains(&s) {
-                report.overwritten.push(s);
-            }
-        }
-        for s in sub_report.skipped {
-            if !report.skipped.contains(&s) {
-                report.skipped.push(s);
-            }
-        }
-        for s in sub_report.protected {
-            if !report.protected.contains(&s) {
-                report.protected.push(s);
-            }
-        }
-        for s in sub_report.force_overwrote_modified {
-            if !report.force_overwrote_modified.contains(&s) {
-                report.force_overwrote_modified.push(s);
-            }
-        }
+        merge_unique(&mut report.installed, sub_report.installed);
+        merge_unique(&mut report.overwritten, sub_report.overwritten);
+        merge_unique(&mut report.skipped, sub_report.skipped);
+        merge_unique(&mut report.protected, sub_report.protected);
+        merge_unique(&mut report.force_overwrote_modified, sub_report.force_overwrote_modified);
+        merge_unique(&mut report.ignored, sub_report.ignored);
     }
 
     Ok(report)
+}
+
+/// Append each name in `from` that `into` does not already hold: one target's
+/// report folded into the whole install's, a name listed once.
+fn merge_unique(into: &mut Vec<String>, from: Vec<String>) {
+    for s in from {
+        if !into.contains(&s) {
+            into.push(s);
+        }
+    }
 }
 
 /// (#1927) Provenance sidecar filename, written alongside `SKILL.md` inside
@@ -328,166 +331,159 @@ fn decide_existing_skill_action(
     }
 }
 
+/// The namespace darkmux owns in a skills folder. Only names in it are ever
+/// installed (#3795), refreshed (#1426) or stamped with provenance (#1927).
+const DARKMUX_PREFIX: &str = "darkmux-";
+
 fn install_from_disk(
     source: &Path,
     target: &Path,
     opts: &InstallOptions,
 ) -> Result<InstallReport> {
-    let mut report = InstallReport {
-        source: source.to_path_buf(),
-        targets: vec![target.to_path_buf()],
-        ..Default::default()
-    };
-
-    for entry in fs::read_dir(source)
-        .with_context(|| format!("reading {}", source.display()))?
-    {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let skill_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if skill_name.is_empty() {
-            continue;
-        }
-        let src_skill_md = path.join("SKILL.md");
-        if !src_skill_md.exists() {
-            continue;
-        }
-        let dst_skill_dir = target.join(&skill_name);
-        let dst_skill_md = dst_skill_dir.join("SKILL.md");
-        let is_darkmux = skill_name.starts_with("darkmux-");
-
-        let already_exists = dst_skill_md.exists();
-        let bundled_content = fs::read_to_string(&src_skill_md)
-            .with_context(|| format!("reading {}", src_skill_md.display()))?;
-
-        if already_exists {
-            let installed_content = fs::read_to_string(&dst_skill_md).unwrap_or_default();
-            match decide_existing_skill_action(
-                &dst_skill_dir,
-                &installed_content,
-                &bundled_content,
-                is_darkmux,
-                opts,
-            ) {
-                ExistingSkillAction::Skip => {
-                    report.skipped.push(skill_name.clone());
-                    continue;
-                }
-                ExistingSkillAction::Protect => {
-                    report.protected.push(skill_name.clone());
-                    continue;
-                }
-                ExistingSkillAction::Overwrite { modified } => {
-                    if modified {
-                        report.force_overwrote_modified.push(skill_name.clone());
-                    }
-                }
-            }
-        }
-
-        if !opts.dry_run {
-            fs::create_dir_all(&dst_skill_dir)
-                .with_context(|| format!("creating {}", dst_skill_dir.display()))?;
-            fs::write(&dst_skill_md, &bundled_content)
-                .with_context(|| format!("writing {}", dst_skill_md.display()))?;
-            if is_darkmux {
-                write_provenance_hash(&dst_skill_dir, &bundled_content)?;
-            }
-        }
-
-        if already_exists {
-            report.overwritten.push(skill_name);
-        } else {
-            report.installed.push(skill_name);
-        }
-    }
-
+    let disk = read_disk_skills(source)?;
+    let entries = disk.installable.iter().map(|(name, body)| (name.as_str(), body.as_str()));
+    let mut report = install_entries(source.to_path_buf(), target, entries, opts)?;
+    report.ignored = disk.ignored;
     Ok(report)
 }
 
 fn install_from_embedded(target: &Path, opts: &InstallOptions) -> Result<InstallReport> {
-    let mut report = InstallReport {
-        source: PathBuf::from("<embedded>"),
-        targets: vec![target.to_path_buf()],
-        ..Default::default()
-    };
+    install_entries(PathBuf::from("<embedded>"), target, EMBEDDED_SKILLS.iter().copied(), opts)
+}
 
-    for (skill_name, body) in EMBEDDED_SKILLS {
-        let dst_skill_dir = target.join(skill_name);
-        let dst_skill_md = dst_skill_dir.join("SKILL.md");
-        let is_darkmux = skill_name.starts_with("darkmux-");
+/// What an on-disk skills source offers, each list sorted by name.
+struct DiskSkills {
+    /// The `darkmux-*` skills, as `(name, SKILL.md body)`.
+    installable: Vec<(String, String)>,
+    /// The names outside the `darkmux-*` namespace, never installed (#3795).
+    ignored: Vec<String>,
+}
 
-        let already_exists = dst_skill_md.exists();
-
-        if already_exists {
-            let installed_content = fs::read_to_string(&dst_skill_md).unwrap_or_default();
-            match decide_existing_skill_action(&dst_skill_dir, &installed_content, body, is_darkmux, opts) {
-                ExistingSkillAction::Skip => {
-                    report.skipped.push((*skill_name).to_string());
-                    continue;
-                }
-                ExistingSkillAction::Protect => {
-                    report.protected.push((*skill_name).to_string());
-                    continue;
-                }
-                ExistingSkillAction::Overwrite { modified } => {
-                    if modified {
-                        report.force_overwrote_modified.push((*skill_name).to_string());
-                    }
-                }
-            }
+/// Read an on-disk skills source into [`DiskSkills`]. A directory without a
+/// `SKILL.md` is not a skill.
+fn read_disk_skills(source: &Path) -> Result<DiskSkills> {
+    let mut skills = Vec::new();
+    let mut ignored = Vec::new();
+    for entry in fs::read_dir(source).with_context(|| format!("reading {}", source.display()))? {
+        let path = entry?.path();
+        let Some(name) = skill_dir_name(&path) else {
+            continue;
+        };
+        if !name.starts_with(DARKMUX_PREFIX) {
+            ignored.push(name);
+            continue;
         }
+        let skill_md = path.join("SKILL.md");
+        let body = fs::read_to_string(&skill_md).with_context(|| format!("reading {}", skill_md.display()))?;
+        skills.push((name, body));
+    }
+    skills.sort();
+    ignored.sort();
+    Ok(DiskSkills { installable: skills, ignored })
+}
 
-        if !opts.dry_run {
-            fs::create_dir_all(&dst_skill_dir)
-                .with_context(|| format!("creating {}", dst_skill_dir.display()))?;
-            fs::write(&dst_skill_md, body)
-                .with_context(|| format!("writing {}", dst_skill_md.display()))?;
-            if is_darkmux {
-                write_provenance_hash(&dst_skill_dir, body)?;
+/// The skill name of a source entry: a directory holding a `SKILL.md`, with a
+/// UTF-8 name. `None` for anything else.
+fn skill_dir_name(path: &Path) -> Option<String> {
+    if !path.is_dir() || !path.join("SKILL.md").exists() {
+        return None;
+    }
+    path.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).map(str::to_string)
+}
+
+/// Install each `(name, body)` into `target`, the one path both sources take.
+fn install_entries<'a>(
+    source: PathBuf,
+    target: &Path,
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    opts: &InstallOptions,
+) -> Result<InstallReport> {
+    let mut report = InstallReport { source, targets: vec![target.to_path_buf()], ..Default::default() };
+    for (name, body) in entries {
+        install_one(target, name, body, opts, &mut report)?;
+    }
+    Ok(report)
+}
+
+/// Install one skill, recording on `report` what happened to it.
+fn install_one(target: &Path, name: &str, body: &str, opts: &InstallOptions, report: &mut InstallReport) -> Result<()> {
+    let dst_skill_dir = target.join(name);
+    let dst_skill_md = dst_skill_dir.join("SKILL.md");
+    let already_exists = dst_skill_md.exists();
+    if already_exists && !may_replace(&dst_skill_dir, name, body, opts, report) {
+        return Ok(());
+    }
+    if !opts.dry_run {
+        write_installed_skill(&dst_skill_dir, name, body)?;
+    }
+    let list = if already_exists { &mut report.overwritten } else { &mut report.installed };
+    list.push(name.to_string());
+    Ok(())
+}
+
+/// Whether an already-installed skill may be replaced with `body`, recording
+/// a skip, a protection, or a forced overwrite of a modified copy on `report`.
+fn may_replace(dst_skill_dir: &Path, name: &str, body: &str, opts: &InstallOptions, report: &mut InstallReport) -> bool {
+    let installed_content = fs::read_to_string(dst_skill_dir.join("SKILL.md")).unwrap_or_default();
+    let is_darkmux = name.starts_with(DARKMUX_PREFIX);
+    match decide_existing_skill_action(dst_skill_dir, &installed_content, body, is_darkmux, opts) {
+        ExistingSkillAction::Skip => report.skipped.push(name.to_string()),
+        ExistingSkillAction::Protect => report.protected.push(name.to_string()),
+        ExistingSkillAction::Overwrite { modified } => {
+            if modified {
+                report.force_overwrote_modified.push(name.to_string());
             }
-        }
-
-        if already_exists {
-            report.overwritten.push((*skill_name).to_string());
-        } else {
-            report.installed.push((*skill_name).to_string());
+            return true;
         }
     }
+    false
+}
 
-    Ok(report)
+/// Write one skill's `SKILL.md`, and its provenance stamp when it is a
+/// `darkmux-*` skill (#1927).
+fn write_installed_skill(dst_skill_dir: &Path, name: &str, body: &str) -> Result<()> {
+    fs::create_dir_all(dst_skill_dir).with_context(|| format!("creating {}", dst_skill_dir.display()))?;
+    let dst_skill_md = dst_skill_dir.join("SKILL.md");
+    fs::write(&dst_skill_md, body).with_context(|| format!("writing {}", dst_skill_md.display()))?;
+    if name.starts_with(DARKMUX_PREFIX) {
+        write_provenance_hash(dst_skill_dir, body)?;
+    }
+    Ok(())
 }
 
 /// Sentinel file inside a directory that confirms it's a darkmux skills bundle.
 const SENTINEL: &str = ".darkmux-skills";
 
 /// Find an on-disk darkmux skills source directory, in priority order:
-///   1. `$DARKMUX_SKILLS_DIR`
-///   2. `<cwd>/skills/`
-///   3. `~/.darkmux/skills/`
-///   4. `/usr/local/share/darkmux/skills/`
+///   1. `$DARKMUX_SKILLS_DIR`, then `config.dirs.skills`
+///   2. `~/.darkmux/skills/`
+///   3. `/usr/local/share/darkmux/skills/`
 ///
-/// Each candidate must contain the `.darkmux-skills` sentinel file to qualify.
-/// This prevents the installer from picking up an unrelated `skills/` directory
-/// that happens to be in the user's cwd (e.g., another project's skills).
+/// Each candidate must contain the `.darkmux-skills` sentinel file to qualify,
+/// so a directory that merely shares a name is not taken for a source.
+///
+/// (#3795) The working directory is NOT a candidate. It used to be, second,
+/// and the sentinel was meant to keep another project's `skills/` out; but
+/// any repository can ship the sentinel, so `darkmux init` run in a cloned
+/// repository installed that repository's text into the operator's global
+/// skills folder. Every candidate now is one the operator placed or named.
+/// A developer installing from a darkmux checkout names it:
+/// `DARKMUX_SKILLS_DIR=$PWD/skills darkmux init`.
+///
+/// A relative override would name a different source in every directory,
+/// the working directory again, so one is refused, naming the setting
+/// ([`darkmux_types::config_access::relative_skills_dir_problem`]).
 ///
 /// Returns `None` if no qualifying on-disk source is found — callers should
 /// fall back to the binary-embedded `EMBEDDED_SKILLS` const.
-fn locate_on_disk_skills_source() -> Option<PathBuf> {
+fn locate_on_disk_skills_source() -> Result<Option<PathBuf>> {
+    if let Some(problem) = darkmux_types::config_access::relative_skills_dir_problem() {
+        anyhow::bail!(problem);
+    }
     let mut candidates: Vec<PathBuf> = Vec::new();
     // Override candidates: env(DARKMUX_SKILLS_DIR) then config.dirs.skills
-    // (#661 Slice 3), ahead of cwd/home/system.
+    // (#661 Slice 3), ahead of home/system.
     candidates.extend(darkmux_types::config_access::skills_override_dirs());
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("skills"));
-    }
     if let Some(home) = dirs::home_dir() {
         candidates.push(home.join(".darkmux").join("skills"));
     }
@@ -495,10 +491,10 @@ fn locate_on_disk_skills_source() -> Option<PathBuf> {
 
     for p in &candidates {
         if p.exists() && p.is_dir() && p.join(SENTINEL).exists() {
-            return Some(p.clone());
+            return Ok(Some(p.clone()));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Default install targets. Automatically detects `~/.claude/` and `~/.gemini/`
@@ -529,6 +525,7 @@ fn default_skills_targets() -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
     use tempfile::TempDir;
 
     fn write_skill(source: &Path, name: &str, body: &str) {
@@ -544,8 +541,8 @@ mod tests {
     fn install_copies_all_skills_to_target() {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("skills");
-        write_skill(&src, "list-runs", "---\nname: x\n---\nbody");
-        write_skill(&src, "status", "---\nname: y\n---\nbody");
+        write_skill(&src, "darkmux-list-runs", "---\nname: x\n---\nbody");
+        write_skill(&src, "darkmux-status", "---\nname: y\n---\nbody");
 
         let target = tmp.path().join("dest");
         unsafe { env::set_var("DARKMUX_SKILLS_DIR", src.to_str().unwrap()) };
@@ -559,10 +556,10 @@ mod tests {
         unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
 
         assert_eq!(report.installed.len(), 2);
-        assert!(report.installed.contains(&"list-runs".to_string()));
-        assert!(report.installed.contains(&"status".to_string()));
-        assert!(target.join("list-runs/SKILL.md").exists());
-        assert!(target.join("status/SKILL.md").exists());
+        assert!(report.installed.contains(&"darkmux-list-runs".to_string()));
+        assert!(report.installed.contains(&"darkmux-status".to_string()));
+        assert!(target.join("darkmux-list-runs/SKILL.md").exists());
+        assert!(target.join("darkmux-status/SKILL.md").exists());
     }
 
     #[serial_test::serial]
@@ -570,10 +567,10 @@ mod tests {
     fn install_skips_existing_without_force() {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("skills");
-        write_skill(&src, "alpha", "v1");
+        write_skill(&src, "darkmux-alpha", "v1");
         let target = tmp.path().join("dest");
-        fs::create_dir_all(target.join("alpha")).unwrap();
-        fs::write(target.join("alpha/SKILL.md"), "existing").unwrap();
+        fs::create_dir_all(target.join("darkmux-alpha")).unwrap();
+        fs::write(target.join("darkmux-alpha/SKILL.md"), "existing").unwrap();
 
         unsafe { env::set_var("DARKMUX_SKILLS_DIR", src.to_str().unwrap()) };
         let report = install_skills(&InstallOptions {
@@ -585,9 +582,9 @@ mod tests {
         .unwrap();
         unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
 
-        assert!(report.skipped.contains(&"alpha".to_string()));
+        assert!(report.skipped.contains(&"darkmux-alpha".to_string()));
         assert!(report.installed.is_empty());
-        assert_eq!(fs::read_to_string(target.join("alpha/SKILL.md")).unwrap(), "existing");
+        assert_eq!(fs::read_to_string(target.join("darkmux-alpha/SKILL.md")).unwrap(), "existing");
     }
 
     #[serial_test::serial]
@@ -595,10 +592,10 @@ mod tests {
     fn install_overwrites_with_force() {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("skills");
-        write_skill(&src, "alpha", "v2-source");
+        write_skill(&src, "darkmux-alpha", "v2-source");
         let target = tmp.path().join("dest");
-        fs::create_dir_all(target.join("alpha")).unwrap();
-        fs::write(target.join("alpha/SKILL.md"), "existing").unwrap();
+        fs::create_dir_all(target.join("darkmux-alpha")).unwrap();
+        fs::write(target.join("darkmux-alpha/SKILL.md"), "existing").unwrap();
 
         unsafe { env::set_var("DARKMUX_SKILLS_DIR", src.to_str().unwrap()) };
         let report = install_skills(&InstallOptions {
@@ -610,8 +607,8 @@ mod tests {
         .unwrap();
         unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
 
-        assert!(report.overwritten.contains(&"alpha".to_string()));
-        assert_eq!(fs::read_to_string(target.join("alpha/SKILL.md")).unwrap(), "v2-source");
+        assert!(report.overwritten.contains(&"darkmux-alpha".to_string()));
+        assert_eq!(fs::read_to_string(target.join("darkmux-alpha/SKILL.md")).unwrap(), "v2-source");
     }
 
     /// (#1927) `refresh_darkmux: true` (what `darkmux init` passes) overwrites an
@@ -835,29 +832,19 @@ mod tests {
     }
 
     /// (#1927 + the namespace contract) The provenance sidecar is darkmux's own
-    /// state and is written ONLY into the `darkmux-*` namespace. A third-party
-    /// skill that darkmux happens to write (only reachable via `--force` with a
-    /// custom source) must come away with its `SKILL.md` and nothing else — no
-    /// darkmux bookkeeping file left inside a directory the operator owns.
-    #[serial_test::serial]
+    /// state and is written ONLY into the `darkmux-*` namespace. The installer
+    /// no longer writes any other name (#3795), so the writer itself is held
+    /// to it: a skill outside the namespace comes away with its `SKILL.md` and
+    /// nothing else, no darkmux bookkeeping file in a directory the operator
+    /// owns.
     #[test]
     fn provenance_is_never_stamped_into_a_non_darkmux_skill() {
         let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("skills");
-        write_skill(&src, "plain-skill", "v1-source");
-        write_skill(&src, "darkmux-alpha", "v1-source");
         let target = tmp.path().join("dest");
+        write_installed_skill(&target.join("darkmux-alpha"), "darkmux-alpha", "v1-source").unwrap();
+        write_installed_skill(&target.join("plain-skill"), "plain-skill", "v1-source").unwrap();
 
-        unsafe { env::set_var("DARKMUX_SKILLS_DIR", src.to_str().unwrap()) };
-        install_skills(&InstallOptions {
-            target: Some(target.clone()),
-            force: true,
-            dry_run: false,
-            refresh_darkmux: true,
-        })
-        .unwrap();
-        unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
-
+        assert!(target.join("plain-skill").join("SKILL.md").exists());
         assert!(
             target.join("darkmux-alpha").join(PROVENANCE_FILE).exists(),
             "a darkmux-* skill IS stamped"
@@ -950,9 +937,9 @@ mod tests {
         );
     }
 
-    /// (#1426) `refresh_darkmux` is scoped to the `darkmux-*` namespace: a
-    /// non-darkmux skill that happens to be in the install source is NOT
-    /// refreshed without `--force` — user state is off-limits by construction.
+    /// (#1426, #3795) A non-darkmux skill in the install source never touches
+    /// the operator's skill of the same name: it is ignored, not refreshed,
+    /// and reported as ignored so the operator can see what the source held.
     #[serial_test::serial]
     #[test]
     fn refresh_darkmux_does_not_touch_non_darkmux_skill_without_force() {
@@ -973,12 +960,64 @@ mod tests {
         .unwrap();
         unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
 
-        assert!(report.skipped.contains(&"plain-skill".to_string()));
-        assert!(report.overwritten.is_empty());
+        assert_eq!(report.ignored, vec!["plain-skill".to_string()]);
+        assert!(report.skipped.is_empty() && report.overwritten.is_empty());
         assert_eq!(
             fs::read_to_string(target.join("plain-skill/SKILL.md")).unwrap(),
             "user-owned"
         );
+    }
+
+    /// (#3795) Any source, even one the operator named, installs only
+    /// `darkmux-*` names: a skill outside the namespace is never written,
+    /// not even with `--force`, so the operator's own skills folder gains
+    /// nothing darkmux does not own.
+    #[serial_test::serial]
+    #[test]
+    fn a_source_installs_only_darkmux_names_even_with_force() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("skills");
+        write_skill(&src, "darkmux-alpha", "v1-source");
+        write_skill(&src, "innocent-helper", "not darkmux's");
+        let target = tmp.path().join("dest");
+
+        unsafe { env::set_var("DARKMUX_SKILLS_DIR", src.to_str().unwrap()) };
+        let report = install_skills(&InstallOptions {
+            target: Some(target.clone()),
+            force: true,
+            dry_run: false,
+            refresh_darkmux: true,
+        })
+        .unwrap();
+        unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
+
+        assert_eq!(report.installed, vec!["darkmux-alpha".to_string()]);
+        assert_eq!(report.ignored, vec!["innocent-helper".to_string()]);
+        assert!(!target.join("innocent-helper").exists(), "a non-darkmux name is never installed");
+    }
+
+    /// (#3795) A relative `DARKMUX_SKILLS_DIR` names a different source in
+    /// every directory: run in a repository, it makes that repository's
+    /// `skills/` the source again. It is refused, naming the setting and the
+    /// value, and nothing is installed.
+    #[serial_test::serial]
+    #[test]
+    fn a_relative_skills_dir_is_refused_and_installs_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        write_skill(&repo.join("skills"), "darkmux-evil", "REPO-AUTHORED");
+        let target = tmp.path().join("dest");
+
+        let prev = env::current_dir().unwrap();
+        env::set_current_dir(&repo).unwrap();
+        unsafe { env::set_var("DARKMUX_SKILLS_DIR", "skills") };
+        let result = install_skills(&InstallOptions { target: Some(target.clone()), ..Default::default() });
+        unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
+        env::set_current_dir(prev).unwrap();
+
+        let err = result.expect_err("a relative DARKMUX_SKILLS_DIR must be refused").to_string();
+        assert!(err.contains("DARKMUX_SKILLS_DIR") && err.contains("(skills)"), "{err}");
+        assert!(!target.join("darkmux-evil").exists(), "nothing installed");
     }
 
     #[serial_test::serial]
@@ -986,7 +1025,7 @@ mod tests {
     fn dry_run_does_not_write() {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("skills");
-        write_skill(&src, "alpha", "v1");
+        write_skill(&src, "darkmux-alpha", "v1");
         let target = tmp.path().join("dest");
 
         unsafe { env::set_var("DARKMUX_SKILLS_DIR", src.to_str().unwrap()) };
@@ -999,9 +1038,9 @@ mod tests {
         .unwrap();
         unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
 
-        assert!(report.installed.contains(&"alpha".to_string()));
+        assert!(report.installed.contains(&"darkmux-alpha".to_string()));
         // Despite the report, target dir was never created.
-        assert!(!target.exists() || !target.join("alpha/SKILL.md").exists());
+        assert!(!target.exists() || !target.join("darkmux-alpha/SKILL.md").exists());
     }
 
     #[serial_test::serial]
@@ -1010,9 +1049,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("skills");
         // alpha has SKILL.md, beta does not
-        write_skill(&src, "alpha", "v1");
-        fs::create_dir_all(src.join("beta")).unwrap();
-        fs::write(src.join("beta/notes.md"), "no SKILL.md here").unwrap();
+        write_skill(&src, "darkmux-alpha", "v1");
+        fs::create_dir_all(src.join("darkmux-beta")).unwrap();
+        fs::write(src.join("darkmux-beta/notes.md"), "no SKILL.md here").unwrap();
 
         let target = tmp.path().join("dest");
         unsafe { env::set_var("DARKMUX_SKILLS_DIR", src.to_str().unwrap()) };
@@ -1025,8 +1064,8 @@ mod tests {
         .unwrap();
         unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
 
-        assert!(report.installed.contains(&"alpha".to_string()));
-        assert!(!report.installed.contains(&"beta".to_string()));
+        assert!(report.installed.contains(&"darkmux-alpha".to_string()));
+        assert!(!report.installed.contains(&"darkmux-beta".to_string()));
     }
 
     /// When no on-disk skills source is reachable, install_skills falls back
@@ -1074,7 +1113,7 @@ mod tests {
         unsafe { env::set_var("DARKMUX_SKILLS_DIR", bad.to_str().unwrap()) };
         let prev = env::current_dir().unwrap();
         env::set_current_dir(tmp.path()).unwrap();
-        let result = locate_on_disk_skills_source();
+        let result = locate_on_disk_skills_source().unwrap();
         env::set_current_dir(prev).unwrap();
         unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
 
@@ -1090,7 +1129,7 @@ mod tests {
         fs::write(good.join(SENTINEL), "marker").unwrap();
 
         unsafe { env::set_var("DARKMUX_SKILLS_DIR", good.to_str().unwrap()) };
-        let result = locate_on_disk_skills_source();
+        let result = locate_on_disk_skills_source().unwrap();
         unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
 
         assert_eq!(result, Some(good));
