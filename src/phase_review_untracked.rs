@@ -185,8 +185,7 @@ const TOOL_CACHE_IGNORES: [(&str, &[u8]); 5] = [
 ///   hide every new file);
 /// - the directory holds no tracked file (a venv made inside a source
 ///   directory is not a cache);
-/// - every entry at the directory's top is one that tool makes there
-///   ([`fits_layout`]), and a venv has its `pyvenv.cfg`.
+/// - it has that tool's own layout ([`shaped_like`]).
 fn tool_cache(git: &ReviewGit, ignore_file: &[u8]) -> anyhow::Result<Option<&'static str>> {
     if !ignore_file.contains(&b'/') {
         return Ok(None);
@@ -196,11 +195,52 @@ fn tool_cache(git: &ReviewGit, ignore_file: &[u8]) -> anyhow::Result<Option<&'st
     let Ok(bytes) = read_new_file(root, &rel_path(ignore_file), longest) else { return Ok(None) };
     let Some(tool) = TOOL_CACHE_IGNORES.iter().find(|(_, sig)| bytes == *sig).map(|(tool, _)| *tool) else { return Ok(None) };
     let dir = &ignore_file[..ignore_file.len() - b".gitignore".len()];
-    let Some(entries) = top_entries(root, &rel_path(dir)) else { return Ok(None) };
-    if !fits_layout(tool, &entries) || holds_tracked(git, dir)? {
+    if !shaped_like(tool, root, dir) || holds_tracked(git, dir)? {
         return Ok(None);
     }
     Ok(Some(tool))
+}
+
+/// Whether `dir` (with its `/`) is laid out as `tool` lays out its own
+/// directory: (#3740 review 7) a cache's exact directory name
+/// ([`named_for`]); every entry at its top one that tool makes there
+/// ([`fits_layout`]); and, for pytest, every file under `v/` one pytest
+/// itself writes ([`pytest_values_fit`]). Read with `lstat`, no link
+/// followed, never deeper than pytest's two levels.
+fn shaped_like(tool: &str, root: &Path, dir: &[u8]) -> bool {
+    let rel = rel_path(dir);
+    let Some(entries) = top_entries(root, &rel) else { return false };
+    named_for(tool, dir) && fits_layout(tool, &entries) && (tool != "pytest" || pytest_values_fit(root, &rel))
+}
+
+/// The directory name a cache tool uses by default: pytest, mypy and ruff
+/// write their cache only into `.pytest_cache`, `.mypy_cache` and
+/// `.ruff_cache` (a renamed cache is not recognized, and holds). A venv's
+/// directory is named by its user, so any name is one.
+fn named_for(tool: &str, dir: &[u8]) -> bool {
+    let name = dir.strip_suffix(b"/").unwrap_or(dir).rsplit(|b| *b == b'/').next().unwrap_or_default();
+    match tool {
+        "pytest" => name == b".pytest_cache",
+        "mypy" => name == b".mypy_cache",
+        "ruff" => name == b".ruff_cache",
+        _ => true,
+    }
+}
+
+/// pytest's values store, at file level: `v/` holds only `cache/`, which
+/// holds only the files pytest's own plugins write: `lastfailed` and
+/// `nodeids` (`_pytest/cacheprovider.py`) and `stepwise`
+/// (`_pytest/stepwise.py`), pytest 8.4.2 and main. A plugin's own key, or
+/// anything else, is not pytest's and holds.
+fn pytest_values_fit(root: &Path, rel: &Path) -> bool {
+    let v = rel.join("v");
+    if std::fs::symlink_metadata(root.join(&v)).is_err() {
+        return true;
+    }
+    let only = |dir: &Path, allowed: &[&str], kind: EntryKind| {
+        top_entries(root, dir).is_some_and(|e| e.iter().all(|(n, k)| *k == kind && allowed.contains(&n.as_str())))
+    };
+    only(&v, &["cache"], EntryKind::Dir) && (std::fs::symlink_metadata(root.join(v.join("cache"))).is_err() || only(&v.join("cache"), &["lastfailed", "nodeids", "stepwise"], EntryKind::File))
 }
 
 /// Whether the index holds any file under `dir` (in any case, as git
@@ -267,8 +307,9 @@ fn entry_kind(path: &Path) -> Option<EntryKind> {
 /// - venv (CPython 3.14 `EnvBuilder.ensure_directories`, and a run):
 ///   `bin`/`Scripts`, `include`/`Include`, `lib`/`Lib`, a `lib64` link on
 ///   64-bit POSIX other than macOS, `pyvenv.cfg`. virtualenv 20.21 (a run)
-///   adds `.Python`, a link to the framework Python on macOS. Both need
-///   `pyvenv.cfg`.
+///   adds `.Python`, a link to the framework Python on macOS, and
+///   virtualenv 21.x adds `CACHEDIR.TAG` (`create/creator.py` on main, and
+///   a 21.16 run). Both need `pyvenv.cfg`.
 /// - pytest 8.4.2 (`_pytest/cacheprovider.py`, and a run): `v`,
 ///   `README.md`, `CACHEDIR.TAG`.
 /// - mypy (`build.py`): `N.N` Python-version directories, `missing_stubs`,
@@ -302,7 +343,7 @@ fn has_required(tool: &str, entries: &[(String, EntryKind)]) -> bool {
 fn venv_entry(name: &str, kind: EntryKind) -> bool {
     match kind {
         EntryKind::Dir => matches!(name, "bin" | "Scripts" | "include" | "Include" | "lib" | "Lib"),
-        EntryKind::File => matches!(name, "pyvenv.cfg" | ".Python"),
+        EntryKind::File => matches!(name, "pyvenv.cfg" | ".Python" | "CACHEDIR.TAG"),
         EntryKind::Link => matches!(name, "lib64" | ".Python"),
         EntryKind::Other => false,
     }

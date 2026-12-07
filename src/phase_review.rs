@@ -1212,8 +1212,8 @@ mod tests {
     #[test]
     fn a_change_of_only_a_tool_cache_still_names_it() {
         let repo = committed_repo();
-        std::fs::create_dir_all(repo.path().join(".pytest_cache").join("v")).unwrap();
-        std::fs::write(repo.path().join(".pytest_cache").join("v").join("x"), "x").unwrap();
+        std::fs::create_dir_all(repo.path().join(".pytest_cache").join("v").join("cache")).unwrap();
+        std::fs::write(repo.path().join(".pytest_cache").join("v").join("cache").join("lastfailed"), "{}").unwrap();
         std::fs::write(repo.path().join(".pytest_cache").join(".gitignore"), "# Created by pytest automatically.\n*\n").unwrap();
         let git = HostGit::run_written(repo.path().join(".git"), repo.path());
         let change = review_change(&git, "main").unwrap();

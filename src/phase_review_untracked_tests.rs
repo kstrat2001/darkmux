@@ -370,3 +370,37 @@ fn top_entries_never_follow_a_link() {
     std::fs::create_dir_all(repo.path().join("real").join("v")).unwrap();
     assert_eq!(top_entries(repo.path(), Path::new("real")), Some(vec![("v".to_string(), EntryKind::Dir)]));
 }
+
+/// (#3740 review 7) A cache tool's directory has its exact name; a venv's
+/// any name.
+#[test]
+fn cache_directories_have_their_tools_exact_name() {
+    assert!(named_for("pytest", b".pytest_cache/"));
+    assert!(named_for("pytest", b"sub/.pytest_cache/"));
+    assert!(!named_for("pytest", b"tests/"));
+    assert!(!named_for("mypy", b"cache/"));
+    assert!(named_for("ruff", b".ruff_cache/"));
+    assert!(!named_for("ruff", b".Ruff_cache/"));
+    assert!(named_for("venv", b"anything/"));
+}
+
+/// (#3740 review 7) pytest's `v/` holds only `cache/`, which holds only
+/// the files pytest writes.
+#[test]
+fn pytest_values_hold_only_what_pytest_writes() {
+    let repo = committed_repo();
+    let c = repo.path().join(".pytest_cache");
+    std::fs::create_dir_all(c.join("v").join("cache")).unwrap();
+    for f in ["lastfailed", "nodeids", "stepwise"] {
+        std::fs::write(c.join("v").join("cache").join(f), "{}").unwrap();
+    }
+    assert!(pytest_values_fit(repo.path(), Path::new(".pytest_cache")));
+    std::fs::write(c.join("v").join("cache").join("xdist"), "{}").unwrap();
+    assert!(!pytest_values_fit(repo.path(), Path::new(".pytest_cache")), "a key pytest does not write");
+    std::fs::remove_file(c.join("v").join("cache").join("xdist")).unwrap();
+    std::fs::write(c.join("v").join("main.rs"), "x").unwrap();
+    assert!(!pytest_values_fit(repo.path(), Path::new(".pytest_cache")), "a file beside cache/");
+    std::fs::remove_file(c.join("v").join("main.rs")).unwrap();
+    std::fs::create_dir(c.join("v").join("cache").join("sub")).unwrap();
+    assert!(!pytest_values_fit(repo.path(), Path::new(".pytest_cache")), "a directory in cache/");
+}

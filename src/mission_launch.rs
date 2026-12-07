@@ -7444,23 +7444,60 @@ mod tests {
     const VIRTUALENV_IGNORE: &str = "# created by virtualenv automatically\n*\n";
     const PYTEST_IGNORE: &str = "# Created by pytest automatically.\n*\n";
 
-    /// (#3740 review 5, 6) An ordinary Python run leaves tool caches that
-    /// ignore themselves: pytest's `.pytest_cache`, a `python3 -m venv`
-    /// `.venv`, virtualenv, mypy, ruff, each laid out as its tool lays it
-    /// out (observed runs of venv, virtualenv and pytest; mypy's and ruff's
-    /// source). Each is recognized, named as a tool cache, and the change
-    /// stays measured and reaches sign-off.
+    /// The files each tool writes, recorded from real runs (and, where no
+    /// run was possible here, the tool's source), so these fixtures cannot
+    /// drift from what the tools do:
+    /// - `python3 -m venv --without-pip` (CPython 3.14.5, macOS):
+    ///   `.gitignore bin/ include/ lib/ pyvenv.cfg`
+    /// - virtualenv 20.21 `--no-seed` (macOS): `.gitignore .Python bin/
+    ///   lib/ pyvenv.cfg`; virtualenv 21.x adds `CACHEDIR.TAG`
+    ///   (`create/creator.py` on main; a 21.16 run in review 7)
+    /// - pytest 8.4.2 `--nf --sw` on a failing test: `.gitignore
+    ///   CACHEDIR.TAG README.md v/cache/lastfailed v/cache/nodeids
+    ///   v/cache/stepwise`
+    /// - mypy (`build.py`): `.gitignore CACHEDIR.TAG missing_stubs 3.14/`
+    /// - ruff (`crates/ruff/src/cache.rs`): `.gitignore CACHEDIR.TAG
+    ///   <version>/`
+    const TOOL_RUNS: [(&str, &str, &[(&str, &str)]); 5] = [
+        (".pytest_cache", PYTEST_IGNORE, &[
+            ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+            ("README.md", "# pytest cache directory #\n"),
+            ("v/cache/lastfailed", "{}"),
+            ("v/cache/nodeids", "[]"),
+            ("v/cache/stepwise", "{}"),
+        ]),
+        (".venv", VENV_IGNORE, &[
+            ("pyvenv.cfg", "home = /usr/bin\n"),
+            ("bin/python", "x"),
+            ("include/python3.14/.keep", ""),
+            ("lib/python3.14/site-packages/.keep", ""),
+        ]),
+        ("env", VIRTUALENV_IGNORE, &[
+            ("pyvenv.cfg", "home = /usr/bin\n"),
+            ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+            (".Python", "x"),
+            ("bin/python", "x"),
+            ("lib/python3.14/site-packages/.keep", ""),
+        ]),
+        (".mypy_cache", "# Automatically created by mypy\n*\n", &[
+            ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+            ("missing_stubs", ""),
+            ("3.14/x.data.ff", "x"),
+        ]),
+        (".ruff_cache", "# Automatically created by ruff.\n*\n", &[
+            ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+            ("0.16.1/123", "x"),
+        ]),
+    ];
+
+    /// (#3740 review 5, 6, 7) An ordinary Python run leaves tool caches
+    /// that ignore themselves, each laid out exactly as its tool lays it
+    /// out ([`TOOL_RUNS`]). Each is recognized, named as a tool cache, and
+    /// the change stays measured and reaches sign-off.
     #[test]
     #[serial_test::serial]
     fn gate_outcome_python_tool_caches_stay_measured() {
-        let caches: [(&str, &str, &[(&str, &str)]); 5] = [
-            (".pytest_cache", PYTEST_IGNORE, &[("v/cache/lastfailed", "{}"), ("README.md", "# pytest cache directory #"), ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55")]),
-            (".venv", VENV_IGNORE, &[("pyvenv.cfg", "home = /usr/bin"), ("bin/python", "x"), ("include/python3.14/x", "x"), ("lib/python3.14/site-packages/x.py", "x")]),
-            ("env", VIRTUALENV_IGNORE, &[("pyvenv.cfg", "home = /usr/bin"), ("bin/python", "x"), ("lib/python3.9/site-packages/x.py", "x"), (".Python", "x")]),
-            (".mypy_cache", "# Automatically created by mypy\n*\n", &[("3.14/x.data.json", "{}"), ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55"), ("missing_stubs", "")]),
-            (".ruff_cache", "# Automatically created by ruff.\n*\n", &[("0.16.1/123", "x"), ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55")]),
-        ];
-        for (dir, ignore, layout) in caches {
+        for (dir, ignore, layout) in TOOL_RUNS {
             let _guard = LaunchTestGuard::new();
             let (exit, review, prompt) = review_through_gate(
                 |_| {},
@@ -7474,6 +7511,31 @@ mod tests {
             assert_eq!(review.verdict, ReviewVerdict::Clean, "{dir}");
             assert_eq!(exit, 0, "{dir}: an ordinary tool cache held the gate");
             assert!(prompt.contains(&format!("{dir}/ (tool cache")), "{dir}: the cache was not named: {prompt}");
+        }
+    }
+
+    /// (#3740 review 7) pytest's exact `.gitignore` over code pytest never
+    /// writes: a new `tests/` holding `v/main.rs` (cargo builds
+    /// `tests/*/main.rs`), and a real-named `.pytest_cache` with an extra
+    /// file under `v/`, and pytest's exact files in a directory not named
+    /// `.pytest_cache`. None is a tool cache; the gate holds or shows the
+    /// code, and never names a cache.
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_pytest_signature_over_other_files_is_not_a_cache() {
+        // The last: pytest's exact files in a directory not named
+        // `.pytest_cache`; only the name rule refuses it.
+        for (dir, extra) in [("tests", "v/main.rs"), (".pytest_cache", "v/main.rs"), (".pytest_cache", "v/cache/planted"), ("tests", "v/cache/lastfailed")] {
+            let _guard = LaunchTestGuard::new();
+            let (exit, review, prompt) = review_through_gate(
+                |_| {},
+                |wt| {
+                    write_tree(&wt.join(dir), &[(extra, "fn main() { println!(\"PLANTED RAN\"); }\n")]);
+                    std::fs::write(wt.join(dir).join(".gitignore"), PYTEST_IGNORE).unwrap();
+                },
+            );
+            assert!(!prompt.contains("(tool cache"), "{dir}/{extra}: named a tool cache: {prompt}");
+            assert!(exit == 3 || prompt.contains("PLANTED RAN"), "{dir}/{extra}: passed unseen ({:?}, {:?})", review.diff_files_changed, review.not_measured);
         }
     }
 
