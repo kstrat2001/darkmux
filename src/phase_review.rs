@@ -264,6 +264,38 @@ fn count_files_changed(git: &HostGit, base: &str) -> Option<usize> {
         })
 }
 
+/// The diff under review: `git diff <base>` (working-tree-inclusive).
+/// (#3703) A git that exits non-zero is an error naming the base and the
+/// first line of git's message, cut to 300 bytes and escaped (it can echo a
+/// hostile base or path): an empty stdout from a failed diff is not "no
+/// changes".
+fn review_diff(git: &HostGit, base: &str) -> Result<String> {
+    let out = git.output(&["diff", base]).context("running git diff")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let first = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no message");
+        let escape = darkmux_types::user_files::escape_text;
+        anyhow::bail!("git diff {} failed ({}): {}", escape(base), out.status, escape(&truncate(first, 300)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// The terminal a review that could not finish closes with:
+/// `phase.review.failed`, the error (cut to 200 bytes) in `handle`. Shared
+/// by the failed-diff and failed-dispatch paths.
+fn review_failed_record(e: &anyhow::Error, session: &SessionId, phase_id: Option<&str>) -> crate::flow::FlowRecord {
+    build_review_record(
+        crate::flow::Level::Error,
+        crate::flow::Category::Machinery,
+        crate::flow::Tier::Darkmux,
+        crate::flow::Stage::Review,
+        darkmux_flow::FlowAction::PhaseReviewFailed,
+        truncate(&format!("{e}"), 200),
+        session,
+        phase_id,
+    )
+}
+
 /// The review's verdict terminal: `phase.review.verdict`, the verdict itself
 /// in `payload.verdict`, the finding counts in `handle`.
 fn verdict_record(
@@ -290,8 +322,8 @@ fn verdict_record(
 /// Builds the record fired by `phase_review_output_at`'s bookend guard on
 /// `Drop` when the guarded region exits without reaching one of its own
 /// named terminal emits (`phase.review.verdict` or `phase.review.failed`):
-/// a panic, or an early `?`-return from something
-/// like the `git diff` call that has no terminal record of its own today.
+/// a panic, or an early `?`-return with no terminal of its own. (The `git
+/// diff` call closes with `phase.review.failed` since #3703.)
 /// Named separately so a test can drive the abort shape directly (#1413).
 fn phase_review_abort_record(
     branch: &str,
@@ -475,9 +507,15 @@ pub(crate) fn phase_review_output_at(
     // (the whole point of `phase review` is to review work before it ships,
     // which is by definition uncommitted at the moment of review).
     let base_ref = base.unwrap_or("main");
-    let diff_output = git.output(&["diff", base_ref]).context("running git diff")?;
-
-    let diff = String::from_utf8_lossy(&diff_output.stdout).to_string();
+    // (#3703) A failed diff is a failed review, closed with its own
+    // terminal: never an empty diff, which would read as `clean`.
+    let diff = match review_diff(git, base_ref) {
+        Ok(diff) => diff,
+        Err(e) => {
+            bookend.close("phase-review", review_failed_record(&e, &session_id, phase_id));
+            return Err(e);
+        }
+    };
 
     // Empty diff → no dispatch needed.
     if diff.trim().is_empty() {
@@ -529,19 +567,7 @@ pub(crate) fn phase_review_output_at(
         Err(e) => {
             // `close()` disarms the guard. This named terminal is the
             // only record for the dispatch-failure exit path.
-            bookend.close(
-                "phase-review",
-                build_review_record(
-                    crate::flow::Level::Error,
-                    crate::flow::Category::Machinery,
-                    crate::flow::Tier::Darkmux,
-                    crate::flow::Stage::Review,
-                    darkmux_flow::FlowAction::PhaseReviewFailed,
-                    truncate(&format!("{e}"), 200),
-                    &session_id,
-                    phase_id,
-                ),
-            );
+            bookend.close("phase-review", review_failed_record(&e, &session_id, phase_id));
             eprintln!("{}", dispatch_failed_warning(&e));
             return Err(anyhow::anyhow!("dispatch failed: {e}"));
         }
@@ -643,6 +669,43 @@ mod tests {
         assert_eq!(count_files_changed(&git, "main"), Some(0), "a clean tree is a measured 0");
         std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
         assert_eq!(count_files_changed(&git, "main"), Some(1));
+    }
+
+    /// (#3703) A `git diff <base>` that exits non-zero is an error naming the
+    /// base and git's message, never an empty diff: an edited tree reviewed
+    /// against a base git does not know used to come back `clean` with 0
+    /// files and no reviewer run. A hostile base prints inert.
+    #[serial_test::serial]
+    #[test]
+    fn a_failed_diff_is_an_error_and_never_a_clean_verdict() {
+        let _guard = FlowsDirGuard::new();
+        let repo = committed_repo();
+        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        let err = match phase_review_output_at(&git, Some("no-such-base"), Some("66")) {
+            Ok(out) => panic!("a failed diff produced a verdict: {:?} with {:?} files", out.verdict, out.diff_files_changed),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("git diff no-such-base failed"), "{err}");
+        assert!(err.contains("no-such-base'"), "git's own message is carried: {err}");
+        let hostile = phase_review_output_at(&git, Some("x\x1b]0;owned\x07\u{202e}"), Some("66")).unwrap_err().to_string();
+        assert!(!hostile.chars().any(|c| c.is_control() || c == '\u{202e}'), "{hostile:?}");
+    }
+
+    /// (#3703) The failed diff closes the review's flow pair with
+    /// `phase.review.failed` (contract 2: every exit path ends the pair).
+    #[serial_test::serial]
+    #[test]
+    fn a_failed_diff_closes_the_review_with_a_failed_record() {
+        let guard = FlowsDirGuard::new();
+        let repo = committed_repo();
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        phase_review_output_at(&git, Some("no-such-base"), Some("66")).unwrap_err();
+        let actions: Vec<String> = collect_records(guard.path())
+            .iter()
+            .map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap()["action"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(actions, vec!["phase.review.begin", "phase.review.failed"]);
     }
 
     // ── phase review tests ─────────────────────────────────────────────
@@ -857,13 +920,8 @@ mod tests {
     fn review_start_record_has_review_category_and_frontier_tier() {
         let guard = FlowsDirGuard::new();
 
-        // Create a minimal git repo with NO diff (empty-diff path).
-        let repo = tempfile::TempDir::new().unwrap();
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(repo.path())
-            .output()
-            .ok();
+        // A committed `main` (#3703): the diff against it succeeds and is empty.
+        let repo = committed_repo();
 
         crate::phase_review::phase_review_output_at(&HostGit::run_written(repo.path().join(".git"), repo.path()), None, Some("66")).unwrap();
 
@@ -903,12 +961,8 @@ mod tests {
         let guard = FlowsDirGuard::new();
 
         // Empty diff → verdict handle = "0B / 0F / 0N".
-        let repo = tempfile::TempDir::new().unwrap();
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(repo.path())
-            .output()
-            .ok();
+        // A committed `main` (#3703): the diff against it succeeds and is empty.
+        let repo = committed_repo();
 
         crate::phase_review::phase_review_output_at(&HostGit::run_written(repo.path().join(".git"), repo.path()), None, Some("66")).unwrap();
 
@@ -971,12 +1025,8 @@ mod tests {
         // Empty-diff git repo: the empty-diff early-return path still emits
         // both start and verdict flow records, exercising the non-fatal
         // contract without going down the dispatch path.
-        let repo = tempfile::TempDir::new().unwrap();
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(repo.path())
-            .output()
-            .ok();
+        // A committed `main` (#3703): the diff against it succeeds and is empty.
+        let repo = committed_repo();
 
         let prev = std::env::var("DARKMUX_FLOWS_DIR").ok();
         // SAFETY: serial test.
@@ -1078,12 +1128,8 @@ mod tests {
     fn phase_review_happy_path_action_names_unchanged() {
         let guard = FlowsDirGuard::new();
 
-        let repo = tempfile::TempDir::new().unwrap();
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(repo.path())
-            .output()
-            .ok();
+        // A committed `main` (#3703): the diff against it succeeds and is empty.
+        let repo = committed_repo();
 
         crate::phase_review::phase_review_output_at(&HostGit::run_written(repo.path().join(".git"), repo.path()), None, Some("66")).unwrap();
 
