@@ -141,8 +141,9 @@ impl Default for CycleDetector {
 /// result, with no other call in between, before the dispatch is ended
 /// (`escalation_cycle_unbroken`). Counted in turns, not calls: the cycle
 /// warning reaches the model only at the start of the next turn, so
-/// identical calls within one turn add nothing, and the stop always comes
-/// after the warning was delivered. The warning fires at the third repeat;
+/// identical calls within one turn add nothing, and the stop comes after
+/// the warning was sent (unless feedback injection is off, when no warning
+/// is sent and the stop still applies). The warning fires at the third repeat;
 /// this leaves the model several turns to change course. Measured: a
 /// healthy run that got the warning stopped after three repeats; the two
 /// runs that never stopped repeated 298 and 3,604 times in a row. Any limit
@@ -526,6 +527,7 @@ mod tests {
         }
         let at = UNBROKEN_REPEAT_LIMIT as u32;
         assert_eq!(r.record(at, "bash", r#"{"command":"grep -rn x src"}"#, "same"), Some(UNBROKEN_REPEAT_LIMIT));
+        assert_eq!(r.record(at, "bash", r#"{"command":"grep -rn x src"}"#, "same"), None, "a duplicate in the firing turn does not fire again");
         assert_eq!(r.record(at + 1, "bash", r#"{"command":"grep -rn x src"}"#, "same"), None, "it fires once");
     }
 

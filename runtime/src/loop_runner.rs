@@ -662,7 +662,7 @@ fn saturating_u32(n: u64) -> u32 {
 fn announce_cycle_unbroken(tool: &str, repeats: usize) {
     eprintln!(
         "darkmux-runtime: tool `{tool}` returned the same result on {repeats} turns in a row \
-         with no other call in between, after the cycle warning reached the model. \
+         with no other call in between, after the cycle warning was raised. \
          ESCALATING rather than repeating the loop. (#3707)"
     );
 }
