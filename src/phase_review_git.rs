@@ -82,10 +82,10 @@ impl ReviewGit {
     /// The error for a git call that did not finish well: past the
     /// deadline, or as [`unfinished_words`] says.
     fn failure(&self, sub: &str, how: Bounded) -> anyhow::Error {
-        match how {
-            Bounded::TimedOut { .. } => self.timed_out(sub),
-            other => anyhow::anyhow!(unfinished_words(sub, other)),
+        if matches!(how, Bounded::TimedOut { .. }) {
+            return self.timed_out(sub);
         }
+        anyhow::anyhow!(unfinished_words(sub, how))
     }
 
     /// Run `git <args>` to its end within the bound. An error when it could
@@ -154,10 +154,8 @@ fn finished((ran, cut): (Bounded, darkmux_crew::bounded_command::OutputCut)) -> 
 /// What happened to a git call that did not finish within the bound's
 /// terms, other than the deadline: it could not start, or [`exit_words`].
 fn unfinished_words(sub: &str, how: Bounded) -> String {
-    match how {
-        Bounded::SpawnFailed(e) => format!("running git {sub}: {e}"),
-        other => exit_words(sub, other),
-    }
+    let Bounded::SpawnFailed(e) = how else { return exit_words(sub, how) };
+    format!("running git {sub}: {e}")
 }
 
 /// A git call that exited (with its code), or one a signal stopped.
@@ -193,3 +191,7 @@ pub(crate) fn split_entries(stdout: &[u8], cut: bool, max: usize) -> Entries {
     let kept: Vec<Vec<u8>> = entries.by_ref().take(max).map(<[u8]>::to_vec).collect();
     Entries { truncated: cut || entries.next().is_some(), kept }
 }
+
+#[cfg(test)]
+#[path = "phase_review_git_tests.rs"]
+mod tests;
