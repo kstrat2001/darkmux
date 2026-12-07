@@ -1579,17 +1579,13 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(err.to_string().contains("already exists"), "{err}");
     }
 
-    /// `MissionVerifyStepKind` against a REAL git repo with an EMPTY diff
-    /// (no coder changes made yet). `phase_review_output_at` short-
-    /// circuits an empty diff to a canned "clean" `PhaseReviewOutput`
-    /// with ZERO reviewer dispatch — so this exercises the real verify
-    /// step end to end with no LMStudio/Docker involved, matching the
-    /// operator's no-live-dispatch constraint. `#[serial]` — mutates the
-    /// shared `DARKMUX_FLOWS_DIR` (the empty-diff path still emits a
-    /// "phase review begin"/"verdict: clean" flow record pair).
-    #[test]
-    #[serial_test::serial]
-    fn mission_verify_step_kind_clean_diff_needs_no_dispatch() {
+    /// Runs `MissionVerifyStepKind` over a real linked worktree with an empty
+    /// diff, reviewing against `base`, with flow records in a temp dir. Returns
+    /// the step's outcome and what it left in the verify-result slot.
+    #[allow(clippy::type_complexity)]
+    fn run_verify_step(
+        base: &str,
+    ) -> (Result<StepOutcome>, Option<std::result::Result<crate::phase_review::PhaseReviewOutput, String>>) {
         // (#3457) A real linked worktree: the step refuses a "worktree" that
         // is the main checkout itself.
         let f = PlantedWorktree::new();
@@ -1613,7 +1609,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
             repo_root: f.repo.clone(),
             wt_path: f.wt.clone(),
             branch: "darkmux/s1".to_string(),
-            base: "main".to_string(),
+            base: base.to_string(),
             mission_id: "m1".to_string(),
             phase_id: "s1".to_string(),
             role: "coder".to_string(),
@@ -1648,9 +1644,39 @@ edit loop detected on src/widget.rs in an earlier dispatch
             }
         }
 
+        let taken = slot.lock().unwrap().take();
+        (outcome, taken)
+    }
+
+    /// (#3703) A base git cannot diff against fails the verify step: the
+    /// slot holds the error naming the base, never a review, so the mission
+    /// gate takes its "QA unavailable" exit rather than a pass.
+    #[test]
+    #[serial_test::serial]
+    fn mission_verify_step_kind_fails_when_the_diff_fails() {
+        let (outcome, taken) = run_verify_step("no-such-base");
+        let err = outcome.expect_err("a failed diff passed the verify step").to_string();
+        assert!(err.contains("git diff no-such-base failed"), "{err}");
+        match taken {
+            Some(Err(msg)) => assert!(msg.contains("git diff no-such-base failed"), "{msg}"),
+            other => panic!("expected Some(Err(..)), got {:?}", other.map(|r| r.map(|o| o.verdict))),
+        }
+    }
+
+    /// `MissionVerifyStepKind` against a REAL git repo with an EMPTY diff
+    /// (no coder changes made yet). `phase_review_output_at` short-
+    /// circuits an empty diff to a canned "clean" `PhaseReviewOutput`
+    /// with ZERO reviewer dispatch — so this exercises the real verify
+    /// step end to end with no LMStudio/Docker involved, matching the
+    /// operator's no-live-dispatch constraint. `#[serial]` — mutates the
+    /// shared `DARKMUX_FLOWS_DIR` (the empty-diff path still emits a
+    /// "phase review begin"/"verdict: clean" flow record pair).
+    #[test]
+    #[serial_test::serial]
+    fn mission_verify_step_kind_clean_diff_needs_no_dispatch() {
+        let (outcome, taken) = run_verify_step("main");
         let outcome = outcome.unwrap();
         assert_eq!(outcome.output, "clean");
-        let taken = slot.lock().unwrap().take();
         match taken {
             Some(Ok(review)) => {
                 assert_eq!(review.verdict, darkmux_flow::payload::ReviewVerdict::Clean);
@@ -2721,6 +2747,15 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(bullet_lines(&["- café 日本語\nmore".to_string()]), vec!["  - café 日本語", "    more"]);
         let plain = review_finding_line(&crate::phase_review::ReviewFinding { severity: "flag".into(), text: "café 🇺🇸".into() });
         assert!(plain.ends_with(" café 🇺🇸"), "{plain:?}");
+    }
+
+    /// (#3703) The QA summary says a file count git could not take is not
+    /// measured, and never prints it as 0; a measured 0 still reads as 0.
+    #[test]
+    fn the_qa_summary_says_an_unmeasured_file_count_is_not_measured() {
+        assert_eq!(files_changed_text(None), "files changed: not measured");
+        assert_eq!(files_changed_text(Some(0)), "0 files changed");
+        assert_eq!(files_changed_text(Some(3)), "3 files changed");
     }
 
     /// Puts the colorize override back on drop, even when an assertion fails.

@@ -3120,10 +3120,10 @@ fn print_review_summary(review: &crate::phase_review::PhaseReviewOutput) {
         other => other.to_string(),
     };
     println!(
-        "  {} {}  {} files changed · {} findings (block {}, flag {}, nit {})",
+        "  {} {}  {} · {} findings (block {}, flag {}, nit {})",
         style::dim("verdict:"),
         verdict_styled,
-        review.diff_files_changed,
+        files_changed_text(review.diff_files_changed),
         review.total_findings,
         review.by_severity.block,
         review.by_severity.flag,
@@ -3131,6 +3131,15 @@ fn print_review_summary(review: &crate::phase_review::PhaseReviewOutput) {
     );
     for f in &review.findings {
         println!("{}", review_finding_line(f));
+    }
+}
+
+/// The QA summary's file count. `None` is a count git could not take
+/// (#3703), said as such: never printed as 0.
+fn files_changed_text(files_changed: Option<usize>) -> String {
+    match files_changed {
+        Some(n) => format!("{n} files changed"),
+        None => "files changed: not measured".to_string(),
     }
 }
 
