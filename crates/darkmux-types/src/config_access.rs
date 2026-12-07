@@ -3605,6 +3605,38 @@ mod tests {
         assert_eq!(given, ("/opt/rec".to_string(), Source::Env));
     }
 
+    // (#3706) The config tier too: `engines.flint.bin: "rec"` is a lookup.
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[serial_test::serial]
+    fn a_bare_rec_in_config_is_looked_up() {
+        let home = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let installed = home.path().join(".local/bin/rec");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, "").unwrap();
+        let saved: Vec<_> = ["DARKMUX_FLINT_BIN", "PATH", "HOME"].iter().map(|k| (*k, std::env::var_os(k))).collect();
+        unsafe {
+            std::env::set_var("PATH", empty.path());
+            std::env::set_var("HOME", home.path());
+            std::env::remove_var("DARKMUX_FLINT_BIN");
+        }
+        let cfg: DarkmuxConfig = serde_json::from_value(serde_json::json!({"engines": {"flint": {"bin": "rec"}}})).unwrap();
+        let got = {
+            let _guard = set_config_for_test(cfg);
+            flint_bin_with_source()
+        };
+        for (k, v) in saved {
+            unsafe {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        assert_eq!(got, (installed.to_string_lossy().into_owned(), Source::Config));
+    }
+
     // (#2498) `pick_string` and `pick_string_with_source` are two
     // independently-written implementations of the same ladder (an
     // `or_else` chain vs an if-let chain — same pre-existing pattern as
