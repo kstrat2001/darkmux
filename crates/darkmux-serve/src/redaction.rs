@@ -659,7 +659,7 @@ fn run_spans(text: &str, at: usize, r: &Redaction, out: &mut Vec<Span>) {
 /// A text with one level of escapes decoded, for matching only: a backslash
 /// escape (JSON, Rust, Python, Go and C: `\n`, `\t`, `\v`, `\a`, `\0`, `\e`,
 /// `\"`, `\\`, `\/`, `\uXXXX`, `\u{X..}`, `\xXX`, octal `\NNN`), a
-/// percent-encoding (`%2F`) or a caret ESC (`^[`) becomes the character it
+/// percent-encoding (`%2F`) or caret notation (`^I`, `^[`) becomes the character it
 /// stands for when that is ASCII, and a separator ([`NON_ASCII`]) otherwise.
 /// Every other byte is copied, so the text stays UTF-8.
 struct Unescaped {
@@ -707,8 +707,9 @@ fn decode_escape(rest: &[u8], octal: bool) -> Option<(u8, usize)> {
     match rest {
         [b'\\', after @ ..] => backslash_escape(after, octal).map(|(c, n)| (c, n + 1)),
         [b'%', hex @ ..] => ascii_from_hex(hex.get(..2)?).map(|c| (c, 3)),
-        // `cat -v` writes ESC as `^[`.
-        [b'^', b'[', ..] => Some((0x1b, 2)),
+        // Caret notation (`cat -v`, `cat -A`): `^@` to `^_` are the control
+        // characters (`^I` a tab, `^M` a carriage return, `^[` ESC), `^?` DEL.
+        [b'^', c @ (b'@'..=b'_' | b'?'), ..] => Some((if *c == b'?' { 0x7f } else { c - b'@' }, 2)),
         _ => None,
     }
 }
@@ -2352,5 +2353,19 @@ mod tests {
         }
         let short = debug_times(8);
         assert!(unescape_layers(&short, true).len() >= 8, "a short text gets every level");
+    }
+
+    /// `cat -A` and `cat -v` write control characters in caret notation:
+    /// a tab is `^I`, a carriage return `^M`.
+    #[test]
+    fn a_fact_after_caret_notation_is_hidden() {
+        for text in [
+            "^I/Users/someone/bin/tool --flag$",
+            "name^I/Users/someone/x$\nhost^Ifd7a:115c:a1e0::53$",
+            "x ^I100.64.7.7",
+            "line^M/Users/someone/x",
+        ] {
+            assert_hidden_everywhere(text, text);
+        }
     }
 }
