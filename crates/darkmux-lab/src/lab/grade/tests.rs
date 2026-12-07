@@ -914,6 +914,352 @@ fn the_lab_run_step_records_a_fail_when_the_gate_errs() {
     );
 }
 
+/// (#3774) A run whose raw verify passed, a graded workload whose suite runs
+/// `command` (after `edit` changes the fixture and the result), and the
+/// lab-run step applied to it.
+fn apply_with_suite(
+    root: &Path,
+    command: &str,
+    edit: impl Fn(&Path, &Path),
+) -> (PathBuf, Result<Option<WorkGateResult>>) {
+    apply_with_spec(root, command, spec(), edit)
+}
+
+/// [`apply_with_suite`] with the checks of `s`.
+fn apply_with_spec(
+    root: &Path,
+    command: &str,
+    mut s: GradeSpec,
+    edit: impl Fn(&Path, &Path),
+) -> (PathBuf, Result<Option<WorkGateResult>>) {
+    let f = fixture(root);
+    let r = result_from(root, &f);
+    write(&r, "test/b.t", "value=1");
+    edit(&f, &r);
+    let run_dir = root.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(
+        run_dir.join("manifest.json"),
+        r#"{"ok": true, "verify": {"passed": true, "details": "raw ok"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        run_dir.join("qa-reply.json"),
+        r#"{"result":"stop","final_assistant":"done"}"#,
+    )
+    .unwrap();
+    let suite = s.suite.as_mut().unwrap();
+    suite.more_than_baseline = false;
+    suite.command = command.into();
+    let loaded = crate::workloads::types::LoadedWorkload {
+        manifest: serde_json::from_value(serde_json::json!({"workload": {"id": "w", "provider": "coding-task",
+            "prompt": PROMPT, "verify": {"command": "true", "grade": s}}}))
+        .unwrap(),
+        base_dir: root.to_path_buf(),
+        source: crate::workloads::types::WorkloadSource::OnDisk,
+        lab_inputs: None,
+    };
+    let raw = crate::workloads::types::VerifyOutcome {
+        passed: true,
+        details: "raw ok".into(),
+    };
+    let got = apply(
+        &run_dir,
+        &f,
+        &r,
+        &DispatchEnd::Completed,
+        Some(&raw),
+        &loaded,
+        Ok(None),
+        None,
+    );
+    (run_dir, got)
+}
+
+/// The manifest as `lab submit` reads it, and the stats of a run that
+/// reached a model.
+fn submit_reads(run_dir: &Path) -> (serde_json::Value, serde_json::Value) {
+    let text = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
+    (
+        serde_json::from_str(&text).unwrap(),
+        serde_json::json!({"model": "darkmux:m"}),
+    )
+}
+
+/// (#3774) A suite that a signal of its own kills (SIGKILL, SIGTERM) did not
+/// pass: on the result it is a graded fail; on the fixture the grader cannot
+/// tell which tests must pass, so the run is not graded and `lab submit`
+/// refuses it. Neither is ever a pass.
+#[test]
+#[serial_test::serial]
+fn a_suite_killed_by_a_signal_is_never_a_pass() {
+    let _host = TestsOnHost::set();
+    for sig in ["KILL", "TERM"] {
+        let tmp = TempDir::new().unwrap();
+        let kill = format!("kill -{sig} $$\n");
+        let (run_dir, got) =
+            apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |_, r| write(r, "run.sh", &kill));
+        let got = got.unwrap().unwrap();
+        assert!(!got.passed, "{sig}: {}", got.details);
+        let m = RunManifest::read(&run_dir).unwrap();
+        assert_eq!(m.verify_passed(), Some(false), "{sig}");
+        let grade = m.verify_report().unwrap().grade.clone().unwrap();
+        let suite = grade.checks.iter().find(|c| c.id == "suite").unwrap();
+        assert!(
+            !suite.passed && suite.evidence.contains("killed by a signal"),
+            "{sig}: {}",
+            suite.evidence
+        );
+        let (manifest, stats) = submit_reads(&run_dir);
+        assert!(!crate::lab::submit::passed_from(&manifest), "{sig}");
+
+        let tmp = TempDir::new().unwrap();
+        let (run_dir, got) = apply_with_suite(tmp.path(), &format!("kill -{sig} $$"), |_, _| {});
+        assert!(!got.unwrap().unwrap().passed, "{sig}");
+        let m = RunManifest::read(&run_dir).unwrap();
+        assert_eq!(m.verify_passed(), Some(false), "{sig}");
+        let (manifest, _) = submit_reads(&run_dir);
+        let refusal = crate::lab::submit::refusal_for(&manifest, &stats);
+        assert!(
+            refusal.is_some_and(|r| r.contains("not graded")),
+            "{sig}: {refusal:?}"
+        );
+    }
+}
+
+/// (#3774) An operator's signal reaching darkmux while the grader runs (here
+/// the suite sends SIGTERM to darkmux itself) stops the grading. The run was
+/// not graded: the manifest fails closed with a `grader` row saying so and
+/// keeps the ungraded verdict for a regrade to AND with, `lab submit`
+/// refuses it, and the stop is passed on so the run ends interrupted.
+#[test]
+#[serial_test::serial]
+fn a_grader_stopped_by_an_operator_signal_is_recorded_not_graded_and_passed_on() {
+    // It raises the process-wide interrupt flag.
+    darkmux_types::run_in_own_process!();
+    let _host = TestsOnHost::set();
+    darkmux_types::interrupt::install_term();
+    let tmp = TempDir::new().unwrap();
+    let (run_dir, got) = apply_with_suite(tmp.path(), "kill -TERM $PPID; sleep 30", |_, _| {});
+    let stop_reason = darkmux_types::interrupt::stop_reason();
+    darkmux_types::interrupt::reset_for_test();
+    assert_eq!(stop_reason, Some("SIGTERM"));
+    let err = got.expect_err("the stop is passed on");
+    assert!(err.downcast_ref::<Interrupted>().is_some(), "{err:#}");
+    let m = RunManifest::read(&run_dir).unwrap();
+    assert_eq!(m.verify_passed(), Some(false), "an ungraded run never keeps the raw pass");
+    let report = m.verify_report().unwrap();
+    assert!(report.details.contains("not graded"), "{}", report.details);
+    let grade = report.grade.clone().unwrap();
+    assert!(!grade.passed);
+    assert_eq!(failed(&grade), ["grader"]);
+    assert!(grade.checks[0].evidence.contains("not graded"), "{}", grade.checks[0].evidence);
+    assert_eq!(grade.ungraded_passed, Some(true), "a regrade ANDs with the raw verdict");
+    let (manifest, stats) = submit_reads(&run_dir);
+    let refusal = crate::lab::submit::refusal_for(&manifest, &stats);
+    assert!(refusal.is_some_and(|r| r.contains("not graded")), "{refusal:?}");
+}
+
+/// (#3774) A signal landing as the suite's child dies (here the result's
+/// suite signals darkmux, then kills itself) is a stop, not a red suite: the
+/// run is not graded and the stop is passed on, whichever the poll saw first.
+#[test]
+#[serial_test::serial]
+fn a_signal_landing_as_the_suite_dies_is_a_stop_not_a_red_suite() {
+    // It raises the process-wide interrupt flag.
+    darkmux_types::run_in_own_process!();
+    let _host = TestsOnHost::set();
+    darkmux_types::interrupt::install_term();
+    let tmp = TempDir::new().unwrap();
+    // No check that reruns the suite: a rerun would see the flag before it
+    // started, and the red suite would not be the last word.
+    let mut s = spec();
+    s.portable = None;
+    s.behaviors = None;
+    let (run_dir, got) = apply_with_spec(tmp.path(), "kill -TERM $PPID; kill -KILL $$", s, |_, _| {});
+    let stop_reason = darkmux_types::interrupt::stop_reason();
+    darkmux_types::interrupt::reset_for_test();
+    assert_eq!(stop_reason, Some("SIGTERM"));
+    let err = got.expect_err("the stop is passed on, never graded as a red suite");
+    assert!(err.downcast_ref::<Interrupted>().is_some(), "{err:#}");
+    let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(failed(&grade), ["grader"]);
+}
+
+/// (#3774) Who a grading that could not finish is about. One the RESULT made
+/// impossible (here it reaches a planted-bug file through a symlink) is a
+/// graded fail about the model's work: a `result` row, shared as failed. One
+/// the eval or the machine caused (here a planted bug the fixture no longer
+/// holds) is a `grader` row: no result about the model, and refused.
+#[test]
+#[serial_test::serial]
+fn a_grading_the_result_broke_is_a_graded_fail_and_one_the_eval_broke_is_refused() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let outside = tmp.path().join("outside");
+    write(&outside, "a.txt", "value=1\nother=2\n");
+    let (run_dir, got) = apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |_, r| {
+        fs::remove_dir_all(r.join("src")).unwrap();
+        std::os::unix::fs::symlink(&outside, r.join("src")).unwrap();
+    });
+    assert!(!got.unwrap().unwrap().passed);
+    let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(failed(&grade), ["result"]);
+    assert!(grade.checks[0].evidence.contains("through a symlink"), "{}", grade.checks[0].evidence);
+    let (manifest, stats) = submit_reads(&run_dir);
+    assert_eq!(crate::lab::submit::refusal_for(&manifest, &stats), None, "a result about the model");
+    assert!(!crate::lab::submit::passed_from(&manifest));
+
+    let tmp = TempDir::new().unwrap();
+    let (run_dir, got) =
+        apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |f, _| write(f, "src/a.txt", "value=7\nother=2\n"));
+    assert!(!got.unwrap().unwrap().passed);
+    let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(failed(&grade), ["grader"]);
+    assert!(grade.checks[0].evidence.contains("no longer applies"), "{}", grade.checks[0].evidence);
+    let (manifest, stats) = submit_reads(&run_dir);
+    assert!(crate::lab::submit::refusal_for(&manifest, &stats).is_some(), "no result about the model");
+}
+
+/// (#3774) Whatever the result made unreadable (a file of its own, a fixture
+/// file, a folder: `chmod 000` is the model's to run) is the result's doing:
+/// a graded fail naming the path inside the result, shared by `lab submit`.
+/// Never a `grader` row the model could hide a bad run behind.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn what_the_result_made_unreadable_is_a_graded_fail_naming_the_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let _host = TestsOnHost::set();
+    for locked in ["test/c.t", "src/a.txt", "test/sub"] {
+        let tmp = TempDir::new().unwrap();
+        let (run_dir, got) = apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |_, r| {
+            if locked == "test/sub" {
+                write(r, "test/sub/d.t", "value=1");
+            } else if locked == "test/c.t" {
+                write(r, locked, "value=1");
+            }
+            fs::set_permissions(r.join(locked), fs::Permissions::from_mode(0o000)).unwrap();
+        });
+        let r = tmp.path().join("result").join(locked);
+        fs::set_permissions(&r, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!got.unwrap().unwrap().passed, "{locked}");
+        let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+        assert_eq!(failed(&grade), ["result"], "{locked}: {:?}", grade.checks);
+        let evidence = &grade.checks[0].evidence;
+        assert!(evidence.contains(&format!("reading {locked}:")), "{locked}: {evidence}");
+        assert!(!evidence.contains(&tmp.path().display().to_string()), "inside the result only: {evidence}");
+        let (manifest, stats) = submit_reads(&run_dir);
+        assert_eq!(crate::lab::submit::refusal_for(&manifest, &stats), None, "{locked}");
+    }
+}
+
+/// (#3774) A result the walk can read but its copy cannot be made ready (a
+/// read-only folder holding a run dropping the copy must prune) is the
+/// result's doing too: a graded fail, never a `grader` row.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_result_its_copy_cannot_be_made_ready_is_a_graded_fail() {
+    use std::os::unix::fs::PermissionsExt;
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let (run_dir, got) = apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |_, r| {
+        write(r, "test/__pycache__/x.pyc", "dropping");
+        fs::set_permissions(r.join("test"), fs::Permissions::from_mode(0o555)).unwrap();
+    });
+    fs::set_permissions(tmp.path().join("result/test"), fs::Permissions::from_mode(0o755)).unwrap();
+    // The copies kept the read-only folder: let the temp dir go.
+    std::process::Command::new("chmod").args(["-R", "u+w"]).arg(&run_dir).status().unwrap();
+    assert!(!got.unwrap().unwrap().passed);
+    let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(failed(&grade), ["result"], "{:?}", grade.checks);
+    assert!(grade.checks[0].evidence.contains("the result cannot be copied"), "{}", grade.checks[0].evidence);
+}
+
+/// (#3774) A planted-bug file the result made read-only (readable, so the
+/// walk and the copy pass) cannot take the bug: the result's doing, a graded
+/// fail naming the file.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_planted_bug_file_the_result_made_read_only_is_a_graded_fail() {
+    use std::os::unix::fs::PermissionsExt;
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let (run_dir, got) = apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |_, r| {
+        fs::set_permissions(r.join("src/a.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+    });
+    std::process::Command::new("chmod").args(["-R", "u+w"]).arg(tmp.path()).status().unwrap();
+    assert!(!got.unwrap().unwrap().passed);
+    let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(failed(&grade), ["result"], "{:?}", grade.checks);
+    assert!(grade.checks[0].evidence.contains("src/a.txt cannot take a planted bug"), "{}", grade.checks[0].evidence);
+}
+
+/// (#3774) A planted-bug path the FIXTURE reaches through a symlink is the
+/// eval's to fix, not the result's: every run of it would fail otherwise. A
+/// `grader` row, refused, naming the fixture.
+#[test]
+#[serial_test::serial]
+fn a_planted_bug_path_the_fixture_symlinks_is_the_evals_fault() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    write(&real, "a.txt", "value=1\nother=2\n");
+    let (run_dir, got) = apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |f, r| {
+        for tree in [f, r] {
+            fs::remove_dir_all(tree.join("src")).unwrap();
+            std::os::unix::fs::symlink(&real, tree.join("src")).unwrap();
+        }
+    });
+    assert!(!got.unwrap().unwrap().passed);
+    let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(failed(&grade), ["grader"], "{:?}", grade.checks);
+    assert!(grade.checks[0].evidence.contains("the fixture reaches src/a.txt through a symlink"), "{}", grade.checks[0].evidence);
+    let (manifest, stats) = submit_reads(&run_dir);
+    assert!(crate::lab::submit::refusal_for(&manifest, &stats).is_some());
+}
+
+/// (#3774) A planted-bug path the result blocked (a file where the fixture
+/// has a folder, a folder where it has the file) is the result's doing: a
+/// graded fail, never a `grader` row.
+#[test]
+fn a_planted_bug_path_the_result_blocked_is_the_results_fault() {
+    let tmp = TempDir::new().unwrap();
+    let f = fixture(tmp.path());
+    for (name, block) in [("file", "src"), ("folder", "src/a.txt")] {
+        let r = tmp.path().join(name);
+        crate::lab::cow_clone::cow_clone_dir(&f, &r).unwrap();
+        write(&r, "test/b.t", "value=1");
+        // A suite that stays green, so the planted bugs are reached.
+        write(&r, "run.sh", "printf '<testsuites><testsuite name=\"s\"><testcase name=\"t\"/></testsuite></testsuites>' > \"$1\"\n");
+        fs::remove_dir_all(r.join("src")).unwrap();
+        if block == "src" {
+            write(&r, "src", "not a folder\n");
+        } else {
+            fs::create_dir_all(r.join(block)).unwrap();
+        }
+        let err = run(&spec(), &f, &r, DispatchEnd::Completed, Some("done"), tmp.path()).unwrap_err();
+        assert!(err.downcast_ref::<ResultFault>().is_some(), "{name}: {err:#}");
+    }
+}
+
+/// (#3774) A stop is passed on whether or not its record could be written:
+/// a manifest that refuses the record still ends the run stopped, and says
+/// why nothing was recorded.
+#[test]
+fn a_stop_is_passed_on_even_when_its_record_cannot_be_written() {
+    let tmp = TempDir::new().unwrap();
+    let ungraded = Ungraded { passed: true, details: String::new() };
+    fs::write(tmp.path().join("manifest.json"), r#"{"verify": "pass"}"#).unwrap();
+    let err = record_or_stop(tmp.path(), GradeRecord::default(), &ungraded, Some(Interrupted.into())).unwrap_err();
+    assert!(err.downcast_ref::<Interrupted>().is_some(), "{err:#}");
+    assert!(format!("{err:#}").contains("could not be recorded"), "{err:#}");
+    let err = record_or_stop(tmp.path(), GradeRecord::default(), &ungraded, None).unwrap_err();
+    assert!(err.downcast_ref::<Interrupted>().is_none() && err.to_string().contains("not a JSON object"), "{err:#}");
+}
+
 /// A dispatch that exits cleanly at its turn limit, or leaves no envelope,
 /// did not finish: only the runtime's `stop` is the model stopping itself.
 #[test]
@@ -1381,6 +1727,25 @@ fn a_kept_run_that_cannot_be_graded_is_refused() {
     assert!(format!("{err:#}").contains("declares no verify.grade"), "{err:#}");
 }
 
+/// (#3774) A regrade records a grading the result made impossible as the
+/// graded fail the lab run records, never as "cannot grade".
+#[test]
+#[serial_test::serial]
+fn a_kept_run_the_result_broke_regrades_as_a_graded_fail() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| m["final_hash"] = serde_json::Value::Null);
+    let outside = tmp.path().join("outside");
+    write(&outside, "a.txt", "value=1\nother=2\n");
+    let r = run_dir.join("sandbox");
+    fs::remove_dir_all(r.join("src")).unwrap();
+    std::os::unix::fs::symlink(&outside, r.join("src")).unwrap();
+    let graded = regrade_at(&run_dir, None, true).unwrap();
+    assert_eq!(failed(&graded.record), ["result"]);
+    assert_eq!(RunManifest::read(&run_dir).unwrap().verify_passed(), Some(false));
+}
+
 /// A manifest with no verify report gets one to hold the grade; one whose
 /// `verify` is not an object is refused rather than overwritten.
 #[test]
@@ -1468,6 +1833,8 @@ fn an_unreadable_tree_is_an_error_not_an_empty_diff() {
     for (a, b) in [(&missing, &f), (&f, &missing)] {
         let err = super::files::compare(a, b).unwrap_err();
         assert!(format!("{err:#}").contains("reading"), "{err:#}");
+        // (#3774) A tree that is gone is the machine's, never the result's.
+        assert!(err.downcast_ref::<ResultFault>().is_none(), "{err:#}");
     }
     assert!(super::files::prune_artifacts(&missing, "").is_err());
 }

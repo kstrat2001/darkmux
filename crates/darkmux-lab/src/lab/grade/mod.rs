@@ -339,7 +339,7 @@ fn suite_row<'s>(
     if before.counts.is_none() {
         bail!("the fixture's own suite run left no readable report: cannot tell which tests must still pass");
     }
-    let run = run_suite(input.runner, spec, input.result, &copies.fresh()?, "")?;
+    let run = run_result_suite(input, spec, &copies.fresh()?, "")?;
     let check = suite_check(spec, &run, &before, input.baseline_test_count)?;
     Ok((check, run, spec))
 }
@@ -353,7 +353,7 @@ fn portable_row(
     let Some(portable) = &input.spec.portable else {
         return Ok(None);
     };
-    let elsewhere = run_suite(input.runner, spec, input.result, &copies.fresh()?, "elsewhere")?;
+    let elsewhere = run_result_suite(input, spec, &copies.fresh()?, "elsewhere")?;
     let same =
         elsewhere.counts.as_ref().map(|c| c.passed()) == suite.counts.as_ref().map(|c| c.passed());
     let problems = match (elsewhere.green(), same) {
@@ -551,9 +551,28 @@ fn run_suite(runner: &Runner, spec: &SuiteGrade, source: &Path, root: &Path, rel
     run_suite_in(runner, spec, root, &Path::new(rel).join("result"))
 }
 
+/// [`run_suite`] on the result: what its copy meets in the result's own tree
+/// is attributed by [`on_result`].
+fn run_result_suite(input: &GradeInput, spec: &SuiteGrade, root: &Path, rel: &str) -> Result<SuiteRun> {
+    copy_result_into(input.result, &root.join(rel))?;
+    run_suite_in(input.runner, spec, root, &Path::new(rel).join("result"))
+}
+
+/// [`copy_into`] for the result: the work dir is the machine's, what the
+/// copy meets in the result is attributed by [`on_result`].
+fn copy_result_into(result: &Path, at: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(at).with_context(|| format!("creating {}", at.display()))?;
+    clone_into(result, at).map_err(|e| on_result(e, "the result cannot be copied for its suite"))
+}
+
 /// Copy `source` to `<at>/result`, creating `at`.
 fn copy_into(source: &Path, at: &Path) -> Result<PathBuf> {
     fs::create_dir_all(at).with_context(|| format!("creating {}", at.display()))?;
+    clone_into(source, at)
+}
+
+/// Clone `source` to `<at>/result`, its run droppings pruned.
+fn clone_into(source: &Path, at: &Path) -> Result<PathBuf> {
     let dir = at.join("result");
     crate::lab::cow_clone::cow_clone_dir_excluding(
         source,
@@ -581,8 +600,14 @@ fn run_suite_in(runner: &Runner, spec: &SuiteGrade, root: &Path, dir: &Path) -> 
         user: runner.user.clone(),
         name_prefix: "darkmux-grade",
     };
-    let ran = contained_command::run(&runner.placement, &run, Duration::from_secs(seconds))
-        .map_err(|why| anyhow!("the suite did not run in {}: {why}", suite_place(runner)))?;
+    let ran = contained_command::run(&runner.placement, &run, Duration::from_secs(seconds));
+    // (#3774) A signal that landed while the suite ran is a stop however the
+    // child ended: one that died in the same instant reads as `Finished`
+    // (killed by a signal), which would otherwise grade a red suite.
+    if darkmux_types::interrupt::is_set() {
+        return Err(Interrupted.into());
+    }
+    let ran = ran.map_err(|why| anyhow!("the suite did not run in {}: {why}", suite_place(runner)))?;
     let outcome = match ran {
         Bounded::Finished { code, .. } => SuiteOutcome::Exited { code },
         Bounded::TimedOut { seconds } => SuiteOutcome::TimedOut { seconds },
@@ -803,6 +828,9 @@ fn planted_files(
     }
     let mut originals = std::collections::BTreeMap::new();
     for (i, mutant) in spec.mutants.iter().enumerate() {
+        if let Some(block) = planted_path_block(fixture, &mutant.file)? {
+            bail!("planted bug {} cannot be written: the fixture {block}", i + 1);
+        }
         let original = fs::read_to_string(fixture.join(&mutant.file))
             .with_context(|| format!("reading the fixture's {} for a planted bug", mutant.file))?;
         if original.matches(&mutant.find).count() != 1 {
@@ -829,30 +857,58 @@ fn run_planted(
     content: &str,
 ) -> Result<SuiteRun> {
     let at = copies.fresh()?;
-    let dir = copy_into(input.result, &at)?;
-    let target = dir.join(file);
-    let mut walked = dir.clone();
-    for part in Path::new(file).components() {
+    let dir = copy_result_into(input.result, &at)?;
+    if let Some(block) = planted_path_block(&dir, file)? {
+        let fault = format!("the result {block}; the grader writes no planted bug there");
+        return Err(ResultFault(fault).into());
+    }
+    write_planted(&dir.join(file), content).map_err(|e| on_result(e, &format!("the result's {file} cannot take a planted bug")))?;
+    let run = run_suite_in(input.runner, suite, &at, Path::new("result"))?;
+    let _ = fs::remove_dir_all(&at);
+    Ok(run)
+}
+
+/// Write a planted bug's `content` at `target`, making its folder.
+fn write_planted(target: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(fs::write(target, content)?)
+}
+
+/// How the tree `dir` blocks a planted bug at `file`, or `None`: a symlink on
+/// the way, a file where a folder goes, a folder where the file goes. Whose
+/// fault that is depends on the tree (the fixture: the eval's; the result:
+/// the model's), so the caller says. A path that is not plain and relative is
+/// the workload's to get right.
+fn planted_path_block(dir: &Path, file: &str) -> Result<Option<String>> {
+    let parts: Vec<_> = Path::new(file).components().collect();
+    let mut walked = dir.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
         let std::path::Component::Normal(name) = part else {
             bail!("planted bug file {file} is not a plain relative path");
         };
         walked.push(name);
-        if fs::symlink_metadata(&walked).is_ok_and(|m| m.file_type().is_symlink()) {
-            let rel = walked
-                .strip_prefix(&dir)
-                .unwrap_or(&walked)
-                .display()
-                .to_string();
-            bail!("the result reaches {file} through a symlink ({rel}); the grader writes no planted bug through a link");
-        }
+        let Some(why) = fs::symlink_metadata(&walked).ok().and_then(|m| blocks(&m, i + 1 == parts.len())) else {
+            continue;
+        };
+        let rel = walked.strip_prefix(dir).unwrap_or(&walked).display().to_string();
+        return Ok(Some(format!("reaches {file} {why} ({rel})")));
     }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
+    Ok(None)
+}
+
+/// How an entry on a planted bug's path blocks it, `last` when it is the
+/// file itself: a symlink, a folder where the file goes, a file where a folder
+/// goes.
+fn blocks(m: &fs::Metadata, last: bool) -> Option<&'static str> {
+    if m.file_type().is_symlink() {
+        Some("through a symlink")
+    } else if m.is_dir() == last {
+        Some(if last { "as a folder, not a file" } else { "through a file, not a folder" })
+    } else {
+        None
     }
-    fs::write(&target, content)?;
-    let run = run_suite_in(input.runner, suite, &at, Path::new("result"))?;
-    let _ = fs::remove_dir_all(&at);
-    Ok(run)
 }
 
 /// The model's final reply, from the runtime envelope the run kept.
@@ -883,10 +939,58 @@ fn baseline_test_count(fixture: &Path) -> Option<u64> {
     manifest.baseline.get("test_count")?.as_u64()
 }
 
-/// A signal stopped the grader. Never recorded as the run's verdict: the run
-/// was not graded, it was stopped.
+/// A signal stopped the grader. Never a verdict about the result: the run
+/// was not graded, it was stopped. Its record says so (a failed `grader`
+/// row, so the manifest never keeps a pass the grader did not reach), and the
+/// stop is passed on, so the run ends interrupted, not complete (#3774).
 #[derive(Debug)]
 pub(crate) struct Interrupted;
+
+/// A grading the RESULT made impossible, attributed by the tree the problem
+/// is in: something in the result it cannot read or copy (`chmod 000` is
+/// the model's to run), or a planted-bug path the result blocks (a symlink, a
+/// file where a folder goes, a folder where the file goes). The model's work,
+/// so a graded fail (a `result` row) that `lab submit` shares, never a
+/// `grader` row: only what is wrong in the fixture, the eval's definition or
+/// the machine says nothing about the model.
+#[derive(Debug)]
+pub(crate) struct ResultFault(String);
+
+impl std::fmt::Display for ResultFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ResultFault {}
+
+/// An error met on the result's own tree, attributed by its cause. What the
+/// result made unreadable, or blocked with the wrong kind of entry, is its
+/// own doing: a [`ResultFault`] saying `what` and why. Anything else (a tree
+/// that is gone, a full disk) is the machine's, passed on as it was.
+pub(crate) fn on_result(e: anyhow::Error, what: &str) -> anyhow::Error {
+    use std::io::ErrorKind::{IsADirectory, NotADirectory, PermissionDenied};
+    let caused = e
+        .chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|io| matches!(io.kind(), PermissionDenied | NotADirectory | IsADirectory));
+    if caused {
+        ResultFault(format!("{what} ({e})")).into()
+    } else {
+        e.context(what.to_string())
+    }
+}
+
+/// The id of the row a grading the result made impossible records.
+pub(crate) const RESULT_CHECK: &str = "result";
+
+/// A grading's error, with a [`ResultFault`] made the graded fail it is.
+fn fault_graded(e: anyhow::Error) -> Result<GradeRecord> {
+    match e.downcast::<ResultFault>() {
+        Ok(fault) => Ok(failed_row(RESULT_CHECK, fault.0)),
+        Err(e) => Err(e),
+    }
+}
 
 impl std::fmt::Display for Interrupted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -931,9 +1035,11 @@ pub(crate) fn try_grade_run(
     graded
 }
 
-/// The lab run's grading: a grader that cannot grade is recorded as a failed
-/// `grader` row rather than an error, so the run fails closed and says why.
-/// A signal is the one error passed on: a stopped run is not a failed one.
+/// The lab run's grading, the one place its outcome becomes a record: a
+/// grader that cannot grade is recorded as a failed `grader` row rather than
+/// an error, so the run fails closed and says why. A grader a signal stopped
+/// is recorded the same way, as not graded, and the stop is handed back
+/// beside the record: a stopped run is neither a pass nor a failed one.
 pub(crate) fn grade_run(
     run_dir: &Path,
     spec: &GradeSpec,
@@ -942,21 +1048,37 @@ pub(crate) fn grade_run(
     result: &Path,
     dispatch: &DispatchEnd,
     runner: &Runner,
-) -> Result<GradeRecord> {
-    match try_grade_run(run_dir, spec, prompt, fixture, result, dispatch, runner) {
-        Err(e) if e.downcast_ref::<Interrupted>().is_some() => Err(e),
-        graded => Ok(graded.unwrap_or_else(|e| cannot_grade(&e))),
+) -> (GradeRecord, Option<anyhow::Error>) {
+    match try_grade_run(run_dir, spec, prompt, fixture, result, dispatch, runner).or_else(fault_graded) {
+        Ok(record) => (record, None),
+        Err(e) if e.downcast_ref::<Interrupted>().is_some() => (not_graded(format!("not graded: {e:#}")), Some(e)),
+        Err(e) => (cannot_grade(&e), None),
     }
 }
 
+/// The id of the check a grader that did not finish records (the eval or the
+/// machine stopped it, never the result): no verdict about the result, so
+/// `lab submit` refuses the run.
+pub(crate) const GRADER_CHECK: &str = "grader";
+
 /// A record for a run the grader could not grade: one failed `grader` row.
 fn cannot_grade(e: &anyhow::Error) -> GradeRecord {
+    not_graded(format!("could not grade: {e:#}"))
+}
+
+/// A record whose only row is the failed `grader` one, saying why.
+fn not_graded(evidence: String) -> GradeRecord {
+    failed_row(GRADER_CHECK, evidence)
+}
+
+/// A record whose only row is the failed `id` one, saying why.
+fn failed_row(id: &str, evidence: String) -> GradeRecord {
     GradeRecord {
         passed: false,
         checks: vec![GradeCheck {
-            id: "grader".to_string(),
+            id: id.to_string(),
             passed: false,
-            evidence: format!("could not grade: {e:#}"),
+            evidence,
             ..Default::default()
         }],
         ..Default::default()
@@ -1102,16 +1224,16 @@ pub(crate) fn apply(
         .and_then(|v| v.coverage_min_pct);
     let (ungraded, tests_added) = ungraded_verdict(spec, coverage, raw, gate);
     let placement = placement.unwrap_or_else(crate::providers::coding_task::RunPlacement::read);
-    let graded = match (crate::providers::coding_task::graded_prompt(loaded), Runner::for_workload(loaded, &placement)) {
-        (Ok(prompt), Ok(runner)) => grade_run(run_dir, spec, &prompt, fixture, result, dispatch, &runner)?,
-        (Err(e), _) => cannot_grade(&anyhow!("resolving the prompt: {e:#}")),
-        (_, Err(e)) => cannot_grade(&e),
+    let (graded, stopped) = match (crate::providers::coding_task::graded_prompt(loaded), Runner::for_workload(loaded, &placement)) {
+        (Ok(prompt), Ok(runner)) => grade_run(run_dir, spec, &prompt, fixture, result, dispatch, &runner),
+        (Err(e), _) => (cannot_grade(&anyhow!("resolving the prompt: {e:#}")), None),
+        (_, Err(e)) => (cannot_grade(&e), None),
     };
     let tests_added = tests_added.or_else(|| {
         let baseline = baseline_test_count(fixture)?;
         Some(graded.tests_passed? as i64 - baseline as i64)
     });
-    let record = record(run_dir, graded, &ungraded)?;
+    let record = record_or_stop(run_dir, graded, &ungraded, stopped)?;
     let passed = ungraded.passed && record.passed;
     let details = RunManifest::read(run_dir)
         .ok()
@@ -1122,6 +1244,23 @@ pub(crate) fn apply(
         details,
         tests_added,
     }))
+}
+
+/// [`record`], then the signal that stopped the grading, when one did
+/// (#3774): the stop is recorded first, then passed on, so the run ends
+/// stopped whether or not its record could be written.
+fn record_or_stop(
+    run_dir: &Path,
+    graded: GradeRecord,
+    ungraded: &Ungraded,
+    stopped: Option<anyhow::Error>,
+) -> Result<GradeRecord> {
+    let recorded = record(run_dir, graded, ungraded);
+    match (stopped, recorded) {
+        (None, recorded) => recorded,
+        (Some(stop), Ok(_)) => Err(stop),
+        (Some(stop), Err(e)) => Err(stop.context(format!("and the stopped grading could not be recorded: {e:#}"))),
+    }
 }
 
 /// The verdict before grading, and the tests the gate counted as added.
@@ -1208,7 +1347,9 @@ pub fn regrade(run: &str, fixture: Option<&Path>, write: bool) -> Result<Regrade
 
 /// A kept run's result graded by its workload's current grader, against the
 /// fixture it started from. Any error, a signal included, ends here: a kept
-/// run's manifest is written only with a verdict the grader reached.
+/// run's manifest is written only with a verdict the grader reached. A
+/// grading the result made impossible ([`ResultFault`]) is that verdict: a
+/// graded fail, as the lab run records it.
 fn grade_kept(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) -> Result<GradeRecord> {
     let loaded = graded_workload(run_dir, manifest)?;
     let spec = declared_grade(&loaded)?;
@@ -1219,7 +1360,7 @@ fn grade_kept(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) ->
         eprintln!("{note}");
     }
     let (prompt, runner) = prompt_and_runner(&loaded, &placement)?;
-    try_grade_run(run_dir, spec, &prompt, &fixture_dir, &result, &kept_dispatch(manifest), &runner)
+    try_grade_run(run_dir, spec, &prompt, &fixture_dir, &result, &kept_dispatch(manifest), &runner).or_else(fault_graded)
 }
 
 /// `darkmux lab grade <run>...`: print each run's checks; 1 when any run
