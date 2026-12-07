@@ -251,9 +251,10 @@ pub fn parse_signoff(input: &str) -> SignoffParse {
 
 /// Count files changed between `base` and the working tree via `git diff
 /// --name-only <base>`. `None` when git did not run or failed (#3703): the
-/// count was not measured, and an unmeasured count never reads as 0.
+/// count was not measured, and an unmeasured count never reads as 0. The
+/// base goes after `--end-of-options` and before `--`, as in [`review_diff`].
 fn count_files_changed(git: &HostGit, base: &str) -> Option<usize> {
-    git.output(&["diff", "--name-only", base])
+    git.output(&["diff", "--name-only", "--end-of-options", base, "--"])
         .ok()
         .filter(|o| o.status.success())
         .map(|o| {
@@ -268,9 +269,11 @@ fn count_files_changed(git: &HostGit, base: &str) -> Option<usize> {
 /// (#3703) A git that exits non-zero is an error naming the base and the
 /// first line of git's message, cut to 300 bytes and escaped (it can echo a
 /// hostile base or path): an empty stdout from a failed diff is not "no
-/// changes".
+/// changes". The base sits between `--end-of-options` and `--`, so git can
+/// read it only as a revision: a base like `--quiet` or `mian*` (an option
+/// or a pathspec, each an empty diff exiting 0) fails instead.
 fn review_diff(git: &HostGit, base: &str) -> Result<String> {
-    let out = git.output(&["diff", base]).context("running git diff")?;
+    let out = git.output(&["diff", "--end-of-options", base, "--"]).context("running git diff")?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let first = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no message");
@@ -640,22 +643,50 @@ mod tests {
     /// The setup git runs without the operator's global or system config.
     fn committed_repo() -> tempfile::TempDir {
         let repo = tempfile::TempDir::new().unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
-                .args(args)
-                .current_dir(repo.path())
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        };
-        git(&["init", "-q"]);
+        setup_git(repo.path(), &["init", "-q"]);
         std::fs::write(repo.path().join("a.txt"), "one\n").unwrap();
-        git(&["add", "a.txt"]);
-        git(&["commit", "-q", "-m", "seed"]);
+        setup_git(repo.path(), &["add", "a.txt"]);
+        setup_git(repo.path(), &["commit", "-q", "-m", "seed"]);
         repo
+    }
+
+    /// Test-setup git in `dir`, without the operator's global or system config.
+    fn setup_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// (#3703) A base git would read as an option (`--quiet`, `--output=`)
+    /// or a pathspec (`mian*`) is an error, never a verdict: each used to
+    /// exit 0 with an empty diff and read `clean`. The tree holds a
+    /// committed edit and is clean, so only the base decides. `main` still
+    /// diffs and counts.
+    #[serial_test::serial]
+    #[test]
+    fn a_base_git_would_read_as_an_option_or_pathspec_is_an_error() {
+        let _guard = FlowsDirGuard::new();
+        let repo = committed_repo();
+        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+        setup_git(repo.path(), &["commit", "-q", "-am", "edit"]);
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        for base in ["--quiet", "-q", "--output=/dev/null", "mian*", "x[y]"] {
+            match phase_review_output_at(&git, Some(base), Some("66")) {
+                Ok(out) => panic!("base {base:?} produced a verdict: {:?} with {:?} files", out.verdict, out.diff_files_changed),
+                Err(e) => assert!(e.to_string().contains("failed"), "{base:?}: {e}"),
+            }
+            assert_eq!(count_files_changed(&git, base), None, "base {base:?} read as a count");
+        }
+        assert_eq!(count_files_changed(&git, "main"), Some(0));
+        std::fs::write(repo.path().join("a.txt"), "three\n").unwrap();
+        assert!(review_diff(&git, "main").unwrap().contains("+three"));
+        assert_eq!(count_files_changed(&git, "main"), Some(1));
     }
 
     /// (#3703) When git cannot answer (here: a base it does not know), the
