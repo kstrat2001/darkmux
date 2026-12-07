@@ -6,14 +6,16 @@
 //! open. So, as `darkmux_crew::workspace_changes` does for the same listing
 //! (#3236): the filter-driver read every call needs is bounded too, each
 //! call gets what is left of the review's time, and a call past it is
-//! killed and fails the review. A review that could not read its change is
-//! a failed review, never a `clean` one.
+//! killed and fails the review. Every call goes through
+//! `darkmux_crew::bounded_command` (its own process group, registered,
+//! killed whole, output capped), listings included: a listing the cap cut
+//! is marked truncated. A review that could not read its change is a
+//! failed review, never a `clean` one.
 
 use anyhow::Result;
 use darkmux_crew::bounded_command::{run_bounded, run_bounded_with_cuts, Bounded};
 use darkmux_types::host_git::HostGit;
-use std::io::Read;
-use std::process::{ChildStdout, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// #3236's settings for a measuring call (no auto gc or maintenance, no
@@ -94,67 +96,42 @@ impl ReviewGit {
         }
     }
 
-    /// Run `git <args>` and fold its stdout with `fold` as it streams (so a
-    /// long listing is never held whole), within the bound: past it git is
-    /// killed and this is an error. A git that fails is an error too.
-    pub(crate) fn stream<T: Send + 'static>(
-        &self,
-        args: &[&str],
-        fold: impl FnOnce(ChildStdout) -> std::io::Result<T> + Send + 'static,
-    ) -> Result<T> {
+    /// The NUL-separated entries `git <args>` lists, at most `max` of them,
+    /// through the same bounded runner as [`ReviewGit::output`] (its own
+    /// process group, killed whole past the deadline, its output capped).
+    /// An error when git failed or did not finish.
+    pub(crate) fn entries(&self, args: &[&str], max: usize) -> Result<Entries> {
         let sub = args.first().copied().unwrap_or("(none)");
-        let mut cmd = self.command(sub, args)?;
-        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| anyhow::anyhow!("running git {sub}: {e}"))?;
-        let stdout = child.stdout.take().expect("piped above");
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(fold(stdout));
-        });
-        let folded = match self.await_fold(sub, &rx) {
-            Ok(folded) => folded,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-        let status = child.wait().map_err(|e| anyhow::anyhow!("waiting on git {sub}: {e}"))?;
-        anyhow::ensure!(status.success(), "git {sub} failed ({status})");
-        folded.map_err(|e| anyhow::anyhow!("reading git {sub}: {e}"))
-    }
-
-    /// The fold's result, or an error once the deadline passed or darkmux
-    /// was interrupted.
-    fn await_fold<T>(&self, sub: &str, rx: &std::sync::mpsc::Receiver<std::io::Result<T>>) -> Result<std::io::Result<T>> {
-        use std::sync::mpsc::RecvTimeoutError;
-        loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(folded) => return Ok(folded),
-                Err(RecvTimeoutError::Disconnected) => anyhow::bail!("reading git {sub}: the reader stopped"),
-                Err(RecvTimeoutError::Timeout) if darkmux_types::interrupt::is_set() => anyhow::bail!("git {sub} was stopped by a signal"),
-                Err(RecvTimeoutError::Timeout) => {
-                    self.left(sub)?;
-                }
-            }
+        let out = self.output(args)?;
+        if !out.success {
+            let code = out.code.map_or("by signal".to_string(), |c| c.to_string());
+            anyhow::bail!("git {sub} failed (exit {code})");
         }
+        Ok(split_entries(&out.stdout, out.cut, max))
     }
 }
 
-/// Read `out` to its end, split at NULs, keeping at most `max` entries and
-/// counting them all. Reads to the end, so git never blocks on a full pipe.
-pub(crate) fn split_z(out: impl Read, max: usize) -> std::io::Result<(Vec<Vec<u8>>, usize)> {
-    use std::io::BufRead;
-    let mut kept = Vec::new();
-    let mut total = 0;
-    for entry in std::io::BufReader::new(out).split(0) {
-        let entry = entry?;
-        if entry.is_empty() {
-            continue;
-        }
-        total += 1;
-        if kept.len() < max {
-            kept.push(entry);
-        }
+/// A listing's entries, and whether any were left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Entries {
+    pub kept: Vec<Vec<u8>>,
+    /// Entries were left out: by the output cap, or past the most kept.
+    /// The listing is then not a complete one.
+    pub truncated: bool,
+}
+
+/// Split `-z` output into entries, at most `max`. Output the cap `cut` is
+/// read only up to the runner's cut note, and its last, partial entry is
+/// dropped: what remains is whole, and marked truncated.
+pub(crate) fn split_entries(stdout: &[u8], cut: bool, max: usize) -> Entries {
+    let mut whole = stdout;
+    if cut {
+        let note = format!("\n{}", darkmux_crew::bounded_command::CUT_NOTE_PREFIX);
+        let head = whole.windows(note.len()).position(|w| w == note.as_bytes()).unwrap_or(whole.len());
+        whole = &whole[..head];
+        whole = &whole[..whole.iter().rposition(|b| *b == 0).map_or(0, |i| i + 1)];
     }
-    Ok((kept, total))
+    let mut entries = whole.split(|b| *b == 0).filter(|e| !e.is_empty());
+    let kept: Vec<Vec<u8>> = entries.by_ref().take(max).map(<[u8]>::to_vec).collect();
+    Entries { truncated: cut || entries.next().is_some(), kept }
 }

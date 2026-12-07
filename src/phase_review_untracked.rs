@@ -13,7 +13,8 @@
 //! every new file beside it. So the ignored entries are listed too
 //! (`--ignored --directory`, which names an ignored directory without
 //! walking it), and every one under a `.gitignore` the change adds, edits or
-//! hides is reviewed like any new file. An ignored DIRECTORY there is named,
+//! hides is reviewed like any new file. An ignore file matches in any
+//! case (`.GitIgnore` is the ignore file on a case-insensitive disk). An ignored DIRECTORY there is named,
 //! not walked, and makes the count not measured. The other exclude sources
 //! (`info/exclude`, `core.excludesFile`) live in the git dir the main
 //! repository holds and the operator's own config, never in the work tree.
@@ -26,8 +27,11 @@
 //! filter runs, a FIFO cannot hang the read and a link swapped in after the
 //! listing is refused. A symlink that was one when listed shows its target.
 //!
-//! **Bounded.** Each listing keeps at most [`MAX_LISTED`] paths and counts
-//! them all. Contents are read only while they fit the review's budget.
+//! **Bounded, and never complete by accident.** Each listing keeps at most
+//! [`MAX_LISTED`] paths. Any doubt (a listing truncated, the tracked paths
+//! unread, a directory not walked) is recorded in the listing, and makes
+//! the file count not measured and the review never `clean`: only a
+//! complete, untruncated listing can be. Contents are read only while they fit the review's budget.
 //! Every file left out is named with why in a note at the head of the diff,
 //! the note itself held to [`NOTE_RESERVE`] bytes (past that it counts the
 //! rest), so a cut prompt keeps the note whole. Names are kept as bytes, and
@@ -36,8 +40,7 @@
 //! Paths are relative to the work tree the coder phase reviews
 //! (`HostGit::run_written`).
 
-use crate::phase_review::git::{split_z, ReviewGit};
-use std::io::Read;
+use crate::phase_review::git::{Entries, ReviewGit};
 use std::path::{Path, PathBuf};
 
 /// The most paths kept from one listing; every entry is counted.
@@ -53,42 +56,58 @@ const NOTE_PATH_CHARS: usize = 120;
 /// The new files of a change that `git diff` does not list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UntrackedListing {
-    /// Files to review, in git's order, at most [`MAX_LISTED`].
+    /// Files to review, in git's order, at most [`MAX_LISTED`] in all.
     pub files: Vec<Vec<u8>>,
-    /// Every file to review, kept or not.
-    pub files_total: usize,
     /// Directories whose files are not listed (a nested repository, or an
     /// ignored directory a changed `.gitignore` may hide), each with why.
-    /// Any entry makes the file count not measured.
     pub unlisted: Vec<(Vec<u8>, &'static str)>,
+    /// Why the listing is not complete (a listing truncated, the tracked
+    /// paths unread). Any entry here or in `unlisted` makes the review not
+    /// measured: only a complete, untruncated listing can count, or read
+    /// as nothing to review.
+    pub incomplete: Vec<&'static str>,
 }
 
 impl UntrackedListing {
     fn push_file(&mut self, path: Vec<u8>) {
-        self.files_total += 1;
         if self.files.len() < MAX_LISTED {
             self.files.push(path);
+        } else if !self.incomplete.contains(&TOO_MANY_FILES) {
+            self.incomplete.push(TOO_MANY_FILES);
         }
+    }
+
+    /// Every file is known by name: the listing may be counted.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.unlisted.is_empty() && self.incomplete.is_empty()
     }
 }
 
+const TOO_MANY_FILES: &str = "more new files than darkmux lists: the rest are not shown or counted";
+
+/// The `--others` listing: untracked, not-ignored entries.
+const OTHERS: [&str; 5] = ["ls-files", "-z", "--others", "--exclude-standard", "--"];
+/// The ignored entries, an ignored directory named once and not walked.
+const IGNORED: [&str; 7] = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--"];
+
 /// The review's new files: the untracked, not-ignored ones, and the ignored
-/// ones under a `.gitignore` the change touched. `tracked` is the paths
-/// `git diff --name-only` lists. An error when git could not list them in
-/// time: an unlisted tree is not an empty one.
-pub(crate) fn list(git: &ReviewGit, tracked: &[Vec<u8>]) -> anyhow::Result<UntrackedListing> {
-    let mut listing = git.stream(&["ls-files", "-z", "--others", "--exclude-standard"], read_listing)?;
-    let ignored_args = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"];
-    let (ignored, ignored_total) = git.stream(&ignored_args, |out| split_z(out, MAX_LISTED))?;
-    let dirs = gitignore_dirs(tracked.iter().chain(&listing.files).chain(&ignored));
-    if dirs.is_empty() {
-        return Ok(listing);
+/// ones under an ignore file the change touched. `tracked` is the paths
+/// `git diff --name-only` lists, `None` when they could not be read. An
+/// error when git could not list in time: an unlisted tree is not an empty
+/// one. Every way the listing can be short is recorded before anything is
+/// decided from it.
+pub(crate) fn list(git: &ReviewGit, tracked: Option<&[Vec<u8>]>) -> anyhow::Result<UntrackedListing> {
+    let mut listing = read_listing(git.entries(&OTHERS, MAX_LISTED)?);
+    let ignored = git.entries(&IGNORED, MAX_LISTED)?;
+    if ignored.truncated {
+        listing.incomplete.push("more ignored entries than darkmux lists: an ignore file past them may hide new files");
     }
-    for entry in ignored.into_iter().filter(|e| dirs.iter().any(|d| e.starts_with(d))) {
+    if tracked.is_none() {
+        listing.incomplete.push("the tracked files changed could not be listed: an edited ignore file may hide new files");
+    }
+    let dirs = gitignore_dirs(tracked.unwrap_or_default().iter().chain(&listing.files).chain(&ignored.kept));
+    for entry in ignored.kept.into_iter().filter(|e| dirs.iter().any(|d| e.starts_with(d))) {
         add_hidden(&mut listing, entry);
-    }
-    if ignored_total > MAX_LISTED {
-        listing.unlisted.push((b".".to_vec(), "more ignored entries than darkmux lists: not all checked"));
     }
     Ok(listing)
 }
@@ -103,36 +122,40 @@ fn add_hidden(listing: &mut UntrackedListing, entry: Vec<u8>) {
     }
 }
 
-/// The directory (with its `/`, or empty for the top) of every path named
-/// `.gitignore`.
+/// Whether `path` names a per-directory ignore file. (#3740 review 2) In
+/// ANY case: on a case-insensitive file system git reads `.GitIgnore` as
+/// `.gitignore`, so every platform matches without case, failing closed.
+/// `.gitignore` is ASCII, and no non-ASCII letter case-folds onto its
+/// letters.
+fn is_ignore_file(path: &[u8]) -> bool {
+    let name = path.rsplit(|b| *b == b'/').next().unwrap_or_default();
+    name.eq_ignore_ascii_case(b".gitignore")
+}
+
+/// The directory (with its `/`, or empty for the top) of every ignore file
+/// in `paths`.
 fn gitignore_dirs<'a>(paths: impl Iterator<Item = &'a Vec<u8>>) -> Vec<Vec<u8>> {
-    let mut dirs: Vec<Vec<u8>> = paths
-        .filter(|p| p.as_slice() == b".gitignore" || p.ends_with(b"/.gitignore"))
-        .map(|p| p[..p.len() - b".gitignore".len()].to_vec())
-        .collect();
+    let mut dirs: Vec<Vec<u8>> = paths.filter(|p| is_ignore_file(p)).map(|p| p[..p.len() - b".gitignore".len()].to_vec()).collect();
     dirs.sort();
     dirs.dedup();
     dirs
 }
 
-/// Fold a `-z` `--others` listing as it streams: files, and nested
-/// repositories (git's `dir/` entries), each kind kept up to
-/// [`MAX_LISTED`] and every file counted.
-pub(crate) fn read_listing(out: impl Read) -> std::io::Result<UntrackedListing> {
-    use std::io::BufRead;
+/// Fold an `--others` listing: files, and nested repositories (git's
+/// `dir/` entries). A truncated listing is marked incomplete.
+pub(crate) fn read_listing(entries: Entries) -> UntrackedListing {
     let mut listing = UntrackedListing::default();
-    for entry in std::io::BufReader::new(out).split(0) {
-        let entry = entry?;
-        if entry.is_empty() {
-            continue;
-        }
-        if !entry.ends_with(b"/") {
-            listing.push_file(entry);
-        } else if listing.unlisted.len() < MAX_LISTED {
+    if entries.truncated {
+        listing.incomplete.push(TOO_MANY_FILES);
+    }
+    for entry in entries.kept {
+        if entry.ends_with(b"/") {
             listing.unlisted.push((entry, "a nested repository: its files are not listed"));
+        } else {
+            listing.push_file(entry);
         }
     }
-    Ok(listing)
+    listing
 }
 
 /// The untracked files as the reviewer reads them: a note naming what was
@@ -156,7 +179,7 @@ pub(crate) fn render(work_tree: &Path, listing: &UntrackedListing, budget: usize
         }
     }
     left_out.extend(listing.unlisted.iter().map(|(p, why)| (p.as_slice(), why.to_string())));
-    Rendered { note: skipped_note(&left_out, listing.files_total - listing.files.len()), diffs }
+    Rendered { note: skipped_note(&left_out, &listing.incomplete), diffs }
 }
 
 /// A listed name as a path (its bytes as they are, on Unix).
@@ -251,16 +274,19 @@ fn hunk_len(n: usize) -> String {
 }
 
 /// The note at the head of the review's diff naming every new file it does
-/// not show, at most [`NOTE_RESERVE`] bytes: names past the room, and the
-/// `unlisted` files never kept, are counted in its last line. Empty when
+/// not show, and why the listing is `incomplete`, at most [`NOTE_RESERVE`]
+/// bytes: names past the room are counted in its last line. Empty when
 /// nothing was left out.
-fn skipped_note(left_out: &[(&[u8], String)], unlisted: usize) -> String {
-    if left_out.is_empty() && unlisted == 0 {
+fn skipped_note(left_out: &[(&[u8], String)], incomplete: &[&str]) -> String {
+    if left_out.is_empty() && incomplete.is_empty() {
         return String::new();
     }
     const TAIL_ROOM: usize = 64;
     let mut note = String::from("# darkmux: new (untracked) files this review does NOT show:\n");
-    let mut unnamed = unlisted;
+    for why in incomplete {
+        note.push_str(&format!("#   {why}\n"));
+    }
+    let mut unnamed = 0;
     for (path, why) in left_out {
         let name: String = shown(path).chars().take(NOTE_PATH_CHARS).collect();
         let line = format!("#   {name} ({why})\n");

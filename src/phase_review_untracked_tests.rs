@@ -25,11 +25,11 @@ fn git_for(repo: &Path) -> ReviewGit {
 
 /// The work tree's new files, as the review lists them.
 fn listed(repo: &Path) -> UntrackedListing {
-    list(&git_for(repo), &[]).unwrap()
+    list(&git_for(repo), Some(&[])).unwrap()
 }
 
-/// The listing keeps at most [`MAX_LISTED`] paths and counts every one; a
-/// `dir/` entry is a nested repository, not a file.
+/// The listing keeps at most [`MAX_LISTED`] paths and, past them, is not
+/// complete; a `dir/` entry is a nested repository, not a file.
 #[test]
 fn the_listing_keeps_a_bounded_number_of_paths_and_counts_them_all() {
     let mut raw = Vec::new();
@@ -37,10 +37,13 @@ fn the_listing_keeps_a_bounded_number_of_paths_and_counts_them_all() {
         raw.extend_from_slice(format!("f{i}\0").as_bytes());
     }
     raw.extend_from_slice(b"sub/\0");
-    let listing = read_listing(&raw[..]).unwrap();
+    let listing = read_listing(crate::phase_review::git::split_entries(&raw, false, MAX_LISTED));
     assert_eq!(listing.files.len(), MAX_LISTED);
-    assert_eq!(listing.files_total, MAX_LISTED + 7);
-    assert_eq!(listing.unlisted, vec![(b"sub/".to_vec(), "a nested repository: its files are not listed")]);
+    assert!(!listing.is_complete(), "a listing past the cap read as complete");
+    assert_eq!(listing.incomplete, vec![TOO_MANY_FILES]);
+    let small = read_listing(crate::phase_review::git::split_entries(b"f\0sub/\0", false, MAX_LISTED));
+    assert_eq!(small.unlisted, vec![(b"sub/".to_vec(), "a nested repository: its files are not listed")]);
+    assert!(small.incomplete.is_empty());
 }
 
 /// Files past the budget are not read, and the note at the head names
@@ -51,7 +54,7 @@ fn a_file_over_the_budget_is_named_and_not_shown() {
     std::fs::write(repo.path().join("small.rs"), "ok\n").unwrap();
     std::fs::write(repo.path().join("big.rs"), "x".repeat(5_000)).unwrap();
     let listing = listed(repo.path());
-    assert_eq!(listing.files_total, 2);
+    assert_eq!(listing.files.len(), 2);
     let shown = render(repo.path(), &listing, 1_000);
     assert!(shown.diffs.contains("+++ b/small.rs\n@@ -0,0 +1 @@\n+ok\n"), "{}", shown.diffs);
     assert!(!shown.diffs.contains("big.rs"), "{}", shown.diffs);
@@ -83,7 +86,7 @@ fn a_file_whose_directory_resolves_outside_the_work_tree_is_not_read() {
     std::os::unix::fs::symlink(outside.path(), repo.path().join("dir")).unwrap();
     // git lists the symlink itself; a path through it is what a listing
     // could hold if the directory was swapped after git read it.
-    let listing = UntrackedListing { files: vec!["dir/secret.txt".into()], files_total: 1, ..Default::default() };
+    let listing = UntrackedListing { files: vec!["dir/secret.txt".into()], ..Default::default() };
     let shown = render(repo.path(), &listing, 10_000);
     assert!(!shown.diffs.contains("TOP-SECRET"), "{}", shown.diffs);
     assert!(shown.note.contains("dir/secret.txt (a symlink: not followed)"), "{}", shown.note);
@@ -126,7 +129,7 @@ fn a_nested_repository_is_named_not_shown() {
     assert!(out.status.success());
     let listing = listed(repo.path());
     assert_eq!(listing.unlisted, vec![(b"sub/".to_vec(), "a nested repository: its files are not listed")]);
-    assert_eq!(listing.files_total, 0);
+    assert!(listing.files.is_empty());
     let shown = render(repo.path(), &listing, 10_000);
     assert!(shown.note.contains("sub/ (a nested repository"), "{}", shown.note);
 }
@@ -154,7 +157,7 @@ fn count_entries(dir: &Path) -> usize {
 fn a_failed_listing_is_an_error() {
     let dir = tempfile::TempDir::new().unwrap();
     let git = ReviewGit::new(&darkmux_types::host_git::HostGit::run_written(dir.path().join("nope"), dir.path()), std::time::Duration::from_secs(60));
-    let err = list(&git, &[]).unwrap_err();
+    let err = list(&git, Some(&[])).unwrap_err();
     assert!(err.to_string().contains("git ls-files failed"), "{err}");
 }
 
@@ -216,7 +219,7 @@ fn a_fifo_a_socket_and_an_outside_link_among_new_files_are_not_read() {
     let _sock = std::os::unix::net::UnixListener::bind(repo.path().join("sock")).unwrap();
     std::fs::write(repo.path().join("ok.rs"), "ok\n").unwrap();
     let names = ["leak", "ok.rs", "pipe", "sock"];
-    let listing = UntrackedListing { files: names.iter().map(|n| (*n).into()).collect(), files_total: 4, ..Default::default() };
+    let listing = UntrackedListing { files: names.iter().map(|n| (*n).into()).collect(), ..Default::default() };
     let shown = render(repo.path(), &listing, 10_000);
     assert!(!shown.diffs.contains("PRIVATE-KEY"), "{}", shown.diffs);
     assert!(shown.diffs.contains("+ok\n"), "{}", shown.diffs);
@@ -234,8 +237,34 @@ fn a_fifo_a_socket_and_an_outside_link_among_new_files_are_not_read() {
 fn the_note_never_outgrows_its_reserve() {
     let repo = committed_repo();
     let files: Vec<_> = (0..400).map(|i| format!("{}{i}", "\u{1}".repeat(250)).into()).collect();
-    let listing = UntrackedListing { files_total: files.len() + 5, files, unlisted: (0..60).map(|i| (format!("{}{i}/", "\u{2}".repeat(250)).into(), "a nested repository: its files are not listed")).collect() };
+    let listing = UntrackedListing { files, incomplete: vec![TOO_MANY_FILES], unlisted: (0..60).map(|i| (format!("{}{i}/", "\u{2}".repeat(250)).into(), "a nested repository: its files are not listed")).collect() };
     let shown = render(repo.path(), &listing, 10_000);
     assert!(shown.note.len() <= NOTE_RESERVE, "{} bytes", shown.note.len());
     assert!(shown.note.contains("more"), "{}", shown.note);
+}
+
+/// Output the runner's cap cut is read only up to its cut note, its last
+/// partial entry dropped, and marked truncated; a name that merely holds
+/// the note's text in uncut output is a name.
+#[test]
+fn a_cut_listing_keeps_only_whole_entries_and_is_truncated() {
+    let note = darkmux_crew::bounded_command::CUT_NOTE_PREFIX;
+    let cut = format!("a\0b\0par\n{note}9 bytes]\ntail\0z\0");
+    let got = crate::phase_review::git::split_entries(cut.as_bytes(), true, MAX_LISTED);
+    assert_eq!(got.kept, vec![b"a".to_vec(), b"b".to_vec()]);
+    assert!(got.truncated);
+    let whole = format!("x\n{note}y\0");
+    let got = crate::phase_review::git::split_entries(whole.as_bytes(), false, MAX_LISTED);
+    assert_eq!(got.kept, vec![whole.trim_end_matches('\0').as_bytes().to_vec()]);
+    assert!(!got.truncated);
+}
+
+/// When the tracked paths could not be read, an edited ignore file may
+/// hide new files the listing cannot find: incomplete, never countable.
+#[test]
+fn unread_tracked_paths_make_the_listing_incomplete() {
+    let repo = committed_repo();
+    let listing = list(&git_for(repo.path()), None).unwrap();
+    assert!(!listing.is_complete());
+    assert!(listed(repo.path()).is_complete(), "a clean tree with its tracked paths read is complete");
 }

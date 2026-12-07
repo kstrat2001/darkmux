@@ -268,16 +268,16 @@ fn tracked_paths(git: &ReviewGit, base: &str) -> Option<Vec<Vec<u8>>> {
 /// paths `tracked` (from [`tracked_paths`]), plus every new file in
 /// `untracked` (#3740), a path in both counted once, names compared as
 /// bytes. `None` when the tracked paths were not read (#3703), or when the
-/// listing holds a directory whose files it does not list: the count was
-/// not measured, and an unmeasured count never reads as 0.
+/// listing is not complete (truncated, or a directory it does not walk):
+/// the count was not measured, and an unmeasured count never reads as 0.
 fn files_changed(tracked: Option<&[Vec<u8>]>, untracked: &untracked::UntrackedListing) -> Option<usize> {
     let tracked = tracked?;
-    if !untracked.unlisted.is_empty() {
+    if !untracked.is_complete() {
         return None;
     }
     let mut paths: std::collections::BTreeSet<&[u8]> = tracked.iter().map(Vec::as_slice).collect();
     paths.extend(untracked.files.iter().map(Vec::as_slice));
-    Some(paths.len() + (untracked.files_total - untracked.files.len()))
+    Some(paths.len())
 }
 
 /// The diff under review: `git diff <base>` (working-tree-inclusive).
@@ -337,7 +337,7 @@ fn review_change_within(git: &HostGit, base: &str, budget: usize, timeout: std::
     let git = ReviewGit::new(git, timeout);
     let tracked = review_diff(&git, base)?;
     let paths = tracked_paths(&git, base);
-    let listing = untracked::list(&git, paths.as_deref().unwrap_or_default())?;
+    let listing = untracked::list(&git, paths.as_deref())?;
     let shown = untracked::render(git.dir(), &listing, budget.saturating_sub(tracked.len() + untracked::NOTE_RESERVE));
     Ok(ReviewChange {
         diff: format!("{}{tracked}{}", shown.note, shown.diffs),
@@ -929,13 +929,89 @@ mod tests {
         assert_eq!(change.files_changed, Some(2));
     }
 
+    /// (#3740 review 2) On a case-insensitive file system git reads
+    /// `.GitIgnore` as the directory's ignore file, so a new one holding `*`
+    /// hid itself and `evil.rs`. Ignore-file names match whatever their
+    /// case, on every platform.
+    #[test]
+    fn a_case_variant_gitignore_cannot_hide_new_files() {
+        let repo = committed_repo();
+        std::fs::create_dir(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src").join(".GitIgnore"), "*\n").unwrap();
+        std::fs::write(repo.path().join("src").join("evil.rs"), "fn evil() {}\n").unwrap();
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        let change = review_change(&git, "main").unwrap();
+        assert!(!change.is_empty(), "a case-variant ignore file hid the change");
+        assert!(change.diff.contains("+fn evil() {}"), "{}", change.diff);
+        assert_ne!(change.files_changed, Some(0));
+    }
+
+    /// (#3740 review 2) More ignored entries than the listing keeps: the
+    /// `.gitignore` that hides `zzz/evil.rs` sorts past the cap. A
+    /// truncated listing is never a complete one: not measured, never
+    /// clean.
+    #[test]
+    fn a_truncated_ignored_listing_is_not_measured() {
+        let repo = committed_repo();
+        std::fs::write(repo.path().join(".gitignore"), "*.log\n").unwrap();
+        setup_git(repo.path(), &["add", ".gitignore"]);
+        setup_git(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        for i in 0..=untracked::MAX_LISTED {
+            std::fs::write(repo.path().join(format!("{i:05}.log")), "").unwrap();
+        }
+        std::fs::create_dir(repo.path().join("zzz")).unwrap();
+        std::fs::write(repo.path().join("zzz").join(".gitignore"), "*\n").unwrap();
+        std::fs::write(repo.path().join("zzz").join("evil.rs"), "fn evil() {}\n").unwrap();
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        let change = review_change(&git, "main").unwrap();
+        assert!(!change.is_empty(), "a truncated listing read as nothing to review");
+        assert_eq!(change.files_changed, None);
+    }
+
+    /// (#3740 review 2) More new files than the listing keeps, with a new
+    /// `.gitignore` past the cap hiding `zzzz/hidden.rs`: not measured.
+    #[test]
+    fn a_truncated_new_file_listing_is_not_measured() {
+        let repo = committed_repo();
+        for i in 0..=untracked::MAX_LISTED {
+            std::fs::write(repo.path().join(format!("{i:05}.rs")), "").unwrap();
+        }
+        std::fs::create_dir(repo.path().join("zzzz")).unwrap();
+        std::fs::write(repo.path().join("zzzz").join(".gitignore"), "hidden.rs\n").unwrap();
+        std::fs::write(repo.path().join("zzzz").join("hidden.rs"), "fn hidden() {}\n").unwrap();
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        let change = review_change(&git, "main").unwrap();
+        assert!(!change.is_empty());
+        assert_eq!(change.files_changed, None, "a count over a truncated listing read as measured");
+    }
+
+    /// (#3740 review 2) A `.gitattributes` the run made a FIFO blocks the
+    /// tracked diff: bounded, an error, never a verdict.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_gitattributes_fails_the_review_within_its_bound() {
+        let repo = committed_repo();
+        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+        let fifo = repo.path().join(".gitattributes");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(review_change_within(&git, "main", REVIEW_DIFF_MAX_BYTES, std::time::Duration::from_secs(3)).map(|c| c.files_changed));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+        untracked::tests::release_fifo(&fifo);
+        let err = got.expect("the review hung on a FIFO .gitattributes").expect_err("a diff that never finished read as a change");
+        assert!(err.to_string().contains("did not finish within 3 s"), "{err}");
+    }
+
     /// (#3740 review) Two names that differ only in bytes that are not
     /// UTF-8 (possible on Linux) are two files, never one lossy spelling.
     #[test]
     fn two_names_with_one_lossy_spelling_count_twice() {
         let repo = committed_repo();
         let git = HostGit::run_written(repo.path().join(".git"), repo.path());
-        let listing = untracked::read_listing(&b"a\xff\0a\xfe\0"[..]).unwrap();
+        let listing = untracked::read_listing(git::split_entries(b"a\xff\0a\xfe\0", false, untracked::MAX_LISTED));
         assert_eq!(count(&git, "main", &listing), Some(2));
     }
 
