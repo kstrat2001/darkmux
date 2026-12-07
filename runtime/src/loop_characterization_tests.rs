@@ -136,12 +136,16 @@ fn read_x() -> serde_json::Value {
 /// An SSE body whose text arrives on `field` (`content` or
 /// `reasoning_content`), then a terminal chunk with `finish` and usage.
 fn sse(field: &str, pieces: &[&str], finish: &str, completion: u32) -> Reply {
+    let deltas: Vec<serde_json::Value> = pieces.iter().map(|p| serde_json::json!({ field: p })).collect();
+    sse_deltas(&deltas, finish, completion)
+}
+
+/// An SSE body that sends each of `deltas` as one chunk's `delta`, then a
+/// terminal chunk with `finish` and usage.
+fn sse_deltas(deltas: &[serde_json::Value], finish: &str, completion: u32) -> Reply {
     let mut out = String::new();
-    for p in pieces {
-        out.push_str(&format!(
-            "data: {}\n\n",
-            serde_json::json!({"id":"c","choices":[{"index":0,"delta":{ field: p }}]})
-        ));
+    for d in deltas {
+        out.push_str(&format!("data: {}\n\n", serde_json::json!({"id":"c","choices":[{"index":0,"delta":d}]})));
     }
     out.push_str(&format!(
         "data: {}\n\n",
@@ -829,6 +833,78 @@ fn a_malformed_call_escalation_after_a_salvage_carries_the_banked_answer() {
     s.tools = vec![Tool::Read];
     s.max_tokens_per_call = Some(500);
     assert_escalates_with_the_banked_answer(s, EscalationReason::MalformedToolCallsExhausted);
+}
+
+// ─── a salvaged turn does not steer the next one ─────────────────────────
+//
+// A salvage keeps the turn's accumulation (for an escalation to hand over)
+// until the next call opens a new turn, and that call's bound and stream gate
+// are chosen before it does. The new turn must start as any fresh turn does.
+
+/// Observation cadences far enough apart that the trajectory names which one
+/// a call carried: the reasoning check-in is 100 characters, the generation
+/// check-in 200.
+const FRESH_REASONING_INTERVAL: u32 = 25;
+const FRESH_GENERATION_INTERVAL: u32 = 50;
+const FRESH_ANSWER_BOUND: u32 = 2_000;
+
+/// Turn 1 reasons and closes its thought, checkpoints on the server's cut,
+/// then its continuation is cut while calling `read` and salvaged. Turn 2
+/// writes 320 characters of plain answer in 4-character pieces and stops.
+fn salvage_then_fresh_turn() -> Vec<Reply> {
+    let read = serde_json::json!({"tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+        "function": {"name": "read", "arguments": READ_X}}]});
+    let fresh: Vec<String> = (0..80).map(|i| format!("w{i:02} ")).collect();
+    let fresh: Vec<&str> = fresh.iter().map(String::as_str).collect();
+    vec![
+        sse_deltas(
+            &[
+                serde_json::json!({"reasoning_content": "I should read x first."}),
+                serde_json::json!({"content": "The answer so far is "}),
+            ],
+            "length",
+            FRESH_ANSWER_BOUND,
+        ),
+        sse_deltas(&[serde_json::json!({"content": "that x matters. "}), read], "length", FRESH_ANSWER_BOUND),
+        sse("content", &fresh, "stop", 80),
+    ]
+}
+
+/// `(interval_tokens, slice_chars)` of the first stream-gate observation on
+/// the call with sequence `seq`.
+fn first_gate_observation(out_dir: &std::path::Path, seq: u64) -> Option<(u64, u64)> {
+    render_events(out_dir).iter().find_map(|line| {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        (v["type"] == "dispatch.gate.observation" && v["seq"] == seq)
+            .then(|| (v["interval_tokens"].as_u64().unwrap(), v["slice_chars"].as_u64().unwrap()))
+    })
+}
+
+#[test]
+#[serial_test::serial]
+fn a_salvaged_turn_does_not_steer_the_next_turns_first_call() {
+    let mut s = Scenario::new("salvage_then_fresh_turn", salvage_then_fresh_turn());
+    s.streaming = true;
+    s.tools = vec![Tool::Read];
+    s.max_tokens_per_call = Some(FRESH_ANSWER_BOUND);
+    s.reasoning_interval = Some(FRESH_REASONING_INTERVAL);
+    s.generation_interval = Some(FRESH_GENERATION_INTERVAL);
+    let ran = run_scenario(s);
+    let outcome = ran.result.unwrap_or_else(|e| panic!("{e}; requests {}", ran.requests.len()));
+    assert_eq!(outcome.terminal_reason, TerminalReason::Stop, "the fresh turn stops");
+    let salvages =
+        render_events(ran.out_dir.path()).iter().filter(|e| e.contains("\"dispatch.per_turn_cap.salvaged\"")).count();
+    assert_eq!(salvages, 1, "precondition: turn 1's continuation is salvaged");
+    // The dispatch has reasoned, so a fresh turn's first call carries the
+    // reasoning check-in, observed every 100 characters of THIS call's text.
+    // The salvaged turn closed its thought and holds 20 characters of
+    // answer: steered by it, the call carries the generation check-in and
+    // the gate first observes that answer plus 200 new characters.
+    assert_eq!(
+        first_gate_observation(ran.out_dir.path(), 2),
+        Some((u64::from(FRESH_REASONING_INTERVAL), 100)),
+        "turn 2's first call must be bounded and gated as a fresh turn"
+    );
 }
 
 // ─── the structured compactor's budget ───────────────────────────────────
