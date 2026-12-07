@@ -237,7 +237,7 @@ fn a_fifo_a_socket_and_an_outside_link_among_new_files_are_not_read() {
 fn the_note_never_outgrows_its_reserve() {
     let repo = committed_repo();
     let files: Vec<_> = (0..400).map(|i| format!("{}{i}", "\u{1}".repeat(250)).into()).collect();
-    let listing = UntrackedListing { files, incomplete: vec![TOO_MANY_FILES], unlisted: (0..60).map(|i| (format!("{}{i}/", "\u{2}".repeat(250)).into(), "a nested repository: its files are not listed")).collect() };
+    let listing = UntrackedListing { files, incomplete: vec![TOO_MANY_FILES], tool_caches: Vec::new(), unlisted: (0..60).map(|i| (format!("{}{i}/", "\u{2}".repeat(250)).into(), "a nested repository: its files are not listed")).collect() };
     let shown = render(repo.path(), &listing, 10_000);
     assert!(shown.note.len() <= NOTE_RESERVE, "{} bytes", shown.note.len());
     assert!(shown.note.contains("more"), "{}", shown.note);
@@ -311,4 +311,18 @@ fn a_submodule_path_under_a_link_reads_as_holding_work() {
     assert!(!holds_anything(repo.path(), Path::new("absent/lib")));
     std::fs::create_dir_all(repo.path().join("empty").join("lib")).unwrap();
     assert!(!holds_anything(repo.path(), Path::new("empty/lib")));
+}
+
+/// (#3740 review 5) A tool cache is recognized only by its tool's exact
+/// bytes, and never at the top of the tree.
+#[test]
+fn a_tool_cache_needs_the_exact_signature_below_the_top() {
+    let repo = committed_repo();
+    std::fs::create_dir(repo.path().join(".pytest_cache")).unwrap();
+    std::fs::write(repo.path().join(".pytest_cache").join(".gitignore"), "# Created by pytest automatically.\n*\n").unwrap();
+    assert_eq!(tool_cache(repo.path(), b".pytest_cache/.gitignore"), Some("pytest"));
+    std::fs::write(repo.path().join(".gitignore"), "# Created by venv; see https://docs.python.org/3/library/venv.html\n*\n").unwrap();
+    assert_eq!(tool_cache(repo.path(), b".gitignore"), None, "a venv at the top would hide every new file");
+    std::fs::write(repo.path().join(".pytest_cache").join(".gitignore"), "# Created by pytest automatically.\n*\n\n").unwrap();
+    assert_eq!(tool_cache(repo.path(), b".pytest_cache/.gitignore"), None, "one byte more is not the signature");
 }

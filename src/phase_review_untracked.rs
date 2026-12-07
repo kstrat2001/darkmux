@@ -70,6 +70,11 @@ pub(crate) struct UntrackedListing {
     /// measured: only a complete, untruncated listing can count, or read
     /// as nothing to review.
     pub incomplete: Vec<&'static str>,
+    /// (#3740 review 5) Tool caches the review skips: directories whose own
+    /// new `.gitignore` is exactly what a known tool writes there, each with
+    /// the tool. Named, never reviewed, and they do not make the review not
+    /// measured.
+    pub tool_caches: Vec<(Vec<u8>, &'static str)>,
 }
 
 impl UntrackedListing {
@@ -131,6 +136,7 @@ pub(crate) fn list(git: &ReviewGit, tracked: Option<&[Vec<u8>]>) -> anyhow::Resu
         listing.incomplete.push("the tracked files changed could not be listed: an edited ignore file may hide new files");
     }
     let hidden = ignored_ignore_files(git, &mut listing)?;
+    let hidden = set_aside_tool_caches(git.dir(), hidden, &mut listing);
     let dirs = gitignore_dirs(tracked.unwrap_or_default().iter().chain(&listing.files).chain(&hidden));
     if !dirs.is_empty() {
         add_ignored_under(git, &dirs, &mut listing)?;
@@ -150,6 +156,66 @@ fn ignored_ignore_files(git: &ReviewGit, listing: &mut UntrackedListing) -> anyh
         listing.incomplete.push("more ignored ignore files than darkmux lists: one past them may hide new files");
     }
     Ok(found.kept.into_iter().filter(|e| !e.ends_with(b"/") && is_ignore_file(e)).collect())
+}
+
+/// (#3740 review 5) The exact `.gitignore` each tool writes into its own
+/// cache or environment directory to ignore it whole, read from each tool's
+/// source (not guessed):
+/// - pytest 8.4.2, `_pytest/cacheprovider.py` (`Cache._mkdir`)
+/// - CPython 3.14 `venv`, `Lib/venv/__init__.py`
+///   (`EnvBuilder.create_git_ignore_file`)
+/// - virtualenv 20.21, `virtualenv/create/creator.py`
+///   (`Creator.setup_ignore_vcs`)
+/// - mypy, `mypy/build.py` (`add_catch_all_gitignore`, two `print`s)
+/// - ruff, `crates/ruff/src/cache.rs` (the cache dir's `.gitignore`)
+const TOOL_CACHE_IGNORES: [(&str, &[u8]); 5] = [
+    ("pytest", b"# Created by pytest automatically.\n*\n"),
+    ("venv", b"# Created by venv; see https://docs.python.org/3/library/venv.html\n*\n"),
+    ("virtualenv", b"# created by virtualenv automatically\n*\n"),
+    ("mypy", b"# Automatically created by mypy\n*\n"),
+    ("ruff", b"# Automatically created by ruff.\n*\n"),
+];
+
+/// The tool whose cache `ignore_file` (a new, self-ignored ignore file)
+/// marks: its bytes are EXACTLY that tool's, and it is not at the top of
+/// the tree (a `python3 -m venv .` there would hide every new file).
+/// Anything else is not a tool cache and stays conservative.
+fn tool_cache(root: &Path, ignore_file: &[u8]) -> Option<&'static str> {
+    if !ignore_file.contains(&b'/') {
+        return None;
+    }
+    let longest = TOOL_CACHE_IGNORES.iter().map(|(_, sig)| sig.len()).max().unwrap_or(0);
+    let bytes = read_new_file(root, &rel_path(ignore_file), longest).ok()?;
+    TOOL_CACHE_IGNORES.iter().find(|(_, sig)| bytes == *sig).map(|(tool, _)| *tool)
+}
+
+/// The self-ignored ignore files that are not a tool cache's; each tool
+/// cache's directory is recorded in `listing` instead.
+fn set_aside_tool_caches(root: &Path, hidden: Vec<Vec<u8>>, listing: &mut UntrackedListing) -> Vec<Vec<u8>> {
+    let mut rest = Vec::new();
+    for file in hidden {
+        match tool_cache(root, &file) {
+            Some(tool) => listing.tool_caches.push((file[..file.len() - b".gitignore".len()].to_vec(), tool)),
+            None => rest.push(file),
+        }
+    }
+    rest
+}
+
+/// The lines naming the tool caches the review skips; empty when none.
+pub(crate) fn tool_cache_note(listing: &UntrackedListing) -> String {
+    if listing.tool_caches.is_empty() {
+        return String::new();
+    }
+    let mut note = String::from("# darkmux: tool caches this review skips (each marked by the exact .gitignore its tool writes):\n");
+    for (dir, tool) in listing.tool_caches.iter().take(10) {
+        let name: String = shown(dir).chars().take(NOTE_PATH_CHARS).collect();
+        note.push_str(&format!("#   {name} (tool cache: {tool}, not reviewed)\n"));
+    }
+    if listing.tool_caches.len() > 10 {
+        note.push_str(&format!("#   and {} more\n", listing.tool_caches.len() - 10));
+    }
+    note
 }
 
 /// Every ignored entry under the changed ignore files' `dirs` joins the
@@ -244,7 +310,7 @@ fn holds_anything(root: &Path, rel: &Path) -> bool {
 /// directory named.
 fn add_hidden(listing: &mut UntrackedListing, entry: Vec<u8>) {
     if entry.ends_with(b"/") {
-        listing.unlisted.push((entry, "an ignored directory a changed .gitignore may hide: not listed"));
+        listing.unlisted.push((entry, "a directory ignored under a new or changed .gitignore: not listed"));
     } else {
         listing.push_file(entry);
     }

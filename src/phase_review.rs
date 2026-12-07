@@ -346,12 +346,29 @@ fn review_change_within(git: &HostGit, base: &str, budget: usize, timeout: std::
     let tracked = review_diff(&git, base)?;
     let paths = tracked_paths(&git, base);
     let listing = untracked::list(&git, paths.as_deref())?;
-    let shown = untracked::render(git.dir(), &listing, budget.saturating_sub(tracked.len() + untracked::NOTE_RESERVE));
+    let tools = untracked::tool_cache_note(&listing);
+    let shown = untracked::render(git.dir(), &listing, budget.saturating_sub(tracked.len() + untracked::NOTE_RESERVE + tools.len()));
+    let change = format!("{}{tracked}{}", shown.note, shown.diffs);
+    // A change of nothing but tool caches is nothing to review.
+    let diff = if change.trim().is_empty() { change } else { format!("{tools}{change}") };
     Ok(ReviewChange {
-        diff: format!("{}{tracked}{}", shown.note, shown.diffs),
+        diff,
         files_changed: files_changed(paths.as_deref(), &listing),
         not_measured: listing.not_measured(),
     })
+}
+
+/// The review's one verdict (#3740 review 5, decided once): the reviewer's
+/// reply, except that a change QA could not MEASURE is never `clean` or
+/// `flags-only`, since the reviewer judged only what it was shown. It is
+/// `indeterminate` (inspect manually); blockers stand. Every record, the
+/// step's output and the gate read this.
+fn decided_verdict(reply: ReviewVerdict, measured: bool) -> ReviewVerdict {
+    if measured || reply == ReviewVerdict::Blockers {
+        reply
+    } else {
+        ReviewVerdict::Indeterminate
+    }
 }
 
 /// The terminal a review that could not finish closes with:
@@ -668,6 +685,7 @@ pub(crate) fn phase_review_output_with(
     // unwrap_envelope_text.
     let unwrapped = unwrap_envelope_text(&dispatch_result.stdout);
     let signoff = parse_signoff(&unwrapped);
+    let verdict = decided_verdict(signoff.verdict, files_changed.is_some());
 
     let output = PhaseReviewOutput {
         branch,
@@ -682,14 +700,14 @@ pub(crate) fn phase_review_output_with(
             nit: signoff.nit,
         },
         findings: signoff.findings.clone(),
-        verdict: signoff.verdict,
+        verdict,
     };
 
     // Emit verdict flow record.
     bookend.close(
         "phase-review",
         verdict_record(
-            signoff.verdict,
+            verdict,
             format!("{}B / {}F / {}N", signoff.block, signoff.flag, signoff.nit),
             &session_id,
             phase_id,
@@ -1152,6 +1170,56 @@ mod tests {
         assert_eq!(change.files_changed, None);
         assert!(change.not_measured.iter().any(|l| l.starts_with("sub/build/ (")), "{:?}", change.not_measured);
         assert!(change.diff.contains("+fn main() {}"), "{}", change.diff);
+    }
+
+    /// (#3740 review 5) A held review is never RECORDED as clean: the
+    /// `phase.review.verdict` record of a not-measured change carries
+    /// `indeterminate`, whatever the reviewer replied.
+    #[serial_test::serial]
+    #[test]
+    fn a_not_measured_review_is_recorded_indeterminate() {
+        let guard = FlowsDirGuard::new();
+        let repo = committed_repo();
+        let sub = repo.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        setup_git(&sub, &["init", "-q"]);
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        let out = phase_review_output_with(&git, Some("main"), Some("66"), |opts| {
+            Ok(crate::crew::dispatch::DispatchResult {
+                exit_code: 0,
+                stdout: "QA-REVIEW-SIGNOFF\nNo findings. PR is mergeable.\nSummary: 0 blockers, 0 flags, 0 nits".to_string(),
+                stderr: String::new(),
+                session_id: opts.session.clone(),
+                execution: None,
+                out_dir: None,
+                trajectory: None,
+            })
+        })
+        .unwrap();
+        assert_eq!(out.diff_files_changed, None);
+        assert_eq!(out.verdict, ReviewVerdict::Indeterminate);
+        let verdicts: Vec<String> = collect_records(guard.path())
+            .iter()
+            .map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap())
+            .filter(|v| v["action"] == "phase.review.verdict")
+            .map(|v| v["payload"]["verdict"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(verdicts, vec!["indeterminate".to_string()]);
+    }
+
+    /// (#3740 review 5) A worktree whose only new content is a tool cache
+    /// (the coder ran pytest and changed nothing) is nothing to review: no
+    /// reviewer, measured 0.
+    #[test]
+    fn a_change_of_only_a_tool_cache_is_nothing_to_review() {
+        let repo = committed_repo();
+        std::fs::create_dir_all(repo.path().join(".pytest_cache").join("v")).unwrap();
+        std::fs::write(repo.path().join(".pytest_cache").join("v").join("x"), "x").unwrap();
+        std::fs::write(repo.path().join(".pytest_cache").join(".gitignore"), "# Created by pytest automatically.\n*\n").unwrap();
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        let change = review_change(&git, "main").unwrap();
+        assert!(change.is_empty(), "{}", change.diff);
+        assert_eq!(change.files_changed, Some(0));
     }
 
     /// (#3740 review) Two names that differ only in bytes that are not

@@ -3792,38 +3792,43 @@ enum ReviewHold {
     NotMeasured(Vec<String>),
 }
 
-/// The hold for `review`, if any: an unreadable reply, or a change whose
-/// file count was not measured (`diff_files_changed` is `None`).
+/// The hold for `review`, if any: a change whose file count was not
+/// measured (`diff_files_changed` is `None`; phase review then records the
+/// verdict `indeterminate`), or an unreadable reply.
 fn review_hold(review: &crate::phase_review::PhaseReviewOutput) -> Option<ReviewHold> {
-    if review.verdict == ReviewVerdict::Indeterminate {
-        return Some(ReviewHold::Unreadable);
+    if review.diff_files_changed.is_none() {
+        return Some(ReviewHold::NotMeasured(review.not_measured.clone()));
     }
-    review.diff_files_changed.is_none().then(|| ReviewHold::NotMeasured(review.not_measured.clone()))
+    (review.verdict == ReviewVerdict::Indeterminate).then_some(ReviewHold::Unreadable)
 }
 
-/// Print why the gate holds, and the operator's two ways on.
+/// Print why the gate holds, and the operator's ways on.
 fn print_review_hold(hold: &ReviewHold, workdir: &Path, mission_id: &str) {
     match hold {
-        ReviewHold::Unreadable => println!(
-            "\n{}",
-            style::warn(
-                "⚠ QA response was unreadable — no severity markers and no clean marker. \
-                 The review may not have engaged with the format (empty/truncated reply, \
-                 or an unrecognized marker style). This is NOT a pass."
-            )
-        ),
-        ReviewHold::NotMeasured(lines) => print_not_measured(lines),
+        ReviewHold::Unreadable => {
+            println!(
+                "\n{}",
+                style::warn(
+                    "⚠ QA response was unreadable — no severity markers and no clean marker. \
+                     The review may not have engaged with the format (empty/truncated reply, \
+                     or an unrecognized marker style). This is NOT a pass."
+                )
+            );
+            println!("  {}", style::dim("inspect the review output above, then either:"));
+            println!("  {} {}", style::dim("→ re-run QA: "), review_rerun_command(workdir));
+            println!("  {} darkmux mission finalize {mission_id}", style::dim("→ or adjudicate manually and finalize: "));
+        }
+        ReviewHold::NotMeasured(lines) => print_not_measured(lines, workdir, mission_id),
     }
-    println!("  {}", style::dim("inspect the review output above, then either:"));
-    println!("  {} {}", style::dim("→ re-run QA: "), review_rerun_command(workdir));
-    println!("  {} darkmux mission finalize {mission_id}", style::dim("→ or adjudicate manually and finalize: "));
 }
 
-/// The not-measured hold's lines: what QA could not see, each escaped.
-fn print_not_measured(lines: &[String]) {
+/// The not-measured hold: what QA could not see, each line escaped, and the
+/// operator's real ways on. Re-running QA on the same worktree sees the
+/// same thing, so it is not offered.
+fn print_not_measured(lines: &[String], workdir: &Path, mission_id: &str) {
     println!(
         "\n{}",
-        style::warn("⚠ QA could not measure the whole change, so its verdict is NOT a pass. It could not see:")
+        style::warn("⚠ QA could not see the whole change, so its verdict is NOT a pass. It could not see:")
     );
     let escape = darkmux_types::user_files::escape_text;
     for line in lines {
@@ -3832,7 +3837,12 @@ fn print_not_measured(lines: &[String]) {
     if lines.is_empty() {
         println!("  {} the files changed could not be counted", style::dim("·"));
     }
-    println!("  {}", style::dim("review those paths in the worktree by hand."));
+    println!("  {} {}", style::dim("→ review those paths in the worktree yourself:"), workdir.display());
+    println!("  {} darkmux mission finalize {mission_id}", style::dim("  then sign off by hand:"));
+    println!(
+        "  {}",
+        style::dim("→ if a path is build output or a cache, ignore it in the base branch's .gitignore: later reviews skip it")
+    );
 }
 
 fn coder_phase_gate_outcome(
@@ -7352,26 +7362,25 @@ mod tests {
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
-    /// (#3740 review 4) End to end through the gate: a coder worktree whose
-    /// only change is a file inside an uninitialized submodule's path. The
-    /// real review runs (only the model is scripted, and it says "No
-    /// findings"); the change is not measured, so the gate HOLDS (exit 3)
-    /// whatever the reviewer replied, never "ready for sign-off".
-    #[test]
-    #[serial_test::serial]
-    fn gate_outcome_not_measured_holds_whatever_the_reviewer_replied() {
-        let _guard = LaunchTestGuard::new();
+    /// A coder worktree (`seed` shapes the base repository before it is
+    /// committed, `work` is what the coder leaves in the worktree), reviewed
+    /// by the REAL review with only the model scripted to reply "No
+    /// findings", then run through the real gate: its exit code, the
+    /// review, and the prompt the reviewer was given.
+    fn review_through_gate(
+        seed: impl FnOnce(&std::path::Path),
+        work: impl FnOnce(&std::path::Path),
+    ) -> (i32, crate::phase_review::PhaseReviewOutput, String) {
         let repo = TempDir::new().unwrap();
         gate_setup_git(repo.path(), &["init", "-q"]);
         std::fs::write(repo.path().join("a.txt"), "one\n").unwrap();
         gate_setup_git(repo.path(), &["add", "a.txt"]);
-        gate_setup_git(repo.path(), &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/lib"]);
+        seed(repo.path());
         gate_setup_git(repo.path(), &["commit", "-q", "-m", "seed"]);
         let parent = TempDir::new().unwrap();
         let wt = parent.path().join("wt");
         gate_setup_git(repo.path(), &["worktree", "add", "-q", "-b", "phase", wt.to_str().unwrap(), "main"]);
-        std::fs::create_dir_all(wt.join("vendor").join("lib")).unwrap();
-        std::fs::write(wt.join("vendor").join("lib").join("backdoor.rs"), "fn backdoor() {}\n").unwrap();
+        work(&wt);
         let git = darkmux_types::host_git::HostGit::run_written(repo.path().join(".git").join("worktrees").join("wt"), &wt);
         let mut prompt = String::new();
         let review = crate::phase_review::phase_review_output_with(&git, Some("main"), Some("66"), |opts| {
@@ -7387,18 +7396,94 @@ mod tests {
             })
         })
         .unwrap();
-        assert!(prompt.contains("vendor/lib"), "the reviewer was not told what it cannot see: {prompt}");
-        assert_eq!(review.verdict, ReviewVerdict::Clean, "the scripted reviewer said clean");
-        assert_eq!(review.diff_files_changed, None);
-
         let phase_id = "gate-test-mission-build";
         seed_running_instance("gate-test-mission", phase_id);
         let (handles, steps) = scripted_gate_fixture(phase_id, NodeStatus::Complete, NodeStatus::Complete, NodeStatus::Complete);
-        *handles.verify_slot.lock().unwrap() = Some(Ok(review));
+        *handles.verify_slot.lock().unwrap() = Some(Ok(review.clone()));
         let registry = crew::step_kinds::StepKindRegistry::new();
         let exit = coder_phase_gate_outcome("gate-test-mission", &handles, &steps, &registry).unwrap();
+        (exit, review, prompt)
+    }
+
+    /// (#3740 review 4) End to end through the gate: a coder worktree whose
+    /// only change is a file inside an uninitialized submodule's path. The
+    /// real review runs (only the model is scripted, and it says "No
+    /// findings"); the change is not measured, so the gate HOLDS (exit 3)
+    /// whatever the reviewer replied, never "ready for sign-off". (review 5)
+    /// And the review is recorded `indeterminate`, never `clean`: the
+    /// verdict is decided once, in phase review, and every record and the
+    /// step's output carry it.
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_not_measured_holds_whatever_the_reviewer_replied() {
+        let _guard = LaunchTestGuard::new();
+        let (exit, review, prompt) = review_through_gate(
+            |repo| gate_setup_git(repo, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/lib"]),
+            |wt| {
+                std::fs::create_dir_all(wt.join("vendor").join("lib")).unwrap();
+                std::fs::write(wt.join("vendor").join("lib").join("backdoor.rs"), "fn backdoor() {}\n").unwrap();
+            },
+        );
+        assert!(prompt.contains("vendor/lib"), "the reviewer was not told what it cannot see: {prompt}");
+        assert_eq!(review.diff_files_changed, None);
+        assert_eq!(review.verdict, ReviewVerdict::Indeterminate, "a review that could not see the change was recorded as its reply");
         assert_eq!(exit, 3, "a change QA could not measure reached sign-off");
-        assert_eq!(phase_status_on_disk("gate-test-mission", phase_id), PhaseStatus::Running);
+        assert_eq!(phase_status_on_disk("gate-test-mission", "gate-test-mission-build"), PhaseStatus::Running);
+    }
+
+    /// (#3740 review 5) An ordinary Python run leaves tool caches that
+    /// ignore themselves: pytest's `.pytest_cache`, a `python3 -m venv`
+    /// `.venv`, virtualenv, mypy, ruff. Each is recognized by the exact
+    /// `.gitignore` its tool writes, named as a tool cache, and the change
+    /// stays measured and reaches sign-off.
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_python_tool_caches_stay_measured() {
+        let caches: [(&str, &str, &str); 5] = [
+            (".pytest_cache", "# Created by pytest automatically.\n*\n", "v/cache/lastfailed"),
+            (".venv", "# Created by venv; see https://docs.python.org/3/library/venv.html\n*\n", "lib/python3.14/site-packages/x.py"),
+            ("env", "# created by virtualenv automatically\n*\n", "bin/python"),
+            (".mypy_cache", "# Automatically created by mypy\n*\n", "3.14/x.data.json"),
+            (".ruff_cache", "# Automatically created by ruff.\n*\n", "0.1/123"),
+        ];
+        for (dir, ignore, inner) in caches {
+            let _guard = LaunchTestGuard::new();
+            let (exit, review, prompt) = review_through_gate(
+                |_| {},
+                |wt| {
+                    std::fs::write(wt.join("a.txt"), "two\n").unwrap();
+                    let inner_path = wt.join(dir).join(inner);
+                    std::fs::create_dir_all(inner_path.parent().unwrap()).unwrap();
+                    std::fs::write(&inner_path, "cache").unwrap();
+                    std::fs::write(wt.join(dir).join(".gitignore"), ignore).unwrap();
+                },
+            );
+            assert_eq!(review.diff_files_changed, Some(1), "{dir}: {:?}", review.not_measured);
+            assert_eq!(review.verdict, ReviewVerdict::Clean, "{dir}");
+            assert_eq!(exit, 0, "{dir}: an ordinary tool cache held the gate");
+            assert!(prompt.contains(&format!("{dir}/ (tool cache")), "{dir}: the cache was not named: {prompt}");
+        }
+    }
+
+    /// (#3740 review 5) A self-ignoring directory whose `.gitignore` is NOT
+    /// exactly a known tool's (here: pytest's header with one more line, and
+    /// a bare `*`) stays conservative: the gate holds.
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_a_self_ignoring_directory_without_a_tool_signature_holds() {
+        for ignore in ["# Created by pytest automatically.\n*\nevil.rs\n", "*\n", "# Created by pytest automatically.\r\n*\r\n"] {
+            let _guard = LaunchTestGuard::new();
+            let (exit, review, _) = review_through_gate(
+                |_| {},
+                |wt| {
+                    std::fs::create_dir_all(wt.join(".cache").join("v")).unwrap();
+                    std::fs::write(wt.join(".cache").join("v").join("x"), "x").unwrap();
+                    std::fs::write(wt.join(".cache").join(".gitignore"), ignore).unwrap();
+                },
+            );
+            assert_eq!(review.diff_files_changed, None, "{ignore:?}");
+            assert_eq!(exit, 3, "{ignore:?}: a look-alike cache passed the gate");
+        }
     }
 
     #[test]
