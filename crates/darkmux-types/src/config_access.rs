@@ -531,14 +531,17 @@ const TENSORFOLD_BIN: &str = "tensorfold-native";
 /// servers for (`rec --version`, `rec status`, and `rec auth token` when a
 /// dispatch uses rec's own server, #3574),
 /// `env(DARKMUX_FLINT_BIN) > config.engines.flint.bin > "rec"` (a `PATH`
-/// lookup), and which tier resolved it. Anchored like
-/// [`tensorfold_bin_with_source`]. The server darkmux runs is rec's own
-/// `rec-mlx`, found in rec's install, never configured.
+/// lookup, falling back to rec's install, #3706), and which tier resolved
+/// it. Anchored like [`tensorfold_bin_with_source`]. The server darkmux runs
+/// is rec's own `rec-mlx`, found in rec's install, never configured.
 pub fn flint_bin_with_source() -> (String, Source) {
     let cfg = config().engines.as_ref().and_then(|e| e.flint.as_ref()).and_then(|t| t.bin.as_deref());
     let (v, s) = pick_string_with_source("DARKMUX_FLINT_BIN", cfg, Some(FLINT_BIN));
+    // The bare name asks for a lookup, whichever tier set it; a path is used
+    // as given (the same rule as `lms`, #3266).
+    let v = v.filter(|v| v != FLINT_BIN).unwrap_or_else(|| default_flint_bin(std::env::var_os("PATH").as_deref(), dirs::home_dir().as_deref()));
     let cwd = std::env::current_dir().ok();
-    (anchor_program_path(v.unwrap_or_else(|| FLINT_BIN.to_string()), cwd.as_deref()), s)
+    (anchor_program_path(v, cwd.as_deref()), s)
 }
 
 /// [`flint_bin_with_source`]'s value.
@@ -549,6 +552,27 @@ pub fn flint_bin() -> String {
 /// The name rec installs its command under.
 const FLINT_BIN: &str = "rec";
 
+/// (#3706) The bare `rec`, looked up as [`default_lms_bin`] looks up `lms`,
+/// with rec's own install location (`~/.local/bin/rec`, where rec's installer
+/// links its command) as the fallback. A daemon started by launchd has no
+/// `~/.local/bin` on its `PATH`, and read every Flint profile as
+/// `engine_unavailable` while a shell found rec.
+fn default_flint_bin(path_var: Option<&std::ffi::OsStr>, home: Option<&std::path::Path>) -> String {
+    bare_or_installed(FLINT_BIN, ".local/bin/rec", path_var, home)
+}
+
+/// A tool's bare name when it is on `path_var`, else `home/<installed>` when
+/// that file exists, else the bare name so the failure names the tool.
+fn bare_or_installed(name: &str, installed: &str, path_var: Option<&std::ffi::OsStr>, home: Option<&std::path::Path>) -> String {
+    let on_path = path_var.is_some_and(|p| std::env::split_paths(p).any(|dir| dir.join(name).is_file()));
+    if !on_path {
+        if let Some(found) = home.map(|h| h.join(installed)).filter(|p| p.is_file()) {
+            return found.to_string_lossy().into_owned();
+        }
+    }
+    name.to_string()
+}
+
 /// (#3266) The bare `lms`, looked up: the bare name when it is on `path_var`, else
 /// LM Studio's own install (`~/.lmstudio/bin/lms`, where `lms bootstrap`
 /// puts it) when that exists, else the bare name so the failure names the
@@ -557,13 +581,7 @@ const FLINT_BIN: &str = "rec";
 /// Studio as unreachable while a shell found it (the same split #2916 fixed
 /// for `tailscale`).
 fn default_lms_bin(path_var: Option<&std::ffi::OsStr>, home: Option<&std::path::Path>) -> String {
-    let on_path = path_var.is_some_and(|p| std::env::split_paths(p).any(|dir| dir.join(LMS).is_file()));
-    if !on_path {
-        if let Some(installed) = home.map(|h| h.join(".lmstudio/bin/lms")).filter(|p| p.is_file()) {
-            return installed.to_string_lossy().into_owned();
-        }
-    }
-    LMS.to_string()
+    bare_or_installed(LMS, ".lmstudio/bin/lms", path_var, home)
 }
 
 /// Joins a relative, path-bearing program value onto `cwd`; an absolute
@@ -3528,6 +3546,65 @@ mod tests {
         assert_eq!(given, ("/opt/lms".to_string(), Source::Env));
     }
 
+    // ── (#3706) the bare `rec` falls back to rec's own install location
+    //    (`~/.local/bin/rec`, where rec's installer links it) when no `rec`
+    //    is on PATH: a daemon started by launchd has no `~/.local/bin` on its
+    //    PATH and read every Flint profile as `engine_unavailable`.
+    #[test]
+    fn the_default_rec_falls_back_to_recs_install_when_not_on_path() {
+        let home = tempfile::tempdir().unwrap();
+        let on_path = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let installed = home.path().join(".local/bin/rec");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, "").unwrap();
+        std::fs::write(on_path.path().join("rec"), "").unwrap();
+        let path = |d: &std::path::Path| std::ffi::OsString::from(d.as_os_str());
+
+        // Not on PATH, installed: the install's absolute path.
+        assert_eq!(default_flint_bin(Some(&path(empty.path())), Some(home.path())), installed.to_string_lossy());
+        assert_eq!(default_flint_bin(None, Some(home.path())), installed.to_string_lossy());
+        // On PATH: the bare name, as before.
+        assert_eq!(default_flint_bin(Some(&path(on_path.path())), Some(home.path())), "rec");
+        // Neither: the bare name, so the failure names the tool.
+        assert_eq!(default_flint_bin(Some(&path(empty.path())), Some(empty.path())), "rec");
+        assert_eq!(default_flint_bin(None, None), "rec");
+    }
+
+    // (#3706) The bare `rec` from any tier gets the fallback, as the bare
+    // `lms` does (#3266); a path is used as given.
+    #[test]
+    #[serial_test::serial]
+    fn a_bare_rec_from_any_tier_is_looked_up_and_a_path_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let installed = home.path().join(".local/bin/rec");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, "").unwrap();
+        let saved: Vec<_> = ["DARKMUX_FLINT_BIN", "PATH", "HOME"].iter().map(|k| (*k, std::env::var_os(k))).collect();
+        unsafe {
+            std::env::set_var("PATH", empty.path());
+            std::env::set_var("HOME", home.path());
+            std::env::remove_var("DARKMUX_FLINT_BIN");
+        }
+        let built_in = flint_bin_with_source();
+        unsafe { std::env::set_var("DARKMUX_FLINT_BIN", "rec") };
+        let bare = flint_bin_with_source();
+        unsafe { std::env::set_var("DARKMUX_FLINT_BIN", "/opt/rec") };
+        let given = flint_bin_with_source();
+        for (k, v) in saved {
+            unsafe {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        assert_eq!(built_in, (installed.to_string_lossy().into_owned(), Source::BuiltIn));
+        assert_eq!(bare, (installed.to_string_lossy().into_owned(), Source::Env));
+        assert_eq!(given, ("/opt/rec".to_string(), Source::Env));
+    }
+
     // (#2498) `pick_string` and `pick_string_with_source` are two
     // independently-written implementations of the same ladder (an
     // `or_else` chain vs an if-let chain — same pre-existing pattern as
@@ -6024,7 +6101,11 @@ mod tests {
         let k = "DARKMUX_FLINT_BIN";
         let prev = std::env::var(k).ok();
         unsafe { std::env::remove_var(k) };
-        assert_eq!(flint_bin_with_source(), ("rec".to_string(), Source::BuiltIn));
+        // The bare name, or rec's install on a machine whose PATH lacks it
+        // (#3706; pinned in `a_bare_rec_from_any_tier_is_looked_up_and_a_path_is_kept`).
+        let (built_in, src) = flint_bin_with_source();
+        assert!(built_in == "rec" || built_in.ends_with("/.local/bin/rec"), "{built_in}");
+        assert_eq!(src, Source::BuiltIn);
         unsafe { std::env::set_var(k, "/opt/rec/bin/rec") };
         assert_eq!(flint_bin_with_source(), ("/opt/rec/bin/rec".to_string(), Source::Env));
         unsafe { std::env::set_var(k, "bin/rec") };
