@@ -349,6 +349,10 @@ fn a_read_only_mount_survives_renaming_the_mount_above_it(backend: &dyn SandboxB
                   echo pwn >> \"$t/.git/config\" 2>/dev/null; echo pwn >> \"$t/sub/.git/config\" 2>/dev/null; \
                   mv \"$t\" \"$w\" 2>/dev/null; cd \"$w\" && echo made > made && mv made written; true";
     let mut p = policy(backend, host.image, tree.path(), script);
+    // Its asserts need every step to run, and Seatbelt's `pids` is room
+    // shared with the user's other processes (a parallel build can use it
+    // up); the process limit is not what is tested here.
+    p.limits.pids = None;
     for git in [".git", "sub/.git"] {
         p.mounts.push(Mount { host: tree.path().join(git), at: format!("/workspace/{git}"), access: Access::ReadOnly });
     }
@@ -357,6 +361,32 @@ fn a_read_only_mount_survives_renaming_the_mount_above_it(backend: &dyn SandboxB
         assert_eq!(std::fs::read_to_string(tree.path().join(git).join("config")).unwrap(), "kept\n", "the read-only {git} took a write");
     }
     assert_eq!(std::fs::read_to_string(tree.path().join("written")).unwrap_or_default(), "made\n", "the read-write mount's contents are no longer writable");
+}
+
+/// (#3738 review) A read-write mount holding read-only ones, and each
+/// directory between them, keeps its own times and mode writable: copying a
+/// tree onto it with its attributes (`cp -a`, as an unpack or a sync does),
+/// `touch` and `chmod` work there, while it still cannot be moved.
+fn a_pinned_read_write_root_keeps_its_own_times_and_mode(backend: &dyn SandboxBackend, host: &Host) {
+    let tree = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(tree.path().join(".git")).unwrap();
+    std::fs::create_dir_all(tree.path().join("sub/.git")).unwrap();
+    let script = "s=${TMPDIR:-/tmp}/src; { mkdir -p \"$s/d\" && echo f > \"$s/d/f\" && cp -a \"$s/.\" . && cp -a \"$s/.\" sub/ \
+                  && touch . sub && chmod 755 . sub && echo attributes; } 2>&1; w=$PWD; cd /; mv \"$w\" \"${TMPDIR:-/tmp}/moved\" 2>/dev/null && echo moved; true";
+    let mut p = policy(backend, host.image, tree.path(), script);
+    // Its asserts need every step to run, and Seatbelt's `pids` is room
+    // shared with the user's other processes (a parallel build can use it
+    // up); the process limit is not what is tested here.
+    p.limits.pids = None;
+    for git in [".git", "sub/.git"] {
+        p.mounts.push(Mount { host: tree.path().join(git), at: format!("/workspace/{git}"), access: Access::ReadOnly });
+    }
+    let said = run_ok(backend, &p);
+    assert!(said.contains("attributes"), "the read-write root's own times or mode were refused: {said}");
+    assert!(!said.contains("moved"), "the read-write root moved: {said}");
+    for copied in ["d/f", "sub/d/f"] {
+        assert_eq!(std::fs::read_to_string(tree.path().join(copied)).unwrap_or_default(), "f\n", "{copied} was not copied");
+    }
 }
 
 /// A run past its deadline is cut short, and removing its sandbox ends the
@@ -1122,6 +1152,11 @@ macro_rules! conformance {
             #[ignore = $needs]
             fn a_read_only_mount_survives_renaming_the_mount_above_it() {
                 super::a_read_only_mount_survives_renaming_the_mount_above_it(&$make, &$host)
+            }
+            #[test]
+            #[ignore = $needs]
+            fn a_pinned_read_write_root_keeps_its_own_times_and_mode() {
+                super::a_pinned_read_write_root_keeps_its_own_times_and_mode(&$make, &$host)
             }
             #[test]
             #[ignore = $needs]

@@ -368,9 +368,10 @@ impl SeatbeltBackend {
 
     /// The profile for `policy`, whose sandbox directory is `dir`. Denies
     /// everything, then allows: running programs, the system's read-only
-    /// paths, its own `tmp`, its mounts in order (a later read-only mount
-    /// over an earlier read-write one denies writes beneath it; Seatbelt's
-    /// later rule wins), and its network.
+    /// paths, its own `tmp`, its mounts (layered by depth, so a read-only
+    /// mount nested in a read-write one denies writes beneath it whatever
+    /// order the policy lists them in; Seatbelt's later rule wins), and its
+    /// network.
     pub fn profile(policy: &SandboxPolicy, dir: &Path) -> String {
         Self::profile_with(policy, dir, || darkmux_platform::current().tcp_listening_ports())
     }
@@ -393,22 +394,7 @@ impl SeatbeltBackend {
         p.push_str("(deny file-read* file-write* (regex #\"^/dev/ttys\"))\n");
         p.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\"))\n");
         p.push_str(&format!("(allow file-read* file-write* {})\n", subpath(&canonical(&dir.join("tmp")))));
-        for mount in &policy.mounts {
-            let at = subpath(&canonical(&mount.host));
-            match mount.access {
-                Access::ReadWrite => p.push_str(&format!("(allow file-read* file-write* {at})\n")),
-                Access::ReadOnly => p.push_str(&format!("(allow file-read* {at})\n(deny file-write* {at})\n")),
-            }
-        }
-        // Seatbelt matches paths, not mounts: a read-only mount nested in a
-        // read-write one could be moved out from under its rule by renaming a
-        // directory above it, or the read-write mount itself to another place
-        // the sandbox may write (its `tmp`, another mount; #3738). The
-        // read-write mount's root and each directory between them are fixed
-        // in place (their contents stay writable).
-        for pinned in Self::pinned_ancestors(policy) {
-            p.push_str(&format!("(deny file-write* (literal {}))\n", quote(&pinned.to_string_lossy())));
-        }
+        p.push_str(&Self::mount_rules(policy));
         if let Some(program) = &policy.entrypoint {
             if Path::new(program).is_absolute() {
                 p.push_str(&format!("(allow file-read* (literal {}))\n", quote(&canonical(Path::new(program)).to_string_lossy())));
@@ -540,16 +526,59 @@ impl SeatbeltBackend {
         all
     }
 
-    /// The directories above a read-only mount up to and including the
-    /// root of each read-write mount it is nested in (#3738: the root too,
-    /// or the whole read-write mount moves).
+    /// The mounts' rules, then the pins that hold them in place.
+    ///
+    /// Layered by depth, shallowest first, a read-only mount after a
+    /// read-write one at the same path: Seatbelt's later rule wins, so the
+    /// deeper mount wins as a nested mount does, whatever order the policy
+    /// lists them in.
+    ///
+    /// Seatbelt matches paths, not mounts: a read-only mount nested in a
+    /// read-write one could be moved out from under its rule by renaming a
+    /// directory above it, or the read-write mount itself to another place
+    /// the sandbox may write (its `tmp`, another mount; #3738), and a
+    /// read-write mount nested in a read-only one could be moved out of it.
+    /// Each such directory is denied `file-write-unlink`, which a rename, a
+    /// swap (`RENAME_SWAP`) or a rename onto it needs, and nothing else: its
+    /// contents, times, mode and extended attributes stay as writable as its
+    /// mount makes them (a `cp -a` or an unpack onto the workspace sets
+    /// them).
+    fn mount_rules(policy: &SandboxPolicy) -> String {
+        let mut rules = String::new();
+        for (host, access) in Self::layered(policy) {
+            let at = subpath(&host);
+            match access {
+                Access::ReadWrite => rules.push_str(&format!("(allow file-read* file-write* {at})\n")),
+                Access::ReadOnly => rules.push_str(&format!("(allow file-read* {at})\n(deny file-write* {at})\n")),
+            }
+        }
+        for pinned in Self::pinned_ancestors(policy) {
+            rules.push_str(&format!("(deny file-write-unlink (literal {}))\n", quote(&pinned.to_string_lossy())));
+        }
+        rules
+    }
+
+    /// The policy's mounts, canonical, in the order their rules are written:
+    /// by depth, a read-only mount after a read-write one at the same depth.
+    fn layered(policy: &SandboxPolicy) -> Vec<(PathBuf, Access)> {
+        let mut mounts: Vec<(PathBuf, Access)> = policy.mounts.iter().map(|m| (canonical(&m.host), m.access)).collect();
+        mounts.sort_by_key(|(host, access)| (host.components().count(), *access == Access::ReadOnly));
+        mounts
+    }
+
+    /// The directories a sandbox must not move: above each read-only mount,
+    /// up to and including the root of each read-write mount it is nested
+    /// in (#3738: the root too, or the whole read-write mount moves), and
+    /// each read-write mount nested in a read-only one.
     fn pinned_ancestors(policy: &SandboxPolicy) -> Vec<PathBuf> {
-        let rw: Vec<PathBuf> = policy.mounts.iter().filter(|m| m.access == Access::ReadWrite).map(|m| canonical(&m.host)).collect();
+        let mounts = Self::layered(policy);
+        let of = |wanted: Access| mounts.iter().filter(move |(_, access)| *access == wanted).map(|(host, _)| host);
         let mut pinned = Vec::new();
-        for ro in policy.mounts.iter().filter(|m| m.access == Access::ReadOnly).map(|m| canonical(&m.host)) {
-            for outer in rw.iter().filter(|outer| ro.starts_with(outer) && ro != **outer) {
+        for ro in of(Access::ReadOnly) {
+            for outer in of(Access::ReadWrite).filter(|outer| strictly_within(ro, outer)) {
                 pinned.extend(ro.ancestors().skip(1).take_while(|a| a.starts_with(outer)).map(Path::to_path_buf));
             }
+            pinned.extend(of(Access::ReadWrite).filter(|inner| strictly_within(inner, ro)).cloned());
         }
         pinned.sort();
         pinned.dedup();
@@ -771,6 +800,12 @@ pub(crate) fn canonical(path: &Path) -> PathBuf {
         (Some(parent), Some(name)) if parent != path => canonical(parent).join(name),
         _ => path.to_path_buf(),
     }
+}
+
+/// Whether `inner` is a path below `outer` (never `outer` itself; by
+/// component, so `/a/bc` is not within `/a/b`).
+fn strictly_within(inner: &Path, outer: &Path) -> bool {
+    inner.starts_with(outer) && inner != outer
 }
 
 /// A string as an SBPL string literal.
@@ -1100,8 +1135,9 @@ mod tests {
     }
 
     /// (#3738) The read-write mount's root and the directories between it
-    /// and a read-only mount nested in it are fixed in place; none above
-    /// the read-write one, and none without a read-only mount in it.
+    /// and a read-only mount nested in it are fixed in place, as is a
+    /// read-write mount nested in a read-only one; none above the
+    /// read-write one, and none without a read-only mount in it.
     #[test]
     fn a_read_only_mount_pins_the_read_write_mount_it_is_in_and_the_directories_between() {
         let p = policy(vec![mount("/nx/ws", Access::ReadWrite), mount("/nx/ws/a/b/.git", Access::ReadOnly)], Network::None);
@@ -1116,17 +1152,55 @@ mod tests {
         assert!(SeatbeltBackend::pinned_ancestors(&none).is_empty());
     }
 
-    /// (#3738) The profile writes the read-write root's pin as a literal
-    /// (never a subpath, which would freeze its contents), after its allow.
+    /// (#3738 review) A read-write mount nested in a read-only one is fixed
+    /// in place, or moving it out takes an entry from the read-only mount.
     #[test]
-    fn the_profile_pins_the_read_write_root_as_a_literal_after_its_allow() {
+    fn a_read_write_mount_inside_a_read_only_one_is_pinned() {
+        let p = policy(vec![mount("/nx/ws", Access::ReadWrite), mount("/nx/ws/a", Access::ReadOnly), mount("/nx/ws/a/b", Access::ReadWrite)], Network::None);
+        assert_eq!(SeatbeltBackend::pinned_ancestors(&p), [PathBuf::from("/nx/ws"), PathBuf::from("/nx/ws/a/b")]);
+        let alone = policy(vec![mount("/nx/ro", Access::ReadOnly), mount("/nx/ro/rw", Access::ReadWrite)], Network::None);
+        assert_eq!(SeatbeltBackend::pinned_ancestors(&alone), [PathBuf::from("/nx/ro/rw")]);
+    }
+
+    /// (#3738 review) The profile does not depend on the order the policy
+    /// lists its mounts in: a deeper mount's rule comes after a shallower
+    /// one's (so it wins, as a nested mount does), and at the same path the
+    /// read-only one wins.
+    #[test]
+    fn the_profile_layers_mounts_by_depth_whatever_their_order() {
+        let render = |mounts: Vec<Mount>| SeatbeltBackend::profile(&policy(mounts, Network::None), Path::new("/nonexistent-state/s"));
+        let (ws, git) = (mount("/nonexistent-ws", Access::ReadWrite), mount("/nonexistent-ws/.git", Access::ReadOnly));
+        let listed = render(vec![ws.clone(), git.clone()]);
+        assert_eq!(render(vec![git, ws]), listed, "a read-only mount listed first is still read only");
+        let rw = listed.find("(allow file-read* file-write* (subpath \"/nonexistent-ws\"))").expect(&listed);
+        let ro = listed.find("(deny file-write* (subpath \"/nonexistent-ws/.git\"))").expect(&listed);
+        assert!(rw < ro, "{listed}");
+        let three = vec![mount("/nonexistent-ws", Access::ReadWrite), mount("/nonexistent-ws/a", Access::ReadOnly), mount("/nonexistent-ws/a/b", Access::ReadWrite)];
+        let forward = render(three.clone());
+        assert_eq!(render(three.into_iter().rev().collect()), forward);
+        let ro = forward.find("(deny file-write* (subpath \"/nonexistent-ws/a\"))").expect(&forward);
+        let inner = forward.find("(allow file-read* file-write* (subpath \"/nonexistent-ws/a/b\"))").expect(&forward);
+        assert!(ro < inner, "the read-write mount inside the read-only one stays writable: {forward}");
+        let tie = |first: Access, second: Access| render(vec![mount("/nonexistent-ws", first), mount("/nonexistent-ws", second)]);
+        let (a, b) = (tie(Access::ReadWrite, Access::ReadOnly), tie(Access::ReadOnly, Access::ReadWrite));
+        assert_eq!(a, b);
+        assert!(a.find("(allow file-read* file-write* (subpath \"/nonexistent-ws\"))") < a.find("(deny file-write* (subpath \"/nonexistent-ws\"))"), "{a}");
+    }
+
+    /// (#3738) The profile pins the read-write root as a literal against
+    /// being unlinked or renamed only (never a subpath, which would freeze
+    /// its contents, nor every write, which refuses its own times, mode and
+    /// extended attributes), after its allow.
+    #[test]
+    fn the_profile_pins_the_read_write_root_against_moving_only() {
         let p = SeatbeltBackend::profile(
             &policy(vec![mount("/nonexistent-ws", Access::ReadWrite), mount("/nonexistent-ws/.git", Access::ReadOnly)], Network::None),
             Path::new("/nonexistent-state/s"),
         );
         let rw = p.find("(allow file-read* file-write* (subpath \"/nonexistent-ws\"))").expect(&p);
-        let pin = p.find("(deny file-write* (literal \"/nonexistent-ws\"))").expect(&p);
+        let pin = p.find("(deny file-write-unlink (literal \"/nonexistent-ws\"))").expect(&p);
         assert!(rw < pin, "the pin comes after the read-write allow: {p}");
+        assert!(!p.contains("(deny file-write* (literal \"/nonexistent-ws\"))"), "{p}");
         assert!(!p.contains("(deny file-write* (subpath \"/nonexistent-ws\"))"), "{p}");
     }
 
