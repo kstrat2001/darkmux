@@ -64,7 +64,9 @@ pub struct PhaseReviewOutput {
     pub base: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer_session_id: Option<String>,
-    pub diff_files_changed: usize,
+    /// Files the diff touches. `None` when git could not count them (#3703):
+    /// not measured, which is not the same as nothing changed.
+    pub diff_files_changed: Option<usize>,
     pub total_findings: usize,
     #[serde(rename = "by_severity")]
     pub by_severity: SeverityCounts,
@@ -248,10 +250,9 @@ pub fn parse_signoff(input: &str) -> SignoffParse {
 }
 
 /// Count files changed between `base` and the working tree via `git diff
-/// --name-only <base>`. Returns 0 on any error (treated as "no files
-/// changed" — the empty-diff path short-circuits before this is called
-/// in practice, so the 0 fallback is only hit if `git` itself is missing).
-fn count_files_changed(git: &HostGit, base: &str) -> usize {
+/// --name-only <base>`. `None` when git did not run or failed (#3703): the
+/// count was not measured, and an unmeasured count never reads as 0.
+fn count_files_changed(git: &HostGit, base: &str) -> Option<usize> {
     git.output(&["diff", "--name-only", base])
         .ok()
         .filter(|o| o.status.success())
@@ -261,7 +262,6 @@ fn count_files_changed(git: &HostGit, base: &str) -> usize {
                 .filter(|l| !l.is_empty())
                 .count()
         })
-        .unwrap_or(0)
 }
 
 /// The review's verdict terminal: `phase.review.verdict`, the verdict itself
@@ -485,7 +485,7 @@ pub(crate) fn phase_review_output_at(
             branch: branch.clone(),
             base: base_ref.to_string(),
             reviewer_session_id: Some(session_id.wire()),
-            diff_files_changed: 0,
+            diff_files_changed: Some(0),
             total_findings: 0,
             by_severity: SeverityCounts {
                 block: 0,
@@ -608,6 +608,41 @@ mod tests {
             dispatch_failed_warning(&anyhow::anyhow!("café 日本語")),
             "warning: dispatch failed (café 日本語); emitting empty review"
         );
+    }
+
+    /// A throwaway repository with one commit on `main` holding `a.txt`.
+    /// The setup git runs without the operator's global or system config.
+    fn committed_repo() -> tempfile::TempDir {
+        let repo = tempfile::TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(repo.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.path().join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "seed"]);
+        repo
+    }
+
+    /// (#3703) When git cannot answer (here: a base it does not know), the
+    /// count is not measured, never 0. A clean tree is a measured 0, and an
+    /// edited file a measured 1.
+    #[test]
+    fn a_failed_git_call_counts_files_changed_as_not_measured() {
+        let repo = committed_repo();
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        assert_eq!(count_files_changed(&git, "no-such-base"), None, "an unknown base read as a count");
+        assert_eq!(count_files_changed(&git, "main"), Some(0), "a clean tree is a measured 0");
+        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+        assert_eq!(count_files_changed(&git, "main"), Some(1));
     }
 
     // ── phase review tests ─────────────────────────────────────────────
@@ -811,7 +846,7 @@ mod tests {
         f.plant(darkmux_types::host_git::fixture::TreeChange::TouchOnly);
         let git = HostGit::run_written(&f.admin, &f.wt);
         let out = crate::phase_review::phase_review_output_at(&git, Some("main"), Some("66")).unwrap();
-        assert_eq!(out.diff_files_changed, 0);
+        assert_eq!(out.diff_files_changed, Some(0));
         assert_eq!(out.branch, "phase", "the branch came from the planted HEAD");
         assert!(!f.fsmonitor_ran(), "the planted fsmonitor ran on the host");
         assert!(!f.clean_ran(), "the planted clean filter ran on the host");

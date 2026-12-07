@@ -7157,7 +7157,7 @@ mod tests {
             branch: "gate-test-branch".to_string(),
             base: "main".to_string(),
             reviewer_session_id: None,
-            diff_files_changed: 1,
+            diff_files_changed: Some(1),
             total_findings: block + flag,
             by_severity: crate::phase_review::SeverityCounts { block, flag, nit: 0 },
             findings: Vec::new(),

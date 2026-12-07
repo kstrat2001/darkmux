@@ -2723,6 +2723,15 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(plain.ends_with(" café 🇺🇸"), "{plain:?}");
     }
 
+    /// (#3703) The QA summary says a file count git could not take is not
+    /// measured, and never prints it as 0; a measured 0 still reads as 0.
+    #[test]
+    fn the_qa_summary_says_an_unmeasured_file_count_is_not_measured() {
+        assert_eq!(files_changed_text(None), "files changed: not measured");
+        assert_eq!(files_changed_text(Some(0)), "0 files changed");
+        assert_eq!(files_changed_text(Some(3)), "3 files changed");
+    }
+
     /// Puts the colorize override back on drop, even when an assertion fails.
     struct RestoreColor;
     impl Drop for RestoreColor {
