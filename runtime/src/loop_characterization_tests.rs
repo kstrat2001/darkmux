@@ -1020,3 +1020,75 @@ fn the_resume_catch_up_tells_the_structured_compactor_the_answer_cap() {
         "before any call this process has made, the catch-up reports the answer ceiling"
     );
 }
+
+/// (#3745) A structured compactor reply that parses but says nothing must not
+/// replace the middle of the thread. `body` is the compactor's reply to both
+/// the first attempt and the one retry; the run then ends on "done".
+fn assert_an_empty_structured_reply_is_skipped(name: &'static str, body: &str) {
+    let mut s = Scenario::new(
+        name,
+        vec![
+            reply(None, Some(read_x()), "tool_calls", 6_000, 50),
+            reply(Some(body), None, "stop", 500, 30),
+            reply(Some(body), None, "stop", 500, 30),
+            reply(Some("done"), None, "stop", 300, 5),
+        ],
+    );
+    s.initial = heavy_thread();
+    s.cfg = structured_cfg();
+    s.tools = vec![Tool::Read];
+    let ran = run_scenario(s);
+    let events: Vec<serde_json::Value> = render_events(ran.out_dir.path())
+        .iter()
+        .map(|e| serde_json::from_str(e).unwrap())
+        .collect();
+    let of_type = |t: &str| events.iter().filter(|e| e["type"] == t).count();
+    assert_eq!(
+        of_type("compaction"),
+        0,
+        "{name}: a reply with no summary content must not be recorded as an installed compaction"
+    );
+    assert_eq!(of_type("compaction.skipped"), 1, "{name}: it is recorded as a skipped compaction");
+    assert_eq!(of_type("compaction.call"), 2, "{name}: one attempt plus the one retry");
+    let skipped = events.iter().find(|e| e["type"] == "compaction.skipped").unwrap();
+    assert!(
+        skipped["reason"].as_str().unwrap().contains("no summary content"),
+        "{name}: the skip names why: {skipped}"
+    );
+    let outcome = ran.result.expect("a skipped compaction is not fatal");
+    assert_eq!(outcome.terminal_reason, TerminalReason::Stop);
+    assert_eq!(outcome.messages.last().and_then(|m| m.content.as_deref()), Some("done"));
+    assert!(
+        outcome.messages.iter().any(|m| m.content.as_deref() == Some(&"y".repeat(40_000))),
+        "{name}: the middle of the thread is kept"
+    );
+    assert!(
+        !outcome
+            .messages
+            .iter()
+            .any(|m| m.content.as_deref().is_some_and(|c| c.contains("Working memory state"))),
+        "{name}: no summary is spliced in"
+    );
+    assert!(
+        render_checkpoint(ran.out_dir.path()).contains("compactions=0"),
+        "{name}: the skipped attempt does not count as a compaction"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn an_empty_structured_reply_is_skipped_not_installed() {
+    assert_an_empty_structured_reply_is_skipped("structured_empty_object", "{}");
+}
+
+#[test]
+#[serial_test::serial]
+fn a_wrong_shape_structured_reply_is_skipped_not_installed() {
+    assert_an_empty_structured_reply_is_skipped("structured_wrong_shape", r#"{"summary": "ok"}"#);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_structured_reply_cut_after_its_first_key_is_skipped_not_installed() {
+    assert_an_empty_structured_reply_is_skipped("structured_cut_at_first_key", r#"{"objective":""#);
+}

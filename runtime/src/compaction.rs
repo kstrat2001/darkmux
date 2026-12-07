@@ -1149,10 +1149,10 @@ pub fn structured_compact(
         parsed.compaction_metadata.schema_version, parsed.compaction_metadata.generation
     );
 
-    // Apply per-slot caps. Defaults from #354 v0.1 table; T2-C will
-    // plumb operator-overrides via profile config.
+    // Per-slot caps (#354 v0.1 table) are already applied: `call_and_parse`
+    // caps before its content check (#3745). T2-C will plumb
+    // operator-overrides via profile config.
     let mut capped = parsed;
-    apply_slot_caps(&mut capped, &default_slot_caps_v0_1());
 
     // (#439) Inject the budget snapshot into compaction_metadata so
     // the markdown render surfaces it to the model.
@@ -1457,7 +1457,10 @@ pub fn structured_compactor_system_prompt_with_custom(custom_instructions: Optio
 
 /// Helper: make the chat call, parse the assistant content as
 /// StructuredCompactionOutput. Returns Err on HTTP failure, missing
-/// content, or JSON parse failure.
+/// content, JSON parse failure, or (#3745) a reply that parsed but carries
+/// no summary content ([`carries_summary_content`]). Each is retried once by
+/// `structured_compact` and then refused, which the loop records as
+/// `compaction.skipped` with the thread untouched.
 ///
 /// (#401) Two-layer recovery:
 ///
@@ -1493,7 +1496,43 @@ fn call_and_parse(
         .map(|c| c.message)
         .ok_or_else(|| anyhow!("compactor returned no choice"))?;
     let content = extract_compactor_content(message)?;
-    parse_compactor_response_content(&content)
+    let mut parsed = parse_compactor_response_content(&content)?;
+    // Per-slot caps (#354 v0.1 table) are applied HERE, before the content
+    // check, so the check reads each slot exactly as it will be installed: a
+    // slot whose text starts past its byte cap is blank once capped (#3745).
+    apply_slot_caps(&mut parsed, &default_slot_caps_v0_1());
+    if !carries_summary_content(&parsed) {
+        return Err(anyhow!(
+            "the compactor reply parsed but carried no summary content: every content \
+             slot was missing or blank, so installing it would erase the middle of the \
+             thread (#3745)"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// (#3745) True when a parsed structured reply says something about the
+/// conversation: at least one slot that [`rendered_slots`] marks as working
+/// memory holds non-blank text the MODEL wrote. A reply that fails this is a
+/// failed compaction, not a small one.
+///
+/// The slots come from the same enumeration the renderer walks, so a slot
+/// added to the installed message is counted here unless it is declared not
+/// to be working memory. Not counted: `phase_id` (rendered, but a label, not
+/// a summary), `compaction_metadata` (provenance copied from the request, and
+/// not a rendered slot), unknown extra keys (serde drops them), and an
+/// `objective` equal to [`PATCHED_OBJECTIVE_SENTINEL`], which the #401 layer-2
+/// patcher wrote, not the model. So `{}`, `{"summary":"ok"}` and a reply cut
+/// right after `{"objective":"` all fail, while any partly filled reply (one
+/// real slot, even with the rest patched in) passes: the #401 partial salvage
+/// is kept, and no length floor is applied, for the reason `structured_compact`
+/// gives for leaving the floor off this path.
+fn carries_summary_content(out: &StructuredCompactionOutput) -> bool {
+    rendered_slots(out)
+        .into_iter()
+        .filter(|slot| slot.working_memory)
+        .filter_map(|slot| slot.text)
+        .any(|text| text != PATCHED_OBJECTIVE_SENTINEL && !text.trim().is_empty())
 }
 
 pub(crate) fn parse_compactor_response_content(content: &str) -> Result<StructuredCompactionOutput> {
@@ -1546,6 +1585,12 @@ pub(crate) fn parse_compactor_response_content(content: &str) -> Result<Structur
     Ok(out)
 }
 
+/// (#401 layer 2) The `objective` the patcher inserts when the model emitted
+/// none. Model-facing: it is rendered into the installed summary, so its bytes
+/// are unchanged from the literal it replaced.
+const PATCHED_OBJECTIVE_SENTINEL: &str =
+    "(compaction output truncated; objective slot not emitted by model)";
+
 /// (#401 layer 2) Procedural patch for missing required schema fields
 /// on a JSON Value that parses successfully but doesn't match
 /// [`StructuredCompactionOutput`]'s typed shape.
@@ -1585,9 +1630,7 @@ fn patch_missing_required_fields(mut value: serde_json::Value) -> (serde_json::V
     if !obj.contains_key("objective") {
         obj.insert(
             "objective".to_string(),
-            serde_json::Value::String(
-                "(compaction output truncated; objective slot not emitted by model)".to_string(),
-            ),
+            serde_json::Value::String(PATCHED_OBJECTIVE_SENTINEL.to_string()),
         );
         was_patched = true;
     }
@@ -1785,33 +1828,50 @@ pub fn render_structured_output_as_markdown(
         );
     }
 
-    md.push_str(&format!("**Objective:** {}\n\n", out.objective));
-
-    if let Some(s) = &out.current_truth.active_files {
-        md.push_str(&format!("**Current truth — active files:**\n{s}\n\n"));
-    }
-    if let Some(s) = &out.current_truth.test_outcomes {
-        md.push_str(&format!("**Current truth — test outcomes:**\n{s}\n\n"));
-    }
-    if let Some(s) = &out.current_truth.external_state {
-        md.push_str(&format!("**Current truth — external state:**\n{s}\n\n"));
-    }
-    if let Some(s) = &out.completed_decisions {
-        md.push_str(&format!("**Completed decisions:**\n{s}\n\n"));
-    }
-    if let Some(s) = &out.errors_to_preserve {
-        md.push_str(&format!("**Errors to preserve:**\n{s}\n\n"));
-    }
-    if let Some(s) = &out.next_concrete_actions {
-        md.push_str(&format!("**Next concrete actions:**\n{s}\n\n"));
-    }
-    if let Some(s) = &out.verify_criteria {
-        md.push_str(&format!("**Verify criteria:** {s}\n\n"));
-    }
-    if let Some(s) = &out.phase_id {
-        md.push_str(&format!("**Phase:** {s}\n\n"));
+    for slot in rendered_slots(out) {
+        let Some(text) = slot.text else { continue };
+        let separator = if slot.inline { " " } else { "\n" };
+        md.push_str(&format!("**{}:**{separator}{text}\n\n", slot.heading));
     }
     md
+}
+
+/// (#3745) One slot of a structured summary as the installed message shows it.
+struct RenderedSlot<'a> {
+    /// The bold label the slot renders under.
+    heading: &'static str,
+    /// The text follows the label on the same line (`**Label:** text`) rather
+    /// than on the next one.
+    inline: bool,
+    /// Whether the slot carries working memory the model wrote. Only these
+    /// count toward [`carries_summary_content`].
+    working_memory: bool,
+    /// `None` for an optional slot the reply left out; such a slot is not
+    /// rendered.
+    text: Option<&'a str>,
+}
+
+/// (#3745) Every slot the installed summary renders, in render order. The ONE
+/// list both [`render_structured_output_as_markdown`] and
+/// [`carries_summary_content`] read, so the guard cannot drift from what the
+/// model is shown. A new slot goes here, and states whether it is working
+/// memory.
+fn rendered_slots(out: &StructuredCompactionOutput) -> [RenderedSlot<'_>; 9] {
+    let truth = &out.current_truth;
+    let slot = |heading, inline, working_memory, text| RenderedSlot { heading, inline, working_memory, text };
+    [
+        // Required: always rendered, even when empty.
+        slot("Objective", true, true, Some(out.objective.as_str())),
+        slot("Current truth — active files", false, true, truth.active_files.as_deref()),
+        slot("Current truth — test outcomes", false, true, truth.test_outcomes.as_deref()),
+        slot("Current truth — external state", false, true, truth.external_state.as_deref()),
+        slot("Completed decisions", false, true, out.completed_decisions.as_deref()),
+        slot("Errors to preserve", false, true, out.errors_to_preserve.as_deref()),
+        slot("Next concrete actions", false, true, out.next_concrete_actions.as_deref()),
+        slot("Verify criteria", true, true, out.verify_criteria.as_deref()),
+        // A label naming the phase, not a summary of what happened in it.
+        slot("Phase", true, false, out.phase_id.as_deref()),
+    ]
 }
 
 /// Render a slice of messages as a plaintext excerpt the compactor
@@ -4998,6 +5058,98 @@ mod tests {
         let (out, was_patched) = patch_missing_required_fields(arr.clone());
         assert!(!was_patched);
         assert_eq!(out, arr);
+    }
+
+    /// (#3745) Which parsed replies carry a summary. Each row is a compactor
+    /// reply as `parse_compactor_response_content` would see it. A slot left
+    /// out of a reply is patched (`objective`) or `None` (the rest), so each
+    /// single-slot row tests that slot alone.
+    #[test]
+    fn a_reply_carries_a_summary_only_when_a_working_memory_slot_has_model_text() {
+        let carries: &[(&str, &str)] = &[
+            ("objective", r#"{"objective":"finish the audit"}"#),
+            ("active_files", r#"{"current_truth":{"active_files":"src/a.rs"}}"#),
+            ("test_outcomes", r#"{"current_truth":{"test_outcomes":"3 failing"}}"#),
+            ("external_state", r#"{"current_truth":{"external_state":"server up"}}"#),
+            ("completed_decisions", r#"{"completed_decisions":"use the cache"}"#),
+            ("errors_to_preserve", r#"{"errors_to_preserve":"E0308 in a.rs"}"#),
+            ("next_concrete_actions", r#"{"next_concrete_actions":"edit a.rs"}"#),
+            ("verify_criteria", r#"{"verify_criteria":"cargo test passes"}"#),
+        ];
+        let empty: &[(&str, &str)] = &[
+            ("empty object", "{}"),
+            ("unrelated key only", r#"{"summary":"ok"}"#),
+            ("cut right after the first key", r#"{"objective":""#),
+            ("blank slots", r#"{"objective":"  ","current_truth":{"active_files":"\n"},"verify_criteria":"\t"}"#),
+            ("metadata only", r#"{"objective":"","current_truth":{},"compaction_metadata":{"schema_version":"0.1","generation":1,"source_message_count":3}}"#),
+            ("a phase label only: rendered, not working memory", r#"{"phase_id":"p1"}"#),
+        ];
+        let rows = carries.iter().map(|(l, c)| (l, c, true)).chain(empty.iter().map(|(l, c)| (l, c, false)));
+        for (label, content, expected) in rows {
+            let out = parse_compactor_response_content(content)
+                .unwrap_or_else(|e| panic!("{label}: parses: {e}"));
+            assert_eq!(carries_summary_content(&out), expected, "{label}");
+        }
+        let sample = parse_compactor_response_content("{}").unwrap();
+        let working_memory = rendered_slots(&sample).iter().filter(|s| s.working_memory).count();
+        assert_eq!(
+            working_memory,
+            carries.len(),
+            "every working-memory slot the renderer shows has a row proving it counts alone"
+        );
+    }
+
+    /// (#3745) The guard reads the slots as they will be installed, after
+    /// `apply_slot_caps`: a slot whose text starts past its byte cap (a run of
+    /// whitespace longer than the cap, the #401 runaway-newline shape) is blank
+    /// once capped, and must not count as a summary.
+    #[test]
+    #[serial_test::serial]
+    fn a_slot_capped_to_blank_does_not_count_as_a_summary() {
+        let server = GuardedMockServer::start();
+        let objective = format!("{}finish the audit", " ".repeat(2_000));
+        let body = serde_json::json!({ "objective": objective }).to_string();
+        let mock = server.mock(move |when, then| {
+            when.method(POST).path("/v1/chat/completions");
+            then.status(200).json_body(chat_response_with_json_content(&body));
+        });
+        let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
+        let mut messages = dummy_messages_long_enough_to_compact();
+        let cfg = CompactionConfig::never_compact_with_model();
+
+        let err = structured_compact(&client, &mut messages, 1, &cfg, None, &mut Vec::new())
+            .expect_err("an objective capped to whitespace is no summary");
+
+        assert_eq!(mock.hits(), 2, "one attempt plus the one retry");
+        assert!(err.to_string().contains("no summary content"), "{err}");
+    }
+
+    /// (#3745) The guard sits inside `call_and_parse`, so an empty reply takes
+    /// the same retry-once-then-fail path as a malformed one, and the thread is
+    /// left as it was.
+    #[test]
+    #[serial_test::serial]
+    fn structured_compact_retries_then_refuses_a_reply_with_no_summary() {
+        let server = GuardedMockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST).path("/v1/chat/completions");
+            then.status(200).json_body(chat_response_with_json_content("{}"));
+        });
+        let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
+        let mut messages = dummy_messages_long_enough_to_compact();
+        let before = messages.clone();
+        let cfg = CompactionConfig::never_compact_with_model();
+
+        let err = structured_compact(&client, &mut messages, 1, &cfg, None, &mut Vec::new())
+            .expect_err("a reply with no summary content is a failed compaction");
+
+        assert_eq!(mock.hits(), 2, "one attempt plus the one retry");
+        assert!(err.to_string().contains("no summary content"), "{err}");
+        assert_eq!(
+            messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>(),
+            before.iter().map(|m| m.content.clone()).collect::<Vec<_>>(),
+            "the thread is untouched"
+        );
     }
 
     #[test]
