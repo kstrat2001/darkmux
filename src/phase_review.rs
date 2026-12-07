@@ -348,11 +348,10 @@ fn review_change_within(git: &HostGit, base: &str, budget: usize, timeout: std::
     let listing = untracked::list(&git, paths.as_deref())?;
     let tools = untracked::tool_cache_note(&listing);
     let shown = untracked::render(git.dir(), &listing, budget.saturating_sub(tracked.len() + untracked::NOTE_RESERVE + tools.len()));
-    let change = format!("{}{tracked}{}", shown.note, shown.diffs);
-    // A change of nothing but tool caches is nothing to review.
-    let diff = if change.trim().is_empty() { change } else { format!("{tools}{change}") };
+    // (#3740 review 6) A cache set aside is always named, even when it is
+    // all the worktree holds: the operator is told what was not reviewed.
     Ok(ReviewChange {
-        diff,
+        diff: format!("{tools}{}{tracked}{}", shown.note, shown.diffs),
         files_changed: files_changed(paths.as_deref(), &listing),
         not_measured: listing.not_measured(),
     })
@@ -1207,18 +1206,18 @@ mod tests {
         assert_eq!(verdicts, vec!["indeterminate".to_string()]);
     }
 
-    /// (#3740 review 5) A worktree whose only new content is a tool cache
-    /// (the coder ran pytest and changed nothing) is nothing to review: no
-    /// reviewer, measured 0.
+    /// (#3740 review 5, 6) A worktree whose only new content is a tool
+    /// cache (the coder ran pytest and changed nothing): the cache is still
+    /// named for the reviewer and the operator, and the count is 0.
     #[test]
-    fn a_change_of_only_a_tool_cache_is_nothing_to_review() {
+    fn a_change_of_only_a_tool_cache_still_names_it() {
         let repo = committed_repo();
         std::fs::create_dir_all(repo.path().join(".pytest_cache").join("v")).unwrap();
         std::fs::write(repo.path().join(".pytest_cache").join("v").join("x"), "x").unwrap();
         std::fs::write(repo.path().join(".pytest_cache").join(".gitignore"), "# Created by pytest automatically.\n*\n").unwrap();
         let git = HostGit::run_written(repo.path().join(".git"), repo.path());
         let change = review_change(&git, "main").unwrap();
-        assert!(change.is_empty(), "{}", change.diff);
+        assert!(change.diff.contains(".pytest_cache/ (tool cache: pytest, not reviewed)"), "{}", change.diff);
         assert_eq!(change.files_changed, Some(0));
     }
 

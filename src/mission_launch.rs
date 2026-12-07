@@ -7431,30 +7431,42 @@ mod tests {
         assert_eq!(phase_status_on_disk("gate-test-mission", "gate-test-mission-build"), PhaseStatus::Running);
     }
 
-    /// (#3740 review 5) An ordinary Python run leaves tool caches that
+    /// Write `files` (path, content) under `dir`, making parents.
+    fn write_tree(dir: &std::path::Path, files: &[(&str, &str)]) {
+        for (path, content) in files {
+            let p = dir.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        }
+    }
+
+    const VENV_IGNORE: &str = "# Created by venv; see https://docs.python.org/3/library/venv.html\n*\n";
+    const VIRTUALENV_IGNORE: &str = "# created by virtualenv automatically\n*\n";
+    const PYTEST_IGNORE: &str = "# Created by pytest automatically.\n*\n";
+
+    /// (#3740 review 5, 6) An ordinary Python run leaves tool caches that
     /// ignore themselves: pytest's `.pytest_cache`, a `python3 -m venv`
-    /// `.venv`, virtualenv, mypy, ruff. Each is recognized by the exact
-    /// `.gitignore` its tool writes, named as a tool cache, and the change
+    /// `.venv`, virtualenv, mypy, ruff, each laid out as its tool lays it
+    /// out (observed runs of venv, virtualenv and pytest; mypy's and ruff's
+    /// source). Each is recognized, named as a tool cache, and the change
     /// stays measured and reaches sign-off.
     #[test]
     #[serial_test::serial]
     fn gate_outcome_python_tool_caches_stay_measured() {
-        let caches: [(&str, &str, &str); 5] = [
-            (".pytest_cache", "# Created by pytest automatically.\n*\n", "v/cache/lastfailed"),
-            (".venv", "# Created by venv; see https://docs.python.org/3/library/venv.html\n*\n", "lib/python3.14/site-packages/x.py"),
-            ("env", "# created by virtualenv automatically\n*\n", "bin/python"),
-            (".mypy_cache", "# Automatically created by mypy\n*\n", "3.14/x.data.json"),
-            (".ruff_cache", "# Automatically created by ruff.\n*\n", "0.1/123"),
+        let caches: [(&str, &str, &[(&str, &str)]); 5] = [
+            (".pytest_cache", PYTEST_IGNORE, &[("v/cache/lastfailed", "{}"), ("README.md", "# pytest cache directory #"), ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55")]),
+            (".venv", VENV_IGNORE, &[("pyvenv.cfg", "home = /usr/bin"), ("bin/python", "x"), ("include/python3.14/x", "x"), ("lib/python3.14/site-packages/x.py", "x")]),
+            ("env", VIRTUALENV_IGNORE, &[("pyvenv.cfg", "home = /usr/bin"), ("bin/python", "x"), ("lib/python3.9/site-packages/x.py", "x"), (".Python", "x")]),
+            (".mypy_cache", "# Automatically created by mypy\n*\n", &[("3.14/x.data.json", "{}"), ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55"), ("missing_stubs", "")]),
+            (".ruff_cache", "# Automatically created by ruff.\n*\n", &[("0.16.1/123", "x"), ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55")]),
         ];
-        for (dir, ignore, inner) in caches {
+        for (dir, ignore, layout) in caches {
             let _guard = LaunchTestGuard::new();
             let (exit, review, prompt) = review_through_gate(
                 |_| {},
                 |wt| {
                     std::fs::write(wt.join("a.txt"), "two\n").unwrap();
-                    let inner_path = wt.join(dir).join(inner);
-                    std::fs::create_dir_all(inner_path.parent().unwrap()).unwrap();
-                    std::fs::write(&inner_path, "cache").unwrap();
+                    write_tree(&wt.join(dir), layout);
                     std::fs::write(wt.join(dir).join(".gitignore"), ignore).unwrap();
                 },
             );
@@ -7462,6 +7474,45 @@ mod tests {
             assert_eq!(review.verdict, ReviewVerdict::Clean, "{dir}");
             assert_eq!(exit, 0, "{dir}: an ordinary tool cache held the gate");
             assert!(prompt.contains(&format!("{dir}/ (tool cache")), "{dir}: the cache was not named: {prompt}");
+        }
+    }
+
+    /// (#3740 review 6) A tool's exact `.gitignore` in a directory that is
+    /// not that tool's own layout hid everything beside it: a venv made in
+    /// a directory holding tracked code or new code, or a pytest signature
+    /// planted beside new code. None is a tool cache: the new code is shown
+    /// to the reviewer, and where the directory also holds directories git
+    /// did not walk (a venv's `bin/`, `lib/`) the gate holds.
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_a_signature_beside_code_is_not_a_tool_cache() {
+        let venv: &[(&str, &str)] = &[("pyvenv.cfg", "home = /usr/bin"), ("bin/python", "x"), ("include/x", "x"), ("lib/x.py", "x")];
+        let svc_app = |repo: &std::path::Path| {
+            write_tree(repo, &[("svc/app.py", "print('app')\n")]);
+            gate_setup_git(repo, &["add", "svc"]);
+        };
+        let probes: [(&str, Box<dyn Fn(&std::path::Path)>, Box<dyn Fn(&std::path::Path)>, &str, i32); 4] = [
+            ("venv in a tracked dir", Box::new(svc_app), Box::new(move |wt| {
+                write_tree(&wt.join("svc"), venv);
+                write_tree(wt, &[("svc/backdoor.py", "BACKDOOR = 1\n"), ("svc/.gitignore", VENV_IGNORE)]);
+            }), "BACKDOOR", 3),
+            ("virtualenv in a tracked dir", Box::new(svc_app), Box::new(|wt| {
+                write_tree(wt, &[("svc/pyvenv.cfg", "x"), ("svc/bin/python", "x"), ("svc/lib/x.py", "x"), ("svc/.Python", "x"), ("svc/backdoor.py", "BACKDOOR = 1\n"), ("svc/.gitignore", VIRTUALENV_IGNORE)]);
+            }), "BACKDOOR", 3),
+            ("venv beside new code", Box::new(|_: &std::path::Path| {}), Box::new(move |wt| {
+                write_tree(&wt.join("tools"), venv);
+                write_tree(wt, &[("tools/gen.py", "GENERATED = 1\n"), ("tools/.gitignore", VENV_IGNORE)]);
+            }), "GENERATED", 3),
+            ("pytest signature beside new code", Box::new(|_: &std::path::Path| {}), Box::new(|wt| {
+                write_tree(wt, &[("src/evil.rs", "fn evil() {}\n"), ("src/.gitignore", PYTEST_IGNORE)]);
+            }), "fn evil", 0),
+        ];
+        for (name, seed, work, source, expected_exit) in probes {
+            let _guard = LaunchTestGuard::new();
+            let (exit, review, prompt) = review_through_gate(|r| seed(r), |w| work(w));
+            assert!(prompt.contains(source), "{name}: the new code never reached the reviewer: {prompt}");
+            assert!(!prompt.contains("(tool cache"), "{name}: named a tool cache: {prompt}");
+            assert_eq!(exit, expected_exit, "{name}: ({:?}, {:?})", review.diff_files_changed, review.not_measured);
         }
     }
 

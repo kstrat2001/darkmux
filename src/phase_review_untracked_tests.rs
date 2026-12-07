@@ -313,16 +313,60 @@ fn a_submodule_path_under_a_link_reads_as_holding_work() {
     assert!(!holds_anything(repo.path(), Path::new("empty/lib")));
 }
 
-/// (#3740 review 5) A tool cache is recognized only by its tool's exact
-/// bytes, and never at the top of the tree.
+/// (#3740 review 5, 6) A tool cache is recognized only by its tool's
+/// exact bytes, below the top, in that tool's own layout, holding no
+/// tracked file; a venv needs its `pyvenv.cfg`.
 #[test]
-fn a_tool_cache_needs_the_exact_signature_below_the_top() {
+fn a_tool_cache_needs_the_exact_signature_layout_and_no_tracked_file() {
     let repo = committed_repo();
-    std::fs::create_dir(repo.path().join(".pytest_cache")).unwrap();
-    std::fs::write(repo.path().join(".pytest_cache").join(".gitignore"), "# Created by pytest automatically.\n*\n").unwrap();
-    assert_eq!(tool_cache(repo.path(), b".pytest_cache/.gitignore"), Some("pytest"));
+    let git = git_for(repo.path());
+    let cache = repo.path().join(".pytest_cache");
+    std::fs::create_dir_all(cache.join("v")).unwrap();
+    std::fs::write(cache.join(".gitignore"), "# Created by pytest automatically.\n*\n").unwrap();
+    assert_eq!(tool_cache(&git, b".pytest_cache/.gitignore").unwrap(), Some("pytest"));
     std::fs::write(repo.path().join(".gitignore"), "# Created by venv; see https://docs.python.org/3/library/venv.html\n*\n").unwrap();
-    assert_eq!(tool_cache(repo.path(), b".gitignore"), None, "a venv at the top would hide every new file");
-    std::fs::write(repo.path().join(".pytest_cache").join(".gitignore"), "# Created by pytest automatically.\n*\n\n").unwrap();
-    assert_eq!(tool_cache(repo.path(), b".pytest_cache/.gitignore"), None, "one byte more is not the signature");
+    assert_eq!(tool_cache(&git, b".gitignore").unwrap(), None, "a venv at the top would hide every new file");
+    std::fs::write(cache.join(".gitignore"), "# Created by pytest automatically.\n*\n\n").unwrap();
+    assert_eq!(tool_cache(&git, b".pytest_cache/.gitignore").unwrap(), None, "one byte more is not the signature");
+    std::fs::write(cache.join(".gitignore"), "# Created by pytest automatically.\n*\n").unwrap();
+    std::fs::write(cache.join("evil.py"), "x").unwrap();
+    assert_eq!(tool_cache(&git, b".pytest_cache/.gitignore").unwrap(), None, "a file pytest does not make there");
+    std::fs::remove_file(cache.join("evil.py")).unwrap();
+
+    let venv = repo.path().join("env");
+    std::fs::create_dir_all(venv.join("bin")).unwrap();
+    std::fs::write(venv.join(".gitignore"), "# Created by venv; see https://docs.python.org/3/library/venv.html\n*\n").unwrap();
+    assert_eq!(tool_cache(&git, b"env/.gitignore").unwrap(), None, "a venv without pyvenv.cfg");
+    std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin").unwrap();
+    assert_eq!(tool_cache(&git, b"env/.gitignore").unwrap(), Some("venv"));
+    std::fs::write(venv.join("bin").join("tracked.py"), "x").unwrap();
+    let out = std::process::Command::new("git").args(["add", "-f", "env/bin/tracked.py"]).current_dir(repo.path()).env("GIT_CONFIG_GLOBAL", "/dev/null").env_remove("GIT_CONFIG_COUNT").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(tool_cache(&git, b"env/.gitignore").unwrap(), None, "a directory holding a tracked file");
+}
+
+/// Version-directory names: dot-separated digits, with a part count when
+/// asked.
+#[test]
+fn version_names_are_dotted_digits() {
+    assert!(version_name("3.14", Some(2)));
+    assert!(!version_name("3.14.1", Some(2)));
+    assert!(version_name("0.16.1", None));
+    assert!(!version_name("0.16.x", None));
+    assert!(!version_name("", None));
+    assert!(!version_name("evil", None));
+}
+
+/// A cache directory's entries are read without following a link: a
+/// directory, or one above it, swapped for a link reads as no layout.
+#[cfg(unix)]
+#[test]
+fn top_entries_never_follow_a_link() {
+    let repo = committed_repo();
+    let outside = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(outside.path().join("v")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), repo.path().join("cache")).unwrap();
+    assert_eq!(top_entries(repo.path(), Path::new("cache")), None);
+    std::fs::create_dir_all(repo.path().join("real").join("v")).unwrap();
+    assert_eq!(top_entries(repo.path(), Path::new("real")), Some(vec![("v".to_string(), EntryKind::Dir)]));
 }
