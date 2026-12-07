@@ -259,9 +259,9 @@ impl<'a> AgentLoop<'a> {
             turn,
             last_proof_of_work,
             failed_to_run: Vec::new(),
-            // (#418) Per-dispatch cycle detector — warns on repeated tool
-            // calls within a sliding window. Observability-only in the MVP;
-            // bail-on-cycle is a follow-up if warn alone proves insufficient.
+            // (#418) Per-dispatch cycle detector: warns on repeated tool
+            // calls within a sliding window. (#3707) `unbroken_repeat` below
+            // is what ends a run the warning does not change.
             cycle_detector: CycleDetector::new(),
             unbroken_repeat: crate::cycle_detector::UnbrokenRepeat::new(),
             cycle_unbroken: None,

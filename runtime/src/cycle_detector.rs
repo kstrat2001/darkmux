@@ -14,9 +14,11 @@
 //! MAX_TURNS." From inside the trajectory the repetition is visible —
 //! darkmux can see it before the operator does.
 //!
-//! MVP: warn-only via trajectory event. No behavioral change (no bail).
-//! Bail-on-threshold is a follow-up if empirical data shows warning
-//! alone isn't enough.
+//! The warning is edge-triggered: it fires once per repeated call and
+//! stays quiet while that call keeps repeating. (#3707) What ends a run
+//! that ignores it is [`UnbrokenRepeat`]: the same call returning the same
+//! result [`UNBROKEN_REPEAT_LIMIT`] times in a row escalates the dispatch
+//! with `escalation_cycle_unbroken`.
 //!
 //! ## Design
 //!
