@@ -466,44 +466,61 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
     // `git apply --check` first — a dry run that never touches the
     // checkout, so a kit that fails to apply, or (#3758) whose hunks do not
     // sit where their headers say, is refused before anything is mutated.
-    let expected = match check_kit(scratch_checkout, patch_path, &ceiling)? {
-        Ok(expected) => expected,
-        Err(refused) => return Ok(KitApplied::No(refused)),
-    };
+    check_kit(scratch_checkout, patch_path, &ceiling).and_then(|checked| {
+        checked.map_or_else(
+            |refused| Ok(KitApplied::No(refused)),
+            |expected| apply_checked(scratch_checkout, patch_path, &ceiling, &expected),
+        )
+    })
+}
 
-    // (#2310 P4c-2b PR #2357 round-2 review item 2) A fingerprint BEFORE
-    // the real apply — the backstop for the same failure mode even when
-    // `GIT_CEILING_DIRECTORIES` alone doesn't catch it (a future git
-    // version, a different ambient-repo shape): `git apply` reporting
-    // exit 0 is not proof the checkout changed; comparing the tree itself
-    // is.
-    let before = tree_snapshot(scratch_checkout)
-        .map_err(|_| "could not fingerprint the scratch checkout before applying".to_string())?;
-    let apply = darkmux_types::host_git::HostGit::trusted(scratch_checkout)
+/// The real apply of a kit [`check_kit`] passed, between two snapshots of
+/// the checkout, and what it means ([`applied_verdict`]). `Err` is an
+/// infra-level skip (a snapshot could not be taken).
+///
+/// (#2310 P4c-2b PR #2357 round-2 review item 2) The snapshot BEFORE the
+/// real apply is the backstop for the ambient-repo failure even when
+/// `GIT_CEILING_DIRECTORIES` alone doesn't catch it (a future git version, a
+/// different ambient-repo shape): `git apply` reporting exit 0 is not proof
+/// the checkout changed; comparing the tree itself is.
+fn apply_checked(checkout: &Path, patch_path: &Path, ceiling: &str, expected: &ExpectedFiles) -> Result<KitApplied, String> {
+    let snapshot = |when: &str| {
+        tree_snapshot(checkout).map_err(|_| format!("could not fingerprint the scratch checkout {when} applying"))
+    };
+    snapshot("before").and_then(|before| {
+        if !git_apply(checkout, patch_path, ceiling) {
+            // `--check` passed but the real apply failed anyway (rare — a
+            // race on the scratch dir, a disk error) — same "kit did not
+            // apply" data outcome, not a skip: the reviewer asked for the
+            // kit's OWN applicability to be the signal, and this IS that.
+            return Ok(KitApplied::No(KIT_DID_NOT_APPLY.to_string()));
+        }
+        snapshot("after").map(|after| applied_verdict(checkout, &before, &after, expected))
+    })
+}
+
+/// `git apply` of `patch_path` in `checkout` as a raw patch tool (repo
+/// discovery bounded at `ceiling`): whether it ran and exited 0.
+fn git_apply(checkout: &Path, patch_path: &Path, ceiling: &str) -> bool {
+    darkmux_types::host_git::HostGit::trusted(checkout)
         .command(&["apply", &patch_path.to_string_lossy()])
-        .env("GIT_CEILING_DIRECTORIES", &ceiling)
-        .output();
-    if !apply.is_ok_and(|out| out.status.success()) {
-        // `--check` passed but the real apply failed anyway (rare —
-        // a race on the scratch dir, a disk error) — same "kit did not
-        // apply" data outcome, not a skip: the reviewer asked for the
-        // kit's OWN applicability to be the signal, and this IS that.
-        return Ok(KitApplied::No(KIT_DID_NOT_APPLY.to_string()));
-    }
-    let after = tree_snapshot(scratch_checkout)
-        .map_err(|_| "could not fingerprint the scratch checkout after applying".to_string())?;
+        .env("GIT_CEILING_DIRECTORIES", ceiling)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// What an apply git reported as successful means, from the checkout's
+/// snapshots `before` and `after` it.
+fn applied_verdict(checkout: &Path, before: &TreeSnapshot, after: &TreeSnapshot, expected: &ExpectedFiles) -> KitApplied {
     if before == after {
         // (#2310 P4c-2b PR #2357 round-2 review item 2, proven live) The
         // exact reproduction: `git apply` exited 0 but the tree it
         // reported applying to is byte-identical to before. Never a
         // false `applied: true` — this IS "the kit did not apply",
         // stated with the precise reason a reader can act on.
-        return Ok(KitApplied::No("apply reported success but changed nothing".to_string()));
+        return KitApplied::No("apply reported success but changed nothing".to_string());
     }
-    if let Some(refused) = applied_refusal(scratch_checkout, &before, &after, &expected) {
-        return Ok(KitApplied::No(refused));
-    }
-    Ok(KitApplied::Yes)
+    applied_refusal(checkout, before, after, expected).map_or(KitApplied::Yes, KitApplied::No)
 }
 
 /// (#3758) Why what git wrote is refused, or `None`: it must have changed
@@ -1106,17 +1123,21 @@ fn tree_snapshot(dir: &Path) -> std::io::Result<TreeSnapshot> {
 type TreeSnapshot = BTreeMap<String, blake3::Hash>;
 
 fn snapshot_into(root: &Path, dir: &Path, out: &mut TreeSnapshot) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
+    std::fs::read_dir(dir)
+        .and_then(|mut entries| entries.try_for_each(|entry| entry.and_then(|entry| snapshot_entry(root, &entry, out))))
+}
+
+/// One entry of [`snapshot_into`]'s walk: a directory is walked, anything
+/// else recorded by its key and digest.
+fn snapshot_entry(root: &Path, entry: &std::fs::DirEntry, out: &mut TreeSnapshot) -> std::io::Result<()> {
+    entry.file_type().and_then(|file_type| {
         if file_type.is_dir() {
-            snapshot_into(root, &path, out)?;
-            continue;
+            return snapshot_into(root, &entry.path(), out);
         }
-        out.insert(snapshot_key(root, &path), entry_digest(&entry, file_type)?);
-    }
-    Ok(())
+        entry_digest(entry, file_type).map(|digest| {
+            out.insert(snapshot_key(root, &entry.path()), digest);
+        })
+    })
 }
 
 /// `path`'s components below `root`, `/`-joined.
@@ -2335,6 +2356,45 @@ mod tests {
             std::fs::set_permissions(root.join("b.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
             refused_after(&|| std::os::unix::fs::symlink("b.txt", root.join("link")).unwrap());
         }
+    }
+
+    /// [`applied_verdict`]: an apply that changed nothing, one that changed
+    /// exactly the named file as its hunks say, and one that also wrote a file
+    /// the kit does not name.
+    #[test]
+    fn an_apply_is_judged_by_what_it_changed() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        let named = vec![("a.txt".to_string(), b"A\n".to_vec())];
+        let before = tree_snapshot(root).unwrap();
+        assert_eq!(
+            applied_verdict(root, &before, &before, &named),
+            KitApplied::No("apply reported success but changed nothing".to_string())
+        );
+        std::fs::write(root.join("a.txt"), "A\n").unwrap();
+        assert_eq!(applied_verdict(root, &before, &tree_snapshot(root).unwrap(), &named), KitApplied::Yes);
+        std::fs::write(root.join("extra.txt"), "x").unwrap();
+        assert!(matches!(applied_verdict(root, &before, &tree_snapshot(root).unwrap(), &named), KitApplied::No(_)));
+    }
+
+    /// [`apply_checked`]: when the real `git apply` fails after `--check`
+    /// passed (simulated by a patch that does not apply), the kit did not
+    /// apply, and nothing in the checkout changed.
+    #[test]
+    fn a_real_apply_that_fails_is_a_kit_that_did_not_apply() {
+        let scratch = TempDir::new().unwrap();
+        let checkout = scratch.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(checkout.join("a.txt"), "a\n").unwrap();
+        let patch = scratch.path().join("mod.patch");
+        std::fs::write(&patch, "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-not here\n+b\n").unwrap();
+        let named = vec![("a.txt".to_string(), b"b\n".to_vec())];
+        let ceiling = scratch.path().to_string_lossy().to_string();
+        assert_eq!(apply_checked(&checkout, &patch, &ceiling, &named), Ok(KitApplied::No(KIT_DID_NOT_APPLY.to_string())));
+        assert_eq!(std::fs::read_to_string(checkout.join("a.txt")).unwrap(), "a\n");
+        std::fs::write(&patch, "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n").unwrap();
+        assert_eq!(apply_checked(&checkout, &patch, &ceiling, &named), Ok(KitApplied::Yes), "the control applies");
     }
 
     /// The control: the same kit with its header on the right line passes.
