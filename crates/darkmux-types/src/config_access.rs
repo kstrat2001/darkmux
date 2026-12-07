@@ -2954,6 +2954,10 @@ location_accessors!(
     identity_path_override,
     templates_override_dirs,
     skills_override_dirs,
+    // (#3795) The refusal names the absolute path the relative value meant
+    // here (the working directory joined), which no other accessor returns;
+    // the whole message is withheld from a remote viewer.
+    relative_skills_dir_problem,
 );
 
 /// Every address, path and URL the settings resolve to right now (`env >
@@ -2986,6 +2990,7 @@ mod location_guard {
         ("sandbox_memory_with_source", "a memory size and its tier"),
         ("sandbox_memory_problem", "a bad memory size, where it was set and the accepted form"),
         ("sandbox_memory_problem_of", "a bad memory size, where it was set and the accepted form"),
+        ("relative_skills_dir_problem_for", "the same check over values it is given; the message for the values in effect is read through `relative_skills_dir_problem`"),
         ("fleet_mode", "an enum value"),
         ("declared_fleet_mode", "an enum value"),
         ("fleet_busy_policy", "an enum value (withheld where printed, as the execution surface)"),
