@@ -8,95 +8,128 @@
 //! `workspace_changes::git_tree` uses: ignored files stay out) and renders
 //! each one as a new-file diff for the reviewer.
 //!
+//! **A changed `.gitignore` cannot hide the change.** The run writes the
+//! work tree's `.gitignore` files, so a new one holding `*` hides itself and
+//! every new file beside it. So the ignored entries are listed too
+//! (`--ignored --directory`, which names an ignored directory without
+//! walking it), and every one under a `.gitignore` the change adds, edits or
+//! hides is reviewed like any new file. An ignored DIRECTORY there is named,
+//! not walked, and makes the count not measured. The other exclude sources
+//! (`info/exclude`, `core.excludesFile`) live in the git dir the main
+//! repository holds and the operator's own config, never in the work tree.
+//!
 //! **Nothing is written to the repository.** No `add`, no `add -N`, no
-//! index or object write: git only lists, and darkmux reads the files
-//! itself, so no filter or diff driver runs on them. A symlink is shown as
-//! its target and never followed; a file that is not a regular file, or
-//! whose directory resolves outside the work tree, is not read.
+//! index or object write: git only lists, every call bounded by the
+//! review's deadline (`phase_review_git`). darkmux reads the files itself
+//! through `darkmux_crew::contained_file` (no symlink followed at any
+//! component, `O_NONBLOCK`, the open descriptor checked, a byte cap), so no
+//! filter runs, a FIFO cannot hang the read and a link swapped in after the
+//! listing is refused. A symlink that was one when listed shows its target.
 //!
-//! **Bounded.** The listing is streamed: every entry is counted, at most
-//! [`MAX_LISTED`] are kept. Contents are read only while they fit the
-//! review's byte budget. Every file left out is named (up to
-//! [`MAX_NAMED_SKIPPED`]) with why, in a note at the head of the diff, so a
-//! cut prompt still says it. A repository nested in the work tree is listed
-//! by git as one entry whose files are unknown, so the file count is then
-//! not measured (`None`), never a guess.
+//! **Bounded.** Each listing keeps at most [`MAX_LISTED`] paths and counts
+//! them all. Contents are read only while they fit the review's budget.
+//! Every file left out is named with why in a note at the head of the diff,
+//! the note itself held to [`NOTE_RESERVE`] bytes (past that it counts the
+//! rest), so a cut prompt keeps the note whole. Names are kept as bytes, and
+//! escaped only to be shown.
 //!
-//! Paths are relative to `git.dir()`, the work tree the coder phase reviews
+//! Paths are relative to the work tree the coder phase reviews
 //! (`HostGit::run_written`).
 
-use darkmux_types::host_git::HostGit;
-use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
-use std::process::Stdio;
+use crate::phase_review::git::{split_z, ReviewGit};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
-/// The most untracked paths kept from the listing; every entry is counted.
+/// The most paths kept from one listing; every entry is counted.
 pub(crate) const MAX_LISTED: usize = 10_000;
 
-/// The most left-out files the note names; the rest are counted.
-pub(crate) const MAX_NAMED_SKIPPED: usize = 50;
-
-/// The bytes a review's budget keeps back for the note: at most
-/// [`MAX_NAMED_SKIPPED`] lines of a path cut to [`NOTE_PATH_CHARS`]
-/// (escaping can lengthen it) and a reason.
+/// The bytes the review's budget keeps back for the note, which never
+/// grows past it.
 pub(crate) const NOTE_RESERVE: usize = 16_384;
 
-/// The most characters of a path the note shows.
+/// The most characters of an escaped path the note shows.
 const NOTE_PATH_CHARS: usize = 120;
 
-/// Settings for the listing on top of `HostGit`'s hardening: nothing git
-/// might otherwise do in the background writes to the repository.
-const LISTING_CONFIG: [&str; 4] = ["gc.auto=0", "maintenance.auto=false", "core.splitIndex=false", "core.untrackedCache=false"];
-
-/// The untracked, not-ignored entries of a work tree.
+/// The new files of a change that `git diff` does not list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UntrackedListing {
-    /// Untracked files, in git's order, at most [`MAX_LISTED`].
-    pub files: Vec<String>,
-    /// Every untracked file entry, kept or not.
+    /// Files to review, in git's order, at most [`MAX_LISTED`].
+    pub files: Vec<Vec<u8>>,
+    /// Every file to review, kept or not.
     pub files_total: usize,
-    /// Repositories nested in the work tree (git's `dir/` entries).
-    pub nested: Vec<String>,
+    /// Directories whose files are not listed (a nested repository, or an
+    /// ignored directory a changed `.gitignore` may hide), each with why.
+    /// Any entry makes the file count not measured.
+    pub unlisted: Vec<(Vec<u8>, &'static str)>,
 }
 
-/// List the untracked, not-ignored entries under `git.dir()`. An error when
-/// git could not list them: an unlisted tree is not an empty one.
-pub(crate) fn list(git: &HostGit) -> anyhow::Result<UntrackedListing> {
-    let git = git.clone().with_config(&LISTING_CONFIG);
-    let mut child = git
-        .command(&["ls-files", "-z", "--others", "--exclude-standard"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("running git ls-files: {e}"))?;
-    let listing = read_listing(BufReader::new(child.stdout.take().expect("piped above")));
-    let status = child.wait().map_err(|e| anyhow::anyhow!("waiting on git ls-files: {e}"))?;
-    match listing {
-        Ok(listing) if status.success() => Ok(listing),
-        Ok(_) => anyhow::bail!("git ls-files --others failed ({status})"),
-        Err(e) => anyhow::bail!("reading git ls-files --others: {e}"),
+impl UntrackedListing {
+    fn push_file(&mut self, path: Vec<u8>) {
+        self.files_total += 1;
+        if self.files.len() < MAX_LISTED {
+            self.files.push(path);
+        }
     }
 }
 
-/// Fold a `-z` listing into an [`UntrackedListing`], keeping at most
-/// [`MAX_LISTED`] files. Reads to the end, so git never blocks on a full pipe.
-fn read_listing(reader: impl BufRead) -> std::io::Result<UntrackedListing> {
+/// The review's new files: the untracked, not-ignored ones, and the ignored
+/// ones under a `.gitignore` the change touched. `tracked` is the paths
+/// `git diff --name-only` lists. An error when git could not list them in
+/// time: an unlisted tree is not an empty one.
+pub(crate) fn list(git: &ReviewGit, tracked: &[Vec<u8>]) -> anyhow::Result<UntrackedListing> {
+    let mut listing = git.stream(&["ls-files", "-z", "--others", "--exclude-standard"], read_listing)?;
+    let ignored_args = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"];
+    let (ignored, ignored_total) = git.stream(&ignored_args, |out| split_z(out, MAX_LISTED))?;
+    let dirs = gitignore_dirs(tracked.iter().chain(&listing.files).chain(&ignored));
+    if dirs.is_empty() {
+        return Ok(listing);
+    }
+    for entry in ignored.into_iter().filter(|e| dirs.iter().any(|d| e.starts_with(d))) {
+        add_hidden(&mut listing, entry);
+    }
+    if ignored_total > MAX_LISTED {
+        listing.unlisted.push((b".".to_vec(), "more ignored entries than darkmux lists: not all checked"));
+    }
+    Ok(listing)
+}
+
+/// An ignored entry a changed `.gitignore` may hide: a file is reviewed, a
+/// directory named.
+fn add_hidden(listing: &mut UntrackedListing, entry: Vec<u8>) {
+    if entry.ends_with(b"/") {
+        listing.unlisted.push((entry, "an ignored directory a changed .gitignore may hide: not listed"));
+    } else {
+        listing.push_file(entry);
+    }
+}
+
+/// The directory (with its `/`, or empty for the top) of every path named
+/// `.gitignore`.
+fn gitignore_dirs<'a>(paths: impl Iterator<Item = &'a Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut dirs: Vec<Vec<u8>> = paths
+        .filter(|p| p.as_slice() == b".gitignore" || p.ends_with(b"/.gitignore"))
+        .map(|p| p[..p.len() - b".gitignore".len()].to_vec())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// Fold a `-z` `--others` listing as it streams: files, and nested
+/// repositories (git's `dir/` entries), each kind kept up to
+/// [`MAX_LISTED`] and every file counted.
+pub(crate) fn read_listing(out: impl Read) -> std::io::Result<UntrackedListing> {
+    use std::io::BufRead;
     let mut listing = UntrackedListing::default();
-    for entry in reader.split(0) {
-        let entry = String::from_utf8_lossy(&entry?).into_owned();
+    for entry in std::io::BufReader::new(out).split(0) {
+        let entry = entry?;
         if entry.is_empty() {
             continue;
         }
-        if entry.ends_with('/') {
-            if listing.nested.len() < MAX_NAMED_SKIPPED {
-                listing.nested.push(entry);
-            }
-            continue;
-        }
-        listing.files_total += 1;
-        if listing.files.len() < MAX_LISTED {
-            listing.files.push(entry);
+        if !entry.ends_with(b"/") {
+            listing.push_file(entry);
+        } else if listing.unlisted.len() < MAX_LISTED {
+            listing.unlisted.push((entry, "a nested repository: its files are not listed"));
         }
     }
     Ok(listing)
@@ -114,62 +147,80 @@ pub(crate) struct Rendered {
 /// Render `listing`'s files from `work_tree`, their contents within
 /// `budget` bytes in all.
 pub(crate) fn render(work_tree: &Path, listing: &UntrackedListing, budget: usize) -> Rendered {
-    let root = work_tree.canonicalize().ok();
     let mut diffs = String::new();
-    let mut skipped: Vec<(String, String)> = Vec::new();
+    let mut left_out: Vec<(&[u8], String)> = Vec::new();
     for path in &listing.files {
-        let remaining = budget.saturating_sub(diffs.len());
-        match root.as_deref().ok_or_else(|| "work tree unreadable".to_string()).and_then(|r| new_file_diff(r, path, remaining)) {
+        match new_file_diff(work_tree, path, budget.saturating_sub(diffs.len())) {
             Ok(diff) => diffs.push_str(&diff),
-            Err(why) => skipped.push((path.clone(), why)),
+            Err(why) => left_out.push((path, why)),
         }
     }
-    let unlisted = listing.files_total - listing.files.len();
-    Rendered { note: skipped_note(&skipped, unlisted, &listing.nested), diffs }
+    left_out.extend(listing.unlisted.iter().map(|(p, why)| (p.as_slice(), why.to_string())));
+    Rendered { note: skipped_note(&left_out, listing.files_total - listing.files.len()), diffs }
+}
+
+/// A listed name as a path (its bytes as they are, on Unix).
+fn rel_path(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// A listed name as the reviewer and the note show it: escaped.
+fn shown(bytes: &[u8]) -> String {
+    darkmux_types::user_files::escape_text(&String::from_utf8_lossy(bytes))
 }
 
 /// One untracked file as a new-file diff, or why it is not shown.
-fn new_file_diff(root: &Path, path: &str, remaining: usize) -> Result<String, String> {
-    let full = root.join(path);
-    let meta = std::fs::symlink_metadata(&full).map_err(|_| "unreadable".to_string())?;
-    let shown = darkmux_types::user_files::escape_text(path);
-    let header = format!("diff --git a/{shown} b/{shown}\nnew file (untracked)\n");
-    let body = if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(&full).map_err(|_| "unreadable symlink".to_string())?;
-        let target = darkmux_types::user_files::escape_text(&target.to_string_lossy());
-        format!("--- /dev/null\n+++ b/{shown}\n@@ -0,0 +1 @@\n+{target}\n\\ No newline at end of file\n")
-    } else if !meta.is_file() {
-        return Err("not a regular file".to_string());
+fn new_file_diff(root: &Path, path: &[u8], remaining: usize) -> Result<String, String> {
+    let rel = rel_path(path);
+    let name = shown(path);
+    let header = format!("diff --git a/{name} b/{name}\nnew file (untracked)\n");
+    let is_link = std::fs::symlink_metadata(root.join(&rel)).is_ok_and(|m| m.file_type().is_symlink());
+    let body = if is_link {
+        link_lines(&name, &root.join(&rel))?
     } else {
-        file_body(root, &full, &shown, meta.len(), remaining)?
+        content_lines(&name, &read_new_file(root, &rel, remaining)?)
     };
     let diff = header + &body;
     if diff.len() > remaining {
-        return Err(format!("{} bytes, over the review's budget", meta.len()));
+        return Err("over the review's budget".to_string());
     }
     Ok(diff)
 }
 
-/// The `---`/`+++`/hunk lines for a regular file, read only when its
-/// directory resolves inside `root` and its size fits `remaining`.
-fn file_body(root: &Path, full: &Path, shown: &str, len: u64, remaining: usize) -> Result<String, String> {
-    if len > remaining as u64 {
-        return Err(format!("{len} bytes, over the review's budget"));
-    }
-    let inside = full.parent().and_then(|d| d.canonicalize().ok()).is_some_and(|d| d.starts_with(root));
-    if !inside {
-        return Err("resolves outside the work tree".to_string());
-    }
-    let file = std::fs::File::open(full).map_err(|_| "unreadable".to_string())?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err("not a regular file".to_string());
-    }
-    let mut bytes = Vec::new();
-    file.take(remaining as u64 + 1).read_to_end(&mut bytes).map_err(|_| "unreadable".to_string())?;
-    if bytes.len() > remaining {
-        return Err(format!("over {remaining} bytes, over the review's budget"));
-    }
-    Ok(content_lines(shown, &bytes))
+/// A symlink's diff lines: its target, never what it points at.
+fn link_lines(name: &str, link: &Path) -> Result<String, String> {
+    let target = std::fs::read_link(link).map_err(|_| "unreadable symlink".to_string())?;
+    let target = darkmux_types::user_files::escape_text(&target.to_string_lossy());
+    Ok(format!("--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+{target}\n\\ No newline at end of file\n"))
+}
+
+/// The bytes of the new file `root/rel`, at most `cap`, through
+/// `contained_file` (no link followed, a FIFO or socket refused at once);
+/// why not otherwise, in words that name no path.
+pub(crate) fn read_new_file(root: &Path, rel: &Path, cap: usize) -> Result<Vec<u8>, String> {
+    darkmux_crew::contained_file::read_contained(root, rel, cap as u64).map_err(|e| refusal(&e))
+}
+
+/// Why a contained read gave no file, naming no path.
+fn refusal(e: &darkmux_crew::contained_file::ContainedFileError) -> String {
+    use darkmux_crew::contained_file::ContainedFileError;
+    let why = match e {
+        ContainedFileError::NotFound => "gone",
+        ContainedFileError::Io(_) => "unreadable",
+        ContainedFileError::Refused(why) if why.contains("not a regular file") => "not a regular file",
+        ContainedFileError::Refused(why) if why.contains("exceeds") => "over the review's budget",
+        ContainedFileError::Refused(why) if why.contains("symlink") => "a symlink: not followed",
+        ContainedFileError::Refused(_) => "refused: it escapes the work tree",
+    };
+    why.to_string()
 }
 
 /// `bytes` as added lines; a NUL makes it binary, as git decides.
@@ -200,26 +251,31 @@ fn hunk_len(n: usize) -> String {
 }
 
 /// The note at the head of the review's diff naming every new file it does
-/// not show; empty when it shows them all.
-fn skipped_note(skipped: &[(String, String)], unlisted: usize, nested: &[String]) -> String {
-    if skipped.is_empty() && unlisted == 0 && nested.is_empty() {
+/// not show, at most [`NOTE_RESERVE`] bytes: names past the room, and the
+/// `unlisted` files never kept, are counted in its last line. Empty when
+/// nothing was left out.
+fn skipped_note(left_out: &[(&[u8], String)], unlisted: usize) -> String {
+    if left_out.is_empty() && unlisted == 0 {
         return String::new();
     }
-    let escape = |p: &str| darkmux_types::user_files::escape_text(&p.chars().take(NOTE_PATH_CHARS).collect::<String>());
+    const TAIL_ROOM: usize = 64;
     let mut note = String::from("# darkmux: new (untracked) files this review does NOT show:\n");
-    for (path, why) in skipped.iter().take(MAX_NAMED_SKIPPED) {
-        note.push_str(&format!("#   {} ({why})\n", escape(path)));
+    let mut unnamed = unlisted;
+    for (path, why) in left_out {
+        let name: String = shown(path).chars().take(NOTE_PATH_CHARS).collect();
+        let line = format!("#   {name} ({why})\n");
+        if note.len() + line.len() + TAIL_ROOM > NOTE_RESERVE {
+            unnamed += 1;
+            continue;
+        }
+        note.push_str(&line);
     }
-    let unnamed = skipped.len().saturating_sub(MAX_NAMED_SKIPPED) + unlisted;
     if unnamed > 0 {
         note.push_str(&format!("#   and {unnamed} more\n"));
-    }
-    for dir in nested {
-        note.push_str(&format!("#   {} (a nested repository: its files are not listed)\n", escape(dir)));
     }
     note
 }
 
 #[cfg(test)]
 #[path = "phase_review_untracked_tests.rs"]
-mod tests;
+pub(crate) mod tests;
