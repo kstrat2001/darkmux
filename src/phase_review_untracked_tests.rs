@@ -268,3 +268,31 @@ fn unread_tracked_paths_make_the_listing_incomplete() {
     assert!(!listing.is_complete());
     assert!(listed(repo.path()).is_complete(), "a clean tree with its tracked paths read is complete");
 }
+
+/// (#3740 review 3) A link listed under a directory that was swapped for
+/// a link to outside the tree after the listing: its target is never read
+/// through the swapped directory.
+#[cfg(unix)]
+#[test]
+fn a_link_under_a_swapped_directory_is_not_read() {
+    let repo = committed_repo();
+    let outside = tempfile::TempDir::new().unwrap();
+    std::os::unix::fs::symlink("/OUTSIDE-TARGET", outside.path().join("link")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), repo.path().join("dir")).unwrap();
+    let listing = UntrackedListing { files: vec!["dir/link".into()], ..Default::default() };
+    let shown = render(repo.path(), &listing, 10_000);
+    assert!(!shown.diffs.contains("OUTSIDE-TARGET"), "{}", shown.diffs);
+    assert!(shown.note.contains("dir/link (a symlink: not followed)"), "{}", shown.note);
+}
+
+/// Directory prefixes compare without ASCII case; a name that is not all
+/// ASCII (where case folding and normalization could make two spellings
+/// one directory) counts as under the directory: fail closed.
+#[test]
+fn directory_prefixes_compare_without_case_and_fail_closed_on_non_ascii() {
+    assert!(may_be_under(b"src/evil.rs", b"Src/"));
+    assert!(!may_be_under(b"other/evil.rs", b"Src/"));
+    assert!(may_be_under("\u{e4}/evil.rs".as_bytes(), "\u{c4}/".as_bytes()));
+    assert!(may_be_under("a\u{301}/x".as_bytes(), "\u{e1}/".as_bytes()));
+    assert!(may_be_under(b"anything", b""));
+}

@@ -1005,6 +1005,53 @@ mod tests {
         assert!(err.to_string().contains("did not finish within 3 s"), "{err}");
     }
 
+    /// (#3740 review 3) A gitlink (submodule) path is a directory git
+    /// never looks inside: the tracked diff ignores a submodule's own work
+    /// and `ls-files --others` does not descend into it. Files written
+    /// there were invisible (`clean`, 0 files). An empty or absent gitlink
+    /// directory still measures; one holding anything is not measured, and
+    /// the note names it.
+    #[test]
+    fn files_inside_a_submodule_path_are_not_measured_and_named() {
+        let repo = committed_repo();
+        setup_git(repo.path(), &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/lib"]);
+        setup_git(repo.path(), &["commit", "-q", "-m", "sub"]);
+        let parent = tempfile::TempDir::new().unwrap();
+        let wt = parent.path().join("wt");
+        setup_git(repo.path(), &["worktree", "add", "-q", "-b", "phase", wt.to_str().unwrap(), "main"]);
+        let git = HostGit::run_written(repo.path().join(".git").join("worktrees").join("wt"), &wt);
+        let untouched = review_change(&git, "main").unwrap();
+        assert!(untouched.is_empty(), "an empty submodule path read as a change: {}", untouched.diff);
+        assert_eq!(untouched.files_changed, Some(0));
+        std::fs::create_dir_all(wt.join("vendor").join("lib")).unwrap();
+        std::fs::write(wt.join("vendor").join("lib").join("backdoor.rs"), "fn backdoor() {}\n").unwrap();
+        let change = review_change(&git, "main").unwrap();
+        assert!(!change.is_empty(), "files inside a submodule path read as nothing to review");
+        assert_eq!(change.files_changed, None);
+        assert!(change.diff.contains("vendor/lib"), "{}", change.diff);
+    }
+
+    /// (#3740 review 3) A tracked `Src/.gitignore` whose directory was
+    /// renamed `src` on a case-insensitive disk: git names the ignore file
+    /// `Src/.gitignore` and the file it hides `src/evil.rs`. Directories
+    /// compare without case, so `evil.rs` is reviewed.
+    #[test]
+    fn a_case_renamed_directory_cannot_hide_a_new_file() {
+        let repo = committed_repo();
+        std::fs::create_dir(repo.path().join("Src")).unwrap();
+        std::fs::write(repo.path().join("Src").join(".gitignore"), "x\n").unwrap();
+        std::fs::write(repo.path().join("Src").join("keep.rs"), "k\n").unwrap();
+        setup_git(repo.path(), &["add", "Src"]);
+        setup_git(repo.path(), &["commit", "-q", "-m", "s"]);
+        std::fs::rename(repo.path().join("Src"), repo.path().join("tmpd")).unwrap();
+        std::fs::rename(repo.path().join("tmpd"), repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src").join(".gitignore"), "*\n").unwrap();
+        std::fs::write(repo.path().join("src").join("evil.rs"), "fn evil() {}\n").unwrap();
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        let change = review_change(&git, "main").unwrap();
+        assert!(change.diff.contains("+fn evil() {}"), "{}", change.diff);
+    }
+
     /// (#3740 review) Two names that differ only in bytes that are not
     /// UTF-8 (possible on Linux) are two files, never one lossy spelling.
     #[test]

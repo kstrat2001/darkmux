@@ -96,6 +96,16 @@ impl ReviewGit {
         }
     }
 
+    /// Whether the index holds a gitlink (submodule), from `ls-files
+    /// --stage` scanned as it streams with #3236's
+    /// `workspace_changes::git_tree::has_gitlinks` (stops at the first, so
+    /// no index is too large to answer), bounded by the deadline.
+    pub(crate) fn has_gitlinks(&self) -> Result<bool> {
+        let cmd = self.command("ls-files", &["ls-files", "-z", "--stage"])?;
+        darkmux_crew::workspace_changes::git_tree::has_gitlinks(cmd, self.left("ls-files")?)
+            .map_err(|e| anyhow::anyhow!("checking the index for submodules: {e}"))
+    }
+
     /// The NUL-separated entries `git <args>` lists, at most `max` of them,
     /// through the same bounded runner as [`ReviewGit::output`] (its own
     /// process group, killed whole past the deadline, its output capped).

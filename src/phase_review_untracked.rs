@@ -25,7 +25,10 @@
 //! through `darkmux_crew::contained_file` (no symlink followed at any
 //! component, `O_NONBLOCK`, the open descriptor checked, a byte cap), so no
 //! filter runs, a FIFO cannot hang the read and a link swapped in after the
-//! listing is refused. A symlink that was one when listed shows its target.
+//! listing is refused. A symlink shows its target, read by the same walk
+//! (`read_link_contained`). A submodule's directory, which git does not
+//! look inside, is named and makes the review not measured when it holds
+//! anything.
 //!
 //! **Bounded, and never complete by accident.** Each listing keeps at most
 //! [`MAX_LISTED`] paths. Any doubt (a listing truncated, the tracked paths
@@ -41,6 +44,7 @@
 //! (`HostGit::run_written`).
 
 use crate::phase_review::git::{Entries, ReviewGit};
+use darkmux_crew::contained_file::ContainedFileError;
 use std::path::{Path, PathBuf};
 
 /// The most paths kept from one listing; every entry is counted.
@@ -106,10 +110,64 @@ pub(crate) fn list(git: &ReviewGit, tracked: Option<&[Vec<u8>]>) -> anyhow::Resu
         listing.incomplete.push("the tracked files changed could not be listed: an edited ignore file may hide new files");
     }
     let dirs = gitignore_dirs(tracked.unwrap_or_default().iter().chain(&listing.files).chain(&ignored.kept));
-    for entry in ignored.kept.into_iter().filter(|e| dirs.iter().any(|d| e.starts_with(d))) {
+    for entry in ignored.kept.into_iter().filter(|e| dirs.iter().any(|d| may_be_under(e, d))) {
         add_hidden(&mut listing, entry);
     }
+    add_submodules(git, &mut listing)?;
     Ok(listing)
+}
+
+/// Whether `entry` may lie under directory `dir` (with its `/`). (#3740
+/// review 3) Compared without case, as [`is_ignore_file`] is: on a
+/// case-insensitive disk git names a tracked ignore file `Src/.gitignore`
+/// and the file it hides `src/evil.rs`. A name that is not all ASCII may
+/// match through Unicode case folding or normalization, which this does
+/// not compute, so it is taken as under `dir`: failing closed.
+fn may_be_under(entry: &[u8], dir: &[u8]) -> bool {
+    if !entry.is_ascii() || !dir.is_ascii() {
+        return true;
+    }
+    entry.len() >= dir.len() && entry[..dir.len()].eq_ignore_ascii_case(dir)
+}
+
+/// (#3740 review 3) A submodule's directory is one git never looks inside
+/// here: the diff ignores a submodule's own work and `ls-files --others`
+/// does not descend into a gitlink. So every gitlink whose directory holds
+/// anything is named, and makes the review not measured. An absent or empty
+/// one (an uninitialized submodule) holds nothing to review.
+fn add_submodules(git: &ReviewGit, listing: &mut UntrackedListing) -> anyhow::Result<()> {
+    if !git.has_gitlinks()? {
+        return Ok(());
+    }
+    let index = git.entries(&["ls-files", "-z", "--stage"], usize::MAX)?;
+    if index.truncated {
+        listing.incomplete.push("the index is too large to name every submodule: one may hold new files");
+    }
+    let root = git.dir().to_path_buf();
+    for path in index.kept.iter().filter_map(|e| gitlink_path(e)) {
+        if holds_anything(&root.join(rel_path(path))) {
+            listing.unlisted.push((path.to_vec(), "a submodule: files inside it are not reviewed"));
+        }
+    }
+    Ok(())
+}
+
+/// The path of a `ls-files --stage` entry (`<mode> <oid> <stage>\t<path>`)
+/// when it is a gitlink.
+fn gitlink_path(entry: &[u8]) -> Option<&[u8]> {
+    let tab = entry.iter().position(|b| *b == b'\t')?;
+    entry.starts_with(b"160000 ").then(|| &entry[tab + 1..])
+}
+
+/// Whether `dir` holds anything: an absent path holds nothing, an empty
+/// directory nothing; anything else (entries, an unreadable directory, a
+/// file or link where the submodule should be) may hold work.
+fn holds_anything(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Ok(m) if m.is_dir() => std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_some()),
+        Ok(_) => true,
+    }
 }
 
 /// An ignored entry a changed `.gitignore` may hide: a file is reviewed, a
@@ -205,11 +263,13 @@ fn new_file_diff(root: &Path, path: &[u8], remaining: usize) -> Result<String, S
     let rel = rel_path(path);
     let name = shown(path);
     let header = format!("diff --git a/{name} b/{name}\nnew file (untracked)\n");
-    let is_link = std::fs::symlink_metadata(root.join(&rel)).is_ok_and(|m| m.file_type().is_symlink());
-    let body = if is_link {
-        link_lines(&name, &root.join(&rel))?
-    } else {
-        content_lines(&name, &read_new_file(root, &rel, remaining)?)
+    // (#3740 review 3) The link is read by the contained walk too: no
+    // directory above it is followed, whatever was swapped in after the
+    // listing.
+    let body = match darkmux_crew::contained_file::read_link_contained(root, &rel) {
+        Ok(target) => link_lines(&name, &target),
+        Err(ContainedFileError::Refused(why)) if why.ends_with("` is not a symlink") => content_lines(&name, &read_new_file(root, &rel, remaining)?),
+        Err(e) => return Err(refusal(&e)),
     };
     let diff = header + &body;
     if diff.len() > remaining {
@@ -219,10 +279,9 @@ fn new_file_diff(root: &Path, path: &[u8], remaining: usize) -> Result<String, S
 }
 
 /// A symlink's diff lines: its target, never what it points at.
-fn link_lines(name: &str, link: &Path) -> Result<String, String> {
-    let target = std::fs::read_link(link).map_err(|_| "unreadable symlink".to_string())?;
+fn link_lines(name: &str, target: &Path) -> String {
     let target = darkmux_types::user_files::escape_text(&target.to_string_lossy());
-    Ok(format!("--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+{target}\n\\ No newline at end of file\n"))
+    format!("--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+{target}\n\\ No newline at end of file\n")
 }
 
 /// The bytes of the new file `root/rel`, at most `cap`, through
@@ -233,8 +292,7 @@ pub(crate) fn read_new_file(root: &Path, rel: &Path, cap: usize) -> Result<Vec<u
 }
 
 /// Why a contained read gave no file, naming no path.
-fn refusal(e: &darkmux_crew::contained_file::ContainedFileError) -> String {
-    use darkmux_crew::contained_file::ContainedFileError;
+fn refusal(e: &ContainedFileError) -> String {
     let why = match e {
         ContainedFileError::NotFound => "gone",
         ContainedFileError::Io(_) => "unreadable",
