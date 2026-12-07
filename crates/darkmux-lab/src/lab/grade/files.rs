@@ -34,10 +34,33 @@ pub(crate) struct Changes {
     pub modified: Vec<Modified>,
 }
 
+/// An entry a walk could not read: its path inside the walked tree (`.` for
+/// the tree itself), and why.
+#[derive(Debug)]
+pub(crate) struct Unreadable {
+    rel: String,
+    err: std::io::Error,
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "reading {}: {}", self.rel, self.err)
+    }
+}
+
+impl std::error::Error for Unreadable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.err)
+    }
+}
+
+/// How the result differs from the fixture. What the fixture cannot be read
+/// is the eval's to fix; what the result cannot be read is attributed by
+/// [`super::on_result`].
 pub(crate) fn compare(fixture: &Path, result: &Path) -> Result<Changes> {
-    let mut before = walk(fixture)?;
+    let mut before = walk(fixture).map_err(|u| anyhow::Error::from(u).context("the fixture cannot be read"))?;
     drop_eval_dir(fixture, &mut before);
-    let mut after = walk(result)?;
+    let mut after = walk(result).map_err(|u| super::on_result(u.into(), "the result cannot be read"))?;
     let mut changes = Changes::default();
     for (path, old) in before {
         match after.remove(&path) {
@@ -71,21 +94,25 @@ fn bytes(e: Entry) -> Option<Vec<u8>> {
     }
 }
 
-fn walk(root: &Path) -> Result<BTreeMap<String, Entry>> {
+fn walk(root: &Path) -> std::result::Result<BTreeMap<String, Entry>, Unreadable> {
     let mut out = BTreeMap::new();
     walk_into(root, "", &mut out)?;
     Ok(out)
 }
 
-fn walk_into(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Entry>) -> Result<()> {
-    for (name, path, kind) in entries(dir)? {
+fn walk_into(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Entry>) -> std::result::Result<(), Unreadable> {
+    let unreadable = |rel: &str| {
+        let rel = if rel.is_empty() { ".".to_string() } else { rel.to_string() };
+        move |err| Unreadable { rel, err }
+    };
+    for (name, path, kind) in entries(dir).map_err(unreadable(prefix))? {
         if is_artifact(prefix, &name) {
             continue;
         }
         let rel = join_rel(prefix, &name);
         if kind.is_dir() {
             walk_into(&path, &rel, out)?;
-        } else if let Some(e) = read_entry(&path, kind)? {
+        } else if let Some(e) = read_entry(&path, kind).map_err(unreadable(&rel))? {
             out.insert(rel, e);
         }
     }
@@ -94,9 +121,8 @@ fn walk_into(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Entry>) -> Res
 
 /// Every entry of `dir`: its name, path and type (a link's own type, never
 /// its target's).
-fn entries(dir: &Path) -> Result<Vec<(String, std::path::PathBuf, fs::FileType)>> {
-    fs::read_dir(dir)
-        .with_context(|| format!("reading {}", dir.display()))?
+fn entries(dir: &Path) -> std::io::Result<Vec<(String, std::path::PathBuf, fs::FileType)>> {
+    fs::read_dir(dir)?
         .map(|entry| {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -124,7 +150,7 @@ pub(crate) fn is_artifact(prefix: &str, name: &str) -> bool {
 /// Remove every run or build dropping under `dir` (see [`is_artifact`]).
 /// Symlinks are removed as links, never followed.
 pub(crate) fn prune_artifacts(dir: &Path, prefix: &str) -> Result<()> {
-    for (name, path, kind) in entries(dir)? {
+    for (name, path, kind) in entries(dir).with_context(|| format!("reading {}", dir.display()))? {
         if is_artifact(prefix, &name) {
             remove(&path, kind)?;
         } else if kind.is_dir() {
@@ -145,15 +171,14 @@ fn remove(path: &Path, kind: fs::FileType) -> Result<()> {
 }
 
 /// A file's bytes or a symlink's target; `None` for anything else.
-fn read_entry(path: &Path, kind: fs::FileType) -> Result<Option<Entry>> {
+fn read_entry(path: &Path, kind: fs::FileType) -> std::io::Result<Option<Entry>> {
     if kind.is_symlink() {
         return Ok(Some(Entry::Symlink(
             fs::read_link(path)?.to_string_lossy().into_owned(),
         )));
     }
     if kind.is_file() {
-        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        return Ok(Some(Entry::File(bytes)));
+        return Ok(Some(Entry::File(fs::read(path)?)));
     }
     Ok(None)
 }

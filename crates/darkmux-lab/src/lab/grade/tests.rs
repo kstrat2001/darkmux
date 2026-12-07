@@ -1121,6 +1121,106 @@ fn a_grading_the_result_broke_is_a_graded_fail_and_one_the_eval_broke_is_refused
     assert!(crate::lab::submit::refusal_for(&manifest, &stats).is_some(), "no result about the model");
 }
 
+/// (#3774) Whatever the result made unreadable (a file of its own, a fixture
+/// file, a folder: `chmod 000` is the model's to run) is the result's doing:
+/// a graded fail naming the path inside the result, shared by `lab submit`.
+/// Never a `grader` row the model could hide a bad run behind.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn what_the_result_made_unreadable_is_a_graded_fail_naming_the_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let _host = TestsOnHost::set();
+    for locked in ["test/c.t", "src/a.txt", "test/sub"] {
+        let tmp = TempDir::new().unwrap();
+        let (run_dir, got) = apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |_, r| {
+            if locked == "test/sub" {
+                write(r, "test/sub/d.t", "value=1");
+            } else if locked == "test/c.t" {
+                write(r, locked, "value=1");
+            }
+            fs::set_permissions(r.join(locked), fs::Permissions::from_mode(0o000)).unwrap();
+        });
+        let r = tmp.path().join("result").join(locked);
+        fs::set_permissions(&r, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!got.unwrap().unwrap().passed, "{locked}");
+        let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+        assert_eq!(failed(&grade), ["result"], "{locked}: {:?}", grade.checks);
+        let evidence = &grade.checks[0].evidence;
+        assert!(evidence.contains(&format!("reading {locked}:")), "{locked}: {evidence}");
+        assert!(!evidence.contains(&tmp.path().display().to_string()), "inside the result only: {evidence}");
+        let (manifest, stats) = submit_reads(&run_dir);
+        assert_eq!(crate::lab::submit::refusal_for(&manifest, &stats), None, "{locked}");
+    }
+}
+
+/// (#3774) A result the walk can read but its copy cannot be made ready (a
+/// read-only folder holding a run dropping the copy must prune) is the
+/// result's doing too: a graded fail, never a `grader` row.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_result_its_copy_cannot_be_made_ready_is_a_graded_fail() {
+    use std::os::unix::fs::PermissionsExt;
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let (run_dir, got) = apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |_, r| {
+        write(r, "test/__pycache__/x.pyc", "dropping");
+        fs::set_permissions(r.join("test"), fs::Permissions::from_mode(0o555)).unwrap();
+    });
+    fs::set_permissions(tmp.path().join("result/test"), fs::Permissions::from_mode(0o755)).unwrap();
+    // The copies kept the read-only folder: let the temp dir go.
+    std::process::Command::new("chmod").args(["-R", "u+w"]).arg(&run_dir).status().unwrap();
+    assert!(!got.unwrap().unwrap().passed);
+    let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(failed(&grade), ["result"], "{:?}", grade.checks);
+    assert!(grade.checks[0].evidence.contains("the result cannot be copied"), "{}", grade.checks[0].evidence);
+}
+
+/// (#3774) A planted-bug file the result made read-only (readable, so the
+/// walk and the copy pass) cannot take the bug: the result's doing, a graded
+/// fail naming the file.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_planted_bug_file_the_result_made_read_only_is_a_graded_fail() {
+    use std::os::unix::fs::PermissionsExt;
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let (run_dir, got) = apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |_, r| {
+        fs::set_permissions(r.join("src/a.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+    });
+    std::process::Command::new("chmod").args(["-R", "u+w"]).arg(tmp.path()).status().unwrap();
+    assert!(!got.unwrap().unwrap().passed);
+    let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(failed(&grade), ["result"], "{:?}", grade.checks);
+    assert!(grade.checks[0].evidence.contains("src/a.txt cannot take a planted bug"), "{}", grade.checks[0].evidence);
+}
+
+/// (#3774) A planted-bug path the FIXTURE reaches through a symlink is the
+/// eval's to fix, not the result's: every run of it would fail otherwise. A
+/// `grader` row, refused, naming the fixture.
+#[test]
+#[serial_test::serial]
+fn a_planted_bug_path_the_fixture_symlinks_is_the_evals_fault() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    write(&real, "a.txt", "value=1\nother=2\n");
+    let (run_dir, got) = apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |f, r| {
+        for tree in [f, r] {
+            fs::remove_dir_all(tree.join("src")).unwrap();
+            std::os::unix::fs::symlink(&real, tree.join("src")).unwrap();
+        }
+    });
+    assert!(!got.unwrap().unwrap().passed);
+    let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(failed(&grade), ["grader"], "{:?}", grade.checks);
+    assert!(grade.checks[0].evidence.contains("the fixture reaches src/a.txt through a symlink"), "{}", grade.checks[0].evidence);
+    let (manifest, stats) = submit_reads(&run_dir);
+    assert!(crate::lab::submit::refusal_for(&manifest, &stats).is_some());
+}
+
 /// (#3774) A planted-bug path the result blocked (a file where the fixture
 /// has a folder, a folder where it has the file) is the result's doing: a
 /// graded fail, never a `grader` row.
@@ -1733,6 +1833,8 @@ fn an_unreadable_tree_is_an_error_not_an_empty_diff() {
     for (a, b) in [(&missing, &f), (&f, &missing)] {
         let err = super::files::compare(a, b).unwrap_err();
         assert!(format!("{err:#}").contains("reading"), "{err:#}");
+        // (#3774) A tree that is gone is the machine's, never the result's.
+        assert!(err.downcast_ref::<ResultFault>().is_none(), "{err:#}");
     }
     assert!(super::files::prune_artifacts(&missing, "").is_err());
 }

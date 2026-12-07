@@ -339,7 +339,7 @@ fn suite_row<'s>(
     if before.counts.is_none() {
         bail!("the fixture's own suite run left no readable report: cannot tell which tests must still pass");
     }
-    let run = run_suite(input.runner, spec, input.result, &copies.fresh()?, "")?;
+    let run = run_result_suite(input, spec, &copies.fresh()?, "")?;
     let check = suite_check(spec, &run, &before, input.baseline_test_count)?;
     Ok((check, run, spec))
 }
@@ -353,7 +353,7 @@ fn portable_row(
     let Some(portable) = &input.spec.portable else {
         return Ok(None);
     };
-    let elsewhere = run_suite(input.runner, spec, input.result, &copies.fresh()?, "elsewhere")?;
+    let elsewhere = run_result_suite(input, spec, &copies.fresh()?, "elsewhere")?;
     let same =
         elsewhere.counts.as_ref().map(|c| c.passed()) == suite.counts.as_ref().map(|c| c.passed());
     let problems = match (elsewhere.green(), same) {
@@ -551,9 +551,28 @@ fn run_suite(runner: &Runner, spec: &SuiteGrade, source: &Path, root: &Path, rel
     run_suite_in(runner, spec, root, &Path::new(rel).join("result"))
 }
 
+/// [`run_suite`] on the result: what its copy meets in the result's own tree
+/// is attributed by [`on_result`].
+fn run_result_suite(input: &GradeInput, spec: &SuiteGrade, root: &Path, rel: &str) -> Result<SuiteRun> {
+    copy_result_into(input.result, &root.join(rel))?;
+    run_suite_in(input.runner, spec, root, &Path::new(rel).join("result"))
+}
+
+/// [`copy_into`] for the result: the work dir is the machine's, what the
+/// copy meets in the result is attributed by [`on_result`].
+fn copy_result_into(result: &Path, at: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(at).with_context(|| format!("creating {}", at.display()))?;
+    clone_into(result, at).map_err(|e| on_result(e, "the result cannot be copied for its suite"))
+}
+
 /// Copy `source` to `<at>/result`, creating `at`.
 fn copy_into(source: &Path, at: &Path) -> Result<PathBuf> {
     fs::create_dir_all(at).with_context(|| format!("creating {}", at.display()))?;
+    clone_into(source, at)
+}
+
+/// Clone `source` to `<at>/result`, its run droppings pruned.
+fn clone_into(source: &Path, at: &Path) -> Result<PathBuf> {
     let dir = at.join("result");
     crate::lab::cow_clone::cow_clone_dir_excluding(
         source,
@@ -809,6 +828,9 @@ fn planted_files(
     }
     let mut originals = std::collections::BTreeMap::new();
     for (i, mutant) in spec.mutants.iter().enumerate() {
+        if let Some(block) = planted_path_block(fixture, &mutant.file)? {
+            bail!("planted bug {} cannot be written: the fixture {block}", i + 1);
+        }
         let original = fs::read_to_string(fixture.join(&mutant.file))
             .with_context(|| format!("reading the fixture's {} for a planted bug", mutant.file))?;
         if original.matches(&mutant.find).count() != 1 {
@@ -835,23 +857,31 @@ fn run_planted(
     content: &str,
 ) -> Result<SuiteRun> {
     let at = copies.fresh()?;
-    let dir = copy_into(input.result, &at)?;
-    let target = dir.join(file);
-    planted_path_open(&dir, file)?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
+    let dir = copy_result_into(input.result, &at)?;
+    if let Some(block) = planted_path_block(&dir, file)? {
+        let fault = format!("the result {block}; the grader writes no planted bug there");
+        return Err(ResultFault(fault).into());
     }
-    fs::write(&target, content)?;
+    write_planted(&dir.join(file), content).map_err(|e| on_result(e, &format!("the result's {file} cannot take a planted bug")))?;
     let run = run_suite_in(input.runner, suite, &at, Path::new("result"))?;
     let _ = fs::remove_dir_all(&at);
     Ok(run)
 }
 
-/// `Ok` when a planted bug can be written at `file` in the result's copy
-/// `dir`. The path must be plain (the workload's to get right), and the
-/// result must not block it: a symlink on the way, a file where the fixture
-/// has a folder, or a folder where it has the file is a [`ResultFault`].
-fn planted_path_open(dir: &Path, file: &str) -> Result<()> {
+/// Write a planted bug's `content` at `target`, making its folder.
+fn write_planted(target: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(fs::write(target, content)?)
+}
+
+/// How the tree `dir` blocks a planted bug at `file`, or `None`: a symlink on
+/// the way, a file where a folder goes, a folder where the file goes. Whose
+/// fault that is depends on the tree (the fixture: the eval's; the result:
+/// the model's), so the caller says. A path that is not plain and relative is
+/// the workload's to get right.
+fn planted_path_block(dir: &Path, file: &str) -> Result<Option<String>> {
     let parts: Vec<_> = Path::new(file).components().collect();
     let mut walked = dir.to_path_buf();
     for (i, part) in parts.iter().enumerate() {
@@ -863,10 +893,9 @@ fn planted_path_open(dir: &Path, file: &str) -> Result<()> {
             continue;
         };
         let rel = walked.strip_prefix(dir).unwrap_or(&walked).display().to_string();
-        let fault = format!("the result reaches {file} {why} ({rel}); the grader writes no planted bug there");
-        return Err(ResultFault(fault).into());
+        return Ok(Some(format!("reaches {file} {why} ({rel})")));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// How an entry on a planted bug's path blocks it, `last` when it is the
@@ -876,7 +905,7 @@ fn blocks(m: &fs::Metadata, last: bool) -> Option<&'static str> {
     if m.file_type().is_symlink() {
         Some("through a symlink")
     } else if m.is_dir() == last {
-        Some(if last { "as a folder where the fixture has the file" } else { "through a file where the fixture has a folder" })
+        Some(if last { "as a folder, not a file" } else { "through a file, not a folder" })
     } else {
         None
     }
@@ -917,11 +946,13 @@ fn baseline_test_count(fixture: &Path) -> Option<u64> {
 #[derive(Debug)]
 pub(crate) struct Interrupted;
 
-/// A grading the RESULT made impossible: it reaches a planted-bug file
-/// through a symlink, or put a file where the fixture has a folder (or a
-/// folder where it has the file). The model's work, so a graded fail (a
-/// `result` row) that `lab submit` shares, never a `grader` row: only a
-/// grader the eval or the machine stopped says nothing about the model.
+/// A grading the RESULT made impossible, attributed by the tree the problem
+/// is in: something in the result it cannot read or copy (`chmod 000` is
+/// the model's to run), or a planted-bug path the result blocks (a symlink, a
+/// file where a folder goes, a folder where the file goes). The model's work,
+/// so a graded fail (a `result` row) that `lab submit` shares, never a
+/// `grader` row: only what is wrong in the fixture, the eval's definition or
+/// the machine says nothing about the model.
 #[derive(Debug)]
 pub(crate) struct ResultFault(String);
 
@@ -932,6 +963,23 @@ impl std::fmt::Display for ResultFault {
 }
 
 impl std::error::Error for ResultFault {}
+
+/// An error met on the result's own tree, attributed by its cause. What the
+/// result made unreadable, or blocked with the wrong kind of entry, is its
+/// own doing: a [`ResultFault`] saying `what` and why. Anything else (a tree
+/// that is gone, a full disk) is the machine's, passed on as it was.
+pub(crate) fn on_result(e: anyhow::Error, what: &str) -> anyhow::Error {
+    use std::io::ErrorKind::{IsADirectory, NotADirectory, PermissionDenied};
+    let caused = e
+        .chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|io| matches!(io.kind(), PermissionDenied | NotADirectory | IsADirectory));
+    if caused {
+        ResultFault(format!("{what} ({e})")).into()
+    } else {
+        e.context(what.to_string())
+    }
+}
 
 /// The id of the row a grading the result made impossible records.
 pub(crate) const RESULT_CHECK: &str = "result";
