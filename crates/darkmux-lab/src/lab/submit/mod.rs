@@ -201,7 +201,29 @@ pub fn refusal_for(manifest: &Value, stats: &Value) -> Option<&'static str> {
     if stats.get("verify_ungated") == Some(&Value::Bool(true)) {
         return Some("it passed before the work gate existed");
     }
+    if grader_did_not_finish(manifest) {
+        return Some("it was not graded: its grader did not finish");
+    }
     None
+}
+
+/// (#3774) The grader recorded that it did not finish (a signal stopped it,
+/// or it could not run): the `grader` row, which it writes for nothing else.
+/// Not a verdict about the model, whatever the run's verdict says.
+fn grader_did_not_finish(manifest: &Value) -> bool {
+    let checks = manifest.pointer("/verify/grade/checks").and_then(Value::as_array);
+    checks.into_iter().flatten().any(|c| c.get("id").and_then(Value::as_str) == Some(crate::lab::grade::GRADER_CHECK))
+}
+
+/// (#3774) Why a run of the workload document `doc` is not shared, or `None`:
+/// a document that declares `verify.grade` is shared only with the grade the
+/// run reached. A run carrying none was never graded (a grader stopped before
+/// it recorded, or a darkmux that did not grade), however its verify reads.
+pub fn ungraded_refusal(doc: &[u8], manifest: &Value) -> Option<&'static str> {
+    let doc: Value = serde_json::from_slice(doc).ok()?;
+    let declares = doc.pointer("/workload/verify/grade").is_some_and(|g| !g.is_null());
+    let graded = manifest.pointer("/verify/grade").is_some_and(|g| !g.is_null());
+    (declares && !graded).then_some("declares a grader, but it was not graded")
 }
 
 /// The commit `HEAD` was on through these runs, from `git reflog show
@@ -1880,13 +1902,14 @@ fn eval_workloads(source: &Path, commit_sha: &str, fixture_manifest: &Value, inp
             .output(&["show", &format!("{commit_sha}:{path}")])
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| sha256::hex(&o.stdout));
-        match at_commit {
+            .map(|o| o.stdout);
+        match at_commit.as_deref().map(|doc| (sha256::hex(doc), ungraded_refusal(doc, &input.manifest))) {
             None => refused.push(format!("{}: the fixture has no {path} at {short}", input.run_id)),
-            Some(at) if at != sha => {
+            Some((at, _)) if at != sha => {
                 refused.push(format!("{}: its workload {path} is not the one at {short} (it was changed)", input.run_id))
             }
-            Some(_) => proved.push((path, sha)),
+            Some((_, Some(why))) => refused.push(format!("{}: its workload {path} {why}", input.run_id)),
+            Some((_, None)) => proved.push((path, sha)),
         }
     }
     if !refused.is_empty() {

@@ -914,6 +914,158 @@ fn the_lab_run_step_records_a_fail_when_the_gate_errs() {
     );
 }
 
+/// (#3774) A run whose raw verify passed, a graded workload whose suite runs
+/// `command` (after `edit` changes the fixture and the result), and the
+/// lab-run step applied to it.
+fn apply_with_suite(
+    root: &Path,
+    command: &str,
+    edit: impl Fn(&Path, &Path),
+) -> (PathBuf, Result<Option<WorkGateResult>>) {
+    let f = fixture(root);
+    let r = result_from(root, &f);
+    write(&r, "test/b.t", "value=1");
+    edit(&f, &r);
+    let run_dir = root.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(
+        run_dir.join("manifest.json"),
+        r#"{"ok": true, "verify": {"passed": true, "details": "raw ok"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        run_dir.join("qa-reply.json"),
+        r#"{"result":"stop","final_assistant":"done"}"#,
+    )
+    .unwrap();
+    let mut s = spec();
+    let suite = s.suite.as_mut().unwrap();
+    suite.more_than_baseline = false;
+    suite.command = command.into();
+    let loaded = crate::workloads::types::LoadedWorkload {
+        manifest: serde_json::from_value(serde_json::json!({"workload": {"id": "w", "provider": "coding-task",
+            "prompt": PROMPT, "verify": {"command": "true", "grade": s}}}))
+        .unwrap(),
+        base_dir: root.to_path_buf(),
+        source: crate::workloads::types::WorkloadSource::OnDisk,
+        lab_inputs: None,
+    };
+    let raw = crate::workloads::types::VerifyOutcome {
+        passed: true,
+        details: "raw ok".into(),
+    };
+    let got = apply(
+        &run_dir,
+        &f,
+        &r,
+        &DispatchEnd::Completed,
+        Some(&raw),
+        &loaded,
+        Ok(None),
+        None,
+    );
+    (run_dir, got)
+}
+
+/// The manifest as `lab submit` reads it, and the stats of a run that
+/// reached a model.
+fn submit_reads(run_dir: &Path) -> (serde_json::Value, serde_json::Value) {
+    let text = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
+    (
+        serde_json::from_str(&text).unwrap(),
+        serde_json::json!({"model": "darkmux:m"}),
+    )
+}
+
+/// (#3774) A suite that a signal of its own kills (SIGKILL, SIGTERM) did not
+/// pass: on the result it is a graded fail; on the fixture the grader cannot
+/// tell which tests must pass, so the run is not graded and `lab submit`
+/// refuses it. Neither is ever a pass.
+#[test]
+#[serial_test::serial]
+fn a_suite_killed_by_a_signal_is_never_a_pass() {
+    let _host = TestsOnHost::set();
+    for sig in ["KILL", "TERM"] {
+        let tmp = TempDir::new().unwrap();
+        let kill = format!("kill -{sig} $$\n");
+        let (run_dir, got) =
+            apply_with_suite(tmp.path(), "sh run.sh ${REPORT}", |_, r| write(r, "run.sh", &kill));
+        let got = got.unwrap().unwrap();
+        assert!(!got.passed, "{sig}: {}", got.details);
+        let m = RunManifest::read(&run_dir).unwrap();
+        assert_eq!(m.verify_passed(), Some(false), "{sig}");
+        let grade = m.verify_report().unwrap().grade.clone().unwrap();
+        let suite = grade.checks.iter().find(|c| c.id == "suite").unwrap();
+        assert!(
+            !suite.passed && suite.evidence.contains("killed by a signal"),
+            "{sig}: {}",
+            suite.evidence
+        );
+        let (manifest, stats) = submit_reads(&run_dir);
+        assert!(!crate::lab::submit::passed_from(&manifest), "{sig}");
+
+        let tmp = TempDir::new().unwrap();
+        let (run_dir, got) = apply_with_suite(tmp.path(), &format!("kill -{sig} $$"), |_, _| {});
+        assert!(!got.unwrap().unwrap().passed, "{sig}");
+        let m = RunManifest::read(&run_dir).unwrap();
+        assert_eq!(m.verify_passed(), Some(false), "{sig}");
+        let (manifest, _) = submit_reads(&run_dir);
+        let refusal = crate::lab::submit::refusal_for(&manifest, &stats);
+        assert!(
+            refusal.is_some_and(|r| r.contains("not graded")),
+            "{sig}: {refusal:?}"
+        );
+    }
+}
+
+/// (#3774) An operator's signal reaching darkmux while the grader runs (here
+/// the suite sends SIGTERM to darkmux itself) stops the grading. The run was
+/// not graded: the manifest fails closed with a `grader` row saying so and
+/// keeps the ungraded verdict for a regrade to AND with, `lab submit`
+/// refuses it, and the stop is passed on so the run ends interrupted.
+#[test]
+#[serial_test::serial]
+fn a_grader_stopped_by_an_operator_signal_is_recorded_not_graded_and_passed_on() {
+    // It raises the process-wide interrupt flag.
+    darkmux_types::run_in_own_process!();
+    let _host = TestsOnHost::set();
+    darkmux_types::interrupt::install_term();
+    let tmp = TempDir::new().unwrap();
+    let (run_dir, got) = apply_with_suite(tmp.path(), "kill -TERM $PPID; sleep 30", |_, _| {});
+    let stop_reason = darkmux_types::interrupt::stop_reason();
+    darkmux_types::interrupt::reset_for_test();
+    assert_eq!(stop_reason, Some("SIGTERM"));
+    let err = got.expect_err("the stop is passed on");
+    assert!(err.downcast_ref::<Interrupted>().is_some(), "{err:#}");
+    let m = RunManifest::read(&run_dir).unwrap();
+    assert_eq!(m.verify_passed(), Some(false), "an ungraded run never keeps the raw pass");
+    let report = m.verify_report().unwrap();
+    assert!(report.details.contains("not graded"), "{}", report.details);
+    let grade = report.grade.clone().unwrap();
+    assert!(!grade.passed);
+    assert_eq!(failed(&grade), ["grader"]);
+    assert!(grade.checks[0].evidence.contains("not graded"), "{}", grade.checks[0].evidence);
+    assert_eq!(grade.ungraded_passed, Some(true), "a regrade ANDs with the raw verdict");
+    let (manifest, stats) = submit_reads(&run_dir);
+    let refusal = crate::lab::submit::refusal_for(&manifest, &stats);
+    assert!(refusal.is_some_and(|r| r.contains("not graded")), "{refusal:?}");
+}
+
+/// (#3774) A stop is passed on whether or not its record could be written:
+/// a manifest that refuses the record still ends the run stopped, and says
+/// why nothing was recorded.
+#[test]
+fn a_stop_is_passed_on_even_when_its_record_cannot_be_written() {
+    let tmp = TempDir::new().unwrap();
+    let ungraded = Ungraded { passed: true, details: String::new() };
+    fs::write(tmp.path().join("manifest.json"), r#"{"verify": "pass"}"#).unwrap();
+    let err = record_or_stop(tmp.path(), GradeRecord::default(), &ungraded, Some(Interrupted.into())).unwrap_err();
+    assert!(err.downcast_ref::<Interrupted>().is_some(), "{err:#}");
+    assert!(format!("{err:#}").contains("could not be recorded"), "{err:#}");
+    let err = record_or_stop(tmp.path(), GradeRecord::default(), &ungraded, None).unwrap_err();
+    assert!(err.downcast_ref::<Interrupted>().is_none() && err.to_string().contains("not a JSON object"), "{err:#}");
+}
+
 /// A dispatch that exits cleanly at its turn limit, or leaves no envelope,
 /// did not finish: only the runtime's `stop` is the model stopping itself.
 #[test]

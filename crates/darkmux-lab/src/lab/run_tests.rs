@@ -855,3 +855,61 @@ fn a_run_snapshots_each_models_hardware_when_it_starts() {
     );
     assert_eq!(manifest(&o)["manifest_schema_version"], serde_json::Value::Null, "the scripted provider stamps none");
 }
+
+// ─── #3774: a grader a signal stopped never leaves a complete pass ──────
+
+/// (#3774) A grading a signal stopped fails the run's verdict closed as not
+/// graded and hands the stop back; every other gate result passes through.
+#[test]
+fn a_stopped_grading_fails_the_verdict_closed_and_hands_the_stop_back() {
+    let (gate, stop) = grading_stop(Err(crate::lab::grade::Interrupted.into()));
+    let stop = stop.expect("the stop is handed back");
+    assert!(stop.downcast_ref::<crate::lab::grade::Interrupted>().is_some(), "{stop:#}");
+    let mut verify = VerifyOutcome { passed: true, details: "raw ok".into() };
+    assert_eq!(settle_verify(Some(&mut verify), gate), None, "a stop is no gate failure to warn about");
+    assert!(!verify.passed, "the raw pass is never kept");
+    assert_eq!(verify.details, "not graded: interrupted while running the suite");
+
+    let (gate, stop) = grading_stop(Err(anyhow!("boom")));
+    assert!(stop.is_none());
+    assert_eq!(gate.unwrap_err().to_string(), "boom");
+    let (gate, stop) = grading_stop(Ok(None));
+    assert!(stop.is_none() && matches!(gate, Ok(None)));
+}
+
+/// (#3774) A run whose grader the operator's signal stopped ends interrupted,
+/// and the stop ends the batch; one with no stop ends complete. A stop raised
+/// by the run's own bound is no operator's: the run ends as an error.
+#[test]
+#[serial_test::serial]
+fn a_run_its_grader_was_stopped_in_ends_interrupted_never_complete() {
+    // It raises the process-wide interrupt flag.
+    darkmux_types::run_in_own_process!();
+    let tmp = TempDir::new().unwrap();
+    let start = |name: &str| {
+        let dir = tmp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        (lifecycle::RunLifecycle::start(&dir, name, "w", "p").unwrap(), dir)
+    };
+    let (lc, dir) = start("complete");
+    assert!(end_run(lc, None, &dir).unwrap().is_none());
+    assert_eq!(lifecycle::read(&dir).unwrap().status, lifecycle::LifecycleStatus::Complete);
+
+    darkmux_types::interrupt::reset_for_test();
+    darkmux_types::interrupt::mark_bound_exceeded();
+    let (lc, dir) = start("bound");
+    let failed = end_run(lc, Some(crate::lab::grade::Interrupted.into()), &dir);
+    darkmux_types::interrupt::reset_for_test();
+    assert!(failed.unwrap().is_some(), "the run's own bound fails the run, not the batch");
+    assert_eq!(lifecycle::read(&dir).unwrap().status, lifecycle::LifecycleStatus::Error);
+
+    darkmux_types::interrupt::raise_for_test();
+    let (lc, dir) = start("stopped");
+    let ended = end_run(lc, Some(crate::lab::grade::Interrupted.into()), &dir);
+    darkmux_types::interrupt::reset_for_test();
+    let err = ended.expect_err("an operator's stop ends the batch");
+    assert!(err.downcast_ref::<crate::lab::grade::Interrupted>().is_some(), "{err:#}");
+    let rec = lifecycle::read(&dir).unwrap();
+    assert_eq!(rec.status, lifecycle::LifecycleStatus::Interrupted);
+    assert_eq!(rec.error.as_deref(), Some("interrupted while running the suite"));
+}

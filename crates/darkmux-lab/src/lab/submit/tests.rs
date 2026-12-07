@@ -418,6 +418,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
 const WORKLOAD_DOC: &[u8] = br#"{"workload":{"id":"pg"}}"#;
 
 fn bench() -> Bench {
+    bench_with(&[])
+}
+
+/// [`bench`], its first commit also holding `docs` (path, text).
+fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
     let root = tempfile::tempdir().unwrap();
     let fixture = root.path().join("fixture");
     std::fs::create_dir(&fixture).unwrap();
@@ -429,6 +434,9 @@ fn bench() -> Bench {
     .unwrap();
     std::fs::create_dir_all(fixture.join("eval/workloads")).unwrap();
     std::fs::write(fixture.join("eval/workloads/pg.json"), WORKLOAD_DOC).unwrap();
+    for (path, text) in docs {
+        std::fs::write(fixture.join(path), text).unwrap();
+    }
     git(&fixture, &["add", "."]);
     git(&fixture, &["commit", "-qm", "fixture"]);
     git(&fixture, &["remote", "add", "origin", "https://github.com/kstrat2001/pepper-grinder.git"]);
@@ -910,6 +918,68 @@ fn a_run_not_of_the_eval_own_workload_is_refused() {
     wrong = b.run("old-fixture", "darkmux:m1", json!({}));
     let err = b.gather(&b.machine(Some(b.provenance())), &[wrong], &Stated::default()).unwrap_err().to_string();
     assert!(err.contains("defines no eval_dir"), "{err}");
+}
+
+/// (#3774) A run whose eval workload declares a grader is shared only with
+/// the grade it reached: a run carrying none was not graded (a grader stopped
+/// before it recorded, or a darkmux that never graded), even when its raw
+/// verify passed. A graded run of that workload, failed or passed, is shared.
+#[test]
+fn a_run_of_a_graded_workload_without_a_grade_is_refused() {
+    let doc = br#"{"workload":{"id":"pg","verify":{"grade":{"reply":{"asks":["Say what you did."]}}}}}"#;
+    let b = bench_with(&[("eval/workloads/graded.json", doc)]);
+    let graded_doc = |verify: Value| {
+        json!({"verify": verify, "fixture": {"source_path": b.fixture.display().to_string(), "baseline_hash": "b",
+            "eval_dir": "eval", "workload_path": "eval/workloads/graded.json", "workload_sha256": sha256::hex(doc)}})
+    };
+    let ungraded = b.run("ungraded", "darkmux:m1", graded_doc(json!({"passed": true, "details": "raw ok"})));
+    let err = b.gather(&b.machine(Some(b.provenance())), &[ungraded], &Stated::default()).unwrap_err().to_string();
+    assert!(
+        err.contains("ungraded: its workload eval/workloads/graded.json declares a grader, but it was not graded"),
+        "{err}"
+    );
+    let graded = b.run(
+        "graded",
+        "darkmux:m1",
+        graded_doc(json!({"passed": false, "details": "graded: fail", "grade": {"passed": false, "checks": [
+            {"id": "reply", "passed": false, "evidence": "no reply"}]}})),
+    );
+    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[graded], &Stated::default()).unwrap();
+    assert_eq!(built.bundle["runs"][0]["passed"], false, "a graded fail is a result about the model");
+}
+
+/// (#3774) The rule `a_run_of_a_graded_workload_without_a_grade_is_refused`
+/// reads end to end, on its own: only a document that declares a grader asks
+/// for a grade, and only a recorded grade answers it.
+#[test]
+fn a_graded_workloads_run_needs_its_grade() {
+    let graded_doc = br#"{"workload":{"id":"pg","verify":{"command":"true","grade":{"reply":{}}}}}"#;
+    let ungraded = json!({"verify": {"passed": true, "details": "raw ok"}});
+    let graded = json!({"verify": {"passed": false, "grade": {"passed": false, "checks": []}}});
+    assert_eq!(ungraded_refusal(graded_doc, &ungraded), Some("declares a grader, but it was not graded"));
+    assert_eq!(ungraded_refusal(graded_doc, &graded), None);
+    for doc in [&br#"{"workload":{"id":"pg"}}"#[..], br#"{"workload":{"id":"pg","verify":{"grade":null}}}"#] {
+        assert_eq!(ungraded_refusal(doc, &ungraded), None, "{}", String::from_utf8_lossy(doc));
+    }
+    let null_grade = json!({"verify": {"passed": true, "grade": null}});
+    assert!(ungraded_refusal(graded_doc, &null_grade).is_some(), "a null grade is no grade");
+}
+
+/// (#3774) A run whose grader did not finish (a signal stopped it, or it
+/// could not run) carries a failed `grader` row: it was not graded, so it is
+/// no result about the model, and it is refused whatever its verdict says.
+#[test]
+fn a_run_its_grader_did_not_finish_is_refused() {
+    let s = stats();
+    for evidence in ["not graded: interrupted while running the suite", "could not grade: no suite"] {
+        let mut m = manifest();
+        m["verify"]["passed"] = json!(false);
+        m["verify"]["grade"] = json!({"passed": false, "checks": [{"id": "grader", "passed": false, "evidence": evidence}]});
+        assert_eq!(refusal_for(&m, &s), Some("it was not graded: its grader did not finish"), "{evidence}");
+    }
+    let mut m = manifest();
+    m["verify"]["grade"] = json!({"passed": true, "checks": [{"id": "suite", "passed": true, "evidence": "green"}]});
+    assert_eq!(refusal_for(&m, &s), None, "a graded run is a result");
 }
 
 #[test]

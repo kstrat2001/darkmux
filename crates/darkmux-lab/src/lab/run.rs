@@ -452,16 +452,31 @@ impl OneRun<'_> {
             }
         };
 
-        self.record_fixture_and_gate(&run_dir, &source_sandbox_dir, &per_run_sandbox_dir, baseline_hash.as_deref(), &mut result);
+        let stopped =
+            self.record_fixture_and_gate(&run_dir, &source_sandbox_dir, &per_run_sandbox_dir, baseline_hash.as_deref(), &mut result);
+        self.completed(run_id, run_dir, started, &result, lifecycle, stopped)
+    }
 
+    /// The outcome of a run whose provider completed: its notes said, its
+    /// lifecycle ended by [`end_run`] (`stopped`: the signal that stopped its
+    /// grader, when one did).
+    fn completed(
+        &self,
+        run_id: String,
+        run_dir: std::path::PathBuf,
+        started: std::time::Instant,
+        result: &crate::workloads::types::RunResult,
+        lifecycle: lifecycle::RunLifecycle,
+        stopped: Option<anyhow::Error>,
+    ) -> Result<RunOutcome> {
         let provider_id = &self.workload.manifest.workload.provider;
-        let notes = run_notes(provider_id, &result);
+        let notes = run_notes(provider_id, result);
         if !self.opts.quiet {
             println!("  {}", notes.join(" | "));
         }
-        // `result.ok` is the WORK's outcome, carried in the outcome; the
-        // lifecycle records that the run itself ran to completion.
-        lifecycle.finish_complete();
+        if let Some(e) = end_run(lifecycle, stopped, &run_dir)? {
+            return Ok(errored_outcome(provider_id, run_id, run_dir, started.elapsed(), &e));
+        }
         Ok(RunOutcome {
             run_id,
             run_dir,
@@ -476,6 +491,7 @@ impl OneRun<'_> {
 
     /// After the provider completed: enrich its manifest with the fixture's
     /// provenance, then apply the work gate and settle the verify verdict.
+    /// The signal that stopped the grader, when one did (#3774).
     fn record_fixture_and_gate(
         &self,
         run_dir: &Path,
@@ -483,7 +499,7 @@ impl OneRun<'_> {
         sandbox: &Path,
         baseline_hash: Option<&str>,
         result: &mut crate::workloads::types::RunResult,
-    ) {
+    ) -> Option<anyhow::Error> {
         // (#489) Best-effort: fixture provenance is observability, not
         // correctness, so a manifest that cannot be enriched never fails
         // the run.
@@ -523,9 +539,11 @@ impl OneRun<'_> {
         if result.verify.is_none() && self.workload.manifest.workload.verify.as_ref().is_some_and(|v| v.grade.is_some()) {
             result.verify = Some(crate::workloads::types::VerifyOutcome { passed: true, details: String::new() });
         }
+        let (gate, stopped) = grading_stop(gate);
         if let Some(w) = settle_verify(result.verify.as_mut(), gate) {
             warn(self.opts.quiet, &w);
         }
+        stopped
     }
 
     /// The run banner, naming the tier the workload resolved from (#2553),
@@ -578,20 +596,55 @@ impl OneRun<'_> {
         .and_then(|r| r);
         match result {
             Ok(r) => Ok(ProviderRun::Completed(Box::new((r, lifecycle)))),
-            // The operator's stop, by the one decider every record of a
-            // run's ending names it from (never the run's own bound), so this
-            // record and the run's flow terminal read the same ending.
-            Err(e) if darkmux_types::interrupt::stop_reason().is_some() => {
-                lifecycle.finish_interrupted(&e);
-                Err(e)
-            }
-            Err(e) => {
-                lifecycle.finish_error(&e);
-                let id = run_dir.file_name().unwrap_or_default().to_string_lossy();
-                eprintln!("[lab] run {id} failed: {}", lifecycle::error_summary(&e));
-                Ok(ProviderRun::Errored(e))
-            }
+            Err(e) => Ok(ProviderRun::Errored(record_failure(lifecycle, e, run_dir)?)),
         }
+    }
+}
+
+/// Record the end of a run whose provider completed. `result.ok` is the
+/// WORK's outcome, carried in the outcome; the lifecycle records whether the
+/// run itself ran to its end: not when a signal stopped its grader (#3774),
+/// which ends it as [`record_failure`] says, the error handed back when the
+/// run failed rather than the batch.
+fn end_run(lifecycle: lifecycle::RunLifecycle, stopped: Option<anyhow::Error>, run_dir: &Path) -> Result<Option<anyhow::Error>> {
+    match stopped {
+        Some(e) => record_failure(lifecycle, e, run_dir).map(Some),
+        None => {
+            lifecycle.finish_complete();
+            Ok(None)
+        }
+    }
+}
+
+/// Record how a run that raised `e` ended. The operator's stop, by the one
+/// decider every record of a run's ending names it from (never the run's own
+/// bound), so this record and the run's flow terminal read the same ending:
+/// recorded interrupted and passed on, ending the batch (#2462). Any other
+/// error is recorded on the run's lifecycle and handed back: it fails this
+/// run only (#2986).
+fn record_failure(lifecycle: lifecycle::RunLifecycle, e: anyhow::Error, run_dir: &Path) -> Result<anyhow::Error> {
+    if darkmux_types::interrupt::stop_reason().is_some() {
+        lifecycle.finish_interrupted(&e);
+        return Err(e);
+    }
+    lifecycle.finish_error(&e);
+    let id = run_dir.file_name().unwrap_or_default().to_string_lossy();
+    eprintln!("[lab] run {id} failed: {}", lifecycle::error_summary(&e));
+    Ok(e)
+}
+
+/// (#3774) The grader's verdict, split from the signal that stopped it. A
+/// stopped grading fails the verdict closed as not graded, and the stop is
+/// handed back so the run ends as stopped, never as complete.
+fn grading_stop(
+    gate: Result<Option<crate::lab::verify_gate::WorkGateResult>>,
+) -> (Result<Option<crate::lab::verify_gate::WorkGateResult>>, Option<anyhow::Error>) {
+    match gate {
+        Err(e) if e.downcast_ref::<crate::lab::grade::Interrupted>().is_some() => {
+            let verdict = crate::lab::verify_gate::WorkGateResult { passed: false, details: format!("not graded: {e:#}"), tests_added: None };
+            (Ok(Some(verdict)), Some(e))
+        }
+        gate => (gate, None),
     }
 }
 
