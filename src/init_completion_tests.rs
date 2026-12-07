@@ -125,6 +125,7 @@ fn resolved(cfg: &DarkmuxConfig) -> Vec<(&'static str, String)> {
         identity_path_override,
         templates_override_dirs,
         skills_override_dirs,
+        relative_skills_dir_problem,
         resolved_locations
     );
     // Read only with its tier outside the types crate; the value is what

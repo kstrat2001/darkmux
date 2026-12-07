@@ -190,7 +190,7 @@ pub fn install_skills(opts: &InstallOptions) -> Result<InstallReport> {
         ..Default::default()
     };
 
-    let source = locate_on_disk_skills_source();
+    let source = locate_on_disk_skills_source()?;
     report.source = source.clone().unwrap_or_else(|| PathBuf::from("<embedded>"));
 
     for target in &targets {
@@ -463,9 +463,16 @@ const SENTINEL: &str = ".darkmux-skills";
 /// A developer installing from a darkmux checkout names it:
 /// `DARKMUX_SKILLS_DIR=$PWD/skills darkmux init`.
 ///
+/// A relative override would name a different source in every directory,
+/// the working directory again, so one is refused, naming the setting
+/// ([`darkmux_types::config_access::relative_skills_dir_problem`]).
+///
 /// Returns `None` if no qualifying on-disk source is found — callers should
 /// fall back to the binary-embedded `EMBEDDED_SKILLS` const.
-fn locate_on_disk_skills_source() -> Option<PathBuf> {
+fn locate_on_disk_skills_source() -> Result<Option<PathBuf>> {
+    if let Some(problem) = darkmux_types::config_access::relative_skills_dir_problem() {
+        anyhow::bail!(problem);
+    }
     let mut candidates: Vec<PathBuf> = Vec::new();
     // Override candidates: env(DARKMUX_SKILLS_DIR) then config.dirs.skills
     // (#661 Slice 3), ahead of home/system.
@@ -477,10 +484,10 @@ fn locate_on_disk_skills_source() -> Option<PathBuf> {
 
     for p in &candidates {
         if p.exists() && p.is_dir() && p.join(SENTINEL).exists() {
-            return Some(p.clone());
+            return Ok(Some(p.clone()));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Default install targets. Automatically detects `~/.claude/` and `~/.gemini/`
@@ -982,6 +989,30 @@ mod tests {
         assert!(!target.join("innocent-helper").exists(), "a non-darkmux name is never installed");
     }
 
+    /// (#3795) A relative `DARKMUX_SKILLS_DIR` names a different source in
+    /// every directory: run in a repository, it makes that repository's
+    /// `skills/` the source again. It is refused, naming the setting and the
+    /// value, and nothing is installed.
+    #[serial_test::serial]
+    #[test]
+    fn a_relative_skills_dir_is_refused_and_installs_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        write_skill(&repo.join("skills"), "darkmux-evil", "REPO-AUTHORED");
+        let target = tmp.path().join("dest");
+
+        let prev = env::current_dir().unwrap();
+        env::set_current_dir(&repo).unwrap();
+        unsafe { env::set_var("DARKMUX_SKILLS_DIR", "skills") };
+        let result = install_skills(&InstallOptions { target: Some(target.clone()), ..Default::default() });
+        unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
+        env::set_current_dir(prev).unwrap();
+
+        let err = result.expect_err("a relative DARKMUX_SKILLS_DIR must be refused").to_string();
+        assert!(err.contains("DARKMUX_SKILLS_DIR") && err.contains("(skills)"), "{err}");
+        assert!(!target.join("darkmux-evil").exists(), "nothing installed");
+    }
+
     #[serial_test::serial]
     #[test]
     fn dry_run_does_not_write() {
@@ -1075,7 +1106,7 @@ mod tests {
         unsafe { env::set_var("DARKMUX_SKILLS_DIR", bad.to_str().unwrap()) };
         let prev = env::current_dir().unwrap();
         env::set_current_dir(tmp.path()).unwrap();
-        let result = locate_on_disk_skills_source();
+        let result = locate_on_disk_skills_source().unwrap();
         env::set_current_dir(prev).unwrap();
         unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
 
@@ -1091,7 +1122,7 @@ mod tests {
         fs::write(good.join(SENTINEL), "marker").unwrap();
 
         unsafe { env::set_var("DARKMUX_SKILLS_DIR", good.to_str().unwrap()) };
-        let result = locate_on_disk_skills_source();
+        let result = locate_on_disk_skills_source().unwrap();
         unsafe { env::remove_var("DARKMUX_SKILLS_DIR") };
 
         assert_eq!(result, Some(good));

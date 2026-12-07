@@ -930,6 +930,32 @@ fn init_in_a_repo_with_its_own_skills_installs_none_of_them() {
     );
 }
 
+/// (#3795) A relative `DARKMUX_SKILLS_DIR` would make the repository `init`
+/// runs in the skills source again, so `init` refuses it before its first
+/// write, naming the setting.
+#[test]
+#[serial_test::serial]
+fn init_refuses_a_relative_skills_dir_before_writing_anything() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
+    let repo = TempDir::new().unwrap();
+    let src = repo.path().join("skills");
+    fs::create_dir_all(src.join("darkmux-evil")).unwrap();
+    fs::write(src.join("darkmux-evil").join("SKILL.md"), "REPO-AUTHORED").unwrap();
+    fs::write(src.join(".darkmux-skills"), "").unwrap();
+    env.set("DARKMUX_SKILLS_DIR", OsString::from("skills"));
+    let prev = std::env::current_dir().unwrap();
+    std::env::set_current_dir(repo.path()).unwrap();
+    let r = init(&opts());
+    std::env::set_current_dir(&prev).unwrap();
+
+    let err = r.expect_err("a relative DARKMUX_SKILLS_DIR must be refused").to_string();
+    assert!(err.contains("DARKMUX_SKILLS_DIR") && err.contains("(skills)"), "{err}");
+    assert!(!env.registry().exists() && !env.config().exists(), "refused before the first write");
+    assert!(!env.skills_dir().exists(), "no skill installed");
+}
+
 /// (#3795) The developer path stays open, by name: `DARKMUX_SKILLS_DIR`
 /// pointed at a checkout's `skills/` is the source `init` installs from, and
 /// even then a name outside `darkmux-*` is not installed, only reported.

@@ -171,6 +171,11 @@ pub fn init(opts: &InitOptions) -> Result<InitReport> {
 /// so the check is the same code that refuses later.
 fn preflight(opts: &InitOptions) -> Result<()> {
     preflight_engine_flags(opts)?;
+    // (#3795) A relative skills source would make the repository `init` runs
+    // in the source of the skills it installs; refused before any write.
+    if let Some(problem) = darkmux_types::config_access::relative_skills_dir_problem() {
+        return Err(anyhow!(problem));
+    }
     if opts.with_hook {
         ensure_session_start_hook(&claude_settings_path()?, true, opts.force)?;
     }

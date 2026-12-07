@@ -520,7 +520,22 @@ fn check_value(key: &str, value: &str) -> Result<()> {
     check_role_binding(key, value)?;
     check_default_engine(key, value)?;
     check_container_user(key, value)?;
-    check_sandbox_memory(key, value)
+    check_sandbox_memory(key, value)?;
+    check_skills_dir(key, value)
+}
+
+/// (#3795) `dirs.skills` must not be relative: it would name a different
+/// skills source in every directory, so `init` would install the skills of
+/// the repository it runs in. Refused here, as `init` and doctor refuse it.
+fn check_skills_dir(key: &str, value: &str) -> Result<()> {
+    if key != "dirs.skills" {
+        return Ok(());
+    }
+    let cwd = std::env::current_dir().ok();
+    match darkmux_types::config_access::relative_skills_dir_problem_for(None, Some(value), cwd.as_deref()) {
+        Some(problem) => Err(anyhow!("invalid value for `{key}`: {problem}")),
+        None => Ok(()),
+    }
 }
 
 /// (#3112) `sandbox.memory` is a size every sandbox backend takes; anything
@@ -1797,6 +1812,25 @@ mod tests {
             assert!(err.contains("removed in 5.0") && !err.contains("audit.enabled"), "{key}: {err}");
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}", "nothing was written");
+    }
+
+    /// (#3795) A relative `dirs.skills` names a different skills source in
+    /// every directory, which brings the working directory back as a source
+    /// `init` installs from. `config set` refuses it, naming the key and the
+    /// value, and writes nothing; an absolute or `~`-rooted value is set.
+    #[test]
+    fn config_set_refuses_a_relative_skills_dir_and_takes_an_absolute_or_home_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{}").unwrap();
+        for relative in ["skills", "./skills", "../x/skills"] {
+            let err = set_at(&path, "dirs.skills", relative).unwrap_err().to_string();
+            assert!(err.contains("dirs.skills") && err.contains(&format!("({relative})")) && err.contains("absolute"), "{err}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}", "nothing was written");
+        }
+        for ok in ["/abs/skills", "~/skills"] {
+            set_at(&path, "dirs.skills", ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
     }
 
     /// `config set` refuses a retired key, naming what replaced it, and writes
