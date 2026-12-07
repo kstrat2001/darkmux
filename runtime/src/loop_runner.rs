@@ -1108,8 +1108,14 @@ impl TurnAccum {
     /// dispatch-scoped "has this model ever reasoned" signal the per-call-cap
     /// decision needs lives in the caller (`dispatch_has_reasoned`), derived
     /// straight from each response's `per_turn_reasoning`, not from here.
+    ///
+    /// (#3614) A SUPERSEDED turn reads as a brand-new one. Its regions are
+    /// kept only so an escalation can hand them over (`pending_answer`); the
+    /// next call opens a new turn, and its bound is chosen before `begin`
+    /// clears them, so reading them here gave that turn the answer bound of
+    /// the turn before it.
     fn in_answer_region(&self) -> bool {
-        self.think_closed || (!self.is_reasoning && !self.answer.is_empty())
+        !self.superseded && (self.think_closed || (!self.is_reasoning && !self.answer.is_empty()))
     }
 
     /// Whether the region currently being written is the thought.
@@ -1136,7 +1142,14 @@ impl TurnAccum {
     /// An empty region does not mean "clean", it means the model is not
     /// writing there. A verdict computed over zero characters is a vacuous
     /// pass, and this function is where it was manufactured.
+    ///
+    /// (#3614) Nothing, for a SUPERSEDED turn, for the reason
+    /// `in_answer_region` gives: the next call is a new turn, and seeding its
+    /// stream gate with the previous turn's text judged that text as its own.
     fn carried(&self) -> &str {
+        if self.superseded {
+            return "";
+        }
         let (primary, fallback) = if self.writing_thought() {
             (self.thought.trim(), self.answer.trim())
         } else {
@@ -1245,6 +1258,8 @@ impl TurnAccum {
     /// salvaged message's content was cleared. They stay until the next call
     /// opens a new turn (`begin`), so a run that ends before that call, on any
     /// escalation of this tool turn, hands them over through `pending_answer`.
+    /// That is all they are kept for: that next call is chosen and gated as a
+    /// fresh turn (`in_answer_region`, `carried`), never steered by them.
     fn supersede(&mut self, messages: &mut Vec<Message>) {
         self.remove_prefill(messages);
         self.superseded = true;
