@@ -1005,11 +1005,11 @@ fn a_suite_killed_by_a_signal_is_never_a_pass() {
         assert_eq!(m.verify_passed(), Some(false), "{sig}");
         let grade = m.verify_report().unwrap().grade.clone().unwrap();
         let suite = grade.checks.iter().find(|c| c.id == "suite").unwrap();
-        assert!(
-            !suite.passed && suite.evidence.contains("killed by a signal"),
-            "{sig}: {}",
-            suite.evidence
-        );
+        // On macOS the suite's shell dies of the signal itself; on Linux
+        // (dash as `sh`) the outer shell reports the killed child as exit
+        // 128 + N instead. Either way the suite did not pass.
+        let named = suite.evidence.contains("killed by a signal") || suite.evidence.contains("exit 137") || suite.evidence.contains("exit 143");
+        assert!(!suite.passed && named, "{sig}: {}", suite.evidence);
         let (manifest, stats) = submit_reads(&run_dir);
         assert!(!crate::lab::submit::passed_from(&manifest), "{sig}");
 
