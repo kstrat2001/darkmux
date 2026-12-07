@@ -79,6 +79,11 @@ pub struct PhaseReviewOutput {
     /// coder-phase gate holds on it whatever the reviewer replied.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_measured: Vec<String>,
+    /// (#3740 review 8) When the hold is from new self-ignoring directories
+    /// named like a Python tool's, the lines to add to the base branch's
+    /// `.gitignore` so later reviews stay measured. Message only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_ignore_lines: Vec<String>,
     pub total_findings: usize,
     #[serde(rename = "by_severity")]
     pub by_severity: SeverityCounts,
@@ -315,6 +320,8 @@ pub(crate) struct ReviewChange {
     /// What the review could not see; empty exactly when `files_changed`
     /// was measured.
     pub not_measured: Vec<String>,
+    /// The `.gitignore` lines the hold suggests for tool-named directories.
+    pub tool_ignore_lines: Vec<String>,
 }
 
 impl ReviewChange {
@@ -346,14 +353,12 @@ fn review_change_within(git: &HostGit, base: &str, budget: usize, timeout: std::
     let tracked = review_diff(&git, base)?;
     let paths = tracked_paths(&git, base);
     let listing = untracked::list(&git, paths.as_deref())?;
-    let tools = untracked::tool_cache_note(&listing);
-    let shown = untracked::render(git.dir(), &listing, budget.saturating_sub(tracked.len() + untracked::NOTE_RESERVE + tools.len()));
-    // (#3740 review 6) A cache set aside is always named, even when it is
-    // all the worktree holds: the operator is told what was not reviewed.
+    let shown = untracked::render(git.dir(), &listing, budget.saturating_sub(tracked.len() + untracked::NOTE_RESERVE));
     Ok(ReviewChange {
-        diff: format!("{tools}{}{tracked}{}", shown.note, shown.diffs),
+        diff: format!("{}{tracked}{}", shown.note, shown.diffs),
         files_changed: files_changed(paths.as_deref(), &listing),
         not_measured: listing.not_measured(),
+        tool_ignore_lines: listing.tool_ignore_lines.clone(),
     })
 }
 
@@ -628,6 +633,7 @@ pub(crate) fn phase_review_output_with(
             reviewer_session_id: Some(session_id.wire()),
             diff_files_changed: change.files_changed,
             not_measured: change.not_measured.clone(),
+            tool_ignore_lines: change.tool_ignore_lines.clone(),
             total_findings: 0,
             by_severity: SeverityCounts {
                 block: 0,
@@ -648,6 +654,7 @@ pub(crate) fn phase_review_output_with(
 
     let files_changed = change.files_changed;
     let not_measured = change.not_measured;
+    let tool_ignore_lines = change.tool_ignore_lines;
     let prompt = review_prompt(&branch, base_ref, truncate_diff(change.diff, REVIEW_DIFF_MAX_BYTES));
 
     let dispatch_opts = review_dispatch_opts(prompt, &session_id);
@@ -692,6 +699,7 @@ pub(crate) fn phase_review_output_with(
         reviewer_session_id: Some(session_id.wire()),
         diff_files_changed: files_changed,
         not_measured,
+        tool_ignore_lines,
         total_findings: signoff.block + signoff.flag + signoff.nit,
         by_severity: SeverityCounts {
             block: signoff.block,
@@ -1204,21 +1212,6 @@ mod tests {
             .map(|v| v["payload"]["verdict"].as_str().unwrap_or_default().to_string())
             .collect();
         assert_eq!(verdicts, vec!["indeterminate".to_string()]);
-    }
-
-    /// (#3740 review 5, 6) A worktree whose only new content is a tool
-    /// cache (the coder ran pytest and changed nothing): the cache is still
-    /// named for the reviewer and the operator, and the count is 0.
-    #[test]
-    fn a_change_of_only_a_tool_cache_still_names_it() {
-        let repo = committed_repo();
-        std::fs::create_dir_all(repo.path().join(".pytest_cache").join("v").join("cache")).unwrap();
-        std::fs::write(repo.path().join(".pytest_cache").join("v").join("cache").join("lastfailed"), "{}").unwrap();
-        std::fs::write(repo.path().join(".pytest_cache").join(".gitignore"), "# Created by pytest automatically.\n*\n").unwrap();
-        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
-        let change = review_change(&git, "main").unwrap();
-        assert!(change.diff.contains(".pytest_cache/ (tool cache: pytest, not reviewed)"), "{}", change.diff);
-        assert_eq!(change.files_changed, Some(0));
     }
 
     /// (#3740 review) Two names that differ only in bytes that are not

@@ -237,7 +237,7 @@ fn a_fifo_a_socket_and_an_outside_link_among_new_files_are_not_read() {
 fn the_note_never_outgrows_its_reserve() {
     let repo = committed_repo();
     let files: Vec<_> = (0..400).map(|i| format!("{}{i}", "\u{1}".repeat(250)).into()).collect();
-    let listing = UntrackedListing { files, incomplete: vec![TOO_MANY_FILES], tool_caches: Vec::new(), unlisted: (0..60).map(|i| (format!("{}{i}/", "\u{2}".repeat(250)).into(), "a nested repository: its files are not listed")).collect() };
+    let listing = UntrackedListing { files, incomplete: vec![TOO_MANY_FILES], tool_ignore_lines: Vec::new(), unlisted: (0..60).map(|i| (format!("{}{i}/", "\u{2}".repeat(250)).into(), "a nested repository: its files are not listed")).collect() };
     let shown = render(repo.path(), &listing, 10_000);
     assert!(shown.note.len() <= NOTE_RESERVE, "{} bytes", shown.note.len());
     assert!(shown.note.contains("more"), "{}", shown.note);
@@ -313,94 +313,15 @@ fn a_submodule_path_under_a_link_reads_as_holding_work() {
     assert!(!holds_anything(repo.path(), Path::new("empty/lib")));
 }
 
-/// (#3740 review 5, 6) A tool cache is recognized only by its tool's
-/// exact bytes, below the top, in that tool's own layout, holding no
-/// tracked file; a venv needs its `pyvenv.cfg`.
-#[test]
-fn a_tool_cache_needs_the_exact_signature_layout_and_no_tracked_file() {
-    let repo = committed_repo();
-    let git = git_for(repo.path());
-    let cache = repo.path().join(".pytest_cache");
-    std::fs::create_dir_all(cache.join("v")).unwrap();
-    std::fs::write(cache.join(".gitignore"), "# Created by pytest automatically.\n*\n").unwrap();
-    assert_eq!(tool_cache(&git, b".pytest_cache/.gitignore").unwrap(), Some("pytest"));
-    std::fs::write(repo.path().join(".gitignore"), "# Created by venv; see https://docs.python.org/3/library/venv.html\n*\n").unwrap();
-    assert_eq!(tool_cache(&git, b".gitignore").unwrap(), None, "a venv at the top would hide every new file");
-    std::fs::write(cache.join(".gitignore"), "# Created by pytest automatically.\n*\n\n").unwrap();
-    assert_eq!(tool_cache(&git, b".pytest_cache/.gitignore").unwrap(), None, "one byte more is not the signature");
-    std::fs::write(cache.join(".gitignore"), "# Created by pytest automatically.\n*\n").unwrap();
-    std::fs::write(cache.join("evil.py"), "x").unwrap();
-    assert_eq!(tool_cache(&git, b".pytest_cache/.gitignore").unwrap(), None, "a file pytest does not make there");
-    std::fs::remove_file(cache.join("evil.py")).unwrap();
 
-    let venv = repo.path().join("env");
-    std::fs::create_dir_all(venv.join("bin")).unwrap();
-    std::fs::write(venv.join(".gitignore"), "# Created by venv; see https://docs.python.org/3/library/venv.html\n*\n").unwrap();
-    assert_eq!(tool_cache(&git, b"env/.gitignore").unwrap(), None, "a venv without pyvenv.cfg");
-    std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin").unwrap();
-    assert_eq!(tool_cache(&git, b"env/.gitignore").unwrap(), Some("venv"));
-    std::fs::write(venv.join("bin").join("tracked.py"), "x").unwrap();
-    let out = std::process::Command::new("git").args(["add", "-f", "env/bin/tracked.py"]).current_dir(repo.path()).env("GIT_CONFIG_GLOBAL", "/dev/null").env_remove("GIT_CONFIG_COUNT").output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(tool_cache(&git, b"env/.gitignore").unwrap(), None, "a directory holding a tracked file");
-}
-
-/// Version-directory names: dot-separated digits, with a part count when
-/// asked.
+/// (#3740 review 8) The remedy's `.gitignore` lines come from directory
+/// names alone, for the message: a tool's name gives `<name>/`; any other
+/// name, and the top of the tree, gives none.
 #[test]
-fn version_names_are_dotted_digits() {
-    assert!(version_name("3.14", Some(2)));
-    assert!(!version_name("3.14.1", Some(2)));
-    assert!(version_name("0.16.1", None));
-    assert!(!version_name("0.16.x", None));
-    assert!(!version_name("", None));
-    assert!(!version_name("evil", None));
-}
-
-/// A cache directory's entries are read without following a link: a
-/// directory, or one above it, swapped for a link reads as no layout.
-#[cfg(unix)]
-#[test]
-fn top_entries_never_follow_a_link() {
-    let repo = committed_repo();
-    let outside = tempfile::TempDir::new().unwrap();
-    std::fs::create_dir(outside.path().join("v")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), repo.path().join("cache")).unwrap();
-    assert_eq!(top_entries(repo.path(), Path::new("cache")), None);
-    std::fs::create_dir_all(repo.path().join("real").join("v")).unwrap();
-    assert_eq!(top_entries(repo.path(), Path::new("real")), Some(vec![("v".to_string(), EntryKind::Dir)]));
-}
-
-/// (#3740 review 7) A cache tool's directory has its exact name; a venv's
-/// any name.
-#[test]
-fn cache_directories_have_their_tools_exact_name() {
-    assert!(named_for("pytest", b".pytest_cache/"));
-    assert!(named_for("pytest", b"sub/.pytest_cache/"));
-    assert!(!named_for("pytest", b"tests/"));
-    assert!(!named_for("mypy", b"cache/"));
-    assert!(named_for("ruff", b".ruff_cache/"));
-    assert!(!named_for("ruff", b".Ruff_cache/"));
-    assert!(named_for("venv", b"anything/"));
-}
-
-/// (#3740 review 7) pytest's `v/` holds only `cache/`, which holds only
-/// the files pytest writes.
-#[test]
-fn pytest_values_hold_only_what_pytest_writes() {
-    let repo = committed_repo();
-    let c = repo.path().join(".pytest_cache");
-    std::fs::create_dir_all(c.join("v").join("cache")).unwrap();
-    for f in ["lastfailed", "nodeids", "stepwise"] {
-        std::fs::write(c.join("v").join("cache").join(f), "{}").unwrap();
-    }
-    assert!(pytest_values_fit(repo.path(), Path::new(".pytest_cache")));
-    std::fs::write(c.join("v").join("cache").join("xdist"), "{}").unwrap();
-    assert!(!pytest_values_fit(repo.path(), Path::new(".pytest_cache")), "a key pytest does not write");
-    std::fs::remove_file(c.join("v").join("cache").join("xdist")).unwrap();
-    std::fs::write(c.join("v").join("main.rs"), "x").unwrap();
-    assert!(!pytest_values_fit(repo.path(), Path::new(".pytest_cache")), "a file beside cache/");
-    std::fs::remove_file(c.join("v").join("main.rs")).unwrap();
-    std::fs::create_dir(c.join("v").join("cache").join("sub")).unwrap();
-    assert!(!pytest_values_fit(repo.path(), Path::new(".pytest_cache")), "a directory in cache/");
+fn tool_ignore_lines_name_tool_directories_only() {
+    let files: Vec<Vec<u8>> = [".venv/.gitignore", "sub/.pytest_cache/.gitignore", "tests/.gitignore", ".gitignore", ".venv/.gitignore"]
+        .iter()
+        .map(|f| f.as_bytes().to_vec())
+        .collect();
+    assert_eq!(tool_ignore_lines(files.iter()), vec![".pytest_cache/".to_string(), ".venv/".to_string()]);
 }

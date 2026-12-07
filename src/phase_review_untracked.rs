@@ -70,11 +70,9 @@ pub(crate) struct UntrackedListing {
     /// measured: only a complete, untruncated listing can count, or read
     /// as nothing to review.
     pub incomplete: Vec<&'static str>,
-    /// (#3740 review 5) Tool caches the review skips: directories whose own
-    /// new `.gitignore` is exactly what a known tool writes there, each with
-    /// the tool. Named, never reviewed, and they do not make the review not
-    /// measured.
-    pub tool_caches: Vec<(Vec<u8>, &'static str)>,
+    /// (#3740 review 8) For the hold's remedy only: the `.gitignore` lines
+    /// for new self-ignoring directories named like a tool's.
+    pub tool_ignore_lines: Vec<String>,
 }
 
 impl UntrackedListing {
@@ -136,7 +134,7 @@ pub(crate) fn list(git: &ReviewGit, tracked: Option<&[Vec<u8>]>) -> anyhow::Resu
         listing.incomplete.push("the tracked files changed could not be listed: an edited ignore file may hide new files");
     }
     let hidden = ignored_ignore_files(git, &mut listing)?;
-    let hidden = set_aside_tool_caches(git, hidden, &mut listing)?;
+    listing.tool_ignore_lines = tool_ignore_lines(hidden.iter().chain(&listing.files));
     let dirs = gitignore_dirs(tracked.unwrap_or_default().iter().chain(&listing.files).chain(&hidden));
     if !dirs.is_empty() {
         add_ignored_under(git, &dirs, &mut listing)?;
@@ -158,257 +156,26 @@ fn ignored_ignore_files(git: &ReviewGit, listing: &mut UntrackedListing) -> anyh
     Ok(found.kept.into_iter().filter(|e| !e.ends_with(b"/") && is_ignore_file(e)).collect())
 }
 
-/// (#3740 review 5) The exact `.gitignore` each tool writes into its own
-/// cache or environment directory to ignore it whole, read from each tool's
-/// source (not guessed):
-/// - pytest 8.4.2, `_pytest/cacheprovider.py` (`Cache._mkdir`)
-/// - CPython 3.14 `venv`, `Lib/venv/__init__.py`
-///   (`EnvBuilder.create_git_ignore_file`)
-/// - virtualenv 20.21, `virtualenv/create/creator.py`
-///   (`Creator.setup_ignore_vcs`)
-/// - mypy, `mypy/build.py` (`add_catch_all_gitignore`, two `print`s)
-/// - ruff, `crates/ruff/src/cache.rs` (the cache dir's `.gitignore`)
-const TOOL_CACHE_IGNORES: [(&str, &[u8]); 5] = [
-    ("pytest", b"# Created by pytest automatically.\n*\n"),
-    ("venv", b"# Created by venv; see https://docs.python.org/3/library/venv.html\n*\n"),
-    ("virtualenv", b"# created by virtualenv automatically\n*\n"),
-    ("mypy", b"# Automatically created by mypy\n*\n"),
-    ("ruff", b"# Automatically created by ruff.\n*\n"),
-];
+/// (#3740 review 8) Directory names Python tools create and ignore with
+/// their own `.gitignore`. Used ONLY to word the hold's remedy (the lines
+/// to add to the base branch's `.gitignore`), never to decide anything: a
+/// directory under a new ignore file holds whatever its name.
+const TOOL_DIR_NAMES: [&str; 6] = [".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv", "venv", ".tox"];
 
-/// The tool whose cache `ignore_file` (a new, self-ignored ignore file)
-/// marks, when ALL of these hold; otherwise `None`, and the directory stays
-/// conservative (#3740 review 6: a signature alone hid everything beside
-/// it):
-/// - its bytes are EXACTLY that tool's;
-/// - it is not at the top of the tree (a `python3 -m venv .` there would
-///   hide every new file);
-/// - the directory holds no tracked file (a venv made inside a source
-///   directory is not a cache);
-/// - it has that tool's own layout ([`shaped_like`]).
-fn tool_cache(git: &ReviewGit, ignore_file: &[u8]) -> anyhow::Result<Option<&'static str>> {
-    if !ignore_file.contains(&b'/') {
-        return Ok(None);
-    }
-    let root = git.dir();
-    let longest = TOOL_CACHE_IGNORES.iter().map(|(_, sig)| sig.len()).max().unwrap_or(0);
-    let Ok(bytes) = read_new_file(root, &rel_path(ignore_file), longest) else { return Ok(None) };
-    let Some(tool) = TOOL_CACHE_IGNORES.iter().find(|(_, sig)| bytes == *sig).map(|(tool, _)| *tool) else { return Ok(None) };
-    let dir = &ignore_file[..ignore_file.len() - b".gitignore".len()];
-    if !shaped_like(tool, root, dir) || holds_tracked(git, dir)? {
-        return Ok(None);
-    }
-    Ok(Some(tool))
-}
-
-/// Whether `dir` (with its `/`) is laid out as `tool` lays out its own
-/// directory: (#3740 review 7) a cache's exact directory name
-/// ([`named_for`]); every entry at its top one that tool makes there
-/// ([`fits_layout`]); and, for pytest, every file under `v/` one pytest
-/// itself writes ([`pytest_values_fit`]). Read with `lstat`, no link
-/// followed, never deeper than pytest's two levels.
-fn shaped_like(tool: &str, root: &Path, dir: &[u8]) -> bool {
-    let rel = rel_path(dir);
-    let Some(entries) = top_entries(root, &rel) else { return false };
-    named_for(tool, dir) && fits_layout(tool, &entries) && (tool != "pytest" || pytest_values_fit(root, &rel))
-}
-
-/// The directory name a cache tool uses by default: pytest, mypy and ruff
-/// write their cache only into `.pytest_cache`, `.mypy_cache` and
-/// `.ruff_cache` (a renamed cache is not recognized, and holds). A venv's
-/// directory is named by its user, so any name is one.
-fn named_for(tool: &str, dir: &[u8]) -> bool {
-    let name = dir.strip_suffix(b"/").unwrap_or(dir).rsplit(|b| *b == b'/').next().unwrap_or_default();
-    match tool {
-        "pytest" => name == b".pytest_cache",
-        "mypy" => name == b".mypy_cache",
-        "ruff" => name == b".ruff_cache",
-        _ => true,
-    }
-}
-
-/// pytest's values store, at file level: `v/` holds only `cache/`, which
-/// holds only the files pytest's own plugins write: `lastfailed` and
-/// `nodeids` (`_pytest/cacheprovider.py`) and `stepwise`
-/// (`_pytest/stepwise.py`), pytest 8.4.2 and main. A plugin's own key, or
-/// anything else, is not pytest's and holds.
-fn pytest_values_fit(root: &Path, rel: &Path) -> bool {
-    let v = rel.join("v");
-    if std::fs::symlink_metadata(root.join(&v)).is_err() {
-        return true;
-    }
-    let only = |dir: &Path, allowed: &[&str], kind: EntryKind| {
-        top_entries(root, dir).is_some_and(|e| e.iter().all(|(n, k)| *k == kind && allowed.contains(&n.as_str())))
-    };
-    only(&v, &["cache"], EntryKind::Dir) && (std::fs::symlink_metadata(root.join(v.join("cache"))).is_err() || only(&v.join("cache"), &["lastfailed", "nodeids", "stepwise"], EntryKind::File))
-}
-
-/// Whether the index holds any file under `dir` (in any case, as git
-/// matches paths on a case-insensitive disk). A name that is not UTF-8
-/// cannot be asked about, so it counts as holding one.
-fn holds_tracked(git: &ReviewGit, dir: &[u8]) -> anyhow::Result<bool> {
-    let Ok(dir) = std::str::from_utf8(dir) else { return Ok(true) };
-    let spec = format!(":(literal,icase){dir}");
-    Ok(!git.entries(&["ls-files", "-z", "--", &spec], 1)?.kept.is_empty())
-}
-
-/// What an entry at a directory's top is, read with `lstat`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EntryKind {
-    File,
-    Dir,
-    Link,
-    Other,
-}
-
-/// The entries at the top of `root/rel`, each with its kind; `None` when
-/// the directory, or a directory above it, is a link (never followed) or
-/// unreadable, or a name is not UTF-8.
-fn top_entries(root: &Path, rel: &Path) -> Option<Vec<(String, EntryKind)>> {
-    let dir = real_dir(root, rel)?;
-    std::fs::read_dir(dir)
-        .ok()?
-        .map(|entry| {
-            let entry = entry.ok()?;
-            Some((entry.file_name().into_string().ok()?, entry_kind(&entry.path())?))
+/// The `.gitignore` lines (`<name>/`) that would keep the new ignore files'
+/// directories out of later reviews, for those named like a tool's.
+fn tool_ignore_lines<'a>(new_ignore_files: impl Iterator<Item = &'a Vec<u8>>) -> Vec<String> {
+    let mut lines: Vec<String> = gitignore_dirs(new_ignore_files)
+        .iter()
+        .filter_map(|d| {
+            let name = d.strip_suffix(b"/")?.rsplit(|b| *b == b'/').next()?;
+            let name = std::str::from_utf8(name).ok()?;
+            TOOL_DIR_NAMES.contains(&name).then(|| format!("{name}/"))
         })
-        .collect()
-}
-
-/// `root/rel` when it and every directory above it (below `root`) is a
-/// real directory, read with `lstat`: a link is never followed.
-fn real_dir(root: &Path, rel: &Path) -> Option<PathBuf> {
-    let mut path = root.to_path_buf();
-    for part in rel.components() {
-        path.push(part);
-        if !std::fs::symlink_metadata(&path).ok()?.is_dir() {
-            return None;
-        }
-    }
-    Some(path)
-}
-
-/// What `path` is, read with `lstat`.
-fn entry_kind(path: &Path) -> Option<EntryKind> {
-    let t = std::fs::symlink_metadata(path).ok()?.file_type();
-    Some(if t.is_symlink() {
-        EntryKind::Link
-    } else if t.is_dir() {
-        EntryKind::Dir
-    } else if t.is_file() {
-        EntryKind::File
-    } else {
-        EntryKind::Other
-    })
-}
-
-/// Whether every top entry is one `tool` makes in its directory, from each
-/// tool's own output (#3740 review 6):
-/// - venv (CPython 3.14 `EnvBuilder.ensure_directories`, and a run):
-///   `bin`/`Scripts`, `include`/`Include`, `lib`/`Lib`, a `lib64` link on
-///   64-bit POSIX other than macOS, `pyvenv.cfg`. virtualenv 20.21 (a run)
-///   adds `.Python`, a link to the framework Python on macOS, and
-///   virtualenv 21.x adds `CACHEDIR.TAG` (`create/creator.py` on main, and
-///   a 21.16 run). Both need `pyvenv.cfg`.
-/// - pytest 8.4.2 (`_pytest/cacheprovider.py`, and a run): `v`,
-///   `README.md`, `CACHEDIR.TAG`.
-/// - mypy (`build.py`): `N.N` Python-version directories, `missing_stubs`,
-///   `CACHEDIR.TAG`, and a transient `.worker_options.<id>.data`.
-/// - ruff (`crates/ruff/src/cache.rs`): `<version>` directories,
-///   `CACHEDIR.TAG`.
-///
-/// Each also holds the `.gitignore` itself.
-fn fits_layout(tool: &str, entries: &[(String, EntryKind)]) -> bool {
-    let Some(fits) = layout_rule(tool) else { return false };
-    has_required(tool, entries) && entries.iter().all(|(n, k)| (n == ".gitignore" && *k == EntryKind::File) || fits(n, *k))
-}
-
-/// The entry rule for `tool`'s directory.
-fn layout_rule(tool: &str) -> Option<fn(&str, EntryKind) -> bool> {
-    match tool {
-        "venv" | "virtualenv" => Some(venv_entry),
-        "pytest" => Some(pytest_entry),
-        "mypy" => Some(mypy_entry),
-        "ruff" => Some(ruff_entry),
-        _ => None,
-    }
-}
-
-/// A venv (either tool) needs its `pyvenv.cfg`; the caches need nothing.
-fn has_required(tool: &str, entries: &[(String, EntryKind)]) -> bool {
-    let needs_cfg = matches!(tool, "venv" | "virtualenv");
-    !needs_cfg || entries.iter().any(|(n, k)| n == "pyvenv.cfg" && *k == EntryKind::File)
-}
-
-fn venv_entry(name: &str, kind: EntryKind) -> bool {
-    match kind {
-        EntryKind::Dir => matches!(name, "bin" | "Scripts" | "include" | "Include" | "lib" | "Lib"),
-        EntryKind::File => matches!(name, "pyvenv.cfg" | ".Python" | "CACHEDIR.TAG"),
-        EntryKind::Link => matches!(name, "lib64" | ".Python"),
-        EntryKind::Other => false,
-    }
-}
-
-fn pytest_entry(name: &str, kind: EntryKind) -> bool {
-    match kind {
-        EntryKind::Dir => name == "v",
-        EntryKind::File => matches!(name, "README.md" | "CACHEDIR.TAG"),
-        _ => false,
-    }
-}
-
-fn mypy_entry(name: &str, kind: EntryKind) -> bool {
-    match kind {
-        EntryKind::Dir => version_name(name, Some(2)),
-        EntryKind::File => {
-            matches!(name, "CACHEDIR.TAG" | "missing_stubs") || (name.starts_with(".worker_options.") && name.ends_with(".data"))
-        }
-        _ => false,
-    }
-}
-
-fn ruff_entry(name: &str, kind: EntryKind) -> bool {
-    match kind {
-        EntryKind::Dir => version_name(name, None),
-        EntryKind::File => name == "CACHEDIR.TAG",
-        _ => false,
-    }
-}
-
-/// `name` is dot-separated runs of digits (`3.14`, `0.16.1`), with exactly
-/// `parts` of them when given.
-fn version_name(name: &str, parts: Option<usize>) -> bool {
-    let runs: Vec<&str> = name.split('.').collect();
-    runs.iter().all(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit())) && parts.is_none_or(|n| runs.len() == n)
-}
-
-/// The self-ignored ignore files that are not a tool cache's; each tool
-/// cache's directory is recorded in `listing` instead.
-fn set_aside_tool_caches(git: &ReviewGit, hidden: Vec<Vec<u8>>, listing: &mut UntrackedListing) -> anyhow::Result<Vec<Vec<u8>>> {
-    let mut rest = Vec::new();
-    for file in hidden {
-        match tool_cache(git, &file)? {
-            Some(tool) => listing.tool_caches.push((file[..file.len() - b".gitignore".len()].to_vec(), tool)),
-            None => rest.push(file),
-        }
-    }
-    Ok(rest)
-}
-
-/// The lines naming the tool caches the review skips; empty when none.
-pub(crate) fn tool_cache_note(listing: &UntrackedListing) -> String {
-    if listing.tool_caches.is_empty() {
-        return String::new();
-    }
-    let mut note = String::from("# darkmux: tool caches this review skips (each marked by the exact .gitignore its tool writes):\n");
-    for (dir, tool) in listing.tool_caches.iter().take(10) {
-        let name: String = shown(dir).chars().take(NOTE_PATH_CHARS).collect();
-        note.push_str(&format!("#   {name} (tool cache: {tool}, not reviewed)\n"));
-    }
-    if listing.tool_caches.len() > 10 {
-        note.push_str(&format!("#   and {} more\n", listing.tool_caches.len() - 10));
-    }
-    note
+        .collect();
+    lines.sort();
+    lines.dedup();
+    lines
 }
 
 /// Every ignored entry under the changed ignore files' `dirs` joins the
