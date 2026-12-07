@@ -487,14 +487,37 @@ fn apply_spans<'a>(text: &'a str, mut spans: Vec<Span>) -> std::borrow::Cow<'a, 
 /// Redact one run of plain text in a single pass: every span any rule finds is
 /// collected against the original text and applied together.
 /// Unchanged text is returned borrowed.
+///
+/// The rules match the text with its escapes decoded ([`Unescaped`]), so a fact
+/// right after a JSON or Rust escape (`\n/Users/x`, `\t100.64.7.7`) or spelled
+/// with percent-encoding (`/Users%2Fx`) is found, and each span is mapped back
+/// to the original, so the escapes outside a fact are kept as written (#3748,
+/// #3750).
 pub(crate) fn redact_text<'a>(text: &'a str, r: &Redaction) -> std::borrow::Cow<'a, str> {
+    let mut layers: Vec<Unescaped> = Vec::new();
+    while layers.len() < MAX_UNESCAPE_PASSES {
+        let Some(next) = Unescaped::pass(layers.last().map_or(text, |l| l.text.as_str())) else { break };
+        layers.push(next);
+    }
+    let mut spans = fact_spans(layers.last().map_or(text, |l| l.text.as_str()), r);
+    for layer in layers.iter().rev() {
+        for s in &mut spans {
+            s.start = layer.to_source(s.start);
+            s.end = layer.to_source(s.end);
+        }
+    }
+    apply_spans(text, spans)
+}
+
+/// Every span a rule finds in `text`, as written.
+fn fact_spans(text: &str, r: &Redaction) -> Vec<Span> {
+    let mut spans = Vec::new();
     // Every host fact has a `.`, a `:`, a `/` or an `@` in or beside it (a name
     // that is only a word is a fact solely as `host:port` or `://host`),
     // unless a renderer cut one short with `…` and that punctuation went.
     if text.len() < 4 || !(text.bytes().any(|b| matches!(b, b'.' | b':' | b'/' | b'@')) || text.contains(CUT)) {
-        return std::borrow::Cow::Borrowed(text);
+        return spans;
     }
-    let mut spans = Vec::new();
     if text.contains('.') {
         ipv4_spans(text, &mut spans);
         tailnet_name_spans(text, &mut spans);
@@ -510,7 +533,79 @@ pub(crate) fn redact_text<'a>(text: &'a str, r: &Redaction) -> std::borrow::Cow<
         cut_needle_spans(text, r, &mut spans);
         cut_tailnet_spans(text, &mut spans);
     }
-    apply_spans(text, spans)
+    spans
+}
+
+/// How many levels of escaping are decoded for matching: a string stringified
+/// within a string within a string, which is deeper than a flow record nests.
+const MAX_UNESCAPE_PASSES: usize = 4;
+
+/// A text with one level of escapes decoded, for matching only: a JSON or Rust
+/// escape (`\n`, `\t`, `\r`, `\b`, `\f`, `\"`, `\\`, `\/`, `\u00XX`) or a
+/// percent-encoding (`%2F`) that stands for an ASCII character becomes that
+/// character. Every other byte is copied, so the text stays UTF-8.
+struct Unescaped {
+    text: String,
+    /// Per decoded escape: the decoded byte it became, and the source bytes
+    /// every escape up to and including it took beyond its one decoded byte.
+    shifts: Vec<(usize, usize)>,
+}
+
+impl Unescaped {
+    /// One pass over `source`; `None` when it holds no escape.
+    fn pass(source: &str) -> Option<Self> {
+        let b = source.as_bytes();
+        if !b.iter().any(|c| matches!(c, b'\\' | b'%')) {
+            return None;
+        }
+        let (mut out, mut shifts, mut i, mut extra) = (Vec::with_capacity(b.len()), Vec::new(), 0, 0);
+        while i < b.len() {
+            match decode_escape(&b[i..]) {
+                Some((byte, len)) => {
+                    extra += len - 1;
+                    shifts.push((out.len(), extra));
+                    out.push(byte);
+                    i += len;
+                }
+                None => {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+        }
+        let text = String::from_utf8(out).ok()?;
+        (!shifts.is_empty()).then_some(Self { text, shifts })
+    }
+
+    /// The source offset of decoded offset `i` (a span's start or its end).
+    fn to_source(&self, i: usize) -> usize {
+        let k = self.shifts.partition_point(|&(d, _)| d < i);
+        i + k.checked_sub(1).map_or(0, |k| self.shifts[k].1)
+    }
+}
+
+/// The ASCII byte an escape at the start of `rest` stands for, and its length.
+fn decode_escape(rest: &[u8]) -> Option<(u8, usize)> {
+    match rest {
+        [b'\\', b'u', hex @ ..] => ascii_from_hex(hex.get(..4)?).map(|c| (c, 6)),
+        [b'\\', c, ..] => short_escape(*c).map(|byte| (byte, 2)),
+        [b'%', hex @ ..] => ascii_from_hex(hex.get(..2)?).map(|c| (c, 3)),
+        _ => None,
+    }
+}
+
+/// The byte a two-character escape (a backslash and this character) stands for.
+fn short_escape(c: u8) -> Option<u8> {
+    const ESCAPES: [(u8, u8); 8] = [(b'n', b'\n'), (b't', b'\t'), (b'r', b'\r'), (b'b', 0x08), (b'f', 0x0c), (b'"', b'"'), (b'\\', b'\\'), (b'/', b'/')];
+    ESCAPES.iter().find(|(letter, _)| *letter == c).map(|(_, byte)| *byte)
+}
+
+/// The ASCII character spelled by these hex digits, if they are hex digits and
+/// spell one.
+fn ascii_from_hex(digits: &[u8]) -> Option<u8> {
+    let s = std::str::from_utf8(digits).ok()?;
+    let v = u32::from_str_radix(s, 16).ok().filter(|_| s.bytes().all(|c| c.is_ascii_hexdigit()))?;
+    u8::try_from(v).ok().filter(u8::is_ascii)
 }
 
 /// What a truncating renderer puts where it cut a cell short.
@@ -1774,5 +1869,88 @@ mod tests {
         }
         let ok = format!(r#"{{"a":"x\n{PEER_IP}"}}"#);
         assert_eq!(Redaction::for_reader(Some(&r), ok), Some(format!(r#"{{"a":"x\n{ADDRESS_HIDDEN}"}}"#)));
+    }
+
+    // ── facts after an escape in text that is not JSON (#3748, #3750 review) ──
+
+    /// Text with each fact first on a line or after a tab.
+    fn multiline_text() -> String {
+        format!("x\n{HOME}/client/b.txt\n{PEER_IP}\tfd7a:115c:a1e0::53\n{TAILNET_NAME}\nmore text after the facts")
+    }
+
+    /// Strings that hold escaped text but are not JSON: JSON cut short (as the
+    /// trajectory cap cuts a long argument), JSON after a prefix (an error
+    /// message), Rust Debug output, and cut JSON escaped a second time.
+    fn escaped_not_json() -> Vec<(&'static str, String)> {
+        let json = serde_json::json!({"path": "b.txt", "content": multiline_text()}).to_string();
+        let cut = &json[..json.find("more text").unwrap() + 4];
+        vec![
+            ("cut", cut.to_string()),
+            ("prefixed", format!("tool 'edit' returned error: parsing edit arguments: {json}")),
+            ("debug", format!("Some({:?})", multiline_text())),
+            ("escaped twice", format!("args: {cut:?}")),
+        ]
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_json_route_hides_a_fact_after_an_escape_in_a_string_that_is_not_json() {
+        darkmux_types::run_in_own_process!();
+        let _facts = HostFacts::set();
+        unsafe { std::env::remove_var("DARKMUX_REDIS_URL") };
+        let today = darkmux_flow::day_utc_now();
+        for (shape, args) in escaped_not_json() {
+            let flows = tempfile::tempdir().unwrap();
+            let rec = serde_json::json!({
+                "ts": format!("{today}T10:00:00Z"), "schema_version": "2.0.0", "action": "dispatch.tool",
+                "machine_id": "laptop", "session_id": "s-1", "mission_id": "m-1", "source": "darkmux",
+                "payload": {"tool": "edit", "args": args},
+            });
+            std::fs::write(flows.path().join(format!("{today}.jsonl")), format!("{rec}\n")).unwrap();
+            for (from, hidden) in [(REMOTE, true), (LOCAL, false)] {
+                let (status, body) = get(crate::build_router(flows.path().to_path_buf()), &format!("/flow/{today}"), from).await;
+                assert_eq!(status, 200, "{shape}: {body}");
+                for secret in AFTER_ESCAPE_SECRETS {
+                    assert_eq!(!body.contains(secret), hidden, "{shape} {from}: `{secret}` in {body}");
+                }
+                assert!(serde_json::from_str::<serde_json::Value>(&body).is_ok(), "{shape} {from}: JSON: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_event_hides_a_fact_after_an_escape_in_a_string_that_is_not_json() {
+        let r = Arc::new(rules());
+        for (shape, args) in escaped_not_json() {
+            let line = serde_json::json!({"action": "dispatch.tool", "payload": {"args": args}}).to_string();
+            let out = Redaction::for_reader(Some(&r), line).unwrap_or_else(|| panic!("{shape}: withheld"));
+            for secret in AFTER_ESCAPE_SECRETS {
+                assert!(!out.contains(secret), "{shape}: `{secret}` in {out}");
+            }
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{shape}: {e}: {out}"));
+            assert!(v["payload"]["args"].as_str().unwrap().contains(ADDRESS_HIDDEN), "{shape}: hidden, not dropped: {out}");
+        }
+    }
+
+    /// A panel line holding Debug output: the facts after its escapes are
+    /// hidden and the escapes themselves are kept.
+    #[test]
+    fn a_panel_line_hides_a_fact_after_an_escape() {
+        let w = Withheld::from_values(Vec::<String>::new());
+        let text = format!("error: Some({:?})\n", multiline_text());
+        let out = redact_panel_stdout(&text, &rules(), &w);
+        for secret in AFTER_ESCAPE_SECRETS {
+            assert!(!out.contains(secret), "`{secret}` in {out}");
+        }
+        assert_eq!(out, format!("error: Some(\"x\\n~/client/b.txt\\n{ADDRESS_HIDDEN}\\t{ADDRESS_HIDDEN}\\n{ADDRESS_HIDDEN}\\nmore text after the facts\")\n"));
+    }
+
+    /// A percent-encoded fact is hidden; its encoding goes with it.
+    #[test]
+    fn a_percent_encoded_fact_is_hidden() {
+        let r = rules();
+        assert_eq!(redact_text("open file:///Users%2Fsomeone%2Fnotes.txt", &r), "open file://~%2Fnotes.txt");
+        assert_eq!(redact_text(&format!("peer%20{PEER_IP}%3A8765"), &r), format!("peer%20{ADDRESS_HIDDEN}%3A8765"));
+        assert_eq!(redact_text("100%25 done, 50%20off", &r), "100%25 done, 50%20off");
     }
 }

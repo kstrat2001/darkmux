@@ -6,14 +6,17 @@
 //! token, a value or an object key, is unescaped, rewritten and re-escaped; every
 //! other byte (structure, whitespace, numbers, literals) passes through as it
 //! came. A string that itself holds JSON (a tool call's arguments) is redacted
-//! as JSON in turn ([`redact_string`], #3750), never as escaped text. There is
+//! as JSON in turn ([`redact_string`], #3750); one that is not JSON is
+//! redacted as text, whose rules match with its escapes decoded. There is
 //! no size cap and no depth cap: container nesting does not recurse, it is
 //! tracked by a bit stack (one bit per level), so valid JSON of any depth stays
 //! in JSON mode; only a string holding JSON opens a redactor of its own, and
 //! that depth is bounded by the logarithm of the string's length.
 //!
-//! What is bounded: the buffer is the largest single string or bare token, and
-//! the nesting state is one bit per level plus, per open object, a small record
+//! What is bounded: the buffer is the largest single string or bare token,
+//! times the levels of JSON stringified inside it (each level redacts a copy
+//! of its string, and text redaction keeps up to four decoded copies of one
+//! string), and the nesting state is one bit per level plus, per open object, a small record
 //! and 8 bytes per distinct key it has emitted (so two keys that redact alike
 //! both survive). The response itself is never held, so no body is too big.
 //!
@@ -21,9 +24,8 @@
 //! number or literal, an unterminated or badly escaped string, a mismatched
 //! bracket, a string serde_json rejects such as a lone surrogate, or a body that
 //! ends mid-value) ends the stream with [`Malformed`], a truncated body, rather
-//! than being read as text: text redaction would see the JSON still escaped
-//! (`\n/Users/x` reads as `n/Users/x`) and miss what its boundary matchers
-//! need. Everything sent before the error was already rewritten token by token.
+//! than being read as text: a body that claimed to be JSON and is not is not
+//! guessed at. Everything sent before the error was already rewritten token by token.
 //! Text redaction ([`StreamRedactor::text`], line by line) is only for routes
 //! declared non-JSON.
 
