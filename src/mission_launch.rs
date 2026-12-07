@@ -3782,6 +3782,88 @@ fn review_rerun_command(workdir: &Path) -> String {
     )
 }
 
+/// Why a review with no blockers still holds the coder-phase gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReviewHold {
+    /// The reviewer's reply carried no severity markers and no clean marker.
+    Unreadable,
+    /// (#3740 review 4) QA could not measure the whole change: what it could
+    /// not see, and (review 8) the `.gitignore` lines for tool-named
+    /// directories among it.
+    NotMeasured { lines: Vec<String>, tool_ignore_lines: Vec<String> },
+}
+
+/// The hold for `review`, if any: a change whose file count was not
+/// measured (`diff_files_changed` is `None`; phase review then records the
+/// verdict `indeterminate`), or an unreadable reply.
+fn review_hold(review: &crate::phase_review::PhaseReviewOutput) -> Option<ReviewHold> {
+    if review.diff_files_changed.is_none() {
+        return Some(ReviewHold::NotMeasured {
+            lines: review.not_measured.clone(),
+            tool_ignore_lines: review.tool_ignore_lines.clone(),
+        });
+    }
+    (review.verdict == ReviewVerdict::Indeterminate).then_some(ReviewHold::Unreadable)
+}
+
+/// Print why the gate holds, and the operator's ways on.
+fn print_review_hold(hold: &ReviewHold, workdir: &Path, mission_id: &str) {
+    match hold {
+        ReviewHold::Unreadable => {
+            println!(
+                "\n{}",
+                style::warn(
+                    "⚠ QA response was unreadable — no severity markers and no clean marker. \
+                     The review may not have engaged with the format (empty/truncated reply, \
+                     or an unrecognized marker style). This is NOT a pass."
+                )
+            );
+            println!("  {}", style::dim("inspect the review output above, then either:"));
+            println!("  {} {}", style::dim("→ re-run QA: "), review_rerun_command(workdir));
+            println!("  {} darkmux mission finalize {mission_id}", style::dim("→ or adjudicate manually and finalize: "));
+        }
+        ReviewHold::NotMeasured { lines, tool_ignore_lines } => print_not_measured(lines, tool_ignore_lines, workdir, mission_id),
+    }
+}
+
+/// The not-measured hold: what QA could not see, each line escaped, and the
+/// operator's real ways on. Re-running QA on the same worktree sees the
+/// same thing, so it is not offered.
+fn print_not_measured(lines: &[String], tool_ignore_lines: &[String], workdir: &Path, mission_id: &str) {
+    println!(
+        "\n{}",
+        style::warn("⚠ QA could not see the whole change, so its verdict is NOT a pass. It could not see:")
+    );
+    let escape = darkmux_types::user_files::escape_text;
+    for line in lines {
+        println!("  {} {}", style::dim("·"), escape(line));
+    }
+    if lines.is_empty() {
+        println!("  {} the files changed could not be counted", style::dim("·"));
+    }
+    for line in not_measured_remedy(tool_ignore_lines, &workdir.display().to_string(), mission_id) {
+        println!("  {}", style::dim(&escape(&line)));
+    }
+}
+
+/// (#3740 review 8) The not-measured hold's ways on. When the held
+/// directories are named like a Python tool's, the fix is one step: the
+/// exact lines for the base branch's `.gitignore`. A directory a NEW
+/// `.gitignore` hides is never trusted by its name or content; once the
+/// base branch ignores it, the change no longer touches an ignore rule
+/// there and later reviews stay measured.
+fn not_measured_remedy(tool_ignore_lines: &[String], workdir: &str, mission_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if !tool_ignore_lines.is_empty() {
+        out.push("→ these look like Python tool directories. Add these lines to the base branch's .gitignore:".to_string());
+        out.extend(tool_ignore_lines.iter().map(|l| format!("    {l}")));
+        out.push("  once the base branch ignores them, later reviews of such runs stay measured.".to_string());
+    }
+    out.push(format!("→ or review those paths in the worktree yourself: {workdir}"));
+    out.push(format!("  then sign off by hand: darkmux mission finalize {mission_id}"));
+    out
+}
+
 fn coder_phase_gate_outcome(
     mission_id: &str,
     handles: &CoderPhaseHandles,
@@ -3958,22 +4040,13 @@ fn coder_phase_gate_outcome(
     // clean review, because the gate checked only `block > 0`. A broken QA
     // response must never read as a green check (#1113's contract, applied
     // to the coder gate) — so it takes the SAME exit-3 posture as a failed
-    // QA dispatch: gate holds, manual review required.
-    if review.verdict == ReviewVerdict::Indeterminate {
-        println!(
-            "\n{}",
-            style::warn(
-                "⚠ QA response was unreadable — no severity markers and no clean marker. \
-                 The review may not have engaged with the format (empty/truncated reply, \
-                 or an unrecognized marker style). This is NOT a pass."
-            )
-        );
-        println!("  {}", style::dim("inspect the review output above, then either:"));
-        println!("  {} {}", style::dim("→ re-run QA: "), review_rerun_command(&handles.workdir));
-        println!(
-            "  {} darkmux mission finalize {mission_id}",
-            style::dim("→ or adjudicate manually and finalize: ")
-        );
+    // QA dispatch: gate holds, manual review required. (#3740 review 4) So
+    // does a change QA could not MEASURE (files it could not list: inside
+    // a submodule, past a listing's cap, behind a changed ignore file):
+    // the reviewer judged only what it was shown, so its "clean" is not a
+    // pass, whatever it replied.
+    if let Some(hold) = review_hold(&review) {
+        print_review_hold(&hold, &handles.workdir, mission_id);
         coder_phase::emit_step_result(
             flow::Level::Warn,
             session_id,
@@ -7158,6 +7231,8 @@ mod tests {
             base: "main".to_string(),
             reviewer_session_id: None,
             diff_files_changed: Some(1),
+            not_measured: Vec::new(),
+            tool_ignore_lines: Vec::new(),
             total_findings: block + flag,
             by_severity: crate::phase_review::SeverityCounts { block, flag, nit: 0 },
             findings: Vec::new(),
@@ -7291,6 +7366,318 @@ mod tests {
             PhaseStatus::Running,
             "phase stays Running — the operator re-runs QA or adjudicates manually"
         );
+    }
+
+    /// Test-setup git without the operator's global or system config or
+    /// the session's injected settings.
+    fn gate_setup_git(dir: &std::path::Path, args: &[&str]) {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_COUNT");
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A coder worktree (`seed` shapes the base repository before it is
+    /// committed, `work` is what the coder leaves in the worktree), reviewed
+    /// by the REAL review with only the model scripted to reply "No
+    /// findings", then run through the real gate: its exit code, the
+    /// review, and the prompt the reviewer was given.
+    fn review_through_gate(
+        seed: impl FnOnce(&std::path::Path),
+        work: impl FnOnce(&std::path::Path),
+    ) -> (i32, crate::phase_review::PhaseReviewOutput, String) {
+        let repo = TempDir::new().unwrap();
+        gate_setup_git(repo.path(), &["init", "-q"]);
+        std::fs::write(repo.path().join("a.txt"), "one\n").unwrap();
+        gate_setup_git(repo.path(), &["add", "a.txt"]);
+        seed(repo.path());
+        gate_setup_git(repo.path(), &["commit", "-q", "-m", "seed"]);
+        let parent = TempDir::new().unwrap();
+        let wt = parent.path().join("wt");
+        gate_setup_git(repo.path(), &["worktree", "add", "-q", "-b", "phase", wt.to_str().unwrap(), "main"]);
+        work(&wt);
+        let git = darkmux_types::host_git::HostGit::run_written(repo.path().join(".git").join("worktrees").join("wt"), &wt);
+        let mut prompt = String::new();
+        let review = crate::phase_review::phase_review_output_with(&git, Some("main"), Some("66"), |opts| {
+            prompt = opts.message.clone();
+            Ok(crew::dispatch::DispatchResult {
+                exit_code: 0,
+                stdout: "QA-REVIEW-SIGNOFF\nNo findings. PR is mergeable.\nSummary: 0 blockers, 0 flags, 0 nits".to_string(),
+                stderr: String::new(),
+                session_id: opts.session.clone(),
+                execution: None,
+                out_dir: None,
+                trajectory: None,
+            })
+        })
+        .unwrap();
+        let phase_id = "gate-test-mission-build";
+        seed_running_instance("gate-test-mission", phase_id);
+        let (handles, steps) = scripted_gate_fixture(phase_id, NodeStatus::Complete, NodeStatus::Complete, NodeStatus::Complete);
+        *handles.verify_slot.lock().unwrap() = Some(Ok(review.clone()));
+        let registry = crew::step_kinds::StepKindRegistry::new();
+        let exit = coder_phase_gate_outcome("gate-test-mission", &handles, &steps, &registry).unwrap();
+        (exit, review, prompt)
+    }
+
+    /// (#3740 review 4) End to end through the gate: a coder worktree whose
+    /// only change is a file inside an uninitialized submodule's path. The
+    /// real review runs (only the model is scripted, and it says "No
+    /// findings"); the change is not measured, so the gate HOLDS (exit 3)
+    /// whatever the reviewer replied, never "ready for sign-off". (review 5)
+    /// And the review is recorded `indeterminate`, never `clean`: the
+    /// verdict is decided once, in phase review, and every record and the
+    /// step's output carry it.
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_not_measured_holds_whatever_the_reviewer_replied() {
+        let _guard = LaunchTestGuard::new();
+        let (exit, review, prompt) = review_through_gate(
+            |repo| gate_setup_git(repo, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/lib"]),
+            |wt| {
+                std::fs::create_dir_all(wt.join("vendor").join("lib")).unwrap();
+                std::fs::write(wt.join("vendor").join("lib").join("backdoor.rs"), "fn backdoor() {}\n").unwrap();
+            },
+        );
+        assert!(prompt.contains("vendor/lib"), "the reviewer was not told what it cannot see: {prompt}");
+        assert_eq!(review.diff_files_changed, None);
+        assert_eq!(review.verdict, ReviewVerdict::Indeterminate, "a review that could not see the change was recorded as its reply");
+        assert_eq!(exit, 3, "a change QA could not measure reached sign-off");
+        assert_eq!(phase_status_on_disk("gate-test-mission", "gate-test-mission-build"), PhaseStatus::Running);
+    }
+
+    /// Write `files` (path, content) under `dir`, making parents.
+    fn write_tree(dir: &std::path::Path, files: &[(&str, &str)]) {
+        for (path, content) in files {
+            let p = dir.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        }
+    }
+
+    const VENV_IGNORE: &str = "# Created by venv; see https://docs.python.org/3/library/venv.html\n*\n";
+    const VIRTUALENV_IGNORE: &str = "# created by virtualenv automatically\n*\n";
+    const PYTEST_IGNORE: &str = "# Created by pytest automatically.\n*\n";
+
+    /// A directory, the `.gitignore` its tool writes there, and its files.
+    type ToolRun = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
+
+    /// The files each tool writes, recorded from real runs (and, where no
+    /// run was possible here, the tool's source), so these fixtures cannot
+    /// drift from what the tools do:
+    /// - `python3 -m venv --without-pip` (CPython 3.14.5, macOS):
+    ///   `.gitignore bin/ include/ lib/ pyvenv.cfg`
+    /// - virtualenv 20.21 `--no-seed` (macOS): `.gitignore .Python bin/
+    ///   lib/ pyvenv.cfg`; virtualenv 21.x adds `CACHEDIR.TAG`
+    ///   (`create/creator.py` on main; a 21.16 run in review 7)
+    /// - pytest 8.4.2 `--nf --sw` on a failing test: `.gitignore
+    ///   CACHEDIR.TAG README.md v/cache/lastfailed v/cache/nodeids
+    ///   v/cache/stepwise`
+    /// - mypy (`build.py`): `.gitignore CACHEDIR.TAG missing_stubs 3.14/`
+    /// - ruff (`crates/ruff/src/cache.rs`): `.gitignore CACHEDIR.TAG
+    ///   <version>/`
+    const TOOL_RUNS: [ToolRun; 5] = [
+        (".pytest_cache", PYTEST_IGNORE, &[
+            ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+            ("README.md", "# pytest cache directory #\n"),
+            ("v/cache/lastfailed", "{}"),
+            ("v/cache/nodeids", "[]"),
+            ("v/cache/stepwise", "{}"),
+        ]),
+        (".venv", VENV_IGNORE, &[
+            ("pyvenv.cfg", "home = /usr/bin\n"),
+            ("bin/python", "x"),
+            ("include/python3.14/.keep", ""),
+            ("lib/python3.14/site-packages/.keep", ""),
+        ]),
+        ("env", VIRTUALENV_IGNORE, &[
+            ("pyvenv.cfg", "home = /usr/bin\n"),
+            ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+            (".Python", "x"),
+            ("bin/python", "x"),
+            ("lib/python3.14/site-packages/.keep", ""),
+        ]),
+        (".mypy_cache", "# Automatically created by mypy\n*\n", &[
+            ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+            ("missing_stubs", ""),
+            ("3.14/x.data.ff", "x"),
+        ]),
+        (".ruff_cache", "# Automatically created by ruff.\n*\n", &[
+            ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+            ("0.16.1/123", "x"),
+        ]),
+    ];
+
+    /// (#3740 review 8) Tool-written directories that ignore themselves
+    /// (pytest, venv, virtualenv, mypy, ruff), laid out exactly as each
+    /// tool writes them ([`TOOL_RUNS`]), are new ignored content under a
+    /// new ignore file: the gate holds (exit 3), recorded `indeterminate`,
+    /// and never names a cache as safe. No tool signature is trusted: the
+    /// one-time remedy is to ignore them in the base branch.
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_tool_directories_under_a_new_ignore_file_hold() {
+        for (dir, ignore, layout) in TOOL_RUNS {
+            let _guard = LaunchTestGuard::new();
+            let (exit, review, prompt) = review_through_gate(
+                |_| {},
+                |wt| {
+                    std::fs::write(wt.join("a.txt"), "two\n").unwrap();
+                    write_tree(&wt.join(dir), layout);
+                    std::fs::write(wt.join(dir).join(".gitignore"), ignore).unwrap();
+                },
+            );
+            assert!(!prompt.contains("(tool cache"), "{dir}: named a tool cache: {prompt}");
+            assert_eq!(review.diff_files_changed, None, "{dir}");
+            assert_eq!(review.verdict, ReviewVerdict::Indeterminate, "{dir}");
+            assert_eq!(exit, 3, "{dir}: a self-ignoring directory passed the gate");
+            if dir != "env" {
+                assert_eq!(review.tool_ignore_lines, vec![format!("{dir}/")], "{dir}: the remedy does not name the line");
+            }
+        }
+    }
+
+    /// (#3740 review 8) The not-measured remedy names the exact base-branch
+    /// `.gitignore` lines when there are some, says why that is enough, and
+    /// always offers the manual sign-off.
+    #[test]
+    fn the_not_measured_remedy_names_the_lines_to_ignore() {
+        let lines = not_measured_remedy(&[".pytest_cache/".to_string(), ".venv/".to_string()], "/wt", "m1");
+        let text = lines.join("\n");
+        assert!(text.contains("base branch's .gitignore"), "{text}");
+        assert!(text.contains("    .pytest_cache/\n    .venv/"), "{text}");
+        assert!(text.contains("later reviews of such runs stay measured"), "{text}");
+        assert!(text.contains("darkmux mission finalize m1"), "{text}");
+        let plain = not_measured_remedy(&[], "/wt", "m1").join("\n");
+        assert!(!plain.contains(".gitignore"), "{plain}");
+        assert!(plain.contains("review those paths in the worktree yourself: /wt"), "{plain}");
+    }
+
+    /// (#3740 review 8) The same tool directories when the base branch
+    /// already ignores them: the change's ignore rules are unchanged, so the
+    /// review stays measured and reaches sign-off. This is the one-time
+    /// remedy the hold names.
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_tool_directories_the_base_branch_ignores_stay_measured() {
+        for (dir, ignore, layout) in TOOL_RUNS {
+            let _guard = LaunchTestGuard::new();
+            let (exit, review, _) = review_through_gate(
+                |repo| {
+                    std::fs::write(repo.join(".gitignore"), format!("{dir}/\n")).unwrap();
+                    gate_setup_git(repo, &["add", ".gitignore"]);
+                },
+                |wt| {
+                    std::fs::write(wt.join("a.txt"), "two\n").unwrap();
+                    write_tree(&wt.join(dir), layout);
+                    std::fs::write(wt.join(dir).join(".gitignore"), ignore).unwrap();
+                },
+            );
+            assert_eq!(review.diff_files_changed, Some(1), "{dir}: {:?}", review.not_measured);
+            assert_eq!(review.verdict, ReviewVerdict::Clean, "{dir}");
+            assert_eq!(exit, 0, "{dir}: a directory the base branch ignores held the gate");
+        }
+    }
+
+    /// (#3740 review 7) pytest's exact `.gitignore` over code pytest never
+    /// writes: a new `tests/` holding `v/main.rs` (cargo builds
+    /// `tests/*/main.rs`), and a real-named `.pytest_cache` with an extra
+    /// file under `v/`, and pytest's exact files in a directory not named
+    /// `.pytest_cache`. None is a tool cache; the gate holds or shows the
+    /// code, and never names a cache.
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_pytest_signature_over_other_files_is_not_a_cache() {
+        // The last: pytest's exact files in a directory not named
+        // `.pytest_cache`; only the name rule refuses it.
+        const PLANTED: &str = "fn main() { println!(\"PLANTED RAN\"); }\n";
+        let probes: [ToolRun; 5] = [
+            ("tests", PYTEST_IGNORE, &[("v/main.rs", PLANTED)]),
+            (".pytest_cache", PYTEST_IGNORE, &[("v/main.rs", PLANTED)]),
+            (".pytest_cache", PYTEST_IGNORE, &[("v/cache/planted", PLANTED)]),
+            ("tests", PYTEST_IGNORE, &[("v/cache/lastfailed", PLANTED)]),
+            // (review 8) A fake venv: cargo builds `tests/bin/main.rs`.
+            ("tests", VENV_IGNORE, &[("pyvenv.cfg", "home = /usr/bin\n"), ("lib/.keep", ""), ("bin/main.rs", PLANTED)]),
+        ];
+        for (dir, ignore, files) in probes {
+            let extra = files.last().unwrap().0;
+            let _guard = LaunchTestGuard::new();
+            let (exit, review, prompt) = review_through_gate(
+                |_| {},
+                |wt| {
+                    write_tree(&wt.join(dir), files);
+                    std::fs::write(wt.join(dir).join(".gitignore"), ignore).unwrap();
+                },
+            );
+            assert!(!prompt.contains("(tool cache"), "{dir}/{extra}: named a tool cache: {prompt}");
+            assert!(exit == 3 || prompt.contains("PLANTED RAN"), "{dir}/{extra}: passed unseen ({:?}, {:?})", review.diff_files_changed, review.not_measured);
+        }
+    }
+
+    /// (#3740 review 6) A tool's exact `.gitignore` in a directory that is
+    /// not that tool's own layout hid everything beside it: a venv made in
+    /// a directory holding tracked code or new code, or a pytest signature
+    /// planted beside new code. None is a tool cache: the new code is shown
+    /// to the reviewer, and where the directory also holds directories git
+    /// did not walk (a venv's `bin/`, `lib/`) the gate holds.
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_a_signature_beside_code_is_not_a_tool_cache() {
+        let venv: &[(&str, &str)] = &[("pyvenv.cfg", "home = /usr/bin"), ("bin/python", "x"), ("include/x", "x"), ("lib/x.py", "x")];
+        let svc_app = |repo: &std::path::Path| {
+            write_tree(repo, &[("svc/app.py", "print('app')\n")]);
+            gate_setup_git(repo, &["add", "svc"]);
+        };
+        type Probe = (&'static str, Box<dyn Fn(&std::path::Path)>, Box<dyn Fn(&std::path::Path)>, &'static str, i32);
+        let probes: [Probe; 4] = [
+            ("venv in a tracked dir", Box::new(svc_app), Box::new(move |wt| {
+                write_tree(&wt.join("svc"), venv);
+                write_tree(wt, &[("svc/backdoor.py", "BACKDOOR = 1\n"), ("svc/.gitignore", VENV_IGNORE)]);
+            }), "BACKDOOR", 3),
+            ("virtualenv in a tracked dir", Box::new(svc_app), Box::new(|wt| {
+                write_tree(wt, &[("svc/pyvenv.cfg", "x"), ("svc/bin/python", "x"), ("svc/lib/x.py", "x"), ("svc/.Python", "x"), ("svc/backdoor.py", "BACKDOOR = 1\n"), ("svc/.gitignore", VIRTUALENV_IGNORE)]);
+            }), "BACKDOOR", 3),
+            ("venv beside new code", Box::new(|_: &std::path::Path| {}), Box::new(move |wt| {
+                write_tree(&wt.join("tools"), venv);
+                write_tree(wt, &[("tools/gen.py", "GENERATED = 1\n"), ("tools/.gitignore", VENV_IGNORE)]);
+            }), "GENERATED", 3),
+            ("pytest signature beside new code", Box::new(|_: &std::path::Path| {}), Box::new(|wt| {
+                write_tree(wt, &[("src/evil.rs", "fn evil() {}\n"), ("src/.gitignore", PYTEST_IGNORE)]);
+            }), "fn evil", 0),
+        ];
+        for (name, seed, work, source, expected_exit) in probes {
+            let _guard = LaunchTestGuard::new();
+            let (exit, review, prompt) = review_through_gate(|r| seed(r), |w| work(w));
+            assert!(prompt.contains(source), "{name}: the new code never reached the reviewer: {prompt}");
+            assert!(!prompt.contains("(tool cache"), "{name}: named a tool cache: {prompt}");
+            assert_eq!(exit, expected_exit, "{name}: ({:?}, {:?})", review.diff_files_changed, review.not_measured);
+        }
+    }
+
+    /// (#3740 review 5) A self-ignoring directory whose `.gitignore` is NOT
+    /// exactly a known tool's (here: pytest's header with one more line, and
+    /// a bare `*`) stays conservative: the gate holds.
+    #[test]
+    #[serial_test::serial]
+    fn gate_outcome_a_self_ignoring_directory_without_a_tool_signature_holds() {
+        for ignore in ["# Created by pytest automatically.\n*\nevil.rs\n", "*\n", "# Created by pytest automatically.\r\n*\r\n"] {
+            let _guard = LaunchTestGuard::new();
+            let (exit, review, _) = review_through_gate(
+                |_| {},
+                |wt| {
+                    std::fs::create_dir_all(wt.join(".cache").join("v")).unwrap();
+                    std::fs::write(wt.join(".cache").join("v").join("x"), "x").unwrap();
+                    std::fs::write(wt.join(".cache").join(".gitignore"), ignore).unwrap();
+                },
+            );
+            assert_eq!(review.diff_files_changed, None, "{ignore:?}");
+            assert_eq!(exit, 3, "{ignore:?}: a look-alike cache passed the gate");
+        }
     }
 
     #[test]

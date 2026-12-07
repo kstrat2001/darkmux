@@ -185,7 +185,9 @@ mod imp {
         }
     }
 
-    pub(super) fn open(root: &Path, parts: &[&OsStr]) -> Result<File, ContainedFileError> {
+    /// The directory holding `parts`' last component, opened one
+    /// component at a time with `O_NOFOLLOW`, and that last component.
+    fn open_parent<'a>(root: &Path, parts: &[&'a OsStr]) -> Result<(OwnedFd, &'a OsStr), ContainedFileError> {
         // The root itself is host-chosen (a temp dir darkmux created, or a
         // run's sandbox path), so it is opened normally.
         let root_file = File::open(root)?;
@@ -196,6 +198,32 @@ mod imp {
                 .map_err(|e| classify(e, &dir, name, true))?;
             dir = next;
         }
+        Ok((dir, last))
+    }
+
+    /// The target of the symlink `parts` names, read with `readlinkat` on
+    /// its directory from [`open_parent`].
+    pub(super) fn read_link(root: &Path, parts: &[&OsStr]) -> Result<std::path::PathBuf, ContainedFileError> {
+        use std::os::unix::ffi::OsStringExt;
+        let (dir, last) = open_parent(root, parts)?;
+        let c = cstr(last)?;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: `dir` is a live descriptor, `c` a valid C string, and
+        // `buf` is writable for `buf.len()` bytes.
+        let n = unsafe { libc::readlinkat(dir.as_raw_fd(), c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINVAL) {
+                return Err(ContainedFileError::Refused(format!("`{}` is not a symlink", Path::new(last).display())));
+            }
+            return Err(e.into());
+        }
+        buf.truncate(n as usize);
+        Ok(std::path::PathBuf::from(std::ffi::OsString::from_vec(buf)))
+    }
+
+    pub(super) fn open(root: &Path, parts: &[&OsStr]) -> Result<File, ContainedFileError> {
+        let (dir, last) = open_parent(root, parts)?;
         // O_NONBLOCK: opening a FIFO for reading otherwise blocks until a
         // writer appears. Regular files ignore the flag.
         let fd = openat(&dir, last, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -241,6 +269,22 @@ mod imp {
         }
         Ok(file)
     }
+
+    pub(super) fn read_link(root: &Path, parts: &[&OsStr]) -> Result<std::path::PathBuf, ContainedFileError> {
+        let (last, dirs) = parts.split_last().expect("plain_components refuses empty paths");
+        let mut p = root.to_path_buf();
+        for name in dirs {
+            p.push(name);
+            if std::fs::symlink_metadata(&p)?.file_type().is_symlink() {
+                return Err(ContainedFileError::Refused(format!("`{}` is a symlink (not followed)", Path::new(name).display())));
+            }
+        }
+        p.push(last);
+        if !std::fs::symlink_metadata(&p)?.file_type().is_symlink() {
+            return Err(ContainedFileError::Refused(format!("`{}` is not a symlink", Path::new(last).display())));
+        }
+        Ok(std::fs::read_link(&p)?)
+    }
 }
 
 /// Open `root/rel` for reading, refusing symlinks at every component,
@@ -249,6 +293,15 @@ mod imp {
 pub fn open_contained(root: &Path, rel: &Path) -> Result<File, ContainedFileError> {
     let parts = plain_components(rel)?;
     imp::open(root, &parts)
+}
+
+/// (#3740) The target of the symlink `root/rel`, never followed: every
+/// directory above it is opened by [`open_contained`]'s no-follow walk and
+/// the link is read with `readlinkat` on the last one. Refused (`not a
+/// symlink`) when `rel` is not a symlink, and on a symlink above it.
+pub fn read_link_contained(root: &Path, rel: &Path) -> Result<std::path::PathBuf, ContainedFileError> {
+    let parts = plain_components(rel)?;
+    imp::read_link(root, &parts)
 }
 
 /// Open `path`, applying the no-follow walk of [`open_contained`] to its

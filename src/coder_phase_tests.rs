@@ -2370,14 +2370,16 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
     /// The `mission.verify` step reviews the worktree through the git dir
     /// the main repository holds: the planted HEAD (`keep-me`) and the
-    /// planted commands never reach it. (`TouchOnly` keeps the diff empty,
-    /// so no reviewer is dispatched.)
+    /// planted commands never reach it. (`TouchOnly`, with the attributes in
+    /// the planted git dir, keeps the tree free of new files and the diff
+    /// empty, so no reviewer is dispatched; #3740 reviews a new
+    /// `.gitattributes` like any other new file.)
     #[test]
     #[serial_test::serial]
     fn verify_step_reviews_the_worktree_without_reading_what_a_run_planted() {
         let _g = CrewEnvGuard::new();
         let f = PlantedWorktree::new();
-        f.plant(TreeChange::TouchOnly);
+        f.plant_with(TreeChange::TouchOnly, darkmux_types::host_git::fixture::AttrPlace::InfoAttributes);
         let slot: Arc<Mutex<Option<std::result::Result<crate::phase_review::PhaseReviewOutput, String>>>> =
             Arc::new(Mutex::new(None));
         let ctx = Arc::new(CoderPhaseContext {

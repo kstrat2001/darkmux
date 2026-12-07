@@ -280,6 +280,17 @@ pub fn run_bounded_with_cuts(cmd: Command, timeout: Duration) -> (Bounded, Outpu
     spawn_and_poll(cmd, timeout, OUTPUT_CAP_BYTES)
 }
 
+/// [`run_bounded_with_cuts`] keeping at most `cap` bytes of each stream in
+/// place of [`OUTPUT_CAP_BYTES`], for a caller that must read a long but
+/// bounded listing whole (#3740: a repository's index, to find its
+/// submodules). The timeout, process group and registry are the same.
+pub fn run_bounded_capped(cmd: Command, timeout: Duration, cap: usize) -> (Bounded, OutputCut) {
+    if darkmux_types::interrupt::is_set() {
+        return (Bounded::Interrupted, OutputCut::default());
+    }
+    spawn_and_poll(cmd, timeout, cap)
+}
+
 /// [`run_bounded`]'s spawn, drain and poll loop, keeping at most `cap`
 /// bytes of each stream.
 fn spawn_and_poll(mut cmd: Command, timeout: Duration, cap: usize) -> (Bounded, OutputCut) {

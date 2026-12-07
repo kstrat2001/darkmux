@@ -194,7 +194,7 @@ fn deadline_after(timeout: Duration) -> Option<Instant> {
 /// (#3236) Settings every measuring call adds: no auto gc and no auto
 /// maintenance, which would write the operator's repository (and can start
 /// a detached `git maintenance` child).
-pub(crate) const MEASURE_GIT_CONFIG: [&str; 5] = [
+pub const MEASURE_GIT_CONFIG: [&str; 5] = [
     "gc.auto=0",
     "maintenance.auto=false",
     "gc.autoDetach=false",
