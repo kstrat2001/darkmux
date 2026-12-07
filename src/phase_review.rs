@@ -18,6 +18,9 @@ use serde::Serialize;
 use serde_json::Value;
 use darkmux_types::host_git::HostGit;
 
+#[path = "phase_review_untracked.rs"]
+mod untracked;
+
 /// Build a `FlowRecord` for phase review verbs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_review_record(
@@ -249,20 +252,21 @@ pub fn parse_signoff(input: &str) -> SignoffParse {
     }
 }
 
-/// Count files changed between `base` and the working tree via `git diff
-/// --name-only <base>`. `None` when git did not run or failed (#3703): the
-/// count was not measured, and an unmeasured count never reads as 0. The
-/// base goes after `--end-of-options` and before `--`, as in [`review_diff`].
-fn count_files_changed(git: &HostGit, base: &str) -> Option<usize> {
-    git.output(&["diff", "--name-only", "--end-of-options", base, "--"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| !l.is_empty())
-                .count()
-        })
+/// Count the files changed between `base` and the working tree: the
+/// tracked ones `git diff --name-only <base>` lists, plus every untracked
+/// one in `untracked` (#3740), a path in both counted once. `None` when git
+/// did not run or failed (#3703), or when a repository is nested in the
+/// work tree (its files are not listed): the count was not measured, and an
+/// unmeasured count never reads as 0. The base goes after
+/// `--end-of-options` and before `--`, as in [`review_diff`].
+fn count_files_changed(git: &HostGit, base: &str, untracked: &untracked::UntrackedListing) -> Option<usize> {
+    let out = git.output(&["diff", "--name-only", "-z", "--end-of-options", base, "--"]).ok().filter(|o| o.status.success())?;
+    if !untracked.nested.is_empty() {
+        return None;
+    }
+    let mut paths: std::collections::BTreeSet<&[u8]> = out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
+    paths.extend(untracked.files.iter().map(|p| p.as_bytes()));
+    Some(paths.len() + (untracked.files_total - untracked.files.len()))
 }
 
 /// The diff under review: `git diff <base>` (working-tree-inclusive).
@@ -281,6 +285,44 @@ fn review_diff(git: &HostGit, base: &str) -> Result<String> {
         anyhow::bail!("git diff {} failed ({}): {}", escape(base), out.status, escape(&truncate(first, 300)));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// What a review looks at: the diff its reviewer reads, and how many files
+/// it changes (`None` when not measured).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewChange {
+    pub diff: String,
+    pub files_changed: Option<usize>,
+}
+
+impl ReviewChange {
+    /// Nothing to review: no reviewer is dispatched and the verdict is
+    /// `clean` with 0 files.
+    fn is_empty(&self) -> bool {
+        self.diff.trim().is_empty()
+    }
+}
+
+/// The change under review against `base`: the tracked diff, and (#3740)
+/// every untracked, not-ignored file as a new-file diff, since the coder
+/// never commits or stages. An error when git could not diff (#3703) or
+/// list the untracked files: an unread change is not an empty one.
+fn review_change(git: &HostGit, base: &str) -> Result<ReviewChange> {
+    review_change_within(git, base, REVIEW_DIFF_MAX_BYTES)
+}
+
+/// [`review_change`] reading untracked contents only while the whole diff
+/// stays within `budget` bytes, the most the reviewer's prompt carries,
+/// less room for the note. The note, naming every new file not shown, leads
+/// the diff, so cutting the prompt never cuts it.
+fn review_change_within(git: &HostGit, base: &str, budget: usize) -> Result<ReviewChange> {
+    let tracked = review_diff(git, base)?;
+    let listing = untracked::list(git)?;
+    let shown = untracked::render(git.dir(), &listing, budget.saturating_sub(tracked.len() + untracked::NOTE_RESERVE));
+    Ok(ReviewChange {
+        diff: format!("{}{tracked}{}", shown.note, shown.diffs),
+        files_changed: count_files_changed(git, base, &listing),
+    })
 }
 
 /// The terminal a review that could not finish closes with:
@@ -508,25 +550,26 @@ pub(crate) fn phase_review_output_at(
     // Run `git diff <base>` (working-tree-inclusive). NOT `<base>..HEAD` —
     // that would only see committed changes, missing the pre-PR review case
     // (the whole point of `phase review` is to review work before it ships,
-    // which is by definition uncommitted at the moment of review).
+    // which is by definition uncommitted at the moment of review). (#3740)
+    // Untracked files, which no `git diff` lists, are added as new files.
     let base_ref = base.unwrap_or("main");
     // (#3703) A failed diff is a failed review, closed with its own
     // terminal: never an empty diff, which would read as `clean`.
-    let diff = match review_diff(git, base_ref) {
-        Ok(diff) => diff,
+    let change = match review_change(git, base_ref) {
+        Ok(change) => change,
         Err(e) => {
             bookend.close("phase-review", review_failed_record(&e, &session_id, phase_id));
             return Err(e);
         }
     };
 
-    // Empty diff → no dispatch needed.
-    if diff.trim().is_empty() {
+    // Nothing to review → no dispatch needed.
+    if change.is_empty() {
         let output = PhaseReviewOutput {
             branch: branch.clone(),
             base: base_ref.to_string(),
             reviewer_session_id: Some(session_id.wire()),
-            diff_files_changed: Some(0),
+            diff_files_changed: change.files_changed,
             total_findings: 0,
             by_severity: SeverityCounts {
                 block: 0,
@@ -545,10 +588,8 @@ pub(crate) fn phase_review_output_at(
         return Ok(output);
     }
 
-    // Count changed files from diff stat.
-    let files_changed = count_files_changed(git, base_ref);
-
-    let prompt = review_prompt(&branch, base_ref, truncate_diff(diff, REVIEW_DIFF_MAX_BYTES));
+    let files_changed = change.files_changed;
+    let prompt = review_prompt(&branch, base_ref, truncate_diff(change.diff, REVIEW_DIFF_MAX_BYTES));
 
     let dispatch_opts = review_dispatch_opts(prompt, &session_id);
 
@@ -681,12 +722,12 @@ mod tests {
                 Ok(out) => panic!("base {base:?} produced a verdict: {:?} with {:?} files", out.verdict, out.diff_files_changed),
                 Err(e) => assert!(e.to_string().contains("failed"), "{base:?}: {e}"),
             }
-            assert_eq!(count_files_changed(&git, base), None, "base {base:?} read as a count");
+            assert_eq!(count_files_changed(&git, base, &Default::default()), None, "base {base:?} read as a count");
         }
-        assert_eq!(count_files_changed(&git, "main"), Some(0));
+        assert_eq!(count_files_changed(&git, "main", &Default::default()), Some(0));
         std::fs::write(repo.path().join("a.txt"), "three\n").unwrap();
         assert!(review_diff(&git, "main").unwrap().contains("+three"));
-        assert_eq!(count_files_changed(&git, "main"), Some(1));
+        assert_eq!(count_files_changed(&git, "main", &Default::default()), Some(1));
     }
 
     /// (#3703) When git cannot answer (here: a base it does not know), the
@@ -696,10 +737,10 @@ mod tests {
     fn a_failed_git_call_counts_files_changed_as_not_measured() {
         let repo = committed_repo();
         let git = HostGit::run_written(repo.path().join(".git"), repo.path());
-        assert_eq!(count_files_changed(&git, "no-such-base"), None, "an unknown base read as a count");
-        assert_eq!(count_files_changed(&git, "main"), Some(0), "a clean tree is a measured 0");
+        assert_eq!(count_files_changed(&git, "no-such-base", &Default::default()), None, "an unknown base read as a count");
+        assert_eq!(count_files_changed(&git, "main", &Default::default()), Some(0), "a clean tree is a measured 0");
         std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
-        assert_eq!(count_files_changed(&git, "main"), Some(1));
+        assert_eq!(count_files_changed(&git, "main", &Default::default()), Some(1));
     }
 
     /// (#3703) A `git diff <base>` that exits non-zero is an error naming the
@@ -737,6 +778,102 @@ mod tests {
             .map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap()["action"].as_str().unwrap_or_default().to_string())
             .collect();
         assert_eq!(actions, vec!["phase.review.begin", "phase.review.failed"]);
+    }
+
+    /// (#3740) The coder never commits, so a change of only NEW files is
+    /// untracked and `git diff <base>` lists none of it: the review read an
+    /// empty diff, dispatched no reviewer and passed `clean` with 0 files.
+    /// The new file is now in what the reviewer reads, and counted. This is
+    /// the issue's own shape: the coder's linked worktree, read through the
+    /// git dir the main repository holds, with a base that diffs fine.
+    #[test]
+    fn a_change_of_only_new_files_is_reviewed_and_counted() {
+        let f = darkmux_types::host_git::fixture::PlantedWorktree::new();
+        std::fs::write(f.wt.join("brand_new.rs"), "fn added() {}\n").unwrap();
+        let git = HostGit::run_written(&f.admin, &f.wt);
+        let change = review_change(&git, "keep-me").unwrap();
+        assert!(!change.is_empty(), "a new file read as nothing to review");
+        assert!(change.diff.contains("+++ b/brand_new.rs"), "{}", change.diff);
+        assert!(change.diff.contains("+fn added() {}"), "{}", change.diff);
+        assert_eq!(change.files_changed, Some(1));
+    }
+
+    /// (#3740) The run's new `.gitattributes` (assigning the planted filter
+    /// and diff driver to every path) is a new file, so it is reviewed;
+    /// reading it, and every other new file, runs none of the planted
+    /// commands.
+    #[test]
+    fn a_planted_attributes_file_is_reviewed_and_runs_nothing() {
+        let f = darkmux_types::host_git::fixture::PlantedWorktree::new();
+        f.plant(darkmux_types::host_git::fixture::TreeChange::TouchOnly);
+        std::fs::write(f.wt.join("brand_new.rs"), "fn added() {}\n").unwrap();
+        let change = review_change(&HostGit::run_written(&f.admin, &f.wt), "main").unwrap();
+        assert!(change.diff.contains("+* filter=x diff=x"), "{}", change.diff);
+        assert!(change.diff.contains("+fn added() {}"), "{}", change.diff);
+        assert_eq!(change.files_changed, Some(2));
+        assert!(!f.anything_ran(), "a planted command ran on the host");
+    }
+
+    /// (#3740) A new file over the budget is named at the HEAD of the diff
+    /// (so a cut prompt keeps the note) and still counted; a nested
+    /// repository makes the count not measured.
+    #[test]
+    fn new_files_not_shown_are_named_first_and_counted() {
+        let repo = committed_repo();
+        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+        std::fs::write(repo.path().join("big.rs"), "x".repeat(5_000)).unwrap();
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        let change = review_change_within(&git, "main", untracked::NOTE_RESERVE + 1_000).unwrap();
+        assert!(change.diff.starts_with("# darkmux: new (untracked) files this review does NOT show:\n#   big.rs ("), "{}", change.diff);
+        assert!(change.diff.contains("+two"), "{}", change.diff);
+        assert_eq!(change.files_changed, Some(2), "a file not shown is still a file changed");
+        let sub = repo.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        setup_git(&sub, &["init", "-q"]);
+        let change = review_change(&git, "main").unwrap();
+        assert_eq!(change.files_changed, None, "a nested repository's files were counted as known");
+    }
+
+    /// (#3740) A path both deleted from the index and left untracked (`git
+    /// rm --cached`) is one file changed, not two.
+    #[test]
+    fn a_path_both_tracked_and_untracked_counts_once() {
+        let repo = committed_repo();
+        setup_git(repo.path(), &["rm", "-q", "--cached", "a.txt"]);
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        assert_eq!(review_change(&git, "main").unwrap().files_changed, Some(1));
+    }
+
+    /// (#3740) A change of new files AND edits: both reach the reviewer, and
+    /// the count is both.
+    #[test]
+    fn a_new_file_beside_an_edit_is_reviewed_with_it() {
+        let repo = committed_repo();
+        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+        std::fs::create_dir(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src").join("new.rs"), "x\ny").unwrap();
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        let change = review_change(&git, "main").unwrap();
+        assert!(change.diff.contains("+two"), "{}", change.diff);
+        assert!(change.diff.contains("+++ b/src/new.rs\n@@ -0,0 +1,2 @@\n+x\n+y\n\\ No newline at end of file"), "{}", change.diff);
+        assert_eq!(change.files_changed, Some(2));
+    }
+
+    /// (#3740) A new file git ignores stays out of the review, as before: a
+    /// build output is not the change.
+    #[test]
+    fn a_gitignored_new_file_stays_out_of_the_review() {
+        let repo = committed_repo();
+        std::fs::write(repo.path().join(".gitignore"), "*.log\ntarget/\n").unwrap();
+        setup_git(repo.path(), &["add", ".gitignore"]);
+        setup_git(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        std::fs::write(repo.path().join("debug.log"), "noise\n").unwrap();
+        std::fs::create_dir(repo.path().join("target")).unwrap();
+        std::fs::write(repo.path().join("target").join("out.bin"), "noise\n").unwrap();
+        let git = HostGit::run_written(repo.path().join(".git"), repo.path());
+        let change = review_change(&git, "main").unwrap();
+        assert!(change.is_empty(), "an ignored file was reviewed: {}", change.diff);
+        assert_eq!(change.files_changed, Some(0));
     }
 
     // ── phase review tests ─────────────────────────────────────────────
@@ -931,13 +1068,15 @@ mod tests {
     /// mounted read-write; the run replaced the `.git` pointer with a
     /// directory whose config runs commands and whose HEAD names
     /// `keep-me`. The review reads the real branch and runs none of them.
-    /// (`TouchOnly`: the diff stays empty, so no reviewer is dispatched.)
+    /// (`TouchOnly`, attributes in the planted git dir: the tree gains no
+    /// file, so the diff stays empty and no reviewer is dispatched.)
     #[serial_test::serial]
     #[test]
     fn phase_review_reads_no_git_dir_the_run_planted() {
+        use darkmux_types::host_git::fixture::{AttrPlace, TreeChange};
         let _guard = FlowsDirGuard::new();
         let f = darkmux_types::host_git::fixture::PlantedWorktree::new();
-        f.plant(darkmux_types::host_git::fixture::TreeChange::TouchOnly);
+        f.plant_with(TreeChange::TouchOnly, AttrPlace::InfoAttributes);
         let git = HostGit::run_written(&f.admin, &f.wt);
         let out = crate::phase_review::phase_review_output_at(&git, Some("main"), Some("66")).unwrap();
         assert_eq!(out.diff_files_changed, Some(0));
