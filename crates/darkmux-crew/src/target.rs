@@ -135,8 +135,15 @@ impl UtilityTarget {
 /// (#3207) THE utility-binding resolver: `Ok(None)` when no utility model is
 /// registered; an error when the binding names an endpoint that does not
 /// resolve or cannot be used as written (never a guess at LM Studio).
+/// (#3698) That includes a server darkmux starts (Flint, Tensorfold): the
+/// utility jobs start no server, so the binding would be loaded on LM Studio
+/// under that model's name. Refused by the rule every preflight applies
+/// (`config_enum::utility_on_engine_server`).
 pub fn utility_target_in(registry: &ProfileRegistry) -> Result<Option<UtilityTarget>> {
     let Some(id) = registry.utility_model_id() else { return Ok(None) };
+    if let Some(refused) = darkmux_types::config_enum::utility_on_engine_server(registry).first() {
+        bail!("utility model `{id}`: {refused}");
+    }
     let endpoint = registry.utility_endpoint().unwrap_or_else(ModelEndpoint::managed_lmstudio);
     let kind = endpoint.kind()?;
     let dialect = endpoint.resolved_dialect()?;
@@ -485,6 +492,38 @@ mod resolve_tests {
         assert_eq!(fl.wire_model(), "flint");
         assert_eq!(fl.route_label().as_deref(), Some(darkmux_flow::unmanaged_route_label("127.0.0.1:8092", "flint-int4").as_str()));
         assert_eq!(target("tensorfold").wire_model(), "darkmux:flint-int4");
+    }
+
+    /// (#3698) A utility binding on a server darkmux starts (Flint,
+    /// Tensorfold) is refused by the resolver, naming the binding and its
+    /// backend: the utility jobs start no server, so a target here would be
+    /// loaded on LM Studio under that model's name. LM Studio and an
+    /// unmanaged endpoint still resolve.
+    #[test]
+    fn utility_target_in_refuses_a_binding_on_an_engine_server() {
+        let registry = |endpoint: &str| {
+            let mut reg: darkmux_types::ProfileRegistry = serde_json::from_value(serde_json::json!({
+                "profiles": {"p": {"models": [{"id": "w", "n_ctx": 8192}]}},
+                "endpoints": {
+                    "fl": {"managed": "flint", "port": 8092},
+                    "tf": {"managed": "tensorfold", "port": 8091},
+                    "lms": {"managed": "lmstudio"},
+                    "hosted": {"url": "https://h.example/v1"}
+                },
+                "internal": {"utility": {"id": "qwen-4b", "n_ctx": 8192, "endpoint": endpoint}}
+            }))
+            .unwrap();
+            reg.materialize_endpoints();
+            reg
+        };
+        for (endpoint, backend) in [("fl", "flint"), ("tf", "tensorfold")] {
+            let err = super::utility_target_in(&registry(endpoint)).expect_err(endpoint);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("`qwen-4b`") && msg.contains("internal.utility.endpoint"), "{msg}");
+            assert!(msg.contains(&format!("`{backend}` endpoint")), "{msg}");
+        }
+        assert!(super::utility_target_in(&registry("lms")).unwrap().unwrap().is_managed());
+        assert!(!super::utility_target_in(&registry("hosted")).unwrap().unwrap().is_managed());
     }
 
     /// A selected model whose endpoint id is undefined is an ERROR naming

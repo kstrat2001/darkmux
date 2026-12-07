@@ -2347,6 +2347,34 @@
         assert!(format!("{err:#}").contains("`nope`"), "{err:#}");
     }
 
+    /// (#3698) A utility binding on a server darkmux starts (Flint,
+    /// Tensorfold) fails the dispatch's compaction setup naming its backend,
+    /// rather than coming back as a managed compactor that `prepare_compactor`
+    /// would load on LM Studio.
+    #[test]
+    #[serial]
+    fn dispatch_compaction_refuses_a_utility_binding_on_an_engine_server() {
+        let state = darkmux_types::test_isolation::IsolatedState::new();
+        let role = windows_role(&["coding"]);
+        let mut opts = dispatch_preflight_probe_opts();
+        opts.role_id = "coder".to_string();
+        for (endpoint, backend) in [("fl", "flint"), ("tf", "tensorfold")] {
+            let pf = state.join("profiles-3698.json");
+            std::fs::write(
+                &pf,
+                format!(
+                    r#"{{"profiles":{{"p":{{"models":[{{"id":"w","n_ctx":32000}}]}}}},"default_profile":"p",
+                        "endpoints":{{"fl":{{"managed":"flint","port":8092}},"tf":{{"managed":"tensorfold","port":8091}}}},
+                        "internal":{{"utility":{{"id":"u","n_ctx":8192,"endpoint":"{endpoint}"}}}}}}"#
+                ),
+            )
+            .unwrap();
+            opts.config_path = Some(pf.to_str().unwrap().to_string());
+            let err = resolve_dispatch_compaction(&role, &opts).expect_err(backend);
+            assert!(format!("{err:#}").contains(&format!("`{backend}` endpoint")), "{err:#}");
+        }
+    }
+
     /// (#3207) The compactor's credential comes from the utility endpoint's
     /// own auth, and only when compaction is on.
     #[test]

@@ -3897,6 +3897,8 @@ pub fn dispatch_local_target(
 /// the fix named, and there is nothing to check. (#3207) `None` too when the
 /// binding is on an endpoint darkmux does not manage (there is no local
 /// instance), or names one that does not resolve (the job refuses it).
+/// (#3698) `None` too when it is on a server darkmux starts (Flint,
+/// Tensorfold): `utility_target_in` refuses that binding, and so does the job.
 pub fn utility_local_target(config_path: Option<&str>) -> Option<LocalTarget> {
     let target = resolve_utility_target_internal(config_path).ok()??;
     if !target.is_managed() {
