@@ -348,3 +348,21 @@ fn tool_ignore_lines_name_tool_directories_only() {
         .collect();
     assert_eq!(tool_ignore_lines(files.iter()), vec![".pytest_cache/".to_string(), ".venv/".to_string()]);
 }
+
+/// (#3740 CRAP follow-up) Every way a contained read can refuse a new file
+/// reads as its own reason, naming no path, in `contained_file`'s own
+/// words: absent, an I/O failure, not a regular file, over the cap, a
+/// symlink, and anything else (a path that escapes the directory, a
+/// component that is not a directory).
+#[test]
+fn every_refusal_reads_as_its_reason_naming_no_path() {
+    use darkmux_crew::contained_file::ContainedFileError as E;
+    let refused = |why: &str| refusal(&E::Refused(why.to_string()));
+    assert_eq!(refusal(&E::NotFound), "gone");
+    assert_eq!(refusal(&E::Io(std::io::Error::other("disk on fire"))), "unreadable");
+    assert_eq!(refused("`p` is not a regular file"), "not a regular file");
+    assert_eq!(refused("`p` exceeds the 9-byte read cap"), "over the review's budget");
+    assert_eq!(refused("`p` is a symlink (not followed)"), "a symlink: not followed");
+    assert_eq!(refused("`../p` escapes the directory (only plain relative names are read)"), "refused: it escapes the work tree");
+    assert_eq!(refused("`d` is not a directory"), "refused: it escapes the work tree");
+}
