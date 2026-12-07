@@ -61,10 +61,10 @@ pub(crate) fn dispatch_plan(
         Some((t.model, r.id.clone()))
     });
     // A binding whose endpoint does not resolve fails the dispatch, so
-    // nothing loads for it; one on an unmanaged endpoint is no LM Studio
-    // load. A managed one is loaded on LM Studio whatever its endpoint (the
-    // crew's `prepare_compactor` takes the managed arm for a Flint or
-    // Tensorfold binding too), so it is planned like any other.
+    // nothing loads for it, and (#3698) so does one on a server darkmux
+    // starts (Flint, Tensorfold): the resolver refuses both. One on an
+    // unmanaged endpoint is no LM Studio load. Only an LM Studio binding is
+    // planned.
     let utility = darkmux_crew::target::utility_target_in(registry)
         .ok()
         .flatten()
@@ -522,11 +522,11 @@ mod tests {
         assert_eq!(local.utility.map(|u| (u.id, u.n_ctx)), Some(("qwen-4b".to_string(), Some(68000))));
     }
 
-    /// (#3678 review T2) A binding on a managed endpoint darkmux starts a
-    /// server for (Flint here) is still loaded on LM Studio by the crew's
-    /// compactor setup, so it is planned.
+    /// (#3698) A binding on a managed endpoint darkmux starts a server for
+    /// (Flint here) is refused by the crew's resolver, so the dispatch loads
+    /// nothing for it and nothing is planned (the run's preflight names it).
     #[test]
-    fn a_utility_binding_on_a_server_endpoint_is_still_planned() {
+    fn a_utility_binding_on_a_server_endpoint_is_not_planned() {
         let mut r: darkmux_types::ProfileRegistry = serde_json::from_value(serde_json::json!({
             "default_profile": "p",
             "profiles": {"p": {"models": [{"id": "qwen-35b", "n_ctx": 262000}]}},
@@ -536,7 +536,7 @@ mod tests {
         .unwrap();
         r.materialize_endpoints();
         let plan = dispatch_plan(&r, None, "p");
-        assert_eq!(plan.utility.map(|u| (u.id, u.n_ctx)), Some(("qwen-4b".to_string(), Some(68000))));
+        assert!(plan.utility.is_none(), "{plan:?}");
     }
 
     /// (#3678 R3) A binding with no declared window is loaded at the

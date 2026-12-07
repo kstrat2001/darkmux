@@ -1185,8 +1185,9 @@ fn check_utility_model_binding() -> Check {
 }
 
 /// (#3207) The `utility model` row for a binding that names an endpoint
-/// (`internal.utility.endpoint`): `None` when it names none, or a managed one
-/// (the LM Studio row below describes it, as before). On an UNMANAGED endpoint
+/// (`internal.utility.endpoint`): `None` when it names none, or LM Studio
+/// (the LM Studio row below describes it, as before). A server darkmux starts
+/// (Flint, Tensorfold, #3698) fails: every preflight refuses it. On an UNMANAGED endpoint
 /// it passes and says where its jobs go, since darkmux loads nothing there and
 /// there is nothing to find in `lms ps`. An endpoint that does not resolve, or
 /// cannot be used as written, fails with the reason: every utility job, and
@@ -1197,6 +1198,22 @@ fn utility_endpoint_status(registry: &darkmux_types::ProfileRegistry) -> Option<
     let ep = registry.utility_endpoint()?;
     let named = ep.named_id().unwrap_or("(unnamed)").to_string();
     match ep.kind() {
+        // (#3698) A server darkmux starts (Flint, Tensorfold): every
+        // dispatching preflight refuses the binding, so it fails here too
+        // rather than being described as an LM Studio load.
+        Ok(darkmux_types::EndpointKind::Managed(backend)) if backend.starts_servers() => Some(Check {
+            name,
+            status: Status::Fail,
+            message: darkmux_types::config_enum::utility_on_engine_server(registry)
+                .iter()
+                .map(|v| format!("utility model `{id}`: {v}"))
+                .collect(),
+            hint: Some(format!(
+                "Radio routing and every dispatch, mission launch and lab run refuse this binding until it is \
+                 fixed: drop `endpoint` to run the utility model on LM Studio, or bind it to a `url` endpoint \
+                 instead of `{named}`. (#3448, #3698)"
+            )),
+        }),
         Ok(darkmux_types::EndpointKind::Managed(_)) => None,
         Ok(darkmux_types::EndpointKind::Unmanaged) => {
             let window = match registry.utility_model_n_ctx() {
@@ -14617,6 +14634,24 @@ mod tests {
         let c = super::utility_endpoint_status(&dangling).expect("a dangling endpoint is reported");
         assert_eq!(c.status, Status::Fail, "{}", c.message);
         assert!(c.message.contains("`nope`"), "{}", c.message);
+    }
+
+    /// (#3698) A utility binding on a server darkmux starts (Flint,
+    /// Tensorfold) fails, naming the binding and its backend: every
+    /// dispatching preflight refuses it, so the LM Studio row must not
+    /// describe it as an LM Studio load.
+    #[test]
+    fn the_utility_row_fails_a_binding_on_an_engine_server() {
+        for (endpoint, backend) in [("fl", "flint"), ("tf", "tensorfold")] {
+            let reg = materialized(&format!(
+                r#"{{"profiles":{{}},"endpoints":{{"fl":{{"managed":"flint","port":8092}},"tf":{{"managed":"tensorfold","port":8091}}}},
+                    "internal":{{"utility":{{"id":"u","n_ctx":8,"endpoint":"{endpoint}"}}}}}}"#
+            ));
+            let c = super::utility_endpoint_status(&reg).unwrap_or_else(|| panic!("{endpoint}: an engine binding has its own row"));
+            assert_eq!(c.status, Status::Fail, "{}", c.message);
+            assert!(c.message.contains("`u`") && c.message.contains(&format!("`{backend}` endpoint")), "{}", c.message);
+            assert!(c.hint.unwrap_or_default().contains("refuse"), "the hint says what refuses it");
+        }
     }
 
     /// (#3207) The live rows read the registry: with every model and the
