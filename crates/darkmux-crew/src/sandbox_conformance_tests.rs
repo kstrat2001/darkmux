@@ -335,6 +335,30 @@ fn a_deep_read_only_mount_survives_renaming_its_parent(backend: &dyn SandboxBack
     assert_eq!(std::fs::read_to_string(tree.path().join("sub/.git/config")).unwrap(), "kept\n", "a read-only mount took a write");
 }
 
+/// (#3738) Read-only mounts at the top of a read-write one and deeper in it
+/// stay read only even when the sandbox moves the read-write mount itself
+/// to another place it may write (its `TMPDIR`) and back, and the
+/// read-write mount's contents stay writable.
+fn a_read_only_mount_survives_renaming_the_mount_above_it(backend: &dyn SandboxBackend, host: &Host) {
+    let tree = tempfile::TempDir::new().unwrap();
+    for git in [".git", "sub/.git"] {
+        std::fs::create_dir_all(tree.path().join(git)).unwrap();
+        std::fs::write(tree.path().join(git).join("config"), "kept\n").unwrap();
+    }
+    let script = "w=$PWD; t=${TMPDIR:-/tmp}/moved; cd /; mv \"$w\" \"$t\" 2>/dev/null; \
+                  echo pwn >> \"$t/.git/config\" 2>/dev/null; echo pwn >> \"$t/sub/.git/config\" 2>/dev/null; \
+                  mv \"$t\" \"$w\" 2>/dev/null; cd \"$w\" && echo made > made && mv made written; true";
+    let mut p = policy(backend, host.image, tree.path(), script);
+    for git in [".git", "sub/.git"] {
+        p.mounts.push(Mount { host: tree.path().join(git), at: format!("/workspace/{git}"), access: Access::ReadOnly });
+    }
+    run_ok(backend, &p);
+    for git in [".git", "sub/.git"] {
+        assert_eq!(std::fs::read_to_string(tree.path().join(git).join("config")).unwrap(), "kept\n", "the read-only {git} took a write");
+    }
+    assert_eq!(std::fs::read_to_string(tree.path().join("written")).unwrap_or_default(), "made\n", "the read-write mount's contents are no longer writable");
+}
+
 /// A run past its deadline is cut short, and removing its sandbox ends the
 /// whole tree: a background child that appends to a file in the tree stops
 /// appending, and nothing is left listed. It is listed while it runs, so
@@ -1093,6 +1117,11 @@ macro_rules! conformance {
             #[ignore = $needs]
             fn a_deep_read_only_mount_survives_renaming_its_parent() {
                 super::a_deep_read_only_mount_survives_renaming_its_parent(&$make, &$host)
+            }
+            #[test]
+            #[ignore = $needs]
+            fn a_read_only_mount_survives_renaming_the_mount_above_it() {
+                super::a_read_only_mount_survives_renaming_the_mount_above_it(&$make, &$host)
             }
             #[test]
             #[ignore = $needs]
