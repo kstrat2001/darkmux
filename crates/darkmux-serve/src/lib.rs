@@ -5562,9 +5562,8 @@ fn redacted_events(
 ) -> futures::stream::BoxStream<'static, Result<Event, std::convert::Infallible>> {
     use futures::stream::StreamExt;
     lines
-        .filter_map(move |line| {
-            std::future::ready(redaction::Redaction::for_reader(redaction.as_ref(), line).map(|data| Ok(Event::default().data(data))))
-        })
+        .then(move |line| redaction::Redaction::for_reader_off_worker(redaction.clone(), line))
+        .filter_map(|data| std::future::ready(data.map(|data| Ok(Event::default().data(data)))))
         .boxed()
 }
 /// Long-poll Redis `XREAD BLOCK` and yield each matching record as a

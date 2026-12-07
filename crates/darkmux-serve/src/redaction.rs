@@ -406,17 +406,26 @@ fn v6_in_run(text: &str, start: usize, end: usize, glued: bool) -> Option<Span> 
     None
 }
 
+/// The longest DNS name; a tailnet name's labels are read back at most this
+/// far, so each match costs at most this much.
+const MAX_DNS_NAME: usize = 253;
+
 /// Every `.ts.net` name, whole.
 fn tailnet_name_spans(text: &str, out: &mut Vec<Span>) {
+    // The labels are read back no further than the name before (which already
+    // covers them) and at most a DNS name's length, so each byte is read once.
+    let mut covered = 0;
     for dot in find_ci(text, ".ts.net") {
         let end = dot + ".ts.net".len();
         if continues_forward(&text[end..]) {
             continue;
         }
-        let label = text.as_bytes()[..dot].iter().rev().take_while(|c| c.is_ascii_alphanumeric() || **c == b'.' || **c == b'-').count();
+        let floor = covered.max(dot.saturating_sub(MAX_DNS_NAME));
+        let label = text.as_bytes()[floor..dot].iter().rev().take_while(|c| c.is_ascii_alphanumeric() || **c == b'.' || **c == b'-').count();
         let start = after_escape(text.as_bytes(), dot - label).min(dot);
         if start < dot {
             out.push(Span { start, end, with: ADDRESS_HIDDEN });
+            covered = end;
         }
     }
 }
@@ -443,7 +452,7 @@ fn home_spans(text: &str, out: &mut Vec<Span>) {
                 continue;
             }
             let from = i + prefix.len();
-            let name = text[from..].trim_end_matches('.').bytes().take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'-')).count();
+            let name = text[from..].bytes().take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'-')).count();
             let name = text[from..from + name].trim_end_matches('.').len();
             if name > 0 {
                 out.push(Span { start: i, end: from + name, with: "~" });
@@ -544,15 +553,30 @@ fn has_octal_escape(text: &str) -> bool {
 const MAX_UNESCAPE_PASSES: usize = 16;
 
 /// The layers of `text`, each with one more level of escapes decoded, up to the
-/// fixpoint or [`MAX_UNESCAPE_PASSES`], reading `\NNN` as octal or not.
+/// fixpoint, [`MAX_UNESCAPE_PASSES`] or the byte budget, reading `\NNN` as
+/// octal or not. The budget bounds the work by size: a text crafted so every
+/// layer is as long as itself gets fewer layers the longer it is, and a short
+/// one gets every level.
 fn unescape_layers(text: &str, octal: bool) -> Vec<Unescaped> {
-    let mut layers: Vec<Unescaped> = Vec::new();
+    let budget = UNESCAPE_BUDGET_FACTOR * text.len() + UNESCAPE_BUDGET_FLOOR;
+    let (mut layers, mut spent): (Vec<Unescaped>, usize) = (Vec::new(), 0);
     while layers.len() < MAX_UNESCAPE_PASSES {
         let Some(next) = Unescaped::pass(layers.last().map_or(text, |l| l.text.as_str()), octal) else { break };
+        spent += next.text.len();
+        if spent > budget {
+            break;
+        }
         layers.push(next);
     }
     layers
 }
+
+/// The decoded bytes one reading may produce: this many times the text, plus
+/// [`UNESCAPE_BUDGET_FLOOR`]. Every rule is linear, so the cost of redacting a
+/// text is bounded by a small multiple of its length.
+const UNESCAPE_BUDGET_FACTOR: usize = 4;
+/// Enough that a string of a few kilobytes gets all [`MAX_UNESCAPE_PASSES`].
+const UNESCAPE_BUDGET_FLOOR: usize = 64 * 1024;
 
 /// A span found in the last of `layers`, as a span of the original text.
 fn to_original(layers: &[Unescaped], mut s: Span) -> Span {
@@ -633,10 +657,11 @@ fn run_spans(text: &str, at: usize, r: &Redaction, out: &mut Vec<Span>) {
 }
 
 /// A text with one level of escapes decoded, for matching only: a backslash
-/// escape (JSON, Rust, Python and C: `\n`, `\t`, `\0`, `\e`, `\"`, `\\`, `\/`,
-/// `\u00XX`, `\u{XX}`, `\xXX`, octal `\NNN`) or a percent-encoding (`%2F`)
-/// that stands for an ASCII character becomes that character. Every other
-/// byte is copied, so the text stays UTF-8.
+/// escape (JSON, Rust, Python, Go and C: `\n`, `\t`, `\v`, `\a`, `\0`, `\e`,
+/// `\"`, `\\`, `\/`, `\uXXXX`, `\u{X..}`, `\xXX`, octal `\NNN`), a
+/// percent-encoding (`%2F`) or a caret ESC (`^[`) becomes the character it
+/// stands for when that is ASCII, and a separator ([`NON_ASCII`]) otherwise.
+/// Every other byte is copied, so the text stays UTF-8.
 struct Unescaped {
     text: String,
     /// Per decoded escape: the decoded byte it became, and the source bytes
@@ -648,7 +673,7 @@ impl Unescaped {
     /// One pass over `source`; `None` when it holds no escape.
     fn pass(source: &str, octal: bool) -> Option<Self> {
         let b = source.as_bytes();
-        if !b.iter().any(|c| matches!(c, b'\\' | b'%')) {
+        if !b.iter().any(|c| matches!(c, b'\\' | b'%' | b'^')) {
             return None;
         }
         let (mut out, mut shifts, mut i, mut extra) = (Vec::with_capacity(b.len()), Vec::new(), 0, 0);
@@ -682,6 +707,8 @@ fn decode_escape(rest: &[u8], octal: bool) -> Option<(u8, usize)> {
     match rest {
         [b'\\', after @ ..] => backslash_escape(after, octal).map(|(c, n)| (c, n + 1)),
         [b'%', hex @ ..] => ascii_from_hex(hex.get(..2)?).map(|c| (c, 3)),
+        // `cat -v` writes ESC as `^[`.
+        [b'^', b'[', ..] => Some((0x1b, 2)),
         _ => None,
     }
 }
@@ -713,24 +740,34 @@ fn braced_hex(rest: &[u8]) -> Option<(u8, usize)> {
 fn octal_escape(after: &[u8]) -> Option<u8> {
     let digits = after.get(..3).filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)))?;
     let v = digits.iter().fold(0u32, |v, c| v * 8 + u32::from(c - b'0'));
-    u8::try_from(v).ok().filter(u8::is_ascii)
+    Some(ascii_or_boundary(v))
 }
 
 /// The byte a two-character escape (a backslash and this character) stands for.
 fn short_escape(c: u8) -> Option<u8> {
-    const ESCAPES: [(u8, u8); 10] = [
-        (b'n', b'\n'), (b't', b'\t'), (b'r', b'\r'), (b'b', 0x08), (b'f', 0x0c),
-        (b'0', 0x00), (b'e', 0x1b), (b'"', b'"'), (b'\\', b'\\'), (b'/', b'/'),
+    const ESCAPES: [(u8, u8); 12] = [
+        (b'n', b'\n'), (b't', b'\t'), (b'r', b'\r'), (b'b', 0x08), (b'f', 0x0c), (b'v', 0x0b),
+        (b'a', 0x07), (b'0', 0x00), (b'e', 0x1b), (b'"', b'"'), (b'\\', b'\\'), (b'/', b'/'),
     ];
     ESCAPES.iter().find(|(letter, _)| *letter == c).map(|(_, byte)| *byte)
 }
 
-/// The ASCII character spelled by these hex digits, if they are hex digits and
-/// spell one.
+/// The character these hex digits spell, if they are hex digits: itself when
+/// ASCII, else [`NON_ASCII`].
 fn ascii_from_hex(digits: &[u8]) -> Option<u8> {
     let s = std::str::from_utf8(digits).ok()?;
     let v = u32::from_str_radix(s, 16).ok().filter(|_| s.bytes().all(|c| c.is_ascii_hexdigit()))?;
-    u8::try_from(v).ok().filter(u8::is_ascii)
+    Some(ascii_or_boundary(v))
+}
+
+/// What a decoded non-ASCII character reads as for matching: a separator, a
+/// boundary for every rule. A non-ASCII character is never part of a fact's
+/// spelling, and one written escaped (`\u2192`, `%E2%86%92`) must not read
+/// as the letters of its escape.
+const NON_ASCII: u8 = 0x1f;
+
+fn ascii_or_boundary(v: u32) -> u8 {
+    u8::try_from(v).ok().filter(u8::is_ascii).unwrap_or(NON_ASCII)
 }
 
 /// What a truncating renderer puts where it cut a cell short.
@@ -1032,6 +1069,22 @@ impl Redaction {
     }
 }
 
+/// Run `f` on the blocking pool, off the async workers, so redacting a large
+/// record never stalls other requests; `None` when the task could not run.
+pub(crate) async fn off_worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(f).await.ok()
+}
+
+impl Redaction {
+    /// [`Redaction::for_reader`], off the async workers when it redacts.
+    pub(crate) async fn for_reader_off_worker(r: Option<std::sync::Arc<Redaction>>, line: String) -> Option<String> {
+        match r {
+            Some(r) => off_worker(move || Redaction::for_reader(Some(&r), line)).await.flatten(),
+            None => Some(line),
+        }
+    }
+}
+
 /// The layer every JSON read route carries: a caller that is this machine or
 /// holds the token gets the response as built; anyone else gets it with host
 /// facts redacted ([`Redaction`]). The body is redacted as it streams, token by
@@ -1063,9 +1116,30 @@ const REDACT_SLICE_BYTES: usize = 64 * 1024;
 
 struct RedactState {
     chunks: std::pin::Pin<Box<dyn futures::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
-    redactor: StreamRedactor,
+    /// Lent to the blocking pool while a slice is redacted.
+    redactor: Option<StreamRedactor>,
     held: axum::body::Bytes,
     done: bool,
+}
+
+/// One step of the redactor (a slice fed, or the flush), on the blocking pool.
+async fn redact_off_worker(
+    st: &mut RedactState,
+    step: impl FnOnce(&mut StreamRedactor, &mut Vec<u8>) -> Result<(), crate::redaction_stream::Malformed> + Send + 'static,
+    out: &mut Vec<u8>,
+) -> Result<(), axum::Error> {
+    let lost = || axum::Error::new(std::io::Error::other("the redaction task did not finish"));
+    let mut redactor = st.redactor.take().ok_or_else(lost)?;
+    let (redactor, produced, result) = off_worker(move || {
+        let mut produced = Vec::new();
+        let result = step(&mut redactor, &mut produced);
+        (redactor, produced, result)
+    })
+    .await
+    .ok_or_else(lost)?;
+    st.redactor = Some(redactor);
+    *out = produced;
+    result.map_err(axum::Error::new)
 }
 
 /// The body's bytes, each slice redacted as it passes, then the flush of what
@@ -1073,7 +1147,7 @@ struct RedactState {
 /// (fail closed, #3073), ends the stream with that error.
 fn redacted_chunks(body: axum::body::Body, redactor: StreamRedactor) -> impl futures::Stream<Item = Result<Vec<u8>, axum::Error>> {
     use futures::StreamExt;
-    let state = RedactState { chunks: Box::pin(body.into_data_stream()), redactor, held: Default::default(), done: false };
+    let state = RedactState { chunks: Box::pin(body.into_data_stream()), redactor: Some(redactor), held: Default::default(), done: false };
     futures::stream::unfold(state, |mut st| async move {
         loop {
             if st.done {
@@ -1082,9 +1156,9 @@ fn redacted_chunks(body: axum::body::Body, redactor: StreamRedactor) -> impl fut
             let mut out = Vec::new();
             if !st.held.is_empty() {
                 let slice = st.held.split_to(st.held.len().min(REDACT_SLICE_BYTES));
-                if let Err(e) = st.redactor.feed(&slice, &mut out) {
+                if let Err(e) = redact_off_worker(&mut st, move |r, out| r.feed(&slice, out), &mut out).await {
                     st.done = true;
-                    return Some((Err(axum::Error::new(e)), st));
+                    return Some((Err(e), st));
                 }
             } else {
                 match st.chunks.next().await {
@@ -1095,8 +1169,8 @@ fn redacted_chunks(body: axum::body::Body, redactor: StreamRedactor) -> impl fut
                     }
                     None => {
                         st.done = true;
-                        if let Err(e) = st.redactor.finish(&mut out) {
-                            return Some((Err(axum::Error::new(e)), st));
+                        if let Err(e) = redact_off_worker(&mut st, |r, out| r.finish(out), &mut out).await {
+                            return Some((Err(e), st));
                         }
                     }
                 }
@@ -2193,5 +2267,90 @@ mod tests {
         let span = |start, end| Span { start, end, with: ADDRESS_HIDDEN };
         assert_eq!(apply_spans("abcdefghij", vec![span(3, 8), span(0, 5)]), format!("{ADDRESS_HIDDEN}ij"));
         assert_eq!(apply_spans("abcdefghij", vec![span(0, 5), span(2, 4)]), format!("{ADDRESS_HIDDEN}fghij"));
+    }
+
+    // ── third review: cost on crafted input, more escape spellings ──
+
+    #[test]
+    fn a_fact_after_a_non_ascii_or_go_or_caret_escape_is_hidden() {
+        for text in [
+            "\\u2192/Users/someone/x",
+            "\\u2022100.64.7.7",
+            "\\u{2192}/Users/someone/x",
+            "%E2%86%92/Users/someone/x",
+            "^[[1m100.64.7.7^[[0m",
+            "^[[35m/Users/someone/x",
+            "\\v/Users/someone/x",
+            "\\a100.64.7.7",
+        ] {
+            assert_hidden_everywhere(text, text);
+        }
+    }
+
+    /// The prefix that keeps every decoded layer as long as the text: a
+    /// percent-encoding sixteen levels deep, then an octal escape.
+    fn pinning_prefix() -> String {
+        format!("%{}2F \\012 ", "25".repeat(16))
+    }
+
+    /// Crafted 64 KiB texts (the largest tool result a record carries) redact
+    /// quickly, as text and as an event: every rule is linear, and decoding is
+    /// bounded by the work it does, not only by its depth. Alone, in a debug
+    /// build, each case takes well under 0.2 s; a quadratic rule takes many
+    /// seconds. The bound is generous because the suite runs on a loaded host.
+    #[test]
+    fn crafted_text_of_a_tool_results_size_redacts_quickly() {
+        let fill = |unit: &str| unit.repeat(65_536 / unit.len());
+        let half = |unit: &str| unit.repeat(32_768 / unit.len());
+        let cases = [
+            ("tailnet labels", format!("a{}", fill(".ts.net."))),
+            ("tailnet labels, pinned", format!("{}a{}", pinning_prefix(), fill(".ts.net."))),
+            ("homes and dots", format!("{}{}", half("/users/"), ".".repeat(32_768))),
+            ("homes and dots, pinned", format!("{}{}{}", pinning_prefix(), half("/users/"), ".".repeat(32_768))),
+            ("an IPv6-shaped run, pinned", format!("{}{}", pinning_prefix(), fill("1:"))),
+            ("percent, deep", format!("%{}", fill("25"))),
+            ("backslashes", fill("\\")),
+        ];
+        let r = Arc::new(rules());
+        for (what, text) in cases {
+            let t = std::time::Instant::now();
+            let _ = redact_text(&text, &r);
+            let line = serde_json::json!({"payload": {"result": text}}).to_string();
+            let _ = Redaction::for_reader(Some(&r), line);
+            let took = t.elapsed();
+            assert!(took < std::time::Duration::from_secs(5), "{what}: {took:?}");
+        }
+    }
+
+    /// Redaction runs on the blocking pool: while a slow redaction runs, the
+    /// async worker (here the only one) keeps serving other tasks.
+    #[tokio::test(flavor = "current_thread")]
+    async fn redaction_runs_off_the_async_workers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ticked = Arc::new(AtomicBool::new(false));
+        let t2 = Arc::clone(&ticked);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            t2.store(true, Ordering::SeqCst);
+        });
+        let seen = off_worker(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            ticked.load(Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(seen, Some(true), "another task ran while the redaction did");
+    }
+
+    /// Decoding is bounded by the bytes it produces, not only by its depth: a
+    /// text crafted so every layer is as long as itself gets few layers.
+    #[test]
+    fn decoding_a_crafted_text_stays_within_its_byte_budget() {
+        let text = format!("{}a{}", pinning_prefix(), ".ts.net.".repeat(8192));
+        for octal in [true, false] {
+            let decoded: usize = unescape_layers(&text, octal).iter().map(|l| l.text.len()).sum();
+            assert!(decoded <= UNESCAPE_BUDGET_FACTOR * text.len() + UNESCAPE_BUDGET_FLOOR, "{decoded}");
+        }
+        let short = debug_times(8);
+        assert!(unescape_layers(&short, true).len() >= 8, "a short text gets every level");
     }
 }

@@ -242,7 +242,7 @@ pub(crate) fn live_events(
         loop {
             match rx.recv().await {
                 Ok(s) => {
-                    let Some(data) = crate::redaction::Redaction::for_reader(redaction.as_ref(), s.to_string()) else { continue };
+                    let Some(data) = crate::redaction::Redaction::for_reader_off_worker(redaction.clone(), s.to_string()).await else { continue };
                     return Some((Ok(Event::default().event("live").data(data)), (rx, redaction)));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
