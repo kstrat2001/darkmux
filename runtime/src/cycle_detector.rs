@@ -135,6 +135,51 @@ impl Default for CycleDetector {
     }
 }
 
+/// (#3707) How many times in a row the same call may return the same result,
+/// with no other call in between, before the dispatch is ended
+/// (`escalation_cycle_unbroken`). The warning above fires at the third
+/// repeat; this gives the model that warning and seven more turns to change
+/// course. Measured: a healthy run that got the warning stopped after three
+/// repeats; the two runs that never stopped repeated 298 and 3,604 times in
+/// a row. Any limit between those separates them; ten keeps a stuck run's
+/// cost to seconds.
+pub const UNBROKEN_REPEAT_LIMIT: usize = 10;
+
+/// (#3707) The streak of one call returning one result, unbroken by any
+/// other call. Separate from [`CycleDetector`], which warns once per
+/// repeated call and then stays quiet while that call keeps repeating (it
+/// is edge-triggered and the call never leaves the window), so on its own
+/// nothing ever ends such a run. Any other call, or a different result,
+/// restarts the streak: an edit-test-edit-test cycle and polling that
+/// progresses are work, not a loop.
+#[derive(Debug, Default)]
+pub struct UnbrokenRepeat {
+    last: Option<u64>,
+    streak: usize,
+}
+
+impl UnbrokenRepeat {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one dispatched call and its result. Returns the streak on the
+    /// call that reaches [`UNBROKEN_REPEAT_LIMIT`], and only on that call.
+    pub fn record(&mut self, tool_name: &str, raw_args: &str, result: &str) -> Option<usize> {
+        use std::hash::{Hash, Hasher};
+        // `edit` and `write` canonicalize to their path alone (a cycle
+        // signal), but a series of different edits to one file is work, so
+        // the streak compares their full arguments.
+        let args = if matches!(tool_name, "edit" | "write") { raw_args.to_string() } else { canonical_args(tool_name, raw_args) };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (tool_name, args, result).hash(&mut h);
+        let key = h.finish();
+        self.streak = if self.last == Some(key) { self.streak + 1 } else { 1 };
+        self.last = Some(key);
+        (self.streak == UNBROKEN_REPEAT_LIMIT).then_some(self.streak)
+    }
+}
+
 /// Strip noisy arg fields so two calls "looking at the same thing"
 /// produce the same canonical form. The discriminator per tool:
 /// what makes two calls *semantically equivalent for cycle-detection
@@ -455,5 +500,56 @@ mod tests {
             fired >= 1,
             "fixture must reproduce at least one cycle-suspected fire (got {fired} fires across {tool_calls} tool calls)"
         );
+    }
+
+    // ─── (#3707) an unbroken repeat ends the dispatch ─────────────────────
+
+    #[test]
+    fn an_identical_call_and_result_repeated_unbroken_reaches_the_limit_once() {
+        let mut r = UnbrokenRepeat::new();
+        for i in 1..UNBROKEN_REPEAT_LIMIT {
+            assert_eq!(r.record("bash", r#"{"command":"grep -rn x src"}"#, "same"), None, "call {i} is under the limit");
+        }
+        assert_eq!(r.record("bash", r#"{"command":"grep -rn x src"}"#, "same"), Some(UNBROKEN_REPEAT_LIMIT));
+    }
+
+    #[test]
+    fn any_other_call_in_between_restarts_the_streak() {
+        // edit, test, edit, test: the test command repeats, never unbroken.
+        let mut r = UnbrokenRepeat::new();
+        for _ in 0..(UNBROKEN_REPEAT_LIMIT * 3) {
+            assert_eq!(r.record("bash", r#"{"command":"cargo test"}"#, "1 failed"), None);
+            assert_eq!(r.record("edit", r#"{"path":"src/a.rs"}"#, "ok"), None);
+        }
+    }
+
+    #[test]
+    fn the_same_call_with_a_changing_result_is_not_a_repeat() {
+        // Polling that progresses is work, not a loop.
+        let mut r = UnbrokenRepeat::new();
+        for i in 0..(UNBROKEN_REPEAT_LIMIT * 3) {
+            assert_eq!(r.record("bash", r#"{"command":"cat status"}"#, &format!("step {i}")), None);
+        }
+    }
+
+    #[test]
+    fn different_edits_to_one_file_are_not_a_repeat() {
+        let mut r = UnbrokenRepeat::new();
+        for i in 0..(UNBROKEN_REPEAT_LIMIT * 3) {
+            let args = format!(r#"{{"path":"src/a.rs","old_string":"v{i}","new_string":"v{}"}}"#, i + 1);
+            assert_eq!(r.record("edit", &args, "Edited src/a.rs"), None, "edit {i}");
+        }
+    }
+
+    #[test]
+    fn a_repeat_streak_compares_canonical_args() {
+        // Whitespace and key order in the JSON are not a different call.
+        let mut r = UnbrokenRepeat::new();
+        let mut last = None;
+        for i in 0..UNBROKEN_REPEAT_LIMIT {
+            let args = if i % 2 == 0 { r#"{"path":"a","offset":1,"limit":5}"# } else { r#"{ "limit": 5, "offset": 1, "path": "a" }"# };
+            last = r.record("read", args, "same");
+        }
+        assert_eq!(last, Some(UNBROKEN_REPEAT_LIMIT));
     }
 }
