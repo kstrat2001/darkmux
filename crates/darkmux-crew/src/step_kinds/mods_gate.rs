@@ -71,12 +71,14 @@
 //! never runs, which is the loud signal, not a silent one.
 //!
 //! **(#3758) A kit must apply where its hunk headers say.** `git apply`
-//! lands a hunk wherever its context matches, even lines away from its
-//! `@@ -N`, and delivery anchors a gate-passed hunk's one-click suggestion
-//! at that `-N`. So the `--check` runs verbose and a kit git reports
-//! applying at an offset is refused (`passed: false`, `applied: false`),
-//! its reason naming the hunk, the line it really applies at and the line
-//! its header named ([`offset_refusal`]).
+//! places a hunk wherever its context matches, from its `+N`, while
+//! delivery anchors a gate-passed hunk's one-click suggestion at its `-N`.
+//! So after `git apply --check`, each hunk's old lines (read by the parser
+//! delivery uses) are compared with the checkout's file at `-N`, and a kit
+//! whose old lines are elsewhere is refused (`passed: false`, `applied:
+//! false`), its reason naming the hunk, the header's line and where those
+//! lines really start ([`misplaced_hunk`]). Delivery checks again against
+//! the PR head before it posts.
 //!
 //! A kit that DOES apply and whose `test_command` DOES run is the only
 //! path that ever produces a real `GateOutcome` — `passed: true` (the
@@ -469,9 +471,11 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
 /// A kit git refuses outright.
 const KIT_DID_NOT_APPLY: &str = "kit did not apply";
 
-/// `git apply --check` of `patch_path` in `scratch_checkout`: `Ok(None)` when
-/// every hunk applies at the line its header names, `Ok(Some(why))` when the
-/// kit is refused, `Err` when git could not run (an infra skip).
+/// `git apply --check` of `patch_path` in `scratch_checkout`, then (#3758)
+/// where each hunk lands: `Ok(None)` when the kit applies and every hunk's
+/// old lines sit at its header's `-N`, `Ok(Some(why))` when it is refused,
+/// `Err` when git could not run or the kit could not be read back (an infra
+/// skip).
 fn check_kit(scratch_checkout: &Path, patch_path: &Path, ceiling: &str) -> Result<Option<String>, String> {
     let out = darkmux_types::host_git::HostGit::trusted(scratch_checkout)
         // `--recount` (both calls): a model-written hunk header's line counts
@@ -480,14 +484,8 @@ fn check_kit(scratch_checkout: &Path, patch_path: &Path, ceiling: &str) -> Resul
         // patch" was sinking correct bodies. Recounting trusts the body,
         // which is the part the model actually looked at; wrong CONTEXT still
         // fails as "patch does not apply", honestly.
-        //
-        // (#3758) `-v` in the C locale: git applies a hunk wherever its
-        // context matches, and says so only verbosely ("Hunk #1 succeeded at
-        // 5 (offset 3 lines)."), in its own words, which `offset_refusal`
-        // reads.
-        .command(&["apply", "--check", "--recount", "-v", &patch_path.to_string_lossy()])
+        .command(&["apply", "--check", "--recount", &patch_path.to_string_lossy()])
         .env("GIT_CEILING_DIRECTORIES", ceiling)
-        .env("LC_ALL", "C")
         .output()
         .map_err(|e| format!("could not run `git apply --check`: {e}"))?;
     if !out.status.success() {
@@ -496,39 +494,76 @@ fn check_kit(scratch_checkout: &Path, patch_path: &Path, ceiling: &str) -> Resul
         // `passed: false`, `applied: false`, never a skip.
         return Ok(Some(KIT_DID_NOT_APPLY.to_string()));
     }
-    Ok(offset_refusal(&String::from_utf8_lossy(&out.stderr)))
+    let kit = std::fs::read_to_string(patch_path).map_err(|e| format!("could not read the kit back: {e}"))?;
+    Ok(misplaced_hunk(scratch_checkout, &kit))
 }
 
-/// (#3758) Why a kit is refused when git reports (in `git_verbose`, `git
-/// apply -v`'s stderr) applying a hunk away from its header, or `None` when
-/// every hunk lands where its header says.
+/// (#3758) Why the kit is refused when a hunk's old lines are not at its
+/// header's `-N` in the (still unpatched) checkout, or `None`.
 ///
-/// Delivery turns a gate-passed hunk into a one-click GitHub suggestion
-/// anchored at its header's `-N` line (`deliver_github_review::
-/// render_gated_mod`). A hunk git could only apply at an offset would put
-/// that suggestion on lines the change never touches, and "Commit
-/// suggestion" would delete them. Refusing is safer than re-anchoring: the
-/// stored kit stays the one artifact, and every reader of it (delivery,
-/// `mod show`, a human applying it) can trust its headers. The reason is
-/// built from git's numbers only, never the kit's own text, because it is
-/// rendered into the review body.
-fn offset_refusal(git_verbose: &str) -> Option<String> {
-    let (hunk, at, offset) = git_verbose.lines().find_map(offset_hunk)?;
-    Some(format!(
-        "hunk #{hunk} applies at line {at}, not at line {} where its @@ header puts it, so a suggestion anchored at \
-         the header would replace the wrong lines; the gate did not apply it (correct the header)",
-        at - offset
-    ))
+/// `git apply` places a hunk where its context matches, starting from its
+/// `+N`, so it applies a kit whose `-N` is wrong without a word. Delivery
+/// anchors a gate-passed hunk's one-click suggestion at `-N`
+/// (`deliver_github_review::render_gated_mod`), so such a kit would post a
+/// suggestion over lines it never touches. The check reads the kit through
+/// the same parser delivery uses (`crate::diff`) and compares each hunk's
+/// old side with the file directly. Refusing rather than re-anchoring keeps
+/// the stored kit the one artifact every reader can trust. The reason is
+/// built from numbers only, never the kit's text: it is rendered into the
+/// review body.
+fn misplaced_hunk(checkout: &Path, kit: &str) -> Option<String> {
+    crate::diff::parse_diff(kit)
+        .iter()
+        .flat_map(|(path, hunks)| hunks.iter().map(move |h| (path, h)))
+        .enumerate()
+        .find_map(|(i, (path, h))| hunk_refusal(checkout, i + 1, path, h))
 }
 
-/// `(hunk, line, offset)` from git's `Hunk #<n> succeeded at <line> (offset
-/// <k> line[s]).`, or `None` for any other line.
-fn offset_hunk(line: &str) -> Option<(u32, i64, i64)> {
-    let rest = line.trim().strip_prefix("Hunk #")?;
-    let (hunk, rest) = rest.split_once(" succeeded at ")?;
-    let (at, rest) = rest.split_once(" (offset ")?;
-    let offset = rest.split_once(' ')?.0;
-    Some((hunk.parse().ok()?, at.parse().ok()?, offset.parse().ok()?))
+/// [`misplaced_hunk`] for the `nth` hunk of the kit, on `path`.
+fn hunk_refusal(checkout: &Path, nth: usize, path: &str, h: &crate::diff::Hunk) -> Option<String> {
+    if h.old_block.is_empty() {
+        // A pure insertion replaces nothing, so delivery never anchors a
+        // suggestion on it.
+        return None;
+    }
+    let Some(text) = read_in_checkout(checkout, path) else {
+        return Some(format!(
+            "hunk {nth} of the kit names a file the gate could not read inside the checkout, so where it lands \
+             cannot be checked; the gate did not apply it"
+        ));
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let line_at = |n: u32| n.checked_sub(1).and_then(|i| lines.get(i as usize)).copied();
+    if crate::diff::old_side_at(h, h.old_start, line_at) {
+        return None;
+    }
+    Some(not_at_header(nth, h.old_start, &crate::diff::old_side_starts(h, &lines)))
+}
+
+/// The refusal for a hunk whose header names old line `named` while its old
+/// lines start at `found` (one line, none, or several).
+fn not_at_header(nth: usize, named: u32, found: &[u32]) -> String {
+    let where_ = match found {
+        [at] => format!("start at line {at}"),
+        [] => "are nowhere in the file as written".to_string(),
+        many => format!("match at {} places in the file, none at line {named}", many.len()),
+    };
+    format!(
+        "hunk {nth} of the kit names old line {named} in its @@ header, but its context and removed lines {where_}: \
+         a suggestion anchored at the header would replace the wrong lines, so the gate did not apply it \
+         (set the header's -N to the line those lines start at)"
+    )
+}
+
+/// `path` (a kit's repo-relative path) read inside `checkout`, or `None` when
+/// it is not a plain relative path or cannot be read.
+fn read_in_checkout(checkout: &Path, path: &str) -> Option<String> {
+    let rel = Path::new(path);
+    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let bytes = std::fs::read(checkout.join(rel)).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Why no mod in this step is run at all, or `None` when each is gated:
@@ -1619,18 +1654,101 @@ mod tests {
         assert!(reason.contains("line 4") && reason.contains("line 6"), "{reason}");
     }
 
-    /// git's verbose report, read: a clean check names no hunk, and the
-    /// first hunk away from its header (here the second, after one that
-    /// landed) is the one refused, with the line its header named.
+    /// The reason's three shapes, and the paths the gate will not read.
     #[test]
-    fn git_s_offset_report_is_read_into_a_refusal_naming_both_lines() {
-        assert_eq!(offset_refusal("Checking patch answer.txt...\n"), None);
-        assert_eq!(offset_refusal("Checking patch answer.txt...\nApplied patch answer.txt cleanly.\n"), None);
-        let report = "Checking patch a.ts...\nHunk #2 succeeded at 40 (offset 1 line).\nHunk #3 succeeded at 90 (offset -7 lines).\n";
-        let why = offset_refusal(report).expect("an offset hunk is refused");
-        assert!(why.starts_with("hunk #2 applies at line 40, not at line 39 where its @@ header puts it"), "{why}");
-        assert_eq!(offset_hunk("Hunk #3 succeeded at 90 (offset -7 lines)."), Some((3, 90, -7)));
-        assert_eq!(offset_hunk("Hunk #x succeeded at 90 (offset -7 lines)."), None);
+    fn a_misplaced_hunk_s_reason_names_its_lines_and_unsafe_paths_are_refused() {
+        assert!(not_at_header(2, 12, &[10]).starts_with("hunk 2 of the kit names old line 12 in its @@ header, but its context and removed lines start at line 10:"));
+        assert!(not_at_header(1, 3, &[]).contains("are nowhere in the file as written"));
+        assert!(not_at_header(1, 3, &[5, 9]).contains("match at 2 places in the file, none at line 3"));
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("answer.txt"), OFFSET_FIXTURE).unwrap();
+        assert_eq!(read_in_checkout(dir.path(), "answer.txt").as_deref(), Some(OFFSET_FIXTURE));
+        for unsafe_path in ["/etc/hosts", "../answer.txt", "./answer.txt"] {
+            assert_eq!(read_in_checkout(dir.path(), unsafe_path), None, "{unsafe_path}");
+        }
+        let kit = context_kit_at(4).replace("answer.txt", "missing.txt");
+        assert!(misplaced_hunk(dir.path(), &kit).is_some_and(|why| why.contains("could not read")));
+        // A pure insertion replaces nothing, so nothing is checked.
+        let insertion = "--- a/answer.txt\n+++ b/answer.txt\n@@ -40,0 +41,1 @@\n+added\n";
+        assert_eq!(misplaced_hunk(dir.path(), insertion), None);
+    }
+
+    /// (#3758 review, PROVEN) git positions a hunk by its NEW-side `+N`, so a
+    /// kit whose `-N` is wrong and `+N` right applies with no offset at all;
+    /// delivery anchors on `-N`. The gate checks `-N` against the file itself.
+    #[test]
+    #[serial_test::serial]
+    fn a_kit_whose_old_start_is_wrong_but_new_start_is_right_is_refused() {
+        let kit = "--- a/answer.txt\n+++ b/answer.txt\n@@ -2,3 +4,3 @@\n x\n-wrong\n+right\n y\n";
+        let gate = gate_kit_on("mod-old-wrong", kit, OFFSET_FIXTURE);
+        assert!(!gate.passed, "{gate:?}");
+        assert_eq!(gate.applied, Some(false), "{gate:?}");
+        let reason = gate.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("line 2") && reason.contains("line 4"), "{reason}");
+    }
+
+    /// (#3758 review, PROVEN false refusal) The `-N` delivery anchors on is
+    /// right; a wrong `+N` alone is no reason to refuse.
+    #[test]
+    #[serial_test::serial]
+    fn a_kit_whose_old_start_is_right_but_new_start_is_wrong_still_passes() {
+        let kit = "--- a/answer.txt\n+++ b/answer.txt\n@@ -4,3 +2,3 @@\n x\n-wrong\n+right\n y\n";
+        let gate = gate_kit_on("mod-new-wrong", kit, OFFSET_FIXTURE);
+        assert_eq!(gate.applied, Some(true), "{gate:?}");
+        assert!(gate.passed, "{gate:?}");
+    }
+
+    /// Fifteen lines; hunk 1 below grows lines 1-3 by two, hunk 2 changes
+    /// old lines 10-12 (new lines 12-14).
+    const TWO_HUNK_FIXTURE: &str = "a\nold\nb\nc4\nc5\nc6\nc7\nc8\nc9\np\nwrong\nq\nt13\nt14\nt15\n";
+
+    fn two_hunk_kit(second: &str) -> String {
+        format!(
+            "--- a/answer.txt\n+++ b/answer.txt\n@@ -1,3 +1,5 @@\n a\n-old\n+new1\n+new2\n+new3\n b\n{second}\n p\n-wrong\n+right\n q\n"
+        )
+    }
+
+    /// (#3758 review, PROVEN bypass) A second hunk whose `-N` was moved by
+    /// the first hunk's growth (`-12,3 +12,3`) applies with no offset, since
+    /// git reads `+12`; its old lines really start at 10.
+    #[test]
+    #[serial_test::serial]
+    fn a_later_hunk_whose_old_start_carries_an_earlier_hunk_s_growth_is_refused() {
+        let gate = gate_kit_on("mod-two-wrong", &two_hunk_kit("@@ -12,3 +12,3 @@"), TWO_HUNK_FIXTURE);
+        assert!(!gate.passed, "{gate:?}");
+        assert_eq!(gate.applied, Some(false), "{gate:?}");
+        let reason = gate.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("hunk 2") && reason.contains("line 12") && reason.contains("line 10"), "{reason}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_later_hunk_with_both_starts_right_passes() {
+        let gate = gate_kit_on("mod-two-right", &two_hunk_kit("@@ -10,3 +12,3 @@"), TWO_HUNK_FIXTURE);
+        assert_eq!(gate.applied, Some(true), "{gate:?}");
+        assert!(gate.passed, "{gate:?}");
+    }
+
+    /// (#3758) A pure insertion replaces nothing and is not checked; the kit
+    /// still applies and passes.
+    #[test]
+    #[serial_test::serial]
+    fn a_pure_insertion_kit_is_not_refused() {
+        let kit = "--- a/answer.txt\n+++ b/answer.txt\n@@ -6,0 +7,1 @@\n+right\n";
+        let gate = gate_kit_on("mod-insert", kit, OFFSET_FIXTURE);
+        assert_eq!(gate.applied, Some(true), "{gate:?}");
+        assert!(gate.passed, "{gate:?}");
+    }
+
+    /// (#3758) A kit adding a new file has no old lines and no file to read;
+    /// it is not refused.
+    #[test]
+    #[serial_test::serial]
+    fn a_kit_adding_a_new_file_is_not_refused() {
+        let kit = "--- /dev/null\n+++ b/fresh.txt\n@@ -0,0 +1,1 @@\n+new\n";
+        let gate = gate_kit_on("mod-new-file", kit, "right\n");
+        assert_eq!(gate.applied, Some(true), "{gate:?}");
+        assert!(gate.passed, "{gate:?}");
     }
 
     /// The control: the same kit with its header on the right line passes.

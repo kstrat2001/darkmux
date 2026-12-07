@@ -1165,13 +1165,13 @@ mod tests {
         );
         let diff = "+++ b/src/foo.ts\n\
 @@ -1,6 +1,6 @@\n\
- export class Foo {\n\
- \u{20}\u{20}x: number;\n\
- \u{20}\u{20}constructor(x: number) {\n\
+ \u{20}export class Foo {\n\
+ \u{20}\u{20}\u{20}x: number;\n\
+ \u{20}\u{20}\u{20}constructor(x: number) {\n\
 -\u{20}\u{20}\u{20}\u{20}this.x = 0;\n\
 +\u{20}\u{20}\u{20}\u{20}this.x = x;\n\
- \u{20}\u{20}}\n\
- }\n";
+ \u{20}\u{20}\u{20}}\n\
+ \u{20}}\n";
         let source = FileSource::worktree(dir.path());
         let set = build_bundles(&source, diff).unwrap();
         assert!(!set.bundles.is_empty(), "expected at least one bundle for Foo's changed constructor");
@@ -2248,10 +2248,10 @@ rename to src/new_name.ts\n\
 --- a/src/old_name.ts\n\
 +++ b/src/new_name.ts\n\
 @@ -1,3 +1,3 @@\n\
- export function greet(name) {\n\
+ \u{20}export function greet(name) {\n\
 -  return name;\n\
 +  return `hi ${name}`;\n\
- }\n";
+ \u{20}}\n";
         let source = FileSource::worktree(dir.path());
         let set = build_bundles(&source, diff).unwrap();
         assert!(!set.bundles.is_empty(), "a renamed-with-edits file must still bundle under its NEW path: {:?}", set.skip);

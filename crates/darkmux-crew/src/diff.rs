@@ -217,50 +217,78 @@ pub fn parse_diff(diff_text: &str) -> Vec<(String, Vec<Hunk>)> {
             declared = h;
             continue;
         }
-        if cur.is_none() || path.is_none() {
+        let Some(h) = cur.as_mut().filter(|_| path.is_some()) else {
             continue;
+        };
+        // (#3758) Any line that is not hunk content ends the hunk. A
+        // `diff --git`, `index`, mode or similarity line only ever sits
+        // between files, so a git diff loses nothing; a model's kit is where
+        // it matters: prose or a closing ``` fence after the last hunk line
+        // used to leave the hunk open, and the blank line after the fence was
+        // read as one more context line, so delivery's suggestion replaced a
+        // line the change never touched. `\ No newline at end of file` is the
+        // one non-content line inside a hunk, and carries no line.
+        if !push_hunk_line(h, ln, &mut new_ln) && !ln.starts_with('\\') {
+            flush(&mut files, &path, &mut cur);
         }
-        if let Some(content) = ln.strip_prefix('+') {
-            let h = cur.as_mut().unwrap();
-            h.added.push(content.to_string());
-            h.new_block.push(content.to_string());
-            h.new_lines.insert(new_ln);
-            h.added_line_numbers.insert(new_ln);
-            new_ln += 1;
-        } else if let Some(content) = ln.strip_prefix('-') {
-            let h = cur.as_mut().unwrap();
-            h.removed.push(content.to_string());
-            h.old_block.push(content.to_string());
-        } else if let Some(content) = ln.strip_prefix(' ') {
-            let h = cur.as_mut().unwrap();
-            h.old_block.push(content.to_string());
-            h.new_block.push(content.to_string());
-            h.new_lines.insert(new_ln);
-            new_ln += 1;
-        } else if ln.is_empty() || ln == "\r" {
-            // (#2310 fix-loop B2, S3-3) A TRULY empty line inside a hunk
-            // body is a context line whose content is empty. git emits it
-            // as a lone space, but everything that touches a patch on the
-            // way here — editors, copy/paste, trailing-whitespace
-            // strippers, the GitHub API — routinely drops that space.
-            // Skipping such a line left `new_ln` un-advanced, which
-            // shifted the line number of EVERY later line in the hunk and
-            // desynced `old_block`/`new_block` from the file, so a finding
-            // on a real changed line read as outside the diff. Treated as
-            // context with empty content, exactly like ` ` would be.
-            let h = cur.as_mut().unwrap();
-            h.old_block.push(String::new());
-            h.new_block.push(String::new());
-            h.new_lines.insert(new_ln);
-            new_ln += 1;
-        }
-        // Other lines (e.g. `\ No newline at end of file`, a `diff --git`
-        // header, `index`/mode/similarity lines, and a `--- ` line whose
-        // `+++ ` partner is missing) carry no line-content signal —
-        // ignored, matching the reference.
     }
     flush(&mut files, &path, &mut cur);
     files
+}
+
+/// Add hunk-body line `ln` to `h` (`new_ln` is the new-side cursor), or
+/// `false` when `ln` is not hunk content.
+fn push_hunk_line(h: &mut Hunk, ln: &str, new_ln: &mut u32) -> bool {
+    if let Some(content) = ln.strip_prefix('+') {
+        h.added.push(content.to_string());
+        h.new_block.push(content.to_string());
+        h.new_lines.insert(*new_ln);
+        h.added_line_numbers.insert(*new_ln);
+        *new_ln += 1;
+    } else if let Some(content) = ln.strip_prefix('-') {
+        h.removed.push(content.to_string());
+        h.old_block.push(content.to_string());
+    } else if let Some(content) = ln.strip_prefix(' ') {
+        h.old_block.push(content.to_string());
+        h.new_block.push(content.to_string());
+        h.new_lines.insert(*new_ln);
+        *new_ln += 1;
+    } else if ln.is_empty() || ln == "\r" {
+        // (#2310 fix-loop B2, S3-3) A TRULY empty line inside a hunk
+        // body is a context line whose content is empty. git emits it
+        // as a lone space, but everything that touches a patch on the
+        // way here — editors, copy/paste, trailing-whitespace
+        // strippers, the GitHub API — routinely drops that space.
+        // Skipping such a line left `new_ln` un-advanced, which
+        // shifted the line number of EVERY later line in the hunk and
+        // desynced `old_block`/`new_block` from the file, so a finding
+        // on a real changed line read as outside the diff. Treated as
+        // context with empty content, exactly like ` ` would be.
+        h.old_block.push(String::new());
+        h.new_block.push(String::new());
+        h.new_lines.insert(*new_ln);
+        *new_ln += 1;
+    } else {
+        return false;
+    }
+    true
+}
+
+/// (#3758) Whether hunk `h`'s old side (its context and removed lines, in
+/// order) is the text at lines `start..` as `line_at` reads them (1-indexed;
+/// `None` for a line it does not know). The ONE check of where a hunk
+/// lands: `mods.gate` runs it against the checkout's file at `h.old_start`,
+/// and review delivery again against the PR head's lines before it anchors a
+/// suggestion there, because `git apply` places a hunk by its context and
+/// its `+N`, never by the `-N` a suggestion is anchored on.
+pub fn old_side_at<'a>(h: &Hunk, start: u32, line_at: impl Fn(u32) -> Option<&'a str>) -> bool {
+    (0u32..).zip(&h.old_block).all(|(i, want)| start.checked_add(i).and_then(&line_at) == Some(want.as_str()))
+}
+
+/// Every 1-indexed line of `file_lines` where hunk `h`'s old side starts.
+pub fn old_side_starts(h: &Hunk, file_lines: &[&str]) -> Vec<u32> {
+    let line_at = |n: u32| n.checked_sub(1).and_then(|i| file_lines.get(i as usize)).copied();
+    (1..=file_lines.len() as u32).filter(|&start| old_side_at(h, start, line_at)).collect()
 }
 
 /// The path a `+++ <rest>` header names, or `None` when it names
@@ -463,6 +491,37 @@ fn parse_hunk_header(ln: &str) -> Option<HunkHeader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (#3758) `\ No newline at end of file` sits INSIDE a hunk, between
+    /// its removed and added last lines; it must not end the hunk.
+    #[test]
+    fn a_no_newline_marker_inside_a_hunk_keeps_the_hunk_open() {
+        let diff = "--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,2 @@\n keep\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n";
+        let files = parse_diff(diff);
+        assert_eq!(files[0].1[0].old_block, vec!["keep", "old"]);
+        assert_eq!(files[0].1[0].new_block, vec!["keep", "new"]);
+    }
+
+    /// (#3758) A line that is not hunk content (a closing ``` fence, prose)
+    /// ends the hunk, so a blank line after it is not one more context line.
+    #[test]
+    fn a_line_that_is_not_hunk_content_ends_the_hunk() {
+        let diff = "```diff\n--- a/x.ts\n+++ b/x.ts\n@@ -4,2 +4,2 @@\n keep\n-old\n+new\n```\n\n That is all.\n";
+        let files = parse_diff(diff);
+        assert_eq!(files[0].1[0].old_block, vec!["keep", "old"]);
+        assert_eq!(files[0].1[0].new_block, vec!["keep", "new"]);
+    }
+
+    /// (#3758) The one check of where a hunk lands, and where else it does.
+    #[test]
+    fn a_hunk_s_old_side_is_found_only_where_it_really_is() {
+        let h = &parse_diff("--- a/x\n+++ b/x\n@@ -2,2 +2,2 @@\n b\n-c\n+C\n")[0].1[0];
+        let lines = ["a", "b", "c", "b", "c"];
+        let at = |n: u32| n.checked_sub(1).and_then(|i| lines.get(i as usize)).copied();
+        assert!(old_side_at(h, 2, at));
+        assert!(!old_side_at(h, 1, at) && !old_side_at(h, 5, at) && !old_side_at(h, u32::MAX, at));
+        assert_eq!(old_side_starts(h, &lines), vec![2, 4]);
+    }
 
     #[test]
     fn parses_single_file_single_hunk() {
