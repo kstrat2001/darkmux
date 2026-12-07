@@ -612,7 +612,7 @@ fn write_counter_sidecar_atomic(path: &Path, count: u64) -> Result<()> {
 
 /// (fix-round finding 2) Cross-process read-modify-write of one of the
 /// cumulative counter sidecars, under the SAME `flock` an append to
-/// `outbox_path` takes (`append_outbox_line`/`with_locked_file`) — so two
+/// `outbox_path` takes (`append_outbox_line`/`with_locked_current_file`) — so two
 /// `HookSink` instances (two darkmux processes racing the same outbox)
 /// can never both read the sidecar's stale value and each write back
 /// their own single-process count, clobbering one another. Returns the
@@ -625,10 +625,12 @@ fn write_counter_sidecar_atomic(path: &Path, count: u64) -> Result<()> {
 /// replaces the counter file's inode (temp + `rename`) on every write, so
 /// locking it by its own path would leave two writers holding locks on
 /// two DIFFERENT inodes the moment one of them renamed. `outbox_path` is
-/// the stable per-rule file every other writer of this rule already
-/// contends on.
+/// the per-rule file every other writer of this rule already contends on.
+/// Compaction replaces the outbox's inode too, which is why the lock is
+/// `with_locked_current_file`'s, the one that relocks on a replaced file
+/// (#3734).
 fn add_counter_sidecar(outbox_path: &Path, counter_path: &Path, delta: u64, label: &str) -> u64 {
-    let result = darkmux_types::flock::with_locked_file(outbox_path, |_file| {
+    let result = darkmux_types::flock::with_locked_current_file(outbox_path, |_file| {
         let count = read_counter_sidecar(counter_path) + delta;
         write_counter_sidecar_atomic(counter_path, count)?;
         Ok(count)
@@ -1581,6 +1583,11 @@ pub fn summarize_configured_rules(rules: &[HookRule], outbox_dir: &Path) -> Vec<
 /// safe, and never torn against another writer (single `write_all` under
 /// the lock, mirroring `audit_record_at_locked`).
 ///
+/// (#3734) The lock is `with_locked_current_file`'s, not `with_locked_file`'s:
+/// compaction renames a repacked file over this path while holding the
+/// lock, and an append that had already opened the old file would otherwise
+/// be granted the lock on it and write a line nobody reads again.
+///
 /// **Deliberately no `fsync`** (unlike `AuditFileSink`, which calls
 /// `sync_all()` for compliance-grade crash durability). Measured (#2093
 /// Self-QA gate, `cost_check_write_latency_hooks_enabled_vs_disabled`):
@@ -1598,7 +1605,7 @@ pub fn summarize_configured_rules(rules: &[HookRule], outbox_dir: &Path) -> Vec<
 /// the throughput cost of fsync-per-line is not proportionate to what it
 /// buys here.
 fn append_outbox_line(path: &Path, line: &str) -> Result<()> {
-    darkmux_types::flock::with_locked_file(path, |file| {
+    darkmux_types::flock::with_locked_current_file(path, |file| {
         file.seek(SeekFrom::End(0)).with_context(|| format!("seek to end of {}", path.display()))?;
         // (#2093 merge-gate finding 4) ONE `write_all` of the combined
         // body + trailing newline, not two separate calls — shrinks the
@@ -1622,7 +1629,7 @@ fn append_outbox_line(path: &Path, line: &str) -> Result<()> {
 /// next real append (corrupting BOTH). Locked the same way an append is,
 /// so this can't race a concurrent appender.
 fn ensure_trailing_newline(path: &Path) -> Result<()> {
-    darkmux_types::flock::with_locked_file(path, |file| {
+    darkmux_types::flock::with_locked_current_file(path, |file| {
         let len = file.seek(SeekFrom::End(0)).with_context(|| format!("seek to end of {}", path.display()))?;
         if len == 0 {
             return Ok(());
@@ -1920,6 +1927,11 @@ const DEFAULT_COMPACTION_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 /// the repacked file would otherwise seek past its content and compact the
 /// undelivered lines away. Returns `false` when the cursor cannot be trusted
 /// this cycle (the reset is still pending), so the drain skips it.
+///
+/// (#3734) Every lock on the outbox path is `lock_exclusive_current`'s,
+/// which relocks when the path no longer names the file it locked: an
+/// appender that opened the old file before the rename and was granted its
+/// lock after it would otherwise write into the unlinked file.
 fn maybe_compact_outbox(outbox_path: &Path, cursor_path: &Path, threshold_bytes: u64) -> bool {
     if let Err(e) = recover_compaction(outbox_path, cursor_path) {
         eprintln!("flow::HookSink: outbox compaction recovery failed for {}: {e:#}", outbox_path.display());
@@ -1966,7 +1978,7 @@ fn recover_compaction(outbox_path: &Path, cursor_path: &Path) -> Result<()> {
 }
 
 fn compact_outbox(outbox_path: &Path, cursor_path: &Path, threshold_bytes: u64) -> Result<()> {
-    let mut guard = darkmux_types::flock::lock_exclusive(outbox_path)?;
+    let mut guard = darkmux_types::flock::lock_exclusive_current(outbox_path)?;
     // Re-check under the lock — another compaction (or a delivery
     // that hadn't landed yet when the caller read the cursor) may have
     // already moved the cursor since the caller's unlocked read.
@@ -6882,6 +6894,145 @@ mod tests {
 
         assert_eq!(read_cursor(&cursor_path), 8, "cursor untouched below threshold");
         assert_eq!(std::fs::read_to_string(&outbox_path).unwrap(), "{\"n\":0}\n{\"n\":1}\n", "file untouched below threshold");
+    }
+
+    // ─── (#3734) an append racing a compaction ───────────────────────────
+
+    /// The `i` of every `{"i":N}` line in `bytes`.
+    fn ids_in(bytes: &[u8]) -> Vec<usize> {
+        bytes
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice::<serde_json::Value>(l).unwrap()["i"].as_u64().unwrap() as usize)
+            .collect()
+    }
+
+    /// One drainer cycle in miniature: every complete line past the cursor
+    /// counts as delivered, the cursor moves past them, then the outbox is
+    /// compacted (threshold 1 byte, so every pass that delivered anything
+    /// repacks the file).
+    fn deliver_all_and_compact(outbox: &Path, cursor_path: &Path, delivered: &mut Vec<usize>) {
+        let bytes = std::fs::read(outbox).unwrap_or_default();
+        let cursor = read_cursor(cursor_path) as usize;
+        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(cursor, |p| p + 1).max(cursor);
+        delivered.extend(ids_in(&bytes[cursor..end]));
+        write_cursor(cursor_path, end as u64).unwrap();
+        compact_outbox(outbox, cursor_path, 1).unwrap();
+    }
+
+    /// (#3734) An appender that opened the outbox just before a compaction
+    /// renamed the repacked file over it used to lock and write the old,
+    /// unlinked file: the append returned `Ok` and the record was gone. Every
+    /// appended record must end up delivered or still in the outbox, once.
+    #[test]
+    fn an_append_racing_compaction_is_never_lost_or_duplicated() {
+        const WRITERS: usize = 4;
+        const PER_WRITER: usize = 1_500;
+        let total = WRITERS * PER_WRITER;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let outbox = tmp.path().join("0-x.outbox.jsonl");
+        let cursor_path = tmp.path().join("0-x.cursor");
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let (outbox, finished) = (outbox.clone(), finished.clone());
+                std::thread::spawn(move || {
+                    for n in 0..PER_WRITER {
+                        append_outbox_line(&outbox, &format!("{{\"i\":{}}}", w * PER_WRITER + n)).unwrap();
+                    }
+                    finished.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                })
+            })
+            .collect();
+        let mut delivered = Vec::new();
+        let mut passes = 0;
+        while finished.load(std::sync::atomic::Ordering::Acquire) < WRITERS {
+            deliver_all_and_compact(&outbox, &cursor_path, &mut delivered);
+            passes += 1;
+        }
+        writers.into_iter().for_each(|h| h.join().unwrap());
+        deliver_all_and_compact(&outbox, &cursor_path, &mut delivered);
+
+        let mut seen = vec![0u32; total];
+        delivered.iter().for_each(|&i| seen[i] += 1);
+        let lost = seen.iter().filter(|&&c| c == 0).count();
+        let duplicated = seen.iter().filter(|&&c| c > 1).count();
+        assert_eq!(
+            (lost, duplicated),
+            (0, 0),
+            "{lost} of {total} appended records lost and {duplicated} duplicated across {passes} compaction passes"
+        );
+    }
+
+    /// One forced compaction: a line is appended, counted delivered, and the
+    /// outbox repacked (so its path names a new file after every pass).
+    fn append_deliver_and_compact(outbox: &Path, cursor_path: &Path) {
+        append_outbox_line(outbox, "{}").unwrap();
+        write_cursor(cursor_path, std::fs::metadata(outbox).unwrap().len()).unwrap();
+        compact_outbox(outbox, cursor_path, 1).unwrap();
+    }
+
+    /// (#3734) The counter sidecars' read-modify-write is serialized by the
+    /// outbox's lock. An updater granted the lock on the file a compaction
+    /// had just renamed away ran in parallel with one holding the new file's
+    /// lock, and one increment overwrote the other.
+    #[test]
+    fn counter_updates_racing_compaction_lose_no_increment() {
+        const UPDATERS: u64 = 4;
+        const PER_UPDATER: u64 = 150;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let outbox = tmp.path().join("0-x.outbox.jsonl");
+        let cursor_path = tmp.path().join("0-x.cursor");
+        let counter = tmp.path().join("0-x.dropped");
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let updaters: Vec<_> = (0..UPDATERS)
+            .map(|_| {
+                let (outbox, counter, finished) = (outbox.clone(), counter.clone(), finished.clone());
+                std::thread::spawn(move || {
+                    (0..PER_UPDATER).for_each(|_| {
+                        add_counter_sidecar(&outbox, &counter, 1, "test");
+                    });
+                    finished.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                })
+            })
+            .collect();
+        let mut passes = 0;
+        while finished.load(std::sync::atomic::Ordering::Acquire) < UPDATERS {
+            append_deliver_and_compact(&outbox, &cursor_path);
+            passes += 1;
+        }
+        updaters.into_iter().for_each(|h| h.join().unwrap());
+        let expected = UPDATERS * PER_UPDATER;
+        let got = read_counter_sidecar(&counter);
+        assert_eq!(got, expected, "{} of {expected} increments lost across {passes} compaction passes", expected - got);
+    }
+
+    /// (#3734) The trailing-newline fixup run at sink start used to be granted
+    /// the lock on the file a compaction had just renamed away: its newline
+    /// went into the unlinked file, and the repacked outbox kept its torn,
+    /// newline-less tail for the next append to glue onto.
+    #[test]
+    fn the_trailing_newline_fixup_racing_compaction_lands_in_the_live_outbox() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let outbox = tmp.path().join("0-x.outbox.jsonl");
+        let cursor_path = tmp.path().join("0-x.cursor");
+        for round in 0..200 {
+            std::fs::write(&outbox, b"{\"n\":0}\n{\"torn\"").unwrap();
+            write_cursor(&cursor_path, 8).unwrap();
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let fixer = {
+                let (outbox, start) = (outbox.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    ensure_trailing_newline(&outbox).unwrap();
+                })
+            };
+            start.wait();
+            compact_outbox(&outbox, &cursor_path, 1).unwrap();
+            fixer.join().unwrap();
+            let content = std::fs::read(&outbox).unwrap();
+            assert_eq!(content.last(), Some(&b'\n'), "round {round}: the live outbox kept its torn tail: {content:?}");
+        }
     }
 
     /// (#3074) A cursor reset that fails (or a crash) between the rename and

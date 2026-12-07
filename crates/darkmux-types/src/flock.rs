@@ -132,6 +132,56 @@ where
     f(guard.file())
 }
 
+/// (#3734) [`lock_exclusive`] for a file that a lock holder may REPLACE, by
+/// renaming a new file over its path, rather than only write in place (the
+/// hook outbox, which compaction repacks by temp file + `rename`).
+///
+/// `lock_exclusive` opens the path, then waits for the lock on the file it
+/// opened. If the holder renames a new file over the path meanwhile, the lock
+/// it finally grants is on the old, unlinked file: a write through it returns
+/// `Ok` and nobody reads it again. This checks, once the lock is held, that
+/// the path still names the file locked, and if not, drops that lock and
+/// locks the path again.
+///
+/// A lock that passes the check stays current while held, provided every
+/// holder that replaces the file takes it through here and renames while
+/// holding it: a replacer then needs this very lock, so no rename can land
+/// in between. It is the same `flock` on the same path as before, not a
+/// sibling lock file, so a process still running an older binary (plain
+/// `lock_exclusive` on the path) stays mutually exclusive with this one;
+/// only that older process keeps the old exposure to a rename.
+pub fn lock_exclusive_current(path: &Path) -> Result<FlockGuard> {
+    loop {
+        let guard = lock_exclusive(path)?;
+        if still_names(path, &guard.0)? {
+            return Ok(guard);
+        }
+    }
+}
+
+/// [`with_locked_file`] over [`lock_exclusive_current`]: `f` always gets the
+/// file the path names, never one a rename has already replaced.
+pub fn with_locked_current_file<F, T>(path: &Path, f: F) -> Result<T>
+where
+    F: FnOnce(&mut File) -> Result<T>,
+{
+    let mut guard = lock_exclusive_current(path)?;
+    f(guard.file())
+}
+
+/// True when `path` names the same file (device and inode) as `file`. A path
+/// that no longer exists names nothing, so it is false: the caller relocks,
+/// which creates the file afresh, as a first lock would.
+fn still_names(path: &Path, file: &File) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata().with_context(|| format!("reading the locked {}", path.display()))?;
+    match std::fs::metadata(path) {
+        Ok(now) => Ok(now.dev() == held.dev() && now.ino() == held.ino()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(anyhow!("reading {}: {e}", path.display())),
+    }
+}
+
 /// (#2453) Read-side sibling of `lock_exclusive` — opens `path`
 /// READ-ONLY and takes a blocking SHARED `flock(2)` (`LOCK_SH`), so any
 /// number of readers proceed together but none can observe the file
@@ -297,6 +347,24 @@ mod tests {
         guard2.file().seek(SeekFrom::Start(0)).unwrap();
         guard2.file().read_to_string(&mut contents).unwrap();
         assert_eq!(contents, "hello\n");
+    }
+
+    /// (#3734) The check `lock_exclusive_current` relocks on: a handle whose
+    /// file was renamed over, or removed, no longer names the path.
+    #[test]
+    fn a_file_renamed_over_or_removed_is_no_longer_the_one_the_path_names() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("outbox.jsonl");
+        let held = lock_exclusive(&path).unwrap();
+        assert!(still_names(&path, &held.0).unwrap(), "a fresh lock names its path");
+
+        let replacement = tmp.path().join("outbox.jsonl.compact.tmp");
+        std::fs::write(&replacement, b"repacked\n").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(!still_names(&path, &held.0).unwrap(), "after a rename over the path, the old file is not it");
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(!still_names(&path, &held.0).unwrap(), "a removed path names nothing");
     }
 
     #[test]
