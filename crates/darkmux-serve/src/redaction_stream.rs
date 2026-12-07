@@ -5,12 +5,19 @@
 //! rewrite per string). This module only changes the traversal: a JSON string
 //! token, a value or an object key, is unescaped, rewritten and re-escaped; every
 //! other byte (structure, whitespace, numbers, literals) passes through as it
-//! came. There is no size cap and no depth cap: nothing recurses, so the
-//! nesting is tracked by a bit stack (one bit per level) and valid JSON of any
-//! depth stays in JSON mode.
+//! came. A string that itself holds JSON (a tool call's arguments) is redacted
+//! as JSON in turn ([`redact_string`], #3750); one that is not JSON is
+//! redacted as text, whose rules match with its escapes decoded. There is
+//! no size cap and no depth cap: container nesting does not recurse, it is
+//! tracked by a bit stack (one bit per level), so valid JSON of any depth stays
+//! in JSON mode; only a string holding JSON opens a redactor of its own, and
+//! that depth is bounded by the logarithm of the string's length.
 //!
-//! What is bounded: the buffer is the largest single string or bare token, and
-//! the nesting state is one bit per level plus, per open object, a small record
+//! What is bounded: the buffer is the largest single string or bare token,
+//! times the levels of JSON stringified inside it (each level redacts a copy
+//! of its string, and text redaction keeps decoded copies of one string up to
+//! four times its length plus 64 KiB, twice when `\0` and digits make it
+//! ambiguous), and the nesting state is one bit per level plus, per open object, a small record
 //! and 8 bytes per distinct key it has emitted (so two keys that redact alike
 //! both survive). The response itself is never held, so no body is too big.
 //!
@@ -18,9 +25,8 @@
 //! number or literal, an unterminated or badly escaped string, a mismatched
 //! bracket, a string serde_json rejects such as a lone surrogate, or a body that
 //! ends mid-value) ends the stream with [`Malformed`], a truncated body, rather
-//! than being read as text: text redaction would see the JSON still escaped
-//! (`\n/Users/x` reads as `n/Users/x`) and miss what its boundary matchers
-//! need. Everything sent before the error was already rewritten token by token.
+//! than being read as text: a body that claimed to be JSON and is not is not
+//! guessed at. Everything sent before the error was already rewritten token by token.
 //! Text redaction ([`StreamRedactor::text`], line by line) is only for routes
 //! declared non-JSON.
 
@@ -256,7 +262,7 @@ impl StreamRedactor {
         let raw = std::mem::take(&mut self.pending);
         let text = serde_json::from_slice::<String>(&raw).map_err(|_| Malformed)?;
         self.scan = Scan::Between;
-        let redacted = redact_text(&text, &self.r);
+        let redacted = redact_string(&text, &self.r);
         let changed = matches!(redacted, Cow::Owned(_));
         let key_slot = if self.kinds.last() == Some(true) { self.objects.last_mut().filter(|o| o.expect_key) } else { None };
         let name = match key_slot {
@@ -270,6 +276,43 @@ impl StreamRedactor {
         }
         Ok(())
     }
+}
+
+/// One JSON string, a value or a key, for a remote reader: the ONE per-string
+/// rule of a JSON body. A string that itself holds JSON (a tool call's
+/// arguments, a JSON tool result) is redacted as JSON, so each of its own
+/// strings is unescaped before the matchers see it; read as text, its
+/// `\n/Users/x` would read as `n/Users/x` and pass (#3750). Anything else is
+/// redacted as text.
+fn redact_string<'a>(text: &'a str, r: &Arc<Redaction>) -> Cow<'a, str> {
+    match redact_embedded_json(text, r) {
+        Some(redacted) => redacted,
+        None => redact_text(text, r),
+    }
+}
+
+/// `text` redacted as JSON when it starts like JSON (`{`, `[` or `"`) and is
+/// JSON throughout, by a redactor of its own; `None` when it is not JSON. A
+/// string inside it that holds JSON again gets the same treatment. Each level
+/// of stringifying doubles the escapes the next one needs, so the depth is
+/// bounded by the logarithm of the string's length.
+fn redact_embedded_json<'a>(text: &'a str, r: &Arc<Redaction>) -> Option<Cow<'a, str>> {
+    if !matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'[' | b'"')) {
+        return None;
+    }
+    let out = redact_json_text(text, r)?;
+    Some(if out == text { Cow::Borrowed(text) } else { Cow::Owned(out) })
+}
+
+/// Text that holds JSON (a string value above, or an SSE event's payload)
+/// redacted as a JSON body is: the result is JSON, and a fact after an escape
+/// is seen unescaped (#3748, #3749). `None` when the text is not JSON.
+pub(crate) fn redact_json_text(text: &str, r: &Arc<Redaction>) -> Option<String> {
+    let mut s = StreamRedactor::json(Arc::clone(r));
+    let mut out = Vec::with_capacity(text.len());
+    s.feed(text.as_bytes(), &mut out).ok()?;
+    s.finish(&mut out).ok()?;
+    String::from_utf8(out).ok()
 }
 
 fn key_hash(key: &str) -> u64 {
@@ -505,5 +548,62 @@ mod tests {
         s.finish(&mut out).unwrap();
         assert!(sent >= 100_000_000);
         assert!(s.high_water <= record.len(), "peak buffer {} over one record {}", s.high_water, record.len());
+    }
+
+    /// The facts first on a line or after a tab, so that in serialized JSON
+    /// each one follows an escape (`\n`, `\t`) (#3750).
+    fn multiline() -> String {
+        format!("x\n/Users/someone/b.txt\n{IP}\tfd7a:115c:a1e0::53\n{}", concat!("box.example", ".ts", ".net"))
+    }
+
+    fn assert_hidden(text: &str) {
+        for secret in ["someone", IP, "fd7a", "box.example"] {
+            assert!(!text.contains(secret), "`{secret}` in {text}");
+        }
+    }
+
+    /// A string value that holds JSON (a tool call's arguments) is redacted as
+    /// JSON, its own strings unescaped first, at any depth of stringifying and
+    /// at every chunking; it still reads as the same JSON, redacted.
+    #[test]
+    fn a_string_that_holds_json_is_redacted_as_json() {
+        let inner = json!({"path": "b.txt", "content": multiline(), "n": [1, 2]}).to_string();
+        let twice = Value::String(inner.clone()).to_string();
+        for (args, depth) in [(inner.clone(), 1), (twice, 2), (format!("  {inner}\n"), 1)] {
+            let body = json!({"payload": {"args": args}}).to_string();
+            for size in [1, 3, 64, body.len()] {
+                let out = stream(body.as_bytes(), size, true);
+                let out = String::from_utf8(out).unwrap();
+                assert_hidden(&out);
+                let v: Value = serde_json::from_str(&out).unwrap();
+                let mut args = v["payload"]["args"].as_str().unwrap().to_string();
+                for _ in 1..depth {
+                    args = serde_json::from_str::<String>(&args).unwrap();
+                }
+                let inner: Value = serde_json::from_str(&args).unwrap_or_else(|e| panic!("{e}: {args}"));
+                assert_eq!(inner["path"], "b.txt");
+                assert_eq!(inner["n"], json!([1, 2]));
+                assert_eq!(inner["content"], format!("x\n~/b.txt\n{ADDRESS_HIDDEN}\t{ADDRESS_HIDDEN}\n{ADDRESS_HIDDEN}"), "chunk {size}");
+            }
+        }
+    }
+
+    /// A string that only starts like JSON is text, and redacted as text.
+    #[test]
+    fn a_string_that_only_looks_like_json_is_redacted_as_text() {
+        for text in [format!("[warn] at {IP} in /Users/someone/x"), format!("{{ not json {IP}"), format!("\"quoted\" {IP}")] {
+            let body = Value::String(text.clone()).to_string();
+            let out: Value = serde_json::from_slice(&stream(body.as_bytes(), 4, true)).unwrap();
+            assert_eq!(out, Value::String(redact_text(&text, &rules()).into_owned()), "{text}");
+            assert_hidden(out.as_str().unwrap());
+        }
+    }
+
+    /// A string holding JSON that is unchanged by redaction passes byte for
+    /// byte, its own formatting kept.
+    #[test]
+    fn a_string_holding_json_with_no_fact_passes_as_sent() {
+        let body = json!({"args": "{ \"a\" : [1, 2],\n \"b\": \"plain\" }"}).to_string();
+        assert_eq!(stream(body.as_bytes(), 5, true), body.as_bytes());
     }
 }

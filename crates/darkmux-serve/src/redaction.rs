@@ -15,7 +15,7 @@
 //! - [`redact_panel_stdout`] is for a console panel's terminal output, which needs
 //!   its escape sequences split out first (see [`classify_escape`]).
 //!
-//! The streams redact each event line with [`Redaction::line`]. Local callers
+//! The streams redact each event line as JSON with [`Redaction::for_reader`]. Local callers
 //! and token holders see every value unchanged
 //! ([`crate::caller_is_local_or_holds_token`]).
 
@@ -406,17 +406,36 @@ fn v6_in_run(text: &str, start: usize, end: usize, glued: bool) -> Option<Span> 
     None
 }
 
+/// The longest DNS name; a tailnet name's labels are read back at most this
+/// far, so each match costs at most this much.
+const MAX_DNS_NAME: usize = 253;
+
 /// Every `.ts.net` name, whole.
 fn tailnet_name_spans(text: &str, out: &mut Vec<Span>) {
+    // The labels are read back no further than the name before (which already
+    // covers them) and at most a DNS name's length, so each byte is read once.
+    let mut covered = 0;
     for dot in find_ci(text, ".ts.net") {
         let end = dot + ".ts.net".len();
         if continues_forward(&text[end..]) {
             continue;
         }
-        let label = text.as_bytes()[..dot].iter().rev().take_while(|c| c.is_ascii_alphanumeric() || **c == b'.' || **c == b'-').count();
-        if label > 0 {
-            out.push(Span { start: dot - label, end, with: ADDRESS_HIDDEN });
+        let floor = covered.max(dot.saturating_sub(MAX_DNS_NAME));
+        let label = text.as_bytes()[floor..dot].iter().rev().take_while(|c| c.is_ascii_alphanumeric() || **c == b'.' || **c == b'-').count();
+        let start = after_escape(text.as_bytes(), dot - label).min(dot);
+        if start < dot {
+            out.push(Span { start, end, with: ADDRESS_HIDDEN });
+            covered = end;
         }
+    }
+}
+
+/// `at`, or past the escape that a backslash just before it starts there
+/// (a name right after `\n` starts after the `n`), so an escape is never split.
+fn after_escape(b: &[u8], at: usize) -> usize {
+    match at.checked_sub(1).filter(|&i| b[i] == b'\\').and_then(|i| decode_escape(&b[i..], true)) {
+        Some((_, len)) => at - 1 + len,
+        None => at,
     }
 }
 
@@ -433,7 +452,7 @@ fn home_spans(text: &str, out: &mut Vec<Span>) {
                 continue;
             }
             let from = i + prefix.len();
-            let name = text[from..].trim_end_matches('.').bytes().take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'-')).count();
+            let name = text[from..].bytes().take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'-')).count();
             let name = text[from..from + name].trim_end_matches('.').len();
             if name > 0 {
                 out.push(Span { start: i, end: from + name, with: "~" });
@@ -464,7 +483,7 @@ fn needle_spans(text: &str, n: &Needle, out: &mut Vec<Span>) {
 }
 
 /// Apply the spans: earliest first, the longer of two starting together, and a
-/// span inside an earlier one dropped.
+/// span inside an earlier one dropped (one that runs past it extends it).
 fn apply_spans<'a>(text: &'a str, mut spans: Vec<Span>) -> std::borrow::Cow<'a, str> {
     if spans.is_empty() {
         return std::borrow::Cow::Borrowed(text);
@@ -473,7 +492,10 @@ fn apply_spans<'a>(text: &'a str, mut spans: Vec<Span>) -> std::borrow::Cow<'a, 
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     for s in spans.iter() {
+        // A span that starts inside one already applied (a match from another
+        // layer, [`redact_text`]) extends it: its tail is hidden too.
         if s.start < at {
+            at = at.max(s.end);
             continue;
         }
         out.push_str(&text[at..s.start]);
@@ -487,12 +509,133 @@ fn apply_spans<'a>(text: &'a str, mut spans: Vec<Span>) -> std::borrow::Cow<'a, 
 /// Redact one run of plain text in a single pass: every span any rule finds is
 /// collected against the original text and applied together.
 /// Unchanged text is returned borrowed.
+///
+/// The rules match the text as written AND each layer of it with one more
+/// level of escapes decoded ([`Unescaped`]), and every span found is mapped
+/// back to the text as written, so a fact right after an escape
+/// (`\n/Users/x`, `\t100.64.7.7`, `\x1b[1m10.0.0.1`), spelled with escapes
+/// (`\x2fUsers\x2fx`, `/Users%2Fx`) or escaped many times over is found, and
+/// the escapes outside a fact are kept as written (#3748, #3750). Matching the
+/// text as written too keeps every match the plain rules make: decoding can
+/// only add to what is hidden (`%100.64.7.7` decodes to a control byte and
+/// `0.64.7.7`).
 pub(crate) fn redact_text<'a>(text: &'a str, r: &Redaction) -> std::borrow::Cow<'a, str> {
+    let mut spans = fact_spans(text, r);
+    let octal = unescape_layers(text, true);
+    layer_spans(&octal, r, &mut spans);
+    // `\0` then digits is octal in C (`\057` is `/`) and NUL then digits in
+    // Rust Debug (`\0100.64.7.7`): when a layer holds one, both readings are
+    // matched.
+    if std::iter::once(text).chain(octal.iter().map(|l| l.text.as_str())).any(has_octal_escape) {
+        layer_spans(&unescape_layers(text, false), r, &mut spans);
+    }
+    apply_spans(text, spans)
+}
+
+/// The spans found in each layer, as spans of the original text.
+fn layer_spans(layers: &[Unescaped], r: &Redaction, out: &mut Vec<Span>) {
+    for k in 0..layers.len() {
+        let found = fact_spans(&layers[k].text, r);
+        out.extend(found.into_iter().map(|s| to_original(&layers[..=k], s)));
+    }
+}
+
+/// Whether `text` holds a backslash before an octal digit.
+fn has_octal_escape(text: &str) -> bool {
+    text.as_bytes().windows(2).any(|w| w[0] == b'\\' && (b'0'..=b'7').contains(&w[1]))
+}
+
+/// How many levels of escaping are decoded at most. Decoding stops at a
+/// fixpoint, when a pass decodes nothing; each pass is linear in the text and
+/// holds one copy of it, so this bounds the cost at this many passes. A flow
+/// record's strings are escaped a few levels at most (a tool argument holding
+/// Debug output of JSON), and every backslash level doubles the backslashes.
+const MAX_UNESCAPE_PASSES: usize = 16;
+
+/// The layers of `text`, each with one more level of escapes decoded, up to the
+/// fixpoint, [`MAX_UNESCAPE_PASSES`] or the byte budget, reading `\NNN` as
+/// octal or not. The budget bounds the work by size: a text crafted so every
+/// layer is as long as itself gets fewer layers the longer it is, and a short
+/// one gets every level.
+fn unescape_layers(text: &str, octal: bool) -> Vec<Unescaped> {
+    let budget = UNESCAPE_BUDGET_FACTOR * text.len() + UNESCAPE_BUDGET_FLOOR;
+    let (mut layers, mut spent): (Vec<Unescaped>, usize) = (Vec::new(), 0);
+    while layers.len() < MAX_UNESCAPE_PASSES {
+        let Some(next) = Unescaped::pass(layers.last().map_or(text, |l| l.text.as_str()), octal) else { break };
+        spent += next.text.len();
+        if spent > budget {
+            break;
+        }
+        layers.push(next);
+    }
+    layers
+}
+
+/// The decoded bytes one reading may produce: this many times the text, plus
+/// [`UNESCAPE_BUDGET_FLOOR`]. Every rule is linear, so the cost of redacting a
+/// text is bounded by a small multiple of its length.
+const UNESCAPE_BUDGET_FACTOR: usize = 4;
+/// Enough that a string of a few kilobytes gets all [`MAX_UNESCAPE_PASSES`].
+const UNESCAPE_BUDGET_FLOOR: usize = 64 * 1024;
+
+/// A span found in the last of `layers`, as a span of the original text.
+fn to_original(layers: &[Unescaped], mut s: Span) -> Span {
+    for layer in layers.iter().rev() {
+        s.start = layer.to_source(s.start);
+        s.end = layer.to_source(s.end);
+    }
+    s
+}
+
+/// Every span a rule finds in `text`, as written. A terminal escape sequence
+/// is a boundary, as on a panel ([`redact_panel_stdout`]): the `m` that ends a
+/// color code (`ESC [ 1 m`) must not read as part of the word after it.
+fn fact_spans(text: &str, r: &Redaction) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let (mut run, mut i) = (0, 0);
+    while let Some(off) = text[i..].find(['\x1b', '\u{9b}']) {
+        let at = i + off;
+        run_spans(&text[run..at], run, r, &mut spans);
+        i = at + terminal_escape_len(&text[at..]);
+        run = i;
+    }
+    run_spans(&text[run..], run, r, &mut spans);
+    spans
+}
+
+/// The bytes of the terminal escape sequence at the start of `rest` (an ESC
+/// or a C1 CSI): a CSI with its parameters and final byte, a charset
+/// designation (`ESC ( B`), another two-byte escape, or the lone ESC.
+fn terminal_escape_len(rest: &str) -> usize {
+    let b = rest.as_bytes();
+    if rest.starts_with('\u{9b}') || b.get(1) == Some(&b'[') {
+        return csi_len(&b[2..]) + 2;
+    }
+    match b.get(1) {
+        Some(b'(' | b')' | b'*' | b'+') if b.get(2).is_some_and(u8::is_ascii_alphanumeric) => 3,
+        Some(c) if (0x40..=0x5f).contains(c) => 2,
+        _ => 1,
+    }
+}
+
+/// The parameters and final byte of a CSI after its introducer: parameter
+/// bytes (`0-9 : ; < = > ?`), then a final byte (`@` to `~`); 0 when it does
+/// not end that way, so only the introducer is a boundary.
+fn csi_len(body: &[u8]) -> usize {
+    let params = body.iter().take_while(|c| (0x30..=0x3f).contains(*c)).count();
+    match body.get(params) {
+        Some(c) if (0x40..=0x7e).contains(c) => params + 1,
+        _ => 0,
+    }
+}
+
+/// The spans of one run between escape sequences, `at` bytes into the text.
+fn run_spans(text: &str, at: usize, r: &Redaction, out: &mut Vec<Span>) {
     // Every host fact has a `.`, a `:`, a `/` or an `@` in or beside it (a name
     // that is only a word is a fact solely as `host:port` or `://host`),
     // unless a renderer cut one short with `…` and that punctuation went.
     if text.len() < 4 || !(text.bytes().any(|b| matches!(b, b'.' | b':' | b'/' | b'@')) || text.contains(CUT)) {
-        return std::borrow::Cow::Borrowed(text);
+        return;
     }
     let mut spans = Vec::new();
     if text.contains('.') {
@@ -510,7 +653,122 @@ pub(crate) fn redact_text<'a>(text: &'a str, r: &Redaction) -> std::borrow::Cow<
         cut_needle_spans(text, r, &mut spans);
         cut_tailnet_spans(text, &mut spans);
     }
-    apply_spans(text, spans)
+    out.extend(spans.into_iter().map(|s| Span { start: s.start + at, end: s.end + at, with: s.with }));
+}
+
+/// A text with one level of escapes decoded, for matching only: a backslash
+/// escape (JSON, Rust, Python, Go and C: `\n`, `\t`, `\v`, `\a`, `\0`, `\e`,
+/// `\"`, `\\`, `\/`, `\uXXXX`, `\u{X..}`, `\xXX`, octal `\NNN`), a
+/// percent-encoding (`%2F`) or caret notation (`^I`, `^[`) becomes the character it
+/// stands for when that is ASCII, and a separator ([`NON_ASCII`]) otherwise.
+/// Every other byte is copied, so the text stays UTF-8.
+struct Unescaped {
+    text: String,
+    /// Per decoded escape: the decoded byte it became, and the source bytes
+    /// every escape up to and including it took beyond its one decoded byte.
+    shifts: Vec<(usize, usize)>,
+}
+
+impl Unescaped {
+    /// One pass over `source`; `None` when it holds no escape.
+    fn pass(source: &str, octal: bool) -> Option<Self> {
+        let b = source.as_bytes();
+        if !b.iter().any(|c| matches!(c, b'\\' | b'%' | b'^')) {
+            return None;
+        }
+        let (mut out, mut shifts, mut i, mut extra) = (Vec::with_capacity(b.len()), Vec::new(), 0, 0);
+        while i < b.len() {
+            match decode_escape(&b[i..], octal) {
+                Some((byte, len)) => {
+                    extra += len - 1;
+                    shifts.push((out.len(), extra));
+                    out.push(byte);
+                    i += len;
+                }
+                None => {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+        }
+        let text = String::from_utf8(out).ok()?;
+        (!shifts.is_empty()).then_some(Self { text, shifts })
+    }
+
+    /// The source offset of decoded offset `i` (a span's start or its end).
+    fn to_source(&self, i: usize) -> usize {
+        let k = self.shifts.partition_point(|&(d, _)| d < i);
+        i + k.checked_sub(1).map_or(0, |k| self.shifts[k].1)
+    }
+}
+
+/// The ASCII byte an escape at the start of `rest` stands for, and its length.
+fn decode_escape(rest: &[u8], octal: bool) -> Option<(u8, usize)> {
+    match rest {
+        [b'\\', after @ ..] => backslash_escape(after, octal).map(|(c, n)| (c, n + 1)),
+        [b'%', hex @ ..] => ascii_from_hex(hex.get(..2)?).map(|c| (c, 3)),
+        // Caret notation (`cat -v`, `cat -A`): `^@` to `^_` are the control
+        // characters (`^I` a tab, `^M` a carriage return, `^[` ESC), `^?` DEL.
+        [b'^', c @ (b'@'..=b'_' | b'?'), ..] => Some((if *c == b'?' { 0x7f } else { c - b'@' }, 2)),
+        _ => None,
+    }
+}
+
+/// What follows a backslash, and how many bytes of it the escape takes.
+fn backslash_escape(after: &[u8], octal: bool) -> Option<(u8, usize)> {
+    if octal {
+        if let Some(c) = octal_escape(after) {
+            return Some((c, 3));
+        }
+    }
+    match after {
+        [b'u', b'{', rest @ ..] => braced_hex(rest).map(|(c, n)| (c, n + 2)),
+        [b'u', hex @ ..] => ascii_from_hex(hex.get(..4)?).map(|c| (c, 5)),
+        [b'x', hex @ ..] => ascii_from_hex(hex.get(..2)?).map(|c| (c, 3)),
+        [c, ..] => short_escape(*c).map(|byte| (byte, 1)),
+        [] => None,
+    }
+}
+
+/// The ASCII character of a Rust `\u{..}` escape's one to six hex digits and
+/// closing brace, and how many bytes those take.
+fn braced_hex(rest: &[u8]) -> Option<(u8, usize)> {
+    let close = rest.iter().take(7).position(|c| *c == b'}').filter(|n| *n > 0)?;
+    ascii_from_hex(&rest[..close]).map(|c| (c, close + 1))
+}
+
+/// The ASCII character three octal digits spell (`057` is `/`).
+fn octal_escape(after: &[u8]) -> Option<u8> {
+    let digits = after.get(..3).filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)))?;
+    let v = digits.iter().fold(0u32, |v, c| v * 8 + u32::from(c - b'0'));
+    Some(ascii_or_boundary(v))
+}
+
+/// The byte a two-character escape (a backslash and this character) stands for.
+fn short_escape(c: u8) -> Option<u8> {
+    const ESCAPES: [(u8, u8); 12] = [
+        (b'n', b'\n'), (b't', b'\t'), (b'r', b'\r'), (b'b', 0x08), (b'f', 0x0c), (b'v', 0x0b),
+        (b'a', 0x07), (b'0', 0x00), (b'e', 0x1b), (b'"', b'"'), (b'\\', b'\\'), (b'/', b'/'),
+    ];
+    ESCAPES.iter().find(|(letter, _)| *letter == c).map(|(_, byte)| *byte)
+}
+
+/// The character these hex digits spell, if they are hex digits: itself when
+/// ASCII, else [`NON_ASCII`].
+fn ascii_from_hex(digits: &[u8]) -> Option<u8> {
+    let s = std::str::from_utf8(digits).ok()?;
+    let v = u32::from_str_radix(s, 16).ok().filter(|_| s.bytes().all(|c| c.is_ascii_hexdigit()))?;
+    Some(ascii_or_boundary(v))
+}
+
+/// What a decoded non-ASCII character reads as for matching: a separator, a
+/// boundary for every rule. A non-ASCII character is never part of a fact's
+/// spelling, and one written escaped (`\u2192`, `%E2%86%92`) must not read
+/// as the letters of its escape.
+const NON_ASCII: u8 = 0x1f;
+
+fn ascii_or_boundary(v: u32) -> u8 {
+    u8::try_from(v).ok().filter(u8::is_ascii).unwrap_or(NON_ASCII)
 }
 
 /// What a truncating renderer puts where it cut a cell short.
@@ -788,23 +1046,43 @@ impl Redaction {
     pub(crate) fn dirs(&self) -> Vec<(&str, &str)> {
         self.needles.iter().filter(|n| n.with != ADDRESS_HIDDEN).map(|n| (n.text.as_str(), n.with)).collect()
     }
+
+    /// One run of plain text, redacted.
+    pub(crate) fn line(&self, line: &str) -> String {
+        redact_text(line, self).into_owned()
+    }
 }
 
 impl Redaction {
-    /// An event line for the reader the stream was opened for: redacted when
-    /// the reader is remote (`Some`), as built otherwise.
-    pub(crate) fn for_reader(r: Option<&Redaction>, line: String) -> String {
+    /// An event line (an SSE `data:` payload: a flow record or a live sample,
+    /// each one JSON line) for the reader the stream was opened for: as built
+    /// for this machine or a token holder (`None`). For a remote reader
+    /// (`Some`) it is redacted as JSON, by the same redactor as every JSON
+    /// route, never as text over the raw line, where an escape (`\n`, `\t`)
+    /// hides the fact after it from the matchers (#3748) and a rewrite can
+    /// split an escape (#3749). A line that is not JSON is withheld (`None`):
+    /// fail closed, as on a JSON route (#3073).
+    pub(crate) fn for_reader(r: Option<&std::sync::Arc<Redaction>>, line: String) -> Option<String> {
         match r {
-            Some(r) => r.line(&line),
-            None => line,
+            Some(r) => crate::redaction_stream::redact_json_text(&line, r),
+            None => Some(line),
         }
     }
+}
 
-    /// One event line (an SSE `data:` payload, a JSON record) or any other
-    /// text for a remote caller. A replacement carries no quote or backslash,
-    /// so a JSON line stays JSON.
-    pub(crate) fn line(&self, line: &str) -> String {
-        redact_text(line, self).into_owned()
+/// Run `f` on the blocking pool, off the async workers, so redacting a large
+/// record never stalls other requests; `None` when the task could not run.
+pub(crate) async fn off_worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(f).await.ok()
+}
+
+impl Redaction {
+    /// [`Redaction::for_reader`], off the async workers when it redacts.
+    pub(crate) async fn for_reader_off_worker(r: Option<std::sync::Arc<Redaction>>, line: String) -> Option<String> {
+        match r {
+            Some(r) => off_worker(move || Redaction::for_reader(Some(&r), line)).await.flatten(),
+            None => Some(line),
+        }
     }
 }
 
@@ -839,9 +1117,30 @@ const REDACT_SLICE_BYTES: usize = 64 * 1024;
 
 struct RedactState {
     chunks: std::pin::Pin<Box<dyn futures::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
-    redactor: StreamRedactor,
+    /// Lent to the blocking pool while a slice is redacted.
+    redactor: Option<StreamRedactor>,
     held: axum::body::Bytes,
     done: bool,
+}
+
+/// One step of the redactor (a slice fed, or the flush), on the blocking pool.
+async fn redact_off_worker(
+    st: &mut RedactState,
+    step: impl FnOnce(&mut StreamRedactor, &mut Vec<u8>) -> Result<(), crate::redaction_stream::Malformed> + Send + 'static,
+    out: &mut Vec<u8>,
+) -> Result<(), axum::Error> {
+    let lost = || axum::Error::new(std::io::Error::other("the redaction task did not finish"));
+    let mut redactor = st.redactor.take().ok_or_else(lost)?;
+    let (redactor, produced, result) = off_worker(move || {
+        let mut produced = Vec::new();
+        let result = step(&mut redactor, &mut produced);
+        (redactor, produced, result)
+    })
+    .await
+    .ok_or_else(lost)?;
+    st.redactor = Some(redactor);
+    *out = produced;
+    result.map_err(axum::Error::new)
 }
 
 /// The body's bytes, each slice redacted as it passes, then the flush of what
@@ -849,7 +1148,7 @@ struct RedactState {
 /// (fail closed, #3073), ends the stream with that error.
 fn redacted_chunks(body: axum::body::Body, redactor: StreamRedactor) -> impl futures::Stream<Item = Result<Vec<u8>, axum::Error>> {
     use futures::StreamExt;
-    let state = RedactState { chunks: Box::pin(body.into_data_stream()), redactor, held: Default::default(), done: false };
+    let state = RedactState { chunks: Box::pin(body.into_data_stream()), redactor: Some(redactor), held: Default::default(), done: false };
     futures::stream::unfold(state, |mut st| async move {
         loop {
             if st.done {
@@ -858,9 +1157,9 @@ fn redacted_chunks(body: axum::body::Body, redactor: StreamRedactor) -> impl fut
             let mut out = Vec::new();
             if !st.held.is_empty() {
                 let slice = st.held.split_to(st.held.len().min(REDACT_SLICE_BYTES));
-                if let Err(e) = st.redactor.feed(&slice, &mut out) {
+                if let Err(e) = redact_off_worker(&mut st, move |r, out| r.feed(&slice, out), &mut out).await {
                     st.done = true;
-                    return Some((Err(axum::Error::new(e)), st));
+                    return Some((Err(e), st));
                 }
             } else {
                 match st.chunks.next().await {
@@ -871,8 +1170,8 @@ fn redacted_chunks(body: axum::body::Body, redactor: StreamRedactor) -> impl fut
                     }
                     None => {
                         st.done = true;
-                        if let Err(e) = st.redactor.finish(&mut out) {
-                            return Some((Err(axum::Error::new(e)), st));
+                        if let Err(e) = redact_off_worker(&mut st, |r, out| r.finish(out), &mut out).await {
+                            return Some((Err(e), st));
                         }
                     }
                 }
@@ -1661,5 +1960,412 @@ mod tests {
         let resp = axum::response::IntoResponse::into_response(body);
         let seen = read_until(resp.into_body().into_data_stream(), "end-of-line").await;
         assert!(seen.contains("end-of-line") && !seen.contains("fixture-home") && !seen.contains("fd7a") && !seen.contains(PEER_IP), "{seen}");
+    }
+
+    // ── facts after an escape, and strings that hold JSON (#3748, #3749, #3750) ──
+
+    /// A record whose text is multi-line: each fact sits first on a line or
+    /// after a tab, so in the raw JSON line it follows an escape (`\n`, `\t`),
+    /// and a tailnet name first on a line.
+    fn multiline_record(marker: &str) -> String {
+        serde_json::json!({
+            "action": "dispatch.tool",
+            "payload": {"result": format!("total 2\n{HOME}/client/keys.txt\n{PEER_IP}   peerone\tfd7a:115c:a1e0::53\n{TAILNET_NAME}")},
+            "marker": marker,
+        })
+        .to_string()
+    }
+
+    const AFTER_ESCAPE_SECRETS: [&str; 4] = ["fixture-home", PEER_IP, "fd7a", "example-hub"];
+
+    /// The `data:` payloads of an SSE body that carry `marker`.
+    fn sse_payloads<'a>(seen: &'a str, marker: &str) -> Vec<&'a str> {
+        seen.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| d.contains(marker)).collect()
+    }
+
+    /// Every payload is JSON and shows the reader exactly what it should.
+    fn assert_events(seen: &str, marker: &str, from: &str, hidden: bool) {
+        let payloads = sse_payloads(seen, marker);
+        assert!(!payloads.is_empty(), "{from}: the event arrived: {seen}");
+        for data in payloads {
+            assert!(serde_json::from_str::<serde_json::Value>(data).is_ok(), "{from}: the event is JSON: {data}");
+            for secret in AFTER_ESCAPE_SECRETS {
+                assert_eq!(!data.contains(secret), hidden, "{from}: `{secret}` in {data}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_flow_stream_hides_a_fact_that_follows_an_escape_and_stays_json() {
+        darkmux_types::run_in_own_process!();
+        let _facts = HostFacts::set();
+        unsafe { std::env::remove_var("DARKMUX_REDIS_URL") };
+        for (from, hidden) in [(REMOTE, true), (LOCAL, false)] {
+            let flows = tempfile::tempdir().unwrap();
+            let body = open_stream(from, flows.path()).await;
+            append_flow_line(flows.path(), &multiline_record("escape-marker"));
+            let seen = read_until(body, "escape-marker").await;
+            assert_events(&seen, "escape-marker", from, hidden);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_live_channel_hides_a_fact_that_follows_an_escape_and_stays_json() {
+        darkmux_types::run_in_own_process!();
+        let _facts = HostFacts::set();
+        unsafe { std::env::remove_var("DARKMUX_REDIS_URL") };
+        for (from, hidden) in [(REMOTE, true), (LOCAL, false)] {
+            let flows = tempfile::tempdir().unwrap();
+            let body = open_stream(from, flows.path()).await;
+            crate::live_hub::hub().send(std::sync::Arc::from(multiline_record("live-escape-marker").as_str())).ok();
+            let seen = read_until(body, "live-escape-marker").await;
+            assert_events(&seen, "live-escape-marker", from, hidden);
+        }
+    }
+
+    /// A tool call's arguments are a string holding JSON: its own strings are
+    /// redacted unescaped, so a fact first on a line inside them is hidden, and
+    /// the arguments still read as JSON.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_json_route_hides_a_fact_inside_a_string_that_holds_json() {
+        darkmux_types::run_in_own_process!();
+        let _facts = HostFacts::set();
+        unsafe { std::env::remove_var("DARKMUX_REDIS_URL") };
+        let flows = tempfile::tempdir().unwrap();
+        let today = darkmux_flow::day_utc_now();
+        let content = format!("x\n{HOME}/client/b.txt\n{PEER_IP}\tfd7a:115c:a1e0::53\n{TAILNET_NAME}");
+        let args = serde_json::json!({"path": "b.txt", "content": content}).to_string();
+        let rec = serde_json::json!({
+            "ts": format!("{today}T10:00:00Z"), "schema_version": "2.0.0", "action": "dispatch.tool",
+            "machine_id": "laptop", "session_id": "s-1", "mission_id": "m-1", "source": "darkmux",
+            "payload": {"tool": "write_file", "args": args},
+        });
+        std::fs::write(flows.path().join(format!("{today}.jsonl")), format!("{rec}\n")).unwrap();
+        for (from, hidden) in [(REMOTE, true), (LOCAL, false)] {
+            let (status, body) = get(crate::build_router(flows.path().to_path_buf()), &format!("/flow/{today}"), from).await;
+            assert_eq!(status, 200, "{body}");
+            for secret in AFTER_ESCAPE_SECRETS {
+                assert_eq!(!body.contains(secret), hidden, "{from}: `{secret}` in {body}");
+            }
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{from}: {e}: {body}"));
+            let args = v["records"][0]["payload"]["args"].as_str().unwrap_or_else(|| panic!("{from}: args is a string: {body}"));
+            let inner: serde_json::Value = serde_json::from_str(args).unwrap_or_else(|e| panic!("{from}: args still JSON: {e}: {args}"));
+            assert_eq!(inner["path"], "b.txt", "{from}: {inner}");
+            assert_eq!(inner["content"].as_str().unwrap().contains(ADDRESS_HIDDEN), hidden, "{from}: hidden, not dropped: {inner}");
+        }
+    }
+
+    /// A remote reader is never sent an event line that is not JSON: it is
+    /// withheld, not read as text. This machine gets every line as built.
+    #[test]
+    fn an_event_line_that_is_not_json_is_withheld_from_a_remote_reader() {
+        let r = Arc::new(rules());
+        for line in [format!("not json at {PEER_IP}"), format!(r#"{{"a":"{PEER_IP}""#), format!(r#"{{"a":1}} {PEER_IP}"#)] {
+            assert_eq!(Redaction::for_reader(Some(&r), line.clone()), None, "{line}");
+            assert_eq!(Redaction::for_reader(None, line.clone()), Some(line));
+        }
+        let ok = format!(r#"{{"a":"x\n{PEER_IP}"}}"#);
+        assert_eq!(Redaction::for_reader(Some(&r), ok), Some(format!(r#"{{"a":"x\n{ADDRESS_HIDDEN}"}}"#)));
+    }
+
+    // ── facts after an escape in text that is not JSON (#3748, #3750 review) ──
+
+    /// Text with each fact first on a line or after a tab.
+    fn multiline_text() -> String {
+        format!("x\n{HOME}/client/b.txt\n{PEER_IP}\tfd7a:115c:a1e0::53\n{TAILNET_NAME}\nmore text after the facts")
+    }
+
+    /// Strings that hold escaped text but are not JSON: JSON cut short (as the
+    /// trajectory cap cuts a long argument), JSON after a prefix (an error
+    /// message), Rust Debug output, and cut JSON escaped a second time.
+    fn escaped_not_json() -> Vec<(&'static str, String)> {
+        let json = serde_json::json!({"path": "b.txt", "content": multiline_text()}).to_string();
+        let cut = &json[..json.find("more text").unwrap() + 4];
+        vec![
+            ("cut", cut.to_string()),
+            ("prefixed", format!("tool 'edit' returned error: parsing edit arguments: {json}")),
+            ("debug", format!("Some({:?})", multiline_text())),
+            ("escaped twice", format!("args: {cut:?}")),
+        ]
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_json_route_hides_a_fact_after_an_escape_in_a_string_that_is_not_json() {
+        darkmux_types::run_in_own_process!();
+        let _facts = HostFacts::set();
+        unsafe { std::env::remove_var("DARKMUX_REDIS_URL") };
+        let today = darkmux_flow::day_utc_now();
+        for (shape, args) in escaped_not_json() {
+            let flows = tempfile::tempdir().unwrap();
+            let rec = serde_json::json!({
+                "ts": format!("{today}T10:00:00Z"), "schema_version": "2.0.0", "action": "dispatch.tool",
+                "machine_id": "laptop", "session_id": "s-1", "mission_id": "m-1", "source": "darkmux",
+                "payload": {"tool": "edit", "args": args},
+            });
+            std::fs::write(flows.path().join(format!("{today}.jsonl")), format!("{rec}\n")).unwrap();
+            for (from, hidden) in [(REMOTE, true), (LOCAL, false)] {
+                let (status, body) = get(crate::build_router(flows.path().to_path_buf()), &format!("/flow/{today}"), from).await;
+                assert_eq!(status, 200, "{shape}: {body}");
+                for secret in AFTER_ESCAPE_SECRETS {
+                    assert_eq!(!body.contains(secret), hidden, "{shape} {from}: `{secret}` in {body}");
+                }
+                assert!(serde_json::from_str::<serde_json::Value>(&body).is_ok(), "{shape} {from}: JSON: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_event_hides_a_fact_after_an_escape_in_a_string_that_is_not_json() {
+        let r = Arc::new(rules());
+        for (shape, args) in escaped_not_json() {
+            let line = serde_json::json!({"action": "dispatch.tool", "payload": {"args": args}}).to_string();
+            let out = Redaction::for_reader(Some(&r), line).unwrap_or_else(|| panic!("{shape}: withheld"));
+            for secret in AFTER_ESCAPE_SECRETS {
+                assert!(!out.contains(secret), "{shape}: `{secret}` in {out}");
+            }
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{shape}: {e}: {out}"));
+            assert!(v["payload"]["args"].as_str().unwrap().contains(ADDRESS_HIDDEN), "{shape}: hidden, not dropped: {out}");
+        }
+    }
+
+    /// A panel line holding Debug output: the facts after its escapes are
+    /// hidden and the escapes themselves are kept.
+    #[test]
+    fn a_panel_line_hides_a_fact_after_an_escape() {
+        let w = Withheld::from_values(Vec::<String>::new());
+        let text = format!("error: Some({:?})\n", multiline_text());
+        let out = redact_panel_stdout(&text, &rules(), &w);
+        for secret in AFTER_ESCAPE_SECRETS {
+            assert!(!out.contains(secret), "`{secret}` in {out}");
+        }
+        assert_eq!(out, format!("error: Some(\"x\\n~/client/b.txt\\n{ADDRESS_HIDDEN}\\t{ADDRESS_HIDDEN}\\n{ADDRESS_HIDDEN}\\nmore text after the facts\")\n"));
+    }
+
+    /// A percent-encoded fact is hidden; its encoding goes with it.
+    #[test]
+    fn a_percent_encoded_fact_is_hidden() {
+        let r = rules();
+        assert_eq!(redact_text("open file:///Users%2Fsomeone%2Fnotes.txt", &r), "open file://~%2Fnotes.txt");
+        assert_eq!(redact_text(&format!("peer%20{PEER_IP}%3A8765"), &r), format!("peer%20{ADDRESS_HIDDEN}%3A8765"));
+        assert_eq!(redact_text("100%25 done, 50%20off", &r), "100%25 done, 50%20off");
+    }
+
+    // ── second review: color codes, deep escaping, more escape spellings ──
+
+    /// No fact, nor a fragment of one, in `out`.
+    fn assert_no_fact(out: &str, what: &str) {
+        for frag in ["someone", "100.64", "64.7.7", "fd7a", "box.example", "10.0.0.1", "192.168.1.5"] {
+            assert!(!out.contains(frag), "{what}: `{frag}` in {out}");
+        }
+    }
+
+    /// `text` hides every fact as text, and as a string in an event a remote
+    /// reader gets, which stays JSON.
+    fn assert_hidden_everywhere(text: &str, what: &str) {
+        let r = Arc::new(rules());
+        assert_no_fact(&redact_text(text, &r), &format!("{what} (text)"));
+        let line = serde_json::json!({"payload": {"result": text}}).to_string();
+        let out = Redaction::for_reader(Some(&r), line).unwrap_or_else(|| panic!("{what}: withheld"));
+        assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok(), "{what}: JSON: {out}");
+        assert_no_fact(&out, &format!("{what} (event)"));
+    }
+
+    #[test]
+    fn a_fact_after_a_color_code_is_hidden() {
+        let color = "\x1b[35m\x1b[K/Users/someone/x.rs\x1b[m\x1b[K:12: at \x1b[1m100.64.7.7\x1b[0m and \x1b[?25lfd7a:115c:a1e0::53";
+        assert_hidden_everywhere(color, "raw ESC");
+        assert_hidden_everywhere(&format!("Some({color:?})"), "Rust Debug");
+        assert_hidden_everywhere("'\\x1b[0m/Users/someone/x \\x1b[1m100.64.7.7'", "Python repr");
+        assert_hidden_everywhere("\\033[0m/Users/someone/x \\e[1m100.64.7.7", "octal and \\e");
+        assert_hidden_everywhere("\x1b(B/Users/someone/x", "charset designation");
+    }
+
+    #[test]
+    fn a_fact_after_any_escape_spelling_is_hidden() {
+        for text in [
+            "\\0/Users/someone/x",
+            "\\u{2f}Users\\u{2f}someone\\u{2f}x",
+            "\\x2fUsers\\x2fsomeone",
+            "\\057Users\\057someone",
+            "\\u002fUsers\\u002fsomeone",
+            "a\\0100.64.7.7",
+        ] {
+            assert_hidden_everywhere(text, text);
+        }
+    }
+
+    /// Debug applied `depth` times to text holding the facts, inside a prefix.
+    fn debug_times(depth: usize) -> String {
+        let mut t = multiline_text().replace(HOME, "/Users/someone").replace(TAILNET_NAME, concat!("box.example", ".ts", ".net"));
+        for _ in 0..depth {
+            t = format!("{t:?}");
+        }
+        format!("arg: {t}")
+    }
+
+    #[test]
+    fn a_fact_under_many_levels_of_escaping_is_hidden() {
+        for depth in [1, 4, 5, 6, 8] {
+            assert_hidden_everywhere(&debug_times(depth), &format!("Debug x{depth}"));
+        }
+        let mut pct = "x /Users/someone/y at 100.64.7.7:22".to_string();
+        for level in 1..=6 {
+            pct = pct.replace('%', "%25").replace('/', "%2F").replace(' ', "%20").replace(':', "%3A");
+            assert_hidden_everywhere(&pct, &format!("percent x{level}"));
+        }
+    }
+
+    /// A `%` before an address: the raw text is matched too, as before
+    /// decoding was added, so decoding `%10` cannot hide `100.64.7.7`.
+    #[test]
+    fn a_percent_sign_before_an_address_does_not_hide_it_from_the_rules() {
+        for text in ["%100.64.7.7", "50%100.64.7.7:22", "at %10.0.0.1", "%192.168.1.5 up"] {
+            assert_hidden_everywhere(text, text);
+        }
+    }
+
+    /// Escaping does not change what is hidden: random mixes of escapes,
+    /// color codes, multibyte text and facts, escaped one to three times by
+    /// random encoders, never show a fact or a fragment of one, and the event
+    /// stays JSON.
+    #[test]
+    fn random_escape_mixes_never_show_a_fact() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let facts = ["/Users/someone/w", "100.64.7.7", "fd7a:115c:a1e0::53", concat!("box.example", ".ts", ".net"), "10.0.0.1:22"];
+        let seps = ["\n", "\t", " ", "\x1b[1m", "\x1b[0m\x1b[K", "é", "日本", "\"", "\\", "(", "\r\n", ": "];
+        for case in 0..400 {
+            let mut t = String::new();
+            for _ in 0..1 + next(5) {
+                t.push_str(seps[next(seps.len())]);
+                t.push_str(facts[next(facts.len())]);
+                t.push_str(seps[next(seps.len())]);
+            }
+            for _ in 0..1 + next(3) {
+                t = match next(4) {
+                    0 => serde_json::to_string(&t).unwrap(),
+                    1 => format!("{t:?}"),
+                    2 => t.replace('\\', "\\\\").replace('\x1b', "\\x1b").replace('\n', "\\n").replace('\t', "\\t"),
+                    _ => t.replace('%', "%25").replace('/', "%2F").replace(' ', "%20"),
+                };
+            }
+            assert_hidden_everywhere(&format!("case {case}: {t}"), &format!("case {case}"));
+        }
+    }
+
+    /// Two spans that overlap (matches from different layers) hide their union.
+    #[test]
+    fn overlapping_spans_hide_their_union() {
+        let span = |start, end| Span { start, end, with: ADDRESS_HIDDEN };
+        assert_eq!(apply_spans("abcdefghij", vec![span(3, 8), span(0, 5)]), format!("{ADDRESS_HIDDEN}ij"));
+        assert_eq!(apply_spans("abcdefghij", vec![span(0, 5), span(2, 4)]), format!("{ADDRESS_HIDDEN}fghij"));
+    }
+
+    // ── third review: cost on crafted input, more escape spellings ──
+
+    #[test]
+    fn a_fact_after_a_non_ascii_or_go_or_caret_escape_is_hidden() {
+        for text in [
+            "\\u2192/Users/someone/x",
+            "\\u2022100.64.7.7",
+            "\\u{2192}/Users/someone/x",
+            "%E2%86%92/Users/someone/x",
+            "^[[1m100.64.7.7^[[0m",
+            "^[[35m/Users/someone/x",
+            "\\v/Users/someone/x",
+            "\\a100.64.7.7",
+        ] {
+            assert_hidden_everywhere(text, text);
+        }
+    }
+
+    /// The prefix that keeps every decoded layer as long as the text: a
+    /// percent-encoding sixteen levels deep, then an octal escape.
+    fn pinning_prefix() -> String {
+        format!("%{}2F \\012 ", "25".repeat(16))
+    }
+
+    /// Crafted 64 KiB texts (the largest tool result a record carries) redact
+    /// quickly, as text and as an event: every rule is linear, and decoding is
+    /// bounded by the work it does, not only by its depth. Alone, in a debug
+    /// build, each case takes well under 0.2 s; a quadratic rule takes many
+    /// seconds. The bound is generous because the suite runs on a loaded host.
+    #[test]
+    fn crafted_text_of_a_tool_results_size_redacts_quickly() {
+        let fill = |unit: &str| unit.repeat(65_536 / unit.len());
+        let half = |unit: &str| unit.repeat(32_768 / unit.len());
+        let cases = [
+            ("tailnet labels", format!("a{}", fill(".ts.net."))),
+            ("tailnet labels, pinned", format!("{}a{}", pinning_prefix(), fill(".ts.net."))),
+            ("homes and dots", format!("{}{}", half("/users/"), ".".repeat(32_768))),
+            ("homes and dots, pinned", format!("{}{}{}", pinning_prefix(), half("/users/"), ".".repeat(32_768))),
+            ("an IPv6-shaped run, pinned", format!("{}{}", pinning_prefix(), fill("1:"))),
+            ("percent, deep", format!("%{}", fill("25"))),
+            ("backslashes", fill("\\")),
+        ];
+        let r = Arc::new(rules());
+        for (what, text) in cases {
+            let t = std::time::Instant::now();
+            let _ = redact_text(&text, &r);
+            let line = serde_json::json!({"payload": {"result": text}}).to_string();
+            let _ = Redaction::for_reader(Some(&r), line);
+            let took = t.elapsed();
+            assert!(took < std::time::Duration::from_secs(5), "{what}: {took:?}");
+        }
+    }
+
+    /// Redaction runs on the blocking pool: while a slow redaction runs, the
+    /// async worker (here the only one) keeps serving other tasks.
+    #[tokio::test(flavor = "current_thread")]
+    async fn redaction_runs_off_the_async_workers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ticked = Arc::new(AtomicBool::new(false));
+        let t2 = Arc::clone(&ticked);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            t2.store(true, Ordering::SeqCst);
+        });
+        let seen = off_worker(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            ticked.load(Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(seen, Some(true), "another task ran while the redaction did");
+    }
+
+    /// Decoding is bounded by the bytes it produces, not only by its depth: a
+    /// text crafted so every layer is as long as itself gets few layers.
+    #[test]
+    fn decoding_a_crafted_text_stays_within_its_byte_budget() {
+        let text = format!("{}a{}", pinning_prefix(), ".ts.net.".repeat(8192));
+        for octal in [true, false] {
+            let decoded: usize = unescape_layers(&text, octal).iter().map(|l| l.text.len()).sum();
+            assert!(decoded <= UNESCAPE_BUDGET_FACTOR * text.len() + UNESCAPE_BUDGET_FLOOR, "{decoded}");
+        }
+        let short = debug_times(8);
+        assert!(unescape_layers(&short, true).len() >= 8, "a short text gets every level");
+    }
+
+    /// `cat -A` and `cat -v` write control characters in caret notation:
+    /// a tab is `^I`, a carriage return `^M`.
+    #[test]
+    fn a_fact_after_caret_notation_is_hidden() {
+        for text in [
+            "^I/Users/someone/bin/tool --flag$",
+            "name^I/Users/someone/x$\nhost^Ifd7a:115c:a1e0::53$",
+            "x ^I100.64.7.7",
+            "line^M/Users/someone/x",
+        ] {
+            assert_hidden_everywhere(text, text);
+        }
     }
 }
