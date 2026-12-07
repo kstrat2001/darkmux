@@ -110,12 +110,14 @@ The kit is applied by `git apply` inside `mods.gate`, so its shape is load-beari
   mount path, never an absolute path.
 - **Context lines copied exactly** as they appear in the file you read, including
   indentation. One hunk per changed region; correct `@@` counts.
-- **Each `@@ -N,a +M,b` names real lines.** `-N` is the line, in the file as
-  you read it, where the hunk's first old line (context or removed) sits. `+M`
-  is `N` plus the lines every EARLIER hunk added minus the lines it removed
-  (the first hunk's `+M` equals its `-N`). A gate-passed kit becomes a
-  one-click GitHub suggestion anchored at `-N`, so the gate refuses a hunk
-  whose old lines are not at `-N` (#3758).
+- **Each `@@ -N` names the line the hunk's first old line (context or removed)
+  is on, in the file as you read it.** That is the line a gate-passed kit's
+  one-click GitHub suggestion is anchored at. The gate applies the kit as it
+  re-serializes it: counts are taken from the body, and `+M` must be `-N` plus
+  the lines every earlier hunk of the same file added minus the lines it
+  removed (the first hunk's `+M` equals its `-N`). A hunk whose old lines are
+  not at `-N`, or whose `+M` disagrees, is refused, with the line to use (#3758).
+  Your job is a correct `-N` and an exact body.
 - **Plain text, not inside a code fence.** The kit is stored byte for byte.
 - **Ends with a newline.**
 - **Smallest change that resolves the finding.** Touch nothing the finding does
@@ -124,17 +126,16 @@ The kit is applied by `git apply` inside `mods.gate`, so its shape is load-beari
 Verify before recording. This catches a kit that does not apply:
 
 ```bash
-git -C "$CHECKOUT" apply --check --recount /tmp/kit.diff && echo applies
+git -C "$CHECKOUT" apply --check /tmp/kit.diff && echo applies
 ```
 
 It does **not** catch a wrong `-N`: git places a hunk by its context,
-starting from `+M`, so a wrong `-N` applies cleanly. So also check each hunk's `-N`
-by eye against the file: `sed -n 'N,+3p' "$CHECKOUT/<path>"` must print the
-hunk's first old lines. If they start elsewhere, set `-N` to that line and
-recompute `+M` as above; never copy a number from git's "offset" message into
-the header. The gate compares every hunk's old lines with the file at `-N`
-and refuses a kit where they differ, naming the hunk, its header line and
-where those lines really start.
+starting from `+M`. So also check each hunk's `-N` against the file:
+`sed -n 'N,+3p' "$CHECKOUT/<path>"` must print the hunk's first old lines. If
+they start elsewhere, set `-N` to that line and recompute `+M` as above; never
+copy a number from git's "offset" message into the header. Everything outside
+the hunks (prose, a fence) is dropped by the gate, and a hunk ends at the first
+line that is not hunk content, so keep each hunk's body contiguous.
 
 ## Step 5 — Record it
 

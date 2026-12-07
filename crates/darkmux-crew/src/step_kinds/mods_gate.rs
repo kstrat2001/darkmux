@@ -70,15 +70,17 @@
 //! recorded (`builtins::resolve_shell_cwd`): that error means this gate
 //! never runs, which is the loud signal, not a silent one.
 //!
-//! **(#3758) A kit must apply where its hunk headers say.** `git apply`
-//! places a hunk wherever its context matches, from its `+N`, while
-//! delivery anchors a gate-passed hunk's one-click suggestion at its `-N`.
-//! So after `git apply --check`, each hunk's old lines (read by the parser
-//! delivery uses) are compared with the checkout's file at `-N`, and a kit
-//! whose old lines are elsewhere is refused (`passed: false`, `applied:
-//! false`), its reason naming the hunk, the header's line and where those
-//! lines really start ([`misplaced_hunk`]). Delivery checks again against
-//! the PR head before it posts.
+//! **(#3758) What is gated is what is suggested.** The kit is read with the
+//! one parser delivery renders from (`crate::diff::parse_diff`). Each hunk's
+//! old lines must be the checkout's lines at its `-N` (where delivery
+//! anchors the suggestion), and its `+M` must be where `-N` and the earlier
+//! hunks put it (git places a hunk by `+M`). The gate then applies those
+//! parsed hunks re-serialized with their counts from the body
+//! ([`canonical_patch`]), so the tree the test command runs in carries
+//! exactly the change delivery suggests. A kit failing either start check is
+//! refused (`passed: false`, `applied: false`), its reason naming the hunk
+//! and the line to use ([`misplaced_hunk`]). Delivery checks `-N` again
+//! against the PR head before it posts.
 //!
 //! A kit that DOES apply and whose `test_command` DOES run is the only
 //! path that ever produces a real `GateOutcome` — `passed: true` (the
@@ -430,8 +432,8 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
     let ceiling = scratch.to_string_lossy().to_string();
 
     // `git apply --check` first — a dry run that never touches the
-    // checkout, so a kit that fails to apply, or (#3758) applies only away
-    // from the line its header names, is refused before anything is mutated.
+    // checkout, so a kit that fails to apply, or (#3758) whose hunks do not
+    // sit where their headers say, is refused before anything is mutated.
     if let Some(refused) = check_kit(scratch_checkout, patch_path, &ceiling)? {
         return Ok(KitApplied::No(refused));
     }
@@ -445,7 +447,7 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
     let before = tree_fingerprint(scratch_checkout)
         .map_err(|_| "could not fingerprint the scratch checkout before applying".to_string())?;
     let apply = darkmux_types::host_git::HostGit::trusted(scratch_checkout)
-        .command(&["apply", "--recount", &patch_path.to_string_lossy()])
+        .command(&["apply", &patch_path.to_string_lossy()])
         .env("GIT_CEILING_DIRECTORIES", &ceiling)
         .output();
     if !apply.is_ok_and(|out| out.status.success()) {
@@ -471,20 +473,30 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
 /// A kit git refuses outright.
 const KIT_DID_NOT_APPLY: &str = "kit did not apply";
 
-/// `git apply --check` of `patch_path` in `scratch_checkout`, then (#3758)
-/// where each hunk lands: `Ok(None)` when the kit applies and every hunk's
-/// old lines sit at its header's `-N`, `Ok(Some(why))` when it is refused,
-/// `Err` when git could not run or the kit could not be read back (an infra
-/// skip).
+/// (#3758) The kit at `patch_path`: each hunk's old lines checked at its
+/// `-N` ([`misplaced_hunk`]), then rewritten there as its canonical patch
+/// ([`canonical_patch`]), then `git apply --check`ed in `scratch_checkout`:
+/// `Ok(None)` when all hold, `Ok(Some(why))` when the kit is refused, `Err`
+/// when git could not run or the patch file could not be read or written (an
+/// infra skip).
 fn check_kit(scratch_checkout: &Path, patch_path: &Path, ceiling: &str) -> Result<Option<String>, String> {
+    let kit = std::fs::read_to_string(patch_path).map_err(|e| format!("could not read the kit back: {e}"))?;
+    // `-N` first: it is what delivery anchors on and what every later
+    // start is derived from, so its refusal is the one that names the fix.
+    if let Some(refused) = misplaced_hunk(scratch_checkout, &kit) {
+        return Ok(Some(refused));
+    }
+    let canonical = match canonical_patch(scratch_checkout, &kit) {
+        Ok(canonical) => canonical,
+        Err(refused) => return Ok(Some(refused)),
+    };
+    std::fs::write(patch_path, &canonical).map_err(|e| format!("could not write the canonical patch: {e}"))?;
+    // No `--recount` (it used to forgive a model's miscounted headers): the
+    // canonical patch's counts ARE its body's, and with `--recount` a line
+    // after the body (a closing fence) made git fall back to the header's
+    // counts and apply less than delivery would suggest.
     let out = darkmux_types::host_git::HostGit::trusted(scratch_checkout)
-        // `--recount` (both calls): a model-written hunk header's line counts
-        // are wrong often enough (`@@ -1,7 +1,5 @@` over an 8/9-line body —
-        // 1 of 3 failed kits in the third live run) that git's "corrupt
-        // patch" was sinking correct bodies. Recounting trusts the body,
-        // which is the part the model actually looked at; wrong CONTEXT still
-        // fails as "patch does not apply", honestly.
-        .command(&["apply", "--check", "--recount", &patch_path.to_string_lossy()])
+        .command(&["apply", "--check", &patch_path.to_string_lossy()])
         .env("GIT_CEILING_DIRECTORIES", ceiling)
         .output()
         .map_err(|e| format!("could not run `git apply --check`: {e}"))?;
@@ -494,8 +506,85 @@ fn check_kit(scratch_checkout: &Path, patch_path: &Path, ceiling: &str) -> Resul
         // `passed: false`, `applied: false`, never a skip.
         return Ok(Some(KIT_DID_NOT_APPLY.to_string()));
     }
-    let kit = std::fs::read_to_string(patch_path).map_err(|e| format!("could not read the kit back: {e}"))?;
-    Ok(misplaced_hunk(scratch_checkout, &kit))
+    Ok(None)
+}
+
+/// (#3758) The kit as the gate applies it: every hunk the shared parser
+/// (`crate::diff::parse_diff`, the one delivery renders from) reads, written
+/// back out with its counts taken from its body, so the change git applies
+/// and the test command runs against is exactly the change delivery
+/// suggests. A model's miscounted header is forgiven here, as `--recount`
+/// forgave it, and prose or a fence around the diff is dropped.
+///
+/// The starts are never rewritten. git places a hunk by its `+M`, delivery
+/// anchors the suggestion at its `-N`, so a `+M` other than where `-N` and
+/// the earlier hunks of the same file put it is refused (`Err`, naming both
+/// lines), as is a hunk starting before the previous one ends, or a kit with
+/// no hunk the parser reads. The reason carries numbers only: it is rendered
+/// into the review body.
+fn canonical_patch(checkout: &Path, kit: &str) -> Result<String, String> {
+    let files = crate::diff::parse_diff(kit);
+    if files.is_empty() {
+        return Err("no hunk of the kit reads as a unified diff, so the gate has nothing to apply".to_string());
+    }
+    let mut out = String::new();
+    let mut nth = 0usize;
+    for (path, hunks) in &files {
+        let old_side = if hunks.iter().all(|h| h.old_block.is_empty()) && read_in_checkout(checkout, path).is_none() {
+            "/dev/null".to_string()
+        } else {
+            format!("a/{path}")
+        };
+        out.push_str(&format!("--- {old_side}\n+++ b/{path}\n"));
+        let mut growth: i64 = 0;
+        let mut next_free: u32 = 0;
+        for h in hunks {
+            nth += 1;
+            out.push_str(&canonical_hunk(h, nth, growth, next_free)?);
+            growth += h.new_block.len() as i64 - h.old_block.len() as i64;
+            next_free = h.old_start.saturating_add((h.old_block.len() as u32).max(1));
+        }
+    }
+    Ok(out)
+}
+
+/// The `nth` hunk of the kit, its file's earlier hunks having grown it by
+/// `growth` lines and ended before old line `next_free`.
+fn canonical_hunk(h: &crate::diff::Hunk, nth: usize, growth: i64, next_free: u32) -> Result<String, String> {
+    let (old_len, new_len) = (h.old_block.len() as i64, h.new_block.len() as i64);
+    if h.old_start < next_free {
+        return Err(format!(
+            "hunk {nth} of the kit starts at old line {}, before the hunk above it ends; the gate applies a file's hunks \
+             in order, so it did not apply it",
+            h.old_start
+        ));
+    }
+    let new_start = canonical_new_start(h.old_start as i64, old_len, new_len) + growth;
+    if new_start != h.new_start as i64 {
+        return Err(format!(
+            "hunk {nth} of the kit puts its new lines at line {} in its @@ header, but its old lines at line {} put them at \
+             line {new_start}; git places a hunk by its new line, so the change tested would not be the one suggested, \
+             and the gate did not apply it (set the header's +M to {new_start})",
+            h.new_start, h.old_start
+        ));
+    }
+    let mut text = format!("@@ -{},{old_len} +{new_start},{new_len} @@\n", h.old_start);
+    h.body.iter().for_each(|line| {
+        text.push_str(line);
+        text.push('\n');
+    });
+    Ok(text)
+}
+
+/// Where a hunk's new lines start in a file no earlier hunk changed: at its
+/// old start, or (unified-diff convention for an empty side) one past it
+/// for a pure insertion and one before it for a pure deletion.
+fn canonical_new_start(old_start: i64, old_len: i64, new_len: i64) -> i64 {
+    match (old_len, new_len) {
+        (0, _) => old_start + 1,
+        (_, 0) => old_start - 1,
+        _ => old_start,
+    }
 }
 
 /// (#3758) Why the kit is refused when a hunk's old lines are not at its
@@ -544,8 +633,9 @@ fn hunk_refusal(checkout: &Path, nth: usize, path: &str, h: &crate::diff::Hunk) 
 /// lines start at `found` (one line, none, or several).
 fn not_at_header(nth: usize, named: u32, found: &[u32]) -> String {
     let where_ = match found {
+        // Lines that are nowhere in the file: the kit does not apply at all.
+        [] => return KIT_DID_NOT_APPLY.to_string(),
         [at] => format!("start at line {at}"),
-        [] => "are nowhere in the file as written".to_string(),
         many => format!("match at {} places in the file, none at line {named}", many.len()),
     };
     format!(
@@ -1557,6 +1647,11 @@ mod tests {
 
     /// [`gate_kit`] against an `answer.txt` holding `content`.
     fn gate_kit_on(key: &str, kit: &str, content: &str) -> GateOutcome {
+        gate_kit_with(key, kit, content, "grep -q right answer.txt").0
+    }
+
+    /// [`gate_kit_on`] with its own `test_command`, returning the record too.
+    fn gate_kit_with(key: &str, kit: &str, content: &str, command: &str) -> (GateOutcome, ModRecord) {
         let mods_dir = TempDir::new().unwrap();
         let _guard = ModsDirGuard::set(mods_dir.path());
         let (_fixture, tree_root) = fixture_tree(content);
@@ -1565,7 +1660,7 @@ mod tests {
             .run(
                 &step(json!({
                     "for_key": "sess-a/1",
-                    "gate_on_host": true, "test_command": "grep -q right answer.txt",
+                    "gate_on_host": true, "test_command": command,
                     "workdir": tree_root.to_string_lossy(),
                 })),
                 &task(),
@@ -1574,8 +1669,104 @@ mod tests {
             )
             .unwrap();
         let rec = mods::load_at(mods_dir.path(), key).unwrap().unwrap();
-        rec.gate.clone().unwrap_or_else(|| panic!("expected a real gate outcome: {rec:?}"))
+        let gate = rec.gate.clone().unwrap_or_else(|| panic!("expected a real gate outcome: {rec:?}"));
+        (gate, rec)
     }
+
+    /// (#3758) Gate `kit` against `answer.txt` = `base`, keeping the text the
+    /// gate tested, then render the gated record as delivery does, against a
+    /// PR that adds `base`. Returns the gate, the tested text (`None` when
+    /// the test command never ran) and the inline comments.
+    fn gate_then_deliver(key: &str, kit: &str, base: &str) -> (GateOutcome, Option<String>, Vec<crate::step_kinds::deliver_github_review::GithubReviewComment>) {
+        use crate::step_kinds::deliver_github_review::{render_github_review, DeliverScope, GatedMod};
+        let out = TempDir::new().unwrap();
+        let tested = out.path().join("tested.txt");
+        let (gate, rec) = gate_kit_with(key, kit, base, &format!("cp answer.txt '{}'", tested.display()));
+        let mut pr = format!("--- /dev/null\n+++ b/answer.txt\n@@ -0,0 +1,{} @@\n", base.lines().count());
+        base.lines().for_each(|l| pr.push_str(&format!("+{l}\n")));
+        let finding = crate::findings::FindingRecord {
+            key: "sess-a/1".to_string(),
+            execution: "sess-a".to_string(),
+            seq: 1,
+            ts: "2026-09-04T00:00:00Z".to_string(),
+            tool_name: "create_finding".to_string(),
+            proposer: crate::findings::Proposer { handle: "reviewer".to_string(), model: "test".to_string(), machine_id: None },
+            mission_id: None,
+            phase_id: None,
+            step_id: None,
+            context: Some(crate::ctx(json!({}))),
+            emitted: json!({ "file": "answer.txt", "line": 2, "pattern": "t", "evidence": "wrong", "why": "is wrong" }),
+            source: None,
+            schema_version: crate::findings::FINDING_SCHEMA_VERSION.to_string(),
+            extras: Default::default(),
+        };
+        let gated = GatedMod { record: rec, gate_passed: Some(gate.passed) };
+        let scope = DeliverScope { rules_run: vec!["r1".into()], hunks_covered: 1, hunks_total: 1, ..Default::default() };
+        let outcome = render_github_review(&[finding], &[gated], &pr, &scope, None, &BTreeMap::new(), &BTreeMap::new());
+        let comments = outcome.review.map(|r| r.comments).unwrap_or_default();
+        (gate, std::fs::read_to_string(&tested).ok(), comments)
+    }
+
+    /// `base` with each one-click suggestion in `comments` committed, the way
+    /// GitHub's "Commit suggestion" would.
+    fn commit_suggestions(base: &str, comments: &[crate::step_kinds::deliver_github_review::GithubReviewComment]) -> String {
+        let mut lines: Vec<String> = base.lines().map(str::to_string).collect();
+        for c in comments.iter().rev() {
+            let block = c.body.split_once("```suggestion\n").unwrap().1;
+            let block = &block[..block.rfind("\n```").unwrap()];
+            let start = c.start_line.unwrap_or(c.line) as usize;
+            lines.splice(start - 1..c.line as usize, block.lines().map(str::to_string));
+        }
+        lines.iter().map(|l| format!("{l}\n")).collect()
+    }
+
+    /// (#3758 re-review, PROVEN) The same three lines at 1-3 and 7-9. git
+    /// places a hunk by its `+M`, so `@@ -7,3 +1,3 @@` was applied (and
+    /// tested) at 1-3 while delivery suggested 7-9. Refused: its `+M` is not
+    /// where its `-N` puts it.
+    #[test]
+    #[serial_test::serial]
+    fn a_kit_whose_new_start_points_at_a_duplicate_block_is_refused_and_never_suggested() {
+        let base = "x\nwrong\ny\na\nb\nc\nx\nwrong\ny\n";
+        let kit = "--- a/answer.txt\n+++ b/answer.txt\n@@ -7,3 +1,3 @@\n x\n-wrong\n+right\n y\n";
+        let (gate, _tested, comments) = gate_then_deliver("mod-dup", kit, base);
+        assert!(!gate.passed, "{gate:?}");
+        assert_eq!(gate.applied, Some(false), "{gate:?}");
+        let reason = gate.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("line 1") && reason.contains("line 7"), "{reason}");
+        assert!(comments.iter().all(|c| !c.body.contains("```suggestion")), "never suggested: {comments:?}");
+    }
+
+    /// The control: with both starts at 7 the change tested is lines 7-9,
+    /// and the suggestion committed onto the base IS the tested text.
+    #[test]
+    #[serial_test::serial]
+    fn a_kit_at_the_second_of_two_duplicate_blocks_is_tested_and_suggested_there() {
+        let base = "x\nwrong\ny\na\nb\nc\nx\nwrong\ny\n";
+        let kit = "--- a/answer.txt\n+++ b/answer.txt\n@@ -7,3 +7,3 @@\n x\n-wrong\n+right\n y\n";
+        let (gate, tested, comments) = gate_then_deliver("mod-dup-ok", kit, base);
+        assert!(gate.passed, "{gate:?}");
+        assert_eq!(tested.as_deref(), Some("x\nwrong\ny\na\nb\nc\nx\nright\ny\n"));
+        assert_eq!(comments.len(), 1, "{comments:?}");
+        assert_eq!(commit_suggestions(base, &comments), tested.unwrap());
+    }
+
+    /// (#3758 re-review, PROVEN) Under `--recount`, a fence after the hunk
+    /// made git fall back to the header's counts (3/3) and apply only
+    /// `wrong` -> `right`, while delivery read the body to the fence and
+    /// suggested `z` -> `EVIL` too. What is tested must be what is suggested.
+    #[test]
+    #[serial_test::serial]
+    fn a_fenced_kit_s_whole_body_is_what_is_tested_and_what_is_suggested() {
+        let base = "a\nb\nc\nx\nwrong\ny\nz\nw\n";
+        let kit = "```diff\n--- a/answer.txt\n+++ b/answer.txt\n@@ -4,3 +4,3 @@\n x\n-wrong\n+right\n y\n-z\n+EVIL\n w\n```\n";
+        let (gate, tested, comments) = gate_then_deliver("mod-evil", kit, base);
+        assert!(gate.passed, "{gate:?}");
+        let tested = tested.expect("the test command ran");
+        assert_eq!(comments.len(), 1, "{comments:?}");
+        assert_eq!(commit_suggestions(base, &comments), tested, "the suggestion is exactly the change the gate tested");
+    }
+
 
     /// The coder explains the change in prose and puts the diff in a
     /// ```diff fence — the shape 3 of 3 pass-3 kits had. The kit is stored
@@ -1607,7 +1798,7 @@ mod tests {
     }
 
     /// Models miscount hunk headers (`@@ -1,7 +1,5 @@` over an 8/9-line body);
-    /// git calls that "corrupt patch". The body is right and `--recount`
+    /// git calls that "corrupt patch". The body is right and the canonical patch
     /// applies it; a kit whose CONTEXT is wrong still fails honestly.
     #[test]
     #[serial_test::serial]
@@ -1658,7 +1849,7 @@ mod tests {
     #[test]
     fn a_misplaced_hunk_s_reason_names_its_lines_and_unsafe_paths_are_refused() {
         assert!(not_at_header(2, 12, &[10]).starts_with("hunk 2 of the kit names old line 12 in its @@ header, but its context and removed lines start at line 10:"));
-        assert!(not_at_header(1, 3, &[]).contains("are nowhere in the file as written"));
+        assert_eq!(not_at_header(1, 3, &[]), KIT_DID_NOT_APPLY);
         assert!(not_at_header(1, 3, &[5, 9]).contains("match at 2 places in the file, none at line 3"));
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("answer.txt"), OFFSET_FIXTURE).unwrap();
@@ -1687,15 +1878,18 @@ mod tests {
         assert!(reason.contains("line 2") && reason.contains("line 4"), "{reason}");
     }
 
-    /// (#3758 review, PROVEN false refusal) The `-N` delivery anchors on is
-    /// right; a wrong `+N` alone is no reason to refuse.
+    /// (#3758 re-review) git places a hunk by its `+M`, so a `+M` that is not
+    /// where the hunk's `-N` puts it is refused, naming both: the change
+    /// tested could otherwise land somewhere other than the suggestion.
     #[test]
     #[serial_test::serial]
-    fn a_kit_whose_old_start_is_right_but_new_start_is_wrong_still_passes() {
+    fn a_kit_whose_new_start_disagrees_with_its_old_start_is_refused() {
         let kit = "--- a/answer.txt\n+++ b/answer.txt\n@@ -4,3 +2,3 @@\n x\n-wrong\n+right\n y\n";
         let gate = gate_kit_on("mod-new-wrong", kit, OFFSET_FIXTURE);
-        assert_eq!(gate.applied, Some(true), "{gate:?}");
-        assert!(gate.passed, "{gate:?}");
+        assert!(!gate.passed, "{gate:?}");
+        assert_eq!(gate.applied, Some(false), "{gate:?}");
+        let reason = gate.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("line 2") && reason.contains("line 4"), "{reason}");
     }
 
     /// Fifteen lines; hunk 1 below grows lines 1-3 by two, hunk 2 changes
@@ -1747,6 +1941,37 @@ mod tests {
     fn a_kit_adding_a_new_file_is_not_refused() {
         let kit = "--- /dev/null\n+++ b/fresh.txt\n@@ -0,0 +1,1 @@\n+new\n";
         let gate = gate_kit_on("mod-new-file", kit, "right\n");
+        assert_eq!(gate.applied, Some(true), "{gate:?}");
+        assert!(gate.passed, "{gate:?}");
+    }
+
+    /// (#3758) The canonical patch: counts from the body, a new file's old
+    /// side as `/dev/null`, and the refusals for a kit with no readable hunk
+    /// or a hunk that starts before the one above it ends.
+    #[test]
+    fn the_canonical_patch_takes_counts_from_the_body_and_refuses_disorder() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("answer.txt"), TWO_HUNK_FIXTURE).unwrap();
+        let kit = "prose\n--- a/answer.txt\n+++ b/answer.txt\n@@ -10,9 +10,1 @@\n p\n-wrong\n+right\n q\n```\n";
+        assert_eq!(
+            canonical_patch(dir.path(), kit).unwrap(),
+            "--- a/answer.txt\n+++ b/answer.txt\n@@ -10,3 +10,3 @@\n p\n-wrong\n+right\n q\n"
+        );
+        let fresh = "--- /dev/null\n+++ b/fresh.txt\n@@ -0,0 +1,1 @@\n+new\n";
+        assert_eq!(canonical_patch(dir.path(), fresh).unwrap(), fresh);
+        assert!(canonical_patch(dir.path(), "no diff here").unwrap_err().contains("no hunk of the kit"));
+        let disorder = "--- a/answer.txt\n+++ b/answer.txt\n@@ -10,3 +10,3 @@\n p\n-wrong\n+right\n q\n@@ -11,1 +11,1 @@\n-wrong\n+right\n";
+        assert!(canonical_patch(dir.path(), disorder).unwrap_err().starts_with("hunk 2 of the kit starts at old line 11, before"));
+        assert_eq!((canonical_new_start(5, 0, 2), canonical_new_start(5, 1, 0), canonical_new_start(5, 3, 3)), (6, 4, 5));
+    }
+
+    /// (#3758) A pure deletion with no context (git takes one only at the
+    /// end of a file): its `+M` is the line before.
+    #[test]
+    #[serial_test::serial]
+    fn a_pure_deletion_kit_at_the_end_of_a_file_applies() {
+        let kit = "--- a/answer.txt\n+++ b/answer.txt\n@@ -6,1 +5,0 @@\n-y\n";
+        let (gate, _) = gate_kit_with("mod-delete", kit, OFFSET_FIXTURE, "! grep -qx y answer.txt");
         assert_eq!(gate.applied, Some(true), "{gate:?}");
         assert!(gate.passed, "{gate:?}");
     }

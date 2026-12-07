@@ -71,6 +71,11 @@ pub struct Hunk {
     pub added: Vec<String>,
     /// Just the removed lines (`-` prefix), in order.
     pub removed: Vec<String>,
+    /// (#3758) Every body line in order, each with its `+`/`-`/` ` marker
+    /// (a bare empty context line as ` `): the hunk as parsed, which is
+    /// what `mods.gate` re-serializes and applies, so the change it tests
+    /// is the one delivery suggests.
+    pub body: Vec<String>,
 }
 
 /// Split a unified multi-file diff into per-file hunks. Returns
@@ -239,6 +244,16 @@ pub fn parse_diff(diff_text: &str) -> Vec<(String, Vec<Hunk>)> {
 /// Add hunk-body line `ln` to `h` (`new_ln` is the new-side cursor), or
 /// `false` when `ln` is not hunk content.
 fn push_hunk_line(h: &mut Hunk, ln: &str, new_ln: &mut u32) -> bool {
+    let content = push_hunk_content(h, ln, new_ln);
+    if content {
+        // A bare blank line is an empty context line (B2 below).
+        h.body.push(if ln.is_empty() || ln == "\r" { " ".to_string() } else { ln.to_string() });
+    }
+    content
+}
+
+/// [`push_hunk_line`]'s content blocks.
+fn push_hunk_content(h: &mut Hunk, ln: &str, new_ln: &mut u32) -> bool {
     if let Some(content) = ln.strip_prefix('+') {
         h.added.push(content.to_string());
         h.new_block.push(content.to_string());
@@ -500,6 +515,14 @@ mod tests {
         let files = parse_diff(diff);
         assert_eq!(files[0].1[0].old_block, vec!["keep", "old"]);
         assert_eq!(files[0].1[0].new_block, vec!["keep", "new"]);
+        assert_eq!(files[0].1[0].body, vec![" keep", "-old", "+new"], "the body in order, markers kept");
+    }
+
+    /// (#3758) A bare blank body line is recorded as an empty context line.
+    #[test]
+    fn a_bare_blank_body_line_is_recorded_as_empty_context() {
+        let files = parse_diff("--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n\n-a\n+b\n");
+        assert_eq!(files[0].1[0].body, vec![" ", "-a", "+b"]);
     }
 
     /// (#3758) A line that is not hunk content (a closing ``` fence, prose)
