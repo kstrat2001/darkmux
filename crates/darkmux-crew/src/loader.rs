@@ -586,8 +586,15 @@ fn read_missions(warnings: &mut Vec<String>) -> Result<Vec<Mission>> {
             // Empty subdir or partial state — skip silently.
             continue;
         }
-        let text = fs::read_to_string(&mission_file)
-            .with_context(|| format!("reading {}", mission_file.display()))?;
+        // An unreadable or non-UTF-8 file is skipped like malformed JSON
+        // (#3799): one bad mission never fails every verb that loads missions.
+        let text = match fs::read_to_string(&mission_file) {
+            Ok(text) => text,
+            Err(e) => {
+                warnings.push(format!("warning: failed to read mission: reading {}: {e}", mission_file.display()));
+                continue;
+            }
+        };
         match parse_state::<Mission>(StateKind::Mission, &mission_file, &text) {
             Ok(m) => { map.insert(m.id.clone(), m); }
             Err(e) => warnings.push(format!("warning: failed to read mission: {e:#}")),
@@ -649,8 +656,14 @@ fn read_mission_phases(
         if !phase_path.is_file() || phase_path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let text = fs::read_to_string(&phase_path)
-            .with_context(|| format!("reading {}", phase_path.display()))?;
+        // Skipped like malformed JSON (#3799), never failing the whole load.
+        let text = match fs::read_to_string(&phase_path) {
+            Ok(text) => text,
+            Err(e) => {
+                warnings.push(format!("warning: failed to read phase: reading {}: {e}", phase_path.display()));
+                continue;
+            }
+        };
         match parse_state::<Phase>(StateKind::Phase, &phase_path, &text) {
             Ok(s) => { map.insert((s.mission_id.clone(), s.id.clone()), s); }
             Err(e) => warnings.push(format!("warning: failed to read phase: {e:#}")),

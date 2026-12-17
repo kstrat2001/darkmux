@@ -191,6 +191,43 @@
         assert_eq!(phases[0].id, "s-real");
     }
 
+    /// #3799: a mission.json that is not UTF-8 is skipped with a warning
+    /// naming the path, like malformed JSON, never failing the whole load.
+    #[test]
+    #[serial]
+    fn read_missions_skips_a_non_utf8_mission_file_with_a_warning() {
+        let guard = TestCrewRoot::new();
+        let root = guard.path();
+        seed_mission(root, "good");
+        let bad = root.join("missions").join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("mission.json"), [0xff, 0xfe, 0x00, 0x7b]).unwrap();
+
+        let mut warnings = Vec::new();
+        let missions = read_missions(&mut warnings).expect("one unreadable mission must not fail the load");
+        assert_eq!(missions.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["good"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("mission.json"), "warning names the file: {}", warnings[0]);
+    }
+
+    /// #3799: the same for a phase file.
+    #[test]
+    #[serial]
+    fn read_phases_skips_a_non_utf8_phase_file_with_a_warning() {
+        let guard = TestCrewRoot::new();
+        let root = guard.path();
+        seed_mission(root, "m1");
+        seed_phase(root, "m1", "ok");
+        let phases_dir = root.join("missions").join("m1").join("phases");
+        std::fs::write(phases_dir.join("bad.json"), [0xff, 0xfe, 0x00, 0x7b]).unwrap();
+
+        let mut warnings = Vec::new();
+        let phases = read_phases(&mut warnings).expect("one unreadable phase must not fail the load");
+        assert_eq!(phases.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["ok"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("bad.json"), "warning names the file: {}", warnings[0]);
+    }
+
     // ─── 4.0: no pre-Beat-33 `<root>/crew/` dual read ────────────────────
     //
     // User-state subdirs resolve to `<root>/<subdir>/` only. A leftover
