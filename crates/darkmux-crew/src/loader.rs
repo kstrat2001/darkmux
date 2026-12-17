@@ -586,15 +586,7 @@ fn read_missions(warnings: &mut Vec<String>) -> Result<Vec<Mission>> {
             // Empty subdir or partial state — skip silently.
             continue;
         }
-        // An unreadable or non-UTF-8 file is skipped like malformed JSON
-        // (#3799): one bad mission never fails every verb that loads missions.
-        let text = match fs::read_to_string(&mission_file) {
-            Ok(text) => text,
-            Err(e) => {
-                warnings.push(format!("warning: failed to read mission: reading {}: {e}", mission_file.display()));
-                continue;
-            }
-        };
+        let Some(text) = read_state_text(&mission_file, "mission", warnings) else { continue };
         match parse_state::<Mission>(StateKind::Mission, &mission_file, &text) {
             Ok(m) => { map.insert(m.id.clone(), m); }
             Err(e) => warnings.push(format!("warning: failed to read mission: {e:#}")),
@@ -612,6 +604,19 @@ fn read_missions(warnings: &mut Vec<String>) -> Result<Vec<Mission>> {
     let mut out: Vec<Mission> = map.into_values().collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
+}
+
+/// Read a mission or phase file's text. A file that cannot be read or is not
+/// UTF-8 is a line in `warnings` and `None`, skipped like malformed JSON
+/// (#3799), so one bad file never fails every verb that loads missions.
+fn read_state_text(path: &std::path::Path, what: &str, warnings: &mut Vec<String>) -> Option<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) => {
+            warnings.push(format!("warning: failed to read {what}: reading {}: {e}", path.display()));
+            None
+        }
+    }
 }
 
 /// Say each of `warnings` on stderr unless this process already said it: the
@@ -656,14 +661,7 @@ fn read_mission_phases(
         if !phase_path.is_file() || phase_path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        // Skipped like malformed JSON (#3799), never failing the whole load.
-        let text = match fs::read_to_string(&phase_path) {
-            Ok(text) => text,
-            Err(e) => {
-                warnings.push(format!("warning: failed to read phase: reading {}: {e}", phase_path.display()));
-                continue;
-            }
-        };
+        let Some(text) = read_state_text(&phase_path, "phase", warnings) else { continue };
         match parse_state::<Phase>(StateKind::Phase, &phase_path, &text) {
             Ok(s) => { map.insert((s.mission_id.clone(), s.id.clone()), s); }
             Err(e) => warnings.push(format!("warning: failed to read phase: {e:#}")),
