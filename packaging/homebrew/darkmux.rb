@@ -5,7 +5,7 @@
 #
 # Operator-facing install path:
 #   brew tap kstrat2001/tap
-#   brew install darkmux                # stable release (v5.13.0)
+#   brew install darkmux                # stable release (v5.13.1)
 #   brew install --HEAD darkmux         # build from main instead
 #
 # For local development / smoke testing:
@@ -17,7 +17,7 @@
 class Darkmux < Formula
   desc "Mission orchestrator and lab for local AI, running your models or a cloud endpoint"
   homepage "https://darkmux.com"
-  # Stable release: v5.13.0, the plain-git-for-paired-apps release.
+  # Stable release: v5.13.1, a fix release on 5.13.
   # See CHANGELOG.md.
   #
   # The tarball has no `.git`, so the full commit the lab needs for
@@ -30,8 +30,8 @@ class Darkmux < Formula
   # hash. A stale commit here means the lab submits an empty/mismatched
   # `darkmuxCommit` for the release that actually shipped. After bumping,
   # update the `sha256` on the url line too.
-  url "https://github.com/kstrat2001/darkmux/archive/refs/tags/v5.13.0.tar.gz"
-  sha256 "a80c59d86fddc1e2d789867b7cbad7be5ea598549b8cfee012eae53d26a04661"
+  url "https://github.com/kstrat2001/darkmux/archive/refs/tags/v5.13.1.tar.gz"
+  sha256 "f149ace3a682944d9ab20a2fa0cab0ca92607ad2e04ca2d3aa8346ff5058f57c"
   license "MIT"
   head "https://github.com/kstrat2001/darkmux.git", branch: "main"
 
@@ -53,7 +53,7 @@ class Darkmux < Formula
     # the run's `darkmuxCommit` carries the commit the lab actually ran against
     # instead of being empty (the tarball has no `.git` for build.rs to read).
     ENV["DARKMUX_RELEASE"] = "1" unless build.head?
-    ENV["DARKMUX_COMMIT"] = "62e94eda53917792145cfe8000b8ffdd5dac15ab" unless build.head?
+    ENV["DARKMUX_COMMIT"] = "e4cb343ed3d00c80f8ff2270d87b59eefbb4d002" unless build.head?
 
     # Workspace-aware install. The root [[bin]] target in Cargo.toml is the
     # only thing that needs to land in bin/. The std_cargo_args helper sets
