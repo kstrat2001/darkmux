@@ -5191,17 +5191,29 @@ fn parse_tailnet_viewer_url(json: &str, bind: &str, port: u16) -> Option<String>
             })
             .unwrap_or(false);
         if proxies_to_us {
-            // `hostport` is like "laptop.tailnet-example.ts.net:80" — split the
-            // trailing port to pick the scheme; default to the bare host on no
-            // colon (shouldn't happen, but stay total).
-            let (host, served_port) = hostport
-                .rsplit_once(':')
-                .unwrap_or((hostport.as_str(), "80"));
-            let scheme = if served_port == "443" { "https" } else { "http" };
-            return Some(format!("{scheme}://{host}/"));
+            return Some(served_url(&v, hostport));
         }
     }
     None
+}
+
+/// The URL a `tailscale serve` `Web` key (like "laptop.tailnet-example.ts.net:8090")
+/// is reached at (#3779). The scheme comes from `TCP[port].HTTPS` when the
+/// status says, else from whether the port is 443; the port is kept unless it
+/// is the scheme's default. A key with no colon (shouldn't happen, but stay
+/// total) is the bare host on 80.
+fn served_url(status: &serde_json::Value, hostport: &str) -> String {
+    let (host, port) = hostport.rsplit_once(':').unwrap_or((hostport, "80"));
+    let https = status
+        .pointer(&format!("/TCP/{port}/HTTPS"))
+        .and_then(|h| h.as_bool())
+        .unwrap_or(port == "443");
+    let (scheme, default_port) = if https { ("https", "443") } else { ("http", "80") };
+    if port == default_port {
+        format!("{scheme}://{host}/")
+    } else {
+        format!("{scheme}://{host}:{port}/")
+    }
 }
 
 /// Best-effort: run `tailscale serve status --json` and parse for the tailnet
@@ -13657,6 +13669,29 @@ mod tests {
         // Not serving / empty / garbage → None (best-effort, never an error).
         assert_eq!(parse_tailnet_viewer_url("{}", "127.0.0.1", 8765), None);
         assert_eq!(parse_tailnet_viewer_url("not json", "127.0.0.1", 8765), None);
+    }
+
+    /// (#3779) The scheme comes from `TCP[port].HTTPS` and a port that is not
+    /// the scheme's default is kept: `tailscale serve --https=8090` is
+    /// `https://<host>:8090/`, never `http://<host>/`.
+    #[test]
+    fn parse_tailnet_viewer_url_keeps_a_non_default_port_and_its_scheme() {
+        let https = r#"{"TCP":{"8090":{"HTTPS":true}},"Web":{"hub.tailnet-example.ts.net:8090":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8799"}}}}}"#;
+        assert_eq!(
+            parse_tailnet_viewer_url(https, "127.0.0.1", 8799).as_deref(),
+            Some("https://hub.tailnet-example.ts.net:8090/")
+        );
+        let http = r#"{"TCP":{"8090":{"HTTP":true}},"Web":{"hub.tailnet-example.ts.net:8090":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8799"}}}}}"#;
+        assert_eq!(
+            parse_tailnet_viewer_url(http, "127.0.0.1", 8799).as_deref(),
+            Some("http://hub.tailnet-example.ts.net:8090/")
+        );
+        // An HTTPS serve on 443 drops its default port.
+        let https443 = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"hub.tailnet-example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8799"}}}}}"#;
+        assert_eq!(
+            parse_tailnet_viewer_url(https443, "127.0.0.1", 8799).as_deref(),
+            Some("https://hub.tailnet-example.ts.net/")
+        );
     }
 
     /// (#2782 C3) The THIRD accepted spelling — the daemon's own resolved
