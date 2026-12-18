@@ -14,6 +14,50 @@ darkmux release.
 
 ## [Unreleased]
 
+## [5.13.1] - 2026-12-18
+
+**Fixes since 5.13.0: a grader stopped by a signal no longer reads as a pass, the Seatbelt sandbox
+holds a read-only mount nested in a writable one, and `init` installs skills only from a source you
+named.** No schema changed.
+
+### Fixed
+
+- **A grader stopped by a signal leaves the run not graded and interrupted, never a pass (#3812).**
+  A signal during grading returned before anything was recorded, so the manifest kept the raw
+  verify's `passed: true` with no grade, the run finished `complete`, and `lab submit` shared it as
+  passed.
+- **A structured compaction reply with no summary is refused instead of wiping the thread (#3753).**
+  A compactor reply of `{}`, unrelated keys, or one cut after its first key had its required fields
+  patched in and replaced the middle of the thread with a placeholder objective.
+- **A salvaged turn's state no longer steers the next turn's first call (#3712).** After a
+  per-turn-cap salvage, the next call carried the previous turn's answer bound, and its stream gate
+  judged the previous turn's text as its own.
+- **The hook outbox keeps a record appended while compaction renames the file (#3754).** An append
+  that raced a compaction wrote into the unlinked file and was lost without a count or a log line.
+- **Phase review reviews and counts new files the coder never staged (#3757),** and fails instead of
+  passing clean when git cannot diff or count (#3713): a failed count now prints "files changed: not
+  measured".
+- **The mods gate refuses a kit that applies away from its hunk headers (#3810).** A hunk whose
+  header was a few lines off passed the gate and posted a one-click suggestion over unrelated lines.
+- **A utility model bound to a Flint or Tensorfold endpoint is refused, never loaded on LM Studio
+  (#3714).**
+- **An unreadable or non-UTF-8 mission or phase file is skipped with a warning (#3818)** instead of
+  failing `mission status`, `role list` and every other verb that loads missions.
+- **`doctor`'s tailnet viewer URL keeps a non-443 port and takes its scheme from the serve status
+  (#3819).** `tailscale serve --https=8090` rendered as `http://<host>/`.
+
+### Security
+
+- **`init` installs skills only from a source you named, and only `darkmux-*` names (#3811).** It
+  searched the working directory's `skills/` first and accepted any folder carrying the source
+  marker, which any repository can ship, then copied every skill in it into the global skills folder.
+- **Seatbelt pins the read-write mount that holds a read-only one (#3755).** A read-only mount nested
+  in a writable one (a `--workdir` checkout's `.git`) could be reached by moving the whole writable
+  tree elsewhere.
+- **Remote readers get flow events and tool-call arguments redacted as parsed JSON (#3756).** Text
+  redaction over the raw line missed a home path or tailnet address after an escaped newline or tab.
+- **serde_json 1.0.157 for RUSTSEC-2026-0649 (#3716).**
+
 ## [5.13.0] - 2026-12-07
 
 **A paired app runs plain git on its work copy, and a run that loops is ended.** Mux Bot and other
@@ -5590,6 +5634,7 @@ hand are in the one-time upgrade skill (`docs/upgrade/darkmux-upgrade/SKILL.md`)
   does. `FLOW_SCHEMA_VERSION` unchanged at 1.52.0; `RULES_SCHEMA_VERSION`
   unchanged at 3.0.0.
 
+[5.13.1]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.1
 [5.13.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.0
 [5.12.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.12.0
 [5.11.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.11.0
