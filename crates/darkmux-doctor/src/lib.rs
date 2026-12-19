@@ -6152,14 +6152,35 @@ fn source_head_sha(root: &std::path::Path) -> Option<String> {
 }
 
 fn check_binary_vs_source() -> Check {
-    let built = built_from_sha(&darkmux_types::build_version());
     let head = env::current_dir()
         .ok()
         .as_deref()
         .and_then(find_darkmux_source_root)
         .as_deref()
         .and_then(source_head_sha);
-    classify_binary_vs_source(built.as_deref(), head.as_deref())
+    binary_vs_source(&darkmux_types::build_version(), head.as_deref())
+}
+
+/// The binary-vs-source row for this build's version string (#3778). A
+/// release binary sitting in a source tree is the normal brew + clone setup:
+/// it passes when its commit is HEAD and is not applicable otherwise, never a
+/// warning whose remedy installs a second darkmux.
+fn binary_vs_source(build_version: &str, head: Option<&str>) -> Check {
+    let built = built_from_sha(build_version);
+    let release = build_version.contains("(release");
+    if let (true, Some(b), Some(h)) = (release, built.as_deref(), head) {
+        if !same_commit(b, h) {
+            return classify_binary_vs_source(None, head);
+        }
+    }
+    classify_binary_vs_source(built.as_deref(), head)
+}
+
+/// Two short SHAs name the same commit when the shorter is a prefix of the
+/// longer: builds stamp 7 characters, `git rev-parse --short` may give more.
+fn same_commit(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    !short.is_empty() && long.starts_with(short)
 }
 
 /// Pure classifier — `built` is the commit this binary was compiled from,
@@ -6181,7 +6202,7 @@ fn classify_binary_vs_source(built: Option<&str>, head: Option<&str>) -> Check {
             "this binary is a packaged build with no source commit to compare",
         );
     };
-    if built == head {
+    if same_commit(built, head) {
         return Check {
             name: BINARY_SOURCE_CHECK_NAME.into(),
             status: Status::Pass,
@@ -12277,6 +12298,30 @@ mod tests {
         let c = classify_binary_vs_source(None, Some("a1b2c3d"));
         assert_eq!(c.status, Status::Pass, "{}", c.message);
         assert!(c.message.contains("not applicable"), "{}", c.message);
+    }
+
+    /// (#3778) The real Homebrew release tag: a 7-character short SHA, while
+    /// `git rev-parse --short HEAD` in this repo gives 9. At the release
+    /// commit the row passes; anywhere else a release binary in a source tree
+    /// is the normal brew + clone setup and never warns.
+    #[test]
+    fn binary_vs_source_for_a_release_tag_never_warns() {
+        let at_tag = binary_vs_source("5.12.0 (release 063ce7f)", Some("063ce7f94"));
+        assert_eq!(at_tag.status, Status::Pass, "{}", at_tag.message);
+        assert!(at_tag.message.contains("HEAD"), "{}", at_tag.message);
+        let elsewhere = binary_vs_source("5.12.0 (release 063ce7f)", Some("a1b2c3d4e"));
+        assert_eq!(elsewhere.status, Status::Pass, "{}", elsewhere.message);
+        assert!(elsewhere.message.contains("not applicable"), "{}", elsewhere.message);
+    }
+
+    /// (#3778) A dev build compares by prefix, so a 7- and a 9-character short
+    /// SHA of the same commit match, and a different commit still warns.
+    #[test]
+    fn binary_vs_source_for_a_dev_build_compares_short_shas_by_prefix() {
+        let same = binary_vs_source("5.12.0 (063ce7f)", Some("063ce7f94"));
+        assert_eq!(same.status, Status::Pass, "{}", same.message);
+        let other = binary_vs_source("5.12.0 (063ce7f)", Some("a1b2c3d4e"));
+        assert_eq!(other.status, Status::Warn, "{}", other.message);
     }
 
     #[test]
