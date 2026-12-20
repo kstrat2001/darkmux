@@ -4533,6 +4533,7 @@ fn endpoints_status(
     let name = "endpoints".to_string();
     let mut bad = darkmux_types::config_enum::bad_endpoint_budget_policies(registry);
     bad.extend(darkmux_types::config_enum::bad_endpoint_hardware(registry));
+    bad.extend(darkmux_types::config_enum::bad_endpoint_assistant_prefill(registry));
     let limits = darkmux_types::config_enum::invalid_endpoint_limits(registry);
     let mut invalid = limits.clone();
     invalid.extend(darkmux_types::config_enum::invalid_endpoint_hosts(registry));
@@ -13000,6 +13001,14 @@ mod tests {
         let c = endpoints_status(&typo, &[], &mut no_spend, REGISTRY);
         assert_eq!(c.status, Status::Fail, "{}", c.message);
         assert!(c.message.contains("`another-machine`") && c.message.contains("endpoints.studio.hardware"), "{}", c.message);
+        // (#3833, contract 9) An unregistered `assistant_prefill` fails the same row.
+        let prefill = materialized(
+            r#"{"profiles":{"p":{"models":[{"id":"flint","endpoint":"studio"}]}},
+                "endpoints":{"studio":{"url":"http://studio.local:8080/v1","hardware":"unknown","assistant_prefill":"resumes"}}}"#,
+        );
+        let c = endpoints_status(&prefill, &[], &mut no_spend, REGISTRY);
+        assert_eq!(c.status, Status::Fail, "{}", c.message);
+        assert!(c.message.contains("`resumes`") && c.message.contains("endpoints.studio.assistant_prefill"), "{}", c.message);
     }
 
     /// (#3448) A Tensorfold endpoint reads as one darkmux cannot start yet, and

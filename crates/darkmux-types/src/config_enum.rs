@@ -576,6 +576,29 @@ pub fn bad_endpoint_hardware(reg: &crate::ProfileRegistry) -> Vec<BadEnumValue> 
     out
 }
 
+/// (#3833) Every unregistered `assistant_prefill` in a profile registry:
+/// each `endpoints.<id>.assistant_prefill`. Contract 9 like `hardware`: never
+/// resolved to a fallback (an unknown value is never read as either), refused
+/// at preflight by every entry point that dispatches
+/// (`darkmux_profiles::preflight`), and Fail in doctor.
+pub fn bad_endpoint_assistant_prefill(reg: &crate::ProfileRegistry) -> Vec<BadEnumValue> {
+    use crate::endpoint::{AssistantPrefill, Lenient};
+    let mut out = Vec::new();
+    for (id, ep) in &reg.endpoints {
+        if let Some(Lenient::Unrecognized(v)) = &ep.assistant_prefill {
+            out.push(BadEnumValue {
+                key: "endpoints.<id>.assistant_prefill",
+                kind: AssistantPrefill::KIND,
+                raw: v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()),
+                renamed_to: None,
+                set_in: SetIn::Profiles(format!("endpoints.{id}.assistant_prefill")),
+                values: AssistantPrefill::TABLE,
+            });
+        }
+    }
+    out
+}
+
 /// (#3399 review) Every unmanaged endpoint whose host darkmux cannot read
 /// unambiguously (`ModelEndpoint::host_problem`): a client could reach a
 /// provider there that darkmux would not recognize, so neither the provider
@@ -1604,7 +1627,7 @@ mod tests {
             ("LeftoverValue", "how a retired config key's leftover value is judged, fixed per retired setting, not a setting"),
             ("OldDefault", "a value a retired config key held by default, matched by the leftover check, not a setting"),
         ];
-        const PROFILE_ENUMS: &[&str] = &["ManagedBackend", "Dialect", "BudgetPolicy", "Hardware"];
+        const PROFILE_ENUMS: &[&str] = &["ManagedBackend", "Dialect", "BudgetPolicy", "Hardware", "AssistantPrefill"];
         const LITERAL_ARMS_ALLOWED: &[(&str, &str)] = &[(
             "parse_bool_token",
             "the one boolean-token vocabulary (1/true/yes/on, 0/false/no/off), not an enum setting",

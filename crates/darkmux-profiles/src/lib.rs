@@ -33,7 +33,8 @@ pub mod registry_write;
 /// unregistered `policy`, `config_enum::bad_endpoint_budget_policies`, and
 /// `limits` that cannot be used as written,
 /// `config_enum::invalid_endpoint_limits`), every unregistered endpoint
-/// `hardware` (`config_enum::bad_endpoint_hardware`, #3397), every `hardware`
+/// `hardware` (`config_enum::bad_endpoint_hardware`, #3397), every unregistered
+/// `assistant_prefill` (`config_enum::bad_endpoint_assistant_prefill`, #3833), every `hardware`
 /// darkmux already knows the answer to (`config_enum::misplaced_endpoint_hardware`),
 /// every unmanaged endpoint whose host it cannot read unambiguously
 /// (`config_enum::invalid_endpoint_hosts`), every profile model's `engine_args`
@@ -78,6 +79,7 @@ pub fn preflight_with(
             Ok(loaded) => {
                 refusal.bad.extend(config_enum::bad_endpoint_budget_policies(&loaded.registry));
                 refusal.bad.extend(config_enum::bad_endpoint_hardware(&loaded.registry));
+                refusal.bad.extend(config_enum::bad_endpoint_assistant_prefill(&loaded.registry));
                 refusal.invalid.extend(config_enum::invalid_endpoint_limits(&loaded.registry));
                 refusal.invalid.extend(config_enum::invalid_endpoint_hosts(&loaded.registry));
                 refusal.invalid.extend(config_enum::misplaced_endpoint_hardware(&loaded.registry));
@@ -226,6 +228,28 @@ mod user_file_tests {
         }
         assert_eq!(crate::preflight_with(Scope::FleetSubmission, Some(&path)), Ok(()), "fleet submission reads no registry");
         for ok in ["submitting-machine", "unknown"] {
+            let (_d, path) = write(&doc(ok));
+            assert_eq!(crate::preflight_with(Scope::LabRun, Some(&path)), Ok(()), "{ok}");
+        }
+    }
+
+    /// (#3833, contract 9) An endpoint `assistant_prefill` this darkmux does
+    /// not register is refused by every dispatching preflight, naming the
+    /// value, where it is and both valid values; it is never read as either.
+    #[test]
+    #[serial_test::serial] // the preflight reads DARKMUX_DEFAULT_ENGINE, which a sibling test sets
+    fn an_unregistered_endpoint_assistant_prefill_is_refused_by_every_dispatching_preflight() {
+        let doc = |value: &str| {
+            format!(r#"{{"profiles": {{"p": {{"models": [{{"id": "q", "endpoint": "studio"}}]}}}},
+                "endpoints": {{"studio": {{"url": "http://studio.local:8080/v1", "assistant_prefill": "{value}"}}}}}}"#)
+        };
+        let (_d, path) = write(&doc("resumes"));
+        for scope in [Scope::Dispatch, Scope::MissionLaunch, Scope::LabRun] {
+            let msg = crate::preflight_with(scope, Some(&path)).expect_err("an unregistered value").to_string();
+            assert!(msg.contains("`resumes`") && msg.contains("profiles.json key `endpoints.studio.assistant_prefill`"), "{msg}");
+            assert!(msg.contains("continues") && msg.contains("restarts"), "lists the valid values: {msg}");
+        }
+        for ok in ["continues", "restarts"] {
             let (_d, path) = write(&doc(ok));
             assert_eq!(crate::preflight_with(Scope::LabRun, Some(&path)), Ok(()), "{ok}");
         }

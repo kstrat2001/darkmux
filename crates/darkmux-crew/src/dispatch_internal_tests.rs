@@ -6425,6 +6425,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -6614,6 +6615,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: base_url,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -7841,6 +7843,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -7973,6 +7976,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -8161,6 +8165,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -9546,6 +9551,57 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(argv.windows(2).any(|w| w[0] == "--dialect" && w[1] == "chat-completions-max-tokens"), "{argv:?}");
     }
 
+    /// (#3833) `--assistant-prefill restarts` reaches argv only for a brain
+    /// whose endpoint does not continue a trailing assistant message, so a
+    /// dispatch on LM Studio has byte-identical argv. The runtime accepts
+    /// exactly the spellings `AssistantPrefill::as_str` produces
+    /// (runtime/src/cut_turn.rs `AssistantPrefill::parse`, pinned by its own
+    /// test).
+    #[test]
+    fn build_docker_run_argv_emits_assistant_prefill_only_when_set() {
+        let base = build_docker_run_argv(&base_argv_config());
+        assert!(!base.iter().any(|a| a == "--assistant-prefill"), "{base:?}");
+        let mut config = base_argv_config();
+        config.assistant_prefill = Some(darkmux_types::AssistantPrefill::Restarts);
+        let argv = build_docker_run_argv(&config);
+        assert!(argv.windows(2).any(|w| w[0] == "--assistant-prefill" && w[1] == "restarts"), "{argv:?}");
+    }
+
+    /// (#3833) The container's `--assistant-prefill` comes from the target
+    /// that staffs it: none for LM Studio (it continues) or for no target,
+    /// `restarts` for every other kind unless the endpoint declares it
+    /// continues, and none on a `messages` endpoint, whose dialect never
+    /// sends a trailing assistant message.
+    #[test]
+    fn container_assistant_prefill_flag_is_set_only_where_the_endpoint_restarts() {
+        use darkmux_types::AssistantPrefill::Restarts;
+        let flag = |ep: serde_json::Value| {
+            let pm = darkmux_types::ProfileModel::hosted_for_test("m", Some(8192), ep);
+            let t = crate::target::target_for("p".into(), Default::default(), pm).unwrap();
+            super::container_assistant_prefill_flag(Some(&t))
+        };
+        assert_eq!(super::container_assistant_prefill_flag(None), None);
+        assert_eq!(flag(serde_json::json!({ "managed": "lmstudio" })), None);
+        assert_eq!(flag(serde_json::json!({ "managed": "lmstudio", "assistant_prefill": "restarts" })), Some(Restarts));
+        assert_eq!(flag(serde_json::json!({ "url": "http://127.0.0.1:8080/v1" })), Some(Restarts));
+        assert_eq!(flag(serde_json::json!({ "managed": "tensorfold", "port": 8091 })), Some(Restarts));
+        assert_eq!(flag(serde_json::json!({ "url": "http://lan:1234/v1", "assistant_prefill": "continues" })), None);
+        assert_eq!(flag(serde_json::json!({ "url": "https://api.anthropic.com/v1" })), None);
+    }
+
+    /// (#3833) A target whose endpoint declares a value this darkmux does not
+    /// know is refused at resolution, never dispatched on a guess.
+    #[test]
+    fn a_target_with_an_unknown_assistant_prefill_is_refused() {
+        let pm = darkmux_types::ProfileModel::hosted_for_test(
+            "m",
+            None,
+            serde_json::json!({ "url": "https://h/v1", "assistant_prefill": "resumes" }),
+        );
+        let err = crate::target::target_for("p".into(), Default::default(), pm).unwrap_err().to_string();
+        assert!(err.contains("resumes"), "{err}");
+    }
+
     /// (#316 re-review) The sampler's LM Studio poll follows the registry the
     /// dispatch runs on (`--profiles-file`), not the default one: a managed
     /// model there is polled even when the default registry has none.
@@ -10148,6 +10204,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -17676,6 +17733,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,

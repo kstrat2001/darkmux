@@ -62,7 +62,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub use endpoint::{
-    CredentialSource, Dialect, Lenient, EndpointAuth, EndpointAuthType, EndpointError, EndpointKind, EndpointSource,
+    AssistantPrefill, CredentialSource, Dialect, Lenient, EndpointAuth, EndpointAuthType, EndpointError, EndpointKind, EndpointSource,
     BudgetPolicy, Hardware, HardwareBasis, ManagedBackend, ModelEndpoint, UsageLimits, UsageWindow, WindowBudget,
 };
 
