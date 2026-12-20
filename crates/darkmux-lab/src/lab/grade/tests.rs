@@ -2232,3 +2232,45 @@ fn image_drift_is_a_recorded_runtime_at_another_version_or_gone() {
     let why = refuse_image_drift(Some(&ran(&[("node", "24.11.0")])), &now(&[]), "node:24").unwrap_err().to_string();
     assert!(why.contains("node 24.11.0") && why.contains("none"), "{why}");
 }
+
+/// (#3832 re-review) A Docker run whose tests ran on the host
+/// (`runtime.tests_on_host`) regrades its suite on the host, on darkmux's
+/// builds: `--record` has no image to re-measure, and probes none.
+#[test]
+#[serial_test::serial]
+fn record_with_tests_on_the_host_probes_no_image() {
+    let _host = TestsOnHost::set();
+    let prev = std::env::var("DARKMUX_SANDBOX").ok();
+    unsafe { std::env::set_var("DARKMUX_SANDBOX", "docker") };
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let _home = Home::set(&home);
+    let restore = |prev: Option<String>| unsafe {
+        match prev {
+            Some(v) => std::env::set_var("DARKMUX_SANDBOX", v),
+            None => std::env::remove_var("DARKMUX_SANDBOX"),
+        }
+    };
+    if darkmux_platform::current().node_release_platform().is_none() {
+        restore(prev);
+        return;
+    }
+    let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+        m["isolation"] = serde_json::json!({"sandbox": "docker", "tests": "host", "runtimes": {"node": "24.22.3"}, "image_runtimes": {"node": "24.11.0"}});
+    });
+    let doc = home.join("workloads/w.json");
+    let mut w: serde_json::Value = serde_json::from_str(&fs::read_to_string(&doc).unwrap()).unwrap();
+    w["workload"]["image"] = serde_json::json!("node:24");
+    w["workload"]["runtimes"] = serde_json::json!({"node": "24"});
+    fs::write(&doc, w.to_string()).unwrap();
+    let probed = std::cell::Cell::new(0);
+    let probe = |_: &str, _: &str| {
+        probed.set(probed.get() + 1);
+        Err("probed".to_string())
+    };
+    let graded = regrade_with(run_dir.to_str().unwrap(), None, true, &probe);
+    restore(prev);
+    let graded = graded.unwrap();
+    assert!(graded.passed() && graded.recorded, "graded and recorded on the host");
+    assert_eq!(probed.get(), 0, "no image to re-measure");
+}

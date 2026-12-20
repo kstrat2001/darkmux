@@ -273,22 +273,20 @@ fn nothing_is_probed_outside_docker_and_unreadable_output_is_refused() {
     assert!(why.contains("node:24") && why.contains("node --version") && why.contains("twenty-four"), "{why}");
 }
 
-/// (#3832 re-review F3) One batch, one placement: `lab run` hands the
-/// placement its preflight read (and measured the image under) to every run,
-/// and the coding-task and prompt providers place their work by it. Those
-/// two dispatch for real (no mock seam, unlike tool-bench, whose run is
-/// driven end to end in `a_tool_bench_run_takes_the_preflights_placement`),
-/// so their call sites are held by their source, as tool-bench's isolation
-/// once was.
+/// (#3832 re-review F3) The prompt provider places its dispatch by the
+/// preflight's read. `lab_run` hands every run that read
+/// (`every_run_of_a_batch_gets_the_placement_the_preflight_read`), and the
+/// coding-task and tool-bench providers are held to it by running them
+/// (`a_coding_task_run_places_its_work_by_the_preflights_read`,
+/// `a_tool_bench_run_takes_the_preflights_placement`). A prompt run
+/// dispatches for real right after its read, with no seam to stop it before,
+/// so only its call site is held, by its source. That is weaker: a shadowing
+/// read after it would pass.
 #[test]
-fn the_batch_and_its_providers_take_the_preflights_placement() {
-    let run = include_str!("run.rs");
-    assert!(run.contains("loaded_workload.placement = Some(placement);"), "lab run carries the preflight's read");
-    let coding = include_str!("../providers/coding_task.rs");
-    assert!(coding.contains("let placement = RunPlacement::for_run(loaded);"), "a coding-task run takes it");
+fn the_prompt_provider_reads_the_preflights_placement() {
     let prompt = include_str!("../providers/prompt.rs");
     assert!(
         prompt.contains("let sandbox = crate::providers::preflight_selection(loaded).unwrap_or_else(darkmux_sandbox::selection);"),
-        "a prompt run takes it"
+        "a prompt run takes the preflight's read"
     );
 }

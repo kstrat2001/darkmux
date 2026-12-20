@@ -1877,6 +1877,27 @@ mod tests {
         assert!(crate::providers::preflight_selection(&loaded).is_none());
     }
 
+    /// (#3832 re-review F3) A coding-task run places its work by the
+    /// placement on its `LoadedWorkload` (the preflight's), never a read of
+    /// its own: here the preflight's read is a refusal while the settings
+    /// would run the tests on the host, and the run is refused with the
+    /// preflight's own words before anything is dispatched.
+    #[test]
+    #[serial_test::serial]
+    fn a_coding_task_run_places_its_work_by_the_preflights_read() {
+        let tmp = TempDir::new().unwrap();
+        let (run_dir, sandbox) = (tmp.path().join("run"), tmp.path().join("sandbox"));
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&sandbox).unwrap();
+        let mut loaded = make_loaded(verify_spec("true"), tmp.path().to_path_buf());
+        loaded.placement = Some(RunPlacement { sandbox: Err("the preflight's own refusal".into()), tests_on_host: false, read: None });
+        let _settings = SettingsGuard::set(&[("DARKMUX_SANDBOX", "docker"), ("DARKMUX_TESTS_ON_HOST", "true")]);
+        let err = CodingTaskProvider
+            .run(&loaded, &run_dir, &sandbox, &darkmux_types::Profile::default(), "p", None, None, &RunId::lab("r3832").unwrap(), &mut |_: &SessionId| {})
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("the preflight's own refusal"), "{err:#}");
+    }
+
     /// (#3832) What the preflight measured in a Docker run's image reaches
     /// the manifest as `isolation.image_runtimes`, beside darkmux's own build
     /// for tests on the host; a run whose work ran in no image records none.

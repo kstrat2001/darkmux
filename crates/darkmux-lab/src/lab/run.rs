@@ -2920,6 +2920,90 @@ mod tests {
     /// report call were moved to after the block (mirroring "after
     /// dispatch"), the mid-flight read below would time out with no
     /// session id ever landing before completion.
+    /// (#3832 re-review F3) One batch, one placement, through `lab_run`
+    /// itself: the preflight reads `runtime.sandbox` once (Docker here), and
+    /// every run's provider gets that read on its `LoadedWorkload`, even after
+    /// the setting changes under it (each run's `setup` flips it to
+    /// Seatbelt, which a fresh read would now return).
+    #[test]
+    #[serial_test::serial]
+    fn every_run_of_a_batch_gets_the_placement_the_preflight_read() {
+        use crate::workloads::types::{InspectionReport, LoadedWorkload, RunResult, VerifyOutcome, WorkloadProvider};
+        use std::sync::Mutex;
+
+        static SEEN: Mutex<Vec<Option<std::result::Result<darkmux_sandbox::BackendKind, String>>>> = Mutex::new(Vec::new());
+        SEEN.lock().unwrap().clear();
+        struct PlacementStub3832;
+        impl WorkloadProvider for PlacementStub3832 {
+            fn id(&self) -> &'static str {
+                "stub-3832-placement"
+            }
+            fn setup(&self, _: &LoadedWorkload, _: &Path, _: &Path) -> Result<()> {
+                unsafe { std::env::set_var("DARKMUX_SANDBOX", "seatbelt") };
+                Ok(())
+            }
+            fn run(
+                &self,
+                loaded: &LoadedWorkload,
+                _: &Path,
+                _: &Path,
+                _: &darkmux_types::Profile,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&crate::lab::loop_report::LoopCompactionOverride>,
+                _: &darkmux_types::session_id::RunId,
+                _: &mut dyn FnMut(&darkmux_types::session_id::SessionId),
+            ) -> Result<RunResult> {
+                SEEN.lock().unwrap().push(loaded.placement.as_ref().map(|p| p.sandbox.clone()));
+                Ok(RunResult {
+                    escalation: None,
+                    ok: true,
+                    duration_ms: 1,
+                    verify: Some(VerifyOutcome { passed: true, details: "stub".into() }),
+                    error: None,
+                    placement: None,
+                })
+            }
+            fn inspect(&self, _: &LoadedWorkload, _: &Path) -> Result<InspectionReport> {
+                Ok(InspectionReport::default())
+            }
+        }
+        let _ = crate::workloads::registry::register(Box::new(PlacementStub3832));
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("profiles.json");
+        fs::write(&cfg, r#"{"default_profile":"fast","profiles":{"fast":{"models":[{"id":"model-a","n_ctx":32000}]}}}"#).unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join("workloads")).unwrap();
+        let workload_id = "stub-3832-placement-workload";
+        fs::write(
+            home.join("workloads").join(format!("{workload_id}.json")),
+            format!(r#"{{"workload":{{"id":"{workload_id}","provider":"stub-3832-placement","prompt":"hi"}}}}"#),
+        )
+        .unwrap();
+        let _home_guard = HomeGuard::set(&home);
+        let prev = std::env::var("DARKMUX_SANDBOX").ok();
+        unsafe { std::env::set_var("DARKMUX_SANDBOX", "docker") };
+        let outcome = lab_run(RunOpts {
+            workload_id: workload_id.into(),
+            profile_name: None,
+            runs: 2,
+            config_path: Some(cfg.to_str().unwrap().to_string()),
+            quiet: true,
+            loop_override: None,
+            inject_context: None,
+        });
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("DARKMUX_SANDBOX", v),
+                None => std::env::remove_var("DARKMUX_SANDBOX"),
+            }
+        }
+        outcome.unwrap();
+        let seen = SEEN.lock().unwrap().clone();
+        assert_eq!(seen, vec![Some(Ok(darkmux_sandbox::BackendKind::Docker)); 2], "the preflight's read, every run");
+    }
+
     #[test]
     #[serial_test::serial]
     fn lab_run_wires_the_session_id_before_the_simulated_dispatch_completes_not_after() {
