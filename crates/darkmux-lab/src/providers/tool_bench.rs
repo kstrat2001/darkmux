@@ -1252,6 +1252,10 @@ impl WorkloadProvider for ToolBenchProvider {
         let summary = render_summary(&trial_refs, trials_per_task, &scores_path);
         println!("{summary}");
 
+        // (#3112 review) The sandbox the trials ran in: a measured variable,
+        // with a pinned image they did not run in named (and said on stderr).
+        let isolation = crate::providers::coding_task::dispatch_isolation(wl.image.as_deref(), sandbox.clone().map(|s| s.kind));
+        crate::providers::coding_task::announce_image_not_used(&isolation);
         RunManifest {
             // v3 (4.0): a trial directory carries no `metrics.json`;
             // its counts are in its `trajectory.jsonl`.
@@ -1265,8 +1269,7 @@ impl WorkloadProvider for ToolBenchProvider {
             duration_ms: Some(u64::try_from(duration_ms).unwrap_or(u64::MAX)),
             ok: Some(true),
             refused_artifacts: crate::providers::coding_task::refused_records(&refused_artifacts),
-            // (#3112 review) The sandbox the trials ran in: a measured variable.
-            isolation: Some(crate::providers::coding_task::dispatch_isolation(sandbox.clone().map(|s| s.kind))),
+            isolation: Some(isolation),
             ..RunManifest::default()
         }
         .write(run_dir)?;
@@ -2374,6 +2377,34 @@ not json — tolerated
             out_dir: None,
             trajectory: None,
         })
+    }
+
+    /// A tool-bench trial's dispatch gets the workload's pinned image only
+    /// under Docker; under a host sandbox the dispatch refuses an image.
+    #[test]
+    fn a_trial_dispatch_gets_the_pinned_image_only_under_docker() {
+        use darkmux_sandbox::{BackendKind, Selection};
+        let loaded = loaded_workload(serde_json::json!({}));
+        let dir = TempDir::new().unwrap();
+        let image_for = |kind| {
+            let seen: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+            let captured = seen.clone();
+            let dispatch: ToolBenchDispatchFn = Arc::new(move |opts: DispatchOpts| {
+                *captured.lock().unwrap() = Some(opts.image.clone());
+                mock_ok_result()
+            });
+            let sandbox = Ok(Selection { kind, source: darkmux_types::config_access::Source::BuiltIn });
+            let session = SessionId::adhoc(darkmux_types::session_id::RunId::lab("r").unwrap(), "tool-bench", "t");
+            dispatch_task(
+                "tool-bench", "p", &session, dir.path().to_path_buf(), Default::default(), "default",
+                Some("node:24-slim"), None, 60, None, &loaded, &dispatch, &sandbox,
+            )
+            .expect("dispatch");
+            let image = seen.lock().unwrap().clone().expect("dispatched");
+            image
+        };
+        assert_eq!(image_for(BackendKind::Docker).as_deref(), Some("node:24-slim"));
+        assert_eq!(image_for(BackendKind::Seatbelt), None);
     }
 
     /// Drives `ToolBenchProvider::run()` end-to-end with a mocked dispatch,

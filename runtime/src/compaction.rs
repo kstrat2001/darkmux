@@ -1205,7 +1205,11 @@ pub fn structured_compact(
     ));
     // Build the synthetic SYSTEM-role replacement message. Per #354
     // Q3: system-message attention bias keeps the compacted state
-    // load-bearing across subsequent turns.
+    // load-bearing across subsequent turns. The conversation holds it as
+    // `system`; it sits after the leading system run, so on the wire both
+    // dialects send it as a `user` message with the same text
+    // (`lmstudio::late_system_notes_as_user`, `messages_dialect::conversation`):
+    // Qwen3.5-family templates refuse a system message there.
     // (#885) Capture the rendered summary's char count before `markdown`
     // moves into the synthetic message, so the caller reports its true
     // length rather than reading a fixed `messages` index.

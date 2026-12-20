@@ -1388,14 +1388,26 @@ pub(crate) fn run_isolation(
 }
 
 /// (#3112 review) The isolation of a run whose work is only dispatches (no
-/// tests of its own, as tool-bench's trials): the sandbox they ran in.
+/// tests of its own, as tool-bench's trials): the sandbox they ran in, and
+/// `declared`, the workload's pinned image, when they did not run in it (a
+/// host sandbox, where the dispatch is handed no image: `dispatch_image`).
 pub(crate) fn dispatch_isolation(
+    declared: Option<&str>,
     sandbox: std::result::Result<darkmux_sandbox::BackendKind, String>,
 ) -> crate::lab::manifest::RunIsolation {
+    let kind = sandbox.ok();
     crate::lab::manifest::RunIsolation {
-        sandbox: sandbox.ok().map(|k| darkmux_sandbox::setting_value(k).to_string()),
+        sandbox: kind.map(|k| darkmux_sandbox::setting_value(k).to_string()),
         tests: None,
-        image_not_used: None,
+        image_not_used: declared.filter(|_| kind != Some(darkmux_sandbox::BackendKind::Docker)).map(str::to_string),
+    }
+}
+
+/// Says on stderr that a run's pinned image was not used, when its
+/// isolation names one (the manifest records it either way).
+pub(crate) fn announce_image_not_used(isolation: &crate::lab::manifest::RunIsolation) {
+    if let Some(image) = isolation.image_not_used.as_deref() {
+        eprintln!("{}", contained_command::image_not_used_note(image));
     }
 }
 
@@ -1831,11 +1843,16 @@ mod tests {
     #[test]
     fn a_dispatch_only_run_records_its_sandbox() {
         use darkmux_sandbox::BackendKind;
-        let seatbelt = dispatch_isolation(Ok(BackendKind::Seatbelt));
+        let seatbelt = dispatch_isolation(None, Ok(BackendKind::Seatbelt));
         assert_eq!((seatbelt.sandbox.as_deref(), seatbelt.tests, seatbelt.image_not_used), (Some("seatbelt"), None, None));
-        assert_eq!(dispatch_isolation(Err("bad".into())).sandbox, None);
+        assert_eq!(dispatch_isolation(None, Err("bad".into())).sandbox, None);
+        // A pinned image the trials did not run in is named; one they ran in is not.
+        assert_eq!(dispatch_isolation(Some("node:22"), Ok(BackendKind::Seatbelt)).image_not_used.as_deref(), Some("node:22"));
+        assert_eq!(dispatch_isolation(Some("node:22"), Ok(BackendKind::Landlock)).image_not_used.as_deref(), Some("node:22"));
+        assert_eq!(dispatch_isolation(Some("node:22"), Ok(BackendKind::Docker)).image_not_used, None);
         let src = include_str!("tool_bench.rs");
-        assert!(src.contains("isolation: Some(crate::providers::coding_task::dispatch_isolation(sandbox.clone().map(|s| s.kind)))"));
+        assert!(src.contains("isolation: Some(isolation),"), "tool-bench's manifest carries its isolation");
+        assert!(src.contains("crate::providers::coding_task::dispatch_isolation(wl.image.as_deref(), sandbox.clone().map(|s| s.kind))"));
     }
 
     /// (#3112 review) Where a run's tests ran is a measured variable: the

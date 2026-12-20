@@ -3119,6 +3119,10 @@ pub(crate) fn message_chars_budget(
     anchored.min(floor_budget)
 }
 
+/// System and prompt characters of the conversation as the loop holds it: a
+/// late `[darkmux-runtime]` note or a structured compaction summary counts as
+/// system, though the wire sends it as a user message
+/// (`lmstudio::late_system_notes_as_user`).
 pub(crate) fn measure_request_context(messages: &[Message]) -> (usize, usize) {
     let mut system_chars = 0usize;
     let mut prompt_chars = 0usize;
