@@ -76,6 +76,7 @@ fn setup_err(s: &Scene, spec: WorkloadSpec) -> String {
         base_dir: s.base.clone(),
         source: WorkloadSource::OnDisk,
         lab_inputs: None,
+        image_runtimes: Default::default(),
     };
     match CodingTaskProvider.setup(&loaded, &s.run, &s.sandbox) {
         Ok(()) => panic!("setup must refuse a write through a symlink"),
@@ -211,6 +212,7 @@ fn setup_content_still_overwrites_a_real_file_and_keeps_its_mode() {
         base_dir: s.base.clone(),
         source: WorkloadSource::OnDisk,
         lab_inputs: None,
+        image_runtimes: Default::default(),
     };
     CodingTaskProvider
         .setup(&loaded, &s.run, &s.sandbox)

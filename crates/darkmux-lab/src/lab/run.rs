@@ -358,8 +358,9 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
     prepare_workload(&mut loaded_workload, opts.inject_context.as_deref())?;
     let prune = check_fixture_and_read_role(&mut loaded_workload, &paths)?;
     // (#3831) The workload's declared runtimes, checked and installed now,
-    // before any model loads.
-    crate::lab::runtimes::preflight(&loaded_workload, &crate::providers::coding_task::RunPlacement::read())?;
+    // before any model loads; (#3832) under Docker, measured in the image.
+    loaded_workload.image_runtimes =
+        crate::lab::runtimes::preflight(&loaded_workload, &crate::providers::coding_task::RunPlacement::read())?;
 
     let registry_loaded = load_registry(opts.config_path.as_deref())?;
     // (#2902) With no `--profile`, the run is on the profile bound to the
@@ -1226,6 +1227,7 @@ mod tests {
             base_dir: std::path::PathBuf::new(),
             source: crate::workloads::types::WorkloadSource::Embedded,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
         assert_eq!(super::workload_role(&loaded).as_deref(), Some("provider-role"));
     }
@@ -1578,6 +1580,7 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
         let resolved = resolve_source_sandbox(&loaded, &paths).unwrap();
         assert_eq!(resolved, paths.sandboxes.join("demo"));
@@ -1622,6 +1625,7 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
         let err = resolve_source_sandbox(&loaded, &paths)
             .expect_err("a semver range operator should be rejected");
@@ -2193,6 +2197,7 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
 
         let resolved = resolve_source_sandbox(&loaded, &paths).unwrap();
@@ -2260,6 +2265,7 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -2313,6 +2319,7 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -2381,6 +2388,7 @@ mod tests {
             base_dir: project.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
         // The registry lookup lands on the home tier.
         let err = resolve_source_sandbox(&loaded, &auto_paths).unwrap_err();
@@ -2472,6 +2480,7 @@ mod tests {
             base_dir: project.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
 
         // The registry lookup finds the home-registered fixture.
@@ -2533,6 +2542,7 @@ mod tests {
             base_dir: project.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -3095,6 +3105,7 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
 
         // With context → prepended ahead of the original prompt.
@@ -3127,6 +3138,7 @@ mod tests {
                 base_dir: std::path::PathBuf::from("/nonexistent"),
                 source: crate::workloads::types::WorkloadSource::OnDisk,
                 lab_inputs: None,
+                image_runtimes: Default::default(),
             }
         };
         assert!(refuse_keys_another_provider_ignores(&doc("prompt")).is_ok());
@@ -3147,6 +3159,7 @@ mod tests {
                 base_dir: std::path::PathBuf::from("/nonexistent"),
                 source: crate::workloads::types::WorkloadSource::OnDisk,
                 lab_inputs: None,
+                image_runtimes: Default::default(),
             }
         };
         assert!(refuse_keys_another_provider_ignores(&doc("coding-task")).is_ok());
@@ -3172,6 +3185,7 @@ mod tests {
             base_dir: tmp.path().join("doc"),
             source: crate::workloads::types::WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
         apply_inject_context(&mut w, Some("CTX"), &fixture);
         assert_eq!(w.manifest.workload.prompt.as_deref(), Some("CTX\n\nfrom the fixture"));
@@ -3195,6 +3209,7 @@ mod tests {
             base_dir: doc.clone(),
             source: crate::workloads::types::WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         };
         let mut coding = load("coding-task");
         prepare_workload(&mut coding, Some("CTX")).unwrap();

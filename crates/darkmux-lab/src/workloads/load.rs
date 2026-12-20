@@ -457,6 +457,7 @@ fn parse(path: &Path, source: WorkloadSource) -> Result<LoadedWorkload> {
         base_dir,
         source,
         lab_inputs: None,
+        image_runtimes: Default::default(),
     })
 }
 
@@ -502,6 +503,7 @@ fn parse_str(raw: &str, id: &str) -> Result<LoadedWorkload> {
         base_dir: base,
         source: WorkloadSource::Embedded,
         lab_inputs: None,
+        image_runtimes: Default::default(),
     })
 }
 

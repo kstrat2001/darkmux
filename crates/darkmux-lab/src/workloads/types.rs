@@ -253,6 +253,11 @@ pub(crate) struct LoadedWorkload {
     /// workload bound to no fixture and refuses one bound to a fixture
     /// (`providers::lab_inputs`).
     pub lab_inputs: Option<darkmux_crew::dispatch::LabInputs>,
+    /// (#3832) Each declared runtime's version as `lab run`'s preflight
+    /// measured it in a Docker run's image (`lab::runtimes::preflight`),
+    /// which the run's manifest records as `isolation.image_runtimes`. Empty
+    /// for any other sandbox, and until the preflight runs.
+    pub image_runtimes: std::collections::BTreeMap<String, String>,
 }
 
 /// Which tier a loaded workload actually resolved from — the WINNING tier of

@@ -1394,6 +1394,7 @@ pub(crate) fn run_isolation(
         tests,
         image_not_used: declared.filter(|_| !image_used).map(str::to_string),
         runtimes: Default::default(),
+        image_runtimes: Default::default(),
     }
 }
 
@@ -1412,6 +1413,7 @@ pub(crate) fn dispatch_isolation(
         tests: None,
         image_not_used: declared.filter(|_| kind != Some(darkmux_sandbox::BackendKind::Docker)).map(str::to_string),
         runtimes: Default::default(),
+        image_runtimes: Default::default(),
     }
 }
 
@@ -1465,6 +1467,7 @@ pub(crate) fn finish_run(f: FinishInputs<'_>, d: &Dispatched) -> Result<RunResul
                     &f.loaded.manifest.workload.runtimes,
                     crate::lab::runtimes::supplied_here(&f.placement),
                 ),
+                image_runtimes: crate::lab::runtimes::measured(f.loaded, crate::lab::runtimes::in_docker(&f.placement)),
                 ..run_isolation(
                     f.loaded.manifest.workload.image.as_deref(),
                     f.placement.tests_on_host,
@@ -1728,6 +1731,7 @@ mod tests {
             base_dir,
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         }
     }
 
@@ -1842,6 +1846,31 @@ mod tests {
             let recorded = manifest["isolation"].get("runtimes").cloned();
             let expected = want.then(|| serde_json::json!({"node": "24.22.3"}));
             assert_eq!(recorded, expected, "case {i} on {platform}: {manifest}");
+        }
+    }
+
+    /// (#3832) What the preflight measured in a Docker run's image reaches
+    /// the manifest as `isolation.image_runtimes`, beside darkmux's own build
+    /// for tests on the host; a run whose work ran in no image records none.
+    #[test]
+    fn the_manifest_records_what_the_preflight_measured_in_the_image() {
+        use darkmux_sandbox::BackendKind;
+        let tmp = TempDir::new().unwrap();
+        let mut spec = basic_spec();
+        spec.runtimes = [("node".to_string(), "22".to_string())].into();
+        let mut loaded = make_loaded(spec, tmp.path().to_path_buf());
+        loaded.image_runtimes = [("node".to_string(), "22.21.1".to_string())].into();
+        let profile = darkmux_types::Profile::default();
+        let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
+        let on_host = RunPlacement { tests_on_host: true, ..placed(BackendKind::Docker) };
+        for (i, (placement, want)) in [(placed(BackendKind::Docker), true), (on_host, true), (placed(BackendKind::Seatbelt), false)].into_iter().enumerate() {
+            let run_dir = tmp.path().join(format!("img{i}"));
+            fs::create_dir_all(&run_dir).unwrap();
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new() };
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, placement }, &d).unwrap();
+            let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
+            let recorded = manifest["isolation"].get("image_runtimes").cloned();
+            assert_eq!(recorded, want.then(|| serde_json::json!({"node": "22.21.1"})), "case {i}: {manifest}");
         }
     }
 
@@ -3284,6 +3313,7 @@ mod tests {
             isolation: Some(crate::lab::manifest::RunIsolation {
                 extras: Default::default(),
                 runtimes: Default::default(),
+                image_runtimes: Default::default(),
                 sandbox: Some(sandbox.into()),
                 tests: Some(tests.into()),
                 image_not_used: None,

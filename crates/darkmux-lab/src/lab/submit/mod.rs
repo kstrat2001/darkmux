@@ -73,7 +73,11 @@ pub fn looks_like_path(value: &str) -> bool {
     let patterns = PATTERNS.get_or_init(|| {
         [
             // `(?-u:\b)`: an ASCII word boundary, as in the site's JavaScript.
-            r"(?i)/(?:users|home|root|private|var|tmp|opt|volumes|mnt|media|srv|library)(?:/|(?-u:\b))",
+            r"(?i)/(?:users|home|root|private|var|tmp|opt|volumes|mnt|media|srv)(?:/|(?-u:\b))",
+            // (#3832) `/Library` is a macOS folder, and also every official
+            // image's namespace on a registry (`docker.io/library/node`): a
+            // path only where no host or folder name runs into its slash.
+            r"(?i)(?:^|[^A-Za-z0-9._-])/library(?:/|(?-u:\b))",
             r"(?i)(?-u:\b)file:",
             r"~[A-Za-z0-9._-]*/",
             r"(?:^|[^A-Za-z0-9])[A-Za-z]:[\\/]",

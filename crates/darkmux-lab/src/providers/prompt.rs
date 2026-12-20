@@ -89,6 +89,7 @@ impl WorkloadProvider for PromptProvider {
         let on_host = !one_call && kind.as_ref().is_ok_and(|k| k.on_host());
         let isolation = crate::lab::manifest::RunIsolation {
             runtimes: crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, on_host),
+            image_runtimes: crate::lab::runtimes::measured(loaded, ran_in_an_image(one_call, &kind)),
             ..prompt_isolation(loaded.manifest.workload.image.as_deref(), one_call, kind)
         };
         if let Some(note) = image_note(&isolation, one_call) {
@@ -322,6 +323,12 @@ fn record_isolation(run_dir: &Path, isolation: Option<&crate::lab::manifest::Run
     let mut manifest = RunManifest::read(run_dir)?;
     manifest.isolation = Some(isolation.clone());
     manifest.write(run_dir)
+}
+
+/// (#3832) Whether a prompt run's dispatch ran in an image: one in a Docker
+/// sandbox, never a one-call dispatch (which runs in none).
+fn ran_in_an_image(one_call: bool, kind: &std::result::Result<darkmux_sandbox::BackendKind, String>) -> bool {
+    !one_call && kind.as_ref().is_ok_and(|k| *k == darkmux_sandbox::BackendKind::Docker)
 }
 
 /// (#3825) Where a prompt run's dispatch ran, for its manifest. A one-call
@@ -963,6 +970,7 @@ mod tests {
             base_dir,
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         }
     }
 
@@ -1596,6 +1604,7 @@ mod tests {
         let iso = |sandbox: Option<&str>, image_not_used: Option<&str>| RunIsolation {
             extras: Default::default(),
             runtimes: Default::default(),
+            image_runtimes: Default::default(),
             sandbox: sandbox.map(str::to_string),
             tests: None,
             image_not_used: image_not_used.map(str::to_string),

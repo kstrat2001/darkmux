@@ -91,7 +91,9 @@ pub const RESUME_ORIGIN_SCHEMA_VERSION: &str = "1.1";
 /// tools sends one; a container's runtime never does). 1.4 adds `isolation`
 /// (#3112): the sandbox the run used, where its tests ran, and a pinned image
 /// that was not used. 1.5 adds `isolation.runtimes` (#3831): the exact
-/// version of each runtime the workload declared that darkmux supplied.
+/// version of each runtime the workload declared that darkmux supplied; and
+/// `isolation.image_runtimes` (#3832): under Docker, each declared runtime's
+/// exact version as measured in the image at `lab run`'s preflight.
 pub const RUN_MANIFEST_SCHEMA_VERSION: &str = "1.5";
 /// The key the lab run manifest's shared marker lives under.
 pub const RUN_MANIFEST_KEY: &str = "manifest_schema_version";

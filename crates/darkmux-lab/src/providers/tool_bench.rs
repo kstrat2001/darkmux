@@ -1257,6 +1257,7 @@ impl WorkloadProvider for ToolBenchProvider {
         let kind = sandbox.clone().map(|s| s.kind);
         let isolation = crate::lab::manifest::RunIsolation {
             runtimes: crate::lab::runtimes::supplied(&wl.runtimes, kind.as_ref().is_ok_and(|k| k.on_host())),
+            image_runtimes: crate::lab::runtimes::measured(loaded, kind.as_ref().is_ok_and(|k| *k == darkmux_sandbox::BackendKind::Docker)),
             ..crate::providers::coding_task::dispatch_isolation(wl.image.as_deref(), kind)
         };
         crate::providers::coding_task::announce_image_not_used(&isolation);
@@ -2360,6 +2361,7 @@ not json — tolerated
             base_dir: PathBuf::new(),
             source: crate::workloads::types::WorkloadSource::Embedded,
             lab_inputs: None,
+            image_runtimes: Default::default(),
         }
     }
 

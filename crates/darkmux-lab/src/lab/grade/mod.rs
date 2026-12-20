@@ -1349,7 +1349,7 @@ pub fn regrade(run: &str, fixture: Option<&Path>, write: bool) -> Result<Regrade
     let run_dir = crate::lab::inspect::resolve_run_dir(run);
     let manifest = RunManifest::read(&run_dir)?;
     let ungraded = Ungraded::from_manifest(&manifest);
-    let graded = grade_kept(&run_dir, &manifest, fixture)?;
+    let graded = grade_kept(&run_dir, &manifest, fixture, write)?;
     let record = if write {
         self::record(&run_dir, graded, &ungraded)?
     } else {
@@ -1368,13 +1368,19 @@ pub fn regrade(run: &str, fixture: Option<&Path>, write: bool) -> Result<Regrade
 /// run's manifest is written only with a verdict the grader reached. A
 /// grading the result made impossible ([`ResultFault`]) is that verdict: a
 /// graded fail, as the lab run records it.
-fn grade_kept(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) -> Result<GradeRecord> {
+/// (#3832 review) With `record`, a regrade whose placement moved from where
+/// the run's tests ran is refused before it grades: its verdict would
+/// replace the run's shareable one with a verdict reached elsewhere.
+fn grade_kept(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>, record: bool) -> Result<GradeRecord> {
     let loaded = graded_workload(run_dir, manifest)?;
     let spec = declared_grade(&loaded)?;
     let fixture_dir = run_fixture(run_dir, manifest, fixture)?;
     let result = kept_result(run_dir, manifest)?;
     let (placement, moved) = regrade_placement(manifest, loaded.manifest.workload.image.as_deref());
     if let Some(note) = moved {
+        if record {
+            bail!("{}", record_refusal(&note));
+        }
         eprintln!("{note}");
     }
     let now = crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, crate::lab::runtimes::supplied_here(&placement));
@@ -1437,6 +1443,17 @@ pub(crate) fn regrade_placement(
         _ => None,
     };
     (placement, note)
+}
+
+/// (#3832 review) Why `lab grade --record` refuses a regrade whose placement
+/// moved: `note` is [`regrade_placement`]'s, naming both placements.
+fn record_refusal(note: &str) -> String {
+    let moved = note.strip_prefix("darkmux lab grade: ").unwrap_or(note);
+    format!(
+        "not recorded: {moved}. A grade recorded there would replace this run's verdict with one it did not reach \
+         where it ran; set `runtime.sandbox` and `runtime.tests_on_host` as they were for the run and grade it \
+         with --record again, or grade it without --record to see the result here"
+    )
 }
 
 /// (#3831 review) Refuse a regrade whose suite would run another build of a

@@ -18,10 +18,15 @@ fn shared(manifest: &Value, workload: &Value) -> Value {
     v
 }
 
+fn entry(name: &str, version: &str, series: &str, from: &str, used_by: &[&str]) -> Value {
+    json!({"name": name, "version": version, "series": series, "from": from, "used_by": used_by})
+}
+
 /// The central claim: two runs of one eval that differ only in sandbox, or
-/// only in a runtime's major version, differ in the bundle's `isolation`.
+/// only in a runtime's series, differ in the bundle's `isolation`, and every
+/// runtime named is one the run measured or was given.
 #[test]
-fn runs_differing_in_sandbox_or_runtime_major_differ_in_documented_fields() {
+fn runs_differing_in_sandbox_or_runtime_series_differ_in_documented_fields() {
     let doc = workload(Some("node:24@sha256:aa"), json!({"node": "24"}));
     let seatbelt = shared(
         &manifest(
@@ -30,18 +35,20 @@ fn runs_differing_in_sandbox_or_runtime_major_differ_in_documented_fields() {
         &doc,
     );
     let docker = shared(
-        &manifest(json!({"sandbox": "docker", "tests": "docker:node:24@sha256:aa"})),
+        &manifest(
+            json!({"sandbox": "docker", "tests": "docker:node:24@sha256:aa", "image_runtimes": {"node": "24.11.0"}}),
+        ),
         &doc,
     );
     assert_eq!(
         seatbelt,
         json!({"sandbox": "seatbelt", "tests": "seatbelt", "image": null,
-            "runtimes": {"node": {"version": "24.22.3", "major": "24", "from": "darkmux"}}})
+            "runtimes": [entry("node", "24.22.3", "24", "darkmux", &["model", "tests"])]})
     );
     assert_eq!(
         docker,
         json!({"sandbox": "docker", "tests": "docker", "image": "node:24@sha256:aa",
-            "runtimes": {"node": {"version": null, "major": "24", "from": "image"}}})
+            "runtimes": [entry("node", "24.11.0", "24", "image", &["model", "tests"])]})
     );
     let node22 = shared(
         &manifest(
@@ -49,32 +56,32 @@ fn runs_differing_in_sandbox_or_runtime_major_differ_in_documented_fields() {
         ),
         &workload(None, json!({"node": "22"})),
     );
-    assert_eq!(node22["runtimes"]["node"]["major"], "22");
+    assert_eq!(node22["runtimes"][0]["series"], "22");
     assert_ne!(
-        node22["runtimes"]["node"]["major"],
-        seatbelt["runtimes"]["node"]["major"]
+        node22["runtimes"][0]["series"],
+        seatbelt["runtimes"][0]["series"]
     );
 }
 
-/// A declared runtime is named only for a Docker run, whose image supplied
-/// it. A run on the host's own toolchain that recorded no runtime (a
-/// manifest from before 1.5, or a workload darkmux supplied none for) names
-/// none, whatever the workload declares: an empty object, never a guess.
+/// (#3832 review) A declaration is never published as a runtime: a Docker
+/// run that recorded no measurement (a run from before darkmux measured the
+/// image), and a run on the host's own toolchain, name none, whatever the
+/// workload declares. An empty list, never a guess.
 #[test]
-fn a_declaration_is_never_a_runtime_outside_docker() {
+fn a_declaration_is_never_a_runtime() {
     let doc = workload(Some("node:24"), json!({"node": "24"}));
-    for sandbox in ["seatbelt", "landlock"] {
-        let v = shared(
-            &manifest(json!({"sandbox": sandbox, "tests": sandbox})),
-            &doc,
-        );
-        assert_eq!(v["runtimes"], json!({}), "{sandbox}");
-        assert!(v["image"].is_null(), "no image in a sandbox on the host");
+    for (sandbox, tests) in [
+        ("seatbelt", "seatbelt"),
+        ("landlock", "landlock"),
+        ("docker", "docker:node:24"),
+    ] {
+        let v = shared(&manifest(json!({"sandbox": sandbox, "tests": tests})), &doc);
+        assert_eq!(v["runtimes"], json!([]), "{sandbox}");
     }
     let one_call = shared(&manifest(json!({"image_not_used": "node:24"})), &doc);
     assert_eq!(
         one_call,
-        json!({"sandbox": null, "tests": null, "image": null, "runtimes": {}}),
+        json!({"sandbox": null, "tests": null, "image": null, "runtimes": []}),
         "a one-call dispatch ran in none"
     );
 }
@@ -99,21 +106,32 @@ fn a_run_with_no_isolation_shares_null() {
     );
 }
 
-/// `runtime.tests_on_host`: the tests ran on the host on darkmux's pinned
-/// build, under a sandbox on the host and under Docker alike. Under Docker
-/// the image is still named (the model's work ran in it), and the runtimes
-/// are darkmux's, which ran the tests, never the image's declaration.
+/// `runtime.tests_on_host`: under a sandbox on the host darkmux's build
+/// serves both the model's work and the tests. (#3832 review) Under Docker
+/// the image's measured runtime serves the model and darkmux's build the
+/// tests: both are listed, each saying which part of the run it describes.
 #[test]
-fn tests_on_the_host_share_host_and_darkmuxs_build() {
+fn each_runtime_says_which_part_of_the_run_used_it() {
     let doc = workload(Some("node:24"), json!({"node": "24"}));
     let seatbelt = shared(
         &manifest(json!({"sandbox": "seatbelt", "tests": "host", "runtimes": {"node": "24.22.3"}})),
         &doc,
     );
     assert_eq!(seatbelt["tests"], "host");
-    assert_eq!(seatbelt["runtimes"]["node"]["from"], "darkmux");
+    assert_eq!(
+        seatbelt["runtimes"],
+        json!([entry(
+            "node",
+            "24.22.3",
+            "24",
+            "darkmux",
+            &["model", "tests"]
+        )])
+    );
     let docker = shared(
-        &manifest(json!({"sandbox": "docker", "tests": "host", "runtimes": {"node": "24.22.3"}})),
+        &manifest(
+            json!({"sandbox": "docker", "tests": "host", "runtimes": {"node": "24.22.3"}, "image_runtimes": {"node": "24.11.0"}}),
+        ),
         &doc,
     );
     assert_eq!(
@@ -122,7 +140,19 @@ fn tests_on_the_host_share_host_and_darkmuxs_build() {
     );
     assert_eq!(
         docker["runtimes"],
-        json!({"node": {"version": "24.22.3", "major": "24", "from": "darkmux"}})
+        json!([
+            entry("node", "24.22.3", "24", "darkmux", &["tests"]),
+            entry("node", "24.11.0", "24", "image", &["model"])
+        ])
+    );
+    let dispatches = shared(
+        &manifest(json!({"sandbox": "seatbelt", "runtimes": {"node": "24.22.3"}})),
+        &doc,
+    );
+    assert_eq!(
+        dispatches["runtimes"],
+        json!([entry("node", "24.22.3", "24", "darkmux", &["model"])]),
+        "no tests of its own"
     );
     let nothing_declared = shared(
         &manifest(json!({"sandbox": "docker", "tests": "host"})),
@@ -130,13 +160,36 @@ fn tests_on_the_host_share_host_and_darkmuxs_build() {
     );
     assert_eq!(
         (&nothing_declared["image"], &nothing_declared["runtimes"]),
-        (&json!("darkmux-runtime"), &json!({}))
+        (&json!("darkmux-runtime"), &json!([]))
+    );
+    let inconsistent = shared(
+        &manifest(
+            json!({"sandbox": "docker", "tests": "docker:x", "runtimes": {"node": "24.22.3"}}),
+        ),
+        &doc,
+    );
+    assert_eq!(
+        inconsistent["runtimes"],
+        json!([]),
+        "darkmux's build used by no part of a Docker run is not named"
+    );
+    let stray = shared(
+        &manifest(
+            json!({"sandbox": "seatbelt", "tests": "seatbelt", "image_runtimes": {"node": "22.21.1"}}),
+        ),
+        &doc,
+    );
+    assert_eq!(
+        stray["runtimes"],
+        json!([]),
+        "an image's measurement on a run that used no image is not named"
     );
 }
 
 /// Under Docker the image is the one the tests ran in, else the workload's
 /// pinned image (a run whose only work is dispatches), else darkmux's own
 /// runtime image. An image the site would refuse is null, with the reason.
+/// Python's series is its major and minor.
 #[test]
 fn the_image_is_the_one_the_work_ran_in() {
     let tests = shared(
@@ -145,7 +198,7 @@ fn the_image_is_the_one_the_work_ran_in() {
     );
     assert_eq!(tests["image"], "darkmux-runtime");
     let dispatches = shared(
-        &manifest(json!({"sandbox": "docker"})),
+        &manifest(json!({"sandbox": "docker", "image_runtimes": {"python": "3.13.1"}})),
         &workload(Some("python:3.13-slim"), json!({"python": "3.13"})),
     );
     assert_eq!(
@@ -154,13 +207,18 @@ fn the_image_is_the_one_the_work_ran_in() {
     );
     assert_eq!(
         dispatches["runtimes"],
-        json!({"python": {"version": null, "major": "3", "from": "image"}})
+        json!([entry("python", "3.13.1", "3.13", "image", &["model"])])
     );
-    let recorded_none = shared(
-        &manifest(json!({"sandbox": "docker", "runtimes": {}})),
-        &workload(Some("python:3.13-slim"), json!({"python": "3.13"})),
+    let official = shared(
+        &manifest(
+            json!({"sandbox": "docker", "tests": "docker:docker.io/library/node:24-bookworm"}),
+        ),
+        &workload(None, json!({})),
     );
-    assert_eq!(recorded_none["runtimes"], dispatches["runtimes"], "an empty record is no build of darkmux's");
+    assert_eq!(
+        official["image"], "docker.io/library/node:24-bookworm",
+        "a registry-qualified official image is not a path"
+    );
     let mut why = Vec::new();
     let odd = isolation_from(
         &manifest(json!({"sandbox": "docker", "tests": "docker:two  spaces"})),
@@ -182,27 +240,28 @@ fn an_unknown_placement_is_null() {
     assert_eq!((&v["sandbox"], &v["tests"]), (&Value::Null, &Value::Null));
 }
 
+/// (#3832) A run whose recorded grade cannot be shown to be where its tests
+/// ran is not shared: a grade recorded elsewhere (a `lab grade --record`
+/// under other settings); one recorded for a run that recorded no placement
+/// (a run before run manifest 1.4, regraded since); and a grade whose
+/// placement an older darkmux's regrade dropped (coding-task schema 11 or
+/// later, its tests placed, its grade saying nowhere). A grade that ran where
+/// the tests did, or one from before darkmux recorded it, is no refusal.
 #[test]
-fn the_major_is_the_first_number() {
-    assert_eq!(major_of("24.22.3").as_deref(), Some("24"));
-    assert_eq!(major_of("24").as_deref(), Some("24"));
-    assert_eq!(major_of("3.13").as_deref(), Some("3"));
-    for none in ["", "lts", ".1", "v24", "12345.1"] {
-        assert_eq!(major_of(none), None, "{none}");
-    }
-}
-
-/// (#3832) A run whose recorded grade ran its suite elsewhere than its own
-/// tests ran (a `lab grade --record` under other settings) is not shared:
-/// its verdict is not the run's. A grade that ran where the tests did, or
-/// one recorded before darkmux said where (no `ran_in`), is no refusal.
-#[test]
-fn a_grade_recorded_elsewhere_than_the_runs_tests_is_refused() {
-    let graded = |ran_in: Value, tests: Value| {
-        json!({"isolation": {"sandbox": "seatbelt", "tests": tests},
-        "verify": {"passed": true, "grade": {"passed": true, "checks": [], "ran_in": ran_in}}})
+fn a_grade_not_shown_to_be_where_the_tests_ran_is_refused() {
+    let graded = |schema: u64, ran_in: Value, tests: Value| {
+        let mut m = json!({"schema_version": schema,
+            "verify": {"passed": true, "grade": {"passed": true, "checks": []}}});
+        if !tests.is_null() {
+            m["isolation"] = json!({"sandbox": "seatbelt", "tests": tests});
+        }
+        if !ran_in.is_null() {
+            m["verify"]["grade"]["ran_in"] = ran_in;
+        }
+        m
     };
-    let why = regrade_moved(&graded(json!("docker:node:22"), json!("seatbelt"))).expect("refused");
+    let why =
+        regrade_moved(&graded(11, json!("docker:node:22"), json!("seatbelt"))).expect("moved");
     for part in [
         "docker:node:22",
         "seatbelt",
@@ -213,18 +272,37 @@ fn a_grade_recorded_elsewhere_than_the_runs_tests_is_refused() {
     ] {
         assert!(why.contains(part), "{part} not in {why}");
     }
+    let why =
+        regrade_moved(&graded(11, json!("host"), Value::Null)).expect("no placement recorded");
+    assert!(
+        why.contains("`host`") && why.contains("recorded no placement"),
+        "{why}"
+    );
+    let why = regrade_moved(&graded(11, Value::Null, json!("seatbelt")))
+        .expect("dropped by an older darkmux");
+    for part in [
+        "schema 11",
+        "older darkmux",
+        "`seatbelt`",
+        "darkmux lab grade <run> --record",
+    ] {
+        assert!(why.contains(part), "{part} not in {why}");
+    }
     assert_eq!(
-        regrade_moved(&graded(json!("seatbelt"), json!("seatbelt"))),
+        regrade_moved(&graded(11, json!("seatbelt"), json!("seatbelt"))),
         None
     );
     assert_eq!(
-        regrade_moved(&graded(Value::Null, json!("seatbelt"))),
+        regrade_moved(&graded(10, Value::Null, json!("seatbelt"))),
         None,
         "graded before darkmux said where"
     );
     assert_eq!(
-        regrade_moved(&graded(json!("host"), Value::Null)),
+        regrade_moved(&graded(9, Value::Null, Value::Null)),
         None,
-        "the run recorded no placement to claim"
+        "an old run, graded by an old darkmux"
     );
+    let mut ungraded = graded(11, Value::Null, json!("seatbelt"));
+    ungraded["verify"].as_object_mut().unwrap().remove("grade");
+    assert_eq!(regrade_moved(&ungraded), None, "no grade, nothing to show");
 }

@@ -773,6 +773,7 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
         base_dir: tmp.path().to_path_buf(),
         source: crate::workloads::types::WorkloadSource::OnDisk,
         lab_inputs: None,
+        image_runtimes: Default::default(),
     };
     let mut s = spec();
     s.suite.as_mut().unwrap().more_than_baseline = false;
@@ -862,6 +863,7 @@ fn the_lab_run_step_records_a_fail_when_the_gate_errs() {
         base_dir: tmp.path().to_path_buf(),
         source: crate::workloads::types::WorkloadSource::OnDisk,
         lab_inputs: None,
+        image_runtimes: Default::default(),
     };
     let got = apply(
         &run_dir,
@@ -962,6 +964,7 @@ fn apply_with_spec(
         base_dir: root.to_path_buf(),
         source: crate::workloads::types::WorkloadSource::OnDisk,
         lab_inputs: None,
+        image_runtimes: Default::default(),
     };
     let raw = crate::workloads::types::VerifyOutcome {
         passed: true,
@@ -2028,6 +2031,7 @@ fn the_graders_suite_under_seatbelt_runs_the_node_its_workload_declares() {
         base_dir: tmp.path().to_path_buf(),
         source: crate::workloads::types::WorkloadSource::User,
         lab_inputs: None,
+        image_runtimes: Default::default(),
     };
     let placement = crate::providers::coding_task::RunPlacement { sandbox: Ok(darkmux_sandbox::BackendKind::Seatbelt), tests_on_host: false, read: None };
     let runner = Runner::for_workload(&loaded, &placement).unwrap();
@@ -2088,25 +2092,36 @@ fn a_regrade_on_another_build_of_a_declared_runtime_is_refused() {
     }
 }
 
-/// (#3832) A regrade records where its suite ran now (`ran_in`), so a
-/// verdict reached in another placement than the run's own tests is told
-/// apart: `lab submit` refuses such a run, and takes one regraded where it ran.
+/// (#3832) A regrade records where its suite ran (`ran_in`), so `lab
+/// submit` can tell a verdict reached elsewhere from the run's. (#3832
+/// review) `--record` refuses a regrade whose placement moved, naming both
+/// (it would replace the run's shareable verdict with one reached
+/// elsewhere); without `--record` the regrade runs and says the move.
 #[test]
 #[serial_test::serial]
-fn a_regrade_records_where_its_suite_ran_and_submit_refuses_one_that_moved() {
+fn a_regrade_records_where_its_suite_ran_and_refuses_to_record_a_moved_one() {
     let _host = TestsOnHost::set();
     let tmp = TempDir::new().unwrap();
     let _home = Home::set(&tmp.path().join("home"));
-    for (tests, moved) in [("seatbelt", true), ("host", false)] {
-        let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
-            m["isolation"] = serde_json::json!({"sandbox": "seatbelt", "tests": tests});
-        });
-        regrade_at(&run_dir, None, true).unwrap();
-        let m = RunManifest::read(&run_dir).unwrap();
-        assert_eq!(m.verify_report().unwrap().grade.as_ref().unwrap().ran_in.as_deref(), Some("host"), "{tests}");
-        assert_eq!(m.schema_version, Some(11), "v11: verify.grade.ran_in");
-        let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(crate::lab::submit::isolation::regrade_moved(&raw).is_some(), moved, "{tests}");
-        fs::remove_dir_all(tmp.path().join("runs")).unwrap();
+    let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+        m["isolation"] = serde_json::json!({"sandbox": "seatbelt", "tests": "seatbelt"});
+    });
+    let before = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
+    let why = format!("{:#}", regrade_at(&run_dir, None, true).err().expect("refused"));
+    for part in ["`seatbelt`", "`host`", "--record", "runtime.sandbox", "runtime.tests_on_host"] {
+        assert!(why.contains(part), "{part} not in {why}");
     }
+    assert_eq!(fs::read_to_string(run_dir.join("manifest.json")).unwrap(), before, "nothing recorded");
+    assert!(regrade_at(&run_dir, None, false).unwrap().passed(), "a plain regrade still runs, with the note");
+    fs::remove_dir_all(tmp.path().join("runs")).unwrap();
+
+    let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+        m["isolation"] = serde_json::json!({"sandbox": "seatbelt", "tests": "host"});
+    });
+    regrade_at(&run_dir, None, true).unwrap();
+    let m = RunManifest::read(&run_dir).unwrap();
+    assert_eq!(m.verify_report().unwrap().grade.as_ref().unwrap().ran_in.as_deref(), Some("host"));
+    assert_eq!(m.schema_version, Some(11), "v11: verify.grade.ran_in");
+    let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(crate::lab::submit::isolation::regrade_moved(&raw), None, "graded where its tests ran");
 }
