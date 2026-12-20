@@ -79,6 +79,7 @@ fn the_wire_names_are_fixed() {
         "dispatch.per_turn_cap.salvaged", "dispatch.tool_call.discarded",
         "dispatch.tool.malformed_names", "dispatch.escalation.triggered",
         "dispatch.feedback.injected", "trajectory.header", "model.prompt.progress",
+        "dispatch.endpoint.tool_call_refused",
     ];
     for name in names {
         let e = parse_line(&format!(r#"{{"type":"{name}"}}"#)).unwrap_or_else(|| panic!("{name} does not parse"));
@@ -483,6 +484,23 @@ fn a_prompt_progress_event_reads_back_with_its_turn_and_counts() {
     assert_eq!((e.seq(), e.ts()), (Some(4), Some(9)));
 }
 
+/// (#3839, trajectory 1.2) The endpoint ended a stream over the model's tool
+/// call: the turn it ended, the server's message, and where the turn stands
+/// against the malformed-turn bound.
+#[test]
+fn an_endpoint_refusal_reads_back_with_its_message_and_count() {
+    let line = r#"{"type":"dispatch.endpoint.tool_call_refused","seq":3,"ts":9,"message":"The model called 'read_file' which is not among the offered tools","consecutive_malformed_turns":2,"limit":3}"#;
+    let e = parse_line(line);
+    assert!(
+        matches!(&e, Some(TrajectoryEvent::EndpointToolCallRefused(r)) if r.seq == 3
+            && r.message.starts_with("The model called 'read_file'")
+            && r.consecutive_malformed_turns == 2 && r.limit == 3),
+        "{e:?}"
+    );
+    let e = e.unwrap();
+    assert_eq!(parse_line(&serde_json::to_string(&e).unwrap()), Some(e));
+}
+
 /// Every event's turn and clock, by type: the clock for every type but the
 /// header (and an unknown type), the turn for every type but the execution
 /// bookends, the compaction events and the pre-send bound.
@@ -503,7 +521,7 @@ fn every_event_type_reports_its_turn_and_clock() {
         "dispatch.tool.repeated_failure", "dispatch.intra_turn_stall.recovered",
         "dispatch.empty_tool_calls.recovered", "dispatch.per_turn_cap.salvaged", "dispatch.tool_call.discarded",
         "dispatch.tool.malformed_names", "dispatch.escalation.triggered", "dispatch.feedback.injected",
-        "trajectory.header",
+        "dispatch.endpoint.tool_call_refused", "trajectory.header",
     ];
     for name in names {
         let e = parse_line(&format!(r#"{{"type":"{name}","seq":7,"ts":9}}"#)).unwrap_or_else(|| panic!("{name}"));

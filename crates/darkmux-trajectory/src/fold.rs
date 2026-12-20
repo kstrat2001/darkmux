@@ -297,6 +297,7 @@ impl TrajectoryFold {
             | E::ReasoningBoundNotApplied(_)
             | E::ToolCallDiscarded(_)
             | E::EscalationTriggered(_)
+            | E::EndpointToolCallRefused(_)
             | E::Header(_)
             | E::Unknown => {}
         }

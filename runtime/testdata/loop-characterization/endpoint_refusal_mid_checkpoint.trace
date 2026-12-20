@@ -1,0 +1,35 @@
+scenario: endpoint_refusal_mid_checkpoint
+outcome: Stop
+final_answer: None
+turn_delay_effective_ms: 0
+failed_to_run: 0
+messages:
+  system chars=11 calls=0 "test system"
+  user chars=11 calls=0 "do the task"
+  system chars=371 calls=0 "[darkmux-runtime] The server rejected the tool c…"
+  assistant chars=47 calls=0 "the first part of a long answer that ends here."
+sleeps: []
+requests:
+  #1 model="test-model" max_tokens=500 stream=true roles=[system,user]
+  #2 model="test-model" max_tokens=500 stream=true roles=[system,user,assistant]
+  #3 model="test-model" max_tokens=500 stream=true roles=[system,user,assistant,user]
+checkpoint: turns=1 tokens=500 compactions=0 hand_back=true pending=0 seq_base=0 head_started=false roles=[system,user,assistant,system]
+events:
+  {"schema_version":"1.2","type":"trajectory.header"}
+  {"prompt_chars":11,"seq":1,"system_chars":11,"type":"model.streaming.start"}
+  {"cumulative_chars":37,"delta_chars":37,"generated_chars":37,"partial_index":1,"seq":1,"tool_calls_present":false,"type":"model.partial"}
+  {"cumulative_chars":37,"delta_chars":0,"generated_chars":37,"partial_index":2,"seq":1,"tool_calls_present":false,"type":"model.partial"}
+  {"chars_per_token":0.07400000095367432,"observations":0,"partial_count":2,"seq":1,"tool_calls_count":0,"total_content_chars":37,"type":"model.streaming.end"}
+  {"max":null,"seq":1,"type":"dispatch.context","used":100}
+  {"calls_planned":true,"finish_reason":"length","seq":1,"tool_calls":null,"type":"model.completed","usage":{"cached_tokens":null,"completion_tokens":500,"prompt_tokens":100,"reasoning_tokens":null,"total_tokens":600}}
+  {"seq":1,"type":"dispatch.reasoning_bound.not_applied"}
+  {"bound":{"kind":"max_tokens_per_call","source":"built-in","value":500},"checkpoint":1,"judged_chars":36,"policy":"conclude","seq":1,"slice_tokens":500,"tail_ratio":null,"type":"dispatch.checkpoint","verdict":"continue","would_conclude":false}
+  {"prompt_chars":48,"seq":1,"system_chars":11,"type":"model.streaming.start"}
+  {"chars_per_token":null,"observations":0,"partial_count":0,"seq":1,"tool_calls_count":0,"total_content_chars":0,"type":"model.streaming.end"}
+  {"consecutive_malformed_turns":1,"limit":3,"message":"The model produced a malformed tool call: parameter 'offset' appears more than once","seq":1,"type":"dispatch.endpoint.tool_call_refused"}
+  {"prompt_chars":48,"seq":1,"system_chars":382,"type":"model.streaming.start"}
+  {"cumulative_chars":10,"delta_chars":10,"generated_chars":10,"partial_index":1,"seq":1,"tool_calls_present":false,"type":"model.partial"}
+  {"cumulative_chars":10,"delta_chars":0,"generated_chars":10,"partial_index":2,"seq":1,"tool_calls_present":false,"type":"model.partial"}
+  {"chars_per_token":2.0,"observations":0,"partial_count":2,"seq":1,"tool_calls_count":0,"total_content_chars":10,"type":"model.streaming.end"}
+  {"max":null,"seq":1,"type":"dispatch.context","used":100}
+  {"calls_planned":true,"finish_reason":"stop","seq":1,"tool_calls":null,"type":"model.completed","usage":{"cached_tokens":null,"completion_tokens":5,"prompt_tokens":100,"reasoning_tokens":null,"total_tokens":105}}

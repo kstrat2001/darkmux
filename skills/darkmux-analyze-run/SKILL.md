@@ -205,6 +205,9 @@ These are emitted by the runtime's struggle-detectors and recovery paths (landed
 { "type": "dispatch.empty_tool_calls.recovered", "seq": <turn>, "ts": <ms>, "completion_tokens": <int>|null, "recoveries_used": <int>, "recoveries_budget": <int>, "bound": {"kind": <str>, "value": <int>, "source": <str>} }
   # finish_reason=tool_calls with an EMPTY tool_calls array — NOT runaway reasoning, a protocol-shaped model/parser miss (same Devstral+LMStudio parser family as #2169/#2182); useless turn dropped, nudge injected, retried, same bounded budget as its sibling above but its OWN kind + escalation reason (#2190)
 
+{ "type": "dispatch.endpoint.tool_call_refused", "seq": <turn>, "ts": <ms>, "message": <str>, "consecutive_malformed_turns": <int>, "limit": <int> }
+  # the endpoint ended the stream with an error event refusing the model's tool call instead of returning it (Genie: "The model called '<name>' which is not among the offered tools", "The model produced a malformed tool call: ..."); `message` is the server's own (capped at 500 chars). The turn ended, nothing ran, and the next call was retried with a [darkmux-runtime] note quoting it. Counts against the same bound as a turn of only invalid tool-call names; at `limit` the run escalates with escalation_malformed_tool_calls (#3839, trajectory 1.2)
+
 { "type": "dispatch.escalation.triggered", "seq": <turn>, "ts": <ms>, "reason": <str>, "model": <str>, "prompt_tokens": <int> }
   # fires once, at the exact moment ANY EscalationTriggered terminal fires. `reason` is the same string `dispatch.complete`'s `result` carries; `model`/`prompt_tokens` answer "which model, at what context, stopped producing calls" without joining telemetry.lms + telemetry.context by hand (#2190)
 

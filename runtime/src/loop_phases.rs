@@ -425,9 +425,66 @@ impl<'a> AgentLoop<'a> {
         // endpoint then fails it, the error leads with darkmux's reason, worded
         // as a condition: the failure may be something else (a dead endpoint).
         let unfit = self.enforce_pre_send_bound();
-        let sent = self.send(&bound).map_err(|e| with_unfit_reason(e, unfit.as_deref()))?;
+        let sent = match self.send(&bound) {
+            Ok(sent) => sent,
+            Err(e) => return self.after_failed_send(e, unfit.as_deref()),
+        };
         let call = self.read_response(bound, sent)?;
         self.route(call)
+    }
+
+    // ─── an endpoint that refuses the model's tool call ─────────────────
+
+    /// (#3839) A failed call ends the dispatch, except when the endpoint
+    /// ended the stream refusing the model's tool call: that ends the turn.
+    fn after_failed_send(&mut self, e: anyhow::Error, unfit: Option<&str>) -> Result<Option<LoopOutcome>> {
+        match e.downcast::<crate::lmstudio::EndpointRefusedToolCall>() {
+            Ok(refusal) => Ok(self.recover_refused_tool_call(&refusal.message)),
+            Err(e) => Err(with_unfit_reason(e, unfit)),
+        }
+    }
+
+    /// (#3839) The endpoint ended the stream refusing the model's tool call
+    /// (Genie 0.4.0 parses tool calls itself), where LM Studio returns the
+    /// same output as a call the loop answers with an error result. It is
+    /// treated as LM Studio's turn of only invalid names is: the turn ran
+    /// nothing, so it moves the same malformed-turn counter
+    /// (`tally_dispatch`) and escalates at the same bound
+    /// (`MAX_CONSECUTIVE_MALFORMED_TURNS`) with the same reason. Short of
+    /// that, the refused response is discarded (none of it reached
+    /// `messages`) and the next call goes out with a note quoting the server.
+    ///
+    /// The turn bookkeeping is `send`'s for a call that returned: a fresh
+    /// turn counts against `max_turns`, and a checkpoint continuation keeps
+    /// its prefill and stays the same turn, the note behind the prefill as
+    /// `recover_stall` puts its nudge.
+    fn recover_refused_tool_call(&mut self, message: &str) -> Option<LoopOutcome> {
+        let opened_a_new_turn = self.state.begin_call();
+        if opened_a_new_turn {
+            self.turn.begin(&mut self.messages);
+        }
+        let tally = tally_dispatch(&self.state, false, opened_a_new_turn);
+        self.state.consecutive_malformed_turns = tally.consecutive_malformed_turns;
+        let quoted = crate::feedback::capped_refusal_message(message);
+        let (turn, consecutive) = (self.state.turns, tally.consecutive_malformed_turns);
+        self.trajectory.append_endpoint_tool_call_refused(turn, &quoted, consecutive, MAX_CONSECUTIVE_MALFORMED_TURNS);
+        if tally.escalate {
+            eprintln!(
+                "darkmux-runtime: escalation_triggered: the endpoint refused the model's tool call \
+                 on {consecutive} consecutive turns, none dispatched (last: \"{quoted}\"). Emitting \
+                 EscalationTriggered for frontier handoff. (#3839)"
+            );
+            let final_answer = self.turn.pending_answer();
+            return Some(self.escalate(EscalationReason::MalformedToolCallsExhausted, final_answer));
+        }
+        self.messages.push(Message::system(crate::feedback::endpoint_refused_tool_call_note(message)));
+        self.state.resuming_after_checkpoint = self.turn.has_prefill();
+        eprintln!(
+            "darkmux-runtime: ⏸ the endpoint refused the model's tool call on turn {turn} \
+             (\"{quoted}\"); discarded the response and retrying with the server's message; \
+             {consecutive}/{MAX_CONSECUTIVE_MALFORMED_TURNS} consecutive turns with no tool run. (#3839)"
+        );
+        None
     }
 
     // ─── outcomes ────────────────────────────────────────────────────────

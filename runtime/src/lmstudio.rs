@@ -1327,12 +1327,64 @@ fn error_event(data: &str) -> Option<anyhow::Error> {
     let err = event.get("error")?;
     let message = err.get("message").unwrap_or(err);
     // (#3112) A parsed object in the message: the standalone build's key order.
-    let message = message
-        .as_str()
-        .map_or_else(|| crate::key_order::sorted(message.clone()).to_string(), str::to_string);
-    Some(anyhow!(
-        "endpoint sent an error event mid-stream: {message}"
-    ))
+    let Some(text) = message.as_str() else {
+        // (#3112) A parsed object in the message: the standalone build's key order.
+        let message = crate::key_order::sorted(message.clone());
+        return Some(anyhow!("endpoint sent an error event mid-stream: {message}"));
+    };
+    let refusal = EndpointRefusedToolCall { message: text.to_string() };
+    if names_a_refused_tool_call(text) {
+        return Some(anyhow!(refusal));
+    }
+    Some(anyhow!("{refusal}"))
+}
+
+/// (#3839) The endpoint ended the stream because the MODEL's tool call was
+/// malformed or named a tool the request did not offer, rather than returning
+/// the call. Genie 0.4.0 parses tool calls server-side and does this; LM
+/// Studio returns the same output as a tool call, which the loop answers with
+/// an error result. A typed marker, downcast by the turn loop (as
+/// [`StreamWentSilent`] is), so the loop can end the turn instead of the
+/// dispatch. Reads exactly as any other error event does.
+#[derive(Debug)]
+pub struct EndpointRefusedToolCall {
+    /// The server's own message, verbatim.
+    pub message: String,
+}
+
+impl std::fmt::Display for EndpointRefusedToolCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "endpoint sent an error event mid-stream: {}", self.message)
+    }
+}
+
+impl std::error::Error for EndpointRefusedToolCall {}
+
+/// Genie's lead for a call it could not parse ("...: parameter 'offset'
+/// appears more than once"). The detail after the colon varies by defect.
+const MALFORMED_CALL_LEAD: &str = "The model produced a malformed tool call: ";
+/// Genie's lead and tail for a call naming a tool the request did not offer
+/// ("The model called 'read_file' which is not among the offered tools").
+const UNOFFERED_CALL_LEAD: &str = "The model called '";
+const UNOFFERED_CALL_TAIL: &str = "' which is not among the offered tools";
+
+/// (#3839) Whether an error event's message says the model's tool call was
+/// refused. Deliberately narrow, matched on the server's two templates and
+/// nothing looser: both open "The model ", but so could a message about the
+/// model itself ("The model is not loaded"), which must stay fatal. A
+/// malformed call needs a non-empty detail after the colon; an unoffered call
+/// needs a non-empty quoted name with no quote inside it. Case-sensitive and
+/// anchored at the start, so a message that only quotes one of these is not
+/// one.
+pub(crate) fn names_a_refused_tool_call(message: &str) -> bool {
+    if let Some(detail) = message.strip_prefix(MALFORMED_CALL_LEAD) {
+        return !detail.trim().is_empty();
+    }
+    let Some(rest) = message.strip_prefix(UNOFFERED_CALL_LEAD) else {
+        return false;
+    };
+    rest.split_once(UNOFFERED_CALL_TAIL)
+        .is_some_and(|(name, _)| !name.is_empty() && !name.contains('\''))
 }
 
 /// (#3210) A [`ChunkStream`]'s chunks alone ([`ChunkStream::chunks`]).
@@ -2122,6 +2174,58 @@ mod tests {
         );
         // A payload that is neither a chunk nor an error is still a parse failure.
         assert!(first_err(r#"{"nope":1}"#).starts_with("SSE chunk parse failed"));
+    }
+
+    /// (#3839) Genie 0.4.0 parses the model's tool calls itself and, on a
+    /// malformed one, ends the stream with an error event. Those two shapes
+    /// (the messages it actually sent) fail as a typed refusal the turn loop
+    /// can recover from, carrying the server's own message; the error text is
+    /// the one every other error event reads as.
+    #[test]
+    fn an_error_event_over_a_malformed_tool_call_is_a_typed_refusal() {
+        for message in [
+            "The model called 'read_file' which is not among the offered tools",
+            "The model produced a malformed tool call: parameter 'offset' appears more than once",
+            "The model produced a malformed tool call: parameter 'limit' appears more than once",
+        ] {
+            let sse = format!("data: {}\n\n", serde_json::json!({ "error": { "message": message } }));
+            let err = ChunkStream::new(sse.as_bytes()).chunks().next().expect("one item").expect_err("an error");
+            let refusal = err
+                .downcast_ref::<EndpointRefusedToolCall>()
+                .unwrap_or_else(|| panic!("not a refusal: {err}"));
+            assert_eq!(refusal.message, message);
+            assert_eq!(err.to_string(), format!("endpoint sent an error event mid-stream: {message}"));
+        }
+    }
+
+    /// (#3839) Only those two shapes. Any other error event, including ones
+    /// that open the same way or mention a tool, stays the plain error it
+    /// always was, and so stays fatal.
+    #[test]
+    fn an_error_event_not_about_a_tool_call_is_no_refusal() {
+        for message in [
+            "The number of tokens to keep from the initial prompt is greater than the context length",
+            "model not loaded",
+            "The model is not loaded",
+            "The model called '' which is not among the offered tools",
+            "model called 'read_file' which is not among the offered tools",
+            "The model called 'read_file'",
+            "The model called 'a' b' which is not among the offered tools",
+            "The model produced a malformed tool call",
+            "The model produced a malformed tool call: ",
+            "the model produced a malformed tool call: parameter 'offset' appears more than once",
+            "Upstream said: The model produced a malformed tool call: x",
+        ] {
+            assert!(!names_a_refused_tool_call(message), "{message:?} must not match");
+            let sse = format!("data: {}\n\n", serde_json::json!({ "error": { "message": message } }));
+            let err = ChunkStream::new(sse.as_bytes()).chunks().next().expect("one item").expect_err("an error");
+            assert!(err.downcast_ref::<EndpointRefusedToolCall>().is_none(), "{message:?} became a refusal");
+            assert_eq!(err.to_string(), format!("endpoint sent an error event mid-stream: {message}"));
+        }
+        // A message that is not a string is never a refusal either.
+        let sse = "data: {\"error\":{\"message\":{\"text\":\"The model produced a malformed tool call: x\"}}}\n\n";
+        let err = ChunkStream::new(sse.as_bytes()).chunks().next().expect("one item").expect_err("an error");
+        assert!(err.downcast_ref::<EndpointRefusedToolCall>().is_none(), "{err}");
     }
 
     // ─── ChunkStream (SSE framing) ─────────────────────────────

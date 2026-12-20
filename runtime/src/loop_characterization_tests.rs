@@ -521,6 +521,109 @@ fn empty_tool_calls_recover_then_escalate() {
     assert_golden(Scenario::new("empty_tool_calls", replies));
 }
 
+// ─── an endpoint that refuses the model's tool call (#3839) ─────────────
+
+/// What Genie 0.4.0 sent for a call naming a tool the request did not offer.
+const UNOFFERED_CALL: &str = "The model called 'read_file' which is not among the offered tools";
+/// What it sent for a call it could not parse.
+const MALFORMED_CALL: &str = "The model produced a malformed tool call: parameter 'offset' appears more than once";
+
+/// An SSE body that streams `pieces` as content, then ends with the server's
+/// error event and no `[DONE]`, as Genie does when it refuses a tool call.
+fn sse_error_event(message: &str, pieces: &[&str]) -> Reply {
+    let mut out = String::new();
+    for p in pieces {
+        out.push_str(&format!("data: {}\n\n", serde_json::json!({"id":"c","choices":[{"index":0,"delta":{"content":p}}]})));
+    }
+    out.push_str(&format!("data: {}\n\n", serde_json::json!({ "error": { "message": message } })));
+    (NOW, SSE, out)
+}
+
+fn streaming(name: &'static str, replies: Vec<Reply>) -> Scenario {
+    let mut s = Scenario::new(name, replies);
+    s.streaming = true;
+    s
+}
+
+/// The refused turn ends; the next request carries the note quoting the
+/// server, and the dispatch goes on to finish.
+#[test]
+#[serial_test::serial]
+fn a_refused_tool_call_ends_the_turn_and_the_next_turn_is_retried_with_the_servers_message() {
+    assert_golden(streaming(
+        "endpoint_refused_tool_call",
+        vec![sse_error_event(UNOFFERED_CALL, &["Let me read."]), sse("content", &["done"], "stop", 5)],
+    ));
+}
+
+/// Any other error event mid-stream ends the dispatch, as it always has.
+#[test]
+#[serial_test::serial]
+fn an_unrelated_error_event_still_ends_the_dispatch() {
+    assert_golden(streaming("endpoint_error_event_fatal", vec![sse_error_event("model not loaded", &[])]));
+}
+
+/// A refusal on every turn reaches the malformed-turn bound and escalates,
+/// naming that bound, after exactly that many requests.
+#[test]
+#[serial_test::serial]
+fn refusals_on_consecutive_turns_escalate_at_the_malformed_turn_bound() {
+    let replies = (0..MAX_CONSECUTIVE_MALFORMED_TURNS).map(|_| sse_error_event(MALFORMED_CALL, &[])).collect();
+    assert_golden(streaming("endpoint_refusals_escalate", replies));
+}
+
+/// A refusal mid-checkpoint keeps the turn's banked work: the prefill stays
+/// in place with the note after it, the next call continues the same turn,
+/// and the deliverable is the banked text plus the conclusion.
+#[test]
+#[serial_test::serial]
+fn a_refusal_mid_checkpoint_keeps_the_banked_turn() {
+    let mut s = streaming(
+        "endpoint_refusal_mid_checkpoint",
+        vec![
+            sse("content", &[BANKED], "length", 500),
+            sse_error_event(MALFORMED_CALL, &[]),
+            sse("content", &["ends here."], "stop", 5),
+        ],
+    );
+    s.max_tokens_per_call = Some(500);
+    assert_golden(s);
+}
+
+/// A refusal counts against the SAME bound as a turn of only invalid names
+/// (LM Studio's shape of the same model output), and a turn that ran a real
+/// call resets it for both.
+#[test]
+#[serial_test::serial]
+fn refusals_and_invalid_names_share_one_bound_that_a_real_call_resets() {
+    let call = |name: &str| {
+        sse_deltas(
+            &[serde_json::json!({"tool_calls":[{"index":0,"id":"call_0","type":"function",
+                "function":{"name":name,"arguments":READ_X}}]})],
+            "tool_calls",
+            20,
+        )
+    };
+    let refusal = || sse_error_event(UNOFFERED_CALL, &[]);
+    let s = streaming(
+        "shared_malformed_bound",
+        vec![refusal(), refusal(), call("read"), refusal(), refusal(), call("not_a_tool")],
+    );
+    let ran = run_scenario(s);
+    let outcome = ran.result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        outcome.terminal_reason,
+        TerminalReason::EscalationTriggered(EscalationReason::MalformedToolCallsExhausted)
+    );
+    assert_eq!(ran.requests.len(), 6, "the real call on turn 3 reset the count, so turn 6 is the third in a row");
+    let counts: Vec<u64> = render_events(ran.out_dir.path())
+        .into_iter()
+        .filter(|e| e.contains("\"dispatch.endpoint.tool_call_refused\""))
+        .map(|e| serde_json::from_str::<serde_json::Value>(&e).unwrap()["consecutive_malformed_turns"].as_u64().unwrap())
+        .collect();
+    assert_eq!(counts, [1, 2, 1, 2]);
+}
+
 #[test]
 #[serial_test::serial]
 fn a_well_formed_call_cut_at_the_cap_is_salvaged() {

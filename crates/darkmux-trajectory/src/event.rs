@@ -95,6 +95,8 @@ pub enum TrajectoryEvent {
     EscalationTriggered(EscalationTriggered),
     #[serde(rename = "dispatch.feedback.injected")]
     FeedbackInjected(FeedbackInjected),
+    #[serde(rename = "dispatch.endpoint.tool_call_refused")]
+    EndpointToolCallRefused(EndpointToolCallRefused),
     /// An event type this build does not know. Never written.
     #[serde(other)]
     Unknown,
@@ -877,6 +879,26 @@ pub struct FeedbackInjected {
     pub signal_kinds: Vec<String>,
 }
 
+/// `dispatch.endpoint.tool_call_refused` (#3839, trajectory 1.2): the
+/// endpoint ended the stream with an error event saying the model's tool
+/// call was malformed or named a tool the request did not offer, instead of
+/// returning the call. The turn ended there; the next one is retried with a
+/// note quoting `message`, unless this turn reached the malformed-turn bound
+/// (`consecutive_malformed_turns` equal to `limit`), which escalates.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EndpointToolCallRefused {
+    pub seq: u64,
+    pub ts: u64,
+    /// The server's own message, capped by the runtime.
+    pub message: String,
+    /// Consecutive turns, this one included, that ran no tool call: the
+    /// counter a turn of only invalid tool-call names also moves.
+    pub consecutive_malformed_turns: u64,
+    /// The bound that counter escalates at.
+    pub limit: u64,
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -977,6 +999,7 @@ impl TrajectoryEvent {
             E::MalformedToolNames(e) => Some((Some(e.seq), e.ts)),
             E::EscalationTriggered(e) => Some((Some(e.seq), e.ts)),
             E::FeedbackInjected(e) => Some((Some(e.seq), e.ts)),
+            E::EndpointToolCallRefused(e) => Some((Some(e.seq), e.ts)),
             E::DispatchStart(_)
             | E::DispatchComplete(_)
             | E::StreamingStart(_)

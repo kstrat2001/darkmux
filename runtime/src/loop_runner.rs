@@ -1914,6 +1914,44 @@ fn between_chunks(
     }
 }
 
+/// A stream that failed mid-call, as `run_streaming_turn` ends it.
+///
+/// (#2836 stage 2) A SILENT stream ends the call, handing back what it
+/// produced (`Ok`, the cut). (#3839) An endpoint that ended the stream
+/// refusing the model's tool call fails the call (`Err`, for the loop to
+/// recover the turn), with its stream record closed first, as a finished
+/// stream's is: the turn loop goes on, so an open stream would read as one
+/// still running. Anything else fails as it always has.
+fn stream_failure(
+    e: anyhow::Error,
+    trajectory: &mut Trajectory,
+    seq: u32,
+    accumulator: &ChunkAccumulator,
+    observations: u32,
+) -> Result<CutSource> {
+    if e.downcast_ref::<crate::lmstudio::StreamWentSilent>().is_some() {
+        eprintln!(
+            "darkmux-runtime: ⏹ the endpoint went silent — ending this call \
+             and handing back everything it produced, rather than failing the \
+             dispatch. ({e}) (#2836)"
+        );
+        return Ok(CutSource::RuntimeAbort(AbortReason::Silent));
+    }
+    if e.downcast_ref::<crate::lmstudio::EndpointRefusedToolCall>().is_some() {
+        // The refused call never reached the runtime: the endpoint parsed
+        // and kept it, so no tool call is counted.
+        trajectory.append_model_streaming_end(
+            seq,
+            accumulator.partial_count(),
+            accumulator.content_bytes(),
+            0,
+            observations,
+            None,
+        );
+    }
+    Err(e)
+}
+
 /// Run one SSE-streamed turn: consume the chunk iterator, emit a
 /// `model.partial` trajectory event per chunk (stats only — no content
 /// in the events to keep `trajectory.jsonl` bounded), and return the
@@ -1997,16 +2035,10 @@ fn run_streaming_turn(
                 );
                 continue;
             }
-            Err(e) if e.downcast_ref::<crate::lmstudio::StreamWentSilent>().is_some() => {
-                eprintln!(
-                    "darkmux-runtime: ⏹ the endpoint went silent — ending this call \
-                     and handing back everything it produced, rather than failing the \
-                     dispatch. ({e}) (#2836)"
-                );
-                cut = CutSource::RuntimeAbort(AbortReason::Silent);
+            Err(e) => {
+                cut = stream_failure(e, trajectory, seq, &accumulator, gate.observations())?;
                 break;
             }
-            Err(e) => return Err(e),
         };
         let partial_index = accumulator.ingest(&chunk);
         let cumulative = accumulator.content_bytes();

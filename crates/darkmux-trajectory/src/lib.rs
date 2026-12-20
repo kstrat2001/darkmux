@@ -33,7 +33,8 @@ pub const TRAJECTORY_SUBDIR: &str = ".darkmux-runtime";
 /// header is newer than this; a file with no header predates the marker.
 ///
 /// 1.1 (#3210): the `model.prompt.progress` event.
-pub const TRAJECTORY_SCHEMA_VERSION: &str = "1.1";
+/// 1.2 (#3839): the `dispatch.endpoint.tool_call_refused` event.
+pub const TRAJECTORY_SCHEMA_VERSION: &str = "1.2";
 
 /// The trajectory file inside [`TRAJECTORY_SUBDIR`].
 pub const TRAJECTORY_FILE: &str = "trajectory.jsonl";
