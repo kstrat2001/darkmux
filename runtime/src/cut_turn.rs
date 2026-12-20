@@ -1,18 +1,20 @@
 //! (#3833) How a cut-off turn reaches an endpoint that does not continue a
 //! trailing assistant message.
 //!
-//! The loop hands a turn cut off at the output limit back as a trailing
-//! assistant message (`Message::assistant_prefill`), and LM Studio continues
-//! it mid-sentence. A server that applies the chat template as written
-//! (Genie, `mlx_lm.server`, vLLM without `continue_final_message`) renders
-//! that message as a closed turn and opens a fresh one, so the model starts
-//! the turn over. The endpoint declares which it does (`assistant_prefill`
-//! in `profiles.json`, passed as `--assistant-prefill`); where it restarts,
-//! the trailing assistant message goes on the wire as a `[darkmux-runtime]`
-//! note carrying the same text, so no request ends on an assistant message
-//! and the model still receives what it had written. Only the wire changes:
-//! the conversation the loop holds keeps the prefill, as the `messages`
-//! dialect's [`crate::messages_dialect::CONTINUE_CUT_TURN`] does.
+//! The loop hands a turn cut off at the output limit back as an assistant
+//! message (`Message::assistant_prefill`), and LM Studio continues it
+//! mid-sentence. A server that applies the chat template as written (Genie,
+//! `mlx_lm.server`, vLLM without `continue_final_message`) renders that
+//! message as a closed turn and opens a fresh one, so the model starts the
+//! turn over. The endpoint declares which it does (`assistant_prefill` in
+//! `profiles.json`, passed as `--assistant-prefill`). Where it restarts, the
+//! request carries the live prefill as a `[darkmux-runtime]` note with the
+//! same text instead ([`note`], placed by `TurnAccum::as_sent`), so no
+//! request carries it as an assistant message, and the reply, which opens a
+//! new turn, is stitched onto the banked turn ([`split_leading_think`],
+//! [`trim_overlap`]). Only the request changes: the conversation the loop
+//! holds keeps the prefill, as the `messages` dialect's
+//! [`crate::messages_dialect::CONTINUE_CUT_TURN`] does.
 
 /// What the endpoint does with a conversation that ends on an assistant
 /// message. Mirrors `darkmux_types::endpoint::AssistantPrefill` (this crate
@@ -24,8 +26,8 @@ pub enum AssistantPrefill {
     /// sends what it always sent.
     #[default]
     Continues,
-    /// It closes that message and opens a new turn: the prefill goes on the
-    /// wire as a note.
+    /// It closes that message and opens a new turn: the prefill goes in the
+    /// request as a note.
     Restarts,
 }
 
@@ -40,48 +42,131 @@ impl AssistantPrefill {
     }
 }
 
-/// The note's text ahead of the cut-off turn's own.
-pub const CUT_TURN_NOTE_OPEN: &str =
-    "[darkmux-runtime] Your previous turn was cut off at the output limit. \
-This is what it had written:\n\n<previous_turn>\n";
+/// The sentence every cut-off-turn note opens with, here and in the
+/// `messages` dialect's `CONTINUE_CUT_TURN` (contract 6: one copy).
+macro_rules! cut_off {
+    () => {
+        "[darkmux-runtime] Your previous turn was cut off at the output limit."
+    };
+}
+pub(crate) use cut_off;
 
-/// The note's text after the cut-off turn's own.
-pub const CUT_TURN_NOTE_CLOSE: &str =
-    "\n</previous_turn>\n\nContinue that turn exactly where it stopped, \
-without repeating anything already written.";
+/// The instruction for a turn still being written, shared the same way.
+macro_rules! continue_exactly {
+    () => {
+        "Continue it exactly where it stopped, without repeating anything already written."
+    };
+}
+pub(crate) use continue_exactly;
+
+/// The note's text ahead of the cut-off turn's own.
+pub const CUT_TURN_NOTE_OPEN: &str = concat!(
+    cut_off!(),
+    " This is what it had written:\n\n<previous_turn>\n"
+);
+
+/// The note's text after the cut-off turn's own, for a turn still being
+/// written.
+pub const CUT_TURN_NOTE_CONTINUE: &str = concat!("\n</previous_turn>\n\n", continue_exactly!());
+
+/// The note's text after the cut-off turn's own, for a turn whose reasoning
+/// is closed (the model closed it, or darkmux did on a degeneracy verdict or
+/// the continuation limit): the prefill in that case ends the think block, so
+/// the model answers from it, and this says the same in words.
+pub const CUT_TURN_NOTE_CONCLUDE: &str = "\n</previous_turn>\n\nYour reasoning is complete. Do not reason further: \
+write your final answer now, continuing it where it stopped if it had begun, without repeating anything already \
+written.";
 
 /// The note that carries `written`, the cut-off turn's text, forward.
-pub fn note(written: &str) -> String {
-    format!("{CUT_TURN_NOTE_OPEN}{written}{CUT_TURN_NOTE_CLOSE}")
+/// `concluded`: the turn's reasoning is closed.
+pub fn note(written: &str, concluded: bool) -> String {
+    let close = if concluded {
+        CUT_TURN_NOTE_CONCLUDE
+    } else {
+        CUT_TURN_NOTE_CONTINUE
+    };
+    format!("{CUT_TURN_NOTE_OPEN}{written}{close}")
 }
 
-/// A trailing assistant message in a chat-completions body becomes a `user`
-/// note carrying its text (the role every later runtime note goes out in,
-/// `lmstudio::late_system_notes_as_user`). One with no text carries nothing
-/// forward and is dropped. Any other body is left as it is.
-pub fn carry_forward(body: &mut serde_json::Value) {
-    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
-        return;
+/// A reply that opens a new turn may open a new think block, which the
+/// banked turn already has. Split a LEADING block off as `(reasoning, rest)`:
+/// a closed block is its inner text and what follows it, an unclosed one is
+/// all reasoning. A reply that does not lead with an opener is all `rest`.
+pub fn split_leading_think(content: &str) -> (&str, &str) {
+    let open = crate::budget_request::THINK_OPEN.trim();
+    let close = crate::budget_request::THINK_CLOSE.trim();
+    let Some(after) = content.trim_start().strip_prefix(open) else {
+        return ("", content);
     };
-    let Some(last) = messages.last() else { return };
-    if last.get("role").and_then(|r| r.as_str()) != Some("assistant") {
-        return;
+    let after = after.strip_prefix('\n').unwrap_or(after);
+    match after.find(close) {
+        Some(at) => {
+            let inner = &after[..at];
+            (
+                inner.strip_suffix('\n').unwrap_or(inner),
+                after[at + close.len()..].trim_start(),
+            )
+        }
+        None => (after, ""),
     }
-    let written = last
-        .get("content")
-        .and_then(|c| c.as_str())
-        .unwrap_or_default()
-        .to_string();
-    messages.pop();
-    if !written.trim().is_empty() {
-        messages.push(serde_json::json!({ "role": "user", "content": note(&written) }));
+}
+
+/// The shortest overlap [`trim_overlap`] removes. A model starting a new turn
+/// "where it stopped" often repeats the clause it was cut in. A genuine
+/// continuation can begin with the same short words its text ended on ("the
+/// ", "and the "), but sixteen characters, three or four words, recurring at
+/// that exact seam by chance is rare enough that trimming them costs less
+/// than a repeated clause in the deliverable.
+pub const MIN_OVERLAP_CHARS: usize = 16;
+
+/// How far back into the banked text an overlap is looked for (bytes). A
+/// restart that re-quotes more than this keeps the repeat; the bound keeps
+/// the search linear in the reply's length.
+pub const OVERLAP_WINDOW_BYTES: usize = 8192;
+
+/// `reply` without the longest prefix that is also a suffix of `banked`, of
+/// at least [`MIN_OVERLAP_CHARS`] and starting and ending at word boundaries;
+/// `reply` itself when there is none.
+pub fn trim_overlap<'a>(banked: &str, reply: &'a str) -> &'a str {
+    let mut from = banked.len().saturating_sub(OVERLAP_WINDOW_BYTES);
+    while !banked.is_char_boundary(from) {
+        from += 1;
     }
+    // Characters from each candidate start to the end, counted down as the
+    // start advances, so the scan stays linear.
+    let mut remaining = banked[from..].chars().count();
+    for (i, c) in banked[from..].char_indices().map(|(i, c)| (i + from, c)) {
+        if remaining < MIN_OVERLAP_CHARS {
+            break;
+        }
+        remaining -= 1;
+        let overlap = &banked[i..];
+        if starts_a_word(banked[..i].chars().next_back(), c)
+            && reply.starts_with(overlap)
+            && ends_a_word(reply, overlap)
+        {
+            return &reply[overlap.len()..];
+        }
+    }
+    reply
+}
+
+/// A word starts at `c` when the character before it is not part of the same
+/// word.
+fn starts_a_word(before: Option<char>, c: char) -> bool {
+    before.is_none_or(|b| !b.is_alphanumeric()) || !c.is_alphanumeric()
+}
+
+/// `overlap`, a prefix of `reply`, ends a word there.
+fn ends_a_word(reply: &str, overlap: &str) -> bool {
+    let last = overlap.chars().next_back();
+    let next = reply[overlap.len()..].chars().next();
+    next.is_none_or(|n| !n.is_alphanumeric()) || last.is_some_and(|l| !l.is_alphanumeric())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn the_hosts_spellings_parse_and_nothing_else_does() {
@@ -98,59 +183,89 @@ mod tests {
         assert_eq!(AssistantPrefill::default(), AssistantPrefill::Continues);
     }
 
-    /// (contract 6) The note's exact text.
+    /// (contract 6) Both notes' exact text.
     #[test]
-    fn the_note_is_frozen_text() {
+    fn the_notes_are_frozen_text() {
         assert_eq!(
-            note("<think>\nso I"),
+            note("<think>\nso I", false),
             "[darkmux-runtime] Your previous turn was cut off at the output limit. This is what it had \
-             written:\n\n<previous_turn>\n<think>\nso I\n</previous_turn>\n\nContinue that turn exactly where \
-             it stopped, without repeating anything already written."
+             written:\n\n<previous_turn>\n<think>\nso I\n</previous_turn>\n\nContinue it exactly where it \
+             stopped, without repeating anything already written."
         );
-    }
-
-    #[test]
-    fn a_trailing_assistant_message_becomes_a_note_with_its_text() {
-        let mut body = json!({ "model": "m", "messages": [
-            { "role": "system", "content": "s" },
-            { "role": "user", "content": "u" },
-            { "role": "assistant", "content": "<think>\nso I" },
-        ]});
-        carry_forward(&mut body);
         assert_eq!(
-            body,
-            json!({ "model": "m", "messages": [
-                { "role": "system", "content": "s" },
-                { "role": "user", "content": "u" },
-                { "role": "user", "content": note("<think>\nso I") },
-            ]})
+            note("<think>\nso I\n</think>\nThe", true),
+            "[darkmux-runtime] Your previous turn was cut off at the output limit. This is what it had \
+             written:\n\n<previous_turn>\n<think>\nso I\n</think>\nThe\n</previous_turn>\n\nYour reasoning is \
+             complete. Do not reason further: write your final answer now, continuing it where it stopped if it \
+             had begun, without repeating anything already written."
         );
     }
 
     #[test]
-    fn a_trailing_assistant_message_with_no_text_is_dropped() {
-        for content in [json!(""), json!("  \n"), serde_json::Value::Null] {
-            let mut body = json!({ "messages": [{ "role": "user", "content": "u" }, { "role": "assistant", "content": content }] });
-            carry_forward(&mut body);
-            assert_eq!(
-                body,
-                json!({ "messages": [{ "role": "user", "content": "u" }] })
-            );
-        }
+    fn a_leading_think_block_splits_off_as_reasoning() {
+        assert_eq!(
+            split_leading_think("<think>\nmore\n</think>\n\nends here."),
+            ("more", "ends here.")
+        );
+        assert_eq!(
+            split_leading_think("  <think>still going"),
+            ("still going", "")
+        );
+        assert_eq!(split_leading_think("ends here."), ("", "ends here."));
+        assert_eq!(
+            split_leading_think("quote <think> later"),
+            ("", "quote <think> later")
+        );
+        assert_eq!(split_leading_think(""), ("", ""));
     }
 
     #[test]
-    fn a_body_that_does_not_end_on_an_assistant_message_is_untouched() {
-        let bodies = [
-            json!({ "messages": [{ "role": "user", "content": "u" }] }),
-            json!({ "messages": [{ "role": "assistant", "content": "a" }, { "role": "tool", "content": "t" }] }),
-            json!({ "messages": [] }),
-            json!({ "model": "m" }),
-        ];
-        for b in bodies {
-            let mut sent = b.clone();
-            carry_forward(&mut sent);
-            assert_eq!(sent, b);
-        }
+    fn a_repeated_tail_is_trimmed_at_word_boundaries() {
+        let banked = "the first part of a long answer that ";
+        assert_eq!(
+            trim_overlap(banked, "a long answer that ends here."),
+            "ends here."
+        );
+        assert_eq!(
+            trim_overlap(banked, "first part of a long answer that ends here."),
+            "ends here."
+        );
+        // Shorter than the minimum: kept.
+        assert_eq!(trim_overlap(banked, "answer that ends"), "answer that ends");
+        // No overlap.
+        assert_eq!(trim_overlap(banked, "ends here."), "ends here.");
+        // Starts mid-word in the banked text: not an overlap.
+        assert_eq!(
+            trim_overlap("xa long answer that is", "a long answer that is it"),
+            "a long answer that is it"
+        );
+        // Ends mid-word in the reply: not an overlap.
+        assert_eq!(
+            trim_overlap("so a long answer that is", "a long answer that island"),
+            "a long answer that island"
+        );
+        // The whole reply repeats.
+        assert_eq!(trim_overlap(banked, "a long answer that "), "");
+        assert_eq!(
+            trim_overlap("", "anything at all here today"),
+            "anything at all here today"
+        );
+    }
+
+    #[test]
+    fn the_search_stays_inside_the_window_and_on_char_boundaries() {
+        let banked = format!(
+            "{}é tail words that repeat here",
+            "x".repeat(OVERLAP_WINDOW_BYTES)
+        );
+        assert_eq!(
+            trim_overlap(&banked, " tail words that repeat here, then more"),
+            ", then more"
+        );
+        let far = format!(
+            "words that repeat far back {}",
+            "y ".repeat(OVERLAP_WINDOW_BYTES)
+        );
+        assert!(trim_overlap(&far, "words that repeat far back z").starts_with("words"));
     }
 }

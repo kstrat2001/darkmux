@@ -12,8 +12,8 @@ sleeps: []
 requests:
   #1 model="test-model" max_tokens=500 stream=true roles=[system,user]
   #2 model="test-model" max_tokens=500 stream=true roles=[system,user,assistant]
-  #3 model="test-model" max_tokens=500 stream=true roles=[system,user,assistant,user]
-checkpoint: turns=1 tokens=500 compactions=0 hand_back=true pending=0 seq_base=0 head_started=false roles=[system,user,assistant,system]
+  #3 model="test-model" max_tokens=500 stream=true roles=[system,user,assistant]
+checkpoint: turns=1 tokens=500 compactions=0 hand_back=true pending=0 seq_base=0 head_started=false roles=[system,user,system,assistant]
 events:
   {"schema_version":"1.2","type":"trajectory.header"}
   {"prompt_chars":11,"seq":1,"system_chars":11,"type":"model.streaming.start"}

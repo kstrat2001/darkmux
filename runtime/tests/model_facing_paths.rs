@@ -476,16 +476,20 @@ fn a_cut_off_turn_goes_forward_as_a_note_where_the_endpoint_restarts() {
             .collect();
         assert_ne!(roles.last(), Some(&json!("assistant")), "{said}");
     }
+    // The note is a user message, merged into the task before it
+    // (`adjacent_user_messages_as_one`): the task, a blank line, the note.
     let note = messages.last().unwrap();
     assert_eq!(note["role"], "user");
-    assert!(note["content"].as_str().unwrap().contains("<think>\nThe file holds a greeting, so I"), "{note}");
-    // Everything ahead of the note is the LM Studio request's.
+    let text = note["content"].as_str().unwrap();
+    assert!(text.starts_with(&format!("{PROMPT}\n\n[darkmux-runtime] ")), "{text}");
+    assert!(text.contains("<previous_turn>\n<think>\nThe file holds a greeting, so I\n</previous_turn>"), "{text}");
+    // Everything ahead of it is the LM Studio request's.
     let lms: Value = serde_json::from_slice(&std::fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/request-bytes/cut_turn_prefill.json"),
     )
     .unwrap())
     .unwrap();
     let lms_messages = lms["messages"].as_array().unwrap();
-    assert_eq!(messages[..messages.len() - 1], lms_messages[..lms_messages.len() - 1]);
+    assert_eq!(messages[..messages.len() - 1], lms_messages[..lms_messages.len() - 2]);
     assert_request_golden("cut_turn_note.json", &bodies[1]);
 }

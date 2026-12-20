@@ -936,18 +936,26 @@ fn as_deliverable_text(s: &str) -> String {
 /// the message, which is what makes the leak unrepresentable rather than
 /// merely avoided.
 ///
-/// The whole lifecycle, and nothing outside these four methods may move it:
+/// The whole lifecycle. Only `absorb` grows the regions, and nothing outside
+/// the other six methods may move the prefill:
 ///
 /// ```text
 ///   begin()    a new logical turn starts — abandon anything live, reset
-///   absorb()   a slice arrives at the boundary — route it into a region
+///   absorb_reply()  a slice arrives at the boundary — route it into a
+///                region (`absorb`), stitched first where the endpoint
+///                restarts (#3833)
 ///   hand_back()  a checkpoint — replace the prefill with the whole
 ///                accumulation so the model RESUMES instead of restarting
 ///   add_notes()  (#3833) runtime notes go in ahead of a live prefill,
 ///                which moves it, so it stays last
 ///   fold()     a terminal finish — the answer region becomes the deliverable
+///   supersede()  a salvage — the message goes, the regions stay
 ///   abandon()  recovery — the message and the state go together
 /// ```
+///
+/// (#3833) `as_sent` reads the prefill without moving it: the conversation a
+/// request carries, with the live prefill as a note where the endpoint
+/// would restart it (`continues_by_note`).
 #[derive(Default)]
 struct TurnAccum {
     /// The reasoning region: everything inside this turn's think block.
@@ -972,6 +980,11 @@ struct TurnAccum {
     /// A salvage removed the prefill and kept the regions (`supersede`): the
     /// turn's banked work is in no message until the turn ends.
     superseded: bool,
+    /// (#3833) The endpoint restarts a trailing assistant message, so a
+    /// request carries the live prefill as a note (`as_sent`) and the reply
+    /// to it, which opens a new turn, is stitched onto the banked one
+    /// (`absorb`). Fixed for the dispatch: `clear` leaves it alone.
+    continues_by_note: bool,
 }
 
 impl TurnAccum {
@@ -983,8 +996,27 @@ impl TurnAccum {
         self.abandon(messages);
     }
 
-    /// Route a slice into the region it belongs to. The ONLY place the regions
-    /// grow.
+    /// (#3833) A reply's slice, into the region it belongs to. Where the endpoint restarts a trailing assistant message
+    /// (`continues_by_note`), the reply to a live prefill is a new turn, not
+    /// the same one resumed: a leading think block it opens is reasoning, and
+    /// the text it repeats from the banked region it continues is dropped
+    /// (`cut_turn::trim_overlap`). Everywhere else the slice is routed as it
+    /// arrives.
+    fn absorb_reply(&mut self, reasoning: &str, content: &str) {
+        if !(self.continues_by_note && self.prefill_at.is_some()) {
+            return self.absorb(reasoning, content);
+        }
+        let (opened, rest) = crate::cut_turn::split_leading_think(content);
+        let reasoning = format!("{reasoning}{opened}");
+        let reasoning = crate::cut_turn::trim_overlap(&self.thought, &reasoning).to_string();
+        let into_thought = !self.think_closed && self.is_reasoning && reasoning.trim().is_empty();
+        let banked = if into_thought { &self.thought } else { &self.answer };
+        let rest = crate::cut_turn::trim_overlap(banked, rest).to_string();
+        self.absorb(&reasoning, &rest);
+    }
+
+    /// Route a slice, as it arrived, into the region it belongs to. The ONLY
+    /// place the regions grow.
     fn absorb(&mut self, reasoning: &str, content: &str) {
         // Once the thought is closed, everything that follows is the answer —
         // INCLUDING text that itself contains `<think>` markup. Testing the
@@ -1215,6 +1247,24 @@ impl TurnAccum {
         self.prefill_at = Some(messages.len() - 1);
     }
 
+    /// (#3833) The conversation a request carries. Where the endpoint
+    /// restarts a trailing assistant message, the live prefill is replaced,
+    /// in place, by the note carrying its text (`cut_turn::note`: the
+    /// conclude-now wording once the thought is closed), and dropped when it
+    /// has no text; the conversation itself keeps the prefill. Elsewhere it
+    /// is the conversation as it is.
+    fn as_sent(&self, messages: &[Message]) -> Vec<Message> {
+        let mut sent = messages.to_vec();
+        let Some(i) = self.prefill_at.filter(|&i| self.continues_by_note && i < sent.len()) else { return sent };
+        let written = sent[i].content.clone().unwrap_or_default();
+        if written.trim().is_empty() {
+            sent.remove(i);
+        } else {
+            sent[i] = Message::system(crate::cut_turn::note(&written, self.think_closed));
+        }
+        sent
+    }
+
     /// (#3833) Add runtime notes to the conversation without ending a live
     /// prefill: they go in AHEAD of it, so it stays last. Appended after it,
     /// a note closed the assistant turn and the model restarted it.
@@ -1248,7 +1298,7 @@ impl TurnAccum {
         // scratch work AND a dangling `</think>` over as the answer. A terminal
         // turn is not a different kind of output; it is the last one.
         let tail = message.content.clone().unwrap_or_default();
-        self.absorb("", &tail);
+        self.absorb_reply("", &tail);
         message.content = Some(self.deliverable(""));
         self.remove_prefill(messages);
         self.clear();
@@ -1454,7 +1504,6 @@ fn recover_intra_turn_stall(
     // recovery path honors `runtime.max_stall_recoveries` the same as every
     // other call site.
     stall_recovery_budget: u32,
-    nudge: &str,
     bound: BoundRef,
 ) {
     messages.pop();
@@ -1466,7 +1515,6 @@ fn recover_intra_turn_stall(
         stall_recovery_budget,
         bound,
     );
-    messages.push(Message::system(nudge));
 }
 
 /// Run the tool-call loop to completion.
