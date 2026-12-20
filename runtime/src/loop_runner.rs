@@ -1003,16 +1003,39 @@ impl TurnAccum {
     /// (`cut_turn::trim_overlap`). Everywhere else the slice is routed as it
     /// arrives.
     fn absorb_reply(&mut self, reasoning: &str, content: &str) {
+        let stitched = self.stitch(reasoning, content);
+        self.absorb(&stitched.reasoning, &stitched.content);
+    }
+
+    /// (#3833) A reply's slice as `absorb_reply` routes it, without routing
+    /// it: as it arrived, or, after a note on an endpoint that restarts,
+    /// stitched (a leading think block as reasoning, a repeat of the banked
+    /// tail dropped).
+    fn stitch(&self, reasoning: &str, content: &str) -> Stitched {
         if !(self.continues_by_note && self.prefill_at.is_some()) {
-            return self.absorb(reasoning, content);
+            return Stitched { reasoning: reasoning.to_string(), content: content.to_string(), repeated: false };
         }
         let (opened, rest) = crate::cut_turn::split_leading_think(content);
-        let reasoning = format!("{reasoning}{opened}");
-        let reasoning = crate::cut_turn::trim_overlap(&self.thought, &reasoning).to_string();
-        let into_thought = !self.think_closed && self.is_reasoning && reasoning.trim().is_empty();
+        let joined = format!("{reasoning}{opened}");
+        let new_reasoning = crate::cut_turn::trim_overlap(&self.thought, &joined);
+        let into_thought = !self.think_closed && self.is_reasoning && new_reasoning.trim().is_empty();
         let banked = if into_thought { &self.thought } else { &self.answer };
-        let rest = crate::cut_turn::trim_overlap(banked, rest).to_string();
-        self.absorb(&reasoning, &rest);
+        let new_content = crate::cut_turn::trim_overlap(banked, rest);
+        let repeated = new_reasoning.len() < joined.len() || new_content.len() < rest.len();
+        Stitched { reasoning: new_reasoning.to_string(), content: new_content.to_string(), repeated }
+    }
+
+    /// (#3833) Whether a call's slice adds nothing to the turn, so the length
+    /// arm spends the stall budget on it rather than checkpointing: it is
+    /// empty (the one test before #3833), or, after a note on an endpoint
+    /// that restarts, it was a repeat of the banked tail with less than
+    /// `cut_turn::MIN_OVERLAP_CHARS` left over. Without the second half a
+    /// model re-emitting its last output verbatim was trimmed to nothing on
+    /// every call, the turn never grew, and the run never ended.
+    fn adds_nothing(&self, reasoning: &str, content: &str) -> bool {
+        let s = self.stitch(reasoning, content);
+        let left = s.reasoning.trim().chars().count() + s.content.trim().chars().count();
+        left == 0 || (s.repeated && left < crate::cut_turn::MIN_OVERLAP_CHARS)
     }
 
     /// Route a slice, as it arrived, into the region it belongs to. The ONLY
@@ -1255,7 +1278,8 @@ impl TurnAccum {
     /// is the conversation as it is.
     fn as_sent(&self, messages: &[Message]) -> Vec<Message> {
         let mut sent = messages.to_vec();
-        let Some(i) = self.prefill_at.filter(|&i| self.continues_by_note && i < sent.len()) else { return sent };
+        let is_prefill = |i: usize| sent.get(i).is_some_and(|m| m.role == "assistant");
+        let Some(i) = self.prefill_at.filter(|&i| self.continues_by_note && is_prefill(i)) else { return sent };
         let written = sent[i].content.clone().unwrap_or_default();
         if written.trim().is_empty() {
             sent.remove(i);
@@ -1404,6 +1428,28 @@ impl TurnAccum {
     }
 }
 
+
+/// (#3833) Where a resumed turn's prefill is: the trailing assistant
+/// message, moved to the end if anything follows it. A checkpoint written
+/// before runtime notes went ahead of a live prefill can end
+/// `[.., prefill, note]`; taking the last message as the prefill pointed the
+/// turn at the note. Moving the notes ahead of the prefill is where
+/// `add_notes` puts them now. `None` when no assistant message is free of
+/// tool calls.
+fn seat_resumed_prefill(messages: &mut [Message]) -> Option<usize> {
+    let i = messages.iter().rposition(|m| m.role == "assistant" && m.tool_calls.is_none())?;
+    messages[i..].rotate_left(1);
+    Some(messages.len() - 1)
+}
+
+/// (#3833) A reply's slice as it goes into the turn's regions
+/// (`TurnAccum::stitch`), and whether a repeat of the banked tail was
+/// dropped from it.
+struct Stitched {
+    reasoning: String,
+    content: String,
+    repeated: bool,
+}
 
 /// (#2165, revised #2171) Which bound governed the request that just came
 /// back — derived from `sent_reasoning_bound`/`sent_generation_bound`/
@@ -11069,6 +11115,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn cap_cliff_partial_content_recovers_instead_of_killing_the_dispatch() {
+        // (#3833) Bounded: a regression that loops forever reports red here.
+        crate::test_support::within(std::time::Duration::from_secs(30), || {
         let server = crate::test_support::GuardedMockServer::start();
         let _mock = server.mock(|when, then| {
             when.method(POST).path("/v1/chat/completions");
@@ -11119,6 +11167,61 @@ mod tests {
              clean escalation, got {:?}",
             outcome.terminal_reason
         );
+        });
+    }
+
+    /// (#3833 re-review) On an endpoint that restarts, a model that re-emits
+    /// its last cut-off output verbatim has the whole reply trimmed as a
+    /// repeat, so the turn never grows and the degeneracy gate has nothing new
+    /// to judge. Such a call produced nothing new and spends the stall budget,
+    /// so the run escalates as it does on LM Studio instead of spinning.
+    #[test]
+    #[serial_test::serial]
+    fn a_restarted_reply_that_only_repeats_spends_the_stall_budget() {
+        crate::test_support::within(std::time::Duration::from_secs(30), || {
+            let server = crate::test_support::GuardedMockServer::start();
+            let _mock = server.mock(|when, then| {
+                when.method(POST).path("/v1/chat/completions");
+                then.status(200).json_body(chat_response_json(
+                    Some("partial reasoning spill that got truncated mid-"),
+                    None,
+                    "length",
+                    100,
+                    MAX_TOKENS_PER_CALL - 1,
+                ));
+            });
+            let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()))
+                .with_assistant_prefill(crate::cut_turn::AssistantPrefill::Restarts);
+            let tmp = tempfile::Builder::new().prefix("restart-repeat").tempdir().unwrap();
+            let mut traj = Trajectory::open(tmp.path());
+            let initial = vec![Message::system("test"), Message::user("go")];
+            let cfg = compaction::CompactionConfig::never_compact();
+            let outcome = run(
+                &client,
+                &client,
+                "test-model",
+                initial,
+                &[Tool::Read],
+                &mut traj,
+                false,
+                &cfg,
+                Some(10),
+                None,
+                Some(1000),
+                Some(1000),
+                std::collections::BTreeMap::new(),
+                None,
+            )
+            .expect("a repeating restarted reply recovers, it does not fail the dispatch");
+            assert!(
+                matches!(
+                    outcome.terminal_reason,
+                    TerminalReason::EscalationTriggered(EscalationReason::IntraTurnStallExhausted)
+                ),
+                "got {:?}",
+                outcome.terminal_reason
+            );
+        });
     }
 
     /// (#1221) A length-finish with partial content BELOW the cap is context
@@ -13642,6 +13745,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn length_with_content_at_cap_keeps_the_turn_and_asks_for_a_conclusion() {
+        // (#3833) Bounded: a regression that loops forever reports red here.
+        crate::test_support::within(std::time::Duration::from_secs(30), || {
         let server = crate::test_support::GuardedMockServer::start();
         let _truncated = server.mock(|when, then| {
             when.method(POST).path("/v1/chat/completions");
@@ -13787,6 +13892,7 @@ mod tests {
              to wrap up will wrap up, and that measurably cost real findings \
              (got {budget_messages} budget message(s))"
         );
+        });
     }
 
     /// (#2258) The degeneracy gate's tail window must be sized by whichever
@@ -14429,6 +14535,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn length_with_content_and_empty_tool_calls_array_recovers_at_cap() {
+        // (#3833) Bounded: a regression that loops forever reports red here.
+        crate::test_support::within(std::time::Duration::from_secs(30), || {
         let server = crate::test_support::GuardedMockServer::start();
         let _truncated = server.mock(|when, then| {
             when.method(POST).path("/v1/chat/completions");
@@ -14454,6 +14562,7 @@ mod tests {
             outcome.terminal_reason,
             TerminalReason::EscalationTriggered(EscalationReason::IntraTurnStallExhausted)
         ));
+        });
     }
 
     /// (#414 PR A) Coverage for the `tool_calls: []` empty-array

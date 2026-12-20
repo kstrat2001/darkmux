@@ -119,7 +119,7 @@ impl<'a> AgentLoop<'a> {
         // own history — the checkpoint already carries whatever system/user
         // messages opened the ORIGINAL dispatch, so re-seeding from scratch
         // would duplicate them.
-        let messages = match resume_seed {
+        let mut messages = match resume_seed {
             Some(ckpt) => ckpt.messages.clone(),
             None => initial_messages,
         };
@@ -138,7 +138,9 @@ impl<'a> AgentLoop<'a> {
                 think_closed: hb.think_closed,
                 is_reasoning: hb.is_reasoning,
                 carries_own_opener: hb.carries_own_opener,
-                prefill_at: messages.len().checked_sub(1),
+                // (#3833) The trailing assistant message, moved last if an
+                // older build left notes after it.
+                prefill_at: seat_resumed_prefill(&mut messages),
                 superseded: false,
                 continues_by_note: false,
             },
@@ -2707,8 +2709,9 @@ impl<'a> AgentLoop<'a> {
         // runaway could never reach the drop-and-nudge branch a second
         // time. Measured: 41,383 checkpoints in 20s with
         // `Recovery budget 0/2` on every line, escalation unreachable.
-        let this_call_produced_nothing =
-            call.per_turn_reasoning.trim().is_empty() && content_slice.trim().is_empty();
+        // (#3833) After a note on an endpoint that restarts, a reply that only
+        // repeats the banked tail is nothing too (`TurnAccum::adds_nothing`).
+        let this_call_produced_nothing = self.turn.adds_nothing(&call.per_turn_reasoning, content_slice);
         match length_effect(&self.state, &self.limits, is_useless_stall, cap_cliff, this_call_produced_nothing) {
             LengthEffect::Overflow => return Err(context_overflow(call)),
             // Budget check FIRST so an exhausted-budget escalation

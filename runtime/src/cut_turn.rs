@@ -119,14 +119,24 @@ pub fn split_leading_think(content: &str) -> (&str, &str) {
 /// than a repeated clause in the deliverable.
 pub const MIN_OVERLAP_CHARS: usize = 16;
 
+/// The fewest distinct alphabetic words an overlap must hold to be trimmed.
+/// A repeat worth removing is a repeated clause, and a clause has words: a
+/// seam inside a run of digits, punctuation, separators or indentation
+/// (`[0, 0, 0, …`, `|------`) is content that legitimately continues, and
+/// trimming it deleted that content. One or two words recur at a genuine
+/// seam ("the the", "of the"); three different ones are the smallest count
+/// that names a specific clause, alongside [`MIN_OVERLAP_CHARS`].
+pub const MIN_OVERLAP_WORDS: usize = 3;
+
 /// How far back into the banked text an overlap is looked for (bytes). A
 /// restart that re-quotes more than this keeps the repeat; the bound keeps
 /// the search linear in the reply's length.
 pub const OVERLAP_WINDOW_BYTES: usize = 8192;
 
 /// `reply` without the longest prefix that is also a suffix of `banked`, of
-/// at least [`MIN_OVERLAP_CHARS`] and starting and ending at word boundaries;
-/// `reply` itself when there is none.
+/// at least [`MIN_OVERLAP_CHARS`] and [`MIN_OVERLAP_WORDS`] distinct words,
+/// starting and ending at word boundaries; `reply` itself when there is
+/// none.
 pub fn trim_overlap<'a>(banked: &str, reply: &'a str) -> &'a str {
     let mut from = banked.len().saturating_sub(OVERLAP_WINDOW_BYTES);
     while !banked.is_char_boundary(from) {
@@ -144,11 +154,23 @@ pub fn trim_overlap<'a>(banked: &str, reply: &'a str) -> &'a str {
         if starts_a_word(banked[..i].chars().next_back(), c)
             && reply.starts_with(overlap)
             && ends_a_word(reply, overlap)
+            && holds_a_clause(overlap)
         {
             return &reply[overlap.len()..];
         }
     }
     reply
+}
+
+/// `text` holds at least [`MIN_OVERLAP_WORDS`] distinct alphabetic words
+/// (runs of letters, compared without case).
+fn holds_a_clause(text: &str) -> bool {
+    let words: std::collections::HashSet<String> = text
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    words.len() >= MIN_OVERLAP_WORDS
 }
 
 /// A word starts at `c` when the character before it is not part of the same
@@ -249,6 +271,35 @@ mod tests {
         assert_eq!(
             trim_overlap("", "anything at all here today"),
             "anything at all here today"
+        );
+    }
+
+    /// (#3833 re-review) A repeat is a repeat of words: a seam inside runs
+    /// of digits, punctuation, separators or indentation is a legitimate
+    /// continuation, and trimming it deleted content.
+    #[test]
+    fn a_seam_with_fewer_than_three_distinct_words_is_never_trimmed() {
+        let zeros = " 0, 0, 0, 0, 0, 0, 0, 0] which has sixteen zeros.";
+        assert_eq!(
+            trim_overlap("Use this array: [0, 0, 0, 0, 0, 0, 0, 0,", zeros),
+            zeros
+        );
+        let rule = "----------------|---|";
+        assert_eq!(trim_overlap("| a | b |\n|----------------", rule), rule);
+        let indent = "                if done { return; }";
+        assert_eq!(trim_overlap("fn f() {\n                ", indent), indent);
+        // Two distinct words, repeated: kept.
+        assert_eq!(
+            trim_overlap(
+                "it was the the the the the end end end ",
+                "the the the end end end then"
+            ),
+            "the the the end end end then"
+        );
+        // Three distinct words: trimmed.
+        assert_eq!(
+            trim_overlap("we read the config file ", "read the config file and"),
+            "and"
         );
     }
 
