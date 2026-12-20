@@ -1213,6 +1213,19 @@ impl TurnAccum {
         self.prefill_at = Some(messages.len() - 1);
     }
 
+    /// (#3833) Add runtime notes to the conversation without ending a live
+    /// prefill: they go in AHEAD of it, so it stays last. Appended after it,
+    /// a note closed the assistant turn and the model restarted it.
+    fn add_notes(&mut self, messages: &mut Vec<Message>, notes: Vec<Message>) {
+        match self.prefill_at {
+            Some(i) if i < messages.len() => {
+                self.prefill_at = Some(i + notes.len());
+                messages.splice(i..i, notes);
+            }
+            _ => messages.extend(notes),
+        }
+    }
+
     /// A terminal finish. The deliverable is the ANSWER region plus whatever
     /// this final call added — assembled, never recovered by searching for a
     /// delimiter.

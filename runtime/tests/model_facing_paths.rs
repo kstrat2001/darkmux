@@ -453,3 +453,39 @@ fn a_cut_off_turn_goes_back_as_a_trailing_assistant_message_by_default() {
     assert_eq!(last["role"], "assistant", "{said}");
     assert_request_golden("cut_turn_prefill.json", &bodies[1]);
 }
+
+/// (#3833, contract 6) On an endpoint that restarts a trailing assistant
+/// message (`--assistant-prefill restarts`), no request ends on one: the
+/// cut-off turn goes on the wire as a `[darkmux-runtime]` note carrying its
+/// text, and the request is otherwise the LM Studio one. Pinned byte for
+/// byte, which freezes the note's text.
+#[test]
+fn a_cut_off_turn_goes_forward_as_a_note_where_the_endpoint_restarts() {
+    let mock = cut_off_then_answer();
+    let said = run_with(&mock, &[], &["--assistant-prefill", "restarts"]);
+    let bodies = mock.bodies();
+    assert_eq!(bodies.len(), 2, "{said}");
+    let sent: Value = serde_json::from_slice(&bodies[1]).unwrap();
+    let messages = sent["messages"].as_array().unwrap();
+    for body in &bodies {
+        let roles: Vec<Value> = serde_json::from_slice::<Value>(body).unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].clone())
+            .collect();
+        assert_ne!(roles.last(), Some(&json!("assistant")), "{said}");
+    }
+    let note = messages.last().unwrap();
+    assert_eq!(note["role"], "user");
+    assert!(note["content"].as_str().unwrap().contains("<think>\nThe file holds a greeting, so I"), "{note}");
+    // Everything ahead of the note is the LM Studio request's.
+    let lms: Value = serde_json::from_slice(&std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/request-bytes/cut_turn_prefill.json"),
+    )
+    .unwrap())
+    .unwrap();
+    let lms_messages = lms["messages"].as_array().unwrap();
+    assert_eq!(messages[..messages.len() - 1], lms_messages[..lms_messages.len() - 1]);
+    assert_request_golden("cut_turn_note.json", &bodies[1]);
+}

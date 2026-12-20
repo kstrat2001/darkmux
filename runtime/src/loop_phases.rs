@@ -844,7 +844,8 @@ impl<'a> AgentLoop<'a> {
         // analytics can distinguish cycle / cascade / compaction /
         // cadence-drift firings.
         let kinds = self.feedback_injector.last_drained_kinds().to_vec();
-        self.messages.extend(pending_feedback);
+        // (#3833) Ahead of a live prefill, never after it.
+        self.turn.add_notes(&mut self.messages, pending_feedback);
         self.trajectory.append_feedback_injected(self.state.turns, count, &kinds);
     }
 

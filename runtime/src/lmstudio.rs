@@ -392,6 +392,9 @@ pub struct LmStudioClient {
     /// (#2902) The endpoint's declared dialect; `None` keeps the pre-#2902
     /// rule (rename the cap field iff `chat_url_override` is set).
     dialect: Option<Dialect>,
+    /// (#3833) What the endpoint does with a trailing assistant message
+    /// (`--assistant-prefill`): continue it (the default) or restart.
+    assistant_prefill: crate::cut_turn::AssistantPrefill,
 }
 
 impl LmStudioClient {
@@ -427,6 +430,7 @@ impl LmStudioClient {
             chat_url_override: None,
             auth_header: None,
             dialect: None,
+            assistant_prefill: Default::default(),
         }
     }
 
@@ -439,6 +443,22 @@ impl LmStudioClient {
     pub fn with_chat_url(mut self, url: impl Into<String>) -> Self {
         self.chat_url_override = Some(url.into());
         self
+    }
+
+    /// (#3833) Declare what the endpoint does with a trailing assistant
+    /// message (see [`crate::cut_turn`]).
+    pub fn with_assistant_prefill(mut self, prefill: crate::cut_turn::AssistantPrefill) -> Self {
+        self.assistant_prefill = prefill;
+        self
+    }
+
+    /// (#3833) A chat-completions body as this endpoint takes it: a cut-off
+    /// turn is carried forward as a note where the endpoint would restart it.
+    fn shape_cut_turn(&self, mut body: serde_json::Value) -> serde_json::Value {
+        if self.assistant_prefill == crate::cut_turn::AssistantPrefill::Restarts {
+            crate::cut_turn::carry_forward(&mut body);
+        }
+        body
     }
 
     /// (#2902) Declare the endpoint's dialect (see [`Dialect`]).
@@ -492,7 +512,7 @@ impl LmStudioClient {
         if let Some(obj) = body.as_object_mut() {
             chat_completions_wire(obj, self.renames_cap());
         }
-        Ok(body)
+        Ok(self.shape_cut_turn(body))
     }
 
     /// (#3162) True when this client speaks the Messages dialect.
@@ -558,7 +578,7 @@ impl LmStudioClient {
         let body = if self.speaks_messages() {
             crate::messages_dialect::request_body(req, true)?
         } else {
-            build_streaming_request_body(req, self.renames_cap())?
+            self.shape_cut_turn(build_streaming_request_body(req, self.renames_cap())?)
         };
         let request = self.apply_auth_header(
             self.agent

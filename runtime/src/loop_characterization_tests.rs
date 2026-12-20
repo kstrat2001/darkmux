@@ -59,6 +59,8 @@ struct Scenario {
     turn_delay_ms: Option<&'static str>,
     inactivity_secs: Option<&'static str>,
     pace: Option<&'static str>,
+    /// (#3833) What the endpoint does with a trailing assistant message.
+    assistant_prefill: crate::cut_turn::AssistantPrefill,
 }
 
 impl Scenario {
@@ -80,6 +82,7 @@ impl Scenario {
             turn_delay_ms: None,
             inactivity_secs: None,
             pace: None,
+            assistant_prefill: Default::default(),
         }
     }
 }
@@ -263,7 +266,7 @@ fn run_scenario(s: Scenario) -> Ran {
         std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", secs);
     }
     let (base, requests) = crate::test_support::json_server_sequenced(s.replies);
-    let client = LmStudioClient::with_base_url(base);
+    let client = LmStudioClient::with_base_url(base).with_assistant_prefill(s.assistant_prefill);
     let tmp = tempfile::Builder::new().prefix("loop-char").tempdir().unwrap();
     if let Some(body) = s.pace {
         std::fs::write(pace::pace_file_path(tmp.path()), body).unwrap();
@@ -740,6 +743,71 @@ fn an_empty_completion_at_the_cap_recovers_then_escalates() {
     );
     s.max_tokens_per_call = Some(500);
     assert_golden(s);
+}
+
+/// The roles of a request body as the endpoint received it.
+fn roles_of(body: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    v["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap_or("?").to_string()).collect()
+}
+
+/// (#3833) A runtime note queued while a cut-off turn is live goes in AHEAD
+/// of the turn's prefill, so the prefill stays the last message and the
+/// endpoint continues the turn. Here the cut-off call is slow enough to queue
+/// the soft inactivity warning, which the next iteration drains before the
+/// continuation is sent; appended after the prefill, it ended the assistant
+/// turn and the model restarted.
+#[test]
+#[serial_test::serial]
+fn a_note_queued_while_a_cut_off_turn_is_live_goes_ahead_of_its_prefill() {
+    let mut slow = reply(Some("the first part of a long answer that "), None, "length", 100, 500);
+    slow.0 = std::time::Duration::from_millis(1_100);
+    let mut s = Scenario::new("note_ahead_of_prefill", vec![slow, reply(Some("ends here."), None, "stop", 120, 5)]);
+    s.max_tokens_per_call = Some(500);
+    s.inactivity_secs = Some("1");
+    let ran = run_scenario(s);
+    assert_eq!(ran.requests.len(), 2);
+    assert_eq!(roles_of(&ran.requests[1]), ["system", "user", "user", "assistant"]);
+    let o = ran.result.unwrap();
+    let last = o.messages.last().unwrap();
+    assert_eq!((last.role.as_str(), last.content.as_deref()), ("assistant", Some("the first part of a long answer that ends here.")));
+}
+
+/// (#3833) On an endpoint that restarts a trailing assistant message, a turn
+/// cut off twice, streamed, never sends one: each continuation request ends
+/// on the note carrying everything the turn has written so far, and the
+/// deliverable is assembled as on an endpoint that continues.
+#[test]
+#[serial_test::serial]
+fn a_cut_off_turn_is_carried_forward_as_a_note_where_the_endpoint_restarts() {
+    let mut s = Scenario::new(
+        "note_not_prefill",
+        vec![
+            sse("content", &["the first part ", "of a long answer "], "length", 500),
+            sse("content", &["that keeps going "], "length", 500),
+            sse("content", &["and ends here."], "stop", 5),
+        ],
+    );
+    s.streaming = true;
+    s.max_tokens_per_call = Some(500);
+    s.assistant_prefill = crate::cut_turn::AssistantPrefill::Restarts;
+    let ran = run_scenario(s);
+    assert_eq!(ran.requests.len(), 3);
+    for (i, body) in ran.requests.iter().enumerate() {
+        assert_ne!(roles_of(body).last().map(String::as_str), Some("assistant"), "request {}", i + 1);
+    }
+    let last_content = |body: &str| {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        v["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string()
+    };
+    assert_eq!(last_content(&ran.requests[1]), crate::cut_turn::note("the first part of a long answer "));
+    assert_eq!(last_content(&ran.requests[2]), crate::cut_turn::note("the first part of a long answer that keeps going "));
+    let o = ran.result.unwrap();
+    let last = o.messages.last().unwrap();
+    assert_eq!(
+        (last.role.as_str(), last.content.as_deref()),
+        ("assistant", Some("the first part of a long answer that keeps going and ends here."))
+    );
 }
 
 #[test]
