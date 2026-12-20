@@ -49,6 +49,19 @@ darkmux release.
   bucket the same call takes on LM Studio); a refused turn's reasoning is recorded as any
   call's is, and the trajectory fold counts the turn and its call (`tool_calls_invalid_name` /
   `tool_calls_ungranted` for an unoffered name, a new `tool_calls_unparsed` otherwise).
+- **A cut-off turn continues only where the endpoint continues it (#3833).** A turn cut off at the
+  output limit went back as a trailing assistant message, which LM Studio continues mid-sentence.
+  Servers that apply the chat template as written (Genie, `mlx_lm.server`, vLLM) close that message
+  and open a new turn, so the model started the turn over. An endpoint now declares
+  `assistant_prefill`: `continues` (the LM Studio default) or `restarts` (the default for every
+  other kind), and where it restarts the cut-off turn goes out as a `[darkmux-runtime]` note carrying
+  what it had written, so no request ends on an assistant message. The LM Studio request is
+  unchanged. An unregistered value is refused at preflight and failed in `darkmux doctor`.
+  `profile list --json`'s `ModelEndpoint` gains an optional `assistant_prefill`
+  (`tests/cli-json.golden` regenerated, additive).
+- **A runtime note queued while a cut-off turn is live goes ahead of it (#3833).** A note drained
+  between a cut and its continuation (the soft inactivity warning, a reasoning-loop nudge) was
+  appended after the handed-back turn, which ended it, so the model restarted even on LM Studio.
 
 - **A runtime's install cleanup removes only its own unpinned builds (#3831).** With a second
   managed runtime, a Node install would have removed an unused Python install as unpinned.
