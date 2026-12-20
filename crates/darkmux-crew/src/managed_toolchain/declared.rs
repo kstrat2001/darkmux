@@ -170,3 +170,31 @@ pub fn exact_versions(declared: &Declarations, platform: Option<&str>) -> BTreeM
         })
         .unwrap_or_default()
 }
+
+/// (#3832) The exact release a runtime's `--version` printed (`v24.22.3`,
+/// `Python 3.13.1`): its last word, less a leading `v`, when that is three
+/// dot-separated numbers.
+pub fn version_printed(output: &str) -> Option<String> {
+    let word = output.split_whitespace().last()?;
+    let exact = word.strip_prefix('v').unwrap_or(word);
+    (parts(exact)?.len() == 3).then(|| exact.to_string())
+}
+
+/// (#3832) Whether `declared`, a workload's version, names `exact`: the
+/// pin rule, held against a version found rather than a pin.
+pub fn names_version(declared: &str, exact: &str) -> bool {
+    match (parts(declared), parts(exact)) {
+        (Some(d), Some(e)) if e.len() == 3 => starts_with(Version::new(e[0], e[1], e[2]), &d),
+        _ => false,
+    }
+}
+
+/// (#3832) The series of `exact` for the runtime `name` (its first
+/// [`Runtime::series_parts`] numbers): `24` for Node 24.22.3, `3.13` for
+/// Python 3.13.1. `None` for a runtime darkmux does not know or a version
+/// less precise than a series.
+pub fn series_of(name: &str, exact: &str) -> Option<String> {
+    let want = runtime_named(name)?.series_parts;
+    let numbers = parts(exact)?;
+    (numbers.len() >= want).then(|| numbers[..want].iter().map(u32::to_string).collect::<Vec<_>>().join("."))
+}

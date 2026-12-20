@@ -204,12 +204,13 @@ impl WorkloadProvider for CodingTaskProvider {
         // before the dispatch: a verify that cannot run is refused now, not
         // after the model has spent minutes on the run.
         //
-        // The run's placement settings, read once (`RunPlacement::read`):
+        // The run's placement settings, read once for the batch by the
+        // preflight (#3832 re-review F3: `RunPlacement::for_run`):
         // the prompt names the workspace for its sandbox, the verify command
         // runs there, the dispatch runs there (`DispatchOpts::sandbox`), the
         // manifest records it, and the in-run grader takes it
         // (`RunResult::placement`).
-        let placement = RunPlacement::read();
+        let placement = RunPlacement::for_run(loaded);
         let (prompt, verify) = prompt_and_verify_plan(loaded, sandbox_dir, &placement)?;
         let role = pick_role(loaded);
         let session_id = SessionId::adhoc(run.clone(), &role, &loaded.manifest.workload.id);
@@ -1124,6 +1125,12 @@ pub(crate) struct RunPlacement {
 }
 
 impl RunPlacement {
+    /// (#3832 re-review F3) A run's placement: the preflight's
+    /// (`LoadedWorkload::placement`), else one read now.
+    pub(crate) fn for_run(loaded: &LoadedWorkload) -> Self {
+        loaded.placement.clone().unwrap_or_else(Self::read)
+    }
+
     /// The one read of the run's placement settings.
     pub(crate) fn read() -> Self {
         let read = darkmux_sandbox::selection();
@@ -1394,6 +1401,7 @@ pub(crate) fn run_isolation(
         tests,
         image_not_used: declared.filter(|_| !image_used).map(str::to_string),
         runtimes: Default::default(),
+        image_runtimes: Default::default(),
     }
 }
 
@@ -1412,6 +1420,7 @@ pub(crate) fn dispatch_isolation(
         tests: None,
         image_not_used: declared.filter(|_| kind != Some(darkmux_sandbox::BackendKind::Docker)).map(str::to_string),
         runtimes: Default::default(),
+        image_runtimes: Default::default(),
     }
 }
 
@@ -1465,6 +1474,7 @@ pub(crate) fn finish_run(f: FinishInputs<'_>, d: &Dispatched) -> Result<RunResul
                     &f.loaded.manifest.workload.runtimes,
                     crate::lab::runtimes::supplied_here(&f.placement),
                 ),
+                image_runtimes: crate::lab::runtimes::measured(f.loaded, crate::lab::runtimes::in_docker(&f.placement)),
                 ..run_isolation(
                     f.loaded.manifest.workload.image.as_deref(),
                     f.placement.tests_on_host,
@@ -1728,6 +1738,8 @@ mod tests {
             base_dir,
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         }
     }
 
@@ -1842,6 +1854,72 @@ mod tests {
             let recorded = manifest["isolation"].get("runtimes").cloned();
             let expected = want.then(|| serde_json::json!({"node": "24.22.3"}));
             assert_eq!(recorded, expected, "case {i} on {platform}: {manifest}");
+        }
+    }
+
+    /// (#3832 re-review F3) A batch has one placement: each run takes the
+    /// one `lab run`'s preflight read (and measured the image under), never
+    /// a read of its own; only a run with no preflight reads the settings.
+    #[test]
+    #[serial_test::serial]
+    fn a_run_takes_the_placement_its_preflight_read() {
+        use darkmux_sandbox::{BackendKind, Selection};
+        let tmp = TempDir::new().unwrap();
+        let mut loaded = make_loaded(basic_spec(), tmp.path().to_path_buf());
+        let read = Selection { kind: BackendKind::Seatbelt, source: darkmux_types::config_access::Source::BuiltIn };
+        loaded.placement = Some(RunPlacement { sandbox: Ok(BackendKind::Seatbelt), tests_on_host: true, read: Some(Ok(read)) });
+        let _settings = SettingsGuard::set(&[("DARKMUX_SANDBOX", "docker"), ("DARKMUX_TESTS_ON_HOST", "false")]);
+        let placement = RunPlacement::for_run(&loaded);
+        assert_eq!((placement.sandbox, placement.tests_on_host), (Ok(BackendKind::Seatbelt), true));
+        assert_eq!(crate::providers::preflight_selection(&loaded).map(|r| r.map(|s| s.kind)), Some(Ok(BackendKind::Seatbelt)));
+        loaded.placement = None;
+        assert_eq!(RunPlacement::for_run(&loaded).sandbox, Ok(BackendKind::Docker), "no preflight: read now");
+        assert!(crate::providers::preflight_selection(&loaded).is_none());
+    }
+
+    /// (#3832 re-review F3) A coding-task run places its work by the
+    /// placement on its `LoadedWorkload` (the preflight's), never a read of
+    /// its own: here the preflight's read is a refusal while the settings
+    /// would run the tests on the host, and the run is refused with the
+    /// preflight's own words before anything is dispatched.
+    #[test]
+    #[serial_test::serial]
+    fn a_coding_task_run_places_its_work_by_the_preflights_read() {
+        let tmp = TempDir::new().unwrap();
+        let (run_dir, sandbox) = (tmp.path().join("run"), tmp.path().join("sandbox"));
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&sandbox).unwrap();
+        let mut loaded = make_loaded(verify_spec("true"), tmp.path().to_path_buf());
+        loaded.placement = Some(RunPlacement { sandbox: Err("the preflight's own refusal".into()), tests_on_host: false, read: None });
+        let _settings = SettingsGuard::set(&[("DARKMUX_SANDBOX", "docker"), ("DARKMUX_TESTS_ON_HOST", "true")]);
+        let err = CodingTaskProvider
+            .run(&loaded, &run_dir, &sandbox, &darkmux_types::Profile::default(), "p", None, None, &RunId::lab("r3832").unwrap(), &mut |_: &SessionId| {})
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("the preflight's own refusal"), "{err:#}");
+    }
+
+    /// (#3832) What the preflight measured in a Docker run's image reaches
+    /// the manifest as `isolation.image_runtimes`, beside darkmux's own build
+    /// for tests on the host; a run whose work ran in no image records none.
+    #[test]
+    fn the_manifest_records_what_the_preflight_measured_in_the_image() {
+        use darkmux_sandbox::BackendKind;
+        let tmp = TempDir::new().unwrap();
+        let mut spec = basic_spec();
+        spec.runtimes = [("node".to_string(), "22".to_string())].into();
+        let mut loaded = make_loaded(spec, tmp.path().to_path_buf());
+        loaded.image_runtimes = [("node".to_string(), "22.21.1".to_string())].into();
+        let profile = darkmux_types::Profile::default();
+        let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
+        let on_host = RunPlacement { tests_on_host: true, ..placed(BackendKind::Docker) };
+        for (i, (placement, want)) in [(placed(BackendKind::Docker), true), (on_host, true), (placed(BackendKind::Seatbelt), false)].into_iter().enumerate() {
+            let run_dir = tmp.path().join(format!("img{i}"));
+            fs::create_dir_all(&run_dir).unwrap();
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new() };
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, placement }, &d).unwrap();
+            let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
+            let recorded = manifest["isolation"].get("image_runtimes").cloned();
+            assert_eq!(recorded, want.then(|| serde_json::json!({"node": "22.21.1"})), "case {i}: {manifest}");
         }
     }
 
@@ -3284,6 +3362,7 @@ mod tests {
             isolation: Some(crate::lab::manifest::RunIsolation {
                 extras: Default::default(),
                 runtimes: Default::default(),
+                image_runtimes: Default::default(),
                 sandbox: Some(sandbox.into()),
                 tests: Some(tests.into()),
                 image_not_used: None,

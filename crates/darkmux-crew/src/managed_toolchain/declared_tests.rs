@@ -462,3 +462,35 @@ fn a_runtime_with_no_default_is_supplied_when_declared() {
         Status::WhenDeclared(Vec::new())
     );
 }
+
+/// (#3832) What an image's `--version` printed, read as an exact release,
+/// and whether a declaration names it: the rule a declared version follows
+/// against pins (it names what starts with its numbers), held against what
+/// the image has.
+#[test]
+fn a_declaration_names_an_exact_version_by_its_leading_numbers() {
+    assert_eq!(declared::version_printed("v24.22.3\n").as_deref(), Some("24.22.3"));
+    assert_eq!(declared::version_printed("Python 3.13.1\n").as_deref(), Some("3.13.1"));
+    for none in ["", "v24", "node: not found", "Python 3.13", "24.22.3.1", "v24.x.3"] {
+        assert_eq!(declared::version_printed(none), None, "{none:?}");
+    }
+    assert!(declared::names_version("24", "24.22.3"));
+    assert!(declared::names_version("3.13", "3.13.1"));
+    assert!(declared::names_version("24.22.3", "24.22.3"));
+    assert!(!declared::names_version("24", "22.21.1"));
+    assert!(!declared::names_version("3.13", "3.12.9"));
+    assert!(!declared::names_version("24.22.3", "24.22.4"));
+    assert!(!declared::names_version("v24", "24.22.3"), "a declaration darkmux does not read names nothing");
+}
+
+/// (#3832) A runtime's series is how much of its version marks a line of
+/// releases: Node's major, Python's major and minor.
+#[test]
+fn a_runtimes_series_is_its_major_or_its_major_and_minor() {
+    assert_eq!(declared::series_of("node", "24.22.3").as_deref(), Some("24"));
+    assert_eq!(declared::series_of("python", "3.13.1").as_deref(), Some("3.13"));
+    assert_eq!(declared::series_of("python", "3").as_deref(), None, "less precise than a series");
+    assert_eq!(declared::series_of("ruby", "3.3.0"), None, "a runtime darkmux does not know");
+    assert_eq!(NODE.version_command, "node --version");
+    assert_eq!(PYTHON.version_command, "python3 --version");
+}

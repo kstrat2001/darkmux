@@ -358,8 +358,12 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
     prepare_workload(&mut loaded_workload, opts.inject_context.as_deref())?;
     let prune = check_fixture_and_read_role(&mut loaded_workload, &paths)?;
     // (#3831) The workload's declared runtimes, checked and installed now,
-    // before any model loads.
-    crate::lab::runtimes::preflight(&loaded_workload, &crate::providers::coding_task::RunPlacement::read())?;
+    // before any model loads; (#3832) under Docker, measured in the image.
+    // (#3832 re-review F3) That read is the batch's placement: every run of
+    // it places its work by it (`LoadedWorkload::placement`).
+    let placement = crate::providers::coding_task::RunPlacement::read();
+    loaded_workload.image_runtimes = crate::lab::runtimes::preflight(&loaded_workload, &placement)?;
+    loaded_workload.placement = Some(placement);
 
     let registry_loaded = load_registry(opts.config_path.as_deref())?;
     // (#2902) With no `--profile`, the run is on the profile bound to the
@@ -1226,6 +1230,8 @@ mod tests {
             base_dir: std::path::PathBuf::new(),
             source: crate::workloads::types::WorkloadSource::Embedded,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
         assert_eq!(super::workload_role(&loaded).as_deref(), Some("provider-role"));
     }
@@ -1578,6 +1584,8 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
         let resolved = resolve_source_sandbox(&loaded, &paths).unwrap();
         assert_eq!(resolved, paths.sandboxes.join("demo"));
@@ -1622,6 +1630,8 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths)
             .expect_err("a semver range operator should be rejected");
@@ -2193,6 +2203,8 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
 
         let resolved = resolve_source_sandbox(&loaded, &paths).unwrap();
@@ -2260,6 +2272,8 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -2313,6 +2327,8 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -2381,6 +2397,8 @@ mod tests {
             base_dir: project.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
         // The registry lookup lands on the home tier.
         let err = resolve_source_sandbox(&loaded, &auto_paths).unwrap_err();
@@ -2472,6 +2490,8 @@ mod tests {
             base_dir: project.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
 
         // The registry lookup finds the home-registered fixture.
@@ -2533,6 +2553,8 @@ mod tests {
             base_dir: project.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -2898,6 +2920,90 @@ mod tests {
     /// report call were moved to after the block (mirroring "after
     /// dispatch"), the mid-flight read below would time out with no
     /// session id ever landing before completion.
+    /// (#3832 re-review F3) One batch, one placement, through `lab_run`
+    /// itself: the preflight reads `runtime.sandbox` once (Docker here), and
+    /// every run's provider gets that read on its `LoadedWorkload`, even after
+    /// the setting changes under it (each run's `setup` flips it to
+    /// Seatbelt, which a fresh read would now return).
+    #[test]
+    #[serial_test::serial]
+    fn every_run_of_a_batch_gets_the_placement_the_preflight_read() {
+        use crate::workloads::types::{InspectionReport, LoadedWorkload, RunResult, VerifyOutcome, WorkloadProvider};
+        use std::sync::Mutex;
+
+        static SEEN: Mutex<Vec<Option<std::result::Result<darkmux_sandbox::BackendKind, String>>>> = Mutex::new(Vec::new());
+        SEEN.lock().unwrap().clear();
+        struct PlacementStub3832;
+        impl WorkloadProvider for PlacementStub3832 {
+            fn id(&self) -> &'static str {
+                "stub-3832-placement"
+            }
+            fn setup(&self, _: &LoadedWorkload, _: &Path, _: &Path) -> Result<()> {
+                unsafe { std::env::set_var("DARKMUX_SANDBOX", "seatbelt") };
+                Ok(())
+            }
+            fn run(
+                &self,
+                loaded: &LoadedWorkload,
+                _: &Path,
+                _: &Path,
+                _: &darkmux_types::Profile,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&crate::lab::loop_report::LoopCompactionOverride>,
+                _: &darkmux_types::session_id::RunId,
+                _: &mut dyn FnMut(&darkmux_types::session_id::SessionId),
+            ) -> Result<RunResult> {
+                SEEN.lock().unwrap().push(loaded.placement.as_ref().map(|p| p.sandbox.clone()));
+                Ok(RunResult {
+                    escalation: None,
+                    ok: true,
+                    duration_ms: 1,
+                    verify: Some(VerifyOutcome { passed: true, details: "stub".into() }),
+                    error: None,
+                    placement: None,
+                })
+            }
+            fn inspect(&self, _: &LoadedWorkload, _: &Path) -> Result<InspectionReport> {
+                Ok(InspectionReport::default())
+            }
+        }
+        let _ = crate::workloads::registry::register(Box::new(PlacementStub3832));
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("profiles.json");
+        fs::write(&cfg, r#"{"default_profile":"fast","profiles":{"fast":{"models":[{"id":"model-a","n_ctx":32000}]}}}"#).unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join("workloads")).unwrap();
+        let workload_id = "stub-3832-placement-workload";
+        fs::write(
+            home.join("workloads").join(format!("{workload_id}.json")),
+            format!(r#"{{"workload":{{"id":"{workload_id}","provider":"stub-3832-placement","prompt":"hi"}}}}"#),
+        )
+        .unwrap();
+        let _home_guard = HomeGuard::set(&home);
+        let prev = std::env::var("DARKMUX_SANDBOX").ok();
+        unsafe { std::env::set_var("DARKMUX_SANDBOX", "docker") };
+        let outcome = lab_run(RunOpts {
+            workload_id: workload_id.into(),
+            profile_name: None,
+            runs: 2,
+            config_path: Some(cfg.to_str().unwrap().to_string()),
+            quiet: true,
+            loop_override: None,
+            inject_context: None,
+        });
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("DARKMUX_SANDBOX", v),
+                None => std::env::remove_var("DARKMUX_SANDBOX"),
+            }
+        }
+        outcome.unwrap();
+        let seen = SEEN.lock().unwrap().clone();
+        assert_eq!(seen, vec![Some(Ok(darkmux_sandbox::BackendKind::Docker)); 2], "the preflight's read, every run");
+    }
+
     #[test]
     #[serial_test::serial]
     fn lab_run_wires_the_session_id_before_the_simulated_dispatch_completes_not_after() {
@@ -3095,6 +3201,8 @@ mod tests {
             base_dir: tmp.path().to_path_buf(),
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
 
         // With context → prepended ahead of the original prompt.
@@ -3127,6 +3235,8 @@ mod tests {
                 base_dir: std::path::PathBuf::from("/nonexistent"),
                 source: crate::workloads::types::WorkloadSource::OnDisk,
                 lab_inputs: None,
+                image_runtimes: Default::default(),
+                placement: None,
             }
         };
         assert!(refuse_keys_another_provider_ignores(&doc("prompt")).is_ok());
@@ -3147,6 +3257,8 @@ mod tests {
                 base_dir: std::path::PathBuf::from("/nonexistent"),
                 source: crate::workloads::types::WorkloadSource::OnDisk,
                 lab_inputs: None,
+                image_runtimes: Default::default(),
+                placement: None,
             }
         };
         assert!(refuse_keys_another_provider_ignores(&doc("coding-task")).is_ok());
@@ -3172,6 +3284,8 @@ mod tests {
             base_dir: tmp.path().join("doc"),
             source: crate::workloads::types::WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
         apply_inject_context(&mut w, Some("CTX"), &fixture);
         assert_eq!(w.manifest.workload.prompt.as_deref(), Some("CTX\n\nfrom the fixture"));
@@ -3195,6 +3309,8 @@ mod tests {
             base_dir: doc.clone(),
             source: crate::workloads::types::WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         };
         let mut coding = load("coding-task");
         prepare_workload(&mut coding, Some("CTX")).unwrap();

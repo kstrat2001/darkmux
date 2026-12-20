@@ -13,6 +13,7 @@
 
 /// SHA-256, shared with the managed Node's archive check (#3561).
 pub use darkmux_types::sha256;
+pub mod isolation;
 pub mod upload;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -39,7 +40,16 @@ pub const BUNDLE_FORMAT: &str = "darkmux-evals-bundle";
 /// site that reads only up to 6 keeps taking it. A site that reads only up
 /// to 6 refuses a 7 for its version, and also names each of its keys it does
 /// not know (`stack.hardware`, `stack.servedModel`, `stack.effort`).
-pub const BUNDLE_FORMAT_VERSION: u64 = 7;
+/// 8 adds where each run's work ran (`isolation`: the sandbox, where its
+/// tests ran, the image under Docker, and each runtime's version, #3832;
+/// the shape is [`isolation`]'s), written when any run's manifest recorded
+/// it (run manifest 1.4 on); every run of an 8 carries the key, null for a
+/// run that recorded none, and everything a 7 carries. A bundle none of whose
+/// runs recorded it stays 7 or older, byte for byte.
+pub const BUNDLE_FORMAT_VERSION: u64 = isolation::ISOLATION_SINCE;
+/// The version a bundle with a run whose hardware is unknown, and no run
+/// that recorded its isolation, is written as.
+const BUNDLE_FORMAT_VERSION_HARDWARE: u64 = 7;
 /// The version a bundle with criteria, every run served on the submitting machine, is written as.
 const BUNDLE_FORMAT_VERSION_CRITERIA: u64 = 6;
 /// The version a bundle naming its workloads, with no criteria, is written as.
@@ -63,7 +73,11 @@ pub fn looks_like_path(value: &str) -> bool {
     let patterns = PATTERNS.get_or_init(|| {
         [
             // `(?-u:\b)`: an ASCII word boundary, as in the site's JavaScript.
-            r"(?i)/(?:users|home|root|private|var|tmp|opt|volumes|mnt|media|srv|library)(?:/|(?-u:\b))",
+            r"(?i)/(?:users|home|root|private|var|tmp|opt|volumes|mnt|media|srv)(?:/|(?-u:\b))",
+            // (#3832) `/Library` is a macOS folder, and also every official
+            // image's namespace on a registry (`docker.io/library/node`): a
+            // path only where no host or folder name runs into its slash.
+            r"(?i)(?:^|[^A-Za-z0-9._-])/library(?:/|(?-u:\b))",
             r"(?i)(?-u:\b)file:",
             r"~[A-Za-z0-9._-]*/",
             r"(?:^|[^A-Za-z0-9])[A-Za-z]:[\\/]",
@@ -656,13 +670,34 @@ pub fn assemble(repo: &str, commit_sha: &str, fixture_manifest: &Value, runs: Ve
     }))
 }
 
-/// Format 7 when any run's hardware is unknown; otherwise without that key,
+/// Format 8 when any run recorded its isolation; otherwise without that
+/// key, 7 when any run's hardware is unknown; otherwise without that key,
 /// 6 when any run carries criteria; otherwise without that key, 5 when any
 /// names its workload, 4 when any carries what 4 added, else 3, with those
 /// keys (null in every run) left out.
 fn format_for(runs: Vec<Value>) -> (u64, Vec<Value>) {
-    match without_hardware(runs) {
+    match without_isolation(runs) {
         Err(runs) => (BUNDLE_FORMAT_VERSION, runs),
+        Ok(runs) => format_before_isolation(runs),
+    }
+}
+
+/// (#3832) The runs without their `isolation` key when none recorded any
+/// (`Ok`), or as they are when one did (`Err`: format 8).
+fn without_isolation(mut runs: Vec<Value>) -> std::result::Result<Vec<Value>, Vec<Value>> {
+    if runs.iter().any(|r| r.get("isolation").is_some_and(|v| !v.is_null())) {
+        return Err(runs);
+    }
+    for run in runs.iter_mut().filter_map(Value::as_object_mut) {
+        run.remove("isolation");
+    }
+    Ok(runs)
+}
+
+/// A bundle no run of which recorded its isolation: the version its other keys need.
+fn format_before_isolation(runs: Vec<Value>) -> (u64, Vec<Value>) {
+    match without_hardware(runs) {
+        Err(runs) => (BUNDLE_FORMAT_VERSION_HARDWARE, runs),
         Ok(runs) => match without_criteria(runs) {
             Ok(runs) => format_before_criteria(runs),
             Err(runs) => (BUNDLE_FORMAT_VERSION_CRITERIA, runs),
@@ -747,6 +782,7 @@ pub fn site_refusals(bundle: &Value) -> Vec<String> {
         }
         r.run(i, run, &forms);
         r.hardware(i, &run["stack"], version.unwrap_or(BUNDLE_FORMAT_VERSION), &forms);
+        r.isolation(i, run, version.unwrap_or(BUNDLE_FORMAT_VERSION), &forms);
     }
     let mut errs = r.errs;
     errs.extend(r.numbers);
@@ -806,14 +842,14 @@ struct Refusals {
 
 impl Refusals {
     /// (#3397) The stack keys format 7 adds, as the site's strict parser
-    /// reads them (its `hardwareFields`): in 7 every run carries all three,
+    /// reads them (its `hardwareFields`): in 7 and 8 every run carries all three,
     /// `hardware` one of its two values, `servedModel` and `effort` a stack
     /// string or null; below 7 each is an unknown key.
     fn hardware(&mut self, i: usize, stack: &Value, version: u64, forms: &Forms) {
         let st = |k: &str| format!("runs[{i}].stack.{k}");
-        if version < BUNDLE_FORMAT_VERSION {
+        if version < BUNDLE_FORMAT_VERSION_HARDWARE {
             for k in HARDWARE_KEYS.iter().filter(|k| stack.get(**k).is_some()) {
-                self.errs.push(format!("{}: unknown key below format {BUNDLE_FORMAT_VERSION}", st(k)));
+                self.errs.push(format!("{}: unknown key below format {BUNDLE_FORMAT_VERSION_HARDWARE}", st(k)));
             }
             return;
         }
@@ -920,7 +956,8 @@ pub struct Stated {
 pub struct Built {
     pub bundle: Value,
     /// One line per run: its verdict, its model, what it does not report;
-    /// then a line per hardware check that disagrees, and one for format 7.
+    /// then a line per hardware check that disagrees, one per run whose
+    /// isolation leaves something out, and one for format 7 or 8.
     pub notes: Vec<String>,
     /// `owner/repo@sha7 (name version)`.
     pub fixture: String,
@@ -939,20 +976,23 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
     let served = machine.served_all(&inputs, stated)?;
     let Bundled { runs: mut bundled, mut notes, starts } = bundle_all(machine, &inputs, &served, stated, progress)?;
     let (repo, commit_sha, fixture_manifest) = fixture_at(&source, &starts, stated.commit.as_deref())?;
-    name_eval_workloads(&mut bundled, eval_workloads(&source, &commit_sha, &fixture_manifest, &inputs)?);
+    let workloads = eval_workloads(&source, &commit_sha, &fixture_manifest, &inputs)?;
+    name_eval_workloads(&mut bundled, &workloads);
+    notes.extend(share_isolation(&mut bundled, &inputs, &workloads));
     let bundle = assemble(&repo, &commit_sha, &fixture_manifest, bundled)?;
     refuse_unshareable_bundle(&bundle, &machine.identifying)?;
     notes.extend(format_note(&bundle));
     Ok(Built { fixture: fixture_label(&repo, &commit_sha, &bundle), bundle, notes })
 }
 
-/// (#3397) What a format 7 bundle needs of the site, said beside its runs.
+/// (#3397, #3832) What a format 7 or 8 bundle needs of the site, said beside its runs.
 fn format_note(bundle: &Value) -> Option<String> {
-    (bundle["formatVersion"] == BUNDLE_FORMAT_VERSION).then(|| {
-        format!(
-            "the bundle is format {BUNDLE_FORMAT_VERSION}, since a run's hardware is unknown: a site that reads formats up to {BUNDLE_FORMAT_VERSION_CRITERIA} refuses it"
-        )
-    })
+    let (version, why) = match bundle["formatVersion"].as_u64()? {
+        BUNDLE_FORMAT_VERSION => (BUNDLE_FORMAT_VERSION, "it records where each run's work ran (its sandbox and runtimes)"),
+        BUNDLE_FORMAT_VERSION_HARDWARE => (BUNDLE_FORMAT_VERSION_HARDWARE, "a run's hardware is unknown"),
+        _ => return None,
+    };
+    Some(format!("the bundle is format {version}, since {why}: a site that reads formats up to {} refuses it", version - 1))
 }
 
 /// Both refusals a finished bundle must clear before it can leave this machine.
@@ -1282,11 +1322,35 @@ fn machine_reading(stats: &Value, key: &str) -> Option<f64> {
 
 /// (#3361) Each run states the eval workload it used, proven against the
 /// fixture commit.
-fn name_eval_workloads(bundled: &mut [Value], workloads: Vec<(String, String)>) {
-    for (run, (path, sha)) in bundled.iter_mut().zip(workloads) {
-        run["workloadPath"] = json!(path);
-        run["workloadSha256"] = json!(sha);
+fn name_eval_workloads(bundled: &mut [Value], workloads: &[EvalWorkload]) {
+    for (run, w) in bundled.iter_mut().zip(workloads) {
+        run["workloadPath"] = json!(w.path);
+        run["workloadSha256"] = json!(w.sha256);
     }
+}
+
+/// (#3832) Each run states where its work ran (`isolation`), from its own
+/// manifest and the workload document proven to be the one it used; a note
+/// per run for what that leaves out.
+fn share_isolation(bundled: &mut [Value], inputs: &[Input], workloads: &[EvalWorkload]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for ((run, input), w) in bundled.iter_mut().zip(inputs).zip(workloads) {
+        let doc: Option<Value> = serde_json::from_slice(&w.doc).ok();
+        let mut why = Vec::new();
+        run["isolation"] = isolation::isolation_from(&input.manifest, doc.as_ref(), &mut why);
+        if !why.is_empty() {
+            notes.push(format!("{}: {}", input.run_id, why.join("; ")));
+        }
+    }
+    notes
+}
+
+/// (#3361) A run's workload document, proven to be the eval's own at the
+/// fixture commit: its path there, its SHA-256 and its bytes.
+struct EvalWorkload {
+    path: String,
+    sha256: String,
+    doc: Vec<u8>,
 }
 
 fn refuse_repeats(runs: &[String]) -> Result<()> {
@@ -1373,7 +1437,9 @@ fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, St
         Ok(s) => serde_json::to_value(s)?,
         Err(e) => return Ok(Err(format!("{run_id}: its numbers cannot be read ({e:#})"))),
     };
-    Ok(match refusal_for(&manifest, &stats) {
+    // (#3832) A verdict a regrade reached elsewhere is not the run's.
+    let refused = refusal_for(&manifest, &stats).map(str::to_string).or_else(|| isolation::regrade_moved(&manifest));
+    Ok(match refused {
         Some(why) => Err(format!("{run_id}: {why}")),
         None => Ok(Input { run_id, manifest, stats }),
     })
@@ -1874,11 +1940,11 @@ pub fn fixture_at(source: &Path, starts: &[Option<u64>], stated_commit: Option<&
 }
 
 /// (#3361) Each run's workload document, proved to be the eval's own at the
-/// fixture commit: `(path, sha256)` per run, in order. The eval owns its
+/// fixture commit, per run, in order. The eval owns its
 /// workload and grader, so a fixture with no `eval_dir` at that commit, a run
 /// whose workload came from anywhere else, or a document that differs from
 /// the commit's is refused, every run named.
-fn eval_workloads(source: &Path, commit_sha: &str, fixture_manifest: &Value, inputs: &[Input]) -> Result<Vec<(String, String)>> {
+fn eval_workloads(source: &Path, commit_sha: &str, fixture_manifest: &Value, inputs: &[Input]) -> Result<Vec<EvalWorkload>> {
     let short = &commit_sha[..7.min(commit_sha.len())];
     let Some(eval_dir) = fixture_manifest.get("eval_dir").and_then(Value::as_str) else {
         bail!(
@@ -1903,13 +1969,13 @@ fn eval_workloads(source: &Path, commit_sha: &str, fixture_manifest: &Value, inp
             .ok()
             .filter(|o| o.status.success())
             .map(|o| o.stdout);
-        match at_commit.as_deref().map(|doc| (sha256::hex(doc), ungraded_refusal(doc, &input.manifest))) {
+        match at_commit.map(|doc| (sha256::hex(&doc), ungraded_refusal(&doc, &input.manifest), doc)) {
             None => refused.push(format!("{}: the fixture has no {path} at {short}", input.run_id)),
-            Some((at, _)) if at != sha => {
+            Some((at, _, _)) if at != sha => {
                 refused.push(format!("{}: its workload {path} is not the one at {short} (it was changed)", input.run_id))
             }
-            Some((_, Some(why))) => refused.push(format!("{}: its workload {path} {why}", input.run_id)),
-            Some((_, None)) => proved.push((path, sha)),
+            Some((_, Some(why), _)) => refused.push(format!("{}: its workload {path} {why}", input.run_id)),
+            Some((_, None, doc)) => proved.push(EvalWorkload { path, sha256: sha, doc }),
         }
     }
     if !refused.is_empty() {

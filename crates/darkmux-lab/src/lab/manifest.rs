@@ -166,6 +166,15 @@ pub struct RunIsolation {
     /// declares none.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub runtimes: std::collections::BTreeMap<String, String>,
+    /// (run manifest 1.5, #3832) Under Docker, each runtime the workload
+    /// declares as measured in the image the run's work ran in (`node
+    /// --version` there, at `lab run`'s preflight), by name with its exact
+    /// version. Kept apart from `runtimes` (darkmux's own builds): a Docker
+    /// run with `runtime.tests_on_host` uses both, the image's for the model's
+    /// work and darkmux's for its tests. Absent for any other sandbox and
+    /// for a workload that declares none; never a declaration.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub image_runtimes: std::collections::BTreeMap<String, String>,
     /// (#3831 review) A key this type does not name (a newer darkmux's
     /// field), kept and re-serialized flat, as [`RunManifest::extras`] is, so
     /// an older darkmux rewriting the manifest never drops it.
@@ -349,6 +358,13 @@ pub struct GradeRecord {
     /// met or missed, in its order; none when it declares none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub criteria: Option<Vec<CriterionResult>>,
+    /// (#3832) Where the grader's suite was placed, in `isolation.tests`'s
+    /// words (`seatbelt`, `host`, `docker:<image>`): the run's own placement
+    /// for a grade in the run, the settings' at the time for a regrade
+    /// (`lab grade --record`). `lab submit` refuses a run whose grade ran
+    /// elsewhere than its tests. Absent on a grade from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_in: Option<String>,
     /// A key this type does not name (a newer darkmux's field), kept.
     #[serde(flatten)]
     pub extras: Map<String, Value>,
@@ -651,7 +667,7 @@ mod tests {
     #[test]
     fn the_isolation_block_round_trips() {
         let m = RunManifest {
-            isolation: Some(RunIsolation { extras: Default::default(), runtimes: Default::default(), sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
+            isolation: Some(RunIsolation { extras: Default::default(), runtimes: Default::default(), image_runtimes: Default::default(), sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
             ..RunManifest::default()
         };
         let v = serde_json::to_value(&m).unwrap();

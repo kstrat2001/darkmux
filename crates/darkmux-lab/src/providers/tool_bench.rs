@@ -957,8 +957,9 @@ impl WorkloadProvider for ToolBenchProvider {
     ) -> Result<RunResult> {
         let wl = &loaded.manifest.workload;
         // The run's one read of `runtime.sandbox`: every trial's dispatch
-        // runs in it, and the manifest records it.
-        let sandbox = darkmux_sandbox::selection();
+        // runs in it, and the manifest records it. (#3832 re-review F3) The
+        // preflight's read, when there was one: one batch, one placement.
+        let sandbox = crate::providers::preflight_selection(loaded).unwrap_or_else(darkmux_sandbox::selection);
         // (Also consider, second-round frontier review) `trials` still
         // silently clamps to `[1, 20]` rather than refusing loudly like
         // `taskTimeoutSeconds` below — a real inconsistency between two
@@ -1254,11 +1255,7 @@ impl WorkloadProvider for ToolBenchProvider {
 
         // (#3112 review) The sandbox the trials ran in: a measured variable,
         // with a pinned image they did not run in named (and said on stderr).
-        let kind = sandbox.clone().map(|s| s.kind);
-        let isolation = crate::lab::manifest::RunIsolation {
-            runtimes: crate::lab::runtimes::supplied(&wl.runtimes, kind.as_ref().is_ok_and(|k| k.on_host())),
-            ..crate::providers::coding_task::dispatch_isolation(wl.image.as_deref(), kind)
-        };
+        let isolation = trials_isolation(loaded, sandbox.clone().map(|s| s.kind));
         crate::providers::coding_task::announce_image_not_used(&isolation);
         RunManifest {
             // v3 (4.0): a trial directory carries no `metrics.json`;
@@ -1516,6 +1513,23 @@ fn dispatch_task(
     };
     let result = (dispatch_fn)(opts).context("internal-runtime dispatch via tool-bench")?;
     Ok((result.stdout, result.stderr, result.exit_code, result.out_dir))
+}
+
+/// (#3112 review, #3832) The sandbox the trials ran in, for the manifest: a
+/// pinned image they did not run in named, darkmux's builds where the
+/// sandbox is on the host, and what the preflight measured in the image
+/// only where they ran in it.
+fn trials_isolation(
+    loaded: &LoadedWorkload,
+    kind: std::result::Result<darkmux_sandbox::BackendKind, String>,
+) -> crate::lab::manifest::RunIsolation {
+    let wl = &loaded.manifest.workload;
+    let docker = kind.as_ref().is_ok_and(|k| *k == darkmux_sandbox::BackendKind::Docker);
+    crate::lab::manifest::RunIsolation {
+        runtimes: crate::lab::runtimes::supplied(&wl.runtimes, kind.as_ref().is_ok_and(|k| k.on_host())),
+        image_runtimes: crate::lab::runtimes::measured(loaded, docker),
+        ..crate::providers::coding_task::dispatch_isolation(wl.image.as_deref(), kind)
+    }
 }
 
 #[cfg(test)]
@@ -2360,6 +2374,8 @@ not json — tolerated
             base_dir: PathBuf::new(),
             source: crate::workloads::types::WorkloadSource::Embedded,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         }
     }
 
@@ -2383,6 +2399,55 @@ not json — tolerated
             out_dir: None,
             trajectory: None,
         })
+    }
+
+    /// (#3832 re-review F3) A tool-bench run places its trials by the
+    /// placement `lab run`'s preflight read, not a read of its own: the test
+    /// build reads Docker, the preflight's read here is Seatbelt, and the
+    /// trials and the manifest follow the preflight.
+    #[test]
+    fn a_tool_bench_run_takes_the_preflights_placement() {
+        use darkmux_sandbox::{BackendKind, Selection};
+        let mut loaded = loaded_workload(serde_json::json!({"chainDepths": [2]}));
+        let read = Selection { kind: BackendKind::Seatbelt, source: darkmux_types::config_access::Source::BuiltIn };
+        loaded.placement = Some(crate::providers::coding_task::RunPlacement {
+            sandbox: Ok(BackendKind::Seatbelt),
+            tests_on_host: false,
+            read: Some(Ok(read)),
+        });
+        let run_dir = TempDir::new().unwrap();
+        let sandbox_dir = TempDir::new().unwrap();
+        let kinds: Arc<Mutex<Vec<Option<BackendKind>>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = kinds.clone();
+        let provider = ToolBenchProvider::with_dispatch(Arc::new(move |opts: DispatchOpts| {
+            captured.lock().unwrap().push(opts.sandbox.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.kind));
+            mock_ok_result()
+        }));
+        provider
+            .run(&loaded, run_dir.path(), sandbox_dir.path(), &Profile::default(), "default", None, None,
+                &darkmux_types::session_id::RunId::lab("r").unwrap(), &mut |_sid: &SessionId| {})
+            .unwrap();
+        let kinds = kinds.lock().unwrap().clone();
+        assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == Some(BackendKind::Seatbelt)), "{kinds:?}");
+        let manifest = RunManifest::read(run_dir.path()).unwrap();
+        assert_eq!(manifest.isolation.and_then(|i| i.sandbox).as_deref(), Some("seatbelt"));
+    }
+
+    /// (#3832 re-review F6) The trials' isolation: what the preflight measured
+    /// in the image only under Docker, darkmux's builds only in a sandbox on
+    /// the host.
+    #[test]
+    fn the_trials_record_the_images_runtimes_only_under_docker() {
+        use darkmux_sandbox::BackendKind;
+        let mut loaded = loaded_workload(serde_json::json!({}));
+        loaded.image_runtimes = [("node".to_string(), "22.21.1".to_string())].into();
+        let docker = trials_isolation(&loaded, Ok(BackendKind::Docker));
+        assert_eq!(docker.image_runtimes, loaded.image_runtimes);
+        assert_eq!(docker.sandbox.as_deref(), Some("docker"));
+        for kind in [BackendKind::Seatbelt, BackendKind::Landlock] {
+            assert!(trials_isolation(&loaded, Ok(kind)).image_runtimes.is_empty(), "{kind:?}");
+        }
+        assert!(trials_isolation(&loaded, Err("refused".into())).image_runtimes.is_empty());
     }
 
     /// A tool-bench trial's dispatch gets the workload's pinned image only

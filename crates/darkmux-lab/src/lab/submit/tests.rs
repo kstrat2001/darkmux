@@ -381,6 +381,18 @@ fn what_the_site_would_refuse_is_refused_here() {
     }
 }
 
+/// (#3832) A registry-qualified official image is not a path; a macOS
+/// `/Library` folder still is.
+#[test]
+fn an_official_images_library_namespace_is_not_a_path() {
+    for image in ["docker.io/library/node:24-bookworm", "registry-1.docker.io/library/python:3.13-slim"] {
+        assert!(!looks_like_path(image), "{image}");
+    }
+    for path in ["/Library/Caches/x", "see /library/x", "file:/Library/x", "\"/Library\"", "/Users/kain/Library"] {
+        assert!(looks_like_path(path), "{path}");
+    }
+}
+
 #[test]
 fn a_word_boundary_is_ascii_as_in_javascript() {
     assert!(looks_like_path("see /var\u{e9}"), "the site reads é as a boundary");
@@ -1214,7 +1226,7 @@ fn the_site_takes_hardware_only_in_format_7_and_only_its_two_values() {
     seven["formatVersion"] = json!(6);
     seven["runs"][0]["stack"]["hardware"] = json!("unknown");
     assert!(site_refusals(&seven).iter().any(|r| r.starts_with("runs[0].stack.hardware")), "unknown below 7");
-    seven["formatVersion"] = json!(8);
+    seven["formatVersion"] = json!(BUNDLE_FORMAT_VERSION + 1);
     seven["runs"][0]["stack"].as_object_mut().unwrap().remove("hardware");
     assert!(site_refusals(&seven).iter().any(|r| r.starts_with("formatVersion")), "{:?}", site_refusals(&seven));
 }
@@ -1535,4 +1547,181 @@ fn a_run_stats_withheld_publishes_null_even_as_this_machines() {
     for k in HOST_DETAIL.into_iter().filter(|k| *k != "throttledSamples") {
         assert_eq!(run["detail"][k], Value::Null, "{k}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// (#3832) Where each run's work ran: the sandbox, the tests, the image and
+// the runtimes (bundle format 8)
+// ---------------------------------------------------------------------------
+
+fn with_workload(mut run: Value) -> Value {
+    run["workloadPath"] = json!("eval/workloads/w.json");
+    run["workloadSha256"] = json!("b".repeat(64));
+    run
+}
+
+fn node(version: &str, series: &str, from: &str, used_by: &[&str]) -> Value {
+    json!({"name": "node", "version": version, "series": series, "from": from, "used_by": used_by})
+}
+
+fn seatbelt_isolation() -> Value {
+    json!({"sandbox": "seatbelt", "tests": "seatbelt", "image": null,
+        "runtimes": [node("24.22.3", "24", "darkmux", &["model", "tests"])]})
+}
+
+/// Format 8 when any run recorded its isolation: every run then carries the
+/// key (null for a run that recorded none) and everything 7 carries. A bundle
+/// none of whose runs recorded it is the older format, without the key, byte
+/// for byte as before.
+#[test]
+fn format_8_only_when_a_run_recorded_its_isolation() {
+    let mut placed = with_workload(bundle_run("placed", &manifest(), &stats(), &RanBy::default(), &stack(), &[]));
+    placed["isolation"] = seatbelt_isolation();
+    let mut old = with_workload(bundle_run("old", &manifest(), &stats(), &RanBy::default(), &stack(), &[]));
+    old["isolation"] = Value::Null;
+    let fixture = json!({ "name": "webhook-forgery", "version": "1.2" });
+    let eight = assemble("kstrat2001/webhook-forgery-eval", &"a".repeat(40), &fixture, vec![placed, old.clone()]).unwrap();
+    assert_eq!(eight["formatVersion"], 8);
+    assert_eq!(eight["runs"][0]["isolation"], seatbelt_isolation());
+    assert!(eight["runs"][1].get("isolation").is_some_and(Value::is_null), "the other run says null");
+    for run in eight["runs"].as_array().unwrap() {
+        assert!(run.get("criteria").is_some(), "8 carries what 6 does");
+        for k in HARDWARE_KEYS {
+            assert!(run["stack"].get(k).is_some(), "8 carries what 7 does: {k}");
+        }
+    }
+    assert_eq!(site_refusals(&eight), Vec::<String>::new());
+    let five = assemble("kstrat2001/webhook-forgery-eval", &"a".repeat(40), &fixture, vec![old]).unwrap();
+    assert_eq!(five["formatVersion"], 5, "no run recorded its isolation: the format it was");
+    assert!(five["runs"][0].get("isolation").is_none());
+    let note = format_note(&eight).expect("format 8 is said");
+    assert!(note.contains("format 8") && note.contains("up to 7"), "{note}");
+}
+
+/// `site_refusals` holds `isolation` to the documented shape: in 8 every run
+/// carries it (null allowed), each of its four keys present, the sandbox and
+/// tests one of their values, the image a stack string, each runtime entry a
+/// lowercase name with an exact version, a series, where it came from and
+/// which part of the run used it; below 8 it is an unknown key.
+#[test]
+fn the_site_takes_isolation_only_in_format_8_and_only_its_values() {
+    let mut run = with_workload(bundle_run("placed", &manifest(), &stats(), &RanBy::default(), &stack(), &[]));
+    run["isolation"] = seatbelt_isolation();
+    let fixture = json!({ "name": "pepper-grinder", "version": "2" });
+    let eight = assemble("kstrat2001/pepper-grinder", &"a".repeat(40), &fixture, vec![run]).unwrap();
+    assert_eq!(site_refusals(&eight), Vec::<String>::new());
+    let refused = |mutate: &dyn Fn(&mut Value)| {
+        let mut v = eight.clone();
+        mutate(&mut v);
+        site_refusals(&v)
+    };
+    type Mutation = Box<dyn Fn(&mut Value)>;
+    let rt = "runs[0].isolation.runtimes[0]";
+    let cases: Vec<(String, Mutation)> = vec![
+        ("runs[0].isolation: missing".into(), Box::new(|v| {
+            v["runs"][0].as_object_mut().unwrap().remove("isolation");
+        })),
+        ("runs[0].isolation: expected an object or null".into(), Box::new(|v| v["runs"][0]["isolation"] = json!("seatbelt"))),
+        ("runs[0].isolation.sandbox".into(), Box::new(|v| v["runs"][0]["isolation"]["sandbox"] = json!("firecracker"))),
+        ("runs[0].isolation.tests".into(), Box::new(|v| v["runs"][0]["isolation"]["tests"] = json!("docker:node:22"))),
+        ("runs[0].isolation.image: missing".into(), Box::new(|v| {
+            v["runs"][0]["isolation"].as_object_mut().unwrap().remove("image");
+        })),
+        ("runs[0].isolation.image".into(), Box::new(|v| v["runs"][0]["isolation"]["image"] = json!("https://example.com/i"))),
+        ("runs[0].isolation.later: unknown key".into(), Box::new(|v| v["runs"][0]["isolation"]["later"] = json!(1))),
+        ("runs[0].isolation.runtimes: expected a list".into(), Box::new(|v| v["runs"][0]["isolation"]["runtimes"] = json!({}))),
+        (format!("{rt}.name"), Box::new(|v| v["runs"][0]["isolation"]["runtimes"][0]["name"] = json!("Node"))),
+        (format!("{rt}.from"), Box::new(|v| v["runs"][0]["isolation"]["runtimes"][0]["from"] = json!("host"))),
+        (format!("{rt}.series"), Box::new(|v| v["runs"][0]["isolation"]["runtimes"][0]["series"] = json!("v24"))),
+        (format!("{rt}.version"), Box::new(|v| v["runs"][0]["isolation"]["runtimes"][0]["version"] = json!("24 22"))),
+        (format!("{rt}.version"), Box::new(|v| v["runs"][0]["isolation"]["runtimes"][0]["version"] = Value::Null)),
+        (format!("{rt}.used_by"), Box::new(|v| v["runs"][0]["isolation"]["runtimes"][0]["used_by"] = json!([]))),
+        (format!("{rt}.used_by"), Box::new(|v| v["runs"][0]["isolation"]["runtimes"][0]["used_by"] = json!(["tests", "model"]))),
+        (format!("{rt}.extra: unknown key"), Box::new(|v| v["runs"][0]["isolation"]["runtimes"][0]["extra"] = json!(1))),
+        ("runs[0].isolation.runtimes[1]: the same runtime".into(), Box::new(|v| {
+            let first = v["runs"][0]["isolation"]["runtimes"][0].clone();
+            v["runs"][0]["isolation"]["runtimes"].as_array_mut().unwrap().push(first);
+        })),
+        ("runs[0].isolation: unknown key below format 8".into(), Box::new(|v| v["formatVersion"] = json!(7))),
+    ];
+    for (want, mutate) in cases {
+        let r = refused(&*mutate);
+        assert!(r.iter().any(|e| e.starts_with(&want)), "{want}: {r:?}");
+    }
+    let both = refused(&|v| {
+        v["runs"][0]["isolation"] = json!({"sandbox": "docker", "tests": "host", "image": "docker.io/library/node:24-bookworm",
+            "runtimes": [node("24.22.3", "24", "darkmux", &["tests"]), node("24.11.0", "24", "image", &["model"])]});
+    });
+    assert_eq!(both, Vec::<String>::new(), "a Docker run with tests on the host names both builds");
+    let null = refused(&|v| v["runs"][0]["isolation"] = Value::Null);
+    assert_eq!(null, Vec::<String>::new(), "a run that recorded none");
+}
+
+/// The bench's eval with a Docker workload document beside the plain one.
+const DOCKER_DOC: &[u8] = br#"{"workload":{"id":"pg-docker","image":"node:24@sha256:aa","runtimes":{"node":"24"}}}"#;
+
+impl Bench {
+    /// A run of the eval's Docker workload document, its manifest given `extra`.
+    fn docker_run(&self, name: &str, extra: Value) -> String {
+        let fixture = json!({"source_path": self.fixture.display().to_string(), "baseline_hash": "b", "eval_dir": "eval",
+            "workload_path": "eval/workloads/pg-docker.json", "workload_sha256": sha256::hex(DOCKER_DOC)});
+        let mut extra = extra;
+        extra["fixture"] = fixture;
+        self.run(name, "darkmux:m1", extra)
+    }
+}
+
+/// End to end, the central claim: one eval run under Seatbelt on darkmux's
+/// Node 24, under Docker on its pinned image (measured there), and on Node
+/// 22, submits as runs whose `isolation` differs exactly where they did; a
+/// Docker run that recorded no measurement names no runtime, whatever its
+/// workload declares; a run from before run manifest 1.4 rides along as null.
+#[test]
+fn runs_differing_only_in_sandbox_or_runtime_submit_apart() {
+    let b = bench_with(&[("eval/workloads/pg-docker.json", DOCKER_DOC)]);
+    let runs = vec![
+        b.run("seatbelt", "darkmux:m1", json!({"isolation": {"sandbox": "seatbelt", "tests": "seatbelt", "runtimes": {"node": "24.22.3"}}})),
+        b.docker_run("docker", json!({"isolation": {"sandbox": "docker", "tests": "docker:node:24@sha256:aa", "image_runtimes": {"node": "24.11.0"}}})),
+        b.run("node22", "darkmux:m1", json!({"isolation": {"sandbox": "seatbelt", "tests": "host", "runtimes": {"node": "22.21.1"}}})),
+        b.docker_run("unmeasured", json!({"isolation": {"sandbox": "docker", "tests": "docker:node:24@sha256:aa"}})),
+        b.run("old", "darkmux:m1", json!({})),
+    ];
+    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &runs, &Stated::default()).unwrap();
+    assert_eq!(built.bundle["formatVersion"], 8);
+    let iso = |i: usize| built.bundle["runs"][i]["isolation"].clone();
+    assert_eq!(iso(0), seatbelt_isolation());
+    assert_eq!(iso(1), json!({"sandbox": "docker", "tests": "docker", "image": "node:24@sha256:aa",
+        "runtimes": [node("24.11.0", "24", "image", &["model", "tests"])]}));
+    assert_eq!(iso(2), json!({"sandbox": "seatbelt", "tests": "host", "image": null,
+        "runtimes": [node("22.21.1", "22", "darkmux", &["model", "tests"])]}));
+    assert_eq!(iso(3)["runtimes"], json!([]), "a declaration is never shared as a version");
+    assert!(iso(4).is_null(), "a run before 1.4 says null, never a placement");
+    assert!(built.notes.iter().any(|n| n.contains("format 8")), "{:?}", built.notes);
+
+    let only_old = vec![b.run("old-alone", "darkmux:m1", json!({}))];
+    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &only_old, &Stated::default()).unwrap();
+    assert_eq!(built.bundle["formatVersion"], 5, "old runs alone: the format today's site takes");
+    assert!(built.bundle["runs"][0].get("isolation").is_none());
+}
+
+/// End to end: a run whose recorded grade ran its suite elsewhere than its
+/// tests (regraded under other settings) is refused, naming the run and
+/// both placements, and so is one regraded where no placement was recorded;
+/// graded where its tests ran, it submits.
+#[test]
+fn a_run_regraded_in_another_placement_is_refused() {
+    let b = bench();
+    let graded = |ran_in: &str, isolation: Value| json!({"isolation": isolation, "schema_version": 11,
+        "verify": {"passed": true, "details": "graded: pass (1 checks)",
+            "grade": {"passed": true, "checks": [{"id": "behaviors", "passed": true, "evidence": "ok"}], "ran_in": ran_in}}});
+    let placed = json!({"sandbox": "seatbelt", "tests": "seatbelt"});
+    let moved = b.run("moved", "darkmux:m1", graded("docker:node:22", placed.clone()));
+    let e = b.gather(&b.machine(Some(b.provenance())), &[moved], &Stated::default()).unwrap_err().to_string();
+    assert!(e.contains("moved: ") && e.contains("docker:node:22") && e.contains("`seatbelt`"), "{e}");
+    let unplaced = b.run("unplaced", "darkmux:m1", graded("host", Value::Null));
+    let e = b.gather(&b.machine(Some(b.provenance())), &[unplaced], &Stated::default()).unwrap_err().to_string();
+    assert!(e.contains("unplaced: ") && e.contains("recorded no placement"), "{e}");
+    let stayed = b.run("stayed", "darkmux:m1", graded("seatbelt", placed));
+    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[stayed], &Stated::default()).unwrap();
+    assert_eq!(built.bundle["runs"][0]["isolation"]["tests"], "seatbelt");
 }

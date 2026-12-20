@@ -175,4 +175,6 @@ pub const NODE: Runtime = Runtime {
         env: Some(("NODE_OPTIONS", "--require")),
     }],
     by_default: true,
+    version_command: "node --version",
+    series_parts: 1,
 };

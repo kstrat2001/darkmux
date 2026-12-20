@@ -15,6 +15,22 @@ fn loaded(runtimes: serde_json::Value) -> LoadedWorkload {
         base_dir: std::path::PathBuf::from("/nowhere"),
         source: WorkloadSource::User,
         lab_inputs: None,
+        image_runtimes: Default::default(),
+        placement: None,
+    }
+}
+
+/// A fake image resolution: the pinned image, else darkmux's runtime image by name.
+fn pinned_or_runtime(pinned: Option<&str>, _: &RunPlacement) -> anyhow::Result<String> {
+    Ok(pinned.unwrap_or("darkmux-runtime").to_string())
+}
+
+/// A fake image that has Node 24.22.3 and Python 3.13.1.
+fn image_with_24_and_313(_image: &str, command: &str) -> std::result::Result<String, String> {
+    match command {
+        "node --version" => Ok("v24.22.3\n".into()),
+        "python3 --version" => Ok("Python 3.13.1\n".into()),
+        other => Err(format!("no {other}")),
     }
 }
 
@@ -109,7 +125,8 @@ fn the_preflight_installs_the_declared_builds_only_where_darkmux_supplies_them()
         &placed(BackendKind::Seatbelt, false),
     )
     .unwrap();
-    preflight(&both, &placed(BackendKind::Docker, false)).unwrap();
+    let measured = preflight_with(&both, &placed(BackendKind::Docker, false), &pinned_or_runtime, &image_with_24_and_313).unwrap();
+    assert_eq!(measured.get("node").map(String::as_str), Some("24.22.3"), "measured in the image");
     assert!(
         !node.exists() && !python.exists(),
         "Docker: the image supplies the runtimes"
@@ -119,9 +136,11 @@ fn the_preflight_installs_the_declared_builds_only_where_darkmux_supplies_them()
     assert!(node.join("bin/node").is_file() && python.join("bin/python3.13").is_file());
     assert!(node.join(marker).is_file() && python.join(marker).is_file());
     std::fs::remove_dir_all(&python).unwrap();
-    preflight(
+    preflight_with(
         &loaded(serde_json::json!({"python": "3.13"})),
         &placed(BackendKind::Docker, true),
+        &pinned_or_runtime,
+        &image_with_24_and_313,
     )
     .unwrap();
     assert!(
@@ -191,5 +210,83 @@ fn the_gate_knows_the_runtimes_key() {
     assert!(
         why.contains("`workload.runtime`") && why.contains("workload.runtimes"),
         "{why}"
+    );
+}
+
+/// A workload pinning `image` and declaring `runtimes`.
+fn pinned(image: Option<&str>, runtimes: serde_json::Value) -> LoadedWorkload {
+    let mut l = loaded(runtimes);
+    l.manifest.workload.image = image.map(str::to_string);
+    l
+}
+
+/// (#3832) Under Docker each declared runtime is measured in the image the
+/// run's work runs in, and a declaration that does not name what the image
+/// has refuses the run before it starts, naming the workload, the declared
+/// and found versions, the image and the command. The review's two cases:
+/// no pinned image (darkmux's runtime image has Node 22) and a pinned
+/// `node:22-bookworm`, each declaring Node 24.
+#[test]
+fn a_docker_runs_declared_runtime_is_measured_in_its_image_and_a_mismatch_is_refused() {
+    let node22 = |_: &str, command: &str| match command {
+        "node --version" => Ok("v22.21.1\n".to_string()),
+        _ => Err("sh: python3: not found".to_string()),
+    };
+    let seen = std::cell::RefCell::new(Vec::new());
+    let resolve = |pinned: Option<&str>, _: &RunPlacement| -> anyhow::Result<String> {
+        seen.borrow_mut().push(pinned.map(str::to_string));
+        Ok(pinned.map_or("sha256:runtime".to_string(), str::to_string))
+    };
+    for (image, label) in [(None, "darkmux-runtime"), (Some("node:22-bookworm"), "node:22-bookworm")] {
+        let why = preflight_with(&pinned(image, serde_json::json!({"node": "24"})), &placed(BackendKind::Docker, false), &resolve, &node22)
+            .unwrap_err()
+            .to_string();
+        for part in ["workload \"w\"", "Node 24", "Node 22.21.1", &format!("`{label}`"), "node --version"] {
+            assert!(why.contains(part), "{part} not in {why}");
+        }
+    }
+    assert_eq!(*seen.borrow(), vec![None, Some("node:22-bookworm".to_string())], "the run's own image, resolved once each");
+    let measured = preflight_with(&pinned(Some("node:22-bookworm"), serde_json::json!({"node": "22"})), &placed(BackendKind::Docker, false), &resolve, &node22).unwrap();
+    assert_eq!(measured, [("node".to_string(), "22.21.1".to_string())].into());
+    let why = preflight_with(&pinned(Some("node:22-bookworm"), serde_json::json!({"python": "3.13"})), &placed(BackendKind::Docker, false), &resolve, &node22)
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("python3 --version") && why.contains("not found") && why.contains("node:22-bookworm"), "{why}");
+}
+
+/// (#3832) Nothing is probed outside Docker, nor for a workload that
+/// declares nothing; an image's output darkmux does not read as a version is
+/// a refusal, never a guess.
+#[test]
+fn nothing_is_probed_outside_docker_and_unreadable_output_is_refused() {
+    let probed = std::cell::Cell::new(0);
+    let count = |_: &str, _: &str| {
+        probed.set(probed.get() + 1);
+        Ok("v24.22.3\n".to_string())
+    };
+    let none = preflight_with(&pinned(Some("node:24"), serde_json::json!({})), &placed(BackendKind::Docker, false), &pinned_or_runtime, &count).unwrap();
+    assert!(none.is_empty());
+    let _ = preflight_with(&pinned(Some("node:24"), serde_json::json!({"node": "24"})), &placed(BackendKind::Seatbelt, false), &pinned_or_runtime, &count);
+    assert_eq!(probed.get(), 0, "no image to probe");
+    let odd = |_: &str, _: &str| Ok("node version twenty-four\n".to_string());
+    let why = measure_one("node", "24", "node:24", "node:24", &odd).unwrap_err();
+    assert!(why.contains("node:24") && why.contains("node --version") && why.contains("twenty-four"), "{why}");
+}
+
+/// (#3832 re-review F3) The prompt provider places its dispatch by the
+/// preflight's read. `lab_run` hands every run that read
+/// (`every_run_of_a_batch_gets_the_placement_the_preflight_read`), and the
+/// coding-task and tool-bench providers are held to it by running them
+/// (`a_coding_task_run_places_its_work_by_the_preflights_read`,
+/// `a_tool_bench_run_takes_the_preflights_placement`). A prompt run
+/// dispatches for real right after its read, with no seam to stop it before,
+/// so only its call site is held, by its source. That is weaker: a shadowing
+/// read after it would pass.
+#[test]
+fn the_prompt_provider_reads_the_preflights_placement() {
+    let prompt = include_str!("../providers/prompt.rs");
+    assert!(
+        prompt.contains("let sandbox = crate::providers::preflight_selection(loaded).unwrap_or_else(darkmux_sandbox::selection);"),
+        "a prompt run takes the preflight's read"
     );
 }

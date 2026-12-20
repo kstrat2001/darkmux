@@ -62,8 +62,9 @@ impl WorkloadProvider for PromptProvider {
         let started = std::time::Instant::now();
         // (#3825) The run's one read of `runtime.sandbox`: its dispatch runs
         // in it (and is handed a pinned image only under Docker), and the
-        // manifest records it.
-        let sandbox = darkmux_sandbox::selection();
+        // manifest records it. (#3832 re-review F3) The preflight's read,
+        // when there was one: one batch, one placement.
+        let sandbox = crate::providers::preflight_selection(loaded).unwrap_or_else(darkmux_sandbox::selection);
         let mut opts = run_dispatch_opts(loaded, &role, &prompt, &session_id, config_path, profile_name, &sandbox)?;
         // Named and armed before the dispatch, so a dispatch that returns
         // `Err` still leaves its trajectory in the run dir (the guard's Drop).
@@ -89,6 +90,7 @@ impl WorkloadProvider for PromptProvider {
         let on_host = !one_call && kind.as_ref().is_ok_and(|k| k.on_host());
         let isolation = crate::lab::manifest::RunIsolation {
             runtimes: crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, on_host),
+            image_runtimes: crate::lab::runtimes::measured(loaded, ran_in_an_image(one_call, &kind)),
             ..prompt_isolation(loaded.manifest.workload.image.as_deref(), one_call, kind)
         };
         if let Some(note) = image_note(&isolation, one_call) {
@@ -322,6 +324,12 @@ fn record_isolation(run_dir: &Path, isolation: Option<&crate::lab::manifest::Run
     let mut manifest = RunManifest::read(run_dir)?;
     manifest.isolation = Some(isolation.clone());
     manifest.write(run_dir)
+}
+
+/// (#3832) Whether a prompt run's dispatch ran in an image: one in a Docker
+/// sandbox, never a one-call dispatch (which runs in none).
+fn ran_in_an_image(one_call: bool, kind: &std::result::Result<darkmux_sandbox::BackendKind, String>) -> bool {
+    !one_call && kind.as_ref().is_ok_and(|k| *k == darkmux_sandbox::BackendKind::Docker)
 }
 
 /// (#3825) Where a prompt run's dispatch ran, for its manifest. A one-call
@@ -952,6 +960,17 @@ pub(crate) fn verify_note(verify: Option<&VerifyOutcome>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (#3832 re-review F6) A prompt run's dispatch ran in an image only in
+    /// a Docker sandbox, and never as a one-call dispatch, which runs in none.
+    #[test]
+    fn a_prompt_dispatch_ran_in_an_image_only_in_docker_and_never_as_one_call() {
+        use darkmux_sandbox::BackendKind;
+        assert!(ran_in_an_image(false, &Ok(BackendKind::Docker)));
+        assert!(!ran_in_an_image(true, &Ok(BackendKind::Docker)), "a one-call dispatch runs in no image");
+        assert!(!ran_in_an_image(false, &Ok(BackendKind::Seatbelt)));
+        assert!(!ran_in_an_image(false, &Err("refused".into())));
+    }
     use crate::workloads::types::{VerifySpec, WorkloadManifest, WorkloadSource, WorkloadSpec};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -963,6 +982,8 @@ mod tests {
             base_dir,
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
+            image_runtimes: Default::default(),
+            placement: None,
         }
     }
 
@@ -1596,6 +1617,7 @@ mod tests {
         let iso = |sandbox: Option<&str>, image_not_used: Option<&str>| RunIsolation {
             extras: Default::default(),
             runtimes: Default::default(),
+            image_runtimes: Default::default(),
             sandbox: sandbox.map(str::to_string),
             tests: None,
             image_not_used: image_not_used.map(str::to_string),

@@ -1640,7 +1640,9 @@ pub(crate) enum LabCmd {
         #[arg(long)]
         fixture: Option<String>,
         /// Also write each grade into its run's manifest, so `run inspect`
-        /// and `lab submit` read the graded verdict.
+        /// and `lab submit` read the graded verdict. Refused when the
+        /// current `runtime.sandbox` and `runtime.tests_on_host` place the
+        /// suite elsewhere than the run's tests ran.
         #[arg(long)]
         record: bool,
     },

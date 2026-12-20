@@ -119,6 +119,13 @@ pub struct Runtime {
     /// default build, best effort: Node). Off (Python): only a lab
     /// workload's declaration supplies it, and nothing is fetched otherwise.
     pub by_default: bool,
+    /// (#3832) The command that prints its version in an image
+    /// (`node --version`), which a Docker lab run probes.
+    pub version_command: &'static str,
+    /// (#3832) How many leading numbers of a version mark its series: the
+    /// line of releases the evals site keeps apart (Node's major, 1;
+    /// Python's major and minor, 2).
+    pub series_parts: usize,
 }
 
 impl std::fmt::Debug for Runtime {

@@ -28,6 +28,36 @@ darkmux release.
   Docker. Under Docker the workload's `image` supplies the runtimes, as before. The run's manifest
   (1.5) records each supplied runtime's exact version as `isolation.runtimes`, and `lab doctor`
   warns about a workload whose declared runtimes darkmux cannot supply here.
+- **`lab submit` records where each run's work ran (#3832).** Every run of a bundle carries
+  `isolation`: the sandbox (`docker`, `seatbelt`, `landlock`), where its tests ran (those, or
+  `host`), the image under Docker as the eval pins it, and a list of `runtimes`, each with its
+  exact `version`, its `series` (Node's major, Python's major and minor), where it came from
+  (`darkmux`'s pinned build, or measured in the `image`) and which part of the run used it
+  (`used_by`: `model`, `tests` or both). A workload's declaration is never shared as a version, so
+  the evals site can keep rows apart by sandbox and runtime series and bucket the rest as unknown.
+  A run from before run manifest 1.4 carries `isolation: null`. The bundle is format 8 when any
+  run recorded its isolation; a bundle of older runs only is the format it was, byte for byte. A
+  site that reads up to 7 refuses an 8.
+- **A Docker lab run measures its declared runtimes in its image (#3832).** At `lab run`'s
+  preflight, before any model loads, each runtime the workload declares is read in the image the
+  run's work runs in (`node --version`, `python3 --version`, in a contained run). A version the
+  declaration does not name refuses the run, naming the declared and found versions and the image
+  (an eval declaring Node 24 with no image of its own runs on darkmux's runtime image, which has
+  Node 22). The run's manifest records what it found as `isolation.image_runtimes`.
+- **A grade says where its suite ran, and only that grade is shared (#3832).** Every grade records
+  `verify.grade.ran_in` (coding-task schema 11). `lab grade --record` refuses, before grading, a
+  run that recorded no placement for its tests (a run before 5.11), a regrade whose placement moved
+  from where the run's tests ran (naming both), and, under Docker, a regrade whose image no longer
+  has the runtime versions the run measured in it (re-measured, naming both versions and the
+  image). Without `--record` it regrades and says any move. `lab submit` refuses a run whose
+  recorded grade ran elsewhere than its tests and one whose `ran_in` an older darkmux's `--record`
+  dropped, each naming the fix, and one with a recorded grade but no placement.
+- **A lab batch has one placement (#3832).** Every run of a `lab run` batch places its work by the
+  `runtime.sandbox` and `runtime.tests_on_host` the preflight read, the read the image was
+  measured under.
+- **A registry-qualified official image is not a path (#3832).** `docker.io/library/node:24` was
+  read as a macOS `/Library` folder and left out of a bundle; `/library` is now a path only where
+  no host or folder name runs into its slash.
 - **Python is a managed runtime (#3831).** python-build-standalone's CPython 3.13.18
   (`install_only_stripped`, release 20261215) for Apple Silicon and glibc Linux on ARM and x86-64,
   supplied only where a workload declares it: nothing is fetched for a sandbox that does not.
