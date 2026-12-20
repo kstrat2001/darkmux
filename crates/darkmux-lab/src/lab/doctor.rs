@@ -107,11 +107,7 @@ fn check_registry(report: &mut DoctorReport) -> Result<()> {
             "no registry found at {}\n  Options:\n    (a) Bootstrap built-in synthetic fixtures:  `scripts/lab-init.sh`\n    (b) Register your own fixture:              `dm lab fixture register /path/to/your/fixture/`\n    (c) Hand-write the registry:                see docs/lab-registry.md (when published)\n  Until then, `dm lab run` can't resolve any fixture by name.",
             reg_path.display()
         ));
-        if let Some(orphan) = crate::lab::registry::orphaned_project_local_registry(&reg_path) {
-            report
-                .warnings
-                .push(crate::lab::registry::orphan_signpost_line(&orphan));
-        }
+        push_orphan_signpost(report, &reg_path);
         return Ok(());
     }
     report.registry_present = true;
@@ -124,14 +120,26 @@ fn check_registry(report: &mut DoctorReport) -> Result<()> {
             "registry at {} is empty — no fixtures registered.\n  Add one: `dm lab fixture register /path/to/your/fixture/`",
             reg_path.display()
         ));
-        if let Some(orphan) = crate::lab::registry::orphaned_project_local_registry(&reg_path) {
-            report
-                .warnings
-                .push(crate::lab::registry::orphan_signpost_line(&orphan));
-        }
+        push_orphan_signpost(report, &reg_path);
         return Ok(());
     }
 
+    check_fixtures(report, &registry);
+    Ok(())
+}
+
+/// A project-local registry left behind beside the user one, named so the
+/// operator can find what they registered (shared by the missing-registry
+/// and empty-registry cases).
+fn push_orphan_signpost(report: &mut DoctorReport, reg_path: &Path) {
+    if let Some(orphan) = crate::lab::registry::orphaned_project_local_registry(reg_path) {
+        report.warnings.push(crate::lab::registry::orphan_signpost_line(&orphan));
+    }
+}
+
+/// Every registered fixture: its schema, path and hash ([`check_one`]), and
+/// leaked run-artifact dirs ([`check_fixture_cleanliness`]).
+fn check_fixtures(report: &mut DoctorReport, registry: &LabRegistry) {
     for (name, entry) in &registry.fixtures {
         match check_one(name, entry) {
             Ok(()) => {
@@ -157,8 +165,6 @@ fn check_registry(report: &mut DoctorReport) -> Result<()> {
             report.warnings.push(finding);
         }
     }
-
-    Ok(())
 }
 
 /// Walk a registered fixture's source dir for run-artifact directories
@@ -445,6 +451,28 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("source.txt"), "baseline content").unwrap();
+    }
+
+    /// Every registered fixture is checked: a clean one passes, a drifted one
+    /// warns, and a run-artifact dir left in a fixture warns on its own.
+    #[test]
+    fn check_fixtures_passes_clean_fixtures_and_warns_on_drift_and_leaked_artifacts() {
+        let tmp = TempDir::new().unwrap();
+        let clean = tmp.path().join("clean");
+        let drifted = tmp.path().join("drifted");
+        write_fixture(&clean, "clean");
+        write_fixture(&drifted, "drifted");
+        let mut reg = LabRegistry::default();
+        reg.register(&clean, None, false).unwrap();
+        reg.register(&drifted, None, false).unwrap();
+        std::fs::write(drifted.join("source.txt"), "MUTATED").unwrap();
+        std::fs::create_dir_all(clean.join(RUN_ARTIFACT_DIRS[0])).unwrap();
+        let mut report = DoctorReport::default();
+        check_fixtures(&mut report, &reg);
+        assert_eq!(report.passes.len(), 1, "{:?}", report.passes);
+        assert!(report.passes[0].starts_with("clean → "), "{:?}", report.passes);
+        assert!(report.warnings.iter().any(|w| w.contains("drifted") && w.contains("content drift")), "{:?}", report.warnings);
+        assert!(report.warnings.iter().any(|w| w.contains("clean") && w.contains(RUN_ARTIFACT_DIRS[0])), "{:?}", report.warnings);
     }
 
     #[test]
