@@ -954,6 +954,8 @@ pub fn preflight(scope: Scope) -> Result<(), PreflightRefusal> {
     let files = crate::user_files::config_json_problems();
     // (#3112) Every scope can start a sandbox (`runtime.sandbox`'s scopes).
     let mut invalid: Vec<InvalidSetting> = crate::config_access::sandbox_memory_problem().into_iter().collect();
+    // (#3827) Every scope can reach a model at LM Studio's address.
+    invalid.extend(crate::config_access::lmstudio_url_problem());
     // A numeric env var that does not read is refused by every scope, as a
     // wrong-typed `config.json` value is.
     invalid.extend(crate::numeric_env::bad_values());

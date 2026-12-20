@@ -1,10 +1,11 @@
 //! `darkmux lab doctor` — lint the lab registry for schema + path +
-//! hash drift.
+//! hash drift, and each workload against the sandbox in effect (#3830).
 //!
 //! Phase 4 of the lab-reproducibility cluster (#487, #491). Doctor
 //! is cheap + offline: schema validation, path existence, content
-//! hash recompute. No expensive operations (no `npm test`, no
-//! network, no model dispatch).
+//! hash recompute, reading each workload document. No expensive
+//! operations (no `npm test`, no network, no model dispatch, no
+//! sandbox started).
 
 use crate::lab::artifact_dirs::RUN_ARTIFACT_DIRS;
 use crate::lab::fixture::FixtureManifest;
@@ -12,6 +13,7 @@ use crate::lab::paths::{self, ResolveScope};
 use crate::lab::registry::{default_registry_path, LabRegistry, RegisteredFixture};
 use crate::lab::sandbox_hash::hash_sandbox_dir;
 use anyhow::Result;
+use darkmux_sandbox::BackendKind;
 use std::path::Path;
 
 /// Result of doctor — operator-formatted output goes through the
@@ -33,12 +35,68 @@ impl DoctorReport {
 }
 
 pub fn lab_doctor() -> Result<DoctorReport> {
+    // (#3830) The one read of `runtime.sandbox`: every workload is checked
+    // against the sandbox a run started now would use.
+    lab_doctor_under(darkmux_sandbox::selection().map(|s| s.kind))
+}
+
+/// [`lab_doctor`] against `sandbox`, the setting as read.
+fn lab_doctor_under(sandbox: std::result::Result<BackendKind, String>) -> Result<DoctorReport> {
+    let mut report = DoctorReport::default();
+    check_registry(&mut report)?;
+    check_workloads(&mut report, &sandbox);
+    Ok(report)
+}
+
+/// (#3830) Every workload a `lab run` could name, as the run would load it,
+/// against the sandbox in effect: one warning per thing it will not get
+/// there (`sandbox_findings`), a warning for a workload that does not load,
+/// and one pass when nothing was found.
+fn check_workloads(report: &mut DoctorReport, sandbox: &std::result::Result<BackendKind, String>) {
+    let ids = crate::lab::run::lab_workloads();
+    let kind = match sandbox {
+        Ok(kind) => *kind,
+        Err(why) => {
+            report.warnings.push(format!("{} workloads not checked against a sandbox: {why}", ids.len()));
+            return;
+        }
+    };
+    // Matches `lab_run`'s workload user-tier resolution.
+    let user_root = paths::resolve(ResolveScope::ForceUser).root;
+    let before = report.warnings.len();
+    for id in &ids {
+        match crate::workloads::load::load(id, Some(&user_root)) {
+            Ok(loaded) => report
+                .warnings
+                .extend(sandbox_findings(&loaded.manifest.workload, kind).into_iter().map(|f| format!("workload `{id}`: {f}"))),
+            Err(e) => report.warnings.push(format!("workload `{id}`: not checked against the sandbox, it does not load: {e:#}")),
+        }
+    }
+    if report.warnings.len() == before {
+        report.passes.push(format!(
+            "{} workloads checked against the {} sandbox (`runtime.sandbox`)",
+            ids.len(),
+            darkmux_sandbox::setting_value(kind)
+        ));
+    }
+}
+
+/// (#3830) What `workload` needs from `sandbox` that it will not get there,
+/// one line each. Today that is a pinned image a host sandbox does not use;
+/// a runtime the workload declares that darkmux cannot supply there (#3831)
+/// is checked here too, once workloads can declare one.
+fn sandbox_findings(workload: &crate::workloads::types::WorkloadSpec, sandbox: BackendKind) -> Vec<String> {
+    // The decision a run's manifest records (`isolation.image_not_used`).
+    let unused = crate::providers::coding_task::dispatch_isolation(workload.image.as_deref(), Ok(sandbox)).image_not_used;
+    unused.iter().map(|image| darkmux_crew::contained_command::image_not_used_note(image)).collect()
+}
+
+fn check_registry(report: &mut DoctorReport) -> Result<()> {
     // The same root every other registry consumer resolves (`fixture_cli`'s
     // register/unregister/list, and `resolve_source_sandbox`'s dispatch-time
     // lookup), so doctor reports the registry a dispatch actually consults.
     let paths = paths::resolve(ResolveScope::ForceUser);
     let reg_path = default_registry_path(&paths);
-    let mut report = DoctorReport::default();
 
     if !reg_path.exists() {
         report.warnings.push(format!(
@@ -50,7 +108,7 @@ pub fn lab_doctor() -> Result<DoctorReport> {
                 .warnings
                 .push(crate::lab::registry::orphan_signpost_line(&orphan));
         }
-        return Ok(report);
+        return Ok(());
     }
     report.registry_present = true;
 
@@ -67,7 +125,7 @@ pub fn lab_doctor() -> Result<DoctorReport> {
                 .warnings
                 .push(crate::lab::registry::orphan_signpost_line(&orphan));
         }
-        return Ok(report);
+        return Ok(());
     }
 
     for (name, entry) in &registry.fixtures {
@@ -96,7 +154,7 @@ pub fn lab_doctor() -> Result<DoctorReport> {
         }
     }
 
-    Ok(report)
+    Ok(())
 }
 
 /// Walk a registered fixture's source dir for run-artifact directories
@@ -275,6 +333,68 @@ fn short_hash(h: &str) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// A user-tier workload pinning `image` (or none), under the isolated root.
+    fn plant_user_workload(state: &darkmux_types::test_isolation::IsolatedState, id: &str, image: Option<&str>) {
+        let dir = state.join("workloads");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut workload = serde_json::json!({"id": id, "provider": "prompt", "prompt": "hi"});
+        if let Some(image) = image {
+            workload["image"] = image.into();
+        }
+        std::fs::write(dir.join(format!("{id}.json")), serde_json::json!({"workload": workload}).to_string()).unwrap();
+    }
+
+    /// (#3830) A workload pinning an image the sandbox in effect will not
+    /// use (a host sandbox: Seatbelt, Landlock) warns, in the words a run
+    /// says it with (`image_not_used_note`), naming the workload; under
+    /// Docker it does not. A workload pinning nothing never warns.
+    #[test]
+    #[serial_test::serial]
+    fn a_workload_pinning_an_image_the_sandbox_will_not_use_warns() {
+        let state = darkmux_types::test_isolation::IsolatedState::new();
+        plant_user_workload(&state, "pins-node", Some("node:22"));
+        plant_user_workload(&state, "pins-nothing", None);
+        let note = darkmux_crew::contained_command::image_not_used_note("node:22");
+        for host in [BackendKind::Seatbelt, BackendKind::Landlock] {
+            let report = lab_doctor_under(Ok(host)).unwrap();
+            let hits: Vec<&String> = report.warnings.iter().filter(|w| w.contains(&note)).collect();
+            assert_eq!(hits.len(), 1, "{host:?}: {:?}", report.warnings);
+            assert!(hits[0].contains("`pins-node`"), "{}", hits[0]);
+            assert!(!report.warnings.iter().any(|w| w.contains("pins-nothing")), "{:?}", report.warnings);
+        }
+        let docker = lab_doctor_under(Ok(BackendKind::Docker)).unwrap();
+        assert!(!docker.warnings.iter().any(|w| w.contains("pins-node")), "Docker runs the image: {:?}", docker.warnings);
+        assert!(docker.passes.iter().any(|p| p.contains("workloads checked against the docker sandbox")), "{:?}", docker.passes);
+    }
+
+    /// (#3830) With `runtime.sandbox` refused, no workload can be checked
+    /// against a sandbox, and doctor says so rather than passing.
+    #[test]
+    #[serial_test::serial]
+    fn a_refused_sandbox_setting_is_named_and_no_workload_passes() {
+        let state = darkmux_types::test_isolation::IsolatedState::new();
+        plant_user_workload(&state, "pins-node", Some("node:22"));
+        let report = lab_doctor_under(Err("`runtime.sandbox` is `bogus`".into())).unwrap();
+        assert!(report.warnings.iter().any(|w| w.contains("not checked against a sandbox") && w.contains("`bogus`")), "{:?}", report.warnings);
+        assert!(!report.passes.iter().any(|p| p.contains("workloads checked")), "{:?}", report.passes);
+    }
+
+    /// (#3830) Only a host sandbox leaves a pinned image unused; a workload
+    /// that pins none needs nothing from any sandbox.
+    #[test]
+    fn sandbox_findings_name_an_unused_image_only_under_a_host_sandbox() {
+        let spec = |image: Option<&str>| {
+            let mut w: crate::workloads::types::WorkloadSpec =
+                serde_json::from_value(serde_json::json!({"id": "w", "provider": "prompt"})).unwrap();
+            w.image = image.map(str::to_string);
+            w
+        };
+        assert_eq!(sandbox_findings(&spec(Some("node:22")), BackendKind::Docker), Vec::<String>::new());
+        assert_eq!(sandbox_findings(&spec(Some("node:22")), BackendKind::Seatbelt).len(), 1);
+        assert_eq!(sandbox_findings(&spec(Some("node:22")), BackendKind::Landlock).len(), 1);
+        assert!(sandbox_findings(&spec(None), BackendKind::Seatbelt).is_empty());
+    }
 
     fn write_fixture(dir: &std::path::Path, name: &str) {
         std::fs::create_dir_all(dir).unwrap();

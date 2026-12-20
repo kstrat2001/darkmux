@@ -60,7 +60,11 @@ impl WorkloadProvider for PromptProvider {
         on_session_id(&session_id);
 
         let started = std::time::Instant::now();
-        let mut opts = run_dispatch_opts(loaded, &role, &prompt, &session_id, config_path, profile_name)?;
+        // (#3825) The run's one read of `runtime.sandbox`: its dispatch runs
+        // in it (and is handed a pinned image only under Docker), and the
+        // manifest records it.
+        let sandbox = darkmux_sandbox::selection();
+        let mut opts = run_dispatch_opts(loaded, &role, &prompt, &session_id, config_path, profile_name, &sandbox)?;
         // Named and armed before the dispatch, so a dispatch that returns
         // `Err` still leaves its trajectory in the run dir (the guard's Drop).
         let guard = PromptDispatchGuard::arm(&role, &loaded.manifest.workload.id, run_dir, &mut opts);
@@ -81,6 +85,10 @@ impl WorkloadProvider for PromptProvider {
         // (#3397) Only the one-call path can send a `reasoning_effort` (a
         // container's runtime never does), and only what it sent is recorded.
         let effort = effort_of(&dispatched.stdout).filter(|_| one_call);
+        let isolation = prompt_isolation(loaded.manifest.workload.image.as_deref(), one_call, sandbox.map(|s| s.kind));
+        if !one_call {
+            crate::providers::coding_task::announce_image_not_used(&isolation);
+        }
         let result = finish_run(
             &FinishInputs {
                 loaded,
@@ -95,6 +103,7 @@ impl WorkloadProvider for PromptProvider {
                 n_ctx: route.n_ctx.filter(|_| one_call),
                 prompt_tokens_counted: route.prompt_tokens_counted.filter(|_| one_call),
                 refused: &refused,
+                isolation: Some(isolation),
             },
             &dispatched,
         )?;
@@ -163,6 +172,9 @@ pub(crate) struct FinishInputs<'a> {
     pub prompt_tokens_counted: Option<u32>,
     /// Runtime files the run refused to copy. Empty leaves the manifest unchanged.
     pub refused: &'a [crate::providers::coding_task::RefusedArtifact],
+    /// (#3825) Where the dispatch ran ([`prompt_isolation`]); `None` leaves
+    /// the manifest without the block.
+    pub isolation: Option<crate::lab::manifest::RunIsolation>,
 }
 
 /// Everything after the dispatch: persist its output, verify the reply, write
@@ -196,6 +208,7 @@ pub(crate) fn finish_run(f: &FinishInputs<'_>, d: &Dispatched) -> Result<RunResu
     )?;
     record_structured_output(f.run_dir, fields.as_ref(), f.reply_cap)?;
     record_window(f.run_dir, f.n_ctx, f.prompt_tokens_counted)?;
+    record_isolation(f.run_dir, f.isolation.as_ref())?;
     Ok(RunResult {
         escalation: end.escalation().map(str::to_string),
         ok: end.ok(),
@@ -295,6 +308,31 @@ fn record_window(run_dir: &Path, n_ctx: Option<u32>, prompt_tokens_counted: Opti
     manifest.n_ctx = n_ctx.filter(|n| *n > 0);
     manifest.prompt_tokens_counted = prompt_tokens_counted;
     manifest.write(run_dir)
+}
+
+/// (#3825) Stamp where the dispatch ran onto the manifest `write_manifest`
+/// just wrote. `None` leaves it as written.
+fn record_isolation(run_dir: &Path, isolation: Option<&crate::lab::manifest::RunIsolation>) -> Result<()> {
+    let Some(isolation) = isolation else { return Ok(()) };
+    let mut manifest = RunManifest::read(run_dir)?;
+    manifest.isolation = Some(isolation.clone());
+    manifest.write(run_dir)
+}
+
+/// (#3825) Where a prompt run's dispatch ran, for its manifest. A one-call
+/// dispatch (a tool-less role on an endpoint darkmux does not manage) runs in
+/// no sandbox and on no image, so it records no sandbox and names a pinned
+/// image as not used; any other runs in the run's sandbox, as a tool-bench
+/// trial does (`dispatch_isolation`).
+fn prompt_isolation(
+    declared: Option<&str>,
+    one_call: bool,
+    sandbox: std::result::Result<darkmux_sandbox::BackendKind, String>,
+) -> crate::lab::manifest::RunIsolation {
+    if one_call {
+        return crate::lab::manifest::RunIsolation { image_not_used: declared.map(str::to_string), ..Default::default() };
+    }
+    crate::providers::coding_task::dispatch_isolation(declared, sandbox)
 }
 
 /// The window and the counted prompt of the route this dispatch will take.
@@ -618,6 +656,7 @@ fn run_dispatch_opts(
     session_id: &SessionId,
     config_path: Option<&str>,
     profile_name: &str,
+    sandbox: &std::result::Result<darkmux_sandbox::Selection, String>,
 ) -> Result<darkmux_crew::dispatch::DispatchOpts> {
     Ok(dispatch_opts(
         role_id,
@@ -627,10 +666,12 @@ fn run_dispatch_opts(
         config_path,
         profile_name,
         crate::providers::lab_inputs(loaded)?,
+        sandbox,
     ))
 }
 
 /// The lab's dispatch options for one prompt run.
+#[allow(clippy::too_many_arguments)]
 fn dispatch_opts(
     role_id: &str,
     prompt: &str,
@@ -639,6 +680,7 @@ fn dispatch_opts(
     config_path: Option<&str>,
     profile_name: &str,
     lab_inputs: darkmux_crew::dispatch::LabInputs,
+    sandbox: &std::result::Result<darkmux_sandbox::Selection, String>,
 ) -> darkmux_crew::dispatch::DispatchOpts {
     darkmux_crew::dispatch::DispatchOpts {
         workdir_git_writable: false,
@@ -686,8 +728,9 @@ fn dispatch_opts(
         // tool-less role on an unmanaged endpoint takes. `None` keeps that
         // path's own default.
         max_completion_tokens: None,
-        image: image.map(str::to_string),
-        sandbox: None,
+        // (#3825) Only under Docker: a host sandbox refuses an image.
+        image: crate::providers::dispatch_image(image, Some(sandbox)),
+        sandbox: Some(sandbox.clone()),
         model_base_url_override: None,
         step_id: None, // (#1483) set on the graph-step path only
         system_prompt_override: None,
@@ -948,7 +991,7 @@ mod tests {
             let run_dir = tmp.path().join(format!("run{i}"));
             fs::create_dir_all(&run_dir).unwrap();
             let d = Dispatched { exit_code, stdout: stdout.into(), stderr: "boom".into() };
-            let r = finish_run(&FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[] }, &d).unwrap();
+            let r = finish_run(&FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None }, &d).unwrap();
             assert_eq!(r.ok, ok, "case {i}");
             assert_eq!(r.escalation.as_deref(), escalation, "case {i}");
             assert_eq!(r.error.is_some(), errored, "case {i}: an escalation is not an error");
@@ -1064,6 +1107,7 @@ mod tests {
             n_ctx: Some(16_384),
             prompt_tokens_counted: Some(6_148),
             refused: &[],
+            isolation: None,
         };
         let r = finish_run(&inputs, &d).unwrap();
         assert!(!r.verify.unwrap().passed);
@@ -1080,7 +1124,7 @@ mod tests {
         let run_dir = tmp.path().join("plain");
         fs::create_dir_all(&run_dir).unwrap();
         let d = Dispatched { exit_code: 0, stdout: envelope("hi"), stderr: String::new() };
-        let inputs = FinishInputs { loaded: &plain, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[] };
+        let inputs = FinishInputs { loaded: &plain, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None };
         finish_run(&inputs, &d).unwrap();
         let m = manifest_of(&run_dir);
         assert!(m.get("max_completion_tokens").is_none());
@@ -1111,7 +1155,7 @@ mod tests {
             )
             .unwrap();
             let d = Dispatched { exit_code: 0, stdout: stdout.clone(), stderr: String::new() };
-            let inputs = FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[] };
+            let inputs = FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None };
             let r = finish_run(&inputs, &d).unwrap();
             assert_eq!(r.verify.unwrap().details, want, "finish_reason {finish:?}");
             let inspected = PromptProvider.inspect(&loaded, &run_dir).unwrap();
@@ -1320,7 +1364,7 @@ mod tests {
         let run = tmp.path().join("run");
         fs::create_dir_all(&run).unwrap();
         let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "reviewer", "w");
-        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin);
+        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin, &Err("no read".into()));
         let guard = PromptDispatchGuard::arm("reviewer-a", "w", &run, &mut opts);
         let out = opts.host_out.clone().expect("the out dir is named before dispatch");
         let _remove_out = RemoveOut(out.clone());
@@ -1347,7 +1391,7 @@ mod tests {
         let run = tmp.path().join("run");
         fs::create_dir_all(&run).unwrap();
         let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "reviewer", "w");
-        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin);
+        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin, &Err("no read".into()));
         let guard = PromptDispatchGuard::arm("reviewer-b", "w", &run, &mut opts);
         let out = opts.host_out.clone().unwrap();
         let _remove_out = RemoveOut(out.clone());
@@ -1382,7 +1426,7 @@ mod tests {
         let run = tmp.path().join("run");
         fs::create_dir_all(&run).unwrap();
         let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "reviewer", "w");
-        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin);
+        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin, &Err("no read".into()));
         let guard = PromptDispatchGuard::arm("reviewer-c", "w", &run, &mut opts);
         let out = opts.host_out.clone().unwrap();
         let _remove_out = RemoveOut(out.clone());
@@ -1419,6 +1463,7 @@ mod tests {
                 n_ctx: None,
                 prompt_tokens_counted: None,
                 refused: &refused,
+                isolation: None,
             },
             &d,
         )
@@ -1483,10 +1528,76 @@ mod tests {
         let inputs = darkmux_crew::dispatch::LabInputs::for_fixture(&eval, &darkmux_crew::dispatch::RoleLayout::Legacy { eval_dir: None }, "probe-3363").unwrap();
         loaded.lab_inputs = Some(inputs.clone());
         let session = SessionId::adhoc(RunId::lab("r3363").unwrap(), "probe-3363", "t");
-        let opts = run_dispatch_opts(&loaded, "probe-3363", "hi", &session, registry.to_str(), "p").unwrap();
+        let opts = run_dispatch_opts(&loaded, "probe-3363", "hi", &session, registry.to_str(), "p", &Err("no read".into())).unwrap();
         assert_eq!(opts.lab_inputs.as_ref(), Some(&inputs), "the eval's exact role bytes");
         let carried = darkmux_crew::dispatch::lab_role(opts.lab_inputs.as_ref().unwrap(), "probe-3363").unwrap();
         assert_eq!(carried.id, "probe-3363", "a role darkmux does not compile in, so not the Builtin inputs");
+    }
+
+    /// (#3825) A prompt workload's pinned image goes to its dispatch only
+    /// under Docker, and the dispatch runs in the run's own read: under a
+    /// host sandbox (Seatbelt, Landlock) the dispatch refuses an image, so a
+    /// prompt workload that pins one failed at once on a Mac's default
+    /// sandbox. A refused read is carried as-is (the dispatch refuses with
+    /// it), with the image handed on as before.
+    #[test]
+    fn a_pinned_image_reaches_the_prompt_dispatch_only_under_docker() {
+        use darkmux_sandbox::{BackendKind, Selection};
+        let tmp = TempDir::new().unwrap();
+        let mut spec = spec_with_prompt("hi");
+        spec.image = Some("node:24-slim".into());
+        let loaded = make_loaded(spec, tmp.path().to_path_buf());
+        let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
+        let opts_for = |read: std::result::Result<Selection, String>| {
+            run_dispatch_opts(&loaded, "coder", "hi", &session, None, "p", &read).expect("opts")
+        };
+        let sel = |kind| Ok(Selection { kind, source: darkmux_types::config_access::Source::BuiltIn });
+        let docker = opts_for(sel(BackendKind::Docker));
+        assert_eq!(docker.image.as_deref(), Some("node:24-slim"), "Docker runs the pinned image");
+        assert_eq!(docker.sandbox, Some(sel(BackendKind::Docker)), "the run's own read");
+        let seatbelt = opts_for(sel(BackendKind::Seatbelt));
+        assert_eq!(seatbelt.image, None, "Seatbelt runs this Mac's own programs");
+        assert_eq!(seatbelt.sandbox, Some(sel(BackendKind::Seatbelt)));
+        assert_eq!(opts_for(sel(BackendKind::Landlock)).image, None, "Landlock runs this host's own programs");
+        let refused = opts_for(Err("refused here".into()));
+        assert_eq!(refused.image.as_deref(), Some("node:24-slim"));
+        assert_eq!(refused.sandbox, Some(Err("refused here".to_string())), "a refusal is carried, not read again");
+    }
+
+    /// (#3825) A prompt run records where its dispatch ran: the run's sandbox
+    /// and a pinned image it did not use, as a tool-bench trial records; a
+    /// one-call dispatch ran in no sandbox and on no image. The block reaches
+    /// `manifest.json`.
+    #[test]
+    fn a_prompt_runs_isolation_is_recorded_in_its_manifest() {
+        use crate::lab::manifest::RunIsolation;
+        use darkmux_sandbox::BackendKind;
+        let iso = |sandbox: Option<&str>, image_not_used: Option<&str>| RunIsolation {
+            sandbox: sandbox.map(str::to_string),
+            tests: None,
+            image_not_used: image_not_used.map(str::to_string),
+        };
+        assert_eq!(prompt_isolation(Some("node:22"), false, Ok(BackendKind::Seatbelt)), iso(Some("seatbelt"), Some("node:22")));
+        assert_eq!(prompt_isolation(Some("node:22"), false, Ok(BackendKind::Docker)), iso(Some("docker"), None));
+        assert_eq!(prompt_isolation(None, false, Ok(BackendKind::Landlock)), iso(Some("landlock"), None));
+        assert_eq!(prompt_isolation(Some("node:22"), true, Ok(BackendKind::Docker)), iso(None, Some("node:22")), "one call: no sandbox, no image");
+        assert_eq!(prompt_isolation(None, true, Ok(BackendKind::Seatbelt)), iso(None, None));
+
+        let tmp = TempDir::new().unwrap();
+        let run_dir = tmp.path().join("run1");
+        fs::create_dir_all(&run_dir).unwrap();
+        let loaded = make_loaded(spec_with_prompt("x"), tmp.path().to_path_buf());
+        let profile = darkmux_types::Profile::default();
+        let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
+        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new() };
+        let inputs = FinishInputs {
+            loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1,
+            reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[],
+            isolation: Some(iso(Some("seatbelt"), Some("node:22"))),
+        };
+        finish_run(&inputs, &d).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(written["isolation"], serde_json::json!({"sandbox": "seatbelt", "image_not_used": "node:22"}));
     }
 
     #[test]

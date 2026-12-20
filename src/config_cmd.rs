@@ -104,6 +104,8 @@ const KEYS: &[(&str, Ty)] = &[
     ("engines.tensorfold.bin", Ty::Str),
     ("engines.flint.bin", Ty::Str),
     ("default_engine", Ty::Str),
+    // (#3827) A URL with its scheme, checked before it is written
+    // (`check_lmstudio_url`).
     ("lmstudio_url", Ty::Str),
     ("redis.enabled", Ty::Bool),
     ("redis.host", Ty::Str),
@@ -521,7 +523,21 @@ fn check_value(key: &str, value: &str) -> Result<()> {
     check_default_engine(key, value)?;
     check_container_user(key, value)?;
     check_sandbox_memory(key, value)?;
+    check_lmstudio_url(key, value)?;
     check_skills_dir(key, value)
+}
+
+/// (#3827) `lmstudio_url` must carry its `scheme://`: without one no model
+/// call can dial it. Refused here, before it is written, as every entry
+/// point and doctor refuse it after (`config_access::lmstudio_url_problem`).
+fn check_lmstudio_url(key: &str, value: &str) -> Result<()> {
+    if key != "lmstudio_url" {
+        return Ok(());
+    }
+    match darkmux_types::config_access::lmstudio_url_problem_of(value, darkmux_types::config_access::Source::Config) {
+        Some(p) => Err(anyhow!("invalid value for `{key}`: {}; the form is {}", p.problem, p.valid)),
+        None => Ok(()),
+    }
 }
 
 /// (#3795) `dirs.skills` must not be relative: it would name a different
@@ -1182,6 +1198,20 @@ mod tests {
             let err = set_at(f.path(), "sandbox.memory", bad).unwrap_err().to_string();
             assert!(err.contains("sandbox.memory") && err.contains(&format!("`{bad}`")) && err.contains("a whole number followed by k, m or g"), "{err}");
             assert!(std::fs::read_to_string(f.path()).unwrap().contains("\"16g\""), "{bad} was written");
+        }
+    }
+
+    /// (#3827) `config set lmstudio_url` refuses a value with no
+    /// `scheme://` (it would never be dialed), naming the form, and writes
+    /// nothing; a URL with a scheme is written.
+    #[test]
+    fn lmstudio_url_without_a_scheme_is_refused_naming_the_form() {
+        let f = tmp();
+        set_at(f.path(), "lmstudio_url", "http://localhost:4321").unwrap();
+        for bad in ["localhost:1234", "192.168.1.5:1234/v1", "://h:1"] {
+            let err = set_at(f.path(), "lmstudio_url", bad).unwrap_err().to_string();
+            assert!(err.contains("lmstudio_url") && err.contains("`http://localhost:1234`"), "{err}");
+            assert!(std::fs::read_to_string(f.path()).unwrap().contains("http://localhost:4321"), "{bad} was written");
         }
     }
 

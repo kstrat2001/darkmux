@@ -3303,7 +3303,10 @@ fn lab_doctor_passes_for_builtin_demo_tiny_py() {
         .assert()
         .success()
         .stdout(predicate::str::contains("demo-tiny-py"))
-        .stdout(predicate::str::contains("1 pass"));
+        // (#3830) The fixture's row and the workloads' row against the
+        // sandbox in effect (Docker in every CLI test).
+        .stdout(predicate::str::contains("workloads checked against the docker sandbox"))
+        .stdout(predicate::str::contains("2 pass, 0 warn"));
 }
 
 /// (#1426 / #386) `darkmux dispatch <role> [MESSAGE]` sources the message
