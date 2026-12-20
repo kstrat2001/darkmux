@@ -520,13 +520,16 @@ impl Trajectory {
     /// turn `seq`'s stream with an error event refusing the model's tool
     /// call. `message` is the server's own, already capped; the counter is
     /// the malformed-turn one after this turn, and `limit` the bound it
-    /// escalates at.
+    /// escalates at. `reason` classifies a name the request did not offer as
+    /// the runtime classifies a name it refuses itself; `None` for a call the
+    /// endpoint could not parse.
     pub fn append_endpoint_tool_call_refused(
         &mut self,
         seq: u32,
         message: &str,
         consecutive_malformed_turns: u32,
         limit: u32,
+        reason: Option<dt::MalformedReason>,
     ) {
         self.write_event(dt::TrajectoryEvent::EndpointToolCallRefused(dt::EndpointToolCallRefused {
             seq: u64::from(seq),
@@ -534,6 +537,7 @@ impl Trajectory {
             message: message.to_string(),
             consecutive_malformed_turns: u64::from(consecutive_malformed_turns),
             limit: u64::from(limit),
+            reason,
         }));
     }
 

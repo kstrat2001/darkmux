@@ -18,7 +18,7 @@ events:
   {"prompt_chars":11,"seq":1,"system_chars":11,"type":"model.streaming.start"}
   {"cumulative_chars":12,"delta_chars":12,"generated_chars":12,"partial_index":1,"seq":1,"tool_calls_present":false,"type":"model.partial"}
   {"chars_per_token":null,"observations":0,"partial_count":1,"seq":1,"tool_calls_count":0,"total_content_chars":12,"type":"model.streaming.end"}
-  {"consecutive_malformed_turns":1,"limit":3,"message":"The model called 'read_file' which is not among the offered tools","seq":1,"type":"dispatch.endpoint.tool_call_refused"}
+  {"consecutive_malformed_turns":1,"limit":3,"message":"The model called 'read_file' which is not among the offered tools","reason":"not_a_tool","seq":1,"type":"dispatch.endpoint.tool_call_refused"}
   {"prompt_chars":11,"seq":2,"system_chars":364,"type":"model.streaming.start"}
   {"cumulative_chars":4,"delta_chars":4,"generated_chars":4,"partial_index":1,"seq":2,"tool_calls_present":false,"type":"model.partial"}
   {"cumulative_chars":4,"delta_chars":0,"generated_chars":4,"partial_index":2,"seq":2,"tool_calls_present":false,"type":"model.partial"}

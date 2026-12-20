@@ -467,7 +467,16 @@ impl<'a> AgentLoop<'a> {
         self.state.consecutive_malformed_turns = tally.consecutive_malformed_turns;
         let quoted = crate::feedback::capped_refusal_message(message);
         let (turn, consecutive) = (self.state.turns, tally.consecutive_malformed_turns);
-        self.trajectory.append_endpoint_tool_call_refused(turn, &quoted, consecutive, MAX_CONSECUTIVE_MALFORMED_TURNS);
+        // The bucket LM Studio's shape of the same output takes: a structured
+        // call naming that tool (`classify_invalid_tool_call`).
+        let reason = crate::lmstudio::unoffered_tool_name(message).map(classify_invalid_tool_call);
+        self.trajectory.append_endpoint_tool_call_refused(
+            turn,
+            &quoted,
+            consecutive,
+            MAX_CONSECUTIVE_MALFORMED_TURNS,
+            reason,
+        );
         if tally.escalate {
             eprintln!(
                 "darkmux-runtime: escalation_triggered: the endpoint refused the model's tool call \

@@ -201,6 +201,28 @@ fn tool_calls_that_never_ran_are_bucketed_by_why() {
     assert_eq!((f.tool_calls_invalid_name, f.tool_calls_ungranted), (5, 2));
 }
 
+/// (#3839) A turn the endpoint refused is a turn the runtime counted (it
+/// counts against `max_turns`), and its call is a tool call that never ran:
+/// a name the request did not offer lands in the bucket the same output
+/// would on LM Studio (its `reason`), and a call the endpoint could not parse
+/// in its own. A refusal on a turn that also completed a call (a checkpoint
+/// continuation) is still one turn.
+#[test]
+fn a_refused_turn_is_a_turn_and_its_call_one_that_never_ran() {
+    let f = fold(&[
+        r#"{"type":"dispatch.endpoint.tool_call_refused","seq":1,"reason":"not_a_tool"}"#,
+        r#"{"type":"dispatch.endpoint.tool_call_refused","seq":2,"reason":"real_tool_not_granted"}"#,
+        r#"{"type":"dispatch.endpoint.tool_call_refused","seq":3}"#,
+        r#"{"type":"model.completed","seq":4,"finish_reason":"length"}"#,
+        r#"{"type":"dispatch.endpoint.tool_call_refused","seq":4}"#,
+    ]);
+    assert_eq!(f.turns(), 4);
+    assert_eq!(f.model_calls, 1, "a refused call returned nothing to count as a call");
+    assert_eq!((f.tool_calls_invalid_name, f.tool_calls_ungranted, f.tool_calls_unparsed), (1, 1, 2));
+    assert_eq!(fold(&[r#"{"type":"dispatch.endpoint.tool_call_refused","seq":1}"#,
+        r#"{"type":"dispatch.endpoint.tool_call_refused","seq":2}"#]).turns(), 2);
+}
+
 #[test]
 fn streams_pair_with_the_latest_open_one_on_their_turn() {
     let f = fold(&[

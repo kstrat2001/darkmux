@@ -1919,14 +1919,13 @@ fn between_chunks(
 /// (#2836 stage 2) A SILENT stream ends the call, handing back what it
 /// produced (`Ok`, the cut). (#3839) An endpoint that ended the stream
 /// refusing the model's tool call fails the call (`Err`, for the loop to
-/// recover the turn), with its stream record closed first, as a finished
-/// stream's is: the turn loop goes on, so an open stream would read as one
-/// still running. Anything else fails as it always has.
+/// recover the turn), its records written first (`close_refused_stream`).
+/// Anything else fails as it always has.
 fn stream_failure(
     e: anyhow::Error,
     trajectory: &mut Trajectory,
     seq: u32,
-    accumulator: &ChunkAccumulator,
+    accumulator: &mut ChunkAccumulator,
     observations: u32,
 ) -> Result<CutSource> {
     if e.downcast_ref::<crate::lmstudio::StreamWentSilent>().is_some() {
@@ -1938,18 +1937,33 @@ fn stream_failure(
         return Ok(CutSource::RuntimeAbort(AbortReason::Silent));
     }
     if e.downcast_ref::<crate::lmstudio::EndpointRefusedToolCall>().is_some() {
-        // The refused call never reached the runtime: the endpoint parsed
-        // and kept it, so no tool call is counted.
-        trajectory.append_model_streaming_end(
-            seq,
-            accumulator.partial_count(),
-            accumulator.content_bytes(),
-            0,
-            observations,
-            None,
-        );
+        close_refused_stream(trajectory, seq, accumulator, observations);
     }
     Err(e)
+}
+
+/// (#3839) A refused call's records, as a finished call's are written: its
+/// stream closed (the turn loop goes on, so an open stream would read as one
+/// still running), then the reasoning it streamed before the refusal, so the
+/// trajectory shows what the model was thinking when it wrote the call. The
+/// separate field as `run_streaming_turn` records it, closed inline blocks as
+/// `observe_reasoning` does. The refused call itself never reached the
+/// runtime (the endpoint parsed and kept it), so no tool call is counted.
+fn close_refused_stream(trajectory: &mut Trajectory, seq: u32, accumulator: &mut ChunkAccumulator, observations: u32) {
+    trajectory.append_model_streaming_end(
+        seq,
+        accumulator.partial_count(),
+        accumulator.content_bytes(),
+        0,
+        observations,
+        None,
+    );
+    if let Some(reasoning) = accumulator.take_reasoning_content() {
+        trajectory.append_model_reasoning(seq, &reasoning, "separate-field");
+    }
+    for block in extract_think_blocks(accumulator.content()) {
+        trajectory.append_model_reasoning(seq, &block, "inline-think-tags");
+    }
 }
 
 /// Run one SSE-streamed turn: consume the chunk iterator, emit a
@@ -2036,7 +2050,7 @@ fn run_streaming_turn(
                 continue;
             }
             Err(e) => {
-                cut = stream_failure(e, trajectory, seq, &accumulator, gate.observations())?;
+                cut = stream_failure(e, trajectory, seq, &mut accumulator, gate.observations())?;
                 break;
             }
         };

@@ -1012,6 +1012,12 @@ impl ChunkAccumulator {
     /// Cumulative chars in the accumulated content buffer. Cheap byte
     /// length, NOT a char-iter count — partial events fire often and
     /// we'd rather not pay UTF-8 iteration cost per chunk for a stat.
+    /// (#3839) The content streamed so far, for a call that ends without a
+    /// response (`into_response` is never reached).
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+
     pub fn content_bytes(&self) -> usize {
         self.content.len()
     }
@@ -1326,7 +1332,6 @@ fn error_event(data: &str) -> Option<anyhow::Error> {
     let event = serde_json::from_str::<serde_json::Value>(data).ok()?;
     let err = event.get("error")?;
     let message = err.get("message").unwrap_or(err);
-    // (#3112) A parsed object in the message: the standalone build's key order.
     let Some(text) = message.as_str() else {
         // (#3112) A parsed object in the message: the standalone build's key order.
         let message = crate::key_order::sorted(message.clone());
@@ -1380,11 +1385,16 @@ pub(crate) fn names_a_refused_tool_call(message: &str) -> bool {
     if let Some(detail) = message.strip_prefix(MALFORMED_CALL_LEAD) {
         return !detail.trim().is_empty();
     }
-    let Some(rest) = message.strip_prefix(UNOFFERED_CALL_LEAD) else {
-        return false;
-    };
-    rest.split_once(UNOFFERED_CALL_TAIL)
-        .is_some_and(|(name, _)| !name.is_empty() && !name.contains('\''))
+    unoffered_tool_name(message).is_some()
+}
+
+/// (#3839) The tool name a refusal of an unoffered call quotes, by the
+/// template [`names_a_refused_tool_call`] matches: non-empty, no quote inside.
+/// `None` for any other message, a malformed-call refusal included.
+pub(crate) fn unoffered_tool_name(message: &str) -> Option<&str> {
+    let rest = message.strip_prefix(UNOFFERED_CALL_LEAD)?;
+    let (name, _) = rest.split_once(UNOFFERED_CALL_TAIL)?;
+    (!name.is_empty() && !name.contains('\'')).then_some(name)
 }
 
 /// (#3210) A [`ChunkStream`]'s chunks alone ([`ChunkStream::chunks`]).

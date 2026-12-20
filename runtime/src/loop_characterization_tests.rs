@@ -531,9 +531,16 @@ const MALFORMED_CALL: &str = "The model produced a malformed tool call: paramete
 /// An SSE body that streams `pieces` as content, then ends with the server's
 /// error event and no `[DONE]`, as Genie does when it refuses a tool call.
 fn sse_error_event(message: &str, pieces: &[&str]) -> Reply {
+    let deltas: Vec<serde_json::Value> = pieces.iter().map(|p| serde_json::json!({ "content": p })).collect();
+    sse_error_after(&deltas, message)
+}
+
+/// An SSE body that sends each of `deltas` as one chunk's `delta`, then the
+/// server's error event and no `[DONE]`.
+fn sse_error_after(deltas: &[serde_json::Value], message: &str) -> Reply {
     let mut out = String::new();
-    for p in pieces {
-        out.push_str(&format!("data: {}\n\n", serde_json::json!({"id":"c","choices":[{"index":0,"delta":{"content":p}}]})));
+    for d in deltas {
+        out.push_str(&format!("data: {}\n\n", serde_json::json!({"id":"c","choices":[{"index":0,"delta":d}]})));
     }
     out.push_str(&format!("data: {}\n\n", serde_json::json!({ "error": { "message": message } })));
     (NOW, SSE, out)
@@ -543,6 +550,74 @@ fn streaming(name: &'static str, replies: Vec<Reply>) -> Scenario {
     let mut s = Scenario::new(name, replies);
     s.streaming = true;
     s
+}
+
+/// (#3839 review) A run that hit `max_turns` on refused turns folds to those
+/// turns, and their calls are counted as calls that never ran, in the bucket
+/// LM Studio's shape of the same output (a structured call naming
+/// `read_file`, not a darkmux tool) takes, or in the unparsed one.
+#[test]
+#[serial_test::serial]
+fn refused_turns_fold_as_turns_with_calls_that_never_ran() {
+    let mut s = streaming(
+        "refused_turns_fold",
+        vec![sse_error_event(UNOFFERED_CALL, &[]), sse_error_event(MALFORMED_CALL, &[])],
+    );
+    s.max_turns = Some(2);
+    let ran = run_scenario(s);
+    let outcome = ran.result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(outcome.terminal_reason, TerminalReason::MaxTurns);
+    let fold = crate::trajectory::recorded(ran.out_dir.path());
+    assert_eq!(fold.turns(), 2, "both refused turns counted against max_turns, so both are turns");
+    assert_eq!((fold.tool_calls_invalid_name, fold.tool_calls_ungranted, fold.tool_calls_unparsed), (1, 0, 1));
+}
+
+/// (#3839 review) A refused call's own reasoning is recorded as any call's
+/// is (the separate field, and closed inline blocks), so the trajectory
+/// shows what the model was thinking when it wrote the call.
+#[test]
+#[serial_test::serial]
+fn a_refused_calls_reasoning_is_recorded() {
+    assert_golden(streaming(
+        "endpoint_refusal_reasoning",
+        vec![
+            sse_error_after(
+                &[
+                    serde_json::json!({ "reasoning_content": "I need the file, so I will read it." }),
+                    serde_json::json!({ "content": "<think>call read_file on x.txt</think>Reading." }),
+                ],
+                UNOFFERED_CALL,
+            ),
+            sse("content", &["done"], "stop", 5),
+        ],
+    ));
+}
+
+/// (#3839 review) The refused call opens a new turn, so whatever a salvaged
+/// turn before it had banked is that earlier turn's and is not handed over
+/// when the refusals escalate: as on an endpoint that returns the calls, where
+/// the next call's `turn.begin` drops it the same way.
+#[test]
+#[serial_test::serial]
+fn refusals_after_a_salvage_do_not_hand_over_the_earlier_turns_banked_text() {
+    let read = serde_json::json!({"tool_calls":[{"index":0,"id":"call_0","type":"function",
+        "function":{"name":"read","arguments":READ_X}}]});
+    let mut replies = vec![
+        sse("content", &[BANKED], "length", 500),
+        sse_deltas(&[serde_json::json!({ "content": "cut while calling" }), read], "length", 500),
+    ];
+    replies.extend((0..MAX_CONSECUTIVE_MALFORMED_TURNS).map(|_| sse_error_event(UNOFFERED_CALL, &[])));
+    let mut s = streaming("refusals_after_salvage", replies);
+    s.tools = vec![Tool::Read];
+    s.max_tokens_per_call = Some(500);
+    let ran = run_scenario(s);
+    let outcome = ran.result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        outcome.terminal_reason,
+        TerminalReason::EscalationTriggered(EscalationReason::MalformedToolCallsExhausted)
+    );
+    assert_eq!(ran.requests.len(), 5, "checkpoint, salvage, then three refusals");
+    assert_eq!(outcome.final_answer, None, "the salvaged turn's banked text belongs to that turn");
 }
 
 /// The refused turn ends; the next request carries the note quoting the

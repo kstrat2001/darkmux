@@ -174,6 +174,9 @@ pub struct TrajectoryFold {
     /// a cause nobody read) and not forwarded to the flow payload, which has
     /// no field for them.
     pub tool_calls_unclassified: u32,
+    /// (#3839) Calls the endpoint refused as malformed (it could not parse
+    /// them) and ended the stream over; they never ran.
+    pub tool_calls_unparsed: u32,
     pub checkpoints: Vec<CheckpointRuling>,
     /// The degeneracy policy the latest checkpoint recorded.
     pub checkpoint_policy: Option<String>,
@@ -254,6 +257,7 @@ impl TrajectoryFold {
                 args: t.args.clone(),
             }),
             E::MalformedToolNames(m) => self.malformed_names(m),
+            E::EndpointToolCallRefused(r) => self.refused_turn(r),
             E::Compaction(_) => self.compaction_events = self.compaction_events.saturating_add(1),
             E::Rest(r) => self.rests.push(RestTaken {
                 ms: r.ms,
@@ -261,15 +265,7 @@ impl TrajectoryFold {
                 state: r.state.clone(),
             }),
             E::Checkpoint(c) => self.checkpoint(c),
-            E::GateObservation(g) => {
-                self.gate.observations = self.gate.observations.saturating_add(1);
-                if g.degenerate {
-                    self.gate.degenerate_turns.insert(g.seq);
-                }
-                if let Some(r) = g.tail_ratio {
-                    self.gate.min_tail_ratio = Some(self.gate.min_tail_ratio.map_or(r, |m| m.min(r)));
-                }
-            }
+            E::GateObservation(g) => self.gate_observation(g),
             E::GateAbort(g) => {
                 self.gate.abort_events = self.gate.abort_events.saturating_add(1);
                 self.gate.aborted_turns.insert(g.seq);
@@ -297,22 +293,48 @@ impl TrajectoryFold {
             | E::ReasoningBoundNotApplied(_)
             | E::ToolCallDiscarded(_)
             | E::EscalationTriggered(_)
-            | E::EndpointToolCallRefused(_)
             | E::Header(_)
             | E::Unknown => {}
         }
     }
 
-    fn malformed_names(&mut self, m: &crate::event::MalformedToolNames) {
+    fn gate_observation(&mut self, g: &crate::event::GateObservation) {
+        self.gate.observations = self.gate.observations.saturating_add(1);
+        if g.degenerate {
+            self.gate.degenerate_turns.insert(g.seq);
+        }
+        if let Some(r) = g.tail_ratio {
+            self.gate.min_tail_ratio = Some(self.gate.min_tail_ratio.map_or(r, |m| m.min(r)));
+        }
+    }
+
+        fn malformed_names(&mut self, m: &crate::event::MalformedToolNames) {
         let n = u32::try_from(m.count).unwrap_or(u32::MAX);
-        let bucket = match m.reason {
+        let bucket = self.malformed_bucket(m.reason);
+        *bucket = bucket.saturating_add(n);
+    }
+
+    fn malformed_bucket(&mut self, reason: MalformedReason) -> &mut u32 {
+        match reason {
             MalformedReason::NotATool => &mut self.tool_calls_invalid_name,
             MalformedReason::RealToolNotGranted => &mut self.tool_calls_ungranted,
             // (#3035) A reason a newer runtime named: its own bucket, never
             // one whose cause this build would be asserting.
             MalformedReason::Unknown => &mut self.tool_calls_unclassified,
+        }
+    }
+
+    /// (#3839) The runtime counted the refused turn (against `max_turns`),
+    /// and its one call never ran: a name the request did not offer goes
+    /// where the same call would on an endpoint that returns it, a call the
+    /// endpoint could not parse to its own bucket.
+    fn refused_turn(&mut self, r: &crate::event::EndpointToolCallRefused) {
+        self.turn_seqs.insert(r.seq);
+        let bucket = match r.reason {
+            Some(reason) => self.malformed_bucket(reason),
+            None => &mut self.tool_calls_unparsed,
         };
-        *bucket = bucket.saturating_add(n);
+        *bucket = bucket.saturating_add(1);
     }
 
     /// One more event, and the latest clock any event carried.
@@ -374,7 +396,8 @@ impl TrajectoryFold {
     }
 
     /// Logical turns: the distinct `seq` among the `model.completed` events
-    /// (a checkpoint continuation resumes its turn under the same `seq`).
+    /// (a checkpoint continuation resumes its turn under the same `seq`) and
+    /// the turns the endpoint refused (#3839), which return no call.
     pub fn turns(&self) -> u32 {
         u32::try_from(self.turn_seqs.len()).unwrap_or(u32::MAX)
     }

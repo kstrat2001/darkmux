@@ -897,6 +897,12 @@ pub struct EndpointToolCallRefused {
     pub consecutive_malformed_turns: u64,
     /// The bound that counter escalates at.
     pub limit: u64,
+    /// For a call naming a tool the request did not offer, why the runtime
+    /// would have refused that name itself: the bucket the same call takes
+    /// on an endpoint that returns it. Absent for a call the endpoint could
+    /// not parse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<MalformedReason>,
 }
 
 fn is_false(b: &bool) -> bool {
