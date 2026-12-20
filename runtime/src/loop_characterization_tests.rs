@@ -769,6 +769,10 @@ fn a_note_queued_while_a_cut_off_turn_is_live_goes_ahead_of_its_prefill() {
     assert_eq!(ran.requests.len(), 2);
     assert_eq!(roles_of(&ran.requests[1]), ["system", "user", "user", "assistant"]);
     let o = ran.result.unwrap();
+    // The note stays in the thread and the prefill is the one the turn's
+    // fold replaced: no stale copy of the cut-off turn is left behind.
+    let roles: Vec<&str> = o.messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["system", "user", "system", "assistant"]);
     let last = o.messages.last().unwrap();
     assert_eq!((last.role.as_str(), last.content.as_deref()), ("assistant", Some("the first part of a long answer that ends here.")));
 }
