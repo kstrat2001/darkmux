@@ -489,8 +489,9 @@ impl LmStudioClient {
             return crate::messages_dialect::request_body(req, false);
         }
         let mut body = serde_json::to_value(req)?;
-        if self.renames_cap() {
-            if let Some(obj) = body.as_object_mut() {
+        if let Some(obj) = body.as_object_mut() {
+            late_system_notes_as_user(obj);
+            if self.renames_cap() {
                 chat_completions_shape(obj);
             }
         }
@@ -654,10 +655,31 @@ pub(crate) fn build_streaming_request_body(req: &ChatRequest, remote: bool) -> R
         "stream_options".to_string(),
         serde_json::json!({"include_usage": true}),
     );
+    late_system_notes_as_user(body_obj);
     if remote {
         chat_completions_shape(body_obj);
     }
     Ok(body)
+}
+
+/// A `system` message after the conversation began (the runtime's
+/// `[darkmux-runtime]` notes: feedback, stall nudges) goes on the wire as a
+/// `user` message with the same text, in place. Qwen3.5-family chat templates
+/// (Qwen3.6, Qwen3.8) raise "System message must be at the beginning", so a
+/// server that applies the template as written refuses the whole request
+/// (Genie 0.4.0, 2026-12-20). The leading system messages stay `system`, and
+/// the conversation the loop holds keeps the note as a system message; only
+/// the wire changes, as the `messages` dialect already does
+/// (`messages_dialect::conversation`).
+fn late_system_notes_as_user(body: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return;
+    };
+    let is_system = |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("system");
+    let leading = messages.iter().take_while(|m| is_system(m)).count();
+    for m in messages.iter_mut().skip(leading).filter(|m| is_system(m)) {
+        m["role"] = serde_json::Value::String("user".into());
+    }
 }
 
 /// The `chat-completions` dialect's request shape (`Dialect::ChatCompletions`):
@@ -1531,6 +1553,88 @@ mod tests {
         // or model.
         assert_eq!(obj.get("model").and_then(|v| v.as_str()), Some("test-model"));
         assert!(obj.get("messages").and_then(|v| v.as_array()).is_some());
+    }
+
+    /// A conversation with the runtime's `[darkmux-runtime]` note after it
+    /// began: system prompt, task, a tool call and its result, then the note.
+    fn conversation_with_a_late_system_note() -> ChatRequest {
+        let mut call = Message::assistant_prefill("");
+        call.content = None;
+        call.tool_calls = Some(vec![ToolCall {
+            id: "call_1".into(),
+            kind: "function".into(),
+            function: FunctionCall { name: "bash".into(), arguments: "{\"command\":\"ls\"}".into() },
+            extra_content: None,
+        }]);
+        ChatRequest {
+            model: "mlx-community/Qwen3.8-27B-4bit".to_string(),
+            messages: vec![
+                Message::system("You are a coding agent."),
+                Message::system("Project notes."),
+                Message::user("Fix the bug."),
+                call,
+                Message::tool_result("call_1", "bash", "src\ntest"),
+                Message::system("[darkmux-runtime] You called `edit` with the same arguments 3 times."),
+            ],
+            tools: vec![],
+            tool_choice: None,
+            temperature: 0.2,
+            max_tokens: None,
+            response_format: None,
+        }
+    }
+
+    /// Roles and texts of a built body's `messages`.
+    fn roles_and_texts(body: &serde_json::Value) -> Vec<(String, Option<String>)> {
+        body["messages"]
+            .as_array()
+            .expect("messages array")
+            .iter()
+            .map(|m| (m["role"].as_str().unwrap_or_default().to_string(), m["content"].as_str().map(str::to_string)))
+            .collect()
+    }
+
+    /// A `system` message after the conversation began goes on the wire as a
+    /// `user` message with the same text, on every chat-completions body.
+    /// Qwen3.5-family chat templates (Qwen3.6, Qwen3.8) raise "System message
+    /// must be at the beginning", and a server that applies the template as
+    /// written (Genie 0.4.0) refuses the request: on 2026-12-20 a
+    /// pepper-grinder run on Qwen3.8-27B ended in a 400 after 40 minutes, the
+    /// turn after a cycle note. The leading system messages stay `system`; the
+    /// `messages` dialect already sends a late note as user text.
+    #[test]
+    fn a_late_system_note_goes_out_as_a_user_message_on_chat_completions() {
+        let req = conversation_with_a_late_system_note();
+        let note = "[darkmux-runtime] You called `edit` with the same arguments 3 times.";
+        let expected_roles = ["system", "system", "user", "assistant", "tool", "user"];
+        let streaming = build_streaming_request_body(&req, false).expect("streaming body");
+        let remote_streaming = build_streaming_request_body(&req, true).expect("remote streaming body");
+        let plain = LmStudioClient::with_base_url("http://h:1234/v1").request_body(&req).expect("body");
+        let remote = LmStudioClient::with_base_url("http://h:1234/v1")
+            .with_dialect(Dialect::ChatCompletions)
+            .request_body(&req)
+            .expect("remote body");
+        for (name, body) in [("streaming", &streaming), ("remote streaming", &remote_streaming), ("chat", &plain), ("remote chat", &remote)] {
+            let got = roles_and_texts(body);
+            let roles: Vec<&str> = got.iter().map(|(r, _)| r.as_str()).collect();
+            assert_eq!(roles, expected_roles, "{name}: roles on the wire");
+            assert_eq!(got[5].1.as_deref(), Some(note), "{name}: the note's text is unchanged");
+            assert_eq!(got[0].1.as_deref(), Some("You are a coding agent."), "{name}: the system prompt is unchanged");
+        }
+        // The request the loop holds is not rewritten: the note is still a
+        // system message in the conversation (the trajectory, checkpoints and
+        // compaction read it as one).
+        assert_eq!(req.messages[5].role, "system");
+    }
+
+    /// A conversation of system messages only keeps every one as `system`.
+    #[test]
+    fn a_conversation_of_only_system_messages_is_sent_unchanged() {
+        let mut req = conversation_with_a_late_system_note();
+        req.messages.truncate(2);
+        let body = build_streaming_request_body(&req, false).expect("body");
+        let roles: Vec<String> = roles_and_texts(&body).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(roles, ["system", "system"]);
     }
 
     /// (#1187) `remote = true` renames `max_tokens` to `max_completion_tokens`
