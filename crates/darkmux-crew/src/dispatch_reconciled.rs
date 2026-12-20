@@ -336,6 +336,7 @@ mod tests {
 
     fn test_opts(role: &str) -> DispatchOpts {
         DispatchOpts {
+            declared_runtimes: Default::default(),
             workdir_git_writable: false,
             finding_sites: None,
             // (#2914) Work never runs on the utility model.

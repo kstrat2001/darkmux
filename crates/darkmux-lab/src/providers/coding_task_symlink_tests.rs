@@ -12,6 +12,7 @@ use tempfile::TempDir;
 
 fn spec_with(setup: &[(&str, &str)]) -> WorkloadSpec {
     WorkloadSpec {
+        runtimes: Default::default(),
         id: "coding".into(),
         provider: "coding-task".into(),
         description: None,

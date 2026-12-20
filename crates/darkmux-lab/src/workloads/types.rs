@@ -193,6 +193,17 @@ pub(crate) struct WorkloadSpec {
     /// Rust fixture). `None` → the default slim runtime image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// (#3831, workload schema 1.3) The runtimes this workload's commands
+    /// need, by name and version (`{"node": "24", "python": "3.13"}`): in a
+    /// sandbox on the host (Seatbelt, Landlock) and for tests on the host,
+    /// darkmux supplies each pinned build from `~/.darkmux/toolchains/`,
+    /// first on PATH, or `lab run` refuses the run before any model loads
+    /// (`darkmux_crew::managed_toolchain::declared` has the version rule).
+    /// Under Docker the `image` supplies the runtimes and this is not used.
+    /// Part of the workload document, so the eval's hash covers it; read
+    /// once, with the rest of the document, before the run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtimes: BTreeMap<String, String>,
     /// (`tool-bench`) Trials per task. Read as JSON and parsed by the
     /// provider, which accepts a quoted or integral-float number and names a
     /// bad one (`tool_bench::knob_u64_strict`).

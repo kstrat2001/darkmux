@@ -7807,18 +7807,20 @@ fn runtime_program(image: &RuntimeImage) -> Result<(Option<PathBuf>, Vec<String>
 }
 
 /// (#3561) The toolchain a dispatch in `kind` gets: in a sandbox on the
-/// host, the verified runtimes (Node, the version the workspace declares), over the backend's own
+/// host, the verified runtimes (Node, the version the workspace declares;
+/// #3831: each runtime the lab workload declares, at its version), over the backend's own
 /// PATH, fetched on first use (its `toolchain.*` records on `session`, and
 /// a line on stderr); in a container, none (the image's own).
 pub(crate) fn dispatch_toolchain(
     kind: darkmux_sandbox::BackendKind,
     workspace: &Path,
+    declared: &crate::managed_toolchain::Declarations,
     session: &darkmux_types::session_id::SessionId,
 ) -> Result<darkmux_sandbox::toolchain::Toolchain> {
     if !kind.on_host() {
         return Ok(darkmux_sandbox::toolchain::Toolchain::default());
     }
-    let installed = crate::managed_toolchain::for_sandbox(&[workspace], darkmux_flow::payload::ToolchainUse::Dispatch, Some(session), &mut |n| {
+    let installed = crate::managed_toolchain::for_sandbox(&[workspace], declared, darkmux_flow::payload::ToolchainUse::Dispatch, Some(session), &mut |n| {
         if let Some(line) = crate::managed_toolchain::said(n) {
             eprintln!("darkmux dispatch: {line}");
         }
@@ -8480,7 +8482,7 @@ fn container_toolchain(
     bookend: &mut DispatchBookendGuard<'_>,
     started: std::time::Instant,
 ) -> Result<darkmux_sandbox::toolchain::Toolchain> {
-    let refused = match ask.kind.map_err(|why| anyhow!(why)).and_then(|kind| dispatch_toolchain(kind, ask.workspace, &opts.session)) {
+    let refused = match ask.kind.map_err(|why| anyhow!(why)).and_then(|kind| dispatch_toolchain(kind, ask.workspace, &opts.declared_runtimes, &opts.session)) {
         Ok(toolchain) => return Ok(toolchain),
         Err(e) => e,
     };

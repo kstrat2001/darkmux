@@ -1254,7 +1254,11 @@ impl WorkloadProvider for ToolBenchProvider {
 
         // (#3112 review) The sandbox the trials ran in: a measured variable,
         // with a pinned image they did not run in named (and said on stderr).
-        let isolation = crate::providers::coding_task::dispatch_isolation(wl.image.as_deref(), sandbox.clone().map(|s| s.kind));
+        let kind = sandbox.clone().map(|s| s.kind);
+        let isolation = crate::lab::manifest::RunIsolation {
+            runtimes: crate::lab::runtimes::supplied(&wl.runtimes, kind.as_ref().is_ok_and(|k| k.on_host())),
+            ..crate::providers::coding_task::dispatch_isolation(wl.image.as_deref(), kind)
+        };
         crate::providers::coding_task::announce_image_not_used(&isolation);
         RunManifest {
             // v3 (4.0): a trial directory carries no `metrics.json`;
@@ -1470,6 +1474,8 @@ fn dispatch_task(
     // (#3363) The role `lab run` read from the eval before the run.
     let lab_inputs = crate::providers::lab_inputs(loaded)?;
     let opts = DispatchOpts {
+        // (#3831) The workload's declared runtimes, read before the run.
+        declared_runtimes: loaded.manifest.workload.runtimes.clone(),
         workdir_git_writable: false,
         finding_sites: None,
         // (#2914) The lab benchmarks candidate utility models.

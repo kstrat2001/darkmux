@@ -85,7 +85,12 @@ impl WorkloadProvider for PromptProvider {
         // (#3397) Only the one-call path can send a `reasoning_effort` (a
         // container's runtime never does), and only what it sent is recorded.
         let effort = effort_of(&dispatched.stdout).filter(|_| one_call);
-        let isolation = prompt_isolation(loaded.manifest.workload.image.as_deref(), one_call, sandbox.map(|s| s.kind));
+        let kind = sandbox.map(|s| s.kind);
+        let on_host = !one_call && kind.as_ref().is_ok_and(|k| k.on_host());
+        let isolation = crate::lab::manifest::RunIsolation {
+            runtimes: crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, on_host),
+            ..prompt_isolation(loaded.manifest.workload.image.as_deref(), one_call, kind)
+        };
         if let Some(note) = image_note(&isolation, one_call) {
             eprintln!("{note}");
         }
@@ -677,6 +682,7 @@ fn run_dispatch_opts(
         config_path,
         profile_name,
         crate::providers::lab_inputs(loaded)?,
+        loaded.manifest.workload.runtimes.clone(),
         sandbox,
     ))
 }
@@ -691,9 +697,12 @@ fn dispatch_opts(
     config_path: Option<&str>,
     profile_name: &str,
     lab_inputs: darkmux_crew::dispatch::LabInputs,
+    runtimes: darkmux_crew::managed_toolchain::Declarations,
     sandbox: &std::result::Result<darkmux_sandbox::Selection, String>,
 ) -> darkmux_crew::dispatch::DispatchOpts {
     darkmux_crew::dispatch::DispatchOpts {
+        // (#3831) The workload's declared runtimes, read before the run.
+        declared_runtimes: runtimes,
         workdir_git_writable: false,
         finding_sites: None,
         // (#2914) The lab benchmarks candidate utility models.
@@ -959,6 +968,7 @@ mod tests {
 
     fn spec_with_prompt(prompt: &str) -> WorkloadSpec {
         WorkloadSpec {
+            runtimes: Default::default(),
             id: "t".into(),
             provider: "prompt".into(),
             description: None,
@@ -1375,7 +1385,7 @@ mod tests {
         let run = tmp.path().join("run");
         fs::create_dir_all(&run).unwrap();
         let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "reviewer", "w");
-        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin, &Err("no read".into()));
+        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin, Default::default(), &Err("no read".into()));
         let guard = PromptDispatchGuard::arm("reviewer-a", "w", &run, &mut opts);
         let out = opts.host_out.clone().expect("the out dir is named before dispatch");
         let _remove_out = RemoveOut(out.clone());
@@ -1402,7 +1412,7 @@ mod tests {
         let run = tmp.path().join("run");
         fs::create_dir_all(&run).unwrap();
         let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "reviewer", "w");
-        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin, &Err("no read".into()));
+        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin, Default::default(), &Err("no read".into()));
         let guard = PromptDispatchGuard::arm("reviewer-b", "w", &run, &mut opts);
         let out = opts.host_out.clone().unwrap();
         let _remove_out = RemoveOut(out.clone());
@@ -1437,7 +1447,7 @@ mod tests {
         let run = tmp.path().join("run");
         fs::create_dir_all(&run).unwrap();
         let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "reviewer", "w");
-        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin, &Err("no read".into()));
+        let mut opts = dispatch_opts("reviewer", "hi", &session, None, None, "p", darkmux_crew::dispatch::LabInputs::Builtin, Default::default(), &Err("no read".into()));
         let guard = PromptDispatchGuard::arm("reviewer-c", "w", &run, &mut opts);
         let out = opts.host_out.clone().unwrap();
         let _remove_out = RemoveOut(out.clone());
@@ -1584,6 +1594,7 @@ mod tests {
         use crate::lab::manifest::RunIsolation;
         use darkmux_sandbox::BackendKind;
         let iso = |sandbox: Option<&str>, image_not_used: Option<&str>| RunIsolation {
+            runtimes: Default::default(),
             sandbox: sandbox.map(str::to_string),
             tests: None,
             image_not_used: image_not_used.map(str::to_string),

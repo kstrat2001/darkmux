@@ -462,6 +462,8 @@ fn step_config(opts: &DispatchOpts) -> serde_json::Value {
         system_prompt_override: _,
         // (#3363) Only a lab run sets it; `darkmux dispatch` never does.
         lab_inputs: _,
+        // (#3831) Only a lab run declares runtimes; `darkmux dispatch` never does.
+        declared_runtimes: _,
         // The step resolves the backend itself, once, when it renders the
         // message (`step_kinds::builtins::dispatch_opts_for`).
         sandbox: _,
@@ -621,6 +623,7 @@ mod tests {
 
     fn test_opts(role: &str, message: &str) -> DispatchOpts {
         DispatchOpts {
+            declared_runtimes: Default::default(),
             workdir_git_writable: false,
             finding_sites: None,
             // (#2914) Work never runs on the utility model.

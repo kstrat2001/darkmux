@@ -1511,6 +1511,7 @@ fn the_grader_in_a_container_reaches_the_hosts_verdicts() {
     crate::lab::cow_clone::cow_clone_dir(&f, &weak).unwrap();
     write(&weak, "test/b.t", "other=2");
     let contained = Runner {
+        runtimes: Default::default(),
         placement: Placement::Container("node:22-bookworm-slim".into(), darkmux_sandbox::BackendKind::Docker),
         user: None,
         sandbox: Some(darkmux_sandbox::BackendKind::Docker),

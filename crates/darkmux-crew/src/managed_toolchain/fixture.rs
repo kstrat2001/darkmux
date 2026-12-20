@@ -1,18 +1,21 @@
 //! (#3561) A local stand-in for a runtime's download host, for test
 //! builds: every pinned version, for this host's platform, as a small
-//! archive shaped like the official one (`<top>/bin/<runtime>`, and for
-//! Node `bin/npm` a link into `lib/node_modules/npm`), pinned by its own
-//! SHA-256 and served from a `file://` folder. A sandbox start in a test
-//! installs it through the same download, hash check and atomic install
-//! production uses, and reaches no network. Its program is a shell script
-//! printing `v<version>` and then its `NODE_OPTIONS`.
+//! archive shaped like the official one (`<top>/bin/<program>`; for Node
+//! `bin/npm` a link into `lib/node_modules/npm`, for Python (#3831)
+//! `bin/python3` a link to `python3.<minor>`, as python-build-standalone
+//! ships them), pinned by its own SHA-256 and served from a `file://`
+//! folder. A sandbox start in a test installs it through the same download,
+//! hash check and atomic install production uses, and reaches no network.
+//! Its program is a shell script printing its version: Node's `v<version>`
+//! and then its `NODE_OPTIONS`, Python's `Python <version>`.
 
 use super::{Pin, Runtime, Source};
 use std::path::Path;
 use std::sync::Mutex;
 
 /// Write a release folder `top` under `into` for `runtime` at `version`:
-/// its program, and npm as Node ships it (a link into `lib`).
+/// its program, and what the official release links to it (Node's npm,
+/// Python's `python3`).
 pub fn release_tree(into: &Path, top: &str, runtime: &str, version: &str) {
     use std::os::unix::fs::PermissionsExt;
     let root = into.join(top);
@@ -21,6 +24,19 @@ pub fn release_tree(into: &Path, top: &str, runtime: &str, version: &str) {
         std::fs::write(path, text).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
+    let link = |target: &str, at: &str| {
+        std::os::unix::fs::symlink(target, root.join("bin").join(at)).unwrap()
+    };
+    if runtime == "python" {
+        let minor = version.split('.').take(2).collect::<Vec<_>>().join(".");
+        let program = format!("python{minor}");
+        exe(
+            &root.join("bin").join(&program),
+            &format!("#!/bin/sh\necho Python {version}\n"),
+        );
+        link(&program, "python3");
+        return;
+    }
     exe(
         &root.join("bin").join(runtime),
         &format!("#!/bin/sh\necho v{version}\necho \"$NODE_OPTIONS\"\n"),
@@ -29,11 +45,7 @@ pub fn release_tree(into: &Path, top: &str, runtime: &str, version: &str) {
         &root.join("lib/node_modules/npm/bin/npm-cli.js"),
         "#!/bin/sh\necho 11.0.0\n",
     );
-    std::os::unix::fs::symlink(
-        "../lib/node_modules/npm/bin/npm-cli.js",
-        root.join("bin/npm"),
-    )
-    .unwrap();
+    link("../lib/node_modules/npm/bin/npm-cli.js", "npm");
 }
 
 /// The release folder `top` under `staging` packed as `archive`, the way

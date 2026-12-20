@@ -158,6 +158,14 @@ pub struct RunIsolation {
     /// or the host, has no images).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_not_used: Option<String>,
+    /// (run manifest 1.5, #3831) The runtimes darkmux supplied this run from
+    /// the workload's `runtimes`, each by name with its exact version
+    /// (`{"node": "24.22.3"}`): the builds first on PATH in its sandbox on the
+    /// host, and for its tests there or on the host. Absent under Docker,
+    /// where the image supplies the runtimes, and for a workload that
+    /// declares none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub runtimes: std::collections::BTreeMap<String, String>,
 }
 
 /// (#3397) How darkmux knew which machine served a model.
@@ -629,7 +637,7 @@ mod tests {
     #[test]
     fn the_isolation_block_round_trips() {
         let m = RunManifest {
-            isolation: Some(RunIsolation { sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
+            isolation: Some(RunIsolation { runtimes: Default::default(), sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
             ..RunManifest::default()
         };
         let v = serde_json::to_value(&m).unwrap();

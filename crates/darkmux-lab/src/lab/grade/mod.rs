@@ -593,6 +593,7 @@ fn run_suite_in(runner: &Runner, spec: &SuiteGrade, root: &Path, dir: &Path) -> 
     let command = spec.command.replace("${REPORT}", &shell_quote(&report));
     let seconds = spec.timeout_seconds.unwrap_or(DEFAULT_SUITE_TIMEOUT_SECONDS);
     let run = contained_command::Run {
+        runtimes: &runner.runtimes,
         command: &command,
         tree: root,
         workdir: &dir.to_string_lossy(),

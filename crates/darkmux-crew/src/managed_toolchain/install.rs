@@ -153,11 +153,11 @@ fn marker_text(pin: &Pin) -> String {
 }
 
 /// Whether `dir` is `pin`'s install, as darkmux verified it: a folder (not a
-/// link) holding the marker for exactly this build and `bin/<runtime>`.
+/// link) holding the marker for exactly this build and `bin/<program>`.
 pub(super) fn verified(dir: &Path, pin: &Pin) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
         && std::fs::read_to_string(dir.join(MARKER)).is_ok_and(|t| t == marker_text(pin))
-        && dir.join("bin").join(pin.runtime).is_file()
+        && dir.join("bin").join(pin.program).is_file()
 }
 
 /// What `runtime`'s extras add to a sandbox's environment for an install
@@ -354,14 +354,14 @@ fn fetch_into(runtime: &Runtime, pin: &Pin, temp: &Path) -> Result<PathBuf, Stri
     check_hash(runtime, pin, &archive)?;
     unpack(&archive, temp)?;
     let inner = temp.join(pin.top);
-    let program = inner.join("bin").join(pin.runtime);
+    let program = inner.join("bin").join(pin.program);
     if !std::fs::symlink_metadata(&program).is_ok_and(|m| m.is_file()) {
         return Err(format!(
             "{} from {} holds no `{}/bin/{}`; nothing was installed",
             pin.archive(),
             pin.url,
             pin.top,
-            pin.runtime
+            pin.program
         ));
     }
     write_extras(runtime, &inner)?;
@@ -483,8 +483,8 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
     }
 }
 
-/// Remove from `root` what darkmux installed of a runtime, `pins` no
-/// longer names and nobody used for [`UNUSED_FOR`] before `now`, and
+/// Remove from `root` what darkmux installed of a runtime `pins` covers,
+/// `pins` no longer names and nobody used for [`UNUSED_FOR`] before `now`, and
 /// staging folders a crashed install left over [`STALE_PARTIAL`] before
 /// `now`; the paths removed. Only a real folder
 /// (never a link) directly in `root` is touched: an install only when it
@@ -525,8 +525,8 @@ fn stale_partial(name: &str, meta: &std::fs::Metadata, now: SystemTime) -> bool 
             .is_some_and(|age| age >= STALE_PARTIAL)
 }
 
-/// A darkmux install (its name a runtime's and its [`MARKER`] that
-/// runtime's) that `pins` does not name and nobody used for
+/// A darkmux install of a runtime `pins` covers (its name that runtime's
+/// and its [`MARKER`] too) that `pins` does not name and nobody used for
 /// [`UNUSED_FOR`] before `now`.
 fn unused_unpinned(path: &Path, name: &str, pins: &[Pin], now: SystemTime) -> bool {
     let ours = |runtime: &str| {
@@ -537,7 +537,10 @@ fn unused_unpinned(path: &Path, name: &str, pins: &[Pin], now: SystemTime) -> bo
     let unused = last_use(path)
         .and_then(|at| now.duration_since(at).ok())
         .is_some_and(|idle| idle >= UNUSED_FOR);
+    // (#3831) Only an install of a runtime `pins` covers: a Node install
+    // passes only Node's pins, and must never take Python's builds for
+    // unpinned.
     !pins.iter().any(|p| p.dir_name() == name)
-        && super::RUNTIMES.iter().any(|r| ours(r.name))
+        && pins.iter().any(|p| ours(p.runtime))
         && unused
 }

@@ -39,8 +39,9 @@ pub const CREW_SCHEMA_VERSION: &str = "1.0";
 pub const RULE_SCHEMA_VERSION: &str = "1.0";
 /// Workload manifest (`workloads/<id>.json`). 1.1 adds `replyRoom` and
 /// `verify.expect` (the `prompt` provider's structured-output check); 1.2
-/// adds `verify.grade` (the grader, #3353).
-pub const WORKLOAD_SCHEMA_VERSION: &str = "1.2";
+/// adds `verify.grade` (the grader, #3353); 1.3 adds `runtimes` (#3831), the
+/// runtimes darkmux supplies to a run in a sandbox on the host.
+pub const WORKLOAD_SCHEMA_VERSION: &str = "1.3";
 /// Lab fixture manifest (`.fixture.json`). 1.1 adds `eval_dir`, the folder
 /// holding the eval's own workloads and grading data (#3361). 1.2 means the
 /// eval owns its roles (#3363): a lab run takes its role only from
@@ -89,8 +90,9 @@ pub const RESUME_ORIGIN_SCHEMA_VERSION: &str = "1.1";
 /// the dispatch actually sent, byte for byte (only a hosted call with no
 /// tools sends one; a container's runtime never does). 1.4 adds `isolation`
 /// (#3112): the sandbox the run used, where its tests ran, and a pinned image
-/// that was not used.
-pub const RUN_MANIFEST_SCHEMA_VERSION: &str = "1.4";
+/// that was not used. 1.5 adds `isolation.runtimes` (#3831): the exact
+/// version of each runtime the workload declared that darkmux supplied.
+pub const RUN_MANIFEST_SCHEMA_VERSION: &str = "1.5";
 /// The key the lab run manifest's shared marker lives under.
 pub const RUN_MANIFEST_KEY: &str = "manifest_schema_version";
 /// A mission's `graph-report.json`.

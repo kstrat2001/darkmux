@@ -14,6 +14,25 @@ darkmux release.
 
 ## [Unreleased]
 
+### Added
+
+- **A workload declares its runtimes, and darkmux supplies them (#3831).** A workload document
+  (schema 1.3) can name `runtimes`, such as `{"node": "24"}` or `{"python": "3.13"}`. In a sandbox
+  on the host (Seatbelt, Landlock), and for tests on the host, each is darkmux's own pinned build
+  from `~/.darkmux/toolchains/`, SHA-256 checked, granted read-only and first on PATH, for the
+  dispatch, the verify command and the grader alike; the project's own `.nvmrc` is not read for a
+  declared runtime. A version is a major (`24`), a major and minor (`3.13`) or an exact release,
+  naming the newest pinned build that starts with it. `lab run` installs the declared builds at
+  its preflight, before any model loads, and refuses a runtime darkmux does not manage, a version it
+  does not pin, or a machine it has no build for, naming the runtime, the version and the way to
+  Docker. Under Docker the workload's `image` supplies the runtimes, as before. The run's manifest
+  (1.5) records each supplied runtime's exact version as `isolation.runtimes`, and `lab doctor`
+  warns about a workload whose declared runtimes darkmux cannot supply here.
+- **Python is a managed runtime (#3831).** python-build-standalone's CPython 3.13.18
+  (`install_only_stripped`, release 20261215) for Apple Silicon and glibc Linux on ARM and x86-64,
+  supplied only where a workload declares it: nothing is fetched for a sandbox that does not.
+  `darkmux doctor` has a `managed python` row.
+
 ### Fixed
 
 - **A server that ends a stream over a malformed tool call ends the turn, not the dispatch
@@ -30,6 +49,9 @@ darkmux release.
   bucket the same call takes on LM Studio); a refused turn's reasoning is recorded as any
   call's is, and the trajectory fold counts the turn and its call (`tool_calls_invalid_name` /
   `tool_calls_ungranted` for an unoffered name, a new `tool_calls_unparsed` otherwise).
+
+- **A runtime's install cleanup removes only its own unpinned builds (#3831).** With a second
+  managed runtime, a Node install would have removed an unused Python install as unpinned.
 
 ## [5.13.2] - 2026-12-20
 

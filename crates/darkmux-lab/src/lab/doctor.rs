@@ -53,9 +53,11 @@ fn lab_doctor_under(sandbox: std::result::Result<BackendKind, String>) -> Result
 
 /// (#3830) Every workload a `lab run` could name, as the run would load it,
 /// against the sandbox in effect: one note per thing it will not get there
-/// (`sandbox_findings`; the expected state under a host sandbox until
-/// declared runtimes land, #3831, so never a warning), a warning for a
-/// workload that does not load, and one pass when nothing was found.
+/// that a run goes on without (`sandbox_findings`: a pinned image a host
+/// sandbox does not use), a warning per declared runtime darkmux cannot
+/// supply there (#3831, `runtime_findings`: a run of it is refused), a
+/// warning for a workload that does not load, and one pass when nothing was
+/// found.
 fn check_workloads(report: &mut DoctorReport, sandbox: &std::result::Result<BackendKind, String>) {
     let ids = crate::lab::run::lab_workloads();
     let kind = match sandbox {
@@ -70,9 +72,11 @@ fn check_workloads(report: &mut DoctorReport, sandbox: &std::result::Result<Back
     let before = report.warnings.len() + report.notes.len();
     for id in &ids {
         match crate::workloads::load::load(id, Some(&user_root)) {
-            Ok(loaded) => report
-                .notes
-                .extend(sandbox_findings(&loaded.manifest.workload, kind).into_iter().map(|f| format!("workload `{id}`: {f}"))),
+            Ok(loaded) => {
+                let workload = &loaded.manifest.workload;
+                report.notes.extend(sandbox_findings(workload, kind).into_iter().map(|f| format!("workload `{id}`: {f}")));
+                report.warnings.extend(runtime_findings(workload, kind).into_iter().map(|f| format!("workload `{id}`: {f}")));
+            }
             Err(e) => report.warnings.push(format!("workload `{id}`: not checked against the sandbox, it does not load: {e:#}")),
         }
     }
@@ -85,10 +89,29 @@ fn check_workloads(report: &mut DoctorReport, sandbox: &std::result::Result<Back
     }
 }
 
-/// (#3830) What `workload` needs from `sandbox` that it will not get there,
-/// one line each. Today that is a pinned image a host sandbox does not use;
-/// a runtime the workload declares that darkmux cannot supply there (#3831)
-/// is checked here too, once workloads can declare one.
+/// (#3831) Each runtime `workload` declares that darkmux cannot supply
+/// under `sandbox` on this machine, one line each: a run of it is refused at
+/// its preflight. Read only: nothing is fetched.
+fn runtime_findings(workload: &crate::workloads::types::WorkloadSpec, sandbox: BackendKind) -> Vec<String> {
+    runtime_findings_on(workload, sandbox, darkmux_platform::current().node_release_platform())
+}
+
+/// [`runtime_findings`] on `platform`: a declaration no machine could supply
+/// (a runtime darkmux does not manage, a version it does not read or pin)
+/// under any sandbox; under a sandbox on the host also one with no build
+/// pinned for this machine. Under Docker the image supplies the runtimes.
+fn runtime_findings_on(workload: &crate::workloads::types::WorkloadSpec, sandbox: BackendKind, platform: Option<&str>) -> Vec<String> {
+    use darkmux_crew::managed_toolchain::declared;
+    let problems = declared::problems(&workload.runtimes);
+    if !problems.is_empty() || !sandbox.on_host() {
+        return problems;
+    }
+    declared::resolve(&workload.runtimes, platform).err().into_iter().collect()
+}
+
+/// (#3830) What `workload` needs from `sandbox` that it will not get there
+/// and that a run goes on without, one line each: a pinned image a host
+/// sandbox does not use.
 fn sandbox_findings(workload: &crate::workloads::types::WorkloadSpec, sandbox: BackendKind) -> Vec<String> {
     // The decision a run's manifest records (`isolation.image_not_used`).
     let unused = crate::providers::coding_task::dispatch_isolation(workload.image.as_deref(), Ok(sandbox)).image_not_used;
@@ -370,8 +393,9 @@ mod tests {
     /// (#3830, review: Seatbelt is the default and must not look broken) A
     /// workload pinning an image a host sandbox (Seatbelt, Landlock) will not
     /// use is NOTED, in the words a run says it with (`image_not_used_note`),
-    /// naming the workload: until declared runtimes land (#3831) it is the
-    /// expected state, so it is no warning and leaves the exit code alone.
+    /// naming the workload: a run goes on without it (with the runtimes the
+    /// workload declares, #3831), so it is no warning and leaves the exit
+    /// code alone.
     /// The workloads' pass line is absent while there is a note. Under Docker
     /// nothing is noted and the pass line is there. A workload pinning
     /// nothing is never noted.
@@ -396,6 +420,41 @@ mod tests {
         let docker = lab_doctor_under(Ok(BackendKind::Docker)).unwrap();
         assert!(docker.notes.is_empty() && docker.warnings.is_empty(), "Docker runs the image: {docker:?}");
         assert!(docker.passes.iter().any(|p| p.contains("workloads checked against the docker sandbox")), "{:?}", docker.passes);
+    }
+
+    /// (#3831) A workload whose declared runtimes darkmux cannot supply is a
+    /// WARNING naming it (a run of it is refused at its preflight): under
+    /// every sandbox for a declaration no machine could supply, and under a
+    /// sandbox on the host for one with no build pinned for this machine.
+    /// A declaration darkmux supplies here is no finding. Nothing is fetched.
+    #[test]
+    #[serial_test::serial]
+    fn a_declared_runtime_darkmux_cannot_supply_is_a_warning() {
+        let state = darkmux_types::test_isolation::IsolatedState::new();
+        register_clean_fixture(&state);
+        let dir = state.join("workloads");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, runtimes) in [("wants-node-25", serde_json::json!({"node": "25"})), ("wants-node-24", serde_json::json!({"node": "24"}))] {
+            let doc = serde_json::json!({"schema_version": "1.3", "workload": {"id": id, "provider": "prompt", "prompt": "hi", "runtimes": runtimes}});
+            std::fs::write(dir.join(format!("{id}.json")), doc.to_string()).unwrap();
+        }
+        for kind in [BackendKind::Seatbelt, BackendKind::Docker] {
+            let report = lab_doctor_under(Ok(kind)).unwrap();
+            let hits: Vec<&String> = report.warnings.iter().filter(|w| w.contains("`wants-node-25`")).collect();
+            assert_eq!(hits.len(), 1, "{kind:?}: {:?}", report.warnings);
+            assert!(hits[0].contains("Node 25") && hits[0].contains("it pins"), "{}", hits[0]);
+            assert!(!report.warnings.iter().any(|w| w.contains("wants-node-24")), "{kind:?}: {:?}", report.warnings);
+        }
+        assert!(!darkmux_types::config_access::toolchains_dir().join("node-24.22.3-darwin-arm64").exists(), "doctor fetched");
+        let spec = |runtimes: serde_json::Value| {
+            serde_json::from_value::<crate::workloads::types::WorkloadSpec>(serde_json::json!({"id": "w", "provider": "prompt", "runtimes": runtimes})).unwrap()
+        };
+        let python = spec(serde_json::json!({"python": "3.13"}));
+        let intel = runtime_findings_on(&python, BackendKind::Seatbelt, Some("darwin-x64"));
+        assert!(intel.len() == 1 && intel[0].contains("no Python build for this machine (darwin-x64)"), "{intel:?}");
+        assert!(runtime_findings_on(&python, BackendKind::Docker, Some("darwin-x64")).is_empty(), "Docker: the image supplies it");
+        assert!(runtime_findings_on(&python, BackendKind::Seatbelt, Some("darwin-arm64")).is_empty());
+        assert!(runtime_findings_on(&spec(serde_json::json!({"rubby": "3"})), BackendKind::Docker, Some("darwin-arm64"))[0].contains("`rubby`"));
     }
 
     /// (#3830) A workload that does not load cannot be checked: a warning

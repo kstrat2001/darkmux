@@ -1329,6 +1329,7 @@ fn supplied(
     let (mut records, mut notes) = (Vec::new(), Vec::new());
     let source_for = |_: &Runtime| source.clone();
     let ask = Supply {
+        declared: &NONE_DECLARED,
         platform,
         root,
         source: &source_for,

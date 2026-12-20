@@ -1,4 +1,4 @@
-//! (#3561) Node.js, the one managed runtime darkmux ships: its pins, which
+//! (#3561) Node.js, the managed runtime every sandbox on the host gets: its pins, which
 //! version a project asks for ([`super::node_version`]), and its extra, the
 //! listen preload (`listen-loopback.cjs`).
 //!
@@ -57,6 +57,7 @@ macro_rules! node_pin {
             ),
             sha256: $sha,
             top: concat!("node-v", $v, "-", $platform),
+            program: "node",
         }
     };
 }
@@ -173,4 +174,5 @@ pub const NODE: Runtime = Runtime {
         content: LISTEN_PRELOAD,
         env: Some(("NODE_OPTIONS", "--require")),
     }],
+    by_default: true,
 };
