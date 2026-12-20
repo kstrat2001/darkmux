@@ -308,7 +308,7 @@ impl TrajectoryFold {
         }
     }
 
-        fn malformed_names(&mut self, m: &crate::event::MalformedToolNames) {
+    fn malformed_names(&mut self, m: &crate::event::MalformedToolNames) {
         let n = u32::try_from(m.count).unwrap_or(u32::MAX);
         let bucket = self.malformed_bucket(m.reason);
         *bucket = bucket.saturating_add(n);
