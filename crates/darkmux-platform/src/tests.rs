@@ -597,6 +597,17 @@ fn macos_reclaimable_is_free_plus_inactive_pages() {
     assert_eq!(macos::reclaimable_from_vm_stat("Pages free:   .\n", 16_384), None);
 }
 
+/// (#3769) Output without both labeled lines is unknown, never 0 bytes free:
+/// 0 would have `make_room` evict every idle resident and then refuse.
+#[test]
+fn macos_reclaimable_is_unknown_without_both_labeled_lines() {
+    assert_eq!(macos::reclaimable_from_vm_stat("", 16_384), None);
+    let header = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n";
+    assert_eq!(macos::reclaimable_from_vm_stat(header, 16_384), None);
+    assert_eq!(macos::reclaimable_from_vm_stat("Pages free:   100000.\n", 16_384), None);
+    assert_eq!(macos::reclaimable_from_vm_stat("Pages inactive:   50000.\n", 16_384), None);
+}
+
 #[test]
 fn vm_stat_page_counts_ignore_separators() {
     assert_eq!(macos::parse_pages_field("                  1234567."), Some(1234567));
@@ -2689,6 +2700,32 @@ fn a_hung_connection_listing_is_no_answer_within_its_bound() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "within its bound, not the stub's 30 s: {:?}", started.elapsed());
     let out = crate::macos::lsof_established_with(&answers, 8767, std::time::Duration::from_secs(60)).expect("the stub answers");
     assert_eq!(crate::peers_from_lsof_fpn(&out, "127.0.0.1:8767".parse().unwrap()), vec![("127.0.0.1:5000".parse().unwrap(), 7)]);
+}
+
+/// (#3769) The listener look is bounded like the connection look: a hung
+/// lsof is no answer within its bound; "nothing listens" (exit 1, no output)
+/// is an empty answer; a listener is read.
+#[cfg(unix)]
+#[test]
+fn a_hung_listener_listing_is_no_answer_within_its_bound() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let stub = |name: &str, body: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        p
+    };
+    // All written before any runs (ETXTBSY, as above).
+    let hung = stub("hung", "exec /bin/sleep 30");
+    let none = stub("none", "exit 1");
+    let answers = stub("answers", "printf 'p7\\n'");
+    let started = std::time::Instant::now();
+    assert_eq!(crate::macos::lsof_listen_with(&hung, 8767, std::time::Duration::from_millis(300)), None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "within its bound: {:?}", started.elapsed());
+    let long = std::time::Duration::from_secs(60);
+    assert_eq!(crate::macos::lsof_listen_with(&none, 8767, long).as_deref(), Some(""));
+    assert_eq!(crate::macos::lsof_listen_with(&answers, 8767, long).as_deref(), Some("p7\n"));
 }
 
 /// What each strategy says a spawned process may be handed: macOS bounds
