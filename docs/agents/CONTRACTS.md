@@ -441,7 +441,9 @@ The contract registry (extend this list when a new cross-cutting invariant is bo
    `ConfigEnum` value tables but keep their own refuse-at-use path through `Lenient<T>`;
    `limits.policy`, `hardware` (#3397) and `assistant_prefill` (#3833) are read the same way and refused
    at every dispatching preflight (`config_enum::bad_endpoint_budget_policies`, `bad_endpoint_hardware`,
-   `bad_endpoint_assistant_prefill`).
+   `bad_endpoint_assistant_prefill`); on an endpoint written inline in a mission step's
+   `config.endpoint`, which no registry pass sees, the step gate refuses the last two
+   (`ModelEndpoint::unregistered_declaration`).
 
 Enforcement is structural, not procedural: every contract gets a conformance test where one
 is expressible (golden files, emission-sequence assertions, boundary tests), and every review

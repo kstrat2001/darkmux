@@ -319,7 +319,7 @@ The registry lives in darkmux's code (`darkmux_types::provider`); no setting add
 
 ### Endpoint assistant prefill (`profiles.json`, not env) (#3833)
 
-`endpoints.<id>.assistant_prefill` says what the endpoint does with a conversation that ends on an assistant message, which is how a dispatch hands back a turn cut off at the output limit. Two values: `continues` (the endpoint continues that message, so the turn resumes mid-sentence) and `restarts` (it closes that message and opens a new turn, so darkmux sends the cut-off turn as a `[darkmux-runtime]` note carrying what it had written, and no request ends on an assistant message). Servers that apply the chat template as written restart: Genie, `mlx_lm.server`, vLLM.
+`endpoints.<id>.assistant_prefill` says what the endpoint does with a conversation that ends on an assistant message, which is how a dispatch hands back a turn cut off at the output limit. Two values: `continues` (the endpoint continues that message, so the turn resumes mid-sentence) and `restarts` (it closes that message and opens a new turn). On a `restarts` endpoint a request carries the cut-off turn as a `[darkmux-runtime]` note with what it had written, never as an assistant message: the note says to continue the turn, or, once its reasoning is closed, to give the final answer now. The reply, a new turn, is stitched onto the banked one: a think block it opens stays out of the answer, and text it repeats from the end of the banked turn (16 characters or more, whole words) is dropped. Servers that apply the chat template as written restart: Genie, `mlx_lm.server`, vLLM.
 
 | Endpoint | Default |
 |---|---|
@@ -327,4 +327,10 @@ The registry lives in darkmux's code (`darkmux_types::provider`); no setting add
 | managed Tensorfold or Flint, and every `url` endpoint | `restarts` |
 | a `messages` endpoint | not declared: that dialect never sends a trailing assistant message and carries a cut-off turn forward itself; declaring `assistant_prefill` there is refused |
 
-The default for everything but LM Studio is `restarts` because the two mistakes cost differently: a prefill sent to a server that restarts it starts the cut-off turn over with nothing said, while the note works on every server. Declare `"assistant_prefill": "continues"` on a `url` endpoint that is known to continue one (an LM Studio on another machine, say). An unregistered value is bad config: every `dispatch`, `mission launch` and `lab run` refuses at preflight, naming `endpoints.<id>.assistant_prefill` and both values, and `darkmux doctor` fails it.
+The default for everything but a managed LM Studio is `restarts` because the two mistakes cost differently: a prefill sent to a server that restarts it starts the cut-off turn over with nothing said, while the note works on every server. **An LM Studio darkmux reaches by `url`** (on another machine, say) therefore gets the note too, and loses the mid-sentence continuation, until its endpoint says otherwise. No `config set` key writes `profiles.json`, so declare it there by hand:
+
+```json
+"endpoints": { "studio-lms": { "url": "http://studio.local:1234/v1", "assistant_prefill": "continues" } }
+```
+
+An unregistered value is bad config: every `dispatch`, `mission launch` and `lab run` refuses at preflight, naming `endpoints.<id>.assistant_prefill` and both values, and `darkmux doctor` fails it. An endpoint written inline in a mission step's `config.endpoint` is refused the same way (its `hardware` too), by the step gate at the mission preflight and at launch.
