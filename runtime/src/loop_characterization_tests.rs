@@ -1019,6 +1019,61 @@ fn a_resume_from_a_checkpoint_with_a_note_after_the_prefill_finds_the_prefill() 
     assert!(sent.contains("[darkmux-runtime] an older note"), "{sent}");
 }
 
+/// (#3833 third review) A hand-back checkpoint whose last assistant message
+/// is an earlier plain answer with a user message after it has no prefill to
+/// seat: only `system` notes may follow the prefill. The earlier answer stays
+/// where it is, and the first request is the checkpoint's conversation.
+#[test]
+#[serial_test::serial]
+fn a_resume_seats_no_prefill_when_a_user_message_follows_the_last_answer() {
+    let messages = vec![
+        Message::system("test system"),
+        Message::user("do the task"),
+        Message::assistant("an earlier plain answer"),
+        Message::user("now the next task"),
+    ];
+    let mut s = Scenario::new("resume_no_prefill_to_seat", vec![reply(Some("done"), None, "stop", 120, 5)]);
+    s.resume_from = Some(checkpoint::RunCheckpoint {
+        schema_version: checkpoint::CHECKPOINT_SCHEMA_VERSION,
+        role_id: "test-role".into(),
+        messages,
+        turns: 1,
+        total_completion_tokens: 500,
+        compactions: 0,
+        pending_hand_back: Some(checkpoint::PendingHandBack {
+            thought: String::new(),
+            answer: "banked".into(),
+            think_closed: false,
+            is_reasoning: false,
+            carries_own_opener: false,
+        }),
+        pending_tool_calls: None,
+        pending_tool_calls_seq_base: 0,
+        pending_head_started: false,
+        written_at_unix_ms: 0,
+    });
+    let ran = run_scenario(s);
+    assert_eq!(roles_of(&ran.requests[0]), ["system", "user", "assistant", "user"]);
+    assert_eq!(last_texts(&ran.requests[0], 2), ["an earlier plain answer", "now the next task"]);
+}
+
+/// (#3833 third review) Only `system` notes may follow a seated prefill.
+#[test]
+fn a_prefill_is_seated_only_when_nothing_but_notes_follows_it() {
+    let roles = |m: &[Message]| m.iter().map(|m| m.role.clone()).collect::<Vec<_>>();
+    let mut notes_after = vec![Message::user("u"), Message::assistant_prefill("p"), Message::system("n")];
+    assert_eq!(seat_resumed_prefill(&mut notes_after), Some(2));
+    assert_eq!(roles(&notes_after), ["user", "system", "assistant"]);
+    let mut last = vec![Message::user("u"), Message::assistant_prefill("p")];
+    assert_eq!(seat_resumed_prefill(&mut last), Some(1));
+    let mut user_after = vec![Message::user("u"), Message::assistant("a"), Message::user("v")];
+    assert_eq!(seat_resumed_prefill(&mut user_after), None);
+    assert_eq!(roles(&user_after), ["user", "assistant", "user"], "nothing moves");
+    let mut tool_after = vec![Message::user("u"), Message::assistant("a"), Message::tool_result("c", "read", "r")];
+    assert_eq!(seat_resumed_prefill(&mut tool_after), None);
+    assert_eq!(seat_resumed_prefill(&mut [Message::user("u")]), None);
+}
+
 /// The roles of a request body as the endpoint received it.
 fn roles_of(body: &str) -> Vec<String> {
     let v: serde_json::Value = serde_json::from_str(body).unwrap();

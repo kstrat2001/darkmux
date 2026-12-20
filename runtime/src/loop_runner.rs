@@ -1435,9 +1435,13 @@ impl TurnAccum {
 /// `[.., prefill, note]`; taking the last message as the prefill pointed the
 /// turn at the note. Moving the notes ahead of the prefill is where
 /// `add_notes` puts them now. `None` when no assistant message is free of
-/// tool calls.
+/// tool calls, or when anything but a `system` note follows the last one:
+/// then it is an earlier answer, not a prefill, and nothing moves.
 fn seat_resumed_prefill(messages: &mut [Message]) -> Option<usize> {
     let i = messages.iter().rposition(|m| m.role == "assistant" && m.tool_calls.is_none())?;
+    if !messages[i + 1..].iter().all(|m| m.role == "system") {
+        return None;
+    }
     messages[i..].rotate_left(1);
     Some(messages.len() - 1)
 }
