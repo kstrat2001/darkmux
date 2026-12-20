@@ -28,6 +28,20 @@ darkmux release.
   Docker. Under Docker the workload's `image` supplies the runtimes, as before. The run's manifest
   (1.5) records each supplied runtime's exact version as `isolation.runtimes`, and `lab doctor`
   warns about a workload whose declared runtimes darkmux cannot supply here.
+- **`lab submit` records where each run's work ran (#3832).** Every run of a bundle carries
+  `isolation`: the sandbox (`docker`, `seatbelt`, `landlock`), where its tests ran (those, or
+  `host`), the image under Docker as the eval pins it, and each runtime by name with its `major`
+  and where it came from. darkmux's own pinned build (`from: "darkmux"`) is named by its exact
+  version, as the run recorded it. Under Docker, with no build of darkmux's, a runtime is the
+  workload's declaration for its image (`from: "image"`, `version` null: darkmux does not probe
+  the image). A declaration is never shared for a sandbox on the host, and an empty `runtimes`
+  means none was recorded, so the evals site can keep rows apart by sandbox and runtime major and
+  bucket the rest as unknown. A run from before run manifest 1.4 carries `isolation: null`. The
+  bundle is format 8 when any run recorded its isolation; a bundle of older runs only is the
+  format it was, byte for byte. A site that reads up to 7 refuses an 8. Every grade now records
+  where its suite ran (`verify.grade.ran_in`, coding-task schema 11), and `lab submit` refuses a
+  run whose recorded grade ran elsewhere than its tests (a `lab grade --record` under other
+  settings), naming both.
 - **Python is a managed runtime (#3831).** python-build-standalone's CPython 3.13.18
   (`install_only_stripped`, release 20261215) for Apple Silicon and glibc Linux on ARM and x86-64,
   supplied only where a workload declares it: nothing is fetched for a sandbox that does not.

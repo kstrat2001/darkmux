@@ -1180,10 +1180,26 @@ pub(crate) fn record(
     report.passed = ungraded.passed && record.passed;
     report.details = graded_details(ungraded, &record);
     report.grade = Some(record.clone());
-    // v9: `verify.grade`; v10: its `criteria` (#3386).
-    manifest.raise_schema_version(if record.criteria.is_some() { 10 } else { 9 });
+    manifest.raise_schema_version(grade_schema_version(&record));
     manifest.write(run_dir)?;
     Ok(record)
+}
+
+/// The provider schema a grade record needs: v9 `verify.grade`, v10 its
+/// `criteria` (#3386), v11 its `ran_in` (#3832).
+fn grade_schema_version(record: &GradeRecord) -> u64 {
+    match (record.ran_in.is_some(), record.criteria.is_some()) {
+        (true, _) => 11,
+        (false, true) => 10,
+        (false, false) => 9,
+    }
+}
+
+/// Where a grader's suite runs under `placement`, in `isolation.tests`'s
+/// words (`run_isolation`'s, so the two compare): `declared` is the
+/// workload's pinned image.
+pub(crate) fn suite_placed(placement: &crate::providers::coding_task::RunPlacement, declared: Option<&str>) -> Option<String> {
+    crate::providers::coding_task::run_isolation(declared, placement.tests_on_host, placement.sandbox.clone()).tests
 }
 
 /// The lab-run step: grade the run's result after the work gate, record it,
@@ -1225,11 +1241,12 @@ pub(crate) fn apply(
         .and_then(|v| v.coverage_min_pct);
     let (ungraded, tests_added) = ungraded_verdict(spec, coverage, raw, gate);
     let placement = placement.unwrap_or_else(crate::providers::coding_task::RunPlacement::read);
-    let (graded, stopped) = match (crate::providers::coding_task::graded_prompt(loaded), Runner::for_workload(loaded, &placement)) {
+    let (mut graded, stopped) = match (crate::providers::coding_task::graded_prompt(loaded), Runner::for_workload(loaded, &placement)) {
         (Ok(prompt), Ok(runner)) => grade_run(run_dir, spec, &prompt, fixture, result, dispatch, &runner),
         (Err(e), _) => (cannot_grade(&anyhow!("resolving the prompt: {e:#}")), None),
         (_, Err(e)) => (cannot_grade(&e), None),
     };
+    graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
     let tests_added = tests_added.or_else(|| {
         let baseline = baseline_test_count(fixture)?;
         Some(graded.tests_passed? as i64 - baseline as i64)
@@ -1363,7 +1380,9 @@ fn grade_kept(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) ->
     let now = crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, crate::lab::runtimes::supplied_here(&placement));
     refuse_runtime_drift(manifest.isolation.as_ref(), &now)?;
     let (prompt, runner) = prompt_and_runner(&loaded, &placement)?;
-    try_grade_run(run_dir, spec, &prompt, &fixture_dir, &result, &kept_dispatch(manifest), &runner).or_else(fault_graded)
+    let mut graded = try_grade_run(run_dir, spec, &prompt, &fixture_dir, &result, &kept_dispatch(manifest), &runner).or_else(fault_graded)?;
+    graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
+    Ok(graded)
 }
 
 /// `darkmux lab grade <run>...`: print each run's checks; 1 when any run
@@ -1408,7 +1427,7 @@ pub(crate) fn regrade_placement(
     declared: Option<&str>,
 ) -> (crate::providers::coding_task::RunPlacement, Option<String>) {
     let placement = crate::providers::coding_task::RunPlacement::read();
-    let now = crate::providers::coding_task::run_isolation(declared, placement.tests_on_host, placement.sandbox.clone()).tests;
+    let now = suite_placed(&placement, declared);
     let ran = manifest.isolation.as_ref().and_then(|i| i.tests.clone());
     let note = match (ran, now) {
         (Some(ran), Some(now)) if ran != now => Some(format!(

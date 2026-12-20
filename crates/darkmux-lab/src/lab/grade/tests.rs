@@ -818,6 +818,10 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
             .len(),
         6
     );
+    // (#3832) An in-run grade records where its suite ran: the run's own
+    // placement (here the settings', read in this process: tests on the host).
+    let grade = m.verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(grade.ran_in.as_deref(), Some("host"));
     assert!(
         !run_dir.join(WORK_DIR).exists(),
         "the scratch copies are removed"
@@ -2080,6 +2084,29 @@ fn a_regrade_on_another_build_of_a_declared_runtime_is_refused() {
         } else {
             assert!(got.unwrap().passed(), "the same build regrades");
         }
+        fs::remove_dir_all(tmp.path().join("runs")).unwrap();
+    }
+}
+
+/// (#3832) A regrade records where its suite ran now (`ran_in`), so a
+/// verdict reached in another placement than the run's own tests is told
+/// apart: `lab submit` refuses such a run, and takes one regraded where it ran.
+#[test]
+#[serial_test::serial]
+fn a_regrade_records_where_its_suite_ran_and_submit_refuses_one_that_moved() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    for (tests, moved) in [("seatbelt", true), ("host", false)] {
+        let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+            m["isolation"] = serde_json::json!({"sandbox": "seatbelt", "tests": tests});
+        });
+        regrade_at(&run_dir, None, true).unwrap();
+        let m = RunManifest::read(&run_dir).unwrap();
+        assert_eq!(m.verify_report().unwrap().grade.as_ref().unwrap().ran_in.as_deref(), Some("host"), "{tests}");
+        assert_eq!(m.schema_version, Some(11), "v11: verify.grade.ran_in");
+        let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(crate::lab::submit::isolation::regrade_moved(&raw).is_some(), moved, "{tests}");
         fs::remove_dir_all(tmp.path().join("runs")).unwrap();
     }
 }

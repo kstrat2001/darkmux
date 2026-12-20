@@ -349,6 +349,13 @@ pub struct GradeRecord {
     /// met or missed, in its order; none when it declares none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub criteria: Option<Vec<CriterionResult>>,
+    /// (#3832) Where the grader's suite was placed, in `isolation.tests`'s
+    /// words (`seatbelt`, `host`, `docker:<image>`): the run's own placement
+    /// for a grade in the run, the settings' at the time for a regrade
+    /// (`lab grade --record`). `lab submit` refuses a run whose grade ran
+    /// elsewhere than its tests. Absent on a grade from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_in: Option<String>,
     /// A key this type does not name (a newer darkmux's field), kept.
     #[serde(flatten)]
     pub extras: Map<String, Value>,
