@@ -645,24 +645,28 @@ pub fn lmstudio_url_problem() -> Option<crate::config_enum::InvalidSetting> {
     let (value, source) = lmstudio_url_with_source();
     lmstudio_url_problem_of(&value, source)
 }
-/// [`lmstudio_url_problem`] for `value` from `source`. The value is never
-/// quoted: a URL may carry credentials.
+/// [`lmstudio_url_problem`] for `value` from `source`: a problem unless it
+/// is `scheme://host[:port]` with a host after the scheme and any userinfo
+/// ([`crate::endpoint::url_host`], the reading every model call's port and
+/// host come from). The host ends at the first `/`, so the trailing `/` the
+/// resolver trims never changes the answer: a value is judged the same typed
+/// or resolved. The value is never quoted: a URL may carry credentials.
 pub fn lmstudio_url_problem_of(value: &str, source: Source) -> Option<crate::config_enum::InvalidSetting> {
     use crate::config_enum::{InvalidSetting, SetIn};
-    if has_url_scheme(value) {
+    if is_dialable_base_url(value) {
         return None;
     }
     let set_in = if source == Source::Env { SetIn::Env(LMSTUDIO_URL_ENV) } else { SetIn::Config("lmstudio_url".to_string()) };
     Some(InvalidSetting {
         set_in,
-        problem: "it has no `scheme://`, so no model call can dial it".to_string(),
+        problem: "it is not a scheme and a host (`scheme://host[:port]`), so no model call can dial it".to_string(),
         valid: format!("`scheme://host:port`, e.g. `{LMSTUDIO_URL_DEFAULT}` (`darkmux config set lmstudio_url {LMSTUDIO_URL_DEFAULT}`)"),
     })
 }
 
-/// Whether `url` starts with a non-empty `scheme://`.
-fn has_url_scheme(url: &str) -> bool {
-    url.split_once("://").is_some_and(|(scheme, _)| !scheme.is_empty())
+/// Whether `url` is a non-empty `scheme://` followed by a host.
+fn is_dialable_base_url(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| !scheme.is_empty()) && crate::endpoint::url_host(url).is_some()
 }
 
 // ── Redis (non-secret bits; password + URL assembly land in Slice 5) ──
@@ -5402,6 +5406,32 @@ mod tests {
                 None => std::env::remove_var(LMSTUDIO_URL_ENV),
             }
         }
+    }
+
+    /// (#3827 review F1) A scheme with no host after it (and after any
+    /// userinfo) is as undialable as no scheme: refused, the same way
+    /// whether the value is checked as typed or as resolved (the resolver
+    /// trims a trailing `/`, so `http://` resolves to `http:`), and never
+    /// with a reason that contradicts what was typed.
+    #[serial_test::serial]
+    #[test]
+    fn an_lmstudio_url_with_no_host_is_a_problem_typed_or_resolved() {
+        for bad in ["http://", "https://", "http://:1234", "http://user@", "http://user:pw@:1234/v1", "http:///v1"] {
+            let typed = lmstudio_url_problem_of(bad, Source::Env).unwrap_or_else(|| panic!("{bad} was accepted"));
+            let prev = std::env::var(LMSTUDIO_URL_ENV).ok();
+            unsafe { std::env::set_var(LMSTUDIO_URL_ENV, bad) };
+            let resolved = lmstudio_url_problem();
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var(LMSTUDIO_URL_ENV, v),
+                    None => std::env::remove_var(LMSTUDIO_URL_ENV),
+                }
+            }
+            assert_eq!(resolved.as_ref(), Some(&typed), "{bad}: the resolved value reads as the typed one");
+            assert!(!typed.problem.contains("no `scheme://`"), "{bad}: the reason must not contradict the value: {}", typed.problem);
+        }
+        // A trailing `/` the resolver trims is not a problem either way.
+        assert!(lmstudio_url_problem_of("http://localhost:1234/", Source::Config).is_none());
     }
 
     /// (#3827) A scheme-less `lmstudio_url` refuses every scope's preflight:

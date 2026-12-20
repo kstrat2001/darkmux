@@ -26,6 +26,9 @@ pub struct DoctorReport {
     pub fixture_count: usize,
     pub warnings: Vec<String>,
     pub passes: Vec<String>,
+    /// (#3830) Informational findings: printed, but not warnings, so they
+    /// never change `lab doctor`'s exit code.
+    pub notes: Vec<String>,
 }
 
 impl DoctorReport {
@@ -49,9 +52,10 @@ fn lab_doctor_under(sandbox: std::result::Result<BackendKind, String>) -> Result
 }
 
 /// (#3830) Every workload a `lab run` could name, as the run would load it,
-/// against the sandbox in effect: one warning per thing it will not get
-/// there (`sandbox_findings`), a warning for a workload that does not load,
-/// and one pass when nothing was found.
+/// against the sandbox in effect: one note per thing it will not get there
+/// (`sandbox_findings`; the expected state under a host sandbox until
+/// declared runtimes land, #3831, so never a warning), a warning for a
+/// workload that does not load, and one pass when nothing was found.
 fn check_workloads(report: &mut DoctorReport, sandbox: &std::result::Result<BackendKind, String>) {
     let ids = crate::lab::run::lab_workloads();
     let kind = match sandbox {
@@ -63,16 +67,16 @@ fn check_workloads(report: &mut DoctorReport, sandbox: &std::result::Result<Back
     };
     // Matches `lab_run`'s workload user-tier resolution.
     let user_root = paths::resolve(ResolveScope::ForceUser).root;
-    let before = report.warnings.len();
+    let before = report.warnings.len() + report.notes.len();
     for id in &ids {
         match crate::workloads::load::load(id, Some(&user_root)) {
             Ok(loaded) => report
-                .warnings
+                .notes
                 .extend(sandbox_findings(&loaded.manifest.workload, kind).into_iter().map(|f| format!("workload `{id}`: {f}"))),
             Err(e) => report.warnings.push(format!("workload `{id}`: not checked against the sandbox, it does not load: {e:#}")),
         }
     }
-    if report.warnings.len() == before {
+    if report.warnings.len() + report.notes.len() == before {
         report.passes.push(format!(
             "{} workloads checked against the {} sandbox (`runtime.sandbox`)",
             ids.len(),
@@ -345,27 +349,64 @@ mod tests {
         std::fs::write(dir.join(format!("{id}.json")), serde_json::json!({"workload": workload}).to_string()).unwrap();
     }
 
-    /// (#3830) A workload pinning an image the sandbox in effect will not
-    /// use (a host sandbox: Seatbelt, Landlock) warns, in the words a run
-    /// says it with (`image_not_used_note`), naming the workload; under
-    /// Docker it does not. A workload pinning nothing never warns.
+    /// A clean registered fixture under the isolated root, so the registry
+    /// part of the report warns about nothing.
+    fn register_clean_fixture(state: &darkmux_types::test_isolation::IsolatedState) {
+        let dir = state.join("fx");
+        write_fixture(&dir, "demo");
+        let mut reg = LabRegistry::default();
+        reg.register(&dir, None, false).unwrap();
+        reg.save(&default_registry_path(&paths::resolve(ResolveScope::ForceUser))).unwrap();
+    }
+
+    const PASS_LINE: &str = "workloads checked against the";
+
+    /// (#3830, review: Seatbelt is the default and must not look broken) A
+    /// workload pinning an image a host sandbox (Seatbelt, Landlock) will not
+    /// use is NOTED, in the words a run says it with (`image_not_used_note`),
+    /// naming the workload: until declared runtimes land (#3831) it is the
+    /// expected state, so it is no warning and leaves the exit code alone.
+    /// The workloads' pass line is absent while there is a note. Under Docker
+    /// nothing is noted and the pass line is there. A workload pinning
+    /// nothing is never noted.
     #[test]
     #[serial_test::serial]
-    fn a_workload_pinning_an_image_the_sandbox_will_not_use_warns() {
+    fn a_pinned_image_a_host_sandbox_will_not_use_is_noted_not_warned() {
         let state = darkmux_types::test_isolation::IsolatedState::new();
+        register_clean_fixture(&state);
         plant_user_workload(&state, "pins-node", Some("node:22"));
         plant_user_workload(&state, "pins-nothing", None);
         let note = darkmux_crew::contained_command::image_not_used_note("node:22");
         for host in [BackendKind::Seatbelt, BackendKind::Landlock] {
             let report = lab_doctor_under(Ok(host)).unwrap();
-            let hits: Vec<&String> = report.warnings.iter().filter(|w| w.contains(&note)).collect();
-            assert_eq!(hits.len(), 1, "{host:?}: {:?}", report.warnings);
+            let hits: Vec<&String> = report.notes.iter().filter(|n| n.contains(&note)).collect();
+            assert_eq!(hits.len(), 1, "{host:?}: {:?}", report.notes);
             assert!(hits[0].contains("`pins-node`"), "{}", hits[0]);
-            assert!(!report.warnings.iter().any(|w| w.contains("pins-nothing")), "{:?}", report.warnings);
+            assert!(!report.notes.iter().any(|n| n.contains("pins-nothing")), "{:?}", report.notes);
+            assert!(report.warnings.is_empty(), "{host:?}: a note is not a warning: {:?}", report.warnings);
+            assert!(!report.has_warnings(), "{host:?}: so `lab doctor` exits 0");
+            assert!(!report.passes.iter().any(|p| p.contains(PASS_LINE)), "{host:?}: no pass line beside a finding: {:?}", report.passes);
         }
         let docker = lab_doctor_under(Ok(BackendKind::Docker)).unwrap();
-        assert!(!docker.warnings.iter().any(|w| w.contains("pins-node")), "Docker runs the image: {:?}", docker.warnings);
+        assert!(docker.notes.is_empty() && docker.warnings.is_empty(), "Docker runs the image: {docker:?}");
         assert!(docker.passes.iter().any(|p| p.contains("workloads checked against the docker sandbox")), "{:?}", docker.passes);
+    }
+
+    /// (#3830) A workload that does not load cannot be checked: a warning
+    /// naming it, and no workloads' pass line.
+    #[test]
+    #[serial_test::serial]
+    fn a_workload_that_does_not_load_warns_and_no_workload_passes() {
+        let state = darkmux_types::test_isolation::IsolatedState::new();
+        register_clean_fixture(&state);
+        std::fs::create_dir_all(state.join("workloads")).unwrap();
+        std::fs::write(state.join("workloads/broken.json"), "not json").unwrap();
+        let report = lab_doctor_under(Ok(BackendKind::Docker)).unwrap();
+        let hits: Vec<&String> = report.warnings.iter().filter(|w| w.contains("`broken`")).collect();
+        assert_eq!(hits.len(), 1, "{:?}", report.warnings);
+        assert!(hits[0].contains("does not load"), "{}", hits[0]);
+        assert!(report.has_warnings());
+        assert!(!report.passes.iter().any(|p| p.contains(PASS_LINE)), "{:?}", report.passes);
     }
 
     /// (#3830) With `runtime.sandbox` refused, no workload can be checked

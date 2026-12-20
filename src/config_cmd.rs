@@ -1208,7 +1208,7 @@ mod tests {
     fn lmstudio_url_without_a_scheme_is_refused_naming_the_form() {
         let f = tmp();
         set_at(f.path(), "lmstudio_url", "http://localhost:4321").unwrap();
-        for bad in ["localhost:1234", "192.168.1.5:1234/v1", "://h:1"] {
+        for bad in ["localhost:1234", "192.168.1.5:1234/v1", "://h:1", "http://", "https://", "http://:1234"] {
             let err = set_at(f.path(), "lmstudio_url", bad).unwrap_err().to_string();
             assert!(err.contains("lmstudio_url") && err.contains("`http://localhost:1234`"), "{err}");
             assert!(std::fs::read_to_string(f.path()).unwrap().contains("http://localhost:4321"), "{bad} was written");

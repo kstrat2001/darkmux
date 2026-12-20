@@ -2650,7 +2650,15 @@ fn lmstudio_url_row(value: &str, source: darkmux_types::config_access::Source) -
         Source::Config => "`lmstudio_url` in config.json".to_string(),
         Source::BuiltIn => "the built-in default".to_string(),
     };
-    Check { name, status: Status::Pass, message: format!("`{value}` (from {from}): where darkmux reaches LM Studio"), hint: None }
+    Check { name, status: Status::Pass, message: format!("`{}` (from {from}): where darkmux reaches LM Studio", without_userinfo(value)), hint: None }
+}
+
+/// (#3827 review F2) `url` as `scheme://host[:port]`: its userinfo (a
+/// credential) and its path dropped (`endpoint::url_host`), so the row never
+/// prints a secret. A value with no host names nothing.
+fn without_userinfo(url: &str) -> String {
+    let scheme = url.split_once("://").map_or("", |(s, _)| s);
+    darkmux_types::endpoint::url_host(url).map_or_else(String::new, |host| format!("{scheme}://{host}"))
 }
 
 /// (#5) Warn when a shell-exported `OPENAI_BASE_URL` would defeat darkmux's model loading
@@ -18277,6 +18285,26 @@ mod lmstudio_url_row_tests {
         assert_eq!(good.status, Status::Pass, "{good:?}");
         assert!(good.message.contains("the built-in default"), "{}", good.message);
         assert_eq!(lmstudio_url_row("http://h:1", Source::Config).status, Status::Pass);
+    }
+
+    /// (#3827 review F2) A credential in `lmstudio_url`'s userinfo never
+    /// reaches the row, in any branch: the pass row names the address
+    /// without it, a failing one never quotes the value.
+    #[test]
+    fn a_credential_in_lmstudio_url_never_appears_in_the_row() {
+        for (value, source, status) in [
+            ("http://user:s3cret@10.0.0.2:1234", Source::Config, Status::Pass),
+            ("http://user:s3cret@10.0.0.2:1234/v1", Source::Env, Status::Pass),
+            ("https://s3cret@lms.example.com", Source::BuiltIn, Status::Pass),
+            ("user:s3cret@10.0.0.2:1234", Source::Config, Status::Fail),
+            ("http://user:s3cret@:1234", Source::Env, Status::Fail),
+        ] {
+            let row = lmstudio_url_row(value, source);
+            assert_eq!(row.status, status, "{value}: {row:?}");
+            assert!(!format!("{row:?}").contains("s3cret"), "{value}: {row:?}");
+        }
+        let pass = lmstudio_url_row("http://user:s3cret@10.0.0.2:1234", Source::Config);
+        assert!(pass.message.contains("`http://10.0.0.2:1234`"), "the address is still named: {}", pass.message);
     }
 }
 

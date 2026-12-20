@@ -86,8 +86,8 @@ impl WorkloadProvider for PromptProvider {
         // container's runtime never does), and only what it sent is recorded.
         let effort = effort_of(&dispatched.stdout).filter(|_| one_call);
         let isolation = prompt_isolation(loaded.manifest.workload.image.as_deref(), one_call, sandbox.map(|s| s.kind));
-        if !one_call {
-            crate::providers::coding_task::announce_image_not_used(&isolation);
+        if let Some(note) = image_note(&isolation, one_call) {
+            eprintln!("{note}");
         }
         let result = finish_run(
             &FinishInputs {
@@ -333,6 +333,17 @@ fn prompt_isolation(
         return crate::lab::manifest::RunIsolation { image_not_used: declared.map(str::to_string), ..Default::default() };
     }
     crate::providers::coding_task::dispatch_isolation(declared, sandbox)
+}
+
+/// (#3825) What a prompt run says on stderr about its pinned image: the
+/// note a run in a sandbox that does not use it says
+/// (`contained_command::image_not_used_note`), and nothing for a one-call
+/// dispatch, which runs in no sandbox, so the note's words would be false.
+fn image_note(isolation: &crate::lab::manifest::RunIsolation, one_call: bool) -> Option<String> {
+    if one_call {
+        return None;
+    }
+    isolation.image_not_used.as_deref().map(darkmux_crew::contained_command::image_not_used_note)
 }
 
 /// The window and the counted prompt of the route this dispatch will take.
@@ -1598,6 +1609,21 @@ mod tests {
         finish_run(&inputs, &d).unwrap();
         let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(written["isolation"], serde_json::json!({"sandbox": "seatbelt", "image_not_used": "node:22"}));
+    }
+
+    /// (#3825) Only a dispatch that ran in a sandbox says its pinned image
+    /// was not used; a one-call dispatch, recorded with no sandbox, says
+    /// nothing, and an image that was used is never named.
+    #[test]
+    fn only_a_sandboxed_prompt_dispatch_announces_an_unused_image() {
+        use darkmux_sandbox::BackendKind;
+        let note = darkmux_crew::contained_command::image_not_used_note("node:22");
+        let seatbelt = prompt_isolation(Some("node:22"), false, Ok(BackendKind::Seatbelt));
+        assert_eq!(image_note(&seatbelt, false), Some(note));
+        let one_call = prompt_isolation(Some("node:22"), true, Ok(BackendKind::Seatbelt));
+        assert_eq!(image_note(&one_call, true), None, "one call: no sandbox to speak of");
+        let docker = prompt_isolation(Some("node:22"), false, Ok(BackendKind::Docker));
+        assert_eq!(image_note(&docker, false), None, "Docker used the image");
     }
 
     #[test]
