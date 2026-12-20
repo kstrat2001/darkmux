@@ -490,10 +490,7 @@ impl LmStudioClient {
         }
         let mut body = serde_json::to_value(req)?;
         if let Some(obj) = body.as_object_mut() {
-            late_system_notes_as_user(obj);
-            if self.renames_cap() {
-                chat_completions_shape(obj);
-            }
+            chat_completions_wire(obj, self.renames_cap());
         }
         Ok(body)
     }
@@ -655,11 +652,96 @@ pub(crate) fn build_streaming_request_body(req: &ChatRequest, remote: bool) -> R
         "stream_options".to_string(),
         serde_json::json!({"include_usage": true}),
     );
-    late_system_notes_as_user(body_obj);
-    if remote {
-        chat_completions_shape(body_obj);
-    }
+    chat_completions_wire(body_obj, remote);
     Ok(body)
+}
+
+/// The one wire-shaping step every chat-completions body goes through, the
+/// streaming one and the other alike. It changes only what goes on the wire;
+/// the conversation the loop holds is not rewritten. The model-facing text of
+/// every message is kept (contract 6), with the two exceptions the `messages`
+/// dialect documents too: the leading system texts are joined into one
+/// message, and a malformed tool call's arguments are wrapped.
+///
+/// - The leading run of system messages is one system message
+///   ([`one_leading_system_message`]).
+/// - A later system message is a user message ([`late_system_notes_as_user`]).
+/// - Tool-call arguments are a JSON object ([`tool_call_arguments_as_objects`]).
+/// - `tool_choice` is not sent without tools (#3829): vLLM and OpenAI are
+///   documented to refuse it (not probed here; LM Studio tolerates it), and a
+///   zero-tool dispatch (an empty `--allowed-tools`) is reachable.
+/// - `remote` applies the `chat-completions` dialect's shape
+///   ([`chat_completions_shape`]).
+fn chat_completions_wire(body: &mut serde_json::Map<String, serde_json::Value>, remote: bool) {
+    if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
+        one_leading_system_message(messages);
+        late_system_notes_as_user(messages);
+        tool_call_arguments_as_objects(messages);
+    }
+    if !sends_tools(body) {
+        body.remove("tool_choice");
+    }
+    if remote {
+        chat_completions_shape(body);
+    }
+}
+
+/// True when the body carries at least one tool definition.
+fn sends_tools(body: &serde_json::Map<String, serde_json::Value>) -> bool {
+    body.get("tools").and_then(|t| t.as_array()).is_some_and(|t| !t.is_empty())
+}
+
+fn is_system_message(m: &serde_json::Value) -> bool {
+    m.get("role").and_then(|r| r.as_str()) == Some("system")
+}
+
+/// (#3828) The leading run of system messages goes out as ONE system message,
+/// its texts joined by a blank line as the `messages` dialect joins them into
+/// its top-level `system` (`messages_dialect::conversation`). Qwen3.5-family
+/// templates (Qwen3.6, Qwen3.8) raise on a system message at any index but 0,
+/// a second leading one included. A single leading message is left as it is.
+fn one_leading_system_message(messages: &mut Vec<serde_json::Value>) {
+    let leading = messages.iter().take_while(|m| is_system_message(m)).count();
+    if leading < 2 {
+        return;
+    }
+    let joined = messages[..leading]
+        .iter()
+        .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    messages[0]["content"] = serde_json::Value::String(joined);
+    messages.drain(1..leading);
+}
+
+/// (#3826) A tool call whose `arguments` is not a JSON object goes out as the
+/// `messages` dialect's `tool_input` makes it: empty is `{}`, anything else
+/// that is not an object is `{"arguments": <the text>}`, still a JSON-encoded
+/// string as the OpenAI shape has it. Servers that parse `arguments` before
+/// applying the chat template refuse the whole request otherwise (Qwen3.8's
+/// template raises "Can only get item pairs from a mapping", Qwen4's
+/// "Unexpected argument types. Expected dict"; LM Studio answered HTTP 500 on
+/// `arguments: ""`, #1959). The loop has already answered such a call with an
+/// error result. An object is sent byte for byte.
+fn tool_call_arguments_as_objects(messages: &mut [serde_json::Value]) {
+    let calls = messages
+        .iter_mut()
+        .filter_map(|m| m.get_mut("tool_calls").and_then(|c| c.as_array_mut()))
+        .flatten();
+    for arguments in calls.filter_map(|c| c.pointer_mut("/function/arguments")) {
+        if let Some(object) = arguments.as_str().and_then(arguments_as_object) {
+            *arguments = serde_json::Value::String(object);
+        }
+    }
+}
+
+/// The object text for `arguments` that are not a JSON object; `None` when
+/// they already are one.
+fn arguments_as_object(arguments: &str) -> Option<String> {
+    match serde_json::from_str::<serde_json::Value>(arguments) {
+        Ok(serde_json::Value::Object(_)) => None,
+        _ => Some(crate::messages_dialect::tool_input(arguments).to_string()),
+    }
 }
 
 /// A `system` message after the conversation began (the runtime's
@@ -667,17 +749,13 @@ pub(crate) fn build_streaming_request_body(req: &ChatRequest, remote: bool) -> R
 /// `user` message with the same text, in place. Qwen3.5-family chat templates
 /// (Qwen3.6, Qwen3.8) raise "System message must be at the beginning", so a
 /// server that applies the template as written refuses the whole request
-/// (Genie 0.4.0, 2026-12-20). The leading system messages stay `system`, and
+/// (Genie 0.4.0, 2026-12-20). The leading system message stays `system`, and
 /// the conversation the loop holds keeps the note as a system message; only
 /// the wire changes, as the `messages` dialect already does
 /// (`messages_dialect::conversation`).
-fn late_system_notes_as_user(body: &mut serde_json::Map<String, serde_json::Value>) {
-    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
-        return;
-    };
-    let is_system = |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("system");
-    let leading = messages.iter().take_while(|m| is_system(m)).count();
-    for m in messages.iter_mut().skip(leading).filter(|m| is_system(m)) {
+fn late_system_notes_as_user(messages: &mut [serde_json::Value]) {
+    let leading = messages.iter().take_while(|m| is_system_message(m)).count();
+    for m in messages.iter_mut().skip(leading).filter(|m| is_system_message(m)) {
         m["role"] = serde_json::Value::String("user".into());
     }
 }
@@ -1594,47 +1672,155 @@ mod tests {
             .collect()
     }
 
+    /// Every chat-completions body `req` can go out as: streaming and not,
+    /// local and remote.
+    fn every_chat_completions_body(req: &ChatRequest) -> Vec<(&'static str, serde_json::Value)> {
+        let remote = LmStudioClient::with_base_url("http://h:1234/v1").with_dialect(Dialect::ChatCompletions);
+        vec![
+            ("streaming", build_streaming_request_body(req, false).expect("streaming body")),
+            ("remote streaming", build_streaming_request_body(req, true).expect("remote streaming body")),
+            ("chat", LmStudioClient::with_base_url("http://h:1234/v1").request_body(req).expect("body")),
+            ("remote chat", remote.request_body(req).expect("remote body")),
+        ]
+    }
+
     /// A `system` message after the conversation began goes on the wire as a
     /// `user` message with the same text, on every chat-completions body.
     /// Qwen3.5-family chat templates (Qwen3.6, Qwen3.8) raise "System message
     /// must be at the beginning", and a server that applies the template as
     /// written (Genie 0.4.0) refuses the request: on 2026-12-20 a
     /// pepper-grinder run on Qwen3.8-27B ended in a 400 after 40 minutes, the
-    /// turn after a cycle note. The leading system messages stay `system`; the
-    /// `messages` dialect already sends a late note as user text.
+    /// turn after a cycle note. The `messages` dialect already sends a late
+    /// note as user text.
+    ///
+    /// (#3828) The leading run of system messages goes out as ONE system
+    /// message, its texts joined by a blank line as the `messages` dialect
+    /// joins them into its top-level `system`: those templates raise on a
+    /// system message at any index but 0, a second leading one included.
     #[test]
     fn a_late_system_note_goes_out_as_a_user_message_on_chat_completions() {
         let req = conversation_with_a_late_system_note();
         let note = "[darkmux-runtime] You called `edit` with the same arguments 3 times.";
-        let expected_roles = ["system", "system", "user", "assistant", "tool", "user"];
-        let streaming = build_streaming_request_body(&req, false).expect("streaming body");
-        let remote_streaming = build_streaming_request_body(&req, true).expect("remote streaming body");
-        let plain = LmStudioClient::with_base_url("http://h:1234/v1").request_body(&req).expect("body");
-        let remote = LmStudioClient::with_base_url("http://h:1234/v1")
-            .with_dialect(Dialect::ChatCompletions)
-            .request_body(&req)
-            .expect("remote body");
-        for (name, body) in [("streaming", &streaming), ("remote streaming", &remote_streaming), ("chat", &plain), ("remote chat", &remote)] {
-            let got = roles_and_texts(body);
+        let expected_roles = ["system", "user", "assistant", "tool", "user"];
+        for (name, body) in every_chat_completions_body(&req) {
+            let got = roles_and_texts(&body);
             let roles: Vec<&str> = got.iter().map(|(r, _)| r.as_str()).collect();
             assert_eq!(roles, expected_roles, "{name}: roles on the wire");
-            assert_eq!(got[5].1.as_deref(), Some(note), "{name}: the note's text is unchanged");
-            assert_eq!(got[0].1.as_deref(), Some("You are a coding agent."), "{name}: the system prompt is unchanged");
+            assert_eq!(got[4].1.as_deref(), Some(note), "{name}: the note's text is unchanged");
+            assert_eq!(
+                got[0].1.as_deref(),
+                Some("You are a coding agent.\n\nProject notes."),
+                "{name}: the leading system texts, joined as the messages dialect joins them"
+            );
         }
         // The request the loop holds is not rewritten: the note is still a
         // system message in the conversation (the trajectory, checkpoints and
-        // compaction read it as one).
+        // compaction read it as one), and both leading messages are kept.
         assert_eq!(req.messages[5].role, "system");
+        assert_eq!((req.messages[0].role.as_str(), req.messages[1].role.as_str()), ("system", "system"));
     }
 
-    /// A conversation of system messages only keeps every one as `system`.
+    /// (#3828) A conversation of system messages only goes out as one system
+    /// message carrying every text.
     #[test]
-    fn a_conversation_of_only_system_messages_is_sent_unchanged() {
+    fn a_conversation_of_only_system_messages_goes_out_as_one_system_message() {
         let mut req = conversation_with_a_late_system_note();
         req.messages.truncate(2);
         let body = build_streaming_request_body(&req, false).expect("body");
-        let roles: Vec<String> = roles_and_texts(&body).into_iter().map(|(r, _)| r).collect();
-        assert_eq!(roles, ["system", "system"]);
+        assert_eq!(
+            roles_and_texts(&body),
+            [("system".to_string(), Some("You are a coding agent.\n\nProject notes.".to_string()))]
+        );
+    }
+
+    /// (#3828) A conversation with one leading system message, or none, is
+    /// sent exactly as it was.
+    #[test]
+    fn fewer_than_two_leading_system_messages_are_sent_unchanged() {
+        let mut one = conversation_with_a_late_system_note();
+        one.messages.remove(1);
+        one.messages.truncate(4);
+        let mut none = one.clone();
+        none.messages.remove(0);
+        for req in [one, none] {
+            for (name, body) in every_chat_completions_body(&req) {
+                assert_eq!(body["messages"], serde_json::to_value(&req.messages).unwrap(), "{name}");
+            }
+        }
+    }
+
+    /// (#3826) A tool call whose `arguments` is not a JSON object goes out
+    /// normalized as the `messages` dialect's `tool_input` normalizes it:
+    /// empty is `{}`, anything else that is not an object is
+    /// `{"arguments": <the text>}`, still a JSON-encoded string per the
+    /// OpenAI shape. Servers that parse `arguments` before applying the chat
+    /// template refuse the whole request otherwise (Qwen3.8's template:
+    /// "Can only get item pairs from a mapping"; LM Studio: HTTP 500 on
+    /// `arguments: ""`, #1959). An object is sent byte for byte, and the
+    /// conversation the loop holds keeps every original text.
+    #[test]
+    fn a_tool_call_whose_arguments_are_not_an_object_goes_out_as_an_object() {
+        let call = |id: &str, arguments: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall { name: "bash".into(), arguments: arguments.into() },
+            extra_content: None,
+        };
+        let mut turn = Message::assistant_prefill("");
+        turn.content = None;
+        turn.tool_calls = Some(vec![
+            call("c_empty", ""),
+            call("c_blank", "  "),
+            call("c_invalid", "{\"command\": \"ls\""),
+            call("c_string", "\"ls\""),
+            call("c_array", "[1]"),
+            call("c_object", "{\"command\":  \"ls\"}"),
+        ]);
+        let mut req = conversation_with_a_late_system_note();
+        req.messages.insert(3, turn);
+        let expected = [
+            "{}",
+            "{}",
+            "{\"arguments\":\"{\\\"command\\\": \\\"ls\\\"\"}",
+            "{\"arguments\":\"\\\"ls\\\"\"}",
+            "{\"arguments\":\"[1]\"}",
+            "{\"command\":  \"ls\"}",
+        ];
+        for (name, body) in every_chat_completions_body(&req) {
+            let turns: Vec<&serde_json::Value> =
+                body["messages"].as_array().expect("messages").iter().filter(|m| m["tool_calls"].is_array()).collect();
+            let arguments = |turn: &serde_json::Value| -> Vec<String> {
+                turn["tool_calls"].as_array().into_iter().flatten().map(|c| c["function"]["arguments"].as_str().expect("a JSON string").to_string()).collect()
+            };
+            assert_eq!(arguments(turns[0]), expected, "{name}");
+            // The later, well-formed call is sent as written.
+            assert_eq!(arguments(turns[1]), ["{\"command\":\"ls\"}"], "{name}");
+        }
+        let held: Vec<&str> =
+            req.messages[3].tool_calls.iter().flatten().map(|c| c.function.arguments.as_str()).collect();
+        assert_eq!(held, ["", "  ", "{\"command\": \"ls\"", "\"ls\"", "[1]", "{\"command\":  \"ls\"}"]);
+    }
+
+    /// (#3829) `tool_choice` is not sent when no tools are: vLLM and OpenAI
+    /// are documented to refuse a `tool_choice` without `tools` (not probed
+    /// here), and a zero-tool dispatch (an empty `--allowed-tools`) is
+    /// reachable. With tools, it is sent.
+    #[test]
+    fn tool_choice_is_sent_only_with_tools() {
+        let mut req = sample_request();
+        req.tool_choice = Some("auto".into());
+        for (name, body) in every_chat_completions_body(&req) {
+            assert!(body.get("tools").is_none(), "{name}: {body}");
+            assert!(body.get("tool_choice").is_none(), "{name}: {body}");
+        }
+        req.tools = vec![ToolDef {
+            kind: "function".into(),
+            function: FunctionDef { name: "bash".into(), description: "Run a command.".into(), parameters: serde_json::json!({"type": "object"}) },
+        }];
+        for (name, body) in every_chat_completions_body(&req) {
+            assert_eq!(body["tool_choice"], "auto", "{name}: {body}");
+            assert_eq!(body["tools"].as_array().map(Vec::len), Some(1), "{name}");
+        }
     }
 
     /// (#1187) `remote = true` renames `max_tokens` to `max_completion_tokens`

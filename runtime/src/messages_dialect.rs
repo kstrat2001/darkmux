@@ -175,7 +175,9 @@ fn text_block(text: &str) -> Value {
 /// that are not a JSON object (a model's malformed call, already answered by
 /// the loop with an error result) are carried as `{"arguments": <the text>}`
 /// so the history still replays.
-fn tool_input(arguments: &str) -> Value {
+/// The chat-completions wire normalizes the same way
+/// (`lmstudio::tool_call_arguments_as_objects`, #3826).
+pub(crate) fn tool_input(arguments: &str) -> Value {
     if arguments.trim().is_empty() {
         return json!({});
     }
