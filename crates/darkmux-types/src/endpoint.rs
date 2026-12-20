@@ -1092,7 +1092,6 @@ impl ModelEndpoint {
             return Err("`api_version` applies to an unmanaged endpoint's URL; a managed endpoint never sends it".to_string());
         }
         self.fields_the_dialect_sends(dialect)?;
-        self.resolved_assistant_prefill().map_err(|e| e.0)?;
         if let Some(auth) = &self.auth {
             // (#1312) A credential SOURCE must be declared: the Keychain item
             // (`keychain`) or the env-var name (`key_env`). One is enough.
@@ -1106,7 +1105,15 @@ impl ModelEndpoint {
                     .to_string());
             }
         }
-        self.hardware_applies().and_then(|()| self.validate_limits())
+        self.declarations_apply()
+    }
+
+    /// The endpoint's own declarations as written: `assistant_prefill`
+    /// (#3833), `hardware` (#3397) and `limits`.
+    fn declarations_apply(&self) -> Result<(), String> {
+        self.resolved_assistant_prefill().map_err(|e| e.0)?;
+        self.hardware_applies()?;
+        self.validate_limits()
     }
 
     /// (#3397) `hardware` is declared only where darkmux cannot tell on its
