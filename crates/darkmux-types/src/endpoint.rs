@@ -946,6 +946,24 @@ impl ModelEndpoint {
         Ok(declared)
     }
 
+    /// (#3833, contract 9) The first per-endpoint enum this endpoint
+    /// declares with a value this darkmux does not know, among those read
+    /// only where they are used (`hardware`, `assistant_prefill`), as
+    /// `(key, why)`. A registry entry's are refused at preflight by
+    /// `config_enum::bad_endpoint_*`; this is the same rule for an endpoint
+    /// written inline, where no registry pass sees it (a mission step's
+    /// `config.endpoint`).
+    pub fn unregistered_declaration(&self) -> Option<(&'static str, String)> {
+        fn unknown<T: crate::config_enum::ConfigEnum>(v: &Option<Lenient<T>>) -> Option<String> {
+            let Some(Lenient::Unrecognized(raw)) = v else { return None };
+            let raw = raw.as_str().map(str::to_string).unwrap_or_else(|| raw.to_string());
+            Some(format!("is `{raw}`, which this darkmux does not know (it knows {})", quoted_tokens::<T>()))
+        }
+        unknown(&self.hardware)
+            .map(|why| ("hardware", why))
+            .or_else(|| unknown(&self.assistant_prefill).map(|why| ("assistant_prefill", why)))
+    }
+
     /// (#3173) An unmanaged endpoint that declares no dialect, on a host
     /// whose provider defaults one (Anthropic's: the OpenAI-compatible layer
     /// there neither caches nor reports caching, so every agent-loop turn
