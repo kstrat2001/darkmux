@@ -1594,6 +1594,7 @@ mod tests {
         use crate::lab::manifest::RunIsolation;
         use darkmux_sandbox::BackendKind;
         let iso = |sandbox: Option<&str>, image_not_used: Option<&str>| RunIsolation {
+            extras: Default::default(),
             runtimes: Default::default(),
             sandbox: sandbox.map(str::to_string),
             tests: None,

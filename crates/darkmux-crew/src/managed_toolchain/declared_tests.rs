@@ -435,8 +435,9 @@ fn a_runtimes_cleanup_never_removes_another_runtimes_install() {
 }
 
 /// (#3831) `darkmux doctor`'s status of a runtime with no default: the
-/// builds pinned here, each with its install once there is one; none on a
-/// machine with no pinned build.
+/// builds pinned here, each with its install once there is one; an empty
+/// list on a machine with no pinned build (never `Unsupported`, which
+/// doctor warns about: a sandbox that declares nothing never asks for it).
 #[test]
 fn a_runtime_with_no_default_is_supplied_when_declared() {
     let (_d, root) = a_dir();
@@ -453,6 +454,11 @@ fn a_runtime_with_no_default_is_supplied_when_declared() {
     );
     assert_eq!(
         status_in(&PYTHON, Some("darwin-x64"), &toolchains, &python),
-        Status::Unsupported
+        Status::WhenDeclared(Vec::new()),
+        "no pin for this CPU is not a standing warning: only a workload that declares it is refused"
+    );
+    assert_eq!(
+        status_in(&PYTHON, None, &toolchains, &python),
+        Status::WhenDeclared(Vec::new())
     );
 }

@@ -1360,6 +1360,8 @@ fn grade_kept(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) ->
     if let Some(note) = moved {
         eprintln!("{note}");
     }
+    let now = crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, crate::lab::runtimes::supplied_here(&placement));
+    refuse_runtime_drift(manifest.isolation.as_ref(), &now)?;
     let (prompt, runner) = prompt_and_runner(&loaded, &placement)?;
     try_grade_run(run_dir, spec, &prompt, &fixture_dir, &result, &kept_dispatch(manifest), &runner).or_else(fault_graded)
 }
@@ -1416,6 +1418,26 @@ pub(crate) fn regrade_placement(
         _ => None,
     };
     (placement, note)
+}
+
+/// (#3831 review) Refuse a regrade whose suite would run another build of a
+/// runtime than the run's did: each runtime the run recorded
+/// (`isolation.runtimes`) that darkmux would now supply at another version
+/// (a re-pinned release), both named. A runtime the regrade does not get
+/// from darkmux (Docker: the image's) is the placement note's to say.
+fn refuse_runtime_drift(ran: Option<&crate::lab::manifest::RunIsolation>, now: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    let ran = ran.map(|i| &i.runtimes).into_iter().flatten();
+    let moved: Vec<String> = ran
+        .filter_map(|(name, version)| now.get(name).filter(|v| *v != version).map(|v| format!("{name} {version} (the run's) and {v} (this regrade's)")))
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "this regrade would run the suite on another build than the run did: {}. A grade on another build is not \
+         this run's grade; regrade with the darkmux that pins the run's build",
+        moved.join("; ")
+    )
 }
 
 /// The workload's `verify.grade`, which a regrade needs.

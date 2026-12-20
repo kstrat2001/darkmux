@@ -1389,6 +1389,7 @@ pub(crate) fn run_isolation(
     };
     let image_used = !on_host && kind == Some(BackendKind::Docker);
     crate::lab::manifest::RunIsolation {
+        extras: Default::default(),
         sandbox: kind.map(|k| darkmux_sandbox::setting_value(k).to_string()),
         tests,
         image_not_used: declared.filter(|_| !image_used).map(str::to_string),
@@ -1406,6 +1407,7 @@ pub(crate) fn dispatch_isolation(
 ) -> crate::lab::manifest::RunIsolation {
     let kind = sandbox.ok();
     crate::lab::manifest::RunIsolation {
+        extras: Default::default(),
         sandbox: kind.map(|k| darkmux_sandbox::setting_value(k).to_string()),
         tests: None,
         image_not_used: declared.filter(|_| kind != Some(darkmux_sandbox::BackendKind::Docker)).map(str::to_string),
@@ -1841,6 +1843,33 @@ mod tests {
             let expected = want.then(|| serde_json::json!({"node": "24.22.3"}));
             assert_eq!(recorded, expected, "case {i} on {platform}: {manifest}");
         }
+    }
+
+    /// (#3831) Under `runtime.tests_on_host` a coding-task run's verify
+    /// command runs on the host, and for a workload declaring
+    /// `{"node": "24"}` it runs darkmux's Node 24 (the test build's fixture),
+    /// first on its PATH, never the host's own `node`, whatever the tree's
+    /// `.nvmrc` says.
+    #[test]
+    #[serial_test::serial]
+    fn a_tests_on_host_verify_run_gets_the_node_its_workload_declares() {
+        darkmux_types::run_in_own_process!();
+        let Some(platform) = darkmux_platform::current().node_release_platform() else { return };
+        let tmp = TempDir::new().unwrap();
+        let sandbox = tmp.path().join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::write(sandbox.join(".nvmrc"), "22\n").unwrap();
+        let mut spec = verify_spec("node; command -v node");
+        spec.runtimes = [("node".to_string(), "24".to_string())].into();
+        let loaded = make_loaded(spec, tmp.path().to_path_buf());
+        let on_host = RunPlacement { tests_on_host: true, ..placed(darkmux_sandbox::BackendKind::Seatbelt) };
+        let plan = verify_plan(&loaded, &sandbox, |l| TestRunner::for_workload(l, &on_host)).unwrap();
+        assert_eq!(plan.as_ref().map(|p| &p.runner.placement), Some(&Placement::Host));
+        let outcome = run_verify_command(plan.as_ref(), tmp.path(), &sandbox).unwrap().unwrap();
+        let out = fs::read_to_string(tmp.path().join("verify-output.txt")).unwrap();
+        let node = darkmux_types::config_access::toolchains_dir().join(format!("node-24.22.3-{platform}/bin/node"));
+        assert!(outcome.passed, "{out}");
+        assert!(out.contains("v24.22.3") && out.contains(node.to_str().unwrap()), "{out}");
     }
 
     /// (#3831, the central claim through the lab path) A coding-task run's
@@ -3253,6 +3282,7 @@ mod tests {
     fn manifest_recording(sandbox: &str, tests: &str) -> crate::lab::manifest::RunManifest {
         crate::lab::manifest::RunManifest {
             isolation: Some(crate::lab::manifest::RunIsolation {
+                extras: Default::default(),
                 runtimes: Default::default(),
                 sandbox: Some(sandbox.into()),
                 tests: Some(tests.into()),

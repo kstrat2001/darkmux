@@ -266,8 +266,15 @@ fn runtime_row(
 
 /// (#3831) A runtime with no default (Python): supplied only to a lab run
 /// whose workload declares it, each pinned build named installed or
-/// fetched on first use.
+/// fetched on first use; with none pinned here, who is refused. A pass
+/// either way: nothing but such a workload asks for it.
 fn when_declared_message(display: &str, builds: &[(darkmux_crew::managed_toolchain::Pin, Option<darkmux_crew::managed_toolchain::Installed>)]) -> String {
+    if builds.is_empty() {
+        return format!(
+            "supplied only to a lab run whose workload declares it (`workload.runtimes`), and no {display} build is \
+             pinned for this machine: a lab workload that declares {display} is refused here, and nothing else needs it"
+        );
+    }
     let each: Vec<String> = builds
         .iter()
         .map(|(pin, got)| match got {
@@ -550,6 +557,13 @@ mod tests {
         let installed = Installed { pin, dir: std::path::PathBuf::from("/h/.darkmux/toolchains/python-3.13.18-darwin-arm64"), env: Vec::new() };
         let rows = managed_runtime_rows(&seatbelt, || vec![(&PYTHON, Rt::WhenDeclared(vec![(pin, Some(installed))]))], None);
         assert!(rows[0].message.contains("/h/.darkmux/toolchains/python-3.13.18-darwin-arm64") && !rows[0].message.contains("first use"), "{}", rows[0].message);
+        // A machine with no build pinned: a pass naming who is refused, never
+        // a standing warning about "a project", which cannot declare Python.
+        let rows = managed_runtime_rows(&seatbelt, || vec![(&PYTHON, Rt::WhenDeclared(Vec::new()))], None);
+        assert_eq!(rows[0].status, Status::Pass);
+        let m = &rows[0].message;
+        assert!(m.contains("no Python build is pinned for this machine") && m.contains("a lab workload that declares Python is refused here"), "{m}");
+        assert!(!m.contains("project"), "{m}");
         let names: Vec<String> = managed_runtime_rows(&Ok(BackendKind::Docker), Vec::new, None).into_iter().map(|r| r.name).collect();
         assert_eq!(names, ["managed node", "managed python"], "one row per runtime under Docker too");
     }

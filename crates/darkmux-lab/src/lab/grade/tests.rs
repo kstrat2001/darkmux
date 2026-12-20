@@ -2000,3 +2000,86 @@ fn a_registry_that_cannot_be_graded_refuses_to_grade_naming_why() {
     let outside = refused(&|s| s.criteria.as_mut().unwrap()[0].source.path = "../a.txt".into());
     assert!(outside.contains("../a.txt"), "{outside}");
 }
+
+/// (#3831) The hidden grader's suite, under Seatbelt, for a workload
+/// declaring `{"node": "24"}`, runs darkmux's Node 24 (the test build's
+/// fixture of it) though the result's `.nvmrc` names 22: the runner the
+/// run builds carries the declaration into the suite's contained command.
+#[test]
+#[serial_test::serial]
+fn the_graders_suite_under_seatbelt_runs_the_node_its_workload_declares() {
+    darkmux_types::run_in_own_process!();
+    if !darkmux_sandbox::SeatbeltBackend::available() || darkmux_platform::current().node_release_platform().is_none() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("result");
+    write(&source, ".nvmrc", "22\n");
+    let manifest: crate::workloads::types::WorkloadManifest = serde_json::from_value(serde_json::json!({
+        "workload": {"id": "w", "provider": "coding-task", "runtimes": {"node": "24"}}
+    }))
+    .unwrap();
+    let loaded = crate::workloads::types::LoadedWorkload {
+        manifest,
+        base_dir: tmp.path().to_path_buf(),
+        source: crate::workloads::types::WorkloadSource::User,
+        lab_inputs: None,
+    };
+    let placement = crate::providers::coding_task::RunPlacement { sandbox: Ok(darkmux_sandbox::BackendKind::Seatbelt), tests_on_host: false, read: None };
+    let runner = Runner::for_workload(&loaded, &placement).unwrap();
+    let suite = SuiteGrade {
+        asks: Vec::new(),
+        command: "node > seen.txt".into(),
+        report: TestReport::Junit,
+        more_than_baseline: false,
+        timeout_seconds: Some(60),
+    };
+    let root = tmp.path().join("work");
+    let state = TempDir::new().unwrap();
+    let prev = std::env::var_os(darkmux_sandbox::seatbelt::STATE_DIR_ENV);
+    unsafe { std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path()) };
+    let ran = run_suite(&runner, &suite, &source, &root, "copy");
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, v),
+            None => std::env::remove_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV),
+        }
+    }
+    let ran = ran.unwrap();
+    assert!(matches!(ran.outcome, SuiteOutcome::Exited { code: Some(0) }), "the suite command failed");
+    let seen = fs::read_to_string(root.join("copy/result/seen.txt")).unwrap();
+    assert_eq!(seen.lines().next(), Some("v24.22.3"), "{seen}");
+}
+
+/// (#3831 review) A regrade that would run the suite on another build of a
+/// runtime than the run did (its manifest's `isolation.runtimes`, against
+/// what darkmux would supply now: a re-pinned 24.x) is refused, naming both
+/// versions; the same build regrades as before.
+#[test]
+#[serial_test::serial]
+fn a_regrade_on_another_build_of_a_declared_runtime_is_refused() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let _home = Home::set(&home);
+    if darkmux_platform::current().node_release_platform().is_none() {
+        return;
+    }
+    for (ran, refused) in [("24.0.0", true), ("24.22.3", false)] {
+        let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+            m["isolation"] = serde_json::json!({"tests": "host", "runtimes": {"node": ran}});
+        });
+        let doc = home.join("workloads/w.json");
+        let mut w: serde_json::Value = serde_json::from_str(&fs::read_to_string(&doc).unwrap()).unwrap();
+        w["workload"]["runtimes"] = serde_json::json!({"node": "24"});
+        fs::write(&doc, w.to_string()).unwrap();
+        let got = regrade_at(&run_dir, None, false);
+        if refused {
+            let why = format!("{:#}", got.err().expect("refused"));
+            assert!(why.contains("node 24.0.0") && why.contains("24.22.3"), "{why}");
+        } else {
+            assert!(got.unwrap().passed(), "the same build regrades");
+        }
+        fs::remove_dir_all(tmp.path().join("runs")).unwrap();
+    }
+}

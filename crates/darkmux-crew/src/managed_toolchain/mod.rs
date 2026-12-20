@@ -131,9 +131,23 @@ impl std::fmt::Debug for Runtime {
 pub const RUNTIMES: &[&Runtime] = &[&NODE, &PYTHON];
 
 /// (#3429) The longest a sandbox on the host may wait, on first use, for
-/// every runtime in [`RUNTIMES`] to be fetched and unpacked, one after
-/// another. A fleet sender's wait allows for it.
-pub const FIRST_USE_BOUND: std::time::Duration = first_use_bound(RUNTIMES.len());
+/// every runtime it gets by default ([`Runtime::by_default`]) to be fetched
+/// and unpacked, one after another. A fleet sender's wait allows for it. A
+/// runtime with no default (Python) is fetched only for a lab workload that
+/// declares it, which no fleet job is (#3831 review).
+pub const FIRST_USE_BOUND: std::time::Duration = first_use_bound(by_default_count(RUNTIMES));
+
+/// How many of `runtimes` every sandbox gets by default.
+const fn by_default_count(runtimes: &[&Runtime]) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i < runtimes.len() {
+        if runtimes[i].by_default {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
 
 /// The first-use bound for `runtimes` runtimes, installed one after another.
 const fn first_use_bound(runtimes: usize) -> std::time::Duration {
@@ -529,7 +543,8 @@ pub enum Status {
     WillFetch(Pin),
     /// (#3831) A runtime with no default: supplied only where a lab workload
     /// declares it, from these builds pinned for this machine, each with
-    /// its install when there is one.
+    /// its install when there is one. Empty on a machine with no pinned
+    /// build: a workload that declares it is refused there.
     WhenDeclared(Vec<(Pin, Option<Installed>)>),
     /// This machine has no pinned build.
     Unsupported,
@@ -556,11 +571,13 @@ pub fn status_in(
     source: &Source,
 ) -> Status {
     let pins = platform.map(|p| source.pins_for(p)).unwrap_or_default();
-    if pins.is_empty() {
-        return Status::Unsupported;
-    }
+    // (#3831 review) Before the no-pin case: a runtime no sandbox gets by
+    // default is never missing for one, so no pin here is no warning.
     if !runtime.by_default {
         return Status::WhenDeclared(pins.iter().map(|p| (*p, verified_install(runtime, root, p))).collect());
+    }
+    if pins.is_empty() {
+        return Status::Unsupported;
     }
     let Ok(pin) = (runtime.pick)(&[], &pins) else {
         return Status::Unsupported;
