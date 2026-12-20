@@ -943,6 +943,8 @@ fn as_deliverable_text(s: &str) -> String {
 ///   absorb()   a slice arrives at the boundary — route it into a region
 ///   hand_back()  a checkpoint — replace the prefill with the whole
 ///                accumulation so the model RESUMES instead of restarting
+///   add_notes()  (#3833) runtime notes go in ahead of a live prefill,
+///                which moves it, so it stays last
 ///   fold()     a terminal finish — the answer region becomes the deliverable
 ///   abandon()  recovery — the message and the state go together
 /// ```
