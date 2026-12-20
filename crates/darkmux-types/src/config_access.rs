@@ -623,12 +623,50 @@ pub fn default_engine_with_source() -> (String, Source) {
 /// break from its prior "full chat-completions URL" meaning, so the chat
 /// narrator + the probe share one config value, each appending its own path.
 pub fn lmstudio_url() -> String {
+    lmstudio_url_with_source().0
+}
+/// `lmstudio_url` plus WHICH tier resolved it.
+pub fn lmstudio_url_with_source() -> (String, Source) {
     // Trim a trailing `/` so a caller's `/v1/...` suffix can't double up — an
     // operator base of `http://host:1234/` is a common slip.
-    pick_string("DARKMUX_LMSTUDIO_URL", config().lmstudio_url.as_deref(), Some("http://localhost:1234"))
-        .unwrap()
-        .trim_end_matches('/')
-        .to_string()
+    let (value, source) = pick_string_with_source(LMSTUDIO_URL_ENV, config().lmstudio_url.as_deref(), Some(LMSTUDIO_URL_DEFAULT));
+    (value.unwrap_or_else(|| LMSTUDIO_URL_DEFAULT.to_string()).trim_end_matches('/').to_string(), source)
+}
+
+/// The env var over `lmstudio_url`.
+pub const LMSTUDIO_URL_ENV: &str = "DARKMUX_LMSTUDIO_URL";
+
+/// The built-in `lmstudio_url`: LM Studio's own default server address.
+pub const LMSTUDIO_URL_DEFAULT: &str = "http://localhost:1234";
+
+/// (#3827) `lmstudio_url` as an operator problem when it cannot be dialed
+/// as written: where it was set and the form it takes.
+pub fn lmstudio_url_problem() -> Option<crate::config_enum::InvalidSetting> {
+    let (value, source) = lmstudio_url_with_source();
+    lmstudio_url_problem_of(&value, source)
+}
+/// [`lmstudio_url_problem`] for `value` from `source`: a problem unless it
+/// is `scheme://host[:port]` with a host after the scheme and any userinfo
+/// ([`crate::endpoint::url_host`], the reading every model call's port and
+/// host come from). The host ends at the first `/`, so the trailing `/` the
+/// resolver trims never changes the answer: a value is judged the same typed
+/// or resolved. The value is never quoted: a URL may carry credentials.
+pub fn lmstudio_url_problem_of(value: &str, source: Source) -> Option<crate::config_enum::InvalidSetting> {
+    use crate::config_enum::{InvalidSetting, SetIn};
+    if is_dialable_base_url(value) {
+        return None;
+    }
+    let set_in = if source == Source::Env { SetIn::Env(LMSTUDIO_URL_ENV) } else { SetIn::Config("lmstudio_url".to_string()) };
+    Some(InvalidSetting {
+        set_in,
+        problem: "it is not a scheme and a host (`scheme://host[:port]`), so no model call can dial it".to_string(),
+        valid: format!("`scheme://host:port`, e.g. `{LMSTUDIO_URL_DEFAULT}` (`darkmux config set lmstudio_url {LMSTUDIO_URL_DEFAULT}`)"),
+    })
+}
+
+/// Whether `url` is a non-empty `scheme://` followed by a host.
+fn is_dialable_base_url(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| !scheme.is_empty()) && crate::endpoint::url_host(url).is_some()
 }
 
 // ── Redis (non-secret bits; password + URL assembly land in Slice 5) ──
@@ -2990,6 +3028,10 @@ mod location_guard {
         ("sandbox_memory_with_source", "a memory size and its tier"),
         ("sandbox_memory_problem", "a bad memory size, where it was set and the accepted form"),
         ("sandbox_memory_problem_of", "a bad memory size, where it was set and the accepted form"),
+        ("LMSTUDIO_URL_DEFAULT", "the default LM Studio address, public in the source; the address in effect is read through `lmstudio_url`"),
+        ("LMSTUDIO_URL_ENV", "an env var's name"),
+        ("lmstudio_url_problem", "where `lmstudio_url` was set and the accepted form, never the value"),
+        ("lmstudio_url_problem_of", "where `lmstudio_url` was set and the accepted form, never the value"),
         ("relative_skills_dir_problem_for", "the same check over values it is given; the message for the values in effect is read through `relative_skills_dir_problem`"),
         ("fleet_mode", "an enum value"),
         ("declared_fleet_mode", "an enum value"),
@@ -5333,6 +5375,86 @@ mod tests {
                 None => std::env::remove_var("DARKMUX_LMSTUDIO_URL"),
             }
         }
+    }
+
+    /// (#3827) An `lmstudio_url` with no `scheme://` is a problem, named by
+    /// where it was set and the form it takes, never by the value itself
+    /// (it may carry credentials). A URL with a scheme, and the built-in
+    /// default, are not.
+    #[serial_test::serial]
+    #[test]
+    fn an_lmstudio_url_without_a_scheme_is_a_problem_naming_the_form() {
+        for good in ["http://localhost:1234", "https://lms.example.com", "http://user:pw@10.0.0.2:1234/v1"] {
+            assert!(lmstudio_url_problem_of(good, Source::Config).is_none(), "{good}");
+        }
+        for bad in ["localhost:1234", "192.168.1.5:1234/v1", "://localhost:1234", "lms.example.com"] {
+            let env = lmstudio_url_problem_of(bad, Source::Env).unwrap_or_else(|| panic!("{bad} was accepted")).to_string();
+            assert!(env.contains("DARKMUX_LMSTUDIO_URL") && env.contains("http://localhost:1234"), "{env}");
+            let cfg = lmstudio_url_problem_of(bad, Source::Config).unwrap().to_string();
+            assert!(cfg.contains("config.json key `lmstudio_url`"), "{cfg}");
+            assert!(cfg.contains("darkmux config set lmstudio_url http://localhost:1234"), "the fix is named: {cfg}");
+            assert!(!cfg.contains(&format!("`{bad}`")), "the value is never quoted: {cfg}");
+        }
+        let prev = std::env::var(LMSTUDIO_URL_ENV).ok();
+        unsafe { std::env::remove_var(LMSTUDIO_URL_ENV) };
+        assert!(lmstudio_url_problem().is_none(), "the default has a scheme");
+        unsafe { std::env::set_var(LMSTUDIO_URL_ENV, "localhost:4321") };
+        assert!(lmstudio_url_problem().is_some_and(|p| p.to_string().contains(LMSTUDIO_URL_ENV)), "the live tiers are read");
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var(LMSTUDIO_URL_ENV, v),
+                None => std::env::remove_var(LMSTUDIO_URL_ENV),
+            }
+        }
+    }
+
+    /// (#3827 review F1) A scheme with no host after it (and after any
+    /// userinfo) is as undialable as no scheme: refused, the same way
+    /// whether the value is checked as typed or as resolved (the resolver
+    /// trims a trailing `/`, so `http://` resolves to `http:`), and never
+    /// with a reason that contradicts what was typed.
+    #[serial_test::serial]
+    #[test]
+    fn an_lmstudio_url_with_no_host_is_a_problem_typed_or_resolved() {
+        for bad in ["http://", "https://", "http://:1234", "http://user@", "http://user:pw@:1234/v1", "http:///v1"] {
+            let typed = lmstudio_url_problem_of(bad, Source::Env).unwrap_or_else(|| panic!("{bad} was accepted"));
+            let prev = std::env::var(LMSTUDIO_URL_ENV).ok();
+            unsafe { std::env::set_var(LMSTUDIO_URL_ENV, bad) };
+            let resolved = lmstudio_url_problem();
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var(LMSTUDIO_URL_ENV, v),
+                    None => std::env::remove_var(LMSTUDIO_URL_ENV),
+                }
+            }
+            assert_eq!(resolved.as_ref(), Some(&typed), "{bad}: the resolved value reads as the typed one");
+            assert!(!typed.problem.contains("no `scheme://`"), "{bad}: the reason must not contradict the value: {}", typed.problem);
+        }
+        // A trailing `/` the resolver trims is not a problem either way.
+        assert!(lmstudio_url_problem_of("http://localhost:1234/", Source::Config).is_none());
+    }
+
+    /// (#3827) A scheme-less `lmstudio_url` refuses every scope's preflight:
+    /// every scope can reach a model at LM Studio's address.
+    #[serial_test::serial]
+    #[test]
+    fn a_scheme_less_lmstudio_url_refuses_every_preflight() {
+        let prev = std::env::var(LMSTUDIO_URL_ENV).ok();
+        unsafe { std::env::set_var(LMSTUDIO_URL_ENV, "localhost:1234") };
+        let refused: Vec<_> = crate::config_enum::Scope::ALL.iter().map(|s| crate::config_enum::preflight(*s)).collect();
+        unsafe { std::env::set_var(LMSTUDIO_URL_ENV, "http://localhost:1234") };
+        let accepted = crate::config_enum::preflight(crate::config_enum::Scope::Dispatch);
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var(LMSTUDIO_URL_ENV, v),
+                None => std::env::remove_var(LMSTUDIO_URL_ENV),
+            }
+        }
+        for r in &refused {
+            let e = r.as_ref().expect_err("a scheme-less lmstudio_url is refused");
+            assert!(e.to_string().contains("DARKMUX_LMSTUDIO_URL") && e.to_string().contains("http://localhost:1234"), "{e}");
+        }
+        assert!(accepted.is_ok(), "{accepted:?}");
     }
 
     // ── (#2093) Hooks — env/default tier only (the config tier is empty by

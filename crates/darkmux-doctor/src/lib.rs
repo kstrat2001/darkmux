@@ -220,6 +220,7 @@ fn run_on(
         check_flow_sink_health(),
         check_machine_id_resolution(),
         machine_uid_check(hardware::machine_uid()),
+        check_lmstudio_url(),
         check_openai_base_url_conflict(),
         check_redis_config(),
         check_gh_allowlist(),
@@ -2624,6 +2625,40 @@ fn classify_openai_base_url(base: Option<&str>, lms_url: &str) -> (Status, Strin
             ),
         ),
     }
+}
+
+/// (#3827) The row's name for `lmstudio_url`.
+const LMSTUDIO_URL_CHECK_NAME: &str = "lmstudio url";
+
+/// (#3827) `lmstudio_url` as every model call reads it: Fail, naming where
+/// it was set and the form, when it has no `scheme://` (every entry point
+/// refuses it).
+fn check_lmstudio_url() -> Check {
+    let (value, source) = darkmux_types::config_access::lmstudio_url_with_source();
+    lmstudio_url_row(&value, source)
+}
+
+/// The row for `value` from `source`.
+fn lmstudio_url_row(value: &str, source: darkmux_types::config_access::Source) -> Check {
+    use darkmux_types::config_access::Source;
+    let name = LMSTUDIO_URL_CHECK_NAME.to_string();
+    if let Some(problem) = darkmux_types::config_access::lmstudio_url_problem_of(value, source) {
+        return Check { name, status: Status::Fail, message: format!("every entry point refuses it: {problem}"), hint: None };
+    }
+    let from = match source {
+        Source::Env => format!("`{}`", darkmux_types::config_access::LMSTUDIO_URL_ENV),
+        Source::Config => "`lmstudio_url` in config.json".to_string(),
+        Source::BuiltIn => "the built-in default".to_string(),
+    };
+    Check { name, status: Status::Pass, message: format!("`{}` (from {from}): where darkmux reaches LM Studio", without_userinfo(value)), hint: None }
+}
+
+/// (#3827 review F2) `url` as `scheme://host[:port]`: its userinfo (a
+/// credential) and its path dropped (`endpoint::url_host`), so the row never
+/// prints a secret. A value with no host names nothing.
+fn without_userinfo(url: &str) -> String {
+    let scheme = url.split_once("://").map_or("", |(s, _)| s);
+    darkmux_types::endpoint::url_host(url).map_or_else(String::new, |host| format!("{scheme}://{host}"))
 }
 
 /// (#5) Warn when a shell-exported `OPENAI_BASE_URL` would defeat darkmux's model loading
@@ -13577,8 +13612,10 @@ mod tests {
         //
         // (#3795) 87: `check_relative_skills_dir` joined beside the
         // DARKMUX_HOME row.
+        //
+        // (#3827) 88: `check_lmstudio_url`, before the `openai endpoint` row.
         let expected =
-            87 + darkmux_types::config_enum::ENUM_SETTINGS.len() + darkmux_eureka::all_rules().len();
+            88 + darkmux_types::config_enum::ENUM_SETTINGS.len() + darkmux_eureka::all_rules().len();
         assert_eq!(r.checks.len(), expected);
     }
 
@@ -18227,6 +18264,49 @@ mod roster_identity_tests {
 
 #[cfg(all(test, unix))]
 mod lms_checks_tests;
+
+#[cfg(test)]
+mod lmstudio_url_row_tests {
+    use super::*;
+    use darkmux_types::config_access::Source;
+
+    /// (#3827) A scheme-less `lmstudio_url` fails, naming where it was set
+    /// and the form, as every entry point refuses it; one with a scheme
+    /// passes, naming the tier it came from.
+    #[test]
+    fn a_scheme_less_lmstudio_url_fails_naming_the_form_and_one_with_a_scheme_passes() {
+        let bad = lmstudio_url_row("localhost:1234", Source::Config);
+        assert_eq!(bad.status, Status::Fail, "{bad:?}");
+        assert!(bad.message.contains("config.json key `lmstudio_url`") && bad.message.contains("`http://localhost:1234`"), "{}", bad.message);
+        let env = lmstudio_url_row("10.0.0.2:1234", Source::Env);
+        assert_eq!(env.status, Status::Fail);
+        assert!(env.message.contains("DARKMUX_LMSTUDIO_URL"), "{}", env.message);
+        let good = lmstudio_url_row("http://localhost:1234", Source::BuiltIn);
+        assert_eq!(good.status, Status::Pass, "{good:?}");
+        assert!(good.message.contains("the built-in default"), "{}", good.message);
+        assert_eq!(lmstudio_url_row("http://h:1", Source::Config).status, Status::Pass);
+    }
+
+    /// (#3827 review F2) A credential in `lmstudio_url`'s userinfo never
+    /// reaches the row, in any branch: the pass row names the address
+    /// without it, a failing one never quotes the value.
+    #[test]
+    fn a_credential_in_lmstudio_url_never_appears_in_the_row() {
+        for (value, source, status) in [
+            ("http://user:s3cret@10.0.0.2:1234", Source::Config, Status::Pass),
+            ("http://user:s3cret@10.0.0.2:1234/v1", Source::Env, Status::Pass),
+            ("https://s3cret@lms.example.com", Source::BuiltIn, Status::Pass),
+            ("user:s3cret@10.0.0.2:1234", Source::Config, Status::Fail),
+            ("http://user:s3cret@:1234", Source::Env, Status::Fail),
+        ] {
+            let row = lmstudio_url_row(value, source);
+            assert_eq!(row.status, status, "{value}: {row:?}");
+            assert!(!format!("{row:?}").contains("s3cret"), "{value}: {row:?}");
+        }
+        let pass = lmstudio_url_row("http://user:s3cret@10.0.0.2:1234", Source::Config);
+        assert!(pass.message.contains("`http://10.0.0.2:1234`"), "the address is still named: {}", pass.message);
+    }
+}
 
 #[cfg(test)]
 mod machine_uid_row_tests {

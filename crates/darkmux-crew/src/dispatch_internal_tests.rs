@@ -7391,7 +7391,7 @@ S(("127.0.0.1", port), H).serve_forever()
             std::env::set_var(darkmux_sandbox::SANDBOX_ENV, "docker");
             std::env::set_var("DARKMUX_LMSTUDIO_URL", "http://127.0.0.1:1234");
         }
-        let base = container_lmstudio_base_url(None, BackendKind::Seatbelt);
+        let base = container_lmstudio_base_url(None, BackendKind::Seatbelt).ok();
         let pm = darkmux_types::ProfileModel::hosted_for_test("m", None, serde_json::json!({ "url": "http://127.0.0.1:8080/v1" }));
         let brain = crate::target::target_for("p".into(), Default::default(), pm).unwrap();
         let (chat_url, _) = agentic_brain_flags(Some(&brain), BackendKind::Seatbelt);
@@ -7540,7 +7540,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let prev = std::env::var_os("DARKMUX_LMSTUDIO_URL");
         // SAFETY: caller holds #[serial]; restored below.
         unsafe { std::env::set_var("DARKMUX_LMSTUDIO_URL", configured) };
-        let resolved = container_lmstudio_base_url(override_url, darkmux_sandbox::BackendKind::Docker);
+        let resolved = container_lmstudio_base_url(override_url, darkmux_sandbox::BackendKind::Docker).ok();
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("DARKMUX_LMSTUDIO_URL", v),
@@ -7572,7 +7572,7 @@ S(("127.0.0.1", port), H).serve_forever()
         };
         let resolved = {
             let _guard = darkmux_types::config_access::set_config_for_test(cfg);
-            container_lmstudio_base_url(None, darkmux_sandbox::BackendKind::Docker)
+            container_lmstudio_base_url(None, darkmux_sandbox::BackendKind::Docker).ok()
         };
         if let Some(v) = prev {
             unsafe { std::env::set_var("DARKMUX_LMSTUDIO_URL", v) };
@@ -7644,17 +7644,34 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     #[serial]
-    fn container_base_url_without_a_scheme_omits_the_flag_rather_than_pass_a_malformed_one() {
-        // A scheme-less `lmstudio_url` cannot be dialed as-is; forwarding it
-        // would hand the runtime a malformed `--base-url`. Omitting the flag
-        // leaves the runtime's own default in place, which is the pre-#2904
-        // behavior for every configured URL.
+    fn container_base_url_without_a_scheme_refuses_the_dispatch_naming_the_form() {
+        // (#3827) A scheme-less `lmstudio_url` cannot be dialed as written.
+        // Omitting `--base-url` (the pre-#3827 answer) left the runtime on its
+        // own default, `host.docker.internal`, which a host sandbox (Seatbelt,
+        // Landlock) cannot resolve: every agentic dispatch then failed on its
+        // first model call. So the dispatch is refused instead, naming the
+        // form, under every backend, and nothing speaks of a container.
+        use darkmux_sandbox::BackendKind;
+        let _state = darkmux_types::test_isolation::IsolatedState::new();
+        let prev = std::env::var_os("DARKMUX_LMSTUDIO_URL");
+        let mut refusals = Vec::new();
         for configured in ["localhost:4321", "192.168.1.5:4321/v1"] {
-            assert_eq!(
-                container_argv_base_url_for_env(configured, None),
-                None,
-                "configured {configured:?}"
-            );
+            // SAFETY: #[serial]; restored below.
+            unsafe { std::env::set_var("DARKMUX_LMSTUDIO_URL", configured) };
+            for kind in [BackendKind::Docker, BackendKind::Seatbelt, BackendKind::Landlock] {
+                refusals.push((configured, kind, container_lmstudio_base_url(None, kind)));
+            }
+        }
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("DARKMUX_LMSTUDIO_URL", v),
+                None => std::env::remove_var("DARKMUX_LMSTUDIO_URL"),
+            }
+        }
+        for (configured, kind, got) in refusals {
+            let err = got.expect_err(&format!("{configured:?} under {kind:?} is refused")).to_string();
+            assert!(err.contains("DARKMUX_LMSTUDIO_URL") && err.contains("`http://localhost:1234`"), "{err}");
+            assert!(!err.contains("container"), "{err}");
         }
     }
 

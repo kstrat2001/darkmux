@@ -65,7 +65,7 @@ const READERS: [&str; 8] = [
 
 /// The entry points that read, by file and enclosing function, each with
 /// why it is its caller's one read.
-const ENTRIES: [(&str, &str, &str); 16] = [
+const ENTRIES: [(&str, &str, &str); 18] = [
     ("crates/darkmux-crew/src/dispatch_internal.rs", "dispatch_sandbox", "a container dispatch, when its caller made no read"),
     ("crates/darkmux-crew/src/dispatch_internal.rs", "resolved_runtime_image", "a client preview's runtime image, for its Docker remedy"),
     ("crates/darkmux-crew/src/step_kinds/builtins.rs", "dispatch_opts_for", "a dispatch.internal step: its message, then its dispatch"),
@@ -73,7 +73,9 @@ const ENTRIES: [(&str, &str, &str); 16] = [
     ("crates/darkmux-lab/src/providers/coding_task.rs", "read", "a coding-task run (RunPlacement::read): both settings, once"),
     ("crates/darkmux-lab/src/crawl/unit_step.rs", "unit_context", "a crawl unit: its paths, then its dispatch"),
     ("crates/darkmux-lab/src/providers/tool_bench.rs", "run", "a tool-bench run: its trials' dispatches and its manifest"),
+    ("crates/darkmux-lab/src/providers/prompt.rs", "run", "a prompt run: its dispatch and its manifest"),
     ("crates/darkmux-lab/src/lab/fixture_cli.rs", "cmd_register", "`lab fixture register`: says where verify would run now"),
+    ("crates/darkmux-lab/src/lab/doctor.rs", "lab_doctor", "`lab doctor` checks every workload against the sandbox a run would use now"),
     ("crates/darkmux-serve/src/client_pairing.rs", "read_preview_sandbox_at", "a preview start reads config.json fresh, per request"),
     ("crates/darkmux-serve/src/lib.rs", "sandbox_configured_now", "`/health` reads config.json fresh, per request"),
     ("crates/darkmux-serve/src/lib.rs", "health", "`/health` names the sandbox the daemon serves under"),

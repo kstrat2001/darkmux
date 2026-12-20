@@ -3195,9 +3195,13 @@ fn runtime_endpoint_and_shape_args(config: &DockerRunConfig) -> Vec<String> {
 /// [`loopback_to_docker_host`]. This is a networking translation only; it
 /// says nothing about where the endpoint is.
 ///
-/// A configured URL with no `scheme://` returns `None` (flag omitted, the
-/// runtime keeps its own default, which is the pre-#2904 behavior) with a
-/// stderr warning, rather than forwarding a value the runtime cannot dial.
+/// (#3827) A configured URL with no `scheme://` refuses the dispatch, naming
+/// where it was set and the form (`config_access::lmstudio_url_problem`, the
+/// check every preflight and doctor make). It used to omit the flag, leaving
+/// the runtime on its own default, `host.docker.internal`, which only Docker
+/// resolves: under a host sandbox every agentic dispatch then failed on its
+/// first model call. The preflight refuses it first; this holds a caller
+/// that ran none.
 ///
 /// Before #2904 the flag was emitted only for the override, so an operator
 /// on a non-default port had it honored by single-shot calls but not by
@@ -3205,21 +3209,16 @@ fn runtime_endpoint_and_shape_args(config: &DockerRunConfig) -> Vec<String> {
 pub(crate) fn container_lmstudio_base_url(
     override_url: Option<&str>,
     kind: darkmux_sandbox::BackendKind,
-) -> Option<String> {
+) -> Result<String> {
     if let Some(url) = override_url {
-        return Some(url.to_string());
+        return Ok(url.to_string());
     }
-    let configured = darkmux_types::config_access::lmstudio_url();
-    if !configured.contains("://") {
-        eprintln!(
-            "darkmux dispatch: lmstudio_url `{configured}` has no scheme (expected e.g. \
-             `http://localhost:1234`); the dispatch container keeps its default LMStudio \
-             address instead. (#2904)"
-        );
-        return None;
+    let (configured, source) = darkmux_types::config_access::lmstudio_url_with_source();
+    if let Some(problem) = darkmux_types::config_access::lmstudio_url_problem_of(&configured, source) {
+        bail!("darkmux dispatch: refusing to start: {problem}");
     }
     let base = darkmux_types::endpoint::lmstudio_v1_base(&configured);
-    Some(url_for(&base, kind))
+    Ok(url_for(&base, kind))
 }
 
 /// (#2902) The `--dialect` the container gets for a target: only a declared
@@ -9347,7 +9346,7 @@ fn container_run_config(
         dialect: agentic_brain.1,
         remote_needs_auth,
         compactor_needs_auth,
-        base_url_override: container_lmstudio_base_url(opts.model_base_url_override.as_deref(), run.image.kind),
+        base_url_override: Some(container_lmstudio_base_url(opts.model_base_url_override.as_deref(), run.image.kind)?),
         workspace_read_only: opts.workspace_read_only,
         workdir_git_read_only: read_only_git_dir(
             &run.workspace,

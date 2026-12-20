@@ -87,6 +87,7 @@ fn resolved(cfg: &DarkmuxConfig) -> Vec<(&'static str, String)> {
         turn_delay_ms,
         sandbox_memory,
         sandbox_memory_problem,
+        lmstudio_url_problem,
         container_user_override,
         host_sampler_interval_ms,
         live_sample_ms,

@@ -193,26 +193,72 @@ fn cmd_lab_fixture(sub: FixtureCmd) -> Result<i32> {
 /// long list of passes (#498 QA).
 fn cmd_lab_doctor() -> Result<i32> {
     let report = lab::doctor::lab_doctor()?;
+    print!("{}", lab_doctor_text(&report));
+    Ok(lab_doctor_exit_code(&report))
+}
+
+/// What `lab doctor` prints: warnings, then (#3830) notes, then passes, then
+/// the counts. A note is printed but is not a warning.
+fn lab_doctor_text(report: &lab::doctor::DoctorReport) -> String {
+    let mut out = String::new();
     for w in &report.warnings {
-        println!("[warn] {w}");
+        out.push_str(&format!("[warn] {w}\n"));
+    }
+    for n in &report.notes {
+        out.push_str(&format!("[note] {n}\n"));
     }
     for p in &report.passes {
-        println!("[ok]  {p}");
+        out.push_str(&format!("[ok]  {p}\n"));
     }
-    println!();
-    println!(
-        "{} pass, {} warn ({} fixture{} checked)",
+    let notes = match report.notes.len() {
+        0 => String::new(),
+        1 => ", 1 note".to_string(),
+        n => format!(", {n} notes"),
+    };
+    out.push_str(&format!(
+        "\n{} pass, {} warn{notes} ({} fixture{} checked)\n",
         report.passes.len(),
         report.warnings.len(),
         report.fixture_count,
         if report.fixture_count == 1 { "" } else { "s" }
-    );
-    Ok(if report.has_warnings() { 1 } else { 0 })
+    ));
+    out
+}
+
+/// (#3830) `lab doctor`'s exit code: 1 when anything warns, else 0. A note
+/// (a pinned image a host sandbox does not use, the expected state until
+/// declared runtimes land, #3831) never changes it.
+fn lab_doctor_exit_code(report: &lab::doctor::DoctorReport) -> i32 {
+    if report.has_warnings() { 1 } else { 0 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (#3830) A note is printed, counted apart from warnings, and leaves
+    /// the exit code at 0; any warning makes it 1.
+    #[test]
+    fn a_lab_doctor_note_is_printed_but_never_fails_the_command() {
+        let report = |warnings: &[&str], notes: &[&str]| lab::doctor::DoctorReport {
+            registry_present: true,
+            fixture_count: 1,
+            warnings: warnings.iter().map(|w| w.to_string()).collect(),
+            passes: vec!["fx ok".into()],
+            notes: notes.iter().map(|n| n.to_string()).collect(),
+        };
+        let noted = report(&[], &["workload `w`: the image is not used"]);
+        assert_eq!(lab_doctor_exit_code(&noted), 0, "a note alone exits 0");
+        let text = lab_doctor_text(&noted);
+        assert!(text.contains("[note] workload `w`: the image is not used"), "{text}");
+        assert!(text.contains("1 pass, 0 warn, 1 note (1 fixture checked)"), "{text}");
+        let warned = report(&["drift"], &["workload `w`: the image is not used"]);
+        assert_eq!(lab_doctor_exit_code(&warned), 1, "a warning still fails it");
+        assert!(lab_doctor_text(&warned).contains("[warn] drift"));
+        let clean = report(&[], &[]);
+        assert_eq!(lab_doctor_exit_code(&clean), 0);
+        assert!(lab_doctor_text(&clean).contains("1 pass, 0 warn (1 fixture checked)"), "no note count when there is none");
+    }
 
     /// A verify note holding an OSC 0 title, a screen clear and an OSC 52
     /// clipboard write prints as text; plain notes print unchanged.
