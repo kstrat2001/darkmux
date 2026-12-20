@@ -31,6 +31,7 @@ pub mod workloads;
 /// `DispatchOpts` literal there sets `lab_inputs: Some(..)`, so its role
 /// comes from the eval (or darkmux's compiled-in role) and never from the
 /// home folder. The crawl mission sets `None`, as every work caller does.
+/// (#3831) And each one carries the workload's declared runtimes.
 #[cfg(test)]
 mod live_channel_conformance {
     #[test]
@@ -65,6 +66,9 @@ mod live_channel_conformance {
                     opts,
                     "{path:?}: every lab DispatchOpts names its pinned inputs (lab_inputs: Some(..))"
                 );
+                // (#3831) and carries the workload's declared runtimes, never none.
+                assert!(!text.contains("declared_runtimes: Default::default()"), "{path:?}: a lab DispatchOpts drops the workload's runtimes");
+                assert_eq!(text.matches("declared_runtimes: ").count(), opts, "{path:?}: every lab DispatchOpts sets declared_runtimes");
             }
         }
         assert!(builders >= 3, "the scan sees the lab's dispatches ({builders})");

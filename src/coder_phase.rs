@@ -829,6 +829,7 @@ impl StepKind for MissionCoderStepKind {
         let image = cfg.image;
 
         let opts = crew::dispatch::DispatchOpts {
+            declared_runtimes: Default::default(),
             workdir_git_writable: false,
             finding_sites: None,
             // (#2914) Work never runs on the utility model.

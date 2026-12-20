@@ -242,6 +242,7 @@ fn runtime_row(
             ),
             None,
         ),
+        Rt::WhenDeclared(builds) => check(Status::Pass, when_declared_message(display, &builds), None),
         Rt::Unsupported => check(
             Status::Warn,
             format!(
@@ -261,6 +262,31 @@ fn runtime_row(
             )),
         ),
     }
+}
+
+/// (#3831) A runtime with no default (Python): supplied only to a lab run
+/// whose workload declares it, each pinned build named installed or
+/// fetched on first use; with none pinned here, who is refused. A pass
+/// either way: nothing but such a workload asks for it.
+fn when_declared_message(display: &str, builds: &[(darkmux_crew::managed_toolchain::Pin, Option<darkmux_crew::managed_toolchain::Installed>)]) -> String {
+    if builds.is_empty() {
+        return format!(
+            "supplied only to a lab run whose workload declares it (`workload.runtimes`), and no {display} build is \
+             pinned for this machine: a lab workload that declares {display} is refused here, and nothing else needs it"
+        );
+    }
+    let each: Vec<String> = builds
+        .iter()
+        .map(|(pin, got)| match got {
+            Some(i) => format!("{display} {} at {} (verified against its pinned SHA-256 when installed)", pin.version, i.dir.display()),
+            None => format!("{display} {}, fetched from {} and verified against its pinned SHA-256 on first use", pin.version, pin.url),
+        })
+        .collect();
+    format!(
+        "supplied only to a lab run whose workload declares it (`workload.runtimes`), first on its sandbox's PATH: {}; \
+         a sandbox whose workload declares no {display} gets none from darkmux",
+        each.join("; ")
+    )
 }
 
 /// (#3112 review) The row naming user mission configs whose step messages
@@ -510,9 +536,36 @@ mod tests {
             asked.set(true);
             Vec::new()
         }, None);
-        assert_eq!(rows.len(), 1, "one row per runtime even when not applicable");
+        assert_eq!(rows.len(), darkmux_crew::managed_toolchain::RUNTIMES.len(), "one row per runtime even when not applicable");
         assert!(rows[0].message.contains("not applicable") && !asked.get(), "{}", rows[0].message);
         assert!(managed_runtime_rows(&Err("no".into()), Vec::new, None)[0].message.contains("not applicable"));
+    }
+
+    /// (#3831) A runtime with no default (Python) is a pass row saying it
+    /// is supplied only to a lab run whose workload declares it, naming each
+    /// pinned build installed (its path) or fetched on first use (its URL).
+    #[test]
+    fn a_declared_only_runtime_row_names_its_builds_and_when_it_is_supplied() {
+        use darkmux_crew::managed_toolchain::{Installed, Status as Rt, PYTHON};
+        let pin = PYTHON.pins[0];
+        let seatbelt = Ok(BackendKind::Seatbelt);
+        let rows = managed_runtime_rows(&seatbelt, || vec![(&PYTHON, Rt::WhenDeclared(vec![(pin, None)]))], None);
+        assert_eq!((rows[0].name.as_str(), rows[0].status), ("managed python", Status::Pass));
+        let m = &rows[0].message;
+        assert!(m.contains("workload.runtimes") && m.contains("Python 3.13.18") && m.contains(pin.url) && m.contains("first use"), "{m}");
+        assert!(m.contains("declares no Python gets none"), "{m}");
+        let installed = Installed { pin, dir: std::path::PathBuf::from("/h/.darkmux/toolchains/python-3.13.18-darwin-arm64"), env: Vec::new() };
+        let rows = managed_runtime_rows(&seatbelt, || vec![(&PYTHON, Rt::WhenDeclared(vec![(pin, Some(installed))]))], None);
+        assert!(rows[0].message.contains("/h/.darkmux/toolchains/python-3.13.18-darwin-arm64") && !rows[0].message.contains("first use"), "{}", rows[0].message);
+        // A machine with no build pinned: a pass naming who is refused, never
+        // a standing warning about "a project", which cannot declare Python.
+        let rows = managed_runtime_rows(&seatbelt, || vec![(&PYTHON, Rt::WhenDeclared(Vec::new()))], None);
+        assert_eq!(rows[0].status, Status::Pass);
+        let m = &rows[0].message;
+        assert!(m.contains("no Python build is pinned for this machine") && m.contains("a lab workload that declares Python is refused here"), "{m}");
+        assert!(!m.contains("project"), "{m}");
+        let names: Vec<String> = managed_runtime_rows(&Ok(BackendKind::Docker), Vec::new, None).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["managed node", "managed python"], "one row per runtime under Docker too");
     }
 
     /// No undecided sandbox, no row; each one is named in a warning, its

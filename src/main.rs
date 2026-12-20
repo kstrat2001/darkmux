@@ -1234,6 +1234,7 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
     let message = resolve_dispatch_message(&role, message, message_from_file, resume_from.is_some())?;
     let brief_refs = checked_brief_refs(&finding, &mod_key, machine.as_deref())?;
     let opts = crew::dispatch::DispatchOpts {
+        declared_runtimes: Default::default(),
         // (#3461) `--workdir-git-writable`: a `--workdir` checkout's own
         // `.git` is read-only unless asked.
         workdir_git_writable,

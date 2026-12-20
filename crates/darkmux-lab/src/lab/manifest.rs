@@ -158,6 +158,19 @@ pub struct RunIsolation {
     /// or the host, has no images).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_not_used: Option<String>,
+    /// (run manifest 1.5, #3831) The runtimes darkmux supplied this run from
+    /// the workload's `runtimes`, each by name with its exact version
+    /// (`{"node": "24.22.3"}`): the builds first on PATH in its sandbox on the
+    /// host, and for its tests there or on the host. Absent under Docker,
+    /// where the image supplies the runtimes, and for a workload that
+    /// declares none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub runtimes: std::collections::BTreeMap<String, String>,
+    /// (#3831 review) A key this type does not name (a newer darkmux's
+    /// field), kept and re-serialized flat, as [`RunManifest::extras`] is, so
+    /// an older darkmux rewriting the manifest never drops it.
+    #[serde(flatten)]
+    pub extras: Map<String, Value>,
 }
 
 /// (#3397) How darkmux knew which machine served a model.
@@ -624,12 +637,21 @@ mod tests {
         assert_eq!(served_model_in(&doc(&[completed(Some(" "))])), None);
     }
 
+    /// (#3831 review) A key of `isolation` this darkmux does not name (a newer
+    /// one's field) survives a read and a write, as the manifest's own do.
+    #[test]
+    fn an_unknown_isolation_key_survives_a_rewrite() {
+        let written = json!({"run_id": "r", "isolation": {"sandbox": "seatbelt", "runtimes": {"node": "24.22.3"}, "later": {"x": 1}}});
+        let read: RunManifest = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap()["isolation"], written["isolation"]);
+    }
+
     /// (run manifest 1.4, #3112 review) The isolation block round-trips,
     /// and a manifest without it reads as `None` (a run from before it).
     #[test]
     fn the_isolation_block_round_trips() {
         let m = RunManifest {
-            isolation: Some(RunIsolation { sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
+            isolation: Some(RunIsolation { extras: Default::default(), runtimes: Default::default(), sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
             ..RunManifest::default()
         };
         let v = serde_json::to_value(&m).unwrap();

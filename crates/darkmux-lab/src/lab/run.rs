@@ -357,6 +357,9 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
     paths::ensure(&paths)?;
     prepare_workload(&mut loaded_workload, opts.inject_context.as_deref())?;
     let prune = check_fixture_and_read_role(&mut loaded_workload, &paths)?;
+    // (#3831) The workload's declared runtimes, checked and installed now,
+    // before any model loads.
+    crate::lab::runtimes::preflight(&loaded_workload, &crate::providers::coding_task::RunPlacement::read())?;
 
     let registry_loaded = load_registry(opts.config_path.as_deref())?;
     // (#2902) With no `--profile`, the run is on the profile bound to the
@@ -1550,6 +1553,7 @@ mod tests {
             manifest: WorkloadManifest {
                 schema_version: None,
                 workload: WorkloadSpec {
+                    runtimes: Default::default(),
                     id: "demo".into(),
                     provider: "prompt".into(),
                     description: None,
@@ -1593,6 +1597,7 @@ mod tests {
             manifest: WorkloadManifest {
                 schema_version: None,
                 workload: WorkloadSpec {
+                    runtimes: Default::default(),
                     id: "demo".into(),
                     provider: "prompt".into(),
                     description: None,
@@ -1772,6 +1777,28 @@ mod tests {
         check_fixture_and_read_role(&mut loaded, &paths).expect("the eval carries its role");
         let inputs = loaded.lab_inputs.expect("read");
         assert_eq!(inputs.source(), darkmux_flow::payload::RoleInputSource::Eval);
+    }
+
+    /// (#3831) A workload whose declared runtimes darkmux cannot supply is
+    /// refused by `lab run` before a run directory is claimed, a profile is
+    /// chosen or any model loads, naming the runtime and the version.
+    #[test]
+    #[serial_test::serial]
+    fn a_workload_declaring_a_runtime_darkmux_cannot_supply_is_refused_before_the_run() {
+        let _ = crate::providers::register_builtins();
+        let tmp = TempDir::new().unwrap();
+        let _home_guard = HomeGuard::set(tmp.path());
+        let eval = tmp.path().join("eval-fx");
+        eval_fixture(&eval, "pg@2.1", "pg", None);
+        let doc = eval.join("eval/workloads/pg.json");
+        let mut workload: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&doc).unwrap()).unwrap();
+        workload["schema_version"] = serde_json::json!("1.3");
+        workload["workload"]["runtimes"] = serde_json::json!({"node": "25"});
+        std::fs::write(&doc, workload.to_string()).unwrap();
+        register_all(tmp.path(), &[("eval-fx", &eval)]);
+        let err = format!("{:#}", lab_run(one_run("pg")).unwrap_err());
+        assert!(err.contains("workload \"pg\"") && err.contains("Node 25") && err.contains("it pins"), "{err}");
+        assert!(!tmp.path().join("runs").exists(), "refused before a run directory is claimed");
     }
 
     /// (#3363) darkmux still runs pepper-grinder 2.2 unchanged: its shape is a
@@ -2141,6 +2168,7 @@ mod tests {
             manifest: WorkloadManifest {
                 schema_version: None,
                 workload: WorkloadSpec {
+                    runtimes: Default::default(),
                     id: "demo".into(),
                     provider: "coding-task".into(),
                     description: None,
@@ -2207,6 +2235,7 @@ mod tests {
             manifest: WorkloadManifest {
                 schema_version: None,
                 workload: WorkloadSpec {
+                    runtimes: Default::default(),
                     id: "demo".into(),
                     provider: "coding-task".into(),
                     description: None,
@@ -2259,6 +2288,7 @@ mod tests {
             manifest: WorkloadManifest {
                 schema_version: None,
                 workload: WorkloadSpec {
+                    runtimes: Default::default(),
                     id: "demo".into(),
                     provider: "coding-task".into(),
                     description: None,
@@ -2326,6 +2356,7 @@ mod tests {
             manifest: WorkloadManifest {
                 schema_version: None,
                 workload: WorkloadSpec {
+                    runtimes: Default::default(),
                     id: "demo".into(),
                     provider: "coding-task".into(),
                     description: None,
@@ -2416,6 +2447,7 @@ mod tests {
             manifest: WorkloadManifest {
                 schema_version: None,
                 workload: WorkloadSpec {
+                    runtimes: Default::default(),
                     id: "demo".into(),
                     provider: "coding-task".into(),
                     description: None,
@@ -2476,6 +2508,7 @@ mod tests {
             manifest: WorkloadManifest {
                 schema_version: None,
                 workload: WorkloadSpec {
+                    runtimes: Default::default(),
                     id: "demo".into(),
                     provider: "coding-task".into(),
                     description: None,
@@ -3037,6 +3070,7 @@ mod tests {
             manifest: WorkloadManifest {
                 schema_version: None,
                 workload: WorkloadSpec {
+                    runtimes: Default::default(),
                     id: "demo".into(),
                     provider: "prompt".into(),
                     description: None,

@@ -397,6 +397,13 @@ pub struct DispatchOpts {
     /// the home folder's `roles/`, its preamble override, `identity.md` or
     /// workspace notes. See [`LabInputs`] and `role_inputs`.
     pub lab_inputs: Option<LabInputs>,
+    /// (#3831) The runtimes the lab workload declares (`workload.runtimes`),
+    /// read once by `lab run` before the run starts; empty on every other
+    /// dispatch. In a sandbox on the host each is that pinned build, first
+    /// on PATH, or the dispatch is refused
+    /// (`crate::managed_toolchain::declared`); in a container the image
+    /// supplies the runtimes.
+    pub declared_runtimes: crate::managed_toolchain::Declarations,
 }
 
 /// (#3363) Where a lab dispatch takes its role from. An eval owns its roles:

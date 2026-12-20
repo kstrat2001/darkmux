@@ -294,10 +294,7 @@ fn a_bound_past_the_largest_version_part_is_refused_not_wrapped() {
         "1 - 4294967295",
     ] {
         let why = pick(Declared::Nvmrc, text).unwrap_err();
-        assert!(
-            why.contains("cannot read") && why.contains(&format!("`{text}`")),
-            "{text}: {why}"
-        );
+        assert!(why.contains("cannot read") && why.contains(&format!("`{text}`")), "{text}: {why}");
     }
     assert!(
         pick(Declared::Engines, ">=4294967295")
@@ -1329,6 +1326,7 @@ fn supplied(
     let (mut records, mut notes) = (Vec::new(), Vec::new());
     let source_for = |_: &Runtime| source.clone();
     let ask = Supply {
+        declared: &NONE_DECLARED,
         platform,
         root,
         source: &source_for,
@@ -1695,5 +1693,11 @@ fn the_first_use_bound_is_every_runtimes_install_steps() {
     assert_eq!(INSTALL_BOUND, DOWNLOAD_STEP + UNPACK_STEP);
     assert!(DOWNLOAD_STEP > DOWNLOAD_BOUND, "the download's process gets a grace past curl's own bound");
     assert_eq!(first_use_bound(2), INSTALL_BOUND * 2);
-    assert_eq!(FIRST_USE_BOUND, first_use_bound(RUNTIMES.len()));
+    // (#3831) Only the runtimes every sandbox gets: a fleet job declares no
+    // runtimes, so a runtime with no default (Python) is never fetched for it.
+    assert_eq!(
+        FIRST_USE_BOUND,
+        first_use_bound(RUNTIMES.iter().filter(|r| r.by_default).count())
+    );
+    assert_eq!(FIRST_USE_BOUND, INSTALL_BOUND);
 }

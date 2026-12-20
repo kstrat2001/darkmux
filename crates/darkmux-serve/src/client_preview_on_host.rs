@@ -52,7 +52,7 @@ pub(crate) fn resolve_toolchain(
 /// said on the serve log.
 fn managed_runtimes(workdir: &Path, stage: &dyn Fn(Option<PreviewStage>)) -> Result<Vec<darkmux_crew::managed_toolchain::Installed>, String> {
     use darkmux_crew::managed_toolchain::{for_sandbox, Note};
-    for_sandbox(&[workdir], darkmux_flow::payload::ToolchainUse::Preview, None, &mut |n| {
+    for_sandbox(&[workdir], &darkmux_crew::managed_toolchain::NONE_DECLARED, darkmux_flow::payload::ToolchainUse::Preview, None, &mut |n| {
         if let (Some(line), Note::Unavailable { .. } | Note::Notice { .. }) = (darkmux_crew::managed_toolchain::said(n), n) {
             eprintln!("darkmux client serve: preview of {}: {line}", workdir.display());
         }

@@ -711,6 +711,8 @@ fn dispatch_opts(
     let lab_inputs = crate::providers::lab_inputs(loaded)?;
     let image = crate::providers::dispatch_image(loaded.manifest.workload.image.as_deref(), sandbox.as_ref());
     Ok(darkmux_crew::dispatch::DispatchOpts {
+        // (#3831) The workload's declared runtimes, read before the run.
+        declared_runtimes: loaded.manifest.workload.runtimes.clone(),
         workdir_git_writable: false,
         finding_sites: None,
         // (#2914) The lab benchmarks candidate utility models.
@@ -1100,6 +1102,9 @@ pub(crate) struct TestRunner {
     /// The run's own read of `runtime.sandbox`, for why Docker was needed
     /// when a contained run could not start; `None` on the host.
     pub read: Option<darkmux_sandbox::Selection>,
+    /// (#3831) The workload's declared runtimes, which a run on the host
+    /// (a sandbox there, or `runtime.tests_on_host`) gets first on PATH.
+    pub runtimes: darkmux_crew::managed_toolchain::Declarations,
 }
 
 /// The settings a coding-task run is placed by, read once per run: its
@@ -1140,8 +1145,9 @@ impl TestRunner {
     /// the run's sandbox, unless the operator opted in to the host with
     /// `runtime.tests_on_host`: both as the run's `placement` says.
     pub(crate) fn for_workload(loaded: &LoadedWorkload, placement: &RunPlacement) -> Result<Self> {
+        let runtimes = loaded.manifest.workload.runtimes.clone();
         if placement.tests_on_host {
-            return Ok(Self::host());
+            return Ok(Self { runtimes, ..Self::host() });
         }
         let sandbox = placement.sandbox.clone().map_err(|why| anyhow::anyhow!(why))?;
         let read = placement.read_selection();
@@ -1151,11 +1157,12 @@ impl TestRunner {
             user: contained_command::lab_test_user_in(sandbox)?,
             sandbox: Some(sandbox),
             read,
+            runtimes,
         })
     }
 
     pub(crate) fn host() -> Self {
-        Self { placement: Placement::Host, user: None, sandbox: None, read: None }
+        Self { placement: Placement::Host, user: None, sandbox: None, read: None, runtimes: Default::default() }
     }
 
     /// The path the tests see for `tree`, the directory mounted for them:
@@ -1235,6 +1242,7 @@ fn run_verify_command(
         return Ok(None);
     };
     let run = contained_command::Run {
+        runtimes: &plan.runner.runtimes,
         command: &plan.command,
         tree: sandbox_dir,
         workdir: &plan.workdir,
@@ -1381,9 +1389,11 @@ pub(crate) fn run_isolation(
     };
     let image_used = !on_host && kind == Some(BackendKind::Docker);
     crate::lab::manifest::RunIsolation {
+        extras: Default::default(),
         sandbox: kind.map(|k| darkmux_sandbox::setting_value(k).to_string()),
         tests,
         image_not_used: declared.filter(|_| !image_used).map(str::to_string),
+        runtimes: Default::default(),
     }
 }
 
@@ -1397,9 +1407,11 @@ pub(crate) fn dispatch_isolation(
 ) -> crate::lab::manifest::RunIsolation {
     let kind = sandbox.ok();
     crate::lab::manifest::RunIsolation {
+        extras: Default::default(),
         sandbox: kind.map(|k| darkmux_sandbox::setting_value(k).to_string()),
         tests: None,
         image_not_used: declared.filter(|_| kind != Some(darkmux_sandbox::BackendKind::Docker)).map(str::to_string),
+        runtimes: Default::default(),
     }
 }
 
@@ -1448,11 +1460,17 @@ pub(crate) fn finish_run(f: FinishInputs<'_>, d: &Dispatched) -> Result<RunResul
             final_hash: f.final_hash.as_deref(),
             refused_artifacts: f.refused_artifacts,
             end: &end,
-            isolation: Some(run_isolation(
-                f.loaded.manifest.workload.image.as_deref(),
-                f.placement.tests_on_host,
-                f.placement.sandbox.clone(),
-            )),
+            isolation: Some(crate::lab::manifest::RunIsolation {
+                runtimes: crate::lab::runtimes::supplied(
+                    &f.loaded.manifest.workload.runtimes,
+                    crate::lab::runtimes::supplied_here(&f.placement),
+                ),
+                ..run_isolation(
+                    f.loaded.manifest.workload.image.as_deref(),
+                    f.placement.tests_on_host,
+                    f.placement.sandbox.clone(),
+                )
+            }),
         },
     )?;
     Ok(RunResult {
@@ -1715,6 +1733,7 @@ mod tests {
 
     fn basic_spec() -> WorkloadSpec {
         WorkloadSpec {
+            runtimes: Default::default(),
             id: "coding".into(),
             provider: "coding-task".into(),
             description: None,
@@ -1797,7 +1816,96 @@ mod tests {
         .unwrap();
         let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(written["isolation"], serde_json::json!({"sandbox": "seatbelt", "tests": "seatbelt", "image_not_used": "node:22"}));
-        assert_eq!(written["manifest_schema_version"], "1.4");
+        assert_eq!(written["manifest_schema_version"], "1.5");
+    }
+
+    /// (#3831) A run records the exact version of each runtime darkmux
+    /// supplied it from the workload's `runtimes`: under Seatbelt, and for
+    /// tests on the host; never under Docker, where the image supplies them.
+    #[test]
+    fn the_manifest_records_the_declared_runtimes_darkmux_supplied() {
+        use darkmux_sandbox::BackendKind;
+        let Some(platform) = darkmux_platform::current().node_release_platform() else { return };
+        let tmp = TempDir::new().unwrap();
+        let mut spec = basic_spec();
+        spec.runtimes = [("node".to_string(), "24".to_string())].into();
+        let loaded = make_loaded(spec, tmp.path().to_path_buf());
+        let profile = darkmux_types::Profile::default();
+        let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
+        let on_host = RunPlacement { tests_on_host: true, ..placed(BackendKind::Docker) };
+        for (i, (placement, want)) in [(placed(BackendKind::Seatbelt), true), (on_host, true), (placed(BackendKind::Docker), false)].into_iter().enumerate() {
+            let run_dir = tmp.path().join(format!("run{i}"));
+            fs::create_dir_all(&run_dir).unwrap();
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new() };
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, placement }, &d).unwrap();
+            let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
+            let recorded = manifest["isolation"].get("runtimes").cloned();
+            let expected = want.then(|| serde_json::json!({"node": "24.22.3"}));
+            assert_eq!(recorded, expected, "case {i} on {platform}: {manifest}");
+        }
+    }
+
+    /// (#3831) Under `runtime.tests_on_host` a coding-task run's verify
+    /// command runs on the host, and for a workload declaring
+    /// `{"node": "24"}` it runs darkmux's Node 24 (the test build's fixture),
+    /// first on its PATH, never the host's own `node`, whatever the tree's
+    /// `.nvmrc` says.
+    #[test]
+    #[serial_test::serial]
+    fn a_tests_on_host_verify_run_gets_the_node_its_workload_declares() {
+        darkmux_types::run_in_own_process!();
+        let Some(platform) = darkmux_platform::current().node_release_platform() else { return };
+        let tmp = TempDir::new().unwrap();
+        let sandbox = tmp.path().join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::write(sandbox.join(".nvmrc"), "22\n").unwrap();
+        let mut spec = verify_spec("node; command -v node");
+        spec.runtimes = [("node".to_string(), "24".to_string())].into();
+        let loaded = make_loaded(spec, tmp.path().to_path_buf());
+        let on_host = RunPlacement { tests_on_host: true, ..placed(darkmux_sandbox::BackendKind::Seatbelt) };
+        let plan = verify_plan(&loaded, &sandbox, |l| TestRunner::for_workload(l, &on_host)).unwrap();
+        assert_eq!(plan.as_ref().map(|p| &p.runner.placement), Some(&Placement::Host));
+        let outcome = run_verify_command(plan.as_ref(), tmp.path(), &sandbox).unwrap().unwrap();
+        let out = fs::read_to_string(tmp.path().join("verify-output.txt")).unwrap();
+        let node = darkmux_types::config_access::toolchains_dir().join(format!("node-24.22.3-{platform}/bin/node"));
+        assert!(outcome.passed, "{out}");
+        assert!(out.contains("v24.22.3") && out.contains(node.to_str().unwrap()), "{out}");
+    }
+
+    /// (#3831, the central claim through the lab path) A coding-task run's
+    /// verify command under Seatbelt, for a workload declaring
+    /// `{"node": "24"}`, runs darkmux's Node 24 (the test build's fixture of
+    /// it) from the toolchains folder: the runner the run builds carries the
+    /// declaration to the contained command, and the grader shares it.
+    #[test]
+    #[serial_test::serial]
+    fn a_seatbelt_verify_run_gets_the_node_its_workload_declares() {
+        darkmux_types::run_in_own_process!();
+        let Some(platform) = darkmux_platform::current().node_release_platform() else { return };
+        if !darkmux_sandbox::SeatbeltBackend::available() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let sandbox = tmp.path().join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::write(sandbox.join(".nvmrc"), "22\n").unwrap();
+        let mut spec = verify_spec("node; command -v node");
+        spec.runtimes = [("node".to_string(), "24".to_string())].into();
+        let loaded = make_loaded(spec, tmp.path().to_path_buf());
+        let plan = verify_plan(&loaded, &sandbox, |l| TestRunner::for_workload(l, &placed(darkmux_sandbox::BackendKind::Seatbelt))).unwrap();
+        assert_eq!(plan.as_ref().map(|p| &p.runner.runtimes), Some(&loaded.manifest.workload.runtimes), "the grader's runner is this one");
+        let state = TempDir::new().unwrap();
+        let prev = std::env::var_os(darkmux_sandbox::seatbelt::STATE_DIR_ENV);
+        unsafe { std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path()) };
+        let outcome = run_verify_command(plan.as_ref(), tmp.path(), &sandbox);
+        unsafe {
+            match prev { Some(v) => std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, v), None => std::env::remove_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV) }
+        }
+        assert!(outcome.unwrap().unwrap().passed);
+        let out = fs::read_to_string(tmp.path().join("verify-output.txt")).unwrap();
+        let node = darkmux_types::config_access::toolchains_dir().join(format!("node-24.22.3-{platform}/bin/node"));
+        assert!(out.contains("v24.22.3") && out.contains(node.to_str().unwrap()), "{out}");
+        assert!(!out.contains("v22.23.5") && !out.contains("v26.13.1"), "{out}");
     }
 
     #[test]
@@ -1852,7 +1960,7 @@ mod tests {
         assert_eq!(dispatch_isolation(Some("node:22"), Ok(BackendKind::Docker)).image_not_used, None);
         let src = include_str!("tool_bench.rs");
         assert!(src.contains("isolation: Some(isolation),"), "tool-bench's manifest carries its isolation");
-        assert!(src.contains("crate::providers::coding_task::dispatch_isolation(wl.image.as_deref(), sandbox.clone().map(|s| s.kind))"));
+        assert!(src.contains("crate::providers::coding_task::dispatch_isolation(wl.image.as_deref(), kind)"));
     }
 
     /// (#3112 review) Where a run's tests ran is a measured variable: the
@@ -3174,6 +3282,8 @@ mod tests {
     fn manifest_recording(sandbox: &str, tests: &str) -> crate::lab::manifest::RunManifest {
         crate::lab::manifest::RunManifest {
             isolation: Some(crate::lab::manifest::RunIsolation {
+                extras: Default::default(),
+                runtimes: Default::default(),
                 sandbox: Some(sandbox.into()),
                 tests: Some(tests.into()),
                 image_not_used: None,
@@ -3272,13 +3382,13 @@ mod tests {
     #[test]
     fn verify_paths_name_the_sandbox_as_the_placement_sees_it() {
         let sandbox = Path::new("/tmp/sb");
-        let contained = TestRunner { placement: Placement::Container("img".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None };
+        let contained = TestRunner { placement: Placement::Container("img".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None, runtimes: Default::default() };
         assert_eq!(contained.view(sandbox), "/workspace");
         // (#3112 review) A Seatbelt sandbox sees the tree at its own
         // (canonical) path, so `${SANDBOX}` and a grader's report path name
         // where the tree is, not Docker's `/workspace`.
         let real = tempfile::TempDir::new().unwrap();
-        let seatbelt = TestRunner { placement: Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Seatbelt), read: None };
+        let seatbelt = TestRunner { placement: Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Seatbelt), read: None, runtimes: Default::default() };
         assert_eq!(seatbelt.view(real.path()), real.path().canonicalize().unwrap().display().to_string());
         assert_eq!(TestRunner::host().view(sandbox), "/tmp/sb");
         assert_eq!(verify_workdir(Some("${SANDBOX_DIR}/app"), "/workspace").unwrap(), "app");
@@ -3296,7 +3406,7 @@ mod tests {
     /// still recorded); a timeout fails; only an interrupt is an error.
     #[test]
     fn a_verify_that_never_ran_fails_and_says_why() {
-        let docker_runner = TestRunner { placement: Placement::Container("img".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None };
+        let docker_runner = TestRunner { placement: Placement::Container("img".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None, runtimes: Default::default() };
         let never = contained_command::NotRun("Unable to find image".into());
         let (passed, details, output) = verify_result(Err(never), "npm test", &docker_runner).unwrap();
         assert!(!passed && details.contains("Unable to find image") && details.contains("runtime.tests_on_host"), "{details}");
@@ -3359,7 +3469,7 @@ mod tests {
         );
         spec.verify.as_mut().unwrap().cwd = Some("app".into());
         let loaded = make_loaded(spec, tmp.path().to_path_buf());
-        let contained = |_: &LoadedWorkload| Ok(TestRunner { placement: Placement::Container("node:22-bookworm-slim".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None });
+        let contained = |_: &LoadedWorkload| Ok(TestRunner { placement: Placement::Container("node:22-bookworm-slim".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None, runtimes: Default::default() });
         let plan = verify_plan(&loaded, &sandbox, contained).unwrap();
         let outcome = run_verify_command(plan.as_ref(), &run_dir, &sandbox).unwrap().unwrap();
         let output = fs::read_to_string(run_dir.join("verify-output.txt")).unwrap();

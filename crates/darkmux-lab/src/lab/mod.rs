@@ -37,6 +37,9 @@ pub mod profile_check;
 // re-export keeps all existing `crate::lab::paths::*` paths resolving unchanged.
 pub use darkmux_types::paths;
 pub mod registry;
+// (#3831) A workload's declared runtimes at the preflight and in the run's
+// manifest.
+pub mod runtimes;
 // (#1222 Phase B packet 4; renamed from `funnel` in #1349 — the earlier
 // name described a retired bespoke execution mechanism this driver no
 // longer needs) The PR-review pipeline driver — bundles → probe (k draws)

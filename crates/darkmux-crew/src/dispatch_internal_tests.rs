@@ -3435,6 +3435,7 @@
     /// daemon is contacted on the way.
     fn dispatch_preflight_probe_opts() -> crate::dispatch::DispatchOpts {
         crate::dispatch::DispatchOpts {
+            declared_runtimes: Default::default(),
             finding_sites: None,
             // (#2914) Work never runs on the utility model.
             allow_utility_model: false,
@@ -6988,8 +6989,9 @@ S(("127.0.0.1", port), H).serve_forever()
         let prev = std::env::var_os("DARKMUX_HOME");
         unsafe { std::env::set_var("DARKMUX_HOME", &home_path) };
         let session = darkmux_types::session_id::SessionId::adhoc(darkmux_types::session_id::RunId::standalone("n3561").unwrap(), "coder", "1");
-        let docker = dispatch_toolchain(BackendKind::Docker, &ws, &session);
-        let seatbelt = dispatch_toolchain(BackendKind::Seatbelt, &ws, &session);
+        let none = crate::managed_toolchain::NONE_DECLARED.clone();
+        let docker = dispatch_toolchain(BackendKind::Docker, &ws, &none, &session);
+        let seatbelt = dispatch_toolchain(BackendKind::Seatbelt, &ws, &none, &session);
         unsafe {
             match prev { Some(v) => std::env::set_var("DARKMUX_HOME", v), None => std::env::remove_var("DARKMUX_HOME") }
         }
@@ -7001,6 +7003,89 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(got.env, vec![("NODE_OPTIONS".to_string(), format!("--require \"{}\"", node.join("darkmux/listen-loopback.cjs").display()))]);
         let want = format!("{}:{}", node.join("bin").display(), darkmux_sandbox::SandboxBackend::default_path(&darkmux_sandbox::SeatbeltBackend).unwrap());
         assert_eq!(got.path.as_deref(), Some(want.as_str()));
+    }
+
+    /// (#3831) A lab dispatch's declared runtimes (`DispatchOpts::declared_runtimes`)
+    /// are its sandbox's toolchain on the host: the declared Node over the
+    /// workspace's `.node-version`, and the declared Python, each folder
+    /// read-only and its `bin` first; in a container, none (the image's).
+    #[test]
+    #[serial_test::serial]
+    fn a_dispatch_toolchain_is_the_lab_workloads_declared_runtimes() {
+        use darkmux_sandbox::BackendKind;
+        darkmux_types::run_in_own_process!();
+        let Some(platform) = darkmux_platform::current().node_release_platform() else { return };
+        if !crate::managed_toolchain::PYTHON.pins.iter().any(|p| p.platform == platform) {
+            return;
+        }
+        let ws = tempfile::TempDir::new().unwrap();
+        std::fs::write(ws.path().join(".node-version"), "24\n").unwrap();
+        let session = darkmux_types::session_id::SessionId::adhoc(darkmux_types::session_id::RunId::standalone("n3831").unwrap(), "coder", "1");
+        let declared: crate::managed_toolchain::Declarations =
+            [("node", "22"), ("python", "3.13")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(dispatch_toolchain(BackendKind::Docker, ws.path(), &declared, &session).unwrap(), darkmux_sandbox::toolchain::Toolchain::default());
+        let got = dispatch_toolchain(BackendKind::Seatbelt, ws.path(), &declared, &session).unwrap();
+        let toolchains = darkmux_types::config_access::toolchains_dir();
+        let (node, python) = (toolchains.join(format!("node-22.23.5-{platform}")), toolchains.join(format!("python-3.13.18-{platform}")));
+        assert_eq!(got.read_only, vec![node.clone(), python.clone()]);
+        let path = got.path.unwrap_or_default();
+        assert!(path.starts_with(&format!("{}:{}:", node.join("bin").display(), python.join("bin").display())), "{path}");
+    }
+
+    /// (#3831) The model's own sandbox: a dispatch whose opts declare
+    /// `{"node": "24"}` resolves its toolchain (`container_toolchain`, from
+    /// `DispatchOpts::declared_runtimes`) and runs under Seatbelt with the
+    /// policy the dispatch builds (`dispatch_policy_for`, the runtime program
+    /// swapped for `sh`): `node` there is darkmux's Node 24, first on the
+    /// sandbox's PATH, though the workspace's `.nvmrc` names 22.
+    #[test]
+    #[serial_test::serial]
+    fn a_dispatch_sandbox_runs_the_node_its_opts_declare() {
+        use darkmux_sandbox::{BackendKind, SandboxBackend, SeatbeltBackend};
+        darkmux_types::run_in_own_process!();
+        let Some(platform) = darkmux_platform::current().node_release_platform() else { return };
+        if !SeatbeltBackend::available() {
+            return;
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let (ws, out) = (root_path.join("ws"), root_path.join("out"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(ws.join(".nvmrc"), "22\n").unwrap();
+        let mut opts = dispatch_preflight_probe_opts();
+        opts.declared_runtimes = [("node".to_string(), "24".to_string())].into();
+        let execution = darkmux_types::execution_id::ExecutionId::mint();
+        let mut sink = |_: darkmux_flow::FlowRecord| {};
+        let mut bookend = DispatchBookendGuard::new(&mut sink, opts.role_id.clone(), opts.session.clone(), execution.clone(), "m".into(), None, None);
+        let ask = ToolchainFor { kind: Ok(BackendKind::Seatbelt), workspace: &ws, model: "m", endpoint: None };
+        let toolchain = container_toolchain(&opts, &execution, ask, &mut bookend, std::time::Instant::now()).unwrap();
+        drop(bookend);
+        let mut cfg = base_argv_config();
+        cfg.workspace = ws.clone();
+        cfg.host_out = out;
+        cfg.cache_dir = None;
+        cfg.inject = false;
+        cfg.toolchain = toolchain;
+        let mut policy = dispatch_policy_for(&cfg, &SeatbeltBackend);
+        policy.name = format!("n3831-dispatch-{}", std::process::id());
+        policy.stdin = false;
+        policy.entrypoint = Some("/bin/sh".into());
+        policy.command = vec!["-c".into(), "node; command -v node".into()];
+        policy.workdir = Some(ws.display().to_string());
+        let state = tempfile::TempDir::new().unwrap();
+        let prev = std::env::var_os(darkmux_sandbox::seatbelt::STATE_DIR_ENV);
+        unsafe { std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path()) };
+        let (cmd, _) = SeatbeltBackend.run(&policy);
+        let ran = crate::bounded_command::run_bounded(cmd, std::time::Duration::from_secs(60));
+        unsafe {
+            match prev { Some(v) => std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, v), None => std::env::remove_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV) }
+        }
+        let crate::bounded_command::Bounded::Finished { stdout, stderr, .. } = ran else { panic!("{ran:?}") };
+        let out = String::from_utf8_lossy(&stdout).into_owned();
+        let node = darkmux_types::config_access::toolchains_dir().join(format!("node-24.22.3-{platform}/bin/node"));
+        assert_eq!(out.lines().next(), Some("v24.22.3"), "{out}{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(out.lines().last(), node.to_str(), "{out}");
     }
 
     /// (#3561 review) A dispatch whose toolchain is refused ends in one

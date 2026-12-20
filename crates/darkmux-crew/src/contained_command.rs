@@ -78,6 +78,11 @@ pub struct Run<'a> {
     pub user: Option<String>,
     /// The prefix of the container's name.
     pub name_prefix: &'a str,
+    /// (#3831) The runtimes the lab workload declares: on the host (a sandbox
+    /// there, or `runtime.tests_on_host`) each pinned build first on PATH, or
+    /// the run is refused; a container keeps its image's.
+    /// [`crate::managed_toolchain::NONE_DECLARED`] for every other run.
+    pub runtimes: &'a crate::managed_toolchain::Declarations,
 }
 
 /// (#3112) What a run's container may see and do: the tree at `/workspace`,
@@ -172,7 +177,7 @@ fn toolchain_for(backend: &dyn SandboxBackend, run: &Run) -> Result<darkmux_sand
         return Ok(darkmux_sandbox::toolchain::Toolchain::default());
     }
     let workdir = run.tree.join(run.workdir.trim_matches('/'));
-    let installed = crate::managed_toolchain::for_sandbox(&[&workdir, run.tree], darkmux_flow::payload::ToolchainUse::Command, None, &mut |n| {
+    let installed = crate::managed_toolchain::for_sandbox(&[&workdir, run.tree], run.runtimes, darkmux_flow::payload::ToolchainUse::Command, None, &mut |n| {
         if let Some(line) = crate::managed_toolchain::said(n) {
             eprintln!("darkmux: {line}");
         }
@@ -180,6 +185,25 @@ fn toolchain_for(backend: &dyn SandboxBackend, run: &Run) -> Result<darkmux_sand
     .map_err(NotRun)?;
     let managed = crate::managed_toolchain::managed(&installed);
     Ok(darkmux_sandbox::toolchain::with_managed(&managed, backend.default_path().unwrap_or_default()))
+}
+
+/// (#3831) The PATH a run on the host gets when its workload declares
+/// runtimes: each declared build (installed now if it is not yet) first,
+/// then this process's own PATH. `None` when it declares none: the host's
+/// PATH as it is.
+fn host_path_with(declared: &crate::managed_toolchain::Declarations) -> Result<Option<String>, NotRun> {
+    if declared.is_empty() {
+        return Ok(None);
+    }
+    let installed = crate::managed_toolchain::declared_on_host(declared, darkmux_flow::payload::ToolchainUse::Command, &mut |n| {
+        if let Some(line) = crate::managed_toolchain::said(n) {
+            eprintln!("darkmux: {line}");
+        }
+    })
+    .map_err(NotRun)?;
+    let bins: Vec<PathBuf> = installed.iter().map(|i| i.bin()).collect();
+    let host = std::env::var("PATH").unwrap_or_default();
+    Ok(Some(darkmux_sandbox::toolchain::search_path(&bins, &host)))
 }
 
 /// (#3112) What a failed mount check says inside the sandbox: Docker's likely
@@ -207,6 +231,9 @@ pub fn command(placement: &Placement, run: &Run) -> Result<(Command, Option<Sand
         Placement::Host => {
             let mut cmd = Command::new("sh");
             cmd.arg("-c").arg(run.command).current_dir(run.tree.join(run.workdir));
+            if let Some(path) = host_path_with(run.runtimes)? {
+                cmd.env("PATH", path);
+            }
             Ok((cmd, None))
         }
         Placement::Container(image, kind) => {
@@ -391,7 +418,7 @@ mod tests {
     use super::*;
 
     fn a_run<'a>(mounts: &'a [(PathBuf, String)], user: Option<String>) -> Run<'a> {
-        Run { command: "npm test", tree: Path::new("/tmp/s/tree"), workdir: "pkg", mounts, user, name_prefix: "darkmux-test" }
+        Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "npm test", tree: Path::new("/tmp/s/tree"), workdir: "pkg", mounts, user, name_prefix: "darkmux-test" }
     }
 
     /// The container sees the tree and the named mounts only: no network,
@@ -424,7 +451,7 @@ mod tests {
         let tree = root.path().join("tree");
         std::fs::create_dir_all(tree.join("pkg")).unwrap();
         let real = root.path().canonicalize().unwrap();
-        let run = Run { command: "npm test", tree: &tree, workdir: "pkg", mounts: &[], user: None, name_prefix: "darkmux-test" };
+        let run = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "npm test", tree: &tree, workdir: "pkg", mounts: &[], user: None, name_prefix: "darkmux-test" };
         let p = policy_for("unused", "darkmux-test-1", &run, &darkmux_sandbox::SeatbeltBackend);
         assert_eq!(p.workdir, Some(real.join("tree/pkg").display().to_string()));
         let check = real.join(format!("{SENTINEL}-darkmux-test-1")).display().to_string();
@@ -445,7 +472,7 @@ mod tests {
     #[serial_test::serial]
     fn a_contained_command_is_held_to_the_sandbox_memory_setting() {
         let tree = tempfile::TempDir::new().unwrap();
-        let run = Run { command: "npm test", tree: tree.path(), workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test" };
+        let run = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "npm test", tree: tree.path(), workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test" };
         let k = darkmux_types::config_access::SANDBOX_MEMORY_ENV;
         let prev = std::env::var_os(k);
         unsafe { std::env::remove_var(k) };
@@ -581,7 +608,7 @@ mod tests {
         let (record, prev) = fake_docker(dir.path(), &ps, false);
         let tree = dir.path().join("tree");
         std::fs::create_dir(&tree).unwrap();
-        let run_ = Run { command: "true", tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test" };
+        let run_ = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "true", tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test" };
         let ran = run(&Placement::Container("img:1".into(), darkmux_sandbox::BackendKind::Docker), &run_, Duration::from_secs(20));
         restore_path(prev);
         let Ok(Bounded::Finished { stdout, .. }) = ran else { panic!("{ran:?}") };
@@ -606,7 +633,7 @@ mod tests {
         let (record, prev) = fake_docker(dir.path(), "", true);
         let tree = dir.path().join("tree");
         std::fs::create_dir(&tree).unwrap();
-        let run_ = Run { command: "sleep 300", tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test" };
+        let run_ = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "sleep 300", tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test" };
         let ran = run(&Placement::Container("img:1".into(), darkmux_sandbox::BackendKind::Docker), &run_, Duration::from_secs(2));
         restore_path(prev);
         assert!(matches!(ran, Ok(Bounded::TimedOut { .. })), "{ran:?}");
@@ -630,7 +657,7 @@ mod tests {
         let root = tempfile::TempDir::new().unwrap();
         let tree = root.path().join("tree");
         std::fs::create_dir_all(&tree).unwrap();
-        let r = Run { command: "true", tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test" };
+        let r = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "true", tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test" };
         let program = |placement: &Placement, setting: &str| {
             under_sandbox(setting, || command(placement, &r).map(|(cmd, _)| cmd.get_program().to_string_lossy().into_owned()))
         };
@@ -668,7 +695,7 @@ mod tests {
             std::env::set_var("DARKMUX_SANDBOX", "seatbelt");
             std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path());
         }
-        let r = Run { command: "true", tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test" };
+        let r = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "true", tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test" };
         let ran = run(&Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt), &r, Duration::from_secs(30));
         unsafe {
             match prev_path { Some(v) => std::env::set_var("PATH", v), None => std::env::remove_var("PATH") }
@@ -722,7 +749,7 @@ mod tests {
             home_secret.display(),
             preload.display()
         );
-        let r = Run { command: &command, tree: &tree, workdir: "pkg", mounts: &[], user: None, name_prefix: "darkmux-test" };
+        let r = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: &command, tree: &tree, workdir: "pkg", mounts: &[], user: None, name_prefix: "darkmux-test" };
         let ran = run(&Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt), &r, Duration::from_secs(60));
         unsafe {
             for (k, v) in saved {
@@ -742,6 +769,90 @@ mod tests {
         // of its own, so a line-equality check could never fire.
         assert!(!out.contains("scratch-secret"), "the sandbox read darkmux state beside the toolchain: {out}");
         assert!(!out.contains("home-secret"), "the sandbox read the darkmux root: {out}");
+    }
+
+    /// The environment a run under a sandbox on the host reads, set for one
+    /// call of `f` and put back after it.
+    fn with_env<T>(pairs: &[(&str, &std::ffi::OsStr)], f: impl FnOnce() -> T) -> T {
+        let saved: Vec<_> = pairs.iter().map(|(k, _)| (k.to_string(), std::env::var_os(k))).collect();
+        unsafe {
+            for (k, v) in pairs {
+                std::env::set_var(k, v);
+            }
+        }
+        let got = f();
+        unsafe {
+            for (k, v) in saved {
+                match v { Some(v) => std::env::set_var(&k, v), None => std::env::remove_var(&k) }
+            }
+        }
+        got
+    }
+
+    /// (#3831, the central claim) A contained run under Seatbelt whose
+    /// workload declares `{"node": "24", "python": "3.13"}` runs Node 24 and
+    /// Python 3.13 from darkmux's toolchains (the test build's local fixtures
+    /// of them), never the host's and never the default Node 26: its own PATH
+    /// starts with each declared build's `bin`, and `node` and `python3`
+    /// resolve there, though the tree's `.nvmrc` asks for 22. A version with
+    /// no pin refuses the run before it starts.
+    #[test]
+    #[serial_test::serial]
+    fn a_seatbelt_contained_run_runs_the_runtimes_its_workload_declares() {
+        darkmux_types::run_in_own_process!();
+        let Some(platform) = darkmux_platform::current().node_release_platform() else { return };
+        if !darkmux_sandbox::SeatbeltBackend::available() || !crate::managed_toolchain::PYTHON.pins.iter().any(|p| p.platform == platform) {
+            return;
+        }
+        let toolchains = darkmux_types::config_access::toolchains_dir();
+        let root = tempfile::TempDir::new().unwrap();
+        let tree = root.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join(".nvmrc"), "22\n").unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+        let declared: crate::managed_toolchain::Declarations =
+            [("node", "24"), ("python", "3.13")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let command = "node; python3; echo \"$PATH\"; command -v node; command -v python3";
+        let r = Run { command, tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test", runtimes: &declared };
+        let seatbelt = Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt);
+        let env = [("DARKMUX_SANDBOX", std::ffi::OsStr::new("seatbelt")), (darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path().as_os_str())];
+        let ran = with_env(&env, || run(&seatbelt, &r, Duration::from_secs(60)));
+        let Ok(Bounded::Finished { success: true, stdout, .. }) = ran else { panic!("{ran:?}") };
+        let out = String::from_utf8_lossy(&stdout).into_owned();
+        let lines: Vec<&str> = out.lines().collect();
+        let node = toolchains.join(format!("node-24.22.3-{platform}/bin"));
+        let python = toolchains.join(format!("python-3.13.18-{platform}/bin"));
+        assert_eq!(lines[0], "v24.22.3", "Node 24, not the .nvmrc's 22 nor the default 26: {out}");
+        assert_eq!(lines[2], "Python 3.13.18", "{out}");
+        let path: Vec<&str> = lines[3].split(':').collect();
+        assert_eq!(&path[..2], [node.to_str().unwrap(), python.to_str().unwrap()], "the declared builds lead the sandbox's PATH: {out}");
+        assert_eq!(lines[4], node.join("node").display().to_string(), "{out}");
+        assert_eq!(lines[5], python.join("python3").display().to_string(), "{out}");
+        let unpinned: crate::managed_toolchain::Declarations = [("node".to_string(), "25".to_string())].into();
+        let r = Run { runtimes: &unpinned, ..r };
+        let refused = with_env(&env, || run(&seatbelt, &r, Duration::from_secs(60))).unwrap_err().0;
+        assert!(refused.contains("Node 25") && refused.contains("runtime.sandbox docker"), "{refused}");
+    }
+
+    /// (#3831) Tests run on the host (`runtime.tests_on_host`) get the
+    /// declared builds first on PATH too, never only the host's; a run that
+    /// declares nothing keeps the host's PATH as it is.
+    #[test]
+    #[serial_test::serial]
+    fn a_host_run_puts_the_declared_runtimes_first_on_its_path() {
+        darkmux_types::run_in_own_process!();
+        let Some(platform) = darkmux_platform::current().node_release_platform() else { return };
+        let tree = tempfile::TempDir::new().unwrap();
+        let declared: crate::managed_toolchain::Declarations = [("node".to_string(), "24".to_string())].into();
+        let r = Run { command: "node; command -v node", tree: tree.path(), workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test", runtimes: &declared };
+        let ran = run(&Placement::Host, &r, Duration::from_secs(30));
+        let Ok(Bounded::Finished { success: true, stdout, .. }) = ran else { panic!("{ran:?}") };
+        let out = String::from_utf8_lossy(&stdout).into_owned();
+        let node = darkmux_types::config_access::toolchains_dir().join(format!("node-24.22.3-{platform}/bin/node"));
+        assert_eq!(out.lines().next(), Some("v24.22.3"), "{out}");
+        assert_eq!(out.lines().last(), Some(node.to_str().unwrap()), "{out}");
+        let (cmd, _) = command(&Placement::Host, &a_run(&[], None)).unwrap();
+        assert!(cmd.get_envs().all(|(k, _)| k != "PATH"), "a run that declares nothing keeps the host's PATH");
     }
 
     /// On the host the command runs in the tree's working directory.
@@ -819,6 +930,7 @@ mod tests {
         let tree = tempfile::TempDir::new().unwrap();
         std::fs::write(tree.path().join("a.txt"), "hello").unwrap();
         let run_ = Run {
+            runtimes: &crate::managed_toolchain::NONE_DECLARED,
             command: "cat a.txt && ! getent hosts example.com",
             tree: tree.path(),
             workdir: "",
