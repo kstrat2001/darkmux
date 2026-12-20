@@ -1,0 +1,9 @@
+scenario: endpoint_error_event_fatal
+outcome: Err(endpoint sent an error event mid-stream: model n…)
+sleeps: []
+requests:
+  #1 model="test-model" max_tokens=32000 stream=true roles=[system,user]
+checkpoint: none
+events:
+  {"schema_version":"1.2","type":"trajectory.header"}
+  {"prompt_chars":11,"seq":1,"system_chars":11,"type":"model.streaming.start"}

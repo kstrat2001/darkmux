@@ -14,6 +14,23 @@ darkmux release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A server that ends a stream over a malformed tool call ends the turn, not the dispatch
+  (#3839).** Genie 0.4.0 parses tool calls itself and, on a malformed one, sends an error
+  event and ends the stream ("The model called 'read_file' which is not among the offered
+  tools", "The model produced a malformed tool call: parameter 'offset' appears more than
+  once"). The runtime read any such event as fatal, so four Qwen3.8-27B runs ended this way.
+  Those two messages now end only the turn: the response is discarded and the next call goes
+  out with a `[darkmux-runtime]` note quoting the server's message. The refused turn counts
+  as a turn and against the same bound as a turn of only invalid tool-call names (three in a
+  row escalate with `escalation_malformed_tool_calls`). Every other mid-stream error event
+  still ends the dispatch. Trajectory schema 1.2 adds the `dispatch.endpoint.tool_call_refused`
+  event (the server's message, the count against the bound, and for an unoffered name the
+  bucket the same call takes on LM Studio); a refused turn's reasoning is recorded as any
+  call's is, and the trajectory fold counts the turn and its call (`tool_calls_invalid_name` /
+  `tool_calls_ungranted` for an unoffered name, a new `tool_calls_unparsed` otherwise).
+
 ## [5.13.2] - 2026-12-20
 
 **Fixes since 5.13.1: an eval that pins an image runs under Seatbelt instead of failing at once, and

@@ -1,0 +1,31 @@
+scenario: endpoint_refusal_reasoning
+outcome: Stop
+final_answer: None
+turn_delay_effective_ms: 0
+failed_to_run: 0
+messages:
+  system chars=11 calls=0 "test system"
+  user chars=11 calls=0 "do the task"
+  system chars=353 calls=0 "[darkmux-runtime] The server rejected the tool c…"
+  assistant chars=4 calls=0 "done"
+sleeps: []
+requests:
+  #1 model="test-model" max_tokens=32000 stream=true roles=[system,user]
+  #2 model="test-model" max_tokens=32000 stream=true roles=[system,user,user]
+checkpoint: turns=1 tokens=0 compactions=0 hand_back=false pending=0 seq_base=0 head_started=false roles=[system,user,system]
+events:
+  {"schema_version":"1.2","type":"trajectory.header"}
+  {"prompt_chars":11,"seq":1,"system_chars":11,"type":"model.streaming.start"}
+  {"cumulative_chars":0,"delta_chars":0,"generated_chars":35,"partial_index":1,"seq":1,"tool_calls_present":false,"type":"model.partial"}
+  {"cumulative_chars":46,"delta_chars":46,"generated_chars":81,"partial_index":2,"seq":1,"tool_calls_present":false,"type":"model.partial"}
+  {"chars_per_token":null,"observations":0,"partial_count":2,"seq":1,"tool_calls_count":0,"total_content_chars":46,"type":"model.streaming.end"}
+  {"reasoning_chars":35,"reasoning_format":"separate-field","reasoning_text":"I need the file, so I will read it.","seq":1,"type":"model.reasoning"}
+  {"reasoning_chars":23,"reasoning_format":"inline-think-tags","reasoning_text":"call read_file on x.txt","seq":1,"type":"model.reasoning"}
+  {"consecutive_malformed_turns":1,"limit":3,"message":"The model called 'read_file' which is not among the offered tools","reason":"not_a_tool","seq":1,"type":"dispatch.endpoint.tool_call_refused"}
+  {"prompt_chars":11,"seq":2,"system_chars":364,"type":"model.streaming.start"}
+  {"cumulative_chars":4,"delta_chars":4,"generated_chars":4,"partial_index":1,"seq":2,"tool_calls_present":false,"type":"model.partial"}
+  {"cumulative_chars":4,"delta_chars":0,"generated_chars":4,"partial_index":2,"seq":2,"tool_calls_present":false,"type":"model.partial"}
+  {"chars_per_token":0.800000011920929,"observations":0,"partial_count":2,"seq":2,"tool_calls_count":0,"total_content_chars":4,"type":"model.streaming.end"}
+  {"max":null,"seq":2,"type":"dispatch.context","used":100}
+  {"calls_planned":true,"finish_reason":"stop","seq":2,"tool_calls":null,"type":"model.completed","usage":{"cached_tokens":null,"completion_tokens":5,"prompt_tokens":100,"reasoning_tokens":null,"total_tokens":105}}
+  {"seq":2,"type":"dispatch.reasoning_bound.not_applied"}

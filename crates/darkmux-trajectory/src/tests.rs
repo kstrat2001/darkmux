@@ -79,6 +79,7 @@ fn the_wire_names_are_fixed() {
         "dispatch.per_turn_cap.salvaged", "dispatch.tool_call.discarded",
         "dispatch.tool.malformed_names", "dispatch.escalation.triggered",
         "dispatch.feedback.injected", "trajectory.header", "model.prompt.progress",
+        "dispatch.endpoint.tool_call_refused",
     ];
     for name in names {
         let e = parse_line(&format!(r#"{{"type":"{name}"}}"#)).unwrap_or_else(|| panic!("{name} does not parse"));
@@ -198,6 +199,28 @@ fn tool_calls_that_never_ran_are_bucketed_by_why() {
     ]);
     assert_eq!((f.tool_calls(), f.tool_calls_failed()), (3, 1), "a call without `ok` predates #469 and succeeded");
     assert_eq!((f.tool_calls_invalid_name, f.tool_calls_ungranted), (5, 2));
+}
+
+/// (#3839) A turn the endpoint refused is a turn the runtime counted (it
+/// counts against `max_turns`), and its call is a tool call that never ran:
+/// a name the request did not offer lands in the bucket the same output
+/// would on LM Studio (its `reason`), and a call the endpoint could not parse
+/// in its own. A refusal on a turn that also completed a call (a checkpoint
+/// continuation) is still one turn.
+#[test]
+fn a_refused_turn_is_a_turn_and_its_call_one_that_never_ran() {
+    let f = fold(&[
+        r#"{"type":"dispatch.endpoint.tool_call_refused","seq":1,"reason":"not_a_tool"}"#,
+        r#"{"type":"dispatch.endpoint.tool_call_refused","seq":2,"reason":"real_tool_not_granted"}"#,
+        r#"{"type":"dispatch.endpoint.tool_call_refused","seq":3}"#,
+        r#"{"type":"model.completed","seq":4,"finish_reason":"length"}"#,
+        r#"{"type":"dispatch.endpoint.tool_call_refused","seq":4}"#,
+    ]);
+    assert_eq!(f.turns(), 4);
+    assert_eq!(f.model_calls, 1, "a refused call returned nothing to count as a call");
+    assert_eq!((f.tool_calls_invalid_name, f.tool_calls_ungranted, f.tool_calls_unparsed), (1, 1, 2));
+    assert_eq!(fold(&[r#"{"type":"dispatch.endpoint.tool_call_refused","seq":1}"#,
+        r#"{"type":"dispatch.endpoint.tool_call_refused","seq":2}"#]).turns(), 2);
 }
 
 #[test]
@@ -483,6 +506,23 @@ fn a_prompt_progress_event_reads_back_with_its_turn_and_counts() {
     assert_eq!((e.seq(), e.ts()), (Some(4), Some(9)));
 }
 
+/// (#3839, trajectory 1.2) The endpoint ended a stream over the model's tool
+/// call: the turn it ended, the server's message, and where the turn stands
+/// against the malformed-turn bound.
+#[test]
+fn an_endpoint_refusal_reads_back_with_its_message_and_count() {
+    let line = r#"{"type":"dispatch.endpoint.tool_call_refused","seq":3,"ts":9,"message":"The model called 'read_file' which is not among the offered tools","consecutive_malformed_turns":2,"limit":3}"#;
+    let e = parse_line(line);
+    assert!(
+        matches!(&e, Some(TrajectoryEvent::EndpointToolCallRefused(r)) if r.seq == 3
+            && r.message.starts_with("The model called 'read_file'")
+            && r.consecutive_malformed_turns == 2 && r.limit == 3),
+        "{e:?}"
+    );
+    let e = e.unwrap();
+    assert_eq!(parse_line(&serde_json::to_string(&e).unwrap()), Some(e));
+}
+
 /// Every event's turn and clock, by type: the clock for every type but the
 /// header (and an unknown type), the turn for every type but the execution
 /// bookends, the compaction events and the pre-send bound.
@@ -503,7 +543,7 @@ fn every_event_type_reports_its_turn_and_clock() {
         "dispatch.tool.repeated_failure", "dispatch.intra_turn_stall.recovered",
         "dispatch.empty_tool_calls.recovered", "dispatch.per_turn_cap.salvaged", "dispatch.tool_call.discarded",
         "dispatch.tool.malformed_names", "dispatch.escalation.triggered", "dispatch.feedback.injected",
-        "trajectory.header",
+        "dispatch.endpoint.tool_call_refused", "trajectory.header",
     ];
     for name in names {
         let e = parse_line(&format!(r#"{{"type":"{name}","seq":7,"ts":9}}"#)).unwrap_or_else(|| panic!("{name}"));

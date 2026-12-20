@@ -13360,6 +13360,8 @@ impl TailerState {
             | E::StaleContextTokens(_)
             | E::PreSendBound(_)
             | E::ReasoningBoundNotApplied(_)
+            // (#3839) Not yet surfaced: the escalation it can end in flows.
+            | E::EndpointToolCallRefused(_)
             | E::Unknown => {}
         }
     }
@@ -14475,6 +14477,7 @@ fn detector_finding(event: &darkmux_trajectory::TrajectoryEvent) -> Option<Telem
         | E::Checkpoint(_)
         | E::ReasoningBoundNotApplied(_)
         | E::FeedbackInjected(_)
+        | E::EndpointToolCallRefused(_)
         | E::Header(_)
                 | E::Unknown => None,
     }

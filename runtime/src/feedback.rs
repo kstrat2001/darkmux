@@ -195,6 +195,44 @@ const DEFAULT_TOOL_NOT_GRANTED_TEMPLATE: &str =
      not granted — {offending}. None were executed. Tools available to you: {tools}. \
      Use only the tools in that list.";
 
+/// (#3839) The note a turn is retried with after the endpoint ended the
+/// stream over the model's tool call (Genie 0.4.0 parses tool calls itself
+/// and refuses a malformed one instead of returning it). Placeholder
+/// `{message}` is the server's own error message, capped. NOT routed through
+/// [`FeedbackInjector`]: like `STALL_NUDGE_MESSAGE` it is the recovery itself,
+/// pushed right after the discarded call, so `DARKMUX_FEEDBACK_INJECTION`
+/// does not remove it and no per-role template overrides it. Directive and
+/// literal: it says what happened (the server rejected the call, nothing ran,
+/// the response is gone) and what to do next, in terms a model knows from
+/// function calling.
+const ENDPOINT_REFUSED_TOOL_CALL_TEMPLATE: &str =
+    "[darkmux-runtime] The server rejected the tool call in your previous response \
+     with this error: \"{message}\". No tool was executed, and that response was \
+     discarded. Make the tool call again through the function-calling channel: name \
+     only a tool you were offered, and give no argument more than once.";
+
+/// (#3839) The most characters of the server's message the note and the
+/// trajectory quote. The messages Genie sends are 65 to 84 characters; the
+/// cap keeps an endpoint that sends an error event up to the 1 MiB SSE line
+/// limit (`MAX_SSE_LINE_BYTES`) from putting that much into the model's
+/// context on every retry, while leaving room for a message that lists the
+/// offered tools.
+pub(crate) const MAX_QUOTED_REFUSAL_CHARS: usize = 500;
+
+/// (#3839) The server's message as quoted: whole up to
+/// [`MAX_QUOTED_REFUSAL_CHARS`], else cut at a character boundary and marked.
+pub(crate) fn capped_refusal_message(message: &str) -> String {
+    match message.char_indices().nth(MAX_QUOTED_REFUSAL_CHARS) {
+        None => message.to_string(),
+        Some((at, _)) => format!("{}…", &message[..at]),
+    }
+}
+
+/// (#3839) The retry note for a refused tool call, quoting `message`.
+pub(crate) fn endpoint_refused_tool_call_note(message: &str) -> String {
+    ENDPOINT_REFUSED_TOOL_CALL_TEMPLATE.replace("{message}", &capped_refusal_message(message))
+}
+
 /// Per-dispatch state — queue of pending feedback messages to inject
 /// at the top of the next loop iteration.
 ///
@@ -949,5 +987,37 @@ mod tests {
         assert!(content.contains("/workspace/lib.rs"), "{content}");
         assert!(content.contains("4 times"), "{content}");
         assert!(content.starts_with("[darkmux-runtime] Override:"), "{content}");
+    }
+
+    /// (#3839) The note a turn is retried with after the endpoint refused the
+    /// model's tool call. Model-facing text: pinned byte for byte, so a
+    /// wording change is a reviewed golden change, never a drift.
+    #[test]
+    fn the_endpoint_refusal_note_is_pinned() {
+        let note = endpoint_refused_tool_call_note(
+            "The model produced a malformed tool call: parameter 'offset' appears more than once",
+        );
+        assert_eq!(
+            note,
+            "[darkmux-runtime] The server rejected the tool call in your previous response \
+             with this error: \"The model produced a malformed tool call: parameter 'offset' \
+             appears more than once\". No tool was executed, and that response was discarded. \
+             Make the tool call again through the function-calling channel: name only a tool \
+             you were offered, and give no argument more than once."
+        );
+    }
+
+    /// (#3839) The server's message is quoted whole up to the cap, and cut
+    /// at a character boundary past it, marked as cut.
+    #[test]
+    fn the_quoted_refusal_is_capped_at_a_character_boundary() {
+        let short = "The model called 'read_file' which is not among the offered tools";
+        assert_eq!(capped_refusal_message(short), short);
+        let exact = "é".repeat(MAX_QUOTED_REFUSAL_CHARS);
+        assert_eq!(capped_refusal_message(&exact), exact, "at the cap nothing is cut");
+        let long = format!("{exact}tail");
+        let capped = capped_refusal_message(&long);
+        assert_eq!(capped, format!("{exact}…"));
+        assert!(endpoint_refused_tool_call_note(&long).contains(&format!("{exact}…\".")));
     }
 }

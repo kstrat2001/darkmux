@@ -1,0 +1,28 @@
+scenario: endpoint_refusals_escalate
+outcome: EscalationTriggered(MalformedToolCallsExhausted)
+final_answer: None
+turn_delay_effective_ms: 0
+failed_to_run: 0
+messages:
+  system chars=11 calls=0 "test system"
+  user chars=11 calls=0 "do the task"
+  system chars=371 calls=0 "[darkmux-runtime] The server rejected the tool c…"
+  system chars=371 calls=0 "[darkmux-runtime] The server rejected the tool c…"
+sleeps: []
+requests:
+  #1 model="test-model" max_tokens=32000 stream=true roles=[system,user]
+  #2 model="test-model" max_tokens=32000 stream=true roles=[system,user,user]
+  #3 model="test-model" max_tokens=32000 stream=true roles=[system,user,user,user]
+checkpoint: turns=2 tokens=0 compactions=0 hand_back=false pending=0 seq_base=0 head_started=false roles=[system,user,system,system]
+events:
+  {"schema_version":"1.2","type":"trajectory.header"}
+  {"prompt_chars":11,"seq":1,"system_chars":11,"type":"model.streaming.start"}
+  {"chars_per_token":null,"observations":0,"partial_count":0,"seq":1,"tool_calls_count":0,"total_content_chars":0,"type":"model.streaming.end"}
+  {"consecutive_malformed_turns":1,"limit":3,"message":"The model produced a malformed tool call: parameter 'offset' appears more than once","seq":1,"type":"dispatch.endpoint.tool_call_refused"}
+  {"prompt_chars":11,"seq":2,"system_chars":382,"type":"model.streaming.start"}
+  {"chars_per_token":null,"observations":0,"partial_count":0,"seq":2,"tool_calls_count":0,"total_content_chars":0,"type":"model.streaming.end"}
+  {"consecutive_malformed_turns":2,"limit":3,"message":"The model produced a malformed tool call: parameter 'offset' appears more than once","seq":2,"type":"dispatch.endpoint.tool_call_refused"}
+  {"prompt_chars":11,"seq":3,"system_chars":753,"type":"model.streaming.start"}
+  {"chars_per_token":null,"observations":0,"partial_count":0,"seq":3,"tool_calls_count":0,"total_content_chars":0,"type":"model.streaming.end"}
+  {"consecutive_malformed_turns":3,"limit":3,"message":"The model produced a malformed tool call: parameter 'offset' appears more than once","seq":3,"type":"dispatch.endpoint.tool_call_refused"}
+  {"model":"test-model","prompt_tokens":0,"reason":"escalation_malformed_tool_calls","seq":3,"type":"dispatch.escalation.triggered"}
