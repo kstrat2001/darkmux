@@ -58,7 +58,11 @@ darkmux release.
   with its text instead of as an assistant message, telling the model to continue it, or, once the
   turn's reasoning is closed, to give its final answer now. The reply opens a new turn, so it is
   stitched onto the banked one: a think block it opens is kept out of the answer, and text it
-  repeats from the end of the banked turn (16 characters or more, whole words) is dropped. The
+  repeats from the end of the banked turn is dropped (at least 16 characters holding three
+  distinct words, starting and ending on word boundaries, so runs of digits, punctuation,
+  separators or indentation are never trimmed). A cut-off reply that is only such a repeat spends
+  the stall budget as an empty one does, so a model re-emitting its last output escalates
+  (`escalation_intra_turn_stall_exhausted`) instead of spinning. The
   request LM Studio is sent for a cut-off turn is unchanged (pinned by a golden taken before this
   change). What is proven: every request and stitch above against scripted endpoints in the test
   suite; no run against a server that restarts has been made yet. An unregistered value is
