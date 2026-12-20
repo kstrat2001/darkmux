@@ -1497,7 +1497,7 @@ fn dispatch_task(
         config_path: config_path.map(str::to_string),
         force_container: false,
         max_completion_tokens: None,
-        image: image.map(str::to_string),
+        image: crate::providers::dispatch_image(image, Some(sandbox)),
         sandbox: Some(sandbox.clone()),
         model_base_url_override: None,
         step_id: None, // (#1483) set on the graph-step path only

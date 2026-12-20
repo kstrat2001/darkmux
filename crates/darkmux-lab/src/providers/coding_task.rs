@@ -709,7 +709,7 @@ fn dispatch_opts(
     sandbox: Option<std::result::Result<darkmux_sandbox::Selection, String>>,
 ) -> Result<darkmux_crew::dispatch::DispatchOpts> {
     let lab_inputs = crate::providers::lab_inputs(loaded)?;
-    let image = loaded.manifest.workload.image.as_deref();
+    let image = crate::providers::dispatch_image(loaded.manifest.workload.image.as_deref(), sandbox.as_ref());
     Ok(darkmux_crew::dispatch::DispatchOpts {
         workdir_git_writable: false,
         finding_sites: None,
@@ -749,7 +749,7 @@ fn dispatch_opts(
         // (#1199) Bench-only knobs; defaults preserve existing behavior.
         force_container: false,
         max_completion_tokens: None,
-        image: image.map(str::to_string),
+        image,
         sandbox,
         model_base_url_override: None,
         step_id: None, // (#1483) set on the graph-step path only
@@ -3083,6 +3083,35 @@ mod tests {
         let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
         let opts = dispatch_opts("coder", "p", &session, None, Default::default(), "p", None, tmp.path().join("out"), &loaded, Some(Err("refused here".into())));
         assert_eq!(opts.map(|o| o.sandbox).ok().flatten(), Some(Err("refused here".to_string())), "the run's own read, a refusal included");
+    }
+
+    /// A workload's pinned image goes to its dispatch only under Docker. A
+    /// host sandbox (Seatbelt, Landlock) runs this machine's own programs and
+    /// the dispatch refuses an image there, so every eval that pins one
+    /// (salt-shaker, idor-check, path-traversal, webhook-forgery) failed in
+    /// under a second on a Mac's default sandbox (2026-12-20); the run's
+    /// manifest already names the image as not used (`run_isolation`).
+    #[test]
+    fn a_pinned_image_reaches_the_dispatch_only_under_docker() {
+        use darkmux_sandbox::{BackendKind, Selection};
+        let tmp = TempDir::new().unwrap();
+        let mut spec = basic_spec();
+        spec.image = Some("node:24-slim".into());
+        let loaded = make_loaded(spec, tmp.path().to_path_buf());
+        let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
+        let image_for = |sandbox: Option<std::result::Result<Selection, String>>| {
+            dispatch_opts("coder", "p", &session, None, Default::default(), "p", None, tmp.path().join("out"), &loaded, sandbox)
+                .expect("opts")
+                .image
+        };
+        let sel = |kind| Some(Ok(Selection { kind, source: darkmux_types::config_access::Source::BuiltIn }));
+        assert_eq!(image_for(sel(BackendKind::Docker)).as_deref(), Some("node:24-slim"), "Docker runs the pinned image");
+        assert_eq!(image_for(sel(BackendKind::Seatbelt)), None, "Seatbelt runs this Mac's own programs");
+        assert_eq!(image_for(sel(BackendKind::Landlock)), None, "Landlock runs this host's own programs");
+        // No read of its own, or a refused one: the dispatch reads the
+        // setting itself and answers for it, so the image is handed on as before.
+        assert_eq!(image_for(None).as_deref(), Some("node:24-slim"));
+        assert_eq!(image_for(Some(Err("refused here".into()))).as_deref(), Some("node:24-slim"));
     }
 
     /// A coding-task run hands its dispatch its own read, and a crawl unit

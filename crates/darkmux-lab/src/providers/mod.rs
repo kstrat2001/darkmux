@@ -11,6 +11,20 @@ use crate::workloads::types::LoadedWorkload;
 use darkmux_crew::dispatch::LabInputs;
 use anyhow::Result;
 
+/// The image a lab dispatch is handed: the workload's pinned image under
+/// Docker, none under a host sandbox (Seatbelt, Landlock), which runs this
+/// machine's own programs and where the dispatch refuses an image; the run's
+/// manifest names the pinned image as not used instead (`run_isolation`).
+/// Without the run's own read of `runtime.sandbox`, or with a refused one, the
+/// dispatch reads the setting and answers for it, so the image goes on.
+pub(crate) fn dispatch_image(
+    declared: Option<&str>,
+    sandbox: Option<&std::result::Result<darkmux_sandbox::Selection, String>>,
+) -> Option<String> {
+    let on_host = matches!(sandbox, Some(Ok(sel)) if sel.kind != darkmux_sandbox::BackendKind::Docker);
+    declared.filter(|_| !on_host).map(str::to_string)
+}
+
 /// (#3363) A lab dispatch's pinned inputs, which every provider's
 /// `DispatchOpts` sets: the role `lab run` read once before the run started
 /// (`LoadedWorkload::lab_inputs`). A workload bound to no fixture that was
