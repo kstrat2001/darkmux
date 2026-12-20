@@ -45,11 +45,16 @@ darkmux release.
   (an eval declaring Node 24 with no image of its own runs on darkmux's runtime image, which has
   Node 22). The run's manifest records what it found as `isolation.image_runtimes`.
 - **A grade says where its suite ran, and only that grade is shared (#3832).** Every grade records
-  `verify.grade.ran_in` (coding-task schema 11). `lab grade --record` refuses a regrade whose
-  placement moved from where the run's tests ran, naming both; without `--record` it regrades and
-  says the move. `lab submit` refuses a run whose recorded grade ran elsewhere than its tests, one
-  regraded where the run recorded no placement, and one whose `ran_in` an older darkmux's
-  `--record` dropped, each naming the fix.
+  `verify.grade.ran_in` (coding-task schema 11). `lab grade --record` refuses, before grading, a
+  run that recorded no placement for its tests (a run before 5.11), a regrade whose placement moved
+  from where the run's tests ran (naming both), and, under Docker, a regrade whose image no longer
+  has the runtime versions the run measured in it (re-measured, naming both versions and the
+  image). Without `--record` it regrades and says any move. `lab submit` refuses a run whose
+  recorded grade ran elsewhere than its tests and one whose `ran_in` an older darkmux's `--record`
+  dropped, each naming the fix, and one with a recorded grade but no placement.
+- **A lab batch has one placement (#3832).** Every run of a `lab run` batch places its work by the
+  `runtime.sandbox` and `runtime.tests_on_host` the preflight read, the read the image was
+  measured under.
 - **A registry-qualified official image is not a path (#3832).** `docker.io/library/node:24` was
   read as a macOS `/Library` folder and left out of a bundle; `/library` is now a path only where
   no host or folder name runs into its slash.

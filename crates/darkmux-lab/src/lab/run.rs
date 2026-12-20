@@ -359,8 +359,11 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
     let prune = check_fixture_and_read_role(&mut loaded_workload, &paths)?;
     // (#3831) The workload's declared runtimes, checked and installed now,
     // before any model loads; (#3832) under Docker, measured in the image.
-    loaded_workload.image_runtimes =
-        crate::lab::runtimes::preflight(&loaded_workload, &crate::providers::coding_task::RunPlacement::read())?;
+    // (#3832 re-review F3) That read is the batch's placement: every run of
+    // it places its work by it (`LoadedWorkload::placement`).
+    let placement = crate::providers::coding_task::RunPlacement::read();
+    loaded_workload.image_runtimes = crate::lab::runtimes::preflight(&loaded_workload, &placement)?;
+    loaded_workload.placement = Some(placement);
 
     let registry_loaded = load_registry(opts.config_path.as_deref())?;
     // (#2902) With no `--profile`, the run is on the profile bound to the
@@ -1228,6 +1231,7 @@ mod tests {
             source: crate::workloads::types::WorkloadSource::Embedded,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
         assert_eq!(super::workload_role(&loaded).as_deref(), Some("provider-role"));
     }
@@ -1581,6 +1585,7 @@ mod tests {
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
         let resolved = resolve_source_sandbox(&loaded, &paths).unwrap();
         assert_eq!(resolved, paths.sandboxes.join("demo"));
@@ -1626,6 +1631,7 @@ mod tests {
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths)
             .expect_err("a semver range operator should be rejected");
@@ -2198,6 +2204,7 @@ mod tests {
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
 
         let resolved = resolve_source_sandbox(&loaded, &paths).unwrap();
@@ -2266,6 +2273,7 @@ mod tests {
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -2320,6 +2328,7 @@ mod tests {
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -2389,6 +2398,7 @@ mod tests {
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
         // The registry lookup lands on the home tier.
         let err = resolve_source_sandbox(&loaded, &auto_paths).unwrap_err();
@@ -2481,6 +2491,7 @@ mod tests {
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
 
         // The registry lookup finds the home-registered fixture.
@@ -2543,6 +2554,7 @@ mod tests {
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -3106,6 +3118,7 @@ mod tests {
             source: WorkloadSource::OnDisk,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
 
         // With context → prepended ahead of the original prompt.
@@ -3139,6 +3152,7 @@ mod tests {
                 source: crate::workloads::types::WorkloadSource::OnDisk,
                 lab_inputs: None,
                 image_runtimes: Default::default(),
+                placement: None,
             }
         };
         assert!(refuse_keys_another_provider_ignores(&doc("prompt")).is_ok());
@@ -3160,6 +3174,7 @@ mod tests {
                 source: crate::workloads::types::WorkloadSource::OnDisk,
                 lab_inputs: None,
                 image_runtimes: Default::default(),
+                placement: None,
             }
         };
         assert!(refuse_keys_another_provider_ignores(&doc("coding-task")).is_ok());
@@ -3186,6 +3201,7 @@ mod tests {
             source: crate::workloads::types::WorkloadSource::OnDisk,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
         apply_inject_context(&mut w, Some("CTX"), &fixture);
         assert_eq!(w.manifest.workload.prompt.as_deref(), Some("CTX\n\nfrom the fixture"));
@@ -3210,6 +3226,7 @@ mod tests {
             source: crate::workloads::types::WorkloadSource::OnDisk,
             lab_inputs: None,
             image_runtimes: Default::default(),
+            placement: None,
         };
         let mut coding = load("coding-task");
         prepare_workload(&mut coding, Some("CTX")).unwrap();

@@ -258,6 +258,12 @@ pub(crate) struct LoadedWorkload {
     /// which the run's manifest records as `isolation.image_runtimes`. Empty
     /// for any other sandbox, and until the preflight runs.
     pub image_runtimes: std::collections::BTreeMap<String, String>,
+    /// (#3832 re-review F3) The run's placement as `lab run`'s preflight read
+    /// it (`RunPlacement::read`, once per batch): every run of the batch
+    /// places its work, tests and manifest by it, so the image the preflight
+    /// measured is the one each run uses. `None` until the preflight runs; a
+    /// provider then reads the settings itself.
+    pub placement: Option<crate::providers::coding_task::RunPlacement>,
 }
 
 /// Which tier a loaded workload actually resolved from — the WINNING tier of

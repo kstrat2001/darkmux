@@ -91,7 +91,7 @@ pub(crate) fn in_docker(placement: &RunPlacement) -> bool {
 /// or the declaration does not name what the image has.
 fn measure_image(loaded: &LoadedWorkload, image: &str, probe: Probe) -> Result<BTreeMap<String, String>> {
     let workload = &loaded.manifest.workload;
-    let label = workload.image.as_deref().unwrap_or(crate::lab::manifest::RUNTIME_IMAGE_TESTS);
+    let label = image_label(loaded);
     let mut found = BTreeMap::new();
     let mut refused = Vec::new();
     for (name, version) in &workload.runtimes {
@@ -106,6 +106,23 @@ fn measure_image(loaded: &LoadedWorkload, image: &str, probe: Probe) -> Result<B
         bail!("workload \"{}\": {}", workload.id, refused.join("; "));
     }
     Ok(found)
+}
+
+/// (#3832 re-review F2) Each declared runtime measured in the image a
+/// Docker placement runs in (the run's, or a regrade's suite), named in
+/// messages by its label ([`image_label`]); empty for a workload that
+/// declares none.
+pub(crate) fn measure_in_image_of(loaded: &LoadedWorkload, placement: &RunPlacement, probe: Probe) -> Result<BTreeMap<String, String>> {
+    if loaded.manifest.workload.runtimes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    measure_image(loaded, &run_image(loaded.manifest.workload.image.as_deref(), placement)?, probe)
+}
+
+/// How a message names a Docker run's image: the workload's pinned image,
+/// else darkmux's runtime image.
+pub(crate) fn image_label(loaded: &LoadedWorkload) -> &str {
+    loaded.manifest.workload.image.as_deref().unwrap_or(crate::lab::manifest::RUNTIME_IMAGE_TESTS)
 }
 
 /// (#3832) The exact version of `name` in `image` (`label` is how a message

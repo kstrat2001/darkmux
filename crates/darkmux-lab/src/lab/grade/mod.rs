@@ -1346,10 +1346,15 @@ pub struct Regrade {
 /// `baseline_hash`, so the run is graded against what it started from.
 /// Writes into the run's manifest only when `write` is set.
 pub fn regrade(run: &str, fixture: Option<&Path>, write: bool) -> Result<Regrade> {
+    regrade_with(run, fixture, write, &crate::lab::runtimes::in_image)
+}
+
+/// [`regrade`], reading a Docker image's runtimes with `probe` (#3832).
+pub(crate) fn regrade_with(run: &str, fixture: Option<&Path>, write: bool, probe: crate::lab::runtimes::Probe) -> Result<Regrade> {
     let run_dir = crate::lab::inspect::resolve_run_dir(run);
     let manifest = RunManifest::read(&run_dir)?;
     let ungraded = Ungraded::from_manifest(&manifest);
-    let graded = grade_kept(&run_dir, &manifest, fixture, write)?;
+    let graded = grade_kept(&run_dir, &manifest, fixture, write, probe)?;
     let record = if write {
         self::record(&run_dir, graded, &ungraded)?
     } else {
@@ -1371,20 +1376,18 @@ pub fn regrade(run: &str, fixture: Option<&Path>, write: bool) -> Result<Regrade
 /// (#3832 review) With `record`, a regrade whose placement moved from where
 /// the run's tests ran is refused before it grades: its verdict would
 /// replace the run's shareable one with a verdict reached elsewhere.
-fn grade_kept(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>, record: bool) -> Result<GradeRecord> {
+fn grade_kept(
+    run_dir: &Path,
+    manifest: &RunManifest,
+    fixture: Option<&Path>,
+    record: bool,
+    probe: crate::lab::runtimes::Probe,
+) -> Result<GradeRecord> {
     let loaded = graded_workload(run_dir, manifest)?;
     let spec = declared_grade(&loaded)?;
     let fixture_dir = run_fixture(run_dir, manifest, fixture)?;
     let result = kept_result(run_dir, manifest)?;
-    let (placement, moved) = regrade_placement(manifest, loaded.manifest.workload.image.as_deref());
-    if let Some(note) = moved {
-        if record {
-            bail!("{}", record_refusal(&note));
-        }
-        eprintln!("{note}");
-    }
-    let now = crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, crate::lab::runtimes::supplied_here(&placement));
-    refuse_runtime_drift(manifest.isolation.as_ref(), &now)?;
+    let placement = placed_for_regrade(manifest, &loaded, record, probe)?;
     let (prompt, runner) = prompt_and_runner(&loaded, &placement)?;
     let mut graded = try_grade_run(run_dir, spec, &prompt, &fixture_dir, &result, &kept_dispatch(manifest), &runner).or_else(fault_graded)?;
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
@@ -1443,6 +1446,82 @@ pub(crate) fn regrade_placement(
         _ => None,
     };
     (placement, note)
+}
+
+/// (#3832 re-review F2) Refuse a Docker regrade's record when the image its
+/// suite runs in no longer has a runtime at the version the run measured
+/// there (`isolation.image_runtimes`): each such runtime, both versions and
+/// the image named. A runtime the run did not measure is no drift.
+fn refuse_image_drift(
+    ran: Option<&crate::lab::manifest::RunIsolation>,
+    now: &std::collections::BTreeMap<String, String>,
+    image: &str,
+) -> Result<()> {
+    let ran = ran.map(|i| &i.image_runtimes).into_iter().flatten();
+    let moved: Vec<String> = ran
+        .filter(|(name, version)| now.get(*name) != Some(*version))
+        .map(|(name, version)| {
+            let found = now.get(name).map_or("none", String::as_str);
+            format!("{name} {version} (the run's) and {found} (in `{image}` now)")
+        })
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "not recorded: the image this regrade's suite runs in no longer has what the run measured in it: {}. A \
+         grade on another build is not this run's grade; grade it without --record to see the result here",
+        moved.join("; ")
+    )
+}
+
+/// Whether a regrade placed by `placement` runs its suite in an image.
+fn suite_in_image(placement: &crate::providers::coding_task::RunPlacement) -> bool {
+    crate::lab::runtimes::in_docker(placement) && !placement.tests_on_host
+}
+
+/// Where a regrade of a run of `loaded` grades, after every refusal that
+/// comes before grading: the run's placement for `--record` (`record`), the
+/// build of each runtime darkmux supplies, and under Docker with `record`,
+/// the image's runtimes as `probe` reads them now. A move without
+/// `--record` is said on stderr.
+fn placed_for_regrade(
+    manifest: &RunManifest,
+    loaded: &crate::workloads::types::LoadedWorkload,
+    record: bool,
+    probe: crate::lab::runtimes::Probe,
+) -> Result<crate::providers::coding_task::RunPlacement> {
+    let (placement, moved) = regrade_placement(manifest, loaded.manifest.workload.image.as_deref());
+    match (record, moved) {
+        (true, moved) => refuse_unrecordable(manifest, moved.as_deref())?,
+        (false, Some(note)) => eprintln!("{note}"),
+        (false, None) => {}
+    }
+    let now = crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, crate::lab::runtimes::supplied_here(&placement));
+    refuse_runtime_drift(manifest.isolation.as_ref(), &now)?;
+    if record && suite_in_image(&placement) {
+        let measured = crate::lab::runtimes::measure_in_image_of(loaded, &placement, probe)?;
+        refuse_image_drift(manifest.isolation.as_ref(), &measured, crate::lab::runtimes::image_label(loaded))?;
+    }
+    Ok(placement)
+}
+
+/// (#3832 re-review F1) What `--record` refuses before grading: a run that
+/// recorded no placement for its tests (no recorded grade could be shown to
+/// be where they ran, so `lab submit` would refuse the run for good), and a
+/// regrade whose placement `moved` ([`regrade_placement`]'s note).
+fn refuse_unrecordable(manifest: &RunManifest, moved: Option<&str>) -> Result<()> {
+    if manifest.isolation.as_ref().and_then(|i| i.tests.as_ref()).is_none() {
+        bail!(
+            "not recorded: this run recorded no placement for its tests (a run from before darkmux 5.11, run \
+             manifest 1.4), so no grade recorded now could be shown to have run where its tests did, and `lab \
+             submit` would refuse the run; grade it without --record to see the result here"
+        );
+    }
+    match moved {
+        Some(note) => bail!("{}", record_refusal(note)),
+        None => Ok(()),
+    }
 }
 
 /// (#3832 review) Why `lab grade --record` refuses a regrade whose placement

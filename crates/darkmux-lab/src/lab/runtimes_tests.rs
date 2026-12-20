@@ -16,6 +16,7 @@ fn loaded(runtimes: serde_json::Value) -> LoadedWorkload {
         source: WorkloadSource::User,
         lab_inputs: None,
         image_runtimes: Default::default(),
+        placement: None,
     }
 }
 
@@ -270,4 +271,24 @@ fn nothing_is_probed_outside_docker_and_unreadable_output_is_refused() {
     let odd = |_: &str, _: &str| Ok("node version twenty-four\n".to_string());
     let why = measure_one("node", "24", "node:24", "node:24", &odd).unwrap_err();
     assert!(why.contains("node:24") && why.contains("node --version") && why.contains("twenty-four"), "{why}");
+}
+
+/// (#3832 re-review F3) One batch, one placement: `lab run` hands the
+/// placement its preflight read (and measured the image under) to every run,
+/// and the coding-task and prompt providers place their work by it. Those
+/// two dispatch for real (no mock seam, unlike tool-bench, whose run is
+/// driven end to end in `a_tool_bench_run_takes_the_preflights_placement`),
+/// so their call sites are held by their source, as tool-bench's isolation
+/// once was.
+#[test]
+fn the_batch_and_its_providers_take_the_preflights_placement() {
+    let run = include_str!("run.rs");
+    assert!(run.contains("loaded_workload.placement = Some(placement);"), "lab run carries the preflight's read");
+    let coding = include_str!("../providers/coding_task.rs");
+    assert!(coding.contains("let placement = RunPlacement::for_run(loaded);"), "a coding-task run takes it");
+    let prompt = include_str!("../providers/prompt.rs");
+    assert!(
+        prompt.contains("let sandbox = crate::providers::preflight_selection(loaded).unwrap_or_else(darkmux_sandbox::selection);"),
+        "a prompt run takes it"
+    );
 }

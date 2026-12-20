@@ -774,6 +774,7 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
         source: crate::workloads::types::WorkloadSource::OnDisk,
         lab_inputs: None,
         image_runtimes: Default::default(),
+        placement: None,
     };
     let mut s = spec();
     s.suite.as_mut().unwrap().more_than_baseline = false;
@@ -864,6 +865,7 @@ fn the_lab_run_step_records_a_fail_when_the_gate_errs() {
         source: crate::workloads::types::WorkloadSource::OnDisk,
         lab_inputs: None,
         image_runtimes: Default::default(),
+        placement: None,
     };
     let got = apply(
         &run_dir,
@@ -965,6 +967,7 @@ fn apply_with_spec(
         source: crate::workloads::types::WorkloadSource::OnDisk,
         lab_inputs: None,
         image_runtimes: Default::default(),
+        placement: None,
     };
     let raw = crate::workloads::types::VerifyOutcome {
         passed: true,
@@ -1602,6 +1605,9 @@ fn kept_run(
         "final_hash": hash(&r),
         "fixture": {"source_path": f.to_string_lossy(), "baseline_hash": hash(&f)},
         "verify": {"passed": true, "details": "gate ok"},
+        // (#3832) Where the run's tests ran: on the host, where these tests
+        // grade (`TestsOnHost`), so `--record` has a placement to match.
+        "isolation": {"sandbox": "docker", "tests": "host"},
     });
     edit(&mut manifest);
     fs::write(run_dir.join("manifest.json"), manifest.to_string()).unwrap();
@@ -2032,6 +2038,7 @@ fn the_graders_suite_under_seatbelt_runs_the_node_its_workload_declares() {
         source: crate::workloads::types::WorkloadSource::User,
         lab_inputs: None,
         image_runtimes: Default::default(),
+        placement: None,
     };
     let placement = crate::providers::coding_task::RunPlacement { sandbox: Ok(darkmux_sandbox::BackendKind::Seatbelt), tests_on_host: false, read: None };
     let runner = Runner::for_workload(&loaded, &placement).unwrap();
@@ -2124,4 +2131,104 @@ fn a_regrade_records_where_its_suite_ran_and_refuses_to_record_a_moved_one() {
     assert_eq!(m.schema_version, Some(11), "v11: verify.grade.ran_in");
     let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(crate::lab::submit::isolation::regrade_moved(&raw), None, "graded where its tests ran");
+}
+
+/// (#3832 re-review F1) `--record` on a run that recorded no placement for
+/// its tests (a run before run manifest 1.4) is refused before it grades:
+/// no grade could be shown to be where the run's tests ran, so `lab submit`
+/// would refuse the run for good. A plain regrade still runs.
+#[test]
+#[serial_test::serial]
+fn record_is_refused_for_a_run_that_recorded_no_placement() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+        m.as_object_mut().unwrap().remove("isolation");
+    });
+    let before = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
+    let why = format!("{:#}", regrade_at(&run_dir, None, true).err().expect("refused"));
+    for part in ["not recorded", "recorded no placement", "without --record"] {
+        assert!(why.contains(part), "{part} not in {why}");
+    }
+    assert_eq!(fs::read_to_string(run_dir.join("manifest.json")).unwrap(), before, "nothing recorded");
+    assert!(regrade_at(&run_dir, None, false).unwrap().passed(), "a plain regrade still runs");
+}
+
+/// Sets `DARKMUX_SANDBOX=docker` and `DARKMUX_TESTS_ON_HOST=false` for one
+/// test: a regrade whose suite runs in the image.
+struct SuiteInImage(Vec<(&'static str, Option<String>)>);
+
+impl SuiteInImage {
+    fn set() -> Self {
+        let keys = ["DARKMUX_SANDBOX", "DARKMUX_TESTS_ON_HOST"];
+        let prev = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        unsafe {
+            std::env::set_var("DARKMUX_SANDBOX", "docker");
+            std::env::set_var("DARKMUX_TESTS_ON_HOST", "false");
+        }
+        Self(prev)
+    }
+}
+
+impl Drop for SuiteInImage {
+    fn drop(&mut self) {
+        unsafe {
+            for (k, v) in &self.0 {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+}
+
+/// (#3832 re-review F2) `--record` under Docker re-measures the image the
+/// regrade's suite runs in, and refuses when it no longer has what the run
+/// measured (`isolation.image_runtimes`: a re-pulled tag, a newer runtime
+/// image), naming both versions and the image, before anything is graded;
+/// as `refuse_runtime_drift` does for darkmux's own builds.
+#[test]
+#[serial_test::serial]
+fn record_under_docker_refuses_an_image_that_no_longer_has_the_runs_runtime() {
+    let _image = SuiteInImage::set();
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let _home = Home::set(&home);
+    let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+        m["isolation"] = serde_json::json!({"sandbox": "docker", "tests": "docker:node:24", "image_runtimes": {"node": "24.11.0"}});
+    });
+    let doc = home.join("workloads/w.json");
+    let mut w: serde_json::Value = serde_json::from_str(&fs::read_to_string(&doc).unwrap()).unwrap();
+    w["workload"]["image"] = serde_json::json!("node:24");
+    w["workload"]["runtimes"] = serde_json::json!({"node": "24"});
+    fs::write(&doc, w.to_string()).unwrap();
+    let before = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
+    let newer = |_: &str, _: &str| Ok("v24.12.0\n".to_string());
+    let why = format!("{:#}", regrade_with(run_dir.to_str().unwrap(), None, true, &newer).err().expect("refused"));
+    for part in ["node 24.11.0", "24.12.0", "`node:24`"] {
+        assert!(why.contains(part), "{part} not in {why}");
+    }
+    assert_eq!(fs::read_to_string(run_dir.join("manifest.json")).unwrap(), before, "nothing recorded");
+    let unreadable = |_: &str, _: &str| Err("docker: not running".to_string());
+    let why = format!("{:#}", regrade_with(run_dir.to_str().unwrap(), None, true, &unreadable).err().expect("refused"));
+    assert!(why.contains("docker: not running"), "{why}");
+}
+
+/// The comparison itself: a recorded runtime the image now has at another
+/// version, or no longer has, is drift; one the run did not measure (a run
+/// from before darkmux measured images) is not.
+#[test]
+fn image_drift_is_a_recorded_runtime_at_another_version_or_gone() {
+    let ran = |pairs: &[(&str, &str)]| crate::lab::manifest::RunIsolation {
+        image_runtimes: pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        ..Default::default()
+    };
+    let now = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    assert!(refuse_image_drift(Some(&ran(&[("node", "24.11.0")])), &now(&[("node", "24.11.0")]), "node:24").is_ok());
+    assert!(refuse_image_drift(None, &now(&[("node", "24.12.0")]), "node:24").is_ok(), "nothing measured to drift from");
+    assert!(refuse_image_drift(Some(&ran(&[])), &now(&[("node", "24.12.0")]), "node:24").is_ok());
+    let why = refuse_image_drift(Some(&ran(&[("node", "24.11.0")])), &now(&[]), "node:24").unwrap_err().to_string();
+    assert!(why.contains("node 24.11.0") && why.contains("none"), "{why}");
 }

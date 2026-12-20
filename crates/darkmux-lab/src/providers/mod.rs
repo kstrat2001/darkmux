@@ -48,3 +48,11 @@ pub fn register_builtins() -> Result<()> {
     registry::register(Box::new(tool_bench::ToolBenchProvider::production()))?;
     Ok(())
 }
+
+/// (#3832 re-review F3) The run's `runtime.sandbox` as the preflight read it
+/// (`LoadedWorkload::placement`), or `None` when no preflight did.
+pub(crate) fn preflight_selection(
+    loaded: &crate::workloads::types::LoadedWorkload,
+) -> Option<std::result::Result<darkmux_sandbox::Selection, String>> {
+    loaded.placement.as_ref()?.read.clone()
+}

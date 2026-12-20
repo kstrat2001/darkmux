@@ -38,9 +38,13 @@
 //!   keeps apart: Node's major (`24`), Python's major and minor (`3.13`); null
 //!   for a runtime darkmux does not know a series for. `used_by` says which
 //!   part of the run it served, in this order: `model` (the model's work in
-//!   its sandbox) and `tests` (its tests and grader). An empty list means none
-//!   was recorded (the machine's own toolchain, or a run before run manifest
-//!   1.5), never that none was used.
+//!   its sandbox) and `tests` (its tests and grader). Only a runtime the
+//!   workload declares is recorded. Whatever else the run used is not: under
+//!   Seatbelt or Landlock, darkmux's default managed Node, picked from the
+//!   project's own files (#3861); under Docker, the image's undeclared
+//!   runtimes; the host's own tools. So an empty list means none was
+//!   recorded (that, or a run before run manifest 1.5), never that none was
+//!   used.
 //!
 //! Nothing here comes from anything but the run's own manifest and the
 //! workload document the bundle proves the run used (for a Docker run's
