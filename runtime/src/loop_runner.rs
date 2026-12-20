@@ -941,7 +941,7 @@ fn as_deliverable_text(s: &str) -> String {
 ///
 /// ```text
 ///   begin()    a new logical turn starts — abandon anything live, reset
-///   absorb_reply()  a slice arrives at the boundary — route it into a
+///   absorb_reply()  a slice arrives at the boundary: route it into a
 ///                region (`absorb`), stitched first where the endpoint
 ///                restarts (#3833)
 ///   hand_back()  a checkpoint — replace the prefill with the whole
@@ -949,7 +949,7 @@ fn as_deliverable_text(s: &str) -> String {
 ///   add_notes()  (#3833) runtime notes go in ahead of a live prefill,
 ///                which moves it, so it stays last
 ///   fold()     a terminal finish — the answer region becomes the deliverable
-///   supersede()  a salvage — the message goes, the regions stay
+///   supersede()  a salvage: the message goes, the regions stay
 ///   abandon()  recovery — the message and the state go together
 /// ```
 ///
