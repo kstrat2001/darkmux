@@ -14,6 +14,46 @@ darkmux release.
 
 ## [Unreleased]
 
+## [5.13.2] - 2026-12-20
+
+**Fixes since 5.13.1: an eval that pins an image runs under Seatbelt instead of failing at once, and
+darkmux's requests pass servers that apply a model's chat template as written (Genie, mlx-lm,
+vLLM).** No schema changed.
+
+### Fixed
+
+- **An eval that pins an image runs under Seatbelt or Landlock (#3824, #3825).** The lab handed a
+  workload's pinned image to every dispatch, and a dispatch refuses an image in a sandbox on the
+  host, so salt-shaker, idor-check, path-traversal, webhook-forgery, ledger-reconcile and
+  order-migration failed in under a second on a Mac's default sandbox. The image now reaches a
+  dispatch only under Docker, for the coding-task, tool-bench and prompt providers; elsewhere the
+  run's manifest records it as `isolation.image_not_used` and says so on stderr. Such a run uses
+  this machine's toolchain, not the image's (declared runtimes: #3831).
+- **A runtime note sent after the conversation began goes out as a user message (#3824).** The
+  runtime's `[darkmux-runtime]` notes (feedback, stall nudges) and the structured compaction summary
+  are system messages after the conversation began. Qwen3.5-family chat templates (Qwen3.6, Qwen3.8)
+  refuse that, so a server applying the template refused the request: a Qwen3.8-27B run on Genie
+  ended in an error after 40 minutes. On the chat-completions wire they are now user messages with
+  the same text, as the Messages dialect already sent them; the conversation darkmux holds is
+  unchanged. This is a change on LM Studio too, which accepted the system role. On original Qwen3
+  hybrid-thinking templates a note as a user message drops the reasoning of the turn before it; no
+  profile in use runs one.
+- **One leading system message; tool-call arguments as JSON objects; no `tool_choice` without tools
+  (#3826, #3828, #3829).** Two or more leading system messages go out as one. A tool call whose
+  arguments are not a JSON object (empty, malformed, or a bare string) is replayed as `{}` or
+  `{"arguments": <text>}`, as the Messages dialect does: Qwen3.8 and Qwen4 templates raise on the
+  original, and LM Studio answered `""` with HTTP 500 (#1959). `tool_choice` is left out when no
+  tools are sent.
+- **An `lmstudio_url` that is not a scheme and a host is refused (#3827).** A value such as
+  `localhost:1234` or `http://` was accepted, and a dispatch then fell back to
+  `host.docker.internal`, which only Docker resolves, so every dispatch under Seatbelt failed on its
+  first model call. `config set`, every entry point's preflight and the dispatch now refuse it,
+  naming where it was set and the form `http://localhost:1234`; `darkmux doctor` has a row for it
+  and never prints a credential in the URL.
+- **`lab doctor` checks each workload against the sandbox in effect (#3830).** It lists, as notes
+  that do not change its exit code, every workload whose pinned image the sandbox will not use; a
+  workload that does not load, or a sandbox setting that is refused, is a warning.
+
 ## [5.13.1] - 2026-12-18
 
 **Fixes since 5.13.0: a grader stopped by a signal no longer reads as a pass, the Seatbelt sandbox
@@ -5634,6 +5674,7 @@ hand are in the one-time upgrade skill (`docs/upgrade/darkmux-upgrade/SKILL.md`)
   does. `FLOW_SCHEMA_VERSION` unchanged at 1.52.0; `RULES_SCHEMA_VERSION`
   unchanged at 3.0.0.
 
+[5.13.2]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.2
 [5.13.1]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.1
 [5.13.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.0
 [5.12.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.12.0
