@@ -132,89 +132,90 @@ pub enum HealthState {
 pub fn collect_status() -> FlowStatus {
     let info = default_sink_info();
     let (active_kinds, composition) = summarize_sink(&info);
-    let redis_cfg = find_redis_cfg(&info);
-
-    let (redis, redis_observed) = if let Some(cfg) = redis_cfg.clone() {
-        let (status, observed) = probe_redis(&cfg);
-        (Some(status), observed)
-    } else {
-        (None, vec![])
-    };
-
+    let (redis, redis_observed) = probe_configured_redis(find_redis_cfg(&info).as_ref());
     let disk = probe_disk();
-
-    let mut warn_reasons = Vec::new();
-    let mut fail_reasons = Vec::new();
-
-    // Only Redis-observed schemas count as live writers; disk headers are history and never
-    // gate the skew warning: #170.
-    let mut all_versions: Vec<String> = disk
-        .observed_disk_schemas
-        .iter()
-        .chain(redis_observed.iter())
-        .cloned()
-        .collect();
-    all_versions.sort();
-    all_versions.dedup();
-    let live_foreign: Vec<String> = redis_observed
-        .iter()
-        .filter(|v| v.as_str() != FLOW_SCHEMA_VERSION)
-        .cloned()
-        .collect();
-    let skew_detected = !live_foreign.is_empty();
-    let skew_reason = if skew_detected {
-        Some(format!(
-            "writer is {} but live Redis stream shows {} — at least one other writer in the fleet is on a different schema",
-            FLOW_SCHEMA_VERSION,
-            live_foreign.join(", ")
-        ))
-    } else {
-        None
-    };
-    if skew_detected {
-        warn_reasons.push("schema_skew_detected".to_string());
-    }
-
-    if let Some(r) = redis.as_ref() {
-        if !r.reachable {
-            warn_reasons.push("redis_unreachable".to_string());
-        }
-        if r.near_max_len {
-            warn_reasons.push("redis_stream_near_maxlen".to_string());
-        }
-    }
-
-    if !disk.exists {
-        warn_reasons.push("flows_dir_absent".to_string());
-    }
-
-    if active_kinds.is_empty() {
-        fail_reasons.push("no_active_sinks".to_string());
-    }
-
-    let overall_state = if !fail_reasons.is_empty() {
-        HealthState::Fail
-    } else if !warn_reasons.is_empty() {
-        HealthState::Warn
-    } else {
-        HealthState::Ok
-    };
+    let schema = schema_skew(&disk.observed_disk_schemas, &redis_observed);
+    let warn_reasons = warn_reasons(schema.skew_detected, redis.as_ref(), disk.exists);
+    let fail_reasons = fail_reasons(&active_kinds);
+    let overall_state = overall_state(&fail_reasons, &warn_reasons);
 
     FlowStatus {
         schema_version: FLOW_SCHEMA_VERSION.to_string(),
         sinks: SinkSummary { info, active_kinds, composition },
         redis,
         disk,
-        schema: SchemaSkew {
-            writer_version: FLOW_SCHEMA_VERSION.to_string(),
-            observed_versions: all_versions,
-            skew_detected,
-            skew_reason,
-        },
+        schema,
         overall_state,
         warn_reasons,
         fail_reasons,
         hooks: collect_hooks_status(),
+    }
+}
+
+fn probe_configured_redis(cfg: Option<&RedisCfg>) -> (Option<RedisStatus>, Vec<String>) {
+    match cfg {
+        Some(cfg) => {
+            let (status, observed) = probe_redis(cfg);
+            (Some(status), observed)
+        }
+        None => (None, vec![]),
+    }
+}
+
+// Only Redis-observed schemas count as live writers; disk headers are history and never
+// gate the skew warning: #170.
+fn schema_skew(disk_schemas: &[String], redis_observed: &[String]) -> SchemaSkew {
+    let mut observed_versions: Vec<String> = disk_schemas.iter().chain(redis_observed).cloned().collect();
+    observed_versions.sort();
+    observed_versions.dedup();
+    let live_foreign: Vec<&str> = redis_observed
+        .iter()
+        .map(String::as_str)
+        .filter(|v| *v != FLOW_SCHEMA_VERSION)
+        .collect();
+    let skew_reason = (!live_foreign.is_empty()).then(|| {
+        format!(
+            "writer is {} but live Redis stream shows {} — at least one other writer in the fleet is on a different schema",
+            FLOW_SCHEMA_VERSION,
+            live_foreign.join(", ")
+        )
+    });
+    SchemaSkew {
+        writer_version: FLOW_SCHEMA_VERSION.to_string(),
+        observed_versions,
+        skew_detected: skew_reason.is_some(),
+        skew_reason,
+    }
+}
+
+fn warn_reasons(skew_detected: bool, redis: Option<&RedisStatus>, disk_exists: bool) -> Vec<String> {
+    [
+        (skew_detected, "schema_skew_detected"),
+        (redis.is_some_and(|r| !r.reachable), "redis_unreachable"),
+        (redis.is_some_and(|r| r.near_max_len), "redis_stream_near_maxlen"),
+        (!disk_exists, "flows_dir_absent"),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, reason)| reason.to_string())
+    .collect()
+}
+
+fn fail_reasons(active_kinds: &[String]) -> Vec<String> {
+    if active_kinds.is_empty() {
+        vec!["no_active_sinks".to_string()]
+    } else {
+        vec![]
+    }
+}
+
+fn overall_state(fail_reasons: &[String], warn_reasons: &[String]) -> HealthState {
+    if !fail_reasons.is_empty() {
+        HealthState::Fail
+    } else if !warn_reasons.is_empty() {
+        HealthState::Warn
+    } else {
+        HealthState::Ok
     }
 }
 
@@ -1969,5 +1970,119 @@ mod telemetry_stream_probe_tests {
         assert_eq!(status.telemetry_xlen, Some(2));
         assert!(status.telemetry_oldest_ts.is_some() && status.telemetry_newest_ts.is_some());
         assert_eq!(schemas, ["1.9.0", "2.0.0"], "an idle peer's samples keep its schema visible");
+    }
+}
+
+#[cfg(test)]
+mod collect_status_decision_tests {
+    use super::*;
+
+    fn redis_status(reachable: bool, near_max_len: bool) -> RedisStatus {
+        RedisStatus {
+            url: "redis://127.0.0.1:6379".to_string(),
+            stream: "darkmux:flow".to_string(),
+            max_len: None,
+            telemetry_stream: "darkmux:flow:telemetry".to_string(),
+            telemetry_max_len: None,
+            telemetry_xlen: None,
+            telemetry_oldest_ts: None,
+            telemetry_newest_ts: None,
+            reachable,
+            reachability_error: None,
+            xlen: None,
+            oldest_ts: None,
+            newest_ts: None,
+            last_probe_ms: None,
+            near_max_len,
+        }
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn schema_skew_is_quiet_when_every_live_writer_matches() {
+        let skew = schema_skew(&strings(&["0.1.0"]), &strings(&[FLOW_SCHEMA_VERSION]));
+        assert_eq!(skew.writer_version, FLOW_SCHEMA_VERSION);
+        assert!(!skew.skew_detected);
+        assert_eq!(skew.skew_reason, None);
+    }
+
+    #[test]
+    fn schema_skew_ignores_disk_history_but_lists_it_among_observed_versions() {
+        let skew = schema_skew(&strings(&["0.9.0", "0.1.0", "0.9.0"]), &[]);
+        assert!(!skew.skew_detected, "disk headers are history, never live writers");
+        assert_eq!(skew.observed_versions, strings(&["0.1.0", "0.9.0"]));
+    }
+
+    #[test]
+    fn schema_skew_names_each_foreign_live_writer() {
+        let skew = schema_skew(&strings(&["0.1.0"]), &strings(&[FLOW_SCHEMA_VERSION, "0.2.0", "0.3.0"]));
+        assert!(skew.skew_detected);
+        let reason = skew.skew_reason.expect("a foreign live writer gives a reason");
+        assert!(reason.starts_with(&format!("writer is {FLOW_SCHEMA_VERSION} but live Redis stream shows 0.2.0, 0.3.0")), "{reason}");
+        let mut expected = strings(&["0.1.0", "0.2.0", "0.3.0", FLOW_SCHEMA_VERSION]);
+        expected.sort();
+        assert_eq!(skew.observed_versions, expected);
+    }
+
+    #[test]
+    fn warn_reasons_is_empty_on_a_healthy_machine() {
+        assert!(warn_reasons(false, None, true).is_empty());
+        assert!(warn_reasons(false, Some(&redis_status(true, false)), true).is_empty());
+    }
+
+    #[test]
+    fn warn_reasons_names_each_warning_in_order() {
+        let all = warn_reasons(true, Some(&redis_status(false, true)), false);
+        assert_eq!(all, strings(&["schema_skew_detected", "redis_unreachable", "redis_stream_near_maxlen", "flows_dir_absent"]));
+    }
+
+    #[test]
+    fn warn_reasons_names_each_warning_alone() {
+        assert_eq!(warn_reasons(true, None, true), strings(&["schema_skew_detected"]));
+        assert_eq!(warn_reasons(false, Some(&redis_status(false, false)), true), strings(&["redis_unreachable"]));
+        assert_eq!(warn_reasons(false, Some(&redis_status(true, true)), true), strings(&["redis_stream_near_maxlen"]));
+        assert_eq!(warn_reasons(false, None, false), strings(&["flows_dir_absent"]));
+    }
+
+    #[test]
+    fn fail_reasons_names_a_tree_with_no_active_sink() {
+        assert_eq!(fail_reasons(&[]), strings(&["no_active_sinks"]));
+        assert!(fail_reasons(&strings(&["LocalFile"])).is_empty());
+    }
+
+    #[test]
+    fn overall_state_puts_fail_over_warn_over_ok() {
+        let some = strings(&["x"]);
+        assert_eq!(overall_state(&some, &some), HealthState::Fail);
+        assert_eq!(overall_state(&some, &[]), HealthState::Fail);
+        assert_eq!(overall_state(&[], &some), HealthState::Warn);
+        assert_eq!(overall_state(&[], &[]), HealthState::Ok);
+    }
+
+    #[test]
+    fn probe_configured_redis_skips_the_probe_without_a_redis_sink() {
+        let (status, observed) = probe_configured_redis(None);
+        assert!(status.is_none());
+        assert!(observed.is_empty());
+    }
+
+    #[test]
+    fn probe_configured_redis_probes_a_configured_redis_sink() {
+        let cfg = RedisCfg {
+            url: RawRedisUrl::new("not a redis url".to_string()),
+            stream: "darkmux:flow".to_string(),
+            max_len: Some(10),
+            telemetry_stream: "darkmux:flow:telemetry".to_string(),
+            telemetry_max_len: Some(10),
+        };
+        let (status, observed) = probe_configured_redis(Some(&cfg));
+        let status = status.expect("a configured Redis sink is probed");
+        assert!(!status.reachable);
+        assert!(status.reachability_error.is_some_and(|e| e.starts_with("client open:")));
+        assert_eq!(status.stream, "darkmux:flow");
+        assert!(observed.is_empty());
     }
 }

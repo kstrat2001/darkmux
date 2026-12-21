@@ -31,13 +31,12 @@ else
   cargo test -p darkmux-serve -- bounded_serve::
 fi
 
-step "tests: the Landlock backend's own, on Linux's /proc (#3852, #3853)"
-# Its lifecycle scripts read a launcher's start from /proc, so some cases
-# (a stop that lands before the start is recorded) only decide here.
+step "tests: the sandbox crate's own, on Linux's /proc and paths (#3852, #3853, #3946)"
+# Why: #3853, #3946.
 if command -v cargo-nextest >/dev/null; then
-  cargo nextest run -p darkmux-sandbox -E 'test(/^landlock::/)'
+  cargo nextest run -p darkmux-sandbox
 else
-  cargo test -p darkmux-sandbox --lib landlock::
+  cargo test -p darkmux-sandbox
 fi
 
 step "tests: the Landlock conformance suite, real sandboxes (#3112)"

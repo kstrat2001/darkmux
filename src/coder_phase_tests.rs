@@ -1886,6 +1886,43 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
     #[test]
     #[serial_test::serial]
+    fn terminating_a_mission_that_does_not_exist_is_refused_by_name() {
+        let _g = CrewEnvGuard::new();
+        let _cwd = NonGitCwdGuard::new();
+        let err = finalize("no-such-mission", None).unwrap_err().to_string();
+        assert_eq!(err, "mission `no-such-mission` not found");
+        let err = abort("no-such-mission", None).unwrap_err().to_string();
+        assert_eq!(err, "mission `no-such-mission` not found");
+    }
+
+    #[test]
+    fn finalizing_an_invalid_mission_id_is_refused_before_any_state_is_read() {
+        let err = finalize("Not/An-Id", None).unwrap_err().to_string();
+        assert!(err.starts_with("mission_id contains invalid char 'N'"), "{err}");
+    }
+
+    #[test]
+    fn a_missions_phases_are_its_own_in_phase_id_order_with_strays_last() {
+        let mut m = mission("m1", "order");
+        m.phase_ids = vec!["b".to_string(), "a".to_string()];
+        let phases = vec![
+            phase("a", "m1", PhaseStatus::Planned),
+            phase("z", "m1", PhaseStatus::Planned),
+            phase("other", "m2", PhaseStatus::Planned),
+            phase("b", "m1", PhaseStatus::Running),
+        ];
+        let ids: Vec<String> = phases_in_mission_order(&m, phases).into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["b", "a", "z"]);
+    }
+
+    #[test]
+    fn each_terminal_verb_writes_its_own_mission_status() {
+        assert_eq!(mission_terminal_status(MissionTerminal::Finalize), crew::types::MissionStatus::Finalized);
+        assert_eq!(mission_terminal_status(MissionTerminal::Abort), crew::types::MissionStatus::Aborted);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn finalize_leaves_no_phase_non_terminal_impossibility_pin() {
         let _g = CrewEnvGuard::new();
         let _cwd = NonGitCwdGuard::new();
