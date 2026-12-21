@@ -1,45 +1,5 @@
-//! Mission graph builder for `GET /mission/:id/graph.json` (#1284 Packet 5).
-//!
-//! Reads the persisted Phase/Task/Step graph for one mission (the JSON
-//! source-of-truth under `~/.darkmux/missions/<id>/`, via
-//! `darkmux_crew::loader`/`lifecycle`) and shapes it into a node-link
-//! diagram the mission-graph lens's React Flow renders (#1868 —
-//! `ui/src/lenses/mission/MissionCanvas.tsx`, folded into the React port;
-//! the standalone `assets/mission-graph.html` page this module originally
-//! fed is retired, recoverable with
-//! `git show v2.9.0:crates/darkmux-serve/assets/mission-graph.html`).
-//!
-//! **Live status is NOT this module's job.** This builds the INITIAL
-//! snapshot only; the lens's own SSE subscription (`/flow/:date/stream`)
-//! layers status deltas on top client-side by matching a step-lifecycle
-//! record's `handle` field against a node id already present in this
-//! snapshot, and a row within that node's `steps` array (see
-//! `ui/src/lenses/mission/graph.ts`'s `applyFlowRecord`). No flow-record
-//! read happens here.
-//!
-//! **Steps render as ROWS inside their owning Task node, not separate
-//! nodes (#1401).** post-#1341, `Step` carries no `depends_on` of its own —
-//! ALL real dependency/concurrency semantics live at `Task::depends_on`
-//! (see that field's doc in `darkmux_crew::types`) — and the overwhelming
-//! majority of production Tasks carry exactly one Step, so a separate Step
-//! node doubled the node count without adding graph-shape information. A
-//! Task node now carries its full `steps: Vec<StepRow>` (kind display
-//! label + status, in `Task.step_ids` order); the derived step-to-step
-//! edge synthesis this module previously built (an upstream task's LAST
-//! step → a downstream task's FIRST step) retires along with the step
-//! nodes it connected — `depends_on` edges connect TASK nodes directly on
-//! the real `Task::depends_on`, one edge per dependency, no step-level
-//! detour needed.
-//!
-//! **Kind fallback chain for a step's label (#1402).** A step that hasn't
-//! dispatched yet may have no persisted Step file — only STATUS is
-//! legitimately unknown mid-run; the KIND is fixed at mint time and frozen
-//! into `config-snapshot.json` (see [`kind_from_config_snapshot`]). Once a
-//! kind (persisted or recovered) is known, [`resolve_step_label`] resolves
-//! its human label: registered `StepKind::display_name()` → the raw kind
-//! id itself → the step id → `"unknown"` (a genuinely unconstructible/
-//! foreign kind with no snapshot either — the deep fallback, not the
-//! common case).
+//! The initial node-link snapshot for `GET /mission/:id/graph.json`; the lens layers live status on it from SSE.
+//! Steps are rows inside their task node. Why: #1284, #1401.
 
 use darkmux_crew::types::{Mission, MissionStatus, NodeStatus, Phase, PhaseStatus, Step, Task};
 use serde::Serialize;
@@ -268,10 +228,7 @@ pub struct StepRow {
     pub abandoned_reason: Option<crate::runs::AbandonReason>,
 }
 
-/// The one roll-up of an operator's stop onto a graph node: an `abandoned`
-/// node reads `aborted` when an operator's stop ended any step under it
-/// (`Step::stopped_by_operator`), so a step, its task and its phase read the
-/// word the run's row reads. Any other status names no reason.
+/// An operator's stop reads `aborted` on every surface. Why: #3158.
 pub fn abandoned_reason_of<'a>(
     abandoned: bool,
     steps: impl IntoIterator<Item = &'a Step>,
@@ -280,16 +237,13 @@ pub fn abandoned_reason_of<'a>(
 }
 
 impl GraphNode {
-    /// The word this node reads as on every surface: `aborted` for an
-    /// abandoned node an operator's stop ended, otherwise its status word.
     pub fn status_word(&self) -> String {
         shown_word(&self.status, self.abandoned_reason)
     }
 }
 
 impl StepRow {
-    /// See [`GraphNode::status_word`]. (#3195) `waiting` for a step that
-    /// waits for its turn ([`StepRow::waiting`]), as its task reads.
+    /// `waiting` for a step that waits for its turn, as its task reads. Why: #3195.
     pub fn status_word(&self) -> String {
         if self.waiting {
             return "waiting".to_string();
@@ -351,10 +305,7 @@ pub struct MissionGraph {
     pub generated_at_ms: u64,
 }
 
-/// (#1472) Map a `PhaseStatus` onto the `NodeStatus` lattice so a phase's
-/// persisted lifecycle status can be rank-compared against the status
-/// rolled up from its tasks. `PhaseStatus` has no `Error` variant (only a
-/// task/step can fail); every other variant maps one-to-one.
+/// Why: #1472.
 fn phase_status_to_node(s: PhaseStatus) -> NodeStatus {
     match s {
         PhaseStatus::Planned => NodeStatus::Planned,
@@ -365,10 +316,7 @@ fn phase_status_to_node(s: PhaseStatus) -> NodeStatus {
     }
 }
 
-/// Non-empty description text, or `None` — shared by phase/task node
-/// construction so an empty-string `description` (the zero value every
-/// `Phase`/`Task` literal defaults to) doesn't round-trip as a present but
-/// useless tooltip (#1398).
+/// An empty description (every literal's default) is no tooltip. Why: #1398.
 fn description_or_none(text: &str) -> Option<String> {
     if text.trim().is_empty() {
         None
@@ -377,13 +325,7 @@ fn description_or_none(text: &str) -> Option<String> {
     }
 }
 
-/// (#1481) The resolved model a dispatch step ran against, read from its
-/// persisted `Step.config`: `model` first (the namespaced identifier a
-/// `dispatch.map` seat stamps, e.g. `darkmux:qwen/qwen3.6-27b`), else
-/// `model_key` (the bare LMStudio key). `None` when neither is present or
-/// non-empty — a procedural step, or a Tier 3 kind whose model isn't stamped
-/// into the step config. The `darkmux:` namespace prefix is kept verbatim
-/// here (raw provenance); the page strips it for the compact chip label.
+/// Why: #1481.
 fn step_model_from_config(config: &serde_json::Value) -> Option<String> {
     let read = |key: &str| {
         config
@@ -427,53 +369,8 @@ pub enum TaskDisplayStatus {
 impl TaskDisplayStatus {
 }
 
-/// Derive a Task's DISPLAY status from its Steps' statuses — `Task`
-/// carries no `status` field of its own (#1230/#1341: only `Step` is
-/// scheduler-driven). The caller passes one `(status, started_ts)` pair
-/// per `Task.step_ids` entry, substituting `(Planned, None)` for a step
-/// whose file doesn't exist yet (a mid-run graph — see
-/// `build_mission_graph`'s step synthesis), so a task whose only
-/// PERSISTED step is complete but whose later steps haven't materialized
-/// yet never reads `Complete`. (#2343: that shape now reads `Waiting` —
-/// it used to read `Running`-or-`Planned` depending on the mix, and this
-/// line still said `Planned`-mixed. Progress has been made and nothing is
-/// executing, which is exactly what `Waiting` names.)
-///
-/// (#2343) `NodeStatus::Running` alone is NOT "genuinely executing" —
-/// `run_step_graph`'s wave loop flips EVERY ready step in a wave to
-/// `Running` at ADMISSION, before any of them necessarily get a turn on a
-/// concurrency-capped track (an endpoint's concurrency/`dispatch_free_cap`/a local
-/// wave's own ordering). `Step::started_ts` is the honest signal
-/// (#2517/#2525): it is stamped only from inside the step's own job
-/// closure, the instant it actually starts dispatching. So a step reading
-/// `(Running, None)` is ADMITTED but not yet DISPATCHED — the exact "shows
-/// RUNNING for an hour with nothing running" defect #2343 names.
-///
-/// Priority: any `Error` wins (a task with one failed step is a failed
-/// task); else any step is genuinely `Running` (status `Running` AND
-/// `started_ts.is_some()`) — that wins too; else all-`Complete` (and
-/// non-empty) is `Complete`; else any `Abandoned` is `Abandoned`; else
-/// `Waiting` when the task has made SOME progress but nothing is
-/// genuinely executing — either a step is `Complete` (later steps just
-/// haven't been picked up yet) or a step is `Running` but not yet
-/// `started_ts` (admitted, still queued behind a concurrency cap); else
-/// `Planned` (covers "no steps yet" and "all still Planned" — nothing has
-/// happened at all).
-///
-/// (#2343, post-review) That ordering puts `Abandoned` AHEAD of the
-/// admitted-not-dispatched case, where the pre-#2343 order put the
-/// unconditional `Running` check ahead of `Abandoned`. So one pair changes
-/// outcome: `[(Running, None), (Abandoned, _)]` derived `Running` before
-/// and derives `Abandoned` now. That is the intended reading and is pinned
-/// by `derive_task_status_abandoned_outranks_an_admitted_step` below — a
-/// step that reached a TERMINAL outcome is a stronger fact about the task
-/// than a sibling sitting in a wave queue, and reporting `Waiting` there
-/// would hide a real ending behind a transient one. Whether the scheduler
-/// can actually PRODUCE that pair is NOT established here: it would need a
-/// step abandoned while a sibling is still admitted-but-unstarted, and
-/// nothing in `run_step_graph` was read closely enough to claim that is
-/// either reachable or impossible. The test pins the derivation, not the
-/// reachability.
+/// `Running` without `started_ts` is admitted, not dispatching, so it reads `Waiting`. Why: #2343.
+/// `Abandoned` outranks an admitted sibling; whether the scheduler can produce that pair is unverified.
 fn derive_task_status(steps: &[(NodeStatus, Option<u64>)]) -> TaskDisplayStatus {
     if steps.iter().any(|(s, _)| *s == NodeStatus::Error) {
         return TaskDisplayStatus::Error;
@@ -496,10 +393,7 @@ fn derive_task_status(steps: &[(NodeStatus, Option<u64>)]) -> TaskDisplayStatus 
     TaskDisplayStatus::Planned
 }
 
-/// (#3195) Whether a step waits for its turn: admitted to its wave
-/// (`Running`) but not yet dispatching (no `started_ts`, `Step::started_ts`'s
-/// own doc), queued for its call slot or its wave's model. The task rule
-/// for a task of one step ([`derive_task_status`]'s `Waiting`).
+/// Why: #3195.
 pub(crate) fn step_waiting(status: NodeStatus, started_ts: Option<u64>) -> bool {
     status == NodeStatus::Running && derive_task_status(&[(status, started_ts)]) == TaskDisplayStatus::Waiting
 }
@@ -542,14 +436,7 @@ pub enum PhaseDisplayStatus {
 }
 
 impl PhaseDisplayStatus {
-    /// Mirrors the mission-graph lens's own `statusRank` lattice
-    /// (`ui/src/lenses/mission/graph.ts`, #1868) — `Planned` < `Waiting`/
-    /// `Running` (both "in flight, not done" — see [`phase_display_status`]'s
-    /// own tie-break for how a `Waiting`/`Running` TIE at this rank is
-    /// resolved, the same shape as the `Degraded`/`Complete` tie) < any
-    /// terminal (all four terminals, `Degraded` included, share the top
-    /// rank; see that function's own tie-break for how a `Degraded`/
-    /// `Complete` TIE at THAT rank is resolved).
+    /// Mirrors the lens's `statusRank` (`ui/src/lenses/mission/graph.ts`). Why: #1868.
     fn rank(self) -> u8 {
         match self {
             PhaseDisplayStatus::Planned => 0,
@@ -561,16 +448,10 @@ impl PhaseDisplayStatus {
         }
     }
 
-    /// Maps the PERSISTED phase lifecycle status only — never produces
-    /// `Waiting`. `Waiting` is a DERIVED-only refinement of `Running` (see
-    /// [`phase_task_rollup`]); the persisted `PhaseStatus` enum has no
-    /// third "in flight" variant to carry it, same reason `Degraded` never
-    /// comes from here either.
+    /// Never `Waiting` or `Degraded`: both are derived only. Why: #2343.
     fn from_node_status(s: NodeStatus) -> Self {
         match s {
-            // (#3035) The lens has no word for a status a newer darkmux wrote:
-            // it reads as not started, never complete and never running, and
-            // the mission's own row reads `unparseable` on the runs board.
+            // A status a newer darkmux wrote reads as not started. Why: #3035.
             NodeStatus::Planned | NodeStatus::Unknown => PhaseDisplayStatus::Planned,
             NodeStatus::Running => PhaseDisplayStatus::Running,
             NodeStatus::Complete => PhaseDisplayStatus::Complete,
@@ -580,18 +461,12 @@ impl PhaseDisplayStatus {
     }
 }
 
-/// (#2406, extended #2343) Per-task-status counts for one phase, plus the
-/// query helpers [`phase_task_rollup`]/[`phase_status_note`] need. Every
-/// count is a task DERIVED status (`derive_task_status` already collapsed
-/// each task's own steps down to one [`TaskDisplayStatus`]) — never a raw
-/// step count.
+/// Counts of derived task statuses, never raw step counts. Why: #2406.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PhaseTaskCounts {
     complete: usize,
     errored: usize,
     running: usize,
-    /// (#2343) Tasks reading [`TaskDisplayStatus::Waiting`] — made
-    /// progress (or admitted-not-dispatched), nothing genuinely executing.
     waiting: usize,
     planned: usize,
     abandoned: usize,
@@ -617,45 +492,12 @@ impl PhaseTaskCounts {
         self.complete + self.errored + self.running + self.waiting + self.planned + self.abandoned
     }
 
-    /// Any task has REACHED a terminal (good or bad) — distinct from
-    /// "every task is terminal"; used to tell "hasn't started yet"
-    /// (all-`Planned`) apart from "in progress, some already finished"
-    /// (a `Planned`/`Waiting`/`Running` mix alongside real terminal work).
     fn any_terminal(&self) -> bool {
         self.complete + self.errored + self.abandoned > 0
     }
 }
 
-/// (#2406, extended #2343) Roll a phase's own tasks up into a DISPLAY
-/// verdict + the counts behind it — the fix for the bug #2406 names: a
-/// phase is a SET of INDEPENDENT tasks, so this does NOT reuse
-/// `derive_task_status`'s "any Error wins" rule (that rule is right ONE
-/// level down, task-from-steps, where a task genuinely is a single unit of
-/// work; #1472 applied it a second time, one level too high, which is what
-/// let one errored unit out of twelve read the whole phase as `error`/get
-/// read as terminal while eleven others were still running).
-///
-/// The rule (BEFORE persisted-status monotone authority — see
-/// [`phase_display_status`]):
-///
-/// - no tasks at all → `Planned`
-/// - any task GENUINELY `Running` → `Running` — real work is executing.
-/// - else, any task `Waiting`, OR any task still `Planned` while at least
-///   one OTHER task has already reached a terminal → `Waiting` (#2343) —
-///   the phase is not over, but nothing in it is ACTUALLY executing this
-///   instant, same distinction [`TaskDisplayStatus::Waiting`] draws one
-///   level down. This is the live #2406 case (7 complete + 1 errored + 4
-///   running/planned) MINUS the "running" claim: if none of those 4 is
-///   genuinely dispatching, the phase itself is honestly `Waiting`, not
-///   `Running`. (A phase where EVERY task is `Planned` and nothing has
-///   started yet stays `Planned`, not `Waiting` — no work is in flight at
-///   all.)
-/// - every task terminal, all `Complete` → `Complete`
-/// - every task terminal, a mix of `Complete` and `Error`/`Abandoned` →
-///   `Degraded` — real output was produced, something was lost
-/// - every task terminal, nothing `Complete`, some `Error` → `Error`
-/// - every task terminal, nothing `Complete`, nothing `Error` (all
-///   `Abandoned`) → `Abandoned`
+/// A phase is a set of independent tasks, so one errored task never makes it `error`. Why: #2406, #2343.
 fn phase_task_rollup(task_statuses: &[TaskDisplayStatus]) -> (PhaseDisplayStatus, PhaseTaskCounts) {
     let counts = PhaseTaskCounts::from_task_statuses(task_statuses);
     let live_running = counts.running > 0;
@@ -678,12 +520,7 @@ fn phase_task_rollup(task_statuses: &[TaskDisplayStatus]) -> (PhaseDisplayStatus
     (status, counts)
 }
 
-/// (#2406, extended #2343) A human breakdown for the status chip's
-/// tooltip/sub-label — `"7 complete · 1 errored · 4 running"` — populated
-/// only when the rolled-up status is `Running`, `Waiting`, or `Degraded`
-/// (the cases where a bare status word hides a real mix worth naming; a
-/// uniform phase's count breakdown would just restate its own status
-/// word). `None` otherwise.
+/// Only for `Running`, `Waiting` and `Degraded`, where one word hides a mix. Why: #2406, #2343.
 fn phase_status_note(status: PhaseDisplayStatus, counts: &PhaseTaskCounts) -> Option<String> {
     if !matches!(
         status,
@@ -713,14 +550,8 @@ fn phase_status_note(status: PhaseDisplayStatus, counts: &PhaseTaskCounts) -> Op
     if parts.is_empty() { None } else { Some(parts.join(" · ")) }
 }
 
-/// Whether the task rollup beats the persisted phase status. The ordinary
-/// rule is monotone rank; three named ties are resolved toward the derived
-/// side so a laundering persisted word cannot hide it (see
-/// [`phase_display_status`]): a persisted `Complete` loses to a derived
-/// `Degraded`, `Error` or `Abandoned` (#2406, #3074: every task errored yet
-/// the phase read "complete"), and a persisted `Running` loses to a derived
-/// `Waiting` (#2343). A persisted `Abandoned` (the operator's abort) loses
-/// to none of them.
+/// Named ties go to the derived side so a persisted word cannot launder it; a persisted abort loses to none.
+/// Why: #2406, #3074, #2343.
 fn derived_overrides_persisted(derived: PhaseDisplayStatus, persisted: PhaseDisplayStatus) -> bool {
     let complete_hides = persisted == PhaseDisplayStatus::Complete
         && matches!(
@@ -732,73 +563,8 @@ fn derived_overrides_persisted(derived: PhaseDisplayStatus, persisted: PhaseDisp
     complete_hides || running_hides || derived.rank() > persisted.rank()
 }
 
-/// (#1472, revised #2406) Derive a Phase's DISPLAY status from its Tasks'
-/// derived statuses via [`phase_task_rollup`] (task-level `Error`
-/// unchanged — see that function's own doc for why this does NOT reuse
-/// `derive_task_status`), then apply the MONOTONE-AUTHORITY rule against
-/// the phase's PERSISTED lifecycle status: for a finalized/aborted mission
-/// the persisted phase status is the lifecycle-authoritative terminal, so
-/// the task-derived status wins ONLY when STRICTLY more advanced (by
-/// [`PhaseDisplayStatus::rank`], mirroring the mission-graph lens's own
-/// `statusRank` merge in `ui/src/lenses/mission/graph.ts`, #1868) — WITH
-/// NAMED EXCEPTIONS (see [`derived_overrides_persisted`]):
-///
-/// **A `Degraded` derivation wins a RANK TIE against a persisted
-/// `Complete` (#2406); so do `Error` and `Abandoned` (#3074).** `crate::types::PhaseStatus` has only `Complete`/`Abandoned`
-/// as terminals — it structurally CANNOT represent "terminal, but a mix"
-/// (see `crew::envelope::PhaseOutcomeKind`'s own doc: a `Degraded` phase's
-/// persisted lifecycle status is driven to `Complete`, same as a clean
-/// `Complete`, because `PhaseStatus` has no third terminal to drive it
-/// to). Without this exception, a FINALIZED degraded phase would tie
-/// `Degraded`(rank 2) against persisted `Complete`(rank 2) and the
-/// ordinary tie-break ("persisted wins ties") would silently regress the
-/// operator-visible signal straight back to plain `complete` the moment
-/// the mission finalizes — reintroducing the exact information loss this
-/// packet exists to fix, just moved to a different trigger. Every OTHER
-/// rank-2 combination keeps the ordinary tie-break (persisted wins) —
-/// this exception is narrowly for `Degraded` AGAINST A PERSISTED
-/// `Complete`, the one pairing where the persisted enum genuinely cannot
-/// express what the tasks say.
-///
-/// **The `persisted == Complete` half of that gate is load-bearing.**
-/// `Complete` is the only persisted terminal a degraded phase is ever
-/// driven to, so it is the only one that can launder a mix back into a
-/// clean word. A persisted `Abandoned` is a DIFFERENT fact — the
-/// operator ran `mission abort` — and it must keep winning the tie:
-/// ungated, a phase with one complete and one errored task rendered
-/// `degraded` after the abort, so the operator's own deliberate stop
-/// went invisible and the phase read "finished with a mix" instead of
-/// "you stopped this".
-///
-/// **A second, SYMMETRIC exception (#2343): a `Waiting` derivation wins a
-/// RANK TIE against a persisted `Running`/`Active`.** Same shape as the
-/// `Degraded`-vs-`Complete` exception above, one rank down: `PhaseStatus`'s
-/// running-ish variant has no way to say "in flight, but nothing is
-/// genuinely executing" — it is the SAME lifecycle bit
-/// (`phase_status_to_node` maps it to `NodeStatus::Running`) whether every
-/// task is dispatching or every task is stuck behind a concurrency cap.
-/// Without this exception, `Waiting`(rank 1) would tie persisted
-/// `Running`(rank 1) and the ordinary tie-break would silently launder the
-/// honest signal back to `running` for the ENTIRE mid-mission window —
-/// exactly the defect #2343 reports, reintroduced one level up. This is
-/// narrowly `Waiting` against a persisted `Running`; every OTHER rank-1
-/// combination (a persisted `Planned` against a derived `Running`, say —
-/// not reachable in practice, but not special-cased either) keeps the
-/// ordinary rule.
-///
-/// - Mid-run: persisted=`Running`, derived=`Complete` → `Complete` (the
-///   live #1472 case — the review launcher only advances persisted phase
-///   status to `Complete` at mission finalization, so a phase whose tasks
-///   are all done kept reading `running` until the whole mission finalized).
-/// - Any task GENUINELY `Running` → phase `Running`. Any task `Waiting`, or
-///   `Planned`-while-others-terminal, with NO task genuinely running →
-///   phase `Waiting` (#2343).
-/// - Aborted mission: persisted=`Abandoned` (rank 2) outranks ANY task
-///   rollup that does not strictly outrank it — a lower-ranked one (e.g.
-///   still-`Planned`/`Waiting` tasks) and a rank-2 `Degraded` alike. The
-///   operator's abort is the authoritative terminal; neither named
-///   exception applies to it.
-/// - A phase with all-`Planned` tasks (and persisted `Planned`) → `Planned`.
+/// The persisted status wins unless the rollup outranks it or wins a named tie: `PhaseStatus` cannot say
+/// "terminal with a mix" or "in flight, nothing executing". Why: #1472, #2406, #2343.
 fn phase_display_status(
     persisted: PhaseStatus,
     task_statuses: &[TaskDisplayStatus],
@@ -809,20 +575,7 @@ fn phase_display_status(
     (winner, counts)
 }
 
-/// Topological longest-path depth over a set of Tasks connected by
-/// `Task::depends_on`, for DIAGRAM LAYERING ONLY — never scheduler-
-/// authoritative (that's `scheduler::detect_cycles` + the real readiness
-/// walk). A task's depth is `1 + max(depth of its dependencies present in
-/// `tasks`)`, or `0` if it has none. Two defensive fallbacks so a
-/// malformed or partial graph never panics or hangs the diagram:
-///
-/// - a dependency id not present in `tasks` (cross-mission reference, or
-///   a task from a phase this call wasn't given) contributes nothing —
-///   treated as if the edge didn't exist for layering purposes;
-/// - a task caught in a dependency cycle (which `scheduler::detect_cycles`
-///   would reject before ever running the graph, but this function makes
-///   no such assumption about its input) gets depth `0` rather than
-///   infinite recursion, via a visiting-set guard.
+/// Diagram layering only, never the scheduler's: a dangling dependency adds nothing, a cycle gets depth 0. Why: #1384.
 pub fn layer_tasks_by_depth(tasks: &[Task]) -> BTreeMap<String, usize> {
     let by_id: BTreeMap<&str, &Task> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
     let cyclic = cyclic_task_ids(tasks, &by_id);
@@ -840,10 +593,7 @@ pub fn layer_tasks_by_depth(tasks: &[Task]) -> BTreeMap<String, usize> {
         let Some(task) = by_id.get(id) else {
             return 0;
         };
-        // Every edge into a cyclic node is pre-filtered out (see
-        // `cyclic_task_ids`), so this recursion can never re-enter a node
-        // it's still computing — no separate "currently visiting" guard is
-        // needed; the pre-pass already broke every cycle.
+        // Edges into a cyclic node are filtered out first, so this never re-enters a node. Why: #1384.
         let depth = task
             .depends_on
             .iter()
@@ -861,16 +611,7 @@ pub fn layer_tasks_by_depth(tasks: &[Task]) -> BTreeMap<String, usize> {
     memo
 }
 
-/// Every task id that participates in at least one `Task::depends_on`
-/// cycle, via a coloring DFS (mirrors `scheduler::detect_cycles`'s
-/// approach, but COLLECTS the cycle membership instead of erroring — this
-/// function is diagram-layout support, not the scheduler's own load-time
-/// guard). [`layer_tasks_by_depth`] treats every edge INTO a cyclic node as
-/// nonexistent, the same treatment a dangling reference already gets,
-/// which keeps the depth DFS itself simple (no separate recursion guard)
-/// and gives every node in a cycle a deterministic depth of `0` rather than
-/// an order-dependent value that would differ depending on which node in
-/// the cycle happened to be visited first.
+/// Collects cycle members instead of erroring, so each gets a deterministic depth 0. Why: #1384.
 fn cyclic_task_ids(tasks: &[Task], by_id: &BTreeMap<&str, &Task>) -> BTreeSet<String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Color {
@@ -888,8 +629,6 @@ fn cyclic_task_ids(tasks: &[Task], by_id: &BTreeMap<&str, &Task>) -> BTreeSet<St
         match colors.get(id).copied() {
             Some(Color::Black) => return,
             Some(Color::Gray) => {
-                // Found a back-edge to `id` — every node on the path from
-                // `id`'s position to here (inclusive) is part of this cycle.
                 if let Some(pos) = path.iter().position(|p| p == id) {
                     for n in &path[pos..] {
                         cyclic.insert(n.clone());
@@ -897,9 +636,6 @@ fn cyclic_task_ids(tasks: &[Task], by_id: &BTreeMap<&str, &Task>) -> BTreeSet<St
                 }
                 return;
             }
-            // Absence from the map IS "white" (unvisited) — no separate
-            // variant needed for a state that's only ever represented by a
-            // missing map entry.
             None => {}
         }
         colors.insert(id.to_string(), Color::Gray);
@@ -933,19 +669,8 @@ fn current_millis() -> u64 {
 
 // ─── Step kind display-name fallback chain (#1402) ─────────────────────
 
-/// (#1402) Static kind-id → display-name table for `src/coder_phase.rs`'s
-/// three Tier 3 `mission.*` kinds — `darkmux-serve` structurally cannot
-/// depend on the root `darkmux` binary crate (that crate depends on
-/// `darkmux-serve` to embed the daemon; the reverse edge would be
-/// circular), so unlike `review.*` (visible via the already-present
-/// `darkmux-lab` dependency, see [`darkmux_lab::lab::review::review_step_kind_display_name`]),
-/// this table can't call into the real `StepKind::display_name()` impls
-/// directly. It's a literal duplication, guarded per #1352's "a
-/// conformance test in a crate that sees both is acceptable and preferred
-/// over duplication without a guard": the root crate (which depends on
-/// BOTH this crate and owns `coder_phase.rs`) pins this table against the
-/// live impls in its own test suite
-/// (`coder_phase::tests::mission_step_kind_display_names_match_this_crates_static_table`).
+/// A copy: this crate cannot depend on the root crate, whose test pins this table against the impls.
+/// Why: #1402, #1352.
 pub fn mission_step_kind_display_name(kind: &str) -> Option<&'static str> {
     match kind {
         "mission.worktree" => Some("Worktree"),
@@ -955,15 +680,6 @@ pub fn mission_step_kind_display_name(kind: &str) -> Option<&'static str> {
     }
 }
 
-/// The full display-name resolution, trying every kind family this crate
-/// can see: Tier 1 builtins (via the real registry — `darkmux-serve`
-/// already depends on `darkmux-crew`), then Tier 3 `mission.*` (the
-/// static table above, this crate's own literal). `None` when `kind`
-/// isn't recognized by either — the caller falls back further (see
-/// [`resolve_step_label`]). (#2310 P4d) The `review.*` family is gone: the
-/// review pipeline's Tier-3 kinds retired with the funnel launcher, and
-/// `review` now runs on the shared `plan.sites`/`crawl.*` blocks the
-/// builtin registry and the crawl launcher already name.
 fn step_kind_display_name(kind: &str) -> Option<&'static str> {
     if let Ok(k) = darkmux_crew::step_kinds::StepKindRegistry::with_builtins().get(kind) {
         return Some(k.display_name());
@@ -971,12 +687,6 @@ fn step_kind_display_name(kind: &str) -> Option<&'static str> {
     mission_step_kind_display_name(kind)
 }
 
-/// (#1402) The full label fallback chain a step row renders:
-/// StepKind display name → the raw kind id itself → the step id →
-/// `"unknown"` (a deep fallback reserved for a genuinely unconstructible/
-/// foreign kind with an empty id AND no step id — which never happens in
-/// practice, since every node always has an id; kept for defensive
-/// completeness).
 pub fn resolve_step_label(kind: &str, step_id: &str) -> String {
     if kind.is_empty() {
         return if step_id.is_empty() { "unknown".to_string() } else { step_id.to_string() };
@@ -986,33 +696,11 @@ pub fn resolve_step_label(kind: &str, step_id: &str) -> String {
 
 // ─── config-snapshot kind recovery for synthesized steps (#1402) ───────
 
-/// (#1402 point 1) Recover a step's real `kind` from the mission's frozen
-/// `config-snapshot.json` when no Step file has been persisted for it yet
-/// (mid-run — see `build_mission_graph`'s doc). Only STATUS is legitimately
-/// unknown mid-run (`Planned` is the correct default); the KIND was fixed
-/// at mint time and the snapshot is its authority.
-///
-/// Returns the doc's raw `StepConfig.kind`.
-///
-/// `None` when the mission has no config-snapshot at all (a hand-authored
-/// mission, or one that predates #1284 Packet 4a) or the given ids don't
-/// match anything in it — the caller's own `"unknown"`-deep-fallback path
-/// still applies in that case, unchanged from before this feature.
-///
-/// (#1550 cluster item 2) This used to branch on `TaskConfig::expand` —
-/// an EXPANDING template task's real ids couldn't be recovered exactly
-/// (this read-only path has no access to the launcher's dynamic expansion
-/// inputs), so that arm pattern-matched against the template instead. The
-/// expansion primitive was retired (see `darkmux_crew::mission_config`'s
-/// `MISSION_CONFIG_SCHEMA` doc, schema 2.0); every task's real id is now
-/// recoverable exactly via the placeholder-prefix substitution alone.
+/// Mid-run, with no Step file yet: the kind was frozen at mint time in the snapshot. Why: #1402.
 fn kind_from_config_snapshot(mission_id: &str, real_task_id: &str, real_step_id: &str) -> Option<String> {
     let config = darkmux_crew::lifecycle::load_config_snapshot(mission_id).ok().flatten()?;
     for phase in &config.phases {
-        // Mirrors `mission_launch::ensure_mission_and_phases_with_provenance`'s
-        // deterministic composition rule (`format!("{mission_id}-{}", p.id)`)
-        // — every config-launched instance's real phase id follows this
-        // convention, so it's derivable here with no launch-time state.
+        // Mirrors `mission_launch`'s phase id rule, so no launch-time state is needed. Why: #1402.
         let real_phase_id = format!("{mission_id}-{}", phase.id);
         for task_cfg in &phase.tasks {
             let candidate_task_id = substitute_id_placeholder_prefix(&task_cfg.id, &phase.id, &real_phase_id);
@@ -1031,14 +719,7 @@ fn kind_from_config_snapshot(mission_id: &str, real_task_id: &str, real_step_id:
     None
 }
 
-/// The placeholder-prefix rule (`darkmux_crew::mission_config::TaskConfig`'s
-/// doc — this is a local, read-only mirror of `mission_config::interpret`'s
-/// private `substitute_id`, duplicated rather than exported since it's 8
-/// lines and this crate has no other reason to depend on `interpret`'s
-/// internals): if `id` is literally prefixed by `"<doc_phase_id>-"`,
-/// replace that PREFIX with `"<real_phase_id>-"`, keeping everything after
-/// it unchanged. An id with no such prefix (the FIXED-id convention, e.g.
-/// review.json's `"review-bundle-task"`) passes through verbatim.
+/// A local copy of `mission_config::interpret`'s private `substitute_id`. Why: #1402.
 fn substitute_id_placeholder_prefix(id: &str, doc_phase_id: &str, real_phase_id: &str) -> String {
     if real_phase_id == doc_phase_id {
         return id.to_string();
@@ -1050,46 +731,17 @@ fn substitute_id_placeholder_prefix(id: &str, doc_phase_id: &str, real_phase_id:
     }
 }
 
-// (#1550 cluster item 2) `pattern_matches`/`split_on_placeholders` — the
-// expansion-pattern structural matcher `kind_from_config_snapshot` used for
-// an EXPANDING template task's real ids — were removed here along with the
-// expansion primitive itself. See `darkmux_crew::mission_config`'s
-// `MISSION_CONFIG_SCHEMA` doc (schema 2.0) for why.
 
-/// (#1432 item 4) The token/turn totals folded for one step from this
-/// mission's flow records: its usage records' sum and its terminals' turns.
-/// The lens's `applyRecordToMetrics` (`ui/src/lenses/mission/graph.ts`, #1868)
-/// folds the same usage records live, and the display takes the larger.
+/// The lens folds the same usage records live, and the display takes the larger. Why: #1432.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct StepFinals {
     pub tokens: Option<u64>,
-    /// The utility share of `tokens`.
     pub utility: Option<u64>,
     pub turns: Option<u64>,
-    // (#2902 step 2a) The `cloud`/`local_ok` endpoint-presence flags are
-    // gone: they fed only the viewer's withdrawn local/cloud split (#2834),
-    // and an endpoint says what was called, never where or at what cost.
 }
 
-/// Which step id (if any) a flow record attributes to, using the SAME three
-/// correlation keys, in the SAME order, the page's `stepForRecord` uses:
-/// (1) `payload.step_id`; (2) a step session (`SessionKind::Step`, read by
-/// `SessionId::parse`);
-/// (3) `handle == <step id>`. Returns
-/// the id only when it is one of THIS mission's steps (`step_ids`), so a
-/// scan over a shared per-day flow file attributes nothing foreign.
-///
-/// (#1641) `step_ids` alone cannot make that guarantee: step ids are
-/// CONFIG-scoped, so two missions launched from the same config share every
-/// one of the three keys byte-for-byte, and the backfill window has no upper
-/// bound — a reload of mission A's page would fold mission B's totals into
-/// A's meter forever. Now that the producers stamp `mission_id`, a record
-/// carrying a DIFFERENT mission's id is rejected before any key matching;
-/// an absent `mission_id` (legacy record) still proxy-matches, mirroring the
-/// page-side `stepForRecord` rule exactly. Note the residual leak is
-/// one-directional by design: a legacy UNSTAMPED record can still match into
-/// a new mission's page — acceptable compat, whereas the reverse (stamped
-/// records crossing missions) is the #1641 defect and is what this blocks.
+/// The lens's `stepForRecord` keys, in its order. Another mission's `mission_id` is refused first: step ids are
+/// config-scoped. A legacy record with none still matches. Why: #1641.
 fn step_for_record<'a>(
     rec: &serde_json::Value,
     step_ids: &'a BTreeSet<String>,
@@ -1116,8 +768,7 @@ fn step_for_record<'a>(
     None
 }
 
-/// The step a record's own session names, when that session is a step of
-/// `mission_id`: it names its own run, which must be this mission.
+/// Why: #2993.
 fn session_step(rec: &serde_json::Value, mission_id: &str) -> Option<String> {
     let session = rec.get("session_id")?.as_str()?;
     darkmux_types::session_id::SessionId::parse(session)
@@ -1127,10 +778,7 @@ fn session_step(rec: &serde_json::Value, mission_id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Name each record's step as `payload.step_id` where only its session says
-/// it, so the viewer reads a typed field and never parses a session id. A
-/// producer's own `step_id` is kept; a payload that is not an object is left
-/// alone.
+/// So the viewer reads a typed field and never parses a session id. Why: #2993.
 pub fn stamp_session_steps(records: &mut [serde_json::Value], mission_id: &str) {
     for rec in records {
         if rec.pointer("/payload/step_id").is_some() {
@@ -1148,19 +796,8 @@ pub fn stamp_session_steps(records: &mut [serde_json::Value], mission_id: &str) 
     }
 }
 
-/// Pure: fold a stream of flow records into per-step FINALIZED totals.
-/// A step's tokens are the plain sum of its usage records (`telemetry.tokens`,
-/// utility calls included: the one sum every other surface reads, through
-/// `darkmux_crew::usage`), `None` until one reports a count; a terminal's or a
-/// `step result`'s own `total_tokens` is never read (#3067: one owner for
-/// "tokens"). A step's turns are the SUM over every execution terminal it had
-/// (`dispatch.complete` and `dispatch.error`: each attempt is a new execution
-/// with its own id, each `dispatch.map` item one terminal), so a retried step
-/// counts both attempts. The page's live meter folds the same usage records
-/// from its SSE channel and takes the larger of the two figures, so the
-/// backfill can never double-count it.
-/// Pure + iterator-driven so the correlation/fold logic is unit-testable
-/// without touching the filesystem.
+/// Tokens are the usage records' sum, never a terminal's `total_tokens`; turns sum every terminal, so a retry
+/// counts both attempts. The lens takes the larger of this and its live fold. Why: #1432, #3067.
 pub(crate) fn fold_step_finals<I>(
     records: I,
     step_ids: &BTreeSet<String>,
@@ -1201,36 +838,17 @@ where
         .collect()
 }
 
-/// What `fold_step_finals` accumulates for one step.
 #[derive(Default)]
 struct FinalsAcc {
-    /// The sum of the step's usage records' totals.
     tokens: u64,
-    /// The part of `tokens` that is utility calls.
     utility: u64,
-    /// Whether any of them reported a count: none means unmeasured, not 0.
+    /// None reported means unmeasured, not 0.
     reported: bool,
-    /// The sum of the terminals' `total_turns`.
     turns: Option<u64>,
 }
 
-/// Pure: gate a folded [`StepFinals`] behind whether the OWNING step has
-/// actually started (`started_ts.is_some()` at the call site).
-///
-/// `fold_step_finals`'s correlation keys (`step_id`/`session_id`/`handle` —
-/// `step_for_record`) are exact string matches, but the shipped `review`
-/// config's own step ids are literal constants reused by EVERY review
-/// mission instance (`"deliver-step"` names the deliver step on every
-/// review run, not just this one — same FIXED-id convention the retired
-/// review funnel's `"review-verify-step"` used before it, #2310 P4d), and
-/// the backfill's day-file window has no upper bound.
-/// So a match found by `fold_step_finals` can legitimately belong to an
-/// unrelated, earlier mission that ran the same-named step for real — a
-/// not-yet-started step in THIS mission cannot have produced any of those
-/// tokens, so a `false` gate always answers `(None, None)` regardless
-/// of what the fold found (#1488 follow-up: the client already gates its
-/// live SSE fold on `startTs > 0`; this is the same invariant for the
-/// server's finalized total).
+/// Step ids like `deliver-step` repeat across missions and the window has no upper bound, so a step not
+/// started owns no tokens. Why: #1488.
 fn gate_finals_by_started(started: bool, fin: Option<&StepFinals>) -> (Option<u64>, Option<u64>, Option<u64>) {
     if !started {
         return (None, None, None);
@@ -1238,10 +856,7 @@ fn gate_finals_by_started(started: bool, fin: Option<&StepFinals>) -> (Option<u6
     (fin.and_then(|f| f.tokens), fin.and_then(|f| f.utility), fin.and_then(|f| f.turns))
 }
 
-/// Parse a flow day-file stem (`YYYY-MM-DD`) into days since the epoch.
-/// `None` for anything that isn't a well-formed date stem — which also
-/// excludes non-day `.jsonl` files from the backfill scan, matching
-/// `resolve_session`'s own `is_valid_date` filter.
+/// Also keeps non-day `.jsonl` files out of the scan. Why: #1459.
 fn day_stem_to_epoch_days(stem: &str) -> Option<i64> {
     let b = stem.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
@@ -1256,10 +871,7 @@ fn day_stem_to_epoch_days(stem: &str) -> Option<i64> {
     Some(darkmux_flow::days_from_civil(y, i64::from(m), i64::from(d)))
 }
 
-/// The inverse of `darkmux_flow::days_from_civil` (Hinnant's `civil_from_days`), as a
-/// `YYYY-MM-DD` stem. Test-only: lets tests name a flow day file for "today"
-/// without a date crate, so the route-level backfill tests aren't pinned to
-/// the date they were written on.
+/// Test-only: names today's flow file without a date crate.
 #[cfg(test)]
 pub(crate) fn epoch_days_to_stem(days: i64) -> String {
     let z = days + 719468;
@@ -1275,28 +887,14 @@ pub(crate) fn epoch_days_to_stem(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// One day of margin below `date(mission.created_ts)` on the backfill's
-/// day-file window — absorbs timezone/rollover skew between the clock that
-/// stamped `created_ts` and the UTC day the flow sink named its file after.
+/// Timezone and rollover skew between `created_ts`'s clock and the flow file's UTC day. Why: #3916.
 const BACKFILL_DAY_MARGIN_DAYS: i64 = 1;
 
-/// Hard cap on flow records parsed per backfill (#1445 gate) — a pathological
-/// long-lived mission (months of day files inside its window) stops folding
-/// here instead of parsing unboundedly on a 20s-polled endpoint. Generous:
-/// the measured busy corpus was ~100K records across 60 days, and the window
-/// filter already drops everything before the mission existed. When the cap
-/// trips, whatever folded so far is kept (files scan oldest-first, so the
-/// kept prefix is deterministic).
+/// A long-lived mission stops folding here on a polled endpoint; files scan oldest-first, so the kept prefix is
+/// deterministic. Why: #3916.
 pub(crate) const MAX_BACKFILL_RECORDS: usize = 100_000;
 
-/// Fold this mission's steps' finalized totals from the flow day files
-/// (#1432 item 4), scanning ONLY files inside the mission's lifetime window:
-/// a day file is read iff its `YYYY-MM-DD` stem is on or after
-/// `date(mission_created_ts) - BACKFILL_DAY_MARGIN_DAYS` (#1445 gate —
-/// `resolve_session`'s bounded-window pattern generalized to the mission's
-/// lifetime; a record older than the mission cannot belong to its steps).
-/// Best-effort: a missing/unreadable directory or file, or a malformed line,
-/// is skipped (the graph then carries less backfill, honest "no data").
+/// Only day files from the mission's creation day, less the margin; anything unreadable is skipped. Why: #1459.
 fn backfill_step_finals(
     flows_dir: &std::path::Path,
     step_ids: &BTreeSet<String>,
@@ -1306,7 +904,6 @@ fn backfill_step_finals(
     backfill_step_finals_bounded(flows_dir, step_ids, mission_id, mission_created_ts, MAX_BACKFILL_RECORDS)
 }
 
-/// [`backfill_step_finals`] with the record cap injectable for tests.
 fn backfill_step_finals_bounded(
     flows_dir: &std::path::Path,
     step_ids: &BTreeSet<String>,
@@ -1347,8 +944,6 @@ fn backfill_step_finals_bounded(
             if line.is_empty() {
                 continue;
             }
-            // A malformed line is skipped, never fatal — pinned by
-            // `backfill_skips_malformed_lines`.
             if let Some(v) = darkmux_flow::reader::parse_value(line) {
                 records.push(v);
                 if records.len() >= max_records {
@@ -1360,48 +955,8 @@ fn backfill_step_finals_bounded(
     fold_step_finals(records, step_ids, mission_id)
 }
 
-/// Build the full node-link graph for one mission. `Ok(None)` when no
-/// mission with this id exists (the route answers 404).
-///
-/// `flows_dir` is scanned once (#1432 item 4) to backfill completed steps'
-/// finalized token/turn totals into their `StepRow`s — bounded to day files
-/// inside the mission's lifetime window (#1445 gate), see
-/// [`backfill_step_finals`]. An empty/nonexistent `flows_dir` (e.g. a test
-/// router built with `PathBuf::new()`) simply yields no backfill.
-///
-/// **Degradation granularity is per-DIRECTORY, not per-file.** Every
-/// filesystem read here is `unwrap_or_default`, but the underlying
-/// `lifecycle::load_tasks_for_phase`/`load_steps_for_phase` readers
-/// (`load_json_dir`) `?`-propagate on the FIRST unreadable/corrupt file —
-/// so one corrupt step JSON drops that phase's ENTIRE step set (that
-/// phase's steps then render as synthesized `planned` rows, see below), it
-/// does not skip just the one bad file. Per-file leniency would need a
-/// change in `darkmux-crew`'s `load_json_dir`, deliberately not made from
-/// this read-only viewer feature — a possible future improvement if
-/// corrupt single files show up in practice.
-///
-/// **Mid-run step synthesis:** a page opened DURING a run can see tasks
-/// whose `step_ids` name steps with no file on disk yet. (#2310 fix-loop
-/// C2 / C2-6) This USED to read "the three production graph runners
-/// persist Step JSONs only AFTER `run_step_graph` returns"; that is no
-/// longer true of the generic launcher, which since #2368 persists every
-/// MINTED step, `Planned`, at mint time and then at each transition
-/// (`src/mission_launch.rs` — the only `lifecycle::save_step` caller on a
-/// production path; the coder-phase graph runs through it). Before the
-/// funnel deletion (#2310 P4d), the review driver (`darkmux-lab`'s
-/// `review.rs`) took its `persist` hook from the dedicated review
-/// launcher, which wrote at TRANSITION only, so a step of its graph that
-/// had not transitioned yet still had no file — `review` now runs through
-/// this same generic launcher and gets the same mint-time persistence.
-/// Synthesis still matters for whatever runner writes at transition-only
-/// going forward. Rather than
-/// omitting those rows (which would leave the SSE layer with no row to
-/// animate — the scheduler's `step start`/`step complete` records key on
-/// step id), every `step_ids` entry with no persisted file gets a
-/// synthesized `planned` row whose KIND is recovered from
-/// `config-snapshot.json` when available (#1402 — see
-/// [`kind_from_config_snapshot`]), falling back to the deep `"unknown"`
-/// chain only when no snapshot exists either.
+/// One corrupt step file drops its phase's whole step set (`load_json_dir`). Why: #1384. A step with no file
+/// yet gets a planned row, kind from `config-snapshot.json`, so SSE has a row to animate. Why: #1402.
 pub fn build_mission_graph(
     mission_id: &str,
     flows_dir: &std::path::Path,
@@ -1421,15 +976,10 @@ pub fn build_mission_graph(
     let mut nodes: Vec<GraphNode> = Vec::new();
     let mut edges: Vec<GraphEdge> = Vec::new();
     let mut any_tasks = false;
-    // Dedup guard for cross-task depends_on edges (duplicate `depends_on`
-    // entries on one Task would otherwise emit duplicate edge ids — React
-    // keys must be unique).
+    // Duplicate `depends_on` entries would repeat edge ids, and React keys must be unique. Why: #1384.
     let mut seen_dep_edges: BTreeSet<String> = BTreeSet::new();
 
-    // First pass: collect every Task across every phase (needed up front so
-    // `layer_tasks_by_depth` sees the WHOLE mission's dependency graph —
-    // a Task in a later phase may depend on one in an earlier phase, see
-    // `Phase`'s own doc).
+    // Every phase's tasks first: a task may depend on one in an earlier phase. Why: #1384.
     let mut tasks_by_phase: BTreeMap<String, Vec<Task>> = BTreeMap::new();
     let mut steps_by_phase: BTreeMap<String, BTreeMap<String, Step>> = BTreeMap::new();
     let mut all_tasks: Vec<Task> = Vec::new();
@@ -1453,9 +1003,6 @@ pub fn build_mission_graph(
     let all_task_ids: std::collections::HashSet<String> =
         all_tasks.iter().map(|t| t.id.clone()).collect();
 
-    // (#1432 item 4) Every step id this mission declares, across all phases —
-    // the correlation filter for the flow-record backfill below. Read once,
-    // bounded to the mission's lifetime window (#1445 gate).
     let all_step_ids: BTreeSet<String> =
         all_tasks.iter().flat_map(|t| t.step_ids.iter().cloned()).collect();
     let step_finals = backfill_step_finals(flows_dir, &all_step_ids, &mission.id, mission.created_ts);
@@ -1467,15 +1014,7 @@ pub fn build_mission_graph(
         let tasks = tasks_by_phase.remove(phase_id).unwrap_or_default();
         let steps = steps_by_phase.remove(phase_id).unwrap_or_default();
 
-        // (#1472) Build the phase's task nodes into a buffer and collect
-        // each task's derived status + completed_ts FIRST, so the phase
-        // node's DISPLAY status can roll up from its tasks — symmetric with
-        // how a task rolls up from its steps (`derive_task_status`). The
-        // phase node used to be pushed here reading the PERSISTED phase
-        // status, but the review launcher only advances that to Complete at
-        // mission finalization (`finalize_review_mission`), so mid-run a
-        // phase whose tasks were all complete still showed `running`. The
-        // phase node is pushed AFTER this loop, once the rollup is known.
+        // Task nodes first, so the phase's display status rolls up from them. Why: #1472.
         let mut task_statuses: Vec<TaskDisplayStatus> = Vec::new();
         let mut task_completed_ts: Vec<Option<u64>> = Vec::new();
         let mut task_nodes: Vec<GraphNode> = Vec::new();
@@ -1488,13 +1027,7 @@ pub fn build_mission_graph(
                 kind: EdgeKind::Contains,
             });
 
-            // One (status, started_ts) pair per step_ids entry — a step
-            // whose file doesn't exist yet (mid-run; see the fn doc's
-            // synthesis note) counts as `(Planned, None)`, so a task can't
-            // read Complete while later steps haven't materialized. The
-            // `started_ts` half is what lets `derive_task_status` (#2343)
-            // tell a step that is genuinely dispatching apart from one
-            // merely ADMITTED to a wave — see that function's own doc.
+            // A missing step file counts as `(Planned, None)`, so a task cannot read complete early. Why: #2343.
             let step_signals: Vec<(NodeStatus, Option<u64>)> = task
                 .step_ids
                 .iter()
@@ -1514,40 +1047,14 @@ pub fn build_mission_graph(
             } else {
                 None
             };
-            // (#1472) Feed the phase rollup computed after this loop.
             task_statuses.push(status);
             task_completed_ts.push(completed_ts);
 
-            // (#1401) Steps render as ROWS on the task node, in
-            // `Task.step_ids` order — a synthesized (not-yet-persisted)
-            // step's kind is recovered from config-snapshot.json when
-            // possible (#1402), never hardcoded "unknown".
             let step_rows: Vec<StepRow> = task
                 .step_ids
                 .iter()
                 .map(|step_id| {
-                    // (#1432 item 4, #1488/#1483 follow-up) Attach the
-                    // backfilled finalized totals — but ONLY to a step that
-                    // has actually STARTED. The fold's correlation keys
-                    // (`step_id`/`session_id`/`handle` — see
-                    // `step_for_record`) are the shipped `review` config's
-                    // own literal, NON-mission-scoped step ids
-                    // ("deliver-step" is the same string on every review
-                    // mission instance), and
-                    // the backfill's day-file window has no upper bound —
-                    // so an EARLIER, unrelated mission's real completed
-                    // dispatch on the same literal step id can fold onto
-                    // THIS mission's not-yet-started step of the same kind.
-                    // A step with no `started_ts` cannot have produced any
-                    // of its own tokens yet, so gating on "has this step
-                    // actually started" is a correctness condition, not
-                    // just a display nicety — mirrors the client's
-                    // `startTs > 0` gate on the live SSE fold
-                    // (`ui/src/lenses/mission/graph.ts`, #1488/#1868) on the
-                    // SERVER side for the finalized total. Confirmed live against
-                    // review-1e47c34023: a fully-planned verify step read
-                    // 46832 finalized tokens folded from an unrelated,
-                    // already-closed same-day mission's real verify run.
+                    // Only a started step gets backfilled totals: a literal step id repeats across missions. Why: #1488.
                     let started = steps.get(step_id).is_some_and(|s| s.started_ts.is_some());
                     let (tokens_final, tokens_utility, turns_final) =
                         gate_finals_by_started(started, step_finals.get(step_id));
@@ -1563,19 +1070,11 @@ pub fn build_mission_graph(
                             tokens_final,
                             tokens_utility,
                             turns_final,
-                            // (#1481) The seat's resolved model, if its config
-                            // stamps one (dispatch.map seats do; procedural /
-                            // Tier 3 kinds don't).
                             model: step_model_from_config(&step.config),
                             error: step_error_cause(step),
                             abandoned_reason: abandoned_reason_of(true, [step]),
                         },
                         None => {
-                            // A synthesized (not-yet-persisted) step is by
-                            // definition not started — `started` above is
-                            // always false here, so `tokens_final`/
-                            // `turns_final` are already
-                            // `None`.
                             let kind = kind_from_config_snapshot(mission_id, &task.id, step_id)
                                 .unwrap_or_default();
                             StepRow {
@@ -1589,10 +1088,7 @@ pub fn build_mission_graph(
                                 tokens_final,
                                 tokens_utility,
                                 turns_final,
-                                // (#1481) A synthesized step has no persisted
-                                // config yet — the model resolves at launch and
-                                // isn't recoverable from the null template
-                                // config; omit cleanly.
+                                // The model resolves at launch; a synthesized step's null config names none. Why: #1481.
                                 model: None,
                                 error: None,
                                 abandoned_reason: None,
@@ -1613,22 +1109,13 @@ pub fn build_mission_graph(
                 depth: *task_depth.get(&task.id).unwrap_or(&0),
                 description: description_or_none(&task.description),
                 steps: (!step_rows.is_empty()).then_some(step_rows),
-                // (#2406) Task-level status keeps "any Error wins"
-                // (`derive_task_status`, unchanged) — a task genuinely IS
-                // one unit of work, so there is no mix to name here.
+                // A task is one unit of work: no mix to name. Why: #2406.
                 status_note: None,
                 abandoned_reason: abandoned_reason_of(status == TaskDisplayStatus::Abandoned, persisted.iter().copied()),
             });
 
-            // (#1401) Cross-task dependency edges connect TASK nodes
-            // directly on the real `Task::depends_on` — the derived
-            // step-granularity fan-in edges this module used to synthesize
-            // (upstream task's last step → downstream task's first step)
-            // retired along with the step nodes they connected; a real
-            // Task dependency is now exactly one edge, no detour needed.
             for dep_task_id in &task.depends_on {
-                // (#3074) A depends_on edge can name a node not in the graph;
-                // emit the edge only when dep_task_id is among the emitted task nodes.
+                // Why: #3074.
                 if !all_task_ids.contains(dep_task_id) {
                     continue;
                 }
@@ -1645,27 +1132,14 @@ pub fn build_mission_graph(
             }
         }
 
-        // (#1472, revised #2406) Roll the phase's DISPLAY status up from its
-        // tasks, applying the monotone-authority rule against the persisted
-        // phase status (see `phase_display_status`). This is what fixes the
-        // live case — Investigate showed `running` while all its tasks were
-        // complete — AND, per #2406, what stops a phase with mostly-complete
-        // tasks and one errored one from reading `error` while the rest are
-        // still running, or `abandoned` once finalized.
+        // Why: #1472, #2406.
         let (phase_display, phase_counts) = phase_display_status(phase.status, &task_statuses);
         let phase_abandoned_reason = abandoned_reason_of(
             phase_display == PhaseDisplayStatus::Abandoned,
             tasks.iter().flat_map(|t| t.step_ids.iter().filter_map(|sid| steps.get(sid))),
         );
-        // (#1472, #2406) A phase that now derives Complete OR Degraded
-        // should carry a truthful `completed_ts` — the max of its tasks' —
-        // when the persisted phase record doesn't already have one (it
-        // won't mid-run, since the launcher stamps it only at
-        // finalization). Degraded is terminal too (real output was
-        // produced, something was lost) — leaving its `completed_ts` `None`
-        // would be as dishonest as leaving a Complete phase's blank. Never
-        // fabricated: left `None` if genuinely unknown (no complete tasks
-        // with a timestamp).
+        // A derived terminal phase gets its tasks' latest `completed_ts` when none is persisted; never invented.
+        // Why: #1472, #2406.
         let phase_completed_ts = phase.completed_ts.or_else(|| {
             if matches!(phase_display, PhaseDisplayStatus::Complete | PhaseDisplayStatus::Degraded) {
                 task_completed_ts.iter().flatten().copied().max()
@@ -1685,8 +1159,6 @@ pub fn build_mission_graph(
             depth: phase_index,
             description: description_or_none(&phase.description),
             steps: None,
-            // (#2406) Only `running`/`degraded` phases get a note — see
-            // `phase_status_note`'s own doc.
             status_note: phase_status_note(phase_display, &phase_counts),
             abandoned_reason: phase_abandoned_reason,
         });
@@ -1694,9 +1166,7 @@ pub fn build_mission_graph(
     }
 
     let legacy = !any_tasks;
-    // Empty-graph check FIRST: a mission with zero phase nodes is also
-    // `legacy` (no tasks anywhere), and the pre-registry wording would be
-    // nonsense over an empty canvas — "nothing to draw" is the honest note.
+    // Empty first: a mission with no phases is also `legacy`, and an empty canvas has nothing to draw. Why: #1384.
     let note = if nodes.is_empty() {
         Some("No phase data recorded for this mission yet.".to_string())
     } else if legacy {
@@ -1720,10 +1190,7 @@ pub fn build_mission_graph(
     }))
 }
 
-/// (F9) Why `step` errored, as its `step.error` record states it: the
-/// persisted step's `output` (an errored step stores its error message
-/// there), bounded and put on one line by the flow payload's own constructor.
-/// `None` for a step that did not error, or errored with no message.
+/// An errored step stores its message in `output`. Why: #3038.
 fn step_error_cause(step: &Step) -> Option<String> {
     let message = step.output.as_deref().filter(|_| step.status == NodeStatus::Error)?;
     let cause = darkmux_flow::payload::StepErrorPayload::from_message(message).cause;
@@ -1753,13 +1220,12 @@ mod tests {
         }
     }
 
-    // ─── (#1432 item 4) flow-record backfill ───────────────────────────
+    // ─── flow-record backfill (#1432) ───────────────────────────────────────
 
     fn ids(v: &[&str]) -> BTreeSet<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// One usage record (`telemetry.tokens`) carrying `extra` beside its counts.
     fn usage_rec(total: u64, extra: serde_json::Value) -> serde_json::Value {
         let mut rec = serde_json::json!({
             "action": "telemetry.tokens", "category": "telemetry", "source": "tokens",
@@ -1791,8 +1257,6 @@ mod tests {
         assert_eq!(out["example-judge-step"].turns, None);
     }
 
-    /// The step's utility share (compaction inside it) is named beside the one
-    /// total it is part of.
     #[test]
     fn fold_finals_names_the_utility_share_of_a_steps_total() {
         let step_ids = ids(&["s1"]);
@@ -1804,7 +1268,6 @@ mod tests {
         assert_eq!((out["s1"].tokens, out["s1"].utility), (Some(130), Some(30)), "{out:?}");
     }
 
-    /// A usage record that reported no count leaves the step unmeasured.
     #[test]
     fn fold_finals_a_countless_usage_record_leaves_tokens_unmeasured() {
         let step_ids = ids(&["s1"]);
@@ -1816,10 +1279,7 @@ mod tests {
         assert_eq!(out["s1"].tokens, None, "{out:?}");
     }
 
-    /// (#1877) `fold_step_finals` folds only usage records and terminals. A
-    /// `step.timing` record for the same step, even one
-    /// with a real `wall_ms`, must produce no entry at all: an entry with a
-    /// zeroed field would read as "measured as zero", which is false.
+    /// An entry with a zeroed field would read as measured as zero. Why: #1877.
     #[test]
     fn fold_finals_ignores_the_step_timing_action_entirely() {
         let step_ids = ids(&["s1"]);
@@ -1835,11 +1295,6 @@ mod tests {
         );
     }
 
-    /// Same leniency, but proving the two vocabularies coexist for the
-    /// SAME step without the `step.timing` record disturbing what the
-    /// `step.result` record already folds. The vocabulary
-    /// decision #1877's own issue asked to be made explicit rather than
-    /// merged silently.
     #[test]
     fn fold_finals_step_timing_record_does_not_disturb_a_sibling_step_result_record() {
         let step_ids = ids(&["s1"]);
@@ -1912,10 +1367,8 @@ mod tests {
 
     #[test]
     fn fold_finals_a_map_step_counts_its_items_once_beside_its_step_results() {
-        // A `dispatch.map` step writes one terminal, one usage record and a `step result` per item,
-        // and one aggregate `step result` whose total already sums the items. Only the three usage
-        // records count for tokens (10 + 20 + 30) and the three terminals for turns; the step
-        // results and the terminals' own totals add nothing.
+        // A `dispatch.map` step's aggregate `step result` already sums its items: only the usage records count tokens,
+        // and only the terminals count turns.
         let step_ids = ids(&["s1"]);
         let mut recs = Vec::new();
         for (i, t) in [10u64, 20, 30].into_iter().enumerate() {
@@ -1934,12 +1387,7 @@ mod tests {
 
     #[test]
     fn fold_finals_rejects_a_record_stamped_with_a_foreign_mission_id() {
-        // (#1641) THE defect, server-side: step ids are config-scoped, so
-        // mission B's records carry the byte-identical step_id/handle/
-        // session_id keys — and the backfill window has no upper bound, so
-        // without the gate a reload of A's page folds B's totals into A's
-        // meter forever. All three correlation keys are exercised because the
-        // gate must fire BEFORE any key matching, not inside one branch.
+        // All three keys: the gate fires before any key matching. Why: #1641.
         let step_ids = ids(&["example-judge-step"]);
         let foreign = |extra: serde_json::Value| {
             let mut rec = serde_json::json!({
@@ -1964,10 +1412,7 @@ mod tests {
 
     #[test]
     fn fold_finals_matching_and_legacy_unstamped_records_still_fold() {
-        // (#1641) The gate's two allow paths, pinned so it can't quietly
-        // become stricter: a record stamped with THIS mission's id folds, and
-        // a legacy record with NO mission_id still proxy-matches (pre-#1641
-        // history must keep rendering).
+        // Both allow paths: this mission's id, and a legacy record with none. Why: #1641.
         let step_ids = ids(&["s1", "s2"]);
         let recs = vec![
             usage_rec(100, serde_json::json!({ "mission_id": "m-this", "payload": { "step_id": "s1" } })),
@@ -1991,12 +1436,7 @@ mod tests {
         assert_eq!(out["s1"].turns, Some(9));
     }
 
-    /// Correlation key 2 reads a step session (`<mission>.step.<id>`), and a
-    /// pre-4.0 run-scoped `step-<id>-<mission>` string is not one. The
-    /// `dispatch complete` a step's meters read carries no `payload.step_id`
-    /// and its `handle` is the ROLE id, so the session is the only key that
-    /// can attribute it; without it every completed step reads 0 tokens / 0
-    /// turns after a reload.
+    /// The session is the only key for a `dispatch complete`: no `step_id`, and its `handle` is the role.
     #[test]
     fn fold_finals_dispatch_complete_folds_via_the_step_session() {
         let step_ids = ids(&["s1"]);
@@ -2018,14 +1458,7 @@ mod tests {
         assert!(old.get("s1").is_none_or(|f| f.tokens.is_none()), "a pre-5.0 step session names no step");
     }
 
-    /// (#1918 QA) The peel must not become a NEW cross-mission leak: a
-    /// scoped session belonging to a DIFFERENT mission is already rejected
-    /// by the `mission_id` admission gate, and a session whose suffix
-    /// merely resembles this mission's id must not resolve to a step this
-    /// mission doesn't own.
-    /// The viewer never parses a session id, so a record the daemon serves
-    /// for a mission names its step as `payload.step_id`: a step session gets
-    /// one read from its string, here, and nothing else does.
+    /// Why: #1918.
     #[test]
     fn stamp_session_steps_names_the_step_a_session_meant() {
         let mut recs = vec![
@@ -2053,9 +1486,7 @@ mod tests {
     fn fold_finals_scoped_peel_never_invents_a_foreign_step() {
         let step_ids = ids(&["s1"]);
         let recs = vec![
-            // Another mission's scoped session for the SAME step id — the
-            // #1918 collision itself. Rejected on `mission_id` before any
-            // key matching.
+            // Another mission's scoped session for the same step id. Why: #1918.
             serde_json::json!({
                 "action": "dispatch.complete",
                 "session_id": "step-s1-mission-other",
@@ -2120,8 +1551,6 @@ mod tests {
         assert!(!out.contains_key("someone-else"));
     }
 
-    /// (#1445 gate should-fix) `total_tokens` wins when both keys are
-    /// present — the same precedence the JS fold applies.
     #[test]
     fn fold_finals_nonterminal_matched_record_folds_nothing() {
         let step_ids = ids(&["s1"]);
@@ -2133,8 +1562,6 @@ mod tests {
         assert!(!out.contains_key("s1"), "a start folds no entry: {out:?}");
     }
 
-    /// (#2902 step 1a) A usage record folds nothing into the finalized
-    /// totals: the running per-call sum stays the page's live channel.
     #[test]
     fn fold_finals_colon_era_session_ids_do_not_fold() {
         let step_ids = ids(&["s1"]);
@@ -2147,28 +1574,11 @@ mod tests {
         assert!(!out.contains_key("s1"), "colon-era session id must not correlate");
     }
 
-    // ─── (#1488 follow-up) planned steps show no phantom tokens ─────────
-    //
-    // `review.json`'s step ids (`unit-intent-vs-diff-step`, `deliver-step`,
-    // …) are literal constants reused by EVERY review mission instance —
-    // not scoped to one mission run — and the backfill's day-file window
-    // has no upper bound. So `fold_step_finals` can
-    // correctly correlate a record to a step id string while that record
-    // actually belongs to a DIFFERENT, earlier mission instance that
-    // dispatched the same-named step for real. A step that has not
-    // started in THIS mission cannot have produced any of those tokens, so
-    // `gate_finals_by_started` (called from `build_mission_graph`'s
-    // `StepRow` construction) must zero out the fold's answer whenever the
-    // step's own `started_ts` is `None` — confirmed live against
-    // review-1e47c34023, whose fully-planned verify step read 46832
-    // finalized tokens folded from an unrelated, already-closed same-day
-    // mission's real verify run.
+    // ─── A step not started shows no tokens from another mission's same-named step. Why: #1488. ───
 
     #[test]
     fn gate_finals_by_started_blanks_a_planned_steps_collided_total() {
-        // Simulates the confirmed collision: `fold_step_finals` found a
-        // real sibling/earlier mission's finalized total under this step's
-        // literal id, but the step itself never started.
+        // Another mission's total found under this step's literal id; the step never started.
         let collided = StepFinals { tokens: Some(46_832), utility: Some(10), turns: Some(12) };
         let (tokens, utility, turns) = gate_finals_by_started(false, Some(&collided));
         assert_eq!(utility, None);
@@ -2194,7 +1604,7 @@ mod tests {
         assert_eq!(turns, None);
     }
 
-    // ─── (#1445 gate must-fix) bounded backfill scan ────────────────────
+    // ─── bounded backfill scan (#1459) ─────────────────────────────────────
 
     fn write_day_file(dir: &std::path::Path, stem: &str, lines: &[serde_json::Value]) {
         let body: String =
@@ -2323,9 +1733,6 @@ mod tests {
 
     // ─── derive_task_status ────────────────────────────────────────────
 
-    /// (#3195) A step waits only when it is running by the scheduler's
-    /// word with no dispatch begun; every other status, `unknown` included,
-    /// does not.
     #[test]
     fn step_waiting_is_admitted_and_not_dispatching() {
         assert!(step_waiting(NodeStatus::Running, None));
@@ -2345,9 +1752,7 @@ mod tests {
 
     #[test]
     fn derive_task_status_running_when_genuinely_dispatching() {
-        // (#2343) `started_ts: Some(_)` is the honest "actually
-        // dispatching" signal (#2517/#2525) — see the INVERTED case right
-        // below, which is the whole point of this split.
+        // Why: #2343.
         assert_eq!(
             derive_task_status(&[(NodeStatus::Complete, None), (NodeStatus::Running, Some(100))]),
             TaskDisplayStatus::Running
@@ -2356,11 +1761,7 @@ mod tests {
 
     #[test]
     fn derive_task_status_waiting_when_admitted_but_not_yet_dispatched() {
-        // (#2343) THE bug shape: `run_step_graph`'s wave loop flips a
-        // ready step to `NodeStatus::Running` at ADMISSION, before it
-        // necessarily gets a turn on a concurrency-capped track. A step
-        // reading `(Running, None)` has NOT started — the task must not
-        // read `Running` for it, or the fix does nothing.
+        // Admitted, not started: the task must not read `Running`. Why: #2343.
         assert_eq!(
             derive_task_status(&[(NodeStatus::Complete, None), (NodeStatus::Running, None)]),
             TaskDisplayStatus::Waiting,
@@ -2370,20 +1771,7 @@ mod tests {
 
     #[test]
     fn derive_task_status_abandoned_outranks_an_admitted_step() {
-        // (#2343, post-review) The one pair whose derivation CHANGED with
-        // the new priority order. Pre-#2343 the unconditional "any
-        // NodeStatus::Running wins" check sat above `Abandoned`, so this
-        // read `Running`; now the Running check requires a `started_ts`,
-        // this pair falls through it, and `Abandoned` claims the task
-        // before the `Waiting` case can. Pinned deliberately: a step that
-        // reached a TERMINAL outcome is a stronger fact about the task
-        // than a sibling still sitting in a wave queue, and reporting
-        // `Waiting` here would hide a real ending behind a transient one.
-        //
-        // This pins the DERIVATION only. Whether `run_step_graph` can
-        // actually produce a task with one abandoned step and one
-        // admitted-but-unstarted sibling is NOT established — see
-        // `derive_task_status`'s own doc.
+        // `Abandoned` outranks an admitted sibling; this pins the derivation, not its reachability. Why: #2343.
         assert_eq!(
             derive_task_status(&[(NodeStatus::Abandoned, None), (NodeStatus::Running, None)]),
             TaskDisplayStatus::Abandoned,
@@ -2406,9 +1794,7 @@ mod tests {
 
     #[test]
     fn derive_task_status_planned_when_nothing_has_happened_at_all() {
-        // All steps genuinely untouched (never admitted, no progress) —
-        // distinct from the Waiting case below, which DOES have a Complete
-        // step. `started_ts` is irrelevant here since no step is Running.
+        // Nothing admitted and nothing done, unlike the `Waiting` case below.
         assert_eq!(
             derive_task_status(&[(NodeStatus::Planned, None), (NodeStatus::Planned, None)]),
             TaskDisplayStatus::Planned
@@ -2417,31 +1803,20 @@ mod tests {
 
     #[test]
     fn derive_task_status_waiting_when_mixed_planned_and_complete() {
-        // (#2343) THE issue's own reproduction: a persisted-complete first
-        // step + a not-yet-materialized (synthesized Planned) second step.
-        // Before this fix this read `Planned` — indistinguishable from
-        // "nothing has happened at all" (the test above). It has made
-        // real progress and is waiting on its next step, so it now reads
-        // `Waiting`, not `Planned` and not `Running`.
+        // A complete step and one not yet persisted: progress made, so `Waiting`. Why: #2343.
         assert_eq!(
             derive_task_status(&[(NodeStatus::Complete, None), (NodeStatus::Planned, None)]),
             TaskDisplayStatus::Waiting
         );
     }
 
-    // ─── phase_task_rollup (#2406, extended #2343) — table-driven, every combination ────
+    // ─── phase_task_rollup, every combination (#2406, #2343) ───────────────
 
     #[test]
     fn phase_task_rollup_table_every_combination() {
         use TaskDisplayStatus::*;
-        // (task statuses, expected PhaseDisplayStatus, expected counts as
-        // [complete, errored, running, waiting, planned, abandoned], human
-        // name) — every reachable combination of task-derived statuses a
-        // phase's task list can carry. The brief asks for the roll-up
-        // table explicitly; this is that table. The counts column is
-        // asserted too: they are what the badge's note renders, so a
-        // table that only pinned the WORD would leave the
-        // operator-visible numbers uncovered.
+        // (task statuses, phase status, counts as [complete, errored, running, waiting, planned, abandoned], name);
+        // the counts are what the badge renders.
         let cases: Vec<(Vec<TaskDisplayStatus>, PhaseDisplayStatus, [usize; 6], &str)> = vec![
             // no tasks at all
             (vec![], PhaseDisplayStatus::Planned, [0, 0, 0, 0, 0, 0], "no tasks"),
@@ -2451,26 +1826,16 @@ mod tests {
             // genuinely live: something running, nothing terminal yet
             (vec![Running], PhaseDisplayStatus::Running, [0, 0, 1, 0, 0, 0], "single running"),
             (vec![Running, Planned], PhaseDisplayStatus::Running, [0, 0, 1, 0, 1, 0], "running + planned, nothing terminal yet"),
-            // live: a mix of terminal work and still-running/queued work —
-            // the #2406 shape (issue's own 7/1/4 scenario is a bigger
-            // instance of this same row)
+            // live: terminal work beside running work. Why: #2406.
             (vec![Complete, Running], PhaseDisplayStatus::Running, [1, 0, 1, 0, 0, 0], "complete + running"),
             (vec![Complete, Error, Running], PhaseDisplayStatus::Running, [1, 1, 1, 0, 0, 0], "complete + error + running, THE #2406 shape"),
             (vec![Error, Running], PhaseDisplayStatus::Running, [0, 1, 1, 0, 0, 0], "errored + running, nothing complete — a genuinely running task still reads the phase Running"),
             (vec![Abandoned, Running], PhaseDisplayStatus::Running, [0, 0, 1, 0, 0, 1], "abandoned + running, nothing complete"),
-            // ── (#2343) The rows this fix CHANGES: a task merely PLANNED
-            // alongside a terminal sibling — no task GENUINELY running —
-            // used to read `Running`. Nothing is executing, so the phase
-            // now honestly reads `Waiting`, same distinction
-            // `derive_task_status` draws one level down.
+            // ── Planned beside a terminal sibling, nothing running: `Waiting`. Why: #2343.
             (vec![Complete, Planned], PhaseDisplayStatus::Waiting, [1, 0, 0, 0, 1, 0], "complete + queued (not started yet, nothing genuinely running) — Waiting, not Running (#2343)"),
             (vec![Error, Planned], PhaseDisplayStatus::Waiting, [0, 1, 0, 0, 1, 0], "errored + queued, nothing complete, nothing genuinely running — Waiting, not Running (#2343)"),
             (vec![Abandoned, Planned], PhaseDisplayStatus::Waiting, [0, 0, 0, 0, 1, 1], "abandoned + queued, nothing genuinely running — Waiting, not Running (#2343)"),
-            // ── (#2343) A task ITSELF reading Waiting rolls the phase up
-            // to Waiting the same way a genuinely Running task rolls it up
-            // to Running — UNLESS another task in the same phase IS
-            // genuinely running, which still wins (a phase with even one
-            // real dispatch in flight is not "waiting").
+            // ── A waiting task makes the phase `Waiting`, unless another is genuinely running. Why: #2343.
             (vec![Waiting], PhaseDisplayStatus::Waiting, [0, 0, 0, 1, 0, 0], "single waiting task"),
             (vec![Waiting, Waiting], PhaseDisplayStatus::Waiting, [0, 0, 0, 2, 0, 0], "all waiting"),
             (vec![Waiting, Complete], PhaseDisplayStatus::Waiting, [1, 0, 0, 1, 0, 0], "waiting + complete, nothing genuinely running"),
@@ -2529,11 +1894,7 @@ mod tests {
 
     #[test]
     fn phase_status_note_is_none_for_a_uniform_terminal_or_planned_phase() {
-        // (#2406, extended #2343) A note is only informative for the
-        // MIXED-derivation statuses (Running/Waiting/Degraded) — a uniform
-        // phase's breakdown would just restate its own status word, so it
-        // stays absent for Complete/Error/Abandoned/Planned regardless of
-        // the counts passed.
+        // Only mixed statuses get a note; a uniform one would restate its word. Why: #2406.
         let counts = PhaseTaskCounts { complete: 3, errored: 0, running: 0, waiting: 0, planned: 0, abandoned: 0 };
         assert_eq!(phase_status_note(PhaseDisplayStatus::Complete, &counts), None);
         assert_eq!(phase_status_note(PhaseDisplayStatus::Error, &counts), None);
@@ -2543,10 +1904,7 @@ mod tests {
 
     #[test]
     fn phase_status_note_covers_waiting_too() {
-        // (#2343) `Waiting` is a mixed-derivation status same as
-        // `Running`/`Degraded` — its breakdown must render, or the
-        // operator sees a bare "WAITING" chip with no explanation of what
-        // it's waiting on.
+        // `Waiting` is mixed too: a bare chip would not say what it waits on. Why: #2343.
         let counts = PhaseTaskCounts { complete: 1, errored: 0, running: 0, waiting: 2, planned: 0, abandoned: 0 };
         assert_eq!(
             phase_status_note(PhaseDisplayStatus::Waiting, &counts).as_deref(),
@@ -2558,10 +1916,7 @@ mod tests {
 
     #[test]
     fn phase_display_all_tasks_complete_derives_complete_over_persisted_running() {
-        // The exact live #1472 case: the review launcher only advances the
-        // persisted phase status to Complete at mission finalization, so
-        // mid-run a phase whose tasks are all complete still persists as
-        // Running. The rollup must show Complete.
+        // Mid-run, the tasks are complete while the persisted phase is still `Running`. Why: #1472.
         assert_eq!(
             phase_display_status(
                 PhaseStatus::Running,
@@ -2586,11 +1941,7 @@ mod tests {
 
     #[test]
     fn phase_display_mixed_complete_and_error_derives_degraded_not_error() {
-        // (#2406) THIS TEST USED TO ASSERT `NodeStatus::Error` — that was
-        // pinning the exact bug the issue reports: a phase with SOME
-        // complete tasks and SOME errored ones (all terminal) is not a
-        // failed phase, it's a MIXED one. Real output shipped; something
-        // was lost. Fixed: Degraded, not Error.
+        // Some complete and some errored, all terminal: `Degraded`, not `Error`. Why: #2406.
         assert_eq!(
             phase_display_status(PhaseStatus::Running, &[TaskDisplayStatus::Complete, TaskDisplayStatus::Error]).0,
             PhaseDisplayStatus::Degraded
@@ -2599,8 +1950,7 @@ mod tests {
 
     #[test]
     fn phase_display_persisted_complete_never_hides_an_all_error_phase_3074() {
-        // #3074: Error ties Complete at rank 2, so a persisted Complete used
-        // to win and a phase whose every task errored read "complete".
+        // Error ties Complete at rank 2; a persisted Complete must not win. Why: #3074.
         assert_eq!(
             phase_display_status(PhaseStatus::Complete, &[TaskDisplayStatus::Error, TaskDisplayStatus::Error]).0,
             PhaseDisplayStatus::Error
@@ -2623,10 +1973,7 @@ mod tests {
 
     #[test]
     fn phase_display_all_errored_nothing_complete_stays_error_not_degraded() {
-        // Inverted case: task-level Error is UNCHANGED — a phase where
-        // NOTHING completed still reads Error (the #2406 fix is narrowly
-        // the mixed-with-some-complete case above), and Error still
-        // outranks a persisted Running (rank 2 > 1).
+        // Inverted: nothing completed still reads `Error`, and it outranks a persisted `Running`. Why: #2406.
         assert_eq!(
             phase_display_status(PhaseStatus::Running, &[TaskDisplayStatus::Error, TaskDisplayStatus::Error]).0,
             PhaseDisplayStatus::Error
@@ -2635,10 +1982,7 @@ mod tests {
 
     #[test]
     fn phase_display_persisted_abandoned_wins_over_mixed_tasks() {
-        // Monotone authority: an aborted mission's persisted Abandoned
-        // (rank 2) is the lifecycle terminal — a lower-ranked task rollup
-        // (here Waiting, since Complete+Planned has nothing genuinely
-        // running — #2343) never regresses it.
+        // An abort's persisted `Abandoned` is never regressed by a lower rollup. Why: #1472.
         assert_eq!(
             phase_display_status(
                 PhaseStatus::Abandoned,
@@ -2651,17 +1995,7 @@ mod tests {
 
     #[test]
     fn phase_display_waiting_wins_a_rank_tie_against_persisted_running() {
-        // (#2343) THE critical tie-break case, symmetric with the
-        // Degraded-vs-Complete one below: `PhaseStatus`'s running-ish
-        // variant has no way to distinguish "in flight, something
-        // genuinely executing" from "in flight, everything queued behind
-        // a concurrency cap" — both persist as `NodeStatus::Running`. So a
-        // phase whose tasks derive `Waiting` (Complete + Planned, nothing
-        // genuinely running) mid-mission ties Waiting(rank 1) against
-        // persisted Running(rank 1). Without the named exception, the
-        // ORDINARY tie-break ("persisted wins ties") would silently
-        // launder the honest signal straight back to `running` — the
-        // exact defect #2343 reports. Waiting must win.
+        // `Waiting` wins a rank tie with a persisted `Running`, which cannot say nothing is executing. Why: #2343.
         assert_eq!(
             phase_display_status(
                 PhaseStatus::Running,
@@ -2675,18 +2009,7 @@ mod tests {
 
     #[test]
     fn phase_display_persisted_abandoned_beats_a_degraded_derivation() {
-        // (#2406, post-review) The case the test ABOVE does NOT reach: its
-        // `[Complete, Planned]` input derives `Waiting` (rank 1), so the
-        // ORDINARY rank rule settles it and the `Degraded` tie-break
-        // exception never fires. This input derives `Degraded` (rank 2)
-        // and therefore actually exercises the exception.
-        //
-        // A persisted `Abandoned` is an operator's own `mission abort`.
-        // The exception is narrowly for a persisted `Complete` (the only
-        // terminal a degraded phase is DRIVEN to, and so the only one
-        // that can launder a mix back into a clean word) — ungated, the
-        // abort lost the tie and the phase rendered `degraded`, making
-        // the operator's deliberate stop invisible.
+        // Derives `Degraded` (rank 2), so the tie exception fires; a persisted abort must still win it. Why: #2406.
         assert_eq!(
             phase_display_status(PhaseStatus::Abandoned, &[TaskDisplayStatus::Complete, TaskDisplayStatus::Error]).0,
             PhaseDisplayStatus::Abandoned,
@@ -2696,10 +2019,7 @@ mod tests {
 
     #[test]
     fn phase_display_persisted_complete_stays_complete() {
-        // A finalized phase stays Complete even if a task rollup would tie
-        // or fall lower — persisted terminal wins on a rank tie (the
-        // ORDINARY tie-break; `Degraded` is the one named exception, see
-        // the next test).
+        // A persisted terminal wins an ordinary rank tie.
         assert_eq!(
             phase_display_status(
                 PhaseStatus::Complete,
@@ -2712,17 +2032,7 @@ mod tests {
 
     #[test]
     fn phase_display_degraded_wins_a_rank_tie_against_persisted_complete() {
-        // (#2406) THE critical tie-break case: once a mission finalizes, a
-        // Degraded phase's PERSISTED lifecycle status is driven to
-        // `Complete` (`PhaseStatus` has no third terminal — see
-        // `crew::envelope::PhaseOutcomeKind`'s own doc). Without the named
-        // exception in `phase_display_status`, this would tie
-        // Degraded(rank 2) against persisted Complete(rank 2), and the
-        // ORDINARY tie-break ("persisted wins ties") would silently
-        // regress the phase back to plain `complete` the moment the
-        // mission finalizes — reintroducing the exact bug this packet
-        // fixes, just moved to a different trigger (page load AFTER
-        // finalize instead of a live SSE record). Degraded must win.
+        // A finalized `Degraded` phase persists as `Complete`; `Degraded` must win that tie. Why: #2406.
         assert_eq!(
             phase_display_status(PhaseStatus::Complete, &[TaskDisplayStatus::Complete, TaskDisplayStatus::Error]).0,
             PhaseDisplayStatus::Degraded,
@@ -2732,28 +2042,8 @@ mod tests {
 
     #[test]
     fn phase_display_of_a_single_task_with_mixed_steps_agrees_with_the_envelope() {
-        // (#2406, post-review) The TWIN of
-        // `src/mission_launch.rs::phase_finalization_collapses_a_multi_step_task_before_the_mix_rule`.
-        // Same fixture shape, asserted on the DISPLAY side, so the two
-        // cannot drift apart again without one of them going red.
-        //
-        // A phase holding ONE task whose steps are [Complete, Abandoned] —
-        // what a multi-step task terminalized BETWEEN its steps leaves
-        // behind (`darkmux-crew`'s `cascade_abandon` skips a dependent only
-        // when `task_status(dep) != Planned`, and `[Complete, Planned]`
-        // derives `Waiting` post-#2343, still `!= Planned`, so the leftover
-        // step is abandoned rather than stepped over). NOT the
-        // `fail-probe` fixture, which an earlier version of this comment
-        // wrongly cited: `s-fail` runs `exit 3`, so `t-fail` is `[Error,
-        // Abandoned]` and collapses to `Abandoned` under the old
-        // step-grain rule and the new task-grain one alike.
-        // `derive_task_status` collapses it to `Abandoned` —
-        // the completed step was a STAGE of the one unit that did not
-        // land, not an independent deliverable — and the phase rollup then
-        // sees a single abandoned task, NOT a mix. The envelope now says
-        // `Abandoned` for the same input; before the post-review fix it
-        // said `Degraded` and drove disk to `complete`, so one phase wore
-        // three different words.
+        // Twin of `mission_launch`'s `phase_finalization_collapses_a_multi_step_task_before_the_mix_rule`, so the two
+        // cannot drift. One task of [Complete, Abandoned] is one abandoned unit, not a mix. Why: #2406.
         let task = derive_task_status(&[(NodeStatus::Complete, None), (NodeStatus::Abandoned, None)]);
         assert_eq!(task, TaskDisplayStatus::Abandoned, "one unit of work, not two independent ones");
         assert_eq!(
@@ -2762,11 +2052,7 @@ mod tests {
             "a single-task phase can never be a phase-level MIX — the mix rule is a level up"
         );
 
-        // Same shape with an errored step: the task is `Error`, so the
-        // phase is `Error`. The envelope spells that terminal `Abandoned`
-        // (`PhaseOutcomeKind` has no `Error` variant — documented and
-        // unchanged by #2406); that one vocabulary difference is
-        // pre-existing, not a #2406 divergence.
+        // An errored step makes the task and phase `Error`; the envelope spells it `Abandoned` (no `Error` variant).
         let task = derive_task_status(&[(NodeStatus::Complete, None), (NodeStatus::Error, None)]);
         assert_eq!(task, TaskDisplayStatus::Error);
         assert_eq!(
@@ -2863,9 +2149,6 @@ mod tests {
         assert_eq!(resolve_step_label("", ""), "unknown");
     }
 
-    // (#1550 cluster item 2) `pattern_matches_*` tests removed with the
-    // expansion primitive itself — see the removal site's comment above
-    // `kind_from_config_snapshot`.
 
     // ─── kind_from_config_snapshot (#1402) ──────────────────────────────
 
@@ -2876,11 +2159,7 @@ mod tests {
         assert_eq!(kind_from_config_snapshot("no-such-mission-xyz", "t1", "s1"), None);
     }
 
-    /// (#3074) A task whose `depends_on` names a task that is not in the graph
-    /// gets no edge for it, while its real dependency keeps its edge. The
-    /// fixture goes through the lifecycle writers so it has the on-disk layout
-    /// the loader reads (`tasks/<phase>/<task>.json`): with the wrong layout
-    /// the graph has no nodes and the guard is never reached.
+    /// Why: #3074. The lifecycle writers give the loader's layout; with another the guard is never reached.
     #[test]
     #[serial_test::serial]
     fn build_mission_graph_omits_depends_on_edge_to_missing_node() {

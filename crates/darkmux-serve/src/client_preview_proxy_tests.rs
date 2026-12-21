@@ -1,8 +1,4 @@
-//! (#3560, part 4) Tests for `client_preview_proxy`: the pure decisions, and
-//! the whole flow driven through the real router with the pairing tests'
-//! harness (this file is a module of those tests). The preview is a stand-in
-//! on loopback that records each request it is sent and answers it, or
-//! switches to an echo for an upgrade; no dev server runs.
+//! Tests for `client_preview_proxy`, a module of the pairing tests for their harness. Why: #3596.
 
 use super::*;
 use crate::client_preview::Serving;
@@ -18,9 +14,6 @@ fn tailnet(login: Option<&str>) -> crate::client_tailnet::Arrival {
     }
 }
 
-/// Only a request through the entry, on a path that is not darkmux's, goes
-/// to a preview. `/client` and below stay darkmux's, a request from this
-/// Mac or from anywhere else never reaches the proxy.
 #[test]
 fn only_a_tailnet_request_outside_client_reaches_a_preview() {
     use crate::client_tailnet::Arrival;
@@ -69,10 +62,6 @@ fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     h
 }
 
-/// The preview never sees what would let it act as the device: darkmux's
-/// cookie, the token, the tailnet's identity and forwarding headers. `Host`
-/// and `Origin` name its loopback address; its own cookies and every other
-/// header pass.
 #[test]
 fn the_preview_gets_no_credential_and_its_own_loopback_address() {
     let sent = headers(&[
@@ -130,7 +119,6 @@ fn the_preview_gets_no_credential_and_its_own_loopback_address() {
     );
 }
 
-/// Only darkmux's cookie is read as the session, every value of it sent.
 #[test]
 fn the_session_is_read_from_darkmuxs_cookie_only() {
     let h = headers(&[
@@ -145,10 +133,6 @@ fn the_session_is_read_from_darkmuxs_cookie_only() {
     .is_empty());
 }
 
-/// A preview never sets darkmux's cookie, under any case or spacing, nor as
-/// a nameless cookie whose value would read as it, nor any cookie with a
-/// `Domain` (it would reach the tailnet's other hosts). The cookies it sets
-/// for its own host reach the browser.
 #[test]
 fn the_preview_cannot_set_darkmuxs_cookie_or_one_for_other_hosts() {
     let mut h = headers(&[
@@ -185,9 +169,6 @@ fn the_preview_cannot_set_darkmuxs_cookie_or_one_for_other_hosts() {
     assert!(!h.contains_key("service-worker-allowed"));
 }
 
-/// The browser's own headers decide first: a service worker, another
-/// origin, or another site is refused; the entry's own origin (any case),
-/// `none` and `same-origin` pass, and so does a request that names neither.
 #[test]
 fn a_browsers_request_from_another_origin_or_a_service_worker_is_refused() {
     let origin = "https://studio.example.ts.net:8767";
@@ -234,8 +215,6 @@ fn a_browsers_request_from_another_origin_or_a_service_worker_is_refused() {
     assert_eq!(entry_origin(&on_8767), origin);
 }
 
-/// `clients.preview.enabled` is read at most once per second of the clock,
-/// and a failure to read it is never kept.
 #[test]
 fn the_preview_switch_is_read_once_a_second_and_failures_are_not_kept() {
     let s = PreviewSessions::default();
@@ -275,9 +254,6 @@ fn an_upgrade_is_an_upgrade_header_with_connection_upgrade() {
     assert!(!wants_upgrade(&headers(&[("connection", "upgrade")])));
 }
 
-/// A link may be opened for [`LINK_TTL_SECS`] after it was issued, and
-/// not at that second or later. The clock is frozen: each distance from
-/// the issue is asserted, never inherited from when the suite runs.
 #[test]
 fn a_link_is_in_time_for_its_ttl_and_not_after() {
     let issued = 1_000_000;
@@ -313,8 +289,6 @@ fn a_client(id: &str, tailnet: Option<crate::client_tailnet::TailnetIdentity>) -
     }
 }
 
-/// A session stands while its client is paired with the identity it was
-/// issued to and its preview serves the same run on the same port.
 #[test]
 fn a_session_stands_only_while_its_client_and_preview_do() {
     let b = a_binding();
@@ -359,9 +333,6 @@ fn a_session_stands_only_while_its_client_and_preview_do() {
     );
 }
 
-/// A code opens once, in time; a new link replaces the client's last one to
-/// the same preview; a session is found only by its own cookie and ends
-/// when told to.
 #[test]
 fn codes_open_once_and_sessions_are_found_by_their_cookie() {
     let s = PreviewSessions::default();
@@ -404,16 +375,11 @@ fn codes_open_once_and_sessions_are_found_by_their_cookie() {
 
 // ─── Through the router ───────────────────────────────────────────────────
 
-/// A stand-in preview on loopback: every request's head, as sent, and the
-/// answers it gives. A plain request gets 200 with its own head as the body
-/// and two cookies set, one of them named as darkmux's; an upgrade gets 101
-/// and then every byte echoed back.
+/// Answers 200 with the request head as the body and two cookies (one named as darkmux's); an upgrade gets 101, then an echo.
 struct StandIn {
     port: u16,
     heads: Arc<Mutex<Vec<String>>>,
-    /// `/hold` requests wait for one of these each.
     release: Arc<tokio::sync::Semaphore>,
-    /// `/hold` requests waiting now, and the most ever at once.
     holding: Arc<std::sync::atomic::AtomicUsize>,
     most: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -460,7 +426,6 @@ impl StandIn {
     }
 }
 
-/// What a `/hold` request waits on, and the count of those waiting.
 #[derive(Clone)]
 struct Hold {
     release: Arc<tokio::sync::Semaphore>,
@@ -523,7 +488,6 @@ async fn stand_in_answer(
     let _ = stream.write_all(answer.as_bytes()).await;
 }
 
-/// A response's status, headers and body, whatever it is.
 async fn sent(h: &Harness, mut req: Request<Body>) -> (u16, HeaderMap, String) {
     if req
         .extensions()
@@ -541,15 +505,12 @@ async fn sent(h: &Harness, mut req: Request<Body>) -> (u16, HeaderMap, String) {
     (status, headers, String::from_utf8_lossy(&body).to_string())
 }
 
-/// A JSON refusal's status and code.
 fn coded(answer: &(u16, HeaderMap, String)) -> (u16, String) {
     let v: Value =
         serde_json::from_str(&answer.2).unwrap_or_else(|e| panic!("not JSON ({e}): {}", answer.2));
     (answer.0, v["code"].as_str().unwrap_or_default().to_string())
 }
 
-/// Sam's phone, paired over the tailnet, its workspace `wt1` previewed by a
-/// stand-in, with `client serve` on the tailnet. Its token, and the stand-in.
 async fn a_previewing_phone(h: &mut Harness) -> (String, StandIn) {
     let token = paired(h).await;
     paired_as(h, FIRST_CLIENT, SAM);
@@ -559,12 +520,10 @@ async fn a_previewing_phone(h: &mut Harness) -> (String, StandIn) {
     (token, preview)
 }
 
-/// What the phone sends through the entry, from `addr`, as `login`.
 fn phone_at(addr: &'static str, login: Option<&'static str>) -> Vec<(&'static str, &'static str)> {
     from_addr(forwarded(login), addr)
 }
 
-/// The link the phone gets for `wt1` through the entry.
 async fn link_for(h: &Harness, token: &str) -> String {
     let auth = bearer(token);
     let req = adding(
@@ -582,7 +541,6 @@ async fn link_for(h: &Harness, token: &str) -> String {
     v["url"].as_str().unwrap().to_string()
 }
 
-/// The path of a link's URL, as the browser asks the entry for it.
 fn path_of(url: &str) -> String {
     let rest = url
         .strip_prefix("https://studio.example.ts.net:8767")
@@ -591,19 +549,16 @@ fn path_of(url: &str) -> String {
     rest.to_string()
 }
 
-/// The browser opens `url` through the entry, from `from`.
 async fn open_link(h: &Harness, url: &str, from: &[(&str, &str)]) -> (u16, HeaderMap, String) {
     sent(h, get(&path_of(url), from)).await
 }
 
-/// The session cookie a 303 set, as the browser sends it back.
 fn session_from(answer: &(u16, HeaderMap, String)) -> String {
     assert_eq!(answer.0, 303, "{}", answer.2);
     let set = answer.1["set-cookie"].to_str().unwrap();
     set.split(';').next().unwrap().to_string()
 }
 
-/// The phone's browser, holding `cookie`, asks the entry for `path`.
 async fn browse(
     h: &Harness,
     path: &str,
@@ -615,10 +570,6 @@ async fn browse(
     sent(h, get(path, &all)).await
 }
 
-/// The whole flow: the app asks for a link through the entry, the browser
-/// opens it and gets an HttpOnly, Secure, Strict session at `/`, and every
-/// path outside `/client/` is then the preview's, sent there without the
-/// device's credentials and with its own loopback `Host` and `Origin`.
 #[tokio::test]
 async fn a_phone_opens_its_preview_through_the_entry() {
     let mut h = harness();
@@ -684,8 +635,6 @@ async fn a_phone_opens_its_preview_through_the_entry() {
     );
 }
 
-/// A link opens once: the second time, and once its minute is up, it is
-/// unknown. The clock is frozen and moved by hand.
 #[tokio::test]
 async fn a_link_opens_once_and_only_within_its_ttl() {
     let mut h = harness();
@@ -709,9 +658,6 @@ async fn a_link_opens_once_and_only_within_its_ttl() {
     );
 }
 
-/// A link is for a device paired over the tailnet, through the entry: asked
-/// for or opened from this Mac it is `tailnet_only`, and a code shown to this
-/// Mac is not used up by it.
 #[tokio::test]
 async fn a_link_is_asked_for_and_opened_only_through_the_entry() {
     let mut h = harness();
@@ -744,8 +690,6 @@ async fn a_link_is_asked_for_and_opened_only_through_the_entry() {
     );
 }
 
-/// A token paired on this Mac, or a preview that is not ready, gets no link;
-/// nor does another app's workspace.
 #[tokio::test]
 async fn only_a_ready_preview_of_a_remotely_paired_devices_own_gets_a_link() {
     let mut h = harness();
@@ -766,7 +710,7 @@ async fn only_a_ready_preview_of_a_remotely_paired_devices_own_gets_a_link() {
         coded(&sent(&h, ask("wt1")).await),
         (409, "conflict".to_string())
     );
-    // (#3683) A folder darkmux made for no app is nobody's to preview.
+    // A folder darkmux made for no app is nobody's to preview. Why: #3683.
     std::fs::create_dir_all(h.base.join("theirs")).unwrap();
     h.state.previews.ready_for_test("theirs", 1);
     assert_eq!(
@@ -781,8 +725,6 @@ async fn only_a_ready_preview_of_a_remotely_paired_devices_own_gets_a_link() {
     );
 }
 
-/// The link opens only for the tailnet user and device it was issued to;
-/// a wrong one uses it up all the same.
 #[tokio::test]
 async fn a_link_opens_only_for_the_device_and_user_it_was_made_for() {
     let mut h = harness();
@@ -811,8 +753,6 @@ async fn a_link_opens_only_for_the_device_and_user_it_was_made_for() {
     );
 }
 
-/// A link made before its preview restarted, or its device was revoked, no
-/// longer opens.
 #[tokio::test]
 async fn a_link_whose_preview_restarted_no_longer_opens() {
     let mut h = harness();
@@ -831,8 +771,6 @@ async fn a_link_whose_preview_restarted_no_longer_opens() {
     );
 }
 
-/// Outside `/client/`, a request through the entry with no session, or a
-/// made-up one, is refused and never proxied, and costs no `whois`.
 #[tokio::test]
 async fn no_session_is_refused_and_never_proxied() {
     let mut h = harness();
@@ -859,7 +797,6 @@ async fn no_session_is_refused_and_never_proxied() {
     );
 }
 
-/// A session is used only from the user and device it was opened for.
 #[tokio::test]
 async fn a_session_works_only_from_its_device_and_user() {
     let mut h = harness();
@@ -882,13 +819,10 @@ async fn a_session_works_only_from_its_device_and_user() {
     );
 }
 
-/// The phone opens a new link to `wt1`: the session cookie it then holds.
 async fn session_of(h: &Harness, token: &str) -> String {
     session_from(&open_link(h, &link_for(h, token).await, &forwarded(Some(SAM))).await)
 }
 
-/// A session ends with its preview (stopped, or restarted even on the same
-/// port), with its device's pairing, and with `client serve`.
 #[tokio::test]
 async fn a_session_ends_with_its_preview_its_device_and_client_serve() {
     let mut h = harness();
@@ -922,7 +856,6 @@ async fn a_session_ends_with_its_preview_its_device_and_client_serve() {
     );
 }
 
-/// While `client serve` stops, a session's request is refused.
 #[tokio::test]
 async fn a_session_is_refused_while_client_serve_stops() {
     let mut h = harness();
@@ -936,8 +869,6 @@ async fn a_session_is_refused_while_client_serve_stops() {
     assert_eq!(preview.count(), 0);
 }
 
-/// From this Mac a path outside `/client/` is the router's JSON 404 as
-/// before, whatever cookie it carries; from anywhere else, `not_forwarded`.
 #[tokio::test]
 async fn off_the_tailnet_nothing_reaches_a_preview() {
     let mut h = harness();
@@ -958,9 +889,7 @@ async fn off_the_tailnet_nothing_reaches_a_preview() {
     assert_eq!(preview.count(), 0);
 }
 
-/// `router` served as `client serve` serves it
-/// ([`crate::client_pairing::serve_client_listener`]) on a real loopback
-/// listener (an upgrade needs a real connection); its address.
+/// A real listener: an upgrade needs a real connection.
 async fn listening(h: &Harness) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -973,9 +902,6 @@ async fn listening(h: &Harness) -> SocketAddr {
     addr
 }
 
-/// The phone's browser asks `addr` through the entry for a WebSocket on `/`,
-/// holding `cookie`, with `extra` header lines: the connection and the
-/// answer's head.
 async fn socket(addr: SocketAddr, cookie: &str, extra: &str) -> (tokio::net::TcpStream, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -999,8 +925,6 @@ async fn socket(addr: SocketAddr, cookie: &str, extra: &str) -> (tokio::net::Tcp
     (s, String::from_utf8_lossy(&got).to_string())
 }
 
-/// Whether `s` still echoes: `true` when the bytes come back, `false` when
-/// the connection is closed instead (within ten seconds either way).
 async fn still_echoes(s: &mut tokio::net::TcpStream) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if s.write_all(b"hmr ping").await.is_err() {
@@ -1021,8 +945,6 @@ async fn still_echoes(s: &mut tokio::net::TcpStream) -> bool {
     }
 }
 
-/// Waits up to `within` for `s` to be closed by the other end; panics if it
-/// is not. Anything still in flight before the close is read and dropped.
 async fn closes_within(s: &mut tokio::net::TcpStream, within: std::time::Duration) {
     use tokio::io::AsyncReadExt;
     let mut buf = [0u8; 64];
@@ -1032,8 +954,6 @@ async fn closes_within(s: &mut tokio::net::TcpStream, within: std::time::Duratio
     closed.await.expect("the socket was not closed");
 }
 
-/// A WebSocket upgrade (Vite's live reload) goes through to the preview and
-/// its bytes both ways, over a real listener.
 #[tokio::test]
 async fn a_websocket_upgrade_reaches_the_preview_and_echoes() {
     let mut h = harness();
@@ -1062,11 +982,7 @@ async fn a_websocket_upgrade_reaches_the_preview_and_echoes() {
     );
 }
 
-/// (#3560 review) An open WebSocket ends with its session: when the device
-/// is revoked, its preview stops or restarts, previews are turned off, or
-/// `client serve` begins to stop: the socket closes within
-/// [`RECHECK_EVERY`] (it is checked again that often), and bytes written
-/// after are not echoed.
+/// Why: #3596.
 #[tokio::test]
 async fn an_open_websocket_ends_when_its_session_does() {
     type End = fn(&mut Harness, u16);
@@ -1103,11 +1019,7 @@ async fn an_open_websocket_ends_when_its_session_does() {
     }
 }
 
-/// An answer the preview is still streaming (a long download, a dev
-/// server's event stream) ends with its session, as an open WebSocket
-/// does: when the device is revoked, its preview stops or restarts,
-/// previews are turned off, or `client serve` begins to stop, the body
-/// fails within [`RECHECK_EVERY`] instead of streaming on.
+/// Why: #3658.
 #[tokio::test]
 async fn a_streaming_answer_ends_when_its_session_does() {
     type End = fn(&mut Harness, u16);
@@ -1152,8 +1064,6 @@ async fn a_streaming_answer_ends_when_its_session_does() {
     }
 }
 
-/// A link is issued only to a request through the entry from a client paired
-/// over the tailnet.
 #[test]
 fn a_link_is_issued_only_through_the_entry_to_a_remotely_paired_client() {
     let entry = darkmux_fleet::overlay::ServeEntry::for_port("studio.example.ts.net", 8767);
@@ -1179,8 +1089,6 @@ fn a_link_is_issued_only_through_the_entry_to_a_remotely_paired_client() {
     );
 }
 
-/// A preview that stopped answering on its port is a coded 502, naming no
-/// address the device could use.
 #[tokio::test]
 async fn a_preview_that_does_not_answer_is_a_bad_gateway() {
     let mut h = harness();
@@ -1199,8 +1107,6 @@ async fn a_preview_that_does_not_answer_is_a_bad_gateway() {
     );
 }
 
-/// The real preview path: a preview started from its recipe, ready, then
-/// opened through a link, serves its own page at the entry's root.
 #[tokio::test]
 async fn a_preview_started_from_its_recipe_is_served_at_the_entrys_root() {
     let mut h = harness();
@@ -1242,10 +1148,8 @@ async fn a_preview_started_from_its_recipe_is_served_at_the_entrys_root() {
     );
 }
 
-// ─── (#3560 review) One origin, many previews ─────────────────────────────
+// ─── One origin, many previews ─────────────────────────────────────────────
 
-/// A browser's request for a service worker script is refused, never sent
-/// to the preview: a worker would outlive this preview and serve the next.
 #[tokio::test]
 async fn a_service_worker_script_is_refused() {
     let mut h = harness();
@@ -1266,8 +1170,6 @@ async fn a_service_worker_script_is_refused() {
     assert_eq!(preview.count(), 0);
 }
 
-/// A preview's answer is never cached and never widens a service worker's
-/// scope, whatever it says.
 #[tokio::test]
 async fn a_previews_answer_is_never_cached_and_names_no_worker_scope() {
     let mut h = harness();
@@ -1286,9 +1188,6 @@ async fn a_previews_answer_is_never_cached_and_names_no_worker_scope() {
     );
 }
 
-/// Opening a link clears what the last preview left in this browser for the
-/// address (its cache and storage, service workers included), never its
-/// cookies: that would clear the session it sets.
 #[tokio::test]
 async fn opening_a_link_clears_the_last_previews_cache_and_storage() {
     let mut h = harness();
@@ -1305,10 +1204,6 @@ async fn opening_a_link_clears_the_last_previews_cache_and_storage() {
         .contains("cookies"));
 }
 
-/// Only the entry's own origin reaches a preview, rewritten to the
-/// preview's: another tailnet host is "same site" (`ts.net` is a public
-/// suffix), so SameSite does not stop it. `Sec-Fetch-Site` must be `none` or
-/// `same-origin` when sent. A WebSocket is held to the same.
 #[tokio::test]
 async fn only_the_entrys_own_origin_reaches_a_preview() {
     let mut h = harness();
@@ -1362,8 +1257,6 @@ async fn only_the_entrys_own_origin_reaches_a_preview() {
     assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
 }
 
-/// Viewing a preview counts as asking about it: the idle check never stops
-/// a preview a device is looking at.
 #[tokio::test]
 async fn viewing_a_preview_keeps_it_from_idling() {
     let mut h = harness();
@@ -1385,9 +1278,6 @@ async fn viewing_a_preview_keeps_it_from_idling() {
     );
 }
 
-/// Turning previews off ends a session and refuses its requests; turning
-/// them on again does not bring it back. The setting is read at most once
-/// per second of the clock.
 #[tokio::test]
 async fn turning_previews_off_ends_sessions() {
     let mut h = harness();
@@ -1409,10 +1299,8 @@ async fn turning_previews_off_ends_sessions() {
     assert_eq!(preview.count(), 1);
 }
 
-// ─── (#3560 review) Bounds ─────────────────────────────────────────────────
+// ─── Bounds ───────────────────────────────────────────────────────────────
 
-/// Ending a session closes what its sockets wait on at once: ended,
-/// replaced by a new session to the same preview, or every session ended.
 #[tokio::test]
 async fn ending_a_session_closes_its_sockets_at_once() {
     let s = PreviewSessions::default();
@@ -1438,9 +1326,6 @@ async fn ending_a_session_closes_its_sockets_at_once() {
     }
 }
 
-/// A session has its preview answer at most [`REQUESTS_PER_SESSION`]
-/// requests at once; the rest wait their turn and are answered once one
-/// frees, never refused.
 #[tokio::test]
 async fn a_session_has_six_requests_at_the_preview_at_once_and_the_rest_wait() {
     let mut h = harness();
@@ -1475,8 +1360,6 @@ async fn a_session_has_six_requests_at_the_preview_at_once_and_the_rest_wait() {
     assert_eq!(preview.count(), REQUESTS_PER_SESSION + 3);
 }
 
-/// A session holds at most [`UPGRADES_PER_SESSION`] WebSockets; the next is
-/// refused `too_many_requests`, and one closing frees its place.
 #[tokio::test]
 async fn a_session_holds_two_websockets_at_most() {
     let mut h = harness();
@@ -1523,8 +1406,6 @@ async fn a_session_holds_two_websockets_at_most() {
     }
 }
 
-/// A preview that never begins to answer is a coded 504 once the wait for
-/// its answer's head is up, and the turn it held is free again.
 #[tokio::test]
 async fn a_preview_that_never_answers_times_out_and_frees_its_turn() {
     let mut h = harness();
@@ -1564,8 +1445,6 @@ async fn a_preview_that_never_answers_times_out_and_frees_its_turn() {
     );
 }
 
-/// A new session to the same preview (the app opened another link) closes
-/// the old session's WebSockets at once, though the old binding still stands.
 #[tokio::test]
 async fn a_new_session_closes_the_old_ones_websockets() {
     let mut h = harness();
@@ -1579,8 +1458,6 @@ async fn a_new_session_closes_the_old_ones_websockets() {
     closes_within(&mut s, RECHECK_EVERY * 3).await;
 }
 
-/// A request's turn is held until its answer's body is done, not only its
-/// head: six slow bodies hold all six, and the next request waits for one.
 #[tokio::test]
 async fn a_turn_is_held_until_the_answers_body_is_done() {
     let mut h = harness();

@@ -1,247 +1,13 @@
-//! Live previews for paired apps: darkmux runs a workspace's dev server from
-//! a `.darkmux/preview.json` recipe, in a sandbox, and tells the app its
-//! URL.
-//!
-//! **In the selected sandbox (#3112).** A preview starts in the sandbox
-//! `runtime.sandbox` names when it is asked (read per request): a Docker
-//! container, below, or Seatbelt on a Mac, which needs no Docker at all
-//! (**On the host**, further down). A preview keeps the backend it started
-//! in ([`PreviewContainers::kind`]): it is stopped there whatever is
-//! selected later. A backend with no preview runner is refused naming the
-//! way to a container, never run in another.
-//!
-//! **In a container (#3456).** A preview runs the WORKSPACE's code: its
-//! `package.json` scripts, its dev server and whatever they load, which a
-//! model may have written. So each running preview gets one long-lived
-//! container of its own, separate from dispatch containers, from the darkmux
-//! runtime image resolved the way a dispatch resolves it (it has node and
-//! python). The workspace is its only mount (read-write, at
-//! [`WORKSPACE_AT`]), so a recipe cannot read a host path outside it. Only
-//! the preview's app port and HMR port are published, each on 127.0.0.1 at
-//! the same number inside; reaching a preview from a phone stays `tailscale
-//! serve`, never Funnel. Its environment is exactly the recipe's `env`, the
-//! port variables and [`POLLING_ENV`], so nothing `client serve` was started
-//! with (an exported API key) reaches the workspace's code. It has the
-//! dispatch container's hardening and the default network (an install step
-//! fetches packages). It stays up across the dispatches that edit the
-//! workspace, so edits hot-reload into it. It is created first and started
-//! after (`docker create`, then `docker start -a`), so a stop at any moment
-//! finds it by name. A stop, the idle check (#3459), `client serve`'s
-//! shutdown and any end of the preview (a failure, the docker CLI exiting)
-//! remove it. A `client serve` killed without its handlers cannot, so each
-//! container watches a heartbeat file `client serve` touches every 30 s
-//! (mounted read-only at [`HEARTBEAT_AT`]) and stops itself once the file
-//! has not changed for 12 looks 10 s apart. It counts looks rather than
-//! comparing the file with the clock, which Docker Desktop resyncs after the
-//! Mac sleeps; sleep counts nothing there (the idle timeout is the one
-//! policy that counts it). The watchdog runs in the same container as the
-//! workspace's code, which can kill it; such a preview is left to what
-//! covered it before the heartbeat: one left behind is removed when the next
-//! `client serve` starts (it carries its host's labels, like a dispatch
-//! container). No preview process runs on the host.
-//!
-//! **What a preview container can reach.** No host file outside the
-//! workspace and no host environment. It does have the network, and on
-//! Docker Desktop `host.docker.internal` reaches this Mac's loopback
-//! services, arriving from 127.0.0.1: `client serve`'s own unauthenticated
-//! pairing routes (`POST /client/pair`, `GET /client/pair/:id`; a pairing
-//! still needs your approval), LM Studio, the darkmux daemon, and any local
-//! database or cache. Dispatch containers have the same reach (they need it
-//! to call the model), and `--add-host` does not remove it. That is the
-//! remaining reason previews stay off by default.
-//!
-//! **On the host (#3112: Seatbelt; [`BackendKind::on_host`]).** There is no
-//! image and no virtual machine: the dev server is a process on this Mac
-//! under a `sandbox-exec` profile ([`OnHost`]). What changes, against a
-//! container:
-//! - **Paths are the host's.** The workspace and the heartbeat folder are
-//!   seen where they are (`SandboxBackend::place`), and the watchdog reads
-//!   the heartbeat there. It reads and writes the workspace; it reads (never
-//!   writes) the system (`/usr`, `/System`, Homebrew's programs, Xcode), its
-//!   heartbeat folder, its own log (its output goes there) and its
-//!   toolchain; its `HOME` and `TMPDIR` are a private folder removed with
-//!   it. Never your home, `~/.npmrc` included, or another host file.
-//! - **The toolchain is this Mac's** ([`darkmux_sandbox::toolchain`]). Each
-//!   program the recipe's `command` and `install.command` run (the first
-//!   word of each simple command, quotes respected), and the interpreter a
-//!   script asks `env` for (npm's node), is found on the PATH `client serve`
-//!   runs with. Granted read-only: the folder it is in and the folder its
-//!   link leads to, wider only for a known layout (nvm's, fnm's or asdf's
-//!   version folder, a pyenv version, a Volta image, a Homebrew keg); never
-//!   the home, a folder above it, a top-level dot-folder of it (`~/.cargo`,
-//!   `~/.lmstudio`) or a git repository's root, where only the program's file
-//!   is granted. A workspace script the command names
-//!   (`./node_modules/.bin/vite`) has its interpreter granted only when it is
-//!   a known runtime (node, python, bun, deno). A version manager's shim
-//!   (pyenv's or asdf's `shims`, Volta's) is refused: it reads the manager's
-//!   files in your home. One not on PATH is refused, naming it and where
-//!   darkmux looked. Its PATH is those folders and the system's. The install
-//!   fingerprint counts the programs' real paths in place of an image id, so
-//!   a new node reinstalls.
-//! - **Its dev server binds this Mac's ports directly,** the same free app
-//!   and HMR ports darkmux picks for a container (nothing is published).
-//!   darkmux gives it the loopback: `{host}` in a recipe's `env` is
-//!   `127.0.0.1` here (`0.0.0.0` in a container), and an every-address value
-//!   (`0.0.0.0`, `::`) is given as `127.0.0.1`, so a recipe written for
-//!   Docker runs unchanged. A `--host 0.0.0.0` written in the `command`
-//!   itself is not rewritten.
-//! - **Two ports, enforced; their address, watched (#3559).** The kernel
-//!   holds the preview to its app and HMR ports: it binds and takes in
-//!   traffic only on them. A bind to any other port is refused, so is a
-//!   `listen` with no bind (which would get an ephemeral port), and no socket
-//!   on another port accepts connections or unsolicited datagrams; replies on
-//!   connections it opened (TCP, connected UDP) arrive, and an unconnected
-//!   UDP socket's `recvfrom` is refused, even for a reply. So a dev server that opens internal listeners on
-//!   ephemeral ports (Next.js-style workers) fails under Seatbelt: run it with
-//!   `runtime.sandbox docker`. Seatbelt cannot hold those two to the
-//!   loopback (its address filter knows only `*` and `localhost`, and
-//!   `localhost` matches every local address), so darkmux reads both ports
-//!   from the kernel's socket table (`Platform::tcp_port_listeners`, one
-//!   `netstat` on macOS; no walk over processes, which one that keeps forking
-//!   races) before it reports the preview ready and every
-//!   [`EXPOSURE_CHECK_EVERY`] after, and stops a preview listening on either
-//!   beyond the loopback (`0.0.0.0`, `::`, a LAN address), saying which
-//!   socket and the fix. A read that fails twice running, or does not parse,
-//!   stops it too: never "nothing listens". This is detection with a window,
-//!   not a kernel boundary: a server binding every address on one of those
-//!   ports is reachable from the LAN for up to about two seconds. A UDP
-//!   socket on one of the two ports, on any address, is not watched. netstat
-//!   prints at most 16 characters of an IPv6 address; one that long is never
-//!   read as loopback, so a preview bound to a long IPv6 address is stopped
-//!   as exposed. A Vite HMR server with its own port binds every address unless
-//!   `server.hmr.host` names the loopback.
-//! - **It reaches what this Mac's loopback serves,** directly: `client
-//!   serve`'s pairing routes, LM Studio, the darkmux daemon, a local
-//!   database, as a container does through `host.docker.internal`. No unix
-//!   socket but the resolver's (never Docker's). Outbound network is open
-//!   on both backends: an install fetches packages.
-//! - **Lifecycle.** Created, then started, so a stop finds it; a stop, the
-//!   idle check, `client serve`'s shutdown and any end remove it. When its
-//!   script ends, everything left in its process group is killed until none
-//!   is left, so the heartbeat watchdog's end of the script ends the dev
-//!   server too. One left by a killed `client serve` is found by its labels
-//!   in the sandbox's state folder and removed at the next start, like a
-//!   container. **Unlike a container**, a process that starts a session of
-//!   its own (`setsid`) is not ended with the sandbox (#3559: one that only
-//!   moves to a process group of its own is, since the sandbox is its
-//!   launcher's session). A stop kills only what darkmux can prove is the
-//!   sandbox's, its session; nothing marks a process that left it as the
-//!   sandbox's (the two ports come from the ephemeral range,
-//!   so another program may hold one by chance), so nothing else is killed.
-//!   What still listens on the two ports after a stop is reported in the
-//!   serve log, never killed. Such an escapee keeps the sandbox's rules (no
-//!   write outside the workspace, binds and inbound only on the two old
-//!   ports), and once the preview is stopped nothing watches it: one that
-//!   waits and then listens on `0.0.0.0` at an old port is reachable from the
-//!   LAN until it exits or this Mac restarts.
-//! - **`node_modules` from the other backend.** A workspace installed in a
-//!   container holds Linux builds (esbuild's binary, say) that this Mac's
-//!   node cannot load, and the other way round. The install record names the
-//!   backend that made it (`seatbelt:<hash>`, a container's bare hash), and a
-//!   start in another deletes the recipe's `unless_exists` path in darkmux's
-//!   workspace copy (never your checkout) and installs again, saying so in
-//!   the preview's log and the serve log.
-//!
-//! The workspace holds the persistent state (code, `node_modules`, caches);
-//! the container is disposable. `node_modules` installed in the container
-//! holds Linux binaries, which is fine: the workspace is darkmux's worktree,
-//! not the user's checkout. A dev server must listen on `0.0.0.0` inside the
-//! container (the published port is still loopback-only on the host; a
-//! recipe's `{host}` is that address), and
-//! file watching crosses the bind mount by polling: Chokidar and Watchpack
-//! read [`POLLING_ENV`]; a Vite project sets `server.watch.usePolling: true`
-//! in its own config.
-//!
-//! Previews are still **off by default** (`darkmux config set
-//! clients.preview.enabled true`). Known gap: a file a running preview
-//! writes in the workspace while a run is working there (a build output, a
-//! cache the repo does not ignore) is indistinguishable from the run's own
-//! change and can be committed as the run's.
-//!
-//! **Trust.** The recipe is a command darkmux runs, so it is read ONLY from
-//! the user's own checkout: the `source_path` checkout the workspace's
-//! worktree was made from, as darkmux recorded it when it made the workspace
-//! (`client_workspace::own_checkout_of`), never from the workspace itself. A
-//! file a Coder run wrote in the workspace is never read. A workspace whose
-//! checkout has no recipe gets no preview (a copy in the workspace does not
-//! count); the refusal says why and what to do: add `.darkmux/preview.json`
-//! to your own checkout of the repo.
-//!
-//! (#3571) A workspace cloned from a URL has no checkout of the user's: its
-//! recipe is read as it was in the commit darkmux cloned (recorded beside the
-//! workspace, `.<name>.cloned`), like a template's first commit below, else
-//! the recipe the user approved for it through the app
-//! (`PUT /client/workspaces/{name}/recipe`, kept as `.<name>.recipe`). A
-//! clone with no recorded commit (an empty repo, or one cloned before the
-//! record) previews only from an approved recipe. A run's commit or
-//! work-tree edit changes neither ([`RecipeSource::ClonedCommit`]).
-//!
-//! A project darkmux made from a template (#3460) has no checkout of the
-//! user's either, but its first commit is darkmux's own (`start_fresh`).
-//! darkmux records that commit's SHA beside the workspace (`.<name>.template`)
-//! and reads the recipe as it was there, with host git from the repository
-//! it holds ([`RecipeSource::TemplateCommit`]): a regular file, not a link,
-//! within the size cap, parsed as strictly. Every object on its path (the
-//! commit, its root tree, the `.darkmux` tree, the recipe's blob) is read by
-//! id and refused unless it hashes back to that id, and replace refs are off
-//! in every host git call, so a forged object or a planted
-//! `refs/replace/` in that repository changes nothing. `start_fresh` adds
-//! the recipe to the first commit even when an ignore rule would leave it
-//! out. No later commit (a run's) and
-//! no edit in the work tree changes it. Such a recipe may not list
-//! `env_from_source` files, since there is no checkout to copy them from.
-//! The recipe is darkmux's own shape: an app's template keeps its own keys
-//! in a file of its own (the Mux Bot templates move theirs out of
-//! `.darkmux/preview.json`).
-//!
-//! Recipe shape (contract 7 and 5: an unknown key is refused naming it, and
-//! `schema_version` is required; each `env` key is a variable name):
-//!
-//! ```json
-//! {
-//!   "schema_version": "1.0",
-//!   "command": "npm run dev",
-//!   "env": {"PORT": "{port}", "HOST": "{host}", "VITE_HMR_PORT": "{hmrPort}"},
-//!   "ready": {"http": "/"},
-//!   "install": {"command": "npm ci", "unless_exists": "node_modules"},
-//!   "env_from_source": [".env"]
-//! }
-//! ```
-//!
-//! Each preview gets its own free app port and HMR port, substituted into
-//! `env` (`{port}`, `{hmrPort}`), so two previews never collide, and the
-//! address its dev server binds (`{host}`: `0.0.0.0` in a container,
-//! `127.0.0.1` on the host). `install`
-//! runs first, in the container. (#3484) After it succeeds darkmux records a
-//! fingerprint of its inputs beside the workspace (`.<name>.install` in the
-//! worktrees base, like the `.source` record, where no run can write): the
-//! runtime image id, the install command, `package.json` and each lockfile
-//! present (`package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`,
-//! `yarn.lock`, `bun.lock`, `bun.lockb`), each read without following a link
-//! (a symlinked lockfile counts as its link text). The install is skipped only
-//! when its `unless_exists` path exists AND the record matches, so a
-//! dependency a run adds, a new image, or a broken earlier install is
-//! installed again; a failed install records nothing. A start with
-//! `{"clean": true}` stops the preview, forgets the record and clears the
-//! `unless_exists` path out of the workspace (a symlink there is moved as
-//! the link, never followed; nothing outside the work copy, never your
-//! checkout), then starts it with a fresh install. (#3585) The path is
-//! moved aside in one rename and deleted in the background, so the request
-//! never waits on the delete. `env_from_source` copies untracked files (like `.env`) from
-//! that same checkout into the workspace, never overwriting and never
-//! through a symlink at either end.
+//! Live previews from a `.darkmux/preview.json` recipe, in the selected sandbox. Design, trust and what a preview
+//! can reach: DESIGN.md, "Client previews run in their own container". Why: #3456, #3112, #3451.
 
 use crate::client_wire::{PreviewStage, PreviewState};
 
-/// Delete, create, read and replace inside a run-written folder without
-/// crossing a link (a hand edit's reads and write go through it too).
 #[cfg(unix)]
 #[path = "client_preview_at.rs"]
 pub(crate) mod at;
 use darkmux_sandbox::{Access, BackendKind, DockerBackend, Limits, Mount, Network, SandboxBackend, SandboxHandle, SandboxPolicy};
 
-/// (#3112) Previews in a sandbox on the host: the toolchain grant and the
-/// listener watch.
 #[path = "client_preview_on_host.rs"]
 mod on_host;
 pub use darkmux_sandbox::toolchain::Toolchain;
@@ -253,17 +19,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// (#3585) The folder in the worktrees base that a clean start moves a
-/// workspace's install aside into, to be deleted in the background.
+/// Why: #3585.
 pub(crate) const CLEANING_DIR: &str = ".darkmux-moved-aside";
-/// (#3585) The file darkmux creates, exclusively, in [`CLEANING_DIR`] as it
-/// makes the folder: one without it (a folder of that name darkmux did not
-/// make) is never moved into or deleted from.
+/// A folder of that name without it, which darkmux did not make, is never moved into or deleted from. Why: #3585.
 pub(crate) const CLEANING_MARKER: &str = ".darkmux-made-this-folder";
 
-/// Where a repo keeps its recipe, relative to the checkout's top.
 pub const RECIPE_PATH: &str = ".darkmux/preview.json";
-/// The largest `preview.json` darkmux reads.
 pub const MAX_RECIPE_BYTES: u64 = 16 * 1024;
 
 /// A `.darkmux/preview.json`.
@@ -296,18 +57,12 @@ pub struct Install {
     pub unless_exists: Option<String>,
 }
 
-/// Why a recipe was not used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecipeRefusal {
-    /// There is none to use (no checkout of the user's, or no file in it).
     NotFound(String),
-    /// A symlink where the recipe or its folder should be.
     Symlink(String),
     TooLarge(String),
-    /// Not a recipe this darkmux runs: not JSON, an unknown key, a missing
-    /// or unknown `schema_version`, a path that escapes the work copy.
     Invalid(String),
-    /// The disk could not be read.
     Unreadable(String),
 }
 
@@ -323,9 +78,7 @@ impl RecipeRefusal {
     }
 }
 
-/// The recipe file's text in `checkout`: a symlinked `.darkmux` or
-/// `preview.json` is refused, and the file is opened without following a
-/// link.
+/// A symlinked `.darkmux` or `preview.json` is refused; the file is opened without following a link. Why: #3451.
 pub fn read_recipe_text(checkout: &Path) -> Result<String, RecipeRefusal> {
     let file = checkout.join(RECIPE_PATH);
     for p in [&checkout.join(".darkmux"), &file] {
@@ -340,7 +93,6 @@ pub fn read_recipe_text(checkout: &Path) -> Result<String, RecipeRefusal> {
     Ok(text)
 }
 
-/// `p` exists and is not a symlink.
 fn exists_unlinked(p: &Path, checkout: &Path) -> Result<(), RecipeRefusal> {
     match std::fs::symlink_metadata(p) {
         Ok(m) if m.file_type().is_symlink() => Err(RecipeRefusal::Symlink(format!(
@@ -358,8 +110,7 @@ fn exists_unlinked(p: &Path, checkout: &Path) -> Result<(), RecipeRefusal> {
     }
 }
 
-/// A regular file's text, opened without following a link, one byte past
-/// the cap at most (so an oversized file is told apart).
+/// One byte past the cap at most, so an oversized file is told apart.
 fn read_capped(file: &Path) -> Result<String, RecipeRefusal> {
     use std::io::Read;
     let mut opts = std::fs::OpenOptions::new();
@@ -381,7 +132,6 @@ fn read_capped(file: &Path) -> Result<String, RecipeRefusal> {
     Ok(text)
 }
 
-/// The recipe's `schema_version` must be one this darkmux reads.
 fn check_version(doc: &serde_json::Value) -> Result<(), RecipeRefusal> {
     if let Some(v) = darkmux_types::data_version::newer(doc, PREVIEW_RECIPE_SCHEMA_VERSION) {
         return Err(RecipeRefusal::Invalid(format!(
@@ -402,7 +152,6 @@ fn check_version(doc: &serde_json::Value) -> Result<(), RecipeRefusal> {
     }
 }
 
-/// Paths the recipe names inside the work copy: plain relative ones only.
 fn check_recipe_paths(recipe: &Recipe) -> Result<(), RecipeRefusal> {
     let unless = recipe
         .install
@@ -423,10 +172,7 @@ fn check_recipe_paths(recipe: &Recipe) -> Result<(), RecipeRefusal> {
     Ok(())
 }
 
-/// A recipe's text, checked: a JSON object whose every key the format
-/// knows (an unknown or misspelled one is refused naming it and the closest
-/// valid key), a `schema_version` this darkmux reads, and paths that stay
-/// inside the work copy.
+/// Contract 7: an unknown key is refused naming the closest valid one.
 pub fn parse_recipe(text: &str) -> Result<Recipe, RecipeRefusal> {
     let doc: serde_json::Value = serde_json::from_str(text)
         .map_err(|e| RecipeRefusal::Invalid(format!("{RECIPE_PATH} is not JSON: {e}")))?;
@@ -462,8 +208,7 @@ pub fn parse_recipe(text: &str) -> Result<Recipe, RecipeRefusal> {
     Ok(recipe)
 }
 
-/// (#3456) Each `env` key is a plain variable name (`[A-Za-z_][A-Za-z0-9_]*`):
-/// it reaches the preview container as `-e KEY=value`.
+/// It reaches the container as `-e KEY=value`. Why: #3456.
 fn check_env_names(recipe: &Recipe) -> Result<(), RecipeRefusal> {
     let is_name = |k: &str| {
         k.chars()
@@ -481,35 +226,22 @@ fn check_env_names(recipe: &Recipe) -> Result<(), RecipeRefusal> {
     }
 }
 
-/// The recipe in the user's own `checkout`, read and checked.
 pub fn load_recipe(checkout: &Path) -> Result<Recipe, RecipeRefusal> {
     parse_recipe(&read_recipe_text(checkout)?)
 }
 
-/// Where a workspace's recipe is trusted from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecipeSource {
-    /// The user's own checkout the workspace was made from (#3451): the
-    /// recipe, and each `env_from_source` file, are read there.
+    /// Why: #3451.
     Checkout(PathBuf),
-    /// (#3460) A project darkmux made from a template: the recipe as it was
-    /// in the first commit, the one darkmux made in `start_fresh`, read with
-    /// host git from the repository darkmux holds, never from the work tree.
-    /// A later commit (a run's) never changes what is trusted.
+    /// Never from the work tree: a later commit (a run's) never changes what is trusted. Why: #3460.
     TemplateCommit { git_dir: PathBuf, commit: String },
-    /// (#3571) A clone of a repo URL: the recipe as it was in `commit`, the
-    /// one darkmux cloned (read like a template's), else `approved`, the
-    /// recipe the user approved for it, kept beside the workspace. `commit`
-    /// is `None` when darkmux recorded none (the repo was empty, or the clone
-    /// predates the record): only an approved recipe runs then. A run's
-    /// commit or work-tree edit changes neither.
+    /// With no recorded `commit`, only an approved recipe runs; a run's commit or edit changes neither. Why: #3571.
     ClonedCommit { git_dir: PathBuf, commit: Option<String>, approved: Option<String> },
 }
 
 impl RecipeSource {
-    /// The recipe, read and checked as strictly as a checkout's. A template
-    /// project has no checkout of the user's to copy `env_from_source` files
-    /// from, so a template recipe that lists any is refused, naming the key.
+    /// A template project has no checkout to copy `env_from_source` files from. Why: #3460.
     pub fn load(&self) -> Result<Recipe, RecipeRefusal> {
         match self {
             RecipeSource::Checkout(checkout) => load_recipe(checkout),
@@ -526,7 +258,6 @@ impl RecipeSource {
         }
     }
 
-    /// The user's own checkout, when the recipe comes from one.
     pub fn checkout(&self) -> Option<&Path> {
         match self {
             RecipeSource::Checkout(c) => Some(c),
@@ -535,8 +266,7 @@ impl RecipeSource {
     }
 }
 
-/// (#3571) The recipe's text in the commit darkmux cloned, when it recorded
-/// one: no recorded commit is no recipe there.
+/// Why: #3571.
 fn cloned_recipe_text(git_dir: &Path, commit: Option<&str>) -> Result<String, RecipeRefusal> {
     match commit {
         Some(commit) => read_recipe_at_commit(git_dir, commit),
@@ -544,8 +274,6 @@ fn cloned_recipe_text(git_dir: &Path, commit: Option<&str>) -> Result<String, Re
     }
 }
 
-/// A recipe from a source with no checkout of the user's (`what`) to copy
-/// `env_from_source` files from: refused naming the key when it lists any.
 fn without_checkout_files(recipe: Recipe, what: &str, whose: &str) -> Result<Recipe, RecipeRefusal> {
     if recipe.env_from_source.is_empty() {
         return Ok(recipe);
@@ -556,10 +284,7 @@ fn without_checkout_files(recipe: Recipe, what: &str, whose: &str) -> Result<Rec
     )))
 }
 
-/// (#3460) The recipe's text as it is in `commit` of the repository at
-/// `git_dir` (`git show <commit>:.darkmux/preview.json`, through host git
-/// with no work tree). It must be a regular file (not a symlink, nor under
-/// a symlinked `.darkmux`) within [`MAX_RECIPE_BYTES`].
+/// A regular file, not under a symlinked `.darkmux`, within [`MAX_RECIPE_BYTES`]. Why: #3460.
 pub fn read_recipe_at_commit(git_dir: &Path, commit: &str) -> Result<String, RecipeRefusal> {
     if !crate::client_workspace::is_commit_sha(commit) {
         return Err(RecipeRefusal::Invalid(format!(
@@ -567,14 +292,10 @@ pub fn read_recipe_at_commit(git_dir: &Path, commit: &str) -> Result<String, Rec
         )));
     }
     let git = darkmux_types::host_git::HostGit::held_git_dir(git_dir);
-    // (#3460 review) Every object on the recipe's path is checked against
-    // its id (git does not check a loose object's hash when it reads it), so
-    // what `ls-tree` reports below comes from objects that are what their
-    // ids say. Replace refs are off in every `HostGit` call.
+    // Git does not check a loose object's hash when it reads it; replace refs are off in every `HostGit` call.
+    // Why: #3460.
     let root = verified_root_tree(&git, commit)?;
-    // (#3573 review) One verified tree at a time: `.darkmux` is listed in
-    // the verified root, and the recipe in the verified `.darkmux`, so a
-    // forged folder can never make a recipe read as missing.
+    // One verified tree at a time, so a forged folder never makes a recipe read as missing. Why: #3573.
     let top = git_stdout(&git, &["ls-tree", "-l", &root, "--", ".darkmux"])?;
     let folder = recipe_folder_entry(&top, commit)?;
     verified_object(&git, "tree", &folder)?;
@@ -585,8 +306,6 @@ pub fn read_recipe_at_commit(git_dir: &Path, commit: &str) -> Result<String, Rec
         .map_err(|_| RecipeRefusal::Invalid(format!("{RECIPE_PATH} at {commit} is not UTF-8")))
 }
 
-/// The root tree of `commit`, the commit and the tree each checked against
-/// its id ([`verified_object`]).
 fn verified_root_tree(git: &darkmux_types::host_git::HostGit, commit: &str) -> Result<String, RecipeRefusal> {
     let commit_body = verified_object(git, "commit", commit)?;
     let root = String::from_utf8_lossy(&commit_body)
@@ -599,7 +318,6 @@ fn verified_root_tree(git: &darkmux_types::host_git::HostGit, commit: &str) -> R
     Ok(root)
 }
 
-/// `git <args>`'s stdout, through host git; a failure is unreadable.
 fn git_stdout(
     git: &darkmux_types::host_git::HostGit,
     args: &[&str],
@@ -616,9 +334,7 @@ fn git_stdout(
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// The object `oid` of type `kind`, read with `cat-file` and refused unless
-/// its content hashes back to `oid` (`hash-object --stdin`, the repository's
-/// own hash, no filters).
+/// Refused unless its content hashes back to `oid` (the repository's own hash, no filters). Why: #3460.
 fn verified_object(
     git: &darkmux_types::host_git::HostGit,
     kind: &str,
@@ -657,12 +373,9 @@ fn verified_object(
     Ok(read.stdout)
 }
 
-/// The recipe's file name inside `.darkmux`.
 const RECIPE_FILE: &str = "preview.json";
 
-/// The root tree's `git ls-tree -l` line for `.darkmux` in `commit`: a
-/// folder (never a symlink). Returns its object id; none (or not a folder)
-/// is no recipe.
+/// A folder, never a symlink; none (or not a folder) is no recipe. Why: #3460.
 fn recipe_folder_entry(listed: &str, commit: &str) -> Result<String, RecipeRefusal> {
     let not_found = || RecipeRefusal::NotFound(format!("no {RECIPE_PATH} in commit {commit}"));
     let entry = listed.lines().filter_map(ls_tree_entry).find(|e| e.path == ".darkmux").ok_or_else(not_found)?;
@@ -673,9 +386,7 @@ fn recipe_folder_entry(listed: &str, commit: &str) -> Result<String, RecipeRefus
     }
 }
 
-/// The `.darkmux` tree's `git ls-tree -l` line for the recipe in `commit`:
-/// a regular file within the size cap (never a symlink). Returns its
-/// object id.
+/// Why: #3460.
 fn recipe_file_entry(listed: &str, commit: &str) -> Result<String, RecipeRefusal> {
     let entry = listed
         .lines()
@@ -689,7 +400,6 @@ fn recipe_file_entry(listed: &str, commit: &str) -> Result<String, RecipeRefusal
     Ok(entry.oid.to_string())
 }
 
-/// One `git ls-tree -l` line.
 struct LsTreeEntry<'a> {
     mode: &'a str,
     oid: &'a str,
@@ -708,8 +418,6 @@ fn ls_tree_entry(line: &str) -> Option<LsTreeEntry<'_>> {
     })
 }
 
-/// The recipe's tree entry: a regular file (`100644` or `100755`) of at
-/// most [`MAX_RECIPE_BYTES`].
 fn check_recipe_blob(mode: &str, size: &str, commit: &str) -> Result<(), RecipeRefusal> {
     if mode != "100644" && mode != "100755" {
         return Err(RecipeRefusal::Invalid(format!(
@@ -749,81 +457,54 @@ impl Status {
 }
 
 struct Entry {
-    /// (#3560) Which start of the preview this is ([`run_id`]): a restart,
-    /// even on the same ports, is another, so a preview session ends with
-    /// the run it was opened on ([`Previews::serving`]).
+    /// A restart, even on the same ports, is another run, so a preview session ends with it. Why: #3560.
     run: String,
     port: u16,
     hmr_port: u16,
     status: Status,
-    /// (#3112) What runs its sandbox, in the backend it started in: a stop
-    /// removes it there, whatever is selected by then.
+    /// A stop removes it in the backend it started in, whatever is selected by then. Why: #3112.
     containers: Arc<dyn PreviewContainers>,
-    /// The preview's container, once `docker create` made it; taken by
-    /// whoever removes it.
     container: Option<String>,
-    /// Its heartbeat file, which `client serve` touches while it runs.
     heartbeat: Option<PathBuf>,
     log: PathBuf,
-    /// When an app last asked about it (a start or a status), in the
-    /// [`Previews`] clock's seconds.
     last_asked: u64,
-    /// (#3561) The step of its start an app may show, while there is one.
+    /// Why: #3561.
     stage: Option<PreviewStage>,
 }
 
-/// (#3560) What a ready preview serves ([`Previews::serving`]).
+/// Why: #3560.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Serving {
-    /// The start of the preview it is.
     pub run: String,
-    /// Its app port on 127.0.0.1.
     pub port: u16,
 }
 
-/// Seconds on a wall clock: Unix seconds in production. A wall clock, not
-/// `Instant`, so time a Mac spends asleep counts as idle.
+/// A wall clock, not `Instant`, so time a Mac spends asleep counts as idle. Why: #3459.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// All previews this darkmux runs, by workspace name.
 pub struct Previews {
     dir: PathBuf,
-    /// What runs a preview's sandbox in any backend not in `backends`
-    /// (Docker in production), and the orphan reaper.
     containers: Arc<dyn PreviewContainers>,
-    /// (#3112) What runs it in each other backend (a sandbox on the host).
+    /// Why: #3112.
     backends: Vec<(BackendKind, Arc<dyn PreviewContainers>)>,
-    /// (#3112) How often a preview on the host has its listeners checked
-    /// ([`EXPOSURE_CHECK_EVERY`]; a test's shorter one).
     exposure_every: Duration,
     entries: Mutex<HashMap<String, Arc<Mutex<Entry>>>>,
     clock: Clock,
-    /// Picks a free port (a test pins one, to make two runs share it).
     ports: Arc<dyn Fn() -> Result<u16, String> + Send + Sync>,
-    /// Set once `client serve` begins to stop: no preview starts after it,
-    /// and the background deletes give up ([`Previews::wait_cleanings`]).
+    /// No preview starts after it, and the background deletes give up. Why: #3496, #3585.
     stopping: Arc<std::sync::atomic::AtomicBool>,
-    /// How long a started dev server may take to answer ([`READY_WITHIN`];
-    /// a test's shorter one).
     ready_within: Duration,
-    /// How often a starting preview is looked at ([`LOOK_EVERY`]; a test's
-    /// slower one plays a loaded machine).
     look_every: Duration,
-    /// (#3585) The deletes clean starts left running in the background.
+    /// Why: #3585.
     cleanings: Arc<Cleanings>,
-    /// Writes a serve-log line (stderr in production; a test collects them).
     say: Say,
 }
 
-/// Writes one serve-log line.
 pub(crate) type Say = Arc<dyn Fn(String) + Send + Sync>;
 
-/// Deletes `rel` inside the folder `root`, no link followed, giving up
-/// between entries once `go_on` says no.
 pub(crate) type Remover = Arc<dyn Fn(&Path, &str, &dyn Fn() -> bool) -> Result<(), String> + Send + Sync>;
 
-/// (#3585) The background deletes of what clean starts moved aside, one
-/// thread each, counted so `client serve`'s stop can wait for them.
+/// Why: #3585.
 struct Cleanings {
     remover: Remover,
     running: Mutex<usize>,
@@ -836,8 +517,7 @@ impl Cleanings {
     }
 }
 
-/// One running background delete: counted ended when dropped, a panic
-/// included.
+/// Counted ended when dropped, a panic included. Why: #3585.
 struct Deleting(Arc<Cleanings>);
 
 impl Drop for Deleting {
@@ -847,8 +527,7 @@ impl Drop for Deleting {
     }
 }
 
-/// What deletes a clean start's moved-aside tree in production: a
-/// descriptor walk that never follows a link ([`at::remove_while`]).
+/// Why: #3585.
 fn default_remover() -> Remover {
     Arc::new(|root: &Path, rel: &str, go_on: &dyn Fn() -> bool| {
         #[cfg(unix)]
@@ -861,7 +540,6 @@ fn default_remover() -> Remover {
     })
 }
 
-/// The serve-log line for a moved-aside tree a background delete left.
 fn undeleted_line(path: &Path, why: &str) -> String {
     format!(
         "darkmux client serve: could not delete {}, which a clean preview start moved aside: {why}; \
@@ -870,8 +548,6 @@ fn undeleted_line(path: &Path, why: &str) -> String {
     )
 }
 
-/// A name in [`CLEANING_DIR`] no other clean start takes: the workspace,
-/// this process, the time and a count.
 fn aside_name(workspace: &str) -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -879,18 +555,13 @@ fn aside_name(workspace: &str) -> String {
     format!("{workspace}-{}-{nanos}-{n}", std::process::id())
 }
 
-/// A relative path inside the work copy, spelled plainly: no absolute
-/// path, and every `/`-separated part a real name (no `..`, no `.`, no
-/// empty part, so no trailing `/`). A trailing `/` or `/.` would make the
-/// filesystem follow a symlink at the last name, which a delete or a copy
-/// must never do.
+/// A trailing `/` or `/.` makes the filesystem follow a symlink at the last name. Why: #3496.
 pub fn plain_relative(p: &str) -> bool {
     !p.is_empty()
         && !Path::new(p).is_absolute()
         && p.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-/// A free TCP port on 127.0.0.1, by asking the OS.
 fn free_port() -> Result<u16, String> {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
@@ -904,7 +575,6 @@ fn substitute(value: &str, port: u16, hmr: u16) -> String {
         .replace("{hmrPort}", &hmr.to_string())
 }
 
-/// One HTTP GET; ready on any 2xx or 3xx.
 fn http_ok(port: u16, path: &str) -> bool {
     use std::io::{Read, Write};
     let Ok(mut s) = std::net::TcpStream::connect_timeout(
@@ -932,33 +602,24 @@ fn tail(log: &Path, lines: usize) -> String {
 
 // ─── The preview container ──────────────────────────────────────────────
 
-/// Every preview container's name starts with this (contract 4: darkmux
-/// removes only containers it names this way).
+/// Contract 4: darkmux removes only containers it names this way.
 pub use darkmux_crew::orphan_reaper::PREVIEW_CONTAINER_PREFIX;
 
-/// Where the workspace is mounted in a preview container.
 pub const WORKSPACE_AT: &str = "/workspace";
 
-/// The label naming the workspace a preview container serves.
 pub const WORKSPACE_LABEL: &str = "darkmux.preview.workspace";
 
-/// What a preview container gets in its environment before the recipe's
-/// own `env` (which may override them): file watchers poll, because change
-/// events do not cross a Docker Desktop bind mount reliably. Chokidar (most
-/// node dev servers) and Watchpack (webpack, Next.js) read these; Vite
-/// needs `server.watch.usePolling` in its own config.
+/// Change events do not cross a Docker Desktop bind mount reliably; Vite needs `server.watch.usePolling`.
+/// Why: #3456.
 pub const POLLING_ENV: &[(&str, &str)] = &[
     ("CHOKIDAR_USEPOLLING", "true"),
     ("WATCHPACK_POLLING", "true"),
 ];
 
-/// The first line a preview container prints: without it, its exit is
-/// Docker's (no image, a bad mount), not the recipe's.
+/// Without it, its exit is Docker's (no image, a bad mount), not the recipe's. Why: #3456.
 const STARTED_LINE: &str = "darkmux-preview: container started";
-/// (#3112) The same line in a sandbox on the host.
 const ON_HOST_STARTED_LINE: &str = "darkmux-preview: sandbox started";
 
-/// The first line a preview in `kind` prints.
 fn started_line(kind: BackendKind) -> &'static str {
     if kind.on_host() {
         ON_HOST_STARTED_LINE
@@ -966,68 +627,37 @@ fn started_line(kind: BackendKind) -> &'static str {
         STARTED_LINE
     }
 }
-/// Printed after the install step, before the dev server starts.
 const SERVING_LINE: &str = "darkmux-preview: starting the dev server";
-/// Printed when the install step fails, followed by its exit code.
 const INSTALL_FAILED_LINE: &str = "darkmux-preview: install exited with";
-/// Printed when the container stops itself because darkmux stopped beating.
 const STALE_LINE: &str =
     "darkmux-preview: darkmux stopped answering (its heartbeat is stale); stopping";
 
-/// (#3456 review F2) Where a preview container sees its heartbeat folder,
-/// read-only. `client serve` touches the file in it every [`BEAT_EVERY`];
-/// the container stops itself once the file's mtime has not changed for
-/// [`HEARTBEAT_MISSED_LOOKS`] looks in a row, so a `client serve` killed
-/// without its handlers (SIGKILL, a crash) does not leave a dev server
-/// running until the next one starts. It counts looks, never compares the
-/// mtime with the clock: after the Mac sleeps, Docker Desktop resyncs the
-/// VM's clock, which would make a live preview's heartbeat look old. Sleep
-/// counts nothing here; the idle timeout (#3459) is the one policy that
-/// counts it.
+/// Counts looks, never compares the mtime with the clock, which Docker Desktop resyncs after the Mac sleeps.
+/// Why: #3456.
 pub const HEARTBEAT_AT: &str = "/darkmux-heartbeat";
-/// The heartbeat file's name, in its folder.
 pub const HEARTBEAT_FILE: &str = "alive";
-/// How often `client serve` touches each live preview's heartbeat.
 pub const BEAT_EVERY: Duration = Duration::from_secs(30);
-/// How many looks in a row may find the heartbeat unchanged before the
-/// container stops itself: 12 looks 10 s apart, two minutes of running time.
+/// Twelve looks 10 s apart: two minutes of running time.
 pub const HEARTBEAT_MISSED_LOOKS: u32 = 12;
-/// How often the container looks at its heartbeat, in seconds.
 const HEARTBEAT_CHECK_SECS: &str = "10";
-/// How long a stale container's script gets after TERM before KILL, in
-/// seconds: a dev server that ignores TERM still ends.
+/// A dev server that ignores TERM still ends. Why: #3496.
 const STALE_KILL_GRACE_SECS: &str = "5";
 
-/// (#3112) How often a preview in a sandbox on the host has its two ports'
-/// listeners read, to stop one listening beyond the loopback (Seatbelt can
-/// hold it to the ports, not to the loopback, #3559). A look is one
-/// `netstat` per port on macOS: about 9 ms wall and 8 ms CPU each, measured
-/// over 50 reads with 444 sockets open, so every 2 s is about 0.85% of one
-/// core per running preview, and a server that binds every address on one
-/// of them is reachable for at most about 2 s before it is stopped.
+/// One `netstat` per port, measured at about 9 ms wall each (0.85% of a core every 2 s); an exposed bind is
+/// reachable for at most about 2 s. Why: #3559, #3916.
 pub const EXPOSURE_CHECK_EVERY: Duration = Duration::from_secs(2);
 
-/// How often a starting preview is looked at: its sandbox's exit, the dev
-/// server line in its log (which records a successful install), and its
-/// port's answer.
 const LOOK_EVERY: Duration = Duration::from_millis(300);
 
-/// What the container's watchdog reads, and when it gives up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Watch {
-    /// The heartbeat file, as the container sees it.
     file: String,
-    /// Looks in a row that may find it unchanged.
     missed: u32,
-    /// `sleep`'s argument between looks.
     every: String,
-    /// `sleep`'s argument between the TERM and the KILL.
     grace: String,
 }
 
 impl Watch {
-    /// Twelve looks ten seconds apart at `folder`'s heartbeat file, `folder`
-    /// being where the sandbox sees the heartbeat folder.
     fn production_at(folder: &str) -> Self {
         Watch {
             file: format!("{folder}/{HEARTBEAT_FILE}"),
@@ -1038,53 +668,27 @@ impl Watch {
     }
 }
 
-/// One preview container: everything `docker run` is told. Nothing of
-/// `client serve`'s own environment is in it: `env` is the whole of it.
+/// `env` is the whole environment: nothing of `client serve`'s own. Why: #3456.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerSpec {
     pub name: String,
-    /// (#3112) The backend it runs in: a container's paths are where it
-    /// places them, a sandbox on the host's are the host's own.
     pub backend: BackendKind,
     pub image: String,
-    /// The workspace, mounted read-write at [`WORKSPACE_AT`]: the only host
-    /// path the container can write.
+    /// The only host path the container can write. Why: #3456.
     pub workspace: PathBuf,
-    /// The preview's heartbeat folder, mounted read-only at
-    /// [`HEARTBEAT_AT`]; it holds nothing but the heartbeat file.
     pub heartbeat: PathBuf,
-    /// The app port and the HMR port, each published on 127.0.0.1 only, at
-    /// the same number inside.
+    /// Each published on 127.0.0.1 only, at the same number inside. Why: #3456.
     pub ports: [u16; 2],
-    /// `--user`; `None` keeps the image's user.
     pub user: Option<String>,
-    /// `key=value` labels: the host identity the orphan reaper reads, and
-    /// the workspace.
     pub labels: Vec<String>,
-    /// The container's environment, in order (a later key wins).
     pub env: Vec<(String, String)>,
-    /// The `sh -c` script: the install step when it is due, then the dev
-    /// server.
     pub script: String,
-    /// (#3112) Host paths it reads and cannot write, beyond the workspace
-    /// and heartbeat: a sandbox on the host's toolchain and its own log (its
-    /// output goes there, and a program that inspects its stdout must be
-    /// able to see it). None in a container.
+    /// A program that inspects its stdout must be able to see its log. Why: #3112.
     pub read_only: Vec<PathBuf>,
 }
 
-/// (#3112) What a preview container may see and do: the dispatch
-/// container's hardening (no capabilities, no new privileges and `--init`,
-/// which every sandbox has, plus its pid and memory limits), removed when
-/// it exits, the workspace its only writable mount (and its heartbeat
-/// folder, read-only), only the preview's two ports published and only on
-/// loopback, and an environment of exactly `spec.env` (after `HOME=/tmp`
-/// for a container user: the image's home belongs to the image's own
-/// user). It keeps the default network: an install step fetches packages.
-///
-/// (#3112) In a sandbox on the host every path is where the backend places
-/// it (the host's own), its program is the host's `/bin/sh`, and
-/// `spec.read_only` adds its toolchain and log, read-only.
+/// The dispatch container's hardening, the workspace its only writable mount, its two ports on loopback only,
+/// and exactly `spec.env`; the default network, since an install fetches packages. Why: #3456, #3112.
 pub fn preview_policy(spec: &ContainerSpec) -> SandboxPolicy {
     use darkmux_crew::dispatch_internal::DOCKER_PIDS_LIMIT;
     let mount = |host: &Path, at: &str, access| Mount {
@@ -1101,7 +705,7 @@ pub fn preview_policy(spec: &ContainerSpec) -> SandboxPolicy {
         image: spec.image.clone(),
         network: Network::Default,
         limits: Limits {
-            // (#3112) `sandbox.memory`, read when `client serve` starts.
+            // Why: #3112.
             memory: Some(darkmux_types::config_access::sandbox_memory()),
             pids: Some(DOCKER_PIDS_LIMIT),
         },
@@ -1122,28 +726,21 @@ pub fn preview_policy(spec: &ContainerSpec) -> SandboxPolicy {
         user: spec.user.clone(),
         env: home.chain(spec.env.iter().cloned()).collect(),
         workdir: Some(workdir),
-        // The runtime image's own entrypoint never wraps the script; a
-        // sandbox on the host has no image, and runs the host's shell.
+        // The runtime image's own entrypoint never wraps the script; on the host there is no image. Why: #3112.
         entrypoint: Some(if spec.backend.on_host() { "/bin/sh" } else { "sh" }.to_string()),
         command: vec!["-c".to_string(), spec.script.clone()],
-        // (#3834) A preview gets no runtime a lab workload declares, and only
-        // a declared one (PostgreSQL) runs a server of its own.
+        // A preview gets no lab runtime; only a declared one (PostgreSQL) runs a server. Why: #3834.
         local_server: false,
     }
 }
 
-/// The `docker create` arguments a preview container is made with: the
-/// sandbox backend's command for [`preview_policy`]. Created first and
-/// started after (`docker start -a`), so a stop at any moment finds the
-/// container by name.
+/// Created first and started after, so a stop at any moment finds it by name. Why: #3456.
 pub fn docker_create_args(spec: &ContainerSpec) -> Vec<String> {
     let (cmd, _) = DockerBackend.create(&preview_policy(spec));
     cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
 }
 
-/// A Docker preview container's handle, by its name. (#3112) A preview's
-/// backend is the one it started in: [`Docker`] stops and removes Docker's,
-/// [`OnHost`] its own, whatever `runtime.sandbox` says later.
+/// A preview stays in the backend it started in, whatever `runtime.sandbox` says later. Why: #3112.
 fn handle(name: &str) -> SandboxHandle {
     SandboxHandle {
         backend: BackendKind::Docker,
@@ -1151,11 +748,7 @@ fn handle(name: &str) -> SandboxHandle {
     }
 }
 
-/// The container's script: a start line, a watchdog in the background
-/// that ends the script (and with it the container: `--init`'s PID 1 exits
-/// when it does) once the heartbeat is stale, then, in a subshell, the
-/// install step when it is due (its own `exit` ends only it) and the dev
-/// server.
+/// `--init`'s PID 1 exits when the script does; the install's own `exit` ends only its subshell. Why: #3456.
 fn container_script(recipe: &Recipe, install_due: bool, watch: &Watch) -> String {
     let mut script = format!("echo '{STARTED_LINE}'\n{}", watchdog(watch));
     script.push_str("(\n");
@@ -1169,16 +762,8 @@ fn container_script(recipe: &Recipe, install_due: bool, watch: &Watch) -> String
     script
 }
 
-/// The background loop that stops the container when darkmux stops
-/// beating: every `watch.every` it reads the heartbeat's mtime (GNU `stat`,
-/// else BSD's; a missing file reads as `gone`), counts the looks in a row
-/// that found it unchanged, and once that reaches `watch.missed` it says so
-/// and ends the script (`$$`, the script's own pid): TERM, then KILL after
-/// `watch.grace`, so the script ends even when `$$` does not on TERM (a
-/// shell that ran the dev server in its own place, one started with TERM
-/// ignored). Workspace code runs in
-/// the same container and can kill this loop; then the preview is left to
-/// the reaper at the next `client serve` start, as before the heartbeat.
+/// TERM, then KILL after `watch.grace`. Workspace code can kill this loop; the reaper then removes it at
+/// the next `client serve` start. Why: #3456, #3496.
 fn watchdog(watch: &Watch) -> String {
     format!(
         "( last=''; same=0; while kill -0 $$ 2>/dev/null && sleep {every}; do \
@@ -1188,25 +773,20 @@ fn watchdog(watch: &Watch) -> String {
          sleep {grace}; kill -KILL $$ 2>/dev/null; exit 0; fi; \
          done ) &\n",
         every = watch.every,
-        // (#3846) On the host, the heartbeat's own path: one word.
+        // Why: #3846.
         file = darkmux_sandbox::sh_quote(&watch.file),
         missed = watch.missed,
         grace = watch.grace,
     )
 }
 
-/// The container's environment: polling first, the recipe's `env` with
-/// its ports filled in, then the port variables, which the recipe cannot
-/// override.
+/// The port variables come last: the recipe cannot override them. Why: #3456.
 #[cfg(test)]
 fn container_env(recipe: &Recipe, port: u16, hmr_port: u16) -> Vec<(String, String)> {
     container_env_for(recipe, port, hmr_port, BackendKind::Docker, None)
 }
 
-/// (#3112) The address a preview's dev server is given to bind under
-/// `kind`: every address in a container (only its published loopback port
-/// reaches it), the loopback in a sandbox on the host, which publishes
-/// nothing and cannot hold a bind to the loopback itself (#3559).
+/// A sandbox on the host publishes nothing and cannot hold a bind to the loopback itself. Why: #3559.
 fn dev_server_host(kind: BackendKind) -> &'static str {
     if kind.on_host() {
         "127.0.0.1"
@@ -1215,10 +795,8 @@ fn dev_server_host(kind: BackendKind) -> &'static str {
     }
 }
 
-/// A recipe `env` value as the dev server gets it under `kind`: ports and
-/// (recipe 1.1 on, `has_host`) `{host}` filled in, and, on the host, an every-address value (`0.0.0.0`,
-/// `::`, `[::]`) given as the loopback, so a recipe written for Docker runs
-/// unchanged.
+/// On the host an every-address value is given as the loopback, so a recipe written for Docker runs unchanged.
+/// Why: #3112.
 fn env_value(value: &str, port: u16, hmr_port: u16, kind: BackendKind, has_host: bool) -> String {
     let host = dev_server_host(kind);
     if kind.on_host() && matches!(value, "0.0.0.0" | "::" | "[::]") {
@@ -1232,13 +810,10 @@ fn env_value(value: &str, port: u16, hmr_port: u16, kind: BackendKind, has_host:
     }
 }
 
-/// [`container_env`] under `kind`, after `path` (the toolchain's `PATH` on
-/// the host, which the recipe may override).
 fn container_env_for(recipe: &Recipe, port: u16, hmr_port: u16, kind: BackendKind, path: Option<&str>) -> Vec<(String, String)> {
     let mut recipe_env: Vec<(&String, &String)> = recipe.env.iter().collect();
     recipe_env.sort();
-    // (#3112) `{host}` means the dev server's address from recipe 1.1 on; a
-    // 1.0 recipe keeps the text it always had.
+    // `{host}` is the dev server's address from recipe 1.1 on. Why: #3112.
     let has_host = recipe.schema_version != "1.0";
     path.map(|p| ("PATH".to_string(), p.to_string()))
         .into_iter()
@@ -1255,69 +830,42 @@ fn container_env_for(recipe: &Recipe, port: u16, hmr_port: u16, kind: BackendKin
         .collect()
 }
 
-/// What runs preview containers: Docker, or a sandbox on the host
-/// ([`OnHost`]), in production. A seam so the preview lifecycle is testable
-/// without either.
+/// A seam so the preview lifecycle is testable without Docker or Seatbelt.
 pub trait PreviewContainers: Send + Sync {
-    /// (#3112) The backend its sandboxes are in. A preview keeps the one it
-    /// started with, so it is stopped there whatever is selected later.
+    /// Why: #3112.
     fn kind(&self) -> BackendKind {
         BackendKind::Docker
     }
-    /// (#3112) The host toolchain `recipe` runs with in `workdir`; a
-    /// container's is its image's ([`Toolchain::default`]). (#3561) A step
-    /// an app may show while it is resolved (a first use's Node fetch) goes
-    /// to `stage`, then `None` once it is done.
+    /// Why: #3112, #3561.
     fn toolchain(&self, recipe: &Recipe, workdir: &Path, stage: &dyn Fn(Option<PreviewStage>)) -> Result<Toolchain, String> {
         let _ = (recipe, workdir, stage);
         Ok(Toolchain::default())
     }
-    /// The image and `--user` a preview container runs with, resolved as a
-    /// dispatch resolves them. May pull the version-pinned runtime image.
     fn image_and_user(&self) -> Result<(String, Option<String>), String>;
-    /// The labels naming the darkmux process that starts a container.
     fn host_labels(&self) -> Vec<String>;
-    /// Creates the container (not started). It returns once the container
-    /// exists, so a stop from then on finds it by name.
+    /// Returns once the container exists, so a stop from then on finds it by name. Why: #3456.
     fn create(&self, spec: &ContainerSpec) -> Result<(), String>;
-    /// Starts the created container, attached: its output goes to `log`,
-    /// and the child ends when the container does.
     fn start(&self, name: &str, log: &Path) -> Result<std::process::Child, String>;
-    /// The container's `/proc/net/tcp` and `/proc/net/tcp6`, to tell why a
-    /// dev server never answered; `None` when they cannot be read.
     fn listeners(&self, name: &str) -> Option<String>;
-    /// (#3112) Why the dev server never answered on `port`: in a container,
-    /// from its socket tables; on the host, from what listens on the port.
+    /// Why: #3112.
     fn not_ready_reason(&self, name: &str, port: u16) -> String {
         not_ready_reason(port, self.listeners(name).as_deref())
     }
-    /// (#3112) The listeners on the preview's two `ports` bound beyond the
-    /// loopback, which stop a preview on the host (its sandbox holds it to
-    /// those ports but not to the loopback, #3559); `Err` when they cannot be
-    /// read. A container publishes only its loopback ports: nothing to watch.
+    /// Seatbelt holds a host preview to its ports but not to the loopback; a container has nothing to watch.
+    /// Why: #3559.
     fn exposed(&self, ports: [u16; 2]) -> Result<Vec<(u16, darkmux_platform::PortListener)>, String> {
         let _ = ports;
         Ok(Vec::new())
     }
-    /// Stops and removes the container: TERM, KILL after five seconds.
-    /// Best effort; a container already gone is the goal.
     fn remove(&self, name: &str);
-    /// Removes preview containers whose `client serve` died without
-    /// removing them.
     fn reap_orphans(&self) -> Vec<String>;
 }
 
-/// The production [`PreviewContainers`]: the `docker` CLI, the darkmux
-/// runtime image.
 pub struct Docker {
-    /// An image to use instead of resolving the runtime image (the opt-in
-    /// Docker test names one already present, so it never pulls).
     pub image: Option<String>,
 }
 
-/// How long one `docker stop`, `docker rm` or `docker exec` may take.
 const DOCKER_CALL_BOUND: Duration = Duration::from_secs(30);
-/// How long `docker create` may take (the image is already resolved).
 const DOCKER_CREATE_BOUND: Duration = Duration::from_secs(120);
 
 impl PreviewContainers for Docker {
@@ -1375,8 +923,7 @@ impl PreviewContainers for Docker {
         cmd.stdin(std::process::Stdio::null())
             .stdout(out)
             .stderr(err);
-        // Its own process group: a Ctrl-C at `client serve` reaches darkmux,
-        // which removes every preview container itself.
+        // Its own process group: a Ctrl-C reaches darkmux, which removes every preview container itself. Why: #3473.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1403,11 +950,7 @@ impl PreviewContainers for Docker {
     }
 }
 
-/// Removes the previews a `client serve` that died left behind, in every
-/// backend this host runs (one made before `runtime.sandbox` changed is
-/// still found where it was made). Lists Docker whenever `docker` is on
-/// PATH, so a Mac with Docker installed but quit sees one failed `docker
-/// ps` here, at `client serve`'s start.
+/// One made before `runtime.sandbox` changed is still found where it was made. Why: #3112.
 fn reap_preview_orphans() -> Vec<String> {
     use darkmux_crew::orphan_reaper::{host_liveness, reap_tick_named, LocalHost, ReapTick};
     match reap_tick_named(PREVIEW_CONTAINER_PREFIX, LocalHost::this_host().as_ref(), host_liveness) {
@@ -1434,33 +977,24 @@ impl Previews {
         }
     }
 
-    /// `client serve` has begun to stop: every later [`Previews::start`] is
-    /// refused, so nothing starts after [`Previews::stop_all`] looked.
+    /// Why: #3496.
     pub fn begin_shutdown(&self) {
-        // Under the entries lock, so a start holding it either finished
-        // registering its entry (which `stop_all` then finds) or sees this.
+        // Under the entries lock: a start either registered its entry, which `stop_all` finds, or sees this.
+        // Why: #3496.
         let _entries = self.entries.lock().unwrap();
         self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Whether [`Previews::begin_shutdown`] ran.
     pub fn stopping(&self) -> bool {
         self.stopping.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// The refusal of a start (or a clean start) once the stop began.
     fn refused_while_stopping() -> RecipeRefusal {
         RecipeRefusal::Unreadable("darkmux client serve is stopping; start the preview again once it is back".to_string())
     }
 
-    /// (#3585) Deletes the trees clean starts moved aside, each named by
-    /// `base`-relative `rels` (`<CLEANING_DIR>/<name>`, so the walk opens
-    /// the folder from the base's descriptor and refuses a link there), on
-    /// a thread of its own, which gives up between entries once
-    /// `client serve` begins to stop; what it leaves is deleted at the next
-    /// start ([`Previews::reap_cleanings`]). None starts once the stop
-    /// began: judged under the count's lock, so [`Previews::wait_cleanings`]
-    /// either counts it or it never runs.
+    /// Gives up between entries once `client serve` stops; none starts after, judged under the count's lock.
+    /// Why: #3585.
     fn delete_in_background(&self, base: PathBuf, rels: Vec<String>) {
         let mut running = self.cleanings.running.lock().unwrap();
         if rels.is_empty() || self.stopping() {
@@ -1479,11 +1013,8 @@ impl Previews {
         });
     }
 
-    /// (#3585) Deletes, in the background, every tree a clean start moved
-    /// aside under `base` that a `client serve` which stopped (or died)
-    /// left. Only from a [`CLEANING_DIR`] darkmux made ([`made_by_darkmux`]):
-    /// a folder of that name it did not make, or a link, is left alone. Run
-    /// as `client serve` starts. Returns their names.
+    /// Only from a [`CLEANING_DIR`] darkmux made: a folder of that name it did not make, or a link, is left.
+    /// Why: #3585.
     pub fn reap_cleanings(&self, base: &Path) -> Vec<String> {
         if !made_by_darkmux(base) {
             return Vec::new();
@@ -1499,9 +1030,7 @@ impl Previews {
         names
     }
 
-    /// (#3585) Waits, until `until` at the latest, for the background
-    /// deletes to end (once the stop began each gives up at its next
-    /// entry). Returns how many still run.
+    /// Why: #3585.
     pub fn wait_cleanings(&self, until: Instant) -> usize {
         let mut running = self.cleanings.running.lock().unwrap();
         while *running > 0 {
@@ -1514,21 +1043,18 @@ impl Previews {
         *running
     }
 
-    /// The same previews giving a dev server `within` to answer.
     #[cfg(test)]
     pub(crate) fn with_ready_within(mut self, within: Duration) -> Self {
         self.ready_within = within;
         self
     }
 
-    /// The same previews looking at a starting preview every `every`.
     #[cfg(test)]
     pub(crate) fn with_look_every(mut self, every: Duration) -> Self {
         self.look_every = every;
         self
     }
 
-    /// The same previews picking ports with `ports` (a test's fixed ones).
     #[cfg(test)]
     pub(crate) fn with_ports(
         mut self,
@@ -1538,17 +1064,13 @@ impl Previews {
         self
     }
 
-    /// (#3112) The same previews running sandboxes of `kind` with
-    /// `containers`.
     pub fn with_backend(mut self, kind: BackendKind, containers: Arc<dyn PreviewContainers>) -> Self {
         self.backends.retain(|(k, _)| *k != kind);
         self.backends.push((kind, containers));
         self
     }
 
-    /// What runs a preview's sandbox in `kind`, or why nothing here does:
-    /// a backend previews have no runner for yet is refused, never run in
-    /// another.
+    /// A backend previews have no runner for is refused, never run in another. Why: #3112.
     fn containers_for(&self, kind: BackendKind) -> Result<Arc<dyn PreviewContainers>, RecipeRefusal> {
         let found = self.backends.iter().find(|(k, _)| *k == kind).map(|(_, c)| c.clone());
         found.or_else(|| (self.containers.kind() == kind).then(|| self.containers.clone())).ok_or_else(|| {
@@ -1561,14 +1083,12 @@ impl Previews {
         })
     }
 
-    /// The same previews checking listeners every `every`.
     #[cfg(test)]
     pub(crate) fn with_exposure_every(mut self, every: Duration) -> Self {
         self.exposure_every = every;
         self
     }
 
-    /// The same previews on another clock (a test's frozen one).
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
@@ -1600,11 +1120,7 @@ impl Previews {
         }
     }
 
-    /// Starts the workspace's preview (or returns the running one) from the
-    /// recipe `source` names: the user's own checkout the workspace was made
-    /// from, or a template project's first commit. Never from `workdir`,
-    /// which is what the preview's container mounts. The boolean says
-    /// whether it was already running. A test's start, in Docker.
+    /// Never from `workdir`, which is what the preview's sandbox mounts. Why: #3451.
     #[cfg(test)]
     pub fn start(
         &self,
@@ -1615,8 +1131,7 @@ impl Previews {
         self.start_in(BackendKind::Docker, name, workdir, source)
     }
 
-    /// (#3112) [`Previews::start`] in the sandbox `kind` (the selected
-    /// one): a preview already running keeps the one it started in.
+    /// Why: #3112.
     pub fn start_in(
         &self,
         kind: BackendKind,
@@ -1627,9 +1142,7 @@ impl Previews {
         self.start_holding(kind, name, workdir, source, ())
     }
 
-    /// [`Previews::start_in`], keeping `hold` (the workspace's name, held so
-    /// it cannot be removed under the preview) until the preview it starts
-    /// has ended. A preview already running keeps its own.
+    /// `hold` keeps the workspace's name, so it cannot be removed under the preview. Why: #3536.
     pub fn start_holding(
         &self,
         kind: BackendKind,
@@ -1696,15 +1209,8 @@ impl Previews {
         Ok((snap, false))
     }
 
-    /// (#3484) Clears the way for a fresh install: stops the preview (its
-    /// container removed), forgets its install record, and clears the
-    /// recipe's `install.unless_exists` path out of the workspace
-    /// ([`Previews::clear_aside`]: moved aside at once, deleted in the
-    /// background). A recipe with neither only has its record cleared. The
-    /// workspace is run-written, so the path is moved only after it resolves
-    /// inside the work copy (no symlinked folder on the way), and a symlink
-    /// there is moved as the link, never followed. Never the user's own
-    /// checkout. Refused once `client serve` began to stop.
+    /// The workspace is run-written: the path is moved only once it resolves inside, a link moved as itself.
+    /// Never the user's checkout. Why: #3484, #3496.
     pub fn clean(
         &self,
         name: &str,
@@ -1735,15 +1241,8 @@ impl Previews {
         self.clear_aside(name, workdir, rel).map_err(RecipeRefusal::Unreadable)
     }
 
-    /// (#3585) Clears `rel` out of workspace `name` (at `workdir`) without
-    /// waiting on its delete: once [`remove_inside`]'s checks pass it is
-    /// moved whole, in one rename, into the worktrees base's
-    /// [`CLEANING_DIR`] (where no run writes) and deleted in the
-    /// background. The workspace holds all of it or none of it, never a
-    /// half-deleted tree for an install to run against. Where it cannot be
-    /// moved (another filesystem, or a [`CLEANING_DIR`] darkmux did not make
-    /// or that is a link: [`make_cleaning_folder`]), it is deleted in place
-    /// while the request waits, as before.
+    /// The workspace holds all of it or none, never a half-deleted tree; where it cannot be moved it is deleted
+    /// in place. Why: #3585.
     fn clear_aside(&self, name: &str, workdir: &Path, rel: &str) -> Result<(), String> {
         check_removable(workdir, rel)?;
         let Some(base) = workdir.parent() else {
@@ -1763,23 +1262,19 @@ impl Previews {
         }
     }
 
-    /// The same previews writing serve-log lines with `say` (a test's
-    /// collector).
     #[cfg(test)]
     pub(crate) fn with_say(mut self, say: Say) -> Self {
         self.say = say;
         self
     }
 
-    /// The same previews deleting with `remover` (a test's slow one).
     #[cfg(test)]
     pub(crate) fn with_remover(mut self, remover: Remover) -> Self {
         self.cleanings = Arc::new(Cleanings::new(remover));
         self
     }
 
-    /// The preview's state. An app asking counts: it restarts the idle
-    /// count ([`Previews::stop_idle`]).
+    /// An app asking restarts the idle count. Why: #3459.
     pub fn status(&self, name: &str) -> Option<PreviewState> {
         let entries = self.entries.lock().unwrap();
         let mut e = entries.get(name)?.lock().unwrap();
@@ -1787,27 +1282,20 @@ impl Previews {
         Some(Self::snapshot(name, &e))
     }
 
-    /// (#3560) What `name`'s preview serves while it is ready: the run and
-    /// its loopback app port, which a preview link and its session are bound
-    /// to ([`crate::client_preview_proxy`]). Not an app asking: the idle
-    /// count is left alone.
+    /// Not an app asking: the idle count is left alone. Why: #3560.
     pub fn serving(&self, name: &str) -> Option<Serving> {
         let entries = self.entries.lock().unwrap();
         let e = entries.get(name)?.lock().unwrap();
         (e.status == Status::Ready).then(|| Serving { run: e.run.clone(), port: e.port })
     }
 
-    /// (#3560) A device is viewing `name`'s preview through the tailnet
-    /// entry: that counts as an app asking about it, so the idle check
-    /// ([`Previews::stop_idle`]) never stops a preview someone is looking at.
+    /// Viewing counts as asking, so the idle check never stops a preview someone is looking at. Why: #3560.
     pub fn viewed(&self, name: &str) {
         if let Some(e) = self.entries.lock().unwrap().get(name) {
             e.lock().unwrap().last_asked = (self.clock)();
         }
     }
 
-    /// A test's ready preview of `name` on `port`, served by whatever the
-    /// test listens there with: a new run, as a restart is.
     #[cfg(test)]
     pub(crate) fn ready_for_test(&self, name: &str, port: u16) -> Serving {
         let run = run_id();
@@ -1827,8 +1315,6 @@ impl Previews {
         Serving { run, port }
     }
 
-    /// Stops it: its container gets TERM, then KILL after five seconds, and
-    /// is removed.
     pub fn stop(&self, name: &str) -> bool {
         let entry = self.entries.lock().unwrap().get(name).cloned();
         let Some(entry) = entry else { return false };
@@ -1843,26 +1329,16 @@ impl Previews {
         true
     }
 
-    /// Stops every preview, live or not, and removes its container: what
-    /// `client serve` does as it shuts down. Returns the workspaces whose
-    /// container it removed.
     pub fn stop_all(&self) -> Vec<String> {
         self.stop_where(|_, _| true)
     }
 
-    /// Stops every live preview whose workspace `pick` chooses, the way
-    /// [`Previews::stop`] does. Returns the workspaces stopped.
     pub fn stop_live(&self, pick: impl Fn(&str) -> bool) -> Vec<String> {
         self.stop_where(|name, e| e.status.live() && pick(name))
     }
 
-    /// (#3459) Stops every live preview nobody has asked about (a start or
-    /// a status) for `idle_minutes`, the way [`Previews::stop`] does; `0`
-    /// never stops one. An app that quit or crashed never stops its own
-    /// preview, so without this a dev server ran until darkmux did. Each
-    /// is judged and marked stopped under its own lock, so a status that
-    /// lands meanwhile either counts or finds it stopped. Returns the
-    /// workspaces stopped.
+    /// An app that quits never stops its own preview; each is judged and marked stopped under its own lock.
+    /// Why: #3459.
     pub fn stop_idle(&self, idle_minutes: u64) -> Vec<String> {
         if idle_minutes == 0 {
             return Vec::new();
@@ -1872,8 +1348,6 @@ impl Previews {
         self.stop_where(|_, e| e.status.live() && now.saturating_sub(e.last_asked) >= idle_after)
     }
 
-    /// Marks every preview `pick` chooses stopped, under its own lock, then
-    /// removes their containers. Returns their workspaces, sorted.
     fn stop_where(&self, pick: impl Fn(&str, &Entry) -> bool) -> Vec<String> {
         let mut ended = Vec::new();
         for (name, entry) in self.entries.lock().unwrap().iter() {
@@ -1883,8 +1357,8 @@ impl Previews {
                 ended.push((name.clone(), e.container.take(), e.containers.clone()));
             }
         }
-        // All at once: each `docker stop` may wait out a server that traps
-        // TERM, and a shutdown has launchd's budget for all of them.
+        // All at once: each `docker stop` may wait out a TERM trap, and a shutdown has launchd's budget for all.
+        // Why: #3496.
         std::thread::scope(|scope| {
             for (_, container, containers) in &ended {
                 if let Some(container) = container {
@@ -1897,9 +1371,7 @@ impl Previews {
         names
     }
 
-    /// (#3456 review F2) Touches the heartbeat of every live preview. `client
-    /// serve` calls it every [`BEAT_EVERY`]; a container whose heartbeat is
-    /// heartbeat stops changing for [`HEARTBEAT_MISSED_LOOKS`] looks stops itself.
+    /// Why: #3456.
     pub fn beat(&self) {
         let files: Vec<PathBuf> = self
             .entries
@@ -1916,23 +1388,19 @@ impl Previews {
         }
     }
 
-    /// Removes preview containers a `client serve` that died left behind
-    /// (their labeled host process is gone). Returns their names.
     pub fn reap_orphans(&self) -> Vec<String> {
         self.containers.reap_orphans()
     }
 }
 
-/// Sets `file`'s mtime to now, in place (the container sees the same
-/// inode through its bind mount). Best effort.
+/// In place: the container sees the same inode through its bind mount.
 fn touch(file: &Path) {
     if let Ok(f) = std::fs::OpenOptions::new().write(true).open(file) {
         let _ = f.set_modified(std::time::SystemTime::now());
     }
 }
 
-/// (#3456 review F2) Beats every `interval` until `stop` is set: the
-/// thread `client serve` runs so its preview containers know it is alive.
+/// Why: #3456.
 pub fn spawn_heartbeat(
     previews: Arc<Previews>,
     interval: Duration,
@@ -1968,8 +1436,6 @@ fn set(entry: &Arc<Mutex<Entry>>, status: Status) -> bool {
     true
 }
 
-/// Why a preview's run ended before its dev server did: it was stopped (say
-/// nothing), or it failed (say why).
 enum Halt {
     Stopped,
     Failed(String),
@@ -1981,7 +1447,6 @@ impl From<String> for Halt {
     }
 }
 
-/// Moves the preview to `status`, or halts if it was stopped meanwhile.
 fn advance(entry: &Arc<Mutex<Entry>>, status: Status) -> Result<(), Halt> {
     if set(entry, status) {
         Ok(())
@@ -1990,24 +1455,17 @@ fn advance(entry: &Arc<Mutex<Entry>>, status: Status) -> Result<(), Halt> {
     }
 }
 
-/// Where one preview runs: its workspace, the user's own checkout its
-/// recipe and env files come from (none for a template project), its log
-/// and its ports.
 struct RunIn {
     name: String,
-    /// (#3485) This run's own id: its container and heartbeat are keyed by
-    /// it, so two runs of one workspace never share either, even on one port.
+    /// Its sandbox and heartbeat are keyed by it, so two runs of one workspace never share either. Why: #3485.
     run: String,
     workdir: PathBuf,
     checkout: Option<PathBuf>,
     log: PathBuf,
     port: u16,
     hmr_port: u16,
-    /// How long the dev server may take to answer once it starts.
     ready_within: Duration,
-    /// (#3112) How often a preview on the host has its listeners checked.
     exposure_every: Duration,
-    /// How often [`wait_ready`] looks at the preview while it starts.
     look_every: Duration,
 }
 
@@ -2019,8 +1477,7 @@ fn run(entry: Arc<Mutex<Entry>>, recipe: Recipe, at: RunIn) {
     if let Err(Halt::Failed(why)) = ended {
         set(&entry, Status::Failed(why));
     }
-    // (#3456 review) However it ended (the docker CLI can exit while its
-    // container runs on), a container nobody has removed yet is removed now.
+    // The docker CLI can exit while its container runs on. Why: #3456.
     let (left, heartbeat) = {
         let mut e = entry.lock().unwrap();
         (e.container.take(), e.heartbeat.take())
@@ -2033,8 +1490,6 @@ fn run(entry: Arc<Mutex<Entry>>, recipe: Recipe, at: RunIn) {
     }
 }
 
-/// Everything before the container, on the host: env files into the
-/// workspace.
 fn prepare(recipe: &Recipe, at: &RunIn) -> Result<(), Halt> {
     if let Some(checkout) = &at.checkout {
         copy_env_from_source(recipe, &at.workdir, checkout)?;
@@ -2042,9 +1497,7 @@ fn prepare(recipe: &Recipe, at: &RunIn) -> Result<(), Halt> {
     Ok(())
 }
 
-/// (#3484) The lockfiles whose contents are an install's inputs, in the
-/// workspace's root, beside `package.json`, which always counts (a run can
-/// add a dependency there before any lockfile changes).
+/// `package.json` always counts: a run can add a dependency before any lockfile changes. Why: #3484.
 const LOCKFILES: [&str; 6] = [
     "package-lock.json",
     "npm-shrinkwrap.json",
@@ -2053,13 +1506,9 @@ const LOCKFILES: [&str; 6] = [
     "bun.lock",
     "bun.lockb",
 ];
-/// The most of one input file the fingerprint reads.
 const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// (#3484) The fingerprint of an install: the runtime image id, the install
-/// command and its inputs (`package.json` and each lockfile present). The
-/// workspace is run-written, so an input is read without following a link:
-/// a symlink is hashed as its link text, never as what it points at.
+/// The workspace is run-written: a symlink is hashed as its link text, never followed. Why: #3484.
 pub(crate) fn install_fingerprint(workdir: &Path, command: &str, image: &str) -> String {
     let mut hash = blake3::Hasher::new();
     hash_field(&mut hash, "image", image.as_bytes());
@@ -2080,7 +1529,6 @@ fn hash_field(hash: &mut blake3::Hasher, name: &str, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-/// One input's bytes as the fingerprint sees them, tagged by kind.
 fn input_bytes(path: &Path) -> Vec<u8> {
     use std::io::Read;
     let tagged = |tag: &[u8], rest: &[u8]| [tag, rest].concat();
@@ -2111,27 +1559,17 @@ fn input_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-/// (#3112) What a start does about the install under a backend.
 #[derive(Debug, PartialEq, Eq)]
 struct InstallPlan {
     due: bool,
-    /// What to record once the install succeeds.
     fingerprint: Option<String>,
-    /// The backend whose install is there now, when it is not `kind`'s:
-    /// its `unless_exists` path is deleted before the install runs again
-    /// (Docker's `node_modules` holds Linux builds this Mac's node cannot
-    /// load, and the other way round).
+    /// Docker's `node_modules` holds Linux builds this Mac's node cannot load, and the other way round.
+    /// Why: #3112.
     switched_from: Option<BackendKind>,
 }
 
-/// (#3484) Whether the install is due, and the fingerprint to record once
-/// it succeeds, under `kind`. Without `unless_exists` it always runs. With
-/// it, the install is skipped only when that path exists AND the recorded
-/// fingerprint of the last successful install matches this one, so a
-/// changed lockfile, a changed image or a broken first install is redone.
-/// (#3112) A sandbox on the host records its
-/// fingerprint tagged with its backend (`seatbelt:<hash>`); Docker's is
-/// the bare hash it always was, so a record says which backend installed.
+/// Skipped only when `unless_exists` exists and the fingerprint matches; a host record is tagged
+/// `seatbelt:<hash>`. Why: #3484, #3112.
 fn install_plan_in(kind: BackendKind, recipe: &Recipe, at: &RunIn, image: &str) -> InstallPlan {
     let Some(install) = &recipe.install else {
         return InstallPlan { due: false, fingerprint: None, switched_from: None };
@@ -2148,8 +1586,6 @@ fn install_plan_in(kind: BackendKind, recipe: &Recipe, at: &RunIn, image: &str) 
     InstallPlan { due, fingerprint: Some(fingerprint), switched_from }
 }
 
-/// The backend that made an install record: the one its tag names, else
-/// Docker (whose records have no tag).
 fn recorded_backend(record: &str) -> BackendKind {
     let seatbelt = darkmux_sandbox::setting_value(BackendKind::Seatbelt);
     match record.split_once(':') {
@@ -2158,12 +1594,10 @@ fn recorded_backend(record: &str) -> BackendKind {
     }
 }
 
-/// The workspace's recorded install fingerprint, beside it in the base.
 fn recorded_install(at: &RunIn) -> Option<String> {
     crate::client_workspace::install_fingerprint_of(at.workdir.parent()?, &at.name)
 }
 
-/// Records a successful install's fingerprint beside the workspace.
 fn record_installed(at: &RunIn, fingerprint: &str) {
     let Some(base) = at.workdir.parent() else {
         return;
@@ -2173,7 +1607,6 @@ fn record_installed(at: &RunIn, fingerprint: &str) {
     }
 }
 
-/// Whether `a` and `b` are the same directory.
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -2181,11 +1614,8 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// (#3484) Deletes `rel` inside `workdir`: only once it resolves inside the
-/// work copy ([`check_unlinked_inside`]: no symlinked folder on the way),
-/// and a symlink at `rel` is unlinked, never followed. Absent is done. The
-/// delete itself walks from the workspace's descriptor ([`at::remove`]), so
-/// a run that swaps a folder for a link after the check is refused too.
+/// The delete walks from the workspace's descriptor, so a folder swapped for a link after the check is
+/// refused. Why: #3484, #3496.
 fn remove_inside(workdir: &Path, rel: &str) -> Result<(), String> {
     check_removable(workdir, rel)?;
     #[cfg(unix)]
@@ -2194,9 +1624,6 @@ fn remove_inside(workdir: &Path, rel: &str) -> Result<(), String> {
     remove_by_path(&workdir.join(rel))
 }
 
-/// Whether `rel` may be deleted (or moved) out of `workdir`: a plain
-/// relative path ([`plain_relative`]) that resolves inside the work copy
-/// ([`check_unlinked_inside`]).
 fn check_removable(workdir: &Path, rel: &str) -> Result<(), String> {
     if !plain_relative(rel) {
         return Err(format!("{rel:?} is not a plain relative path; refusing to delete it"));
@@ -2204,23 +1631,16 @@ fn check_removable(workdir: &Path, rel: &str) -> Result<(), String> {
     check_unlinked_inside(workdir, rel, "install.unless_exists", "delete")
 }
 
-/// (#3585) Whether `base`'s [`CLEANING_DIR`] is one darkmux made: a real
-/// folder (not a link) holding the [`CLEANING_MARKER`] file it creates
-/// exclusively as it makes the folder. A folder of that name anything else
-/// made (a mission's repo folder) is never moved into or reaped.
+/// A folder of that name anything else made (a mission's repo folder) is never moved into or reaped.
+/// Why: #3585.
 fn made_by_darkmux(base: &Path) -> bool {
     let folder = base.join(CLEANING_DIR);
     std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir())
         && std::fs::symlink_metadata(folder.join(CLEANING_MARKER)).is_ok_and(|m| m.is_file())
 }
 
-/// (#3585) Finds the [`CLEANING_DIR`] darkmux made in `base`, or makes it
-/// with its marker. An EMPTY folder of that name without the marker (a stop
-/// between making the folder and marking it) is removed and made again;
-/// `remove_dir` never follows a link and never removes a folder holding
-/// anything, so a link, a file or a non-empty folder of that name (a
-/// mission's repo folder) is refused and left as it is. One at a time in
-/// this process, so two clean starts never remake each other's folder.
+/// An empty unmarked one is made again; `remove_dir` refuses a link, a file or a non-empty folder. One at a
+/// time in this process. Why: #3585.
 fn make_cleaning_folder(base: &Path) -> std::io::Result<()> {
     static MAKING: Mutex<()> = Mutex::new(());
     let _one_at_a_time = MAKING.lock().unwrap_or_else(|e| e.into_inner());
@@ -2239,16 +1659,13 @@ fn make_cleaning_folder(base: &Path) -> std::io::Result<()> {
     })
 }
 
-/// Marks the folder darkmux just made with `mark`; when that fails the
-/// (still empty) folder is removed again, so no unmarked one is left.
+/// So no unmarked folder is left. Why: #3585.
 fn mark_or_unmake(folder: &Path, mark: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     mark(folder).inspect_err(|_| {
         let _ = std::fs::remove_dir(folder);
     })
 }
 
-/// The serve-log line for a clean start that deletes in place (waiting in
-/// the request) because its tree could not be moved aside.
 fn in_place_line(workspace: &str, rel: &str, why: &std::io::Error) -> String {
     format!(
         "darkmux client serve: preview {workspace}: deleting {rel} in place, inside the clean start's request, \
@@ -2256,15 +1673,12 @@ fn in_place_line(workspace: &str, rel: &str, why: &std::io::Error) -> String {
     )
 }
 
-/// Moves `rel` in `workdir` to `to_name` in `base`'s [`CLEANING_DIR`] in
-/// one rename, a link moved as itself and a linked folder refused
-/// ([`at::move_out`]); `false` when it is absent.
+/// A link is moved as itself and a linked folder refused. Why: #3585.
 #[cfg(unix)]
 fn move_out(workdir: &Path, rel: &str, base: &Path, to_name: &str) -> std::io::Result<bool> {
     at::move_out(workdir, rel, base, CLEANING_DIR, to_name)
 }
 
-/// [`move_out`] where no descriptor walk exists.
 #[cfg(not(unix))]
 fn move_out(workdir: &Path, rel: &str, base: &Path, to_name: &str) -> std::io::Result<bool> {
     let from = workdir.join(rel);
@@ -2274,7 +1688,6 @@ fn move_out(workdir: &Path, rel: &str, base: &Path, to_name: &str) -> std::io::R
     std::fs::rename(&from, base.join(CLEANING_DIR).join(to_name)).map(|()| true)
 }
 
-/// [`remove_inside`]'s delete where no descriptor walk exists.
 #[cfg(not(unix))]
 fn remove_by_path(path: &Path) -> Result<(), String> {
     let removed = match std::fs::symlink_metadata(path) {
@@ -2287,12 +1700,8 @@ fn remove_by_path(path: &Path) -> Result<(), String> {
     removed.map_err(|e| format!("deleting {}: {e}", path.display()))
 }
 
-/// Untracked files the dev server needs, from the user's own checkout (the
-/// one the recipe came from); never overwritten. The checkout is the user's,
-/// but a run that once had it mounted could have left a link there (a
-/// `.env` pointing at a key), so a source reached through any symlink is
-/// refused, and the copy reads and writes by descriptor walks that cross no
-/// link ([`copy_unlinked`]).
+/// A run that once had the checkout mounted could have left a link (a `.env` pointing at a key).
+/// Why: #3496.
 fn copy_env_from_source(recipe: &Recipe, workdir: &Path, checkout: &Path) -> Result<(), String> {
     for f in &recipe.env_from_source {
         let (from, to) = (checkout.join(f), workdir.join(f));
@@ -2314,10 +1723,8 @@ fn copy_env_from_source(recipe: &Recipe, workdir: &Path, checkout: &Path) -> Res
     Ok(())
 }
 
-/// Copies the regular file `rel` in `checkout` to a new file `rel` in
-/// `workdir`, with its permission bits: each end reached from its folder's
-/// descriptor, crossing no symlink, so a folder swapped for a link after the
-/// checks is refused; the new file is created exclusively.
+/// Each end reached from its folder's descriptor, crossing no symlink; the new file is created exclusively.
+/// Why: #3496.
 #[cfg(unix)]
 fn copy_unlinked(checkout: &Path, workdir: &Path, rel: &str) -> std::io::Result<()> {
     let (mut from, mode) = at::open_regular(checkout, rel)?;
@@ -2325,7 +1732,6 @@ fn copy_unlinked(checkout: &Path, workdir: &Path, rel: &str) -> std::io::Result<
     std::io::copy(&mut from, &mut to).map(|_| ())
 }
 
-/// [`copy_unlinked`] where no descriptor walk exists.
 #[cfg(not(unix))]
 fn copy_unlinked(checkout: &Path, workdir: &Path, rel: &str) -> std::io::Result<()> {
     let mut write = std::fs::OpenOptions::new();
@@ -2333,8 +1739,6 @@ fn copy_unlinked(checkout: &Path, workdir: &Path, rel: &str) -> std::io::Result<
     std::io::copy(&mut std::fs::File::open(checkout.join(rel))?, &mut write.open(workdir.join(rel))?).map(|_| ())
 }
 
-/// The first component of `rel` under `root` that is a symlink: every
-/// folder on the way, and the last name too when `with_last`.
 fn first_link(root: &Path, rel: &str, with_last: bool) -> Option<PathBuf> {
     let parts: Vec<_> = Path::new(rel).components().collect();
     let upto = if with_last { parts.len() } else { parts.len().saturating_sub(1) };
@@ -2348,10 +1752,8 @@ fn first_link(root: &Path, rel: &str, with_last: bool) -> Option<PathBuf> {
     None
 }
 
-/// Writing (`verb`: copying or deleting) `rel` inside `workdir`, named by the
-/// recipe's `key`, stays inside it: no folder on the way (one a run may have
-/// replaced with a link) is a symlink, and the parent, resolved, is still
-/// inside the work copy.
+/// No folder on the way may be a symlink (a run may have swapped one), and the parent stays inside.
+/// Why: #3451.
 fn check_unlinked_inside(workdir: &Path, rel: &str, key: &str, verb: &str) -> Result<(), String> {
     if let Some(at) = first_link(workdir, rel, false) {
         return Err(format!(
@@ -2377,7 +1779,6 @@ fn check_unlinked_inside(workdir: &Path, rel: &str, key: &str, verb: &str) -> Re
     }
 }
 
-/// The preview's container spec, in Docker.
 #[cfg(test)]
 fn spec_for(
     recipe: &Recipe,
@@ -2389,10 +1790,7 @@ fn spec_for(
     spec_in(BackendKind::Docker, recipe, at, install_due, resolved, host_labels, &Toolchain::default())
 }
 
-/// (#3112) The preview's sandbox spec under `kind`: the watchdog reads the
-/// heartbeat where the backend places its folder; on the host, its
-/// toolchain (and its log) are read-only, its `PATH` is the toolchain's,
-/// it has no user to switch to, and its dev server is given the loopback.
+/// Why: #3112.
 fn spec_in(
     kind: BackendKind,
     recipe: &Recipe,
@@ -2418,8 +1816,7 @@ fn spec_in(
         user: user.filter(|_| !on_host),
         labels,
         env: {
-            // (#3561) A managed runtime's additions (Node's listen preload),
-            // appended to the recipe's own.
+            // Why: #3561.
             let mut env = container_env_for(recipe, at.port, at.hmr_port, kind, toolchain.path.as_deref());
             toolchain.append_env(&mut env);
             env
@@ -2429,9 +1826,8 @@ fn spec_in(
     }
 }
 
-/// The preview's container name. The app port makes it unique: a restarted
-/// preview never collides with its predecessor while that one is still
-/// being removed.
+/// The app port makes it unique, so a restart never collides with a predecessor still being removed.
+/// Why: #3473.
 fn container_name(at: &RunIn) -> String {
     format!(
         "{PREVIEW_CONTAINER_PREFIX}{}-{}-{}",
@@ -2439,8 +1835,7 @@ fn container_name(at: &RunIn) -> String {
     )
 }
 
-/// (#3485) A preview run's id: unique in this process (a counter) and
-/// across restarts of it (the clock).
+/// Why: #3485.
 fn run_id() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2451,14 +1846,11 @@ fn run_id() -> String {
     format!("{nanos:x}{n:x}")
 }
 
-/// The preview's heartbeat folder: beside its log, outside the workspace.
 fn heartbeat_dir(at: &RunIn, name: &str) -> PathBuf {
     let previews = at.log.parent().map(Path::to_path_buf).unwrap_or_default();
     previews.join("heartbeats").join(name)
 }
 
-/// A fresh heartbeat folder and file for the container, recorded on the
-/// entry so [`Previews::beat`] touches it.
 fn fresh_heartbeat(entry: &Arc<Mutex<Entry>>, dir: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -2468,10 +1860,8 @@ fn fresh_heartbeat(entry: &Arc<Mutex<Entry>>, dir: &Path) -> Result<(), String> 
     Ok(())
 }
 
-/// Starts the container, waits for the dev server to answer, then waits
-/// for it to end. It only ever returns a halt: a dev server is never
-/// expected to exit, so an exit after ready is a failure unless it was
-/// stopped.
+/// A dev server is never expected to exit, so an exit after ready is a failure unless it was stopped.
+/// Why: #3451.
 fn serve(
     entry: &Arc<Mutex<Entry>>,
     recipe: &Recipe,
@@ -2497,9 +1887,6 @@ fn serve(
     Err(Halt::Failed(exit_reason_in(kind, recipe, &at.log, status)))
 }
 
-/// The preview's sandbox spec, its image (or toolchain) resolved and its
-/// install planned (an install made in another backend cleared first),
-/// and the fingerprint to record once the install succeeds.
 fn planned_spec(
     entry: &Arc<Mutex<Entry>>,
     recipe: &Recipe,
@@ -2527,10 +1914,7 @@ fn planned_spec(
     Ok((spec_in(kind, recipe, at, plan.due, resolved, containers.host_labels(), &toolchain), installed))
 }
 
-/// (#3112) The install there now was made in `made`, not `kind`: deletes
-/// the recipe's `unless_exists` path in darkmux's workspace copy (never the
-/// user's checkout), saying so in the preview's log and the serve log, so
-/// the install runs again for `kind`.
+/// Never the user's checkout. Why: #3112.
 fn reinstall_for(kind: BackendKind, made: BackendKind, recipe: &Recipe, at: &RunIn) -> Result<(), Halt> {
     let Some(rel) = recipe.install.as_ref().and_then(|i| i.unless_exists.as_deref()) else {
         return Ok(());
@@ -2556,11 +1940,7 @@ fn reinstall_for(kind: BackendKind, made: BackendKind, recipe: &Recipe, at: &Run
     Ok(())
 }
 
-/// (#3112) Watches a ready preview on the host until its sandbox ends:
-/// every `at.exposure_every`, the listeners of its process group (the
-/// started sandbox's, which `child` leads). One beyond the loopback, or
-/// listeners that cannot be read, stop it (its sandbox removed) saying
-/// why. Returns how the sandbox ended otherwise.
+/// Why: #3112, #3559.
 fn watch_until_ended(
     entry: &Arc<Mutex<Entry>>,
     child: &mut std::process::Child,
@@ -2582,8 +1962,6 @@ fn watch_until_ended(
     }
 }
 
-/// (#3112) When a starting preview on the host has its listeners read: as
-/// it first answers (before it is reported ready) and every `every` until.
 struct ExposureWatch {
     on_host: bool,
     checked: Instant,
@@ -2591,7 +1969,6 @@ struct ExposureWatch {
 }
 
 impl ExposureWatch {
-    /// Reads them when due ([`stop_if_exposed`]).
     fn read_if_due(
         &mut self,
         answered: bool,
@@ -2607,9 +1984,6 @@ impl ExposureWatch {
     }
 }
 
-/// (#3112) Reads the listeners of the sandbox `child` leads; one beyond the
-/// loopback (or none readable) removes the sandbox, waits for `child`, and
-/// halts saying why.
 fn stop_if_exposed(child: &mut std::process::Child, (name, containers): (&str, &dyn PreviewContainers), at: &RunIn) -> Result<(), Halt> {
     let checked = check_exposure(containers, at);
     if checked.is_err() {
@@ -2619,9 +1993,7 @@ fn stop_if_exposed(child: &mut std::process::Child, (name, containers): (&str, &
     checked
 }
 
-/// (#3112) Whether a preview's process group `group` listens beyond the
-/// loopback: a failure naming each listener when it does, or when its
-/// listeners cannot be read.
+/// Unreadable listeners stop it too: never "nothing listens". Why: #3559.
 fn check_exposure(containers: &dyn PreviewContainers, at: &RunIn) -> Result<(), Halt> {
     match containers.exposed([at.port, at.hmr_port]) {
         Ok(found) if found.is_empty() => Ok(()),
@@ -2630,8 +2002,6 @@ fn check_exposure(containers: &dyn PreviewContainers, at: &RunIn) -> Result<(), 
     }
 }
 
-/// Why the container ended, from what it printed: Docker never started it,
-/// the install step failed, or the dev server exited.
 #[cfg(test)]
 fn exit_reason(
     recipe: &Recipe,
@@ -2641,8 +2011,6 @@ fn exit_reason(
     exit_reason_in(BackendKind::Docker, recipe, log, status)
 }
 
-/// (#3112) [`exit_reason`] for a preview in `kind`, which names its sandbox
-/// as a container or a sandbox and knows its start line.
 fn exit_reason_in(
     kind: BackendKind,
     recipe: &Recipe,
@@ -2679,9 +2047,7 @@ fn exit_reason_in(
     }
 }
 
-/// Records the created container so a stop can reach it; if the preview
-/// was stopped while it was being created, removes it instead (#3456
-/// review F1: the container now exists, so the removal finds it).
+/// A stop during creation removes it once it exists. Why: #3456.
 fn adopt(
     entry: &Arc<Mutex<Entry>>,
     name: &str,
@@ -2697,7 +2063,6 @@ fn adopt(
     Ok(())
 }
 
-/// The path the readiness probe asks for: the recipe's `ready.http`, else `/`.
 fn ready_path(recipe: &Recipe) -> String {
     recipe
         .ready
@@ -2706,13 +2071,9 @@ fn ready_path(recipe: &Recipe) -> String {
         .unwrap_or_else(|| "/".to_string())
 }
 
-/// How long a started dev server may take to answer.
 pub(crate) const READY_WITHIN: Duration = Duration::from_secs(180);
 
-/// Polls until the dev server answers on its published port; halts if the
-/// container exits, the preview is stopped, or the server stays silent for
-/// [`READY_WITHIN`] after the install step. The install step itself is not
-/// bounded (a first `npm ci` can be slow).
+/// The install step itself is not bounded: a first `npm ci` can be slow.
 fn wait_ready(
     entry: &Arc<Mutex<Entry>>,
     child: &mut std::process::Child,
@@ -2729,8 +2090,7 @@ fn wait_ready(
             serving_since = Some(Instant::now());
             now_serving(entry, at, installed)?;
         }
-        // (#3112) On the host, its listeners are read before it is handed
-        // over as ready, and every `exposure_every` until then.
+        // Why: #3112, #3559.
         let answered = serving_since.is_some() && http_ok(at.port, &path);
         watch.read_if_due(answered, child, (name, containers), at)?;
         if answered {
@@ -2744,8 +2104,6 @@ fn wait_ready(
     }
 }
 
-/// Why [`wait_ready`] stops waiting before the server answers: the
-/// container exited, or the preview was stopped.
 fn ended_or_stopped(
     entry: &Arc<Mutex<Entry>>,
     child: &mut std::process::Child,
@@ -2763,8 +2121,7 @@ fn ended_or_stopped(
     Ok(())
 }
 
-/// The dev server line appeared: the install, when one ran, succeeded
-/// (#3484: record it), and the preview is starting.
+/// Why: #3484.
 fn now_serving(entry: &Arc<Mutex<Entry>>, at: &RunIn, installed: Option<&str>) -> Result<(), Halt> {
     if let Some(fingerprint) = installed {
         record_installed(at, fingerprint);
@@ -2772,9 +2129,7 @@ fn now_serving(entry: &Arc<Mutex<Entry>>, at: &RunIn, installed: Option<&str>) -
     advance(entry, Status::Starting)
 }
 
-/// Why a dev server never answered on its published port. (#3456 review F5)
-/// When the container's `/proc/net/tcp*` shows it listening on the port on
-/// loopback only, that is why: say so, and what to change.
+/// Why: #3456.
 fn not_ready_reason(port: u16, listeners: Option<&str>) -> String {
     if listeners.is_some_and(|l| listens_on_loopback_only(l, port)) {
         return format!(
@@ -2788,9 +2143,6 @@ fn not_ready_reason(port: u16, listeners: Option<&str>) -> String {
     )
 }
 
-/// Whether `/proc/net/tcp` / `tcp6` text shows a listener on `port` bound
-/// to a loopback address (127.x, `::1`, or `::ffff:127.x`) and none on every
-/// address (`0.0.0.0` or `::`), which the published port could reach.
 fn listens_on_loopback_only(proc_net: &str, port: u16) -> bool {
     let want = format!("{port:04X}");
     let mut loopback = false;
@@ -2813,8 +2165,6 @@ fn listens_on_loopback_only(proc_net: &str, port: u16) -> bool {
     loopback
 }
 
-/// A `/proc/net/tcp*` address (hex, in the kernel's byte order) that is
-/// loopback: IPv4 127.x, IPv6 `::1`, or IPv4-mapped `::ffff:127.x`.
 fn is_loopback_hex(addr: &str) -> bool {
     match addr.len() {
         8 => addr.ends_with("7F"),
@@ -2826,56 +2176,28 @@ fn is_loopback_hex(addr: &str) -> bool {
     }
 }
 
-/// Whether `log` holds the line `line`.
 fn log_has(log: &Path, line: &str) -> bool {
     std::fs::read_to_string(log).is_ok_and(|t| t.lines().any(|l| l == line))
 }
 
-/// TEST ONLY: a [`PreviewContainers`] that plays a container's part
-/// without Docker, so the preview lifecycle (ports, readiness, the install
-/// step, stop, the HTTP routes) is testable on any machine. `create`
-/// records the spec; `start` runs its script with `sh` in the workspace,
-/// with exactly the spec's environment plus `PATH` (an image has its own)
-/// and the heartbeat folder at its host path (as the mount would show it),
-/// in its own process group under a watchdog that ends it with the test
-/// process. Production never runs a preview on the host: [`Docker`] is the
-/// only production implementation, and the shape a real container gets is
-/// asserted on [`docker_create_args`] directly.
+/// TEST ONLY: plays a sandbox's part without Docker, running the spec's script with `sh` in its own process group.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct HostEmulator {
-    /// Every spec it was asked to create.
     pub specs: Mutex<Vec<ContainerSpec>>,
-    /// Every container it was asked to remove.
     pub removed: Mutex<Vec<String>>,
-    /// Set: resolving the image fails with this.
     pub image_error: Mutex<Option<String>>,
-    /// Set: the image id resolving answers (default `emulated-runtime-image`).
     pub image_id: Mutex<Option<String>>,
-    /// How long `create` takes (a stop can land meanwhile).
     pub create_delay: Mutex<Duration>,
-    /// How long `start` waits before starting (a stop can land between
-    /// create and start).
     pub start_delay: Mutex<Duration>,
-    /// Set: `start`'s child (the docker CLI) exits at once while the
-    /// container runs on.
     pub cli_exits_early: Mutex<bool>,
-    /// What `listeners` answers.
     pub proc_net: Mutex<Option<String>>,
-    /// How long `remove` takes (a `docker stop` waiting out a TERM-trapping
-    /// server).
     pub remove_delay: Mutex<Duration>,
-    /// (#3112) Set: it plays a sandbox on the host (Seatbelt): its kind, and
-    /// its listener watch and not-ready reason read this host's real
-    /// sockets for the emulated process group.
+    /// Why: #3112.
     pub on_host: Mutex<bool>,
-    /// (#3561) Set: resolving the toolchain plays a first use's Node fetch,
-    /// reporting its stage for this long, then failing with the reason
-    /// when one is given.
+    /// Why: #3561.
     pub fetch: Mutex<Option<(Duration, Option<String>)>>,
-    /// (#3561 re-review) Set: the played fetch never clears its own stage,
-    /// as a toolchain whose last step is not a stage-ending one would not,
-    /// so only the preview's own reset can.
+    /// Why: #3561.
     pub fetch_leaves_stage: Mutex<bool>,
     created: Mutex<HashMap<String, ContainerSpec>>,
     groups: Mutex<HashMap<String, i32>>,
@@ -3024,7 +2346,6 @@ impl PreviewContainers for HostEmulator {
 
 #[cfg(test)]
 impl HostEmulator {
-    /// Whether the emulated container `name` still has a live process.
     pub fn running(&self, name: &str) -> bool {
         self.groups
             .lock()
@@ -3033,7 +2354,6 @@ impl HostEmulator {
             .is_some_and(|g| unsafe { libc::kill(-g, 0) == 0 })
     }
 
-    /// Whether the container `name` exists (created, not yet removed).
     pub fn exists(&self, name: &str) -> bool {
         self.created.lock().unwrap().contains_key(name)
     }
@@ -3043,10 +2363,7 @@ impl HostEmulator {
 mod tests {
     use super::*;
 
-    /// (#3112 review) [`Docker`]'s handle is Docker's whatever
-    /// `runtime.sandbox` says: a Docker preview made before the setting
-    /// moved to Seatbelt is still stopped and removed in Docker. (A preview
-    /// keeps the runner it started with: `on_host_tests::a_preview_is_stopped_in_the_backend_it_started_in`.)
+    /// Why: #3112.
     #[test]
     #[serial_test::serial]
     fn a_docker_preview_handle_is_dockers_whatever_the_setting() {
@@ -3077,7 +2394,6 @@ mod tests {
         assert_eq!(substitute("127.0.0.1", 1, 2), "127.0.0.1");
     }
 
-    /// Waits for the preview to fail and returns its state.
     fn until_failed(previews: &Previews, name: &str) -> serde_json::Value {
         let mut v = serde_json::Value::Null;
         for _ in 0..200 {
@@ -3090,7 +2406,6 @@ mod tests {
         v
     }
 
-    /// Previews on a [`HostEmulator`]; returns both.
     fn emulated(dir: &Path) -> (Previews, Arc<HostEmulator>) {
         let emu = Arc::new(HostEmulator::default());
         (Previews::new(dir.join("p"), emu.clone()), emu)
@@ -3100,7 +2415,6 @@ mod tests {
         parse_recipe(&v.to_string()).unwrap()
     }
 
-    /// A spec as a start builds it, for a workspace at `/tmp/ws/site`.
     fn a_spec(recipe: &Recipe, user: Option<String>) -> ContainerSpec {
         let at = RunIn {
             name: "site".into(),
@@ -3118,8 +2432,6 @@ mod tests {
         spec_for(recipe, &at, true, ("sha256:runtime".into(), user), labels)
     }
 
-    /// A dev server that starts but never answers on its port fails once
-    /// its time is up, saying how it must listen.
     #[test]
     fn a_dev_server_that_never_answers_fails_naming_how_to_listen() {
         let dir = tempfile::tempdir().unwrap();
@@ -3134,12 +2446,7 @@ mod tests {
         drop(emu);
     }
 
-    /// Runs `f` with a fake `docker` first on `PATH`: it appends each call's
-    /// arguments to `calls` and answers as a daemon would: `create` fails
-    /// for a container named `*fail*`, `exec` prints listeners (none for
-    /// `*quiet*`), `start -a` prints a line, `version` reports the daemon
-    /// down. Callers run in their own process (`run_in_own_process!`): every
-    /// child of the process reads `PATH`.
+    /// A fake `docker` first on `PATH`, logging each call. Callers run in their own process: every child reads `PATH`.
     #[cfg(unix)]
     fn with_fake_docker<T>(f: impl FnOnce(&Path) -> T) -> T {
         use std::os::unix::fs::PermissionsExt;
@@ -3167,10 +2474,6 @@ mod tests {
         out
     }
 
-    /// The `docker` CLI behind previews: `create` passes the spec's
-    /// arguments and names docker's error; `listeners` reads the
-    /// container's socket tables (none when it prints nothing); `start`
-    /// attaches, its output going to the log.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -3203,9 +2506,6 @@ mod tests {
         });
     }
 
-    /// A pinned image is used as is; with none, the runtime image is
-    /// resolved as a dispatch resolves it, and a Docker that will not answer
-    /// says so. The user is the dispatch container's.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -3220,7 +2520,6 @@ mod tests {
         });
     }
 
-    /// The values `docker run` is given for `flag` (`-v`, `-p`, `-e`, ...).
     fn values_of(args: &[String], flag: &str) -> Vec<String> {
         args.windows(2)
             .filter(|w| w[0] == flag)
@@ -3228,10 +2527,7 @@ mod tests {
             .collect()
     }
 
-    /// (#3456) A preview container sees the workspace and nothing else of
-    /// the host, publishes only its two ports and only on 127.0.0.1, runs
-    /// with the dispatch container's hardening, and carries the labels the
-    /// orphan reaper reads.
+    /// Why: #3456.
     #[test]
     fn a_preview_container_mounts_only_the_workspace_and_publishes_only_its_ports_on_loopback() {
         let recipe =
@@ -3302,11 +2598,7 @@ mod tests {
         assert_eq!(args.len(), image_at + 3, "the script is the last argument");
     }
 
-    /// (#3112) The whole `docker create` line, as a set of options (their
-    /// order is Docker's business) plus the environment in order (a later
-    /// key wins) and the image and script last. Pinned before previews
-    /// moved onto the sandbox seam, so the move adds, drops or changes no
-    /// option.
+    /// Why: #3112.
     #[test]
     fn a_preview_container_is_created_with_exactly_these_options() {
         let recipe = a_recipe(serde_json::json!({"schema_version": "1.0", "command": "npm run dev"}));
@@ -3350,11 +2642,7 @@ mod tests {
         assert_eq!(env, want_env, "HOME first, then the spec's environment in order");
     }
 
-    /// (#3456) No host environment reaches the container: its environment
-    /// is polling for file watchers, the recipe's `env` with its ports
-    /// filled in, and the port variables, each as `KEY=value` (a bare `-e
-    /// KEY` would copy the host's value). A key exported where `client
-    /// serve` runs appears nowhere in the arguments.
+    /// A bare `-e KEY` would copy the host's value. Why: #3456.
     #[test]
     #[serial_test::serial]
     fn a_preview_container_gets_no_host_environment() {
@@ -3395,9 +2683,7 @@ mod tests {
         );
     }
 
-    /// (#3456) The container runs the install step only when it is due, in
-    /// a subshell so its own `exit` ends only it, and an install failure
-    /// stops before the dev server, saying its exit code.
+    /// Why: #3456.
     #[test]
     fn the_container_script_installs_only_when_due() {
         let recipe = a_recipe(serde_json::json!({
@@ -3408,9 +2694,7 @@ mod tests {
         let watch = a_watch(beat.path(), 600);
         let not_due = container_script(&recipe, false, &watch);
         assert!(!not_due.contains("installing"), "{not_due}");
-        // Waited on, not `output()`: the watchdog in the background keeps
-        // the pipe open until it sees the script gone (in a container, the
-        // script's exit ends the container).
+        // Waited on, not `output()`: the background watchdog keeps the pipe open until the script is gone.
         let log = tempfile::NamedTempFile::new().unwrap();
         let status = std::process::Command::new("sh")
             .arg("-c")
@@ -3427,7 +2711,6 @@ mod tests {
         );
     }
 
-    /// A watchdog on a host file, looking every 0.1 s.
     fn a_watch(file: &Path, missed: u32) -> Watch {
         Watch {
             file: file.display().to_string(),
@@ -3437,27 +2720,19 @@ mod tests {
         }
     }
 
-    /// Sets `file`'s mtime `secs` seconds into the past.
     fn age(file: &Path, secs: u64) {
         let f = std::fs::OpenOptions::new().write(true).open(file).unwrap();
         f.set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
             .unwrap();
     }
 
-    /// Sets `file`'s mtime to `secs` seconds after a fixed point a day ago.
     fn beat_at(file: &Path, secs: u64) {
         let day_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
         let f = std::fs::OpenOptions::new().write(true).open(file).unwrap();
         f.set_modified(day_ago + Duration::from_secs(secs)).unwrap();
     }
 
-    /// (#3456 review F2, the old `a_preview_ends_when_darkmux_does`) A
-    /// preview container stops itself once darkmux stops beating: its script
-    /// runs while the heartbeat keeps changing, and ends, saying why, once it
-    /// has not changed for `missed` looks. (#3456 review B) It never compares
-    /// the heartbeat with the clock: these beats are a day behind it, as
-    /// they would look after the VM's clock jumped on wake, and still count.
-    /// Driven directly, looking every 0.1 s.
+    /// Why: #3456. The beats are a day behind the clock, as after the VM's clock jumps on wake.
     #[cfg(unix)]
     #[test]
     fn a_preview_ends_when_darkmux_does() {
@@ -3474,9 +2749,7 @@ mod tests {
             .spawn()
             .unwrap();
         let group = sh.id() as i32;
-        // A beat every 0.3 s, the looks every 0.1 s: two or so unchanged looks
-        // between beats, under the 5 allowed only because a change resets
-        // the count.
+        // A beat every 0.3 s, looks every 0.1 s: a change resets the count.
         for i in 1..=12 {
             beat_at(beat.path(), i);
             std::thread::sleep(Duration::from_millis(300));
@@ -3505,10 +2778,7 @@ mod tests {
         assert!(said.contains(STALE_LINE), "{said}");
     }
 
-    /// (#3846) A heartbeat whose host path holds a space, an apostrophe and
-    /// `$(...)` (a sandbox on the host reads it where it is) is read as one
-    /// path: a changing beat keeps the script running, and nothing in the
-    /// path runs. Driven directly, looking every 0.1 s.
+    /// Why: #3846.
     #[cfg(unix)]
     #[test]
     fn a_heartbeat_path_with_shell_syntax_is_read_as_one_path() {
@@ -3546,9 +2816,7 @@ mod tests {
         }
     }
 
-    /// A stale container's script ends even when it ignores TERM: the
-    /// watchdog follows the TERM with KILL. Driven directly: `sh` started
-    /// with TERM ignored, which a shell cannot undo.
+    /// `sh` started with TERM ignored, which a shell cannot undo.
     #[cfg(unix)]
     #[test]
     fn a_stale_preview_that_ignores_term_is_killed() {
@@ -3585,8 +2853,7 @@ mod tests {
         assert!(ended.is_some(), "a script that ignores TERM is still ended");
     }
 
-    /// (#3456 review F2) `beat` touches every live preview's heartbeat, the
-    /// file the container sees through its read-only mount.
+    /// Why: #3456.
     #[test]
     fn beat_touches_each_live_previews_heartbeat() {
         let dir = tempfile::tempdir().unwrap();
@@ -3604,8 +2871,7 @@ mod tests {
         previews.stop("w");
     }
 
-    /// (#3456 review F2) `client serve`'s heartbeat thread beats on its own
-    /// and ends when told.
+    /// Why: #3456.
     #[test]
     fn the_heartbeat_thread_beats() {
         let dir = tempfile::tempdir().unwrap();
@@ -3630,8 +2896,7 @@ mod tests {
         previews.stop("w");
     }
 
-    /// (#3456 review F1) A stop that lands while the container is being
-    /// created removes it once it exists; nothing ever runs.
+    /// Why: #3456.
     #[test]
     fn a_stop_while_the_container_is_created_removes_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -3652,8 +2917,7 @@ mod tests {
         assert!(!wt.join("ran").exists(), "nothing ran");
     }
 
-    /// (#3456 review F1) A stop between create and start removes the
-    /// created container, and the start then finds none to run.
+    /// Why: #3456.
     #[test]
     fn a_stop_between_create_and_start_removes_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -3685,8 +2949,7 @@ mod tests {
         assert_eq!(previews.status("w").unwrap().status, "stopped");
     }
 
-    /// (#3456 review) When the docker CLI exits while its container runs on,
-    /// the preview fails and the container is removed by name.
+    /// Why: #3456.
     #[test]
     fn a_container_whose_cli_exits_is_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -3705,9 +2968,6 @@ mod tests {
         );
     }
 
-    /// (#3484) A workspace (in its own base folder) whose recipe installs
-    /// with `echo installed >> installs.txt` unless `node_modules` exists,
-    /// then serves with `sleep 30`; it has `node_modules` and a lockfile.
     fn an_installed_workspace(dir: &Path, install: &str) -> PathBuf {
         let wt = dir.join("base").join("w");
         std::fs::create_dir_all(wt.join(".darkmux")).unwrap();
@@ -3721,10 +2981,6 @@ mod tests {
         wt
     }
 
-    /// Starts the preview, waits until it has its container and has left
-    /// `installing` (an install that ran succeeded and is recorded: the
-    /// preview reads as starting only after that), stops it, and says
-    /// whether the install ran.
     fn start_once(previews: &Previews, emu: &HostEmulator, wt: &Path, log: &Path) -> bool {
         let _ = std::fs::remove_file(log);
         let before = emu.specs.lock().unwrap().len();
@@ -3746,9 +3002,7 @@ mod tests {
         spec.script.contains("installs.txt")
     }
 
-    /// (#3484) The install reruns when its inputs change, even though
-    /// `node_modules` exists: a changed lockfile, and a changed runtime image.
-    /// An unchanged fingerprint skips it (the `unless_exists` fast path).
+    /// Why: #3484.
     #[test]
     fn a_changed_lockfile_or_image_reinstalls_and_an_unchanged_one_skips() {
         let dir = tempfile::tempdir().unwrap();
@@ -3782,11 +3036,7 @@ mod tests {
         );
     }
 
-    /// (#3619) On a loaded machine the watch looks at a starting preview
-    /// late (here once a second), so a successful install is recorded well
-    /// after its dev server line shows. The preview reads as starting only
-    /// once it is recorded, and a start that waits for that skips the next
-    /// install however late the look comes.
+    /// Why: #3619.
     #[test]
     fn a_late_look_still_records_the_install_before_the_preview_reads_as_starting() {
         let dir = tempfile::tempdir().unwrap();
@@ -3799,8 +3049,7 @@ mod tests {
         assert!(!start_once(&previews, &emu, &wt, &log), "unchanged: skipped");
     }
 
-    /// (#3484) `clean` forgets the install record and deletes the
-    /// `unless_exists` path, and nothing else in the workspace.
+    /// Why: #3484.
     #[test]
     fn clean_forgets_the_record_and_deletes_only_the_marker_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -3831,8 +3080,6 @@ mod tests {
         assert!(wt.join("package-lock.json").exists() && wt.join(".darkmux/preview.json").exists());
     }
 
-    /// A user's checkout under `dir` holding `wt`'s recipe: where a clean
-    /// start reads it from (never the workspace itself).
     fn a_checkout_with_the_recipe_of(wt: &Path, dir: &Path) -> RecipeSource {
         let mine = dir.join("mine");
         std::fs::create_dir_all(mine.join(".darkmux")).unwrap();
@@ -3840,7 +3087,6 @@ mod tests {
         RecipeSource::Checkout(mine)
     }
 
-    /// A remover that deletes only once `release` sends (or hangs up).
     fn a_held_remover() -> (Remover, std::sync::mpsc::Sender<()>) {
         let (release, held) = std::sync::mpsc::channel::<()>();
         let held = Mutex::new(held);
@@ -3851,8 +3097,6 @@ mod tests {
         (remover, release)
     }
 
-    /// The trees moved aside in the worktrees base's [`CLEANING_DIR`] (its
-    /// marker left out).
     fn moved_aside(base: &Path) -> Vec<String> {
         std::fs::read_dir(base.join(CLEANING_DIR))
             .map(|d| d.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>())
@@ -3862,7 +3106,6 @@ mod tests {
             .collect()
     }
 
-    /// [`CLEANING_DIR`] under `base` as darkmux makes it: with its marker.
     fn a_cleaning_folder(base: &Path) -> PathBuf {
         let folder = base.join(CLEANING_DIR);
         std::fs::create_dir_all(&folder).unwrap();
@@ -3870,11 +3113,7 @@ mod tests {
         folder
     }
 
-    /// (#3585) A clean start answers without waiting on the delete: while
-    /// the remover is held, `clean` and the start still return at once, the
-    /// workspace has no `node_modules` from that moment (never a half-deleted
-    /// one for the install to run against), and the install runs. The tree
-    /// moved aside is deleted once the remover goes on.
+    /// Why: #3585.
     #[test]
     fn a_clean_start_answers_before_the_delete_and_installs_into_no_half_deleted_tree() {
         let dir = tempfile::tempdir().unwrap();
@@ -3911,8 +3150,6 @@ mod tests {
         previews.stop("w");
     }
 
-    /// A remover that deletes nothing and returns only once `client serve`
-    /// stops (`go_on` says no), counting its calls.
     fn a_remover_until_the_stop(calls: Arc<std::sync::atomic::AtomicUsize>) -> Remover {
         Arc::new(move |_root: &Path, _rel: &str, go_on: &dyn Fn() -> bool| {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3924,9 +3161,7 @@ mod tests {
         })
     }
 
-    /// (#3585) A background delete gives up as `client serve` stops, and
-    /// the stop's wait sees it end; none starts once the stop began; what
-    /// was left is deleted when `client serve` next starts.
+    /// Why: #3585.
     #[test]
     fn a_stop_ends_the_background_deletes_and_the_next_start_finishes_them() {
         let dir = tempfile::tempdir().unwrap();
@@ -3951,8 +3186,7 @@ mod tests {
         assert!(moved_aside(&base).is_empty(), "the next start deleted it");
     }
 
-    /// (#3585) The stop's wait returns as soon as the background deletes
-    /// end, not at its deadline.
+    /// Why: #3585.
     #[test]
     fn wait_cleanings_returns_as_soon_as_the_deletes_end() {
         let dir = tempfile::tempdir().unwrap();
@@ -3970,10 +3204,7 @@ mod tests {
         assert!(waited.elapsed() < Duration::from_secs(2), "waited {:?} for a 100 ms delete", waited.elapsed());
     }
 
-    /// (#3585 review) A link where the moved-aside folder belongs is never
-    /// followed: the start's reap deletes nothing it points at (even with a
-    /// marker there), and a clean start moves nothing out of the base
-    /// through it (it deletes in place instead).
+    /// Why: #3585.
     #[cfg(unix)]
     #[test]
     fn a_linked_moved_aside_folder_is_never_followed_by_the_reap_or_a_clean_start() {
@@ -3997,9 +3228,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(wt.join("node_modules")).is_err(), "deleted in place");
     }
 
-    /// (#3585 review) A folder named like the moved-aside one that darkmux
-    /// did not make (a mission's repo folder, its worktrees inside) is
-    /// never reaped and never moved into.
+    /// Why: #3585.
     #[test]
     fn a_moved_aside_folder_darkmux_did_not_make_is_never_reaped_or_moved_into() {
         let dir = tempfile::tempdir().unwrap();
@@ -4026,17 +3255,13 @@ mod tests {
         );
     }
 
-    /// A serve-log collector: the lines and the `say` that fills them.
     fn collected() -> (Arc<Mutex<Vec<String>>>, Say) {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let into = lines.clone();
         (lines, Arc::new(move |line| into.lock().unwrap().push(line)))
     }
 
-    /// (#3585 re-review) An empty moved-aside folder without its marker (a
-    /// stop between making the folder and marking it) is made again: the
-    /// next clean start moves its tree aside instead of deleting it in the
-    /// request.
+    /// Why: #3585.
     #[test]
     fn an_empty_unmarked_moved_aside_folder_is_made_again_and_used() {
         let dir = tempfile::tempdir().unwrap();
@@ -4056,8 +3281,7 @@ mod tests {
         assert_eq!(previews.wait_cleanings(Instant::now() + Duration::from_secs(5)), 0);
     }
 
-    /// (#3585 re-review) A folder darkmux made but could not mark is
-    /// removed again, so no unmarked folder is left behind.
+    /// Why: #3585.
     #[test]
     fn a_folder_that_could_not_be_marked_is_removed_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -4068,8 +3292,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(&folder).is_err(), "the unmarked folder was left");
     }
 
-    /// (#3585) A clean start once `client serve` began to stop is refused
-    /// like a start, and clears nothing.
+    /// Why: #3585.
     #[test]
     fn a_clean_start_is_refused_while_client_serve_stops() {
         let dir = tempfile::tempdir().unwrap();
@@ -4082,9 +3305,7 @@ mod tests {
         assert!(wt.join("node_modules").exists(), "nothing cleared");
     }
 
-    /// (#3585) A second clean start while the first one's delete still
-    /// runs moves its own tree aside under a name of its own: neither
-    /// waits, both trees are deleted, and the workspace ends with none.
+    /// Why: #3585.
     #[test]
     fn a_second_clean_start_during_the_first_ones_delete_moves_its_own_tree_aside() {
         let dir = tempfile::tempdir().unwrap();
@@ -4108,8 +3329,7 @@ mod tests {
         assert!(moved_aside(&base).is_empty(), "both deleted");
     }
 
-    /// (#3585) Where the tree cannot be moved aside (here the folder for
-    /// it cannot be made), the clean start deletes it in place, as before.
+    /// Why: #3585.
     #[test]
     fn a_clean_start_that_cannot_move_the_tree_aside_deletes_it_in_place() {
         let dir = tempfile::tempdir().unwrap();
@@ -4125,8 +3345,6 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "in place, not in the background");
     }
 
-    /// The spec of the emulated container whose name starts `prefix`, the
-    /// newest first.
     fn wait_container(emu: &HostEmulator, count: usize) -> ContainerSpec {
         for _ in 0..200 {
             if let Some(spec) = emu.specs.lock().unwrap().get(count - 1) {
@@ -4137,9 +3355,7 @@ mod tests {
         panic!("container {count} never created");
     }
 
-    /// (#3485) Two starts back to back (here from two threads at once) give
-    /// one live preview: the second joins the first and reports it, and only
-    /// one container is created.
+    /// Why: #3485.
     #[test]
     fn back_to_back_starts_give_one_live_preview() {
         let dir = tempfile::tempdir().unwrap();
@@ -4171,9 +3387,7 @@ mod tests {
         previews.stop("w");
     }
 
-    /// (#3485) Each preview run has its own heartbeat folder, even when two
-    /// runs of one workspace get the same port (as a stop then a start can):
-    /// run A's end removes only A's folder, and run B keeps beating.
+    /// Why: #3485.
     #[test]
     fn a_runs_end_removes_only_its_own_heartbeat() {
         let dir = tempfile::tempdir().unwrap();
@@ -4188,8 +3402,7 @@ mod tests {
         let b = wait_container(&emu, 2);
         assert_ne!(a.heartbeat, b.heartbeat, "a heartbeat folder per run");
         assert_ne!(a.name, b.name, "a container name per run");
-        // Run A's thread ends after its container does, and cleans up: wait
-        // for that removal itself; the bound only guards against a hang.
+        // Wait for the removal itself; the bound only guards against a hang.
         let gone = (0..3000).any(|_| {
             let gone = !a.heartbeat.exists();
             if !gone {
@@ -4210,7 +3423,7 @@ mod tests {
         previews.stop("w");
     }
 
-    /// (#3484) A failed install records nothing, so the next start retries.
+    /// Why: #3484.
     #[test]
     fn a_failed_install_leaves_no_record() {
         let dir = tempfile::tempdir().unwrap();
@@ -4227,10 +3440,7 @@ mod tests {
         );
     }
 
-    /// (#3484) The fingerprint covers the lockfiles that exist, else
-    /// `package.json`, the install command and the image. A lockfile that is
-    /// a symlink is hashed as its link text, never read: what it points at
-    /// outside the workspace changes nothing.
+    /// Why: #3484.
     #[cfg(unix)]
     #[test]
     fn the_fingerprint_never_reads_through_a_symlinked_lockfile() {
@@ -4263,9 +3473,7 @@ mod tests {
         assert_ne!(fp(&wt), linked, "a link is not the file it points at");
     }
 
-    /// The fingerprint reads `package.json` beside the lockfiles (a run can
-    /// add a dependency there before any lockfile changes), and Bun's
-    /// lockfiles count as lockfiles.
+    /// Why: #3484.
     #[test]
     fn the_fingerprint_reads_package_json_beside_a_lockfile_and_bun_lockfiles() {
         let dir = tempfile::tempdir().unwrap();
@@ -4285,9 +3493,7 @@ mod tests {
         }
     }
 
-    /// A clean restart whose `unless_exists` ends in `/` or `.` never
-    /// deletes through a symlink the run planted there: the recipe is
-    /// refused, and what the link points at outside the workspace is left.
+    /// Why: #3496.
     #[cfg(unix)]
     #[test]
     fn clean_never_deletes_through_a_planted_link_named_with_a_trailing_slash() {
@@ -4310,8 +3516,6 @@ mod tests {
         }
     }
 
-    /// Deleting a path inside the workspace refuses one under a folder the
-    /// run replaced with a link, and says it is a delete.
     #[cfg(unix)]
     #[test]
     fn remove_inside_refuses_a_path_under_a_symlinked_folder() {
@@ -4326,11 +3530,7 @@ mod tests {
         assert!(err.contains("delete") && !err.contains("copy"), "{err}");
     }
 
-    /// A workspace whose `web` a writer keeps swapping (atomically, by
-    /// rename) between a real folder and a link to `outside`, the way a
-    /// run's container can while darkmux works in it. Calls `act` until the
-    /// deadline or until `escaped` says something reached `outside`;
-    /// returns how many calls escaped.
+    /// A writer swaps `web` between a folder and a link to `outside`, as a run's container can; returns the escapes.
     #[cfg(unix)]
     fn race_a_swapped_folder(
         act: impl Fn(&Path),
@@ -4370,9 +3570,7 @@ mod tests {
         escapes
     }
 
-    /// A clean restart's delete never lands outside the workspace while a
-    /// writer swaps a folder on its path (two seconds of races; before the
-    /// descriptor walk, thousands escaped in that time).
+    /// Before the descriptor walk, thousands escaped in these two seconds. Why: #3496.
     #[cfg(unix)]
     #[test]
     fn stress_remove_inside_never_deletes_through_a_folder_swapped_mid_delete() {
@@ -4386,8 +3584,7 @@ mod tests {
         assert_eq!(escapes, 0, "deleted outside the workspace {escapes} times");
     }
 
-    /// `env_from_source` never creates the user's file outside the workspace
-    /// while a writer swaps a folder on its path (two seconds of races).
+    /// Why: #3496.
     #[cfg(unix)]
     #[test]
     fn stress_env_copy_never_writes_through_a_folder_swapped_mid_copy() {
@@ -4407,10 +3604,7 @@ mod tests {
         assert_eq!(escapes, 0, "wrote outside the workspace {escapes} times");
     }
 
-    /// `env_from_source` never copies through a link in the user's own
-    /// checkout (one a run could have planted while it had the checkout
-    /// mounted): a `.env` that links to a key, or a folder that links out,
-    /// is refused, and nothing lands in the workspace.
+    /// Why: #3496.
     #[cfg(unix)]
     #[test]
     fn env_from_source_never_reads_through_a_link_in_the_checkout() {
@@ -4439,7 +3633,6 @@ mod tests {
         }
     }
 
-    /// A workspace whose own recipe runs `command`.
     fn a_workspace(dir: &Path, command: &str) -> PathBuf {
         let wt = dir.join("w");
         std::fs::create_dir_all(wt.join(".darkmux")).unwrap();
@@ -4448,7 +3641,6 @@ mod tests {
         wt
     }
 
-    /// Waits for the emulator to have removed a container; returns its name.
     fn until_removed(emu: &HostEmulator) -> String {
         for _ in 0..200 {
             if let Some(name) = emu.removed.lock().unwrap().first() {
@@ -4459,10 +3651,7 @@ mod tests {
         panic!("nothing was removed");
     }
 
-    /// (#3456 review F5) A dev server that never answered names why when
-    /// the container's `/proc/net/tcp` shows it listening on loopback only
-    /// (recorded from a Vite dev server with `HOST: 127.0.0.1`, port 5173 =
-    /// 0x1435), and not when it also listens on every address.
+    /// Why: #3456. Recorded from a Vite dev server with `HOST: 127.0.0.1` (5173 = 0x1435).
     #[test]
     fn a_dev_server_listening_on_loopback_only_is_named() {
         let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 61232 1 0000000000000000 100 0 0 10 0\n   1: 0B00007F:A5F1 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 59311 1 0000000000000000 100 0 0 10 0\n";
@@ -4488,7 +3677,7 @@ mod tests {
         assert!(not_ready_reason(3000, Some(tcp)).contains("didn't answer"));
     }
 
-    /// (#3456) Why a container ended, from what it printed.
+    /// Why: #3456.
     #[test]
     fn an_ended_container_says_why() {
         let dir = tempfile::tempdir().unwrap();
@@ -4515,8 +3704,7 @@ mod tests {
             .starts_with("the dev server exited"));
     }
 
-    /// (#3456) A machine that cannot run the preview's container (no
-    /// Docker, no image) fails the preview saying so, and runs nothing.
+    /// Why: #3456.
     #[test]
     fn a_preview_that_cannot_get_its_container_fails_saying_so() {
         let dir = tempfile::tempdir().unwrap();
@@ -4541,10 +3729,7 @@ mod tests {
         assert!(emu.specs.lock().unwrap().is_empty() && !wt.join("ran").exists());
     }
 
-    /// (#3561) While a sandbox on the host gets its Node (first use only),
-    /// the starting preview says so in `stage`, which an app can show; the
-    /// stage is gone once the toolchain is there. A fetch that fails fails
-    /// the preview with its reason.
+    /// Why: #3561.
     #[test]
     fn a_preview_shows_getting_node_as_its_stage_until_node_is_there() {
         let dir = tempfile::tempdir().unwrap();
@@ -4585,9 +3770,7 @@ mod tests {
         assert!(emu.specs.lock().unwrap().is_empty(), "a preview whose Node failed still started");
     }
 
-    /// (#3561 re-review) The preview itself clears its stage once its
-    /// toolchain is resolved, whatever the toolchain reported last: a stage
-    /// left set by it is gone while the dev server starts.
+    /// Why: #3561.
     #[test]
     fn a_preview_clears_a_stage_its_toolchain_left_set() {
         let dir = tempfile::tempdir().unwrap();
@@ -4608,8 +3791,7 @@ mod tests {
         previews.stop("w");
     }
 
-    /// (#3456) Stopping a preview, and `client serve` shutting down, remove
-    /// its container; the shutdown removes every one.
+    /// Why: #3456.
     #[test]
     fn stop_and_shutdown_remove_the_container() {
         let dir = tempfile::tempdir().unwrap();
@@ -4624,9 +3806,7 @@ mod tests {
         assert!(!emu.running(&name));
     }
 
-    /// (review) `env_from_source` never writes through a link a run
-    /// planted: a workspace whose `config` is a symlink out of it gets no
-    /// `config/.env`, there or anywhere, and the preview says why.
+    /// Why: #3451.
     #[cfg(unix)]
     #[test]
     fn env_from_source_never_writes_through_a_planted_symlink() {
@@ -4694,7 +3874,6 @@ mod tests {
         assert!(!wt.join("server-ran").exists(), "the server never ran");
     }
 
-    /// A frozen clock a test moves by hand, in seconds.
     fn frozen_clock() -> (Arc<std::sync::atomic::AtomicU64>, Clock) {
         let t = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
         let read = t.clone();
@@ -4706,9 +3885,6 @@ mod tests {
         t.fetch_add(minutes * 60, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// A preview whose server never answers (so it stays `starting`, live)
-    /// on a frozen clock and a [`HostEmulator`]; returns the previews, the
-    /// emulator and the container's name once it runs.
     fn a_live_preview(dir: &Path, clock: Clock) -> (Previews, Arc<HostEmulator>, String) {
         let wt = dir.join("w");
         std::fs::create_dir_all(wt.join(".darkmux")).unwrap();
@@ -4733,8 +3909,7 @@ mod tests {
         panic!("the preview's container never started");
     }
 
-    /// Once shutdown began, a start is refused and creates nothing, so no
-    /// container appears after `stop_all` looked.
+    /// Why: #3496.
     #[test]
     fn once_shutdown_began_a_start_creates_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -4747,9 +3922,7 @@ mod tests {
         assert!(emu.specs.lock().unwrap().is_empty(), "a container was created");
     }
 
-    /// Shutting down stops every preview at once, not one after another:
-    /// three that each take a second to stop (a `docker stop` waiting out a
-    /// TERM-trapping server) take about one second in all, not three.
+    /// Why: #3496.
     #[test]
     fn stop_all_stops_the_previews_in_parallel() {
         let dir = tempfile::tempdir().unwrap();
@@ -4776,9 +3949,7 @@ mod tests {
         assert!(took < Duration::from_millis(2500), "stopped one after another: {took:?}");
     }
 
-    /// (#3459) A preview nobody has asked about for `idle_minutes` is
-    /// stopped, and its container removed; asking (a status) restarts
-    /// the count.
+    /// Why: #3459.
     #[cfg(unix)]
     #[test]
     fn an_idle_preview_is_stopped_once_nobody_asked_for_idle_minutes() {
@@ -4809,8 +3980,7 @@ mod tests {
         assert!(previews.stop_idle(15).is_empty(), "stopped once only");
     }
 
-    /// (#3459) `0` means never, however long nobody asks; asking again
-    /// for a running preview (a second start) counts as asking.
+    /// Why: #3459.
     #[cfg(unix)]
     #[test]
     fn zero_idle_minutes_never_stops_and_a_repeated_start_is_an_ask() {
@@ -4830,15 +4000,8 @@ mod tests {
         assert_eq!(previews.stop_idle(15), vec!["w".to_string()]);
     }
 
-    /// (#3456, opt-in) A real preview in the darkmux runtime image: it
-    /// serves the workspace on its published port, its environment holds
-    /// nothing `client serve` was started with, it cannot read a host path
-    /// beside the workspace, and a stop removes the container. Needs Docker
-    /// and this darkmux's version-pinned runtime image already present; it
-    /// never pulls. Run it with
+    /// Opt-in: needs Docker and the pinned runtime image already present; it never pulls. Why: #3456.
     /// `cargo nextest run -p darkmux-serve --run-ignored only a_preview_runs_in_the_runtime_image`.
-    /// (#3112) The same checks run in Seatbelt:
-    /// `on_host_tests::a_seatbelt_preview_runs_with_no_host_files_or_host_env`.
     #[test]
     #[ignore]
     #[serial_test::serial]
@@ -4872,7 +4035,6 @@ mod tests {
         );
     }
 
-    /// `git <args>` in `dir`, with an identity, asserting it succeeded.
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -4896,8 +4058,6 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// A repository whose one commit holds `files` (path, text); returns its
-    /// directory and the commit.
     fn a_repo_with(dir: &Path, files: &[(&str, &str)]) -> (PathBuf, String) {
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -4926,8 +4086,7 @@ mod tests {
     const TEMPLATE_RECIPE: &str =
         r#"{"schema_version": "1.0", "command": "npm run dev", "env": {"PORT": "{port}"}}"#;
 
-    /// (#3460) A template project's recipe is the one in its first commit:
-    /// an edit in the work tree, committed or not, changes nothing.
+    /// Why: #3460.
     #[test]
     fn a_template_recipe_is_read_from_the_first_commit_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -4951,8 +4110,7 @@ mod tests {
         );
     }
 
-    /// (#3460) The first commit's recipe must be a regular file within the
-    /// size cap, there at all, and named by a full commit SHA.
+    /// Why: #3460.
     #[cfg(unix)]
     #[test]
     fn a_template_recipe_that_is_a_link_or_too_large_or_missing_is_refused() {
@@ -5012,13 +4170,11 @@ mod tests {
         );
     }
 
-    /// The blob id of the recipe in `commit`.
     fn recipe_blob(repo: &Path, commit: &str) -> String {
         git(repo, &["rev-parse", &format!("{commit}:{RECIPE_PATH}")])
     }
 
-    /// (#3460 review) A replace ref planted in the held repository changes
-    /// nothing: the recipe read is the first commit's own.
+    /// Why: #3460.
     #[test]
     fn a_planted_replace_ref_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
@@ -5038,11 +4194,7 @@ mod tests {
         );
     }
 
-    /// (#3460 review) An object overwritten in place (git does not check a
-    /// loose object's hash when it reads it) is refused: every object on the
-    /// recipe's path must hash to its id.
-    /// (#3573 review) A `.darkmux` that is a file (or a submodule, listed
-    /// the same way) holds no recipe: none, never a read of it as a tree.
+    /// Why: #3460, #3573.
     #[test]
     fn a_darkmux_that_is_not_a_folder_is_no_recipe() {
         let dir = tempfile::tempdir().unwrap();
@@ -5051,9 +4203,7 @@ mod tests {
         assert!(matches!(r, Err(RecipeRefusal::NotFound(_))), "{r:?}");
     }
 
-    /// (#3573 review) A commit object that is not what its id says (here,
-    /// one whose tree has no `.darkmux`) is refused, never read as "no
-    /// recipe": the root tree id is taken from darkmux's own read of it.
+    /// Why: #3573.
     #[test]
     fn a_forged_commit_is_refused_not_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -5076,8 +4226,7 @@ mod tests {
 
     #[test]
     fn an_overwritten_object_is_refused() {
-        // Overwrites `which`'s object with a valid object of the same type
-        // holding the forged recipe, so git reads it without complaint.
+        // A valid object of the same type holding the forged recipe, so git reads it without complaint.
         let overwrite = |tree: bool| {
             let dir = tempfile::tempdir().unwrap();
             let (repo, first) = a_repo_with(dir.path(), &[(RECIPE_PATH, TEMPLATE_RECIPE)]);
@@ -5116,10 +4265,7 @@ mod tests {
         }
     }
 
-    /// (#3460) A template recipe is parsed as strictly as a checkout's (the
-    /// Mux Bot template schema's keys are refused by name), and one that
-    /// lists `env_from_source` files is refused naming the key: a template
-    /// project has no checkout of the user's to copy them from.
+    /// Why: #3460.
     #[test]
     fn a_template_recipe_is_checked_like_a_checkouts_and_refuses_env_from_source() {
         let load = |text: &str| {
@@ -5150,8 +4296,6 @@ mod tests {
         parse_recipe(&v.to_string())
     }
 
-    /// Contract 7: a key the recipe format does not know is refused, named
-    /// with the closest valid key, at the top and nested.
     #[test]
     fn a_recipe_refuses_keys_it_does_not_know() {
         let ok = serde_json::json!({"schema_version": "1.0", "command": "npm run dev", "env": {"PORT": "{port}"}});
@@ -5183,8 +4327,6 @@ mod tests {
         assert!(e.message().contains("did you mean `command`?"), "{e:?}");
     }
 
-    /// Contract 5: `schema_version` is required and must be one this darkmux
-    /// reads; a newer one says to upgrade.
     #[test]
     fn a_recipe_needs_a_schema_version_this_darkmux_reads() {
         let missing = parsed(serde_json::json!({"command": "x"})).unwrap_err();
@@ -5205,9 +4347,7 @@ mod tests {
         assert!(typed.message().contains("`schema_version`"), "{typed:?}");
     }
 
-    /// (#3456) Each `env` key reaches the container as `-e KEY=value`, so
-    /// it must be a plain variable name: one with `=` would set another
-    /// variable, and an empty one is no variable.
+    /// Why: #3456.
     #[test]
     fn a_recipe_env_key_is_a_variable_name() {
         for bad in ["", "A=B", "1A", "A B", "A-B"] {
@@ -5232,8 +4372,6 @@ mod tests {
         }
     }
 
-    /// A key written twice in a recipe (an `env` variable set twice, say)
-    /// would read as its last copy alone: it refuses instead, naming it.
     #[test]
     fn a_recipe_with_a_key_written_twice_is_refused_naming_it() {
         let text = r#"{"schema_version": "1.0", "command": "x", "env": {"TOKEN": "a", "TOKEN": "b"}}"#;
@@ -5259,19 +4397,12 @@ mod tests {
     }
 }
 
-/// (#3112) Test checks every backend's preview passes.
+/// Why: #3112.
 #[cfg(test)]
 pub(crate) mod tests_shared {
     use super::*;
 
-    /// A real preview in `kind` through `previews`: it serves the
-    /// workspace, its environment holds nothing `client serve` was started
-    /// with (a key exported in this process), it cannot read a host path
-    /// beside the workspace, and once stopped nothing answers. Its recipe
-    /// asks for every address (`HOST` `0.0.0.0`), as one written for Docker
-    /// does. `while_running` sees it ready, by its sandbox's name and its
-    /// app port. Returns
-    /// what that returned and the name.
+    /// Its recipe asks for every address (`HOST` `0.0.0.0`), as one written for Docker does.
     pub(crate) fn preview_with_no_host_files_or_host_env<T>(
         dir: &Path,
         previews: Previews,

@@ -1,14 +1,8 @@
-//! Tests for `client_pairing`: the store, the CLI-side verbs, and the HTTP
-//! contract driven through the real router. No test dispatches: the executor
-//! is injected (and the production child runner is driven with a fake child),
-//! and the machine's `clients.profiles` policy is injected too, so no test
-//! reads a real `config.json`.
 
 use super::*;
 use crate::client_profiles::{describe_profile, describe_profiles, work_stays_here};
 use crate::client_git::WorkCopy;
 
-/// A test repository at `dir` as host git sees it (its own `.git`).
 fn wc(dir: &Path) -> WorkCopy {
     WorkCopy {
         work_tree: dir.to_path_buf(),
@@ -30,44 +24,27 @@ struct Harness {
     clock: Arc<AtomicU64>,
     base: PathBuf,
     ran: Arc<Mutex<Vec<WorkSpec>>>,
-    /// What `clients.profiles` reads as right now (default: unset).
     policy: Arc<Mutex<Policy>>,
-    /// What `clients.preview.enabled` reads as right now (default here: on).
     preview_on: Arc<Mutex<bool>>,
-    /// What `clients.preview.idle_minutes` reads as right now (default 15).
     preview_idle: Arc<Mutex<Result<u64, String>>>,
-    /// Plays the preview containers' part, without Docker.
     containers: Arc<crate::client_preview::HostEmulator>,
-    /// URLs the injected clone was asked for, and dirs it fetched.
     cloned: Arc<Mutex<Vec<String>>>,
     fetched: Arc<Mutex<Vec<PathBuf>>>,
-    /// A git repo with one commit, standing in for every remote.
     fixture: PathBuf,
-    /// What the run lifecycle says each running work item is doing
-    /// (default: nothing besides its turns).
     activity: Arc<Mutex<(Option<crate::runs::RunActivity>, Option<u64>)>>,
-    /// (#3544) The pairing seams: who signed each pid, what the dialog
-    /// answers, and what it and the notice were asked to show.
     trust: TrustSeams,
-    /// (#3560) What the tailnet's `whois` answers for each address (an
-    /// address not here: no device), and how many times it was asked.
     devices: Devices,
     state: ClientServerState,
 }
 
-/// (#3560) What the harness's `whois` answers for one address.
 type WhoisAnswer = Result<Option<darkmux_fleet::NodeIdentity>, String>;
 
-/// (#3560) The harness's tailnet: `whois`'s answer per address, the
-/// tailnet user this Mac is logged in as (default Sam), how many times each
-/// was asked, and the most `whois` calls ever running at once.
 #[derive(Clone)]
 struct Devices {
     at: Arc<Mutex<HashMap<std::net::IpAddr, WhoisAnswer>>>,
     asked: Arc<std::sync::atomic::AtomicUsize>,
     own: Arc<Mutex<Result<Option<String>, String>>>,
     own_asked: Arc<std::sync::atomic::AtomicUsize>,
-    /// Each `whois` takes this long (default: no time).
     slow: Arc<Mutex<std::time::Duration>>,
     running: Arc<std::sync::atomic::AtomicUsize>,
     most_at_once: Arc<std::sync::atomic::AtomicUsize>,
@@ -102,17 +79,14 @@ impl Devices {
         state.tailnet_status = Arc::new(move || {
             this.own_asked.fetch_add(1, Ordering::SeqCst);
             let own_login = this.own.lock().unwrap().clone()?;
-            // Every address `whois` has an answer for holds a device.
             Ok(crate::client_tailnet::TailnetStatus { own_login, peers: this.at.lock().unwrap().keys().copied().collect() })
         });
     }
-    /// `whois` of each of `addrs` names `node`.
     fn place(&self, node: &darkmux_fleet::NodeIdentity, addrs: &[&str]) {
         for a in addrs {
             self.at.lock().unwrap().insert(a.parse().unwrap(), Ok(Some(node.clone())));
         }
     }
-    /// `whois` of `addr` fails (the daemon down, the tool missing).
     fn fail(&self, addr: &str) {
         self.at.lock().unwrap().insert(addr.parse().unwrap(), Err("tailscaled is not running".into()));
     }
@@ -121,24 +95,17 @@ impl Devices {
     }
 }
 
-/// pid -> the answers `signed_app` gives in turn.
 type SignedAnswers = Arc<Mutex<HashMap<u32, Vec<Result<darkmux_platform::SignedApp, String>>>>>;
 
-/// (#3544) What the harness's platform says about pairing: no process is
-/// signed and the dialog gets no answer, until a test says otherwise.
 #[derive(Clone)]
 struct TrustSeams {
-    /// pid -> the answers `signed_app` gives in turn (the last one repeats);
-    /// a pid not here is unsigned.
+    /// The last answer repeats; a pid not here is unsigned.
     signed: SignedAnswers,
     answer: Arc<Mutex<darkmux_platform::AllowAnswer>>,
-    /// Every dialog's message, in order.
     asked: Arc<Mutex<Vec<String>>>,
-    /// Every dialog's icon, in order (`None`: the caution icon).
     icons: Arc<Mutex<Vec<Option<PathBuf>>>>,
     notices: Arc<Mutex<Vec<String>>>,
     policy: Arc<Mutex<Result<crate::client_trust::PairingPolicy, String>>>,
-    /// Holds every dialog open while set.
     hold: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -231,11 +198,7 @@ fn harness() -> Harness {
         store: store.clone(),
         now: Arc::new(move || c.load(Ordering::SeqCst)),
         role_known: Arc::new(|role| Ok(["coder", "radio-host", "researcher"].contains(&role))),
-        // A requested profile resolves to itself when defined here; an
-        // omitted one resolves through the role's binding, as `darkmux
-        // dispatch <role>` would: `coder` is bound to `fast`, `radio-host` to
-        // `deep`. `fast@studio` "resolves" on purpose, so the `@` guard in
-        // `admit` is the only thing refusing it.
+        // `fast@studio` resolves on purpose, so the `@` guard in `admit` is the only thing refusing it.
         resolve_profile: Arc::new(|role, profile| match profile {
             Some(p) if ["fast", "deep", "hosted", "fast@studio"].contains(&p) => Ok(p.to_string()),
             Some("utility") => Err(
@@ -244,16 +207,11 @@ fn harness() -> Harness {
             Some(p) => Err(format!("profile {p} is not defined on this machine")),
             None if role == "coder" => Ok("fast".to_string()),
             None if role == "radio-host" => Ok("deep".to_string()),
-            // `researcher` is bound to the hosted profile.
             None if role == "researcher" => Ok("hosted".to_string()),
             None => Err("no profile resolves".to_string()),
         }),
         profiles_policy: Arc::new(move || pol.lock().unwrap().clone()),
-        // `fast` and `deep` run on this machine; `hosted` sends work to a
-        // hosted API, so it isn't local. `utility` (LM Studio, but only the
-        // utility model) and `fast@studio` "are local" on purpose, so the
-        // listing's resolve and `@` filters are the only things that keep
-        // them out.
+        // `utility` and `fast@studio` "are local" on purpose, so the listing's resolve and `@` filters must keep them out.
         profile_is_local: Arc::new(|_role, name| match name {
             "fast" | "deep" | "utility" | "fast@studio" => Ok(true),
             "hosted" => Ok(false),
@@ -298,36 +256,29 @@ fn harness() -> Harness {
         }),
         execute: Arc::new(move |spec: WorkSpec, cancel: Arc<CancelFlag>| {
             r.lock().unwrap().push(spec.clone());
-            // A "slow" message holds its seat a while, so a test can fill the cap.
             if spec.message == "slow" {
                 std::thread::sleep(std::time::Duration::from_millis(400));
             }
-            // "edit-wait" changes the work copy, then runs on like "wait".
             if spec.message == "edit-wait" {
                 if let Some(w) = &spec.workdir {
                     std::fs::write(w.join("in-progress.txt"), "half done\n").unwrap();
                 }
             }
-            // "edit-fail" changes the work copy, then fails.
             if spec.message == "edit-fail" {
                 if let Some(w) = &spec.workdir {
                     std::fs::write(w.join("in-progress.txt"), "half done\n").unwrap();
                 }
                 return Err(RunError { reason: "exit 1".into(), error: "it broke".into(), code: None });
             }
-            // "finish-then-cancel" edits and finishes, and its cancel lands
-            // only after its result is in (after `dispatch.complete`).
             if spec.message == "finish-then-cancel" {
                 if let Some(w) = &spec.workdir {
                     std::fs::write(w.join("made-by-run.txt"), "one\n").unwrap();
                 }
                 cancel.request();
             }
-            // "refused-busy" fails as a dispatch whose `dispatch.error` said `busy`.
             if spec.message == "refused-busy" {
                 return Err(RunError { reason: "exit 1".into(), error: "memory is held".into(), code: Some("busy".into()) });
             }
-            // A "wait" message runs until it is cancelled, as a dispatch child would.
             if spec.message == "wait" || spec.message == "edit-wait" {
                 for _ in 0..500 {
                     if cancel.requested() {
@@ -340,13 +291,11 @@ fn harness() -> Harness {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
-            // An "edit" message changes the work copy, as a coder would.
             if spec.message == "edit" {
                 if let Some(w) = &spec.workdir {
                     std::fs::write(w.join("made-by-run.txt"), "one\ntwo\n").unwrap();
                 }
             }
-            // "edit-readme" changes a tracked file; "edit-other" adds another.
             if spec.message == "edit-readme" {
                 if let Some(w) = &spec.workdir {
                     std::fs::write(w.join("README.md"), "changed by the run\n").unwrap();
@@ -362,8 +311,6 @@ fn harness() -> Harness {
                     std::fs::write(w.join("other.txt"), "tweak\n").unwrap();
                 }
             }
-            // "nested-init" makes an empty repository in `sub/` (as `git
-            // init` in a subfolder does) and edits a tracked file.
             if spec.message == "nested-init" {
                 if let Some(w) = &spec.workdir {
                     std::fs::create_dir_all(w.join("sub")).unwrap();
@@ -371,7 +318,6 @@ fn harness() -> Harness {
                     std::fs::write(w.join("README.md"), "changed by the run\n").unwrap();
                 }
             }
-            // "unreadable" leaves a file nobody can read, beside an edit.
             if spec.message == "unreadable" {
                 if let Some(w) = &spec.workdir {
                     use std::os::unix::fs::PermissionsExt;
@@ -380,9 +326,7 @@ fn harness() -> Harness {
                     std::fs::write(w.join("README.md"), "changed by the run\n").unwrap();
                 }
             }
-            // A hostile run: it plants git config the host would obey (an
-            // fsmonitor hook, or a clean filter its .gitattributes selects)
-            // in a fresh `.git` where the work copy's was, then edits a file.
+            // A hostile run: config the host would obey, planted in a fresh `.git` where the work copy's was.
             if let Some(kind) = spec.message.strip_prefix("plant-") {
                 if let Some(w) = &spec.workdir {
                     plant_git_config(w, kind);
@@ -396,9 +340,7 @@ fn harness() -> Harness {
         works: Arc::new(Mutex::new(HashMap::new())),
         work_activity: Arc::new(move |_role, _work_id| *act.lock().unwrap()),
         worktrees_base: Arc::new(move || Ok(wb.clone())),
-        // Every "remote" is the fixture; origin is then set to the URL asked
-        // for, as a real clone would leave it. A URL naming "fail" fails
-        // after leaving a partial directory behind, as an interrupted clone can.
+        // Every remote is the fixture; a URL naming "fail" leaves a partial directory, as an interrupted clone can.
         clone_repo: Arc::new(move |url, git_ref, dest, git_dir| {
             cl.lock().unwrap().push(url.to_string());
             if url.contains("fail") {
@@ -415,15 +357,12 @@ fn harness() -> Harness {
             args.extend([fx.as_str(), d.as_str()]);
             run_git(None, &args);
             run_git(Some(dest), &["remote", "set-url", "origin", url]);
-            // The identity the operator's own git config gives a commit:
-            // a machine with none (a CI runner, whose account has an empty
-            // name) refuses the run's commit otherwise.
+            // A machine with no identity of its own (a CI runner) refuses the run's commit otherwise.
             run_git(Some(dest), &["config", "user.name", "Owner"]);
             run_git(Some(dest), &["config", "user.email", "owner@example.com"]);
             Ok(())
         }),
-        // Records every fetch; a checkout whose origin is a local path (a
-        // test fixture) is really fetched, so refs move as they would.
+        // A checkout whose origin is a local path is really fetched, so refs move as they would.
         fetch_repo: Arc::new(move |d| {
             fe.lock().unwrap().push(d.to_path_buf());
             let origin = std::process::Command::new("git")
@@ -460,10 +399,8 @@ fn harness() -> Harness {
         // (#3681) A local `file://` remote stands in for GitHub.
         git_net: Arc::new(crate::client_git_route::GitNet::for_tests()),
         bound: Some(BOUND.parse().unwrap()),
-        // On here, so the preview tests can run one; production's default is
-        // off (`clients.preview.enabled`).
+        // On here so preview tests can run one; production's default is off.
         preview_enabled: Arc::new(move || Ok(*pe.lock().unwrap())),
-        // (#3112) Docker unless a test says otherwise: previews run there.
         preview_sandbox: Arc::new(|| Ok(darkmux_sandbox::BackendKind::Docker)),
         preview_idle_minutes: Arc::new(move || pi.lock().unwrap().clone()),
         peer_processes: Arc::new(|_bound, wanted| Some(test_peer_processes(wanted))),
@@ -510,9 +447,7 @@ fn harness() -> Harness {
     }
 }
 
-/// The process at each of `wanted`'s ends, as the harness tells it: the app
-/// is pid 100 (any port); `CONTAINER_PEER_PORTS..` are Docker's process
-/// (pid 900); `UNKNOWN_PEER_PORTS..` cannot be told.
+/// The app is pid 100; `CONTAINER_PEER_PORTS..` are Docker's (pid 900); `UNKNOWN_PEER_PORTS..` cannot be told.
 fn test_peer_processes(wanted: &[SocketAddr]) -> HashMap<SocketAddr, Vec<u32>> {
     wanted
         .iter()
@@ -525,20 +460,15 @@ fn test_peer_processes(wanted: &[SocketAddr]) -> HashMap<SocketAddr, Vec<u32>> {
         .collect()
 }
 
-/// The address the harness's listener is taken to be bound on.
 const BOUND: &str = "127.0.0.1:8767";
 
-/// Peer ports the harness reads as Docker's process (pid 900), the way
-/// every container's connection reaches this machine.
+/// Read as Docker's process (pid 900), as every container's connection reaches this machine.
 const CONTAINER_PEER_PORTS: u16 = 20_000;
-/// Peer ports whose process the harness cannot tell.
 const UNKNOWN_PEER_PORTS: u16 = 30_000;
-/// (#3544) Peer ports whose connection two processes hold: the app (pid
-/// 100) and another (pid 555) it was handed to, or that inherited it.
+/// Held by the app (pid 100) and another process (pid 555). Why: #3544.
 const SHARED_PEER_PORTS: u16 = 40_000;
 
-/// A request as this machine's app sends it: from a loopback peer, with a
-/// `Host` naming the listener (each added only when the test set none).
+/// Adds a loopback peer and a `Host` naming the listener, each only when the test set none.
 async fn call(h: &Harness, mut req: Request<Body>) -> (u16, Value) {
     if req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().is_none() {
         req.extensions_mut().insert(axum::extract::ConnectInfo(crate::local_peer::operator(SocketAddr::from(([127, 0, 0, 1], 5555)))));
@@ -549,7 +479,6 @@ async fn call(h: &Harness, mut req: Request<Body>) -> (u16, Value) {
     call_raw(h, req).await
 }
 
-/// A request exactly as built: no peer or `Host` added.
 async fn call_raw(h: &Harness, req: Request<Body>) -> (u16, Value) {
     let resp = router(h.state.clone()).oneshot(req).await.unwrap();
     let code = resp.status().as_u16();
@@ -584,8 +513,7 @@ fn bearer(token: &str) -> String {
     format!("Bearer {token}")
 }
 
-/// The body an app built against the first contract sends: `scopes` included
-/// (it is ignored).
+/// `scopes` included, as the first contract sent it (ignored).
 fn pair_body() -> Value {
     serde_json::json!({
         "device_name": "Sam's iPhone",
@@ -595,14 +523,7 @@ fn pair_body() -> Value {
     })
 }
 
-/// A pairing request's device name and code reach the operator, who
-/// approves on the code (the dialog, `client approve`). So neither may hold
-/// what would show other than as sent: the device name nothing the
-/// approval surface would hide (`darkmux_platform::display_safe`: bidi
-/// controls and marks, zero-width characters, word joiners), and the code,
-/// compared character for character, also nothing that reorders the
-/// characters around it or takes no space (`escape_text_strict`). Each is
-/// refused, and nothing is stored; ordinary names and codes pair.
+/// What the approval surface would hide, or reordering characters in a code, is refused. Why: #3658.
 #[tokio::test]
 async fn a_pairing_with_hidden_or_reordering_characters_is_refused() {
     let refused: [(&str, &str); 10] = [
@@ -654,8 +575,7 @@ async fn poll(h: &Harness, id: &str, secret: &str) -> (u16, Value) {
     .await
 }
 
-/// Pair, approve through the CLI-side verb, collect the token. `wt1` is a
-/// workspace darkmux made for the first client a test pairs.
+/// `wt1` is the workspace darkmux made for the first client a test pairs.
 async fn paired(h: &Harness) -> String {
     let id = request_pairing(h).await;
     approve(&h.store, &id, (h.state.now)()).unwrap();
@@ -667,15 +587,12 @@ async fn paired(h: &Harness) -> String {
     v["token"].as_str().unwrap().to_string()
 }
 
-/// The id of the paired client named `name`.
 fn client_id(h: &Harness, name: &str) -> String {
     h.store.read().unwrap().clients.into_iter().find(|c| c.name == name).unwrap().id
 }
 
 // ─── Only this machine ───────────────────────────────────────────────────
 
-/// A `POST /client/pair` from a loopback peer carrying `headers` (a `Host`
-/// among them, or none), with `content_type`.
 fn forged_pair(headers: &[(&str, &str)], content_type: &str) -> Request<Body> {
     let mut b = Request::builder()
         .method("POST")
@@ -694,10 +611,7 @@ fn pending_count(h: &Harness) -> usize {
     h.store.read().unwrap().pending.len()
 }
 
-/// A page rebound by DNS to 127.0.0.1, a browser page on any origin, and a
-/// form post (`text/plain`, which a browser sends without asking) are all
-/// refused before anything is recorded: native apps on this machine send
-/// none of these.
+/// Native apps on this machine send none of these. Why: #3451.
 #[tokio::test]
 async fn a_request_that_is_not_this_machines_app_is_refused_and_records_nothing() {
     let h = harness();
@@ -718,27 +632,22 @@ async fn a_request_that_is_not_this_machines_app_is_refused_and_records_nothing(
         assert!(v["error"].is_string(), "{why}: {v}");
         assert_eq!(pending_count(&h), 0, "{why}: a pending request was recorded");
     }
-    // A request from a peer that is not loopback, whatever it says.
     let mut req = forged_pair(&[("host", BOUND)], json);
     req.extensions_mut()
         .insert(axum::extract::ConnectInfo(SocketAddr::from(([100, 64, 0, 7], 5555))));
     let (code, _) = call_raw(&h, req).await;
     assert_eq!(code, 403);
-    // And one with no peer at all (no connection to judge).
     let mut req = forged_pair(&[("host", BOUND)], json);
     req.extensions_mut().remove::<axum::extract::ConnectInfo<SocketAddr>>();
     let (code, _) = call_raw(&h, req).await;
     assert_eq!(code, 403);
     assert_eq!(pending_count(&h), 0);
-    // The same request from this machine's app goes through.
     for host in [BOUND, "localhost:8767", "localhost", "[::1]:8767", "127.0.0.1"] {
         let (code, v) = call_raw(&h, forged_pair(&[("host", host)], "application/json; charset=utf-8")).await;
         assert_eq!(code, 202, "{host}: {v}");
     }
 }
 
-/// Every route sits behind the gate, the authenticated ones included, and a
-/// bodyless POST (cancel, a preview start) needs no content type.
 #[tokio::test]
 async fn every_route_refuses_a_browser_and_a_bodyless_post_needs_no_type() {
     let h = harness();
@@ -832,14 +741,9 @@ async fn pairing_happy_path_delivers_a_token_that_whoami_accepts() {
 
 // ─── Through the tailnet entry (#3560) ───────────────────────────────────
 
-/// The tailnet entry the harness serves through, in the tests that turn it on.
 const TAILNET_HOST: &str = "studio.example.ts.net:8767";
-/// The tailnet user the first paired device paired as.
 const SAM: &str = "sam@example.com";
 
-/// The harness with `client serve` published on the tailnet: `whoami.remote`
-/// available, the entry requests arrive through, and the tailnet's
-/// `whois` naming Sam's phone at its two addresses.
 fn on_the_tailnet(h: &mut Harness) {
     let entry = darkmux_fleet::overlay::ServeEntry::for_port("studio.example.ts.net", 8767);
     h.state.remote = ClientRemote::available(entry.url());
@@ -847,13 +751,10 @@ fn on_the_tailnet(h: &mut Harness) {
     h.devices.place(&phone_node(), &[PHONE_V4, PHONE_V6]);
 }
 
-/// Sam's phone's tailnet addresses (`forwarded` comes from the first).
 const PHONE_V4: &str = "100.64.1.2";
 const PHONE_V6: &str = "fd7a:115c:a1e0::1234";
-/// Another device of Sam's, on the same tailnet.
 const LAPTOP_V4: &str = "100.64.1.9";
 
-/// Sam's phone as the tailnet's `whois` names it.
 fn phone_node() -> darkmux_fleet::NodeIdentity {
     let mut n = darkmux_fleet::test_node("nPHONE1CNTRL", "sams-iphone", PHONE_V4);
     n.addresses.push(PHONE_V6.parse().unwrap());
@@ -862,23 +763,19 @@ fn phone_node() -> darkmux_fleet::NodeIdentity {
     n
 }
 
-/// A device at `addr` whose tailnet record names `login`.
 fn node_of(id: &str, name: &str, addr: &str, login: &str) -> darkmux_fleet::NodeIdentity {
     let mut n = darkmux_fleet::test_node(id, name, addr);
     n.login = Some(login.into());
     n
 }
 
-/// Sam's laptop, on the same tailnet.
 fn laptop_node() -> darkmux_fleet::NodeIdentity {
     node_of("nLAPTOP1CNTRL", "sams-laptop", LAPTOP_V4, SAM)
 }
 
-/// Alex's phone, another user of the tailnet.
 const ALEX: &str = "alex@example.com";
 const ALEX_V4: &str = "100.64.3.3";
 
-/// The tailnet identity a pairing from Sam's phone as `login` records.
 fn phone_as(login: &str) -> crate::client_tailnet::TailnetIdentity {
     crate::client_tailnet::TailnetIdentity {
         login: login.to_string(),
@@ -890,8 +787,6 @@ fn phone_as(login: &str) -> crate::client_tailnet::TailnetIdentity {
     }
 }
 
-/// Records Sam's phone, as `login`, as the tailnet identity of the client
-/// named `name`, as a pairing over the tailnet records it.
 fn paired_as(h: &Harness, name: &str, login: &str) {
     h.store
         .update(|f| {
@@ -902,9 +797,7 @@ fn paired_as(h: &Harness, name: &str, login: &str) {
         .unwrap();
 }
 
-/// The headers `tailscale serve` 1.102.4 sets on a request it forwards from
-/// a user's device to the entry (`ipn/ipnlocal/serve.go`: `r.Out.Host =
-/// r.In.Host`, `addProxyForwardedHeaders`, `addTailscaleIdentityHeaders`).
+/// As `tailscale serve` 1.102.4 forwards a request (`ipn/ipnlocal/serve.go`: `addProxyForwardedHeaders`, `addTailscaleIdentityHeaders`).
 fn forwarded(login: Option<&'static str>) -> Vec<(&'static str, &'static str)> {
     let mut h = vec![
         ("host", TAILNET_HOST),
@@ -923,7 +816,6 @@ fn forwarded(login: Option<&'static str>) -> Vec<(&'static str, &'static str)> {
     h
 }
 
-/// `req` with `headers` added.
 fn adding(mut req: Request<Body>, headers: &[(&str, &str)]) -> Request<Body> {
     for (k, v) in headers {
         let name = axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap();
@@ -932,7 +824,6 @@ fn adding(mut req: Request<Body>, headers: &[(&str, &str)]) -> Request<Body> {
     req
 }
 
-/// `headers` plus the bearer `token`, when there is one.
 fn with_token<'a>(headers: &[(&'a str, &'a str)], token: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
     let mut all = headers.to_vec();
     if let Some(t) = token {
@@ -941,9 +832,6 @@ fn with_token<'a>(headers: &[(&'a str, &'a str)], token: Option<&'a str>) -> Vec
     all
 }
 
-/// A paired device whose tailnet identity was recorded is answered through
-/// the entry, with exactly the scopes an app on this machine gets, and
-/// `whoami.via` says it came over the tailnet. Work runs the same way.
 #[tokio::test]
 async fn a_paired_device_through_the_tailnet_entry_is_answered_with_the_local_scopes() {
     let mut h = harness();
@@ -964,9 +852,6 @@ async fn a_paired_device_through_the_tailnet_entry_is_answered_with_the_local_sc
     assert_eq!(ran_reaches(&h, 1).await, 1, "the work ran");
 }
 
-/// The token is the authority: through the entry, no token, an unknown
-/// token, or headers naming a paired device's tailnet user without its
-/// token are refused as on this machine (401), and nothing runs.
 #[tokio::test]
 async fn through_the_tailnet_a_missing_or_wrong_token_is_refused_whatever_the_identity() {
     let mut h = harness();
@@ -980,17 +865,12 @@ async fn through_the_tailnet_a_missing_or_wrong_token_is_refused_whatever_the_id
         let req = adding(post("/client/work", None, work_body(Some("fast"), None)), &with_token(&forwarded(Some(SAM)), token));
         let (status, v) = call(&h, req).await;
         assert_eq!((status, v["code"].as_str()), (401, Some("unauthorized")), "{token:?}: {v}");
-        // The gate itself checks the token: a path no handler serves is
-        // refused before the router's 404 says it is unknown.
         let (status, v) = call(&h, get("/client/no-such-route", &with_token(&forwarded(Some(SAM)), token))).await;
         assert_eq!((status, v["code"].as_str()), (401, Some("unauthorized")), "{token:?}: {v}");
     }
     assert!(h.ran.lock().unwrap().is_empty());
 }
 
-/// A token whose pairing recorded no tailnet identity (every pairing made
-/// on the Mac) is refused through the entry with `not_paired_remotely`,
-/// naming the remedy, and keeps working on this machine.
 #[tokio::test]
 async fn a_token_paired_on_the_mac_is_refused_remotely_and_still_works_locally() {
     let mut h = harness();
@@ -1004,10 +884,6 @@ async fn a_token_paired_on_the_mac_is_refused_remotely_and_still_works_locally()
     assert_eq!(status, 200, "{v}");
 }
 
-/// Through the entry with the right token: no tailnet user named
-/// (`remote_identity_missing`), or another user than the one the device
-/// paired as (`remote_identity_mismatch`), even one another device of this
-/// machine paired as, is refused, each with what to do.
 #[tokio::test]
 async fn through_the_tailnet_the_identity_must_be_the_one_the_device_paired_as() {
     let mut h = harness();
@@ -1035,11 +911,6 @@ async fn through_the_tailnet_the_identity_must_be_the_one_the_device_paired_as()
     assert_eq!((status, v["code"].as_str()), (403, Some("remote_identity_missing")), "two logins name none: {v}");
 }
 
-/// What counts as forwarded by darkmux's entry: everything `tailscale
-/// serve` sets, from a loopback peer. A request missing any of it, or
-/// carrying a header Tailscale does not set, or a `Host` other than the
-/// entry's, is refused `not_forwarded` (with the entry's URL as the
-/// remedy), whatever token and identity it carries.
 #[tokio::test]
 async fn only_what_the_entry_forwards_counts_as_from_the_tailnet() {
     let mut h = harness();
@@ -1090,8 +961,7 @@ async fn only_what_the_entry_forwards_counts_as_from_the_tailnet() {
     assert_eq!(status, 200, "an IPv6 tailnet peer: {v}");
 }
 
-/// The default HTTPS port: Tailscale passes the `Host` a phone sent, which
-/// leaves out `:443`, and either spelling is the entry.
+/// Tailscale passes the `Host` a phone sent, which leaves out `:443`.
 #[tokio::test]
 async fn an_entry_on_443_is_named_with_or_without_the_port() {
     let mut h = harness();
@@ -1112,9 +982,6 @@ async fn an_entry_on_443_is_named_with_or_without_the_port() {
     }
 }
 
-/// With nothing published (the setting off, or the entry not darkmux's), a
-/// request exactly as the entry would forward it, from a device with its
-/// identity recorded and its token, is refused `not_local`, as before #3560.
 #[tokio::test]
 async fn with_no_entry_published_a_tailnet_request_is_refused_as_before() {
     let mut h = harness();
@@ -1134,32 +1001,26 @@ async fn with_no_entry_published_a_tailnet_request_is_refused_as_before() {
 
 // ─── Pairing over the tailnet (#3560, part 3) ────────────────────────────
 
-/// `headers` (as `forwarded` builds them) as from the tailnet address `addr`.
 fn from_addr(headers: Vec<(&'static str, &'static str)>, addr: &'static str) -> Vec<(&'static str, &'static str)> {
     headers.into_iter().map(|(k, v)| (k, if k == "x-forwarded-for" { addr } else { v })).collect()
 }
 
-/// A pairing request through the entry, from `headers`.
 async fn pair_through(h: &Harness, headers: &[(&str, &str)]) -> (u16, Value) {
     call(h, adding(post("/client/pair", None, pair_body()), headers)).await
 }
 
-/// A poll of `id` with the pairing's secret, from `headers`.
 async fn poll_through(h: &Harness, id: &str, headers: &[(&str, &str)]) -> (u16, Value) {
     let mut all = headers.to_vec();
     all.push(("x-pair-secret", SECRET));
     call(h, get(&format!("/client/pair/{id}"), &all)).await
 }
 
-/// The request id of a pairing Sam's phone asked for through the entry.
 async fn asked_remotely(h: &Harness) -> String {
     let (status, v) = pair_through(h, &forwarded(Some(SAM))).await;
     assert_eq!(status, 202, "{v}");
     v["request_id"].as_str().unwrap().to_string()
 }
 
-/// Sam's phone paired over the tailnet: asked through the entry, approved on
-/// this Mac (`client approve`), collected through the entry. Its token.
 async fn paired_remotely(h: &Harness) -> String {
     let id = asked_remotely(h).await;
     approve(&h.store, &id, (h.state.now)()).unwrap();
@@ -1168,15 +1029,10 @@ async fn paired_remotely(h: &Harness) -> String {
     v["token"].as_str().unwrap().to_string()
 }
 
-/// The pending request `id`, as stored.
 fn pending_record(h: &Harness, id: &str) -> PendingRequest {
     h.store.read().unwrap().pending.into_iter().find(|p| p.request_id == id).unwrap()
 }
 
-/// A phone on the tailnet pairs through the entry; the operator approves it
-/// on this Mac; the approval records the identity the pairing request came
-/// with (Tailscale's user, `whois`'s device); the token then works through
-/// the entry, as `remote_requests` says it will.
 #[tokio::test]
 async fn a_device_pairs_over_the_tailnet_once_approved_on_this_mac() {
     let mut h = harness();
@@ -1198,16 +1054,12 @@ async fn a_device_pairs_over_the_tailnet_once_approved_on_this_mac() {
     assert!(v["capabilities"].as_array().unwrap().contains(&serde_json::json!("remote_requests")), "{v}");
     let req = adding(post("/client/work", Some(&token), work_body(Some("fast"), None)), &forwarded(Some(SAM)));
     assert_eq!(call(&h, req).await.0, 202);
-    // Kept on purpose, and said so in CLIENTS.md: the token is not usable only
-    // from the device. A process on this Mac holding it is answered as local.
+    // On purpose (docs/CLIENTS.md): a process on this Mac holding the token is answered as local.
     let (status, v) = call(&h, get("/client/whoami", &[("authorization", &auth)])).await;
     assert_eq!((status, v["via"].as_str()), (200, Some("local")), "{v}");
 }
 
-/// A forwarded pairing is never approved on its own: the process holding
-/// its loopback connection is Tailscale's, so no signature can speak for
-/// the device. Here that process even verifies as Mux Bot, which would
-/// pair a request from this Mac at once; through the entry it waits.
+/// The loopback process is Tailscale's, so no signature speaks for the device. Why: #3560.
 #[tokio::test]
 async fn a_forwarded_pairing_is_never_approved_on_its_own() {
     let mut h = harness();
@@ -1223,9 +1075,6 @@ async fn a_forwarded_pairing_is_never_approved_on_its_own() {
     assert_eq!((status, v["status"].as_str()), (200, Some("pending")), "{v}");
 }
 
-/// The dialog shows what Tailscale says about the device (the code, the
-/// tailnet user, the device's name), never the body's claims, and an
-/// Allow approves without remembering anything: the next pairing asks again.
 #[tokio::test]
 async fn the_dialog_shows_the_tailnet_identity_and_allow_remembers_nothing() {
     let mut h = harness();
@@ -1243,9 +1092,6 @@ async fn the_dialog_shows_the_tailnet_identity_and_allow_remembers_nothing() {
     dialog_shown(&h, 2).await;
 }
 
-/// The identity is the request's own, from Tailscale, never the body's: a
-/// body naming another device leaves the recorded device `whois`'s, and a
-/// body that tries to carry an identity is refused as any unknown field is.
 #[tokio::test]
 async fn the_recorded_identity_is_the_requests_never_the_bodys() {
     let mut h = harness();
@@ -1264,9 +1110,6 @@ async fn the_recorded_identity_is_the_requests_never_the_bodys() {
     assert_eq!(pending_count(&h), before);
 }
 
-/// A pairing through the entry that Tailscale names no user for (a tagged
-/// device) is refused with the code and its remedy, before `whois` runs
-/// and before anything is recorded.
 #[tokio::test]
 async fn a_forwarded_pairing_with_no_tailnet_user_is_refused() {
     let mut h = harness();
@@ -1278,9 +1121,6 @@ async fn a_forwarded_pairing_with_no_tailnet_user_is_refused() {
     assert_eq!(h.devices.asked(), 0);
 }
 
-/// Fail closed: when `whois` cannot say which device is at the forwarded
-/// address (it failed, or names none), a pairing is refused and nothing is
-/// recorded, and a paired device's request is refused and nothing runs.
 #[tokio::test]
 async fn when_whois_cannot_name_the_device_the_request_is_refused() {
     let mut h = harness();
@@ -1302,8 +1142,6 @@ async fn when_whois_cannot_name_the_device_the_request_is_refused() {
     assert!(h.ran.lock().unwrap().is_empty());
 }
 
-/// A token is pinned to the device it paired from: the same tailnet user on
-/// another of their devices is refused, naming that device.
 #[tokio::test]
 async fn a_token_used_from_another_device_of_the_same_user_is_refused() {
     let mut h = harness();
@@ -1320,10 +1158,6 @@ async fn a_token_used_from_another_device_of_the_same_user_is_refused() {
     assert_eq!(status, 200, "the device's other address is the same device: {v}");
 }
 
-/// `whois` runs only for a request through darkmux's entry, and only once
-/// the cheap checks pass: never for a request from this Mac, never with no
-/// entry, never without a valid token or with the wrong user. An answer
-/// that named a device is kept briefly; a failure is asked again.
 #[tokio::test]
 async fn whois_runs_only_through_the_entry_and_only_after_the_token_and_user() {
     let mut h = harness();
@@ -1350,10 +1184,6 @@ async fn whois_runs_only_through_the_entry_and_only_after_the_token_and_user() {
     assert_eq!(h.devices.asked(), 3, "a failure is never kept");
 }
 
-/// The token goes only to the device and user that asked for the pairing:
-/// a poll from this Mac is a 404, one from another user or device is
-/// refused with its code, and none of them uses up the delivery. A pairing
-/// made on this Mac is not collected through the entry.
 #[tokio::test]
 async fn the_poll_must_come_the_way_the_pairing_did() {
     let mut h = harness();
@@ -1376,9 +1206,6 @@ async fn the_poll_must_come_the_way_the_pairing_did() {
     assert_eq!(poll(&h, &local, SECRET).await.0, 200, "still collected on this Mac");
 }
 
-/// Revoking a device on this Mac stops it remotely at once: its token is
-/// unknown through the entry, and an approval it has not collected yet is
-/// taken back.
 #[tokio::test]
 async fn revoking_a_device_stops_it_through_the_entry_too() {
     let mut h = harness();
@@ -1397,8 +1224,6 @@ async fn revoking_a_device_stops_it_through_the_entry_too() {
     assert_eq!(poll_through(&h, &id, &forwarded(Some(SAM))).await.1["status"], "denied");
 }
 
-/// A remote pairing nobody approves expires like a local one, and an
-/// expired one cannot then be approved.
 #[tokio::test]
 async fn a_remote_pairing_nobody_approves_expires() {
     let mut h = harness();
@@ -1409,11 +1234,7 @@ async fn a_remote_pairing_nobody_approves_expires() {
     assert!(approve(&h.store, &id, (h.state.now)()).is_err());
 }
 
-/// (#3560 review) A remote request never evicts another: a device with two
-/// waiting is refused its third (a local process sending forged headers can
-/// name that device, so replacing its oldest would let it push out the real
-/// one's), and remote requests stop at their own cap, so they never fill the
-/// queue an app on this Mac pairs through.
+/// A local forger can name a device, so evicting would push out the real one's request. Why: #3560.
 #[tokio::test]
 async fn remote_requests_never_evict_and_have_their_own_cap() {
     let mut h = harness();
@@ -1445,9 +1266,7 @@ async fn remote_requests_never_evict_and_have_their_own_cap() {
     }
 }
 
-/// (#3560 review) A login that is not ASCII pairs and is answered: Tailscale
-/// sends it Q-encoded in the header, `whois` and `status` give it as it is,
-/// and the identity recorded is the login itself.
+/// Tailscale sends a non-ASCII login Q-encoded in the header. Why: #3560.
 #[tokio::test]
 async fn a_login_that_is_not_ascii_pairs_and_is_answered() {
     let mut h = harness();
@@ -1469,10 +1288,7 @@ async fn a_login_that_is_not_ascii_pairs_and_is_answered() {
     assert_eq!((status, v["via"].as_str()), (200, Some("tailnet")), "{v}");
 }
 
-/// (#3560 review) An address no device on the tailnet holds (one a forger
-/// made up) is refused from the cached status, before `whois` runs, on a
-/// pairing and on a token route; when the status cannot be read, the
-/// request is refused and `whois` does not run either.
+/// Why: #3560.
 #[tokio::test]
 async fn a_made_up_tailnet_address_costs_no_whois() {
     let mut h = harness();
@@ -1491,10 +1307,7 @@ async fn a_made_up_tailnet_address_costs_no_whois() {
     assert_eq!(h.devices.asked(), asked, "no whois for any of them");
 }
 
-/// (#3560 review) A local process can send a pairing request with any
-/// tailnet user in its header and any tailnet address: Tailscale's record of
-/// the device at that address must name that same user, on a pairing and on
-/// every request with a token, or it is refused.
+/// Why: #3560.
 #[tokio::test]
 async fn a_header_user_whois_does_not_confirm_is_refused() {
     let mut h = harness();
@@ -1511,10 +1324,7 @@ async fn a_header_user_whois_does_not_confirm_is_refused() {
     assert_eq!((status, v["code"].as_str()), (403, Some("remote_identity_unconfirmed")), "a token route too: {v}");
 }
 
-/// (#3560 review) Only the tailnet user this Mac is logged in as may pair
-/// over the tailnet (a shared tailnet's other users are a later setting).
-/// Another is refused naming who may, before `whois` runs; when Tailscale
-/// cannot say who this Mac is, every remote pairing waits.
+/// A shared tailnet's other users are a later setting. Why: #3560.
 #[tokio::test]
 async fn only_this_macs_own_tailnet_user_may_pair_remotely() {
     let mut h = harness();
@@ -1532,10 +1342,7 @@ async fn only_this_macs_own_tailnet_user_may_pair_remotely() {
     assert_eq!(pending_count(&h), 0);
 }
 
-/// (#3560 review) A caller with nothing valid never makes the Mac ask
-/// Tailscale anything: a poll of an unknown request or with a wrong secret,
-/// from any forged address, and a pairing request while the queue is full,
-/// are answered from the store alone.
+/// Why: #3560.
 #[tokio::test]
 async fn unauthenticated_pairing_calls_never_make_the_mac_ask_tailscale() {
     let mut h = harness();
@@ -1556,8 +1363,7 @@ async fn unauthenticated_pairing_calls_never_make_the_mac_ask_tailscale() {
     assert_eq!((h.devices.asked(), h.devices.own_asked.load(Ordering::SeqCst)), (0, 0));
 }
 
-/// (#3560 review) Tailscale is asked one call at a time, however many
-/// requests arrive together, as the pairing peer lookups are.
+/// Why: #3560.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tailscale_is_asked_one_call_at_a_time() {
     let mut h = harness();
@@ -1582,8 +1388,6 @@ async fn tailscale_is_asked_one_call_at_a_time() {
     assert_eq!(h.devices.most_at_once.load(Ordering::SeqCst), 1);
 }
 
-/// The pair secret is never kept or shown: the store holds its hash, and
-/// neither the dialog nor the serve log line carries it.
 #[tokio::test]
 async fn a_remote_pairings_secret_is_never_stored_or_shown() {
     let mut h = harness();
@@ -1597,9 +1401,6 @@ async fn a_remote_pairings_secret_is_never_stored_or_shown() {
     assert!(line.contains(SAM) && line.contains("darkmux client approve --code 4F7-K2Q") && !line.contains(SECRET), "{line}");
 }
 
-/// A device that paired on this Mac and then pairs over the tailnet is a
-/// new client with the identity recorded; the first keeps working on this
-/// Mac until it is revoked.
 #[tokio::test]
 async fn pairing_again_over_the_tailnet_makes_a_new_client() {
     let mut h = harness();
@@ -1616,8 +1417,6 @@ async fn pairing_again_over_the_tailnet_makes_a_new_client() {
     assert_eq!(call(&h, get("/client/whoami", &with_token(&forwarded(Some(SAM)), Some(&r)))).await.0, 200);
 }
 
-/// A web page reaches the entry too (a phone's browser): through the
-/// tailnet, an `Origin` is refused as on this machine.
 #[tokio::test]
 async fn through_the_tailnet_a_web_page_is_refused() {
     let mut h = harness();
@@ -1631,9 +1430,6 @@ async fn through_the_tailnet_a_web_page_is_refused() {
     assert_eq!((status, v["code"].as_str()), (403, Some("not_local")), "{v}");
 }
 
-/// With the entry up, a request from this machine is answered exactly as
-/// before, identity recorded or not; one that is neither local nor
-/// forwarded by the entry is `not_forwarded`.
 #[tokio::test]
 async fn with_the_entry_up_local_requests_are_unchanged() {
     let mut h = harness();
@@ -1649,8 +1445,7 @@ async fn with_the_entry_up_local_requests_are_unchanged() {
     assert_eq!((status, v["code"].as_str()), (403, Some("not_forwarded")), "{v}");
 }
 
-/// (#3560) `whoami.remote` is what this `client serve` did about the
-/// tailnet at its start: published (the URL), or why not (the reason).
+/// Why: #3560.
 #[tokio::test]
 async fn whoami_says_whether_and_where_client_serve_is_on_the_tailnet() {
     let mut h = harness();
@@ -1821,12 +1616,7 @@ async fn an_unreadable_policy_does_not_consume_the_token_delivery() {
     assert!(v["token"].is_string());
 }
 
-/// The reviewer's probe: one request waiting, then a flood from one
-/// process that holds 40 requests open, then the app. Who sent each request
-/// is found in rounds (one look at every connection, about 0.2 s here), each
-/// answering every request waiting when it began, so the app waits for at
-/// most two rounds whatever the flood holds open, and the rounds stay few.
-/// A lone request asks once (#3544: who sent it decides whether it pairs at once).
+/// Senders are found in rounds, each answering every request waiting when it began. Why: #3544.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_open_flood_delays_pairing_by_at_most_two_lookup_rounds() {
     let mut h = harness();
@@ -1850,16 +1640,13 @@ async fn a_held_open_flood_delays_pairing_by_at_most_two_lookup_rounds() {
     };
     let (flooded, (code, v, waited)) = tokio::join!(futures::future::join_all(flood), app);
     assert_eq!(code, 202, "{v}");
-    // The round count below is the bound; the wall clock only has to tell
-    // ~2 rounds apart from one lookup per queued request (8 s here).
+    // The round count is the bound; the clock only tells ~2 rounds from one lookup per request (8 s).
     assert!(waited < std::time::Duration::from_secs(2), "the app waited {waited:?}");
     assert!(flooded.iter().all(|(code, _)| *code == 202));
     assert!(rounds.load(Ordering::SeqCst) <= 3, "{} rounds", rounds.load(Ordering::SeqCst));
     assert_eq!(most.load(Ordering::SeqCst), 1, "never two rounds at once");
 }
 
-/// A request whose sender went away while it queued for a round starts
-/// none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_whose_sender_left_while_queued_starts_no_round() {
     let mut h = harness();
@@ -1879,9 +1666,6 @@ async fn a_request_whose_sender_left_while_queued_starts_no_round() {
     assert_eq!(rounds.load(Ordering::SeqCst), before);
 }
 
-/// An approval the app has not collected yet can be taken back: revoking
-/// the client name it will have (or denying the request) leaves a token
-/// nobody can collect, and the app hears `denied`.
 #[tokio::test]
 async fn an_uncollected_approval_can_be_revoked_or_denied() {
     let h = harness();
@@ -1961,9 +1745,7 @@ async fn unknown_paths_and_methods_answer_json() {
     assert!(v["error"].is_string());
 }
 
-/// A pairing request from a loopback peer on `port`, with a forged `Host`
-/// naming the listener (what a container reaching this machine through
-/// Docker's port forwarding can send), showing `code`.
+/// A forged `Host`, as a container reaching this machine through Docker's port forwarding can send.
 fn pair_from(port: u16, code: &str) -> Request<Body> {
     let mut body = pair_body();
     body["code"] = code.into();
@@ -1973,8 +1755,6 @@ fn pair_from(port: u16, code: &str) -> Request<Body> {
     req
 }
 
-/// With no process to tell requests apart by, the waiting requests are
-/// capped as a whole.
 #[tokio::test]
 async fn pending_requests_are_capped() {
     let h = harness();
@@ -1986,11 +1766,7 @@ async fn pending_requests_are_capped() {
     assert_eq!(code, 429, "{v}");
 }
 
-/// Every container's connection reaches this listener from one process on
-/// this machine (Docker's), with whatever `Host` it forges. That process
-/// holds at most a couple of the waiting requests, its newest replacing its
-/// oldest, so a flood from it never fills the queue: the app on this
-/// machine still pairs, by the code it shows.
+/// Every container's connection comes from Docker's one process. Why: #3498.
 #[tokio::test]
 async fn a_container_flooding_pair_requests_never_crowds_out_the_app() {
     let h = harness();
@@ -2000,7 +1776,6 @@ async fn a_container_flooding_pair_requests_never_crowds_out_the_app() {
     }
     let id = request_pairing(&h).await;
     let now = (h.state.now)();
-    // Docker's requests hold at most the bound.
     assert!(list_pending(&h.store, now).unwrap().len() <= PAIR_REQUESTS_PER_PROCESS + 1);
     let found = find_by_code(&h.store, "4f7-k2q", now).unwrap();
     assert_eq!(found.request_id, id);
@@ -2008,15 +1783,11 @@ async fn a_container_flooding_pair_requests_never_crowds_out_the_app() {
     let (code, v) = poll(&h, &id, SECRET).await;
     assert_eq!(code, 200, "the app pairs: {v}");
     assert!(v["token"].is_string());
-    // What it remembers of each request's process goes with the request.
     let _ = request_pairing(&h).await;
     assert!(!h.state.pair_peers.lock().unwrap().contains_key(&id), "a collected request is forgotten");
 }
 
-/// The app's own newest request replaces its oldest past the same bound,
-/// so an app that asks again (a new code) is never refused. Every request
-/// is attributed to its process (#3544: who sent it decides whether it
-/// pairs at once), so the bound holds from the first.
+/// Every request is attributed to its process from the first. Why: #3544.
 #[tokio::test]
 async fn an_app_that_asks_again_replaces_its_oldest_request() {
     let h = harness();
@@ -2052,11 +1823,7 @@ async fn whoami_without_or_with_a_wrong_token_is_401() {
     assert_eq!(code, 401);
 }
 
-/// (#3494 review) How an app tells 5.11 from 5.10, neither of which lists
-/// `capabilities` (`ClientCapability`'s docs): the recipe path exists from
-/// 5.11, for `PUT` only, so another method is the router's 405; a path no
-/// release has is the router's 404, the answer 5.10 gives that path. No
-/// token needed for either.
+/// `capabilities` is listed in neither release, so the route table tells them apart. Why: #3494.
 #[tokio::test]
 async fn an_older_darkmux_is_told_apart_by_its_route_table() {
     let h = harness();
@@ -2066,8 +1833,7 @@ async fn an_older_darkmux_is_told_apart_by_its_route_table() {
     assert_eq!((code, v["code"].as_str(), v["error"].as_str()), (404, Some("not_found"), Some("no such route")), "{v}");
 }
 
-/// (#3494) The OpenAPI document is authenticated as `whoami` is, and is
-/// the document built from the route table, naming this build's version.
+/// Why: #3494.
 #[tokio::test]
 async fn openapi_is_the_route_tables_document_behind_the_token() {
     let h = harness();
@@ -2083,9 +1849,6 @@ async fn openapi_is_the_route_tables_document_behind_the_token() {
     assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
 }
 
-/// Checking a bearer token reads the store under its shared lock and
-/// writes nothing: it goes ahead while another reader holds the store,
-/// where an exclusive lock would wait for it.
 #[tokio::test]
 async fn a_token_check_shares_the_store_with_other_readers() {
     let h = harness();
@@ -2105,8 +1868,6 @@ async fn a_token_check_shares_the_store_with_other_readers() {
     assert!(matches!(checked, Ok(Ok(_))), "the token check waited on a reader: {checked:?}");
 }
 
-/// A token revoked while its app keeps a connection open is refused on
-/// that app's very next request: the check reads the store each time.
 #[tokio::test]
 async fn a_revoked_token_is_refused_on_its_next_request() {
     let h = harness();
@@ -2148,8 +1909,7 @@ fn secrets_are_compared_as_blake3_hashes_in_constant_time() {
     assert!(secret_matches(&stored, "abc"));
     assert!(!secret_matches(&stored, "abd"));
     assert!(!secret_matches("not-hex", "abc"));
-    // Structural: the one comparison site compares `blake3::Hash` values,
-    // whose `PartialEq` is constant-time, never the hex strings.
+    // The one comparison site compares `blake3::Hash` (constant-time `PartialEq`), never hex. Why: #3451.
     let src = include_str!("client_pairing.rs");
     let body = src
         .split("fn secret_matches")
@@ -2182,9 +1942,7 @@ fn tokens_are_32_random_bytes_hex() {
 
 // ─── The config gate ─────────────────────────────────────────────────────
 
-/// (review) `client serve` runs the config gate before it listens, like
-/// `darkmux serve`: a misspelled `clients.profile` refuses the start instead
-/// of reading as unset (which would allow every local profile).
+/// A misspelling read as unset would allow every local profile. Why: #3451.
 #[test]
 #[serial_test::serial]
 fn client_serve_refuses_to_start_on_a_misspelled_clients_setting() {
@@ -2203,8 +1961,6 @@ fn client_serve_refuses_to_start_on_a_misspelled_clients_setting() {
     assert!(preflight().is_ok());
 }
 
-/// The policy is read fresh on every request, through the same gate: a
-/// misspelling written while serving refuses work, never reads as unset.
 #[test]
 #[serial_test::serial]
 fn a_misspelled_policy_written_while_serving_refuses_work() {
@@ -2225,9 +1981,6 @@ fn a_misspelled_policy_written_while_serving_refuses_work() {
     assert_eq!(read_profiles_policy_at(&path), Ok(None), "no file is unset");
 }
 
-/// A config that cannot be read (here a folder where the file should be)
-/// or that is not JSON refuses client work, naming the file; it never
-/// reads as the defaults.
 #[test]
 fn an_unreadable_or_broken_config_refuses_client_work() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2241,8 +1994,6 @@ fn an_unreadable_or_broken_config_refuses_client_work() {
     }
 }
 
-/// Replacing the store replaces the whole file; one it cannot write fails
-/// rather than reporting the store saved, and leaves the old store whole.
 #[test]
 fn replacing_the_store_replaces_the_file_or_fails_and_keeps_the_old() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2319,9 +2070,6 @@ fn clients_json_refuses_unknown_keys() {
     );
 }
 
-/// A key written twice in the store reads, through a `Value`, as its last
-/// copy alone: a pairing silently dropped. It refuses instead, naming the
-/// file and the key.
 #[test]
 fn a_store_with_a_key_written_twice_is_refused_naming_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -2346,9 +2094,6 @@ fn a_1_0_store_is_read_with_its_scopes_dropped() {
     assert_eq!(f.clients[0].name, "a");
 }
 
-/// A token check on a store that still needs its migration writes it once,
-/// as a full read does: the ids it mints are the ones every later check
-/// and read sees.
 #[test]
 fn a_token_check_on_an_older_store_writes_its_migration_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -2366,8 +2111,6 @@ fn a_token_check_on_an_older_store_writes_its_migration_once() {
     assert_eq!(on_disk["schema_version"], CLIENTS_SCHEMA_VERSION);
 }
 
-/// A 1.1 store's clients get an id each when it is read, written at once,
-/// so the next read sees the same ids.
 #[test]
 fn a_1_1_store_gives_each_client_a_stable_id() {
     let dir = tempfile::tempdir().unwrap();
@@ -2387,10 +2130,7 @@ fn a_1_1_store_gives_each_client_a_stable_id() {
     assert!(std::fs::read_to_string(&path).unwrap().contains(r#""schema_version": "1.3""#));
 }
 
-/// (#3560) 1.3 adds a client's optional `tailnet` identity: a 1.2 store
-/// reads as 1.3 with none, an identity round-trips, an unknown key inside it
-/// is refused like any other (naming the path), and a darkmux that reads 1.2
-/// would refuse the 1.3 store as newer, never as an unknown key.
+/// Why: #3560.
 #[test]
 fn a_1_2_store_reads_as_1_3_and_a_tailnet_identity_round_trips() {
     let dir = tempfile::tempdir().unwrap();
@@ -2433,8 +2173,6 @@ fn a_1_2_store_reads_as_1_3_and_a_tailnet_identity_round_trips() {
     assert_eq!(darkmux_types::data_version::newer(&doc, "1.2").as_deref(), Some("1.3"));
 }
 
-/// `peek` (doctor's read) never writes: an older store stays as it was and
-/// an absent one is not created.
 #[test]
 fn peeking_at_the_store_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -2447,8 +2185,6 @@ fn peeking_at_the_store_writes_nothing() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), old, "not migrated on disk");
 }
 
-/// `peek` reads under the store's shared lock, so it never catches a store
-/// half rewritten (truncated, then written) by a writer holding the lock.
 #[test]
 fn peeking_never_sees_a_half_written_store() {
     use std::io::{Seek, Write};
@@ -2499,11 +2235,7 @@ fn work_body(profile: Option<&str>, workdir: Option<&str>) -> Value {
     serde_json::json!({"role": "coder", "message": "hello", "profile": profile, "workdir": workdir})
 }
 
-/// (#3451 review) A client's `workdir` must be exactly one workspace
-/// directly under the worktrees base. The base itself, darkmux's held
-/// repositories and records beside the workspaces (dot entries), a path
-/// inside a workspace and a symlink to any of them are refused before
-/// anything runs; a real workspace is admitted.
+/// Why: #3451.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_client_workdir_is_exactly_one_workspace() {
@@ -2674,8 +2406,6 @@ async fn with_the_setting_unset_a_hosted_profile_is_403() {
     assert!(h.ran.lock().unwrap().is_empty());
 }
 
-/// (review) With the setting unset, an omitted profile is checked like a
-/// named one: a role bound to a hosted profile does not run on it.
 #[tokio::test]
 async fn with_the_setting_unset_an_omitted_profile_that_is_hosted_is_403() {
     let h = harness();
@@ -2689,7 +2419,6 @@ async fn with_the_setting_unset_an_omitted_profile_that_is_hosted_is_403() {
     let e = v["error"].as_str().unwrap();
     assert!(e.contains("hosted") && e.contains("isn't local"), "{v}");
     assert!(h.ran.lock().unwrap().is_empty());
-    // Granted by name, it runs.
     h.allow(&["hosted"]);
     let (code, v) = call(
         &h,
@@ -2699,8 +2428,6 @@ async fn with_the_setting_unset_an_omitted_profile_that_is_hosted_is_403() {
     assert_eq!(code, 202, "{v}");
 }
 
-/// (review) A locality check that cannot answer refuses, also for an
-/// omitted profile.
 #[tokio::test]
 async fn an_unanswerable_locality_check_refuses_an_omitted_profile() {
     let mut h = harness();
@@ -2969,8 +2696,6 @@ fn write_recipe(wt: &Path, text: &str) {
     std::fs::write(wt.join(".darkmux/preview.json"), text).unwrap();
 }
 
-/// A workspace made from the user's own checkout (`source_path`): the
-/// checkout, the workspace's name and its directory.
 async fn checkout_workspace(h: &Harness, token: &str) -> (PathBuf, String, PathBuf) {
     let mine = h.dir.path().join("site");
     fixture_repo(&mine);
@@ -2994,8 +2719,6 @@ async fn checkout_workspace(h: &Harness, token: &str) -> (PathBuf, String, PathB
 
 const A_RECIPE: &str = r#"{"schema_version": "1.0", "command": "npm run dev", "env": {"PORT": "{port}"}}"#;
 
-/// The recipe comes from the user's own checkout, by workspace name or by
-/// the workspace's directory, checked.
 #[tokio::test]
 async fn a_recipe_is_read_from_the_users_own_checkout() {
     let h = harness();
@@ -3013,9 +2736,6 @@ async fn a_recipe_is_read_from_the_users_own_checkout() {
     assert_eq!(code, 400);
 }
 
-/// No checkout of the user's (a plain folder, a clone), or none of the
-/// recipe in it, is a 404 that says what to do; a workspace's own copy
-/// never counts.
 #[tokio::test]
 async fn no_recipe_is_404_and_says_where_to_put_one() {
     let h = harness();
@@ -3201,13 +2921,12 @@ fn the_child_runner_parses_the_json_envelope_and_reports_failures() {
     assert_eq!(e.error, "boom", "the raw stderr");
     assert_eq!(e.code, None, "no dispatch.error code recorded");
 
-    // (#3468) A child that failed carries the code its `dispatch.error` named.
+    // Why: #3468.
     let refused = FakeTeardown { code: Some("wont_fit".into()), ..FakeTeardown::default() };
     let e = run_dispatch_child(&bad, &spec, &CancelFlag::default(), GRACE, &refused).unwrap_err();
     assert_eq!(e.code.as_deref(), Some("wont_fit"));
 
-    // (#3505) A refused dispatch prints its refusal envelope on stdout: that
-    // is a failed run carrying the envelope's code, never a finished one.
+    // Why: #3505.
     let no = dir.path().join("no");
     std::fs::write(
         &no,
@@ -3221,9 +2940,7 @@ printf '{\"result\":\"refused\",\"code\":\"busy\",\"error\":\"held\"}'\necho 'he
     assert_eq!((e.reason.as_str(), e.code.as_deref()), ("exit 1", Some("busy")), "{e:?}");
     assert_eq!(e.error, "held");
 
-    // (#3578) A dispatch that never reached the model prints its error
-    // envelope and exits 1: a failed run with the envelope's error, never
-    // `done` (Mux Bot showed "Changed nothing").
+    // Mux Bot showed "Changed nothing". Why: #3578.
     let down = dir.path().join("down");
     std::fs::write(
         &down,
@@ -3236,11 +2953,7 @@ printf '{\"result\":\"refused\",\"code\":\"busy\",\"error\":\"held\"}'\necho 'he
     assert!(e.error.contains("Connection refused"), "{e:?}");
 }
 
-/// (#3578, operator decision) A run is judged by its envelope's `result`,
-/// not the exit code: only `error` and `refused` are failures. An escalated
-/// run (`escalation_*`, which exits 1) is done, with its answer and its
-/// result for the client to read. No envelope at all is a failure whatever
-/// the exit code: there is nothing to report as done.
+/// Judged by the envelope's `result`, not the exit code (operator decision). Why: #3578.
 #[test]
 fn an_envelope_is_judged_by_its_result_not_the_exit_code() {
     let error = r#"{"result":"error","error":"Connection refused (os error 61)"}"#;
@@ -3253,8 +2966,6 @@ fn an_envelope_is_judged_by_its_result_not_the_exit_code() {
     assert_eq!((done["result"].as_str(), done["final_assistant"].as_str()), (Some("escalation_compaction_limit_reached"), Some("partial")));
 }
 
-/// The same through the child runner: an escalated dispatch exits 1 and its
-/// envelope is the run's result, never an error.
 #[test]
 fn an_escalated_dispatch_is_done_with_its_result() {
     let dir = tempfile::tempdir().unwrap();
@@ -3277,8 +2988,6 @@ fn an_escalated_dispatch_is_done_with_its_result() {
     assert_eq!(v["result"], "escalation_compaction_limit_reached");
 }
 
-/// The envelope's error leads a failed run's text, unless stderr already
-/// carries it.
 #[test]
 fn a_failed_runs_text_leads_with_the_envelope_error_once() {
     assert_eq!(failure_tail(Some("refused".into()), "boom\n".into()), "refused\nboom");
@@ -3346,9 +3055,7 @@ async fn only_the_client_that_started_a_run_may_cancel_it() {
     assert_eq!(cancel(&h, Some(&a), &id).await.0, 202);
 }
 
-/// (#3467) A running work item whose dispatch is starting its model says
-/// so, with the elapsed time, as the run lifecycle decides it; once the
-/// model is ready it reads plain `running` again (no extra keys).
+/// Why: #3467.
 #[tokio::test]
 async fn running_work_says_when_it_is_starting_its_model() {
     let h = harness();
@@ -3363,10 +3070,7 @@ async fn running_work_says_when_it_is_starting_its_model() {
     assert_eq!(cancel(&h, Some(&t), &id).await.0, 202);
 }
 
-/// (#3467) The production reader: the work's dispatch session
-/// (`.adhoc.<role>.<work_id>`) read from the flow day files through the run
-/// lifecycle, incrementally (a later read sees what was appended). Another
-/// session's model start is not this work's.
+/// Why: #3467.
 #[test]
 fn the_work_activity_reader_follows_the_dispatchs_records() {
     let dir = tempfile::tempdir().unwrap();
@@ -3398,14 +3102,13 @@ fn the_work_activity_reader_follows_the_dispatchs_records() {
     assert_eq!(read(), (Some(crate::runs::RunActivity::StartingModel), Some(30_000)));
     append(&[rec(ours, "dispatch.model.ready", model(31_000))]);
     assert_eq!(read(), (None, None), "ready: running as usual");
-    // (#3504) A queued wait reads `queued`, its time the latest wait record's.
+    // Why: #3504.
     append(&[rec(ours, "dispatch.queue.wait", model(0)), rec(ours, "dispatch.queue.wait", model(20_000))]);
     assert_eq!(read(), (Some(crate::runs::RunActivity::Queued), Some(20_000)));
     append(&[rec(ours, "dispatch.queue.resume", model(21_000))]);
     assert_eq!(read(), (None, None), "resumed: running as usual");
 
-    // (#3467 review) A role id outside `[A-Za-z0-9-]` is escaped on the
-    // wire; its work is still found.
+    // Why: #3467.
     let escaped = darkmux_types::session_id::SessionId::adhoc(
         darkmux_types::session_id::RunId::mission("dispatch-code-1-a-0").unwrap(),
         "code_writer",
@@ -3430,12 +3133,10 @@ async fn cancelling_a_finished_run_is_409() {
     );
 }
 
-/// What the production teardown would have done, recorded.
 #[derive(Default)]
 struct FakeTeardown {
     start: Option<StartedRun>,
     terminal_exists: bool,
-    /// The `code` the run's `dispatch.error` named, as the flow would say.
     code: Option<String>,
     stopped_for: Mutex<Vec<u32>>,
     emitted: Mutex<Vec<StartedRun>>,
@@ -3494,8 +3195,7 @@ fn spec_w1() -> WorkSpec {
     }
 }
 
-/// Request a cancel once the fake child says it is ready (its signal
-/// disposition set), so TERM never races its `trap`.
+/// Once its signal disposition is set, so TERM never races its `trap`.
 fn cancel_when_ready(child: &Path) -> Arc<CancelFlag> {
     let flag = Arc::new(CancelFlag::default());
     let (f, ready) = (
@@ -3619,8 +3319,6 @@ fn after_a_hard_kill_the_terminal_is_written_only_when_none_exists() {
     );
 }
 
-/// The cancelled terminal goes to the sink; a sink that fails, or a run
-/// whose ids cannot be read, says why instead of passing silently.
 #[test]
 fn the_cancelled_terminal_is_written_or_the_failure_named() {
     let mut got = None;
@@ -3685,9 +3383,7 @@ fn the_start_is_found_by_its_work_id_in_the_flow_day_files() {
         "a start is not a terminal"
     );
 
-    // (#3467 review) A role id outside `[A-Za-z0-9-]` is escaped in the
-    // session id (`code_writer` is `code_5Fwriter` on the wire): found all
-    // the same.
+    // `code_writer` is `code_5Fwriter` on the wire. Why: #3467.
     let escaped = darkmux_types::session_id::SessionId::adhoc(
         darkmux_types::session_id::RunId::mission("dispatch-code-1-a-0").unwrap(),
         "code_writer",
@@ -3806,10 +3502,7 @@ fn a_large_diff_is_capped_with_a_marker() {
     );
 }
 
-/// (#3457) A run that turns the work copy's submodule into a repository of
-/// its own (and adds an untracked nested one), each carrying an fsmonitor
-/// and a clean filter, and sets `ignore = none` for the submodule in
-/// `.gitmodules`: the snapshot and the diff of what changed run none of it.
+/// Why: #3457.
 #[test]
 fn snapshot_runs_nothing_a_planted_submodule_or_nested_repo_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -3866,10 +3559,7 @@ fn snapshot_runs_nothing_a_planted_submodule_or_nested_repo_names() {
     assert!(changes.skipped.contains(&"nested".to_string()), "{:?}", changes.skipped);
 }
 
-/// (#3457) A work copy whose held repository's config defines a filter
-/// driver (git-crypt, `git lfs install --local`, or one a run wrote) is
-/// refused for a snapshot and a commit, naming the driver and the fix, never
-/// read or committed in its unfiltered form.
+/// Why: #3457.
 #[test]
 fn a_work_copy_whose_repo_config_defines_a_filter_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -3882,9 +3572,7 @@ fn a_work_copy_whose_repo_config_defines_a_filter_is_refused() {
     assert!(err.contains("filter.crypt"), "{err}");
 }
 
-/// The operator's global `diff.submodule = diff` makes a diff that shows a
-/// changed submodule run `git diff` inside it, in the repository the run
-/// planted there: reading a run's changes still runs none of its commands.
+/// Global `diff.submodule = diff` runs `git diff` inside the planted repository. Why: #3496.
 #[test]
 #[serial_test::serial]
 fn reading_changes_runs_nothing_a_planted_submodule_names_under_diff_submodule_diff() {
@@ -3911,8 +3599,6 @@ fn reading_changes_runs_nothing_a_planted_submodule_names_under_diff_submodule_d
     unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", &global) };
     let read = (|| {
         let before = snapshot_tree(&wd)?;
-        // The run: its own clone with a commit of its own, carrying filters
-        // and a textconv, and a changed file.
         let sub = w.join("sub");
         let _ = std::fs::remove_dir_all(&sub);
         run_git(None, &["clone", "-q", sub_src.to_str().unwrap(), sub.to_str().unwrap()]);
@@ -3943,12 +3629,7 @@ fn reading_changes_runs_nothing_a_planted_submodule_names_under_diff_submodule_d
     assert!(!marker.exists(), "reading the changes ran the planted submodule's config");
 }
 
-/// A run that fills the work copy's unpopulated submodule with a repository
-/// of its own, at the very commit the index records, so git sees no new
-/// commit and checks its files instead, which spawns git inside it. The
-/// changes read report the submodule; committing them runs nothing the
-/// planted repository names, and its gitlink stays out of the commit while
-/// the run's ordinary file goes in.
+/// At the recorded commit git sees no new commit and checks the files, spawning git inside. Why: #3496.
 #[test]
 fn committing_a_run_runs_nothing_a_planted_submodule_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -3966,16 +3647,13 @@ fn committing_a_run_runs_nothing_a_planted_submodule_names() {
     run_git(Some(&w), &["add", "a.txt"]);
     run_git(Some(&w), &["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub_src.to_str().unwrap(), "sub"]);
     run_git(Some(&w), &["commit", "-qm", "with sub"]);
-    // Unpopulated, as in a fresh worktree: the gitlink is in the index, the
-    // folder is empty.
+    // Unpopulated, as in a fresh worktree: the gitlink is in the index, the folder is empty.
     run_git(Some(&w), &["submodule", "--quiet", "deinit", "-f", "--", "sub"]);
     run_git(Some(&w), &["config", "user.name", "t"]);
     run_git(Some(&w), &["config", "user.email", "t@t"]);
     let wd = WorkCopy { work_tree: w.clone(), git_dir: g.canonicalize().unwrap() };
     let before = snapshot_tree(&wd).expect("snapshots");
 
-    // The run: its own clone at the recorded commit, carrying an fsmonitor
-    // and a clean filter, a changed file inside it, `ignore = none`.
     let sub = w.join("sub");
     let _ = std::fs::remove_dir_all(&sub);
     run_git(None, &["clone", "-q", sub_src.to_str().unwrap(), sub.to_str().unwrap()]);
@@ -4006,10 +3684,6 @@ fn committing_a_run_runs_nothing_a_planted_submodule_names() {
     assert!(!committed.lines().any(|l| l == "sub"), "a gitlink is never committed: {committed}");
 }
 
-/// Each way a submodule reaches a run's paths stays out of its commit: a
-/// gitlink the index records (here one whose folder the run deleted), a
-/// repository the run made (no gitlink yet), and a file inside a populated
-/// submodule. The run's ordinary file still commits.
 #[test]
 fn a_runs_submodules_stay_out_of_its_commit() {
     let dir = tempfile::tempdir().unwrap();
@@ -4042,9 +3716,7 @@ fn a_runs_submodules_stay_out_of_its_commit() {
     assert_eq!(committed, "a.txt", "only the run's ordinary file is committed");
 }
 
-/// A run whose only change is a submodule commits nothing, and says why,
-/// rather than handing git an empty path list (which would commit whatever
-/// else is staged).
+/// An empty path list would commit whatever else is staged. Why: #3496.
 #[test]
 fn a_run_that_changed_only_a_submodule_commits_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -4108,9 +3780,6 @@ async fn a_done_run_reports_its_changes_and_null_outside_git() {
     assert_eq!(done["changes"], Value::Null, "no workdir, nothing to diff");
 }
 
-/// Once `client serve` begins to stop, a request that could start
-/// something (work, a preview, a pairing) is refused with `unavailable`
-/// and starts nothing; reads still answer.
 #[tokio::test]
 async fn once_stopping_a_request_that_could_start_something_is_refused() {
     let h = harness();
@@ -4167,15 +3836,10 @@ fn run_git(dir: Option<&Path>, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// Where a planted git hook would leave its mark if the host ran it: beside
-/// the worktrees base, outside every work copy.
 fn host_ran_marker(work_copy: &Path) -> PathBuf {
     work_copy.parent().unwrap().parent().unwrap().join("host-ran-the-runs-git-config")
 }
 
-/// What a hostile run does to its work copy's git: replaces `.git` (a file
-/// or a directory) with a fresh repository whose config makes git run a
-/// command, by `core.fsmonitor` or by a clean filter `.gitattributes` names.
 fn plant_git_config(w: &Path, kind: &str) {
     let marker = host_ran_marker(w);
     let dot_git = w.join(".git");
@@ -4208,7 +3872,6 @@ fn plant_git_config(w: &Path, kind: &str) {
         .unwrap();
 }
 
-/// A repo with one commit on `main` and a `dev` branch.
 fn fixture_repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     run_git(Some(dir), &["init", "--quiet", "-b", "main"]);
@@ -4338,9 +4001,7 @@ async fn an_existing_checkout_of_the_repo_is_reused_whatever_its_name() {
     assert!(h.cloned.lock().unwrap().is_empty());
 }
 
-/// A held clone on no bot's branch (its default branch, as clones were
-/// before they got one) is never handed to a bot: its runs would commit to
-/// the default branch.
+/// Its runs would commit to the default branch. Why: #3513.
 #[tokio::test]
 async fn a_clone_on_no_bots_branch_is_never_handed_out() {
     let h = harness();
@@ -4408,7 +4069,6 @@ async fn a_symlinked_checkout_is_never_reused_or_clobbered() {
         .unwrap()
         .file_type()
         .is_symlink());
-    // And it can't be worked in or reported by name.
     let (code, _) = call(
         &h,
         get(
@@ -4601,11 +4261,7 @@ async fn work_refuses_bad_unknown_or_doubled_workspaces() {
     assert!(h.ran.lock().unwrap().is_empty());
 }
 
-/// A paired app runs work only in a workspace darkmux made for an app. A
-/// mission's worktree folder under the base (`<base>/<repo>/<phase>`) and a
-/// folder darkmux holds a repository for but made for no app are refused by
-/// name and by path, with a code, before anything runs. (#3683) A
-/// workspace made for another pairing is the owner's like any other.
+/// Why: #3683.
 #[tokio::test]
 async fn work_runs_only_in_a_workspace_made_for_an_app() {
     let h = harness();
@@ -4628,7 +4284,6 @@ async fn work_runs_only_in_a_workspace_made_for_an_app() {
         }
     }
     assert!(h.ran.lock().unwrap().is_empty(), "nothing ran");
-    // Nor can it look at or start anything in one made for no app.
     for req in [
         get("/client/workspaces/nobodys", &[("authorization", &bearer(&token))]),
         get("/client/workspaces/nobodys/changes", &[("authorization", &bearer(&token))]),
@@ -4649,8 +4304,7 @@ async fn work_runs_only_in_a_workspace_made_for_an_app() {
     assert_eq!(code, 200, "(#3683) another pairing's workspace is the owner's: {v}");
 }
 
-/// (#3683) Two of the owner's devices asking for the same repo for the same
-/// bot get the same work copy, and either can run in it.
+/// Why: #3683.
 #[tokio::test]
 async fn every_device_of_the_owner_gets_the_same_work_copy_of_a_repo() {
     let h = harness();
@@ -4669,8 +4323,6 @@ async fn every_device_of_the_owner_gets_the_same_work_copy_of_a_repo() {
     assert_eq!(code, 202, "{v}");
 }
 
-/// `git <args>` against workspace `name`'s held repository (a clone's
-/// `--separate-git-dir`).
 fn held_git(h: &Harness, name: &str, args: &[&str]) -> String {
     let gd = crate::client_git::clone_git_dir(&h.base, name);
     let mut all = vec!["--git-dir", gd.to_str().unwrap()];
@@ -4678,9 +4330,6 @@ fn held_git(h: &Harness, name: &str, args: &[&str]) -> String {
     run_git(None, &all)
 }
 
-/// A workspace cloned from a repo link starts on a `mux/<bot>-` branch of
-/// its own, cut where the clone checked out, so its runs commit there and
-/// the default branch never moves; `/changes` compares that branch with it.
 #[tokio::test]
 async fn a_cloned_workspaces_runs_commit_to_its_own_mux_branch_never_the_default() {
     let h = harness();
@@ -4705,10 +4354,6 @@ async fn a_cloned_workspaces_runs_commit_to_its_own_mux_branch_never_the_default
     assert_eq!(files, ["README.md"], "{c}");
 }
 
-/// Two bots of one app on one repo each get a workspace and a branch of
-/// their own. A repo-link request never gets a worktree (the other bot's
-/// local folder) nor a bot's whose name only starts with this one's; the
-/// same bot asking again gets its own back.
 #[tokio::test]
 async fn two_bots_of_one_app_get_their_own_workspace_and_branch_of_a_repo() {
     let h = harness();
@@ -4738,10 +4383,6 @@ async fn two_bots_of_one_app_get_their_own_workspace_and_branch_of_a_repo() {
     assert_eq!(distinct.len(), names.len(), "{names:?}");
 }
 
-/// Bots whose names make the same slug ("Bot A" and "bot_a"; names of no
-/// Latin letters, and no name at all, which all make `app`; long names that
-/// cut to the same 32 characters) each get a workspace and branch of their
-/// own, from a repo link or a local checkout; each gets its own back.
 #[tokio::test]
 async fn bots_whose_names_make_the_same_slug_get_their_own_workspaces() {
     let h = harness();
@@ -4777,12 +4418,7 @@ async fn bots_whose_names_make_the_same_slug_get_their_own_workspaces() {
     }
 }
 
-/// A clone left on a branch of the user's (as clones were made before they
-/// got a branch of their own: on the default branch, or on the ref asked
-/// for, which an app keeps using by name) is moved onto a bot's branch
-/// before a run starts in it, taking what it already holds along: that
-/// branch never moves again. Until then `/changes` refuses it, since a PR
-/// or backup from it would push the bot's commits straight onto it.
+/// `/changes` refuses it until then: a PR or backup would push the bot's commits onto it. Why: #3513.
 #[tokio::test]
 async fn a_clone_left_on_a_users_branch_moves_onto_a_bots_branch_before_a_run() {
     for (git_ref, old_branch) in [(None, "main"), (Some("dev"), "dev")] {
@@ -4794,8 +4430,7 @@ async fn a_clone_left_on_a_users_branch_moves_onto_a_bots_branch_before_a_run() 
         }
         let (code, v) = call(&h, post("/client/workspaces", Some(&token), body)).await;
         assert_eq!(code, 201, "{v}");
-        // The old shape: a run already committed on the user's branch, which
-        // is checked out.
+        // The old shape: a run already committed on the user's checked-out branch.
         let first = run_in(&h, &token, "hcr", "edit-readme").await;
         let earlier = held_git(&h, "hcr", &["rev-parse", "HEAD"]);
         held_git(&h, "hcr", &["update-ref", &format!("refs/heads/{old_branch}"), &earlier]);
@@ -4824,9 +4459,7 @@ async fn changes_of(h: &Harness, token: &str, name: &str) -> (u16, Value) {
 
 // ---- workspace locking: one name at a time, never one for all --------------
 
-/// A clone that waits, for any URL naming `slow`, until the test opens its
-/// gate: (the state cloning that way, a flag set once it is waiting, the
-/// gate).
+/// Waits, for any URL naming `slow`, until the test opens its gate.
 fn slow_clone_state(h: &Harness) -> (ClientServerState, Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>) {
     use std::sync::atomic::AtomicBool;
     let (waiting, open) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
@@ -4847,7 +4480,6 @@ fn slow_clone_state(h: &Harness) -> (ClientServerState, Arc<std::sync::atomic::A
     (state, waiting, open)
 }
 
-/// Waits (up to 10 s) for `flag`.
 async fn until_set(flag: &std::sync::atomic::AtomicBool) {
     for _ in 0..1000 {
         if flag.load(Ordering::SeqCst) {
@@ -4858,9 +4490,6 @@ async fn until_set(flag: &std::sync::atomic::AtomicBool) {
     panic!("never set");
 }
 
-/// A clone that takes its time (up to ten minutes, for a big repo) holds
-/// up nobody else: another bot's workspace, a reuse, a template project and
-/// a worktree are all made meanwhile.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_clone_never_holds_up_another_bots_workspace() {
     let h = harness();
@@ -4891,8 +4520,6 @@ async fn a_slow_clone_never_holds_up_another_bots_workspace() {
     assert_eq!((code, v["workspace"].as_str()), (201, Some("slow")), "{v}");
 }
 
-/// One bot asking for one repo twice at once gets one workspace: the second
-/// request waits for the first's clone and reuses it, never a second clone.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_bot_asking_twice_at_once_gets_one_workspace() {
     let h = harness();
@@ -4911,9 +4538,7 @@ async fn one_bot_asking_twice_at_once_gets_one_workspace() {
     assert_eq!(h.cloned.lock().unwrap().len(), 1);
 }
 
-/// Looking for a bot's workspace to reuse runs no git in a workspace its
-/// records give to another bot or another app: there, every git call would
-/// hang (its repository's config is a pipe nobody writes).
+/// There every git call would hang: its repository's config is a pipe nobody writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn reuse_runs_no_git_in_another_bots_or_apps_workspace() {
     let h = harness();
@@ -4923,7 +4548,7 @@ async fn reuse_runs_no_git_in_another_bots_or_apps_workspace() {
     assert_eq!(code, 201, "{other}");
     let (code, theirs) = call(&h, ask("Theirs")).await;
     assert_eq!(code, 201, "{theirs}");
-    // (#3683) Made for another pairing: still another bot's, so never read.
+    // Why: #3683.
     crate::client_workspace::record_owner(&h.base, theirs["workspace"].as_str().unwrap(), "c-someone-else").unwrap();
     let pipes: Vec<PathBuf> = [&other, &theirs]
         .iter()
@@ -4936,8 +4561,7 @@ async fn reuse_runs_no_git_in_another_bots_or_apps_workspace() {
     }
     let made = tokio::time::timeout(std::time::Duration::from_secs(10), call(&h, ask("Mine")));
     let Ok((code, v)) = made.await else {
-        // Let a git waiting on a pipe go (it reads an empty config), so the
-        // failure is reported now rather than at the runner's bound.
+        // Lets a git waiting on the pipe go, so the failure shows now, not at the runner's bound.
         for _ in 0..50 {
             for config in &pipes {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -4950,10 +4574,7 @@ async fn reuse_runs_no_git_in_another_bots_or_apps_workspace() {
     assert_eq!(code, 201, "{v}");
 }
 
-/// (measurement, not a check) How long reusing a bot's clone takes with 1
-/// and with 21 workspaces of the repo under the base, 20 of them other
-/// bots'. `cargo nextest run -p darkmux-serve reuse_time --run-ignored only
-/// --no-capture`.
+/// Measurement, not a check: `cargo nextest run -p darkmux-serve reuse_time --run-ignored only --no-capture`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn reuse_time_at_1_and_21_workspaces() {
@@ -4968,7 +4589,6 @@ async fn reuse_time_at_1_and_21_workspaces() {
     reuse_timed(&h, &token, "21 workspaces").await;
 }
 
-/// Prints the median of five reuses of bot `Mine`'s clone of HCR.
 async fn reuse_timed(h: &Harness, token: &str, label: &str) {
     let mut took = Vec::new();
     for _ in 0..5 {
@@ -4983,7 +4603,6 @@ async fn reuse_timed(h: &Harness, token: &str, label: &str) {
 
 // ---- removing a workspace ---------------------------------------------------
 
-/// `DELETE /client/workspaces/{name}`, with `body` when given.
 async fn remove_ws(h: &Harness, token: &str, name: &str, body: Option<Value>) -> (u16, Value) {
     let req = Request::builder()
         .method("DELETE")
@@ -4995,7 +4614,6 @@ async fn remove_ws(h: &Harness, token: &str, name: &str, body: Option<Value>) ->
     call(h, req).await
 }
 
-/// What darkmux keeps under the base for workspace `name`, by file name.
 fn kept_for(h: &Harness, name: &str) -> Vec<String> {
     let mut kept: Vec<String> = std::fs::read_dir(&h.base)
         .unwrap()
@@ -5006,9 +4624,6 @@ fn kept_for(h: &Harness, name: &str) -> Vec<String> {
     kept
 }
 
-/// An app removes its clone: the folder, its repository and every record
-/// beside it go, and asking for the repo again makes a new one under the
-/// same name.
 #[tokio::test]
 async fn an_app_removes_its_clone_and_its_name_is_free_again() {
     let h = harness();
@@ -5028,8 +4643,6 @@ async fn an_app_removes_its_clone_and_its_name_is_free_again() {
     assert_eq!((code, again["workspace"].as_str()), (201, Some("hcr")), "{again}");
 }
 
-/// A bot's template projects take `<bot>`, `<bot>-2` ... `<bot>-99`; once
-/// all are taken the next is refused, and removing one frees its name.
 #[tokio::test]
 async fn a_template_name_is_free_again_once_its_project_is_removed() {
     let h = harness();
@@ -5048,9 +4661,6 @@ async fn a_template_name_is_free_again_once_its_project_is_removed() {
     assert_eq!((code, v["workspace"].as_str()), (201, Some("bakery")), "{v}");
 }
 
-/// A clone or a template project whose runs committed holds commits that
-/// are nowhere else: removing it is refused with `unsaved_commits` until
-/// the app says `force`.
 #[tokio::test]
 async fn a_workspace_holding_commits_nowhere_else_is_removed_only_with_force() {
     let h = harness();
@@ -5069,10 +4679,6 @@ async fn a_workspace_holding_commits_nowhere_else_is_removed_only_with_force() {
     }
 }
 
-/// Removing a worktree of the user's checkout takes its folder and its
-/// admin directory there. Its `mux/` branch goes once another branch holds
-/// its commits; one holding a run's commits nothing else holds stays
-/// (`force` takes it). The user's own branches and files never change.
 #[tokio::test]
 async fn removing_a_worktree_never_touches_the_users_branches() {
     let h = harness();
@@ -5110,10 +4716,6 @@ async fn removing_a_worktree_never_touches_the_users_branches() {
     assert!(!run_git(Some(&mine), &["branch", "--list", "feature"]).is_empty(), "the user's branch stays");
 }
 
-/// A workspace is not removed while something uses it: a run in it, or a
-/// hold another process took (`client workspace rm` holds it alone; a run
-/// in `client serve` shares it). Neither is anything started in one being
-/// removed. Only the app that owns it may remove it.
 #[tokio::test]
 async fn a_workspace_in_use_is_not_removed_nor_used_while_removed() {
     use crate::client_workspace::{try_hold, Hold};
@@ -5158,8 +4760,6 @@ async fn a_workspace_in_use_is_not_removed_nor_used_while_removed() {
     assert_eq!(code, 200, "{gone}");
 }
 
-/// A removed workspace's live preview is stopped first, and no preview
-/// starts in one being removed.
 #[tokio::test]
 async fn removing_a_workspace_stops_its_preview_first() {
     use crate::client_workspace::{try_hold, Hold};
@@ -5182,8 +4782,6 @@ async fn removing_a_workspace_stops_its_preview_first() {
     assert!(!h.base.join(&name).exists());
 }
 
-/// A DELETE refused for commits nowhere else leaves the workspace's live
-/// preview running: the refusal is decided before anything is stopped.
 #[tokio::test]
 async fn a_refused_removal_leaves_the_preview_running() {
     let h = harness();
@@ -5202,10 +4800,6 @@ async fn a_refused_removal_leaves_the_preview_running() {
     assert!(answers(ready["port"].as_u64().unwrap()));
 }
 
-/// A clone a stopped `client serve` left half done (`.<name>.partial` and
-/// the repository it was cloning into) is swept as `client serve` starts,
-/// so its name is free again; one with a workspace of that name keeps that
-/// workspace's repository, and one a request holds now is left.
 #[test]
 fn a_half_done_clone_is_swept_and_its_name_freed() {
     use crate::client_workspace::{sweep_partials, try_hold, Hold};
@@ -5229,8 +4823,6 @@ fn a_half_done_clone_is_swept_and_its_name_freed() {
     drop(busy);
 }
 
-/// A branch whose files can't be read is a 500 that names nothing, or a
-/// 413 when they are too large to send.
 #[tokio::test]
 async fn an_unreadable_or_oversized_branch_is_refused_as_before() {
     use crate::client_changes::ChangesError;
@@ -5249,8 +4841,6 @@ async fn an_unreadable_or_oversized_branch_is_refused_as_before() {
     }
 }
 
-/// The fixture's clone, but of an empty repository (no commit, so `HEAD`
-/// is unborn).
 fn empty_repo_state(h: &Harness) -> ClientServerState {
     let empty = h.dir.path().join("empty.git");
     run_git(None, &["init", "--quiet", "--bare", empty.to_str().unwrap()]);
@@ -5266,8 +4856,6 @@ fn empty_repo_state(h: &Harness) -> ClientServerState {
     }
 }
 
-/// An empty repository clones onto a bot's branch too (its `HEAD` is unborn,
-/// so the branch is born with the first run's commit), and is reused.
 #[tokio::test]
 async fn an_empty_repo_clones_onto_a_bots_branch() {
     let h = harness();
@@ -5286,9 +4874,6 @@ async fn an_empty_repo_clones_onto_a_bots_branch() {
     assert!(done["commit"].is_string(), "{done}");
 }
 
-/// A clone that cannot be put on a bot's branch (its repo has a branch
-/// named `mux`, so no `mux/...` branch can exist) fails and leaves nothing
-/// behind: no folder, no repository, no records.
 #[tokio::test]
 async fn a_clone_that_cannot_get_a_bots_branch_leaves_nothing_behind() {
     let h = harness();
@@ -5305,10 +4890,6 @@ async fn a_clone_that_cannot_get_a_bots_branch_leaves_nothing_behind() {
     assert!(left.is_empty(), "left behind: {left:?}");
 }
 
-/// A run that cannot move its old clone onto a branch of its own (the repo
-/// has a local branch named `mux`, so no `mux/...` branch can exist) is
-/// refused with its code and forgotten, so the copy is not held busy: once
-/// the cause is gone, a run goes ahead there.
 #[tokio::test]
 async fn a_run_whose_clone_cannot_move_off_a_users_branch_is_refused_and_forgotten() {
     let h = harness();
@@ -5332,10 +4913,6 @@ async fn a_run_whose_clone_cannot_move_off_a_users_branch_is_refused_and_forgott
     assert!(crate::client_workspace::is_bot_branch(done["branch"].as_str().unwrap(), "app"), "{done}");
 }
 
-/// A workspace from before bots' exact names were recorded is claimed by
-/// the first bot that reuses it: that bot's name is recorded then, so a
-/// later bot whose name makes the same slug gets its own, from a local
-/// checkout or a repo link.
 #[tokio::test]
 async fn the_first_bot_to_reuse_an_unrecorded_workspace_keeps_it() {
     let h = harness();
@@ -5362,8 +4939,6 @@ async fn the_first_bot_to_reuse_an_unrecorded_workspace_keeps_it() {
     }
 }
 
-/// A checkout folder of 40 characters and a 32-character bot still make a
-/// valid workspace name, its numbered fallbacks included.
 #[tokio::test]
 async fn a_long_checkout_and_bot_name_still_fit_a_workspace_name() {
     let h = harness();
@@ -5385,8 +4960,6 @@ async fn a_long_checkout_and_bot_name_still_fit_a_workspace_name() {
     assert!(last.ends_with("-99"), "every numbered name fits, the last too: {last}");
 }
 
-/// A store written before clients had ids, holding one client that
-/// presents `token`.
 fn store_from_before_ids(h: &Harness, token: &str) {
     let doc = serde_json::json!({
         "schema_version": "1.1",
@@ -5396,10 +4969,6 @@ fn store_from_before_ids(h: &Harness, token: &str) {
     std::fs::write(h.store.path(), doc.to_string()).unwrap();
 }
 
-/// A workspace from before owners is the client's that was the only one
-/// paired when the store moved to ids: decided then, once. It stays that
-/// client's after a second app pairs; once that client is revoked nothing
-/// is given away.
 #[tokio::test]
 async fn workspaces_from_before_owners_go_to_the_client_paired_when_the_store_moved() {
     let h = harness();
@@ -5424,9 +4993,6 @@ async fn workspaces_from_before_owners_go_to_the_client_paired_when_the_store_mo
     assert_eq!(crate::client_workspace::owner_of(&h.base, "old"), None);
 }
 
-/// The reviewer's probe: A and B paired (no store migration, so no legacy
-/// owner), A's workspace from before owners. Revoking A leaves B the only
-/// client, and B still does not get it.
 #[tokio::test]
 async fn the_last_client_left_does_not_inherit_unowned_workspaces() {
     let h = harness();
@@ -5443,8 +5009,6 @@ async fn the_last_client_left_does_not_inherit_unowned_workspaces() {
     assert_eq!(crate::client_workspace::owner_of(&h.base, "hcr"), None);
 }
 
-/// A store moved to ids with two clients paired, or none, has no legacy
-/// owner.
 #[test]
 fn a_store_moved_with_several_clients_or_none_names_no_legacy_owner() {
     let dir = tempfile::tempdir().unwrap();
@@ -5455,9 +5019,6 @@ fn a_store_moved_with_several_clients_or_none_names_no_legacy_owner() {
     }
 }
 
-/// With two apps paired, a workspace from before owners goes to neither,
-/// whatever either asks for (its repo URL included); the operator gives it
-/// to one with `client claim`, and doctor's list shows it until then.
 #[tokio::test]
 async fn with_two_apps_paired_only_the_operator_gives_out_an_unowned_workspace() {
     let h = harness();
@@ -5487,8 +5048,7 @@ async fn with_two_apps_paired_only_the_operator_gives_out_an_unowned_workspace()
     assert_ne!(code, 403, "(#3683) once given out, it's the owner's, for any pairing: {v}");
 }
 
-/// (#3683) A revoked pairing loses every work copy at once; a new pairing
-/// of the owner (given the same name, even) has them, and the runs in them.
+/// Why: #3683.
 #[tokio::test]
 async fn a_revoked_pairing_loses_its_work_copies_and_a_new_one_of_the_owners_has_them() {
     let h = harness();
@@ -5509,8 +5069,6 @@ async fn a_revoked_pairing_loses_its_work_copies_and_a_new_one_of_the_owners_has
     assert_eq!(code, 202, "{v}");
 }
 
-/// The owner record is written only when it changes, and replaced in one
-/// rename: a reader never finds a workspace with no owner while it changes.
 #[test]
 fn an_owner_record_is_replaced_atomically_and_only_when_it_changes() {
     use std::os::unix::fs::MetadataExt;
@@ -5539,8 +5097,7 @@ fn an_owner_record_is_replaced_atomically_and_only_when_it_changes() {
     assert_eq!(names, [".site.client"], "no temporary file left");
 }
 
-// A local checkout becomes a worktree on a new branch; the owner's own
-// working tree, branch and uncommitted files are untouched.
+// A local checkout becomes a worktree on a new branch; the owner's tree, branch and files are untouched.
 
 #[tokio::test]
 async fn a_local_checkout_becomes_a_worktree_on_a_new_branch() {
@@ -5580,11 +5137,9 @@ async fn a_local_checkout_becomes_a_worktree_on_a_new_branch() {
         "my uncommitted edit\n"
     );
     assert!(run_git(Some(&mine), &["branch", "--list", branch]).contains(branch));
-    // Asked again by the same bot: the same workspace.
     let (code, v) = call(&h, post("/client/workspaces", Some(&token), body)).await;
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["workspace"], "my-site-human-code-reader");
-    // Another bot gets its own.
     let (code, v) = call(
         &h,
         post(
@@ -5705,7 +5260,6 @@ async fn a_local_checkout_worktree_starts_from_the_freshly_fetched_default_branc
         !ws.join("feature.txt").exists(),
         "not from the checkout's feature branch"
     );
-    // The owner's checkout is untouched: branch, files, uncommitted edit.
     assert_eq!(
         run_git(Some(&mine), &["branch", "--show-current"]),
         "feature"
@@ -5724,8 +5278,7 @@ async fn a_local_checkout_worktree_starts_from_the_freshly_fetched_default_branc
 
 // ─── Keep and Discard ────────────────────────────────────────────────────
 
-/// Makes the git checkout at `<base>/<name>` a workspace as darkmux makes
-/// one: its repository moved outside the work tree, and recorded.
+/// Its repository moved outside the work tree, and recorded, as darkmux makes one.
 fn hold(h: &Harness, name: &str) {
     let wt = h.base.join(name);
     let held = crate::client_git::clone_git_dir(&h.base, name);
@@ -5738,17 +5291,13 @@ fn hold(h: &Harness, name: &str) {
     }
 }
 
-/// The name the first client a test pairs gets ("Sam's iPhone").
 const FIRST_CLIENT: &str = "sam-s-iphone";
 
-/// Records workspace `name` as made for the client whose id is `client`, as
-/// darkmux records it.
 fn own(h: &Harness, name: &str, client: &str) {
     crate::client_workspace::record_owner(&h.base, name, client).unwrap();
 }
 
-/// A git workspace under the base with an uncommitted edit of the owner's
-/// own (`notes.txt`), which Keep and Discard must never touch.
+/// The owner's uncommitted `notes.txt` is what Keep and Discard must never touch.
 fn git_workspace(h: &Harness, name: &str) -> PathBuf {
     let wt = h.base.join(name);
     fixture_repo(&wt);
@@ -5764,7 +5313,6 @@ async fn run_in(h: &Harness, token: &str, workspace: &str, message: &str) -> Str
     run_after(h, token, workspace, message, None).await
 }
 
-/// A run that continues `continues` (a Tweak) when given.
 async fn run_after(
     h: &Harness,
     token: &str,
@@ -5795,9 +5343,7 @@ async fn status(h: &Harness, token: &str, id: &str) -> Value {
     .1
 }
 
-/// (review) A run's paths are passed to git literally: a file named
-/// `[ab].txt` is not a glob that also matches the owner's uncommitted
-/// `b.txt`.
+/// `[ab].txt` must not be a glob that also matches the owner's `b.txt`. Why: #3451.
 #[tokio::test]
 async fn a_runs_paths_are_committed_literally_never_as_globs() {
     let h = harness();
@@ -5820,10 +5366,7 @@ async fn a_runs_paths_are_committed_literally_never_as_globs() {
     );
 }
 
-/// (review, critical) After a run, the host's git never reads git config
-/// the run could write: a run that plants an fsmonitor hook or a clean
-/// filter in the work copy's `.git` gets none of it run on the host, and its
-/// change is still committed to the workspace's own repository.
+/// Host git never reads config a run could write. Why: #3451.
 #[tokio::test]
 async fn host_git_never_runs_config_a_run_planted() {
     let h = harness();
@@ -5865,9 +5408,6 @@ async fn host_git_never_runs_config_a_run_planted() {
     }
 }
 
-/// (review) A repository a run makes inside the work copy (`git init sub`)
-/// does not break the snapshot: it is left out and named, the run's own
-/// edit is reported and committed, and later runs still see their changes.
 #[tokio::test]
 async fn a_nested_repository_is_left_out_of_the_snapshot_and_named() {
     let h = harness();
@@ -5886,8 +5426,6 @@ async fn a_nested_repository_is_left_out_of_the_snapshot_and_named() {
     assert_eq!(files, ["other.txt"], "a later run still sees its change: {v}");
 }
 
-/// (review) A snapshot that fails is never "no changes": the run says the
-/// snapshot failed and why, and nothing is committed on a guess.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_snapshot_is_reported_never_read_as_no_changes() {
@@ -5907,9 +5445,6 @@ async fn a_failed_snapshot_is_reported_never_read_as_no_changes() {
     assert!(e.contains("locked.txt"), "{v}");
 }
 
-/// (review) When the workspace cannot be recorded after `git worktree add`
-/// ran, the worktree and its `mux/` branch are taken back out: a retry
-/// never leaves an orphan behind.
 #[tokio::test]
 async fn a_worktree_that_cannot_be_recorded_is_removed_again() {
     let h = harness();
@@ -6105,7 +5640,6 @@ fn undo(id: &str, token: &str) -> Request<Body> {
     post(&format!("/client/work/{id}/undo"), Some(token), serde_json::json!({}))
 }
 
-/// Starts `message` in `workspace` and returns its id, without waiting.
 async fn start_in(h: &Harness, token: &str, workspace: &str, message: &str) -> String {
     let body = serde_json::json!({"role": "coder", "message": message, "workspace": workspace});
     let (code, v) = call(h, post("/client/work", Some(token), body)).await;
@@ -6113,9 +5647,7 @@ async fn start_in(h: &Harness, token: &str, workspace: &str, message: &str) -> S
     v["work_id"].as_str().unwrap().to_string()
 }
 
-/// Undo is refused, with a code, while another run is working in the same
-/// work copy: the revert would land under that run's changes. Once it ends,
-/// the same Undo goes ahead.
+/// The revert would land under the other run's changes. Why: #3498.
 #[tokio::test]
 async fn undo_is_refused_while_another_run_works_in_the_same_copy() {
     let h = harness();
@@ -6134,9 +5666,6 @@ async fn undo_is_refused_while_another_run_works_in_the_same_copy() {
     assert_eq!(code, 200, "{v}");
 }
 
-/// Two Undos of one run racing past the route's own "already undone" check
-/// revert it once: the second, holding the copy after the first let go,
-/// sees the run undone.
 #[tokio::test]
 async fn an_undo_that_lost_the_race_finds_the_run_already_undone() {
     let h = harness();
@@ -6151,7 +5680,6 @@ async fn an_undo_that_lost_the_race_finds_the_run_already_undone() {
     assert_eq!(refused.status(), StatusCode::CONFLICT);
 }
 
-/// No run starts in a work copy while an Undo is reverting there.
 #[tokio::test]
 async fn no_run_starts_while_an_undo_reverts_in_the_same_copy() {
     let h = harness();
@@ -6168,8 +5696,6 @@ async fn no_run_starts_while_an_undo_reverts_in_the_same_copy() {
     assert_eq!(code, 202, "{v}");
 }
 
-/// An Undo still reverting is remembered however long ago its run was
-/// made, so no run starts in that copy meanwhile.
 #[tokio::test]
 async fn an_undo_in_progress_is_never_forgotten_as_old_work() {
     let h = harness();
@@ -6183,9 +5709,6 @@ async fn an_undo_in_progress_is_never_forgotten_as_old_work() {
     assert_eq!((code, v["code"].as_str()), (409, Some("conflict")), "{v}");
 }
 
-/// A run that is cancelled after editing the work copy gets its edits as
-/// its own commit, which Undo can revert; they never ride along in the next
-/// run's commit.
 #[tokio::test]
 async fn a_cancelled_runs_edits_are_its_own_commit_never_the_next_runs() {
     let h = harness();
@@ -6207,8 +5730,6 @@ async fn a_cancelled_runs_edits_are_its_own_commit_never_the_next_runs() {
     assert!(!wt.join("in-progress.txt").exists());
 }
 
-/// A run that fails after editing the work copy is committed the same way,
-/// and still says why it failed.
 #[tokio::test]
 async fn a_failed_runs_edits_are_its_own_commit() {
     let h = harness();
@@ -6223,8 +5744,6 @@ async fn a_failed_runs_edits_are_its_own_commit() {
     assert_eq!(status(&h, &token, &next).await["changes"]["files"][0]["path"], "other.txt");
 }
 
-/// A cancel that lands after the run already produced its result does not
-/// relabel it: it is done, with its commit.
 #[tokio::test]
 async fn a_cancel_after_the_run_finished_leaves_it_done() {
     let h = harness();
@@ -6354,10 +5873,7 @@ async fn old_clients_keep_and_discard_still_work() {
 
 // ─── Previews ────────────────────────────────────────────────────────────
 
-/// The previews' dev server: this test binary itself, running
-/// [`fake_dev_server`], so a preview test depends on nothing the machine
-/// may lack or start slowly (an interpreter, a package). It serves `$PORT`
-/// as soon as it has bound it and exits on SIGTERM like a real dev server.
+/// This test binary as `fake_dev_server`, so a preview depends on nothing the machine may lack.
 fn serve() -> String {
     let exe = std::env::current_exe().unwrap();
     format!(
@@ -6366,9 +5882,7 @@ fn serve() -> String {
     )
 }
 
-/// Not a test: the stand-in dev server [`serve`] starts. Without
-/// `FAKE_DEV_SERVER` it does nothing. It answers every request with 200 and
-/// the working directory's `index.html` (else "ok").
+/// Not a test: the stand-in dev server [`serve`] starts; without `FAKE_DEV_SERVER` it does nothing.
 #[test]
 #[ignore]
 fn fake_dev_server() {
@@ -6389,7 +5903,6 @@ fn fake_dev_server() {
     }
 }
 
-/// Writes a recipe (with this darkmux's `schema_version` unless it names one).
 fn recipe(checkout: &Path, mut json: Value) {
     if json.get("schema_version").is_none() {
         json["schema_version"] = darkmux_types::data_version::PREVIEW_RECIPE_SCHEMA_VERSION.into();
@@ -6397,13 +5910,10 @@ fn recipe(checkout: &Path, mut json: Value) {
     write_recipe(checkout, &json.to_string());
 }
 
-/// Polls the preview until its status is one of `done`. The panic names the
-/// last status the listener reported, with its error and log.
 async fn preview_until(h: &Harness, token: &str, name: &str, done: &[&str]) -> Value {
     let auth = bearer(token);
     let mut last = Value::Null;
-    // Up to 120 s: under a full parallel suite a cold dev server can be slow
-    // to answer (the listener's own deadline is 180 s).
+    // Up to 120 s: a cold dev server can be slow under a full parallel suite (the listener's deadline is 180 s).
     for _ in 0..2400 {
         let (code, v) = call(
             h,
@@ -6439,8 +5949,7 @@ async fn start_preview(h: &Harness, token: &str, name: &str) -> (u16, Value) {
     .await
 }
 
-/// A workspace made from the user's checkout, with a page for the dev
-/// server to serve (so readiness never depends on a directory listing).
+/// With a page to serve, so readiness never depends on a directory listing.
 async fn served_workspace(h: &Harness, token: &str) -> (PathBuf, String, PathBuf) {
     let (mine, name, ws) = checkout_workspace(h, token).await;
     std::fs::write(ws.join("index.html"), "hello preview").unwrap();
@@ -6491,10 +6000,7 @@ async fn a_preview_runs_from_the_recipe_and_stops() {
     assert!(!answers(port), "stopped");
 }
 
-/// (review, operator decision 2026-11-09) A preview runs only from the
-/// recipe in the user's own checkout. A recipe a run wrote in the workspace
-/// is never read: with none in the checkout there is no preview, and with
-/// one there, it is the checkout's that runs.
+/// Operator decision 2026-11-09: a preview runs only the recipe in the user's own checkout. Why: #3451.
 #[tokio::test]
 async fn a_preview_never_runs_the_workspaces_own_recipe() {
     let h = harness();
@@ -6519,8 +6025,7 @@ async fn a_preview_never_runs_the_workspaces_own_recipe() {
     assert!(!ws.join("pwned").exists() && !ws.join("pwned-install").exists(), "the workspace's recipe ran");
 }
 
-/// (#3571) A clone's recipe is read from the commit darkmux cloned, never
-/// its work tree: one written there (and not in the repo) is no recipe.
+/// Why: #3571.
 #[tokio::test]
 async fn a_recipe_in_a_clones_work_tree_is_never_read() {
     let h = harness();
@@ -6540,20 +6045,17 @@ async fn a_recipe_in_a_clones_work_tree_is_never_read() {
     assert!(!ws.join("pwned").exists());
 }
 
-/// Commits everything in `dir` (a test repo).
 fn commit_all(dir: &Path, message: &str) {
     run_git(Some(dir), &["add", "-A"]);
     run_git(Some(dir), &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", message]);
 }
 
-/// Sets clone `name`'s approved recipe.
 async fn put_recipe(h: &Harness, token: &str, name: &str, recipe: Value) -> (u16, Value) {
     let body = serde_json::json!({ "recipe": recipe });
     call(h, raw("put", &format!("/client/workspaces/{name}/recipe"), Some(token), Body::from(body.to_string()))).await
 }
 
-/// (#3571) A clone previews from the recipe in the commit darkmux cloned; a
-/// run that commits another recipe changes nothing.
+/// Why: #3571.
 #[tokio::test]
 async fn a_clone_previews_from_the_recipe_in_the_commit_it_cloned() {
     let h = harness();
@@ -6580,8 +6082,7 @@ async fn a_clone_previews_from_the_recipe_in_the_commit_it_cloned() {
     assert!(!ws.join("pwned").exists(), "the run's recipe ran");
 }
 
-/// (#3571) A clone whose repo has no recipe previews from the one the user
-/// approved, checked as strictly as a checkout's.
+/// Why: #3571.
 #[tokio::test]
 async fn an_approved_recipe_previews_a_clone_with_none() {
     let h = harness();
@@ -6609,8 +6110,7 @@ async fn an_approved_recipe_previews_a_clone_with_none() {
     assert!(!h.base.join("hcr").join(".darkmux").exists());
 }
 
-/// (#3571) A worktree of the user's checkout reads that checkout: it takes
-/// no approved recipe.
+/// Why: #3571.
 #[tokio::test]
 async fn only_a_clone_takes_an_approved_recipe() {
     let h = harness();
@@ -6621,9 +6121,7 @@ async fn only_a_clone_takes_an_approved_recipe() {
     assert!(v["error"].as_str().unwrap().contains("not a clone"), "{v}");
 }
 
-/// (#3571) The repo's own recipe, in the commit darkmux cloned, decides: an
-/// approved one is refused (409) rather than kept and never run, and one
-/// left beside the workspace anyway is never read over it.
+/// Why: #3571.
 #[tokio::test]
 async fn a_clones_own_recipe_wins_over_an_approved_one() {
     let h = harness();
@@ -6642,8 +6140,7 @@ async fn a_clones_own_recipe_wins_over_an_approved_one() {
     let (code, v) = call(&h, get("/client/recipe?workspace=hcr", &[("authorization", &bearer(&token))])).await;
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["recipe"]["command"], serve(), "the repo's, never the approved one: {v}");
-    // A recipe in the commit that is refused decides too: no approved one
-    // stands in for it.
+    // A refused recipe in the commit decides too: no approved one stands in for it.
     write_recipe(&h.fixture, "{not json");
     commit_all(&h.fixture, "a broken recipe");
     let (code, v) = call(&h, post("/client/workspaces", Some(&token), ws_body(serde_json::json!({"repo_url": "https://github.com/kstrat2001/other"})))).await;
@@ -6654,8 +6151,7 @@ async fn a_clones_own_recipe_wins_over_an_approved_one() {
     assert!(v["error"].as_str().unwrap().contains("fix it in the repo"), "{v}");
 }
 
-/// (#3571) Only the app a clone is for sets its recipe, and an approved
-/// recipe is capped like a checkout's.
+/// Why: #3571.
 #[tokio::test]
 async fn an_approved_recipe_is_the_owners_and_capped() {
     let h = harness();
@@ -6668,8 +6164,7 @@ async fn an_approved_recipe_is_the_owners_and_capped() {
     assert!(v["error"].as_str().unwrap().contains("larger than"), "{v}");
     let base = h.base.canonicalize().unwrap();
     assert!(!base.join(".hcr.recipe").exists());
-    // (#3683) A clone darkmux made for no app (no owner record, nobody to
-    // adopt it) keeps no recipe from an app.
+    // Why: #3683.
     std::fs::remove_file(base.join(".hcr.client")).unwrap();
     let second = paired(&h).await;
     let (code, v) = put_recipe(&h, &second, "hcr", serde_json::json!({"command": "npm run dev"})).await;
@@ -6677,9 +6172,7 @@ async fn an_approved_recipe_is_the_owners_and_capped() {
     assert!(!base.join(".hcr.recipe").exists(), "a clone made for no app keeps no recipe");
 }
 
-/// (#3571) A clone's records are read only as plain files: a linked or
-/// oversized approved recipe is none, and a linked cloned-commit record is
-/// no commit (so the repo's recipe is not read through it).
+/// Why: #3571.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_clones_records_are_never_read_through_a_link() {
@@ -6711,8 +6204,7 @@ async fn a_clones_records_are_never_read_through_a_link() {
     assert_eq!((code, v["code"].as_str()), (404, Some("no_recipe")), "an oversized approved recipe is none: {v}");
 }
 
-/// (#3571) A clone of an empty repo (no commit to record) previews from the
-/// recipe the user approved, and a run's commit is never read for one.
+/// Why: #3571.
 #[tokio::test]
 async fn an_empty_repos_clone_previews_an_approved_recipe() {
     let h = harness();
@@ -6722,8 +6214,7 @@ async fn an_empty_repos_clone_previews_an_approved_recipe() {
     assert_eq!(code, 201, "{v}");
     let base = h.base.canonicalize().unwrap();
     assert!(!base.join(".hcr.cloned").exists(), "no commit to record");
-    // A run writes a recipe: never read (with no commit recorded, nothing
-    // in the repo is).
+    // A run writes a recipe: never read, since with no commit recorded nothing in the repo is.
     let ws = h.base.join("hcr");
     recipe(&ws, serde_json::json!({"command": format!("touch pwned; {}", serve())}));
     let auth = bearer(&token);
@@ -6739,9 +6230,7 @@ async fn an_empty_repos_clone_previews_an_approved_recipe() {
     assert!(!ws.join("pwned").exists());
 }
 
-/// (#3571) Records an earlier clone of the name left (its removal failed
-/// part way) never make a worktree of the user's checkout a clone: it reads
-/// its checkout and takes no approved recipe, and making it forgets them.
+/// Why: #3571.
 #[tokio::test]
 async fn a_stale_clone_record_never_makes_a_worktree_a_clone() {
     let h = harness();
@@ -6773,8 +6262,7 @@ async fn a_stale_clone_record_never_makes_a_worktree_a_clone() {
     assert_eq!((code, v["code"].as_str()), (409, Some("conflict")), "{v}");
 }
 
-/// (#3573 review) An approved recipe is written whole and never through a
-/// link planted where it is kept.
+/// Why: #3573.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_approved_recipe_is_never_written_through_a_link() {
@@ -6796,8 +6284,7 @@ async fn an_approved_recipe_is_never_written_through_a_link() {
     assert_eq!(text["command"], serve());
 }
 
-/// (#3573 review) Approved-recipe writes at once each succeed, and what is
-/// kept is one of them whole.
+/// Why: #3573.
 #[test]
 fn approved_recipe_writes_at_once_each_succeed() {
     let dir = tempfile::tempdir().unwrap();
@@ -6822,9 +6309,7 @@ fn approved_recipe_writes_at_once_each_succeed() {
     assert_eq!(left, vec![std::ffi::OsString::from(".hcr.recipe")], "no temp file left behind");
 }
 
-/// (#3573 review) A `.darkmux` folder in the held repository that is not
-/// what its id says is refused, never read as "no recipe" (which would let
-/// an approved recipe stand in for the repo's own).
+/// Read as "no recipe", it would let an approved recipe stand in for the repo's own. Why: #3573.
 #[tokio::test]
 async fn a_forged_recipe_folder_is_refused_not_missing() {
     let h = harness();
@@ -6841,8 +6326,7 @@ async fn a_forged_recipe_folder_is_refused_not_missing() {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     let folder = git(&["rev-parse", "HEAD:.darkmux"]);
-    // The empty tree's loose object, written in a scratch repo, put where
-    // the `.darkmux` tree's loose object is.
+    // The empty tree's loose object, from a scratch repo, put where the `.darkmux` tree's is.
     let scratch = h.dir.path().join("scratch.git");
     run_git(None, &["init", "--quiet", "--bare", scratch.to_str().unwrap()]);
     let empty = std::process::Command::new("git").arg("--git-dir").arg(&scratch).args(["hash-object", "-w", "-t", "tree", "--stdin"]).stdin(std::process::Stdio::null()).output().unwrap();
@@ -6864,8 +6348,7 @@ async fn a_forged_recipe_folder_is_refused_not_missing() {
     assert_eq!((code, v["code"].as_str()), (409, Some("conflict")), "{v}");
 }
 
-/// (#3571) A template project reads its first commit: it takes no approved
-/// recipe.
+/// Why: #3571.
 #[tokio::test]
 async fn a_template_project_takes_no_approved_recipe() {
     let h = harness();
@@ -6876,24 +6359,19 @@ async fn a_template_project_takes_no_approved_recipe() {
     assert!(v["error"].as_str().unwrap().contains("not a clone"), "{v}");
 }
 
-/// What darkmux recorded is what counts: a clone that takes the name of an
-/// old checkout-made workspace inherits nothing, and a workspace whose `.git`
-/// no longer points at the recorded checkout gets no preview.
 #[tokio::test]
 async fn a_preview_needs_the_workspace_to_still_be_a_worktree_of_the_checkout() {
     let h = harness();
     let token = paired(&h).await;
     let (mine, name, ws) = served_workspace(&h, &token).await;
     recipe(&mine, serde_json::json!({"command": serve(), "env": {"PORT": "{port}"}}));
-    // A run rewrites the workspace's `.git`: host git never reads it, so the
-    // preview is unaffected.
+    // Host git never reads a `.git` a run rewrote, so the preview is unaffected.
     std::fs::remove_file(ws.join(".git")).unwrap();
     run_git(Some(&ws), &["init", "--quiet"]);
     let (code, v) = start_preview(&h, &token, &name).await;
     assert_eq!(code, 202, "{v}");
     h.state.previews.stop(&name);
-    // The checkout drops the worktree (`git worktree prune` after its admin
-    // dir went): the workspace is no longer a worktree of it.
+    // The checkout drops the worktree (`git worktree prune` after its admin dir went).
     let admin: Vec<_> = std::fs::read_dir(mine.join(".git/worktrees")).unwrap().collect();
     for a in admin {
         std::fs::remove_dir_all(a.unwrap().path()).unwrap();
@@ -6916,9 +6394,6 @@ async fn a_preview_needs_the_workspace_to_still_be_a_worktree_of_the_checkout() 
     assert_eq!(code, 404, "{v}");
 }
 
-/// The recorded checkout is checked again at every start: one that has
-/// since become a symlink (to the same repository, even) is not the user's
-/// checkout any more.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_recorded_checkout_that_became_a_symlink_gets_no_preview() {
@@ -6934,9 +6409,6 @@ async fn a_recorded_checkout_that_became_a_symlink_gets_no_preview() {
     assert!(v["error"].as_str().unwrap().contains("symlink"), "{v}");
 }
 
-/// (review) darkmux's records beside a workspace count only as plain files:
-/// a record that is a symlink (to a file naming the user's checkout, or a
-/// repository) is no record.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_record_that_is_a_symlink_is_no_record() {
@@ -6947,8 +6419,7 @@ async fn a_record_that_is_a_symlink_is_no_record() {
     let (code, v) = call(&h, post("/client/workspaces", Some(&token), serde_json::json!({"repo_url": HCR}))).await;
     assert_eq!(code, 201, "{v}");
     let base = h.base.canonicalize().unwrap();
-    // The worktree's source record, linked (to a file naming the same
-    // checkout): no record. (#3571: a clone never reads one.)
+    // Linked to a file naming the same checkout: no record. Why: #3571.
     let named = h.dir.path().join("names-mine.txt");
     std::fs::write(&named, format!("{}\n", mine.canonicalize().unwrap().display())).unwrap();
     let record = base.join(format!(".{name}.source"));
@@ -6999,8 +6470,7 @@ async fn install_runs_only_when_its_marker_is_missing() {
     );
 }
 
-/// (#3484) Starts the preview with `body` (none when `None`), waits until it
-/// is ready or failed, and stops it. Returns the start's code and reply.
+/// Why: #3484.
 async fn start_with(h: &Harness, token: &str, name: &str, body: Option<Value>) -> (u16, Value) {
     let path = format!("/client/workspaces/{name}/preview");
     let req = match body {
@@ -7021,8 +6491,7 @@ async fn start_with(h: &Harness, token: &str, name: &str, body: Option<Value>) -
     (code, v)
 }
 
-/// A served workspace whose recipe installs into `node_modules`, counting
-/// installs in `installs.txt`.
+/// Counts installs in `installs.txt`.
 async fn installing_workspace(h: &Harness, token: &str) -> (PathBuf, String, PathBuf) {
     let (mine, name, ws) = served_workspace(h, token).await;
     recipe(
@@ -7042,9 +6511,7 @@ fn installs(ws: &Path) -> usize {
         .count()
 }
 
-/// (#3484) A plain start (no body, as before) installs once, then skips;
-/// `{"clean": true}` deletes `node_modules` and the install record and
-/// reinstalls; a clean start of a stopped preview just starts it fresh.
+/// Why: #3484.
 #[tokio::test]
 async fn a_clean_restart_deletes_node_modules_and_reinstalls() {
     let h = harness();
@@ -7089,9 +6556,7 @@ async fn a_clean_restart_deletes_node_modules_and_reinstalls() {
     assert_eq!(installs(&ws), 3);
 }
 
-/// (#3484) The clean restart's delete never follows a link: a
-/// `node_modules` that is a symlink out of the workspace is unlinked, and
-/// what it pointed at is untouched.
+/// Why: #3484.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_clean_restart_unlinks_a_symlinked_node_modules_and_never_follows_it() {
@@ -7119,8 +6584,7 @@ async fn a_clean_restart_unlinks_a_symlinked_node_modules_and_never_follows_it()
     assert_eq!(installs(&ws), 1);
 }
 
-/// (#3484) The start body is parsed strictly: an unknown key is refused
-/// with a code, and nothing starts.
+/// Why: #3484.
 #[tokio::test]
 async fn a_preview_start_refuses_an_unknown_body_key() {
     let h = harness();
@@ -7192,8 +6656,6 @@ async fn a_failing_dev_server_says_why() {
     );
 }
 
-/// Reading and stopping a preview need the token, like starting one: a
-/// caller without it learns nothing and stops nothing.
 #[tokio::test]
 async fn preview_status_and_stop_need_a_token() {
     let h = harness();
@@ -7220,10 +6682,7 @@ async fn preview_status_and_stop_need_a_token() {
     h.state.previews.stop(&name);
 }
 
-/// (operator decision 2026-11-09) Previews are off unless this machine turns
-/// them on: a preview runs the workspace's own code on this machine, outside
-/// the sandbox. Off, starting or reading one is refused with what it would
-/// do and how to turn it on, and nothing starts; stopping one still works.
+/// Operator decision 2026-11-09: a preview runs the workspace's own code on this machine. Why: #3451.
 #[tokio::test]
 async fn previews_are_refused_while_clients_preview_enabled_is_off() {
     let h = harness();
@@ -7253,9 +6712,7 @@ async fn previews_are_refused_while_clients_preview_enabled_is_off() {
     assert_eq!(code, 503, "{v}");
 }
 
-/// (#3112) Docker and Seatbelt start a preview; Landlock has no preview
-/// runner yet and refuses it, naming the setting that would allow it; a
-/// refused setting refuses it, saying why.
+/// Why: #3112.
 #[test]
 fn a_preview_runs_under_docker_and_seatbelt_and_landlock_refuses_it() {
     use darkmux_sandbox::BackendKind;
@@ -7269,10 +6726,7 @@ fn a_preview_runs_under_docker_and_seatbelt_and_landlock_refuses_it() {
     assert!(bad.contains("`x` is not a valid sandbox"), "{bad}");
 }
 
-/// (#3112) The route starts a preview in the sandbox `runtime.sandbox`
-/// names when it is asked, read per request: under Seatbelt the sandbox it
-/// makes is Seatbelt's, and after a `config set` to Docker, the next start's
-/// is Docker's. A refused setting is a 403 naming why, and nothing runs.
+/// Why: #3112.
 #[tokio::test]
 async fn a_preview_start_follows_the_sandbox_read_per_request() {
     use darkmux_sandbox::BackendKind;
@@ -7310,9 +6764,7 @@ async fn a_preview_start_follows_the_sandbox_read_per_request() {
     }
 }
 
-/// (#3112 review) The production reader takes `runtime.sandbox` from
-/// `config.json` as it is now, so a `config set` takes effect without a
-/// restart.
+/// Why: #3112.
 #[test]
 #[serial_test::serial]
 fn the_preview_sandbox_is_read_from_the_config_as_it_is_now() {
@@ -7332,9 +6784,6 @@ fn the_preview_sandbox_is_read_from_the_config_as_it_is_now() {
     assert!(bad.unwrap_err().contains("podman"));
 }
 
-/// The switch reads `clients.preview.enabled` fresh, through the config
-/// gate: absent is off, and a misspelling refuses rather than reading as off
-/// or on.
 #[test]
 #[serial_test::serial]
 fn clients_preview_enabled_is_read_fresh_and_defaults_off() {
@@ -7354,10 +6803,7 @@ fn clients_preview_enabled_is_read_fresh_and_defaults_off() {
     assert_eq!(read_preview_enabled_at(&path), Ok(false), "no file is off");
 }
 
-/// (#3459) Once a minute `client serve` stops a preview no app has asked
-/// about (a start or a status) for `clients.preview.idle_minutes`, read at
-/// each check: a status restarts the count, a setting changed between checks
-/// applies at the next one, and `0` never stops one.
+/// Why: #3459.
 #[tokio::test]
 async fn a_preview_no_app_asks_about_is_stopped_by_the_idle_check() {
     let h = harness();
@@ -7424,7 +6870,7 @@ async fn a_preview_no_app_asks_about_is_stopped_by_the_idle_check() {
     assert_eq!((code, v["status"].as_str()), (200, Some("stopped")), "{v}");
 }
 
-/// (#3459) The idle check's thread ticks on its own, and ends when told.
+/// Why: #3459.
 #[tokio::test]
 async fn the_idle_check_thread_stops_idle_previews_on_its_own() {
     let h = harness();
@@ -7458,9 +6904,7 @@ async fn the_idle_check_thread_stops_idle_previews_on_its_own() {
     thread.join().unwrap();
 }
 
-/// (#3459) While `clients.preview.idle_minutes` cannot be read, the idle
-/// check stops nothing on a guessed value, and says why once, not every
-/// minute.
+/// Why: #3459.
 #[tokio::test]
 async fn an_unreadable_idle_setting_stops_nothing_and_says_so_once() {
     let h = harness();
@@ -7487,9 +6931,7 @@ async fn an_unreadable_idle_setting_stops_nothing_and_says_so_once() {
     h.state.previews.stop(&name);
 }
 
-/// (#3459) The idle setting is read fresh, through the config gate: absent
-/// is 15, `0` is kept, and a misspelled key refuses rather than reading as
-/// the default.
+/// Why: #3459.
 #[test]
 #[serial_test::serial]
 fn clients_preview_idle_minutes_is_read_fresh_and_defaults_to_15() {
@@ -7515,9 +6957,7 @@ fn clients_preview_idle_minutes_is_read_fresh_and_defaults_to_15() {
     assert_eq!(read_preview_idle_minutes_at(&path), Ok(15), "no file is 15");
 }
 
-/// (#3560) `clients.remote` is read from `config.json` at the start through
-/// the config gate: absent is off, `tailscale` is read, and a bad value or a
-/// misspelled key refuses the start rather than reading as off.
+/// Why: #3560.
 #[test]
 #[serial_test::serial]
 fn clients_remote_is_read_at_the_start_and_a_bad_value_refuses() {
@@ -7583,10 +7023,7 @@ async fn previews_refuse_what_they_cant_run() {
     assert_eq!(code, 404, "nothing started");
 }
 
-/// (#3456) A started preview's container mounts the workspace, never the
-/// user's checkout the recipe came from, and serves from it: the page is
-/// the workspace's. The shape `docker run` gets is asserted in
-/// `client_preview`'s tests.
+/// The `docker run` shape is asserted in `client_preview`'s tests. Why: #3456.
 #[tokio::test]
 async fn a_preview_container_mounts_the_workspace_not_the_checkout() {
     let h = harness();
@@ -7636,9 +7073,6 @@ async fn a_new_run_goes_ahead_after_a_committed_run() {
     );
 }
 
-/// A Tweak may not name a run darkmux still knows that is another app's or
-/// ran in another work copy. A run that failed or was cancelled can be
-/// continued like a finished one: its edits are committed the same way.
 #[tokio::test]
 async fn continues_may_not_name_another_apps_run_or_one_in_another_work_copy() {
     let h = harness();
@@ -7646,8 +7080,7 @@ async fn continues_may_not_name_another_apps_run_or_one_in_another_work_copy() {
     let other = paired(&h).await;
     git_workspace(&h, "site");
     git_workspace(&h, "elsewhere");
-    // The other app's run in this very work copy, before the operator
-    // gave the copy to this app (`client claim`).
+    // The other app's run in this work copy, from before the operator gave it to this app (`client claim`).
     let ids: Vec<String> = h.store.read().unwrap().clients.iter().map(|c| c.id.clone()).collect();
     own(&h, "site", &ids[1]);
     let foreign = run_in(&h, &other, "site", "edit-readme").await;
@@ -7666,9 +7099,6 @@ async fn continues_may_not_name_another_apps_run_or_one_in_another_work_copy() {
     assert_eq!(code, 202, "(#3683) another pairing's run in this work copy can be tweaked: {v}");
 }
 
-/// "Tweak it" the next morning, or after `client serve` restarts: a
-/// `continues` naming a run darkmux has forgotten is a plain new run in the
-/// same work copy, never a refusal.
 #[tokio::test]
 async fn continues_naming_a_forgotten_run_is_a_plain_new_run() {
     let h = harness();
@@ -7687,8 +7117,6 @@ async fn continues_naming_a_forgotten_run_is_a_plain_new_run() {
     assert_eq!(h.state.works.lock().unwrap()[&known].continues.as_deref(), Some(after_restart.as_str()));
 }
 
-/// Finished work is kept for its keep time from when it ended, not from
-/// when it started: a long run is still there to poll right after it ends.
 #[tokio::test]
 async fn ended_work_is_kept_for_the_keep_time_from_when_it_ended() {
     let h = harness();
@@ -7705,7 +7133,6 @@ async fn ended_work_is_kept_for_the_keep_time_from_when_it_ended() {
     assert_eq!(poll_after_pruning(&h, &token, &long).await, 404, "past its keep time from when it ended");
 }
 
-/// Polls run `id` after a new work request, which forgets old work first.
 async fn poll_after_pruning(h: &Harness, token: &str, id: &str) -> u16 {
     let (code, v) = call(h, post("/client/work", Some(token), serde_json::json!({"role": "coder", "message": "hello"}))).await;
     assert_eq!(code, 202, "{v}");
@@ -7817,10 +7244,7 @@ async fn changes_lists_the_branchs_commits_against_origins_default_branch() {
     assert_eq!(files.len(), 3);
 }
 
-/// (#3480) A project darkmux made from a template has no origin: its
-/// changes are what the branch holds since darkmux's first commit, on the
-/// `main` that commit started. A work copy with no origin that isn't one
-/// is still refused.
+/// Why: #3480.
 #[tokio::test]
 async fn a_template_project_compares_with_its_first_commit() {
     let h = harness();
@@ -7917,8 +7341,7 @@ async fn profiles_need_a_token() {
     assert_eq!(code, 401);
 }
 
-/// (#3494 review) A query the router cannot read is a coded JSON 400, as
-/// every refusal is, never axum's plain-text rejection.
+/// Why: #3494.
 #[tokio::test]
 async fn a_profiles_query_that_cannot_be_read_is_a_coded_400() {
     let h = harness();
@@ -8000,9 +7423,6 @@ async fn profiles_for_another_role() {
     assert_eq!(v["profiles"][0]["name"], "deep");
 }
 
-/// (review) With the setting unset, the role's own profile is listed only
-/// when it runs here: a role bound to a hosted profile sees just the local
-/// ones.
 #[tokio::test]
 async fn profiles_never_list_a_roles_own_profile_that_is_hosted() {
     let h = harness();
@@ -8040,8 +7460,7 @@ async fn profiles_refuse_an_unknown_role() {
     assert_eq!(code, 400);
 }
 
-/// The harness's profiles: `fast` is served and loaded; `deep` is declared
-/// but its server is down; anything else isn't in the registry.
+/// `fast` is served and loaded; `deep` is declared but its server is down; anything else is unregistered.
 fn test_profile_info(name: &str) -> Result<ClientProfileInfo, String> {
     match name {
         "fast" => Ok(ClientProfileInfo {
@@ -8070,7 +7489,7 @@ fn test_profile_info(name: &str) -> Result<ClientProfileInfo, String> {
 
 // ---- describe_profile, the production profile_info ------------------------
 
-/// Sets env vars for one closure, restoring them after (serial tests only).
+/// Serial tests only.
 fn with_env_vars<T>(vars: &[(&str, &std::ffi::OsStr)], f: impl FnOnce() -> T) -> T {
     let saved: Vec<_> = vars
         .iter()
@@ -8089,8 +7508,7 @@ fn with_env_vars<T>(vars: &[(&str, &std::ffi::OsStr)], f: impl FnOnce() -> T) ->
     out
 }
 
-/// A server that answers every request with 401, as a key-guarded model
-/// server does: reachable.
+/// As a key-guarded model server answers: reachable.
 fn answering_401() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -8153,23 +7571,17 @@ fn describe_profile_reads_the_registry_and_probes_its_server() {
         .contains("not in this machine's profiles.json"));
 }
 
-/// An executable shell script `name` in `dir` running `body`.
 fn script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
     std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // A freshly written script's first exec can take seconds on a loaded
-    // Mac; run it once so a bounded probe measures the probe, not that.
+    // A fresh script's first exec can take seconds on a loaded Mac; run it once so the probe measures the probe.
     let _ = std::process::Command::new(&path).arg("--version").output();
     path
 }
 
-/// (#3466) Each listed profile carries its availability: a stopped
-/// Tensorfold server whose engine is verified and has the model is
-/// `startable` (so Auto mode keeps it), LM Studio not answering is
-/// `unknown`, and an unmanaged server is `external`. The older `reachable`
-/// and `loaded` fields read as before for LM Studio and the URL server.
+/// Why: #3466.
 #[test]
 #[serial_test::serial]
 fn describe_profiles_reports_each_profiles_availability() {
@@ -8220,10 +7632,7 @@ fn describe_profiles_reports_each_profiles_availability() {
     assert!(url.reachable, "the URL server is still probed: {url:?}");
 }
 
-/// (#3574, contract 4) A Flint profile whose model rec's own server
-/// already serves (ready, its revision, at its `n_ctx`) lists `external`,
-/// and its older fields read it as up: `reachable` (a dispatch goes to that
-/// server) and `loaded` (it is serving now). Nothing is started.
+/// Contract 4. Why: #3574.
 #[test]
 #[serial_test::serial]
 fn a_flint_profile_recs_own_server_serves_is_external_reachable_and_loaded() {
@@ -8267,10 +7676,7 @@ fn a_flint_profile_recs_own_server_serves_is_external_reachable_and_loaded() {
     assert_eq!((fl.reachable, fl.loaded), (true, Some(true)), "{fl:?}");
 }
 
-/// (#3466 review) An engine-server profile is `reachable` only when darkmux
-/// can make it resident now (`resident` or `startable`): an app that picks
-/// "the first that answers" must not pick one whose dispatch would fail
-/// `engine_unavailable`. An unverified Tensorfold, with LM Studio down too.
+/// An app picking "the first that answers" must not pick one that fails `engine_unavailable`. Why: #3466.
 #[test]
 #[serial_test::serial]
 fn an_unavailable_engine_server_is_not_reachable() {
@@ -8305,10 +7711,7 @@ fn an_unavailable_engine_server_is_not_reachable() {
     assert_eq!((tf.reachable, tf.loaded), (false, Some(false)), "{tf:?}");
 }
 
-/// (#3466 review) One rule for every managed engine: an LM Studio profile is
-/// `reachable` only when darkmux can make it resident now. LM Studio
-/// answering is not enough when the model is not downloaded (its dispatch
-/// would fail); a downloaded one is.
+/// Why: #3466.
 #[test]
 #[serial_test::serial]
 fn an_lm_studio_model_that_is_not_downloaded_is_not_reachable() {
@@ -8336,9 +7739,7 @@ fn an_lm_studio_model_that_is_not_downloaded_is_not_reachable() {
     assert_eq!((missing.reachable, missing.loaded), (false, Some(false)), "LM Studio answered, but the model is not there: {missing:?}");
 }
 
-/// (#3466 review) The client listing reads the dispatch preflight: a role
-/// file with a key its schema does not know refuses every dispatch, so
-/// every listed profile is `unavailable` (and not reachable).
+/// Why: #3466.
 #[test]
 #[serial_test::serial]
 fn a_dispatch_the_preflight_refuses_lists_unavailable() {
@@ -8358,12 +7759,7 @@ fn a_dispatch_the_preflight_refuses_lists_unavailable() {
     assert!(!lms.reachable);
 }
 
-/// (review) Whether a role's work on a profile stays on this machine is the
-/// resolved target's own classification, the one dispatch routes on
-/// (`brain_leaves_this_machine`): LM Studio stays; an unmanaged endpoint stays
-/// only when it is the machine's `default_engine` reached on loopback. A URL
-/// whose userinfo says `localhost` but whose host is elsewhere is hosted, and
-/// an endpoint id the registry does not define refuses.
+/// The resolved target's own classification, the one dispatch routes on (`brain_leaves_this_machine`). Why: #3451.
 #[test]
 #[serial_test::serial]
 fn a_profile_is_local_only_when_its_selected_model_stays_on_this_machine() {
@@ -8422,9 +7818,7 @@ async fn profiles_name_the_machine_they_run_on() {
     );
 }
 
-/// (#3466) On the wire each profile's availability is `{state, reason}`,
-/// beside the older `reachable` and `loaded`; an undescribable one is
-/// `unknown`, its reason the error.
+/// Why: #3466.
 #[tokio::test]
 async fn profiles_carry_their_availability_on_the_wire() {
     let h = harness();
@@ -8460,8 +7854,7 @@ fn the_machine_id_is_stable_and_never_the_raw_hardware_uuid() {
     assert!(unknown.id.starts_with("m-"));
 }
 
-/// A model server that takes the connection and never answers: a probe of
-/// it waits out its whole timeout.
+/// Takes the connection and never answers, so a probe waits out its timeout.
 fn never_answering() -> (std::net::TcpListener, u16) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -8472,9 +7865,7 @@ fn never_answering() -> (std::net::TcpListener, u16) {
 #[serial_test::serial]
 fn describing_many_profiles_looks_at_each_server_once() {
     let tmp = tempfile::tempdir().unwrap();
-    // Three servers that hang, two profiles on each: looked at one by one
-    // that's six 1 s probes, past an app's 5 s wait (three, even probing
-    // each server once in turn); all at the same time, it's about one.
+    // Six 1 s probes one by one is past an app's 5 s wait; all at once it is about one.
     let (_a, pa) = never_answering();
     let (_b, pb) = never_answering();
     let (_c, pc) = never_answering();
@@ -8555,8 +7946,6 @@ async fn a_template_becomes_a_fresh_local_project_named_for_the_bot() {
     assert!(!h.base.join(".bakery.partial").exists());
 }
 
-/// `req` through the router with `state` in place of the harness's, sent
-/// as this machine's app sends it.
 async fn call_with(state: ClientServerState, mut req: Request<Body>) -> (u16, Value) {
     req.extensions_mut().insert(axum::extract::ConnectInfo(crate::local_peer::operator(SocketAddr::from(([127, 0, 0, 1], 5555)))));
     req.headers_mut().insert(axum::http::header::HOST, BOUND.parse().unwrap());
@@ -8566,8 +7955,6 @@ async fn call_with(state: ClientServerState, mut req: Request<Body>) -> (u16, Va
     (code, serde_json::from_slice(&bytes).unwrap())
 }
 
-/// With no worktrees base to put it in, neither a clone nor a template
-/// project is made: an internal error, and nothing cloned.
 #[tokio::test]
 async fn no_worktrees_base_makes_no_workspace() {
     let h = harness();
@@ -8583,9 +7970,6 @@ async fn no_worktrees_base_makes_no_workspace() {
     assert!(h.cloned.lock().unwrap().is_empty(), "nothing was cloned");
 }
 
-/// A template whose files git cannot read cannot become a project: the
-/// start fails and leaves nothing behind (no folder, no repository, no
-/// records), so the name is free again.
 #[tokio::test]
 async fn a_template_that_cannot_be_committed_leaves_nothing_behind() {
     use std::os::unix::fs::PermissionsExt;
@@ -8612,9 +7996,6 @@ async fn a_template_that_cannot_be_committed_leaves_nothing_behind() {
     assert!(left.is_empty(), "left behind: {left:?}");
 }
 
-/// Host git touches a workdir only as a workspace directly under the
-/// worktrees base whose repository darkmux recorded: never with no base,
-/// never a folder deeper down, never one with no record.
 #[tokio::test]
 async fn host_git_touches_only_a_recorded_workspace_directly_under_the_base() {
     let h = harness();
@@ -8633,8 +8014,6 @@ async fn host_git_touches_only_a_recorded_workspace_directly_under_the_base() {
     assert!(work_copy_for(&h.state, Path::new("/")).is_none(), "no name");
 }
 
-/// A fresh project's first commit carries darkmux's own identity when the
-/// machine has none, and everything in the project.
 #[test]
 #[serial_test::serial]
 fn a_first_commit_on_a_machine_with_no_git_identity_is_darkmuxs() {
@@ -8653,8 +8032,6 @@ fn a_first_commit_on_a_machine_with_no_git_identity_is_darkmuxs() {
     assert_eq!(run_git(None, &[&gd, "show", "--name-only", "--format=", &sha]), "page.txt");
 }
 
-/// A project made from the fixture as a template, after committing `with`
-/// (a recipe, and a page to serve) to the fixture; its name and directory.
 async fn template_project(h: &Harness, token: &str, with: Option<Value>) -> (String, PathBuf) {
     if let Some(json) = with {
         recipe(&h.fixture, json);
@@ -8670,10 +8047,7 @@ async fn template_project(h: &Harness, token: &str, with: Option<Value>) -> (Str
     (name, dir)
 }
 
-/// (#3460) A project made from a template previews from the recipe in its
-/// first commit, darkmux's own, recorded beside the workspace: `GET
-/// /client/recipe` and a start both use it, and an edit to the recipe in
-/// the workspace (uncommitted, then committed by a run) changes nothing.
+/// Why: #3460.
 #[tokio::test]
 async fn a_template_project_previews_from_its_first_commits_recipe() {
     let h = harness();
@@ -8738,9 +8112,7 @@ async fn a_template_project_previews_from_its_first_commits_recipe() {
     assert!(!ws.join("pwned").exists(), "the workspace's recipe ran");
 }
 
-/// (#3460 review) A template whose `.gitignore` (or the user's global
-/// excludes) ignores `.darkmux/` still has its recipe in the project's first
-/// commit, so it still previews.
+/// Why: #3460.
 #[tokio::test]
 async fn an_ignored_recipe_still_reaches_the_first_commit() {
     let h = harness();
@@ -8769,10 +8141,7 @@ async fn an_ignored_recipe_still_reaches_the_first_commit() {
     h.state.previews.stop(&name);
 }
 
-/// (#3460) A template recipe that lists `env_from_source` files is refused
-/// naming the key (a template project has no checkout of the user's to
-/// copy them from), and one without a recipe says why. A clone that takes
-/// the name of an old template project inherits nothing.
+/// A template project has no checkout of the user's to copy `env_from_source` files from. Why: #3460.
 #[tokio::test]
 async fn template_projects_without_a_usable_recipe_say_why() {
     let h = harness();
@@ -8817,8 +8186,7 @@ async fn template_projects_without_a_usable_recipe_say_why() {
         "the clone forgot the old record"
     );
     let (code, v) = start_preview(&h, &token, "hcr").await;
-    // Read as a clone (#3571), never as the old template project: the
-    // fixture's recipe (which lists `env_from_source`) is refused for a clone.
+    // Read as a clone, never as the old template project. Why: #3571.
     assert_eq!(code, 422, "{v}");
     assert!(v["error"].as_str().unwrap().contains("a clone has none"), "{v}");
 }
@@ -8872,8 +8240,7 @@ async fn a_failed_template_clone_leaves_nothing_behind() {
 
 // ---- refusal codes (#3468) -------------------------------------------------
 
-/// (#3468) Every refusal body carries a `code` beside its sentence: the
-/// generic refusals of the request itself each have theirs.
+/// Why: #3468.
 #[tokio::test]
 async fn every_refusal_names_its_code() {
     let h = harness();
@@ -8891,8 +8258,7 @@ async fn every_refusal_names_its_code() {
     assert_eq!((status, code_of(&v).as_deref()), (404, Some("not_found")), "{v}");
 }
 
-/// (#3468) A failed work item carries its code: the one its run's
-/// `dispatch.error` named (`busy` here), else `dispatch_failed`.
+/// Why: #3468.
 #[tokio::test]
 async fn a_failed_work_item_carries_its_dispatch_code() {
     let h = harness();
@@ -8903,9 +8269,7 @@ async fn a_failed_work_item_carries_its_dispatch_code() {
     assert_eq!((v["status"].as_str(), v["code"].as_str()), (Some("error"), Some("busy")), "{v}");
 }
 
-/// (#3468) A template project previews from its first commit's recipe
-/// (#3460); when that commit has none, the refusal is `template_no_recipe`,
-/// told apart from a checkout with none (`no_recipe`).
+/// Why: #3468, #3460.
 #[tokio::test]
 async fn a_template_whose_first_commit_has_no_recipe_is_template_no_recipe() {
     let h = harness();
@@ -8920,8 +8284,7 @@ async fn a_template_whose_first_commit_has_no_recipe_is_template_no_recipe() {
     assert_eq!((code, v["code"].as_str()), (404, Some("template_no_recipe")), "{v}");
 }
 
-/// (#3468) A checkout whose own git config defines a filter driver is
-/// refused as a workspace with `filter_in_repo_config` (#3457).
+/// Why: #3468, #3457.
 #[tokio::test]
 async fn a_checkout_with_a_repo_filter_is_refused_with_its_code() {
     let h = harness();
@@ -8933,9 +8296,7 @@ async fn a_checkout_with_a_repo_filter_is_refused_with_its_code() {
     assert_eq!((code, v["code"].as_str()), (422, Some("filter_in_repo_config")), "{v}");
 }
 
-/// (#3468) The production reader of a failed run's code: its dispatch
-/// session's `dispatch.error` `code`, read from the flow day files; another
-/// work's is not this one's, and a terminal with none names none.
+/// Why: #3468.
 #[test]
 fn the_failed_run_code_reader_reads_the_dispatch_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -8956,7 +8317,7 @@ fn the_failed_run_code_reader_reads_the_dispatch_error() {
     let store = crate::flow_window::FlowRecordStore::new(crate::client_pairing::feeds_work_activity);
     let read = |id: &str| crate::client_pairing::dispatch_error_code_in(&store, dir.path(), "coder", id);
     assert_eq!(read("w-1").as_deref(), Some("wont_fit"));
-    // (#3468 review) A role id escaped on the wire is found too.
+    // Why: #3468.
     let escaped = darkmux_types::session_id::SessionId::adhoc(
         darkmux_types::session_id::RunId::mission("dispatch-code-1-a-0").unwrap(),
         "code_writer",
@@ -8979,9 +8340,7 @@ fn the_failed_run_code_reader_reads_the_dispatch_error() {
     assert_eq!(read("w-9"), None, "no record");
 }
 
-/// (#3468 review) A path segment the router cannot read (not UTF-8) is
-/// refused as JSON with a code, like every other refusal, never axum's
-/// plain-text rejection.
+/// Why: #3468.
 #[tokio::test]
 async fn an_unreadable_path_segment_is_a_coded_json_refusal() {
     let h = harness();
@@ -8997,8 +8356,7 @@ async fn an_unreadable_path_segment_is_a_coded_json_refusal() {
     }
 }
 
-/// (#3468 review) A handler that panics outside `spawn_blocking` answers a
-/// coded 500 instead of dropping the connection.
+/// Why: #3468.
 #[tokio::test]
 async fn a_panicking_handler_is_a_coded_500() {
     let mut h = harness();
@@ -9008,8 +8366,7 @@ async fn a_panicking_handler_is_a_coded_500() {
     assert_eq!((code, v["code"].as_str()), (500, Some("internal")), "{v}");
 }
 
-/// (#3468 review) Every client route takes its path parameters through
-/// `ClientPath`, so none answers axum's plain-text rejection.
+/// Why: #3468.
 #[test]
 fn every_client_route_reads_its_path_through_client_path() {
     let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/client_pairing.rs")).unwrap();
@@ -9020,10 +8377,6 @@ fn every_client_route_reads_its_path_through_client_path() {
 
 // ─── Production wiring ───────────────────────────────────────────────────
 
-/// What a work request may run on is the profile `darkmux dispatch` would
-/// resolve: the profile asked for, else the role's own, never another than
-/// the one asked for and never a utility-only one; an unresolved one says
-/// why.
 #[test]
 fn the_profile_verdict_follows_dispatchs_resolution() {
     use darkmux_fleet::{ProfileResolution as R, WorkSeat};
@@ -9041,8 +8394,6 @@ fn the_profile_verdict_follows_dispatchs_resolution() {
     assert_eq!(profile_verdict(None, R::Unresolved("no profile".into())), Err("no profile".to_string()));
 }
 
-/// The worktrees base is made when missing and handed back canonical; one
-/// that cannot be made says which path and why.
 #[test]
 fn the_worktrees_base_is_made_and_canonical() {
     let dir = tempfile::tempdir().unwrap();
@@ -9054,9 +8405,6 @@ fn the_worktrees_base_is_made_and_canonical() {
     assert!(refused.contains("file/worktrees"), "{refused}");
 }
 
-/// The production peer lookup names this process at both ends of a real
-/// loopback connection, answers only the peers asked about, and says
-/// nothing before the listener is bound.
 #[test]
 fn the_production_peer_lookup_answers_the_peers_asked_about() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -9069,8 +8417,6 @@ fn the_production_peer_lookup_answers_the_peers_asked_about() {
     assert_eq!(peer_processes_here(None, &[asked]), None);
 }
 
-/// A store whose file cannot be opened and locked (a folder sits where it
-/// should be) refuses every read and change.
 #[test]
 fn a_store_that_cannot_be_locked_refuses() {
     let dir = tempfile::tempdir().unwrap();
@@ -9083,8 +8429,7 @@ fn a_store_that_cannot_be_locked_refuses() {
 
 // ─── Runs and previews end when they should ──────────────────────────────
 
-/// How one work item stands, read from the listener's own table (a revoked
-/// client can no longer ask).
+/// From the listener's own table, since a revoked client can no longer ask.
 fn work_word(h: &Harness, id: &str) -> &'static str {
     match h.state.works.lock().unwrap().get(id).map(|w| w.status.clone()) {
         Some(WorkStatus::Running) => "running",
@@ -9095,7 +8440,6 @@ fn work_word(h: &Harness, id: &str) -> &'static str {
     }
 }
 
-/// Waits (up to 5 s) for work `id` to stand at `word`.
 async fn work_reaches(h: &Harness, id: &str, word: &str) -> bool {
     for _ in 0..500 {
         if work_word(h, id) == word {
@@ -9106,10 +8450,7 @@ async fn work_reaches(h: &Harness, id: &str, word: &str) -> bool {
     false
 }
 
-/// How many runs the executor has recorded once it has recorded `n`, or
-/// what it had after five seconds: `POST /client/work` answers 202 before
-/// its runner records the run. The lock is let go before the caller
-/// asserts, so a failed assertion never poisons it for the runner.
+/// The lock is let go before the caller asserts, so a failed assertion never poisons it for the runner.
 async fn ran_reaches(h: &Harness, n: usize) -> usize {
     for _ in 0..500 {
         let got = h.ran.lock().unwrap().len();
@@ -9121,7 +8462,6 @@ async fn ran_reaches(h: &Harness, n: usize) -> usize {
     h.ran.lock().unwrap().len()
 }
 
-/// An admission that takes `ms` (its role check reads the disk).
 fn slow_admission(h: &mut Harness, ms: u64) {
     h.state.role_known = Arc::new(move |_role| {
         std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -9129,9 +8469,6 @@ fn slow_admission(h: &mut Harness, ms: u64) {
     });
 }
 
-/// An app that hangs up while its work request is being admitted never
-/// leaves a run registered with nothing running it: the run it asked for
-/// runs to its end, so its work copy and its run slot come free again.
 #[tokio::test]
 async fn a_disconnect_during_admission_never_leaves_a_run_with_no_runner() {
     let mut h = harness();
@@ -9169,8 +8506,7 @@ async fn a_disconnect_during_admission_never_leaves_a_run_with_no_runner() {
     }
     assert!(admitting.load(std::sync::atomic::Ordering::SeqCst), "admission began");
     drop(socket);
-    // Admission ends 400 ms after it began; the run itself is instant. Both are waited
-    // for, bounded, never assumed done after a fixed sleep.
+    // Admission ends 400 ms after it began; both are waited for, bounded, never assumed done after a sleep.
     let mut ids: Vec<String> = Vec::new();
     for _ in 0..500 {
         ids = h.state.works.lock().unwrap().keys().cloned().collect();
@@ -9185,9 +8521,6 @@ async fn a_disconnect_during_admission_never_leaves_a_run_with_no_runner() {
     server.abort();
 }
 
-/// A work request still being admitted when `client serve` begins to stop
-/// is refused and registers nothing: the stop looks at the running work
-/// once, and nothing joins it afterward.
 #[tokio::test]
 async fn work_still_being_admitted_when_the_stop_begins_is_refused() {
     let mut h = harness();
@@ -9209,9 +8542,6 @@ async fn work_still_being_admitted_when_the_stop_begins_is_refused() {
     assert!(h.ran.lock().unwrap().is_empty(), "nothing ran");
 }
 
-/// A run in flight when `client serve` stops is canceled and ends as a
-/// canceled run does: in its terminal state, its edits committed as its
-/// own.
 #[tokio::test]
 async fn a_run_in_flight_at_shutdown_ends_canceled_with_its_commit() {
     let h = harness();
@@ -9238,9 +8568,7 @@ async fn a_run_in_flight_at_shutdown_ends_canceled_with_its_commit() {
     );
 }
 
-/// (#3585) The stop ends the background deletes of clean preview starts
-/// (each gives up as the stop begins) and waits for them: none is left
-/// running once it returns. What a stop left is found at the next start.
+/// Why: #3585.
 #[tokio::test]
 async fn shutdown_ends_the_background_deletes_of_clean_preview_starts() {
     let mut h = harness();
@@ -9268,9 +8596,6 @@ async fn shutdown_ends_the_background_deletes_of_clean_preview_starts() {
     );
 }
 
-/// A run that ignores its cancel never holds the exit: the wait for it ends
-/// at its bound and names it, and the runtime is left behind at its own
-/// bound while the run's thread is still going.
 #[test]
 fn shutdown_never_waits_past_its_bound_for_a_run_that_ignores_its_cancel() {
     let mut h = harness();
@@ -9292,10 +8617,6 @@ fn shutdown_never_waits_past_its_bound_for_a_run_that_ignores_its_cancel() {
     assert!(took < std::time::Duration::from_secs(2), "the exit waited {took:?} on a 3 s run");
 }
 
-/// A wedged docker (each `docker stop` and `rm` waiting out its own bound)
-/// never holds the exit past the stop's bound: the wait for the previews'
-/// containers ends there too, and the runtime is left at its own bound
-/// while their removal still runs.
 #[test]
 fn shutdown_never_waits_past_its_bound_for_a_wedged_preview_stop() {
     let h = harness();
@@ -9317,9 +8638,6 @@ fn shutdown_never_waits_past_its_bound_for_a_wedged_preview_stop() {
     assert!(took < std::time::Duration::from_secs(3), "the exit waited {took:?} on a wedged docker");
 }
 
-/// `client revoke` ends what the client started: at the next look its
-/// running work is canceled and its previews stopped, said once. Another
-/// client's work runs on.
 #[tokio::test]
 async fn a_revoked_clients_runs_are_canceled_and_its_previews_stopped() {
     let h = harness();
@@ -9359,8 +8677,6 @@ async fn a_revoked_clients_runs_are_canceled_and_its_previews_stopped() {
     assert_eq!(cancel(&h, Some(&other), &others_run).await.0, 202);
 }
 
-/// A revoked client's run that is slow to end after its cancel is
-/// canceled, and said, once: later looks leave it to end.
 #[tokio::test]
 async fn a_revoked_clients_run_is_canceled_once_while_it_ends() {
     let mut h = harness();
@@ -9379,8 +8695,6 @@ async fn a_revoked_clients_run_is_canceled_once_while_it_ends() {
     assert_eq!(again, Vec::<String>::new(), "said once");
 }
 
-/// A store that cannot be read ends nothing: a client is unpaired only when
-/// the store says so.
 #[tokio::test]
 async fn an_unreadable_store_ends_no_ones_work() {
     let h = harness();
@@ -9395,9 +8709,6 @@ async fn an_unreadable_store_ends_no_ones_work() {
     assert_eq!(cancel(&h, Some(&token), &id).await.0, 202);
 }
 
-/// The check's thread ends a revoked client's work on its own: soon after
-/// the store changes (well inside a long interval), and at its interval
-/// for a client revoked before it began to watch.
 #[tokio::test]
 async fn the_check_thread_ends_a_revoked_clients_work_on_its_own() {
     for (interval_ms, revoke_first) in [(3_600_000, false), (20, true)] {
@@ -9428,9 +8739,6 @@ async fn the_check_thread_ends_a_revoked_clients_work_on_its_own() {
     }
 }
 
-/// A change replaces the store in one rename: a reader that opened it
-/// before the change still reads the whole old store (it is never emptied
-/// in place), the new one is owner-only, and no temp file is left.
 #[test]
 fn the_store_is_replaced_whole_never_rewritten_in_place() {
     use std::os::unix::fs::PermissionsExt;
@@ -9452,8 +8760,6 @@ fn the_store_is_replaced_whole_never_rewritten_in_place() {
     assert_eq!(names, ["clients.json"], "no temp file left");
 }
 
-/// A change that waited for the store's lock builds on the change made
-/// before it, never on the file that change replaced.
 #[test]
 fn a_change_that_waited_for_the_lock_builds_on_the_one_before_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -9481,8 +8787,6 @@ fn a_change_that_waited_for_the_lock_builds_on_the_one_before_it() {
     assert_eq!(now.clients, vec![client]);
 }
 
-/// A read that waited for the store's lock reads the store as the change
-/// it waited on left it, never the file that change replaced.
 #[test]
 fn a_peek_that_waited_for_the_lock_reads_the_change_it_waited_on() {
     let dir = tempfile::tempdir().unwrap();
@@ -9509,7 +8813,6 @@ fn a_peek_that_waited_for_the_lock_reads_the_change_it_waited_on() {
 
 // ─── Hand edits (#3533) ──────────────────────────────────────────────────
 
-/// A workspace with a page whose text wraps across lines, committed.
 fn page_workspace(h: &Harness) -> PathBuf {
     let wt = git_workspace(h, "site");
     std::fs::write(
@@ -9522,12 +8825,9 @@ fn page_workspace(h: &Harness) -> PathBuf {
     wt
 }
 
-/// The longest one hand edit may take here before the test fails.
 const EDIT_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A hand edit, failed within [`EDIT_BOUND`]. An edit that does not end
-/// aborts the test process: a panic would not end it, since the runtime
-/// waits on the blocking task when it shuts down.
+/// A panic would not end a stuck edit (the runtime waits on the blocking task), so it aborts the process.
 async fn edit(h: &Harness, token: &str, old: &str, new: &str) -> (u16, Value) {
     let req = post(
         "/client/workspaces/site/edit",
@@ -9610,9 +8910,6 @@ async fn a_hand_edit_matches_the_entity_the_page_decoded() {
         .starts_with("<h1>Tea &amp; biscuits</h1>"));
 }
 
-/// `new` is the text the page is to show. In a markup file the characters
-/// that would read as markup or code are written as entities, and the next
-/// edit finds them by what the page shows; elsewhere it is written as sent.
 #[tokio::test]
 async fn a_hand_edit_writes_typed_markup_characters_as_text() {
     let h = harness();
@@ -9703,9 +9000,7 @@ async fn a_hand_edit_refuses_a_file_with_uncommitted_changes_and_bad_input() {
     assert_eq!(code, 401);
 }
 
-/// Swaps `file` between a regular file holding `text` and a link to `host`,
-/// each swap one rename, until `stop` is set or [`EDIT_BOUND`] has passed;
-/// leaves the regular file.
+/// Each swap one rename, until `stop` is set or [`EDIT_BOUND`] has passed; leaves the regular file.
 fn swap_with_link(
     file: PathBuf,
     text: &'static str,
@@ -9731,8 +9026,6 @@ fn swap_with_link(
 
 const PAGE: &str = "<h1>Tea &amp; cake</h1>\n<p>\n  Build something\n  people love.\n</p>\n<a>Learn more</a><a>Learn more</a>\n";
 
-/// A folder outside the workspace holding `name` with `text`: a file of the
-/// host's that no edit may read or write.
 fn host_file(h: &Harness, name: &str, text: &str) -> PathBuf {
     let dir = h.dir.path().join("host");
     std::fs::create_dir_all(&dir).unwrap();
@@ -9805,7 +9098,6 @@ async fn a_hand_edit_is_refused_while_its_workspace_is_being_removed() {
     drop(removing);
 }
 
-/// Sets the test hook for `wt` ([`EDIT_HOOKS`]) to `f`.
 fn on_edit_commit(wt: &Path, f: impl Fn() + Send + Sync + 'static) {
     let at = wt.canonicalize().unwrap();
     let mut hooks = EDIT_HOOKS.lock().unwrap();
@@ -9866,7 +9158,7 @@ fn a_file_whose_status_git_cannot_read_is_not_edited() {
 
 // ─── Added images (#3545) ────────────────────────────────────────────────
 
-/// A tiny PNG's bytes (the signature is what darkmux checks), and as base64.
+/// The signature is what darkmux checks.
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 
 fn b64(bytes: &[u8]) -> String {
@@ -9887,7 +9179,6 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
-/// A workspace with a page that shows one image, committed.
 fn image_workspace(h: &Harness) -> PathBuf {
     let wt = git_workspace(h, "site");
     std::fs::write(
@@ -10049,7 +9340,6 @@ async fn an_image_refuses_what_is_not_one_and_never_writes_through_a_link() {
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
-/// `body` POSTed exactly as given (not re-serialized), as an app sends it.
 fn post_raw(path: &str, token: &str, body: String) -> Request<Body> {
     Request::builder()
         .method("POST")
@@ -10060,7 +9350,6 @@ fn post_raw(path: &str, token: &str, body: String) -> Request<Body> {
         .unwrap()
 }
 
-/// An image body sent exactly as given, failed within [`EDIT_BOUND`].
 async fn add_image_raw(h: &Harness, token: &str, body: String) -> (u16, Value) {
     let req = post_raw("/client/workspaces/site/image", token, body);
     match tokio::time::timeout(EDIT_BOUND, call(h, req)).await {
@@ -10072,9 +9361,7 @@ async fn add_image_raw(h: &Harness, token: &str, body: String) -> (u16, Value) {
     }
 }
 
-/// `len` bytes of a JPEG as a camera writes one: the signature, then bytes
-/// with no pattern (a fixed LCG), so its base64 holds `/` about as often as
-/// a photo's does.
+/// No pattern (a fixed LCG), so its base64 holds `/` about as often as a photo's does.
 fn photo(len: usize) -> Vec<u8> {
     let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0];
     let mut x: u64 = 0x2545_F491_4F6C_DD1D;
@@ -10086,10 +9373,7 @@ fn photo(len: usize) -> Vec<u8> {
     out
 }
 
-/// `bytes` as base64 the way a Swift app's JSON can carry it: broken into
-/// 64-character lines (`.lineLength64Characters`, CR LF) and escaped as
-/// `JSONEncoder` writes a string, every `/` as `\/` and each line break as
-/// `\r\n`. Returned as the JSON string's contents, quotes not included.
+/// As `JSONEncoder` writes it: 64-character lines (CR LF), every `/` as `\/`, each line break as `\r\n`.
 fn swift_json_base64(bytes: &[u8]) -> String {
     let plain = b64(bytes);
     let mut out = String::with_capacity(plain.len() * 2);
@@ -10108,9 +9392,7 @@ fn swift_json_base64(bytes: &[u8]) -> String {
     out
 }
 
-/// (review) An image of several megabytes reaches the image route through
-/// the whole router: the gate in front of every route reads only 64 KB of
-/// any other route's body, never this one's.
+/// The gate reads only 64 KB of any other route's body. Why: #3545.
 #[tokio::test]
 async fn an_image_of_several_megabytes_is_added_through_the_whole_router() {
     let h = harness();
@@ -10124,19 +9406,14 @@ async fn an_image_of_several_megabytes_is_added_through_the_whole_router() {
     assert!(run_git(Some(&wt), &["ls-files", "--", path]).contains(path), "committed");
 }
 
-/// (review) The image route's cap is exactly [`MAX_IMAGE_BODY_BYTES`]: a
-/// body of that size is read (padded with the whitespace JSON allows after
-/// a value), one byte more is refused with the image route's own reason,
-/// not the 64 KB one every other route gives.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_body_past_the_image_cap_gets_the_image_routes_own_refusal() {
     let h = harness();
     let token = paired(&h).await;
     let _wt = image_workspace(&h);
-    // Worked out here, not read from the constant: 10 MiB as base64 is
-    // 13,981,016 characters; every one escaped (two bytes), CR LF written
-    // `\r\n` (four bytes) for each of its 218,454 64-character lines, and
-    // 64 KiB for the other fields.
+    // Worked out here, not read from the constant: 10 MiB as base64 is 13,981,016 characters, each escaped,
+    // plus `\r\n` (four bytes) for each of its 218,454 lines, and 64 KiB for the other fields.
     let cap = 13_981_016 * 2 + 218_454 * 4 + 65_536;
     assert_eq!(cap, 28_901_384);
     let at_cap = |extra: usize| {
@@ -10152,9 +9429,7 @@ async fn an_image_body_past_the_image_cap_gets_the_image_routes_own_refusal() {
     assert_eq!(v["error"], "an image is at most 10 MiB", "{v}");
 }
 
-/// (review) Every route that takes a body, the image route included,
-/// refuses past [`MAX_BODY_BYTES`] in the gate, before its handler: asked
-/// with no token, each answers 413, never the 401 its handler would give.
+/// Why: #3545.
 #[tokio::test]
 async fn every_route_refuses_a_body_past_64_kb_before_its_handler() {
     let h = harness();
@@ -10174,12 +9449,7 @@ async fn every_route_refuses_a_body_past_64_kb_before_its_handler() {
     assert!(checked >= 9, "every route that takes a body was asked ({checked})");
 }
 
-/// (#3494 review) What the table declares about a route's token is what its
-/// handler does. Without a token: a token route is the coded 401; the
-/// pairing request (open) goes on to read its body, so an empty object is
-/// its `bad_request` for the missing fields; the pairing poll, asked about
-/// a real pending request, is an unknown one (404) without its
-/// `X-Pair-Secret` or with another, and answers (200) with it.
+/// Why: #3494.
 #[tokio::test]
 async fn every_route_is_open_or_not_as_the_table_declares() {
     use crate::routes::ClientAuth;
@@ -10197,8 +9467,7 @@ async fn every_route_is_open_or_not_as_the_table_declares() {
                 let refused = (code, v["code"].as_str(), v["error"].as_str().unwrap_or_default().starts_with("bad JSON body"));
                 assert_eq!(refused, (400, Some("bad_request"), true), "{} {}: {v}", r.method, r.path);
             }
-            // (#3560) A browser through the tailnet entry, with no token: from
-            // this Mac it is refused before the code is looked at.
+            // From this Mac, a browser through the entry is refused before the code is looked at. Why: #3560.
             ClientAuth::LinkCode => {
                 let (code, v) = call(&h, raw(r.method, &path, None, Body::empty())).await;
                 assert_eq!((code, v["code"].as_str()), (403, Some("tailnet_only")), "{} {}: {v}", r.method, r.path);
@@ -10218,16 +9487,7 @@ async fn every_route_is_open_or_not_as_the_table_declares() {
     }
 }
 
-/// (#3494 review) The table's request bodies are the ones the handlers
-/// read. Every body type refuses an unknown key, naming the fields it has,
-/// so a probe key reads the handler's field list, which must be the
-/// declared type's properties, and an empty body is refused exactly where
-/// the body is declared required. A route that declares no body is probed
-/// on real items (this app's finished run, its workspace with a running
-/// preview, a pending pairing with its secret), so its handler runs past
-/// every lookup (no 404, no 401), and it never answers the body with `bad
-/// JSON body`. This compares field names only: a handler reading a
-/// same-named type whose fields differ in type or optionality passes.
+/// Compares field names only: a same-named type whose fields differ in type or optionality passes. Why: #3494.
 #[tokio::test]
 async fn every_declared_body_is_the_one_its_handler_reads() {
     let h = harness();
@@ -10254,8 +9514,7 @@ async fn every_declared_body_is_the_one_its_handler_reads() {
             Some(body) => {
                 assert_eq!(code, 400, "{at}");
                 assert_eq!(fields_serde_expected(error), declared_properties(body.schema), "{at}");
-                // Empty, against no real item: an optional body must not
-                // start or remove anything here.
+                // Empty, against no real item: an optional body must not start or remove anything here.
                 let nowhere = r.path.replace(":name", "nope").replace(":work_id", "w-0");
                 let (_, empty) = call(&h, raw(r.method, &nowhere, Some(&token), Body::empty())).await;
                 let refused = empty["error"].as_str().unwrap_or_default().starts_with("bad JSON body");
@@ -10270,15 +9529,11 @@ async fn every_declared_body_is_the_one_its_handler_reads() {
         }
     }
     assert_eq!(bodies, 11, "every route that declares a body was probed");
-    // (#3560) The two preview link routes answer this Mac's app
-    // `tailnet_only`, past the token, before any lookup.
+    // The two preview link routes answer this Mac's app `tailnet_only`, before any lookup. Why: #3560.
     assert_eq!(reached, 17, "every route that declares none was probed past its lookups");
 }
 
-/// (#3494 review) Each property a route's declared query has is a field its
-/// handler reads: sent twice, it is refused as serde refuses a duplicate
-/// field, with the coded 400. (The query types take unknown keys, so this
-/// cannot show the handler reads no field the declaration lacks.)
+/// The query types take unknown keys, so this cannot show a handler reads no undeclared field. Why: #3494.
 #[tokio::test]
 async fn every_declared_query_field_is_one_its_handler_reads() {
     let h = harness();
@@ -10297,8 +9552,6 @@ async fn every_declared_query_field_is_one_its_handler_reads() {
     assert_eq!(checked, 3, "role, workdir, workspace");
 }
 
-/// The fields serde names in an unknown-field refusal (`expected one of
-/// `a`, `b``, `expected `a``, or `there are no fields`).
 fn fields_serde_expected(error: &str) -> Vec<String> {
     let Some((_, list)) = error.split_once("expected") else {
         panic!("not an unknown-field refusal: {error}");
@@ -10306,7 +9559,6 @@ fn fields_serde_expected(error: &str) -> Vec<String> {
     list.split('`').skip(1).step_by(2).map(str::to_string).collect()
 }
 
-/// The properties of the type a schema function names.
 fn declared_properties(schema: crate::routes::SchemaFn) -> Vec<String> {
     let mut g = schemars::SchemaGenerator::default();
     let named = schema(&mut g).to_value();
@@ -10314,8 +9566,7 @@ fn declared_properties(schema: crate::routes::SchemaFn) -> Vec<String> {
     g.definitions()[&name]["properties"].as_object().expect("an object").keys().cloned().collect()
 }
 
-/// (review) A paired app's token raises the cap on the image route alone:
-/// every other route refuses its body past 64 KB too.
+/// Why: #3545.
 #[tokio::test]
 async fn a_paired_apps_token_raises_the_cap_on_no_other_route() {
     let h = harness();
@@ -10331,8 +9582,7 @@ async fn a_paired_apps_token_raises_the_cap_on_no_other_route() {
     }
 }
 
-/// (review) An image keeps its turn until it has been added, not only
-/// while its body arrives: the bytes it read stay held until then.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_keeps_its_turn_until_it_has_been_added() {
     let h = harness();
@@ -10347,8 +9597,6 @@ async fn an_image_keeps_its_turn_until_it_has_been_added() {
     assert_eq!(h.state.body_limits.image_reads.available_permits(), IMAGE_READS, "and given back after");
 }
 
-/// A request with `method`, a JSON content type, the bearer `token` when
-/// given, and `body`.
 fn raw(method: &str, path: &str, token: Option<&str>, body: Body) -> Request<Body> {
     let mut b = Request::builder()
         .method(method.to_ascii_uppercase().as_str())
@@ -10360,9 +9608,7 @@ fn raw(method: &str, path: &str, token: Option<&str>, body: Body) -> Request<Bod
     b.body(body).unwrap()
 }
 
-/// A body sent in 8 KB chunks, `total` bytes in all, counting what the
-/// server has taken; with `stall`, it stops sending after the first chunk
-/// and never ends.
+/// Counts what the server has taken; with `stall`, it stops after the first chunk and never ends.
 fn counted_body(total: usize, stall: bool) -> (Body, Arc<AtomicU64>) {
     let taken = Arc::new(AtomicU64::new(0));
     let chunk = 8 * 1024;
@@ -10380,9 +9626,7 @@ fn counted_body(total: usize, stall: bool) -> (Body, Arc<AtomicU64>) {
     (body, taken)
 }
 
-/// (review) The image route reads a large body only for a paired app: one
-/// with no token, or a token no app holds, is refused once 64 KB has
-/// arrived, and the rest is never read.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_without_a_paired_token_is_refused_before_more_than_64_kb_is_read() {
     let h = harness();
@@ -10398,8 +9642,7 @@ async fn an_image_without_a_paired_token_is_refused_before_more_than_64_kb_is_re
     }
 }
 
-/// (review) Only a POST reads the image route's cap: any other method on
-/// its path (each answered 405 by its handler) is refused past 64 KB.
+/// Why: #3545.
 #[tokio::test]
 async fn only_a_post_to_the_image_route_reads_past_64_kb() {
     let h = harness();
@@ -10413,9 +9656,7 @@ async fn only_a_post_to_the_image_route_reads_past_64_kb() {
     }
 }
 
-/// (review) At most [`IMAGE_READS`] large image bodies are read at once: a
-/// further one waits for a turn as long as a body may take to arrive, then
-/// is refused with `too_many_requests`; once a turn frees, it is read.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_body_waits_for_a_turn_and_is_refused_when_none_frees() {
     let mut h = harness();
@@ -10436,9 +9677,7 @@ async fn an_image_body_waits_for_a_turn_and_is_refused_when_none_frees() {
     assert_eq!(turns.available_permits(), IMAGE_READS, "its turn is given back");
 }
 
-/// (review) A body that stops arriving is refused once the read time is
-/// up, on the image route and on any other, so a client cannot hold a
-/// request (and what was read of it) open.
+/// Why: #3545.
 #[tokio::test]
 async fn a_body_that_stops_arriving_is_refused_when_the_read_time_is_up() {
     let mut h = harness();
@@ -10461,10 +9700,7 @@ async fn a_body_that_stops_arriving_is_refused_when_the_read_time_is_up() {
     assert_eq!(h.state.body_limits.image_reads.available_permits(), IMAGE_READS, "no turn is kept");
 }
 
-/// (review) The decoded size is the real limit: a 10 MB image is taken
-/// however a Swift app's JSON encodes it, every `/` escaped (an image of
-/// `0xFF` bytes, whose base64 is all `/`, is the worst case) and its lines
-/// broken with CR LF.
+/// `0xFF` bytes, whose base64 is all `/`, are the worst case. Why: #3545.
 #[tokio::test]
 async fn a_ten_megabyte_image_as_a_swift_app_encodes_it_is_accepted() {
     let h = harness();
@@ -10488,8 +9724,7 @@ async fn a_ten_megabyte_image_as_a_swift_app_encodes_it_is_accepted() {
     assert_eq!(code, 200, "{v}");
 }
 
-/// (review) One byte past 10 MB, decoded, is refused, though its body fits
-/// what the route reads: nothing is written or committed.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_one_byte_past_ten_megabytes_decoded_is_refused() {
     let h = harness();
@@ -10504,8 +9739,6 @@ async fn an_image_one_byte_past_ten_megabytes_decoded_is_refused() {
     assert!(!wt.join("public").exists(), "nothing written");
 }
 
-/// The work copy as git and the disk hold it: HEAD, the index (every
-/// entry), the status, and the page.
 fn work_copy_state(wt: &Path) -> (String, String, String, String) {
     (
         run_git(Some(wt), &["rev-parse", "HEAD"]),
@@ -10515,8 +9748,7 @@ fn work_copy_state(wt: &Path) -> (String, String, String, String) {
     )
 }
 
-/// Makes the next commit on the work copy's branch fail: git cannot lock
-/// the branch's ref while another `.lock` holds it.
+/// Git cannot lock the branch's ref while another `.lock` holds it.
 fn lock_branch(h: &Harness, wt: &Path) -> PathBuf {
     let branch = run_git(Some(wt), &["branch", "--show-current"]);
     let lock = crate::client_git::clone_git_dir(&h.base, "site").join(format!("refs/heads/{branch}.lock"));
@@ -10524,9 +9756,7 @@ fn lock_branch(h: &Harness, wt: &Path) -> PathBuf {
     lock
 }
 
-/// (review) An image whose commit fails leaves the work copy exactly as it
-/// was: HEAD, the index, the page it pointed, and no image or folder it
-/// made; a folder that was already there stays.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_whose_commit_fails_leaves_the_work_copy_as_it_was() {
     let h = harness();
@@ -10559,8 +9789,6 @@ async fn an_image_whose_commit_fails_leaves_the_work_copy_as_it_was() {
     assert!(v["work_id"].is_string(), "{v}");
 }
 
-/// Whether `dir`'s filesystem tells names apart only by case (a Mac's
-/// default APFS volume).
 fn case_insensitive(dir: &Path) -> bool {
     let probe = dir.join("case-probe");
     std::fs::write(&probe, "").unwrap();
@@ -10569,10 +9797,7 @@ fn case_insensitive(dir: &Path) -> bool {
     insensitive
 }
 
-/// (review) In a repository that tracks `Public/` (another case) on a
-/// case-insensitive disk, git files the image under the index's spelling;
-/// darkmux names it that way, so it commits, and a failed commit still
-/// leaves the index as it was.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_where_public_is_tracked_in_another_case_commits_where_git_files_it() {
     let h = harness();
@@ -10601,9 +9826,7 @@ async fn an_image_where_public_is_tracked_in_another_case_commits_where_git_file
     assert_eq!(run_git(Some(&wt), &["status", "--porcelain"]), "?? notes.txt");
 }
 
-/// (review) `replace` is a whole reference: `hero.jpg` is not found inside
-/// `/assets/hero.jpg`, and `/hero.jpg` is not found inside
-/// `/thumbs/hero.jpg`.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_reference_is_a_whole_path_never_the_tail_of_a_longer_one() {
     let h = harness();
@@ -10629,8 +9852,7 @@ async fn an_image_reference_is_a_whole_path_never_the_tail_of_a_longer_one() {
     );
 }
 
-/// (review) The file holding the reference must have no uncommitted change:
-/// one that does is refused and nothing is written or committed.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_is_refused_onto_a_referenced_file_with_uncommitted_changes() {
     let h = harness();
@@ -10647,8 +9869,7 @@ async fn an_image_is_refused_onto_a_referenced_file_with_uncommitted_changes() {
     assert!(!wt.join("public").exists(), "no image written");
 }
 
-/// (review) A work copy a run is busy in is refused, as `/edit` refuses it;
-/// so is a different file already where the image would go.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_is_refused_in_a_busy_work_copy_or_over_a_different_file() {
     let h = harness();
@@ -10672,8 +9893,7 @@ async fn an_image_is_refused_in_a_busy_work_copy_or_over_a_different_file() {
     assert_eq!(run_git(Some(&wt), &["rev-parse", "HEAD"]), head);
 }
 
-/// Adds `path` to the index as a blob holding `text`, and the file to the
-/// disk (where a case-insensitive disk may file it under another case).
+/// A case-insensitive disk may file it under another case.
 fn index_only(wt: &Path, path: &str, text: &str) {
     let file = wt.join(path);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -10682,15 +9902,11 @@ fn index_only(wt: &Path, path: &str, text: &str) {
     run_git(Some(wt), &["update-index", "--add", "--cacheinfo", &format!("100644,{sha},{path}")]);
 }
 
-/// The URL a page reaches `path` at: `path` without its first folder.
 fn url_for(path: &str) -> String {
     format!("/{}", path.split_once('/').unwrap().1)
 }
 
-/// (review) A repository made on Linux can hold `public/` in two cases.
-/// darkmux does not guess which one git files the image under: it reads
-/// back the name git staged and commits that, and a failed commit leaves
-/// the index exactly as it was.
+/// A repo made on Linux can hold `public/` in two cases; darkmux commits the name git staged. Why: #3545.
 #[tokio::test]
 async fn an_image_where_the_index_holds_public_in_two_cases_commits_what_git_staged() {
     let h = harness();
@@ -10722,10 +9938,7 @@ async fn an_image_where_the_index_holds_public_in_two_cases_commits_what_git_sta
     }
 }
 
-/// (review) The reply's `url`, and the reference `replace` writes, follow
-/// the folders the image was filed under: a site that keeps its images in
-/// `public/IMAGES/` gets `/IMAGES/...`, which a case-sensitive server
-/// serves.
+/// `public/IMAGES/` gets `/IMAGES/...`, which a case-sensitive server serves. Why: #3545.
 #[tokio::test]
 async fn an_images_url_follows_the_folder_it_was_filed_under() {
     let h = harness();
@@ -10744,10 +9957,7 @@ async fn an_images_url_follows_the_folder_it_was_filed_under() {
     assert!(page.contains(&format!("src=\"{}\"", url_for(path))), "{page}");
 }
 
-/// (review) On a disk that tells case apart, a repository whose config
-/// still says `core.ignorecase` makes git file the image under the tracked
-/// `Public/`, where darkmux did not write it and a `public/` site never
-/// serves it. darkmux refuses that, saying why, and leaves nothing behind.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_git_would_file_elsewhere_on_a_case_sensitive_disk_is_refused() {
     let h = harness();
@@ -10768,9 +9978,7 @@ async fn an_image_git_would_file_elsewhere_on_a_case_sensitive_disk_is_refused()
     assert!(!wt.join("public").exists(), "nothing written");
 }
 
-/// (review) A failed commit restores the index entry that was there: an
-/// identical image the person had already staged at darkmux's name stays
-/// staged.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_whose_commit_fails_keeps_an_identical_image_already_staged() {
     let h = harness();
@@ -10787,9 +9995,7 @@ async fn an_image_whose_commit_fails_keeps_an_identical_image_already_staged() {
     assert_eq!(code, 409, "{v}");
     assert_eq!(work_copy_state(&wt), before, "still staged, as the person left it");
     assert_eq!(std::fs::read(wt.join(&at)).unwrap(), PNG, "their file stays");
-    // Other bytes staged at that name, the file since deleted: darkmux
-    // writes and stages its image there, and a failed commit puts the
-    // person's entry back as it was.
+    // Other bytes staged at that name, the file since deleted: a failed commit puts the person's entry back.
     run_git(Some(&wt), &["rm", "--cached", "--quiet", &at]);
     std::fs::remove_file(wt.join(&at)).unwrap();
     index_only(&wt, &at, "theirs\n");
@@ -10802,8 +10008,7 @@ async fn an_image_whose_commit_fails_keeps_an_identical_image_already_staged() {
     std::fs::remove_file(lock).unwrap();
 }
 
-/// (review) A reference is found only where a page uses one (in quotes, in
-/// `url(...)`, in a srcset), never as words in the page's text.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_reference_in_the_pages_text_is_not_one_it_uses() {
     let h = harness();
@@ -10817,9 +10022,7 @@ async fn an_image_reference_in_the_pages_text_is_not_one_it_uses() {
     assert_eq!(std::fs::read_to_string(wt.join("page.html")).unwrap(), text);
 }
 
-/// (review) A repository's README is not one of the site's pages: a
-/// reference it names, in a code span or anywhere, is never edited, and
-/// the page that does use one (front matter, unquoted) is.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_reference_in_a_readme_is_never_edited_and_front_matter_is() {
     let h = harness();
@@ -10849,9 +10052,7 @@ async fn an_image_reference_in_a_readme_is_never_edited_and_front_matter_is() {
     assert_eq!(std::fs::read_to_string(wt.join("README.md")).unwrap(), readme);
 }
 
-/// (review) A rollback that itself fails is never reported as one that
-/// worked: with the index locked under it, the reply says the work copy
-/// needs attention and names what is left.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_whose_rollback_fails_says_the_work_copy_needs_attention() {
     let h = harness();
@@ -10870,11 +10071,7 @@ async fn an_image_whose_rollback_fails_says_the_work_copy_needs_attention() {
     assert!(error.contains("public/images/a-") && error.contains("page.html"), "what is left is named: {error}");
 }
 
-/// (review) Putting back a failed image names each thing it could not put
-/// back, and only those: an image under a folder that became a link (never
-/// followed), a "folder" darkmux made that is now a file, and an edited file
-/// HEAD does not hold. A folder that still holds something, or is gone,
-/// stays without a word; and when everything goes back, nothing is named.
+/// Why: #3545.
 #[test]
 fn putting_an_image_back_names_only_what_could_not_be_put_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -10906,8 +10103,7 @@ fn putting_an_image_back_names_only_what_could_not_be_put_back() {
     assert!(elsewhere.path().join("a.png").exists(), "a link was followed");
     assert!(w.join("public/held/theirs.txt").exists(), "a folder holding something was emptied");
 
-    // The inverse: the image written, its folder made, the page edited, and
-    // every one of them goes back.
+    // The inverse: every one of them goes back.
     std::fs::create_dir_all(w.join("site/images")).unwrap();
     std::fs::write(w.join("site/images/a.png"), PNG).unwrap();
     std::fs::write(w.join("page.html"), "<img src=\"/images/a.png\">\n").unwrap();
@@ -10918,8 +10114,7 @@ fn putting_an_image_back_names_only_what_could_not_be_put_back() {
     assert_eq!(std::fs::read_to_string(w.join("page.html")).unwrap(), "<img src=\"/hero.jpg\">\n");
 }
 
-/// (review) The documented limits, worked out here rather than read from
-/// the constants: two image bodies at once, 30 seconds for a body.
+/// Worked out here rather than read from the constants. Why: #3545.
 #[test]
 fn the_documented_body_limits_hold() {
     let limits = BodyLimits::default();
@@ -10927,9 +10122,7 @@ fn the_documented_body_limits_hold() {
     assert_eq!(limits.read_timeout, std::time::Duration::from_secs(30));
 }
 
-/// (review) On a disk that tells case apart, the same image may already be
-/// tracked under `PUBLIC/images/`. darkmux's copy under `public/images/` is
-/// staged as its own entry, and the commit names that one, not the other.
+/// Why: #3545.
 #[tokio::test]
 async fn an_image_already_tracked_in_another_case_commits_its_own_entry() {
     let h = harness();
@@ -10963,19 +10156,16 @@ fn signed(team: &str, bundle: &str) -> darkmux_platform::SignedApp {
     }
 }
 
-/// Mux Bot as the default verified team signs it.
 fn mux_bot() -> darkmux_platform::SignedApp {
     signed("5LDXYW8B6T", "com.darklyenergized.darkmuxapp")
 }
 
-/// A Mux Bot someone built from source with their own team (and so their
-/// own bundle id).
+/// A Mux Bot built from source with its own team, and so its own bundle id.
 fn fork() -> darkmux_platform::SignedApp {
     signed("AAAAAAAAAA", "com.example.muxfork")
 }
 
 impl Harness {
-    /// The app (pid 100) signs as each of `answers` in turn.
     fn app_signs_as(&self, answers: Vec<Result<darkmux_platform::SignedApp, String>>) {
         self.trust.signed.lock().unwrap().insert(100, answers);
     }
@@ -10994,7 +10184,6 @@ impl Harness {
     }
 }
 
-/// Waits (up to 5 s) for `f` to say something.
 async fn settle<T>(f: impl Fn() -> Option<T>) -> T {
     for _ in 0..1000 {
         if let Some(v) = f() {
@@ -11005,17 +10194,13 @@ async fn settle<T>(f: impl Fn() -> Option<T>) -> T {
     panic!("never settled");
 }
 
-/// Waits for the dialog for the `n`th request to have been answered: it
-/// was asked, and the dialog thread then had time to act.
+/// It was asked, and the dialog thread then had time to act.
 async fn dialog_shown(h: &Harness, n: usize) -> String {
     let message = settle(|| h.asked().get(n - 1).cloned()).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     message
 }
 
-/// A Mux Bot signed by the verified team pairs at once: no dialog, no
-/// code, the token on its first poll, the client marked auto-approved, and
-/// one notice.
 #[tokio::test]
 async fn a_verified_mux_bot_pairs_with_no_dialog_and_no_code() {
     let h = harness();
@@ -11034,8 +10219,6 @@ async fn a_verified_mux_bot_pairs_with_no_dialog_and_no_code() {
     assert!(h.asked().is_empty(), "no dialog");
 }
 
-/// An app with no signature darkmux can name is never approved on its own:
-/// it gets the dialog, which says so.
 #[tokio::test]
 async fn an_unverified_app_is_never_auto_approved() {
     let h = harness();
@@ -11046,8 +10229,6 @@ async fn an_unverified_app_is_never_auto_approved() {
     assert!(h.trust.notices.lock().unwrap().is_empty());
 }
 
-/// A request whose process darkmux cannot tell is never approved on its
-/// own, whatever is signed on this machine.
 #[tokio::test]
 async fn an_unidentifiable_peer_is_never_auto_approved() {
     let h = harness();
@@ -11060,9 +10241,6 @@ async fn an_unidentifiable_peer_is_never_auto_approved() {
     assert!(message.contains("Not signed by a known developer."), "{message}");
 }
 
-/// A verification that passes, then fails at the re-check just before
-/// approval (the process changed), does not approve, and its dialog
-/// remembers nothing.
 #[tokio::test]
 async fn a_verification_that_fails_at_the_recheck_does_not_approve() {
     let h = harness();
@@ -11073,8 +10251,7 @@ async fn a_verification_that_fails_at_the_recheck_does_not_approve() {
     assert!(message.contains("Not signed by a known developer."), "{message}");
 }
 
-/// The re-check must find the same identity: a pid that verifies as
-/// another app by then (recycled to another signed process) is not approved.
+/// A pid recycled to another signed process by the re-check is not approved. Why: #3544.
 #[tokio::test]
 async fn a_recheck_that_finds_another_signed_app_does_not_approve() {
     let h = harness();
@@ -11084,8 +10261,6 @@ async fn a_recheck_that_finds_another_signed_app_does_not_approve() {
     assert_eq!(h.status(&id), Some(PendingStatus::Pending));
 }
 
-/// A request whose process darkmux cannot tell is judged unverified before
-/// any signature is asked about.
 #[tokio::test]
 async fn a_sender_with_no_process_is_unverified() {
     let h = harness();
@@ -11094,9 +10269,7 @@ async fn a_sender_with_no_process_is_unverified() {
     assert!(matches!(sender, crate::client_trust::Sender::Unverified(_)), "{sender:?}");
 }
 
-/// (#3544) A connection two processes hold never verifies, even when the
-/// app holding it is a verified Mux Bot: the other may be the one that
-/// wrote the request. It gets the dialog, which names no signer.
+/// The other holder may be the one that wrote the request. Why: #3544.
 #[tokio::test]
 async fn a_connection_held_by_two_processes_never_verifies() {
     let h = harness();
@@ -11110,8 +10283,6 @@ async fn a_connection_held_by_two_processes_never_verifies() {
     assert!(h.trust.notices.lock().unwrap().is_empty());
 }
 
-/// Two holders, one of them a verified Mux Bot, is judged unverified at the
-/// first look, before any re-check.
 #[tokio::test]
 async fn two_holders_one_verified_is_not_trusted() {
     let h = harness();
@@ -11122,8 +10293,6 @@ async fn two_holders_one_verified_is_not_trusted() {
     assert!(matches!(sender, crate::client_trust::Sender::Trusted(..)), "one holder verifies: {sender:?}");
 }
 
-/// The re-check finds a second holder (the connection was shared after
-/// the first look): not approved.
 #[tokio::test]
 async fn a_connection_shared_by_the_recheck_does_not_approve() {
     let mut h = harness();
@@ -11148,8 +10317,6 @@ fn a_peers_holders_are_grouped_sorted_and_counted_once() {
     assert_eq!(by_peer[&b], [3]);
 }
 
-/// The re-check also looks at the connection again: held by another
-/// process by then, the request is not approved.
 #[tokio::test]
 async fn a_connection_held_by_another_process_at_the_recheck_does_not_approve() {
     let mut h = harness();
@@ -11166,8 +10333,6 @@ async fn a_connection_held_by_another_process_at_the_recheck_does_not_approve() 
     assert!(looks.load(Ordering::SeqCst) >= 2, "the connection was looked up again");
 }
 
-/// An empty `clients.pairing.verified_teams` approves nothing on its own:
-/// Mux Bot gets the dialog, which names who signed it.
 #[tokio::test]
 async fn an_empty_team_list_means_no_auto_approval() {
     let h = harness();
@@ -11182,8 +10347,6 @@ async fn an_empty_team_list_means_no_auto_approval() {
     );
 }
 
-/// The verified team trusts Mux Bot's bundle ids only: another app signed
-/// by the same team is asked about.
 #[tokio::test]
 async fn another_app_from_the_verified_team_gets_the_dialog() {
     let h = harness();
@@ -11193,7 +10356,6 @@ async fn another_app_from_the_verified_team_gets_the_dialog() {
     assert_eq!(h.status(&id), Some(PendingStatus::Pending));
 }
 
-/// A config that cannot be read approves nothing on its own.
 #[tokio::test]
 async fn an_unreadable_pairing_policy_approves_nothing_on_its_own() {
     let h = harness();
@@ -11204,9 +10366,6 @@ async fn an_unreadable_pairing_policy_approves_nothing_on_its_own() {
     assert_eq!(h.status(&id), Some(PendingStatus::Pending));
 }
 
-/// Each dialog answer: Allow approves (the app collects its token), Don't
-/// Allow denies (the app hears `denied`), and no answer or no dialog leave
-/// it pending.
 #[tokio::test]
 async fn each_dialog_answer_maps_to_its_outcome() {
     use darkmux_platform::AllowAnswer as A;
@@ -11230,9 +10389,6 @@ async fn each_dialog_answer_maps_to_its_outcome() {
     }
 }
 
-/// Allow on a signed app remembers its signing identity, and the next
-/// request from a process that verifies as it pairs at once, with no
-/// second dialog, marked auto-approved.
 #[tokio::test]
 async fn allow_on_a_signed_app_remembers_it_and_it_pairs_at_once_next_time() {
     let h = harness();
@@ -11257,8 +10413,6 @@ async fn allow_on_a_signed_app_remembers_it_and_it_pairs_at_once_next_time() {
     assert_eq!(marked, [false, true], "the dialog's approval is the operator's; the second is automatic");
 }
 
-/// Allow on an app with no signature approves it once and remembers
-/// nothing: its next request asks again.
 #[tokio::test]
 async fn allow_on_an_unsigned_app_remembers_nothing() {
     let h = harness();
@@ -11273,8 +10427,7 @@ async fn allow_on_an_unsigned_app_remembers_nothing() {
     assert_eq!(h.status(&second), Some(PendingStatus::Approved), "approved again by the second Allow, not on its own");
 }
 
-/// Container traffic (Docker's forwarder, which the platform never names
-/// as an app) is never remembered: Allow pairs that one request only.
+/// Docker's forwarder is never named as an app, so Allow pairs that one request only. Why: #3544.
 #[tokio::test]
 async fn container_traffic_is_never_remembered() {
     let h = harness();
@@ -11290,8 +10443,6 @@ async fn container_traffic_is_never_remembered() {
     assert_eq!(h.status(v["request_id"].as_str().unwrap()), Some(PendingStatus::Pending));
 }
 
-/// A remembered identity is the pair (team, bundle id): another bundle
-/// under the same team is asked about.
 #[tokio::test]
 async fn a_remembered_identity_does_not_match_another_bundle_of_its_team() {
     let h = harness();
@@ -11305,7 +10456,6 @@ async fn a_remembered_identity_does_not_match_another_bundle_of_its_team() {
     assert_eq!(h.status(&id), Some(PendingStatus::Pending));
 }
 
-/// `forget` removes a remembered app: its next pairing asks again.
 #[tokio::test]
 async fn forget_removes_a_remembered_app() {
     let h = harness();
@@ -11322,9 +10472,6 @@ async fn forget_removes_a_remembered_app() {
     assert_eq!(h.status(&id), Some(PendingStatus::Pending));
 }
 
-/// The dialog never holds up the listener, a request raises at most one,
-/// and one process at most PAIR_REQUESTS_PER_PROCESS at once: a flood from
-/// Docker's forwarder raises two, and the requests are still answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dialogs_never_block_the_listener_and_a_process_raises_at_most_its_bound() {
     let h = harness();
@@ -11343,9 +10490,7 @@ async fn dialogs_never_block_the_listener_and_a_process_raises_at_most_its_bound
     let _ = settle(|| (h.asked().len() == PAIR_REQUESTS_PER_PROCESS + 2).then_some(())).await;
 }
 
-/// No more than MAX_OPEN_DIALOGS are open at once, whoever asks.
-/// (#3560 review) Tailnet devices hold at most two dialogs between them,
-/// so the apps on this Mac always keep the rest.
+/// Tailnet devices hold at most two dialogs, so the apps on this Mac keep the rest. Why: #3560.
 #[test]
 fn remote_dialogs_never_take_every_slot() {
     use crate::client_trust::{DialogSlots, MAX_OPEN_DIALOGS, MAX_REMOTE_DIALOGS};
@@ -11375,7 +10520,6 @@ fn open_dialogs_are_bounded_per_process_and_in_all() {
     drop(others);
 }
 
-/// `clients.pairing.dialog` off: no dialog; `client approve` still works.
 #[tokio::test]
 async fn with_the_dialog_off_nothing_is_shown() {
     let h = harness();
@@ -11387,9 +10531,7 @@ async fn with_the_dialog_off_nothing_is_shown() {
     assert!(poll(&h, &id, SECRET).await.1["token"].is_string());
 }
 
-/// A signed app's dialog shows its own icon; an unsigned one's shows the
-/// caution icon, whatever its bundle holds (the platform never reads an
-/// unverified bundle's icon: `only_a_verified_app_gets_its_own_icon`).
+/// The platform never reads an unverified bundle's icon (`only_a_verified_app_gets_its_own_icon`). Why: #3544.
 #[tokio::test]
 async fn only_a_signed_apps_dialog_shows_its_own_icon() {
     let h = harness();
@@ -11403,9 +10545,7 @@ async fn only_a_signed_apps_dialog_shows_its_own_icon() {
     assert_eq!(icons, [Some(PathBuf::from("/Applications/com.example.muxfork.app/Contents/Resources/AppIcon.icns")), None]);
 }
 
-/// The app's own name for itself never reaches the dialog; the code does,
-/// and the platform passes the whole message as an argument, never as
-/// script (darkmux-platform's `the_dialog_message_is_an_argument_never_script`).
+/// The platform passes the message as an argument, never script. Why: #3544.
 #[tokio::test]
 async fn the_apps_display_name_never_reaches_the_dialog() {
     let h = harness();
@@ -11417,8 +10557,6 @@ async fn the_apps_display_name_never_reaches_the_dialog() {
     assert!(!message.contains("do shell script") && !message.contains("Mux Bot"), "{message}");
 }
 
-/// `clients.pairing.*` is read from the config as it is now, with Mux
-/// Bot's team and the dialog on by default.
 #[serial_test::serial]
 #[test]
 fn the_pairing_policy_is_read_fresh_with_its_defaults() {
@@ -11434,8 +10572,6 @@ fn the_pairing_policy_is_read_fresh_with_its_defaults() {
     assert_eq!(read_pairing_policy_at(&path), Ok(crate::client_trust::PairingPolicy { verified_teams: vec![], dialog: false }));
 }
 
-/// `act_on_answer` against a request that expired meanwhile approves
-/// nothing and says why.
 #[test]
 fn an_allow_after_the_request_expired_approves_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -11469,10 +10605,8 @@ fn a_signing_identity_is_written_and_read_as_team_slash_bundle() {
     }
 }
 
-/// (#3544) The real lookup against a listener you run, printing every
-/// process holding each connection to it:
-/// `DARKMUX_PEER_LISTENER=127.0.0.1:<port> cargo nextest run -p darkmux-serve
-/// peer_holders_live --run-ignored only --no-capture`.
+/// Live lookup, printing every holder of each connection. Why: #3544.
+/// `DARKMUX_PEER_LISTENER=127.0.0.1:<port> cargo nextest run -p darkmux-serve peer_holders_live --run-ignored only --no-capture`.
 #[test]
 #[ignore = "reads this machine's real connections; pass DARKMUX_PEER_LISTENER"]
 fn peer_holders_live() {
@@ -11484,9 +10618,7 @@ fn peer_holders_live() {
     }
 }
 
-/// A container engine's identity is never remembered, even when Allow is
-/// clicked on its request: every container behind it would then pair on
-/// its own.
+/// Remembered, every container behind it would pair on its own. Why: #3544.
 #[tokio::test]
 async fn allow_never_remembers_a_container_engine() {
     let h = harness();
@@ -11500,10 +10632,7 @@ async fn allow_never_remembers_a_container_engine() {
     assert!(said.contains("no pairing request"), "{said}");
 }
 
-/// Bidirectional and invisible characters in the code the app sends never
-/// reach the dialog: the request is refused before one opens, and the
-/// dialog's own text drops them as well (a request stored before that
-/// refusal, or the signer's name).
+/// Why: #3658.
 #[tokio::test]
 async fn the_dialog_shows_no_bidi_or_invisible_characters() {
     let h = harness();
@@ -11519,8 +10648,7 @@ async fn the_dialog_shows_no_bidi_or_invisible_characters() {
     assert!(shown.contains("Signed by Apple Development: evil,") && !shown.contains('\u{202E}'), "{shown}");
 }
 
-/// (#3547 review) The dialog is every platform's (Linux's zenity too), so
-/// it names no one OS.
+/// Why: #3547.
 #[test]
 fn the_pairing_dialog_names_no_one_platform() {
     for shown in [crate::client_trust::dialog_message("X", None), crate::client_trust::dialog_message("X", Some(&fork()))] {
@@ -11529,9 +10657,6 @@ fn the_pairing_dialog_names_no_one_platform() {
     }
 }
 
-/// An auto-approval is the approval `client approve` makes (`approve_as`):
-/// before the app collects its token, the request holds the client name and
-/// id it will have, and `client revoke <name>` can take it back.
 #[tokio::test]
 async fn an_auto_approval_is_the_approval_client_approve_makes() {
     let h = harness();
@@ -11549,7 +10674,6 @@ async fn an_auto_approval_is_the_approval_client_approve_makes() {
 
 // ─── (#3569) Engines ────────────────────────────────────────────────────
 
-/// The registry the harness's engine add writes.
 const TEST_REGISTRY: &str = "{\n  \"profiles\": {\n    \"fast\": { \"models\": [ { \"id\": \"qwen\", \"n_ctx\": 8192 } ] }\n  }\n}\n";
 
 /// rec 0.1.0 with `flint-int4` pulled, declared by `endpoints`.
@@ -11559,15 +10683,12 @@ fn test_flint(endpoints: Vec<String>) -> darkmux_profiles::engine::detect::Detec
     judge_flint(FlintFacts { version: Ok("0.1.0".into()), runtime: Ok(()), pulled: Ok(pulled) }, endpoints)
 }
 
-/// What the harness's detection finds: LM Studio with nothing downloaded,
-/// and rec's Flint, usable and not configured.
+/// LM Studio with nothing downloaded, and rec's Flint, usable and not configured.
 fn test_engines() -> darkmux_profiles::engine::detect::Detected {
     let lms = darkmux_profiles::engine::detect::judge_lmstudio(None, Ok(Vec::new()));
     darkmux_profiles::engine::detect::Detected::of(vec![lms, test_flint(Vec::new())])
 }
 
-/// `GET /client/engines` lists what detection found, whether any is
-/// usable, and this machine; it takes a token like every route.
 #[tokio::test]
 async fn the_engines_route_lists_what_was_found_and_whether_any_is_usable() {
     let h = harness();
@@ -11585,9 +10706,6 @@ async fn the_engines_route_lists_what_was_found_and_whether_any_is_usable() {
     assert_eq!((code, v["code"].as_str()), (401, Some("unauthorized")));
 }
 
-/// `POST /client/engines` adds the engine the confirmed request names and
-/// says what it wrote; a second add is refused `conflict`, LM Studio
-/// `bad_request`, and an engine word darkmux does not know `bad_request`.
 #[tokio::test]
 async fn the_engine_add_writes_what_was_asked_and_refuses_what_it_cannot() {
     let h = harness();
@@ -11613,10 +10731,6 @@ async fn the_engine_add_writes_what_was_asked_and_refuses_what_it_cannot() {
     assert_eq!(code, 401);
 }
 
-/// An approved device paired over the tailnet adds an engine through the
-/// entry as an app on this Mac does: the same reply, the registry written,
-/// and the serve log naming the client, that it came over the tailnet, and
-/// the tailnet user and device it paired as. Listing stays open to it too.
 #[tokio::test]
 async fn an_engine_add_from_a_device_paired_over_the_tailnet_is_written_and_recorded() {
     let mut h = harness();
@@ -11644,11 +10758,6 @@ async fn an_engine_add_from_a_device_paired_over_the_tailnet_is_written_and_reco
     assert!(!log.contains(&token), "no token: {log}");
 }
 
-/// Through the tailnet entry, an add from anything but an approved device
-/// paired over the tailnet, as the user it paired as, is refused as every
-/// route refuses it (no token, an unknown one, a pairing made on the Mac,
-/// another tailnet user, another of the user's devices, a revoked device),
-/// and nothing is written or recorded.
 #[tokio::test]
 async fn an_engine_add_through_the_tailnet_from_no_approved_device_is_refused_and_writes_nothing() {
     let mut h = harness();
@@ -11679,8 +10788,7 @@ async fn an_engine_add_through_the_tailnet_from_no_approved_device_is_refused_an
     assert!(!h.dir.path().join("serve.log").exists(), "nothing recorded");
 }
 
-/// (#3569 review) Every add is recorded in the serve log: the client, the
-/// engine and what was written; never the token.
+/// Why: #3569.
 #[test]
 fn an_add_is_recorded_naming_the_client_and_what_was_written() {
     let line = crate::client_engines::added_line(&adding_client(), RequestVia::Local, &flint_planned());
@@ -11691,8 +10799,6 @@ fn an_add_is_recorded_naming_the_client_and_what_was_written() {
     assert!(!line.contains(&"f".repeat(64)), "no token hash: {line}");
 }
 
-/// An add through the tailnet entry is recorded as over the tailnet, from
-/// the tailnet user and device the client paired as, never as this Mac.
 #[test]
 fn an_add_over_the_tailnet_is_recorded_naming_the_device_it_came_from() {
     let mut client = adding_client();
@@ -11706,12 +10812,7 @@ fn an_add_over_the_tailnet_is_recorded_naming_the_device_it_came_from() {
     assert!(!line.contains(&"f".repeat(64)), "no token hash: {line}");
 }
 
-/// (#3626) Every line that names a tailnet identity (the serve log's remote
-/// pairing and engine-add lines, and the pairing dialog) is no wider with a
-/// device's overlong names than with names exactly at the limit, so the
-/// names never push what follows them off screen. The names mix full-width,
-/// combining and emoji characters with line separators, which the add
-/// line's escaping would otherwise widen after the cut.
+/// Overlong device names never widen a line past the at-the-limit width. Why: #3626.
 #[test]
 fn a_device_s_long_tailnet_names_never_widen_a_line_past_the_limit() {
     use crate::client_tailnet::{TailnetDevice, TailnetIdentity, NAME_COLUMNS};
@@ -11746,7 +10847,6 @@ fn a_device_s_long_tailnet_names_never_widen_a_line_past_the_limit() {
     assert!(lines(&long)[0].ends_with("`darkmux client approve --code 4F7-K2Q`"), "what follows the names is still there");
 }
 
-/// A client the add-line tests record: auto-approved, paired on the Mac.
 fn adding_client() -> ApprovedClient {
     ApprovedClient {
         name: "mux-bot".into(),
@@ -11758,7 +10858,6 @@ fn adding_client() -> ApprovedClient {
     }
 }
 
-/// The add of rec's Flint the harness's engine add plans.
 fn flint_planned() -> darkmux_profiles::engine::add::Planned {
     use darkmux_profiles::engine::add::{ContextFrom, Planned};
     Planned {
@@ -11773,8 +10872,7 @@ fn flint_planned() -> darkmux_profiles::engine::add::Planned {
     }
 }
 
-/// (#3569 review) Two adds racing through the API: one lands, the other is
-/// told `conflict` (configured already), and the registry stays whole.
+/// Why: #3569.
 #[tokio::test]
 async fn of_two_racing_api_adds_the_loser_is_told_conflict() {
     let h = harness();
@@ -11794,7 +10892,6 @@ async fn of_two_racing_api_adds_the_loser_is_told_conflict() {
     assert_eq!(written["endpoints"].as_object().unwrap().len(), 1);
 }
 
-/// Each refusal of an add carries the code an app branches on.
 #[test]
 fn an_add_refusal_carries_its_code() {
     use darkmux_profiles::engine::add::Refusal;
@@ -11812,8 +10909,6 @@ fn an_add_refusal_carries_its_code() {
     }
 }
 
-/// Without a registry there is nothing to add to, named or on disk: both
-/// are refused `unprocessable` naming `darkmux init`, and neither asks the engines.
 #[test]
 fn an_add_without_a_registry_to_write_is_refused_and_asks_nothing() {
     use darkmux_profiles::engine::add::{AddRequest, Refusal};
@@ -11838,21 +10933,16 @@ fn futures_body(resp: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-/// (#3560, part 4) The preview proxy's tests, on this harness.
 #[path = "client_preview_proxy_tests.rs"]
 mod preview_proxy;
 
 // ─── The git route (#3681) ───────────────────────────────────────────────
 
-/// `POST /client/workspaces/{name}/git` with `verb` and `args`.
 fn git_call(name: &str, token: &str, verb: &str, args: Value) -> Request<Body> {
     post(&format!("/client/workspaces/{name}/git"), Some(token), serde_json::json!({"verb": verb, "args": args}))
 }
 
-/// A git workspace whose origin is `https://github.com/o/<name>`, which the
-/// route reaches as a local bare repository standing in for GitHub (a
-/// `url.insteadOf` only tests add). The remote holds `main`; the work copy
-/// has fetched it.
+/// Origin `https://github.com/o/<name>`, reached as a local bare repo through a test-only `url.insteadOf`.
 fn git_remote_workspace(h: &Harness, name: &str) -> (PathBuf, PathBuf) {
     let wt = git_workspace(h, name);
     let bare = h.dir.path().join(format!("{name}-remote.git"));
@@ -11865,8 +10955,6 @@ fn git_remote_workspace(h: &Harness, name: &str) -> (PathBuf, PathBuf) {
     (wt, bare)
 }
 
-/// A clone of the stand-in remote where another person commits `file` on
-/// `branch` and pushes it.
 fn someone_else_pushes(h: &Harness, bare: &Path, branch: &str, file: &str, text: &str) {
     let other = h.dir.path().join(format!("other-{}", random_hex(4).unwrap()));
     run_git(None, &["clone", "--quiet", bare.to_str().unwrap(), other.to_str().unwrap()]);
@@ -11999,8 +11087,6 @@ async fn while_a_run_holds_the_work_copy_a_git_verb_is_busy_and_names_it() {
     assert_eq!(code, 200, "free once the run ended: {v}");
 }
 
-/// While a git verb holds the work copy, a run is refused with the holder
-/// named, so a push and a run never overlap.
 #[tokio::test]
 async fn while_a_git_verb_holds_the_work_copy_a_run_is_refused() {
     let h = harness();
@@ -12075,7 +11161,6 @@ async fn git_refuses_any_other_verb_and_any_other_argument_by_name() {
     assert_eq!(code, 400, "{v}");
 }
 
-/// Every file under `root`, read as bytes, holding `needle`.
 fn files_holding(root: &Path, needle: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -12099,9 +11184,7 @@ fn files_holding(root: &Path, needle: &str) -> Vec<PathBuf> {
     found
 }
 
-/// (#3681) The token sent with a push is in no reply, record or log line
-/// darkmux wrote, after a push that worked, one the remote refused and one
-/// darkmux refused.
+/// Why: #3681.
 #[tokio::test]
 async fn a_push_token_appears_in_no_reply_record_or_log() {
     let h = harness();
@@ -12133,8 +11216,7 @@ async fn a_push_token_appears_in_no_reply_record_or_log() {
     assert_eq!(files_holding(h.dir.path(), secret), Vec::<PathBuf>::new(), "written somewhere");
 }
 
-/// (#3681) A project made from a template gets its remote from its first
-/// push, only into an empty repository.
+/// Why: #3681.
 #[tokio::test]
 async fn a_template_projects_first_push_goes_only_into_an_empty_repository() {
     let h = harness();
@@ -12167,8 +11249,6 @@ async fn a_template_projects_first_push_goes_only_into_an_empty_repository() {
 
 // ─── A work copy is the owner's (#3683) ──────────────────────────────────
 
-/// Pairing B reads the status of, pushes and stops a run in the work copy
-/// pairing A made, as the owner's iPhone would the Mac's.
 #[tokio::test]
 async fn another_pairing_of_the_owner_can_status_push_and_stop_runs_in_a_work_copy() {
     let h = harness();
@@ -12190,8 +11270,6 @@ async fn another_pairing_of_the_owner_can_status_push_and_stop_runs_in_a_work_co
     assert_eq!(wait_done(&h, &a, &id).await["status"], "cancelled");
 }
 
-/// Two devices acting on one work copy at once: exactly one goes ahead,
-/// the other gets a 409 naming what holds it.
 #[tokio::test]
 async fn two_pairings_acting_on_one_work_copy_at_once_get_one_409() {
     let h = harness();
@@ -12211,7 +11289,6 @@ async fn two_pairings_acting_on_one_work_copy_at_once_get_one_409() {
     wait_done(&h, by, &id).await;
 }
 
-/// A revoked pairing loses every work copy at once.
 #[tokio::test]
 async fn a_revoked_pairing_is_refused_every_work_copy() {
     let h = harness();
@@ -12292,8 +11369,6 @@ async fn a_file_waits_while_the_work_copy_is_held() {
 
 // ─── The next task after a merge (#3684) ─────────────────────────────────
 
-/// Someone squash-merges the task's branch into main on the stand-in
-/// remote; returns GitHub's merge commit.
 fn squash_merge_on_remote(h: &Harness, bare: &Path, branch: &str, file_text: Option<(&str, &str)>) -> String {
     let other = h.dir.path().join(format!("merger-{}", random_hex(4).unwrap()));
     run_git(None, &["clone", "--quiet", bare.to_str().unwrap(), other.to_str().unwrap()]);
@@ -12360,8 +11435,7 @@ async fn new_task_that_cant_carry_a_later_change_moves_nothing() {
     assert_eq!(run_git(Some(&wt), &["branch", "--list", "mux/*"]).lines().count(), 1, "the new branch is gone");
 }
 
-/// (#3681) A push names this work copy's own remote, or for a template
-/// project with none, an empty repository; anything else is refused.
+/// Why: #3681.
 #[tokio::test]
 async fn git_push_to_another_remote_or_with_no_remote_is_refused_plainly() {
     let h = harness();

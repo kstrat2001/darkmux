@@ -1,75 +1,5 @@
-//! (#3560, part 4 of 4) A paired device's preview, through `client serve`'s
-//! tailnet entry: one preview per browser, chosen by a session cookie, at
-//! the root of the entry's address.
-//!
-//! A preview's dev server listens on this Mac's loopback only, and serves
-//! its assets at root paths (`/src/main.tsx`, `/@vite/client`), so it is
-//! proxied at the root of `https://<machine>.<tailnet>.ts.net:<port>/`
-//! rather than under a prefix every recipe would have to know.
-//!
-//! **The flow** an app follows (ask for a link, open it, browse) is in
-//! `docs/CLIENTS.md`. Here: [`link_handler`] issues a one-time link against
-//! the device's token, [`open_handler`] uses up its code and sets the
-//! session cookie ([`COOKIE`]), and [`front_door`] sends a request through
-//! the entry on any path outside `/client/` to the session's preview, or
-//! refuses it. A request from this machine never reaches the proxy.
-//!
-//! **What authenticates.** Any process on this Mac can send the tailnet
-//! headers to loopback, so they are an extra check, never the authority:
-//! the link is only issued against a paired device's token, and the session
-//! cookie is the token's stand-in, a 32-byte random secret kept only as its
-//! BLAKE3 hash and compared in constant time, like the token. The code in
-//! the link is in a URL, which a browser keeps in its history, so it is
-//! used up when first presented and lives [`LINK_TTL_SECS`].
-//!
-//! **What the preview sees.** Model-written code runs in the preview, and it
-//! can reach this listener on loopback, so it never sees what would let it
-//! act as the device: darkmux's cookie, `Authorization`, and the
-//! `Tailscale-*` and `X-Forwarded-*` headers are removed, and `Host` (and
-//! `Origin`, which must be the entry's own) name the preview's loopback
-//! address, so a dev server's host check passes without editing anyone's
-//! repo. Everything else the browser sends passes: `Referer` and the
-//! `Sec-Fetch-*` headers name the tailnet address, and the browser's other
-//! cookies for this host (another preview's, a service's on another port of
-//! it) reach the preview's server. Its answers cannot set darkmux's cookie
-//! (by name, or as a nameless cookie that would read as it), nor a cookie
-//! with a `Domain`, which would reach the tailnet's other hosts; its scripts'
-//! `document.cookie` writes are beyond the proxy. The cookie is
-//! `HttpOnly`, so the preview's scripts in the browser cannot read it.
-//!
-//! **Previews share one origin.** Every preview is served at the same
-//! address, so what one leaves in the browser could act for the next: a
-//! request for a service worker script is refused, `Service-Worker-Allowed`
-//! is dropped and every answer is `Cache-Control: no-store`, and opening a
-//! link clears the address's cache and storage (`Clear-Site-Data`,
-//! [`CLEAR_SITE_DATA`]). A request whose `Origin` is not the entry's, or
-//! whose `Sec-Fetch-Site` is another site's, is refused ([`browser_refusal`]):
-//! every tailnet host is "same site" (`ts.net` is a public suffix), so the
-//! cookie's SameSite alone does not stop one. What stays open across
-//! previews is in `docs/CLIENTS.md`.
-//!
-//! **Lifetime.** In memory only. A session ends when its preview stops or
-//! restarts (a new run, [`crate::client_preview::Previews::serving`]), when
-//! its device is revoked (its client gone from the store, or recorded with
-//! another identity), when previews are turned off
-//! (`clients.preview.enabled`, read at most once a second), and when
-//! `client serve` stops. A request on an ended session is refused, and an
-//! open WebSocket closes and an answer still streaming is cut: at once when
-//! the session is ended or replaced, within [`RECHECK_EVERY`] otherwise. A request a session sends counts as
-//! viewing its preview, so the idle check never stops a preview being
-//! looked at. A browser keeps one darkmux cookie per address, so it shows
-//! one preview at a time; a new link replaces the client's earlier link and
-//! session for the same preview. A session's requests and sockets at its
-//! preview are bounded ([`REQUESTS_PER_SESSION`], [`UPGRADES_PER_SESSION`],
-//! [`PREVIEW_HEAD_WITHIN`]).
-//!
-//! **What stays open.** Browsers send a cookie to every port of a host, so
-//! whatever the operator publishes on another port of this Mac's tailnet
-//! name receives this cookie too, and whatever is behind it (on this Mac
-//! or not) learns it. Used through the entry, the cookie still needs the
-//! device and user it was issued to; a process on this Mac can forge those
-//! headers to loopback, as it could for any request. The session lives no
-//! longer than its preview.
+//! A paired device's preview through `client serve`'s tailnet entry, one per browser by session cookie.
+//! The flow and what stays open: `docs/CLIENTS.md`. Why: #3560, #3596.
 
 use axum::extract::{Request, State};
 use axum::http::header::{
@@ -90,63 +20,30 @@ use crate::client_preview::Serving;
 use crate::client_tailnet::{Arrival, TailnetIdentity};
 use crate::client_wire::{PreviewLink, RequestVia};
 
-/// The preview session cookie. The `__Host-` prefix: a browser keeps it only
-/// when it was set over HTTPS, with `Path=/` and no `Domain`, so no other
-/// host's page can set one for this address.
+/// `__Host-`: kept only when set over HTTPS with `Path=/` and no `Domain`, so no other host sets one. Why: #3596.
 pub const COOKIE: &str = "__Host-darkmux_preview";
 
-/// How long a preview link waits to be opened. The app opens the link as soon
-/// as it has it: it hands the URL to the device's browser, which asks for it
-/// through the tailnet entry at once, a matter of seconds even while
-/// Tailscale sets up a relayed path for that first request. A minute covers
-/// that, and a link someone saw (it is in a URL, which a browser keeps in
-/// its history) is good for no longer.
+/// A link sits in browser history, so it lives no longer than the app takes to open it. Why: #3916.
 pub const LINK_TTL_SECS: u64 = 60;
 
-/// The route a preview link opens.
 pub(crate) const LINK_ROUTE: &str = "/client/preview-link/:code";
 
-/// What opening a link clears in the browser for the entry's address: what
-/// the last preview it showed left there (its cached answers and its
-/// storage, service worker registrations included). Never `"cookies"`: a
-/// browser clears after it has stored the same answer's `Set-Cookie`, so
-/// that would clear the session the answer sets (and, for cookies, every
-/// host of the tailnet's registrable domain).
+/// Never `"cookies"`: the browser would clear the session this same answer sets. Why: #3916.
 pub(crate) const CLEAR_SITE_DATA: &str = r#""cache", "storage", "executionContexts""#;
 
-/// The requests one session has at the preview at once; more wait their
-/// turn. Six is what every browser opens to one host over HTTP/1.1 (Chrome,
-/// Firefox and Safari alike), so a dev server already serves a page at this
-/// pace from any browser. Over HTTP/2, which Tailscale's HTTPS front can
-/// speak, a page may send far more at once (a Vite page asks for each module
-/// it imports); without a bound each would hold a socket to the preview, and
-/// `client serve` under launchd has a soft limit of 256 open files
-/// (`launchctl limit maxfiles` on this Mac, 2026-11-16) for everything it does.
+/// What a browser opens to one host over HTTP/1.1; HTTP/2 could open far more, against launchd's 256 open files.
+/// Why: #3916.
 pub const REQUESTS_PER_SESSION: usize = 6;
 
-/// The WebSockets one session holds open at once; one more is refused
-/// (`too_many_requests`). Vite's client opens one, for live reload, and a
-/// second covers its reconnect racing the close of the first.
+/// Vite's live-reload socket, plus its reconnect racing the close of the first. Why: #3916.
 pub const UPGRADES_PER_SESSION: usize = 2;
 
-/// How long a proxied request waits for its turn and the preview's answer's
-/// head. A dev server may take as long to answer a later request as its
-/// first (Vite holds requests while it pre-bundles dependencies again after
-/// a run adds one), and darkmux already gives that first answer
-/// [`crate::client_preview::READY_WITHIN`] before it calls a preview ready.
-/// The body, once begun, may take as long as it takes.
+/// The turn and the answer's head; the body may take as long as it takes. Why: #3596.
 pub const PREVIEW_HEAD_WITHIN: std::time::Duration = crate::client_preview::READY_WITHIN;
 
-/// How often the session of an open WebSocket, or of an answer still
-/// streaming, is checked again: a revoke, a stopped or restarted preview,
-/// previews turned off or `client serve` stopping ends it within this, at
-/// one look at `clients.json` and one at the setting per open one each
-/// time.
+/// Why: #3596.
 pub const RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// What a preview link, and the session opened with it, is bound to: the
-/// client that asked, which of its previews, the tailnet identity the
-/// request came from, and the run and port that preview was serving.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Binding {
     pub(crate) client_id: String,
@@ -156,23 +53,19 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    /// Whether `other` is the same client's link or session to the same
-    /// preview, which a new one replaces.
     fn same_preview(&self, other: &Binding) -> bool {
         self.client_id == other.client_id && self.workspace == other.workspace
     }
 }
 
-/// A link waiting to be opened: its code's hash, never the code.
+/// Its code's hash, never the code. Why: #3596.
 struct Link {
     code_hash: String,
     binding: Binding,
     issued: u64,
 }
 
-/// An open session: its cookie's hash, never the cookie. Dropping it (ended,
-/// replaced, or `client serve` gone) closes `alive`, which every WebSocket
-/// it holds open waits on.
+/// Its cookie's hash, never the cookie. Dropping it closes `alive`, which its WebSockets wait on. Why: #3596.
 struct Session {
     cookie_hash: String,
     binding: Binding,
@@ -180,38 +73,30 @@ struct Session {
     turns: Arc<Turns>,
 }
 
-/// A session's turns at its preview ([`REQUESTS_PER_SESSION`],
-/// [`UPGRADES_PER_SESSION`]).
 pub(crate) struct Turns {
     requests: Arc<tokio::sync::Semaphore>,
     upgrades: Arc<tokio::sync::Semaphore>,
 }
 
-/// A session as a request found it.
 pub(crate) struct Found {
     pub(crate) key: String,
     pub(crate) binding: Binding,
-    /// Closed once the session ends.
     alive: tokio::sync::watch::Receiver<()>,
     turns: Arc<Turns>,
 }
 
 #[cfg(test)]
 impl Found {
-    /// What its sockets wait on.
     pub(crate) fn alive_for_test(&self) -> tokio::sync::watch::Receiver<()> {
         self.alive.clone()
     }
 }
 
-/// The preview links waiting to be opened and the sessions they opened.
 pub struct PreviewSessions {
     links: Mutex<Vec<Link>>,
     sessions: Mutex<Vec<Session>>,
-    /// `clients.preview.enabled` as last read, and the second of the clock
-    /// it was read in: read at most once a second, however many requests.
+    /// Read at most once a second, however many requests. Why: #3596.
     switch: Mutex<Option<(u64, bool)>>,
-    /// [`PREVIEW_HEAD_WITHIN`] (a test's shorter one).
     head_within: std::time::Duration,
 }
 
@@ -226,19 +111,15 @@ impl Default for PreviewSessions {
     }
 }
 
-/// `m` locked, whatever a panicking holder left.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Whether a link issued at `issued` (Unix seconds) may still be opened at
-/// `now`.
 pub(crate) fn link_in_time(issued: u64, now: u64) -> bool {
     now.saturating_sub(issued) < LINK_TTL_SECS
 }
 
-/// Which of `hashes` `presented` hashes to: every one compared, each in
-/// constant time ([`secret_matches`]), the first match kept.
+/// Every one compared in constant time, the first match kept. Why: #3596.
 fn matching<'a>(hashes: impl Iterator<Item = &'a str>, presented: &str) -> Option<usize> {
     hashes
         .enumerate()
@@ -247,9 +128,6 @@ fn matching<'a>(hashes: impl Iterator<Item = &'a str>, presented: &str) -> Optio
 }
 
 impl PreviewSessions {
-    /// A new one-time code for `binding`, issued at `now`. It replaces the
-    /// client's earlier link to the same preview, and links past their time
-    /// go.
     pub(crate) fn issue(&self, binding: Binding, now: u64) -> anyhow::Result<String> {
         let code = random_hex(32)?;
         let mut links = lock(&self.links);
@@ -262,9 +140,7 @@ impl PreviewSessions {
         Ok(code)
     }
 
-    /// What `code` was issued for, once: a presented code is removed
-    /// whether or not it is still in time. `None` for a code that is unknown,
-    /// used, or past [`LINK_TTL_SECS`].
+    /// A presented code is removed whether or not it is still in time. Why: #3596.
     pub(crate) fn redeem(&self, code: &str, now: u64) -> Option<Binding> {
         let mut links = lock(&self.links);
         let at = matching(links.iter().map(|l| l.code_hash.as_str()), code)?;
@@ -272,8 +148,6 @@ impl PreviewSessions {
         link_in_time(link.issued, now).then_some(link.binding)
     }
 
-    /// A new session cookie for `binding`: it replaces the client's earlier
-    /// session on the same preview.
     pub(crate) fn open(&self, binding: Binding) -> anyhow::Result<String> {
         let cookie = random_hex(32)?;
         let mut sessions = lock(&self.sessions);
@@ -291,7 +165,6 @@ impl PreviewSessions {
         Ok(cookie)
     }
 
-    /// The session one of `presented` (cookie values) opens.
     pub(crate) fn find(&self, presented: &[String]) -> Option<Found> {
         let sessions = lock(&self.sessions);
         let hit = presented
@@ -306,19 +179,16 @@ impl PreviewSessions {
         })
     }
 
-    /// Ends the session `key` names, and every WebSocket it holds open.
     pub(crate) fn end(&self, key: &str) {
         lock(&self.sessions).retain(|s| s.cookie_hash != key);
     }
 
-    /// Ends every session and link: `client serve` is stopping.
     pub fn end_all(&self) {
         lock(&self.sessions).clear();
         lock(&self.links).clear();
     }
 
-    /// `clients.preview.enabled` (`read`) at `now` (Unix seconds): read again
-    /// only in a later second. A failure is not kept.
+    /// Read again only in a later second; a failure is not kept. Why: #3596.
     pub(crate) fn previews_on(
         &self,
         read: &crate::client_pairing::PreviewSwitch,
@@ -335,7 +205,6 @@ impl PreviewSessions {
         Ok(on)
     }
 
-    /// The same sessions, waiting `within` for a preview's answer's head.
     #[cfg(test)]
     pub(crate) fn with_head_within(mut self, within: std::time::Duration) -> Self {
         self.head_within = within;
@@ -345,19 +214,13 @@ impl PreviewSessions {
 
 // ─── Which way a request goes ─────────────────────────────────────────────
 
-/// Where the front door sends a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Door {
-    /// To darkmux's own routes, behind their gate.
     Darkmux,
-    /// To the preview proxy: through the tailnet entry, on a path outside
-    /// `/client/`, as tailnet user `login`, for the device at `from`.
     Preview { login: Option<String>, from: IpAddr },
 }
 
-/// Where a request that arrived as `arrival`, for `path`, goes. Only a
-/// request the tailnet entry forwarded can reach a preview, and only on a
-/// path that is not darkmux's (`/client` and below).
+/// Only a request the tailnet entry forwarded reaches a preview, and never on `/client` or below. Why: #3596.
 pub(crate) fn door(arrival: Arrival, path: &str) -> Door {
     match arrival {
         Arrival::Tailnet { login, from } if !is_darkmux_path(path) => Door::Preview { login, from },
@@ -365,20 +228,17 @@ pub(crate) fn door(arrival: Arrival, path: &str) -> Door {
     }
 }
 
-/// Whether `path` is darkmux's: `/client` and everything under it.
 pub(crate) fn is_darkmux_path(path: &str) -> bool {
     path == "/client" || path.starts_with("/client/")
 }
 
 // ─── Cookies and headers ──────────────────────────────────────────────────
 
-/// Whether a cookie named `name` is darkmux's (any case: a name a browser
-/// might read as the same one is never left to the preview).
+/// Any case: a name a browser might read as ours is never left to the preview. Why: #3596.
 fn is_ours(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case(COOKIE)
 }
 
-/// Each `name=value` pair in the request's `Cookie` headers.
 fn cookie_pairs(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
     headers
         .get_all(COOKIE_HEADER)
@@ -388,7 +248,6 @@ fn cookie_pairs(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|pair| pair.split_once('='))
 }
 
-/// Each value of darkmux's cookie the request carries.
 pub(crate) fn session_cookies(headers: &HeaderMap) -> Vec<String> {
     cookie_pairs(headers)
         .filter(|(name, _)| is_ours(name))
@@ -396,9 +255,7 @@ pub(crate) fn session_cookies(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
-/// The request's other cookies, as one `Cookie` value; `None` when there are
-/// none. A cookie header that is not text is dropped whole: darkmux cannot
-/// tell which cookies it carries.
+/// A cookie header that is not text is dropped whole: which cookies it carries is unknown. Why: #3596.
 fn other_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
     let kept: Vec<String> = cookie_pairs(headers)
         .filter(|(name, _)| !is_ours(name))
@@ -409,7 +266,6 @@ fn other_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
         .flatten()
 }
 
-/// Whether a request header is one the preview never sees as sent.
 fn withheld(name: &str) -> bool {
     let rewritten = [
         AUTHORIZATION.as_str(),
@@ -420,10 +276,7 @@ fn withheld(name: &str) -> bool {
     rewritten.contains(&name) || name.starts_with("tailscale-") || name.starts_with("x-forwarded-")
 }
 
-/// The headers a request goes to the preview on `port` with: `headers`
-/// without darkmux's cookie, `Authorization`, `Tailscale-*` and
-/// `X-Forwarded-*`, and with `Host` (and `Origin`, when sent) naming the
-/// preview's loopback address.
+/// Model-written code in the preview must never get what would let it act as the device. Why: #3596.
 pub(crate) fn upstream_headers(headers: &HeaderMap, port: u16) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in headers.iter().filter(|(name, _)| !withheld(name.as_str())) {
@@ -447,12 +300,8 @@ pub(crate) fn upstream_headers(headers: &HeaderMap, port: u16) -> HeaderMap {
     out
 }
 
-/// Whether a preview's `Set-Cookie` is dropped: one that sets darkmux's
-/// cookie (its name, before the first `=` of the part before the first `;`,
-/// or a nameless cookie, `=<value>`, whose value starts with it: a browser
-/// sends a nameless cookie as its bare value), and one with a `Domain`
-/// attribute, which would reach other hosts (every host of the tailnet's
-/// domain, whose name is a registrable domain: `ts.net` is a public suffix).
+/// Ours by name or as a nameless `=<value>` (sent as its bare value), and any `Domain` (`ts.net` is a public suffix).
+/// Why: #3596.
 fn cookie_refused(value: &HeaderValue) -> bool {
     let text = String::from_utf8_lossy(value.as_bytes());
     let mut parts = text.split(';');
@@ -471,11 +320,7 @@ fn cookie_refused(value: &HeaderValue) -> bool {
         })
 }
 
-/// A preview's answer's headers as the browser gets them: no `Set-Cookie`
-/// [`cookie_refused`] refuses, no `Service-Worker-Allowed` (a worker's scope
-/// is never widened), and `Cache-Control: no-store` in place of whatever the
-/// preview said, so nothing one preview served is taken from the browser's
-/// cache for the next one at this address.
+/// Previews share one origin, so nothing one served may answer for the next. Why: #3596.
 pub(crate) fn answer_headers(headers: &mut HeaderMap) {
     let kept: Vec<HeaderValue> = headers
         .get_all(SET_COOKIE)
@@ -494,13 +339,10 @@ pub(crate) fn answer_headers(headers: &mut HeaderMap) {
     );
 }
 
-/// The entry's own origin, as a browser sends it in `Origin`.
 pub(crate) fn entry_origin(entry: &darkmux_fleet::overlay::ServeEntry) -> String {
     entry.url().trim_end_matches('/').to_string()
 }
 
-/// Whether `headers` carry `name` with a value equal (in any case) to one
-/// of `values`.
 fn says(headers: &HeaderMap, name: &str, values: &[&str]) -> bool {
     headers
         .get_all(name)
@@ -513,16 +355,8 @@ fn says(headers: &HeaderMap, name: &str, values: &[&str]) -> bool {
         })
 }
 
-/// Why a browser's request through the entry is refused before it reaches
-/// a preview, whatever its session, or `None`:
-/// - a service worker script (`Service-Worker: script`, `Sec-Fetch-Dest:
-///   serviceworker`): a worker outlives the preview that served it and would
-///   answer for the next one at this address;
-/// - an `Origin` other than the entry's own (`origin`): another tailnet
-///   host's page is "same site" here (`ts.net` is a public suffix), so the
-///   cookie's SameSite does not stop it;
-/// - a `Sec-Fetch-Site` other than `none` (typed, or opened by an app) or
-///   `same-origin`.
+/// A service worker outlives its preview; another tailnet host is "same site" (`ts.net` is a public suffix).
+/// Why: #3596.
 pub(crate) fn browser_refusal(headers: &HeaderMap, origin: &str) -> Option<&'static str> {
     if says(headers, "service-worker", &["script"])
         || says(headers, "sec-fetch-dest", &["serviceworker"])
@@ -546,13 +380,10 @@ pub(crate) fn browser_refusal(headers: &HeaderMap, origin: &str) -> Option<&'sta
     foreign.then_some("a request from another origin never reaches a preview")
 }
 
-/// The `Set-Cookie` that opens session `cookie` in a browser.
 pub(crate) fn session_set_cookie(cookie: &str) -> String {
     format!("{COOKIE}={cookie}; HttpOnly; Secure; SameSite=Strict; Path=/")
 }
 
-/// Whether a request asks to switch protocols (a WebSocket): an `Upgrade`
-/// header and `upgrade` among its `Connection` tokens.
 pub(crate) fn wants_upgrade(headers: &HeaderMap) -> bool {
     let connection = headers
         .get_all(CONNECTION)
@@ -566,9 +397,6 @@ pub(crate) fn wants_upgrade(headers: &HeaderMap) -> bool {
 
 // ─── Whether a session still stands ──────────────────────────────────────
 
-/// Whether `binding` still stands: its client is still paired with the
-/// tailnet identity it was issued to (in `clients`, the store now), and its
-/// preview still serves that run on that port (`serving`, now).
 pub(crate) fn still_stands(
     binding: &Binding,
     clients: &[ApprovedClient],
@@ -580,10 +408,7 @@ pub(crate) fn still_stands(
     paired && serving == Some(&binding.serving)
 }
 
-/// Whether `binding` stands now, as the store, the previews and
-/// `clients.preview.enabled` say (previews turned off end every session);
-/// `Err` when the store or the setting cannot be read. The store is
-/// peeked, never locked for writing.
+/// Previews turned off end every session; the store is peeked, never locked for writing. Why: #3596.
 fn stands_now(state: &ClientServerState, binding: &Binding) -> Result<bool, Refused> {
     let unreadable =
         |e: String| refuse(StatusCode::SERVICE_UNAVAILABLE, ClientCode::Unavailable, e);
@@ -604,10 +429,7 @@ fn stands_now(state: &ClientServerState, binding: &Binding) -> Result<bool, Refu
         ))
 }
 
-/// The request through the entry, as tailnet user `login` from the device
-/// at `from`, is the user and device `binding` was issued to: the user
-/// first, then the device `whois` names there (fail closed). `url` is the
-/// entry's, for a remedy.
+/// The user first, then the device `whois` names there; fail closed. Why: #3596.
 async fn same_device(
     state: &ClientServerState,
     binding: &Binding,
@@ -676,9 +498,7 @@ fn stopping() -> Refused {
 
 // ─── Asking for a link ────────────────────────────────────────────────────
 
-/// `POST /client/workspaces/{name}/preview/link`: a one-time link to this
-/// app's ready preview of `name`, for the device that asks through the
-/// tailnet entry (never from this Mac: `tailnet_only`).
+/// Never from this Mac (`tailnet_only`). Why: #3596.
 pub(crate) async fn link_handler(
     State(state): State<ClientServerState>,
     ClientPath(name): ClientPath<String>,
@@ -693,14 +513,10 @@ pub(crate) async fn link_handler(
     )
 }
 
-/// A handler's answer: the reply, or the refusal.
 fn answer(result: Result<impl IntoResponse, Refused>) -> Response {
     result.map_or_else(|r| *r, IntoResponse::into_response)
 }
 
-/// Whom a link may be issued to: a request through the tailnet entry
-/// (`via`), from a client paired over the tailnet (`paired`, its recorded
-/// identity). The entry, for the link's URL, and that identity.
 pub(crate) fn link_asker<'a>(
     entry: Option<&'a darkmux_fleet::overlay::ServeEntry>,
     via: RequestVia,
@@ -710,7 +526,6 @@ pub(crate) fn link_asker<'a>(
     paired.map(|identity| (entry, identity.clone()))
 }
 
-/// The link [`link_handler`] answers, or its refusal.
 fn issued(
     state: &ClientServerState,
     client: ApprovedClient,
@@ -731,7 +546,7 @@ fn issued(
         .preview_sessions
         .issue(binding, (state.now)())
         .map_err(|e| Box::new(internal(e)))?;
-    // The code is the link's secret: never logged.
+    // The code is the link's secret: never logged. Why: #3596.
     eprintln!("darkmux client serve: preview {name}: link → issued for {device}");
     Ok(PreviewLink {
         url: format!("{}client/preview-link/{code}", entry.url()),
@@ -739,8 +554,6 @@ fn issued(
     })
 }
 
-/// What `client`'s preview of `name` serves, when previews are on, the
-/// workspace is the client's own and its preview is ready.
 fn ready_preview(
     state: &ClientServerState,
     client: &ApprovedClient,
@@ -760,11 +573,7 @@ fn ready_preview(
 
 // ─── Opening a link ───────────────────────────────────────────────────────
 
-/// `GET /client/preview-link/{code}`: a browser through the tailnet entry
-/// opens the link. The code is used up; then the tailnet user and device
-/// must be the ones it was issued to, and its preview and client must still
-/// stand. The browser gets the session cookie and a 303 to `/`. From this
-/// Mac it is refused (`tailnet_only`), and the code kept.
+/// The code is used up even when refused, except when refused from this Mac (`tailnet_only`). Why: #3596.
 pub(crate) async fn open_handler(
     State(state): State<ClientServerState>,
     ClientPath(code): ClientPath<String>,
@@ -780,8 +589,6 @@ pub(crate) async fn open_handler(
     )
 }
 
-/// The session cookie opening `code` through the entry, as `f` names the
-/// caller, gives; or the refusal.
 async fn opened(state: &ClientServerState, code: &str, f: &Forwarded) -> Result<String, Refused> {
     let binding = state
         .preview_sessions
@@ -791,7 +598,6 @@ async fn opened(state: &ClientServerState, code: &str, f: &Forwarded) -> Result<
     new_session(state, binding)
 }
 
-/// A session for `binding`, once it still stands.
 fn new_session(state: &ClientServerState, binding: Binding) -> Result<String, Refused> {
     let workspace = binding.workspace.clone();
     standing(state, &binding, no_longer_stands)
@@ -804,7 +610,6 @@ fn new_session(state: &ClientServerState, binding: Binding) -> Result<String, Re
         .inspect(|_| eprintln!("darkmux client serve: preview {workspace}: link → opened"))
 }
 
-/// `binding` stands now, or `refused`.
 fn standing(
     state: &ClientServerState,
     binding: &Binding,
@@ -815,8 +620,7 @@ fn standing(
         .ok_or_else(refused)
 }
 
-/// The 303 to `/` that sets session `cookie`. Kept out of caches, and the
-/// link's URL is never sent on as a referrer.
+/// Kept out of caches, and the link's URL is never sent on as a referrer. Why: #3596.
 fn see_other(cookie: &str) -> Response {
     let mut res = StatusCode::SEE_OTHER.into_response();
     let headers = res.headers_mut();
@@ -839,9 +643,6 @@ fn see_other(cookie: &str) -> Response {
 
 // ─── The proxy ────────────────────────────────────────────────────────────
 
-/// In front of the client listener's gate: a request through the tailnet
-/// entry on a path outside `/client/` goes to the preview its session names
-/// ([`door`]); every other request goes on to the routes as before.
 pub(crate) async fn front_door(
     State(state): State<ClientServerState>,
     req: Request,
@@ -853,7 +654,6 @@ pub(crate) async fn front_door(
     }
 }
 
-/// How `req` reached the listener ([`crate::client_tailnet::arrival`]).
 fn arrival_of(state: &ClientServerState, req: &Request) -> Arrival {
     let peer = req
         .extensions()
@@ -867,8 +667,6 @@ fn arrival_of(state: &ClientServerState, req: &Request) -> Arrival {
     )
 }
 
-/// `req`, through the entry as `caller`, proxied to its session's preview;
-/// or the refusal.
 async fn proxied(
     state: &ClientServerState,
     req: Request,
@@ -880,11 +678,8 @@ async fn proxied(
     }
 }
 
-/// The session a request through the entry may use, once the browser's own
-/// headers pass ([`browser_refusal`]), the session still stands and the
-/// request comes from its user and device. The headers and the cookie are
-/// looked at first, so a request with neither asks Tailscale nothing. A
-/// request let through counts as viewing the preview.
+/// Headers and cookie first, so a request with neither asks Tailscale nothing; one let through counts as viewing.
+/// Why: #3596.
 async fn admitted(
     state: &ClientServerState,
     headers: &HeaderMap,
@@ -906,8 +701,6 @@ async fn admitted(
         .ok_or_else(stopping)
 }
 
-/// The session the request's cookie opens, while it still stands; one that
-/// no longer stands is ended.
 fn live_session(state: &ClientServerState, headers: &HeaderMap) -> Result<Found, Refused> {
     let found = state
         .preview_sessions
@@ -923,12 +716,9 @@ fn live_session(state: &ClientServerState, headers: &HeaderMap) -> Result<Found,
     }
 }
 
-/// Why a proxied request got no answer from the preview.
 #[derive(Debug)]
 enum Upstream {
-    /// The session holds [`UPGRADES_PER_SESSION`] WebSockets already.
     Busy,
-    /// No answer's head within [`PREVIEW_HEAD_WITHIN`].
     Late,
     Unreachable(String),
 }
@@ -960,10 +750,6 @@ impl Upstream {
     }
 }
 
-/// `req` sent to `found`'s preview in one of its turns, with its headers as
-/// [`upstream_headers`] makes them, and the answer back with
-/// [`answer_headers`]'s. A WebSocket upgrade the preview accepts is joined
-/// end to end for as long as the session stands.
 async fn forward(state: &ClientServerState, found: Found, mut req: Request) -> Response {
     let port = found.binding.serving.port;
     let browser = wants_upgrade(req.headers()).then(|| hyper::upgrade::on(&mut req));
@@ -975,8 +761,6 @@ async fn forward(state: &ClientServerState, found: Found, mut req: Request) -> R
     }
 }
 
-/// A turn ([`Turns`]: an upgrade's at once or refused, a request's waited
-/// for), then the preview's answer's head.
 async fn answer_head(
     turns: &Turns,
     upgrade: bool,
@@ -1008,8 +792,6 @@ async fn answer_head(
     Ok((res, turn))
 }
 
-/// `req` as it goes to the preview on `port`: its method, path and query,
-/// [`upstream_headers`], and its body.
 fn upstream_request(req: Request, port: u16) -> Request {
     let (parts, body) = req.into_parts();
     let mut out = Request::new(body);
@@ -1022,8 +804,6 @@ fn upstream_request(req: Request, port: u16) -> Request {
     out
 }
 
-/// One HTTP/1.1 exchange with the preview on 127.0.0.1:`port`, on a
-/// connection of its own that can switch protocols.
 async fn send(
     port: u16,
     req: Request,
@@ -1039,10 +819,6 @@ async fn send(
     sender.send_request(req).await.map_err(|e| e.to_string())
 }
 
-/// The preview's answer as the browser gets it, its turn held until its
-/// body is done and its body ended with the session ([`Held`]); a 101 to an
-/// upgrade the browser asked for is joined end to end, holding the turn,
-/// while the session stands.
 fn answered(
     state: &ClientServerState,
     found: Found,
@@ -1070,10 +846,7 @@ fn answered(
     }
 }
 
-/// A preview's answer's body, holding its session's turn until it is done.
-/// A body still streaming when its session ends ([`session_ended`]) fails
-/// then, so the browser's connection is cut as an open WebSocket's is,
-/// instead of streaming on from a preview the session no longer reaches.
+/// A body still streaming when its session ends fails, so the connection is cut as a WebSocket's is. Why: #3658.
 struct Held {
     body: hyper::body::Incoming,
     ended: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
@@ -1105,9 +878,6 @@ impl hyper::body::Body for Held {
     }
 }
 
-/// Copies bytes both ways between the browser's switched connection and the
-/// preview's until either ends or the session does ([`session_ended`]);
-/// both connections close then.
 async fn joined(
     state: ClientServerState,
     found: Found,
@@ -1127,11 +897,8 @@ async fn joined(
     }
 }
 
-/// Returns once `found`'s session ends: at once when it is ended (or
-/// replaced, or every session is), and within [`RECHECK_EVERY`] when it no
-/// longer stands or `client serve` stops ([`still_open`]). The first look
-/// is one [`RECHECK_EVERY`] in: the request was let through on a look just
-/// made ([`admitted`]), so an answer done sooner costs none.
+/// The first look is one [`RECHECK_EVERY`] in: the request was just admitted, so a short answer costs none.
+/// Why: #3658.
 async fn session_ended(state: ClientServerState, mut found: Found) {
     let mut every =
         tokio::time::interval_at(tokio::time::Instant::now() + RECHECK_EVERY, RECHECK_EVERY);
@@ -1143,9 +910,7 @@ async fn session_ended(state: ClientServerState, mut found: Found) {
     }
 }
 
-/// Whether an open WebSocket's session still stands (an unreadable store or
-/// setting ends it: fail closed) and `client serve` is not stopping; one
-/// that does counts as viewing its preview, one that does not is ended.
+/// An unreadable store or setting ends it: fail closed. Why: #3596.
 fn still_open(state: &ClientServerState, found: &Found) -> bool {
     let open = stands_now(state, &found.binding).unwrap_or(false) && !state.previews.stopping();
     match open {
@@ -1155,5 +920,4 @@ fn still_open(state: &ClientServerState, found: &Found) -> bool {
     open
 }
 
-// Tests: `client_preview_proxy_tests.rs`, a module of `client_pairing`'s
-// tests, so the flow runs through the real router with their harness.
+// Tests: `client_preview_proxy_tests.rs`, a module of `client_pairing`'s tests, for their harness.
