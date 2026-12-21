@@ -1,46 +1,14 @@
-//! [`MacProbe`] — the macOS [`ResourceProbe`] (#1274 packet 2b).
-//!
-//! Apple Silicon's unified memory is presented as ONE `"unified"` pool (the
-//! #1274 pools-as-data decision: a CUDA box would present `system-ram` +
-//! per-GPU `vram` pools through a different probe; the planning core never
-//! branches on platform, only on pool math).
-//!
-//! Sources are kernel counters only — `sysctl -n hw.memsize` for capacity,
-//! `vm_stat` for availability — per the observer-must-not-join-the-observed
-//! constraint (#1286 design note): a measurement path never dispatches to a
-//! model and costs zero tokens, zero Metal work.
-//!
-//! **`available_bytes` is CONSERVATIVE by design**: `Pages free × page size`
-//! only. Inactive, speculative, and purgeable pages are reclaimable on macOS
-//! and are deliberately EXCLUDED — they are not guaranteed-free at the
-//! moment a multi-GB model load commits its allocation. For load planning,
-//! optimistic availability that fails to materialize turns a planned Load
-//! into a live refusal or memory pressure at execution time (the #1139
-//! failure shape); a conservative number at worst plans an unnecessary
-//! eviction the operator can see and override (operator sovereignty, #44).
-//! This is the opposite tilt from the host-telemetry sampler's
-//! `mem_percent_from_vm_stat` (darkmux-crew), which counts inactive +
-//! speculative as available because it reports *pressure* for observation —
-//! the two answer different questions, deliberately.
+//! [`MacProbe`]: Apple Silicon's unified memory as one pool, from kernel counters only: #1274, #1286.
+//! Why `available_bytes` counts only free pages (the opposite tilt of crew's sampler): #1139.
 
-// `PoolFact`/`PoolId` are constructed only by `unified_pool`, one of the pure
-// helpers below that compile on every platform so their tests (and mutation
-// testing, which runs on Linux) cover them everywhere. Only the probe's
-// shell-outs are macOS-gated. (#1662 had gated the import with its consumer;
-// the consumer is no longer gated, so neither is the import.)
+// The pure helpers compile everywhere so their tests run on Linux mutation runners: #1662, #3100.
 use darkmux_gestalt::{PoolFact, PoolId, Pools, ProbeError, ResourceProbe};
 
-/// The single pool name this probe emits. Named per the #1274 pools-as-data
-/// vocabulary ("unified" on Apple Silicon).
+/// Why: #1274.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const UNIFIED_POOL: &str = "unified";
 
-/// macOS unified-memory probe. Stateless; each [`ResourceProbe::pools`] call
-/// re-reads the kernel counters.
-///
-/// **v1 scope (#1274): macOS only.** On any other platform `pools()` returns
-/// [`ProbeError::Unavailable`] — the seam exists for a Linux/CUDA probe, but
-/// no second probe ships until a real need shows up (the KISS line).
+/// macOS only; elsewhere `pools()` is `Unavailable`: #1274.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MacProbe;
 
@@ -74,9 +42,7 @@ fn probe_pools() -> Result<Pools, ProbeError> {
     })
 }
 
-/// Run `cmd`, returning stdout on a zero exit — the `run_ok` shape from the
-/// host-telemetry sampler (darkmux-crew), kept local so this crate doesn't
-/// grow a crew dependency for a three-line helper.
+/// The sampler's `run_ok` shape, kept local rather than a crew dependency.
 #[cfg(target_os = "macos")]
 fn run_ok(cmd: &mut std::process::Command) -> Option<String> {
     let out = cmd.output().ok()?;
@@ -85,26 +51,14 @@ fn run_ok(cmd: &mut std::process::Command) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-// ── pure parsers (canned-output tests below; compiled on every platform) ──
-//
-// Their only production caller is the macOS `probe_pools`, so elsewhere they
-// are dead code outside the tests; `allow(dead_code)` off macOS says so rather
-// than gating them, which compiled their tests out on every other platform
-// (the `tests` module below calls them unconditionally, so a Linux test build
-// failed outright).
+// Dead code off macOS, allowed rather than gated so their tests compile everywhere: #3100.
 
-/// Parse `sysctl -n hw.memsize` output (a bare integer, possibly padded).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_memsize(s: &str) -> Option<u64> {
     s.trim().parse::<u64>().ok()
 }
 
-/// Parse conservative available bytes out of `vm_stat` output:
-/// `Pages free × page size`, nothing else (see the module docs for why
-/// inactive/speculative/purgeable are excluded). Parsing style mirrors the
-/// host-telemetry sampler's `mem_percent_from_vm_stat`: page size from
-/// vm_stat's own header (`page size of N bytes`), defaulting to 16384 on
-/// Apple Silicon; field values are `NNN.`-suffixed counts.
+/// Free pages only (see the module docs); page size from the header, else 16384.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_vm_stat_free_bytes(vm_stat: &str) -> Option<u64> {
     let page = vm_stat
@@ -122,7 +76,6 @@ fn parse_vm_stat_free_bytes(vm_stat: &str) -> Option<u64> {
     Some(free.saturating_mul(page))
 }
 
-/// Assemble the one-pool `Pools` map.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn unified_pool(capacity_bytes: u64, available_bytes: u64) -> Pools {
     Pools::from([(
@@ -135,7 +88,6 @@ fn unified_pool(capacity_bytes: u64, available_bytes: u64) -> Pools {
 mod tests {
     use super::*;
 
-    // Real vm_stat shape from an Apple Silicon machine.
     const VM_STAT: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
         Pages free:                              228186.\n\
         Pages active:                           2733923.\n\
@@ -147,10 +99,7 @@ mod tests {
 
     #[test]
     fn free_bytes_counts_only_pages_free() {
-        // Conservative by design: 228186 × 16384 — inactive (2115594),
-        // speculative (63114), and purgeable (11036) are all EXCLUDED even
-        // though macOS could reclaim them; they are not guaranteed-free when
-        // a model load commits (see module docs).
+        // Free pages only: inactive, speculative and purgeable are excluded: #1139.
         assert_eq!(parse_vm_stat_free_bytes(VM_STAT), Some(228_186 * 16_384));
     }
 
@@ -190,9 +139,7 @@ mod tests {
         );
     }
 
-    /// The one test exercising the REAL shell-outs — macOS-gated like the
-    /// telemetry sampler's real-path test; on other platforms the probe's
-    /// documented v1 behavior (Unavailable) is asserted instead.
+    /// The one test of the real shell-outs; off macOS it asserts `Unavailable`.
     #[test]
     fn probe_real_path_matches_platform_contract() {
         let mut probe = MacProbe;
