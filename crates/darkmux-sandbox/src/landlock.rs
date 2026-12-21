@@ -578,7 +578,6 @@ exec /bin/sh "$d/start.sh""#, &[]);
     fn stop(&self, handle: &SandboxHandle, grace: std::time::Duration) -> Command {
         let script = format!(
             r#"{OURS} && [ -f "$d/pid" ] || exit 0
-{SETTLE}
 if {ALIVE}; then
   kill -TERM -- "-$pid" 2>/dev/null
   i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$(($2 * 10))" ]; do sleep 0.1; i=$((i + 1)); done
