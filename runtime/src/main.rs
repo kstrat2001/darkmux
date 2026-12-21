@@ -1,6 +1,4 @@
-//! The `darkmux-runtime` binary: the Docker image's entrypoint. The runtime
-//! itself is the library (`src/lib.rs`); darkmux runs the same entry as its
-//! hidden `runtime` subcommand (#3112).
+//! The Docker image's entrypoint; the runtime itself is the library: #3112.
 
 use std::process::ExitCode;
 

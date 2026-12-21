@@ -1,38 +1,5 @@
-//! (#3162) The `messages` dialect: Anthropic's native Messages API, spoken at
-//! the client boundary so everything above it (the loop, the accumulator, the
-//! trajectory) keeps reading the chat-completions shapes it already knows.
-//!
-//! Why it exists: the OpenAI-compatible layer at `api.anthropic.com/v1`
-//! neither caches nor reports caching, even when asked (probed 2026-10-10 on
-//! #3162: the same 17.6k-token prefix billed in full twice). The agent loop
-//! resends its whole conversation every turn, so without caching a review
-//! paid full input price for the same prefix again and again. The native API
-//! takes a top-level `cache_control`, which places the breakpoint on the last
-//! cacheable block and moves it forward as the conversation grows: exactly
-//! the multi-turn case.
-//!
-//! The translation keeps the model-facing text of every message (contract 6);
-//! the envelope changes, plus two documented exceptions below (a malformed
-//! tool call's arguments, and the note after a cut turn):
-//!
-//! - Leading `system` messages become the top-level `system`, one text
-//!   block carrying its own cache breakpoint (the prefix units share). A `system`
-//!   message later in the conversation (the runtime's `[darkmux-runtime]`
-//!   feedback notes) becomes a user text block with the same text, in place,
-//!   so the cached prefix ahead of it stays stable.
-//! - A conversation ending on an assistant turn (the loop's checkpoint
-//!   prefill) gets [`CONTINUE_CUT_TURN`] after it: Claude refuses a prefill.
-//! - Tool-call arguments that are not a JSON object replay wrapped as
-//!   `{"arguments": "<text>"}`, since `tool_use.input` must be an object.
-//! - An assistant turn becomes `text` and `tool_use` blocks; a `tool` message
-//!   becomes a `tool_result` block in a user turn. Consecutive turns of one
-//!   role merge into one turn, as the Messages API requires alternation.
-//! - `max_tokens` is the cap field; no `temperature` (Claude 5.x refuses a
-//!   sampling value); `response_format` has no Messages equivalent and is
-//!   not sent.
-//! - Usage maps onto the OpenAI-shaped counts: prompt = uncached input +
-//!   cache writes + cache reads, `cached` = cache reads. A budget counts every
-//!   token the endpoint served, cached or not.
+//! The Messages API dialect, translated at the client boundary: why it exists and
+//! each translation rule, #3162.
 
 use crate::lmstudio::{
     ChatChunk, ChatRequest, ChatResponse, Choice, ChoiceDelta, Delta, FunctionCall, FunctionCallDelta,
@@ -42,23 +9,15 @@ use anyhow::{anyhow, Result};
 use darkmux_trajectory::UsageCounts;
 use serde_json::{json, Map, Value};
 
-/// (#3162 review) Claude models refuse a conversation that ends on an
-/// assistant message ("This model does not support assistant message
-/// prefill", HTTP 400, probed on Haiku and Sonnet 5.5). The loop's
-/// checkpoint hands a cut turn back as exactly that trailing message, so in
-/// this dialect the turn stays an assistant turn and this user note follows
-/// it: the model continues the turn instead of restarting it.
-/// (#3833) Its two sentences are the ones the chat-completions note uses
-/// (`cut_turn::cut_off!`, `cut_turn::continue_exactly!`), one copy of each.
+/// Claude refuses a trailing assistant message, so this note follows the cut turn:
+/// #3162. One copy of each sentence, shared with `cut_turn`: #3833.
 pub const CONTINUE_CUT_TURN: &str =
     concat!(crate::cut_turn::cut_off!(), " ", crate::cut_turn::continue_exactly!());
 
-/// The API version header the Messages endpoint requires on every request.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-/// The request body for `req` in the Messages shape. `stream` adds
-/// `"stream": true`. Fails only when the request carries no `max_tokens`:
-/// the Messages API requires a cap and darkmux does not guess one.
+/// Fails only without `max_tokens`: the Messages API requires a cap, and darkmux
+/// does not guess one.
 pub fn request_body(req: &ChatRequest, stream: bool) -> Result<Value> {
     let max_tokens = req
         .max_tokens
@@ -68,11 +27,7 @@ pub fn request_body(req: &ChatRequest, stream: bool) -> Result<Value> {
     body.insert("model".into(), req.model.clone().into());
     body.insert("max_tokens".into(), max_tokens.into());
     if !system.is_empty() {
-        // (#3162) A breakpoint of its own at the end of the system prompt:
-        // the tools and system prompt are the prefix every unit of a review
-        // shares, and the automatic breakpoint (at the conversation's last
-        // block) only ever writes the cache at the END of one unit's
-        // conversation, where the next unit's first call cannot reach it.
+        // Why a breakpoint of its own at the end of the system prompt: #3162.
         body.insert("system".into(), json!([{ "type": "text", "text": system, "cache_control": { "type": "ephemeral" } }]));
     }
     body.insert("messages".into(), Value::Array(messages));
@@ -100,8 +55,7 @@ pub fn request_body(req: &ChatRequest, stream: bool) -> Result<Value> {
     Ok(Value::Object(body))
 }
 
-/// `auto` and `none` carry over; any other choice is not expressible and is
-/// left to the API's default (`auto`).
+/// Any choice but `auto` and `none` is left to the API's default.
 fn tool_choice(choice: &str) -> Option<Value> {
     match choice {
         "auto" | "none" => Some(json!({ "type": choice })),
@@ -109,7 +63,6 @@ fn tool_choice(choice: &str) -> Option<Value> {
     }
 }
 
-/// The top-level system text and the alternating message list.
 fn conversation(messages: &[Message]) -> (String, Vec<Value>) {
     let leading = messages.iter().take_while(|m| m.role == "system").count();
     let system = messages[..leading]
@@ -138,8 +91,7 @@ fn conversation(messages: &[Message]) -> (String, Vec<Value>) {
     (system, out)
 }
 
-/// One chat-completions message as a Messages role and its content blocks.
-/// Empty text is dropped (the API refuses an empty text block).
+/// Empty text is dropped: the API refuses an empty text block.
 fn blocks_of(m: &Message) -> (&'static str, Vec<Value>) {
     let text = m.content.as_deref().filter(|t| !t.is_empty());
     match m.role.as_str() {
@@ -172,13 +124,8 @@ fn text_block(text: &str) -> Value {
     json!({ "type": "text", "text": text })
 }
 
-/// A tool call's arguments as the object `tool_use.input` must be. Empty
-/// arguments (a call with no parameters streams none) are `{}`. Arguments
-/// that are not a JSON object (a model's malformed call, already answered by
-/// the loop with an error result) are carried as `{"arguments": <the text>}`
-/// so the history still replays.
-/// The chat-completions wire normalizes the same way
-/// (`lmstudio::tool_call_arguments_as_objects`, #3826).
+/// Empty arguments are `{}`; a non-object is carried as `{"arguments": <text>}` so
+/// the history still replays, as the chat-completions wire does: #3826.
 pub(crate) fn tool_input(arguments: &str) -> Value {
     if arguments.trim().is_empty() {
         return json!({});
@@ -189,7 +136,6 @@ pub(crate) fn tool_input(arguments: &str) -> Value {
     }
 }
 
-/// The chat-completions finish reason for a Messages `stop_reason`.
 fn finish_reason(stop_reason: &str) -> String {
     match stop_reason {
         "end_turn" | "stop_sequence" => "stop",
@@ -202,18 +148,15 @@ fn finish_reason(stop_reason: &str) -> String {
     .to_string()
 }
 
-/// A Messages `usage` object as the OpenAI-shaped counts: the one mapping
-/// the host shares ([`UsageCounts::from_messages_usage`]).
 pub fn usage_counts(usage: &Value) -> UsageCounts {
     UsageCounts::from_messages_usage(usage)
 }
 
-/// A non-streamed Messages reply as a [`ChatResponse`].
 pub fn response(reply: &Value) -> Result<ChatResponse> {
     let blocks = reply
         .get("content")
         .and_then(Value::as_array)
-        // (#3112) A parsed reply in the message: the standalone build's key order.
+        // The standalone build's key order: #3112.
         .ok_or_else(|| anyhow!("messages reply has no content array: {}", crate::key_order::sorted(reply.clone())))?;
     let mut text = String::new();
     let mut calls = Vec::new();
@@ -225,7 +168,7 @@ pub fn response(reply: &Value) -> Result<ChatResponse> {
                 kind: "function".into(),
                 function: FunctionCall {
                     name: str_of(b, "name"),
-                    // (#3112) The key order the standalone build records and sends back.
+                    // The standalone build's key order: #3112.
                     arguments: b
                         .get("input")
                         .map(|input| crate::key_order::sorted(input.clone()).to_string())
@@ -260,21 +203,17 @@ fn str_of(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// What one Messages stream event means to the chunk stream.
 #[derive(Debug)]
 pub enum Translated {
-    /// A chunk for the accumulator.
     Chunk(ChatChunk),
-    /// Nothing to pass on (`ping`, a block's start or stop with no content).
+    /// `ping`, or a block's start or stop with no content.
     Skip,
     /// `message_stop`: the stream is over.
     Done,
 }
 
-/// The per-stream state a Messages event stream needs to become chunks: the
-/// message's id and model (sent once, on `message_start`), its input usage
-/// (also sent there, while output usage arrives on `message_delta`), and
-/// which content blocks are tool calls.
+/// Id and model arrive once on `message_start` with the input usage; output usage
+/// arrives on `message_delta`.
 #[derive(Debug, Default)]
 pub struct StreamTranslator {
     id: String,
@@ -293,7 +232,7 @@ impl StreamTranslator {
             "content_block_delta" => self.block_delta(event),
             "message_delta" => self.message_delta(event),
             "message_stop" => Translated::Done,
-            // (#3112) A parsed event in the message: the standalone build's key order.
+            // The standalone build's key order: #3112.
             "error" => {
                 return Err(anyhow!("endpoint sent an error event mid-stream: {}", crate::key_order::sorted(event.clone())))
             }
@@ -301,9 +240,7 @@ impl StreamTranslator {
         })
     }
 
-    /// `message_start`: the id, model and input usage, which a stream cut
-    /// before `message_delta` still reports (output stays unreported, so the
-    /// total is unknown).
+    /// A stream cut before `message_delta` still reports input usage; the total stays unknown.
     fn message_start(&mut self, event: &Value) -> Translated {
         let m = event.get("message").cloned().unwrap_or_default();
         self.id = str_of(&m, "id");
