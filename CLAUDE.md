@@ -75,6 +75,7 @@ Full text: `docs/agents/DOCTRINE.md`.
 - **Trait providers, not feature flags.** New workload kinds go through the `WorkloadProvider` trait in `crates/darkmux-lab/src/workloads/types.rs`, registered in `register_builtins()` in `crates/darkmux-lab/src/providers/mod.rs`. Don't bolt new behavior into the lab orchestrator.
 - **OS differences live in `darkmux-platform`.** Business logic asks `darkmux_platform::current()` a question (a `Platform` method returning data) and never names an OS. A new `target_os` / `consts::OS` outside that crate fails the `os-gates.allow` ratchet. Rules: `crates/darkmux-platform/CLAUDE.md`.
 - **Manifests are JSON.** Workload manifests, profile registries, run manifests — all JSON. The repo briefly used YAML; that switch is done. Don't reintroduce YAML.
+- **Comments.** Code documents itself through names, types and structure; most code has no comments. A comment is the exception: at most two lines, pointing at the GitHub issue that holds the reason (`// Why: #NNNN.`); history and explanation live in the issue. Exceptions: `// SAFETY:` notes and `///` doc text that becomes user-visible output.
 - **Tests over prints.** Mutating-state tests (cwd, env vars) need `#[serial_test::serial]` to avoid races. Integration tests in `tests/cli.rs` use `assert_cmd` to spawn the binary.
 
 ## Things to ASK before doing
