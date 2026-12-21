@@ -1,20 +1,5 @@
-//! The fleet hub and what it hands out (#3022).
-//!
-//! One machine declares `fleet.mode hub`. It runs the Redis the fleet's
-//! records and presence use, and it holds the fleet defaults: settings a
-//! machine takes when it has none of its own. The defaults travel ONLY in the
-//! hub's machine card, read from the hub's row of the fleet view
-//! ([`crate::machine_list::local_fleet_view`], the gatherer every fleet reader
-//! here uses), never from Redis: Redis is writable by anything that reaches it,
-//! and a default like radio's answering seat decides where full grounding goes.
-//!
-//! Each machine keeps the last copy it read under the darkmux home, with the
-//! time it read it, and uses that copy only when the hub cannot be asked.
-//!
-//! This module holds the two decisions every reader shares, so the viewer's
-//! HUB badge, `darkmux doctor` and the defaults resolution cannot disagree:
-//! which machine is the hub ([`FleetView::declared_hubs`]) and what it says
-//! ([`resolve_hub_default`]).
+//! Fleet defaults travel only in the hub's machine card, never in Redis: anything that reaches Redis
+//! can write it, and a default like radio's answering seat decides where grounding goes. Why: #3022.
 
 use darkmux_doctor::{Check, Status};
 use darkmux_serve::fleet_view::{CardOutcome, DeclaredHubs, FleetMachine, FleetView};
@@ -24,35 +9,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The last-known copy, under the darkmux home.
 const LAST_KNOWN_FILE: &str = "fleet-defaults.json";
 
-/// How long one resolution is reused in this process. One radio answer
-/// resolves its seat three times (grounding scope, busy check, dispatch); the
-/// daemon's own view is cached for about this long, so a second look inside it
-/// learns nothing.
+/// One radio answer resolves its seat three times (grounding scope, busy check, dispatch). Why: #3022.
 const MEMO_TTL: Duration = Duration::from_secs(5);
 
-/// What the hub said the last time it was read, as kept on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LastKnown {
-    /// The hub's name in the fleet view, for display.
     hub: String,
-    /// When this machine read it, on this machine's clock.
     seen_at_ms: u64,
     defaults: CardFleetDefaults,
 }
 
-/// Where a resolved hub default was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HubDefaultOrigin {
-    /// The hub answered in the view just read.
     Live,
-    /// The hub could not be asked: the copy saved on this machine.
     LastKnown,
 }
 
-/// The hub's defaults as this machine resolves them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HubDefaultSeen {
     pub hub: String,
@@ -62,27 +36,20 @@ pub(crate) struct HubDefaultSeen {
 }
 
 impl HubDefaultSeen {
-    /// The hub's default answering seat, `<profile>@<machine>`; `None` when
-    /// the hub states none.
     pub(crate) fn answerer_profile(&self) -> Option<&str> {
         self.defaults.radio.answerer_profile.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
 
-    /// "how long ago this machine read it", one unit.
     pub(crate) fn age_words(&self, now_ms: u64) -> String {
         crate::mission_status::format_age_span(now_ms.saturating_sub(self.seen_at_ms) / 1000)
     }
 }
 
-/// What the view says about the hub's defaults.
 enum HubRead {
-    /// The hub answered, and states these defaults.
     Stated(LastKnown),
-    /// A hub could be among the machines that did not answer: the saved copy
-    /// is the best evidence there is.
+    /// A hub may be among the machines that did not answer: the saved copy is the best evidence.
     Silent,
-    /// Every card was read and there is no single hub, or the one hub's card
-    /// carries no defaults this darkmux reads: nothing to fall back to.
+    /// Every card was read and there is no single hub with readable defaults: nothing to fall back to.
     Absent,
 }
 
@@ -114,8 +81,7 @@ fn read_last_known(path: &Path) -> Option<LastKnown> {
     (known.defaults.version == darkmux_serve::machine_card::FLEET_DEFAULTS_VERSION).then_some(known)
 }
 
-/// Best effort: a home that cannot be written leaves the next read with the
-/// live hub or nothing, as before.
+/// Best effort: an unwritable home leaves the next read with the live hub or nothing.
 fn write_last_known(path: &Path, known: &LastKnown) {
     let Ok(bytes) = serde_json::to_vec_pretty(known) else { return };
     let tmp = path.with_extension("json.tmp");
@@ -126,11 +92,7 @@ fn write_last_known(path: &Path, known: &LastKnown) {
     }
 }
 
-/// The hub's defaults for `view`: what the one machine declaring `hub` states
-/// now (and is saved at `cache`), else, when a hub could not be asked, the
-/// copy last saved. `None` when there is no single hub to read or none of its
-/// defaults are usable. Defaults are never taken from a card that does not
-/// declare `hub` ([`darkmux_serve::machine_card::MachineCard::hub_defaults`]).
+/// Never from a card that does not declare `hub`. Why: #3022.
 pub(crate) fn resolve_hub_default(view: &FleetView, cache: &Path, now_ms: u64) -> Option<HubDefaultSeen> {
     match read_hub(view, now_ms) {
         HubRead::Stated(known) => {
@@ -157,8 +119,6 @@ fn now_ms() -> u64 {
 type Memo = Mutex<Option<(Instant, Option<HubDefaultSeen>)>>;
 static MEMO: Memo = Mutex::new(None);
 
-/// The hub's defaults as this machine resolves them now, from the fleet view
-/// its own gatherer produces. Reused for [`MEMO_TTL`].
 pub(crate) fn hub_default() -> Option<HubDefaultSeen> {
     let mut memo = MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((at, value)) = memo.as_ref() {
@@ -171,7 +131,6 @@ pub(crate) fn hub_default() -> Option<HubDefaultSeen> {
     value
 }
 
-// ── doctor ─────────────────────────────────────────────────────────────
 
 fn check(name: &str, status: Status, message: String, hint: Option<&str>) -> Check {
     Check { name: name.into(), status, message, hint: hint.map(str::to_string) }
@@ -181,9 +140,6 @@ fn names(view: &FleetView, machines: &[&FleetMachine]) -> String {
     machines.iter().map(|m| view.row_name(m)).collect::<Vec<_>>().join(", ")
 }
 
-/// Whether `redis_host` (this machine's `redis.host`) points at the machine
-/// whose roster address is `hub_address`: the same host, or a name and an
-/// address that resolve to one another.
 fn redis_points_at(redis_host: &str, hub_address: &str, resolve: impl Fn(&str) -> Vec<std::net::IpAddr>) -> bool {
     if darkmux_fleet::address_host(hub_address).is_some_and(|h| darkmux_fleet::same_machine(&h, redis_host)) {
         return true;
@@ -192,9 +148,6 @@ fn redis_points_at(redis_host: &str, hub_address: &str, resolve: impl Fn(&str) -
     resolve(redis_host).iter().any(|ip| hub_ips.contains(ip))
 }
 
-/// The "fleet hub" row: exactly one machine in the view declares `hub`, and it
-/// is the machine this machine's Redis is. `redis_host` is this machine's own
-/// `redis.host` (`None` when Redis is off here).
 pub(crate) fn fleet_hub_check(
     view: &FleetView,
     redis_host: Option<&str>,
@@ -265,8 +218,6 @@ fn hub_row(
     )
 }
 
-/// The "fleet defaults" row: what this machine resolves for the defaults the
-/// hub hands out, and where each came from.
 pub(crate) fn fleet_defaults_check(seat: Result<crate::radio_answer::SeatProvenance, String>, now_ms: u64) -> Check {
     match seat {
         Ok(p) => check("fleet defaults", Status::Pass, format!("radio answering seat: {}", p.describe(now_ms)), None),
@@ -279,8 +230,7 @@ pub(crate) fn fleet_defaults_check(seat: Result<crate::radio_answer::SeatProvena
     }
 }
 
-/// The two fleet rows `darkmux doctor` appends. They read the fleet view, which
-/// the doctor crate does not depend on: it evaluates, this layer gathers.
+/// The doctor crate does not depend on the fleet view: it evaluates, this layer gathers.
 pub(crate) fn doctor_checks() -> Vec<Check> {
     let view = crate::machine_list::local_fleet_view();
     let redis_host = darkmux_types::config_access::redis_enabled()
@@ -319,7 +269,6 @@ mod tests {
         card
     }
 
-    /// One row of a view: `outcome` is what asking it produced.
     fn row(id: &str, this: bool, outcome: CardOutcome) -> FleetMachine {
         FleetMachine {
             entry: Some(RosterMachineEntry {
@@ -377,9 +326,7 @@ mod tests {
         (dir, path)
     }
 
-    // ── resolution: live, last-known, refused ──
 
-    /// The hub answers: its default is used, and saved with the time it was read.
     #[test]
     fn a_hub_that_answers_sets_the_default_and_is_saved() {
         let (_d, path) = cache();
@@ -390,7 +337,6 @@ mod tests {
         assert_eq!(read_last_known(&path).unwrap().defaults, defaults(Some("deep@studio")));
     }
 
-    /// The hub cannot be asked: the saved copy is used and says how old it is.
     #[test]
     fn an_unreachable_hub_falls_back_to_the_saved_copy_with_its_age() {
         let (_d, path) = cache();
@@ -400,21 +346,17 @@ mod tests {
         let seen = resolve_hub_default(&down, &path, 9_000).expect("the saved copy");
         assert_eq!((seen.answerer_profile(), seen.origin), (Some("deep@studio"), HubDefaultOrigin::LastKnown));
         assert_eq!(seen.age_words(65_000), "1m", "read at 1s, now 65s");
-        // Recovery: the hub comes back with a new default and replaces the copy.
         let back = fleet(available(DeclaredFleetMode::Hub, true, Some("fast@studio")));
         assert_eq!(resolve_hub_default(&back, &path, 70_000).unwrap().answerer_profile(), Some("fast@studio"));
         assert_eq!(read_last_known(&path).unwrap().defaults, defaults(Some("fast@studio")));
     }
 
-    /// No copy and no hub: nothing, not an invented default.
     #[test]
     fn no_saved_copy_and_no_hub_answer_is_no_default() {
         let (_d, path) = cache();
         assert_eq!(resolve_hub_default(&fleet(unreachable()), &path, 9_000), None);
     }
 
-    /// A hub that answers and states no default clears the saved copy's
-    /// effect: the stale value is not resurrected.
     #[test]
     fn a_hub_that_states_no_default_is_not_overridden_by_the_saved_copy() {
         let (_d, path) = cache();
@@ -426,8 +368,6 @@ mod tests {
         assert_eq!(resolve_hub_default(&down, &path, 9_900).unwrap().answerer_profile(), None);
     }
 
-    /// Defaults on a card that does not declare `hub` are refused, whatever
-    /// else it carries, and the saved copy is not consulted for them either.
     #[test]
     fn defaults_on_a_non_hub_card_are_refused() {
         let (_d, path) = cache();
@@ -438,8 +378,6 @@ mod tests {
         assert!(read_last_known(&path).is_none(), "nothing was saved from a non-hub card");
     }
 
-    /// A hub card whose defaults are in a shape this darkmux does not read
-    /// sets nothing, and never replaces the saved copy.
     #[test]
     fn a_hub_whose_defaults_are_in_an_unknown_shape_sets_nothing() {
         let (_d, path) = cache();
@@ -451,15 +389,12 @@ mod tests {
         assert_eq!(read_last_known(&path).unwrap().defaults, defaults(Some("deep@studio")), "the saved copy is untouched");
     }
 
-    /// Every card was read and none declares hub: the hub is gone, not merely
-    /// quiet, so a copy saved while one existed is not used.
     #[test]
     fn a_fleet_with_no_hub_among_cards_all_read_ignores_the_saved_copy() {
         let (_d, path) = cache();
         resolve_hub_default(&fleet(available(DeclaredFleetMode::Hub, true, Some("deep@studio"))), &path, 9_000).unwrap();
         let headless = fleet(available(DeclaredFleetMode::Peer, false, None));
         assert_eq!(resolve_hub_default(&headless, &path, 9_500), None);
-        // A machine that did not answer might be the hub: then the copy is used.
         let maybe = view_of(vec![
             row("laptop", true, available(DeclaredFleetMode::Peer, false, None)),
             row("studio", false, unreachable()),
@@ -467,7 +402,6 @@ mod tests {
         assert!(resolve_hub_default(&maybe, &path, 9_500).is_some());
     }
 
-    /// Two hubs is not one: no default is taken from either.
     #[test]
     fn two_hubs_set_no_default() {
         let (_d, path) = cache();
@@ -478,7 +412,6 @@ mod tests {
         assert_eq!(resolve_hub_default(&view, &path, 9_000), None);
     }
 
-    // ── doctor ──
 
     fn doctor(view: &FleetView, redis_host: Option<&str>) -> Check {
         let resolve = |s: &str| -> Vec<std::net::IpAddr> {

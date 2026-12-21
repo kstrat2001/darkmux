@@ -1,17 +1,5 @@
-//! `darkmux profile list --machine <peer>` / `--remote`: the profiles a peer
-//! lets THIS machine dispatch to (#3045 follow-up, 5.0).
-//!
-//! The source is the peer's machine card, the same card `darkmux machine list`
-//! and `GET /fleet/view` gather through the fleet listener
-//! (`machine_list::local_fleet_view`); there is no second fetch path. The card
-//! carries two things: `profiles` (everything in the peer's registry, with the
-//! models each runs) and `accepts` (the peer's allow-list entry for THIS
-//! machine). A profile is available here when it is in both. Each is printed as
-//! its `<profile>@<peer>` dispatch address, the form `dispatch --profile` takes.
-//!
-//! A peer whose card could not be read is reported as unreadable with the
-//! reason the card fetch gave. It is never counted as "0 profiles": a peer
-//! that grants nothing is a different answer from a peer that did not answer.
+//! An unreadable peer is reported with its reason, never as "0 profiles": granting nothing differs from not answering.
+//! The card is the only source, gathered as `machine list` does. Why: #3045.
 
 use anyhow::{bail, Result};
 use darkmux_serve::fleet_view::{AcceptsState, CardOutcome, FleetMachine, FleetView};
@@ -21,18 +9,13 @@ use serde::Serialize;
 
 use crate::machine_list::card_unreadable_reason;
 
-/// Which peers a `profile list` call asks about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target<'a> {
-    /// `--machine <name>`: one roster machine.
     Machine(&'a str),
-    /// `--remote`: every roster peer.
     EveryPeer,
 }
 
 impl<'a> Target<'a> {
-    /// The target the two flags name; `None` for neither (the local list).
-    /// clap refuses both together.
     pub(crate) fn from_flags(machine: Option<&'a str>, remote: bool) -> Option<Self> {
         match (machine, remote) {
             (Some(name), _) => Some(Target::Machine(name)),
@@ -42,12 +25,9 @@ impl<'a> Target<'a> {
     }
 }
 
-/// What a target resolves to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Resolved {
-    /// The target is this machine: the plain local list answers.
     Local,
-    /// One entry per peer asked about.
     Peers(PeerProfileList),
 }
 
@@ -109,8 +89,6 @@ fn peer_entry(row: &FleetMachine, machine: &str) -> PeerProfiles {
     PeerProfiles::Listed { machine: machine.to_string(), profiles }
 }
 
-/// Resolve `target` against a gathered view. A name no roster machine has is an
-/// error naming the machines there are.
 pub(crate) fn resolve(view: &FleetView, target: Target<'_>) -> Result<Resolved> {
     let peers = |rows: Vec<&FleetMachine>| {
         Resolved::Peers(PeerProfileList { peers: rows.into_iter().map(|m| peer_entry(m, &view.row_name(m))).collect() })
@@ -129,7 +107,6 @@ pub(crate) fn resolve(view: &FleetView, target: Target<'_>) -> Result<Resolved> 
     }
 }
 
-/// Whether every peer answered. A list with an unreadable peer exits nonzero.
 pub(crate) fn all_readable(list: &PeerProfileList) -> bool {
     list.peers.iter().all(|p| matches!(p, PeerProfiles::Listed { .. }))
 }
@@ -138,7 +115,6 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "profile" } else { "profiles" }
 }
 
-/// The text view: one block per peer.
 pub(crate) fn render_text(list: &PeerProfileList) -> String {
     if list.peers.is_empty() {
         return "no peers in the roster: add one with `darkmux machine add <id> --address <dns-name>`\n".to_string();
@@ -165,8 +141,6 @@ pub(crate) fn render_text(list: &PeerProfileList) -> String {
     out
 }
 
-/// Gather the fleet view and print the answer. `None` means the target is this
-/// machine and the caller prints the local list.
 pub(crate) fn run(target: Target<'_>, json: bool) -> Result<Option<i32>> {
     let view = crate::machine_list::local_fleet_view();
     let Resolved::Peers(list) = resolve(&view, target)? else { return Ok(None) };

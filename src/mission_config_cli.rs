@@ -1,77 +1,5 @@
-//! `darkmux mission config list`/`show` (#1860) — a READ-ONLY projection of
-//! the mission-CONFIG registry: "which configs are registered, and what
-//! would this one do if I launched it." `role list`/`role show` already do
-//! this for the role registry; nothing did it for `templates/builtin/
-//! mission-configs/` until this module.
-//!
-//! **No new data, no new resolution logic, no mutation.** Every fact this
-//! module renders is read straight from machinery that already exists and
-//! is already trusted:
-//!
-//! - `mission_config::list_ids()` / `mission_config::load()` — the same
-//!   user → on-disk → embedded search `mission launch` resolves through.
-//! - `mission_launch::all_step_kinds()` — the SAME `StepKindRegistry`
-//!   `mission launch` builds its execution registry from, so a step's
-//!   "constructible" verdict here is the identical check `launch` exits `4`
-//!   against, not a re-derived approximation.
-//! - `darkmux_profiles::profiles::resolve_role_profile_with` — the SAME
-//!   role → profile → model resolution `mission_launch::launch` performs for
-//!   every review role now that `review` runs the same generic path as any
-//!   other config (#2310 P4d — the dedicated review launcher that used to
-//!   perform this resolution separately is gone), given the SAME `RoleBinding` precedence (`--param`
-//!   override > `role_profiles` map > `default_profile` fallback). And the
-//!   same local-model gate every dispatch path applies before trusting a
-//!   `ProfileModel`: `ProfileModel::require_n_ctx` (see
-//!   `resourcing.rs::resolve_task_role`, `dispatch_internal.rs`,
-//!   `darkmux-lab`'s `review.rs`) — a local model with no declared `n_ctx`
-//!   is refused here exactly as `mission launch` would refuse it, never
-//!   rendered as a healthy `not loaded`.
-//! - `darkmux_gestalt::decide_residency` — the CANONICAL residency arbiter
-//!   (ownership partition + ctx-sufficiency, #1274) every real acquire path
-//!   plans against. **Not** the same rule `machine status` uses — that verb
-//!   only partitions loaded models by namespace ownership (`is_darkmux_owned`)
-//!   for a display grouping; it never asks whether a SPECIFIC placement's
-//!   ctx is satisfied. Three different rules exist in this codebase
-//!   (`machine status`'s ownership-only partition, this module's
-//!   `decide_residency` call, and — historically, before this fix —
-//!   a re-derived approximation here that diverged from both); this module
-//!   now defers to `decide_residency` rather than adding a fourth.
-//!
-//! **`--param ROLE=PROFILE` is DEAD SURFACE on every config (#2523).** It
-//! is accepted, parsed, and then discarded — `show` neuters it (never
-//! stamping the `overridden` provenance) and surfaces a warning.
-//! Role→profile overrides used to be converted into launch bindings on the
-//! review route alone, via the dedicated review launcher gated by
-//! `mission_launch::config_uses_review_kinds`; BOTH were deleted (#2310
-//! P4d), so there is no longer a config — `review` included — where the
-//! override does anything. An earlier version of this paragraph said it
-//! applied "ONLY on the review route", which read as "it still works
-//! there"; that is the drift #2523 was filed against.
-//!
-//! What actually resolves a role's profile: `role_profiles` in
-//! `config.json`, with `default_profile` as the floor. Unrelated to
-//! `mission launch --param <name>=<value>`, which is a real mechanism for
-//! a config's declared INPUTS and merely shares the flag name. (A
-//! coder-phase `--param role=<id>` is a third thing again — it REBINDS the
-//! task's `role_id`, a knob `show` cannot express.)
-//!
-//! **Structure: pure builders + thin printers.** [`build_list`] and
-//! [`build_show`] take already-loaded data and return plain, `Serialize`
-//! data structs with no I/O of their own — every fact a test needs to
-//! assert on is constructible in memory, no live LMStudio or profiles
-//! registry required. [`render_list_text`]/[`render_show_text`] and the
-//! `serde_json::to_*` calls in [`run`] both render off those SAME structs,
-//! so `--json` and the human view can never drift apart on WHAT they show,
-//! only on HOW.
-//!
-//! **Degrade, never fail (operator sovereignty, #44).** A config that fails
-//! to load is one row naming the error, not a missing row — the same rule
-//! `acp_panel::list_launchable` follows for the panel's `/mission list`.
-//! A role whose mapping is dangling, or whose profile registry couldn't be
-//! read at all, or whose residency can't be checked because `lms` isn't
-//! reachable, is one field naming the error, never an abort of the whole
-//! `show`. The only thing that DOES exit non-zero is the config id itself
-//! failing to resolve — nothing to show at all.
+//! Read-only: every fact comes from machinery `mission launch` trusts (its registries, resolvers and residency
+//! arbiter), and `--param ROLE=PROFILE` is accepted and ignored on every config. Why: #1860, #2523.
 
 use crate::cli;
 use crate::cli_json;
@@ -97,7 +25,6 @@ pub fn run(sub: cli::MissionConfigCmd) -> Result<i32> {
     }
 }
 
-// ── list ────────────────────────────────────────────────────────────────
 
 /// One row of `mission config list` — either a fully loaded config's
 /// summary, or (`error: Some(..)`) a config id that failed to load. Every
@@ -116,11 +43,7 @@ pub(crate) struct ConfigListRow {
     pub error: Option<String>,
 }
 
-/// Every discoverable mission-config id (`mission_config::list_ids()`,
-/// already sorted), each loaded and summarized. A load failure on one id
-/// never drops it from the list — it becomes an error row (mirrors
-/// `acp_panel::list_launchable`'s "one broken override must not hide
-/// the rest" rule) so a broken user-tier copy is visible, not silent.
+/// A load failure becomes an error row, never a missing one. Why: #44.
 pub(crate) fn build_list() -> Vec<ConfigListRow> {
     mission_config::list_ids()
         .into_iter()
@@ -159,8 +82,7 @@ fn render_list_text(rows: &[ConfigListRow]) -> String {
         out.push_str("no mission configs registered\n");
         return out;
     }
-    // Columns size to their content — ids and names are operator-authored
-    // and routinely longer than any fixed width a table could guess at.
+    // Columns size to their content: ids and names are operator-authored.
     let name_of = |r: &ConfigListRow| r.name.clone().unwrap_or_default();
     let id_w = rows.iter().map(|r| r.id.chars().count()).max().unwrap_or(2).max(2);
     let name_w = rows.iter().map(|r| name_of(r).chars().count()).max().unwrap_or(4).max(4);
@@ -209,7 +131,6 @@ fn list(json: bool) -> Result<i32> {
     Ok(0)
 }
 
-// ── show ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub(crate) struct InputJson {
@@ -265,7 +186,6 @@ pub(crate) enum Residency {
 }
 
 impl Residency {
-    /// The words the text view prints when it has no detail line.
     fn words(self) -> &'static str {
         match self {
             Residency::Loaded => "loaded",
@@ -366,22 +286,12 @@ pub(crate) struct ConfigShow {
     pub warnings: Vec<String>,
 }
 
-/// A loaded profiles registry plus the path it resolved from — the two
-/// facts [`build_show`] needs together (the registry to resolve against,
-/// the path to report under `registry.profiles_source`). Owns the registry
-/// rather than borrowing so callers can build it once from
-/// `load_registry`'s already-owned `LoadedRegistry` without lifetime
-/// gymnastics.
 pub(crate) struct ProfilesCtx {
     pub registry: ProfileRegistry,
     pub path: String,
 }
 
-/// Resolve one role's binding into a [`RoleResolution`], never failing —
-/// every error path (no profiles registry, dangling mapping, a profile
-/// with no models, a default model absent from its own `models[]`) is
-/// captured IN the returned value rather than propagated, so one bad role
-/// binding never stops the rest of the graph from rendering (#44).
+/// Never fails: every error is captured in the returned value, so one bad binding never stops the graph. Why: #44.
 fn resolve_role(
     role_id: &str,
     profiles: Result<&ProfilesCtx, &str>,
@@ -410,10 +320,6 @@ fn resolve_role(
     };
     let provenance = resolved.source;
 
-    // Every early-return past this point has resolved a PROFILE (so
-    // `profile`/`provenance` are known) but not yet a usable model — same
-    // shape every time, so one closure builds it instead of three
-    // hand-copied struct literals drifting apart.
     let bound_but_unusable = |error: String| RoleResolution {
         role_id: role_id.to_string(),
         profile: Some(resolved.profile_name.clone()),
@@ -424,16 +330,8 @@ fn resolve_role(
         error: Some(error),
     };
 
-    // (#2902 step 3) The model the dispatch will RUN: the one resolver's
-    // selection within this profile (capability scoring, the utility model
-    // set aside), not simply the profile's default. A role this binary does
-    // not know, or a profile selection cannot resolve, keeps the default
-    // model's line and its named reasons below.
-    //
-    // (#2902 review C1) A resolution ERROR (the selected model names an
-    // endpoint the registry cannot resolve) is the seat's error, shown; it
-    // is never swallowed into the default-model fallback, which would render
-    // it as a healthy hosted seat.
+    // The model the dispatch will run, from the resolver's selection; a resolution error is the seat's
+    // error, never swallowed into the default-model fallback. Why: #2902.
     let role_def = crate::crew::loader::load_roles().ok().and_then(|roles| roles.into_iter().find(|r| r.id == role_id));
     let selected: Option<darkmux_types::ProfileModel> = match role_def {
         None => None,
@@ -464,19 +362,12 @@ fn resolve_role(
         }
     };
 
-    // (#2902 review C1) The default-model fallback (a role this binary does
-    // not know) applies the same endpoint rule the resolver does.
+    // The fallback applies the same endpoint rule the resolver does. Why: #2902.
     if let Err(e) = pm.endpoint_kind() {
         return bound_but_unusable(e.to_string());
     }
 
-    // (merge-gate MUST-FIX 1) The SAME gate every real dispatch path
-    // applies before trusting a local `ProfileModel` — see
-    // `resourcing.rs::resolve_task_role`, `dispatch_internal.rs`, and
-    // `darkmux-lab`'s `review.rs`, all of which call `require_n_ctx()` on a
-    // managed model before staffing it. Without this, a local model
-    // missing `n_ctx` rendered here as a healthy `not loaded` while
-    // `mission launch` would refuse the whole run.
+    // The same `require_n_ctx` gate every real dispatch path applies to a managed model. Why: #1860.
     if pm.is_managed() {
         if let Err(e) = pm.require_n_ctx() {
             return bound_but_unusable(format!("{e:#}"));
@@ -499,19 +390,13 @@ fn resolve_role(
     }
 }
 
-/// What `mission config show` knows about what is resident: LM Studio's
-/// listing (or why it could not be read), and (#3450) the servers darkmux
-/// started, from their records.
 #[derive(Clone, Copy)]
 pub(crate) struct ResidencyFacts<'a> {
     pub lms: Result<&'a [LoadedModel], &'a str>,
     pub servers: &'a [darkmux_serve::wire::EngineServer],
 }
 
-/// (#3450) `pm`'s residency: for a model on an endpoint darkmux starts
-/// servers for (Tensorfold, rec's Flint), darkmux's server on that endpoint,
-/// read from its record and never from LM Studio; otherwise LM Studio's
-/// ([`model_residency`]).
+/// A model on an endpoint darkmux starts servers for reads darkmux's server record, never LM Studio. Why: #3450.
 fn residency_of(pm: &darkmux_types::ProfileModel, facts: ResidencyFacts<'_>) -> (Residency, Option<String>) {
     if !crate::machine_servers::on_a_server(pm) {
         return model_residency(pm, facts.lms);
@@ -534,16 +419,8 @@ fn residency_of(pm: &darkmux_types::ProfileModel, facts: ResidencyFacts<'_>) -> 
     (Residency::LoadedStaleCtx, Some(detail))
 }
 
-/// Whether `pm` (a resolved role's model) is currently loaded, and — for
-/// the text renderer — the human-readable elaboration. Delegates the
-/// verdict itself to `darkmux_gestalt::decide_residency` (#1274) — the
-/// SAME ownership-partition + ctx-sufficiency arbiter every real
-/// acquire path plans against — rather than re-deriving a comparison
-/// that can (and did) diverge from it on two arms: an explicit-alias
-/// resident counting as owned (the documented namespace opt-out,
-/// `ownership.rs`'s `identifier == p.identifier` arm), and an
-/// insufficient loaded ctx surfacing as `Reconcile` (`mission launch`
-/// would unload + reload — the #1135 shape) rather than a bare `loaded`.
+/// Defers to `decide_residency`, the arbiter every acquire path plans against, so an alias resident and
+/// a too-small loaded context (the #1135 shape) read as launch would treat them. Why: #1274.
 fn model_residency(
     pm: &darkmux_types::ProfileModel,
     loaded_models: Result<&[LoadedModel], &str>,
@@ -552,9 +429,7 @@ fn model_residency(
         return (Residency::Unmanaged, None);
     }
     match loaded_models {
-        // (merge-gate CONSIDER 6) The cause already carries in the show-level
-        // `residency.error` field / header line, printed ONCE — repeating
-        // the whole message on every role line is noise, not information.
+        // The cause is printed once, in the show-level header. Why: #1860.
         Err(_) => (Residency::Unavailable, None),
         Ok(models) => {
             let residents: Vec<ResidentFact> = models
@@ -564,9 +439,7 @@ fn model_residency(
                     model_key: m.model.clone(),
                     ctx: m.context,
                     est_bytes: None,
-                    // `mission config show`'s display-only residency
-                    // decision doesn't need PARALLEL — `LoadedModel` (this
-                    // command's `lms ps` source) doesn't carry it either.
+                    // Display-only: the listing this reads does not carry parallel either.
                     parallel: 0,
                 })
                 .collect();
@@ -610,11 +483,6 @@ fn model_residency(
     }
 }
 
-/// Build the full [`ConfigShow`] for `loaded` — every phase/task/step, plus
-/// (per task with a `role_id`) the role→profile→model resolution. Pure: no
-/// I/O of its own, degrades every optional input independently
-/// (`profiles`/`loaded_models` as `Err` never stops the graph from
-/// rendering; only `error` fields fill in).
 pub(crate) fn build_show(
     requested_id: &str,
     loaded: &LoadedMissionConfig,
@@ -709,9 +577,7 @@ pub(crate) fn build_show(
     }
 }
 
-/// (#2310 P4e review, item 3) A document default rendered for the text
-/// surface: a string default prints bare (`0`, not `"0"`, which is how the
-/// operator types it on `--param`), anything else as its JSON.
+/// A string default prints bare, as the operator types it on `--param`. Why: #2310.
 fn render_default(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
@@ -719,11 +585,7 @@ fn render_default(v: &serde_json::Value) -> String {
     }
 }
 
-/// The first sentence of a description, capped at [`DESCRIPTION_TEXT_CAP`]
-/// chars on a word boundary — whichever comes first — with a
-/// `… (--json for the full text)` marker whenever something was left out.
-/// The built-in `review` opens with a 500-char sentence, so a sentence
-/// boundary alone is not a cap.
+/// The built-in `review` opens with a 500-char sentence, so a sentence boundary alone is not a cap.
 fn first_sentence(d: &str) -> String {
     let d = d.trim();
     let sentence_end = d
@@ -733,7 +595,6 @@ fn first_sentence(d: &str) -> String {
         .unwrap_or(d.len());
     let mut cut = sentence_end;
     if d[..cut].chars().count() > DESCRIPTION_TEXT_CAP {
-        // Back off to the last whitespace before the cap (char-safe).
         let cap_byte = d.char_indices().nth(DESCRIPTION_TEXT_CAP).map(|(i, _)| i).unwrap_or(d.len());
         cut = d[..cap_byte].rfind(char::is_whitespace).unwrap_or(cap_byte);
     }
@@ -744,8 +605,6 @@ fn first_sentence(d: &str) -> String {
     }
 }
 
-/// Text-view cap on a config description (chars). Roughly two terminal
-/// lines: enough to say what the config is for, not its history.
 const DESCRIPTION_TEXT_CAP: usize = 200;
 
 fn render_role_line(role: &RoleResolution) -> String {
@@ -765,7 +624,6 @@ fn render_role_line(role: &RoleResolution) -> String {
         }
         None => "?".to_string(),
     };
-    // The JSON keeps the snake_case enum; the text reads as words.
     let residency = role
         .residency_detail
         .clone()
@@ -776,9 +634,6 @@ fn render_role_line(role: &RoleResolution) -> String {
     )
 }
 
-/// Every role id the graph actually declares a task under — used to group
-/// the per-role override "pseudo-inputs" (`review`'s `reviewer`, `coder`,
-/// etc.) into one line instead of one per role (CONSIDER 10).
 fn declared_role_ids_in_graph(show: &ConfigShow) -> BTreeSet<&str> {
     show.phases
         .iter()
@@ -792,9 +647,7 @@ fn render_show_text(show: &ConfigShow) -> String {
     if show.requested_id == show.id {
         out.push_str(&format!("mission config \"{}\" — {}\n", show.id, show.name));
     } else {
-        // (CONSIDER 11) A user-tier file's own basename can differ from the
-        // `id` its body declares (an alias) — name both, never just the one
-        // that happens to match what was typed.
+        // A user-tier file's basename can differ from the `id` its body declares: name both. Why: #1860.
         out.push_str(&format!(
             "mission config \"{}\" (document id \"{}\") — {}\n",
             show.requested_id, show.id, show.name
@@ -805,10 +658,7 @@ fn render_show_text(show: &ConfigShow) -> String {
         out.push_str(&format!("  schema_version: {v}\n"));
     }
     if let Some(d) = &show.description {
-        // Record exhaustively, display selectively: a config's description
-        // can run to paragraphs (the built-in `review` carries its whole
-        // design history). The text view shows the first sentence and says
-        // where the rest is; `--json` carries it verbatim.
+        // Record exhaustively, display selectively: `--json` carries the description verbatim.
         out.push_str(&format!("  description: {}\n", first_sentence(d)));
     }
     let role_ids = declared_role_ids_in_graph(show);
@@ -820,20 +670,12 @@ fn render_show_text(show: &ConfigShow) -> String {
         out.push_str("  inputs:\n");
         for i in &other_inputs {
             let req = if i.required { "required" } else { "optional" };
-            // (#2310 P4e review, item 3) A default is rendered INLINE with
-            // the optionality, because the two together are the whole
-            // answer to "what happens if I don't pass this": `optional`
-            // alone means the key is omitted and a step kind's own
-            // fallback applies; `optional, default: 0` means this exact
-            // value is collected on every launch.
+            // The default sits inline with the optionality: together they say what happens when it is not passed. Why: #2310.
             let req = match &i.default {
                 Some(v) => format!("{req}, default: {}", render_default(v)),
                 None => req.to_string(),
             };
-            // (#2310 P4c-2 review item 3) An ignored input's line names
-            // WHY, so an operator reading `mission config show` sees the
-            // same signal the launch-time warning gives, without having to
-            // launch first.
+            // Names why, the same signal the launch-time warning gives. Why: #2310.
             if i.ignored {
                 let reason = i.ignored_reason.as_deref().unwrap_or("no reason given");
                 out.push_str(&format!("    {} ({req}, ignored: {reason})\n", i.name));
@@ -892,12 +734,9 @@ fn render_show_text(show: &ConfigShow) -> String {
                 Some(dn) if dn != &task.id => format!(" \"{dn}\""),
                 _ => String::new(),
             };
-            // (#2302) A task shipped OFF is pruned at mint, so say so on
-            // its own line rather than leaving it to read as live work.
+            // A task shipped off is pruned at mint. Why: #2302.
             let gate = if task.enabled == Some(false) { "  [disabled]" } else { "" };
             out.push_str(&format!("  task {}{label}{deps}{gate}\n", task.id));
-            // Who does it, then what it does: the role line sits directly
-            // under its task, ahead of the steps it staffs.
             if let Some(role) = &task.role {
                 out.push_str(&render_role_line(role));
             }
@@ -914,12 +753,7 @@ fn render_show_text(show: &ConfigShow) -> String {
     out
 }
 
-/// The `RoleBinding` precedence every launcher applies: an explicit
-/// per-run override wins, else the `role_profiles` map binding, else
-/// unmapped (falls through to `default_profile` at resolution). Extracted
-/// to a pure, three-arm-testable function (merge-gate CONSIDER 4) — the
-/// closure this used to be inlined as could have its arms silently swapped
-/// without any test noticing.
+/// Pure and three-arm-tested, so swapped arms fail a test. Why: #1860.
 fn binding_for(role: &str, overrides: &BTreeMap<String, String>, mapped: Option<String>) -> RoleBinding {
     if let Some(p) = overrides.get(role) {
         RoleBinding::Overridden(p.clone())
@@ -930,14 +764,8 @@ fn binding_for(role: &str, overrides: &BTreeMap<String, String>, mapped: Option<
     }
 }
 
-/// (merge-gate MUST-FIX 3; #2310 P4d) `--param ROLE=PROFILE` is applied as
-/// a launch binding ONLY where `mission launch` would apply it. The review
-/// route was the one launcher that did, and it retired with the bespoke
-/// funnel launcher — every config now resolves its roles through the
-/// `role_profiles` map / `default_profile` only, so `show` reports the
-/// overrides as ignored rather than claiming a parity no launcher can
-/// deliver. Returns the overrides actually eligible to apply (always
-/// empty today) plus the warning naming what was ignored.
+/// Every config resolves roles through `role_profiles` and `default_profile` only, so overrides are
+/// reported as ignored (always empty today). Why: #2310, #2523.
 fn effective_overrides_and_warnings(
     config: &MissionConfig,
     overrides: BTreeMap<String, String>,
@@ -958,13 +786,7 @@ fn effective_overrides_and_warnings(
     )
 }
 
-/// `--param ROLE=PROFILE` overrides, in the form the now-deleted dedicated
-/// review launcher's `collect_role_overrides` parsed (`mission launch` takes
-/// no such override today: it refuses an undeclared input), except a malformed entry bails
-/// immediately with a copy-pasteable example rather than being silently
-/// dropped — a
-/// `show` invocation with a typo'd override should never render as if the
-/// override were absent.
+/// A malformed entry bails with an example, so a typo never renders as an absent override.
 fn parse_role_overrides(params: &[String]) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     for raw in params {
@@ -1004,25 +826,13 @@ fn show(id: &str, params: &[String], profiles_file: Option<&str>, json: bool) ->
     let registry = crate::mission_launch::all_step_kinds()
         .context("building the step-kind registry")?;
 
-    // (#2345 C2) Semantic validation, surfaced here too — same call
-    // `mission launch` refuses a config on (`config.validate`), so a
-    // config-authoring mistake (e.g. an `outcome_from` naming an unknown
-    // task, or a `grow` template) is visible via `mission config show`
-    // BEFORE anyone runs `mission launch` and hits the refusal — never a
-    // second, drifting check. Only `Error`-severity findings: this show
-    // command's existing `warnings` bucket is for launch-time actionable
-    // items, and validate's own `Warning`-severity findings (schema-version
-    // drift, an unrecognized step kind) are routine noise this command
-    // doesn't otherwise surface — an `Error` finding is not.
+    // The same validation `mission launch` refuses on, so an authoring mistake shows before launch;
+    // Error severity only. Why: #2345.
     for f in loaded.config.validate_with(&registry.catalog()).into_iter().filter(|f| f.severity == FindingSeverity::Error) {
         warnings.push(format!("config validation: {f}"));
     }
 
-    // (merge-gate CONSIDER 7) Mirrors `machine status`'s own rule
-    // (src/main.rs, `cmd_machine_status`): an EXPLICIT `--profiles-file`
-    // that fails to load is never silently swallowed — only the no-arg
-    // default (fresh machine, no registry yet) degrades to "unavailable"
-    // per-role rather than aborting the whole `show`.
+    // An explicit `--profiles-file` that fails to load is never swallowed; only the default degrades. Why: #1860.
     let profiles_owned: Result<ProfilesCtx, String> =
         match darkmux_profiles::profiles::load_registry(profiles_file) {
             Ok(lr) => Ok(ProfilesCtx { registry: lr.registry, path: lr.path.display().to_string() }),
@@ -1057,7 +867,6 @@ mod tests {
     use darkmux_types::{ModelEndpoint, Profile, ProfileModel};
     use std::sync::Arc;
 
-    // ── fixtures ───────────────────────────────────────────────────────
 
     fn step(id: &str, kind: &str) -> StepConfig {
         StepConfig {
@@ -1145,7 +954,6 @@ mod tests {
         ProfileRegistry { profiles: map, default_profile: default.map(String::from), ..Default::default() }
     }
 
-    /// LM Studio's listing (or why it failed) and no engine server.
     fn facts<'a>(lms: Result<&'a [LoadedModel], &'a str>) -> ResidencyFacts<'a> {
         ResidencyFacts { lms, servers: &[] }
     }
@@ -1170,7 +978,6 @@ mod tests {
         }
     }
 
-    // ── constructibility ─────────────────────────────────────────────
 
     #[test]
     fn step_constructibility_reflects_the_registry() {
@@ -1191,7 +998,6 @@ mod tests {
         assert!(!steps[1].constructible, "totally.unknown must NOT be constructible");
     }
 
-    // ── provenance ────────────────────────────────────────────────────
 
     #[test]
     fn provenance_names_the_winning_binding_tier() {
@@ -1224,7 +1030,6 @@ mod tests {
         }
     }
 
-    // ── dangling mapping ──────────────────────────────────────────────
 
     #[test]
     fn dangling_mapping_is_captured_per_role_and_the_rest_still_builds() {
@@ -1252,11 +1057,8 @@ mod tests {
         assert_eq!(fine.profile.as_deref(), Some("fast"));
     }
 
-    // ── #2902: the model `show` names is the one the dispatch runs ──────
 
-    /// (#2902 review C1) A seat whose selected model names an endpoint the
-    /// registry cannot resolve is shown as unusable with the reason, never
-    /// as a healthy hosted seat.
+    /// Why: #2902.
     #[test]
     fn show_surfaces_a_seat_on_an_unresolvable_endpoint() {
         let mut registry: ProfileRegistry = serde_json::from_str(
@@ -1272,9 +1074,7 @@ mod tests {
         assert!(unknown_role.error.as_deref().is_some_and(|e| e.contains("nope")), "{:?}", unknown_role.error);
     }
 
-    /// (#2902 review C1) When the SELECTED model's endpoint cannot be
-    /// resolved but the profile's default model is fine, the seat still
-    /// shows the error: the default is not what the dispatch would run.
+    /// Why: #2902.
     #[test]
     fn show_does_not_fall_back_to_the_default_when_the_selection_errs() {
         let mut registry: ProfileRegistry = serde_json::from_str(
@@ -1291,10 +1091,7 @@ mod tests {
         assert!(r.error.as_deref().is_some_and(|e| e.contains("nope")), "{:?}", r.error);
     }
 
-    /// (#2902 step 3) `show` names the model the dispatch will RUN: the one
-    /// resolver's selection within the bound profile, not simply its
-    /// default. `coder` (skills `coding`, `test-designing`) selects the
-    /// code-weighted model over the declared default.
+    /// Why: #2902.
     #[test]
     fn show_names_the_selected_model_not_simply_the_profile_default() {
         let model = |id: &str, cap: &str| {
@@ -1308,16 +1105,11 @@ mod tests {
         let pctx = ctx(profiles);
         let r = resolve_role("coder", Ok(&pctx), &|_| RoleBinding::Unmapped, facts(Ok(&[])));
         assert_eq!(r.model.as_ref().map(|m| m.id.as_str()), Some("codestar"), "{:?}", r.error);
-        // A role this binary does not know keeps the profile default.
         let unknown = resolve_role("role-a", Ok(&pctx), &|_| RoleBinding::Unmapped, facts(Ok(&[])));
         assert_eq!(unknown.model.as_ref().map(|m| m.id.as_str()), Some("generalist"));
     }
 
-    // ── n_ctx gate (merge-gate MUST-FIX 1) ─────────────────────────────
-    // Every real dispatch path (resourcing.rs::resolve_task_role,
-    // dispatch_internal.rs, darkmux-lab's review.rs) refuses a local model
-    // with no declared n_ctx before staffing it. `show` must refuse the
-    // same way, not render it as a healthy `not loaded`.
+    // The n_ctx gate: `show` refuses as every dispatch path does. Why: #1860.
 
     #[test]
     fn local_model_without_n_ctx_is_refused_like_launch_would_refuse_it() {
@@ -1335,9 +1127,6 @@ mod tests {
         );
         assert!(role.error.as_ref().unwrap().contains("n_ctx"), "{:?}", role.error);
         assert!(role.model.is_none(), "no usable model was ever confirmed staffable");
-        // Provenance/profile were still resolved (the failure is at the
-        // n_ctx gate, not at role→profile resolution) — the operator sees
-        // WHICH profile/binding was in play when it failed.
         assert_eq!(role.profile.as_deref(), Some("fast"));
     }
 
@@ -1357,8 +1146,6 @@ mod tests {
 
     #[test]
     fn resolved_model_reports_unmanaged_only_for_an_unmanaged_model() {
-        // (#2902 step 3) `unmanaged` is derived from `is_managed()`; a managed
-        // (local) model must read `unmanaged: false`, an endpoint one `true`.
         let registry = StepKindRegistry::new();
         for (model, want_unmanaged) in [
             (local_model("m-local", 8000), false),
@@ -1375,7 +1162,6 @@ mod tests {
         }
     }
 
-    // ── residency ─────────────────────────────────────────────────────
 
     #[test]
     fn residency_loaded_darkmux_owned() {
@@ -1407,8 +1193,6 @@ mod tests {
     #[test]
     fn residency_unmanaged_never_consults_lms() {
         let m = unmanaged_model("gpt-4-remote");
-        // `Err` loaded_models — an unmanaged model's residency must not depend
-        // on `lms` being reachable at all.
         let (residency, detail) = model_residency(&m, Err("lms not found"));
         assert_eq!(residency, Residency::Unmanaged);
         assert!(detail.is_none());
@@ -1416,28 +1200,17 @@ mod tests {
 
     #[test]
     fn residency_unavailable_when_lms_fails() {
-        // (merge-gate CONSIDER 6) The cause is printed ONCE, in the show-level
-        // header (`residency: unavailable (<err>)`) — repeating the whole
-        // message on every role line was noise. Per-role detail is bare
-        // `None` here; the text renderer falls back to the residency word
-        // itself ("unavailable").
         let m = local_model("m-a", 8000);
         let (residency, detail) = model_residency(&m, Err("lms: command not found"));
         assert_eq!(residency, Residency::Unavailable);
         assert!(detail.is_none(), "per-role detail must not repeat the error: {detail:?}");
     }
 
-    // ── residency: canonical arbiter arms (merge-gate MUST-FIX 2) ──────
-    // These two arms are exactly where a hand-rolled comparison diverged
-    // from `darkmux_gestalt::decide_residency` — proven here against the
-    // gestalt fixtures' own shape (`ownership.rs` explicit-alias arm,
-    // `residency.rs` Reconcile arm).
+    // Arms where a hand-rolled comparison diverged from `decide_residency`. Why: #1274.
 
     #[test]
     fn residency_reconcile_when_loaded_ctx_is_insufficient() {
-        // A darkmux-owned resident shares the model but is loaded BELOW the
-        // profile's declared n_ctx — `mission launch` would unload + reload
-        // it (the #1135 shape), not silently reuse it as "loaded".
+        // The #1135 shape: launch would unload and reload it.
         let m = local_model("m-a", 262144);
         let loaded = vec![loaded_model("m-a", true, 4096)];
         let (residency, detail) = model_residency(&m, Ok(&loaded));
@@ -1449,9 +1222,6 @@ mod tests {
 
     #[test]
     fn residency_other_owned_copy_with_ample_ctx_never_reads_below_the_profile_3076() {
-        // darkmux:other holds the model at 100k, the profile wants 8k under
-        // its own identifier: the copy's ctx is fine, so the line must not
-        // say "below the profile's".
         let m = local_model("m-a", 8000);
         let mut other = loaded_model("m-a", true, 100_000);
         other.identifier = "darkmux:other".to_string();
@@ -1464,11 +1234,6 @@ mod tests {
 
     #[test]
     fn residency_explicit_alias_counts_as_owned_not_loaded_by_user() {
-        // The documented namespace opt-out (`ownership.rs`'s
-        // `identifier == p.identifier` arm): a profile model with an
-        // explicit `identifier` override, loaded under that EXACT bare
-        // identifier, is darkmux's own — never "loaded by user", and never
-        // told "darkmux will not dispatch to it" when it plainly will.
         let mut m = local_model("m-a", 8000);
         m.identifier = Some("my-custom-alias".to_string());
         let loaded = vec![LoadedModel {
@@ -1514,10 +1279,7 @@ mod tests {
         }
     }
 
-    /// (#3450) A Tensorfold model's residency is darkmux's server on its
-    /// endpoint, read from the server record, never from LM Studio: loaded
-    /// at its context, loaded at another (a launch restarts it), or not
-    /// loaded; and known when LM Studio cannot be asked.
+    /// Why: #3450.
     #[test]
     fn a_tensorfold_models_residency_is_its_server_not_lm_studio() {
         let m = tensorfold_model("tf", "TensorFold/q38", 262_144);
@@ -1529,27 +1291,18 @@ mod tests {
         let (r, detail) = residency_of(&m, ResidencyFacts { lms: Ok(&[]), servers: &other_ctx });
         assert_eq!(r, Residency::LoadedStaleCtx);
         assert!(detail.unwrap().contains("ctx 8192"));
-        // An LM Studio load of the same name is not this model's residency.
         let lms = [loaded_model("TensorFold/q38", true, 262_144)];
         let (r, detail) = residency_of(&m, ResidencyFacts { lms: Ok(&lms), servers: &[] });
         assert_eq!((r, detail), (Residency::NotLoaded, None));
-        // An LM Studio model still reads LM Studio.
         let (r, _) = residency_of(&local_model("m-a", 8000), ResidencyFacts { lms: Ok(&[loaded_model("m-a", true, 32000)]), servers: &up });
         assert_eq!(r, Residency::Loaded);
     }
 
-    // (`residency_loaded_by_user_when_not_namespaced`, above, already covers
-    // the plain `ForeignDuplicate` arm — a bare non-namespaced, non-alias
-    // resident.)
 
-    // ── list: load failure surfaces as a row, never hides ─────────────
 
     #[test]
     #[serial_test::serial]
     fn list_row_for_a_load_failure_names_the_error_and_keeps_the_id() {
-        // A user-tier override that fails to PARSE — `mission_config::load`
-        // returns Err for this id, and `build_list` must still emit a row
-        // for it (never silently drop it from the list).
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("mission-configs");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1569,15 +1322,11 @@ mod tests {
         let row = rows.iter().find(|r| r.id == "broken-config").expect("broken-config must still be listed");
         assert!(row.error.is_some(), "a parse failure must be captured as an error, not hidden");
         assert!(row.name.is_none());
-        // The graph-bearing embedded built-ins, plus crawl's
-        // documentation-only zero-graph one, must still be present
-        // alongside it.
         assert!(rows.iter().any(|r| r.id == "review" && r.error.is_none()));
         assert!(rows.iter().any(|r| r.id == "coder-phase" && r.error.is_none()));
         assert!(rows.iter().any(|r| r.id == "crawl" && r.error.is_none()));
     }
 
-    // ── JSON shape ────────────────────────────────────────────────────
 
     #[test]
     fn list_row_json_has_stable_null_keys_on_failure() {
@@ -1616,7 +1365,6 @@ mod tests {
         assert!(v["residency"].get("available").is_some());
     }
 
-    // ── text rendering ────────────────────────────────────────────────
 
     #[test]
     fn text_render_contains_the_role_resolution_line() {
@@ -1646,8 +1394,6 @@ mod tests {
 
     #[test]
     fn text_render_puts_the_role_line_under_its_task_before_the_steps() {
-        // Who does it, then what it does — the operator reads the staffing
-        // decision first, then the mechanics it staffs.
         let registry = StepKindRegistry::new();
         let profiles = reg(vec![("fast", vec![local_model("m-fast", 8000)])], Some("fast"));
         let cfg = doc(vec![phase("p1", vec![task("t1", Some("role-a"), vec![step("s1", "k")])])]);
@@ -1710,13 +1456,7 @@ mod tests {
         assert!(text.contains("\"Bundle the diff\""), "task display_name missing:\n{text}");
     }
 
-    /// (#2310 P4e review, item 3) `MissionInput::default`'s own doc says
-    /// the operator can read the value off `mission config show`. Both
-    /// surfaces must actually carry it, or a defaulted input reads
-    /// identically to an unset optional one — and those behave
-    /// differently at launch. Red-proved by dropping `default: i.default
-    /// .clone()` from the mapping (the JSON assertion fails) and by
-    /// restoring the bare `req` string (the text assertion fails).
+    /// Why: #2310.
     #[test]
     fn show_renders_an_inputs_document_default_in_text_and_json() {
         let registry = StepKindRegistry::new();
@@ -1808,28 +1548,22 @@ mod tests {
 
     #[test]
     fn description_text_view_is_first_sentence_capped_and_marked() {
-        // Short: verbatim, no marker.
         assert_eq!(first_sentence("Runs a thing."), "Runs a thing.");
         assert_eq!(first_sentence("no period at all"), "no period at all");
-        // Two sentences: the first, marked.
         assert_eq!(
             first_sentence("Runs a thing. Then explains its whole history."),
             "Runs a thing. … (--json for the full text)"
         );
-        // A `.` inside a path/version is not a sentence end.
         assert_eq!(first_sentence("Reads config.json v2.3 first. Then more."), "Reads config.json v2.3 first. … (--json for the full text)");
-        // One 500-char sentence: capped on a word boundary, marked.
         let long = format!("{} end.", "word ".repeat(120).trim_end());
         let cut = first_sentence(&long);
         assert!(cut.ends_with("… (--json for the full text)"), "{cut}");
         assert!(cut.chars().count() <= DESCRIPTION_TEXT_CAP + 32, "{}", cut.chars().count());
         assert!(!cut.contains("wor …"), "cut on a word boundary: {cut}");
-        // Char-safe on multibyte text.
         let uni = "é".repeat(400);
         assert!(first_sentence(&uni).ends_with("… (--json for the full text)"));
     }
 
-    // ── --param parsing ───────────────────────────────────────────────
 
     #[test]
     fn param_parsing_rejects_missing_equals() {
@@ -1843,10 +1577,6 @@ mod tests {
         assert_eq!(map.get("example-judge"), Some(&"review-mid".to_string()));
     }
 
-    // ── binding precedence (merge-gate CONSIDER 4) ─────────────────────
-    // Extracted so swapping the override/map/unmapped arms — which every
-    // test above this point would have passed unnoticed while it lived as
-    // an inline closure — now fails here, directly.
 
     #[test]
     fn binding_for_precedence_is_override_then_map_then_unmapped() {
@@ -1869,12 +1599,6 @@ mod tests {
         );
     }
 
-    // ── launch-route parity for --param (merge-gate MUST-FIX 3) ────────
-    // (#2310 P4d) `mission launch` no longer converts `--param
-    // <role>=<profile>` into a launch binding on ANY route — the review
-    // route was the only launcher that did, and it retired with the funnel.
-    // `show` must mirror that, reporting every override as ignored rather
-    // than claiming a parity no launcher delivers.
 
     fn non_review_route_config() -> MissionConfig {
         doc(vec![phase(
@@ -1907,7 +1631,6 @@ mod tests {
         assert!(warnings.is_empty(), "an empty --param set is never itself a warning: {warnings:?}");
     }
 
-    // ── document id vs requested id (merge-gate CONSIDER 11) ───────────
 
     #[test]
     fn header_names_both_ids_when_a_user_tier_alias_shadows_the_document_id() {
@@ -1930,7 +1653,6 @@ mod tests {
         assert!(!text.contains("document id"), "got:\n{text}");
     }
 
-    // ── the graph-bearing embedded configs resolve cleanly end to end ──
 
     #[test]
     fn review_and_coder_phase_load_and_build_without_panicking() {
@@ -1943,12 +1665,7 @@ mod tests {
         }
     }
 
-    // (#2301) `crawl` is an ordinary graph-bearing config now — plan,
-    // crawl, summarize, and (#2302) a create-mods phase that ships OFF — so
-    // this asserts its whole shape rather than the "no graph by design"
-    // inversion #1959 needed. Kept separate from the pair above because it
-    // checks the per-rule track structure, not just that the document
-    // builds.
+    // Why: #2301, #2302.
     #[test]
     fn crawl_shows_four_phases_every_step_constructible_and_the_create_mod_task_disabled() {
         let registry = crate::mission_launch::all_step_kinds().unwrap();
@@ -1963,14 +1680,7 @@ mod tests {
             &[],
         );
         assert_eq!(show.id, "crawl");
-        // (#2298 + #2301 + #2302) Four phases: one `crawl.plan` task per
-        // built-in rule, one `dispatch.unit` GROW template per rule, one
-        // `dispatch.summary`, and one `dispatch.internal` create-mod template.
-        // Every step constructible by the launcher's own registry — a crawl
-        // kind that failed to register would leave a config that cannot
-        // execute, and that holds for create-mods too even though it
-        // ships off: `enabled` gates the MINT, never whether the kind is
-        // registered.
+        // `enabled` gates the mint, never whether the kind is registered. Why: #2302.
         let ids: Vec<&str> = show.phases.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["plan", "crawl", "summarize", "create-mods"], "{ids:?}");
         let kinds_of = |i: usize| -> Vec<&str> {
@@ -1986,9 +1696,7 @@ mod tests {
             }
         }
 
-        // (#2302) `show` REPORTS the gate. The create-mod task ships off, so it is
-        // pruned at mint and must not read as live work here; every other
-        // task in the document declares no gate at all and runs.
+        // Why: #2302.
         assert_eq!(
             show.phases[3].tasks[0].enabled,
             Some(false),
@@ -2000,7 +1708,6 @@ mod tests {
             }
         }
 
-        // The same fact in the TEXT view, which is what an operator reads.
         let text = render_show_text(&show);
         assert!(
             text.contains("task create-mod") && text.contains("[disabled]"),
