@@ -6725,23 +6725,38 @@ S(("127.0.0.1", port), H).serve_forever()
     /// default when none is passed), a brain's `--chat-url` and an unmanaged
     /// compactor's, each at the port it names or its scheme's. An endpoint
     /// on another host opens no port of this one (an `https` brain is not
-    /// this machine's :443).
+    /// this machine's :443). (#3855) The model server is dialed only by a
+    /// brain with no `--chat-url` and by a compactor with a model and no
+    /// `--compactor-chat-url`, so a hosted, Flint or Tensorfold brain with
+    /// no LM Studio compactor opens no LM Studio port.
     #[test]
     fn a_dispatch_is_given_the_ports_of_the_endpoints_its_runtime_dials_here() {
         use darkmux_sandbox::SeatbeltBackend;
+        let ports = |cfg: &DockerRunConfig| dispatch_policy_for(cfg, &SeatbeltBackend).host_services;
         let mut cfg = argv_config_with_base_url(Some("http://localhost:1234/v1".to_string()));
-        assert_eq!(dispatch_policy_for(&cfg, &SeatbeltBackend).host_services, [1234]);
+        assert_eq!(ports(&cfg), [1234], "a local brain dials LM Studio");
         cfg.base_url_override = Some("http://127.0.0.1:41999/v1".to_string());
         cfg.remote_chat_url = Some("https://api.example.com/v1/chat/completions".to_string());
+        assert_eq!(ports(&cfg), [] as [u16; 0], "a hosted brain with no compactor opens no port here");
+        cfg.compaction.compactor_model = Some("utility".to_string());
+        assert_eq!(ports(&cfg), [41999], "its LM Studio compactor dials the model server");
         cfg.compaction.compactor_chat_url = Some("http://[::1]:8088/v1/chat/completions".to_string());
-        assert_eq!(dispatch_policy_for(&cfg, &SeatbeltBackend).host_services, [8088, 41999], "a hosted brain opens no port here");
-        cfg.remote_chat_url = Some("http://192.0.2.7/v1/chat/completions".to_string());
-        cfg.compaction.compactor_chat_url = Some("http://[::ffff:127.0.0.1]:8090/v1".to_string());
-        assert_eq!(dispatch_policy_for(&cfg, &SeatbeltBackend).host_services, [8090, 41999], "another host's address opens no :80");
-        cfg.base_url_override = None;
-        cfg.remote_chat_url = None;
+        assert_eq!(ports(&cfg), [8088], "an unmanaged compactor dials its own endpoint, not LM Studio");
+        cfg.compaction.compactor_model = None;
+        assert_eq!(ports(&cfg), [] as [u16; 0], "a compactor with no model never runs");
         cfg.compaction.compactor_chat_url = None;
-        assert_eq!(dispatch_policy_for(&cfg, &SeatbeltBackend).host_services, [1234], "the runtime's own default");
+        cfg.remote_chat_url = Some("http://127.0.0.1:8090/v1/chat/completions".to_string());
+        assert_eq!(ports(&cfg), [8090], "a Flint or Tensorfold brain here opens its own port, never LM Studio's");
+        cfg.remote_chat_url = Some("http://192.0.2.7/v1/chat/completions".to_string());
+        cfg.compaction.compactor_model = Some("utility".to_string());
+        cfg.compaction.compactor_chat_url = Some("http://[::ffff:127.0.0.1]:8090/v1".to_string());
+        assert_eq!(ports(&cfg), [8090], "another host's address opens no :80");
+        cfg.base_url_override = None;
+        cfg.compaction.compactor_model = None;
+        cfg.compaction.compactor_chat_url = None;
+        assert_eq!(ports(&cfg), [] as [u16; 0], "the runtime's default is not opened for a brain that never dials it");
+        cfg.remote_chat_url = None;
+        assert_eq!(ports(&cfg), [1234], "the runtime's own default");
         assert!(dispatch_policy_for(&cfg, &SeatbeltBackend).ports.is_empty(), "a dispatch binds any port");
         let refused = dispatch_policy_for(&cfg, &SeatbeltBackend).refused_ports;
         assert_eq!(refused, darkmux_types::config_enum::darkmux_service_ports(), "darkmux's own services, refused before they listen");

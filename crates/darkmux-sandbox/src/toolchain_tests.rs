@@ -383,3 +383,111 @@ fn a_relative_recipe_word_with_no_file_behind_it_grants_nothing() {
         assert!(got.identity.is_empty(), "{}", got.identity);
     }
 }
+
+/// A home with a user tool linked into the system:
+/// `<home>/.local/bin/mytool -> /bin/echo`, and the PATH it is found on.
+fn a_user_link_into_the_system() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let bin = home.join(".local/bin");
+    link(Path::new("/bin/echo"), &bin.join("mytool"));
+    let path = format!("{}:/bin:/usr/bin", bin.display());
+    (dir, home, bin, path)
+}
+
+/// (#3847) Under Seatbelt, a user's tool linked into the system keeps its
+/// own folder: a sandbox reads a link only where the link itself is, so
+/// the folder is granted read-only and stays on PATH, in its place.
+#[test]
+fn a_user_link_into_the_system_keeps_its_own_folder_under_seatbelt() {
+    let (_dir, home, bin, path) = a_user_link_into_the_system();
+    use crate::SandboxBackend;
+    let reads = |p: &Path| crate::SeatbeltBackend.host_reads(p);
+    let ask = Ask { commands: vec!["mytool hi"], workdir: None, path_var: &path, home: Some(&home), reads: &reads, managed: Vec::new(), placed: "the `seatbelt` sandbox".into(), runs_with: "`darkmux client serve`" };
+    let got = resolve(&ask).unwrap();
+    assert_eq!(got.read_only, vec![bin.clone()], "the link's own folder, granted");
+    assert_eq!(got.path.as_deref(), Some(path.as_str()), "and on PATH, in its place");
+}
+
+/// (#3847) The same toolchain, live: the linked tool runs in a Seatbelt
+/// sandbox given that toolchain's grants and PATH.
+#[test]
+#[serial_test::serial]
+fn a_user_link_into_the_system_runs_in_a_seatbelt_sandbox() {
+    use crate::{Access, Mount, Network, SandboxBackend, SandboxPolicy, SeatbeltBackend};
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let (_dir, home, _bin, path) = a_user_link_into_the_system();
+    let reads = |p: &Path| SeatbeltBackend.host_reads(p);
+    let ask = Ask { commands: vec!["mytool hi"], workdir: None, path_var: &path, home: Some(&home), reads: &reads, managed: Vec::new(), placed: "the `seatbelt` sandbox".into(), runs_with: "`darkmux client serve`" };
+    let got = resolve(&ask).unwrap();
+    let state = tempfile::TempDir::new().unwrap();
+    let prev = std::env::var_os(crate::seatbelt::STATE_DIR_ENV);
+    unsafe { std::env::set_var(crate::seatbelt::STATE_DIR_ENV, state.path()) };
+    let policy = SandboxPolicy {
+        name: "darkmux-toolchain-link".into(),
+        image: "unused".into(),
+        network: Network::None,
+        limits: Default::default(),
+        labels: Vec::new(),
+        mounts: got.read_only.iter().map(|p| Mount { host: p.clone(), at: p.display().to_string(), access: Access::ReadOnly }).collect(),
+        ports: Vec::new(),
+        stdin: false,
+        host_services: Vec::new(),
+        refused_ports: Vec::new(),
+        host_alias: None,
+        user: None,
+        env: vec![("PATH".into(), got.path.clone().unwrap())],
+        workdir: None,
+        entrypoint: Some("/bin/sh".into()),
+        command: vec!["-c".into(), "mytool hi".into()],
+    };
+    let out = SeatbeltBackend.run(&policy).0.output().unwrap();
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var(crate::seatbelt::STATE_DIR_ENV, v),
+            None => std::env::remove_var(crate::seatbelt::STATE_DIR_ENV),
+        }
+    }
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n", "{out:?}");
+}
+
+/// (#3847) What a Landlock sandbox reads with no mount is its read-only
+/// system trees, judged where a path is and where its links lead: never a
+/// home, `/tmp`, `/etc`'s secrets or the root itself, nor a home's link
+/// into the system (the sandbox has no home to find it in).
+#[test]
+fn landlock_reads_its_system_trees_and_never_a_home() {
+    use crate::SandboxBackend;
+    let landlock = crate::LandlockBackend;
+    for yes in ["/usr/bin/env", "/usr/bin", "/bin/sh", "/opt/homebrew/bin"] {
+        assert!(landlock.host_reads(Path::new(yes)), "{yes}");
+    }
+    for no in ["/", "/home/someone/.local/bin", "/tmp", "/etc/shadow", "/var/lib", "/run"] {
+        assert!(!landlock.host_reads(Path::new(no)), "{no}");
+    }
+    let (_dir, _home, bin, _path) = a_user_link_into_the_system();
+    assert!(!landlock.host_reads(&bin.join("mytool")), "a home's link into the system");
+}
+
+/// (#3847) A path is read as given only when both where it is and where
+/// its links lead are readable: a readable folder's link out of it is not,
+/// nor an unreadable folder's link into it, but a readable folder's own
+/// link within it is.
+#[test]
+fn a_path_is_read_where_it_is_and_where_its_links_lead() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (system, home) = (root.join("system"), root.join("home"));
+    program(&system.join("tool"), "\x7fELF");
+    program(&home.join("own"), "\x7fELF");
+    link(&home.join("own"), &system.join("out"));
+    link(&system.join("tool"), &home.join("in"));
+    link(Path::new("tool"), &system.join("within"));
+    let readable = |p: &Path| p.starts_with(&system);
+    let reads = |p: &Path| crate::seatbelt::reads_as_given(p, readable);
+    assert!(reads(&system.join("tool")) && reads(&system.join("within")));
+    assert!(!reads(&system.join("out")), "a readable folder's link out of it");
+    assert!(!reads(&home.join("in")), "an unreadable folder's link into it");
+}

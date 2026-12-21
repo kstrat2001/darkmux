@@ -86,7 +86,9 @@
 //! Each sandbox has a directory under [`state_root`] while it exists: its
 //! profile, its labels, its launcher's pid once started, its own `tmp`
 //! (the only host path it may write outside its mounts, and its `HOME` and
-//! `TMPDIR`), and, for one created but not started, its start script. The
+//! `TMPDIR`), and, for one created but not started, its start script and
+//! its environment file (#3848: only its owner reads it, and the start
+//! script removes it as it loads it, so no value is on an argv). The
 //! launcher removes the directory when the sandbox exits.
 
 use crate::{Access, BackendKind, Having, Limits, Listed, Mount, Network, Query, SandboxBackend, SandboxHandle, SandboxPolicy};
@@ -802,6 +804,23 @@ pub(crate) fn canonical(path: &Path) -> PathBuf {
     }
 }
 
+/// (#3847) Whether a sandbox that reads what `readable` says reads `path`
+/// as given: where it is ([`located`]: Seatbelt reads a link only where the
+/// link itself is, so `~/.local/bin/tool -> /usr/bin/env` is not read
+/// though its target is) and where its links lead ([`canonical`]).
+pub(crate) fn reads_as_given(path: &Path, readable: impl Fn(&Path) -> bool) -> bool {
+    readable(&located(path)) && readable(&canonical(path))
+}
+
+/// `path` with its parent's links resolved and its own last part kept,
+/// a link or not.
+fn located(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => canonical(parent).join(name),
+        _ => canonical(path),
+    }
+}
+
 /// Whether `inner` is a path below `outer` (never `outer` itself; by
 /// component, so `/a/bc` is not within `/a/b`).
 fn strictly_within(inner: &Path, outer: &Path) -> bool {
@@ -821,8 +840,10 @@ pub(crate) fn join(parts: impl Iterator<Item = String>) -> String {
     parts.collect::<Vec<_>>().join(" ")
 }
 
-/// One line of the start script: each argument single-quoted for `sh`.
-pub(crate) fn sh_quote(s: &str) -> String {
+/// `s` as one POSIX `sh` word: single-quoted, each `'` written `'\''`, so
+/// nothing in it (a space, `$(...)`, a backtick) is shell syntax. Every
+/// host path put into a script a sandbox runs goes through it (#3846).
+pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -849,8 +870,10 @@ impl SeatbeltBackend {
     }
 
     /// `create`'s command, built and never run: the one that writes the
-    /// sandbox's directory and its start script, or the refusal
-    /// ([`Self::planned`]).
+    /// sandbox's directory, its environment file and its start script, or
+    /// the refusal ([`Self::planned`]). (#3848) The environment rides in the
+    /// command's own environment ([`CREATED_ENV`]), as `run`'s does, never
+    /// on its argv.
     fn create_command(policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Seatbelt, id: policy.name.clone() };
         let (dir, limits) = match Self::planned(policy) {
@@ -859,27 +882,54 @@ impl SeatbeltBackend {
         };
         let start = Self::start_script(policy, &dir, limits);
         let args = vec![dir.to_string_lossy().into_owned(), Self::profile(policy, &dir), Self::labels(policy), start];
-        let cmd = Self::script(&format!("{PREPARE}printf '%s' \"$4\" > \"$d/start.sh\" || exit 125\n"), &args, &[("PATH".into(), DEFAULT_PATH.into())]);
+        let env = [("PATH".into(), DEFAULT_PATH.into()), (CREATED_ENV.into(), Self::env_file(policy, &dir))];
+        let cmd = Self::script(&format!("{PREPARE}{WRITE_CREATED}"), &args, &env);
         (cmd, handle)
     }
 
-    /// The start script a created sandbox runs: the launcher, with nothing
-    /// of the starting process's environment but the sandbox's own, its
+    /// (#3848) The environment file a created sandbox's start script loads:
+    /// the launcher's environment ([`Self::launcher_environment`]), one
+    /// quoted `export` per variable. Every name is `PATH` or a [`CARRIED`]
+    /// one, so the shell that loads it can set each.
+    fn env_file(policy: &SandboxPolicy, dir: &Path) -> String {
+        Self::launcher_environment(policy, dir).iter().map(|(k, v)| format!("export {k}={}\n", sh_quote(v))).collect()
+    }
+
+    /// The start script a created sandbox runs: its environment file loaded
+    /// and removed, then the launcher, with nothing of the starting
+    /// process's environment but `PATH` and the sandbox's own, its
     /// directory, working directory, limits and program, each quoted.
+    /// (#3848) No variable's value is on the launcher's argv.
     fn start_script(policy: &SandboxPolicy, dir: &Path, limits: [String; 3]) -> String {
-        let env = Self::launcher_environment(policy, dir);
         let launch_args: Vec<String> = [dir.to_string_lossy().into_owned(), policy.workdir.clone().unwrap_or_default()]
             .into_iter()
             .chain(limits)
             .chain(Self::program(policy))
             .collect();
         format!(
-            "exec /usr/bin/env -i {} {SH} -c {} sh {}\n",
-            join(env.iter().map(|(k, v)| sh_quote(&format!("{k}={v}")))),
+            "{}exec {SH} -c {} sh {}\n",
+            load_created(dir),
             sh_quote(&format!("d=$1; shift\n{}", launcher())),
             join(launch_args.iter().map(|a| sh_quote(a))),
         )
     }
+}
+
+/// (#3848) The variable `create`'s command carries a created sandbox's
+/// environment file in ([`WRITE_CREATED`]), off every argv. Not a
+/// [`CARRIED`] name, so nothing but that command reads it.
+pub(crate) const CREATED_ENV: &str = "DARKMUX_SANDBOX_CREATED_ENV";
+
+/// (#3848) Writes [`CREATED_ENV`] to `$d/env`, readable by its owner only,
+/// and `$4` (the start script) to `$d/start.sh`.
+pub(crate) const WRITE_CREATED: &str = r#"( umask 077 && printf '%s' "$DARKMUX_SANDBOX_CREATED_ENV" > "$d/env" ) && printf '%s' "$4" > "$d/start.sh" || exit 125
+"#;
+
+/// (#3848) The start script's first line: `dir`'s environment file loaded
+/// into the shell, then removed, before anything runs.
+fn load_created(dir: &Path) -> String {
+    let file = sh_quote(&dir.join("env").to_string_lossy());
+    format!(". {file} && rm -f {file} || exit 125\n")
 }
 
 impl SandboxBackend for SeatbeltBackend {
@@ -896,11 +946,10 @@ impl SandboxBackend for SeatbeltBackend {
         canonical(&mount.host).to_string_lossy().into_owned()
     }
 
-    /// Under [`SYSTEM_READ`] and outside [`DENIED_READ`], where its links
-    /// lead.
+    /// Under [`SYSTEM_READ`] and outside [`DENIED_READ`], both where it is
+    /// and where its links lead ([`reads_as_given`], #3847).
     fn host_reads(&self, path: &Path) -> bool {
-        let real = canonical(path);
-        SYSTEM_READ.iter().any(|s| real.starts_with(s)) && !DENIED_READ.iter().any(|s| real.starts_with(s))
+        reads_as_given(path, |p| SYSTEM_READ.iter().any(|s| p.starts_with(s)) && !DENIED_READ.iter().any(|s| p.starts_with(s)))
     }
 
     fn run(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
@@ -1226,7 +1275,8 @@ mod tests {
 
     /// (#3112) What a sandbox reads with no mount: the OS and the system
     /// toolchain (Homebrew's programs), never a home, never Homebrew's or
-    /// `/usr/local`'s data; a path is judged where its links lead.
+    /// `/usr/local`'s data; a path is judged where it is and where its links
+    /// lead.
     #[test]
     fn it_reads_the_system_and_never_a_home() {
         for yes in ["/usr/bin/env", "/bin/sh", "/opt/homebrew/bin", "/opt/homebrew/Cellar/node", "/usr/local/bin"] {
@@ -1238,7 +1288,9 @@ mod tests {
         let home = tempfile::TempDir::new().unwrap();
         let link = home.path().join("to-usr");
         std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
-        assert!(SeatbeltBackend.host_reads(&link), "a link into the system reads where it leads");
+        // (#3847) A sandbox reads a link only where the link itself is.
+        assert!(!SeatbeltBackend.host_reads(&link), "a home's link into the system is in the home");
+        assert!(SeatbeltBackend.host_reads(&canonical(&link)), "where it leads is read");
         assert!(!crate::DockerBackend.host_reads(Path::new("/usr/bin")), "a container reads only its image and mounts");
     }
 

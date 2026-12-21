@@ -70,7 +70,9 @@
 //! rules, its labels, its launcher's pid and start time once started, its
 //! own `tmp` (its `HOME` and `TMPDIR`, the only path it may write outside
 //! its mounts), the empty `root` its view is built on, and, for one created
-//! but not started, its start script. The sandbox sees only `tmp`. The
+//! but not started, its start script and its environment file (#3848: only
+//! its owner reads it, and the helper removes it as it reads it, so no
+//! value is on an argv). The sandbox sees only `tmp`. The
 //! launcher removes the directory when the sandbox exits.
 //!
 //! The confined process is started by a helper: this same executable, run
@@ -340,7 +342,10 @@ fn add_rule(c: &mut Confinement, line: &str) -> Result<(), String> {
 /// with exit code 125. Run it before any thread starts.
 pub fn helper(args: &[OsString]) -> std::process::ExitCode {
     match helper_plan(args) {
-        Ok((c, program)) => {
+        Ok((c, program, env)) => {
+            if let Some(env) = env {
+                replace_environment(&env);
+            }
             let e = darkmux_platform::confine::enter(&c, program);
             eprintln!("landlock: could not start the sandbox: {e}");
         }
@@ -350,16 +355,67 @@ pub fn helper(args: &[OsString]) -> std::process::ExitCode {
 }
 
 /// What [`helper`] would confine and run, from its arguments: the
-/// directory's rules read into a confinement, and the program with its
-/// arguments; or why not, as the helper says it.
-fn helper_plan(args: &[OsString]) -> Result<(darkmux_platform::confine::Confinement, &[OsString]), String> {
+/// directory's rules read into a confinement, the program with its
+/// arguments, and (#3848) a created sandbox's environment, taken from its
+/// file ([`take_created_env`]); or why not, as the helper says it.
+type Plan<'a> = (Confinement, &'a [OsString], Option<Vec<(String, String)>>);
+fn helper_plan(args: &[OsString]) -> Result<Plan<'_>, String> {
     let dir = args.first().map(PathBuf::from).ok_or_else(|| format!("{HELPER_ARG} needs the sandbox's directory"))?;
     let rules = dir.join("rules");
-    std::fs::read_to_string(&rules)
+    let c = std::fs::read_to_string(&rules)
         .map_err(|e| e.to_string())
         .and_then(|r| confinement(&dir, &r))
-        .map(|c| (c, &args[1..]))
-        .map_err(|why| format!("{}: {why}", rules.display()))
+        .map_err(|why| format!("{}: {why}", rules.display()))?;
+    Ok((c, &args[1..], take_created_env(&dir)?))
+}
+
+/// (#3848) A created sandbox's environment, read from `dir`'s file and the
+/// file removed; `None` when there is none (a sandbox `run` attached gets
+/// its environment from the launcher, as it always has).
+fn take_created_env(dir: &Path) -> Result<Option<Vec<(String, String)>>, String> {
+    let file = dir.join("env");
+    match std::fs::read_to_string(&file) {
+        Ok(body) => {
+            std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            Ok(Some(parse_env_file(&body)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
+/// (#3848) This process's environment set to exactly `env`. The helper
+/// runs it before any thread starts, before it confines itself.
+fn replace_environment(env: &[(String, String)]) {
+    std::env::vars_os().for_each(|(key, _)| std::env::remove_var(key));
+    env.iter().for_each(|(key, value)| std::env::set_var(key, value));
+}
+
+/// (#3848) A created sandbox's environment file: one `key=value` per line,
+/// each `\` written `\\` and each newline `\n`, so a value is kept whole.
+/// A name that is empty or holds `=` is not one a process can be given, and
+/// is dropped.
+fn env_file(env: &[(String, String)]) -> String {
+    let valid = env.iter().filter(|(k, _)| !k.is_empty() && !k.contains('='));
+    valid.map(|(k, v)| format!("{}\n", format!("{k}={v}").replace('\\', "\\\\").replace('\n', "\\n"))).collect()
+}
+
+/// (#3848) The variables [`env_file`] wrote, in order.
+fn parse_env_file(body: &str) -> Vec<(String, String)> {
+    body.lines().filter_map(|line| unescape_line(line).split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect()
+}
+
+/// One [`env_file`] line with its escapes undone.
+fn unescape_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (c, c == '\\') {
+            (_, true) => out.push(if chars.next() == Some('n') { '\n' } else { '\\' }),
+            (c, false) => out.push(c),
+        }
+    }
+    out
 }
 
 /// [`helper`], when `args` (this process's own) ask for it; it never
@@ -432,6 +488,14 @@ impl SandboxBackend for LandlockBackend {
         canonical(&mount.host).to_string_lossy().into_owned()
     }
 
+    /// (#3847) Under [`SYSTEM_READ`], the trees its root holds read-only,
+    /// both where it is and where its links lead
+    /// ([`crate::seatbelt::reads_as_given`]): a home's link into the system
+    /// is in a home, which the sandbox does not have.
+    fn host_reads(&self, path: &Path) -> bool {
+        crate::seatbelt::reads_as_given(path, |p| SYSTEM_READ.iter().any(|s| p.starts_with(s)))
+    }
+
     fn run(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Landlock, id: policy.name.clone() };
         let Some(dir) = dir_of(&policy.name) else { return (refused(&policy.name), handle) };
@@ -451,16 +515,16 @@ impl SandboxBackend for LandlockBackend {
         let Some(dir) = dir_of(&policy.name) else { return (refused(&policy.name), handle) };
         let Some(rules) = Self::rules(policy, &dir) else { return (refused_because("a path holds a newline"), handle) };
         let _ = std::fs::create_dir_all(state_root());
-        let env = Self::environment(policy, &dir);
+        // (#3848) The environment rides in this command's own environment
+        // into the sandbox's environment file, which the helper gives the
+        // program ([`take_created_env`]): never on an argv. The launcher
+        // runs with `start`'s `PATH` alone.
+        let env = env_file(&Self::environment(policy, &dir));
         let launch_args: Vec<String> = std::iter::once(dir.to_string_lossy().into_owned()).chain(Self::program(policy)).collect();
-        let start = format!(
-            "exec /usr/bin/env -i {} {SH} -c {} sh {}\n",
-            join(env.iter().map(|(k, v)| sh_quote(&format!("{k}={v}")))),
-            sh_quote(&format!("d=$1; shift\n{LAUNCH}")),
-            join(launch_args.iter().map(|a| sh_quote(a))),
-        );
+        let start = format!("exec {SH} -c {} sh {}\n", sh_quote(&format!("d=$1; shift\n{LAUNCH}")), join(launch_args.iter().map(|a| sh_quote(a))));
         let args = vec![dir.to_string_lossy().into_owned(), rules, Self::labels(policy), start];
-        let cmd = Self::script(&format!("{PREPARE}printf '%s' \"$4\" > \"$d/start.sh\" || exit 125\n"), &args, &[("PATH".into(), DEFAULT_PATH.into())]);
+        let vars = [("PATH".into(), DEFAULT_PATH.into()), (crate::seatbelt::CREATED_ENV.into(), env)];
+        let cmd = Self::script(&format!("{PREPARE}{}", crate::seatbelt::WRITE_CREATED), &args, &vars);
         (cmd, handle)
     }
 
@@ -629,8 +693,68 @@ mod tests {
         std::fs::write(dir.path().join("rules"), "net none\n").unwrap();
         assert!(refused(&[at()]), "nothing to run");
         let args = [at(), OsString::from("sh"), OsString::from("-c")];
-        let (_, program) = helper_plan(&args).expect("a rules file it can read");
+        let (_, program, _) = helper_plan(&args).expect("a rules file it can read");
         assert_eq!(program, &args[1..]);
+    }
+
+    /// (#3848) A policy's environment is on no argv a created sandbox's
+    /// commands run with: not `create`'s (its start script, `$4`,
+    /// included), not `start`'s. `create` carries it in its own environment
+    /// into the sandbox's environment file, which keeps every value whole
+    /// (a newline, a backslash) and every name a process can be given.
+    #[test]
+    #[serial_test::serial]
+    fn a_created_sandboxs_environment_is_on_no_argv() {
+        let root = tempfile::TempDir::new().unwrap();
+        let prev = std::env::var_os(STATE_DIR_ENV);
+        unsafe { std::env::set_var(STATE_DIR_ENV, root.path()) };
+        let mut p = policy(Vec::new(), Network::None);
+        p.env = vec![("API_KEY".into(), "sk-live-s3cr3t\\n 'q'\nline two".into()), ("odd.name-1".into(), "v".into())];
+        let (create, handle) = LandlockBackend.create(&p);
+        let start = LandlockBackend.start(&handle);
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var(STATE_DIR_ENV, v),
+                None => std::env::remove_var(STATE_DIR_ENV),
+            }
+        }
+        for (name, cmd) in [("create", &create), ("start", &start)] {
+            let argv: Vec<String> = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(argv.iter().all(|a| !a.contains("sk-live-s3cr3t")), "{name} puts the value on its argv: {argv:?}");
+        }
+        let file = create.get_envs().find(|(k, _)| *k == crate::seatbelt::CREATED_ENV).and_then(|(_, v)| v).expect("create carries the file");
+        let dir = canonical(root.path()).join("darkmux-dispatch-1");
+        assert_eq!(parse_env_file(&file.to_string_lossy()), LandlockBackend::environment(&p, &dir), "every variable, whole");
+    }
+
+    /// (#3848) The helper gives the program exactly a created sandbox's
+    /// environment file, and removes the file once read; with none (a
+    /// sandbox `run` attached) the program keeps the environment it was
+    /// started with.
+    #[test]
+    fn the_helper_takes_a_created_sandboxs_environment_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("rules"), "net none\n").unwrap();
+        let args = [dir.path().as_os_str().to_owned(), OsString::from("env")];
+        assert_eq!(helper_plan(&args).expect("rules").2, None, "no file: the environment it was started with");
+        let env = vec![("K".to_string(), "a\\nb\nc".to_string()), ("PATH".to_string(), "/x".to_string())];
+        std::fs::write(dir.path().join("env"), env_file(&env)).unwrap();
+        assert_eq!(helper_plan(&args).expect("rules").2, Some(env));
+        assert!(!dir.path().join("env").exists(), "the file outlived its reading");
+    }
+
+    /// (#3848) The helper's environment becomes exactly a created
+    /// sandbox's: nothing it started with is left. (nextest runs each test
+    /// in a process of its own; the environment is put back regardless.)
+    #[test]
+    #[serial_test::serial]
+    fn the_helpers_environment_becomes_exactly_the_sandboxs() {
+        let before: Vec<(String, String)> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
+        assert!(before.iter().any(|(k, _)| k == "PATH"), "the probe needs a variable the process has");
+        replace_environment(&[("K".to_string(), "a\nb".to_string())]);
+        let after: Vec<(String, String)> = std::env::vars().collect();
+        replace_environment(&before);
+        assert_eq!(after, [("K".to_string(), "a\nb".to_string())]);
     }
 
     /// Arguments that do not ask for the helper return at once.

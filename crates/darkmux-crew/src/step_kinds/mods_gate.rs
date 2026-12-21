@@ -1263,18 +1263,19 @@ mod tests {
         // The script refuses to run the command unless the patched copy is
         // actually mounted (a remote daemon mounts an empty directory).
         let script = args.last().unwrap();
-        assert!(script.starts_with(&format!("test -f /darkmux-gate/{GATE_SENTINEL} || {{")), "{script}");
+        assert!(script.starts_with(&format!("test -f '/darkmux-gate/{GATE_SENTINEL}' || {{")), "{script}");
         assert!(script.ends_with("\ncargo test"), "{script}");
     }
 
     /// (#3112) The gate's whole `docker run` argv, pinned before isolation
     /// became a seam: moving it behind the sandbox backend must not change
-    /// one byte.
+    /// one byte. One deliberate change since: the mount check's path is one
+    /// quoted word (#3846).
     #[test]
     fn the_gate_container_argv_is_byte_for_byte_pinned() {
         let args = gate_container_args("rust:1-slim", "darkmux-gate-1", Path::new("/tmp/s/checkout"), "cargo test");
         let label = format!("darkmux.gate.pid={}", std::process::id());
-        let script = "test -f /darkmux-gate/.darkmux-gate || { echo 'the tree was not mounted: the Docker daemon cannot see the \
+        let script = "test -f '/darkmux-gate/.darkmux-gate' || { echo 'the tree was not mounted: the Docker daemon cannot see the \
                       host path' >&2; exit 125; }\necho 'darkmux-contained: started'\ncargo test";
         let want = ["run", "--rm", "--init", "--name", "darkmux-gate-1", "--network", "none", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--pids-limit=512", "--memory=4g", "--label", &label,

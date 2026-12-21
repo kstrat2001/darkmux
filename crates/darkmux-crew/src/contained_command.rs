@@ -153,8 +153,10 @@ pub fn policy_with(
         command: vec![
             "-c".to_string(),
             format!(
-                "test -f {sentinel_at}/{SENTINEL} || {{ echo '{}' >&2; exit {DOCKER_RUN_FAILED}; }}\n\
+                "test -f {} || {{ echo '{}' >&2; exit {DOCKER_RUN_FAILED}; }}\n\
                  echo '{STARTED_LINE}'\n{}",
+                // (#3846) A host backend's path is the host's: one word.
+                darkmux_sandbox::sh_quote(&format!("{sentinel_at}/{SENTINEL}")),
                 mount_check_failure(backend.kind()),
                 run.command
             ),
@@ -437,7 +439,7 @@ mod tests {
         assert!(joined.contains(&format!("-v /tmp/s/{SENTINEL}-darkmux-test-1:{SENTINEL_AT}:ro")), "{joined}");
         assert_eq!(args.iter().filter(|a| *a == "-v").count(), 3, "{joined}");
         let script = args.last().unwrap();
-        assert!(script.starts_with(&format!("test -f {SENTINEL_AT}/{SENTINEL} || {{")), "{script}");
+        assert!(script.starts_with(&format!("test -f '{SENTINEL_AT}/{SENTINEL}' || {{")), "{script}");
         assert!(script.ends_with(&format!("\necho '{STARTED_LINE}'\nnpm test")), "{script}");
         assert!(!container_args("node:22", "n", &a_run(&[], None)).join(" ").contains("--user"));
     }
@@ -455,7 +457,7 @@ mod tests {
         let p = policy_for("unused", "darkmux-test-1", &run, &darkmux_sandbox::SeatbeltBackend);
         assert_eq!(p.workdir, Some(real.join("tree/pkg").display().to_string()));
         let check = real.join(format!("{SENTINEL}-darkmux-test-1")).display().to_string();
-        assert!(p.command[1].starts_with(&format!("test -f {check}/{SENTINEL} ||")), "{}", p.command[1]);
+        assert!(p.command[1].starts_with(&format!("test -f '{check}/{SENTINEL}' ||")), "{}", p.command[1]);
         // (#3112) A Seatbelt sandbox's failed mount check names no Docker.
         assert!(!p.command[1].contains("Docker") && p.command[1].contains("the tree is not readable in the sandbox"), "{}", p.command[1]);
         let at_root = Run { workdir: "", ..run.clone() };
@@ -463,7 +465,7 @@ mod tests {
         assert_eq!(p.workdir, Some(real.join("tree").display().to_string()), "an empty workdir is the tree itself");
         let docker = policy_for("node:22", "darkmux-test-1", &run, &DockerBackend);
         assert_eq!(docker.workdir.as_deref(), Some("/workspace/pkg"));
-        assert!(docker.command[1].starts_with(&format!("test -f {SENTINEL_AT}/{SENTINEL} ||")));
+        assert!(docker.command[1].starts_with(&format!("test -f '{SENTINEL_AT}/{SENTINEL}' ||")));
     }
 
     /// (#3112) A contained command is held to `sandbox.memory`, the
@@ -497,12 +499,13 @@ mod tests {
 
     /// (#3112) The whole `docker run` argv, pinned before isolation became a
     /// seam: moving it behind the sandbox backend must not change one byte.
-    /// One deliberate change since: `--` fences the image from the options,
-    /// as dispatch's line always has (#907).
+    /// Two deliberate changes since: `--` fences the image from the options,
+    /// as dispatch's line always has (#907), and the mount check's path is
+    /// one quoted word (#3846).
     #[test]
     fn the_container_argv_is_byte_for_byte_pinned() {
         let label = format!("darkmux.gate.pid={}", std::process::id());
-        let script = "test -f /darkmux-gate/.darkmux-gate || { echo 'the tree was not mounted: the Docker daemon cannot see the \
+        let script = "test -f '/darkmux-gate/.darkmux-gate' || { echo 'the tree was not mounted: the Docker daemon cannot see the \
                       host path' >&2; exit 125; }\necho 'darkmux-contained: started'\nnpm test";
         let mounts = [(PathBuf::from("/tmp/s/report"), "/report".to_string())];
         assert_eq!(
@@ -1006,6 +1009,33 @@ mod tests {
                 "{sandbox}: {why}"
             );
             assert!(why.ends_with("; to run them on this machine as your user instead, `darkmux config set runtime.tests_on_host true`"), "{sandbox}: {why}");
+        }
+    }
+
+    /// (#3846) Under a backend that sees the tree at its host path, a
+    /// space, an apostrophe and `$(...)` in that path are a path to the
+    /// mount check, never shell syntax: the check passes where the sentinel
+    /// is, fails where it is not, and nothing in the path runs.
+    #[test]
+    fn a_host_path_with_shell_syntax_is_one_path_to_the_mount_check() {
+        let root = tempfile::TempDir::new().unwrap();
+        let evil = root.path().join("My Project's $(touch pwned) `touch pwned2`");
+        let tree = evil.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let cwd = tempfile::TempDir::new().unwrap();
+        let run = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "echo ran", tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test" };
+        let script = |p: &SandboxPolicy| p.command[1].clone();
+        let shell = |s: &str| std::process::Command::new("/bin/sh").arg("-c").arg(s).current_dir(cwd.path()).output().unwrap();
+        let p = policy_for("unused", "darkmux-test-1", &run, &darkmux_sandbox::SeatbeltBackend);
+        let missing = shell(&script(&p));
+        assert_eq!(missing.status.code(), Some(DOCKER_RUN_FAILED), "no sentinel yet: {missing:?}");
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("the tree is not readable in the sandbox"), "{missing:?}");
+        write_sentinel(&sentinel_dir_for("darkmux-test-1", &tree).unwrap()).unwrap();
+        let present = shell(&script(&p));
+        assert!(present.status.success(), "{present:?}");
+        assert!(String::from_utf8_lossy(&present.stdout).ends_with(&format!("{STARTED_LINE}\nran\n")), "{present:?}");
+        for planted in ["pwned", "pwned2"] {
+            assert!(!cwd.path().join(planted).exists() && !evil.join(planted).exists(), "the path ran `touch {planted}`");
         }
     }
 }

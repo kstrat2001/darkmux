@@ -2780,19 +2780,33 @@ const RUNTIME_DEFAULT_MODEL_PORT: u16 = 1234;
 
 /// The ports of the endpoints a dispatch's runtime dials on this machine,
 /// sorted: its model server (`--base-url`, else the runtime's default, which
-/// names this host), a brain's `--chat-url` and an unmanaged compactor's,
+/// names this host) when it dials one ([`dials_model_server`]), a brain's
+/// `--chat-url` and an unmanaged compactor's (a compactor with a model),
 /// each at the port its URL names or its scheme's, when its host is this
 /// machine ([`host_is_this_machine`]). A sandbox on the host is given these
 /// of this host's services and no other.
 fn endpoint_ports(config: &DockerRunConfig) -> Vec<u16> {
     let here = |url: &&str| host_is_this_machine(url, this_hosts_name().as_deref(), is_own_address);
-    let urls = [&config.base_url_override, &config.remote_chat_url, &config.compaction.compactor_chat_url];
-    let named = urls.into_iter().filter_map(|u| u.as_deref()).filter(here).filter_map(darkmux_types::endpoint::url_port);
-    let default = config.base_url_override.is_none().then_some(RUNTIME_DEFAULT_MODEL_PORT);
+    let model_server = dials_model_server(config);
+    let compactor = config.compaction.compactor_chat_url.as_deref().filter(|_| config.compaction.compactor_model.is_some());
+    let base = config.base_url_override.as_deref().filter(|_| model_server);
+    let urls = [base, config.remote_chat_url.as_deref(), compactor];
+    let named = urls.into_iter().flatten().filter(here).filter_map(darkmux_types::endpoint::url_port);
+    let default = (model_server && config.base_url_override.is_none()).then_some(RUNTIME_DEFAULT_MODEL_PORT);
     let mut ports: Vec<u16> = named.chain(default).collect();
     ports.sort_unstable();
     ports.dedup();
     ports
+}
+
+/// (#3855) Whether the runtime dials its model server (`--base-url`, or
+/// its default): the brain does when it has no `--chat-url`, the compactor
+/// when it has a model and no `--compactor-chat-url` (the runtime's
+/// `build_clients`; a compactor with no model never compacts). A hosted,
+/// Flint or Tensorfold brain with no LM Studio compactor never does.
+fn dials_model_server(config: &DockerRunConfig) -> bool {
+    let compaction = &config.compaction;
+    config.remote_chat_url.is_none() || (compaction.compactor_model.is_some() && compaction.compactor_chat_url.is_none())
 }
 
 /// Whether `url`'s host is this machine, read as the runtime's WHATWG URL
