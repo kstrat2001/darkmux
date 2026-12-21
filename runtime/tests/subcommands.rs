@@ -1,9 +1,5 @@
-//! The runtime's subcommands other than `run`, as the process shows them:
-//! what each prints, on which stream, and its exit code. `main_with` is the
-//! one entry both builds run (the standalone binary and darkmux's hidden
-//! `runtime` subcommand), so these spawn the real `darkmux-runtime` binary.
-//! `--check` reads its workspace from `DARKMUX_RUNTIME_WORKSPACE`, pointed
-//! here at a temporary folder.
+//! Subcommands other than `run`, through the real binary, which both builds run
+//! through `main_with`: #3112.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -24,7 +20,6 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// `--version` and `version` print the version alone and exit 0.
 #[test]
 fn version_prints_the_version_and_exits_zero() {
     for arg in ["--version", "version"] {
@@ -35,8 +30,6 @@ fn version_prints_the_version_and_exits_zero() {
     }
 }
 
-/// With no subcommand the runtime prints its version and usage on stdout
-/// and exits 0: every subcommand and `run`'s flags, then what `--json` emits.
 #[test]
 fn no_subcommand_prints_the_usage_and_exits_zero() {
     let out = runtime(&[], None);
@@ -59,8 +52,6 @@ fn no_subcommand_prints_the_usage_and_exits_zero() {
     assert_eq!(text(&out.stderr), "");
 }
 
-/// An unknown subcommand is refused on stderr, naming the known ones, with
-/// exit 2 and nothing on stdout.
 #[test]
 fn an_unknown_subcommand_is_refused_naming_the_known_ones() {
     let out = runtime(&["bogus"], None);
@@ -69,8 +60,6 @@ fn an_unknown_subcommand_is_refused_naming_the_known_ones() {
     assert_eq!(text(&out.stdout), "");
 }
 
-/// `--check` (or `check`) passes on a writable workspace, leaving no probe
-/// behind, and fails with exit 1 on one that does not exist.
 #[test]
 fn check_passes_on_a_writable_workspace_and_fails_on_a_missing_one() {
     let tmp = tempfile::tempdir().unwrap();

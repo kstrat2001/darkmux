@@ -1,11 +1,5 @@
-//! (#3193, #3202) Every engine the loop talks to caches the prompt prefix:
-//! the `messages` dialect's automatic breakpoint on each request's last
-//! block, and the KV cache LM Studio, lithos-metal and Splash keep behind
-//! chat-completions. A later request reuses that cache only when its own body
-//! starts with exactly the same messages. So in a real multi-turn loop, every
-//! request's messages, through its last one, must be a prefix of the next
-//! request's. These tests drive the real loop against a mock endpoint of each
-//! dialect that records every request body, and check that.
+//! Every request's messages, through its last, are a prefix of the next request's,
+//! so each engine's prompt cache is reused: #3193, #3202.
 
 use super::*;
 use crate::lmstudio::{Dialect, LmStudioClient, Message};
@@ -14,8 +8,6 @@ use crate::trajectory::Trajectory;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
-/// One scripted Messages reply as SSE: optional text, then tool calls
-/// `(id, name, input JSON)`, ending on `tool_use` (or `end_turn` with none).
 fn sse_reply(text: Option<&str>, calls: &[(&str, &str, &str)]) -> String {
     let mut events = vec![json!({"type": "message_start", "message": {
         "id": "msg_t", "model": "claude-test",
@@ -44,16 +36,14 @@ fn sse_reply(text: Option<&str>, calls: &[(&str, &str, &str)]) -> String {
         .collect()
 }
 
-/// An endpoint on loopback that answers the n-th request with `replies[n]`
-/// (the last one repeats; SSE when it opens with `event:`, else JSON) and
-/// records every request body.
+/// Answers the n-th request with `replies[n]` (the last repeats; SSE when it opens
+/// with `event:`) and records every request body.
 fn recording_server(replies: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
     recording_server_with_compactor(replies, String::new())
 }
 
-/// [`recording_server`], plus: a request for the model `test-compactor` is
-/// answered with `summary` and recorded as `Value::Null`, so the primary
-/// replies stay in step and the compactor's calls can be counted.
+/// A request for `test-compactor` is answered with `summary` and recorded as
+/// `Value::Null`, so the primary replies stay in step.
 fn recording_server_with_compactor(replies: Vec<String>, summary: String) -> (String, Arc<Mutex<Vec<Value>>>) {
     use std::io::{BufRead, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -100,12 +90,9 @@ fn recording_server_with_compactor(replies: Vec<String>, summary: String) -> (St
     (format!("http://{addr}/v1/messages"), bodies)
 }
 
-/// (#3202) Every dialect the loop speaks. The engine behind each one caches
-/// the prompt prefix (the Messages API's breakpoint; LM Studio, lithos-metal
-/// and Splash reuse their KV cache), so the property below holds on all.
+/// Why: #3202.
 const DIALECTS: [Dialect; 3] = [Dialect::Messages, Dialect::ChatCompletions, Dialect::ChatCompletionsMaxTokens];
 
-/// A client for `dialect` pointed at the recording server.
 fn client_for(dialect: Dialect, url: &str) -> LmStudioClient {
     let client = LmStudioClient::with_base_url("http://unused.invalid").with_dialect(dialect);
     match dialect {
@@ -114,14 +101,10 @@ fn client_for(dialect: Dialect, url: &str) -> LmStudioClient {
     }
 }
 
-/// The Messages client is driven streaming (SSE replies); the
-/// chat-completions clients take one JSON reply per request.
 fn streams(dialect: Dialect) -> bool {
     dialect == Dialect::Messages
 }
 
-/// One scripted reply in `dialect`'s wire shape: optional text, then tool
-/// calls `(id, name, input JSON)`.
 fn reply(dialect: Dialect, text: Option<&str>, calls: &[(&str, &str, &str)]) -> String {
     if dialect == Dialect::Messages {
         return sse_reply(text, calls);
@@ -135,8 +118,6 @@ fn reply(dialect: Dialect, text: Option<&str>, calls: &[(&str, &str, &str)]) -> 
     super::tests::chat_response_json(text, tool_calls, finish, 10, 2).to_string()
 }
 
-/// The first point where `next` stops extending `prev` through `prev`'s
-/// last message, as `(message index, prev's message, next's message)`.
 fn first_divergence(prev: &[Value], next: &[Value]) -> Option<(usize, Value, Value)> {
     for (i, p) in prev.iter().enumerate() {
         let Some(n) = next.get(i) else {
@@ -148,9 +129,7 @@ fn first_divergence(prev: &[Value], next: &[Value]) -> Option<(usize, Value, Val
             }
             continue;
         }
-        // The last message. On the Messages dialect its blocks must open
-        // `next`'s message at `i` (`next` may have merged more blocks into
-        // the same turn); on chat-completions it must be unchanged.
+        // On Messages the last message's blocks open `next`'s (more may merge in); else unchanged.
         let extends = match (p["content"].as_array(), n["content"].as_array()) {
             (Some(pb), Some(nb)) => p["role"] == n["role"] && nb.len() >= pb.len() && nb[..pb.len()] == pb[..],
             _ => p == n,
@@ -162,8 +141,6 @@ fn first_divergence(prev: &[Value], next: &[Value]) -> Option<(usize, Value, Val
     None
 }
 
-/// Every tool result in one request body, as `(call id, body)`, in either
-/// dialect's shape.
 fn tool_results(body: &Value) -> Vec<(String, String)> {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     let mut out = Vec::new();
@@ -180,12 +157,8 @@ fn tool_results(body: &Value) -> Vec<(String, String)> {
     out
 }
 
-/// Each consecutive pair of recorded requests: the tools and system prompt
-/// are unchanged, and the later request's messages extend the earlier one's
-/// through its last message.
 fn assert_each_request_extends_the_previous(dialect: Dialect, bodies: &[Value]) {
     for (n, pair) in bodies.windows(2).enumerate() {
-        // The cached prefix opens with the tools and the system prompt.
         assert_eq!(pair[0]["tools"], pair[1]["tools"], "{dialect:?}: request {} changes the tools", n + 2);
         assert_eq!(pair[0]["system"], pair[1]["system"], "{dialect:?}: request {} changes the system prompt", n + 2);
         let (prev, next) = (pair[0]["messages"].as_array().unwrap(), pair[1]["messages"].as_array().unwrap());
@@ -204,8 +177,7 @@ fn assert_each_request_extends_the_previous(dialect: Dialect, bodies: &[Value]) 
     }
 }
 
-/// (#3202) Every tool result goes out whole, as the tool returned it: no
-/// request carries the elision marker.
+/// Why: #3202.
 fn assert_results_sent_whole(dialect: Dialect, bodies: &[Value]) {
     for (n, body) in bodies.iter().enumerate() {
         for (id, result) in tool_results(body) {
@@ -218,8 +190,6 @@ fn assert_results_sent_whole(dialect: Dialect, bodies: &[Value]) {
     }
 }
 
-/// Run `replies` from a two-message start on `dialect` and return every
-/// request body the endpoint saw.
 fn run_script(dialect: Dialect, replies: Vec<String>, max_turns: u32) -> Vec<Value> {
     let (url, bodies) = recording_server(replies);
     let client = client_for(dialect, &url);
@@ -236,14 +206,10 @@ fn run_script(dialect: Dialect, replies: Vec<String>, max_turns: u32) -> Vec<Val
     seen
 }
 
-/// (#3193, #3202) On every dialect, each request's messages extend the
-/// previous request's unchanged, and a large result goes out in its final
-/// form the first time it is sent.
+/// Why: #3193, #3202.
 #[test]
 #[serial_test::serial]
 fn each_request_extends_the_previous_one_on_every_dialect() {
-    // Echo results over the soft-trim threshold, several per turn, as a
-    // review's file reads are.
     let big = |tag: &str| format!(r#"{{"text":"{tag} {}"}}"#, "x".repeat(5_000));
     let (one, two, three, four, five) = (big("one"), big("two"), big("three"), big("four"), big("five"));
     for dialect in DIALECTS {
@@ -262,10 +228,7 @@ fn each_request_extends_the_previous_one_on_every_dialect() {
     }
 }
 
-/// (#3202) With no soft trim, compaction is what bounds the conversation: a
-/// long run of large results reaches compaction and never sends a request
-/// over the declared window, so the last-resort pre-send bound (#2792) never
-/// has to elide a result.
+/// Why: #3202, #2792.
 #[test]
 #[serial_test::serial]
 fn a_long_run_of_large_results_compacts_instead_of_overflowing_the_window() {
@@ -278,8 +241,7 @@ fn a_long_run_of_large_results_compacts_instead_of_overflowing_the_window() {
     let mut replies: Vec<String> =
         calls.iter().map(|(id, input)| reply(dialect, None, &[(id.as_str(), "echo", input.as_str())])).collect();
     replies.push(reply(dialect, Some("All done."), &[]));
-    // (#1389) Long enough and delimiter-free, so the narrative floor and
-    // sanitizer accept it.
+    // Why long and delimiter-free: #1389.
     let summary = reply(
         dialect,
         Some(
@@ -326,16 +288,8 @@ fn a_long_run_of_large_results_compacts_instead_of_overflowing_the_window() {
     );
 }
 
-/// (#3202 review) With compaction off (an unset `internal.utility`, or one
-/// refused every time), the pre-send bound (#2792) is all that keeps a request
-/// inside the window. It must cut the result about to be sent for the first
-/// time, not an older one an earlier request already sent: the request it
-/// bounds still extends the previous one.
-///
-/// Echo results cost their size twice (the call's arguments carry the same
-/// text), so each turn grows the thread by twice what cutting its own result
-/// can reclaim. Only the FIRST request the bound fires on can fit by cutting
-/// the newest result alone, so the run ends there.
+/// Why: #3202, #2792. Echo results cost their size twice, so only the first
+/// request the bound fires on can fit by cutting the newest result alone.
 #[test]
 #[serial_test::serial]
 fn the_pre_send_bound_cuts_the_newest_result_and_keeps_the_prefix() {
@@ -379,18 +333,12 @@ fn the_pre_send_bound_cuts_the_newest_result_and_keeps_the_prefix() {
     );
 }
 
-/// `a` around the first byte where it differs from `b`, so a failure shows
-/// the divergence rather than two whole messages.
 fn around_first_difference(a: &str, b: &str) -> String {
     let at = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
     let (start, end) = (at.saturating_sub(40), (at + 100).min(a.len()));
     a.get(start..end).unwrap_or(a).to_string()
 }
 
-/// A checkpoint killed mid-turn: one large echo result already recorded,
-/// then an assistant turn whose five large echo calls are all pending. The
-/// resume's catch-up appends their five results, which pushes the first
-/// result out of the soft trim's protected window.
 fn killed_mid_turn() -> checkpoint::RunCheckpoint {
     let call = |id: &str, tag: &str| crate::lmstudio::ToolCall {
         id: id.into(),
@@ -435,9 +383,6 @@ fn killed_mid_turn() -> checkpoint::RunCheckpoint {
     }
 }
 
-/// Resume [`killed_mid_turn`] on `dialect`: one more turn that echoes
-/// another large result, then a turn that ends the run. Returns the request
-/// bodies the endpoint saw.
 fn resume_twice(dialect: Dialect) -> Vec<Value> {
     let seven = format!(r#"{{"text":"seven {}"}}"#, "x".repeat(5_000));
     let replies = vec![reply(dialect, None, &[("toolu_7", "echo", &seven)]), reply(dialect, Some("All done."), &[])];
@@ -456,10 +401,7 @@ fn resume_twice(dialect: Dialect) -> Vec<Value> {
     seen
 }
 
-/// (#3193, #3202) After a resume, on every dialect: the result the request
-/// before the kill already sent goes out unchanged, the catch-up's results
-/// and every later one go out in final form, and each request extends the
-/// previous one.
+/// Why: #3193, #3202.
 #[test]
 #[serial_test::serial]
 fn a_resume_extends_each_request_on_every_dialect() {

@@ -1,19 +1,5 @@
-//! (Second review round, MUST FIX 1 follow-up: "neither disclosure call
-//! site is test-covered") Pins the RUNTIME-side half of the unset-compactor
-//! disclosure (`compaction::compactor_disclosure_message`, wired at its call
-//! site in `main.rs`'s `run_dispatch`) by spawning the REAL `darkmux-runtime`
-//! binary — the same `CARGO_BIN_EXE_darkmux-runtime` seam
-//! `resume_refusal.rs` already uses, and the same technique the reviewer
-//! used to confirm the disclosure live. Before this, `compactor_disclosure_
-//! message` itself was unit-tested but nothing proved `main.rs` actually
-//! calls it and prints the result BEFORE any network attempt.
-//!
-//! No LMStudio, no mock server: `--base-url http://127.0.0.1:1` points at a
-//! guaranteed-dead port (port 1 is a reserved low port nothing binds), so
-//! the eventual chat-completions call fails fast with a connection error —
-//! but only AFTER the disclosure has already printed, since
-//! `validate_compaction_cli_inputs` → `compactor_disclosure_message` both
-//! run before the runtime ever dials out.
+//! The runtime binary prints the unset-compactor disclosure before any network call:
+//! #2604. `--base-url http://127.0.0.1:1` is a dead port.
 
 use std::process::Command;
 
@@ -21,10 +7,7 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_darkmux-runtime")
 }
 
-/// The MUST FIX 1 (second review round) case itself: threshold-only mode
-/// (an absolute `--compact-threshold-tokens`, no `--context-window`, no
-/// `--compactor-model`) is the gap the widened gate exists to close — the
-/// reviewer's own live run of the pre-fix binary produced no message here.
+/// Threshold-only mode is the gap the widened gate closes: #2604.
 #[test]
 fn threshold_only_mode_discloses_the_unset_compactor() {
     let output = Command::new(bin())
@@ -61,10 +44,7 @@ fn threshold_only_mode_discloses_the_unset_compactor() {
     );
 }
 
-/// The original (first review round) case: a context window with no
-/// compactor bound. Kept alongside the threshold-only case so a future
-/// regression that narrows the gate back to "context_window only" is caught
-/// by the sibling test even if this one is edited in isolation.
+/// A window with no compactor: kept beside the threshold-only case: #2604.
 #[test]
 fn context_window_mode_discloses_the_unset_compactor() {
     let output = Command::new(bin())
@@ -96,9 +76,6 @@ fn context_window_mode_discloses_the_unset_compactor() {
     );
 }
 
-/// Negative control: a bound compactor must stay silent on both triggers —
-/// proves the disclosure is genuinely conditioned on `compactor_model`, not
-/// just always printing whenever a trigger is present.
 #[test]
 fn bound_compactor_stays_silent() {
     let output = Command::new(bin())
@@ -127,14 +104,8 @@ fn bound_compactor_stays_silent() {
         "a bound compactor must never trigger the unset-compactor disclosure: stderr was: \
          {stderr}"
     );
-    // (Third review round) Without this, a mangled/renamed flag (e.g.
-    // `--compact-threshold-tokens` typo'd) fails argument parsing before the
-    // disclosure logic is ever reached, so the assertion above passes
-    // vacuously — proven: mangling the flag name above yields `unknown
-    // flag`, zero matches for the disclosure substring either way, exit
-    // code 2. Require the run to have actually reached the transport
-    // (dead-port connection failure, exit code 1) so a parse failure can no
-    // longer masquerade as a passing negative control.
+    // Reaching the transport (exit 1) proves the negative control did not pass on a
+    // parse failure: #2604.
     assert_eq!(
         output.status.code(),
         Some(1),

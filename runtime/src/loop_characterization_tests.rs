@@ -1,30 +1,5 @@
-//! (#3136) Characterization tests for the agent loop: what `run_with_sleeper`
-//! DOES, end to end, on each path that matters, pinned as a golden trace.
-//!
-//! These were written against the loop BEFORE it was split into deciders and
-//! committed alone, so the split is checked against the behavior it started
-//! from rather than against a reading of it. A trace is everything the loop
-//! makes observable: the terminal outcome, the final message thread, every
-//! rest it took, every request it sent (how many tokens it allowed and which
-//! roles it carried), the checkpoint it left on disk, and every trajectory
-//! record it wrote. Only timestamps are dropped, because they are the one
-//! thing that differs between two runs of the same script.
-//!
-//! The goldens live in `runtime/testdata/loop-characterization/`. To accept a
-//! deliberate behavior change, rerun with `DARKMUX_BLESS_LOOP_TRACES=1` and
-//! review the diff of the golden files: a changed trace is a changed behavior.
-//!
-//! Rules that are only about one decision (when to rest, which bound a call
-//! carries, when a budget escalates) are tested in `loop_deciders_tests.rs`;
-//! what stays here is the loop wiring that connects them. Six traces written
-//! with this file were about one rule each and moved to that rule's table
-//! once the split landed: `max_turns` and the cumulative cap
-//! (`budget_stop_table`), the context-overflow error (`length_effect_table`),
-//! malformed names (`tally_dispatch_table`), the generation budget
-//! (`draw_generation_budget_table`, `checkpoint_remedy_table`) and the
-//! compaction bound (`compaction_bounds_table`). Their wiring is still
-//! exercised end to end by the older loop tests in `loop_runner.rs`, each
-//! red-proven by a mutation of its effect when they moved.
+//! Golden traces of the loop, in `runtime/testdata/loop-characterization/`: #3136.
+//! Bless a deliberate change with `DARKMUX_BLESS_LOOP_TRACES=1` and review the diff.
 #![allow(clippy::too_many_arguments)]
 
 use super::tests::chat_response_json;
@@ -35,13 +10,10 @@ use crate::trajectory::Trajectory;
 
 const JSON: &str = "application/json";
 
-/// `(delay before answering, content type, body)`.
 type Reply = (std::time::Duration, &'static str, String);
 const NOW: std::time::Duration = std::time::Duration::ZERO;
 const SSE: &str = "text/event-stream";
 
-/// One scripted run of the loop. Every field defaults to the plainest run
-/// (`Scenario::new`), so each test names only what its path needs.
 struct Scenario {
     name: &'static str,
     replies: Vec<Reply>,
@@ -59,7 +31,7 @@ struct Scenario {
     turn_delay_ms: Option<&'static str>,
     inactivity_secs: Option<&'static str>,
     pace: Option<&'static str>,
-    /// (#3833) What the endpoint does with a trailing assistant message.
+    /// Why: #3833.
     assistant_prefill: crate::cut_turn::AssistantPrefill,
 }
 
@@ -87,8 +59,7 @@ impl Scenario {
     }
 }
 
-/// Records each rest, and lifts any pace pause on every rest so a paused
-/// scenario resumes on the next poll instead of waiting out the ceiling.
+/// Lifts any pace pause on every rest, so a paused scenario resumes on the next poll.
 struct ScriptSleeper {
     calls: std::cell::RefCell<Vec<u64>>,
     out_dir: std::path::PathBuf,
@@ -136,15 +107,11 @@ fn read_x() -> serde_json::Value {
     calls(&[("read", READ_X)])
 }
 
-/// An SSE body whose text arrives on `field` (`content` or
-/// `reasoning_content`), then a terminal chunk with `finish` and usage.
 fn sse(field: &str, pieces: &[&str], finish: &str, completion: u32) -> Reply {
     let deltas: Vec<serde_json::Value> = pieces.iter().map(|p| serde_json::json!({ field: p })).collect();
     sse_deltas(&deltas, finish, completion)
 }
 
-/// An SSE body that sends each of `deltas` as one chunk's `delta`, then a
-/// terminal chunk with `finish` and usage.
 fn sse_deltas(deltas: &[serde_json::Value], finish: &str, completion: u32) -> Reply {
     let mut out = String::new();
     for d in deltas {
@@ -214,16 +181,12 @@ fn render_events(out_dir: &std::path::Path) -> Vec<String> {
             if let Some(obj) = v.as_object_mut() {
                 obj.remove("ts");
             }
-            // (#3112) Rendered in one key order, so the goldens read the same
-            // under the darkmux build's `preserve_order` (the bytes the file
-            // holds are pinned by the repo root's `tests/runtime_parity.rs`).
+            // Why one key order: #3112.
             crate::key_order::sorted(v).to_string()
         })
         .collect()
 }
 
-/// The last checkpoint the run left on disk, without its timestamp: what a
-/// resume after a kill at the end of the run would start from.
 fn render_checkpoint(out_dir: &std::path::Path) -> String {
     let Ok(body) = std::fs::read_to_string(checkpoint::checkpoint_file_path(out_dir)) else {
         return "none".into();
@@ -246,17 +209,14 @@ fn render_checkpoint(out_dir: &std::path::Path) -> String {
     )
 }
 
-/// What one scripted run left behind.
 struct Ran {
     name: &'static str,
     result: Result<LoopOutcome>,
     sleeps: Vec<u64>,
-    /// Every request body the server received, in order.
     requests: Vec<String>,
     out_dir: tempfile::TempDir,
 }
 
-/// Run `s` against its script.
 fn run_scenario(s: Scenario) -> Ran {
     clear_env();
     if let Some(ms) = s.turn_delay_ms {
@@ -302,7 +262,6 @@ fn run_scenario(s: Scenario) -> Ran {
     Ran { name: s.name, result, sleeps, requests, out_dir: tmp }
 }
 
-/// Run `s` and render everything it made observable.
 fn trace(s: Scenario) -> String {
     let Ran { name, result, sleeps, requests: sent, out_dir: tmp } = run_scenario(s);
     let mut out = vec![format!("scenario: {name}")];
@@ -326,8 +285,7 @@ fn trace(s: Scenario) -> String {
     mask_generated_call_ids(&(out.join("\n") + "\n"))
 }
 
-/// A promoted plain-text call gets a generated id (`call_<16 hex>_<n>`) that
-/// differs on every run; it is masked so the trace keeps the shape of the id.
+/// Masks the per-run generated id of a promoted plain-text call, keeping its shape.
 fn mask_generated_call_ids(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -344,7 +302,6 @@ fn mask_generated_call_ids(text: &str) -> String {
     out
 }
 
-/// Compare against the golden, or write it when blessing.
 fn assert_golden(s: Scenario) {
     let name = s.name;
     let actual = trace(s);
@@ -401,7 +358,6 @@ const SUMMARY: &str = "Summary: the assistant repeatedly issued a read tool call
      finalized and no files were modified. The next concrete action is to \
      continue reading and then act on what the file contains.";
 
-// ─── terminal paths ──────────────────────────────────────────────────────
 
 #[test]
 #[serial_test::serial]
@@ -433,7 +389,6 @@ fn an_unexpected_finish_reason_is_an_error() {
     ));
 }
 
-// ─── pacing ──────────────────────────────────────────────────────────────
 
 #[test]
 #[serial_test::serial]
@@ -449,9 +404,7 @@ fn a_pace_pause_parks_then_resumes() {
     assert_golden(s);
 }
 
-/// The one scenario that spends real time: the soft inactivity warning is
-/// read off a real clock, at a one-second budget, so the first model call
-/// takes just over a second and its failed tool call proves no work.
+/// The one scenario that spends real time: the inactivity warning reads a real clock.
 #[test]
 #[serial_test::serial]
 fn a_call_past_the_soft_inactivity_threshold_queues_the_warning() {
@@ -462,7 +415,6 @@ fn a_call_past_the_soft_inactivity_threshold_queues_the_warning() {
     assert_golden(s);
 }
 
-// ─── tool calls and their detectors ──────────────────────────────────────
 
 #[test]
 #[serial_test::serial]
@@ -472,11 +424,7 @@ fn repeated_failing_calls_fire_the_cycle_and_cascade_nudges() {
     assert_golden(Scenario::new("cycle_and_cascade", replies));
 }
 
-/// (#3707) A model that repeats one call and gets one result, with nothing
-/// else in between, is ended with `escalation_cycle_unbroken` on the call
-/// that reaches [`crate::cycle_detector::UNBROKEN_REPEAT_LIMIT`], not left to
-/// run to `max_turns`. Measured live before this: 298 and 3,604 identical
-/// calls in a row, each run stopped by hand.
+/// Why: #3707.
 #[test]
 #[serial_test::serial]
 fn an_unbroken_repeat_of_one_call_escalates() {
@@ -493,9 +441,7 @@ fn an_unbroken_repeat_of_one_call_escalates() {
     assert_eq!(escalations, 1, "the escalation is recorded once");
 }
 
-/// (#3707 review) Identical calls inside ONE turn are not a stuck run: the
-/// warning has not reached the model yet. A turn of ten identical reads,
-/// then a stop, ends as `Stop`.
+/// Why: #3707.
 #[test]
 #[serial_test::serial]
 fn identical_calls_in_one_turn_do_not_end_the_run() {
@@ -524,22 +470,15 @@ fn empty_tool_calls_recover_then_escalate() {
     assert_golden(Scenario::new("empty_tool_calls", replies));
 }
 
-// ─── an endpoint that refuses the model's tool call (#3839) ─────────────
 
-/// What Genie 0.4.0 sent for a call naming a tool the request did not offer.
 const UNOFFERED_CALL: &str = "The model called 'read_file' which is not among the offered tools";
-/// What it sent for a call it could not parse.
 const MALFORMED_CALL: &str = "The model produced a malformed tool call: parameter 'offset' appears more than once";
 
-/// An SSE body that streams `pieces` as content, then ends with the server's
-/// error event and no `[DONE]`, as Genie does when it refuses a tool call.
 fn sse_error_event(message: &str, pieces: &[&str]) -> Reply {
     let deltas: Vec<serde_json::Value> = pieces.iter().map(|p| serde_json::json!({ "content": p })).collect();
     sse_error_after(&deltas, message)
 }
 
-/// An SSE body that sends each of `deltas` as one chunk's `delta`, then the
-/// server's error event and no `[DONE]`.
 fn sse_error_after(deltas: &[serde_json::Value], message: &str) -> Reply {
     let mut out = String::new();
     for d in deltas {
@@ -555,10 +494,7 @@ fn streaming(name: &'static str, replies: Vec<Reply>) -> Scenario {
     s
 }
 
-/// (#3839 review) A run that hit `max_turns` on refused turns folds to those
-/// turns, and their calls are counted as calls that never ran, in the bucket
-/// LM Studio's shape of the same output (a structured call naming
-/// `read_file`, not a darkmux tool) takes, or in the unparsed one.
+/// Why: #3839.
 #[test]
 #[serial_test::serial]
 fn refused_turns_fold_as_turns_with_calls_that_never_ran() {
@@ -575,9 +511,7 @@ fn refused_turns_fold_as_turns_with_calls_that_never_ran() {
     assert_eq!((fold.tool_calls_invalid_name, fold.tool_calls_ungranted, fold.tool_calls_unparsed), (1, 0, 1));
 }
 
-/// (#3839 review) A refused call's own reasoning is recorded as any call's
-/// is (the separate field, and closed inline blocks), so the trajectory
-/// shows what the model was thinking when it wrote the call.
+/// Why: #3839.
 #[test]
 #[serial_test::serial]
 fn a_refused_calls_reasoning_is_recorded() {
@@ -596,10 +530,7 @@ fn a_refused_calls_reasoning_is_recorded() {
     ));
 }
 
-/// (#3839 review) The refused call opens a new turn, so whatever a salvaged
-/// turn before it had banked is that earlier turn's and is not handed over
-/// when the refusals escalate: as on an endpoint that returns the calls, where
-/// the next call's `turn.begin` drops it the same way.
+/// Why: #3839.
 #[test]
 #[serial_test::serial]
 fn refusals_after_a_salvage_do_not_hand_over_the_earlier_turns_banked_text() {
@@ -623,8 +554,7 @@ fn refusals_after_a_salvage_do_not_hand_over_the_earlier_turns_banked_text() {
     assert_eq!(outcome.final_answer, None, "the salvaged turn's banked text belongs to that turn");
 }
 
-/// The refused turn ends; the next request carries the note quoting the
-/// server, and the dispatch goes on to finish.
+/// Why: #3839.
 #[test]
 #[serial_test::serial]
 fn a_refused_tool_call_ends_the_turn_and_the_next_turn_is_retried_with_the_servers_message() {
@@ -634,15 +564,14 @@ fn a_refused_tool_call_ends_the_turn_and_the_next_turn_is_retried_with_the_serve
     ));
 }
 
-/// Any other error event mid-stream ends the dispatch, as it always has.
+/// Why: #3839.
 #[test]
 #[serial_test::serial]
 fn an_unrelated_error_event_still_ends_the_dispatch() {
     assert_golden(streaming("endpoint_error_event_fatal", vec![sse_error_event("model not loaded", &[])]));
 }
 
-/// A refusal on every turn reaches the malformed-turn bound and escalates,
-/// naming that bound, after exactly that many requests.
+/// Why: #3839.
 #[test]
 #[serial_test::serial]
 fn refusals_on_consecutive_turns_escalate_at_the_malformed_turn_bound() {
@@ -650,9 +579,7 @@ fn refusals_on_consecutive_turns_escalate_at_the_malformed_turn_bound() {
     assert_golden(streaming("endpoint_refusals_escalate", replies));
 }
 
-/// A refusal mid-checkpoint keeps the turn's banked work: the prefill stays
-/// in place with the note after it, the next call continues the same turn,
-/// and the deliverable is the banked text plus the conclusion.
+/// Why: #3839.
 #[test]
 #[serial_test::serial]
 fn a_refusal_mid_checkpoint_keeps_the_banked_turn() {
@@ -668,9 +595,7 @@ fn a_refusal_mid_checkpoint_keeps_the_banked_turn() {
     assert_golden(s);
 }
 
-/// A refusal counts against the SAME bound as a turn of only invalid names
-/// (LM Studio's shape of the same model output), and a turn that ran a real
-/// call resets it for both.
+/// Why: #3839.
 #[test]
 #[serial_test::serial]
 fn refusals_and_invalid_names_share_one_bound_that_a_real_call_resets() {
@@ -732,7 +657,6 @@ fn a_plain_text_tool_call_is_promoted_and_dispatched() {
     ));
 }
 
-// ─── the length arm: stalls and checkpoints ──────────────────────────────
 
 #[test]
 #[serial_test::serial]
@@ -745,14 +669,12 @@ fn an_empty_completion_at_the_cap_recovers_then_escalates() {
     assert_golden(s);
 }
 
-/// The texts of the last `n` messages of a request body, in order.
 fn last_texts(body: &str, n: usize) -> Vec<String> {
     let v: serde_json::Value = serde_json::from_str(body).unwrap();
     let all = v["messages"].as_array().unwrap();
     all[all.len().saturating_sub(n)..].iter().map(|m| m["content"].as_str().unwrap_or_default().to_string()).collect()
 }
 
-/// A scenario on an endpoint that restarts a trailing assistant message.
 fn restarting(name: &'static str, replies: Vec<Reply>) -> Scenario {
     let mut s = Scenario::new(name, replies);
     s.max_tokens_per_call = Some(500);
@@ -760,7 +682,6 @@ fn restarting(name: &'static str, replies: Vec<Reply>) -> Scenario {
     s
 }
 
-/// The deliverable a run handed over: its last message, an assistant one.
 fn delivered(ran: Ran) -> String {
     let o = ran.result.unwrap();
     let last = o.messages.last().unwrap();
@@ -768,9 +689,7 @@ fn delivered(ran: Ran) -> String {
     last.content.clone().unwrap_or_default()
 }
 
-/// (#3833) On an endpoint that restarts, the reply to the note opens a new
-/// turn and often repeats the clause it was cut in. The repeat is dropped
-/// (`cut_turn::trim_overlap`), so the deliverable reads as one answer.
+/// Why: #3833.
 #[test]
 #[serial_test::serial]
 fn a_restarted_reply_that_repeats_the_banked_tail_is_stitched_without_the_repeat() {
@@ -782,7 +701,6 @@ fn a_restarted_reply_that_repeats_the_banked_tail_is_stitched_without_the_repeat
         ],
     ));
     assert_eq!(delivered(ran), "the first part of a long answer that ends here.");
-    // A repeat in a reply that is itself cut again is dropped the same way.
     let ran = run_scenario(restarting(
         "restart_repeats_tail_at_a_checkpoint",
         vec![
@@ -794,9 +712,7 @@ fn a_restarted_reply_that_repeats_the_banked_tail_is_stitched_without_the_repeat
     assert_eq!(delivered(ran), "the first part of a long answer that keeps going and ends here.");
 }
 
-/// (#3833) A turn whose reasoning is closed is carried forward with the
-/// conclude-now note, and a reply that opens a new think block before its
-/// answer has that block routed as reasoning, never glued into the answer.
+/// Why: #3833.
 #[test]
 #[serial_test::serial]
 fn a_restarted_reply_that_opens_a_new_think_block_keeps_it_out_of_the_answer() {
@@ -818,10 +734,7 @@ fn a_restarted_reply_that_opens_a_new_think_block_keeps_it_out_of_the_answer() {
     assert_eq!(delivered(ran), "The answer begins and then it ends.");
 }
 
-/// (#3833) An empty call after a checkpoint is a stall: its nudge goes in
-/// AHEAD of the live prefill, so on LM Studio the prefill is still the last
-/// message and the turn continues. Appended after it, the nudge (a user
-/// message on the wire since #3824) ended the assistant turn.
+/// Why: #3833, #3824.
 #[test]
 #[serial_test::serial]
 fn a_stall_after_a_checkpoint_nudges_ahead_of_the_prefill() {
@@ -839,8 +752,6 @@ fn a_stall_after_a_checkpoint_nudges_ahead_of_the_prefill() {
     assert_eq!(roles_of(&ran.requests[2]), ["system", "user", "assistant"]);
     assert!(last_texts(&ran.requests[2], 2)[0].ends_with(STALL_NUDGE_MESSAGE), "{}", ran.requests[2]);
     assert_eq!(delivered(ran), "the first part of a long answer that ends here.");
-    // On an endpoint that restarts, the note carrying the turn is the last
-    // thing sent, after the nudge.
     let ran = run_scenario(restarting("stall_after_checkpoint_restarts", replies()));
     let last = &last_texts(&ran.requests[2], 1)[0];
     assert!(last.ends_with(&crate::cut_turn::note("the first part of a long answer that ", false)), "{last}");
@@ -848,8 +759,7 @@ fn a_stall_after_a_checkpoint_nudges_ahead_of_the_prefill() {
     assert_eq!(delivered(ran), "the first part of a long answer that ends here.");
 }
 
-/// (#3833) A note drained while a cut-off turn is live, on an endpoint that
-/// restarts: the drained note, then the note carrying the turn, last.
+/// Why: #3833.
 #[test]
 #[serial_test::serial]
 fn a_note_drained_under_restarts_goes_ahead_of_the_note_carrying_the_turn() {
@@ -866,10 +776,7 @@ fn a_note_drained_under_restarts_goes_ahead_of_the_note_carrying_the_turn() {
     assert_eq!(delivered(ran), "the first part of a long answer that ends here.");
 }
 
-/// (#3833) The stitching rules one at a time, on the turn itself: reasoning
-/// that repeats the thought's tail, and content that continues an open
-/// thought, are trimmed against the region they go into; an endpoint that
-/// continues gets every slice as it arrived.
+/// Why: #3833.
 #[test]
 fn a_restarted_reply_is_trimmed_against_the_region_it_continues() {
     let banked_turn = |continues_by_note: bool| {
@@ -890,10 +797,7 @@ fn a_restarted_reply_is_trimmed_against_the_region_it_continues() {
     assert_eq!(turn.thought, "<think>\nwe should read the config file first read the config file first and then");
 }
 
-/// (#3833) What a request carries for the live prefill: the note where the
-/// endpoint restarts (the conclude-now one once the thought is closed),
-/// nothing when it has no text, and the conversation as it is where the
-/// endpoint continues or no prefill is live.
+/// Why: #3833.
 #[test]
 fn a_request_carries_the_live_prefill_as_a_note_only_where_the_endpoint_restarts() {
     let thread = vec![Message::system("s"), Message::user("u"), Message::assistant_prefill("so I"), Message::system("n")];
@@ -912,8 +816,6 @@ fn a_request_carries_the_live_prefill_as_a_note_only_where_the_endpoint_restarts
     assert_eq!(noted[3], as_is[3], "only the prefill is replaced, in place");
     let concluded = texts(turn(true, true, Some(2)).as_sent(&thread));
     assert_eq!(concluded[2].1, crate::cut_turn::note("so I", true));
-    // (#3833 re-review) An index that does not point at an assistant message
-    // is not a prefill, and nothing is replaced.
     assert_eq!(texts(turn(true, false, Some(3)).as_sent(&thread)), as_is);
     assert_eq!(texts(turn(true, false, Some(9)).as_sent(&thread)), as_is);
     let mut empty = thread.clone();
@@ -921,9 +823,7 @@ fn a_request_carries_the_live_prefill_as_a_note_only_where_the_endpoint_restarts
     assert_eq!(texts(turn(true, false, Some(2)).as_sent(&empty)).len(), 3, "an empty prefill carries nothing");
 }
 
-/// (#3833 re-review) A restarted reply that repeats the banked tail and adds
-/// only a few characters makes no real progress: each one spends the stall
-/// budget, so the run escalates instead of creeping on.
+/// Why: #3833.
 #[test]
 #[serial_test::serial]
 fn a_restarted_reply_that_repeats_and_adds_almost_nothing_spends_the_stall_budget() {
@@ -943,9 +843,7 @@ fn a_restarted_reply_that_repeats_and_adds_almost_nothing_spends_the_stall_budge
     );
 }
 
-/// (#3833 re-review) A short cut-off slice that repeats nothing is progress,
-/// not a stall: it is handed back, on LM Studio and after a note alike. Only
-/// a repeat with little left over counts as nothing.
+/// Why: #3833.
 #[test]
 #[serial_test::serial]
 fn a_short_cut_off_slice_that_repeats_nothing_is_handed_back() {
@@ -969,12 +867,7 @@ fn a_short_cut_off_slice_that_repeats_nothing_is_handed_back() {
     assert_eq!(delivered(ran), "the first part of a long answer that goes on to end.");
 }
 
-/// (#3833 re-review) A checkpoint written before notes went ahead of the
-/// prefill can end `[.., prefill, note]`. A resume finds the prefill as the
-/// trailing assistant message, not the last message, and moves the notes
-/// ahead of it: on LM Studio the request ends on the prefill, and on an
-/// endpoint that restarts the note that replaces it is the prefill's, never
-/// the old note's.
+/// Why: #3833.
 #[test]
 #[serial_test::serial]
 fn a_resume_from_a_checkpoint_with_a_note_after_the_prefill_finds_the_prefill() {
@@ -1019,10 +912,7 @@ fn a_resume_from_a_checkpoint_with_a_note_after_the_prefill_finds_the_prefill() 
     assert!(sent.contains("[darkmux-runtime] an older note"), "{sent}");
 }
 
-/// (#3833 third review) A hand-back checkpoint whose last assistant message
-/// is an earlier plain answer with a user message after it has no prefill to
-/// seat: only `system` notes may follow the prefill. The earlier answer stays
-/// where it is, and the first request is the checkpoint's conversation.
+/// Why: #3833.
 #[test]
 #[serial_test::serial]
 fn a_resume_seats_no_prefill_when_a_user_message_follows_the_last_answer() {
@@ -1057,7 +947,7 @@ fn a_resume_seats_no_prefill_when_a_user_message_follows_the_last_answer() {
     assert_eq!(last_texts(&ran.requests[0], 2), ["an earlier plain answer", "now the next task"]);
 }
 
-/// (#3833 third review) Only `system` notes may follow a seated prefill.
+/// Why: #3833.
 #[test]
 fn a_prefill_is_seated_only_when_nothing_but_notes_follows_it() {
     let roles = |m: &[Message]| m.iter().map(|m| m.role.clone()).collect::<Vec<_>>();
@@ -1074,18 +964,12 @@ fn a_prefill_is_seated_only_when_nothing_but_notes_follows_it() {
     assert_eq!(seat_resumed_prefill(&mut [Message::user("u")]), None);
 }
 
-/// The roles of a request body as the endpoint received it.
 fn roles_of(body: &str) -> Vec<String> {
     let v: serde_json::Value = serde_json::from_str(body).unwrap();
     v["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap_or("?").to_string()).collect()
 }
 
-/// (#3833) A runtime note queued while a cut-off turn is live goes in AHEAD
-/// of the turn's prefill, so the prefill stays the last message and the
-/// endpoint continues the turn. Here the cut-off call is slow enough to queue
-/// the soft inactivity warning, which the next iteration drains before the
-/// continuation is sent; appended after the prefill, it ended the assistant
-/// turn and the model restarted.
+/// Why: #3833.
 #[test]
 #[serial_test::serial]
 fn a_note_queued_while_a_cut_off_turn_is_live_goes_ahead_of_its_prefill() {
@@ -1096,23 +980,16 @@ fn a_note_queued_while_a_cut_off_turn_is_live_goes_ahead_of_its_prefill() {
     s.inactivity_secs = Some("1");
     let ran = run_scenario(s);
     assert_eq!(ran.requests.len(), 2);
-    // The warning goes in ahead of the prefill; on the wire it is a user
-    // message, merged into the task before it (`adjacent_user_messages_as_one`).
     assert_eq!(roles_of(&ran.requests[1]), ["system", "user", "assistant"]);
     assert!(last_texts(&ran.requests[1], 2)[0].contains("[darkmux-runtime]"), "{}", ran.requests[1]);
     let o = ran.result.unwrap();
-    // The note stays in the thread and the prefill is the one the turn's
-    // fold replaced: no stale copy of the cut-off turn is left behind.
     let roles: Vec<&str> = o.messages.iter().map(|m| m.role.as_str()).collect();
     assert_eq!(roles, ["system", "user", "system", "assistant"]);
     let last = o.messages.last().unwrap();
     assert_eq!((last.role.as_str(), last.content.as_deref()), ("assistant", Some("the first part of a long answer that ends here.")));
 }
 
-/// (#3833) On an endpoint that restarts a trailing assistant message, a turn
-/// cut off twice, streamed, never sends one: each continuation request ends
-/// on the note carrying everything the turn has written so far, and the
-/// deliverable is assembled as on an endpoint that continues.
+/// Why: #3833.
 #[test]
 #[serial_test::serial]
 fn a_cut_off_turn_is_carried_forward_as_a_note_where_the_endpoint_restarts() {
@@ -1136,7 +1013,6 @@ fn a_cut_off_turn_is_carried_forward_as_a_note_where_the_endpoint_restarts() {
         let v: serde_json::Value = serde_json::from_str(body).unwrap();
         v["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string()
     };
-    // On the wire the note is a user message, merged into the task before it.
     assert!(last_content(&ran.requests[1]).ends_with(&crate::cut_turn::note("the first part of a long answer ", false)));
     assert!(last_content(&ran.requests[2])
         .ends_with(&crate::cut_turn::note("the first part of a long answer that keeps going ", false)));
@@ -1210,7 +1086,6 @@ fn a_streamed_stop() {
     assert_golden(s);
 }
 
-// ─── context management ──────────────────────────────────────────────────
 
 #[test]
 #[serial_test::serial]
@@ -1268,7 +1143,6 @@ fn an_oversized_request_is_hard_trimmed_before_it_is_sent() {
     assert_golden(s);
 }
 
-// ─── resume ──────────────────────────────────────────────────────────────
 
 #[test]
 #[serial_test::serial]
@@ -1300,20 +1174,10 @@ fn a_resume_dispatches_only_the_pending_calls_then_continues() {
     assert_golden(s);
 }
 
-// ─── escalations carry the turn's banked answer ──────────────────────────
-//
-// A turn that checkpoints banks its text in the turn's accumulation. When a
-// later call of that turn is cut at the cap with a well-formed tool call, the
-// salvage dispatches the call and removes the prefill message, but the
-// accumulation is still the turn's work and is in no message. An escalation
-// on that tool turn (every compaction escalation fires there) must hand it
-// over, or the operator gets nothing for the turn.
+// An escalation on a salvaged tool turn hands over the turn's banked answer: #3610.
 
-/// The text the last turn banks at its checkpoint.
 const BANKED: &str = "the first part of a long answer that ";
 
-/// `lead` tool turns that each compact, then one turn that checkpoints and is
-/// then salvaged; the compaction after the salvage is the run's last call.
 fn banked_turn_after(lead: u32, summary: &str) -> Vec<Reply> {
     let mut replies = Vec::new();
     for i in 0..lead {
@@ -1366,8 +1230,6 @@ fn the_compaction_bound_carries_a_salvaged_turns_banked_answer() {
 #[test]
 #[serial_test::serial]
 fn an_unproductive_compaction_escalation_carries_a_salvaged_turns_banked_answer() {
-    // A trigger of one token: every installed compaction leaves the thread
-    // above it, so each one is unproductive and the fifth escalates.
     let cfg = compaction::CompactionConfig { threshold_tokens: 1, ..compaction_cfg(None) };
     assert_escalates_with_the_banked_answer(
         banked_turn_scenario("banked_unproductive", UNPRODUCTIVE_COMPACTION_TURNS - 1, SUMMARY, cfg),
@@ -1378,9 +1240,6 @@ fn an_unproductive_compaction_escalation_carries_a_salvaged_turns_banked_answer(
 #[test]
 #[serial_test::serial]
 fn a_reread_loop_escalation_carries_a_salvaged_turns_banked_answer() {
-    // Every compaction is productive (far under a 5,000-token trigger), and
-    // every turn reads the same file, so only the re-read detector ends it:
-    // after the compaction that the fifth re-read follows.
     let cfg = compaction::CompactionConfig { threshold_tokens: 5_000, ..compaction_cfg(None) };
     assert_escalates_with_the_banked_answer(
         banked_turn_scenario("banked_reread", 5, SUMMARY, cfg),
@@ -1388,11 +1247,7 @@ fn a_reread_loop_escalation_carries_a_salvaged_turns_banked_answer() {
     );
 }
 
-/// A budget stop runs before the next call, so the salvaged turn's banked
-/// text is still pending when the cumulative cap ends the run. (`max_turns`
-/// cannot reach this point: it is checked before the salvaged continuation,
-/// while the prefill is still live.) The checkpoint and the salvage spend 500
-/// tokens each, so a 1,000-token cap is reached after the salvage only.
+/// `max_turns` cannot reach this point; it is checked while the prefill is live.
 #[test]
 #[serial_test::serial]
 fn a_budget_stop_after_a_salvage_carries_the_banked_answer() {
@@ -1402,9 +1257,6 @@ fn a_budget_stop_after_a_salvage_carries_the_banked_answer() {
     assert_escalates_with_the_banked_answer(s, EscalationReason::CumulativeTokensExceeded);
 }
 
-/// The malformed-call escalation fires on the salvaged call itself: two
-/// turns of ungranted names, then a turn that checkpoints and whose salvaged
-/// call is ungranted too.
 #[test]
 #[serial_test::serial]
 fn a_malformed_call_escalation_after_a_salvage_carries_the_banked_answer() {
@@ -1419,22 +1271,12 @@ fn a_malformed_call_escalation_after_a_salvage_carries_the_banked_answer() {
     assert_escalates_with_the_banked_answer(s, EscalationReason::MalformedToolCallsExhausted);
 }
 
-// ─── a salvaged turn does not steer the next one ─────────────────────────
-//
-// A salvage keeps the turn's accumulation (for an escalation to hand over)
-// until the next call opens a new turn, and that call's bound and stream gate
-// are chosen before it does. The new turn must start as any fresh turn does.
+// A salvaged turn does not steer the next one's bound or stream gate: #3614.
 
-/// Observation cadences far enough apart that the trajectory names which one
-/// a call carried: the reasoning check-in is 100 characters, the generation
-/// check-in 200.
 const FRESH_REASONING_INTERVAL: u32 = 25;
 const FRESH_GENERATION_INTERVAL: u32 = 50;
 const FRESH_ANSWER_BOUND: u32 = 2_000;
 
-/// Turn 1 reasons and closes its thought, checkpoints on the server's cut,
-/// then its continuation is cut while calling `read` and salvaged. Turn 2
-/// writes 320 characters of plain answer in 4-character pieces and stops.
 fn salvage_then_fresh_turn() -> Vec<Reply> {
     let read = serde_json::json!({"tool_calls": [{"index": 0, "id": "call_0", "type": "function",
         "function": {"name": "read", "arguments": READ_X}}]});
@@ -1454,8 +1296,6 @@ fn salvage_then_fresh_turn() -> Vec<Reply> {
     ]
 }
 
-/// `(interval_tokens, slice_chars)` of the first stream-gate observation on
-/// the call with sequence `seq`.
 fn first_gate_observation(out_dir: &std::path::Path, seq: u64) -> Option<(u64, u64)> {
     render_events(out_dir).iter().find_map(|line| {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -1479,11 +1319,6 @@ fn a_salvaged_turn_does_not_steer_the_next_turns_first_call() {
     let salvages =
         render_events(ran.out_dir.path()).iter().filter(|e| e.contains("\"dispatch.per_turn_cap.salvaged\"")).count();
     assert_eq!(salvages, 1, "precondition: turn 1's continuation is salvaged");
-    // The dispatch has reasoned, so a fresh turn's first call carries the
-    // reasoning check-in, observed every 100 characters of THIS call's text.
-    // The salvaged turn closed its thought and holds 20 characters of
-    // answer: steered by it, the call carries the generation check-in and
-    // the gate first observes that answer plus 200 new characters.
     assert_eq!(
         first_gate_observation(ran.out_dir.path(), 2),
         Some((u64::from(FRESH_REASONING_INTERVAL), 100)),
@@ -1491,18 +1326,7 @@ fn a_salvaged_turn_does_not_steer_the_next_turns_first_call() {
     );
 }
 
-// ─── the structured compactor's budget ───────────────────────────────────
-//
-// A structured-slot compaction renders a budget block into the SYSTEM
-// message it installs, so the model paces itself against it. The block's
-// per-call line comes from `BudgetSnapshot::max_tokens_per_call`, and both
-// compaction sites, the main loop and the resume catch-up, fill it with the
-// answer ceiling (#3142): the line names a per-turn emission ceiling, which a
-// check-in interval is not (the turn continues past it), and what a
-// non-streamed call carries on the wire is that interval. The numbers below
-// keep the three candidate values apart (answer 10,000, generation check-in
-// 4,000, and the 32,000 built-in) so a site passing the wrong one reads as a
-// different line.
+// The structured compactor's per-call budget line is the answer ceiling: #3142.
 
 const STRUCTURED_SUMMARY: &str = r#"{"objective": "finish", "current_truth": {}, "compaction_metadata": {"schema_version": "0.1", "generation": 1, "source_message_count": 3}, "completed_decisions": "decision one"}"#;
 
@@ -1510,8 +1334,6 @@ fn structured_cfg() -> compaction::CompactionConfig {
     compaction::CompactionConfig { strategy: compaction::CompactionStrategy::StructuredSlot, ..compaction_cfg(None) }
 }
 
-/// The thread a structured compaction can shrink: one heavy message in the
-/// middle, the preserved head and tail around it.
 fn heavy_thread() -> Vec<Message> {
     vec![
         Message::system("test system"),
@@ -1525,7 +1347,6 @@ fn heavy_thread() -> Vec<Message> {
     ]
 }
 
-/// The per-call line of the budget block the request carried, if any.
 fn per_call_line(request: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(request).unwrap();
     v["messages"].as_array()?.iter().find_map(|m| {
@@ -1605,9 +1426,7 @@ fn the_resume_catch_up_tells_the_structured_compactor_the_answer_cap() {
     );
 }
 
-/// (#3745) A structured compactor reply that parses but says nothing must not
-/// replace the middle of the thread. `body` is the compactor's reply to both
-/// the first attempt and the one retry; the run then ends on "done".
+/// Why: #3745.
 fn assert_an_empty_structured_reply_is_skipped(name: &'static str, body: &str) {
     let mut s = Scenario::new(
         name,

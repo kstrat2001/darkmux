@@ -1,8 +1,5 @@
-//! (#1221) The prefill bodies and the operator's bounds.
-//!
-//! The invariant that matters is the last one: keep-thinking and wrap-up must
-//! stay one delimiter apart. If that ever stops being true the design has
-//! drifted, because that single character is the entire control surface.
+//! Keep-thinking and wrap-up stay one delimiter apart; that character is the
+//! whole control surface: #1221.
 
 use super::*;
 
@@ -39,14 +36,8 @@ fn the_two_prefills_differ_only_by_the_closing_delimiter() {
     );
 }
 
-/// (#1221) The production path no longer calls `conclude_now_prefill`: it
-/// writes `THINK_CLOSE` into the accumulation once, then keeps building every
-/// later prefill with `continue_thinking_prefill`. That refactor is only safe
-/// because the two are the same string, which is what this pins.
-///
-/// The equivalence is load-bearing rather than cosmetic — it is what lets a
-/// concluded thought survive subsequent checkpoints without the harness having
-/// to remember to re-append a delimiter it would eventually forget.
+/// Later prefills are built with `continue_thinking_prefill` after `THINK_CLOSE`
+/// is written once, which is safe only while the two are the same string: #1221.
 #[test]
 fn closing_the_accumulation_equals_the_concluded_prefill() {
     let reasoning = "checked the roster, then the sink";

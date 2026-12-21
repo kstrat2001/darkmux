@@ -1,17 +1,5 @@
-//! (#2889) The model writing a tool call must stay visible while the
-//! endpoint is silent.
-//!
-//! The shape is measured, not invented. A raw SSE probe asking LM Studio for
-//! one `write` call: reasoning chunks for 15.8s, then a `tool_calls` delta
-//! carrying only the function NAME at 15.9s, then NOTHING for 7s while the
-//! model generated the arguments, then every one of the 3,455 argument
-//! characters in one chunk and `finish_reason: tool_calls`. The runtime only
-//! wrote a trajectory event when a chunk arrived, so the host forwarded no
-//! heartbeat during that silence and the viewer read STALL (or PROMPT).
-//!
-//! The fixture is that stream in miniature, with the tick scaled down: the
-//! silence is several ticks long, so a runtime that only writes on chunk
-//! arrival writes nothing inside it.
+//! A tool call being written stays visible while the endpoint is silent: #2889.
+//! The fixture is the measured LM Studio stream in miniature, the tick scaled down.
 #![allow(clippy::too_many_arguments)]
 
 use super::*;
@@ -65,7 +53,6 @@ fn run(url: String, ws: &std::path::Path) {
     .expect("the stream completes");
 }
 
-/// Name chunk, then a silence of ~6 ticks, then the arguments in one chunk.
 fn probe_shaped_stream() -> Vec<(Duration, String)> {
     let args = r#"{"path":"a.txt","content":"hello"}"#;
     vec![
@@ -91,9 +78,6 @@ fn probe_shaped_stream() -> Vec<(Duration, String)> {
     ]
 }
 
-/// The silence between the name chunk and the arguments chunk must carry
-/// "still writing" events naming the tool, with `generated_chars` unchanged
-/// (nothing new arrived, so nothing new is counted).
 #[test]
 #[serial_test::serial]
 fn a_silent_tool_call_keeps_emitting_writing_events_through_the_silence() {
@@ -136,15 +120,12 @@ fn a_silent_tool_call_keeps_emitting_writing_events_through_the_silence() {
         assert_eq!(w["seq"], 1);
     }
 
-    // The chunk that NAMED the tool already says so — the viewer switches at
-    // the name, not one tick later.
+    // The naming chunk already says so: the viewer switches at the name.
     assert_eq!(name_partial["phase"], "writing_tool_call");
     assert_eq!(name_partial["tool_name"], "write");
 }
 
-/// The inverse: a silence with NO tool call named (plain reasoning pauses,
-/// prompt processing) writes no writing events and names no phase. Ticking
-/// there would claim a state the model is not in.
+/// The inverse: no tool call named, so no writing events: #2889.
 #[test]
 #[serial_test::serial]
 fn a_silence_without_a_named_tool_call_writes_no_writing_events() {
@@ -168,10 +149,7 @@ fn a_silence_without_a_named_tool_call_writes_no_writing_events() {
     );
 }
 
-/// (#2889 review, C3) Once a named call's arguments have arrived, the call is
-/// written. A silence after that (a delayed finish chunk, or a pause before a
-/// second call) must not tick "writing" for the finished call, and the chunks
-/// that follow must not be stamped with the writing phase.
+/// Why: #2889.
 #[test]
 #[serial_test::serial]
 fn a_silence_after_the_arguments_arrived_writes_no_writing_events() {
@@ -192,7 +170,6 @@ fn a_silence_after_the_arguments_arrived_writes_no_writing_events() {
             Duration::from_millis(20),
             chunk(serde_json::json!({"tool_calls": [{"index": 0, "function": {"arguments": args}}]}), None),
         ),
-        // The finish chunk is late: several ticks of silence with the call done.
         (TICK * 5, chunk(serde_json::json!({}), Some("tool_calls"))),
     ];
     run(sse_server_scripted(script), ws.path());
@@ -216,11 +193,7 @@ fn a_silence_after_the_arguments_arrived_writes_no_writing_events() {
     );
 }
 
-/// (#2928 review, MF1) The live channel's cadence never reaches the
-/// runtime's kept artifact: through the FULL loop (the production tick),
-/// the same stream writes the same trajectory, line for line, whatever
-/// `DARKMUX_LIVE_SAMPLE_MS` says (even if a host forwarded it). Live
-/// freshness through a silence is the HOST's job.
+/// The live cadence never reaches the kept trajectory: #2928.
 #[test]
 #[serial_test::serial]
 fn the_trajectory_is_identical_with_the_live_channel_on_and_off() {
@@ -228,7 +201,6 @@ fn the_trajectory_is_identical_with_the_live_channel_on_and_off() {
         let args = r#"{"path":"a.txt","content":"hello"}"#;
         vec![
             (Duration::ZERO, chunk(serde_json::json!({"tool_calls": [{"index": 0, "id": "c", "type": "function", "function": {"name": "write", "arguments": ""}}]}), None)),
-            // A silence long enough for one production (1 s) tick.
             (Duration::from_millis(1_500), chunk(serde_json::json!({"tool_calls": [{"index": 0, "function": {"arguments": args}}]}), None)),
             (Duration::ZERO, chunk(serde_json::json!({}), Some("tool_calls"))),
         ]

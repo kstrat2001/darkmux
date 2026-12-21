@@ -1,9 +1,5 @@
-//! (#3207) The compactor's own unmanaged endpoint reaches the REAL
-//! `darkmux-runtime` binary's argument loop and stdin read: the flags are
-//! accepted, a bad value exits 2 naming the flag, and a compactor header the
-//! stdin blob does not carry exits 2 before any model call. Same seam as
-//! `compactor_disclosure.rs`; `--base-url http://127.0.0.1:1` is a dead port,
-//! so nothing here reaches a model.
+//! The compactor's own endpoint flags reach the real binary's argument loop and
+//! stdin read: #3207. `--base-url http://127.0.0.1:1` is a dead port.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -69,15 +65,8 @@ fn a_compactor_header_missing_from_stdin_exits_2_before_any_call() {
     assert!(stderr.contains("--compactor-auth-header-stdin"), "{stderr}");
 }
 
-/// (#3207 review F1) The compactor client the binary builds from these
-/// flags is the one compaction uses: with the brain on one mock (LM Studio's
-/// stand-in, at `--base-url`) and the compactor's endpoint on another, a
-/// forced compaction reaches the compactor's endpoint with the bare id, its
-/// dialect (`max_tokens`) and the header piped on stdin, and never the brain.
-// A bare `MockServer`: an integration test cannot reach the bin crate's
-// `test_support::GuardedMockServer`. The #2599 shadowing it guards against
-// cannot happen here: each server's mocks match disjoint `model` values, and
-// the assertions read each mock's own hit count.
+/// Why: #3207. A bare `MockServer`, since an integration test cannot reach
+/// `GuardedMockServer`; the mocks match disjoint `model`s, so #2599 cannot happen.
 #[allow(clippy::disallowed_types)]
 #[test]
 fn a_forced_compaction_reaches_the_compactor_endpoint_with_its_stdin_header() {
@@ -87,9 +76,6 @@ fn a_forced_compaction_reaches_the_compactor_endpoint_with_its_stdin_header() {
         "id": "call_1", "type": "function",
         "function": { "name": "read", "arguments": "{\"path\":\"/workspace/x.txt\",\"offset\":1,\"limit\":0}" },
     }]);
-    // Every brain turn reports a prompt far past the threshold and asks for
-    // a tool, so the loop keeps going and compaction fires once there is a
-    // middle to replace.
     let _brain_turns = brain.mock(|when, then| {
         when.method(POST).path("/v1/chat/completions").body_contains("\"brain-model\"");
         then.status(200).json_body(serde_json::json!({

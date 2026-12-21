@@ -135,9 +135,6 @@ fn finish_reasons_map_onto_the_chat_completions_spellings() {
     assert_eq!(finish_reason("pause_turn"), "pause_turn");
 }
 
-/// A recorded-shape Messages stream (text, a tool call split across two
-/// JSON deltas, the late usage) accumulates to the same response the
-/// chat-completions path would build.
 #[test]
 fn a_streamed_reply_accumulates_text_tool_calls_and_combined_usage() {
     let events = [
@@ -180,8 +177,7 @@ fn an_error_event_mid_stream_is_an_error_not_a_quiet_end() {
     assert!(e.to_string().contains("overloaded_error"), "{e}");
 }
 
-/// Serve one HTTP response on loopback and hand back the request it read
-/// (head and body), so a test sees exactly what the client sent.
+/// Serves one response on loopback and hands back the request it read.
 fn serve_once(response: &'static [u8]) -> (String, std::sync::mpsc::Receiver<String>) {
     use std::io::{BufRead, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -217,9 +213,7 @@ fn messages_client(url: &str) -> crate::lmstudio::LmStudioClient {
         .with_auth_header("Authorization", "Bearer test-key")
 }
 
-/// The whole streaming path on real SSE bytes: the client sends the
-/// Messages body with the version header, and the `event:`-framed stream
-/// (which ends on `message_stop`, with no `[DONE]`) reads back as chunks.
+/// The whole streaming path on real SSE bytes; the stream ends on `message_stop`.
 #[test]
 fn the_client_streams_a_messages_reply_over_the_wire() {
     let (url, seen) = serve_once(
@@ -261,7 +255,6 @@ fn the_client_reads_a_non_streamed_messages_reply() {
     assert!(!sent.contains(r#""stream""#), "{sent}");
 }
 
-/// The other dialects never send the Messages version header.
 #[test]
 fn a_chat_completions_client_sends_no_anthropic_version() {
     let (url, seen) = serve_once(
@@ -276,9 +269,7 @@ fn a_chat_completions_client_sends_no_anthropic_version() {
 }
 
 
-/// A cut turn handed back as a trailing assistant message (the checkpoint's
-/// prefill) is followed by the continuation note, since Claude refuses a
-/// conversation that ends on the assistant.
+/// Claude refuses a conversation that ends on the assistant, so a note follows.
 #[test]
 fn a_trailing_assistant_prefill_is_followed_by_the_continuation_note() {
     let req = request(vec![Message::user("Write the file."), Message::assistant_prefill("fn main() {\n    let x = ")]);
@@ -287,20 +278,16 @@ fn a_trailing_assistant_prefill_is_followed_by_the_continuation_note() {
     assert_eq!(msgs.len(), 3, "{body}");
     assert_eq!(msgs[1], json!({"role": "assistant", "content": [{"type": "text", "text": "fn main() {\n    let x = "}]}));
     assert_eq!(msgs[2], json!({"role": "user", "content": [{"type": "text", "text": CONTINUE_CUT_TURN}]}));
-    // (#3833, contract 6) The note's exact text, now built from the
-    // sentences it shares with the chat-completions note.
+    // Why: #3833.
     assert_eq!(
         CONTINUE_CUT_TURN,
         "[darkmux-runtime] Your previous turn was cut off at the output limit. Continue it exactly where it \
          stopped, without repeating anything already written."
     );
-    // A conversation that already ends on the user gets no note.
     let ends_on_user = request_body(&request(vec![Message::user("hi")]), false).unwrap();
     assert_eq!(ends_on_user["messages"].as_array().unwrap().len(), 1);
 }
 
-/// Two tool calls in one reply, their argument deltas interleaved, land in
-/// their own slots.
 #[test]
 fn interleaved_tool_call_deltas_land_in_their_own_calls() {
     let events = [
@@ -324,8 +311,6 @@ fn interleaved_tool_call_deltas_land_in_their_own_calls() {
     assert_eq!(got, vec![("t_a", "read", r#"{"path":"a"}"#), ("t_b", "grep", r#"{"q":"x"}"#)]);
 }
 
-/// A stream cut before `message_delta` (a client-side checkpoint, an idle
-/// cut) still reports the prompt it was served.
 #[test]
 fn a_stream_cut_before_its_final_delta_still_reports_the_prompt() {
     let mut t = StreamTranslator::default();
@@ -339,8 +324,6 @@ fn a_stream_cut_before_its_final_delta_still_reports_the_prompt() {
     assert_eq!((u.prompt, u.cached, u.completion, u.total), (Some(50_005), Some(50_000), None, None));
 }
 
-/// The chat-completions stream still ends at the first unparseable chunk:
-/// a valid chunk after it is never read.
 #[test]
 fn a_bad_chat_completions_chunk_ends_the_stream() {
     use crate::lmstudio::ChunkStream;

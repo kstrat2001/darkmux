@@ -1,11 +1,5 @@
-//! What a tool may hold in memory, and that no file can block one. `read`,
-//! `search`, `edit`, `write` and `create_finding` open a file once, refuse
-//! anything but a regular file at that open (a named pipe with no writer
-//! would block a plain open, or a read, for ever, and a tool call has no
-//! deadline), and never read more of it than their cap. Memory is the most
-//! the calling thread held at once ([`thread_alloc`]), so a whole-file read
-//! of a sparse file far over the cap shows, and nothing is ever resident on
-//! disk.
+//! File tools hold at most their cap in memory and never block on a named pipe:
+//! #3643.
 
 use super::*;
 use crate::test_support::thread_alloc::peak_allocated_during;
@@ -20,23 +14,20 @@ fn workspace() -> tempfile::TempDir {
     tempfile::Builder::new().prefix("darkmux-runtime-bounds-test").tempdir().expect("create tempdir")
 }
 
-/// A sparse file of `len` bytes starting with `head`: it takes no disk and
-/// no memory until something reads it.
+/// Takes no disk and no memory until something reads it.
 fn sparse(path: &Path, head: &[u8], len: usize) {
     fs::write(path, head).unwrap();
     fs::OpenOptions::new().write(true).open(path).unwrap().set_len(len as u64).unwrap();
 }
 
-/// A named pipe at `path`, with no writer and no reader.
 fn fifo(path: &Path) -> PathBuf {
     let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo {path:?}");
     path.to_path_buf()
 }
 
-/// `f`'s result within five seconds, or a failure naming what blocked. A
-/// call still blocked on the pipe is released by opening its other end, so
-/// a failing run does not leave a thread behind.
+/// A call still blocked on the pipe is released by opening its other end, so a
+/// failing run leaves no thread behind.
 fn within_seconds<T: Send + 'static>(what: &str, pipe: &Path, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -212,8 +203,7 @@ fn a_directory_is_named_as_one() {
 #[test]
 fn a_cut_that_splits_a_character_still_searches_what_comes_before_it() {
     let ws = workspace();
-    // 7 bytes, then two-byte characters: the cap at an even byte count
-    // falls inside one.
+    // The cap at an even byte count falls inside a two-byte character.
     let body = format!("needle\n{}", "é".repeat(SEARCH_FILE_MAX_BYTES as usize / 2 + 10));
     assert_eq!((SEARCH_FILE_MAX_BYTES as usize - 7) % 2, 1, "the cap splits a character");
     fs::write(ws.path().join("big.txt"), body).unwrap();
