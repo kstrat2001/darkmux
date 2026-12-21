@@ -1,12 +1,5 @@
-//! (#3468) The machine-readable code on every refusal of `darkmux client
-//! serve` and on every failed client work item, beside the sentence for a
-//! person: an app branches on the code, never on the wording.
-//!
-//! One wire spelling per value (`snake_case`, from serde), and a new value
-//! is additive. A failed run's code is the one its `dispatch.error` record
-//! carries (`payload.code`), read through [`ClientCode::of_dispatch`], never
-//! re-derived from the failure's text. Registered with the enums that are no
-//! setting (`config_enum`'s `NOT_SETTINGS`): it is a wire value.
+//! The machine-readable code on every `client serve` refusal and failed client work item: an app branches
+//! on the code, never the wording. A failed run's code is its `dispatch.error` code. Why: #3468.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +7,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientCode {
-    // ── The request itself ──
     /// Not from an app on this machine (a proxy, another host, a web page).
     NotLocal,
     /// (#3560) Not from an app on this machine, and not through the tailnet
@@ -92,7 +84,6 @@ pub enum ClientCode {
     /// darkmux failed; its log says why.
     Internal,
 
-    // ── Previews ──
     /// `clients.preview.enabled` is off on this machine (403).
     PreviewDisabled,
     /// A worktree with no recorded checkout of the user's, or no longer a
@@ -107,7 +98,6 @@ pub enum ClientCode {
     /// The recipe cannot be used as written (422).
     RecipeInvalid,
 
-    // ── Workspaces ──
     /// The repository's own git config defines a filter driver darkmux
     /// does not run (#3457).
     FilterInRepoConfig,
@@ -132,7 +122,6 @@ pub enum ClientCode {
     /// remove it with `force`.
     UnsavedCommits,
 
-    // ── A workspace's git (#3681, `POST /client/workspaces/{name}/git`) ──
     /// (#3681) Something else holds the work copy now (409): the refusal's
     /// `holder` names it (`run`, `undo`, `edit`, `git:<verb>`,
     /// `preview_install`) and `work_id` the run, when it is one. Retry once
@@ -171,7 +160,6 @@ pub enum ClientCode {
     /// nothing to compare with on the remote (409).
     NoUpstream,
 
-    // ── A failed run, from its `dispatch.error` `code` ──
     /// The memory is held by a running dispatch; retry later.
     Busy,
     /// The model does not fit this machine; retrying cannot help.
@@ -195,11 +183,8 @@ pub enum ClientCode {
 }
 
 impl ClientCode {
-    /// The one wire spelling, as serde writes it (`snake_case`), never
-    /// written out by hand: what every `code` field carries, a dispatch
-    /// refusal's (`EngineRefusal`, `ServerError`, the wave planner's) and a
-    /// model's `availability` alike (#3574), so the two cannot drift. Each
-    /// spelling is read from serde once and kept for the process.
+    /// The one wire spelling, read from serde once: every `code` field carries it, so they cannot drift.
+    /// Why: #3574.
     pub fn as_str(self) -> &'static str {
         static SPELLED: std::sync::OnceLock<
             std::sync::Mutex<std::collections::HashMap<ClientCode, &'static str>>,
@@ -217,9 +202,7 @@ impl ClientCode {
         })
     }
 
-    /// A failed run's code from its `dispatch.error` `code` (`None`: the
-    /// record names none, or there is no record): the same spelling, read.
-    /// A code this build does not know is [`ClientCode::DispatchFailed`].
+    /// A code this build does not know is `ClientCode::DispatchFailed`.
     pub fn of_dispatch(code: Option<&str>) -> ClientCode {
         code.and_then(|c| {
             serde_json::from_value::<ClientCode>(serde_json::Value::String(c.to_string())).ok()
@@ -313,9 +296,6 @@ mod tests {
         }
     }
 
-    /// A failed run's code is its `dispatch.error` code, read as spelled; a
-    /// code this build does not know, or a refusal code that is no run
-    /// failure, or none, is `dispatch_failed`.
     #[test]
     fn a_failed_runs_code_is_read_from_its_dispatch_error() {
         use ClientCode::*;
