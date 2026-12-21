@@ -335,19 +335,14 @@ mod imp {
         gpu_freqs: Vec<u32>,
     }
 
-    // SAFETY: every field is an owned CF/IOReport handle. The probe is never
-    // shared without external synchronization — the daemon and dispatch
-    // samplers each construct their own inside their own thread, and the
-    // process-wide `sample_host()` probe is behind a `Mutex`. `Send` is
-    // needed only so that `Mutex<HostProbe>` can live in a `static`.
+    // SAFETY: owned CF/IOReport handles, never shared unsynchronized (each sampler builds its own; the
+    // `sample_host()` probe is behind a `Mutex`); `Send` only lets `Mutex<HostProbe>` live in a `static`.
     unsafe impl Send for IoReportProbe {}
 
     impl Drop for IoReportProbe {
         fn drop(&mut self) {
-            // SAFETY: each pointer was either created by us (owned) or is
-            // null; `release` no-ops on null. The dlopen handle is
-            // deliberately NOT closed — other probes in the process may hold
-            // symbols from it, and the loader keeps one copy regardless.
+            // SAFETY: each pointer is owned or null, and `release` no-ops on null. The dlopen handle is not closed:
+            // other probes may hold symbols from it.
             unsafe {
                 iokit::release(self.prev);
                 iokit::release(self.subs as *const c_void);
@@ -358,9 +353,8 @@ mod imp {
 
     impl IoReportProbe {
         pub fn new() -> Option<Self> {
-            // SAFETY: every call below is null-checked before use, and each
-            // owned CF reference is either stored on `self` (released in
-            // `Drop`) or released before returning.
+            // SAFETY: every call is null-checked before use, and each owned CF reference is stored on `self`
+            // (released in `Drop`) or released before returning.
             unsafe {
                 let (_handle, syms) = load_syms()?;
                 let all = (syms.copy_all)(0, 0);
@@ -447,9 +441,8 @@ mod imp {
 
         /// `None` on the first call (every IOReport number is a counter delta) and on any sampling failure.
         pub fn sample(&mut self, interval_ms: u64) -> Option<IoReportSample> {
-            // SAFETY: `subs`/`chan` are non-null for the probe's lifetime
-            // (checked in `new`); the sample dictionaries are owned and
-            // released exactly once each.
+            // SAFETY: `subs`/`chan` are non-null for the probe's lifetime (checked in `new`); the sample
+            // dictionaries are owned and released exactly once each.
             unsafe {
                 let cur = (self.syms.create_samples)(
                     self.subs,

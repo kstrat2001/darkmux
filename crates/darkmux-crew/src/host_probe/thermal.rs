@@ -44,10 +44,8 @@ mod imp {
         msg_send_i64: FnMsgSendI64,
     }
 
-    // SAFETY: `process_info` is the `+[NSProcessInfo processInfo]` singleton
-    // and `sel_thermal_state` an interned selector — both are immortal,
-    // immutable process-wide values, and `-thermalState` is documented as
-    // safe to read from any thread.
+    // SAFETY: the `processInfo` singleton and an interned selector are immortal and immutable process-wide,
+    // and `-thermalState` is documented as safe to read from any thread.
     unsafe impl Send for Objc {}
     unsafe impl Sync for Objc {}
 
@@ -55,9 +53,8 @@ mod imp {
     fn objc() -> Option<&'static Objc> {
         static CELL: OnceLock<Option<Objc>> = OnceLock::new();
         CELL.get_or_init(|| {
-            // SAFETY: every pointer is null-checked before the next use, and
-            // each transmute is from a `dlsym` result to that symbol's real
-            // C signature.
+            // SAFETY: every pointer is null-checked before the next use, and each transmute is from a `dlsym` result
+            // to that symbol's real C signature.
             unsafe {
                 let path = CString::new("/usr/lib/libobjc.A.dylib").ok()?;
                 let h = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);

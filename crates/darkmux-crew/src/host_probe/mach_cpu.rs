@@ -104,9 +104,8 @@ mod imp {
         let cname = CString::new(name).ok()?;
         let mut out: u32 = 0;
         let mut len = std::mem::size_of::<u32>();
-        // SAFETY: `out`/`len` are a correctly-sized u32 destination for an
-        // integer sysctl; a non-zero return leaves `out` untouched and we
-        // discard it.
+        // SAFETY: `out`/`len` are a correctly sized u32 destination for an integer sysctl; a non-zero return
+        // leaves `out` untouched and we discard it.
         let rc = unsafe {
             libc::sysctlbyname(
                 cname.as_ptr(),
@@ -189,9 +188,8 @@ mod imp {
         let mut cpu_count: libc::natural_t = 0;
         let mut info: libc::processor_info_array_t = std::ptr::null_mut();
         let mut info_count: libc::mach_msg_type_number_t = 0;
-        // SAFETY: the out-params are the shapes host_processor_info documents;
-        // on KERN_SUCCESS it hands back a vm_allocate'd array we own and free
-        // below, and on failure it writes nothing we read.
+        // SAFETY: out-params in the shapes `host_processor_info` documents; on KERN_SUCCESS it returns a
+        // vm_allocate'd array we own and free below, and on failure writes nothing we read.
         let kr = unsafe {
             libc::host_processor_info(
                 libc::mach_host_self(),
@@ -221,9 +219,8 @@ mod imp {
                 nice: s[libc::CPU_STATE_NICE as usize] as u32,
             });
         }
-        // SAFETY: freeing exactly the allocation host_processor_info handed us,
-        // with the byte length it reported. Not freeing it leaks ~300 bytes per
-        // sample, which at a 2s cadence is a real leak over a long dispatch.
+        // SAFETY: frees exactly the allocation `host_processor_info` handed us, with the byte length it
+        // reported; not freeing it leaks ~300 bytes per sample.
         unsafe {
             libc::vm_deallocate(
                 libc::mach_task_self(),
