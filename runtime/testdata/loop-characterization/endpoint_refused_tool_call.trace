@@ -11,7 +11,7 @@ messages:
 sleeps: []
 requests:
   #1 model="test-model" max_tokens=32000 stream=true roles=[system,user]
-  #2 model="test-model" max_tokens=32000 stream=true roles=[system,user,user]
+  #2 model="test-model" max_tokens=32000 stream=true roles=[system,user]
 checkpoint: turns=1 tokens=0 compactions=0 hand_back=false pending=0 seq_base=0 head_started=false roles=[system,user,system]
 events:
   {"schema_version":"1.2","type":"trajectory.header"}

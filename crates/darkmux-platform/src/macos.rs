@@ -678,11 +678,18 @@ fn command_stdout(_cmd: &str, _args: &[&str]) -> Option<String> {
 /// output when nothing listens: that is an empty answer, not a failure.
 #[cfg(target_os = "macos")]
 fn lsof_listen_pids(port: u16) -> Option<String> {
-    let out = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"])
-        .current_dir("/")
-        .output()
-        .ok()?;
+    lsof_listen_with(std::path::Path::new("/usr/sbin/lsof"), port, LSOF_BOUND)
+}
+
+/// [`lsof_listen_pids`] run as `program` (a stub in a test), within `bound`
+/// ([`LSOF_BOUND`]), as its connections sibling is (#3769): it runs under
+/// the endpoint lock, so an lsof hung on a stuck mount is no answer, never a
+/// wait without end. (Compiled on every OS for its test; only macOS runs lsof.)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn lsof_listen_with(program: &std::path::Path, port: u16, bound: std::time::Duration) -> Option<String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"]).current_dir("/");
+    let out = crate::output_within(cmd, bound)?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     match out.status.code() {
         Some(0) => Some(stdout),
@@ -1434,18 +1441,19 @@ fn page_size() -> Option<u64> {
 }
 
 /// Free plus inactive pages from `vm_stat` output, in bytes. A field that is
-/// present but unparseable is no figure at all.
+/// present but unparseable is no figure at all, and so is output missing
+/// either labeled line (#3769): unknown, never 0 bytes free.
 pub(crate) fn reclaimable_from_vm_stat(vm_stat: &str, page_size: u64) -> Option<u64> {
-    let mut free_pages: u64 = 0;
-    let mut inactive_pages: u64 = 0;
+    let mut free_pages = None;
+    let mut inactive_pages = None;
     for line in vm_stat.lines() {
         if let Some(rest) = line.strip_prefix("Pages free:") {
-            free_pages = parse_pages_field(rest)?;
+            free_pages = Some(parse_pages_field(rest)?);
         } else if let Some(rest) = line.strip_prefix("Pages inactive:") {
-            inactive_pages = parse_pages_field(rest)?;
+            inactive_pages = Some(parse_pages_field(rest)?);
         }
     }
-    Some((free_pages + inactive_pages).saturating_mul(page_size))
+    Some((free_pages? + inactive_pages?).saturating_mul(page_size))
 }
 
 /// A `vm_stat` page count (`"   1234567."`), separators dropped.

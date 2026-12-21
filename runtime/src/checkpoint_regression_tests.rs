@@ -367,6 +367,8 @@ fn an_answer_after_the_models_own_think_close_is_delivered() {
 #[test]
 #[serial_test::serial]
 fn an_absent_usage_object_does_not_make_every_boundary_fatal() {
+    // (#3833) Bounded: a regression that loops forever reports red here.
+    crate::test_support::within(std::time::Duration::from_secs(30), || {
     let server = GuardedMockServer::start();
     let answer: String = (0..200).map(|j| format!("word{j} ")).collect();
     let _m = server.mock(move |when, then| {
@@ -402,6 +404,7 @@ fn an_absent_usage_object_does_not_make_every_boundary_fatal() {
         Ok(o) => eprintln!("Ok: {:?} final={:?}", o.terminal_reason, o.final_answer),
         Err(e) => panic!("PROVEN: usage-absent boundary is a hard Err — {e}"),
     }
+    });
 }
 
 /// (#1959) A per-turn-cap SALVAGE is not a terminal finish.

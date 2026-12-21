@@ -392,6 +392,9 @@ pub struct LmStudioClient {
     /// (#2902) The endpoint's declared dialect; `None` keeps the pre-#2902
     /// rule (rename the cap field iff `chat_url_override` is set).
     dialect: Option<Dialect>,
+    /// (#3833) What the endpoint does with a trailing assistant message
+    /// (`--assistant-prefill`): continue it (the default) or restart.
+    assistant_prefill: crate::cut_turn::AssistantPrefill,
 }
 
 impl LmStudioClient {
@@ -427,6 +430,7 @@ impl LmStudioClient {
             chat_url_override: None,
             auth_header: None,
             dialect: None,
+            assistant_prefill: Default::default(),
         }
     }
 
@@ -439,6 +443,21 @@ impl LmStudioClient {
     pub fn with_chat_url(mut self, url: impl Into<String>) -> Self {
         self.chat_url_override = Some(url.into());
         self
+    }
+
+    /// (#3833) Declare what the endpoint does with a trailing assistant
+    /// message (see [`crate::cut_turn`]).
+    pub fn with_assistant_prefill(mut self, prefill: crate::cut_turn::AssistantPrefill) -> Self {
+        self.assistant_prefill = prefill;
+        self
+    }
+
+    /// (#3833) Whether a cut-off turn goes in a request as a note rather
+    /// than as the assistant message it is in the conversation: the endpoint
+    /// restarts a trailing assistant message, and the dialect is not
+    /// `messages`, which carries a cut-off turn forward itself.
+    pub fn carries_cut_turn_as_note(&self) -> bool {
+        self.assistant_prefill == crate::cut_turn::AssistantPrefill::Restarts && !self.speaks_messages()
     }
 
     /// (#2902) Declare the endpoint's dialect (see [`Dialect`]).
@@ -666,6 +685,7 @@ pub(crate) fn build_streaming_request_body(req: &ChatRequest, remote: bool) -> R
 /// - The leading run of system messages is one system message
 ///   ([`one_leading_system_message`]).
 /// - A later system message is a user message ([`late_system_notes_as_user`]).
+/// - Adjacent user messages are one ([`adjacent_user_messages_as_one`]).
 /// - Tool-call arguments are a JSON object ([`tool_call_arguments_as_objects`]).
 /// - `tool_choice` is not sent without tools (#3829): vLLM and OpenAI are
 ///   documented to refuse it (not probed here; LM Studio tolerates it), and a
@@ -676,6 +696,7 @@ fn chat_completions_wire(body: &mut serde_json::Map<String, serde_json::Value>, 
     if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
         one_leading_system_message(messages);
         late_system_notes_as_user(messages);
+        adjacent_user_messages_as_one(messages);
         tool_call_arguments_as_objects(messages);
     }
     if !sends_tools(body) {
@@ -757,6 +778,27 @@ fn late_system_notes_as_user(messages: &mut [serde_json::Value]) {
     let leading = messages.iter().take_while(|m| is_system_message(m)).count();
     for m in messages.iter_mut().skip(leading).filter(|m| is_system_message(m)) {
         m["role"] = serde_json::Value::String("user".into());
+    }
+}
+
+/// (#3833) A run of adjacent `user` messages goes on the wire as ONE, their
+/// texts joined by a blank line, as the leading system messages are
+/// ([`one_leading_system_message`]). Strict-alternation chat templates
+/// (Gemma, older Mistral and Llama 2) raise on two user messages in a row,
+/// and a runtime note (a `user` message on the wire since #3824) lands right
+/// after the task or another note. Only messages whose content is text are
+/// merged; the conversation the loop holds is not rewritten.
+fn adjacent_user_messages_as_one(messages: &mut Vec<serde_json::Value>) {
+    let mut i = 1;
+    while i < messages.len() {
+        let text_user = |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("user") && m["content"].is_string();
+        if text_user(&messages[i - 1]) && text_user(&messages[i]) {
+            let next = messages.remove(i);
+            let joined = format!("{}\n\n{}", messages[i - 1]["content"].as_str().unwrap_or_default(), next["content"].as_str().unwrap_or_default());
+            messages[i - 1]["content"] = serde_json::Value::String(joined);
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -1780,6 +1822,60 @@ mod tests {
         // compaction read it as one), and both leading messages are kept.
         assert_eq!(req.messages[5].role, "system");
         assert_eq!((req.messages[0].role.as_str(), req.messages[1].role.as_str()), ("system", "system"));
+    }
+
+    /// (#3833) A cut-off turn goes in a request as a note only where the
+    /// endpoint restarts a trailing assistant message, and never in the
+    /// `messages` dialect, which carries one forward itself.
+    #[test]
+    fn a_cut_off_turn_is_a_note_only_on_a_restarting_chat_completions_endpoint() {
+        use crate::cut_turn::AssistantPrefill::{Continues, Restarts};
+        let client = |prefill, dialect: Option<Dialect>| {
+            let c = LmStudioClient::with_base_url("http://h:1234/v1").with_assistant_prefill(prefill);
+            match dialect {
+                Some(d) => c.with_dialect(d),
+                None => c,
+            }
+        };
+        assert!(!LmStudioClient::with_base_url("http://h:1234/v1").carries_cut_turn_as_note());
+        assert!(!client(Continues, None).carries_cut_turn_as_note());
+        assert!(client(Restarts, None).carries_cut_turn_as_note());
+        assert!(client(Restarts, Some(Dialect::ChatCompletions)).carries_cut_turn_as_note());
+        assert!(!client(Restarts, Some(Dialect::Messages)).carries_cut_turn_as_note());
+    }
+
+    /// (#3833) Adjacent `user` messages go out as ONE, their texts joined by
+    /// a blank line, on every chat-completions body: strict-alternation chat
+    /// templates (Gemma, older Mistral and Llama 2) raise on two in a row,
+    /// and a late runtime note goes out as a user message right after the
+    /// task or another note. Runs after the late notes become user messages,
+    /// so a note after the task merges into it; a user message after a tool
+    /// result, or alone, is untouched.
+    #[test]
+    fn adjacent_user_messages_go_out_as_one() {
+        let mut req = conversation_with_a_late_system_note();
+        req.messages.truncate(3);
+        req.messages.push(Message::system("[darkmux-runtime] note one"));
+        req.messages.push(Message::system("[darkmux-runtime] note two"));
+        for (name, body) in every_chat_completions_body(&req) {
+            assert_eq!(
+                roles_and_texts(&body),
+                [
+                    ("system".to_string(), Some("You are a coding agent.\n\nProject notes.".to_string())),
+                    (
+                        "user".to_string(),
+                        Some("Fix the bug.\n\n[darkmux-runtime] note one\n\n[darkmux-runtime] note two".to_string())
+                    ),
+                ],
+                "{name}"
+            );
+        }
+        // A note after a tool result follows the tool message: nothing to merge.
+        let after_tool = conversation_with_a_late_system_note();
+        for (name, body) in every_chat_completions_body(&after_tool) {
+            let roles: Vec<String> = roles_and_texts(&body).into_iter().map(|(r, _)| r).collect();
+            assert_eq!(roles, ["system", "user", "assistant", "tool", "user"], "{name}");
+        }
     }
 
     /// (#3828) A conversation of system messages only goes out as one system

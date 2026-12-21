@@ -4533,6 +4533,7 @@ fn endpoints_status(
     let name = "endpoints".to_string();
     let mut bad = darkmux_types::config_enum::bad_endpoint_budget_policies(registry);
     bad.extend(darkmux_types::config_enum::bad_endpoint_hardware(registry));
+    bad.extend(darkmux_types::config_enum::bad_endpoint_assistant_prefill(registry));
     let limits = darkmux_types::config_enum::invalid_endpoint_limits(registry);
     let mut invalid = limits.clone();
     invalid.extend(darkmux_types::config_enum::invalid_endpoint_hosts(registry));
@@ -6187,14 +6188,35 @@ fn source_head_sha(root: &std::path::Path) -> Option<String> {
 }
 
 fn check_binary_vs_source() -> Check {
-    let built = built_from_sha(&darkmux_types::build_version());
     let head = env::current_dir()
         .ok()
         .as_deref()
         .and_then(find_darkmux_source_root)
         .as_deref()
         .and_then(source_head_sha);
-    classify_binary_vs_source(built.as_deref(), head.as_deref())
+    binary_vs_source(&darkmux_types::build_version(), head.as_deref())
+}
+
+/// The binary-vs-source row for this build's version string (#3778). A
+/// release binary sitting in a source tree is the normal brew + clone setup:
+/// it passes when its commit is HEAD and is not applicable otherwise, never a
+/// warning whose remedy installs a second darkmux.
+fn binary_vs_source(build_version: &str, head: Option<&str>) -> Check {
+    let built = built_from_sha(build_version);
+    let release = build_version.contains("(release");
+    if let (true, Some(b), Some(h)) = (release, built.as_deref(), head) {
+        if !same_commit(b, h) {
+            return classify_binary_vs_source(None, head);
+        }
+    }
+    classify_binary_vs_source(built.as_deref(), head)
+}
+
+/// Two short SHAs name the same commit when the shorter is a prefix of the
+/// longer: builds stamp 7 characters, `git rev-parse --short` may give more.
+fn same_commit(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    !short.is_empty() && long.starts_with(short)
 }
 
 /// Pure classifier — `built` is the commit this binary was compiled from,
@@ -6216,7 +6238,7 @@ fn classify_binary_vs_source(built: Option<&str>, head: Option<&str>) -> Check {
             "this binary is a packaged build with no source commit to compare",
         );
     };
-    if built == head {
+    if same_commit(built, head) {
         return Check {
             name: BINARY_SOURCE_CHECK_NAME.into(),
             status: Status::Pass,
@@ -7814,10 +7836,12 @@ fn check_ram_headroom_load_projection(platform: &dyn darkmux_platform::Platform)
     let mut total_unloaded_gb = 0.0_f64;
     let mut freed_gb = 0.0_f64;
     let mut pending: Vec<String> = Vec::new();
+    let mut unsized_count = 0;
     for pm in &unloaded {
         let (size_gb, freed, entry) = pending_load(pm, &catalog, &loaded);
         total_unloaded_gb += size_gb;
         freed_gb += freed;
+        unsized_count += usize::from(size_gb <= 0.0);
         pending.push(entry);
     }
 
@@ -7828,7 +7852,39 @@ fn check_ram_headroom_load_projection(platform: &dyn darkmux_platform::Platform)
 
     // A reload unloads darkmux's undersized instance before it loads the new
     // one, so what that instance holds is reclaimable for the load.
-    classify_load_projection(reclaimable_gb + freed_gb, total_unloaded_gb, &pending, profile_name)
+    load_projection_verdict(reclaimable_gb + freed_gb, total_unloaded_gb, &pending, profile_name, unsized_count)
+}
+
+/// [`classify_load_projection`], knowing how many pending models the catalog
+/// could not size (#3780). Each counts as 0 GB, so a total with one is only a
+/// lower bound: a Pass on it is not earned and becomes a Warn naming why. A
+/// Fail or Warn on the sized part alone stands.
+fn load_projection_verdict(
+    reclaimable_gb: f64,
+    total_unloaded_gb: f64,
+    pending: &[String],
+    profile_name: &str,
+    unsized_count: usize,
+) -> Check {
+    let check = classify_load_projection(reclaimable_gb, total_unloaded_gb, pending, profile_name);
+    if unsized_count == 0 || check.status != Status::Pass {
+        return check;
+    }
+    let models = if unsized_count == 1 { "model" } else { "models" };
+    Check {
+        status: Status::Warn,
+        message: format!(
+            "{} — could not size {unsized_count} {models}, so the projection is a lower bound",
+            check.message
+        ),
+        hint: Some(
+            "LM Studio's model list did not give a size for every model this profile \
+             loads (it could not be read, or a profile id is not its model key); \
+             the load may need more memory than shown"
+                .into(),
+        ),
+        ..check
+    }
 }
 
 /// One model the projection still has to load: its catalog size (0 when
@@ -12314,6 +12370,30 @@ mod tests {
         assert!(c.message.contains("not applicable"), "{}", c.message);
     }
 
+    /// (#3778) The real Homebrew release tag: a 7-character short SHA, while
+    /// `git rev-parse --short HEAD` in this repo gives 9. At the release
+    /// commit the row passes; anywhere else a release binary in a source tree
+    /// is the normal brew + clone setup and never warns.
+    #[test]
+    fn binary_vs_source_for_a_release_tag_never_warns() {
+        let at_tag = binary_vs_source("5.12.0 (release 063ce7f)", Some("063ce7f94"));
+        assert_eq!(at_tag.status, Status::Pass, "{}", at_tag.message);
+        assert!(at_tag.message.contains("HEAD"), "{}", at_tag.message);
+        let elsewhere = binary_vs_source("5.12.0 (release 063ce7f)", Some("a1b2c3d4e"));
+        assert_eq!(elsewhere.status, Status::Pass, "{}", elsewhere.message);
+        assert!(elsewhere.message.contains("not applicable"), "{}", elsewhere.message);
+    }
+
+    /// (#3778) A dev build compares by prefix, so a 7- and a 9-character short
+    /// SHA of the same commit match, and a different commit still warns.
+    #[test]
+    fn binary_vs_source_for_a_dev_build_compares_short_shas_by_prefix() {
+        let same = binary_vs_source("5.12.0 (063ce7f)", Some("063ce7f94"));
+        assert_eq!(same.status, Status::Pass, "{}", same.message);
+        let other = binary_vs_source("5.12.0 (063ce7f)", Some("a1b2c3d4e"));
+        assert_eq!(other.status, Status::Warn, "{}", other.message);
+    }
+
     #[test]
     fn source_root_found_only_for_a_darkmux_workspace_with_git() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -12816,6 +12896,23 @@ mod tests {
         items.iter().map(|s| s.to_string()).collect()
     }
 
+    /// (#3780) A model the catalog could not size counts as 0 GB, so a
+    /// projection with one would pass on a figure that is only a lower bound.
+    /// It warns instead, naming why; a sized projection is unchanged, and one
+    /// that already fails on its sized part still fails.
+    #[test]
+    fn load_projection_warns_when_a_model_could_not_be_sized() {
+        let unsized_one = pending(&["some-model (size unknown)"]);
+        let c = load_projection_verdict(5.0, 0.0, &unsized_one, "deep", 1);
+        assert_eq!(c.status, Status::Warn, "{}", c.message);
+        assert!(c.message.contains("could not size 1 model"), "{}", c.message);
+        assert!(c.hint.is_some());
+        let sized = pending(&["google/gemma-3-4b ~3.0 GB"]);
+        assert_eq!(load_projection_verdict(8.0, 3.0, &sized, "balanced", 0).status, Status::Pass);
+        let over = pending(&["compactor ~8.0 GB", "other (size unknown)"]);
+        assert_eq!(load_projection_verdict(4.0, 8.0, &over, "balanced", 1).status, Status::Fail);
+    }
+
     #[test]
     fn load_projection_pass_when_reclaimable_covers_unloaded_plus_safety() {
         // 32 GB tier, 8 GB free, 3 GB compactor pending. 8 − 3 = 5 GB
@@ -13000,6 +13097,14 @@ mod tests {
         let c = endpoints_status(&typo, &[], &mut no_spend, REGISTRY);
         assert_eq!(c.status, Status::Fail, "{}", c.message);
         assert!(c.message.contains("`another-machine`") && c.message.contains("endpoints.studio.hardware"), "{}", c.message);
+        // (#3833, contract 9) An unregistered `assistant_prefill` fails the same row.
+        let prefill = materialized(
+            r#"{"profiles":{"p":{"models":[{"id":"flint","endpoint":"studio"}]}},
+                "endpoints":{"studio":{"url":"http://studio.local:8080/v1","hardware":"unknown","assistant_prefill":"resumes"}}}"#,
+        );
+        let c = endpoints_status(&prefill, &[], &mut no_spend, REGISTRY);
+        assert_eq!(c.status, Status::Fail, "{}", c.message);
+        assert!(c.message.contains("`resumes`") && c.message.contains("endpoints.studio.assistant_prefill"), "{}", c.message);
     }
 
     /// (#3448) A Tensorfold endpoint reads as one darkmux cannot start yet, and

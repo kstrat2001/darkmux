@@ -36,7 +36,6 @@ macro_rules! no_rules {
 }
 
 no_rules!(
-    SingleShotConfig,
     ShellConfig,
     NoopConfig,
     RecordsGatherConfig,
@@ -112,9 +111,26 @@ pub struct ModelCallConfig {
 }
 
 impl ModelCallConfig {
+    /// (#3833, contract 9) An inline endpoint declaring a per-endpoint enum
+    /// value this darkmux does not know is refused, as a registry entry's is
+    /// at preflight. An endpoint named by id is the registry's to check.
+    fn endpoint_rule(&self) -> Result<(), RuleViolation> {
+        let Some(EndpointRef::Inline(ep)) = &self.endpoint else { return Ok(()) };
+        match ep.unregistered_declaration() {
+            Some((key, why)) => Err(RuleViolation::new(&format!("endpoint.{key}"), why)),
+            None => Ok(()),
+        }
+    }
+
     /// The sampling temperature: the configured one, else 0.7.
     pub fn temperature(&self) -> f32 {
         self.temperature.map_or(0.7, |t| t.0) as f32
+    }
+}
+
+impl ConfigRules for SingleShotConfig {
+    fn check(&self) -> Result<(), RuleViolation> {
+        self.call.endpoint_rule()
     }
 }
 
@@ -158,7 +174,7 @@ impl ConfigRules for MapConfig {
                 return Err(RuleViolation::new(key, format!("({}) exceeds the maximum of {}", n.0, u32::MAX)));
             }
         }
-        Ok(())
+        self.call.endpoint_rule()
     }
 }
 

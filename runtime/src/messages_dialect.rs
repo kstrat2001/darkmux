@@ -48,8 +48,10 @@ use serde_json::{json, Map, Value};
 /// checkpoint hands a cut turn back as exactly that trailing message, so in
 /// this dialect the turn stays an assistant turn and this user note follows
 /// it: the model continues the turn instead of restarting it.
-pub const CONTINUE_CUT_TURN: &str = "[darkmux-runtime] Your previous turn was cut off at the output limit. \
-Continue it exactly where it stopped, without repeating anything already written.";
+/// (#3833) Its two sentences are the ones the chat-completions note uses
+/// (`cut_turn::cut_off!`, `cut_turn::continue_exactly!`), one copy of each.
+pub const CONTINUE_CUT_TURN: &str =
+    concat!(crate::cut_turn::cut_off!(), " ", crate::cut_turn::continue_exactly!());
 
 /// The API version header the Messages endpoint requires on every request.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";

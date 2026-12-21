@@ -213,19 +213,25 @@ fn a_create_command_is_the_refusal_or_the_script_that_writes_the_sandbox() {
     assert!(a[6].contains("'8' '67108864' '64 MiB' '/usr/bin/perl'"), "the start script carries the limits: {}", a[6]);
 }
 
-/// (#3112) A created sandbox's start script runs the launcher with only
-/// the launcher's environment (`PATH` and the sandbox's, carried for its
-/// program), then its directory, working directory, the three limit
-/// arguments in order and the program, each one quoted.
+/// (#3112) A created sandbox's start script loads the launcher's
+/// environment (`PATH` and the sandbox's, carried for its program) from
+/// its environment file (#3848), then runs the launcher with its directory,
+/// working directory, the three limit arguments in order and the program,
+/// each one quoted.
 #[test]
 fn a_start_script_carries_the_limits_between_the_workdir_and_the_program() {
     let mut p = perl("darkmux-start-1", Limits::default(), "print 1;");
     p.workdir = Some("/w d".into());
-    let script = SeatbeltBackend::start_script(&p, Path::new("/s/darkmux-start-1"), ["8".into(), "67108864".into(), "64 MiB".into()]);
-    assert!(script.starts_with("exec /usr/bin/env -i "), "{script}");
+    let dir = Path::new("/s/darkmux-start-1");
+    let script = SeatbeltBackend::start_script(&p, dir, ["8".into(), "67108864".into(), "64 MiB".into()]);
+    let load = "[ -f '/s/darkmux-start-1/env' ] || { echo \"seatbelt: no environment file \"'/s/darkmux-start-1/env' >&2; exit 125; }\n\
+                . '/s/darkmux-start-1/env' && rm -f '/s/darkmux-start-1/env' || exit 125\n";
+    assert!(script.starts_with(&format!("{load}exec /bin/sh -c ")), "{script}");
     assert!(script.ends_with(" sh '/s/darkmux-start-1' '/w d' '8' '67108864' '64 MiB' '/usr/bin/perl' '-e' 'print 1;'\n"), "{script}");
-    assert!(script.contains(&format!("'{CARRIED}2=TMPDIR=/s/darkmux-start-1/tmp'")), "the sandbox's own tmp, carried: {script}");
-    assert!(!script.contains("'TMPDIR="), "never the launcher's own: {script}");
+    let env = SeatbeltBackend::env_file(&p, dir);
+    assert!(env.starts_with(&format!("export PATH='{DEFAULT_PATH}'\n")), "{env}");
+    assert!(env.contains(&format!("export {CARRIED}2='TMPDIR=/s/darkmux-start-1/tmp'\n")), "the sandbox's own tmp, carried: {env}");
+    assert!(!env.contains("export TMPDIR="), "never the launcher's own: {env}");
 }
 
 /// A memory limit Docker would read as no limit (`0`) is refused by both
@@ -242,4 +248,129 @@ fn a_zero_memory_limit_is_refused_by_both_backends() {
         assert_eq!(out.status.code(), Some(125), "{name}: {out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("`0` is below the 6m"), "{name}: {out:?}");
     }
+}
+
+/// (#3848) A policy's environment is on no argv a created sandbox's
+/// commands run with: not `create`'s (its start script, `$4`, included),
+/// not `start`'s, so not the start script's own `exec` line either. `create`
+/// carries it in its own environment, as `run` does, into an owner-only
+/// file in the sandbox's directory that the start script loads.
+#[test]
+#[serial_test::serial]
+fn a_created_sandboxs_environment_is_on_no_argv() {
+    let _state = StateDir::new();
+    let mut p = perl("darkmux-env-1", Limits::default(), "print 1;");
+    p.env = vec![("API_KEY".into(), "sk-live-s3cr3t".into())];
+    let (create, handle) = SeatbeltBackend::create_command(&p);
+    let start = SeatbeltBackend.start(&handle);
+    for (name, cmd) in [("create", &create), ("start", &start)] {
+        let argv: Vec<String> = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(argv.iter().all(|a| !a.contains("sk-live-s3cr3t")), "{name} puts the value on its argv: {argv:?}");
+    }
+    let carried: Vec<String> = create.get_envs().filter_map(|(_, v)| Some(v?.to_string_lossy().into_owned())).collect();
+    assert!(carried.iter().any(|v| v.contains(&format!("{CARRIED}0='API_KEY=sk-live-s3cr3t'"))), "create carries it in its environment: {carried:?}");
+}
+
+/// (#3848) The program a started sandbox runs sees the policy's
+/// environment, values with quotes, `$` and newlines intact, loaded from an
+/// owner-only file that is gone once loaded (looked at from outside while
+/// the program runs: the launcher removes the whole directory at its end).
+#[test]
+#[serial_test::serial]
+fn a_started_sandboxs_program_sees_the_policys_environment() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _state = StateDir::new();
+    // Made here, so no command line on this host (a shell that ran this
+    // test included) can hold it by chance.
+    let token = format!("tok{}x{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let secret = format!("{token} 'q' $HOME `x`\nline two");
+    // This sandbox's own program, told apart in the listing by a marker on
+    // its argv (never the value).
+    let marker = format!("mark{}x{}", std::process::id(), token.len() * 7919);
+    let mut p = perl("darkmux-env-2", Limits::default(), &format!("sleep 1; print $ENV{{API_KEY}}; # {marker}"));
+    p.env = vec![("API_KEY".into(), secret.clone())];
+    let (mut create, handle) = SeatbeltBackend.create(&p);
+    assert!(create.status().unwrap().success());
+    let dir = dir_of("darkmux-env-2").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(dir.join("env")).unwrap().permissions().mode() & 0o777, 0o600, "only its owner reads it");
+    let child = SeatbeltBackend.start(&handle).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !dir.join("pid").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left = dir.join("env").exists();
+    // Every process's argv on this host while the program runs: the value
+    // is on none of them (the launcher's, perl's, `sandbox-exec`'s).
+    std::thread::sleep(Duration::from_millis(300));
+    let ps = Command::new("/bin/ps").args(["-A", "-ww", "-o", "args="]).output().unwrap();
+    let listing = String::from_utf8_lossy(&ps.stdout).into_owned();
+    let out = child.wait_with_output().unwrap();
+    assert!(listing.lines().any(|l| l.contains(&marker) && l.contains("perl")), "the listing did not show this sandbox's program");
+    let carrying: Vec<&str> = listing.lines().filter(|l| l.contains(&token)).collect();
+    assert!(carrying.is_empty(), "a process carries the value on its argv: {carrying:?}");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), secret, "{out:?}");
+    assert!(!left, "the environment file outlived its loading");
+}
+
+/// (#3848 review) A created sandbox whose environment file is gone is
+/// refused with Docker's "could not make it" (125), naming the file, before
+/// anything runs. (A failed `.` alone ends `sh` with 1.)
+#[test]
+#[serial_test::serial]
+fn a_created_sandbox_with_no_environment_file_is_refused() {
+    let _state = StateDir::new();
+    let p = perl("darkmux-env-3", Limits::default(), "print \"ran\\n\";");
+    let (mut create, handle) = SeatbeltBackend.create(&p);
+    assert!(create.status().unwrap().success());
+    std::fs::remove_file(dir_of("darkmux-env-3").unwrap().join("env")).unwrap();
+    let out = SeatbeltBackend.start(&handle).output().unwrap();
+    let _ = SeatbeltBackend.remove(&handle).status();
+    assert_eq!(out.status.code(), Some(125), "{out:?}");
+    assert!(out.stdout.is_empty(), "the program ran: {out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no environment file"), "{out:?}");
+}
+
+/// (#3848 review) A `create` that writes the environment file and then
+/// cannot write the start script leaves no environment file behind.
+#[test]
+fn a_create_that_fails_after_the_environment_file_removes_it() {
+    let d = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(d.path().join("start.sh")).unwrap();
+    let out = Command::new(SH)
+        .arg("-c")
+        .arg(format!("d=$1\n{WRITE_CREATED}"))
+        .args(["sh", &d.path().to_string_lossy(), "", "", "start"])
+        .env(CREATED_ENV, "export SECRET='x'\n")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125), "{out:?}");
+    assert!(!d.path().join("env").exists(), "the environment file outlived the failed create");
+}
+
+/// (#3847 review) A mount spelled through links is given each link on the
+/// way, where it is, following a link to a link (and stopping on a loop);
+/// a mount with no link on the way adds no rule.
+#[test]
+fn a_mount_through_links_is_given_each_link_and_nothing_else() {
+    let d = tempfile::TempDir::new().unwrap();
+    let root = canonical(d.path());
+    std::fs::create_dir_all(root.join("real/bin")).unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("dotfiles")).unwrap();
+    std::os::unix::fs::symlink("dotfiles/bin", root.join("local-bin")).unwrap();
+    std::os::unix::fs::symlink("loop-b", root.join("loop-a")).unwrap();
+    std::os::unix::fs::symlink("loop-a", root.join("loop-b")).unwrap();
+    let mut p = perl("darkmux-links-1", Limits::default(), "1;");
+    let mount = |host: PathBuf| Mount { host, at: String::new(), access: Access::ReadOnly };
+    p.mounts = vec![mount(root.join("real/bin"))];
+    assert_eq!(SeatbeltBackend::link_rule(&p), "", "no link on the way");
+    p.mounts = vec![mount(root.join("local-bin")), mount(root.join("loop-a"))];
+    let lit = |name: &str| format!("(literal {})", quote(&root.join(name).to_string_lossy()));
+    assert_eq!(
+        SeatbeltBackend::link_rule(&p),
+        format!("(allow file-read-metadata {} {} {} {})\n", lit("dotfiles"), lit("local-bin"), lit("loop-a"), lit("loop-b")),
+    );
 }

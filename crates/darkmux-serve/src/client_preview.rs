@@ -1179,13 +1179,14 @@ fn container_script(recipe: &Recipe, install_due: bool, watch: &Watch) -> String
 fn watchdog(watch: &Watch) -> String {
     format!(
         "( last=''; same=0; while kill -0 $$ 2>/dev/null && sleep {every}; do \
-         seen=$(stat -c %Y '{file}' 2>/dev/null || stat -f %m '{file}' 2>/dev/null || echo gone); \
+         seen=$(stat -c %Y {file} 2>/dev/null || stat -f %m {file} 2>/dev/null || echo gone); \
          if [ \"$seen\" = \"$last\" ]; then same=$((same + 1)); else same=0; last=$seen; fi; \
          if [ $same -ge {missed} ]; then echo '{STALE_LINE}'; kill -TERM $$; \
          sleep {grace}; kill -KILL $$ 2>/dev/null; exit 0; fi; \
          done ) &\n",
         every = watch.every,
-        file = watch.file,
+        // (#3846) On the host, the heartbeat's own path: one word.
+        file = darkmux_sandbox::sh_quote(&watch.file),
         missed = watch.missed,
         grace = watch.grace,
     )
@@ -3499,6 +3500,47 @@ mod tests {
         );
         let said = std::fs::read_to_string(out.path()).unwrap();
         assert!(said.contains(STALE_LINE), "{said}");
+    }
+
+    /// (#3846) A heartbeat whose host path holds a space, an apostrophe and
+    /// `$(...)` (a sandbox on the host reads it where it is) is read as one
+    /// path: a changing beat keeps the script running, and nothing in the
+    /// path runs. Driven directly, looking every 0.1 s.
+    #[cfg(unix)]
+    #[test]
+    fn a_heartbeat_path_with_shell_syntax_is_read_as_one_path() {
+        use std::os::unix::process::CommandExt;
+        let root = tempfile::TempDir::new().unwrap();
+        let folder = root.path().join("it's a $(touch pwned) `touch pwned2`");
+        std::fs::create_dir_all(&folder).unwrap();
+        let beat = folder.join("heartbeat");
+        std::fs::write(&beat, "").unwrap();
+        beat_at(&beat, 0);
+        let cwd = tempfile::TempDir::new().unwrap();
+        let recipe = a_recipe(serde_json::json!({"schema_version": "1.0", "command": "sleep 30"}));
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let mut sh = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(container_script(&recipe, false, &a_watch(&beat, 4)))
+            .current_dir(cwd.path())
+            .stdout(out.reopen().unwrap())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = sh.id() as i32;
+        // A beat every 0.15 s, looks every 0.1 s: never 4 unchanged looks
+        // in a row while the path reads.
+        for i in 1..=10 {
+            beat_at(&beat, i);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let alive = sh.try_wait().unwrap().is_none();
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        let said = std::fs::read_to_string(out.path()).unwrap();
+        assert!(alive && !said.contains(STALE_LINE), "the changing heartbeat was not read: {said}");
+        for planted in ["pwned", "pwned2"] {
+            assert!(!cwd.path().join(planted).exists() && !folder.join(planted).exists(), "the path ran `touch {planted}`");
+        }
     }
 
     /// A stale container's script ends even when it ignores TERM: the

@@ -6425,6 +6425,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -6614,6 +6615,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: base_url,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -6725,23 +6727,38 @@ S(("127.0.0.1", port), H).serve_forever()
     /// default when none is passed), a brain's `--chat-url` and an unmanaged
     /// compactor's, each at the port it names or its scheme's. An endpoint
     /// on another host opens no port of this one (an `https` brain is not
-    /// this machine's :443).
+    /// this machine's :443). (#3855) The model server is dialed only by a
+    /// brain with no `--chat-url` and by a compactor with a model and no
+    /// `--compactor-chat-url`, so a hosted, Flint or Tensorfold brain with
+    /// no LM Studio compactor opens no LM Studio port.
     #[test]
     fn a_dispatch_is_given_the_ports_of_the_endpoints_its_runtime_dials_here() {
         use darkmux_sandbox::SeatbeltBackend;
+        let ports = |cfg: &DockerRunConfig| dispatch_policy_for(cfg, &SeatbeltBackend).host_services;
         let mut cfg = argv_config_with_base_url(Some("http://localhost:1234/v1".to_string()));
-        assert_eq!(dispatch_policy_for(&cfg, &SeatbeltBackend).host_services, [1234]);
+        assert_eq!(ports(&cfg), [1234], "a local brain dials LM Studio");
         cfg.base_url_override = Some("http://127.0.0.1:41999/v1".to_string());
         cfg.remote_chat_url = Some("https://api.example.com/v1/chat/completions".to_string());
+        assert_eq!(ports(&cfg), [] as [u16; 0], "a hosted brain with no compactor opens no port here");
+        cfg.compaction.compactor_model = Some("utility".to_string());
+        assert_eq!(ports(&cfg), [41999], "its LM Studio compactor dials the model server");
         cfg.compaction.compactor_chat_url = Some("http://[::1]:8088/v1/chat/completions".to_string());
-        assert_eq!(dispatch_policy_for(&cfg, &SeatbeltBackend).host_services, [8088, 41999], "a hosted brain opens no port here");
-        cfg.remote_chat_url = Some("http://192.0.2.7/v1/chat/completions".to_string());
-        cfg.compaction.compactor_chat_url = Some("http://[::ffff:127.0.0.1]:8090/v1".to_string());
-        assert_eq!(dispatch_policy_for(&cfg, &SeatbeltBackend).host_services, [8090, 41999], "another host's address opens no :80");
-        cfg.base_url_override = None;
-        cfg.remote_chat_url = None;
+        assert_eq!(ports(&cfg), [8088], "an unmanaged compactor dials its own endpoint, not LM Studio");
+        cfg.compaction.compactor_model = None;
+        assert_eq!(ports(&cfg), [] as [u16; 0], "a compactor with no model never runs");
         cfg.compaction.compactor_chat_url = None;
-        assert_eq!(dispatch_policy_for(&cfg, &SeatbeltBackend).host_services, [1234], "the runtime's own default");
+        cfg.remote_chat_url = Some("http://127.0.0.1:8090/v1/chat/completions".to_string());
+        assert_eq!(ports(&cfg), [8090], "a Flint or Tensorfold brain here opens its own port, never LM Studio's");
+        cfg.remote_chat_url = Some("http://192.0.2.7/v1/chat/completions".to_string());
+        cfg.compaction.compactor_model = Some("utility".to_string());
+        cfg.compaction.compactor_chat_url = Some("http://[::ffff:127.0.0.1]:8090/v1".to_string());
+        assert_eq!(ports(&cfg), [8090], "another host's address opens no :80");
+        cfg.base_url_override = None;
+        cfg.compaction.compactor_model = None;
+        cfg.compaction.compactor_chat_url = None;
+        assert_eq!(ports(&cfg), [] as [u16; 0], "the runtime's default is not opened for a brain that never dials it");
+        cfg.remote_chat_url = None;
+        assert_eq!(ports(&cfg), [1234], "the runtime's own default");
         assert!(dispatch_policy_for(&cfg, &SeatbeltBackend).ports.is_empty(), "a dispatch binds any port");
         let refused = dispatch_policy_for(&cfg, &SeatbeltBackend).refused_ports;
         assert_eq!(refused, darkmux_types::config_enum::darkmux_service_ports(), "darkmux's own services, refused before they listen");
@@ -7841,6 +7858,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -7973,6 +7991,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -8161,6 +8180,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -9546,6 +9566,57 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(argv.windows(2).any(|w| w[0] == "--dialect" && w[1] == "chat-completions-max-tokens"), "{argv:?}");
     }
 
+    /// (#3833) `--assistant-prefill restarts` reaches argv only for a brain
+    /// whose endpoint does not continue a trailing assistant message, so a
+    /// dispatch on LM Studio has byte-identical argv. The runtime accepts
+    /// exactly the spellings `AssistantPrefill::as_str` produces
+    /// (runtime/src/cut_turn.rs `AssistantPrefill::parse`, pinned by its own
+    /// test).
+    #[test]
+    fn build_docker_run_argv_emits_assistant_prefill_only_when_set() {
+        let base = build_docker_run_argv(&base_argv_config());
+        assert!(!base.iter().any(|a| a == "--assistant-prefill"), "{base:?}");
+        let mut config = base_argv_config();
+        config.assistant_prefill = Some(darkmux_types::AssistantPrefill::Restarts);
+        let argv = build_docker_run_argv(&config);
+        assert!(argv.windows(2).any(|w| w[0] == "--assistant-prefill" && w[1] == "restarts"), "{argv:?}");
+    }
+
+    /// (#3833) The container's `--assistant-prefill` comes from the target
+    /// that staffs it: none for LM Studio (it continues) or for no target,
+    /// `restarts` for every other kind unless the endpoint declares it
+    /// continues, and none on a `messages` endpoint, whose dialect never
+    /// sends a trailing assistant message.
+    #[test]
+    fn container_assistant_prefill_flag_is_set_only_where_the_endpoint_restarts() {
+        use darkmux_types::AssistantPrefill::Restarts;
+        let flag = |ep: serde_json::Value| {
+            let pm = darkmux_types::ProfileModel::hosted_for_test("m", Some(8192), ep);
+            let t = crate::target::target_for("p".into(), Default::default(), pm).unwrap();
+            super::container_assistant_prefill_flag(Some(&t))
+        };
+        assert_eq!(super::container_assistant_prefill_flag(None), None);
+        assert_eq!(flag(serde_json::json!({ "managed": "lmstudio" })), None);
+        assert_eq!(flag(serde_json::json!({ "managed": "lmstudio", "assistant_prefill": "restarts" })), Some(Restarts));
+        assert_eq!(flag(serde_json::json!({ "url": "http://127.0.0.1:8080/v1" })), Some(Restarts));
+        assert_eq!(flag(serde_json::json!({ "managed": "tensorfold", "port": 8091 })), Some(Restarts));
+        assert_eq!(flag(serde_json::json!({ "url": "http://lan:1234/v1", "assistant_prefill": "continues" })), None);
+        assert_eq!(flag(serde_json::json!({ "url": "https://api.anthropic.com/v1" })), None);
+    }
+
+    /// (#3833) A target whose endpoint declares a value this darkmux does not
+    /// know is refused at resolution, never dispatched on a guess.
+    #[test]
+    fn a_target_with_an_unknown_assistant_prefill_is_refused() {
+        let pm = darkmux_types::ProfileModel::hosted_for_test(
+            "m",
+            None,
+            serde_json::json!({ "url": "https://h/v1", "assistant_prefill": "resumes" }),
+        );
+        let err = crate::target::target_for("p".into(), Default::default(), pm).unwrap_err().to_string();
+        assert!(err.contains("resumes"), "{err}");
+    }
+
     /// (#316 re-review) The sampler's LM Studio poll follows the registry the
     /// dispatch runs on (`--profiles-file`), not the default one: a managed
     /// model there is polled even when the default registry has none.
@@ -10148,6 +10219,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,
@@ -17676,6 +17748,7 @@ S(("127.0.0.1", port), H).serve_forever()
             remote_needs_auth: false,
             compactor_needs_auth: false,
             dialect: None,
+            assistant_prefill: None,
             base_url_override: None,
             workspace_read_only: false,
             workdir_git_read_only: None,

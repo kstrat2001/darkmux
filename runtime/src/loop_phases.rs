@@ -119,7 +119,7 @@ impl<'a> AgentLoop<'a> {
         // own history — the checkpoint already carries whatever system/user
         // messages opened the ORIGINAL dispatch, so re-seeding from scratch
         // would duplicate them.
-        let messages = match resume_seed {
+        let mut messages = match resume_seed {
             Some(ckpt) => ckpt.messages.clone(),
             None => initial_messages,
         };
@@ -138,11 +138,16 @@ impl<'a> AgentLoop<'a> {
                 think_closed: hb.think_closed,
                 is_reasoning: hb.is_reasoning,
                 carries_own_opener: hb.carries_own_opener,
-                prefill_at: messages.len().checked_sub(1),
+                // (#3833) The trailing assistant message, moved last if an
+                // older build left notes after it.
+                prefill_at: seat_resumed_prefill(&mut messages),
                 superseded: false,
+                continues_by_note: false,
             },
             None => TurnAccum::default(),
         };
+        // (#3833) Whether a cut-off turn goes in a request as a note.
+        let turn = TurnAccum { continues_by_note: w.client.carries_cut_turn_as_note(), ..turn };
         // (#466) Inactivity-approach soft-warning detector. Tracks the
         // same proof-of-work signals the host-side hard watchdog does
         // (#468: tool.completed and compaction) so a productive
@@ -456,8 +461,8 @@ impl<'a> AgentLoop<'a> {
     ///
     /// The turn bookkeeping is `send`'s for a call that returned: a fresh
     /// turn counts against `max_turns`, and a checkpoint continuation keeps
-    /// its prefill and stays the same turn, the note behind the prefill as
-    /// `recover_stall` puts its nudge.
+    /// its prefill and stays the same turn, the note ahead of the prefill as
+    /// `recover_stall` puts its nudge (`add_notes`, #3833).
     fn recover_refused_tool_call(&mut self, message: &str) -> Option<LoopOutcome> {
         let opened_a_new_turn = self.state.begin_call();
         if opened_a_new_turn {
@@ -486,7 +491,10 @@ impl<'a> AgentLoop<'a> {
             let final_answer = self.turn.pending_answer();
             return Some(self.escalate(EscalationReason::MalformedToolCallsExhausted, final_answer));
         }
-        self.messages.push(Message::system(crate::feedback::endpoint_refused_tool_call_note(message)));
+        // (#3833) Through `add_notes`, ahead of a live prefill: a refusal
+        // mid-checkpoint keeps the turn, and a note after its prefill ended it.
+        let note = Message::system(crate::feedback::endpoint_refused_tool_call_note(message));
+        self.turn.add_notes(&mut self.messages, vec![note]);
         self.state.resuming_after_checkpoint = self.turn.has_prefill();
         eprintln!(
             "darkmux-runtime: ⏸ the endpoint refused the model's tool call on turn {turn} \
@@ -844,7 +852,8 @@ impl<'a> AgentLoop<'a> {
         // analytics can distinguish cycle / cascade / compaction /
         // cadence-drift firings.
         let kinds = self.feedback_injector.last_drained_kinds().to_vec();
-        self.messages.extend(pending_feedback);
+        // (#3833) Ahead of a live prefill, never after it.
+        self.turn.add_notes(&mut self.messages, pending_feedback);
         self.trajectory.append_feedback_injected(self.state.turns, count, &kinds);
     }
 
@@ -1144,7 +1153,9 @@ impl<'a> AgentLoop<'a> {
         };
         let request = ChatRequest {
             model: self.model.to_string(),
-            messages: self.messages.clone(),
+            // (#3833) The live prefill as a note where the endpoint would
+            // restart it; the conversation as it is elsewhere.
+            messages: self.turn.as_sent(&self.messages),
             tools: self.tool_defs.clone(),
             tool_choice: Some("auto".into()),
             temperature: 0.2,
@@ -1932,7 +1943,9 @@ impl<'a> AgentLoop<'a> {
             stall_recovery_budget,
             bound,
         );
-        self.messages.push(Message::system(STALL_NUDGE_MESSAGE));
+        // (#3833) Through `add_notes`, as every runtime note goes: a tool-calls
+        // finish has folded the turn, so nothing is live and this appends.
+        self.turn.add_notes(&mut self.messages, vec![Message::system(STALL_NUDGE_MESSAGE)]);
         let kept = if useless { "Dropped the useless turn" } else { "KEPT the turn's work" };
         eprintln!(
             "darkmux-runtime: ⏸ empty-tool-calls turn recovered — turn {turns} \
@@ -2696,8 +2709,9 @@ impl<'a> AgentLoop<'a> {
         // runaway could never reach the drop-and-nudge branch a second
         // time. Measured: 41,383 checkpoints in 20s with
         // `Recovery budget 0/2` on every line, escalation unreachable.
-        let this_call_produced_nothing =
-            call.per_turn_reasoning.trim().is_empty() && content_slice.trim().is_empty();
+        // (#3833) After a note on an endpoint that restarts, a reply that only
+        // repeats the banked tail is nothing too (`TurnAccum::adds_nothing`).
+        let this_call_produced_nothing = self.turn.adds_nothing(&call.per_turn_reasoning, content_slice);
         match length_effect(&self.state, &self.limits, is_useless_stall, cap_cliff, this_call_produced_nothing) {
             LengthEffect::Overflow => return Err(context_overflow(call)),
             // Budget check FIRST so an exhausted-budget escalation
@@ -2745,7 +2759,7 @@ impl<'a> AgentLoop<'a> {
         // resumes at exactly that character, so any separator would
         // land inside a word. See `TurnAccum::absorb` for why the
         // ordering of the three shapes matters.
-        self.turn.absorb(&call.per_turn_reasoning, content_slice);
+        self.turn.absorb_reply(&call.per_turn_reasoning, content_slice);
         if this_call_produced_nothing {
             self.recover_stall(call);
         } else if let Some(outcome) = self.checkpoint(call) {
@@ -2803,8 +2817,12 @@ impl<'a> AgentLoop<'a> {
         // nothing in it to resume. But the accumulation from
         // earlier checkpoints is untouched work, so it stays: the
         // prefill is not abandoned, and the turn does not end.
-        // Probed live — a system message after a prefill does NOT
-        // break continuation, so the nudge can sit behind it.
+        // (#3833) The nudge goes in AHEAD of the prefill (`add_notes`), as
+        // every runtime note does. An older comment here said a probe found a
+        // system message after a prefill did not break continuation; since
+        // #3824 such a note goes out as a user message, which ends the
+        // assistant turn, and on an endpoint that restarts one the note
+        // replacing the prefill must be the last thing sent.
         let bound = call.bound.cut_bound(call.cut);
         recover_intra_turn_stall(
             &mut self.messages,
@@ -2813,9 +2831,9 @@ impl<'a> AgentLoop<'a> {
             call.completion_tokens,
             &mut self.state.stall_recoveries_used,
             self.limits.stall_recovery_budget,
-            STALL_NUDGE_MESSAGE,
             bound,
         );
+        self.turn.add_notes(&mut self.messages, vec![Message::system(STALL_NUDGE_MESSAGE)]);
         // Only a turn with nothing banked is a fresh start; one
         // mid-accumulation keeps going, or the empty call would
         // cost every checkpoint before it.

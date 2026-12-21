@@ -51,6 +51,7 @@ ActiveWait
   resume_at: string | null
   resumes_in_secs: uint64 | null
   message: string
+AssistantPrefill = "continues" | "restarts"
 Attribution = "per_process" | "estimated" | "unavailable" | "unknown"
 Availability
   state: AvailabilityState
@@ -569,6 +570,7 @@ Lenient2 = Dialect | any
 Lenient3 = UsageLimits | any
 Lenient4 = BudgetPolicy | any
 Lenient5 = Hardware | any
+Lenient6 = AssistantPrefill | any
 Lesson
   id?: int64 | null
   title: string
@@ -801,6 +803,7 @@ ModelEndpoint
   dialect?: Lenient2 | null
   limits?: Lenient3 | null
   hardware?: Lenient5 | null
+  assistant_prefill?: Lenient6 | null
   port?: uint16 | null
 ModelJson
   id: string
@@ -1374,4 +1377,5 @@ Lenient2
 Lenient3
 Lenient4
 Lenient5
+Lenient6
 Profile.use_when

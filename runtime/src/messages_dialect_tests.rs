@@ -287,6 +287,13 @@ fn a_trailing_assistant_prefill_is_followed_by_the_continuation_note() {
     assert_eq!(msgs.len(), 3, "{body}");
     assert_eq!(msgs[1], json!({"role": "assistant", "content": [{"type": "text", "text": "fn main() {\n    let x = "}]}));
     assert_eq!(msgs[2], json!({"role": "user", "content": [{"type": "text", "text": CONTINUE_CUT_TURN}]}));
+    // (#3833, contract 6) The note's exact text, now built from the
+    // sentences it shares with the chat-completions note.
+    assert_eq!(
+        CONTINUE_CUT_TURN,
+        "[darkmux-runtime] Your previous turn was cut off at the output limit. Continue it exactly where it \
+         stopped, without repeating anything already written."
+    );
     // A conversation that already ends on the user gets no note.
     let ends_on_user = request_body(&request(vec![Message::user("hi")]), false).unwrap();
     assert_eq!(ends_on_user["messages"].as_array().unwrap().len(), 1);

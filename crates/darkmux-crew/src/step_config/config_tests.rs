@@ -289,6 +289,10 @@ fn rule_cases() -> Vec<(ConfigKind, Value, &'static str)> {
         (ConfigKind::DeliverGithubReview, json!({"findings": [1], "mods": [], "diff": ""}), "config.findings is not a list of finding records"),
         (ConfigKind::ModsGate, json!({"for_key": " "}), "config.for_key must not be blank"),
         (ConfigKind::DispatchMap, json!({"model": "m", "user_template": "t", "retry_on_error": 4294967296u64}), "config.retry_on_error (4294967296) exceeds the maximum"),
+        // (#3833, contract 9) An inline endpoint's per-endpoint enums, refused as a registry entry's are.
+        (ConfigKind::DispatchSingleShot, json!({"model": "m", "endpoint": {"url": "https://h/v1", "assistant_prefill": "resumes"}}), "config.endpoint.assistant_prefill is `resumes`, which this darkmux does not know (it knows \"continues\" and \"restarts\")"),
+        (ConfigKind::DispatchSingleShot, json!({"model": "m", "endpoint": {"url": "https://h/v1", "hardware": "this-machine"}}), "config.endpoint.hardware is `this-machine`, which this darkmux does not know (it knows \"submitting-machine\" and \"unknown\")"),
+        (ConfigKind::DispatchMap, json!({"model": "m", "user_template": "t", "endpoint": {"url": "https://h/v1", "assistant_prefill": "resumes"}}), "config.endpoint.assistant_prefill is `resumes`"),
     ]
 }
 

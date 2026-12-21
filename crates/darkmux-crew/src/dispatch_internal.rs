@@ -2594,6 +2594,11 @@ pub struct DockerRunConfig {
     /// otherwise), so an existing config's argv is unchanged. It decides the
     /// completion-cap field the runtime sends.
     pub dialect: Option<darkmux_types::Dialect>,
+    /// (#3833) `restarts` when the brain's endpoint does not continue a
+    /// trailing assistant message, passed as `--assistant-prefill` so the
+    /// runtime carries a cut-off turn forward as a note. `None` (the runtime
+    /// continues, as it always did) leaves argv unchanged.
+    pub assistant_prefill: Option<darkmux_types::AssistantPrefill>,
     /// The container's `--base-url` (the LMStudio-compatible
     /// chat-completions host it dials for a LOCAL-brain dispatch — see
     /// `runtime/src/lmstudio.rs::DEFAULT_BASE_URL`). `dispatch()` always
@@ -2780,19 +2785,33 @@ const RUNTIME_DEFAULT_MODEL_PORT: u16 = 1234;
 
 /// The ports of the endpoints a dispatch's runtime dials on this machine,
 /// sorted: its model server (`--base-url`, else the runtime's default, which
-/// names this host), a brain's `--chat-url` and an unmanaged compactor's,
+/// names this host) when it dials one ([`dials_model_server`]), a brain's
+/// `--chat-url` and an unmanaged compactor's (a compactor with a model),
 /// each at the port its URL names or its scheme's, when its host is this
 /// machine ([`host_is_this_machine`]). A sandbox on the host is given these
 /// of this host's services and no other.
 fn endpoint_ports(config: &DockerRunConfig) -> Vec<u16> {
     let here = |url: &&str| host_is_this_machine(url, this_hosts_name().as_deref(), is_own_address);
-    let urls = [&config.base_url_override, &config.remote_chat_url, &config.compaction.compactor_chat_url];
-    let named = urls.into_iter().filter_map(|u| u.as_deref()).filter(here).filter_map(darkmux_types::endpoint::url_port);
-    let default = config.base_url_override.is_none().then_some(RUNTIME_DEFAULT_MODEL_PORT);
+    let model_server = dials_model_server(config);
+    let compactor = config.compaction.compactor_chat_url.as_deref().filter(|_| config.compaction.compactor_model.is_some());
+    let base = config.base_url_override.as_deref().filter(|_| model_server);
+    let urls = [base, config.remote_chat_url.as_deref(), compactor];
+    let named = urls.into_iter().flatten().filter(here).filter_map(darkmux_types::endpoint::url_port);
+    let default = (model_server && config.base_url_override.is_none()).then_some(RUNTIME_DEFAULT_MODEL_PORT);
     let mut ports: Vec<u16> = named.chain(default).collect();
     ports.sort_unstable();
     ports.dedup();
     ports
+}
+
+/// (#3855) Whether the runtime dials its model server (`--base-url`, or
+/// its default): the brain does when it has no `--chat-url`, the compactor
+/// when it has a model and no `--compactor-chat-url` (the runtime's
+/// `build_clients`; a compactor with no model never compacts). A hosted,
+/// Flint or Tensorfold brain with no LM Studio compactor never does.
+fn dials_model_server(config: &DockerRunConfig) -> bool {
+    let compaction = &config.compaction;
+    config.remote_chat_url.is_none() || (compaction.compactor_model.is_some() && compaction.compactor_chat_url.is_none())
 }
 
 /// Whether `url`'s host is this machine, read as the runtime's WHATWG URL
@@ -3161,6 +3180,10 @@ fn runtime_endpoint_and_shape_args(config: &DockerRunConfig) -> Vec<String> {
         args.push("--dialect".to_string());
         args.push(dialect.as_str().to_string());
     }
+    if let Some(prefill) = config.assistant_prefill {
+        args.push("--assistant-prefill".to_string());
+        args.push(prefill.as_str().to_string());
+    }
 
     // Compaction flags (#368) — delegated to `apply_compaction_flags`, the
     // single source of truth. Each must stay byte-for-byte identical to the
@@ -3227,6 +3250,19 @@ pub(crate) fn container_lmstudio_base_url(
 /// argv is byte-identical.
 pub(crate) fn container_dialect_flag(t: &crate::target::Target) -> Option<darkmux_types::Dialect> {
     (t.dialect != t.kind.default_dialect()).then_some(t.dialect)
+}
+
+/// (#3833) The `--assistant-prefill` the container gets for the target that
+/// staffs it: only `restarts`, the one value that differs from what the
+/// runtime does without the flag, so a dispatch on LM Studio (or with no
+/// target) has byte-identical argv. Never for a `messages` endpoint, whose
+/// dialect carries a cut-off turn forward itself.
+pub(crate) fn container_assistant_prefill_flag(
+    t: Option<&crate::target::Target>,
+) -> Option<darkmux_types::AssistantPrefill> {
+    let t = t?;
+    let restarts = t.assistant_prefill == darkmux_types::AssistantPrefill::Restarts;
+    (restarts && t.dialect != darkmux_types::Dialect::Messages).then_some(t.assistant_prefill)
 }
 
 /// (#2902 review C3) What an agentic-hosted target puts on the container's
@@ -9346,6 +9382,9 @@ fn container_run_config(
         // already assumes for this kind reaches argv, so every existing
         // config's argv is byte-identical.
         dialect: agentic_brain.1,
+        // (#3833) The endpoint whose model this container runs: the hosted or
+        // engine one, else the managed one.
+        assistant_prefill: container_assistant_prefill_flag(run.brain.limits_pm()),
         remote_needs_auth,
         compactor_needs_auth,
         base_url_override: Some(container_lmstudio_base_url(opts.model_base_url_override.as_deref(), run.image.kind)?),

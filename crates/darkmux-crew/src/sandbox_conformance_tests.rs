@@ -458,6 +458,24 @@ fn a_created_sandbox_is_listed_then_runs_when_started(backend: &dyn SandboxBacke
     }
 }
 
+/// (#3848) A created sandbox's program, once started, sees the policy's
+/// environment, a value with quotes, `$`, a backslash and a newline whole
+/// (a host backend carries it off every argv, in a file it loads).
+fn a_started_sandbox_sees_the_policys_environment(backend: &dyn SandboxBackend, host: &Host) {
+    let tree = tempfile::TempDir::new().unwrap();
+    let value = "sk 'q' $HOME \\n\nline two";
+    let mut p = policy(backend, host.image, tree.path(), "printf '%s|' \"$API_KEY\"");
+    p.env = vec![("API_KEY".to_string(), value.to_string())];
+    let (create, handle) = backend.create(&p);
+    let _removed = Removed(backend, handle.clone());
+    let made = run_bounded(create, Duration::from_secs(60));
+    assert!(matches!(made, Bounded::Finished { success: true, .. }), "{}", describe(&made));
+    match run_bounded(backend.start(&handle), Duration::from_secs(60)) {
+        Bounded::Finished { success: true, stdout, .. } => assert_eq!(String::from_utf8_lossy(&stdout), format!("{value}|")),
+        other => panic!("{} did not start: {}", p.name, describe(&other)),
+    }
+}
+
 /// A stop asks first: the sandbox's own SIGTERM handler runs within the
 /// grace, and the sandbox is gone after.
 fn a_stop_lets_the_sandbox_end_itself(backend: &dyn SandboxBackend, host: &Host) {
@@ -1117,6 +1135,11 @@ macro_rules! conformance {
             #[ignore = $needs]
             fn a_created_sandbox_is_listed_then_runs_when_started() {
                 super::a_created_sandbox_is_listed_then_runs_when_started(&$make, &$host)
+            }
+            #[test]
+            #[ignore = $needs]
+            fn a_started_sandbox_sees_the_policys_environment() {
+                super::a_started_sandbox_sees_the_policys_environment(&$make, &$host)
             }
             #[test]
             #[ignore = $needs]
