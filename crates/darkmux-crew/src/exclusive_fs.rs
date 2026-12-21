@@ -252,10 +252,8 @@ impl OwnedDirFd {
 #[cfg(unix)]
 impl Drop for OwnedDirFd {
     fn drop(&mut self) {
-        // SAFETY: `self.0` was returned by a successful `open(2)` in
-        // `open_dir_nofollow`, and `OwnedDirFd` is its only owner (never
-        // wrapped in a `File`, never cloned) — so this is the single
-        // point that closes it, exactly once, on every exit path.
+        // SAFETY: `self.0` came from a successful `open(2)` in `open_dir_nofollow` and `OwnedDirFd` is its only
+        // owner, so this closes it exactly once, on every exit path.
         unsafe {
             libc::close(self.0);
         }
@@ -297,12 +295,8 @@ fn open_dir_nofollow(path: &Path) -> std::io::Result<OwnedDirFd> {
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
     })?;
-    // SAFETY: `c_path` is a valid NUL-terminated C string for the
-    // lifetime of this call (it isn't dropped until after `open`
-    // returns). The returned `c_int` is checked for `< 0` before being
-    // trusted as a real fd, and ownership of a successful fd passes to
-    // the returned `OwnedDirFd`, whose `Drop` is the only thing that ever
-    // closes it.
+    // SAFETY: `c_path` is a valid NUL-terminated string until `open` returns; the fd is checked for `< 0`,
+    // then owned by the returned `OwnedDirFd`, whose `Drop` alone closes it.
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
