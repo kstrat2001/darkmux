@@ -1,9 +1,6 @@
     use super::*;
     use serial_test::serial;
 
-    /// RAII guard: sets `DARKMUX_HOME` to a TempDir for the test's duration,
-    /// then restores (or unsets) on drop.  Mirrors `CrewDirGuard` in the sibling
-    /// `tests` module — kept local to this module to avoid cross-module coupling.
     struct TestCrewRoot {
         prev: Option<String>,
         _tmp: tempfile::TempDir,
@@ -95,7 +92,6 @@
 
         let missions = load_missions().unwrap();
         assert_eq!(missions.len(), 2);
-        // Sorted by id.
         assert_eq!(missions[0].id, "alpha");
         assert_eq!(missions[1].id, "beta");
 
@@ -113,10 +109,8 @@
         let guard = TestCrewRoot::new();
         let root = guard.path();
 
-        // New layout mission.
         seed_mission(root, "current");
 
-        // Legacy flat mission file at <crew_root>/missions/old.json — should be IGNORED.
         let missions_root = root.join("missions");
         std::fs::write(
             missions_root.join("old.json"),
@@ -130,7 +124,6 @@
         )
         .unwrap();
 
-        // Legacy flat phase at <crew_root>/phases/x.json — should be IGNORED.
         let legacy_phases = root.join("phases");
         std::fs::create_dir_all(&legacy_phases).unwrap();
         std::fs::write(
@@ -150,7 +143,6 @@
         assert_eq!(missions.len(), 1, "legacy flat file must be ignored; got {:?}", missions.iter().map(|m| &m.id).collect::<Vec<_>>());
         assert_eq!(missions[0].id, "current");
 
-        // current has no phases; legacy x.json under <crew_root>/phases/ is ignored.
         let phases = load_phases().unwrap();
         assert_eq!(phases.len(), 0, "legacy flat phase must be ignored; got {:?}", phases.iter().map(|s| &s.id).collect::<Vec<_>>());
     }
@@ -161,11 +153,9 @@
         let guard = TestCrewRoot::new();
         let root = guard.path();
 
-        // Create a subdir with no mission.json inside it.
         let partial = root.join("missions").join("partial");
         std::fs::create_dir_all(&partial).unwrap();
 
-        // And a fully-formed mission alongside it.
         seed_mission(root, "complete");
 
         let missions = load_missions().unwrap();
@@ -182,7 +172,6 @@
         seed_mission(root, "mymission");
         seed_phase(root, "mymission", "s-real");
 
-        // Drop a non-JSON file into the phases dir — should be ignored.
         let phases_dir = root.join("missions").join("mymission").join("phases");
         std::fs::write(phases_dir.join("notes.txt"), "just a note").unwrap();
 
@@ -191,8 +180,6 @@
         assert_eq!(phases[0].id, "s-real");
     }
 
-    /// #3799: a mission.json that is not UTF-8 is skipped with a warning
-    /// naming the path, like malformed JSON, never failing the whole load.
     #[test]
     #[serial]
     fn read_missions_skips_a_non_utf8_mission_file_with_a_warning() {
@@ -210,7 +197,6 @@
         assert!(warnings[0].contains("mission.json"), "warning names the file: {}", warnings[0]);
     }
 
-    /// #3799: the same for a phase file.
     #[test]
     #[serial]
     fn read_phases_skips_a_non_utf8_phase_file_with_a_warning() {
@@ -228,11 +214,6 @@
         assert!(warnings[0].contains("bad.json"), "warning names the file: {}", warnings[0]);
     }
 
-    // ─── 4.0: no pre-Beat-33 `<root>/crew/` dual read ────────────────────
-    //
-    // User-state subdirs resolve to `<root>/<subdir>/` only. A leftover
-    // `<root>/crew/<subdir>/` is never read; `darkmux doctor` fails on it
-    // and prints the move script.
 
     #[serial]
     #[test]
@@ -258,14 +239,9 @@
         assert_ne!(coder.description, "legacy-layout override");
     }
 
-    // ─── #425: autonomous-dispatch preamble ─────────────────────────────
 
     #[test]
     fn embedded_preamble_contains_load_bearing_directives() {
-        // Smoke-check that the embedded preamble file has the
-        // directives it's meant to carry. A future edit that
-        // accidentally truncated the file or removed key phrasing
-        // would fail this test.
         let preamble = AUTONOMOUS_DISPATCH_PREAMBLE;
         assert!(preamble.contains("autonomous dispatch mode"));
         assert!(preamble.contains("cannot ask questions"));
@@ -273,28 +249,11 @@
         assert!(preamble.contains("BLOCKED:"));
     }
 
-    /// (#442) Budget-aware prompt-engineering section pins the four
-    /// bounds, their failure modes, and the floor-not-ceiling framing.
-    /// Future edits that silently revert these load-bearing phrases
-    /// would dilute the budget-awareness signal and reopen the
-    /// Parkinson's-law concern.
-    ///
-    /// Deliberately does NOT assert specific numeric values — the
-    /// preamble describes the bounds conceptually; the live values
-    /// surface in the dynamic Dispatch budget block at compaction
-    /// time. Pinning numerics here would couple the prompt to the
-    /// runtime's current tuning and silently lie after a retune.
+    /// (#442) Pins concepts, not numbers: the live values come from the dispatch budget block, and a numeric pin
+    /// would lie after a retune.
     #[test]
     fn embedded_preamble_carries_bounded_dispatch_prompt_engineering() {
         let preamble = AUTONOMOUS_DISPATCH_PREAMBLE;
-        // Seven-bound enumeration — by concept, not value. (#2171 added the
-        // per-call generation check-in as its own bound, alongside the
-        // pre-existing per-turn token cap. #2169 merge-gate finding 4
-        // added the malformed-tool-call-names bound. #2190 added the
-        // empty-tool-call-turns bound — same recovery budget as the
-        // per-turn token cap, but a DIFFERENT failure shape and its own
-        // escalation reason, split out because conflating the two sent a
-        // live diagnosis down the wrong path twice.)
         assert!(
             preamble.contains("Turn cap"),
             "preamble must name the turn cap"
@@ -323,8 +282,7 @@
             preamble.contains("Wall-clock deadline"),
             "preamble must name the wall-clock deadline"
         );
-        // Failure-mode names each bound emits — these are operator-
-        // visible JSON envelope strings, stable contract.
+        // These failure-mode names are operator-visible JSON envelope strings.
         assert!(
             preamble.contains("result: \"max_turns\""),
             "preamble must name the max_turns terminal"
@@ -341,15 +299,7 @@
             preamble.contains("escalation_generation_checkpoint_budget_exhausted"),
             "preamble must name the generation-checkpoint-budget escalation (#2171)"
         );
-        // (#2633) The generation check-in has TWO terminals now that the
-        // degeneracy gate judges the call that exhausts the budget, and the
-        // model has to be told about both IN THAT BULLET — the presence
-        // assertions around this one are satisfied by either name appearing
-        // anywhere in the file, so they cannot catch the drift where the
-        // bullet goes on teaching the budget terminal alone. At the shipped
-        // defaults a REPEATING generation-bound turn is the modal producer
-        // of the stall terminal, so a bullet naming only the budget one
-        // teaches a diagnosis that is wrong most of the time.
+        // (#2633) The check-in bullet itself must name both terminals; the presence asserts pass on either name anywhere.
         let check_in_bullet = preamble
             .split("- **Per-call generation check-in**")
             .nth(1)
@@ -372,20 +322,14 @@
             preamble.contains("escalation_malformed_tool_calls"),
             "preamble must name the malformed-tool-calls escalation (#2169)"
         );
-        // Floor-not-ceiling framing — the key prompt-engineering move
-        // that guards against Parkinson's-law expansion.
         assert!(
             preamble.contains("*floor*, not a *ceiling*"),
             "preamble must use floor-not-ceiling framing"
         );
-        // Behavioral guidance must mention reasoning tokens count
-        // (the dominant failure mode from Beat 47).
         assert!(
             preamble.contains("Reasoning tokens count"),
             "preamble must warn that reasoning tokens count toward the caps"
         );
-        // Operator-tunable signal — names that values live in the
-        // dynamic Dispatch budget block, not in the preamble.
         assert!(
             preamble.contains("operator-configurable"),
             "preamble must signal that cap values are operator-tunable, \
@@ -412,8 +356,6 @@
         assert!(!preamble.contains("autonomous dispatch mode"));
     }
 
-    /// The pre-4.0 override location, `<root>/crew/`, is not read: the file sits
-    /// at the root or it is ignored (`darkmux doctor` prints the move).
     #[serial]
     #[test]
     fn load_preamble_ignores_the_pre_4_0_crew_subdirectory() {
@@ -428,9 +370,6 @@
 
     #[test]
     fn role_family_default_is_specialist() {
-        // Field absent on Role manifests defaults to specialist
-        // (preventive: better to prepend an unneeded preamble than to
-        // miss prepending a needed one).
         let role = Role {
             schema_version: None,
             output_schema: None,
@@ -486,11 +425,7 @@
     #[serial]
     #[test]
     fn embedded_roles_declare_expected_families() {
-        // Pin the specialist/utility split across the built-in roster (#590):
-        // utility = supports the runtime outside mission scope; specialist =
-        // works the mission/phases. Every built-in declares the family
-        // EXPLICITLY (no implicit default), and a retag must be a conscious
-        // edit here. The preamble-prepend logic depends on this split.
+        // (#590) Every built-in declares its family explicitly; the preamble prepend depends on the split.
         let _guard = TestCrewRoot::new();
         let roles = load_roles().expect("load_roles must succeed against embedded defaults");
         let utility: std::collections::BTreeSet<&str> =
@@ -536,7 +471,6 @@
             role_family: None,
             feedback_templates: None,
         };
-        // Source doesn't matter for the accept path — assert both.
         assert!(super::validate_role_family(&r, super::RoleSource::User).is_ok(), "None+User must pass");
         assert!(super::validate_role_family(&r, super::RoleSource::Builtin).is_ok(), "None+Builtin must pass");
         r.role_family = Some("utility".into());
@@ -545,9 +479,6 @@
         assert!(super::validate_role_family(&r, super::RoleSource::User).is_ok(), "specialist+User must pass");
     }
 
-    /// Unknown role_family values (a typo like `"worker"`) are now rejected
-    /// rather than silently treated as specialist (#590: validated two-value
-    /// axis). User source → actionable; builtin source → regression framing.
     #[serial]
     #[test]
     fn validate_rejects_unknown_role_family() {
@@ -581,15 +512,9 @@
     #[test]
     #[serial]
     fn load_skills_user_override_keys_on_body_id_not_filename() {
-        // #892: load_skills keyed the dedup map on the filename stem, so a user
-        // skill filed under a name != its body id failed to override the
-        // builtin of the same id (both lingered). Keying on the body id fixes
-        // the override. Goes red pre-fix (two 'coding' skills survive).
         let guard = TestCrewRoot::new();
         let skills_dir = guard.path().join("skills");
         std::fs::create_dir_all(&skills_dir).unwrap();
-        // A user override for the builtin "coding" skill, filed under a
-        // mismatched filename.
         std::fs::write(
             skills_dir.join("wrong-name.json"),
             r#"{"id":"coding","description":"USER OVERRIDE","keywords":[]}"#,
@@ -615,8 +540,6 @@
     #[test]
     #[serial]
     fn a_refused_mission_is_said_once_per_process() {
-        // The serve daemon loads missions on every poll; the same refused
-        // file must not repeat on each one.
         let guard = TestCrewRoot::new();
         seed_mission(guard.path(), "m1");
         let broken = guard.path().join("missions/m2");

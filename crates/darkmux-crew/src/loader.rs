@@ -1,6 +1,4 @@
-//! Load crew architecture manifests (roles, crews, missions, phases) by id.
-//!
-//! Search order: user dir → binary-embedded built-ins.
+//! Loads roles, crews, missions and phases by id: the user dir first, then the built-ins.
 
 use crate::state_file::{parse_state, StateKind};
 use crate::types::*;
@@ -12,57 +10,32 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-/// Roles compiled into the binary at build time. Filename = `<id>.json`.
-/// The radio interpreter's ROUTING role id (#1698). One constant, so the
-/// role table, the radio dispatch (`src/radio.rs`) and the utility-job
-/// definition ([`crate::usage::call_purpose`], #2914) name the same role.
+/// The radio interpreter's routing role id, one constant so the role table, the radio dispatch and the
+/// utility-job definition name the same role (#1698, #2914).
 pub const RADIO_ROUTER_ROLE_ID: &str = "radio-router";
 
-/// The radio answering seat's role id: the one role whose persona
-/// ([`crate::radio_persona`]) a fleet job may ask a peer to build for a
-/// tool-less single exchange.
+/// The radio answering seat's role id: the one role whose persona a fleet job may ask a peer to build.
 pub const RADIO_HOST_ROLE_ID: &str = "radio-host";
 
 pub(crate) const BUILTIN_ROLES: &[(&str, &str)] = &[
     ("coder", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/coder.json"))),
     ("code-reviewer", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/code-reviewer.json"))),
     ("crawler", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/crawler.json"))),
-    // (#2310 P4c) review.json's unit-<rule> dispatch role — crawler.json's
-    // sibling, `dispatch.unit` reused with `role_id: "reviewer"`.
     ("reviewer", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/reviewer.json"))),
-    // Tool-less PR reviewer for CI: reads a diff, emits cite-the-line JSON a
-    // workflow posts as inline PR comments. Empty tool palette by design.
+    // Tool-less PR reviewer for CI; an empty tool palette by design.
     ("pr-reviewer", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/pr-reviewer.json"))),
-    // (#1196) Tool-call bench harness role: the full runtime belt via an
-    // EXPLICIT allow-list (empty palette = whole catalog, silently — the
-    // #1197 bench-role rule) and NO output_schema (schema+tools makes the
-    // model fabricate instead of calling tools; fabrication under the
-    // freeform ANSWER:/BLOCKED: contract is what the bench measures).
+    // (#1196) An explicit allow-list, since an empty palette means the whole catalog (#1197), and no output_schema:
+    // schema plus tools makes the model fabricate.
     ("tool-bench", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/tool-bench.json"))),
-    // (#1222 Phase B packet 4 - #2418) Review seats (probe: k-draw,
-    // per-bundle defect-finding; judge: double-confirm ruling on each
-    // surviving flag) were removed here — they were the review funnel's
-    // own seats, and the funnel itself (`build_review_graph`) was deleted
-    // in #2310 P4d. The shipped `review` config stages its work through
-    // `reviewer`/`coder` instead.
     ("analyst", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/analyst.json"))),
-    // (#3682) A read-only answerer for paired apps' "Researcher": reads and
-    // runs read-only commands, and (having no write or edit) runs with its
-    // workspace mounted read-only.
+    // (#3682) Read-only: with no write or edit, it runs with its workspace mounted read-only.
     ("researcher", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/researcher.json"))),
     ("design-reviewer", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/design-reviewer.json"))),
     ("test-designer", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/test-designer.json"))),
-    // (#1698 Packet A) The radio interpreter's ROUTING seat — bounded
-    // classification over the currently advertised command catalog. See
-    // `src/radio.rs`'s module doc for the two-seat receiver architecture.
     (RADIO_ROUTER_ROLE_ID, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/radio-router.json"))),
-    // (#1698 Packet B2) The radio interpreter's ANSWERING seat — dispatched
-    // only when radio-router refuses. See `src/radio_answer.rs`'s module
-    // doc.
     ("radio-host", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/radio-host.json"))),
 ];
 
-/// Skills compiled into the binary at build time. Filename = `<id>.json`.
 pub(crate) const BUILTIN_SKILLS: &[(&str, &str)] = &[
     ("coding", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/skills/coding.json"))),
     ("test-designing", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/skills/test-designing.json"))),
@@ -72,10 +45,8 @@ pub(crate) const BUILTIN_SKILLS: &[(&str, &str)] = &[
     ("design-reviewing", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/skills/design-reviewing.json"))),
 ];
 
-/// Role system prompts (`.md`) compiled into the binary. Used as the
-/// fallback source when no user-side `<root>/roles/<id>.md` exists.
-/// One entry per role advertised in `BUILTIN_ROLES`; the
-/// `crew_role_prompt_coverage` doctor check verifies this invariant.
+/// Role system prompts, the fallback when no `<root>/roles/<id>.md` exists: one per `BUILTIN_ROLES` entry,
+/// which doctor's `crew_role_prompt_coverage` checks.
 pub(crate) const BUILTIN_ROLE_PROMPTS: &[(&str, &str)] = &[
     ("coder", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/coder.md"))),
     ("code-reviewer", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/code-reviewer.md"))),
@@ -83,17 +54,11 @@ pub(crate) const BUILTIN_ROLE_PROMPTS: &[(&str, &str)] = &[
     ("reviewer", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/reviewer.md"))),
     ("pr-reviewer", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/pr-reviewer.md"))),
     ("tool-bench", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/tool-bench.md"))),
-    // (#1222 Phase B packet 4 - #2418) The review-probe/review-probe-{high,
-    // mid,low}/review-judge/review-verify seat prompts were removed here
-    // along with their role manifests above — the review funnel that
-    // staffed them (`build_review_graph`) was deleted in #2310 P4d.
-    // (#1698 Packet A) Frozen model-facing text (contract 6) — byte-locked
-    // by `radio::tests::radio_router_role_prompt_matches_frozen_golden`.
+    // (#1698) Frozen model-facing text (contract 6), byte-locked by
+    // `radio::tests::radio_router_role_prompt_matches_frozen_golden`.
     (RADIO_ROUTER_ROLE_ID, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/radio-router.md"))),
-    // (#1698 Packet B2) Frozen model-facing PERSONA template (contract 6) —
-    // carries a `{{humor}}` placeholder substituted at assembly time
-    // (`src/radio_answer.rs`), never resolved by the loader itself. Byte-
-    // locked by `radio_answer::tests::radio_host_role_prompt_matches_frozen_golden`.
+    // (#1698) Frozen persona template (contract 6); its `{{humor}}` is filled at assembly, never by the loader.
+    // Byte-locked by `radio_answer::tests::radio_host_role_prompt_matches_frozen_golden`.
     ("radio-host", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/radio-host.md"))),
     ("analyst", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/analyst.md"))),
     ("researcher", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/researcher.md"))),
@@ -101,12 +66,7 @@ pub(crate) const BUILTIN_ROLE_PROMPTS: &[(&str, &str)] = &[
     ("test-designer", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/roles/test-designer.md"))),
 ];
 
-/// (#425) Autonomous-dispatch preamble — prepended to specialist
-/// role prompts at dispatch-time so the model knows upfront it
-/// can't ask questions, can't pause, and should escalate
-/// explicitly if blocked. Utility roles (bounded-I/O transformers
-/// like radio-router) skip the preamble since they don't run
-/// agent loops.
+/// (#425) Prepended to specialist role prompts at dispatch; utility roles run no agent loop and skip it.
 pub(crate) const AUTONOMOUS_DISPATCH_PREAMBLE: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/builtin/AUTONOMOUS_DISPATCH_PREAMBLE.md"));
 
@@ -114,14 +74,7 @@ pub(crate) const AUTONOMOUS_DISPATCH_PREAMBLE: &str =
 /// under the darkmux root.
 pub const PREAMBLE_OVERRIDE_FILE: &str = "AUTONOMOUS_DISPATCH_PREAMBLE.md";
 
-/// (#425) Resolve the autonomous-dispatch preamble — operator-side
-/// override at `<root>/AUTONOMOUS_DISPATCH_PREAMBLE.md` wins
-/// if present; otherwise the embedded default is returned.
-///
-/// The override path lets operators tune nudge wording per fleet /
-/// per machine without recompiling. Lives in the root rather
-/// than per-role so the preamble stays uniform across the
-/// specialist set.
+/// (#425) The operator's `<root>/AUTONOMOUS_DISPATCH_PREAMBLE.md` wins over the embedded default.
 pub(crate) fn load_autonomous_dispatch_preamble() -> String {
     resolve_autonomous_dispatch_preamble().0
 }
@@ -138,56 +91,39 @@ pub(crate) fn resolve_autonomous_dispatch_preamble() -> (String, bool) {
     (AUTONOMOUS_DISPATCH_PREAMBLE.to_string(), false)
 }
 
-/// Expose the embedded role-id list for callers that need to verify
-/// prompt coverage against `BUILTIN_ROLES` (e.g., doctor checks). Kept
-/// thin so the visibility surface stays minimal.
 pub fn builtin_roles_ids() -> Vec<&'static str> {
     BUILTIN_ROLES.iter().map(|(id, _)| *id).collect()
 }
 
-/// Same shape for embedded role-prompt ids. Used by doctor's
-/// `crew_role_prompt_coverage` check.
 pub fn builtin_role_prompt_ids() -> Vec<&'static str> {
     BUILTIN_ROLE_PROMPTS.iter().map(|(id, _)| *id).collect()
 }
 
-/// Missions compiled into the binary at build time.
 const BUILTIN_MISSIONS: &[(&str, &str)] = &[];
 
-/// Phases compiled into the binary at build time.
 const BUILTIN_PHASES: &[(&str, &str)] = &[];
 
-/// The user-state root: the darkmux root itself (`DARKMUX_HOME` when set,
-/// else `~/.darkmux`). Roles, missions, phases, crews and skills live
-/// directly under it.
+/// The darkmux root itself (`DARKMUX_HOME` when set, else `~/.darkmux`); every user-state dir lives under it.
 pub fn user_state_root() -> PathBuf {
     resolve(ResolveScope::ForceUser).root
 }
 
-/// A user-state subdirectory: `<root>/<subdir>/`. The pre-Beat-33
-/// `<root>/crew/<subdir>/` layout is not read.
+/// A user-state subdirectory; the old `<root>/crew/<subdir>/` layout is not read.
 fn user_subdir(subdir: &str) -> PathBuf {
     user_state_root().join(subdir)
 }
 
-/// User-side roles directory: `<root>/roles/`.
 pub(crate) fn roles_dir() -> PathBuf {
     user_subdir("roles")
 }
 
-/// Public read of the user-tier roles directory, for `darkmux doctor`'s
-/// leftover-role checks (#2912/#2913 review). Same resolution as
-/// [`roles_dir`].
+/// For doctor's leftover-role checks (#2912, #2913).
 pub fn user_roles_dir() -> PathBuf {
     roles_dir()
 }
 
-/// (#2912 review M1) The user-tier manifest that declares `role_id`, or
-/// `None` when the role is builtin-only. The manifest's `id` field is
-/// authoritative (#892), so a misnamed file is still found; the
-/// `<role_id>.json` filename is checked first because it is the common
-/// case. Unreadable or unparseable files are skipped silently — the loader
-/// already warns about those on every load.
+/// (#2912) The user-tier manifest declaring `role_id`, or `None` for a builtin-only role. The body `id` is
+/// authoritative (#892), so a misnamed file is still found.
 pub fn user_role_manifest_path(role_id: &str) -> Option<PathBuf> {
     #[derive(serde::Deserialize)]
     struct IdOnly {
@@ -208,44 +144,28 @@ pub fn user_role_manifest_path(role_id: &str) -> Option<PathBuf> {
     entries.into_iter().find(|p| id_of(p).as_deref() == Some(role_id))
 }
 
-/// User-side missions directory: `<root>/missions/`.
 pub fn missions_dir() -> PathBuf {
     user_subdir("missions")
 }
 
-/// User-side phases directory: `<root>/phases/`.
 pub fn phases_dir() -> PathBuf {
     user_subdir("phases")
 }
 
-/// User-side crews directory (operator overrides): `<root>/crews/`.
 pub(crate) fn crews_dir() -> PathBuf {
     user_subdir("crews")
 }
 
-/// User-side skills directory (operator overrides): `<root>/skills/`.
 pub(crate) fn skills_dir() -> PathBuf {
     user_subdir("skills")
 }
 
-/// User-side mission-configs directory (#1284 Packet 1) — the top tier of
-/// `mission_config::load`'s user → on-disk → embedded resolution, mirroring
-/// `workloads::load`'s search order. `<root>/mission-configs/`, honoring the
-/// SAME root every other user-state dir does (`user_state_root`). No legacy-layout fallback
-/// — mission configs postdate the Beat-33 flatten, so there's no
-/// `<root>/crew/mission-configs/` to have ever existed (per the "no compat
-/// baggage pre-1.0" doctrine — nothing to be compatible WITH here).
+/// (#1284) The top tier of `mission_config::load`'s user, on-disk, embedded resolution.
 pub fn mission_configs_dir() -> PathBuf {
     user_state_root().join("mission-configs")
 }
 
-/// Resolve a role's system-prompt text. Search order:
-///   1. User dir: `<root>/roles/<role-id>.md` (operator override)
-///   2. Embedded `BUILTIN_ROLE_PROMPTS` (binary-bundled defaults)
-///
-/// Returns the prompt content if found, `None` if neither source has a
-/// prompt for this role (e.g., the JSON manifest exists but no `.md`
-/// prompt has been authored yet — Pair 2 of the bake-off covers those).
+/// A role's system prompt: `<root>/roles/<role-id>.md`, then `BUILTIN_ROLE_PROMPTS`.
 pub(crate) fn load_role_prompt(role_id: &str) -> Option<String> {
     let user_path = roles_dir().join(format!("{role_id}.md"));
     if user_path.is_file() {
@@ -261,39 +181,13 @@ pub(crate) fn load_role_prompt(role_id: &str) -> Option<String> {
     None
 }
 
-/// (#1550 cluster item 3) Resolve a role's system-prompt text, honoring an
-/// explicit `Role.prompt_path` FIRST — before falling to the conventional
-/// search [`load_role_prompt`] performs (sibling `<root>/roles/<id>.md`,
-/// then the embedded table).
-///
-/// Before this, `prompt_path` was preserved from a user manifest (see
-/// `load_roles`'s sibling-file resolution above), persisted to the role
-/// index, and displayed verbatim by `darkmux role show` — but nothing that
-/// actually DISPATCHED ever read it: `load_role_prompt` only ever checked
-/// the conventional sibling-file location. A role authored with
-/// `"prompt_path": "/Users/me/prompts/my-role.md"` (a location OTHER than
-/// the conventional one) showed that exact path in `role show`, then failed
-/// to dispatch with "role has no .md system prompt" — a loud error that
-/// directly contradicted what the tool had just displayed.
-///
-/// When `prompt_path` is set but unreadable (moved, permissions, a bad
-/// manual edit since load), this falls through to the conventional search
-/// rather than erroring here — the caller's own error message names
-/// `prompt_path` explicitly when set, so the operator isn't left
-/// wondering which of the two lookups failed.
+/// (#1550) Honors an explicit `Role.prompt_path` first, then the conventional search; an unreadable one falls
+/// through, and says so.
 pub(crate) fn load_role_prompt_for(role: &Role) -> Option<String> {
     if let Some(p) = &role.prompt_path {
         match fs::read_to_string(p) {
             Ok(content) => return Some(content),
-            // (#1550 QA finding) SAY SO. Falling through silently recreates,
-            // in this function's own failure arm, the exact trap the rest of
-            // this change removes: a role whose id shadows a builtin gets
-            // dispatched with the EMBEDDED prompt while `role show` keeps
-            // displaying the operator's `prompt_path` — declared, displayed,
-            // and not honored. The operator then debugs a prompt the model
-            // never saw. Loud beats quiet; the dispatch still proceeds on the
-            // conventional prompt, because refusing to run over a bad path
-            // would be worse than running with a named substitution.
+            // (#1550) Say so: a silent fall-through dispatches the embedded prompt while `role show` displays the path.
             Err(e) => eprintln!(
                 "darkmux: role `{}` declares prompt_path `{}` but it could not be read \
                  ({e}); falling back to the conventional prompt for `{}`",
@@ -306,25 +200,12 @@ pub(crate) fn load_role_prompt_for(role: &Role) -> Option<String> {
     load_role_prompt(&role.id)
 }
 
-/// Public accessor for [`load_role_prompt`] (#1222 Phase B packet 5
-/// reconciliation). `darkmux mission launch review` used to dispatch
-/// `review-probe`/`review-judge` through this via the (now-deleted)
-/// dedicated review launcher's own `darkmux_crew::single_shot::
-/// single_shot_chat` call, not `darkmux_crew::dispatch`/`dispatch_internal`
-/// — so it needs the raw
-/// system-prompt text itself rather than a full role dispatch, and
-/// `load_role_prompt` is `pub(crate)`, invisible outside this crate.
-/// Same search order: user override (`<root>/roles/<id>.md`), then
-/// the embedded `BUILTIN_ROLE_PROMPTS`.
+/// Public accessor for [`load_role_prompt`], for callers outside the crate that need the raw prompt text.
 pub fn role_prompt(role_id: &str) -> Option<String> {
     load_role_prompt(role_id)
 }
 
-/// (#906) Defense-in-depth cap on a single manifest file. Role / mission /
-/// phase / crew manifests are small (a few KB); a multi-MB file is either
-/// corrupt or hostile, and an unbounded `read_to_string` + `from_str` is a
-/// needless memory-amplification surface. The same cap the unknown-key gate
-/// reads user files under.
+/// (#906) Caps a manifest file: a multi-MB one is corrupt or hostile. The same cap the unknown-key gate uses.
 const MAX_MANIFEST_BYTES: u64 = darkmux_types::user_files::MAX_USER_FILE_BYTES;
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
@@ -362,15 +243,11 @@ fn read_all_roles(dir: &std::path::Path) -> Result<Vec<(String, Role)>> {
             None => continue,
         };
         if !name.ends_with(".json") { continue; }
-        // #892: strip_suffix removes exactly one ".json" — trim_end_matches
-        // would strip repeated trailing matches (`foo.json.json` -> `foo`).
+        // Why: #892. `strip_suffix` removes one ".json"; `trim_end_matches` would strip `foo.json.json` to `foo`.
         let stem = name.strip_suffix(".json").unwrap_or(name);
         match read_json::<Role>(&path) {
             Ok(role) => {
-                // #892: the body `id` is authoritative; warn when the filename
-                // stem disagrees so a misnamed manifest doesn't surprise the
-                // operator (operator-sovereignty: surface, don't silently
-                // mishandle).
+                // The body `id` is authoritative; a filename stem that disagrees is warned about. Why: #892.
                 if role.id != stem {
                     eprintln!(
                         "warning: role manifest {path:?} is filed as '{stem}.json' but its id is \
@@ -404,7 +281,6 @@ fn read_all_json<T: serde::de::DeserializeOwned>(dir: &std::path::Path) -> Resul
             None => continue,
         };
         if !name.ends_with(".json") { continue; }
-        // #892: strip exactly one ".json" suffix (see read_all_roles).
         let id = name.strip_suffix(".json").unwrap_or(name).to_string();
         match read_json::<T>(&path) {
             Ok(val) => results.push((id, val)),
@@ -414,14 +290,8 @@ fn read_all_json<T: serde::de::DeserializeOwned>(dir: &std::path::Path) -> Resul
     Ok(results)
 }
 
-/// (#2268) ONE builtin role as embedded in the binary — no user tier, no
-/// env, no `~/.darkmux`, no `.md` attached (the palette lives in the JSON).
-/// For tests that make a claim about the SHIPPED manifest: `load_roles()`
-/// merges the user tier first, so a test through it can be flipped by an
-/// operator's local `crawler.json` override in either direction (proven in
-/// review). `Ok(None)` when `id` is not a builtin; `Err` carries the serde
-/// message when its JSON does not parse, so a broken embedded manifest names
-/// itself instead of reading as "not a builtin".
+/// (#2268) One builtin role as embedded, with no user tier, for tests about the shipped manifest: an
+/// operator's override would flip a test through `load_roles()`.
 #[cfg(test)]
 pub(crate) fn builtin_role(id: &str) -> Result<Option<Role>> {
     BUILTIN_ROLES
@@ -434,28 +304,20 @@ pub(crate) fn builtin_role(id: &str) -> Result<Option<Role>> {
         .transpose()
 }
 
-/// Load all roles from the user dir, falling back to built-in templates.
-///
-/// `DARKMUX_HOME` relocates the root — useful for tests and non-standard
-/// layouts.
+/// User roles first, then the built-ins fill the rest; `DARKMUX_HOME` relocates the root.
 pub fn load_roles() -> Result<Vec<Role>> {
     let roles_dir = roles_dir();
 
-    // Load user-defined roles first.
     let mut map: BTreeMap<String, Role> = BTreeMap::new();
     for (_id, role) in read_all_roles(&roles_dir)? {
         validate_role_family(&role, RoleSource::User)?;
         map.insert(role.id.clone(), role);
     }
 
-    // Built-in roles fill in any ids not covered by user files.
     for (id, json) in BUILTIN_ROLES {
         match serde_json::from_str::<Role>(json) {
             Ok(role) => {
-                // Defense-in-depth: builtin manifests get the same
-                // validation as user-authored ones. A future builtin
-                // drift to an unknown family would bail loudly here rather
-                // than silently shipping the wrong family.
+                // Builtins get the same validation, so a builtin drifting to an unknown family fails loudly.
                 validate_role_family(&role, RoleSource::Builtin)?;
                 map.entry(id.to_string()).or_insert(role);
             }
@@ -463,13 +325,11 @@ pub fn load_roles() -> Result<Vec<Role>> {
         }
     }
 
-    // Resolve prompt paths by checking for sibling .md files.
     Ok(map.into_values().map(|mut role| {
         let md_path = roles_dir.join(format!("{}.md", role.id));
         if md_path.is_file() {
             role.prompt_path = Some(md_path);
         } else if let Some(_p) = &role.prompt_path {
-            // User-provided prompt path — keep it as-is (absolute).
         } else {
             role.prompt_path = None;
         }
@@ -477,37 +337,21 @@ pub fn load_roles() -> Result<Vec<Role>> {
     }).collect())
 }
 
-/// Where a Role came from. Drives the error message in
-/// `validate_role_family` — user-authored manifests get an actionable
-/// file path; builtin manifests can't be operator-edited and get a
-/// "please file an issue" message instead.
+/// Where a role came from, for `validate_role_family`'s repair hint: a file path, or "file an issue" for a builtin.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RoleSource {
-    /// Operator-authored manifest under `roles_dir()`.
     User,
     /// (#3363) An eval's `roles/<id>.json` (in its `eval_dir`, or a legacy
     /// eval's root), which the caller names.
     Eval,
-    /// Embedded manifest from `templates/builtin/roles/` — operator
-    /// cannot edit it, so the actionable repair is "file an issue."
     Builtin,
 }
 
-/// Validate a role's `role_family` field. The family is a validated
-/// **two-value axis** (#590): `"specialist"` (works the mission/phases)
-/// or `"utility"` (supports the runtime outside mission scope), or absent
-/// (defaults to specialist). Any other value (a typo like `"utilty"`)
-/// loud-fails at the loader boundary rather than being silently treated as
-/// specialist: a silent misclassification is exactly the bug a validated
-/// axis prevents.
-///
-/// Each error names the offending role, the value, and a repair path
-/// appropriate to where the manifest came from.
+/// (#590) `role_family` is `specialist`, `utility` or absent (specialist). Anything else fails loudly: a silent
+/// misclassification is the bug a validated axis prevents.
 pub(crate) fn validate_role_family(role: &Role, source: RoleSource) -> Result<()> {
     match role.role_family.as_deref() {
-        // The two recognized families, or absent (defaults to specialist).
         None | Some("specialist") | Some("utility") => Ok(()),
-        // Any other value is a typo / unknown family — fail loud.
         Some(other) => Err(match source {
             RoleSource::User => anyhow::anyhow!(
                 "role `{}` has `role_family: \"{}\"`, which is not a recognized family. \
@@ -537,21 +381,12 @@ pub(crate) fn validate_role_family(role: &Role, source: RoleSource) -> Result<()
     }
 }
 
-/// Load all crews.
 pub(crate) fn load_crews() -> Result<Vec<Crew>> {
     let user_dir = crews_dir();
     Ok(read_all_json::<Crew>(&user_dir)?.into_iter().map(|(_, c)| c).collect())
 }
 
-/// Load all missions from the per-mission nested layout.
-///
-/// Walks `<root>/missions/` and for each **subdirectory** containing a
-/// `mission.json`, deserializes it. A plain file directly under
-/// `<root>/missions/` is not a mission and is skipped here;
-/// `darkmux doctor` fails on a pre-#148 flat `<id>.json` so the skip is
-/// never silent.
-///
-/// Built-in missions (currently empty) are merged last, same as other loaders.
+/// Each `<root>/missions/<id>/mission.json`; a plain file there is skipped, and doctor fails a pre-#148 flat one.
 pub fn load_missions() -> Result<Vec<Mission>> {
     let mut warnings = Vec::new();
     let missions = read_missions(&mut warnings);
@@ -574,7 +409,6 @@ fn read_missions(warnings: &mut Vec<String>) -> Result<Vec<Mission>> {
         let entry = entry?;
         let path = entry.path();
         if !path.is_dir() {
-            // A plain file is not a mission directory.
             continue;
         }
         let mission_id = match path.file_name().and_then(|s| s.to_str()) {
@@ -583,7 +417,6 @@ fn read_missions(warnings: &mut Vec<String>) -> Result<Vec<Mission>> {
         };
         let mission_file = lifecycle::mission_path(&mission_id);
         if !mission_file.is_file() {
-            // Empty subdir or partial state — skip silently.
             continue;
         }
         let Some(text) = read_state_text(&mission_file, "mission", warnings) else { continue };
@@ -593,7 +426,6 @@ fn read_missions(warnings: &mut Vec<String>) -> Result<Vec<Mission>> {
         }
     }
 
-    // Merge built-in missions (currently empty — future-proofing).
     for (id, json) in BUILTIN_MISSIONS {
         match serde_json::from_str::<Mission>(json) {
             Ok(m) => { map.entry(id.to_string()).or_insert(m); }
@@ -606,9 +438,8 @@ fn read_missions(warnings: &mut Vec<String>) -> Result<Vec<Mission>> {
     Ok(out)
 }
 
-/// Read a mission or phase file's text. A file that cannot be read or is not
-/// UTF-8 is a line in `warnings` and `None`, skipped like malformed JSON
-/// (#3799), so one bad file never fails every verb that loads missions.
+/// A file that cannot be read or is not UTF-8 is a warning and `None`, so one bad file never fails every verb
+/// that loads missions (#3799).
 fn read_state_text(path: &std::path::Path, what: &str, warnings: &mut Vec<String>) -> Option<String> {
     match fs::read_to_string(path) {
         Ok(text) => Some(text),
@@ -619,9 +450,7 @@ fn read_state_text(path: &std::path::Path, what: &str, warnings: &mut Vec<String
     }
 }
 
-/// Say each of `warnings` on stderr unless this process already said it: the
-/// serve daemon loads missions and phases on every poll, and the same refused
-/// file would otherwise repeat on each one. Returns how many it said.
+/// Says each warning once per process: the serve daemon loads missions and phases on every poll.
 fn say_once(warnings: &[String]) -> usize {
     warnings
         .iter()
@@ -630,11 +459,7 @@ fn say_once(warnings: &[String]) -> usize {
         .count()
 }
 
-/// Load all phases from the new per-mission nested layout.
-///
-/// Walks every `<root>/missions/<mission-id>/phases/*.json`.  The
-/// Phase JSON already carries `mission_id`, so no inference from the dir
-/// name is needed.
+/// Every `<root>/missions/<mission-id>/phases/*.json`; each phase carries its own `mission_id`.
 pub fn load_phases() -> Result<Vec<Phase>> {
     let mut warnings = Vec::new();
     let phases = read_phases(&mut warnings);
@@ -642,9 +467,7 @@ pub fn load_phases() -> Result<Vec<Phase>> {
     phases
 }
 
-/// Read every `*.json` phase file under one mission's phases directory into
-/// `map`, keyed by `(mission_id, phase_id)`; a file that will not parse is a
-/// line in `warnings`.
+/// Reads one mission's phase files into `map`, keyed by `(mission_id, phase_id)`; a bad file is a warning.
 fn read_mission_phases(
     mission_id: &str,
     map: &mut BTreeMap<(String, String), Phase>,
@@ -677,8 +500,7 @@ fn read_phases(warnings: &mut Vec<String>) -> Result<Vec<Phase>> {
     if !missions_root.is_dir() {
         return Ok(Vec::new());
     }
-    // Key by (mission_id, phase_id) so the same phase id is allowed across
-    // different missions — that's the composite-PK invariant #148 establishes.
+    // Keyed by (mission_id, phase_id): the same phase id may recur across missions (#148).
     let mut map: BTreeMap<(String, String), Phase> = BTreeMap::new();
     for entry in fs::read_dir(&missions_root)
         .with_context(|| format!("reading {}", missions_root.display()))?
@@ -695,7 +517,6 @@ fn read_phases(warnings: &mut Vec<String>) -> Result<Vec<Phase>> {
         read_mission_phases(&mission_id, &mut map, warnings)?;
     }
 
-    // Built-in phases (currently empty — future-proofing).
     for (_id, json) in BUILTIN_PHASES {
         match serde_json::from_str::<Phase>(json) {
             Ok(s) => { map.entry((s.mission_id.clone(), s.id.clone())).or_insert(s); }
@@ -708,16 +529,12 @@ fn read_phases(warnings: &mut Vec<String>) -> Result<Vec<Phase>> {
     Ok(out)
 }
 
-/// Load all skills.
 pub(crate) fn load_skills() -> Result<Vec<Skill>> {
     let user_dir = skills_dir();
     let mut map: BTreeMap<String, Skill> = read_all_json::<Skill>(&user_dir)?
         .into_iter()
         .map(|(stem, skill)| {
-            // #892: key on the authoritative body id, not the filename stem,
-            // so a user skill filed under a mismatched name still overrides the
-            // builtin of the same id (keying on the stem left both lingering).
-            // Warn on the mismatch (operator-sovereignty: surface it).
+            // Why: #892. Key on the body id, so a misnamed user skill still overrides the builtin of the same id.
             if skill.id != stem {
                 eprintln!(
                     "warning: skill manifest '{stem}.json' has id '{}' — the id field wins; \
@@ -739,11 +556,6 @@ pub(crate) fn load_skills() -> Result<Vec<Skill>> {
     Ok(map.into_values().collect())
 }
 
-// (#1550 cluster item 3) `resolve_role_prompt_path` — a stale,
-// never-revived `#[allow(dead_code)]` helper with its own TODO (it bypassed
-// `roles_dir()`'s canonical-vs-legacy fallback) — was removed here. Its
-// intended purpose (honor an explicit `Role.prompt_path`) is now live via
-// `load_role_prompt_for` above, which the two real dispatch call sites use.
 
 #[cfg(test)]
 #[path = "loader_tests.rs"]

@@ -1,59 +1,5 @@
-//! An LM Studio load is planned in the machine's one memory budget (DESIGN.md,
-//! "What darkmux does on each dispatch", step 3; ENGINES.md, stage 5).
-//!
-//! (#3508) A wave's loads are priced as `darkmux machine resources` prices
-//! a resident ([`LoadPricing`]: the weights, the KV cache at the context,
-//! a margin) and planned against the machine's reclaimable memory
-//! ([`ServerRoom::pools`]), the figure the engine path reads, never free
-//! pages alone. (#3506) An engine server darkmux started (Tensorfold, rec's
-//! Flint) holds its model's memory for as long as it runs, and outlives the
-//! dispatch that started it; the planner sees only LM Studio's residents.
-//! [`make_room`] runs between the plan and its execution, before anything
-//! is unloaded or loaded:
-//!
-//! 1. The plan's need is what its loads take, less what its own unloads
-//!    free ([`darkmux_gestalt::plan_room`]), two ways (#3514): the
-//!    commitment (what a load takes when it is made: a GGUF model's cache
-//!    is allocated then, an MLX model's grows as the context fills) and the
-//!    potential (the whole context filled). A commitment larger than the
-//!    whole machine is refused `wont_fit` before free memory is read:
-//!    evicting or waiting can never help. With no figure for free memory,
-//!    or none for the need, the load goes ahead and LM Studio decides, with
-//!    a warning; a load whose architecture is unreadable has no commitment
-//!    and is never refused.
-//! 2. While the plan's potential does not fit the reclaimable memory, it stops
-//!    darkmux's idle servers, the least recently started first, with the
-//!    engine path's own eviction ([`crate::engine_dispatch::evict`]): the
-//!    leases are read again under the endpoint's lock, where the server is
-//!    stopped, and a server a running dispatch holds is never stopped. A
-//!    server darkmux did not start (no record matching the live process) is
-//!    never seen at all (contract 4).
-//! 3. When nothing idle is left and the commitment still does not fit, it
-//!    refuses with a stable code (#3510); a potential not reached is only
-//!    a warning:
-//!    `busy` when a running dispatch holds memory that would free later (a
-//!    server, or an LM Studio load the plan keeps because it is pinned),
-//!    `memory_in_use` when only memory darkmux did not take is short.
-//!
-//! Before any of that, a plan that loads is refused `memory_in_use` while
-//! the machine's memory is already under pressure
-//! ([`darkmux_types::memory_pressure`]): nothing is stopped or unloaded for
-//! a load that will not happen. A load whose `lms load` returns onto a
-//! machine whose pressure turned critical meanwhile is unloaded again and
-//! refused the same way ([`watching_pressure`]), unless a running dispatch
-//! took it up meanwhile: that one is left loaded.
-//!
-//! darkmux's idle LM Studio loads are the planner's own business: the wave's
-//! Exclusive scope already unloads every one the wave does not want, so only
-//! servers are evicted for a wave.
-//!
-//! A preflight load (the compactor, the utility model, a lab run's model,
-//! which load outside any wave: [`load_reserved`]) makes the same decision
-//! under the same lock, with the same pricing, reservation and codes. It
-//! has no Exclusive pass, so once no idle server is left it unloads
-//! darkmux's idle LM Studio loads too, as the engine path does: never the
-//! one it loads, one a running dispatch holds, or the standing utility
-//! binding.
+//! An LM Studio load is planned in the machine's one memory budget: priced, room made by stopping idle servers,
+//! and refused with a stable code when it cannot fit. Why: #3508, #3514.
 
 use crate::engine_dispatch::{darkmux_residents, evict, refuse, short_of_memory, EngineRefusal, Machine, Resident, ThisMachine};
 use darkmux_gestalt::{
@@ -66,18 +12,12 @@ use darkmux_types::client_code::ClientCode;
 use darkmux_types::residency_lease::LeaseGuard;
 use darkmux_types::residency_reservation::Reserved;
 
-/// Where darkmux's engine servers are recorded, how long a stop may take,
-/// and the machine's memory and leases.
 pub(crate) struct ServerRoom<'a> {
     pub(crate) dirs: Dirs,
     pub(crate) bounds: server::Bounds,
     pub(crate) machine: &'a (dyn Machine + Sync),
-    /// (#3509) Keeps a load's reservation until its memory pages in, given
-    /// the reservation and LM Studio's workers' footprint read before the
-    /// load.
+    /// (#3509) Keeps a load's reservation until its memory pages in.
     pub(crate) settle: fn(Reserved, Option<u64>),
-    /// (#3514) LM Studio's workers' footprint now
-    /// ([`darkmux_profiles::model_ledger::lmstudio_workers_footprint`]).
     pub(crate) workers: fn() -> Option<u64>,
 }
 
@@ -86,7 +26,6 @@ pub(crate) struct ServerRoom<'a> {
 static THIS_MACHINE: ThisMachine<'static> = ThisMachine { profiles_file: None };
 
 impl ServerRoom<'static> {
-    /// This machine: the records under darkmux's home, its real memory.
     pub(crate) fn this_machine() -> Self {
         ServerRoom {
             dirs: Dirs::under_home(),
@@ -98,18 +37,8 @@ impl ServerRoom<'static> {
     }
 }
 
-/// (#3509) A load answers before its memory has all paged in (MLX maps its
-/// weights and touches them on first use), so its reservation outlives the
-/// load: [`settle_load`], on a thread of its own, with the growth of LM
-/// Studio's workers' footprint since the load began as the load's footprint
-/// (LM Studio names no process per model). (#3514) Not the fall in the
-/// machine's free memory: another app, an engine start or another load
-/// would end the reservation early. A concurrent LM Studio load does grow
-/// the workers, but holds its own reservation.
-///
-/// The thread owns that one load's reservation and nothing else: no lease
-/// (the model is held only while a dispatch runs on it), and no other
-/// load's reservation, though the same dispatch made it.
+/// A load answers before its memory pages in, so its reservation outlives it, settled by the growth of LM Studio's
+/// workers rather than the fall in free memory, which other apps move. Why: #3509, #3514.
 fn settle_on_this_machine(res: Reserved, before: Option<u64>) {
     std::thread::spawn(move || {
         settle_load(
@@ -122,23 +51,18 @@ fn settle_on_this_machine(res: Reserved, before: Option<u64>) {
     });
 }
 
-/// What a load has paged in: how far LM Studio's workers have grown since
-/// `before`. `None` when either reading is missing, which keeps the whole
-/// reservation until the bound (never ends it early).
+/// `None` when either reading is missing, which keeps the whole reservation until the bound.
 pub(crate) fn grown_since(before: Option<u64>, now: Option<u64>) -> Option<u64> {
     Some(now?.saturating_sub(before?))
 }
 
 impl ServerRoom<'_> {
-    /// The machine as the planner's one pool: its memory, and what is
-    /// reclaimable now. None when either is unknown (the planner then
-    /// plans with no pool, as before).
+    /// None when either figure is unknown; the planner then plans with no pool.
     pub(crate) fn pools(&self) -> Pools {
         self.pool_with(0)
     }
 
-    /// (#3509) Less what starts still in flight reserve: their memory has
-    /// not paged in yet.
+    /// (#3509) Less what starts still in flight reserve: their memory has not paged in yet.
     fn pool_with(&self, credit: u64) -> Pools {
         let reserved = self.machine.reserved(None);
         match (self.machine.capacity(), self.machine.reclaimable()) {
@@ -153,18 +77,8 @@ impl ServerRoom<'_> {
         }
     }
 
-    /// (#3508) The pool a mission's waves are packed in: the reclaimable
-    /// memory plus what darkmux would free for them, its idle LM Studio
-    /// loads (a wave's Exclusive pass unloads them) and its idle servers
-    /// (stopped to make room). A wave that would not fit runs after the one
-    /// before it, instead of beside it.
-    ///
-    /// A resident a placement reuses, reconciles or replaces is not
-    /// credited: the packer accounts for it itself (a reuse costs nothing, a
-    /// reconcile's stale is freed), and crediting it here too counted it
-    /// twice (#3514). An idle GGUF load's mapped weights may already be
-    /// partly reclaimable, so crediting its full size can over-admit by
-    /// those pages; the room step re-reads memory before any load.
+    /// (#3508) Reclaimable memory plus darkmux's idle loads and servers. A resident a placement keeps is not
+    /// credited: the packer counts it (#3514).
     pub(crate) fn wave_pools(&self, residents: &[ResidentFact], placements: &[Placement], utility_binding: Option<&str>) -> Pools {
         let lease = LeaseGuard::acquire();
         let leased = self.machine.leased(&lease);
@@ -199,20 +113,15 @@ fn kept_by(residents: &[ResidentFact], p: &Placement) -> Option<String> {
     }
 }
 
-/// (#3508) What a wave's loads take, two ways (#3514): the commitment a
-/// refusal may rest on, and the potential eviction and wave packing aim
-/// for ([`LoadFigures`]). The caller's estimate, when it has one (a test's
-/// fixed figure), is both. Otherwise the ledger's pricing over LM Studio's
-/// catalog and each model's own architecture.
+/// (#3508) What a wave's loads take, two ways (#3514): the commitment a refusal may rest on, and the potential
+/// eviction and packing aim for.
 pub(crate) struct LoadPricing<'a> {
     caller: &'a dyn FootprintEstimator,
     measured: Option<(LoadPricer, Vec<CatalogFact>)>,
 }
 
 impl<'a> LoadPricing<'a> {
-    /// Asks `host` for its catalog and the models' architecture only when
-    /// a placement will load (one resident at its context is reused, at no
-    /// cost) and the caller cannot price it.
+    /// Asks `host` only when a placement will load and the caller cannot price it.
     pub(crate) fn for_placements(
         placements: &[Placement],
         residents: &[ResidentFact],
@@ -241,7 +150,6 @@ impl<'a> LoadPricing<'a> {
         }
     }
 
-    /// `keys` priced from `host`'s catalog and their architecture.
     fn measured(keys: &[&str], caller: &'a dyn FootprintEstimator, host: &mut dyn ModelHost) -> Self {
         let catalog = host.list_catalog().unwrap_or_default();
         let arch = host.arch_facts(keys);
@@ -267,7 +175,6 @@ impl<'a> LoadPricing<'a> {
     }
 }
 
-/// [`LoadPricing`]'s commitment, as the planner's estimator.
 pub(crate) struct Commitment<'p, 'a>(&'p LoadPricing<'a>);
 
 impl FootprintEstimator for Commitment<'_, '_> {
@@ -276,7 +183,6 @@ impl FootprintEstimator for Commitment<'_, '_> {
     }
 }
 
-/// [`LoadPricing`]'s potential, as the planner's estimator.
 pub(crate) struct Potential<'p, 'a>(&'p LoadPricing<'a>);
 
 impl FootprintEstimator for Potential<'_, '_> {
@@ -285,35 +191,17 @@ impl FootprintEstimator for Potential<'_, '_> {
     }
 }
 
-/// What a room step may free beyond the plan's own unloads, and what it
-/// keeps.
 pub(crate) struct Evict<'a> {
     pub(crate) lease: &'a LeaseGuard,
     /// What every other running dispatch holds: never evicted, and memory
     /// that frees when they finish.
     pub(crate) pinned: &'a [String],
-    /// darkmux's idle LM Studio loads it may unload once no idle server is
-    /// left: a preflight load's. A wave names none: its own Exclusive pass
-    /// unloads every one it does not want.
+    /// Idle LM Studio loads it may unload once no idle server is left; a wave names none, its Exclusive pass does it.
     pub(crate) loads: Vec<String>,
 }
 
-/// Stop darkmux's idle engine servers (then unload `evict.loads`) until
-/// `plan`'s loads fit, recording each in `stopped`. See the module doc.
-///
-/// (#3514) Two figures. Idle servers are stopped to reach the loads'
-/// potential (their whole context filled), but only the commitment (what
-/// the load takes the moment it is made) can refuse it: an MLX model's KV
-/// cache grows as its context fills, so refusing a long-context load on its
-/// potential would refuse loads LM Studio makes fine. A potential not
-/// reached is a warning; a load with no commitment (its architecture
-/// unreadable) is never refused.
-///
-/// A plan that loads is refused `memory_in_use` while the machine's memory
-/// is already under pressure
-/// ([`crate::engine_dispatch::refuse_under_pressure`]), as an engine
-/// server's start is: the arithmetic is only as good as its prices. That is
-/// asked first, so a refused plan stops and unloads nothing.
+/// Idle servers are stopped to reach the potential, but only the commitment refuses: an MLX cache grows as it
+/// fills. Under memory pressure a loading plan is refused first, before anything stops. Why: #3514.
 pub(crate) fn make_room(
     plan: &Plan,
     facts: &Facts,
@@ -329,7 +217,6 @@ pub(crate) fn make_room(
     room_for_loads(plan, facts, pricing, evict, room, stopped)
 }
 
-/// [`make_room`]'s memory arithmetic, for a plan that loads.
 fn room_for_loads(
     plan: &Plan,
     facts: &Facts,
@@ -379,9 +266,7 @@ fn room_for_loads(
     }
 }
 
-/// Stop darkmux's idle servers, the least recently started first, then
-/// unload `frees.loads`, until `target` fits or none is left; returns the
-/// free memory then, and what a running dispatch holds.
+/// Least recently started first; returns the free memory then, and what a running dispatch holds.
 fn stop_idle_servers_toward(
     target: PlanRoom,
     frees: &Evict<'_>,
@@ -409,8 +294,6 @@ fn stop_idle_servers_toward(
     }
 }
 
-/// What evicting `r` did, said once on stderr and returned for the
-/// refusal's note.
 fn made_room(r: &Resident) -> String {
     let done = match r {
         Resident::Server(_) => "stopped the idle engine server",
@@ -428,13 +311,8 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 30)
 }
 
-/// darkmux's LM Studio loads a running dispatch holds that the plan keeps
-/// (pinned, so never unloaded) and this wave does not itself use: memory
-/// that frees when that dispatch finishes.
-///
-/// (#3507) The standing utility binding counts as held: a running dispatch
-/// loads it on demand to compact, and the planner never unloads it, so its
-/// memory frees only when no dispatch needs it.
+/// Loads a running dispatch holds that the plan keeps: memory that frees later. The standing utility binding
+/// counts as held (#3507).
 fn held_loads(plan: &Plan, facts: &Facts, pinned: &[String]) -> Vec<String> {
     let held = |id: &str| pinned.iter().any(|p| p == id) || facts.utility_binding.as_deref() == Some(id);
     let wanted = |id: &str| {
@@ -452,23 +330,14 @@ fn held_loads(plan: &Plan, facts: &Facts, pinned: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The refusal once nothing idle is left (#3510), in the engine path's
-/// words ([`short_of_memory`]): `busy` when something a running dispatch
-/// holds, or a start still in flight reserves, would free the memory later,
-/// `memory_in_use` when only memory darkmux did not take is short. Neither
-/// is `wont_fit`: the load fits this machine, so retrying can help.
+/// (#3510) `busy` when held or reserved memory frees later, else `memory_in_use`; never `wont_fit`: the load fits,
+/// so retrying can help.
 fn out_of_room(need: PlanRoom, free: u64, held: &[String], reserved: u64) -> EngineRefusal {
     short_of_memory(need.need_bytes, free.saturating_add(need.freed_bytes).saturating_sub(reserved), held, reserved)
 }
 
-/// (#3507) The residency lease a container dispatch holds for as long as it
-/// runs, on darkmux's own LM Studio loads it uses: its job model on the LM
-/// Studio route (`job`), and the compactor it may call mid-run, on any
-/// route. Without it, another dispatch's Exclusive pass, or an engine
-/// server's start, reads them as idle and unloads them under this one (a
-/// lab run calls `dispatch()` directly, with no wave and no lease of its
-/// own). Only `darkmux:` loads are leased: a server darkmux starts is leased
-/// by its own start, and nothing else is darkmux's to protect.
+/// (#3507) Leases a container dispatch's own LM Studio loads (job and compactor) for its run, so another
+/// dispatch's Exclusive pass or a server start never unloads them under it.
 pub(crate) fn hold_dispatch_models(lease: &LeaseGuard, job: Option<&str>, compactor: Option<&str>) -> anyhow::Result<()> {
     let mut models: Vec<String> = Vec::new();
     for id in [job, compactor].into_iter().flatten().filter(|id| is_darkmux_owned(id)) {
@@ -491,10 +360,7 @@ pub(crate) fn hold_dispatch_models(lease: &LeaseGuard, job: Option<&str>, compac
     Ok(())
 }
 
-/// (#3514) The residency protocol around the dispatch preflight's own LM
-/// Studio loads (`ensure_model_resident_from`: the compactor, the utility
-/// model, a lab run's model), which load outside any wave, and the LM Studio
-/// they load into.
+/// (#3514) The residency protocol around the preflight's own LM Studio loads, which load outside any wave.
 pub(crate) trait Preflight {
     /// What every running darkmux dispatch holds now.
     fn held_by_others(&self) -> Vec<String>;
@@ -510,12 +376,9 @@ pub(crate) trait Preflight {
     /// A figure the caller has for a load before LM Studio is asked (a
     /// test's fixed one); none on this machine.
     fn estimator(&self) -> &dyn FootprintEstimator;
-    /// The machine the load takes its memory from: its memory, darkmux's
-    /// engine servers, and how a load's reservation settles.
     fn room(&self) -> ServerRoom<'_>;
 }
 
-/// This machine's [`Preflight`].
 pub(crate) struct ThisPreflight;
 
 /// No figure before LM Studio is asked.
@@ -554,16 +417,10 @@ impl Preflight for ThisPreflight {
     }
 }
 
-/// How often a load's reservation is shrunk to what has not paged in yet.
 const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Keep a load's reservation until LM Studio's `workers` have grown by its
-/// need since `before`, or `bound` passes; then end it. Each
-/// [`SETTLE_POLL`] it is shrunk to what the workers have not grown by yet,
-/// and only ever shrunk: workers that fall back (the model was unloaded)
-/// never bring it back. Unreadable workers keep it whole until the bound.
-/// The reservation says when it ends, so a decision past the bound stops
-/// counting it even if this process stalls.
+/// Shrunk each poll to what the workers have not grown by yet, never grown back; it ends at `bound` regardless.
+/// Why: #3509.
 pub(crate) fn settle_load(
     mut res: Reserved,
     before: Option<u64>,
@@ -586,10 +443,7 @@ pub(crate) fn settle_load(
     }
 }
 
-/// (#3514) A preflight reload's unload of the stale instance, refused
-/// `busy` when a running dispatch holds that instance: it is serving that
-/// dispatch at its own context, and is never unloaded under it. Read right
-/// before the unload, as the engine path reads a load's lease.
+/// (#3514) Refused `busy` when a running dispatch holds the stale instance; read right before the unload.
 pub(crate) fn unload_unless_held(gate: &dyn Preflight, identifier: &str, unload: &dyn Fn(&str) -> anyhow::Result<()>) -> anyhow::Result<()> {
     if gate.held_by_others().iter().any(|h| h == identifier) {
         return Err(refuse(
@@ -601,28 +455,14 @@ pub(crate) fn unload_unless_held(gate: &dyn Preflight, identifier: &str, unload:
     unload(identifier)
 }
 
-/// A preflight reload's unload of the stale instance, asked after the
-/// pressure gate: under pressure the load it makes way for would be
-/// refused, so the instance is kept and the reload refused `memory_in_use`
-/// before anything is unloaded. Then [`unload_unless_held`].
+/// Asked after the pressure gate, so under pressure the instance is kept and the reload refused first.
 pub(crate) fn unload_for_reload(gate: &dyn Preflight, identifier: &str) -> anyhow::Result<()> {
     crate::engine_dispatch::refuse_under_pressure(gate.room().machine)?;
     unload_unless_held(gate, identifier, &|id| gate.unload(id))
 }
 
-/// (#3514) A preflight load in the residency protocol: under the lock, its
-/// lease and a reservation of what it commits; the lock let go before the
-/// load begins; the reservation kept past the load until its memory pages
-/// in. A load that cannot be priced is leased with no reservation.
-///
-/// The lease is returned, marked loaded, for the caller to keep until the
-/// dispatch that runs on the model holds it with its own
-/// ([`hold_dispatch_models`]): dropped any sooner, a model just loaded reads
-/// as idle and another darkmux process may unload it to make room. The
-/// reservation is not a lease and ends apart from it, so a model loaded for
-/// nobody (the compactor, the utility model) counts against free memory
-/// while it pages in, and once its lease is let go is neither held nor
-/// `busy`.
+/// (#3514) Lease and reserve under the lock, load outside it. The caller keeps the lease until the dispatch
+/// holds its own, else the fresh model reads as idle; the reservation ends apart from it.
 pub(crate) fn load_reserved(
     gate: &dyn Preflight,
     model_key: &str,
@@ -649,12 +489,7 @@ pub(crate) fn load_reserved(
     Ok(lease)
 }
 
-/// Run `load` (an `lms load`, or a wave's), reading the machine's memory
-/// pressure every `poll` meanwhile and once more when it returns: the
-/// reading, when it turned critical
-/// ([`darkmux_types::memory_pressure::stops_start`]). A load cannot be
-/// interrupted the way a server darkmux spawned can be stopped, so the
-/// caller unloads what it loaded once the load returns
+/// A load cannot be interrupted, so the caller unloads it after it returns if pressure turned critical
 /// ([`cut_for_pressure`]). With the gate off nothing is read.
 pub(crate) fn watching_pressure<T>(machine: &(dyn Machine + Sync), poll: std::time::Duration, load: impl FnOnce() -> T) -> (T, Option<String>) {
     let gate = machine.pressure_gate();
@@ -682,12 +517,8 @@ pub(crate) fn watching_pressure<T>(machine: &(dyn Machine + Sync), poll: std::ti
     })
 }
 
-/// Unload the instances a load just made onto a machine whose memory
-/// pressure turned critical (`reading`), and refuse `memory_in_use`, naming
-/// any that could not be unloaded. One a running dispatch holds (`held`,
-/// read right before each unload, as [`unload_unless_held`] reads it) took
-/// it up since it loaded: it is serving that dispatch, so it is left loaded
-/// and the refusal says so.
+/// Unloads what a load just made under critical pressure and refuses `memory_in_use`; an instance a running
+/// dispatch took up meanwhile stays loaded.
 pub(crate) fn cut_for_pressure(
     identifiers: &[String],
     reading: &str,
@@ -706,7 +537,6 @@ pub(crate) fn cut_for_pressure(
     refuse(ClientCode::MemoryInUse, format!("this machine's memory pressure turned critical while {names} was loading ({reading}), {}", cut_note(&kept, &left)))
 }
 
-/// What [`cut_for_pressure`] did, for its refusal.
 fn cut_note(kept: &[String], left: &[String]) -> String {
     let mut did = Vec::new();
     if !kept.is_empty() {
@@ -721,9 +551,7 @@ fn cut_note(kept: &[String], left: &[String]) -> String {
     format!("and darkmux {}", did.join(", and "))
 }
 
-/// [`load_reserved`]'s part under the lock: the lease and its reservation,
-/// and LM Studio's workers' footprint read before the load. The lock is let
-/// go on return.
+/// [`load_reserved`]'s part under the lock, which is let go on return.
 fn reserve_preflight(
     gate: &dyn Preflight,
     room: &ServerRoom<'_>,
@@ -744,11 +572,7 @@ fn reserve_preflight(
     Ok((lease, reserved, before))
 }
 
-/// A preflight load's memory decision, a wave's own: priced two ways
-/// ([`LoadPricing`]), and [`make_room`] stops darkmux's idle servers, then
-/// unloads its idle LM Studio loads (never one a running dispatch holds,
-/// nor the standing utility binding), or refuses with the wave's code.
-/// Returns what the load commits, for its reservation.
+/// A preflight load's memory decision, the same as a wave's; returns what the load commits, for its reservation.
 fn preflight_room(gate: &dyn Preflight, room: &ServerRoom<'_>, lease: &LeaseGuard, want: &Placement) -> anyhow::Result<Option<PlanRoom>> {
     let mut host = gate.host();
     let residents = host.as_mut().and_then(|h| h.list_resident().ok()).unwrap_or_default();
@@ -775,18 +599,13 @@ fn loading(want: &Placement) -> Plan {
     Plan { actions: vec![load], ..Default::default() }
 }
 
-/// darkmux's LM Studio loads a preflight may unload to make room: not the
-/// one it loads, not one a running dispatch holds, not the standing utility
-/// binding.
+/// Never the one it loads, one a running dispatch holds, or the standing utility binding.
 fn idle_loads(facts: &Facts, pinned: &[String], loading: &str) -> Vec<String> {
     let kept = |id: &str| id == loading || pinned.iter().any(|p| p == id) || facts.utility_binding.as_deref() == Some(id);
     facts.residents.iter().map(|r| r.identifier.as_str()).filter(|id| is_darkmux_owned(id) && !kept(id)).map(str::to_string).collect()
 }
 
-/// (#3514) No machine: the room of a model host whose loads take none of
-/// this machine's memory (a test's double). It has no memory figures, so the
-/// planner plans with no pool and the room step decides nothing, and it has
-/// no engine-server records, so no server is ever stopped for it.
+/// (#3514) The room of a test double whose loads take none of this machine's memory: no pool, no servers.
 pub(crate) struct NoMachine;
 
 impl Machine for NoMachine {
@@ -811,7 +630,6 @@ impl Machine for NoMachine {
 }
 
 impl ServerRoom<'static> {
-    /// [`NoMachine`]'s room.
     pub(crate) fn without_machine() -> Self {
         ServerRoom {
             dirs: Dirs { records: std::path::PathBuf::new(), logs: std::path::PathBuf::new() },
@@ -822,10 +640,8 @@ impl ServerRoom<'static> {
         }
     }
 
-    /// (#3514) The room for loads `host` makes: this machine when they take
-    /// its memory (LM Studio's), else [`Self::without_machine`]. A host that
-    /// loads into nothing on this machine is never planned against this
-    /// machine's memory, so a test's double never reads the host it runs on.
+    /// (#3514) This machine for LM Studio's loads, else [`Self::without_machine`], so a test double never reads the
+    /// host it runs on.
     pub(crate) fn for_host(host: &dyn ModelHost) -> Self {
         if host.on_this_machine() {
             Self::this_machine()

@@ -1,15 +1,5 @@
-//! (#2914) Real, container-free proof of the LEAN utility path: darkmux's
-//! own jobs (radio routing here; compaction takes the same shape inside
-//! the runtime) run on the machine's ONE utility model and leave exactly
-//! two records behind: a `utility.start` marker (#2915) and their
-//! `telemetry.tokens` usage record with `purpose: utility`. No session, no `dispatch start`/`dispatch complete`
-//! bookends, no run. That is the amended contract 2 (CLAUDE.md, "Dispatch
-//! liveness"): bookends are for WORK executions; utility jobs are
-//! accounted by usage records and made visible by #2915's utility state.
-//!
-//! Same harness as `mock_single_shot_proof.rs` (a real in-process
-//! `httpmock` server reached over the crate's own curl path): zero
-//! LMStudio, zero Docker, zero real AI. Not `#[ignore]`d.
+//! (#2914, #2915) The lean utility path leaves only `utility.start` and a `purpose: utility` usage record, no
+//! bookends (contract 2). Against an in-process `httpmock` server; not `#[ignore]`d.
 use httpmock::prelude::*;
 use serde_json::Value;
 use std::path::Path;
@@ -17,10 +7,7 @@ use std::path::Path;
 use darkmux_crew::utility::{run_utility_single_shot, UtilityJob};
 use darkmux_types::test_isolation::IsolatedState;
 
-/// A registry with ONE work profile and the machine utility binding in the
-/// object form. `mock-util` is the utility model; the work profile never
-/// lists it, so the proof also shows the utility path reads the BINDING,
-/// not a profile (the work profile's model is a different id on purpose).
+/// The work profile never lists `mock-util`, so the utility path is shown to read the binding, not a profile.
 fn write_registry(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("profiles.json");
     let body = serde_json::json!({
@@ -35,9 +22,7 @@ fn write_registry(dir: &Path) -> std::path::PathBuf {
     path
 }
 
-/// Every flow record on disk under the isolated flows dir, in file order.
-/// The day file's own schema header line (`_type: schema`, no `action`) is
-/// not a record and is skipped.
+/// The day file's schema header line (`_type: schema`) is not a record and is skipped.
 fn all_flow_records(flows_dir: &Path) -> Vec<Value> {
     let mut records = Vec::new();
     for entry in std::fs::read_dir(flows_dir).expect("reading the isolated flows dir") {
@@ -56,14 +41,8 @@ fn all_flow_records(flows_dir: &Path) -> Vec<Value> {
     records
 }
 
-/// Pins every darkmux state destination under a root this test alone owns,
-/// for as long as the guard lives, with the flows dir created so a job that
-/// records nothing still leaves an empty, readable one. The pinned home is
-/// also what scopes the LIVE channel: its socket derives from the home, so
-/// this test's socket is its own. Pinning only the flows dir left the home
-/// ambient, and every test process sharing that home (a suite run with
-/// `DARKMUX_HOME` set) sent its utility edges into whichever test had bound
-/// the socket.
+/// Pins every state destination, home included: the live channel's socket derives from the home, and a shared
+/// home sent sibling tests' utility edges here.
 fn isolated_state() -> IsolatedState {
     // `#[serial]` on every test here keeps the env mutation single-threaded
     // within this process; each `tests/*.rs` file is its own process.
@@ -79,13 +58,8 @@ fn a_utility_job_runs_on_the_binding_and_leaves_only_its_usage_record() {
     let mock = server.mock(|when, then| {
         when.method(POST)
             .path("/v1/chat/completions")
-            // The BINDING's id is on the wire (bare here: a non-LMStudio
-            // base URL skips residency, exactly like the work primitive),
-            // never the work profile's model.
+            // The binding's bare id on the wire, never the work profile's model; a non-LM Studio base URL skips residency.
             .json_body_partial(r#"{ "model": "mock-util" }"#)
-            // The system prompt on the wire is the router role's own frozen
-            // prompt (contract 6), loaded from the role library like any
-            // other role's; `mock.assert()` below fails if it is not.
             .body_contains("# Radio Router");
         then.status(200).header("content-type", "application/json").json_body(serde_json::json!({
             "id": "mock-1",
@@ -119,7 +93,6 @@ fn a_utility_job_runs_on_the_binding_and_leaves_only_its_usage_record() {
     assert!(reply.content.contains("\"command\": \"review\""), "the mock's own content came back: {:?}", reply.content);
     mock.assert();
 
-    // LEAN: exactly one record, the usage record; no bookends, no session.
     let records = all_flow_records(&flows_dir);
     let usage: Vec<&Value> = records
         .iter()
@@ -147,8 +120,6 @@ fn a_utility_job_runs_on_the_binding_and_leaves_only_its_usage_record() {
         .collect();
     assert!(bookends.is_empty(), "a utility job emits no dispatch bookends (contract 2, #2914): {bookends:#?}");
     assert_eq!(rec["payload"]["job"], "radio_routing", "the usage record names the job kind (#2915): {rec}");
-    // (#2915) VISIBLE: the job's `utility.start` precedes its usage record,
-    // and is just as lean (no session).
     assert_eq!(records.len(), 2, "the start marker and the usage record, nothing else: {records:#?}");
     let start = &records[0];
     assert_eq!(start["action"], "utility.start", "the start comes first: {records:#?}");
@@ -158,8 +129,6 @@ fn a_utility_job_runs_on_the_binding_and_leaves_only_its_usage_record() {
     assert_eq!(start["payload"]["stall_after_ms"], 30_000, "the job's own bound: {start}");
     assert_eq!(start["handle"], darkmux_crew::loader::RADIO_ROUTER_ROLE_ID);
     assert!(start["session_id"].is_null(), "a utility job mints no session: {start}");
-    // (#2915 review, MUST 1 / C4) The start and its end share a job id, and
-    // carry ms-precision times: a flow `ts` is whole-second.
     let id = start["payload"]["job_id"].as_str().expect("a start mints a job id");
     assert!(!id.is_empty());
     assert_eq!(rec["payload"]["job_id"], id, "the usage record echoes the start's job id: {rec}");
@@ -169,11 +138,6 @@ fn a_utility_job_runs_on_the_binding_and_leaves_only_its_usage_record() {
     assert_eq!(rec["payload"]["duration_ms"].as_u64(), Some(ended - started));
 }
 
-/// (#2915) A utility job whose model call fails after it started says so:
-/// `utility.start` then `utility.error`, and no usage record (no reply, no
-/// countable tokens). Without the error record a failed routing call would
-/// leave a start with no end, and the fleet card would read it as busy, then
-/// stalled, until the next job.
 #[test]
 #[serial_test::serial]
 fn a_utility_job_whose_call_fails_ends_with_utility_error() {
@@ -209,7 +173,6 @@ fn a_utility_job_whose_call_fails_ends_with_utility_error() {
     assert!(end["session_id"].is_null(), "{end}");
 }
 
-/// (#2915 review, MUST 1) Two jobs never share an id.
 #[test]
 #[serial_test::serial]
 fn each_utility_job_mints_its_own_id() {
@@ -271,12 +234,6 @@ fn a_utility_job_with_no_binding_is_a_loud_error_naming_the_fix() {
     assert!(all_flow_records(&flows_dir).is_empty(), "nothing recorded for a job that never ran");
 }
 
-/// (#2914 review, C7) The REAL arm: no base-URL override, so the binding is
-/// ensured resident through `lms` and the darkmux-NAMESPACED identifier goes
-/// on the wire (#2240), exactly as the compactor's own residency does. The
-/// mock server stands in as LMStudio (`DARKMUX_LMSTUDIO_URL`) and a fake
-/// `lms` (`DARKMUX_LMS_BIN`) reports the binding already resident at its
-/// window, so the preflight reuses it and never loads anything.
 #[test]
 #[serial_test::serial]
 fn the_residency_arm_puts_the_namespaced_binding_on_the_wire() {
@@ -299,10 +256,7 @@ fn the_residency_arm_puts_the_namespaced_binding_on_the_wire() {
     let profiles_path = write_registry(registry_dir.path());
     let state = isolated_state();
     let flows_dir = state.join("flows");
-    // A fake `lms`: `ps --json` says the binding is resident under darkmux's
-    // own namespaced identifier at its declared window; anything else is a
-    // no-op. Reaching `load`/`unload` would mean the preflight did not
-    // recognize its own instance.
+    // Reaching `load` or `unload` would mean the preflight did not recognize its own instance.
     let bin_dir = tempfile::tempdir().unwrap();
     let fake_lms = bin_dir.path().join("lms");
     std::fs::write(
@@ -359,10 +313,6 @@ fn the_residency_arm_puts_the_namespaced_binding_on_the_wire() {
     assert_eq!(records[1]["model"], "darkmux:mock-util");
 }
 
-/// (#2928) The job's two edges also go out on the LIVE channel, at once and
-/// in order, carrying the same job id as its durable records, and the flow
-/// log is exactly what it was without the channel: a start and a usage
-/// record.
 #[test]
 #[serial_test::serial]
 fn a_utility_job_sends_its_start_and_end_on_the_live_channel() {
@@ -377,9 +327,7 @@ fn a_utility_job_sends_its_start_and_end_on_the_live_channel() {
     });
     let registry_dir = tempfile::tempdir().unwrap();
     let profiles_path = write_registry(registry_dir.path());
-    // Stands in for the home this process inherits. A suite run with
-    // `DARKMUX_HOME` exported hands the SAME home to every test process, so
-    // a sibling test (or a real dispatch) sends to that home's socket.
+    // Stands in for an inherited home: with `DARKMUX_HOME` exported, every test process shares that home's socket.
     let _inherited = IsolatedState::new();
     let sibling_socket = darkmux_flow::live::local_socket_path().expect("a sibling's socket path");
     let state = isolated_state();
@@ -438,9 +386,6 @@ fn recording_fake_lms(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     (fake, log)
 }
 
-/// (#316) A utility binding on this machine's default engine reached on
-/// loopback stays on this machine, like LM Studio: its prompt carries the
-/// operator's identity.
 #[test]
 #[serial_test::serial]
 fn a_utility_job_on_the_loopback_default_engine_carries_identity() {
@@ -484,13 +429,6 @@ fn a_utility_job_on_the_loopback_default_engine_carries_identity() {
     mock.assert();
 }
 
-/// (#3207) A utility binding naming an UNMANAGED endpoint sends the job
-/// there: the bare binding id on the wire, the endpoint's dialect
-/// (`max_tokens`, no `max_completion_tokens`) and its auth header, and the
-/// usage record names that endpoint (its route label and its `endpoints`
-/// id). darkmux never runs `lms` for it: nothing to load, eject or read.
-/// LM Studio's own address points at a dead port, so a request that went
-/// there instead would fail.
 #[test]
 #[serial_test::serial]
 fn a_utility_job_on_an_unmanaged_endpoint_runs_there_with_the_bare_id_and_no_lms() {
@@ -582,8 +520,6 @@ fn a_utility_job_on_an_unmanaged_endpoint_runs_there_with_the_bare_id_and_no_lms
     assert!(rec["session_id"].is_null(), "{rec}");
 }
 
-/// (#3207) A utility binding naming a MANAGED endpoint is today's binding:
-/// the residency preflight runs and the namespaced id goes on the wire.
 #[test]
 #[serial_test::serial]
 fn a_utility_binding_on_a_managed_endpoint_keeps_the_lm_studio_path() {
