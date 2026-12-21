@@ -1,8 +1,5 @@
     use super::*;
 
-    /// (#2915) `/machine/specs`' `utility_model` carries the binding's
-    /// declared window, `null` when undeclared, beside the residency match
-    /// (by namespaced identifier or bare key).
     #[test]
     fn the_startup_banner_says_the_listener_is_off_when_it_is() {
         let auth = ServeAuth { read_auth: false, token_present: true };
@@ -36,47 +33,12 @@
     use tower::util::ServiceExt;
     use tempfile::TempDir;
 
-    /// XSS guard, layer 1: the served document must contain ZERO inline
-    /// event-handler attributes. Originally written against the legacy
-    /// viewer (hand-written JS routing clicks through one delegated listener
-    /// reading `data-act`/`data-arg`); retargeted at `next.html` (#1806 —
-    /// the legacy viewer is retired) because the guard's premise — no
-    /// `on<event>="…"` HTML attribute anywhere in the served document — is
-    /// just as meaningful against the React port's built bundle. React's
-    /// synthetic event system never emits inline HTML handler attributes
-    /// (it wires listeners via JS, not `onclick="…"` markup), so a genuine
-    /// zero-hit result here is real signal, not a premise that stopped
-    /// applying — verified empirically against `next.html` before this
-    /// retarget landed. JS-side property assignment (`x.onclick=…`) is fine
-    /// and not matched. Not a general XSS proof against a minified bundle:
-    /// it is blind to an escaped-quote `onerror=\"…\"` sitting inside a JS
-    /// string literal, and to a no-leading-whitespace object-literal shape
-    /// like `{onclick:"…"}` (no attribute syntax for the byte scanner to
-    /// find). Its practical value is narrower — guarding `ui/index.html`
-    /// shell regressions — not a substitute for the real XSS walk in
-    /// `tests/e2e/viewer-xss.spec.js`.
-    ///
-    /// (#1868 QA finding) This test does NOT also guard
-    /// `dangerouslySetInnerHTML`, despite an earlier version of this doc
-    /// claiming it did. It can't: `next.html` is a SINGLE bundled document
-    /// (react + react-dom + reactflow + this app's own code, inlined by
-    /// `vite-plugin-singlefile`) and React's own runtime legitimately
-    /// contains the literal string `dangerouslySetInnerHTML` dozens of
-    /// times (it has to reference the prop name to validate/guard against
-    /// misuse) — a whole-bundle scan for that string always fails, on
-    /// React's own code, regardless of whether darkmux's app code uses it.
-    /// The real check (`ui/src/no-danger.test.ts`) runs source-side, before
-    /// bundling, where the app's own files are cleanly distinguishable from
-    /// the framework's.
+    /// Blind to handlers inside JS strings; `dangerouslySetInnerHTML` is checked in `ui/src/no-danger.test.ts`.
+    /// Why: #1806, #1868.
     #[test]
     fn viewer_has_no_inline_event_handlers() {
         let html = include_str!("../assets/next.html");
-        // Scan the WHOLE inline-handler attribute class, not a fixed name list:
-        // an HTML `on<event>=` attribute is leading whitespace, `on`, lowercase
-        // letters, optional whitespace, `=`, then a quote. Matches onclick/
-        // ontoggle/oninput/onkeydown/onsubmit/… alike, so reintroducing ANY of
-        // them fails the build. (`x.onclick=` JS property assignment is NOT
-        // matched — it has no leading-whitespace `on…="` attribute shape.)
+        // The whole `on<event>=` attribute class, not a name list; `x.onclick=` JS assignment is not matched.
         let bytes = html.as_bytes();
         for (i, w) in bytes.windows(3).enumerate() {
             if matches!(w[0], b' ' | b'\t' | b'\n') && w[1] == b'o' && w[2] == b'n' {
@@ -104,55 +66,16 @@
                 }
             }
         }
-        // No `javascript:` URL sinks either (an href/src carrying a
-        // record-derived scheme would dodge the attribute scan above).
         assert!(
             !html.to_lowercase().contains("javascript:"),
             "next.html contains a javascript: URL — not allowed (XSS hardening)"
         );
     }
 
-    // The following four viewer-source-scanning tests were retired in #1806
-    // along with `viewer.html` itself, rather than retargeted at
-    // `crates/darkmux-serve/assets/next.html`:
-    //
-    //   - `viewer_has_no_raw_record_interpolations` (XSS guard, layer 2 —
-    //     curated `${...}`-template needles like `${m}`/`${sid}`/`${role}`)
-    //   - `live_tail_dedups_records` (#794 — `SEEN_KEYS`/`recKey`/
-    //     `LIVE_ES.onmessage` source-text assertions)
-    //   - `savings_hero_breakdown_is_classed_and_currency_free` (#803 —
-    //     `function hybridNote(`/`function renderFleet(` region bounds,
-    //     `${esc(...)}` interpolation needles)
-    //   - `wt_sum_panel_is_live_gated_and_escaped` (#1387 — `function
-    //     wtSumPanel(` boundary, `${esc(...)}` interpolation needles)
-    //
-    // Each asserted on EXACT source-code text — legacy function names,
-    // variable names, and hand-written `${...}` template-literal
-    // interpolation syntax — that is specific to the legacy viewer's
-    // hand-written vanilla-JS implementation. None of that text exists in
-    // `next.html` (a Vite-bundled, minified React app with no source-level
-    // resemblance), so retargeting `include_str!` alone would not preserve
-    // these tests' intent: every needle search would either find nothing
-    // (an `.expect()`/`assert!` failure unrelated to any real regression)
-    // or — worse — silently pass vacuously for the wrong reason. The
-    // properties they were guarding (output encoding at the render edge,
-    // live-tail dedup, tokens-only savings copy) still matter for the port,
-    // but proving them needs port-shaped tests written against the port's
-    // own render output, not a source-text scan of code that no longer
-    // exists. XSS/escaping coverage for the port lives in
-    // `tests/e2e/viewer-xss.spec.js` (walks the port with the same
-    // attacker-controlled fixture, asserting zero unescaped payload
-    // surfaces — see #1806's own audit of that suite). Live-tail dedup and
-    // the savings-hero/wt-sum-panel copy have no ported equivalent test
-    // yet; that gap is real and belongs to whoever next touches those
-    // features on the port, not to a source-text scan pointed at a file
-    // that no longer exists.
+    // Four legacy-viewer source scans were retired with `viewer.html`; live-tail dedup and the savings
+    // copy have no port test yet. Why: #1806.
 
-    /// The XSS regression fixture must stay a valid FLOW_SCHEMA day file —
-    /// the manual walkthrough (copy to ~/.darkmux/flows/2026-01-01.jsonl,
-    /// `darkmux serve`, open /play/2026-01-01, assert window.__xss is
-    /// undefined) only proves anything if the records take the real ingest
-    /// path rather than being skipped as malformed.
+    /// The manual XSS walkthrough proves something only if the fixture takes the real ingest path.
     #[test]
     fn xss_fixture_is_schema_valid() {
         let path = concat!(
@@ -172,16 +95,10 @@
             n += 1;
         }
         assert!(n >= 10, "xss fixture suspiciously small ({n} records)");
-        // The payloads themselves must be present, or the walkthrough is a no-op.
         assert!(raw.contains("window.__xss"), "fixture lost its XSS payloads");
         assert!(raw.contains("onerror="), "fixture lost its HTML-injection payloads");
     }
 
-    /// The darkmux.com/demo dataset is a *real* FLOW_SCHEMA flow file: the demo
-    /// page is the canonical viewer in playback mode loading this `.jsonl`,
-    /// identical to a local `/play`. Guard that it stays an exact `FlowRecord`
-    /// set — if a line drifts off-schema the demo would render wrong (or the
-    /// playback path would choke), so it must deserialize line-for-line.
     #[test]
     fn demo_flow_dataset_is_schema_valid() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/demo/demo-flow.jsonl");
@@ -198,12 +115,7 @@
             recs.push(r);
         }
         assert!(!recs.is_empty(), "demo dataset is empty");
-        // The demo flare is data-driven: the viewer's mission crumb and the
-        // `#mission=<id>` MAP lens resolve through the missions the world
-        // publishes (#2032 replays a REAL finalized mission, no hand-authored
-        // `demo` mission any more), so every mission-scoped flow record must
-        // name a mission `docs/demo/demo-missions.json` lists — an orphan id
-        // would render a crumb that leads nowhere.
+        // Every mission-scoped record must name a mission the demo publishes. Why: #2032.
         let flow_missions: std::collections::BTreeSet<_> =
             recs.iter().filter_map(|r| r.mission_id.as_deref()).collect();
         assert!(!flow_missions.is_empty(), "demo dataset must carry mission-scoped records (the demo flare)");
@@ -253,8 +165,6 @@
         assert!(!json["flow_schema_version"].as_str().unwrap().is_empty());
     }
 
-    /// `/health` carries the lifecycle policy: the viewer's one cheap read of
-    /// the numbers every run is judged by, never a `/runs` build.
     #[tokio::test]
     async fn health_carries_the_lifecycle_policy() {
         let app = build_router_local(PathBuf::new());
@@ -266,16 +176,7 @@
         assert_eq!(json["lifecycle_policy"]["budget_wait_grace_ms"].as_u64(), Some(policy.budget_wait_grace_ms));
     }
 
-    /// (#1530 dogfood) The viewer document carries cache VALIDATORS. Serving
-    /// a ~256 KB page with no `ETag` and no `Cache-Control` left the browser
-    /// to pick between a full re-download every load and a heuristically
-    /// cached (stale) copy — the operator hit BOTH during the 2.3.0 release
-    /// dogfood.
-    ///
-    /// `/mission/:id/graph` dropped out of this loop (#1868): it is now a
-    /// 308 redirect, not an HTML document, so it carries no `ETag`/
-    /// `Cache-Control` pair to assert here — see
-    /// `mission_graph_route_redirects_into_the_port` for its own coverage.
+    /// Why: #1530, #1868.
     #[tokio::test]
     async fn html_documents_carry_cache_validators() {
         for uri in ["/", "/play/2026-07-28"] {
@@ -300,8 +201,6 @@
         }
     }
 
-    /// A matching `If-None-Match` gets a zero-body `304`, so the common
-    /// reload costs a validator round-trip instead of the whole document.
     #[tokio::test]
     async fn matching_if_none_match_gets_304_with_no_body() {
         let first = build_router_local(PathBuf::new())
@@ -325,8 +224,6 @@
         assert!(bytes.is_empty(), "304 must carry no body");
     }
 
-    /// A STALE validator must still get the full document — otherwise the
-    /// fix would trade "always stale" for "never updates".
     #[tokio::test]
     async fn stale_if_none_match_gets_the_full_document() {
         let response = build_router_local(PathBuf::new())
@@ -344,9 +241,6 @@
         assert!(!bytes.is_empty(), "a stale validator must re-send the body");
     }
 
-    /// `/` and `/play/:date` inject DIFFERENT mode metas into the same source
-    /// document, so they must not collide on one validator — otherwise a
-    /// browser that loaded one would be told the other is unchanged.
     #[tokio::test]
     async fn live_and_playback_documents_have_distinct_etags() {
         let live = build_router_local(PathBuf::new())
@@ -366,11 +260,6 @@
 
     #[tokio::test]
     async fn root_serves_viewer_html() {
-        // #554: GET / serves the observability viewer (same-origin host
-        // for the viewer's /flow/:date fetches). Since the flip (#1800) that
-        // viewer is the React port; the mode-meta contract asserted here is
-        // unchanged by which document it is injected into, and BOTH apps read
-        // it — legacy in `boot()`, the port in `injectedPlaybackDate()`.
         let app = build_router_local(PathBuf::new());
         let response = app
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -395,9 +284,6 @@
             lower.contains("<!doctype") || lower.contains("<html"),
             "GET / body is not HTML"
         );
-        // #624 follow-up: GET / injects darkmux-mode=live so the viewer's
-        // boot() knows to start the SSE tail. No darkmux-date meta on the
-        // live route — the viewer falls back to URL-driven targetDate().
         assert!(
             body.contains(r#"<meta name="darkmux-mode" content="live">"#),
             "live meta absent from GET / body"
@@ -408,13 +294,7 @@
         );
     }
 
-    /// The flip itself: `GET /` serves the React port, not the legacy viewer.
-    ///
-    /// This test previously asserted the OPPOSITE — `next_route_does_not_
-    /// disturb_the_legacy_root_route`, which guarded `/`'s legacy body while
-    /// `/next` was additive. Inverting it is the point of this change, so it
-    /// is inverted here rather than deleted: the assertion that `/` changed
-    /// hands is exactly what a future reader needs to find.
+    /// Why: #1800.
     #[tokio::test]
     async fn root_serves_the_react_port_not_the_legacy_viewer() {
         let app = build_router_local(PathBuf::new());
@@ -429,23 +309,16 @@
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         let lower = body.to_lowercase();
 
-        // The singlefile build inlines its JS — no external chunk to 404 on.
         assert!(
             !lower.contains("src=\"/assets/") && !lower.contains("src='./assets/"),
             "GET / references an external asset — the singlefile build should have inlined it"
         );
-        // A POSITIVE identification of the port, so this cannot pass merely
-        // because some unrelated body also lacks external assets. The legacy
-        // viewer is a hand-written document with no bundler banner; the port
-        // is a Vite singlefile build and carries its own root node.
+        // A positive identification of the port, so this cannot pass on any body without assets.
         assert!(
             body.contains(r#"id="root""#),
             "GET / does not look like the React port's document"
         );
-        // And the legacy viewer's own top-level JS, which the port has no
-        // reason to contain. `id="stage"` is NOT usable for this: the port
-        // reproduces that element deliberately (the parity extractor selects
-        // it in BOTH apps), which is exactly the trap an inverted test invites.
+        // Not `id="stage"`: the port reproduces that element on purpose.
         assert!(
             !body.contains("function renderFleet()"),
             "GET / still contains the legacy viewer's renderFleet — the flip did not take"
@@ -454,20 +327,7 @@
 
     #[tokio::test]
     async fn play_serves_viewer_html_with_playback_meta() {
-        // #624 follow-up: GET /play/<date> serves the same viewer HTML with
-        // darkmux-mode=play + darkmux-date=<date> so the client skips the SSE
-        // tail and stays in replay mode for the captured day.
-        //
-        // (the flip, #1800) These two metas became LOAD-BEARING FOR ROUTING,
-        // not just for mode. `/play/<date>` puts the date in the response
-        // body and nowhere in the URL the client can route on — no hash, no
-        // query. Legacy read them at boot; the port did not, because until
-        // the flip `/play/:date` served legacy and the port was live-only. So
-        // the flip had to teach the port to read them
-        // (`lib/injectedMeta.ts`'s `injectedPlaybackDate`), or `/play/<date>`
-        // would have rendered TODAY's live fleet view under yesterday's
-        // address — silently, and in exactly the confidently-wrong way the
-        // #1800 gate spent its whole scope eliminating.
+        // The metas route `/play/<date>`: the date is in no URL the port can read. Why: #1800.
         let app = build_router_local(PathBuf::new());
         let response = app
             .oneshot(
@@ -495,12 +355,7 @@
 
     #[tokio::test]
     async fn play_rejects_malformed_date_with_404() {
-        // The handler delegates date validation to `is_valid_date`, which
-        // checks SHAPE (10 chars, dashes at positions 4 and 7, digits
-        // elsewhere) but not calendar values. "2026-13-99" passes the shape
-        // check; the daemon returns 200 + empty viewer for it because the
-        // resulting /flow/<date> lookup returns no records — that's
-        // acceptable. We test only shape-rejection cases here.
+        // `is_valid_date` checks shape only, so only shape rejections are tested.
         let app = build_router_local(PathBuf::new());
         for bad in ["garbage", "26-6-3", "2026/06/03", "2026-06-3", "2026-6-03"] {
             let response = app
@@ -527,7 +382,6 @@
         let live = inject_mode_meta(html, "live", None);
         assert!(live.contains(r#"<meta name="darkmux-mode" content="live">"#));
         assert!(!live.contains(r#"<meta name="darkmux-date""#));
-        // Order matters: meta must come AFTER <head> open tag, BEFORE <title>
         let head_pos = live.find("<head>").unwrap();
         let meta_pos = live.find(r#"<meta name="darkmux-mode""#).unwrap();
         let title_pos = live.find("<title>").unwrap();
@@ -540,9 +394,6 @@
 
     #[tokio::test]
     async fn root_route_does_not_shadow_api_routes() {
-        // Adding GET / must not collide with the noun-prefixed API routes.
-        // `/health` has no external deps, so a clean 200 here proves the
-        // router still dispatches the API surface after `/` was added.
         let app = build_router_local(PathBuf::new());
         let response = app
             .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
@@ -553,12 +404,7 @@
 
     #[tokio::test]
     async fn fleet_dispatches_live_carries_sessions_plus_a_coverage_state() {
-        // GET /fleet/dispatches/live (#638) must always answer 200 and never
-        // 500 on a Redis blip — the live viewer keys "running" on this.
-        // It now answers with an OBJECT so an empty `sessions` can be
-        // distinguished from an unreadable substrate: the viewer used to
-        // render both as "nothing live", which is what turned a dead Redis
-        // into fleet-wide dead-looking seats (#1483).
+        // Why: #638, #1483.
         let app = build_router_local(PathBuf::new());
         let response = app
             .oneshot(
@@ -578,22 +424,9 @@
 
     #[tokio::test]
     #[serial_test::serial]
-    // MUST be serial: the guard below reads `DARKMUX_REDIS_URL`, and other
-    // tests in this binary `set_var` it mid-run. `#[serial]` only excludes
-    // OTHER serial tests, so as a plain test this would race them — either
-    // silently early-returning (a probe that passes without executing, on
-    // exactly the CI machines it was written for) or failing spuriously when
-    // the var appears between the guard and the handler's own live re-read.
+    // Serial: it reads `DARKMUX_REDIS_URL`, which other tests set mid-run.
     async fn live_endpoints_report_off_not_degraded_when_redis_is_unconfigured() {
-        // The inverted case, and the one a naive implementation gets wrong:
-        // with no Redis configured (CI, and every single-machine install),
-        // the empty result is CORRECT — `off`, `complete: true`. If this ever
-        // reports `unavailable`/`complete: false`, every standalone operator
-        // gets a permanent false warning about a fleet they never had.
-        //
-        // Guarded on the environment rather than asserted blindly: a
-        // developer box with a live Redis legitimately answers `ok` here, and
-        // a test that passes for the wrong reason is worse than no test.
+        // A box with a live Redis answers `ok`, so this asserts only when none is configured.
         if darkmux_flow::redis_url().is_some() {
             eprintln!("skipping: this machine has Redis configured, so `off` is not the expected state");
             return;
@@ -616,10 +449,6 @@
 
     #[tokio::test]
     async fn fleet_machines_live_carries_machines_plus_a_coverage_state() {
-        // GET /fleet/machines/live (#638) — the same contract as the sessions
-        // endpoint: always 200, never a 500 on a Redis blip, and now an
-        // object whose `meta` says whether the empty case was observed or
-        // merely assumed.
         let app = build_router_local(PathBuf::new());
         let response = app
             .oneshot(
@@ -637,13 +466,7 @@
         assert!(body["meta"]["sources"]["fleet"]["state"].is_string(), "coverage state must be reported");
     }
 
-    /// GET /fleet/roster (#1855) — the declared topology, independent of
-    /// presence. This is the endpoint the "rostered-but-silent machine
-    /// vanishes entirely" fix reads: a machine the operator added via
-    /// `darkmux machine add` must be nameable even when it has never once
-    /// beaten and has zero flow records, and this is the only place that
-    /// data can come from — `/fleet/machines/live` structurally cannot
-    /// answer it (presence-only by design).
+    /// Why: #1855.
     #[tokio::test]
     #[serial_test::serial] // mutates DARKMUX_FLEET_FILE
     async fn fleet_roster_reports_a_rostered_machine_that_has_never_beaten() {
@@ -676,22 +499,14 @@
         assert_eq!(machines.len(), 1, "the rostered-but-never-beaten machine must still appear: {body}");
         assert_eq!(machines[0]["id"], "studio");
         assert_eq!(machines[0]["address"], "100.64.1.2:8765");
-        // (#2768) This fixture's raw JSON predates `machine_uid` entirely (no
-        // key in the literal above) — the lenient-on-read contract
-        // (`#[serde(default)]`) must load it without error and answer with
-        // an explicit `null`, never omit the key or synthesize a value. A
-        // consumer checking "is this identity known" must see `null`, not
-        // have to distinguish "absent key" from "known-empty".
+        // Why: #2768.
         assert!(
             machines[0]["machine_uid"].is_null(),
             "a pre-#2768 roster entry must surface machine_uid as null, not omit or fabricate it: {body}"
         );
     }
 
-    /// (#2768) The other half: a roster entry that DOES carry a resolved
-    /// `machine_uid` — either `machine add`'s self-registration path or an
-    /// operator hand-edit — round-trips it over the wire unchanged, so the
-    /// viewer's uid join has something real to match against.
+    /// Why: #2768.
     #[tokio::test]
     #[serial_test::serial] // mutates DARKMUX_FLEET_FILE
     async fn fleet_roster_reports_a_resolved_machine_uid_when_present() {
@@ -725,10 +540,6 @@
         assert_eq!(machines[0]["machine_uid"], "00000000-0000-4000-8000-ABCDEF000020");
     }
 
-    /// The inverted case: no roster file at all (the fresh-install/
-    /// standalone-machine default) must answer an EMPTY roster with no
-    /// error, not a 500 or a fabricated entry. `load_roster`'s own contract
-    /// (missing file ⇒ empty roster) is what this pins at the HTTP layer.
     #[tokio::test]
     #[serial_test::serial] // mutates DARKMUX_FLEET_FILE
     async fn fleet_roster_is_empty_and_errorless_when_no_roster_file_exists() {
@@ -759,19 +570,7 @@
         );
     }
 
-    /// (CONSIDER 4, #1855 follow-up review) A PRESENT-but-corrupt roster
-    /// file must report `error` as an actual non-empty STRING, not merely
-    /// something that satisfies `is_null()`. The two prior tests above both
-    /// asserted `body["error"].is_null()` in the SUCCESS case, and
-    /// `serde_json::Value::Null` is also what an entirely MISSING `error`
-    /// key resolves to (`Value::get` returns `Value::Null` for a missing
-    /// index) — so both tests stayed green through a mutation that deleted
-    /// the `error` field from the response body outright. This test uses
-    /// `.as_str()` instead, which returns `None` (and panics the
-    /// `.expect`) for BOTH a missing key and a null value, closing that
-    /// gap: it fails for a mutation neither existing test would have
-    /// caught. See `ROSTER_READ_FAILED`'s own doc for why the string is a
-    /// fixed literal rather than the underlying parse error text.
+    /// `as_str`, not `is_null`: a missing `error` key also reads as null. Why: #1855.
     #[tokio::test]
     #[serial_test::serial] // mutates DARKMUX_FLEET_FILE
     async fn fleet_roster_reports_the_parse_error_for_a_present_but_corrupt_file() {
@@ -799,8 +598,6 @@
             .as_str()
             .expect("a corrupt roster file must report a non-null STRING error, not merely a missing/null field");
         assert!(!error.is_empty(), "the error literal must not be empty: {body}");
-        // The literal, never the underlying parse error text (which would
-        // embed the temp-dir path) — see ROSTER_READ_FAILED's own doc.
         assert_eq!(error, "the fleet roster file exists but could not be parsed");
         assert_eq!(
             body["machines"].as_array().expect("machines must be an array").len(),
@@ -811,12 +608,7 @@
 
     #[tokio::test]
     async fn machine_status_returns_200_with_structured_body() {
-        // The handler calls into `lms::list_loaded()`, which shells out to
-        // the `lms` binary. CI runners don't have it on PATH, so we expect
-        // `lms_unreachable: true` and `models: []` rather than a 500. This
-        // is the contract the `darkmux machine status <id>` peer read relies
-        // on — degraded state shows up as a visible signal, not as a fetch
-        // error. (#1426 — route renamed from /model/status.)
+        // CI has no `lms`, so this expects `lms_unreachable`, never a 500.
         let app = build_router_local(PathBuf::new());
         let response = app
             .oneshot(
@@ -833,7 +625,6 @@
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
-        // Structural assertions — operator-facing fields the viewer reads.
         assert!(json.get("models").is_some(), "missing `models` array");
         assert!(json["models"].is_array());
         assert!(
@@ -844,23 +635,14 @@
         let generated = json["generated_at_ms"]
             .as_u64()
             .expect("`generated_at_ms` must be a u64 epoch-millis");
-        // Sanity: timestamp should be after 2024 and before year 2100 — a
-        // wide check, just to ensure it's actually populated.
         assert!(generated > 1_700_000_000_000);
         assert!(generated < 4_000_000_000_000);
     }
 
-    // ─── #275 PR-A: /machine/specs endpoint ──────────────────────────
 
-    /// GET /machine/specs returns a JSON object with the local machine's
-    /// versioned spec sheet — version + machine_id + RAM + CPU + OS
-    /// + loaded models + redacted Redis URL. Tested at the contract level
-    /// rather than the value level so the test doesn't depend on the
-    /// machine actually running it.
     #[tokio::test]
     #[serial_test::serial]
     async fn machine_specs_endpoint_returns_versioned_payload() {
-        // Defensive — make sure no env from another test bleeds in.
         unsafe {
             std::env::remove_var("DARKMUX_REDIS_URL");
             std::env::remove_var("DARKMUX_MACHINE_ID");
@@ -879,17 +661,11 @@
 
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
-        // Top-level contract — fields are present (values may be null on
-        // non-macOS / missing-lms runners, but the keys must exist).
         for key in [
             "darkmux_version",
             "flow_schema_version",
             "machine_id",
-            // (#2814) The KEY must be present even where the probe answers
-            // `None` (non-macOS CI, a failed `ioreg`) — the viewer's
-            // "self is never unknown" join reads `machine_uid ?? fall back to
-            // the name path", and a missing key and a null value have to mean
-            // the same thing to it.
+            // Why: #2814.
             "machine_uid",
             "os",
             "ram_total_bytes",
@@ -904,17 +680,13 @@
                 "/machine/specs response missing key `{key}`: {json}"
             );
         }
-        // `darkmux_version` must equal the build's CARGO_PKG_VERSION.
         assert_eq!(
             json["darkmux_version"].as_str(),
             Some(env!("CARGO_PKG_VERSION"))
         );
-        // `loaded_models` is an array even when lms is unreachable.
         assert!(json["loaded_models"].is_array());
     }
 
-    /// (#316 stage 3.2) A fake `lms` for the two machine reads below: `ps
-    /// --json` reports one resident, every other verb fails.
     fn fake_lms_with_one_resident(dir: &std::path::Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("lms");
@@ -927,7 +699,6 @@
         bin
     }
 
-    /// Run `f` with `DARKMUX_LMS_BIN` set to `bin`, restoring it after.
     fn with_lms_bin<T>(bin: &std::path::Path, f: impl FnOnce() -> T) -> T {
         let prev = std::env::var_os("DARKMUX_LMS_BIN");
         // SAFETY: callers are #[serial].
@@ -942,9 +713,7 @@
         out
     }
 
-    /// (#316 stage 3.2) GET /machine/status carries what `lms ps` reports,
-    /// and an `lms` that cannot run is `lms_unreachable`, never an empty
-    /// reachable listing.
+    /// Why: #316.
     #[tokio::test]
     #[serial_test::serial]
     async fn machine_status_carries_the_engines_listing() {
@@ -977,11 +746,7 @@
         assert_eq!(failed["models"], serde_json::json!([]), "{failed}");
     }
 
-    /// (#3428) The daemon's residents read is shared and kept for
-    /// [`SERVED_RESIDENTS_TTL`]: `/machine/status`, `/machine/specs` and the
-    /// machine card (every peer's fleet view reads it about every 5s) cost
-    /// one `lms ps` between them, not one each. `generated_at_ms` is when that
-    /// read happened, so a cached answer says how old it is.
+    /// Why: #3428.
     #[tokio::test]
     #[serial_test::serial]
     async fn the_machine_routes_and_the_card_share_one_residents_read() {
@@ -1027,11 +792,7 @@
         assert_eq!(again["generated_at_ms"], status["generated_at_ms"], "a cached answer keeps its read time");
     }
 
-    /// (#3428 review) The spec sheet's AI headroom is computed with the
-    /// residents it lists, at the same read, and says when that was. Headroom
-    /// is `reclaimable + resident − margin`: a cached residents list beside a
-    /// live reclaimable reading counted a just-unloaded model twice (+40 GiB,
-    /// measured by the review).
+    /// Why: #3428.
     #[test]
     fn the_spec_sheet_takes_its_headroom_and_time_from_one_residents_read() {
         let read = ResidentsRead {
@@ -1049,8 +810,7 @@
         assert_eq!(specs.generated_at_ms, 42, "when the read happened");
     }
 
-    /// (#316 stage 3.2) The spec sheet's `loaded_models` is what `lms ps`
-    /// reports, and an `lms` that cannot run is `lms_unreachable`.
+    /// Why: #316.
     #[test]
     #[serial_test::serial]
     fn gather_specs_carries_the_engines_listing() {
@@ -1066,9 +826,7 @@
         assert!(failed.loaded_models.is_empty());
     }
 
-    /// (#3450) A process standing in for a server darkmux started: alive,
-    /// leading its own group, recorded under `<home>/run/engines/` as darkmux
-    /// records one. Killed with its group when dropped.
+    /// Why: #3450.
     pub(crate) struct RecordedServer {
         pub(crate) child: std::process::Child,
     }
@@ -1078,7 +836,6 @@
             Self::start_on(endpoint, engine, model, n_ctx, 1)
         }
 
-        /// [`RecordedServer::start`], recorded on `port`.
         pub(crate) fn start_on(endpoint: &str, engine: &str, model: &str, n_ctx: u32, port: u16) -> Self {
             let mut cmd = std::process::Command::new("sleep");
             cmd.arg("30");
@@ -1117,10 +874,7 @@
         }
     }
 
-    /// (#3450) The one residents read lists the servers darkmux started from
-    /// their records, and `/machine/status` and the spec sheet (so the card)
-    /// carry them beside the engine's own residents, even when the engine
-    /// could not be asked.
+    /// Why: #3450.
     #[test]
     #[serial_test::serial]
     fn the_residents_read_lists_darkmuxs_engine_servers() {
@@ -1140,11 +894,7 @@
         assert_eq!(specs.engine_servers.len(), 1);
     }
 
-    /// (#3450 review) A peer reads this machine's card within
-    /// `PEER_CARD_TIMEOUT` (2 s), and the card's specs come from the one
-    /// residents read: asking each of darkmux's servers whether it answers
-    /// must not add up per server. Three servers that accept a connection and
-    /// never answer still leave the read well inside the peer's timeout.
+    /// Why: #3450.
     #[test]
     #[serial_test::serial]
     fn a_card_read_with_silent_servers_returns_well_inside_a_peers_timeout() {
@@ -1165,7 +915,6 @@
         assert!(took < std::time::Duration::from_secs(1), "the read took {took:?} with 3 silent servers");
     }
 
-    /// Run `f` with each `(var, value)` set (`None` removes it), restoring after.
     fn with_env<T>(vars: &[(&str, Option<&std::ffi::OsStr>)], f: impl FnOnce() -> T) -> T {
         let prev: Vec<_> = vars.iter().map(|(k, _)| (k.to_string(), std::env::var_os(k))).collect();
         for (k, v) in vars {
@@ -1190,10 +939,7 @@
         out
     }
 
-    /// (#316 stage 4.5) The machine surfaces name this machine's engine, and
-    /// an engine that does not report what it holds reads as that, never as
-    /// unreachable (which painted an mlx machine broken) and never as an
-    /// empty machine. A setting naming no usable engine is unreachable.
+    /// Why: #316.
     #[test]
     #[serial_test::serial]
     fn the_machine_surfaces_name_the_engine_and_read_an_unreported_one_as_unreported() {
@@ -1217,8 +963,7 @@
 
         let ((engine, models, unreachable), specs) = on("mlx");
         assert_eq!(engine, wire::MachineEngine { name: "mlx".into(), reports_residency: false, usable: true });
-        // Unknown on the wire (`lms_unreachable`), so a reader older than
-        // `engine` never reads it as an empty machine; `engine` says why.
+        // Unknown on the wire, so a reader older than `engine` never reads an empty machine. Why: #316.
         assert!(models.is_empty() && unreachable, "not reported is unknown, never empty");
         assert_eq!((specs.engine, specs.lms_unreachable), (Some(engine), true));
 
@@ -1230,12 +975,8 @@
         assert_eq!((engine.name.as_str(), engine.usable, unreachable), ("nope", false, true));
     }
 
-    // ─── #1286: /machine/resources endpoint (the memory-ledger lens feed) ───
 
-    /// (#3428) A cached `/machine/resources` ledger is served only for the
-    /// engine and `lms` binary it was gathered with, like the residents read
-    /// beside it: in one process (release-verify's `cargo test`) a test that
-    /// points `lms` elsewhere was served an earlier test's ledger.
+    /// Why: #3428.
     #[test]
     #[serial_test::serial]
     fn a_cached_machine_ledger_is_served_only_for_its_engine_and_lms() {
@@ -1267,14 +1008,7 @@
         assert!(!other_engine, "another engine's ledger was served");
     }
 
-    /// GET /machine/resources returns the memory ledger with the fields the
-    /// machine lens reads, plus the recorded cadence knob (`cache_ttl_ms`)
-    /// and the observer-cost stamp (`gather_ms`) — the #1286 observer-effect
-    /// constraints made visible in the payload. `lms` is pointed at a
-    /// nonexistent binary so the test NEVER calls the operator's real
-    /// LMStudio (and with no ls entries the arch reader opens no files);
-    /// probe failures must degrade to `messages` (#1821 — renamed from
-    /// `warnings`; a probe failure is `error` severity), never a 500.
+    /// `lms` points at nothing, so the test never calls the real LM Studio. Why: #1286, #1821.
     #[tokio::test]
     #[serial_test::serial]
     async fn machine_memory_endpoint_returns_ledger_with_observer_stamps() {
@@ -1323,25 +1057,21 @@
         }
         assert!(json["models"].is_array());
         assert!(json["machine"]["state"].is_string());
-        // The nonexistent lms degrades loud — the payload documents it.
         assert!(
             json["messages"].as_array().is_some_and(|w| !w.is_empty()),
             "missing-lms probes must surface as messages: {json}"
         );
-        // (#3428) At least the viewer's 3s poll, so an open drawer costs one
-        // gather per 10s rather than one per poll.
+        // Why: #3428.
         assert_eq!(json["cache_ttl_ms"].as_u64(), Some(10_000));
     }
 
-    /// (#316 stage 3.6) GET /machine/resources is the local engine's ledger:
-    /// the resident `lms ps` reports is its row.
+    /// Why: #316.
     #[tokio::test]
     #[serial_test::serial]
     async fn machine_resources_carries_the_engines_residents() {
         let tmp = TempDir::new().unwrap();
         let bin = fake_lms_with_one_resident(tmp.path());
-        // The handler caches a ledger process-wide for 2 s; a sibling test in
-        // the same process (plain `cargo test`) would otherwise answer this one.
+        // The ledger is cached process-wide for 2 s; a sibling test would otherwise answer this one.
         *MACHINE_RESOURCES_CACHE.lock().unwrap() = None;
         let prev = std::env::var_os("DARKMUX_LMS_BIN");
         // SAFETY: #[serial]; restored below.
@@ -1362,13 +1092,7 @@
         assert_eq!(ids, vec!["darkmux:m"], "{json}");
     }
 
-    /// (#2107, #1833, #2108) GET /machine/resources carries a `load` block —
-    /// the daemon-side continuous host sampler's `now`/`window` — once the
-    /// ring holds samples. Injects fabricated samples straight into the
-    /// process-wide ring via `HostSamplerRing::push_for_test` (no real
-    /// sampler thread, no real host probe) so the ROUTE's shape is exercised
-    /// deterministically. `#[serial]`: the ring and the ledger cache are
-    /// both process-wide statics shared with the sibling test above.
+    /// Why: #2107, #1833, #2108.
     #[tokio::test]
     #[serial_test::serial]
     async fn machine_resources_endpoint_carries_the_daemon_load_block_once_sampled() {
@@ -1407,24 +1131,18 @@
         assert_eq!(load["now"]["mem_pct"], 62);
         assert_eq!(load["now"]["gpu_pct"], 30);
         assert_eq!(load["now"]["sampled_at_ms"], 4_000);
-        // (#2108, host-sample-shape v2) the observer cost is per-sample and
-        // lives inside `now`; the window's metric keys are the ROUTE's own
-        // `mean`/`p95`/`max` under the metric's full name.
+        // Why: #2108.
         assert_eq!(load["now"]["sampler_cost_ms"], 4);
         assert_eq!(load["window"]["samples"], 3);
         assert_eq!(load["window"]["interval_ms"], 2_000, "measured, not nominal");
         assert_eq!(load["window"]["span_ms"], 4_000);
         assert_eq!(load["window"]["cpu_pct"]["max"], 90);
         assert_eq!(load["window"]["cpu_pct"]["mean"], 60.0);
-        // Sources the injected samples never carried stay null rather than
-        // being coerced to a zeroed placeholder.
         assert!(load["now"]["thermal"].is_null());
         assert!(load["window"]["energy_mwh"].is_null());
     }
 
-    /// /machine/specs MUST redact the Redis URL's password. Wide-open
-    /// redaction is already in place via `flow::RawRedisUrl` (#216); this
-    /// test pins that the new endpoint doesn't bypass it.
+    /// Why: #216.
     #[tokio::test]
     #[serial_test::serial]
     async fn machine_specs_endpoint_redacts_redis_password() {
@@ -1446,21 +1164,16 @@
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let body_str = String::from_utf8_lossy(&bytes).into_owned();
-        // The literal password must NOT appear anywhere in the body.
         assert!(
             !body_str.contains("s3cr3t-p4ss"),
             "Redis password leaked through /machine/specs: {body_str}"
         );
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        // Only WHETHER a hub is configured is stated, never where (#3072).
+        // Why: #3072.
         assert_eq!(json["hub_configured"], true);
         assert!(!body_str.contains("example.com"), "the hub's host is not on the wire: {body_str}");
     }
 
-    /// /machine/specs reports operator-stamped provenance — `machine_id`
-    /// from `DARKMUX_MACHINE_ID` (default: hostname). The former
-    /// `machine_tier` field was dropped in #590 (machine-capacity tier
-    /// no longer routes work).
     #[tokio::test]
     #[serial_test::serial]
     async fn machine_specs_endpoint_reports_machine_id_from_env() {
@@ -1496,9 +1209,7 @@
 
     #[tokio::test]
     async fn flow_returns_empty_array_for_missing_date() {
-        // Post-#701: a missing day is an empty JSON array (200), not a 404 —
-        // "flow records for date X" is an empty collection, not an absent
-        // resource. (The old `.jsonl` route returned 404 here; it's retired.)
+        // Why: #701.
         let tmp = TempDir::new().unwrap();
         let app = build_router_local(tmp.path().to_path_buf());
 
@@ -1522,9 +1233,7 @@
 
     #[tokio::test]
     async fn flow_since_filters_records_inclusively() {
-        // (#1173) The live viewer's incremental reconcile passes `?since=<iso-ts>`
-        // so a long-open tab stops re-parsing the whole day. Flow ts are uniform
-        // second-precision UTC, so the filter is a plain lexical `>=` (inclusive).
+        // Why: #1173.
         let tmp = TempDir::new().unwrap();
         fs::write(
             tmp.path().join("2026-07-03.jsonl"),
@@ -1555,7 +1264,6 @@
 
     #[tokio::test]
     async fn flow_without_since_returns_all_records() {
-        // No `?since=` → the whole day, unchanged (backward-compatible).
         let tmp = TempDir::new().unwrap();
         fs::write(
             tmp.path().join("2026-07-03.jsonl"),
@@ -1584,11 +1292,8 @@
 
     #[tokio::test]
     async fn flow_days_lists_days_newest_first_with_summaries() {
-        // #691: the catalog endpoint scans the flows dir and summarizes each
-        // day so the viewer's picker can offer historical playback by date.
+        // Why: #691.
         let tmp = TempDir::new().unwrap();
-        // Two days; one with a mission + a dispatch, one bare. A schema header
-        // line must not count as a record. A non-date file is ignored.
         fs::write(
             tmp.path().join("2026-05-14.jsonl"),
             "{\"_type\":\"schema\",\"version\":\"1.0.0\"}\n\
@@ -1620,10 +1325,8 @@
         let days = json["days"].as_array().expect("days array");
 
         assert_eq!(days.len(), 2, "two valid date files (non-date files ignored)");
-        // Newest first.
         assert_eq!(days[0]["date"], "2026-05-14");
         assert_eq!(days[1]["date"], "2026-05-12");
-        // Summary: schema header excluded → 2 records; mission + 1 dispatch.
         assert_eq!(days[0]["records"], 2);
         assert_eq!(days[0]["dispatches"], 1);
         assert_eq!(days[0]["missions"], serde_json::json!(["demo"]));
@@ -1653,7 +1356,7 @@
 
     #[tokio::test]
     async fn flow_missions_rolls_up_a_mission_across_days() {
-        // #691: a mission spanning two day files is ONE catalog entry, not two.
+        // Why: #691.
         let tmp = TempDir::new().unwrap();
         fs::write(
             tmp.path().join("2026-05-12.jsonl"),
@@ -1686,14 +1389,10 @@
         assert_eq!(m1["first_ts"], "2026-05-12T10:00:00Z");
         assert_eq!(m1["last_ts"], "2026-05-14T09:01:00Z");
         assert_eq!(m1["machines"], serde_json::json!(["laptop", "studio"]));
-        // Newest activity first: m2's last dispatch (09:05) is newer than m1's (09:01).
         assert_eq!(missions[0]["mission_id"], "m2");
     }
 
-    /// (#3428) The missions catalog re-reads only the day files that changed
-    /// since its last scan: the viewer polls it, and every poll used to
-    /// re-parse every day file on the machine (159 files, 441 MB measured).
-    /// What it answers is unchanged: an appended record shows on the next scan.
+    /// Why: #3428.
     #[test]
     #[serial_test::serial]
     fn a_repeated_missions_scan_rereads_only_the_day_files_that_changed() {
@@ -1723,8 +1422,7 @@
         let m1 = third.iter().find(|m| m.mission_id == "m1").unwrap();
         assert_eq!((m1.records, m1.dispatches, m1.first_date.as_str()), (2, 2, "2026-05-12"));
 
-        // A write the clock didn't see (a coarse-mtime filesystem): the length
-        // alone says the file changed.
+        // A coarse-mtime filesystem: the length alone says the file changed.
         let path = tmp.path().join("2026-05-14.jsonl");
         let stamped = fs::metadata(&path).unwrap().modified().unwrap();
         let mut today = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -1735,10 +1433,7 @@
         assert_eq!(fourth.len(), 3, "a grown file is re-read though its mtime did not move");
     }
 
-    /// (#3435 review) A day file that could not be read is never kept as
-    /// read: a past day's file never changes, so a kept failure (a transient
-    /// `EMFILE` or `EIO`, here an unreadable mode) would erase its missions
-    /// from the catalog until the daemon restarted.
+    /// Why: #3435.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -1759,8 +1454,7 @@
         assert_eq!(after.len(), 1, "readable again: its mission shows");
     }
 
-    /// #1705: a mission that ran on a PEER reaches the missions lens even
-    /// though nothing about it was ever written to this machine's flows dir.
+    /// Why: #1705.
     #[test]
     fn scan_flow_missions_includes_a_mission_seen_only_in_the_fleet_stream() {
         let tmp = TempDir::new().unwrap(); // deliberately empty
@@ -1782,10 +1476,7 @@
         assert_eq!(m.first_date, "2026-05-14", "the date comes from the record's own ts");
     }
 
-    /// The de-dup, tested where it is actually OBSERVABLE. This machine's
-    /// records are written to BOTH sinks, and the per-mission `records`
-    /// counter is the one field a double-fold inflates — the aggregate folds
-    /// are otherwise idempotent, so a run-row count would pass either way.
+    /// `records` is the one field a double fold inflates.
     #[test]
     fn scan_flow_missions_counts_a_record_in_both_sinks_exactly_once() {
         let tmp = TempDir::new().unwrap();
@@ -1798,8 +1489,6 @@
             "machine_uid": "MY-UID",
             "ts": "2026-05-14T09:00:00Z",
         });
-        // The SAME record on disk and in the stream — exactly what a Tee sink
-        // produces for local work.
         fs::write(
             tmp.path().join("2026-05-14.jsonl"),
             format!("{}\n", serde_json::to_string(&record).unwrap()),
@@ -1814,9 +1503,7 @@
         );
     }
 
-    /// A map step's items share the task's session; each is its own execution.
-    /// The catalog counts executions, so a 3-item map reads 3 in both the day
-    /// picker and the missions lens (a session count reads 1).
+    /// A map's items share a session, so the catalog counts executions.
     #[test]
     fn catalog_counts_executions_not_sessions_for_a_three_item_map() {
         let tmp = TempDir::new().unwrap();
@@ -1864,14 +1551,10 @@
         let records = json["records"].as_array().expect("records array");
         assert_eq!(records.len(), 2, "both m1 records across days; m2 excluded");
         assert_eq!(json["truncated"], false);
-        // Chronological: the 05-12 record precedes the 05-14 record.
         assert_eq!(records[0]["ts"], "2026-05-12T10:00:00Z");
         assert_eq!(records[1]["ts"], "2026-05-14T09:00:00Z");
     }
 
-    /// The replay routes poll every 5 s, and used to parse the whole flow
-    /// history on every poll. Only the day files that hold the id are parsed
-    /// now; an id no day holds parses none.
     #[test]
     fn a_replay_parses_only_the_day_files_that_hold_its_id() {
         let tmp = TempDir::new().unwrap();
@@ -1890,7 +1573,6 @@
         }
         let (records, _, scanned) = super::collect_records_by_field(tmp.path(), empty.clone(), "session_id", "s-nowhere");
         assert_eq!((records.len(), scanned), (0, 0), "an id no day holds parses nothing");
-        // A record for the id appended to another day is found on the next poll.
         let mut f = fs::OpenOptions::new().append(true).open(tmp.path().join("2026-05-14.jsonl")).unwrap();
         std::io::Write::write_all(&mut f, b"{\"session_id\":\"s1\",\"mission_id\":\"m1\",\"ts\":\"2026-05-14T11:00:00Z\"}\n").unwrap();
         let (records, _, _) = super::collect_records_by_field(tmp.path(), empty, "session_id", "s1");
@@ -1898,9 +1580,6 @@
         assert_eq!(records[3]["ts"], "2026-05-14T11:00:00Z");
     }
 
-    /// A mission's records reach the viewer with their step named as
-    /// `payload.step_id`, read from the session string here, since the
-    /// viewer never parses a session id.
     #[tokio::test]
     async fn flow_mission_names_the_step_a_session_meant() {
         let tmp = TempDir::new().unwrap();
@@ -1933,13 +1612,6 @@
         assert_eq!(records[0]["session_id"], "S1");
     }
 
-    /// (found live 2026-09-06) `meta` must stamp the consumer-side scan
-    /// cost — `scan_ms`, `days_scanned`, `records_scanned` — the same way
-    /// the producer side already stamps `sampler_cost_ms`/
-    /// `liveness_probe_ms`. `days_scanned` must equal the BOUNDED day
-    /// count the host-sample join actually opened, not the total day
-    /// files on the machine — three day files exist here, but the run's
-    /// own window sits in exactly one.
     #[tokio::test]
     async fn flow_dispatch_meta_stamps_the_bounded_scan_cost() {
         let tmp = TempDir::new().unwrap();
@@ -2000,7 +1672,6 @@
         let tmp = TempDir::new().unwrap();
         let app = build_router_local(tmp.path().to_path_buf());
 
-        // Non-date shape → rejected by the format validator.
         let response = app
             .clone()
             .oneshot(
@@ -2013,8 +1684,7 @@
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-        // A trailing `.jsonl` is no longer a recognized shape (route retired
-        // in #701) — it fails the bare-date validator → 400.
+        // Why: #701.
         let response2 = app
             .clone()
             .oneshot(
@@ -2031,13 +1701,7 @@
     #[tokio::test]
     #[serial_test::serial]
     async fn flow_returns_records_as_json_array_when_present() {
-        // The bare-date route reads the local `<date>.jsonl` file (Redis
-        // unset) and returns its records as a JSON array.
-        // (#811) The config tier is empty by construction in this test build
-        // (the test-support dev-dep), so config.json can't supply a Redis URL.
-        // The ENV tier is separate: drop DARKMUX_REDIS_URL (serial-guarded so it
-        // can't race the sibling tests that set it) so redis_url() is "off" and
-        // the handler reads the tmp local file instead of the operator's Redis.
+        // The config tier is empty under test-support; drop the env Redis URL so the local file is read. Why: #811.
         unsafe { std::env::remove_var("DARKMUX_REDIS_URL"); }
         let tmp = TempDir::new().unwrap();
         let content = "{\"_type\":\"schema\",\"version\":\"1.0.0\"}\n{\"action\":\"x\",\"handle\":\"test\"}\n";
@@ -2066,10 +1730,6 @@
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let arr = body["records"].clone();
-        // (found live 2026-09-06) The day file's `{"_type":"schema",…}`
-        // header line is NOT a flow record — `push_flow_line` now skips it,
-        // same as `for_each_record_in_day_file` always has, so it no
-        // longer shows up as a headerless "record 0" in this response.
         let items = arr.as_array().expect("expected a JSON array");
         assert_eq!(items.len(), 1, "the schema header is excluded — only the real record remains");
         assert!(
@@ -2078,22 +1738,10 @@
         );
     }
 
-    /// Localhost-origin requests get CORS headers (topology viewer on any
-    /// local port can read the response).
     #[tokio::test]
-    /// Post-#270/#273: localhost dev-server origins are NOT allowed by
-    /// default. The same browser tab that runs an operator's localhost
-    /// app should not be able to exfiltrate fleet-wide flow data via
-    /// CORS. Operators with a legitimate dev-server-origin need set
-    /// `DARKMUX_DAEMON_CORS_ORIGINS` to opt that origin in.
-    ///
-    /// `#[serial]` because the sibling `cors_allows_origin_in_env_override`
-    /// sets `DARKMUX_DAEMON_CORS_ORIGINS` and the default-deny assertion
-    /// races against it under cargo's parallel runner. (Race surfaced
-    /// post-merge in CI on main; not flagged on PR-level CI.)
+    /// Serial: a sibling test sets `DARKMUX_DAEMON_CORS_ORIGINS`. Why: #270, #273.
     #[serial_test::serial]
     async fn cors_denies_localhost_origin_by_default() {
-        // Defensive — make sure no inherited env from another test changes the default behavior.
         unsafe { std::env::remove_var("DARKMUX_DAEMON_CORS_ORIGINS"); }
         let app = build_router_local(PathBuf::new());
         let response = app
@@ -2113,8 +1761,7 @@
         );
     }
 
-    /// 127.0.0.1 variant — same as localhost; denied by default post-#273.
-    /// `#[serial]` for the same reason as `cors_denies_localhost_origin_by_default`.
+    /// Why: #273.
     #[tokio::test]
     #[serial_test::serial]
     async fn cors_denies_loopback_ip_origin_by_default() {
@@ -2137,10 +1784,7 @@
         );
     }
 
-    /// Operator-opt-in: `DARKMUX_DAEMON_CORS_ORIGINS` IS the allowlist —
-    /// since #2155 the default is EMPTY (it used to be "null only", which
-    /// this comment described until `null` stopped being unconditional).
-    /// Comma-separated. Origins in the list receive CORS headers. (#273)
+    /// Why: #273, #2155.
     #[tokio::test]
     #[serial_test::serial]
     async fn cors_allows_origin_in_env_override() {
@@ -2169,27 +1813,16 @@
         );
     }
 
-    // ─── (#881) serve daemon auth ─────────────────────────────────────
-    // Under test-support the config tier is empty (#811), so a serve token
-    // resolves ONLY from the DARKMUX_SERVE_TOKEN env var and read auth ONLY
-    // from DARKMUX_SERVE_READ_AUTH — set/scrub them, #[serial] to avoid
-    // racing other env-mutating tests.
+    // Under test-support only the env tier resolves a serve token and read auth. Why: #881, #811.
 
     const TEST_TOKEN: &str = "sek-test-12345";
 
-    /// The serve auth environment a test runs under. (#2988 follow-up) The
-    /// serve token and read auth are separate switches: the token is the
-    /// execution credential, read auth decides whether READS need it.
+    /// Why: #2988.
     #[derive(Clone, Copy, Debug)]
     enum AuthEnv {
-        /// No token, read auth off: the default install.
         Off,
-        /// A fleet token resolves, read auth off: reads stay open.
         TokenOnly,
-        /// A token resolves and read auth is on.
         ReadAuth,
-        /// Read auth on and no token resolves (`serve` refuses to start;
-        /// the gate itself must still fail closed).
         ReadAuthNoToken,
     }
 
@@ -2214,8 +1847,6 @@
         }
     }
 
-    /// Token set AND read auth on: the posture every "requires the token
-    /// from a remote peer" test is about.
     fn set_read_auth_env() {
         apply_auth_env(AuthEnv::ReadAuth);
     }
@@ -2224,8 +1855,6 @@
         apply_auth_env(AuthEnv::Off);
     }
 
-    /// Status of a GET `uri` from `peer` carrying `headers`, through the
-    /// real router, under `auth`.
     async fn read_status(
         auth: AuthEnv,
         peer: ConnectInfo<SocketAddr>,
@@ -2248,14 +1877,7 @@
         ConnectInfo("10.0.0.9:5555".parse::<SocketAddr>().unwrap())
     }
 
-    /// (#1663) The loopback twin of [`remote_peer`], and the reason it now
-    /// exists: `auth_mw` used to treat an ABSENT `ConnectInfo` as loopback,
-    /// so a test got the auth exemption by saying nothing. That made the
-    /// whole remote gate depend on one wiring call in `run()`, guarded only
-    /// by a comment. The middleware now fails closed, so a test that wants
-    /// the loopback exemption has to STATE it — which is also the honest
-    /// thing for the test to say, since the production loopback path always
-    /// has a peer address.
+    /// Why: #1663.
     fn loopback_peer() -> ConnectInfo<SocketAddr> {
         ConnectInfo(crate::local_peer::operator("127.0.0.1:5555".parse::<SocketAddr>().unwrap()))
     }
@@ -2263,10 +1885,7 @@
     #[tokio::test]
     #[serial_test::serial]
     async fn flow_open_on_loopback_even_with_token() {
-        // The router-wide gate exempts loopback peers. (#1663) The peer is
-        // now INJECTED rather than implied by an absent `ConnectInfo` — the
-        // exemption is a thing this test states, not one it inherits from a
-        // fail-open default.
+        // The peer is stated, not implied by an absent `ConnectInfo`. Why: #1663.
         set_read_auth_env();
         let app = build_router_local(PathBuf::new());
         let mut req = Request::builder().uri("/flow-days").body(Body::empty()).unwrap();
@@ -2279,28 +1898,10 @@
     #[tokio::test]
     #[serial_test::serial]
     async fn an_absent_peer_address_requires_the_token_rather_than_assuming_loopback() {
-        // (#1663) THE regression this fix exists to make impossible.
-        //
-        // `auth_mw` used to treat an absent `ConnectInfo` as loopback, so the
-        // entire remote gate depended on one wiring call —
-        // `into_make_service_with_connect_info` in `run()` — guarded by
-        // nothing but a comment asking the next person not to change it.
-        // Downgrading that to `into_make_service()` in any refactor makes
-        // every peer look loopback: a tailnet-exposed daemon then serves flow
-        // records, machine specs, mission state, and worktree summaries
-        // unauthenticated, with all tests green and NOTHING visible to the
-        // operator — the viewer keeps working, because loopback was exempt
-        // either way. The bypass is visible only to whoever is on the tailnet.
-        //
-        // Failing closed converts that silent, invisible hole into 401s on
-        // the first remote request. This test pins the direction: no peer
-        // information means no exemption.
+        // No peer information means no exemption. Why: #1663.
         set_read_auth_env();
-        // The BARE router, deliberately — NOT `build_router_local`. This test
-        // is about what happens when no peer is known, so the harness must not
-        // supply one; with the loopback layer it would assert nothing.
+        // The bare router: the absent peer is the condition under test.
         let app = build_router(PathBuf::new());
-        // Deliberately NO ConnectInfo — the shape a de-wired router produces.
         let resp = app
             .oneshot(Request::builder().uri("/flow-days").body(Body::empty()).unwrap())
             .await
@@ -2316,12 +1917,8 @@
     #[tokio::test]
     #[serial_test::serial]
     async fn an_absent_peer_address_still_passes_when_it_carries_the_token() {
-        // The control: failing closed must not break a legitimate remote
-        // client. Unknown peer + valid token is still authorized, so this is
-        // a gate, not a blanket refusal.
+        // Control: an unknown peer with a valid token is still authorized.
         set_read_auth_env();
-        // Bare router for the same reason as its sibling above: the absent
-        // peer IS the condition under test.
         let app = build_router(PathBuf::new());
         let resp = app
             .oneshot(
@@ -2349,10 +1946,7 @@
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// (#1247 Part 3 / #1262 review round) The lab routes must ride the SAME
-    /// remote-only bearer gate as the rest of the read surface — guards
-    /// against a future refactor special-casing `/lab/*` out of `auth_mw`
-    /// (they serve local run artifacts, no less sensitive than flow records).
+    /// Why: #1247, #1262.
     #[tokio::test]
     #[serial_test::serial]
     async fn lab_runs_requires_token_from_remote_peer() {
@@ -2381,13 +1975,8 @@
         assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    // ─── (#2988) a proxied loopback request is not this machine ─────────
-    // `tailscale serve` (the documented way a hub reaches the tailnet)
-    // proxies every tailnet peer to loopback. With read auth on, the gate
-    // must ask `is_local_request` — loopback AND no proxy header — or every
-    // peer behind the proxy reads the whole surface without the token.
+    // `tailscale serve` proxies every peer to loopback, so the gate asks `is_local_request`. Why: #2988.
 
-    /// Status of a loopback `/flow-days` request carrying `headers`.
     async fn loopback_flow_status(auth: AuthEnv, headers: &[(&str, &str)]) -> StatusCode {
         read_status(auth, loopback_peer(), "/flow-days", headers).await
     }
@@ -2433,8 +2022,6 @@
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
-    /// Auth OFF (no token resolves, read auth off — the default): reads
-    /// stay open to everything, proxied or not.
     #[tokio::test]
     #[serial_test::serial]
     async fn auth_off_every_loopback_shape_is_allowed() {
@@ -2451,10 +2038,7 @@
         }
     }
 
-    /// (#2988 follow-up) A fleet token is the EXECUTION credential; it no
-    /// longer closes the read surface. With a token present and read auth
-    /// off, a viewer load through `tailscale serve`, a JSON read and a
-    /// direct remote read all pass without the token.
+    /// Why: #2988.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_fleet_token_with_read_auth_off_leaves_reads_open() {
@@ -2467,9 +2051,6 @@
         }
     }
 
-    /// Read auth on with no token resolvable: `serve` refuses to start
-    /// (`serve_auth_preflight`), and the gate itself still fails closed —
-    /// a remote or proxied read gets 401, this machine still reads.
     #[tokio::test]
     #[serial_test::serial]
     async fn read_auth_on_without_a_token_fails_closed() {
@@ -2481,8 +2062,6 @@
         assert_ne!(s, StatusCode::UNAUTHORIZED);
     }
 
-    /// The read routes accept GET only: nothing on this router starts work.
-    /// A POST to a read route is 405, never a 2xx, under every posture.
     #[tokio::test]
     #[serial_test::serial]
     async fn the_read_router_starts_no_work() {
@@ -2499,8 +2078,6 @@
         }
     }
 
-    /// The `/health` body for a loopback request carrying `headers`,
-    /// through the real router and handler.
     async fn loopback_health(headers: &[(&str, &str)]) -> serde_json::Value {
         let app = build_router_local(PathBuf::new());
         let mut b = Request::builder().uri("/health");
@@ -2514,8 +2091,6 @@
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    /// `/health` tells this machine whether the DAEMON resolved a fleet token
-    /// (never its value), and a peer, or a proxied request, learns nothing.
     #[tokio::test]
     #[serial_test::serial]
     async fn health_reports_token_presence_to_this_machine_only() {
@@ -2537,15 +2112,11 @@
         assert!(!set.to_string().contains("not-a-real-token"), "the value never appears");
     }
 
-    /// (#3423) `/health` tells this machine whether the daemon's OWN `PATH`
-    /// finds `docker` (never the path): a brew service once ran with launchd's
-    /// bare PATH and failed every dispatch while the operator's shell found
-    /// docker fine (#3418). A peer, or a proxied request, learns nothing.
+    /// Why: #3423, #3418.
     #[tokio::test]
     #[serial_test::serial]
     async fn health_reports_whether_the_daemon_finds_docker_to_this_machine_only() {
-        // Its own process: it empties `PATH`, which a test spawning git
-        // alongside in this binary would read.
+        // Its own process: it empties `PATH`, which a sibling test spawning git would read.
         darkmux_types::run_in_own_process!();
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("docker"), "").unwrap();
@@ -2570,18 +2141,12 @@
         assert!(proxied["docker_on_path"].is_null(), "{proxied}");
         assert_eq!(missing["docker_on_path"], false, "{missing}");
         assert!(!found.to_string().contains(&dir.path().display().to_string()), "the path never appears");
-        // (#3112) The sandbox the daemon runs isolated work in, to this
-        // machine only (a test build's default is Docker on every host).
+        // Why: #3112.
         assert_eq!(found["sandbox"], "docker", "{found}");
         assert!(proxied["sandbox"].is_null(), "{proxied}");
     }
 
-    /// (#3112 review) The daemon pins nothing: a process it starts reads
-    /// `config.json` as it is then, so `config set runtime.sandbox` takes
-    /// effect for them at once and they report its true source. `/health`
-    /// says both: `sandbox`, what this daemon's own work runs in (its
-    /// start-time setting), and `sandbox_configured`, what a process started
-    /// now (every child included) runs in.
+    /// Why: #3112.
     #[tokio::test]
     #[serial_test::serial]
     async fn health_names_the_daemons_own_sandbox_and_the_configured_one() {
@@ -2614,8 +2179,7 @@
         assert!(!src.contains("fn pin_sandbox_for_children"), "the daemon pins no sandbox into its children's environment");
     }
 
-    /// (#3112) A daemon whose sandbox is Seatbelt needs no docker: `/health`
-    /// says which sandbox it runs, and does not answer `docker_on_path`.
+    /// Why: #3112.
     #[tokio::test]
     #[serial_test::serial]
     async fn health_under_seatbelt_names_it_and_asks_nothing_of_docker() {
@@ -2636,11 +2200,6 @@
         assert!(health["docker_on_path"].is_null(), "{health}");
     }
 
-    /// `/health` tells this machine whether the daemon can publish to the
-    /// fleet hub: unreachable (since when, and why), then connected once the
-    /// hub answers. A proxied loopback request, which is a peer, learns nothing.
-    /// Drives the real handler; the sink's own transitions are tested against a
-    /// real Redis in `darkmux-flow`.
     #[tokio::test]
     #[serial_test::serial]
     async fn health_reports_the_hub_link_to_this_machine_only() {
@@ -2663,10 +2222,7 @@
         assert!(none["hub_link"].is_null(), "no hub configured: {none}");
     }
 
-    /// (#2916 stage 2 review C5) The `/health` fields for this machine only
-    /// are withheld from a loopback request that came through a reverse
-    /// proxy (`tailscale serve` puts every tailnet peer on loopback), and
-    /// shown to a plain loopback request. Drives the real handler.
+    /// Why: #2916.
     #[tokio::test]
     #[serial_test::serial]
     async fn health_withholds_this_machine_fields_from_a_proxied_loopback_request() {
@@ -2688,9 +2244,6 @@
         *crate::fleet_listener::LISTENER_BUSY.lock().unwrap() = None;
     }
 
-    /// The listener's detail (its address and why it is up or down) and the
-    /// open-file limit are this machine's business: a peer's `/health` shows
-    /// the coarse word and no limit, and this machine's shows both.
     #[tokio::test]
     #[serial_test::serial]
     async fn health_gives_a_non_local_caller_only_the_coarse_listener_word_and_no_file_limit() {
@@ -2706,9 +2259,7 @@
         assert!(proxied["open_file_limit"].is_null(), "{proxied}");
     }
 
-    /// Every header a reverse proxy adds is, ALONE, enough to make a loopback
-    /// request "not this machine". The list here is written out on purpose: a
-    /// test that iterates `PROXY_HEADERS` stays green when an entry is deleted.
+    /// Written out on purpose: a test iterating `PROXY_HEADERS` stays green when an entry is deleted.
     #[tokio::test]
     #[serial_test::serial]
     async fn each_proxy_header_alone_makes_a_loopback_request_non_local() {
@@ -2765,10 +2316,7 @@
         }
     }
 
-    // ─── (#2988 review) a local request names this machine ────────────
-    // A loopback peer is not enough: a browser tab on an attacker's page,
-    // rebound by DNS to 127.0.0.1, connects from loopback carrying the
-    // attacker's Host. A header-less proxy's Host is the tailnet name.
+    // A DNS-rebound page connects from loopback with the attacker's `Host`. Why: #2988.
 
     const REBOUND: &[(&str, &str)] =
         &[("Host", "attacker.example:8765"), ("Origin", "http://attacker.example:8765")];
@@ -2779,8 +2327,6 @@
         assert_eq!(loopback_flow_status(AuthEnv::ReadAuth, REBOUND).await, StatusCode::MISDIRECTED_REQUEST);
     }
 
-    /// A page cannot hold the token, so a token beside a foreign `Host` is
-    /// not a reason to answer it.
     #[tokio::test]
     #[serial_test::serial]
     async fn auth_on_loopback_with_a_rebinding_host_and_the_token_is_still_refused() {
@@ -2792,11 +2338,7 @@
         assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
     }
 
-    /// (DNS rebinding) With read auth off, the default install, a page whose
-    /// name was re-resolved to 127.0.0.1 used to be served like a tailnet
-    /// peer: redacted, but every flow record's content intact. Whatever the
-    /// posture and the peer, a `Host` that names no address of this machine
-    /// is refused, on every route, before anything is read.
+    /// Why: #2988.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_foreign_host_is_refused_whatever_the_read_posture() {
@@ -2812,9 +2354,6 @@
         }
     }
 
-    /// The names this machine answers to keep working: loopback, any IP
-    /// literal (a tailnet or LAN address), and this machine's own names
-    /// (the test router knows one, `host_gate::TEST_MACHINE_NAME`).
     #[tokio::test]
     #[serial_test::serial]
     async fn every_name_this_machine_answers_to_passes_the_host_gate() {
@@ -2891,8 +2430,6 @@
         assert!(!is_local_request(Some("[::ffff:100.64.0.7]:5000".parse().unwrap()), &h));
     }
 
-    /// The Host rule against a known bind address: the bind's own host, with
-    /// or without the bound port; a different port or name is not this daemon.
     #[test]
     fn the_host_rule_accepts_the_bind_address_and_only_its_port() {
         let lo: SocketAddr = crate::local_peer::operator("127.0.0.1:5000".parse().unwrap());
@@ -2904,7 +2441,6 @@
         for host in ["100.64.0.5:9999", "localhost:9999", "attacker.example", "attacker.example:8765", "100.64.0.6", "", "localhost:notaport", "::1"] {
             assert!(!ok(host), "{host:?}");
         }
-        // A wildcard bind names no host: only the loopback names count.
         let wild: Option<SocketAddr> = Some("0.0.0.0:8765".parse().unwrap());
         assert!(!is_local_at(Some(lo), &headers_with(&[("Host", "0.0.0.0:8765")]), wild));
         assert!(is_local_at(Some(lo), &headers_with(&[("Host", "localhost:8765")]), wild));
@@ -2918,7 +2454,6 @@
         assert!(!is_local_at(Some(lo), &axum::http::HeaderMap::new(), None), "no Host is not local");
     }
 
-    /// The daemon records the address it bound; `is_local_request` reads it.
     #[tokio::test]
     #[serial_test::serial]
     async fn the_recorded_bind_address_bounds_the_host_port() {
@@ -2930,8 +2465,6 @@
         assert_ne!(right_port, StatusCode::UNAUTHORIZED);
     }
 
-    /// `/health`'s this-machine fields follow the same predicate; a rebound
-    /// request is refused before `/health` answers at all.
     #[tokio::test]
     #[serial_test::serial]
     async fn health_withholds_this_machine_fields_from_a_rebound_or_hostless_request() {
@@ -2952,11 +2485,7 @@
         *crate::fleet_listener::LISTENER_BUSY.lock().unwrap() = None;
     }
 
-    // ─── panels follow the read posture, whatever they print (5.0) ─────
-    // No panel is refused for who is asking: a caller the read posture admits
-    // is served every panel, redacted when it is not this machine (see
-    // `panel.rs`'s module doc). `?opt.bogus=1` makes a request that PASSES
-    // the gate answer 400 before anything spawns; a refused one answers 401.
+    // `?opt.bogus=1`: a request that passes the gate answers 400 before anything spawns; a refused one 401.
 
     async fn panel_status(
         auth: AuthEnv,
@@ -2977,12 +2506,6 @@
         resp.status()
     }
 
-    /// Every panel, including the three that print the execution surface
-    /// (`doctor`, `config-list`, `flow-status`; they used to need this machine
-    /// or the token whatever the posture): with read auth off a tailnet peer
-    /// and a proxied request pass the gate (and are served the redacted
-    /// form), and a rebinding Host is refused by the host gate; with read
-    /// auth on, a caller with no token is refused, as on every read route.
     #[tokio::test]
     #[serial_test::serial]
     async fn every_panel_follows_the_read_posture() {
@@ -3000,8 +2523,6 @@
         }
     }
 
-    /// This machine and a token holder pass the gate for every panel; a wrong
-    /// token is still refused where reads need one.
     #[tokio::test]
     #[serial_test::serial]
     async fn every_panel_serves_this_machine_and_the_token() {
@@ -3024,16 +2545,11 @@
         req.extensions_mut().insert(remote_peer());
         let resp = app.oneshot(req).await.unwrap();
         clear_auth_env();
-        // /health must answer even an unauthenticated remote peer (doctor's
-        // reachability probe + external liveness checks).
+        // `/health` answers every peer: doctor's reachability probe reads it.
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    /// (#2988 review) `serve` runs the config gate every other entry point
-    /// runs, so a config that fails it never starts a daemon. A retired
-    /// `runtime.daemon_auth_enabled` is refused by name with both
-    /// replacements. `run` would serve forever on a config it accepted, so
-    /// the call is bounded: a hang is the failure.
+    /// Bounded: `run` would serve forever on a config it accepted. Why: #2988.
     #[test]
     #[serial_test::serial]
     fn serve_refuses_to_start_on_a_config_that_fails_the_gate() {
@@ -3058,9 +2574,7 @@
     const READ_AUTH: ServeAuth = ServeAuth { read_auth: true, token_present: true };
     const READ_NO_TOKEN: ServeAuth = ServeAuth { read_auth: true, token_present: false };
 
-    /// (#2988 follow-up) A fleet token alone does not close the read
-    /// surface, so it no longer licenses a non-loopback bind: that needs
-    /// read auth on (and a token for it to check).
+    /// Why: #2988.
     #[test]
     fn a_non_loopback_bind_needs_read_auth_not_just_a_token() {
         for bind in ["0.0.0.0", "100.64.0.5", "::", "garbage"] {
@@ -3070,8 +2584,6 @@
         assert!(serve_auth_preflight("127.0.0.1", TOKEN_ONLY).is_ok(), "loopback + fleet token is the hub default");
     }
 
-    /// Read auth on with no token to check would 401 every remote read with
-    /// no way to pass, so `serve` refuses to start, on any bind.
     #[test]
     fn read_auth_without_a_token_refuses_to_start() {
         for bind in ["127.0.0.1", "::1", "100.64.0.5"] {
@@ -3089,26 +2601,18 @@
         assert!(serve_auth_preflight("::ffff:100.64.0.5", NO_AUTH).is_err(), "a mapped tailnet bind is not");
     }
 
-    /// (#2782 C5) The gate above says v6 loopback is legal; before this the
-    /// daemon could not actually START on it, because `run` built its
-    /// `SocketAddr` with a bare `format!("{bind}:{port}")` — `"::1:8765"`,
-    /// which does not parse. Four #2782 surfaces meanwhile render IPv6 as
-    /// supported. This pins that the bind the daemon computes agrees with
-    /// what those surfaces print.
+    /// Why: #2782.
     #[test]
     fn an_ipv6_bind_resolves_to_a_bindable_socket_addr() {
         let v6_loopback = listen_socket_addr("::1", 8765).expect("`::1` must bind");
         assert_eq!(v6_loopback, "[::1]:8765".parse::<std::net::SocketAddr>().unwrap());
         assert!(v6_loopback.is_ipv6() && v6_loopback.ip().is_loopback());
-        // The gate that says this configuration is legal, restated against
-        // the address actually computed for it.
         assert!(serve_auth_preflight("::1", NO_AUTH).is_ok());
 
         let v6_wildcard = listen_socket_addr("::", 8799).expect("`::` must bind");
         assert_eq!(v6_wildcard.port(), 8799);
         assert!(v6_wildcard.ip().is_unspecified(), "a wildcard stays a wildcard");
 
-        // v4 and the empty/default cases are unchanged.
         assert_eq!(
             listen_socket_addr("127.0.0.1", 8765).unwrap(),
             "127.0.0.1:8765".parse::<std::net::SocketAddr>().unwrap()
@@ -3123,9 +2627,6 @@
             "an empty bind falls back to the built-in default"
         );
 
-        // A hostname is still refused — unchanged behavior, deliberately not
-        // widened here — but the error names the bind and what is accepted
-        // rather than bare `invalid socket address syntax`.
         let err = listen_socket_addr("localhost", 8765).unwrap_err().to_string();
         assert!(err.contains("localhost"), "{err}");
         assert!(err.contains("serve.bind"), "points at the knob: {err}");
@@ -3148,7 +2649,6 @@
 
     #[test]
     fn bind_gate_treats_unparseable_as_nonloopback() {
-        // A bind string that isn't an IP is conservatively non-loopback.
         assert!(serve_auth_preflight("garbage", NO_AUTH).is_err());
         assert!(serve_auth_preflight("garbage", READ_AUTH).is_ok());
     }
@@ -3163,11 +2663,8 @@
         assert!(!tokens_match(b"", b"x"));
     }
 
-    // ─── #294 try_send_or_drop_newest ─────────────────────────────────
 
-    /// Bounded channel + producer outpaces consumer → SendOutcome::
-    /// Dropped returned; the records that fit make it through. Pre-
-    /// #294, the channel was unbounded and would grow indefinitely.
+    /// Why: #294.
     #[tokio::test]
     async fn try_send_or_drop_newest_drops_when_channel_full() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(2);
@@ -3180,7 +2677,6 @@
             try_send_or_drop_newest(&tx, "b".to_string()),
             SendOutcome::Sent
         );
-        // Capacity is 2; third send should drop (newest-dropped).
         assert_eq!(
             try_send_or_drop_newest(&tx, "c".to_string()),
             SendOutcome::Dropped
@@ -3190,13 +2686,10 @@
             SendOutcome::Dropped
         );
 
-        // The consumer pulls — gets the records that fit (a, b);
-        // c and d were dropped (drop-newest semantics).
         assert_eq!(rx.recv().await, Some("a".to_string()));
         assert_eq!(rx.recv().await, Some("b".to_string()));
     }
 
-    /// Receiver dropped → SendOutcome::Closed returned.
     #[tokio::test]
     async fn try_send_or_drop_newest_signals_closed_on_receiver_drop() {
         let (tx, rx) = tokio::sync::mpsc::channel::<String>(16);
@@ -3207,7 +2700,6 @@
         );
     }
 
-    /// Consumer that drains keeps up — no drops.
     #[tokio::test]
     async fn try_send_or_drop_newest_no_drops_when_consumer_keeps_up() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(2);
@@ -3216,17 +2708,12 @@
                 try_send_or_drop_newest(&tx, format!("r{i}")),
                 SendOutcome::Sent
             );
-            // Consumer drains immediately after each send.
             let _ = rx.recv().await;
         }
     }
 
-    // ─── #288 normalize trailing-slash + case + reject wildcard ─────────
 
-    /// Operator types `http://localhost:5173/` (trailing slash, what
-    /// you copy out of a browser address bar) → must allow the
-    /// browser's actual Origin `http://localhost:5173` (no trailing
-    /// slash). Pre-#288 this was a silent deny.
+    /// Why: #288.
     #[tokio::test]
     #[serial_test::serial]
     async fn cors_env_normalizes_trailing_slash_in_origin() {
@@ -3255,9 +2742,7 @@
         );
     }
 
-    /// Operator types `HTTP://Localhost:5173` (uppercase scheme+host)
-    /// → must allow the browser's lowercase Origin. Pre-#288 silent
-    /// deny.
+    /// Why: #288.
     #[tokio::test]
     #[serial_test::serial]
     async fn cors_env_normalizes_uppercase_scheme_and_host() {
@@ -3286,11 +2771,7 @@
         );
     }
 
-    /// Literal `*` in the env value is non-functional (browsers don't
-    /// send `*` as Origin) — the parser MUST reject it with a stderr
-    /// warning so operators who paste a wildcard don't think it works.
-    /// The end-to-end behavior: a request with arbitrary external
-    /// Origin must still be denied.
+    /// Why: #288.
     #[tokio::test]
     #[serial_test::serial]
     async fn cors_env_rejects_literal_wildcard() {
@@ -3314,7 +2795,6 @@
         );
     }
 
-    // ─── parse_cors_origins / normalize_cors_origin unit tests ──────────
 
     #[test]
     fn normalize_cors_origin_strips_trailing_slash() {
@@ -3340,10 +2820,6 @@
         );
     }
 
-    /// Realistic operator paste-from-browser-bar shape: both case +
-    /// trailing slash. Each transform tested independently above;
-    /// this guards the combined case (which is what operators
-    /// actually paste).
     #[test]
     fn normalize_cors_origin_handles_uppercase_and_trailing_slash_together() {
         assert_eq!(
@@ -3354,8 +2830,6 @@
 
     #[test]
     fn normalize_cors_origin_handles_no_scheme() {
-        // Edge case: operator types just `localhost:5173` without scheme.
-        // Defensible: lowercase as a string.
         assert_eq!(normalize_cors_origin("Localhost:5173"), "localhost:5173");
     }
 
@@ -3371,7 +2845,6 @@
     fn parse_cors_origins_rejects_literal_wildcard() {
         let result = parse_cors_origins("*,http://localhost:5173");
         assert_eq!(result, vec!["http://localhost:5173".to_string()]);
-        // Wildcard entry filtered; non-wildcard entry preserved + normalized.
     }
 
     #[test]
@@ -3381,8 +2854,6 @@
         assert!(parse_cors_origins(",,,").is_empty());
     }
 
-    /// Negative side of the env-override: a localhost port NOT in the
-    /// override list still gets denied.
     #[tokio::test]
     #[serial_test::serial]
     async fn cors_denies_localhost_port_not_in_env_override() {
@@ -3411,20 +2882,7 @@
         );
     }
 
-    /// (#2155) `null` is the origin a `file://` page sends, but it is ALSO
-    /// the origin of a sandboxed iframe (`<iframe sandbox="allow-scripts">`)
-    /// that any site the operator visits can embed. Unconditionally
-    /// allowing `null` therefore let an arbitrary web page read the
-    /// daemon's read routes (flow records, machine specs, mission/run
-    /// state, worktree summaries) via CORS, against both loopback and the
-    /// tailnet URL. `null` must now be denied by default, same as any
-    /// other origin not on the allowlist — the operator opts a genuine
-    /// `file://` viewer back in via `DARKMUX_DAEMON_CORS_ORIGINS=null`
-    /// (see `cors_allows_null_origin_when_allowlisted` below).
-    ///
-    /// `#[serial]` for the same reason as the other default-deny
-    /// assertions: a sibling test sets `DARKMUX_DAEMON_CORS_ORIGINS` and
-    /// would race the default-deny read under cargo's parallel runner.
+    /// A sandboxed iframe on any site also sends `null`. Why: #2155.
     #[tokio::test]
     #[serial_test::serial]
     async fn cors_denies_null_origin_by_default() {
@@ -3447,14 +2905,7 @@
         );
     }
 
-    /// The escape hatch for `cors_denies_null_origin_by_default`: an
-    /// operator who genuinely runs a `file://` viewer restores the old
-    /// behavior by naming `null` explicitly in
-    /// `DARKMUX_DAEMON_CORS_ORIGINS`. `parse_cors_origins` already passes
-    /// `null` through as an exact-match string (it's not the literal `*`
-    /// wildcard it special-cases), so this is a plain allowlist entry —
-    /// without this test, a future "simplification" could quietly remove
-    /// the opt-in path entirely and this would read as a pure deletion.
+    /// The opt-in path for a genuine `file://` viewer. Why: #2155.
     #[tokio::test]
     #[serial_test::serial]
     async fn cors_allows_null_origin_when_allowlisted() {
@@ -3478,10 +2929,7 @@
         );
     }
 
-    /// Arbitrary external origins must NOT get CORS headers — this is the
-    /// cross-origin exfiltration guard (#225). The response body is still
-    /// returned (CORS is browser-enforced); the missing header causes the
-    /// browser to block the script from reading it.
+    /// Why: #225.
     #[tokio::test]
     async fn cors_denies_external_origin() {
         let app = build_router_local(PathBuf::new());
@@ -3502,17 +2950,11 @@
         );
     }
 
-    // ─── SSE / tail_lines tests ─────────────────────────────────────────
-    //
-    // Tests assert against `tail_lines` (the testable core of the file tail)
-    // so they verify actual line content. The `Event` wrapper (`redacted_events`)
-    // is covered at the handler by `redaction.rs`'s stream tests.
+    // Asserts `tail_lines`; the `Event` wrapper is covered in `redaction.rs`.
 
     use futures::StreamExt;
     use std::time::Duration;
 
-    /// Pop the next line off a stream within `timeout`. Returns None if
-    /// the stream produced nothing in the window.
     async fn next_line<S>(stream: &mut S, timeout: Duration) -> Option<String>
     where
         S: futures::Stream<Item = String> + Unpin,
@@ -3529,7 +2971,6 @@
         let stream = tail_lines(path.clone(), 0);
         tokio::pin!(stream);
 
-        // Append a line after the stream started.
         let written = r#"{"action":"hi"}"#;
         std::fs::write(&path, format!("{written}\n")).unwrap();
 
@@ -3537,9 +2978,7 @@
         assert_eq!(got.as_deref(), Some(written), "expected appended line verbatim");
     }
 
-    /// (D5, #3035) `GET /flow/:date` answers the same envelope `/flow-mission/:id`
-    /// and `/flow-dispatch/:id` do: records, count, truncated, generated_at_ms,
-    /// and a coverage `meta` (no Redis configured reads as `off`, complete).
+    /// Why: #3035.
     #[tokio::test]
     #[serial_test::serial]
     async fn flow_date_route_answers_the_records_envelope() {
@@ -3556,10 +2995,7 @@
         assert_eq!(json["meta"]["records_scanned"], 2);
     }
 
-    // ─── routes that serve records serve them as written ────────────────────
-    //
-    // Nothing is upgraded on read (#3036): a record carries the spelling it
-    // was written with, and one a release retired reads as an unknown action.
+    // Why: #3036.
 
     const DAY: &str = "{\"ts\":\"2026-05-14T09:00:00Z\",\"action\":\"dispatch.start\",\"session_id\":\"S1\",\"mission_id\":\"m1\",\"execution_id\":\"exec-1\",\"machine_id\":\"mac\"}\n\
          {\"ts\":\"2026-05-14T09:00:05Z\",\"action\":\"dispatch.complete\",\"session_id\":\"S1\",\"mission_id\":\"m1\",\"execution_id\":\"exec-1\",\"machine_id\":\"mac\"}\n";
@@ -3592,8 +3028,7 @@
         assert_eq!(actions_of(&since["records"]), vec!["dispatch.complete"]);
     }
 
-    /// (#3036) A pre-5.0 day file is served with its retired spelling and no
-    /// synthesized execution: nothing is rewritten on the way out.
+    /// Why: #3036.
     #[tokio::test]
     async fn flow_date_route_serves_a_retired_spelling_as_written() {
         let tmp = TempDir::new().unwrap();
@@ -3631,8 +3066,6 @@
         assert_eq!(m1["dispatches"], 1, "{json}");
     }
 
-    /// `/flow/:date`'s Redis backfill (`records_from_xrevrange`) answers the
-    /// `XREVRANGE` entries oldest first.
     #[test]
     fn redis_backfill_serves_records_oldest_first() {
         let entry = |id: &str, json: &str| {
@@ -3652,9 +3085,7 @@
         assert_eq!(actions_of(&serde_json::Value::Array(records)), vec!["dispatch.start", "dispatch.complete"]);
     }
 
-    /// (#3017) A record read off the hub carries the hub's own stream id as
-    /// `hub_id`: the receive order the viewer orders cross-machine records
-    /// by, never each machine's own `ts`.
+    /// Why: #3017.
     #[test]
     fn redis_backfill_stamps_each_record_with_its_hub_id() {
         let raw = redis::Value::Array(vec![xentry(2_000, "2026-05-14T09:00:05Z"), xentry(1_000, "2026-05-14T09:00:00Z")]);
@@ -3663,8 +3094,7 @@
         assert_eq!(ids, vec!["1000-0", "2000-0"]);
     }
 
-    /// (#2101) Work records and machine samples are read from two streams and
-    /// come back as one run in hub order, whichever stream each came from.
+    /// Why: #2101.
     #[test]
     fn work_and_telemetry_reads_merge_in_hub_order() {
         let r = |id: &str, action: &str| serde_json::json!({"hub_id": id, "action": action});
@@ -3682,14 +3112,9 @@
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["hub_id"], "1000-3");
         assert_eq!(v["action"], "operator.note");
-        // A line that is not a JSON object passes through untouched.
         assert_eq!(super::stamp_hub_id_line("not json", Some("1-0")), "not json");
     }
 
-    /// The SSE tail's parse of one `XREAD` reply: every entry advances the
-    /// cursor, a record of another day and an entry with no record field
-    /// included; only the day's records come back, each with its hub id;
-    /// shapes that are not blocks or entries are skipped.
     #[test]
     fn an_xread_reply_parses_to_the_days_lines_and_the_next_cursor() {
         use redis::Value::{Array, BulkString, Int, Nil, SimpleString};
@@ -3711,7 +3136,6 @@
         let v: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(v["hub_id"], "1000-0");
 
-        // A BLOCK timeout: nothing new, the cursor stays.
         let (lines, cursor) = super::parse_xread_reply(Nil, "500-0", "2026-05-14").unwrap();
         assert!(lines.is_empty());
         assert_eq!(cursor, "500-0");
@@ -3734,8 +3158,7 @@
         }
     }
 
-    /// (#3428) A `/runs` build is served again only for the same sources and
-    /// inputs, and only inside [`RUNS_CACHE_TTL`] of when it was built.
+    /// Why: #3428.
     #[test]
     fn a_runs_build_is_reused_only_for_its_sources_and_inputs_inside_the_ttl() {
         let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -3750,9 +3173,7 @@
         assert!(cache.fresh(&a, 1, at + super::RUNS_CACHE_TTL).is_none(), "past the TTL");
     }
 
-    /// (#3428) A failed `/runs` build is not retried by every waiting request:
-    /// those for the same sources back off for [`RUNS_CACHE_TTL`] from when it
-    /// failed, and a later good build ends the backoff.
+    /// Why: #3428.
     #[test]
     fn a_failed_runs_build_backs_off_its_sources_for_the_ttl() {
         let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -3769,12 +3190,7 @@
         assert!(cache.fresh(&a, 1, later).is_some());
     }
 
-    /// (#3428) A build past [`RUNS_CACHE_TTL`] whose inputs are unchanged is
-    /// served at once instead of making the request wait on a rebuild, while
-    /// it is younger than [`RUNS_STALE_BOUND`], and only the first such
-    /// request starts the rebuild. New inputs, other sources, or a build past
-    /// the bound (the first poll after an idle hour) still wait for a build:
-    /// the fingerprint misses missions, lab runs and elapsed-time statuses.
+    /// Why: #3428.
     #[test]
     fn an_unchanged_runs_build_is_served_while_one_rebuild_runs_inside_the_bound() {
         let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -3798,10 +3214,7 @@
         );
     }
 
-    /// (#3428) A background rebuild is kept only while it is the current one:
-    /// a foreground build (new inputs, or past the bound) supersedes it and
-    /// its result is dropped. A superseded rebuild still running holds off
-    /// the next until it returns, so at most one runs at a time.
+    /// Why: #3428.
     #[test]
     fn a_background_runs_rebuild_is_kept_only_while_it_is_the_current_one() {
         let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -3814,7 +3227,6 @@
         drop(first);
         assert!(cache.fresh(&a, 1, past_ttl).is_some(), "the rebuild was not kept");
 
-        // A rebuild runs; a foreground build supersedes it.
         let later = past_ttl + super::RUNS_CACHE_TTL;
         let r1 = cache.stale(&a, 1, later).expect("served").1.expect("starts");
         cache.record(a.clone(), Ok(built_runs(&a, 1, later)), later);
@@ -3832,8 +3244,7 @@
         assert!(cache.fresh(&a, 1, r2_at).is_some(), "the current rebuild was not kept");
     }
 
-    /// (#3428) A background rebuild that lands after a newer build failed
-    /// does not end that failure's backoff.
+    /// Why: #3428.
     #[test]
     fn a_background_runs_rebuild_does_not_end_a_newer_failures_backoff() {
         let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -3847,9 +3258,7 @@
         assert!(cache.backing_off(&a, past_ttl), "the newer failure's backoff was ended");
     }
 
-    /// (#3428) A rebuild that never lands (its task dropped with a runtime
-    /// that shut down mid-build, as a test's does) cannot stop later
-    /// rebuilds: dropping its ticket ends its claim.
+    /// Why: #3428.
     #[test]
     fn a_lost_runs_rebuild_does_not_stop_later_rebuilds() {
         let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -3873,7 +3282,6 @@
         ])
     }
 
-    /// A `redis.maxlen` of `0` (unbounded): the stream is never trimmed.
     const UNTRIMMED: usize = 0;
 
     /// 2026-05-14T00:00:00Z in epoch milliseconds.
@@ -3886,8 +3294,7 @@
         assert_eq!(super::day_start_ms("nope"), None);
     }
 
-    /// (D5 review) A Redis read that returned a full COUNT whose oldest entry is
-    /// still inside the date was cut; one that reached back before the date was not.
+    /// Why: #3035.
     #[test]
     fn redis_day_read_is_cut_when_a_full_read_ends_inside_the_date() {
         let full = |oldest_ms: u64| {
@@ -3903,9 +3310,6 @@
         assert!(!before.cut, "a full COUNT that reached back before the date holds all of it");
     }
 
-    /// A short read is the whole stream: it is cut only when the stream is known to have been
-    /// trimmed (its length reached `redis.maxlen`) and its first entry is newer than the date's
-    /// start. A young or never-trimmed stream has lost nothing, so is NOT cut.
     #[test]
     fn redis_day_read_is_cut_only_when_the_stream_was_trimmed_past_the_date() {
         let one = |ms| redis::Value::Array(vec![xentry(ms, "2026-05-14T09:00:00Z")]);
@@ -3917,15 +3321,11 @@
         assert!(!cut(redis::Value::Array(vec![]), UNTRIMMED));
     }
 
-    /// The reverse lie: bookends kept outside the ring, and a union of two
-    /// sources, do not make an uncut day read truncated.
     #[tokio::test]
     #[serial_test::serial]
     async fn flow_date_is_not_truncated_for_an_uncut_day_with_many_bookends() {
         unsafe { std::env::remove_var("DARKMUX_REDIS_URL"); }
         let tmp = TempDir::new().unwrap();
-        // A full ring (exactly the cap, nothing evicted) plus 40 bookends kept
-        // outside it: more records than the cap, yet nothing was cut.
         let mut body = "{\"ts\":\"2026-05-14T08:00:00Z\",\"action\":\"operator.note\"}\n".repeat(super::MAX_FLOW_FILE_RECORDS);
         for i in 0..40 {
             body.push_str(&format!("{{\"ts\":\"2026-05-14T09:00:{:02}Z\",\"action\":\"dispatch.start\",\"session_id\":\"S{i}\"}}\n", i % 60));
@@ -3937,7 +3337,6 @@
         assert_eq!(json["meta"]["cut"], serde_json::json!({"local": false, "fleet": false}));
     }
 
-    /// A local day read that hit its cap says so, in `truncated` and in `meta.cut.local`.
     #[tokio::test]
     #[serial_test::serial]
     async fn flow_date_is_truncated_when_the_local_read_hit_its_cap() {
@@ -3960,11 +3359,9 @@
         let stream = tail_lines(path.clone(), start);
         tokio::pin!(stream);
 
-        // 600ms of polling should yield nothing — old lines are below start_offset.
         let got = next_line(&mut stream, Duration::from_millis(600)).await;
         assert!(got.is_none(), "tail-from-current must not replay history; got {got:?}");
 
-        // Append a new line — only the new line should be emitted.
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -3986,7 +3383,6 @@
         let stream = tail_lines(path.clone(), 0);
         tokio::pin!(stream);
 
-        // Create the file with content after the stream starts polling.
         let path2 = path.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3997,9 +3393,6 @@
         assert_eq!(got.as_deref(), Some(r#"{"late":1}"#));
     }
 
-    /// A writer that appends between the tail's stat and its read: the read
-    /// takes the new bytes too, so the offset must move past them, not to
-    /// the length it stat'd, or the next poll delivers them a second time.
     #[tokio::test]
     async fn a_line_appended_between_the_stat_and_the_read_is_delivered_once() {
         use std::io::Write;
@@ -4015,9 +3408,6 @@
         assert_eq!(Vec::from(tail.pending), ["a", "b", "c"], "every line once, in order");
     }
 
-    /// The same promise under a real writer: lines appended steadily through
-    /// several of the tail's polls, so appends land between a poll's stat and
-    /// its read, arrive exactly once each.
     #[tokio::test]
     async fn the_tail_delivers_each_line_once_under_concurrent_appends() {
         let tmp = TempDir::new().unwrap();
@@ -4054,7 +3444,6 @@
                 None => break,
             }
         }
-        // Anything delivered twice would arrive after the n-th line.
         let extra = next_line(&mut stream, Duration::from_millis(800)).await;
         assert_eq!(extra, None, "a line was delivered twice ({} of {n} read first)", got.len());
         let want: Vec<String> = (0..n).map(|i| format!("{{\"n\":{i},\"pad\":\"{}\"}}", "x".repeat(64))).collect();
@@ -4062,7 +3451,6 @@
         assert!(got == want, "every line once, in order");
     }
 
-    /// A multi-byte character split across two reads is decoded whole.
     #[tokio::test]
     async fn a_character_split_across_two_reads_is_kept_whole() {
         use std::io::Write;
@@ -4080,9 +3468,6 @@
 
     #[tokio::test]
     async fn tail_stream_emits_multiple_lines_from_single_append() {
-        // Regression: ensure pending VecDeque drains across multiple
-        // unfold iterations — three lines in one write should produce
-        // three sequential events.
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("test.jsonl");
         std::fs::File::create(&path).unwrap();
@@ -4121,16 +3506,11 @@
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
-    // The is_addr_reachable / nudge probe tests moved with the helpers to
-    // `darkmux_flow::daemon_probe` (#463 cycle-break).
 
     fn sample_addr() -> std::net::SocketAddr {
         "127.0.0.1:8765".parse().expect("addr parses")
     }
 
-    /// The wordmark opens the banner only on a terminal: six rows of art,
-    /// the tagline and a blank line, each ended. Piped or redirected
-    /// output gets nothing.
     #[test]
     fn the_wordmark_is_printed_only_to_a_terminal() {
         assert_eq!(wordmark(false), "");
@@ -4150,7 +3530,6 @@
             &sample_addr(), &flows, true, &missions, true, &phases, true, 3, 9, None,
         );
 
-        // Title carries the binary version that operators bump via cargo install.
         let joined = lines.join("\n");
         assert!(joined.contains("darkmux serve · v"), "title line present: {joined}");
         assert!(joined.contains("viewer:"), "viewer line present");
@@ -4246,9 +3625,7 @@
         assert!(!joined.contains("phases dir not found"), "no phases warning");
     }
 
-    /// (#1247 Part 3) The banner names whichever lab-dir state is true —
-    /// configured (shows the path) or unconfigured (shows the enable hint) —
-    /// so the operator never has to wonder why the lab lens is empty.
+    /// Why: #1247.
     #[test]
     fn startup_banner_reports_lab_dir_state() {
         let flows = PathBuf::from("/some/flows");
@@ -4274,13 +3651,7 @@
         );
     }
 
-    // ─── #270 Redis aggregation tests ─────────────────────────────────
-    //
-    // Verify `GET /flow/<date>` (no `.jsonl`) returns a JSON array,
-    // aggregating from Redis when `DARKMUX_REDIS_URL` is set + reachable
-    // and falling back to the local file otherwise. POSIX-only because
-    // the tests spawn a real `redis-server`. Tagged `#[serial]` because
-    // they mutate `DARKMUX_REDIS_URL`.
+    // POSIX-only: these spawn a real `redis-server`; serial, as they set `DARKMUX_REDIS_URL`. Why: #270.
 
     #[cfg(unix)]
     mod redis_aggregation {
@@ -4296,8 +3667,7 @@
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
-            // A job that opted in must never silently skip (#1662): a test that
-            // cannot run is a probe that passes without executing.
+            // A job that opted in never silently skips. Why: #1662.
             assert!(
                 ok || std::env::var("DARKMUX_E2E_REQUIRED").is_err(),
                 "redis-server is not on PATH, but DARKMUX_E2E_REQUIRED is set"
@@ -4323,9 +3693,7 @@
             let port = listener.local_addr().unwrap().port();
             drop(listener);
 
-            // clippy's zombie-processes lint can't see through the
-            // `Drop` impl below that kill+waits the child. Suppress at
-            // the spawn site; the Drop guarantees no leaks.
+            // clippy's zombie-processes lint can't see the `Drop` below that kills and waits.
             #[allow(clippy::zombie_processes)]
             let child = Command::new("redis-server")
                 .args([
@@ -4340,10 +3708,7 @@
                 .spawn()
                 .expect("redis-server spawn");
 
-            // The fixture owns the child before the wait, so a failed wait
-            // still kills it on unwind. The wait is bounded and says why it
-            // failed: a `get_connection` poll could block forever on a port
-            // another process took (redis-rs reads with no timeout).
+            // Bounded: a `get_connection` poll can block forever on a port another process took.
             let mut fixture = RedisFixture { child, url: format!("redis://127.0.0.1:{port}") };
             if let Err(why) = darkmux_flow::test_redis::wait_until_redis_answers(&mut fixture.child, port, REDIS_READY_TIMEOUT) {
                 panic!("{why}");
@@ -4378,8 +3743,6 @@
             redis::cmd("XLEN").arg(stream).query(&mut conn).expect("XLEN")
         }
 
-        /// A sink writing through the production path (`RedisSink`), the two
-        /// streams capped at 100 entries each.
         fn capped_sink(url: &str) -> darkmux_flow::RedisSink {
             darkmux_flow::RedisSink::new(url, WORK_STREAM, Some(100))
                 .unwrap()
@@ -4405,11 +3768,7 @@
             r
         }
 
-        /// (#2101) THE regression: machine samples are most of the hub's
-        /// records by volume, and on one capped stream they flushed a relayed
-        /// run's usage out of the hub within two days. A flood of samples
-        /// must trim only the telemetry stream, and the day read must still
-        /// hand back the usage record, merged in hub order with the samples.
+        /// Why: #2101.
         #[test]
         #[serial]
         fn a_telemetry_flood_does_not_evict_a_usage_record() {
@@ -4434,8 +3793,6 @@
             let read = super::read_flow_records_from_redis(&redis.url, None, super::FleetScope::WithSamples).unwrap();
             let actions: Vec<&str> = read.records.iter().filter_map(|r| r["action"].as_str()).collect();
             assert_eq!(actions.first(), Some(&"telemetry.tokens"), "the usage record is read, first in hub order");
-            // The run and mission listings read the work stream alone: samples
-            // double the parse cost of every cache refresh and they use none.
             let listing = super::read_flow_records_from_redis(&redis.url, None, super::FleetScope::Work).unwrap();
             assert!(
                 listing.records.iter().all(|r| r["action"] != "machine.telemetry"),
@@ -4449,8 +3806,7 @@
             );
         }
 
-        /// (#2101) The live tail follows BOTH hub streams: the machine samples
-        /// that feed the fleet's live readings arrive beside the work records.
+        /// Why: #2101.
         #[tokio::test]
         #[serial]
         async fn the_live_tail_carries_work_records_and_machine_samples() {
@@ -4496,9 +3852,6 @@
             body["records"].as_array().expect("the envelope's records array").clone()
         }
 
-        /// New behavior: GET /flow/<date> (no `.jsonl`) returns a JSON
-        /// array sourced from Redis when DARKMUX_REDIS_URL is reachable.
-        /// Records from other dates are filtered out.
         #[tokio::test]
         #[serial]
         async fn flow_endpoint_reads_from_redis_when_url_set() {
@@ -4545,27 +3898,10 @@
             );
         }
 
-        /// (#1570) `REDIS_RESPONSE_TIMEOUT` bounds a peer that answers the
-        /// handshake but then stops answering COMMANDS — the pathology the hub
-        /// exhibited on 2026-07-29 (measured: `/flow/:date` 30s+408 -> 1.4s+200).
-        ///
-        /// SCOPE, stated honestly: this does NOT cover a total black hole that
-        /// accepts TCP and answers nothing at all, including the handshake.
-        /// There the block lands inside `get_connection_with_timeout` — before
-        /// `bound_redis_response` can run — so the socket deadline is never
-        /// applied. Verified the hard way: an earlier version of this test used
-        /// a black-hole listener and hung past 60s WITH the fix in place.
-        /// Widening to cover that is tracked separately; do not read this fix
-        /// as bounding every unreachable-Redis shape.
-        ///
-        /// The bound here is a WALL CLOCK the test enforces itself: the call
-        /// runs on its own thread and the test fails on deadline rather than
-        /// hanging. No test may ever wedge the suite — two did today.
+        /// Not a total black hole: that blocks inside the connect, before the deadline applies.
+        /// Why: #1570.
         #[test]
         fn read_flow_records_from_redis_is_deadline_bounded_not_open_ended() {
-            // Refused port: connect fails fast, the caller gets an Err, and the
-            // local-file fallback above it becomes reachable. This is the
-            // property that matters to the caller — bounded, not indefinite.
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let started = std::time::Instant::now();
@@ -4589,26 +3925,10 @@
             }
         }
 
-        /// (#1570) Redis must UNION with the local file, never replace it.
-        ///
-        /// The erase-on-recovery half of the bug: Redis is fleet-merged but is
-        /// NOT a superset — it rides a MAXLEN cap and, critically, is missing
-        /// everything written while it was unreachable. Preferring it wholesale
-        /// erased the outage window from the view the moment Redis returned.
-        ///
-        /// Measured live 2026-07-29 after a peer woke from an unplanned sleep:
-        /// `/flow/<today>` served 4 records against 4 on disk, with 2 present
-        /// only locally — including the `machine.online` record emitted DURING
-        /// the outage. The store was intact; only the read path lost it.
+        /// Redis unions with the local file, never replaces it. Why: #1570.
         #[test]
         fn union_output_is_chronological_when_local_only_records_predate_redis() {
-            // (#2410 follow-up, measured live 2026-09-06) With Redis on, the
-            // route returned Redis's newest-10k FIRST and appended the 236
-            // local-only bookends the ring had pinned — so a 00:08 `dispatch
-            // start` sat at index 10000 behind 16:21 telemetry. The set was
-            // right; the order broke the "chronological" promise the route
-            // documents. The union sorts by `ts` (stable, so same-instant
-            // records keep write order).
+            // Why: #2410.
             let rec = |ts: &str, action: &str| serde_json::json!({ "ts": ts, "action": action, "handle": "h" });
             let redis = vec![rec("2026-09-05T13:49:59Z", "machine.telemetry"), rec("2026-09-05T16:21:49Z", "machine.telemetry")];
             let local = vec![rec("2026-09-05T00:08:17Z", "dispatch.start"), rec("2026-09-05T13:01:32Z", "dispatch.start")];
@@ -4626,12 +3946,10 @@
             let rec = |ts: &str, action: &str| {
                 serde_json::json!({ "ts": ts, "action": action, "handle": "h" })
             };
-            // Overlapping record + one each only-Redis / only-local.
             let shared = rec("2026-07-29T01:00:00Z", "shared");
             let redis = vec![shared.clone(), rec("2026-07-29T03:00:00Z", "redis-only")];
             let local = vec![
                 shared.clone(),
-                // written while Redis was unreachable — the record that vanished
                 rec("2026-07-29T02:51:56Z", "machine.online"),
             ];
 
@@ -4654,25 +3972,12 @@
             );
         }
 
-        /// (#1570) A date with NO local file and an unusable Redis must return
-        /// `200 []` promptly — never hang until the route's 30s timeout and 408.
-        ///
-        /// This is the operator-visible shape of the reported bug. The viewer's
-        /// `loadLiveWindow()` fetches TWO days (yesterday + today), so the first
-        /// request of a fresh UTC day hits exactly this path; measured live at
-        /// 30.00s + 408 before the fix, which read as "the viewer won't load."
-        ///
-        /// The bound that makes this pass is a socket-level response deadline
-        /// (`REDIS_RESPONSE_TIMEOUT`) — `get_connection_with_timeout` covers
-        /// only the connect. Note this test uses a REFUSED port, which fails
-        /// fast at connect; the pathological case in the field was a port that
-        /// ACCEPTS and then never answers, which no reachability probe catches
-        /// and which only the response deadline bounds.
+        /// The refused port fails at connect; the field case (accepts, never answers) needs the deadline.
+        /// Why: #1570.
         #[tokio::test]
         #[serial]
         async fn flow_endpoint_returns_empty_not_408_for_a_date_with_no_records() {
             let tmp = TempDir::new().unwrap();
-            // No file written for this date at all.
             unsafe { std::env::set_var("DARKMUX_REDIS_URL", "redis://127.0.0.1:1"); }
 
             let started = std::time::Instant::now();
@@ -4693,17 +3998,12 @@
             assert_eq!(response.status(), StatusCode::OK, "a recordless date must not error");
             let arr = body_as_array(response).await;
             assert!(arr.is_empty(), "expected an empty array, got {} records", arr.len());
-            // Generous, but far below the 30s route timeout the bug hit — the
-            // point is that the request COMPLETES rather than being killed.
             assert!(
                 elapsed < std::time::Duration::from_secs(10),
                 "took {elapsed:?} — the Redis attempt is not bounded"
             );
         }
 
-        /// Fallback path: DARKMUX_REDIS_URL set but pointing at an
-        /// unreachable endpoint → daemon serves the local file's records
-        /// as a JSON array.
         #[tokio::test]
         #[serial]
         async fn flow_endpoint_falls_back_to_file_when_redis_unreachable() {
@@ -4741,15 +4041,10 @@
             );
         }
 
-        /// Regression: DARKMUX_REDIS_URL unset → local file as JSON array.
-        /// (Today this URL shape returns 400 because the handler only
-        /// accepts `<date>.jsonl`. Post-fix it returns the array.)
         #[tokio::test]
         #[serial]
         async fn flow_endpoint_reads_local_file_when_redis_url_unset() {
-            // (#811) The config tier is empty by construction in this test build
-            // (the test-support dev-dep), so an unset DARKMUX_REDIS_URL means
-            // Redis off — not the operator's config.json-assembled URL.
+            // The config tier is empty under test-support, so unset means Redis off. Why: #811.
             let today = today_utc_date();
             let tmp = TempDir::new().unwrap();
             let local_record = format!(
@@ -4784,9 +4079,7 @@
 
         #[tokio::test]
         async fn flow_file_read_caps_at_max_records_keeping_newest() {
-            // (#900) A day-file larger than the cap must yield only the newest
-            // MAX_FLOW_FILE_RECORDS (chronological), bounding the daemon's
-            // memory — pre-fix the whole file was read + every line parsed.
+            // Why: #900.
             let today = today_utc_date();
             let tmp = TempDir::new().unwrap();
             let total = MAX_FLOW_FILE_RECORDS + 5;
@@ -4799,7 +4092,6 @@
 
             let records = read_flow_records_from_file(&today, tmp.path()).await.records;
             assert_eq!(records.len(), MAX_FLOW_FILE_RECORDS, "must cap at the max");
-            // Oldest dropped, newest kept, chronological order preserved.
             assert_eq!(
                 records.first().unwrap()["n"].as_u64().unwrap(),
                 (total - MAX_FLOW_FILE_RECORDS) as u64
@@ -4807,11 +4099,6 @@
             assert_eq!(records.last().unwrap()["n"].as_u64().unwrap(), (total - 1) as u64);
         }
 
-        /// (found live 2026-09-06) A day file's own `{"_type":"schema",…}`
-        /// header line is not a flow record — `for_each_record_in_day_file`
-        /// already skipped it, but `push_flow_line` (the reader behind
-        /// `GET /flow/<date>`) did not, so it surfaced as a headerless
-        /// "record 0" with no `ts`/`action`.
         #[tokio::test]
         async fn flow_file_read_skips_the_schema_header_line() {
             let today = today_utc_date();
@@ -4830,18 +4117,10 @@
             assert_eq!(records[0]["action"], "dispatch.start");
         }
 
-        /// (#2409) Cross-system contract 2 (dispatch liveness): the
-        /// `dispatch.start`/`dispatch.complete`/`dispatch.error` bookends
-        /// must never be evicted by the newest-N ring, no matter how far
-        /// back in the file they sit. This is the exact shape that went
-        /// blank live: a `dispatch.start` above the cap, a wall of
-        /// `telemetry.process` filling the newest 10k window, and the
-        /// matching `dispatch.complete` at the very end.
+        /// Why: #2409.
         #[tokio::test]
         async fn flow_file_read_caps_the_bookend_ring_too() {
-            // (#2410 review) The bookend keep-list is a ring under the same
-            // cap, not an unbounded Vec — a crash-looping producer that fires
-            // a bookend per second must not scale this read with the file.
+            // Why: #2410.
             let today = today_utc_date();
             let tmp = TempDir::new().unwrap();
             let total = MAX_FLOW_FILE_RECORDS + 50;
@@ -4925,8 +4204,7 @@
             }
         }
 
-        /// (#2409) A file under the cap is unaffected — no regression to the
-        /// common case (the vast majority of days never approach 10k lines).
+        /// Why: #2409.
         #[tokio::test]
         async fn flow_file_read_under_cap_returns_everything_unchanged() {
             let today = today_utc_date();
@@ -4960,11 +4238,7 @@
 
         #[tokio::test]
         async fn flow_file_read_skips_a_pathological_oversize_line() {
-            // (#925) A single line larger than MAX_FLOW_LINE_BYTES (a corrupt
-            // or adversarial flows file with no newline) is skipped — drained
-            // to its next newline — not read into one ballooning allocation.
-            // The surrounding valid records are still returned, and empty /
-            // non-JSON lines are tolerated (push_flow_line drops them).
+            // Why: #925.
             let today = today_utc_date();
             let tmp = TempDir::new().unwrap();
             let mut buf = String::new();
@@ -4984,12 +4258,7 @@
             assert_eq!(records[1]["n"].as_u64().unwrap(), 2);
         }
 
-        // ─── #270 PR-B: redis_tail_lines (SSE Redis tail) ────────────────
 
-        /// XADD'd records after the stream opens are emitted as lines.
-        /// Parallel to `tail_stream_emits_appended_lines` for the file-tail
-        /// path. Tail-from-now: existing entries in the stream are not
-        /// replayed (semantics matches the file-tail handler).
         #[tokio::test]
         #[serial]
         async fn redis_tail_lines_emits_xadded_records_for_today() {
@@ -5000,7 +4269,6 @@
             let redis = spawn_redis();
             let today = today_utc_date();
 
-            // Pre-existing entry — must NOT be emitted (tail-from-now).
             let pre = format!(
                 r#"{{"ts":"{today}T08:00:00Z","action":"pre-existing"}}"#
             );
@@ -5013,8 +4281,7 @@
             );
             tokio::pin!(stream);
 
-            // Give the stream a moment to read the current last-id before
-            // we XADD the next one.
+            // Let the stream read the current last id before the next XADD.
             tokio::time::sleep(Duration::from_millis(150)).await;
 
             let post = format!(
@@ -5033,9 +4300,6 @@
             );
         }
 
-        /// The Redis tail reaches a remote reader through the handler with host
-        /// facts redacted, and this machine reads it unchanged. (The file tail
-        /// has the same test in `redaction.rs`; both meet `redacted_events`.)
         #[tokio::test]
         #[serial]
         async fn the_redis_flow_stream_redacts_for_a_remote_reader_through_the_handler() {
@@ -5083,16 +4347,7 @@
             }
         }
 
-        /// (#1596) A consumer that disconnects during a QUIET period must
-        /// still terminate the producer task. `SendOutcome::Closed` — the
-        /// only other disconnect exit — is observable solely while
-        /// producing, so before the `tx.is_closed()` guard a closed tab on
-        /// an idle stream left the task looping `XREAD BLOCK 500` and
-        /// opening a fresh Redis connection every ~500ms for the daemon's
-        /// lifetime: one zombie per ordinary open-then-close of the
-        /// dashboard. The task is spawned HERE (not via `redis_tail_lines`)
-        /// exactly so its exit is assertable — the production wrapper
-        /// discards the JoinHandle.
+        /// Spawned here, not via `redis_tail_lines`, so its exit is assertable. Why: #1596.
         #[tokio::test]
         #[serial]
         async fn redis_tail_task_exits_when_consumer_drops_while_quiet() {
@@ -5108,8 +4363,6 @@
                 "darkmux:flow".to_string(),
                 today_utc_date(),
             ));
-            // Let it reach the XREAD loop, then disconnect with NOTHING
-            // having been produced — the quiet-stream shape.
             tokio::time::sleep(Duration::from_millis(300)).await;
             drop(rx);
             tokio::time::timeout(Duration::from_millis(3000), task)
@@ -5118,10 +4371,7 @@
                 .expect("task must not panic");
         }
 
-        /// (#3432) A tail keeps its connection across `XREAD BLOCK` polls:
-        /// it opened a new one for every 500ms poll, per stream, per open
-        /// viewer (3.2 hub connects/s measured). Records still arrive on the
-        /// kept connection.
+        /// Why: #3432.
         #[tokio::test]
         #[serial]
         async fn a_tail_keeps_one_connection_across_its_polls() {
@@ -5141,10 +4391,8 @@
             };
             let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(8);
             let task = tokio::spawn(redis_tail_task(tx, redis.url.clone(), "darkmux:flow".to_string(), today.clone()));
-            // Past the first poll's XINFO and connect.
             tokio::time::sleep(Duration::from_millis(400)).await;
             let before = connects(&mut conn);
-            // Five or so quiet polls.
             tokio::time::sleep(Duration::from_millis(2600)).await;
             let after = connects(&mut conn);
             xadd_flow_record(&redis.url, &format!(r#"{{"ts":"{today}T12:00:00Z","action":"kept"}}"#));
@@ -5152,8 +4400,6 @@
             assert_eq!(after - before, 0, "no new connection across quiet polls");
             assert!(got.is_some_and(|s| s.contains("kept")));
 
-            // The hub drops the tail's connection: the next poll fails, the
-            // one after reopens once, and records arrive on the new one.
             let before_kill = connects(&mut conn);
             let _: u64 = redis::cmd("CLIENT").arg("KILL").arg("TYPE").arg("normal").arg("SKIPME").arg("yes").query(&mut conn).unwrap();
             tokio::time::sleep(Duration::from_millis(2000)).await;
@@ -5166,7 +4412,6 @@
             assert_eq!(reopens, 1, "one reopen after the connection was dropped");
         }
 
-        /// Records for OTHER dates are filtered out by the tail.
         #[tokio::test]
         #[serial]
         async fn redis_tail_lines_filters_records_for_other_dates() {
@@ -5186,19 +4431,15 @@
 
             tokio::time::sleep(Duration::from_millis(150)).await;
 
-            // First XADD: other date — should be filtered out.
             xadd_flow_record(
                 &redis.url,
                 r#"{"ts":"2020-01-01T12:00:00Z","action":"other-date"}"#,
             );
-            // Second XADD: today — should be emitted.
             let today_record = format!(
                 r#"{{"ts":"{today}T12:00:00Z","action":"matching-date"}}"#
             );
             xadd_flow_record(&redis.url, &today_record);
 
-            // First emit must be the matching-date one — other-date was
-            // dropped on the way through.
             let got = next_line(&mut stream, Duration::from_millis(3000)).await;
             assert!(
                 got.as_ref().is_some_and(|s| s.contains("matching-date")),
@@ -5210,33 +4451,10 @@
             );
         }
 
-        /// #293 — `redis_tail_lines` against a permanently-unreachable
-        /// Redis MUST eventually emit a synthetic `stream.error` record
-        /// and exit the spawned task. Pre-fix it retried forever (log
-        /// spam + leaked spawned tasks per open SSE connection); the
-        /// receiver-drop check only fired on a successful produce,
-        /// which never happens on permanent failure.
-        ///
-        /// Contract: after MAX_CONSECUTIVE_XREAD_FAILURES (10) failures
-        /// at 500ms backoff (≈5s wall-clock), the stream sends a
-        /// synthetic record with `action: "stream.error"` and the
-        /// receiver sees the channel close on its next `.next()`
-        /// after that record.
-        ///
-        /// **Coverage caveat**: this exercises the TCP-refuses-fast
-        /// path (127.0.0.1:1). The operator's actual Studio-offline
-        /// path is structurally similar (Tailscale-routed peer,
-        /// REDIS_CONNECT_TIMEOUT=500ms per connect → also ≈10s total
-        /// budget) but takes 2× longer per iteration. Both are
-        /// bounded by the 10s test budget, but only the
-        /// refused-connect case is DIRECTLY verified here — would
-        /// need a netem/tarpit fixture for the silent-timeout case.
+        /// Only the refused-connect case is verified; a silent timeout needs a tarpit fixture. Why: #293.
         #[tokio::test]
         async fn redis_tail_lines_exits_after_persistent_xread_failures() {
             use futures::StreamExt;
-            // 127.0.0.1:1 — privileged port; nothing listens. TCP
-            // refuses fast → XREAD errors fast → ~10 failures × 500ms
-            // ≈ 5s before the synthetic record + exit.
             let stream = redis_tail_lines(
                 "redis://127.0.0.1:1".to_string(),
                 vec!["darkmux:flow".to_string()],
@@ -5252,7 +4470,6 @@
                 }
                 None
             };
-            // Budget: MAX × 500ms backoff + slack = 10s wall.
             let synthetic = tokio::time::timeout(Duration::from_secs(10), read_synthetic)
                 .await
                 .expect("redis_tail_lines should emit synthetic + exit within 10s");
@@ -5270,8 +4487,6 @@
                 "synthetic record's reasoning should name the stream; got: {line}"
             );
 
-            // The next pull should yield None (channel closed because
-            // the spawned task returned after emitting the synthetic).
             let post = tokio::time::timeout(Duration::from_secs(2), stream.next())
                 .await
                 .expect("channel close should be observable within 2s of synthetic");
@@ -5281,10 +4496,6 @@
             );
         }
 
-        /// Handler-level smoke: GET /flow/<date>/stream with Redis URL set
-        /// returns 200 + content-type `text/event-stream` and surfaces an
-        /// XADD'd record as an SSE `data: ...` line. End-to-end coverage
-        /// for the integration path.
         #[tokio::test]
         #[serial]
         async fn flow_stream_handler_uses_redis_when_url_set() {
@@ -5320,7 +4531,6 @@
                 "expected SSE content-type; got {content_type}"
             );
 
-            // Pull the SSE body as a stream; XADD; look for the line.
             use futures::StreamExt;
             let mut body = response.into_body().into_data_stream();
 
@@ -5332,7 +4542,6 @@
             );
             xadd_flow_record(&redis.url, &record);
 
-            // Read up to 3s waiting for the SSE chunk that includes the line.
             let read_fut = async {
                 let mut acc = Vec::new();
                 while let Some(Ok(chunk)) = body.next().await {
@@ -5356,10 +4565,7 @@
             );
         }
 
-        /// (#2101) The live view the handler serves includes the telemetry
-        /// stream: a machine sample XADDed to `<stream>:telemetry` surfaces as
-        /// an SSE event. Dropping the stream from the handler's list left every
-        /// other test green.
+        /// Why: #2101.
         #[tokio::test]
         #[serial]
         async fn flow_stream_handler_carries_the_telemetry_stream() {
@@ -5400,15 +4606,8 @@
             assert!(got.contains("sse-telemetry-sample"), "the telemetry stream is not in the live view: {got:?}");
         }
 
-        /// On the Redis path, this machine's viewers still get what the hub
-        /// never carries, from the local day file: a lab run's records
-        /// (contract 3) and the 2 s generation heartbeats the hub rule keeps
-        /// local (#2101, #3210). A lab dispatch has no live channel either, so
-        /// before this its card moved only on the viewer's 20 s reconcile, and
-        /// a snapshot taken on turn 1's stream-open chunk read "— think tok/s"
-        /// for the whole 20 s. A record the hub does carry (work, a
-        /// prompt-phase heartbeat, a relayed generation beat) is written to the
-        /// file too, and reaches the viewer once, from Redis.
+        /// The lab records and generation heartbeats the hub never carries come from the local day file.
+        /// Why: #2101, #3210.
         #[tokio::test]
         #[serial]
         async fn the_redis_flow_stream_also_sends_what_stays_off_the_hub_from_the_local_file() {
@@ -5434,7 +4633,6 @@
 
             let lab = "pepper-grinder-deep-1792325841-1.lab.adhoc.coder.pepper-grinder";
             let work = "dispatch-coder-1792326044-38a8-0.adhoc.coder.thinkcap";
-            // The writers' real heartbeat shapes; `handle` marks each line.
             let opener = r#"{"turn_seq":1,"cumulative_chars":0,"sampled_at_ms":1,"generated_chars":0,"prompt_chars":9000}"#;
             let beat = r#"{"turn_seq":1,"partial_index":9,"cumulative_chars":0,"sampled_at_ms":2,"generated_chars":120}"#;
             let relayed = r#"{"turn_seq":1,"partial_index":12,"cumulative_chars":0,"sampled_at_ms":3,"generated_chars":200,"hub_relay":true}"#;
@@ -5490,11 +4688,7 @@
             }
         }
 
-        /// (#3122, through the real route) When the hub tail gives up (Redis
-        /// gone: `MAX_CONSECUTIVE_XREAD_FAILURES` failures, 500 ms apart), the
-        /// response ends, so the browser reconnects onto the file tail. The
-        /// local-file fill on the Redis path never ends on its own and must
-        /// not hold the response open.
+        /// Why: #3122.
         #[tokio::test]
         #[serial]
         async fn the_redis_flow_stream_ends_when_redis_goes_away() {
@@ -5530,10 +4724,7 @@
             assert!(ended.is_ok(), "the response stayed open after the hub tail gave up: {seen:?}");
         }
 
-        /// (#2101) The session replay (`/flow-dispatch/:id`) reads the
-        /// telemetry stream: a peer's host sample on the hub lands in the run's
-        /// record set, which is what its SYSTEM pane draws. Reading the work
-        /// stream alone blanks that pane with no error.
+        /// Why: #2101.
         #[tokio::test]
         #[serial]
         async fn a_dispatch_replay_carries_the_peers_host_samples_from_the_hub() {
@@ -5569,11 +4760,7 @@
             assert!(actions.contains(&"dispatch.start"), "{actions:?}");
         }
 
-        /// (#2101) The call site of the tail supervisor: a stream whose task
-        /// spends its failure budget (a key of the wrong type errors every
-        /// XREAD) must close the whole tail, though the other stream is
-        /// healthy, so the client reconnects. A detached task would leave the
-        /// SSE open on one stream only.
+        /// Why: #2101.
         #[tokio::test]
         #[serial]
         async fn a_tail_that_loses_one_stream_closes_instead_of_staying_half_alive() {
@@ -5592,14 +4779,11 @@
                 today_utc_date(),
             );
             tokio::pin!(stream);
-            // 10 failures x 500ms of backoff, then the synthetic record, then close.
             let drained = tokio::time::timeout(Duration::from_secs(20), async { while stream.next().await.is_some() {} }).await;
             assert!(drained.is_ok(), "the tail stayed open on the healthy stream after the other stream's task ended");
         }
 
-        /// (#2101) When one stream's tail task ends, the others are stopped
-        /// and the channel closes, so the client reconnects instead of sitting
-        /// on a tail that silently lost a whole stream.
+        /// Why: #2101.
         #[tokio::test]
         async fn one_tail_task_ending_closes_the_channel() {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(4);
@@ -5616,40 +4800,10 @@
             assert!(matches!(closed, Ok(None)), "the channel must close once any task ends: {closed:?}");
         }
 
-        // ─── #1466 gate MUST FIX 4: `mission_graph_json_handler` proxying
-        // a live peer's graph end-to-end — RELOCATED, not deleted ───────
-        //
-        // This in-process test used to live here (`mission_graph_json_
-        // handler_proxies_a_live_peers_graph`), gated on the SAME
-        // `redis_server_available()` this file's other Redis-needing
-        // tests use. That guard is exactly the problem: the only workflow
-        // job that runs this crate's tests is `build-test-lint` (macOS,
-        // `cargo test --workspace`), and that job installs no redis-server
-        // — so on every CI run since this test landed, it reported `ok`
-        // without ever executing a single assertion (the same defect
-        // class `ci.yml`'s own header memorializes for the `fleet-e2e`
-        // job, #1662, and the same SHAPE as #975 — a broken path riding
-        // four releases of green CI because nothing ever ran the real
-        // thing).
-        //
-        // Moved to `tests/e2e_mission_graph_peer_proxy.rs` — a binary
-        // under `tests/e2e_*.rs`, which the `fleet-e2e` job (ubuntu-latest,
-        // apt-installed redis, `DARKMUX_E2E_REQUIRED=1`) runs with the
-        // skip converted into a HARD FAILURE. `peer_graph`'s own unit
-        // tests (`crates/darkmux-serve/src/peer_graph.rs`) still
-        // exhaustively cover the decision logic with no Redis needed; the
-        // e2e binary is the ONE proof that the real, non-injected
-        // production wiring — two real daemon PROCESSES, real Redis, a
-        // real roster file, a real loopback HTTP call between them —
-        // actually composes end to end, at a gate that cannot silently
-        // skip.
+        // The peer-graph proxy test moved to `tests/e2e_mission_graph_peer_proxy.rs`, where a skip fails.
+        // Why: #1466, #1662.
 
-        /// (#3432) The daemon's presence readers share one read of each key
-        /// space per [`PRESENCE_CACHE_TTL`]: `/fleet/machines/live`,
-        /// `/fleet/dispatches/live` and `/runs`' live-session read each opened
-        /// a connection and ran a `SCAN` plus a `GET` per beat, on every
-        /// request (5.85 hub connects/s measured, about 2/s of them presence).
-        /// Each read is one connection, one `SCAN` and one `MGET`.
+        /// Why: #3432.
         #[tokio::test]
         #[serial]
         async fn the_presence_readers_share_one_read_per_key_space() {
@@ -5708,8 +4862,6 @@
             assert_eq!(gets, 0, "beats come back in one MGET, not a GET each");
         }
 
-        /// A counter from the hub's `INFO all`: `total_connections_received`,
-        /// or a `cmdstat_<cmd>:`'s `calls`.
         fn hub_stat(conn: &mut redis::Connection, name: &str) -> u64 {
             let info: String = redis::cmd("INFO").arg("all").query(conn).unwrap();
             info.lines()
@@ -5720,8 +4872,6 @@
                 .unwrap_or(0)
         }
 
-        /// A hub with two machine beats, three session beats and one work
-        /// record, and a connection to it for the test's own counting.
         fn seeded_hub() -> (RedisFixture, redis::Connection) {
             let redis = spawn_redis();
             let mut conn = redis::Client::open(redis.url.as_str()).unwrap().get_connection().unwrap();
@@ -5739,9 +4889,6 @@
             (redis, conn)
         }
 
-        /// Every hub read one view refresh makes, each past its cache: the
-        /// machines' and the sessions' beats, the hub clock, and the fleet
-        /// window. Returns what each read saw.
         fn refresh_hub_view(url: &darkmux_flow::RawRedisUrl, caches: &crate::fleet_window::FleetCaches, at: std::time::SystemTime) -> (usize, usize, bool, usize) {
             use super::super::{machine_beats, session_beats, PresenceRead};
             let (machines, m_state) = machine_beats(url, PresenceRead::FRESH);
@@ -5754,11 +4901,7 @@
             (machines.len(), sessions.len(), clock, window.records.len())
         }
 
-        /// (#3432) A hub view refresh opens a constant number of connections
-        /// however many reads it makes: the presence and clock reads share one
-        /// kept connection, the fleet window keeps its own, and later
-        /// refreshes open none. Before, every read opened its own: four per
-        /// refresh.
+        /// Why: #3432.
         #[test]
         #[serial]
         fn hub_view_refreshes_open_a_constant_number_of_connections() {
@@ -5780,8 +4923,7 @@
             assert_eq!(connects, 2, "one kept connection for presence and the clock, one for the fleet window");
         }
 
-        /// (#3432) A kept connection the hub dropped is opened again on the
-        /// next read, which answers: the drop is not a failed read.
+        /// Why: #3432.
         #[test]
         #[serial]
         fn a_dropped_hub_connection_is_opened_again_and_the_read_answers() {
@@ -5796,7 +4938,6 @@
             let connects0 = hub_stat(&mut conn, "total_connections_received");
             assert_eq!(refresh_hub_view(&url, &caches, t0), (2, 3, true, 1));
             for i in 1..3u64 {
-                // Every client but this one: the kept connections.
                 let killed: u64 = redis::cmd("CLIENT").arg("KILL").arg("TYPE").arg("normal").arg("SKIPME").arg("yes").query(&mut conn).unwrap();
                 assert_eq!(killed, 2, "the two kept connections were open");
                 assert_eq!(refresh_hub_view(&url, &caches, t0 + Duration::from_secs(10 * i)), (2, 3, true, 1), "refresh {i}");
@@ -5805,9 +4946,7 @@
             assert_eq!(connects, 6, "each drop costs one new connection per kept one");
         }
 
-        /// (#3432) A kept connection is given back only after a read that
-        /// succeeded: after a failed one (a read deadline can leave a reply on
-        /// the socket) the next read opens a new connection.
+        /// After a failed read (a deadline can leave a reply on the socket) the next opens anew. Why: #3432.
         #[test]
         #[serial]
         fn a_failed_read_gives_up_its_kept_connection() {
@@ -5827,8 +4966,7 @@
             assert_eq!(hub_stat(&mut conn, "total_connections_received") - connects0, 2, "the read after the failure opened a new one");
         }
 
-        /// (#3432) A kept connection is to the hub it was opened to: a read of
-        /// another hub opens its own and reads that hub's keys.
+        /// Why: #3432.
         #[test]
         #[serial]
         fn a_kept_connection_is_never_used_for_another_hub() {
@@ -5848,11 +4986,7 @@
             assert_eq!(kept.read(&a.url, "a probe", which).unwrap(), "a");
         }
 
-        /// (#3432 review) A password rotated on the hub stops working for a
-        /// kept connection once it is [`ROTATED_PASSWORD_LIFETIME`] old: the
-        /// connection is opened again and authenticates anew, and the hub
-        /// refuses it. Younger, it keeps reading (Redis does not drop an
-        /// authenticated connection when the password changes).
+        /// Redis keeps an authenticated connection when the password changes. Why: #3432.
         #[test]
         #[serial]
         fn a_rotated_password_stops_working_within_its_lifetime() {
@@ -5877,8 +5011,7 @@
             assert!(!kept.is_kept());
         }
 
-        /// (#3432 review) A connection opened again after a drop is as young
-        /// as its reopening: its [`ROTATED_PASSWORD_LIFETIME`] counts from then.
+        /// Why: #3432.
         #[test]
         #[serial]
         fn a_reopened_connection_counts_its_age_from_the_reopening() {
@@ -5900,8 +5033,7 @@
             assert_eq!(hub_stat(&mut conn, "total_connections_received") - connects0, 0, "the reopened connection was aged from the first open");
         }
 
-        /// (#3432 review) A hub turned off in config closes the kept
-        /// connections, at the hub, not only in the daemon's slot.
+        /// Why: #3432.
         #[test]
         #[serial]
         fn a_hub_turned_off_closes_the_kept_connections() {
@@ -5920,7 +5052,6 @@
             let off = crate::fleet_window::read_fleet_cached(&caches, FleetScope::WithSamples, std::time::SystemTime::now(), || None);
             assert!(matches!(off.state, source_state::SourceState::Off));
             assert!(!crate::hub_conn::PRESENCE_READS.is_kept() && !caches.keeps_a_connection());
-            // The hub sees the close a moment later.
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while clients(&mut conn) != before && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
@@ -5928,10 +5059,7 @@
             assert_eq!(clients(&mut conn), before, "the hub still holds the daemon's connections");
         }
 
-        /// (#3432 review) The shared presence read is the last one from THIS
-        /// hub: another hub URL reads afresh, and so does a `FRESH` read (it
-        /// sees a beat written after the snapshot, which a shared read inside
-        /// the TTL does not).
+        /// Why: #3432.
         #[test]
         #[serial]
         fn a_shared_presence_read_is_this_hubs_and_a_fresh_one_reads_anew() {
@@ -5961,9 +5089,7 @@
             assert_eq!(ids(session_beats(&url(&b.url), PresenceRead::FRESH)), ["S-b", "S-b2"], "a fresh read sees the new beat");
         }
 
-        /// (#3432) A failed presence read is kept for the TTL too, so a hub
-        /// that accepts and drops costs one attempt per TTL, not one per
-        /// request.
+        /// Why: #3432.
         #[test]
         #[serial]
         fn a_failed_presence_read_is_kept_for_the_ttl() {
@@ -5986,14 +5112,7 @@
             assert_eq!(accepts.load(std::sync::atomic::Ordering::Relaxed), 1, "one attempt for both reads");
         }
 
-        // ─── #3217 the fleet window is read incrementally ───────────────
-        //
-        // `/runs`, `/flow-missions` and the catalog routes share one cached
-        // read of the hub's streams. These drive that read through
-        // `read_fleet_cached` with their own cache, an explicit clock (no
-        // sleeps, no fixed timestamps against the scan window) and this
-        // test's own `redis-server`, and count entry parses with
-        // `STREAM_ENTRY_PARSES` rather than timing anything.
+        // Own cache and clock; parses counted with `STREAM_ENTRY_PARSES`, nothing timed. Why: #3217.
         mod fleet_window_reads {
             use super::*;
             use std::time::{Duration, SystemTime};
@@ -6029,14 +5148,10 @@
                     .expect("XADD with id");
             }
 
-            /// The records a read holds, in the full form the catalog routes
-            /// serve.
             fn values(read: &FleetRead) -> Vec<serde_json::Value> {
                 read.records.iter().map(|r| r.full()).collect()
             }
 
-            /// What a cold, uncached read of the hub returns now: the truth an
-            /// incremental read must equal.
             fn fresh(url: &str, scope: FleetScope) -> Vec<serde_json::Value> {
                 super::super::read_flow_records_from_redis(url, None, scope).expect("fresh read").records
             }
@@ -6046,9 +5161,6 @@
                 read_fleet_cached(caches, scope, at, move || Some(darkmux_flow::RawRedisUrl::new(url)))
             }
 
-            /// (a) A second read inside the cache window, and another after it
-            /// with nothing new on the stream, parse nothing: the window is
-            /// already held.
             #[test]
             #[serial]
             fn a_repeated_read_does_not_parse_entries_it_already_holds() {
@@ -6062,8 +5174,6 @@
                 let t0 = SystemTime::now();
                 let first = read_at(&caches, &redis.url, FleetScope::Work, t0);
                 assert_eq!(first.records.len(), 50);
-                // Inside the cache window the hub is not asked at all: an
-                // entry added meanwhile is not seen until the window expires.
                 xadd_all(&redis.url, WORK_STREAM, &fleet_fixture::realistic_records(1, now_secs()));
                 let before = parses();
                 let within = read_at(&caches, &redis.url, FleetScope::Work, t0 + Duration::from_millis(500));
@@ -6074,8 +5184,6 @@
                 assert_eq!(after.state, source_state::SourceState::Ok);
             }
 
-            /// (b) Entries appended since the last read are picked up, and only
-            /// they are parsed.
             #[test]
             #[serial]
             fn new_entries_are_read_and_only_they_are_parsed() {
@@ -6097,11 +5205,7 @@
                 assert_eq!(values(&next), fresh(&redis.url, FleetScope::Work));
             }
 
-            /// (#3431) A day served from the window is what a fresh day read
-            /// of the hub returns: the same records in the same order, the
-            /// samples merged in, the other day's records left out, and the
-            /// same cut, bounded or not. The fixture straddles a midnight at a
-            /// fixed time; nothing here reads the clock but the cache's `at`.
+            /// Why: #3431.
             #[test]
             #[serial]
             fn a_day_from_the_window_equals_a_fresh_day_read_of_the_hub() {
@@ -6114,15 +5218,13 @@
                 let base = 1_793_145_900;
                 let work = fleet_fixture::realistic_records(40, base);
                 let sample = |i: u64| serde_json::json!({ "ts": fleet_fixture::iso(base - 600 + i * 60), "action": "machine.telemetry", "machine_uid": "UID-STUDIO", "payload": { "cpu_pct": i } });
-                // Hub ids at each record's own time, so the cut is decided by
-                // the fixture, not by when the test runs.
+                // Hub ids at each record's own time, so the fixture decides the cut, not the clock.
                 let id_of = |r: &serde_json::Value, seq: usize| {
                     let ts = r["ts"].as_str().unwrap();
                     let secs = darkmux_flow::parse_ts_utc(ts).unwrap();
                     format!("{}-{seq}", secs * 1000)
                 };
-                // A stream id only grows, so a record stamped earlier than the
-                // one before it takes that one's millisecond.
+                // A stream id only grows, so an earlier-stamped record takes the previous millisecond.
                 let mut last_ms = 0u64;
                 for (i, r) in work.iter().enumerate() {
                     let ms: u64 = id_of(r, 0).trim_end_matches("-0").parse().unwrap();
@@ -6148,8 +5250,6 @@
                     }
                 }
                 unsafe { std::env::remove_var("DARKMUX_REDIS_MAXLEN") };
-                // Under the 5-entry bound the stream starts inside 10-27, so
-                // 10-27 may be cut and 10-28 (which it holds from midnight) is not.
                 unsafe { std::env::set_var("DARKMUX_REDIS_MAXLEN", "5") };
                 let cut = |date| super::super::fleet_day_records(date, &both.records, &work_only.records).cut;
                 assert_eq!((cut("2026-10-27"), cut("2026-10-28")), (true, false));
@@ -6159,10 +5259,7 @@
                 assert!(day.records.len() < 50, "the other day's records are not");
             }
 
-            /// (#3431) `GET /flow/<date>` reads the hub through the shared
-            /// window: a second request inside the cache window asks the hub
-            /// for nothing, where each request used to `XREVRANGE` the whole
-            /// of both streams (~20 MB a call on the operator's hub).
+            /// Why: #3431.
             #[tokio::test]
             #[serial]
             async fn a_repeated_day_request_does_not_read_the_hubs_window_again() {
@@ -6203,11 +5300,7 @@
                 assert!(first["count"].as_u64().is_some_and(|n| n > 0), "{first}");
             }
 
-            /// (#3431 review) A day whose window has nothing to serve (never
-            /// read, or a cold read still going past another request's wait)
-            /// is read from the hub directly, as before, so a request made
-            /// beside another on a cold window is never served local-only. A
-            /// window with records, fresh or stale, never reads the hub.
+            /// Why: #3431.
             #[test]
             fn a_day_reads_the_hub_directly_only_when_the_window_has_nothing() {
                 use crate::source_state::SourceState;
@@ -6234,8 +5327,6 @@
                 assert_eq!(state, SourceState::Off);
             }
 
-            /// (b) The same for the telemetry stream a dispatch replay reads
-            /// beside the work stream, merged in hub order.
             #[test]
             #[serial]
             fn a_samples_read_is_incremental_on_both_streams() {
@@ -6257,15 +5348,12 @@
                 let next = read_at(&caches, &redis.url, FleetScope::WithSamples, t0 + Duration::from_secs(10));
                 assert_eq!(parses() - before, 12, "two new samples and ten new work records");
                 assert_eq!(values(&next), fresh(&redis.url, FleetScope::WithSamples));
-                // The work-scope read shares the work stream's window: nothing to parse.
                 let before = parses();
                 let work_only = read_at(&caches, &redis.url, FleetScope::Work, t0 + Duration::from_secs(10));
                 assert_eq!(parses() - before, 0);
                 assert_eq!(values(&work_only), fresh(&redis.url, FleetScope::Work));
             }
 
-            /// (c) Records trimmed off the head of the stream age out of the
-            /// window, as they would from a fresh read.
             #[test]
             #[serial]
             fn entries_trimmed_off_the_stream_leave_the_window() {
@@ -6286,9 +5374,6 @@
                 assert_eq!(values(&next), fresh(&redis.url, FleetScope::Work));
             }
 
-            /// (c) A stream that no longer holds the last entry read (deleted
-            /// and rewritten, a hub restarted empty, ids gone backwards, or
-            /// trimmed past it) is read afresh: nothing stale or duplicated.
             #[test]
             #[serial]
             fn a_stream_that_lost_the_last_entry_read_is_read_afresh() {
@@ -6307,14 +5392,12 @@
                 xadd_all(&redis.url, WORK_STREAM, &records[..20]);
                 step(&caches);
 
-                // Deleted and rewritten with new entries.
                 let _: u64 = redis::cmd("DEL").arg(WORK_STREAM).query(&mut conn(&redis.url)).unwrap();
                 xadd_all(&redis.url, WORK_STREAM, &records[20..25]);
                 let next = step(&caches);
                 assert_eq!(values(&next), fresh(&redis.url, FleetScope::Work), "after a delete and rewrite");
                 assert_eq!(next.records.len(), 5);
 
-                // Ids gone backwards: a hub restarted with a lower id sequence.
                 let _: u64 = redis::cmd("DEL").arg(WORK_STREAM).query(&mut conn(&redis.url)).unwrap();
                 for (i, r) in records[25..28].iter().enumerate() {
                     xadd_with_id(&redis.url, WORK_STREAM, &format!("1-{}", i + 1), r);
@@ -6323,7 +5406,6 @@
                 assert_eq!(values(&next), fresh(&redis.url, FleetScope::Work), "after ids went backwards");
                 assert_eq!(next.records.len(), 3);
 
-                // Trimmed past the last entry read, then written to.
                 xadd_all(&redis.url, WORK_STREAM, &records[28..30]);
                 step(&caches);
                 let _: u64 = redis::cmd("XTRIM").arg(WORK_STREAM).arg("MAXLEN").arg(0).query(&mut conn(&redis.url)).unwrap();
@@ -6332,14 +5414,10 @@
                 assert_eq!(values(&next), fresh(&redis.url, FleetScope::Work), "after a trim past the cursor");
                 assert_eq!(next.records.len(), 4);
 
-                // Emptied entirely.
                 let _: u64 = redis::cmd("DEL").arg(WORK_STREAM).query(&mut conn(&redis.url)).unwrap();
                 assert!(step(&caches).records.is_empty(), "an emptied stream serves nothing");
             }
 
-            /// A window read from one hub is never continued against another
-            /// (a changed `redis.host`), even when the new hub happens to hold
-            /// an entry with the same id as the last one read.
             #[test]
             #[serial]
             fn a_window_read_from_another_hub_starts_over() {
@@ -6362,10 +5440,7 @@
                 assert_eq!(values(&next), fresh(&b.url, FleetScope::Work));
             }
 
-            /// (#3217) The connect sends `AUTH` and `SELECT` itself, after the
-            /// response bound is on the socket: a password, a named user and a
-            /// database still connect to the right place, and a wrong password
-            /// is refused.
+            /// Why: #3217.
             #[test]
             #[serial]
             fn a_url_with_credentials_and_a_database_still_connects() {
@@ -6391,8 +5466,6 @@
                     .is_err(), "no password, no read");
             }
 
-            /// A hub that stops answering: the last window read is served as
-            /// `Stale` with its age; with none read yet, nothing, `Unavailable`.
             #[test]
             #[serial]
             fn an_unreachable_hub_serves_the_last_window_as_stale() {
@@ -6410,15 +5483,11 @@
                 let later = read_at(&caches, &url, FleetScope::Work, t0 + Duration::from_secs(10));
                 assert_eq!(later.state, source_state::SourceState::Stale { age_ms: 10_000, detail: FLEET_READ_ERROR_DETAIL });
                 assert_eq!(values(&later), values(&first));
-                // The samples scope has no telemetry window yet: nothing to serve.
                 let samples = read_at(&caches, &url, FleetScope::WithSamples, t0 + Duration::from_secs(10));
                 assert_eq!(samples.state, source_state::SourceState::Unavailable { detail: FLEET_READ_ERROR_DETAIL });
                 assert!(samples.records.is_empty());
             }
 
-            /// (d) `/runs` built from the incremental, compact window equals
-            /// `/runs` built from a fresh full read of the same stream, on a
-            /// realistic fixture: the rows, the usage and the off-row counts.
             #[test]
             #[serial]
             fn runs_from_the_compact_window_equal_runs_from_a_full_read() {
@@ -6440,9 +5509,7 @@
                 let a = runs::build_runs_with_usage(flows.path(), None, &window.records, None);
                 let b = runs::build_runs_with_usage(flows.path(), None, &full[..], None);
                 assert!(a.runs.len() >= 10, "the fixture must build real rows: {}", a.runs.len());
-                // Row order is not part of the comparison: `build_runs` folds
-                // through hash maps, so two builds over one input already list
-                // rows in different orders (the viewer and `run list` sort).
+                // `build_runs` folds through hash maps, so row order is not compared.
                 let sorted = |runs: &[runs::Run]| {
                     let mut rows: Vec<serde_json::Value> = runs.iter().map(|r| serde_json::to_value(r).unwrap()).collect();
                     rows.sort_by_key(|r| r["id"].to_string());
@@ -6457,12 +5524,10 @@
         }
     }
 
-    // ─── path_is_within (the lab-run path guard) ───────────────────────────
 
     #[test]
     fn path_is_within_accepts_path_under_base() {
         let tmp = TempDir::new().unwrap();
-        // Create a real directory structure.
         std::fs::create_dir_all(tmp.path().join("sub")).unwrap();
         assert!(path_is_within(
             &tmp.path().join("sub"),
@@ -6473,7 +5538,6 @@
     #[test]
     fn path_is_within_rejects_path_outside_base() {
         let tmp = TempDir::new().unwrap();
-        // A path outside the base dir.
         assert!(
             !path_is_within(
                 StdPath::new("/tmp"),
@@ -6485,7 +5549,6 @@
     #[test]
     fn path_is_within_rejects_missing_worktree() {
         let tmp = TempDir::new().unwrap();
-        // Non-existent worktree path.
         assert!(
             !path_is_within(
                 &tmp.path().join("does_not_exist"),
@@ -6494,23 +5557,8 @@
         );
     }
 
-    // ─── #1247 Part 3: lab observer lens ───────────────────────────────────
-    //
-    // Every fixture below is SYNTHETIC — fabricated field-for-field to match
-    // the real `ReviewEnvelope` / `FlowRecord` / `ScoresDoc` shapes (verified
-    // against the actual types via `darkmux_lab::lab::{funnel,scores}`), but
-    // with invented model names / case ids / crew names. No content from any
-    // private corpus.
+    // Synthetic fixtures shaped like the real types; nothing from any private corpus. Why: #1247.
 
-    /// Write a "finished" synthetic funnel run at `dir`: `funnels.json` (one
-    /// envelope), `funnel-events.jsonl` (a couple of records), and
-    /// `scores.json` (minimal valid doc). `mtime_offset_secs` lets a test
-    /// stagger two runs' mtimes deterministically (rather than racing on
-    /// filesystem timestamp resolution) — 0 for "now", a larger value for
-    /// "older" by touching the file's mtime backward via `filetime`-free
-    /// manual `set_file_mtime` (std has no stable API pre-1.75 filetime
-    /// crate; sidestepped by writing older runs FIRST in test bodies instead
-    /// — see the callers).
     fn write_synthetic_funnel_run(dir: &StdPath, case_id: &str, crew: &str) {
         fs::create_dir_all(dir).unwrap();
         let funnels = serde_json::json!([{
@@ -6537,10 +5585,7 @@
         }]);
         fs::write(dir.join("funnels.json"), serde_json::to_vec_pretty(&funnels).unwrap()).unwrap();
 
-        // (#1434) The review path emits only the generic `step result`
-        // companion vocabulary now — these filler events mirror it. A
-        // finished run's headline meta comes from `funnels.json`/`scores.json`
-        // below, not from these records.
+        // Why: #1434.
         let events = format!(
             "{}\n{}\n",
             serde_json::json!({
@@ -6576,13 +5621,7 @@
         fs::write(dir.join("scores.json"), serde_json::to_vec_pretty(&scores).unwrap()).unwrap();
     }
 
-    /// Write a LIVE synthetic run at `dir`: only `funnel-events.jsonl` with a
-    /// single `step result` record — no `funnels.json`/`scores.json` yet,
-    /// matching a run whose first case hasn't completed. (#1434 — the review
-    /// path emits the generic `step result` companion vocabulary; `crew` is
-    /// retained in the signature for call-site parity but no longer carried in
-    /// the record, since the retired per-run task bookend was the only record
-    /// that carried case/crew-on-start meta.)
+    /// Why: #1434.
     fn write_synthetic_live_run(dir: &StdPath, case_id: &str, _crew: &str) {
         fs::create_dir_all(dir).unwrap();
         let record = serde_json::json!({
@@ -6618,19 +5657,13 @@
 
     #[test]
     fn resolve_lab_run_dir_empty_resolves_to_lab_dir_itself() {
-        // QA finding (#1247 PR review round): a run matched AT `lab_dir`'s
-        // own root gets `""` as its `dir` — that identifier must round-trip
-        // back to `lab_dir`, or such a run is listed but permanently
-        // un-drillable (a 400 on every detail/events request).
+        // Why: #1247.
         let tmp = TempDir::new().unwrap();
         assert_eq!(resolve_lab_run_dir(tmp.path(), ""), Some(tmp.path().to_path_buf()));
     }
 
     #[test]
     fn resolve_lab_run_dir_rejects_nonexistent_subdir() {
-        // path_is_within canonicalizes both sides; a dir that was never
-        // created can't resolve — the endpoint would 400 rather than 500 on
-        // a typo'd `dir` param.
         let tmp = TempDir::new().unwrap();
         assert_eq!(resolve_lab_run_dir(tmp.path(), "does-not-exist"), None);
     }
@@ -6638,11 +5671,7 @@
     #[cfg(unix)]
     #[test]
     fn resolve_lab_run_dir_rejects_symlink_escape() {
-        // A symlink INSIDE lab_dir pointing OUTSIDE it must be rejected —
-        // the string-shape checks (`..`, absolute) can't catch this; only
-        // the canonicalize + prefix check in `path_is_within` can, since
-        // canonicalize resolves the link to its real (outside) target before
-        // the prefix comparison runs.
+        // Only canonicalizing catches a symlink out; the string-shape checks cannot.
         let lab = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         fs::create_dir_all(outside.path().join("secret")).unwrap();
@@ -6677,15 +5706,7 @@
         assert_eq!(staffing.judge.as_ref().unwrap().model, "darkmux:demo-judge-model");
     }
 
-    /// (#1434 — successor of `scan_lab_runs_finds_a_live_run_via_events_
-    /// prefix_scan`.) A live run (events-only, no case completed yet) is
-    /// still DISCOVERED — `has_events` true, not finished, no envelope
-    /// snapshot yet. The former best-effort case_id/crew/exec_mode prefix
-    /// scan keyed on the retired per-run task-started record; that record no
-    /// longer exists, so those headline fields are now empty until the first
-    /// case completes and `funnels.json`/`scores.json` land (the deliberate,
-    /// named behavior change — the scan matched nothing in current output and
-    /// was removed rather than ported).
+    /// Why: #1434.
     #[test]
     fn scan_lab_runs_discovers_a_live_events_only_run_without_headline_meta() {
         let tmp = TempDir::new().unwrap();
@@ -6705,18 +5726,10 @@
 
     #[test]
     fn scan_lab_runs_does_not_descend_into_a_matched_runs_worktrees() {
-        // A matched run dir's own `worktrees/<case>` subtree is a full repo
-        // checkout that could itself contain marker-file-shaped noise (e.g.
-        // a nested fixture) — `LAB_SCAN_SKIP_DIRS` must keep the scan from
-        // ever walking into it looking for more runs, unconditionally
-        // (independent of whether the parent itself matched — see the next
-        // test for why "stop entirely on match" is NOT the mechanism this
-        // relies on).
+        // `LAB_SCAN_SKIP_DIRS` keeps the scan out of a run's own worktrees, matched or not.
         let tmp = TempDir::new().unwrap();
         let run_dir = tmp.path().join("probe-27b-527");
         write_synthetic_funnel_run(&run_dir, "demo-case-c", "demo-crew");
-        // Plant a decoy inside the run's own worktrees/ subtree that WOULD
-        // match the run-cluster criterion if the scanner ever walked there.
         let decoy = run_dir.join("worktrees/demo-case-c/nested");
         fs::create_dir_all(&decoy).unwrap();
         fs::write(decoy.join("scores.json"), "{}").unwrap();
@@ -6726,19 +5739,10 @@
         assert_eq!(runs[0].dir, "probe-27b-527");
     }
 
-    /// Regression (caught live against a real corpus during #1247 manual
-    /// verification, NOT in unit tests originally): a stray marker file
-    /// left directly at `lab_dir` — e.g. a leftover `funnels.json` from an
-    /// earlier ad-hoc `--scores-out` pointed at the corpus root — must not
-    /// swallow every run nested beneath it. An earlier version of this scan
-    /// returned early the instant ANY directory matched, which made
-    /// `lab_dir` itself matching hide the entire tree below it.
+    /// Why: #1247.
     #[test]
     fn scan_lab_runs_a_stray_marker_at_lab_dir_root_does_not_hide_nested_runs() {
         let tmp = TempDir::new().unwrap();
-        // A stray funnels.json sitting directly at the scan root — matches
-        // the run-cluster criterion on its own, with no sibling scores.json
-        // or funnel-events.jsonl (exactly the leftover-artifact shape).
         fs::write(tmp.path().join("funnels.json"), "[]").unwrap();
         write_synthetic_funnel_run(&tmp.path().join("case-a/run1"), "demo-case-a", "demo-crew");
         write_synthetic_funnel_run(&tmp.path().join("case-b/run1"), "demo-case-b", "demo-crew");
@@ -6754,7 +5758,6 @@
     #[test]
     fn scan_lab_runs_respects_max_depth() {
         let tmp = TempDir::new().unwrap();
-        // 6 levels deep — past LAB_SCAN_MAX_DEPTH (4) from lab_dir.
         let deep = tmp
             .path()
             .join("a/b/c/d/e/f");
@@ -6767,8 +5770,7 @@
     fn scan_lab_runs_multiple_case_dirs_sorted_newest_first() {
         let tmp = TempDir::new().unwrap();
         write_synthetic_funnel_run(&tmp.path().join("older/run1"), "case-older", "crew-x");
-        // Force a deterministic newer mtime on the second run's marker files
-        // rather than racing filesystem timestamp resolution.
+        // A newer mtime without racing timestamp resolution.
         std::thread::sleep(std::time::Duration::from_millis(20));
         write_synthetic_funnel_run(&tmp.path().join("newer/run1"), "case-newer", "crew-x");
 
@@ -6778,10 +5780,7 @@
         assert_eq!(runs[1].dir, "older/run1");
     }
 
-    /// (#1982) A minimal live-shaped run dir: `lifecycle.json` (written at
-    /// run START, the only marker a running lab run has) plus whatever
-    /// `manifest.json` bytes the caller wants — `None` writes no manifest at
-    /// all, which is the real shape of a run that is still executing.
+    /// Why: #1982.
     fn write_lab_run_with_manifest_bytes(dir: &StdPath, run_id: &str, manifest: Option<&str>) {
         fs::create_dir_all(dir).unwrap();
         fs::write(
@@ -6803,9 +5802,7 @@
         }
     }
 
-    /// (#1982) The POSITIVE control for the three degradation tests below —
-    /// without it, "resolves to `None`" proves nothing, because an
-    /// extraction that ALWAYS returned `None` would satisfy all three.
+    /// The positive control: an extraction that always returned `None` would pass the three below. Why: #1982.
     #[test]
     fn scan_lab_runs_session_id_is_read_from_a_well_formed_manifest() {
         let tmp = TempDir::new().unwrap();
@@ -6823,20 +5820,7 @@
         );
     }
 
-    /// (#1982, narrowed by #2511) `manifest.json` is written at run END, so
-    /// for a run's whole DURATION the dir holds a `lifecycle.json` and no
-    /// manifest — but that no longer means nothing is claimable: #2511
-    /// added a lifecycle-record fallback (`RunLifecycle::set_session_id`,
-    /// read in `session_id` resolution in `crates/darkmux-serve/src/
-    /// lib.rs`) for exactly this window. This test still resolves `None`
-    /// because `write_lab_run_with_manifest_bytes`'s fixture `lifecycle.json`
-    /// deliberately carries no `session_id` field either (the shape of the
-    /// pre-dispatch instant, or a `tool-bench` run, which never mints one —
-    /// see `lifecycle_tests.rs`'s own `a_run_that_never_mints_a_session_id_
-    /// never_gains_one`). What still holds regardless of source: the
-    /// extraction must never fall back to the run id (or any other
-    /// guessable string), which would claim a session this run never
-    /// dispatched under and could swallow an unrelated row.
+    /// Never falls back to the run id or any guessable string. Why: #1982, #2511.
     #[test]
     fn scan_lab_runs_session_id_is_none_when_the_manifest_has_not_been_written_yet() {
         let tmp = TempDir::new().unwrap();
@@ -6850,8 +5834,7 @@
         );
     }
 
-    /// (#1982) A manifest caught mid-write (truncated JSON) is unparseable.
-    /// Lenient-on-read: the run still surfaces, it just claims no session.
+    /// Why: #1982.
     #[test]
     fn scan_lab_runs_session_id_is_none_for_a_malformed_manifest() {
         let tmp = TempDir::new().unwrap();
@@ -6865,11 +5848,7 @@
         assert_eq!(runs[0].session_id, None, "{runs:?}");
     }
 
-    /// (#1982) A `session_id` of the wrong TYPE claims nothing either — the
-    /// claim key is a string and a number/object/null is not one. Guards a
-    /// future "be helpful" coercion (`Value::to_string()`, which would
-    /// produce the literal `123` and claim a session nothing ever
-    /// dispatched under).
+    /// Why: #1982.
     #[test]
     fn scan_lab_runs_session_id_is_none_when_the_manifest_value_is_not_a_string() {
         let tmp = TempDir::new().unwrap();
@@ -6883,10 +5862,7 @@
         assert_eq!(runs[0].session_id, None, "{runs:?}");
     }
 
-    /// (#2511) A live-shaped run dir: `lifecycle.json` optionally carrying
-    /// its own `session_id` (the field `RunLifecycle::set_session_id`
-    /// writes mid-run), plus whatever `manifest.json` bytes the caller
-    /// wants (`None` = still executing, matching the real shape).
+    /// Why: #2511.
     fn write_lab_run_with_lifecycle_session_id(
         dir: &StdPath,
         run_id: &str,
@@ -6916,10 +5892,7 @@
         }
     }
 
-    /// (#2860 review F3) The manifest's `ok` is read off disk into
-    /// `run_ok`. The status decision built on it is tested in `runs.rs`
-    /// with a hand-built summary, which cannot catch the READ going wrong:
-    /// a wrong key or a dropped field passed the whole suite.
+    /// Why: #2860.
     #[test]
     fn scan_lab_runs_reads_the_manifests_ok_into_run_ok() {
         for (manifest, want) in [
@@ -6935,9 +5908,6 @@
         }
     }
 
-    /// (F2) The manifest's `escalation` (written by the lab provider) is read
-    /// into the summary: a wrong key or a dropped field would pass a status
-    /// test built on a hand-made summary.
     #[test]
     fn scan_lab_runs_reads_the_manifests_escalation() {
         for (manifest, want) in [
@@ -6952,10 +5922,7 @@
         }
     }
 
-    /// (#2494) A run that dispatched fine but failed its tests is only
-    /// visible if the scan carries `verify.passed` and the workload beside
-    /// `ok`. Three states: passed, failed, not checked (`verify: null` or
-    /// absent).
+    /// Why: #2494.
     #[test]
     fn scan_lab_runs_reads_workload_and_verify_passed_from_the_manifest() {
         for (manifest, want_verify) in [
@@ -6973,12 +5940,7 @@
         }
     }
 
-    /// (#2511) The actual join this issue exists to make possible: while a
-    /// run is still LIVE (no `manifest.json` yet), the session id a
-    /// single-dispatch provider already reported to `lifecycle.json`
-    /// mid-run must surface through `scan_lab_runs` — this is what lets a
-    /// live lab row be claimed by `runs::build_runs`'s dedup, not only a
-    /// finished one.
+    /// Why: #2511.
     #[test]
     fn scan_lab_runs_session_id_is_read_from_lifecycle_before_the_manifest_exists() {
         let tmp = TempDir::new().unwrap();
@@ -6997,11 +5959,6 @@
         );
     }
 
-    /// The inverted case, required alongside the positive one: a run whose
-    /// provider has not (yet, or ever) minted a session id must NOT gain a
-    /// fabricated one — `lifecycle.json` with no `session_id` key is
-    /// exactly `tool-bench`'s real shape (and any run's shape before its
-    /// provider mints one), and must read back as `None`, never a guess.
     #[test]
     fn scan_lab_runs_session_id_is_none_when_lifecycle_never_minted_one() {
         let tmp = TempDir::new().unwrap();
@@ -7014,20 +5971,7 @@
         );
     }
 
-    /// Once `manifest.json` lands at run end, it wins over the lifecycle
-    /// record. Scoped deliberately to `coding-task`/`prompt`, the only two
-    /// providers that ever populate BOTH: for them the two are
-    /// byte-identical (one mint, reported to the lifecycle record before
-    /// dispatching, then carried into the manifest verbatim at the end), so
-    /// "manifest wins" is a no-op in practice and the identity a consumer
-    /// sees never actually changes mid-run. This is NOT a general "the
-    /// manifest is always the authoritative session" rule — `tool-bench`'s
-    /// manifest carries a `session_id` too, but one minted FRESH at
-    /// manifest-write time (see its own `run()`), never reported to
-    /// `set_session_id` and never anything the run actually dispatched
-    /// under; the two never coexist for tool-bench today only because it
-    /// never calls `set_session_id` at all, not because this precedence
-    /// would resolve correctly if it did.
+    /// Only `coding-task` and `prompt` populate both; not a general manifest-wins rule. Why: #2511.
     #[test]
     fn scan_lab_runs_session_id_prefers_manifest_over_lifecycle_when_both_exist() {
         let tmp = TempDir::new().unwrap();
@@ -7057,12 +6001,10 @@
         assert!(!first.finished);
         assert!(first.next_offset > 0);
 
-        // Nothing new yet — same offset, empty backfill.
         let stale = tail_lab_events(dir, first.next_offset);
         assert!(stale.lines.is_empty());
         assert_eq!(stale.next_offset, first.next_offset);
 
-        // Append a third record and re-poll from the returned offset.
         use std::io::Write;
         let mut f = fs::OpenOptions::new().append(true).open(dir.join("funnel-events.jsonl")).unwrap();
         writeln!(f, "{{\"a\":3}}").unwrap();
@@ -7077,15 +6019,11 @@
     fn tail_lab_events_leaves_a_torn_trailing_line_for_the_next_poll() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
-        // A complete line followed by a partial one with NO trailing
-        // newline — simulates reading mid-flush.
         fs::write(dir.join("funnel-events.jsonl"), "{\"a\":1}\n{\"a\":2").unwrap();
 
         let resp = tail_lab_events(dir, 0);
         assert_eq!(resp.lines.len(), 1, "the torn line must not be parsed yet: {resp:?}");
         assert_eq!(resp.lines[0]["a"], 1);
-        // next_offset must land exactly after the complete line's newline,
-        // not past the torn trailing bytes.
         assert_eq!(resp.next_offset, "{\"a\":1}\n".len() as u64);
     }
 
@@ -7146,9 +6084,6 @@
         assert_eq!(runs[0]["crew"], "demo-crew");
     }
 
-    /// `/lab/runs` serves each run's staffing as the seats it used (name, model,
-    /// k, window, budget), not the whole snapshot the `/runs` fold reads: the
-    /// wire type is `LabStaffing`, and the retired `has_funnels` spelling is gone.
     #[tokio::test]
     async fn lab_runs_serves_the_staffing_view_and_has_reviews() {
         let flows = TempDir::new().unwrap();
@@ -7201,11 +6136,7 @@
 
     #[tokio::test]
     async fn lab_run_detail_handler_resolves_a_run_matched_at_lab_dir_root() {
-        // QA finding (#1247 PR review round): `lab_dir` ITSELF matching the
-        // run-cluster criteria (an operator pointing `--lab-dir` at one
-        // run's folder, or a stray marker left at the root) gets `dir: ""`
-        // from `/lab/runs` — that identifier must actually be drillable, not
-        // a permanent 400.
+        // Why: #1247.
         let flows = TempDir::new().unwrap();
         let lab = TempDir::new().unwrap();
         write_synthetic_funnel_run(lab.path(), "demo-case-root", "demo-crew");
@@ -7294,8 +6225,6 @@
         let next_offset = json["next_offset"].as_u64().unwrap();
         assert!(next_offset > 0);
 
-        // Append a second record directly (simulating the driver emitting
-        // another step) and re-poll from next_offset.
         use std::io::Write;
         let mut f = fs::OpenOptions::new()
             .append(true)
@@ -7368,20 +6297,11 @@
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    // ─── Mission graph lens (#1284 Packet 5) ────────────────────────────
 
-    /// Redirects `darkmux-crew`'s mission/phase/task/step storage into a
-    /// fresh temp dir for the lifetime of the guard, mirroring the
-    /// `CrewDirGuard` pattern used throughout `darkmux-crew`'s own tests
-    /// (`cli.rs`, `index.rs`) — `DARKMUX_HOME` is the darkmux root, read
-    /// live per call, so no process restart is needed for the override to
-    /// take effect. It sets `HOME`, which every child of the process reads, so
-    /// a test using it runs in its own process (`run_in_own_process!`).
+    /// It sets `HOME`, which every child reads, so a test using it runs in its own process.
     struct CrewDirGuard {
         prev: Option<String>,
         prev_home: Option<String>,
-        // Held only to keep the temp dir alive for the guard's lifetime
-        // (RAII) — never read after construction, hence the underscore.
         _tmp: TempDir,
     }
     impl CrewDirGuard {
@@ -7389,8 +6309,7 @@
             let tmp = TempDir::new().unwrap();
             let prev = std::env::var("DARKMUX_HOME").ok();
             let prev_home = std::env::var("HOME").ok();
-            // HOME too, not just the darkmux root: a path resolved from the
-            // home directory must not reach the operator's own state.
+            // HOME too: a path resolved from the home directory must not reach the operator's state.
             unsafe {
                 std::env::set_var("DARKMUX_HOME", tmp.path());
                 std::env::set_var("HOME", tmp.path());
@@ -7458,19 +6377,9 @@
         }
     }
 
-    // ─── /runs aggregator (#1508 step 3) ────────────────────────────────
-    //
-    // The normalization/dedup logic itself is unit-tested in `runs.rs`'s
-    // own `mod tests` (kind derivation, status mapping, the mission_id-gap
-    // dedup, ghost synthesis). These are wiring-level tests only: does the
-    // route exist, does it read the SAME `AppState` sources every other
-    // handler reads, does the envelope shape match `/missions`'s own.
+    // Wiring only: the fold itself is tested in `runs.rs`. Why: #1508.
 
-    /// (#3428) `/runs` requests inside [`RUNS_CACHE_TTL`] share one build of
-    /// the run list: it costs seconds on a busy machine (a 14-day fold of the
-    /// flow records, every mission and lab run), and every open viewer polls
-    /// it. `generated_at_ms` is when that build ran, so a served copy says
-    /// how old it is.
+    /// Why: #3428.
     #[tokio::test]
     #[serial_test::serial]
     async fn runs_requests_inside_the_ttl_share_one_build() {
@@ -7494,9 +6403,6 @@
         assert_eq!(first["runs"], second["runs"]);
         assert_eq!(first["generated_at_ms"], second["generated_at_ms"], "the build's own time");
 
-        // A new flow record (a run's terminal, which the replay's catch-up
-        // refetch waits on) changes what a build reads: the next request
-        // builds again inside the TTL.
         let today = darkmux_flow::ts_utc_at(now_unix() as i64);
         fs::write(
             flows.path().join(format!("{}.jsonl", &today[..10])),
@@ -7507,8 +6413,6 @@
         assert_eq!(builds() - before, 2, "a new record means a new build");
         assert_ne!(third["runs"], first["runs"], "{third}");
 
-        // Another flows dir is another build (a test's router, or a
-        // reconfigured daemon), never this one's copy.
         let other = TempDir::new().unwrap();
         let response = build_router_full_local(other.path().to_path_buf(), None)
             .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
@@ -7518,10 +6422,7 @@
         assert_eq!(builds() - before, 3);
     }
 
-    /// (#3428) A `/runs` poll past [`RUNS_CACHE_TTL`] with nothing new
-    /// recorded is answered from the last build at once, and that build is
-    /// replaced in the background: a status that turns on elapsed time is
-    /// still refreshed, but no request waits a build out for it.
+    /// Why: #3428.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_runs_poll_past_the_ttl_with_nothing_new_is_served_while_it_rebuilds() {
@@ -7540,8 +6441,6 @@
         let before = builds();
         get().await;
         assert_eq!(builds() - before, 1);
-        // Age the build past the TTL (inside the stale bound), marked so a
-        // served copy is recognized.
         {
             let mut slot = super::runs_cache().lock().await;
             let built = slot.built.as_mut().expect("the first request's build");
@@ -7567,10 +6466,7 @@
         assert_eq!(builds() - before, 2, "one rebuild, kept, and served inside the TTL");
     }
 
-    /// (#3428) The live rebuild path keeps a background rebuild only while
-    /// it is current: new work arriving while it runs (a foreground build)
-    /// supersedes it, so when it lands the foreground build stays, and while
-    /// it still runs no other rebuild starts beside it.
+    /// Why: #3428.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_live_runs_rebuild_superseded_by_new_work_is_dropped_and_runs_alone() {
@@ -7594,7 +6490,6 @@
         get().await;
         age().await;
         let before = builds();
-        // The background rebuild this poll starts takes 1.5s.
         super::RUNS_BUILD_DELAY_MS.store(1_500, std::sync::atomic::Ordering::SeqCst);
         get().await;
         let until = deadline();
@@ -7602,7 +6497,6 @@
             assert!(std::time::Instant::now() < until, "the background rebuild never began");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // New work arrives while it runs: the next poll builds in the foreground.
         let today = darkmux_flow::ts_utc_at(now_unix() as i64);
         fs::write(
             flows.path().join(format!("{}.jsonl", &today[..10])),
@@ -7610,8 +6504,6 @@
         )
         .unwrap();
         get().await;
-        // Past the TTL again while the superseded rebuild still runs: served,
-        // and no second rebuild starts beside it.
         age().await;
         let kept = super::runs_cache().lock().await.built.as_ref().expect("the foreground build").at;
         get().await;
@@ -7628,11 +6520,6 @@
         );
     }
 
-    /// `/runs` rebuilds when what it reads changes. The daemon appends its
-    /// own host telemetry to today's file all day, and `/runs` folds none of
-    /// it, so such a record must not count as new input (it used to: the key
-    /// was each day file's length and mtime, so the 14-day fold re-ran after
-    /// every telemetry write). A record the build folds still does.
     #[test]
     #[serial_test::serial]
     fn runs_inputs_change_only_with_what_runs_folds() {
@@ -7652,10 +6539,7 @@
         assert_ne!(super::runs_inputs(flows.path()), before, "a record /runs folds is");
     }
 
-    /// (#3428) The first `/runs` poll after an idle stretch waits for a new
-    /// build rather than being served the old one: the build's fingerprint
-    /// misses a mission recorded without a flow record, and only the bound
-    /// on a served build's age keeps it from hiding that mission.
+    /// Why: #3428.
     #[tokio::test]
     #[serial_test::serial]
     async fn the_first_runs_poll_after_an_idle_hour_waits_for_a_new_build() {
@@ -7678,12 +6562,7 @@
         assert!(after.to_string().contains("runs-idle-hour"), "an hour-old build was served: {after}");
     }
 
-    /// (#3428) `/runs` reads the fleet view and the live beats only to mark
-    /// running rows not reporting, so a board with no running row never waits
-    /// on either: a gather (every peer's card over the tailnet, 1-3s each time
-    /// its 5s cache lapsed) or a beat read (a bounded hub connect that, on the
-    /// operator's tailnet, often failed after its 500ms cap), both measured on
-    /// the operator's laptop.
+    /// Why: #3428.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_board_with_no_running_row_reads_no_view_and_no_beats() {
@@ -7700,8 +6579,6 @@
                 assert_eq!(response.status(), StatusCode::OK);
             }
         };
-        // A hub that is configured but down: a beat read would cost a bounded
-        // connect attempt on every request.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let hub = format!("redis://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -7720,7 +6597,6 @@
         assert_eq!(sources.local_cards.load(Ordering::Relaxed), 0, "an idle board gathers no view");
         let beat_reads = accepts.load(Ordering::Relaxed) - built;
 
-        // A dispatch that started a moment ago with no terminal: a running row.
         let other = TempDir::new().unwrap();
         let now = darkmux_flow::ts_utc_at(now_unix() as i64);
         fs::write(
@@ -7761,20 +6637,12 @@
             .iter()
             .find(|r| r["id"] == "runs-test-mission")
             .expect("the saved mission appears in /runs");
-        // Zero phases -> not the crew-of-one shape -> kind "mission" (see
-        // `runs::classify_mission`'s doc).
         assert_eq!(run["kind"], "mission");
-        // MissionStatus::Active is the default, but `minimal_mission` here
-        // leaves `started_ts: None` (never actually started) — `/runs`
-        // maps that to "planned", not "running" (#1523 gate CONSIDER 4:
-        // the dead `Planned` variant, made reachable — see
-        // `runs::mission_run_status`'s doc).
+        // Why: #1523.
         assert_eq!(run["status"], "planned");
         assert_eq!(run["tracked"], true);
     }
 
-    /// `/runs` publishes the lifecycle policy its rows were judged by, the
-    /// numbers the viewer judges flow sessions by (`ui/src/lib/lifecycle.ts`).
     #[tokio::test]
     #[serial_test::serial] // pins HOME and DARKMUX_HOME
     async fn runs_handler_publishes_its_lifecycle_policy() {
@@ -7790,10 +6658,7 @@
         assert_eq!(json["policy"]["budget_wait_grace_ms"].as_u64(), Some(policy.budget_wait_grace_ms));
     }
 
-    /// (#3067) `/runs` names the tokens that belong to no run (radio routing,
-    /// a probe), so a reader can reconcile the rows to the total: the rows'
-    /// `tokens` plus `no_run.tokens` are everything the usage fold counted,
-    /// from the same fold `run list` reads.
+    /// Why: #3067.
     #[tokio::test]
     #[serial_test::serial] // pins HOME and DARKMUX_HOME
     async fn runs_handler_names_the_tokens_on_no_run_so_rows_plus_it_reconcile() {
@@ -7826,10 +6691,6 @@
         assert_eq!(rows + off, 163, "rows plus no_run plus unlisted are the total");
     }
 
-    /// 5.0: `/runs` applies the not-reporting overlay. A dispatch running on a
-    /// peer the daemon's fleet view holds as down (no beat, card unreadable) is
-    /// marked on its row; the same dispatch on a machine the view holds as up is
-    /// not. Removing the overlay call from the handler turns this red.
     #[tokio::test]
     #[serial_test::serial] // pins HOME, DARKMUX_HOME and DARKMUX_REDIS_URL
     async fn runs_handler_marks_a_running_row_on_a_down_peer_not_reporting() {
@@ -7850,7 +6711,6 @@
         };
         let lines = [record("s-down", "far-peer"), record("s-up", "near-peer")].join("\n");
         fs::write(flows.path().join(format!("{}.jsonl", &ts[..10])), lines + "\n").unwrap();
-        // Presence answered (this machine and near-peer beat), so far-peer reads `no_beat`.
         let s = fv::Scripted {
             local: fv::identity("laptop", None, Some("nLAPTOP")),
             roster: vec![fv::entry("far-peer"), fv::entry("near-peer")],
@@ -7876,8 +6736,6 @@
         assert_eq!(flag("s-up"), Some(false), "a peer with a beat is up: {json}");
     }
 
-    /// 5.0: the overlay marks nothing unless BOTH the view and the beats were
-    /// read (a failed beat read must not mark a beating run).
     #[test]
     fn apply_not_reporting_marks_nothing_without_both_the_view_and_the_beats() {
         use crate::fleet_view::{gather_view, tests as fv, CardOutcome, Liveness, FLEET_VIEW_CACHE_TTL};
@@ -7906,10 +6764,7 @@
         assert!(!rows[0].not_reporting, "no view marks nothing");
     }
 
-    /// (#3432 re-review) A failed read never replaces a good shared one still
-    /// inside its TTL: a confirming read that failed left every other reader
-    /// `unavailable` for 5s though the snapshot was good. The failing caller
-    /// still sees its own failure.
+    /// Why: #3432.
     #[test]
     fn a_failed_read_never_replaces_a_good_shared_one() {
         static SLOT: PresenceSlot<u32> = std::sync::Mutex::new(None);
@@ -7922,10 +6777,7 @@
         assert_eq!(after, good, "the good read is still the shared one");
     }
 
-    /// (#3432 re-review) `/runs`' confirming read takes a shared read under a
-    /// second old, so a row that stays not reporting (a peer that died with a
-    /// run open) does not cost a new read on every request: the steady state
-    /// is the shared read, taken fresh each TTL.
+    /// Why: #3432.
     #[test]
     fn a_confirming_read_takes_a_shared_read_under_a_second_old() {
         static SLOT: PresenceSlot<u32> = std::sync::Mutex::new(None);
@@ -7937,10 +6789,7 @@
         assert_eq!(fresh.0, vec![2], "FRESH always reads");
     }
 
-    /// (#3432 review) `/runs` marks a run not reporting only on a fresh beat
-    /// read: the shared snapshot can be up to 5s old, and a session that began
-    /// after it is not in it. A run the snapshot would mark is judged again on
-    /// a fresh read; one it would not mark costs no read.
+    /// Why: #3432.
     #[test]
     fn a_snapshot_mark_is_confirmed_on_a_fresh_read() {
         use crate::fleet_view::{gather_view, tests as fv, CardOutcome, Liveness, FLEET_VIEW_CACHE_TTL};
@@ -8018,30 +6867,8 @@
         assert_eq!(json["runs"].as_array().unwrap().len(), 0);
     }
 
-    /// (#1905) Conformance test for `runs.rs`'s own "Two callers, one
-    /// union" contract: `darkmux run list` (`src/run_list.rs`, the root
-    /// binary crate) and this crate's `GET /runs` handler must agree on
-    /// the same on-disk state, because they call the exact same
-    /// `build_runs(flows_dir, lab_dir, fleet)`. There is no separate
-    /// Rust binding across the crate boundary to assert the CALL SITE
-    /// against mechanically (the verb genuinely lives in a different
-    /// crate) -- what this test proves instead, per this issue's own
-    /// fallback instruction, is that `runs_handler`'s HTTP path
-    /// (`spawn_blocking` + JSON envelope) reports EXACTLY what a direct
-    /// `build_runs` call produces: no dropped, reordered, relabeled, or
-    /// additionally-filtered rows on the way out. A future handler change
-    /// that added filtering/transformation before serializing would fail
-    /// THIS test even though `runs.rs`'s own `build_runs` unit tests
-    /// (which never touch the handler) would stay green -- that gap is
-    /// exactly what this test closes.
-    ///
-    /// NOT covered: this doesn't invoke the actual `darkmux run list`
-    /// binary (a root-crate CLI verb can't easily reach into this crate's
-    /// test-only tempdir fixtures) -- but `src/run_list.rs::run` has
-    /// exactly one call site for `build_runs`, with the same three
-    /// arguments shape asserted here, so proving the HANDLER's path
-    /// matches a direct `build_runs` call is the practical proxy for
-    /// proving the VERB's path does too.
+    /// The handler's path reports exactly what a direct `build_runs` call does, as `run list` calls it.
+    /// Why: #1905.
     #[tokio::test]
     #[serial_test::serial]
     async fn run_list_verb_and_runs_handler_agree_on_the_same_fixture() {
@@ -8054,15 +6881,9 @@
         let lab = TempDir::new().unwrap();
         write_synthetic_funnel_run(&lab.path().join("case-a/run1"), "demo-case-a", "demo-crew");
 
-        // Path A: exactly what `darkmux run list` calls
-        // (`src/run_list.rs::run`) -- the SAME function, the SAME three
-        // inputs (an empty fleet slice here, matching a standalone,
-        // Redis-off install; `fleet_records_for_runs()` degrades to the
-        // same empty vec in that case).
         let direct = build_runs(flows.path(), Some(lab.path()), &[]);
         assert_eq!(direct.len(), 2, "fixture sanity: one mission + one lab run");
 
-        // Path B: the daemon's `GET /runs`.
         let app = build_router_full_local(
             flows.path().to_path_buf(),
             Some(lab.path().to_path_buf()),
@@ -8109,9 +6930,7 @@
         );
     }
 
-    /// (#1403) The standalone-shell manifest serves at the well-known path with
-    /// the manifest content type and declares `display: standalone` (an
-    /// installed home-screen shortcut opens chromeless).
+    /// Why: #1403.
     #[tokio::test]
     async fn web_manifest_served_standalone() {
         let app = build_router_local(PathBuf::new());
@@ -8128,8 +6947,7 @@
         assert!(json["icons"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
     }
 
-    /// (#1403) Each app-icon route serves real PNG bytes (magic header) as
-    /// `image/png` — the iOS home-screen icon + the manifest icons.
+    /// Why: #1403.
     #[tokio::test]
     async fn app_icons_served_as_png() {
         for path in ["/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/favicon-32.png", "/favicon-16.png"] {
@@ -8141,38 +6959,11 @@
             assert_eq!(response.status(), StatusCode::OK, "{path} status");
             assert_eq!(response.headers().get("content-type").unwrap(), "image/png", "{path} ct");
             let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-            // PNG signature: 89 50 4E 47 0D 0A 1A 0A.
             assert!(bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]), "{path} not a PNG");
         }
     }
 
-    /// (#1403) Every HTML shell the daemon SERVES declares the standalone-app
-    /// shell — manifest link + apple-touch-icon + the apple-mobile metas — so
-    /// a future edit that drops it fails a test rather than silently breaking
-    /// the home-screen-shortcut experience.
-    ///
-    /// (the flip, #1800) Repointed from `VIEWER_HTML` to `NEXT_HTML`, because
-    /// the served document changed hands. That repoint immediately went RED:
-    /// the port carried the manifest and the icon (#1763) but not
-    /// `apple-mobile-web-app-capable`, so an iOS home-screen shortcut would
-    /// have opened inside Safari's chrome instead of as an app. Invisible
-    /// while `/next` was a dev surface nobody had pinned; it would have
-    /// surfaced at the flip as "my home-screen darkmux suddenly has a URL
-    /// bar". Fixed in `ui/index.html`.
-    ///
-    /// The legacy `viewer.html` is no longer checked here because nothing
-    /// serves it, and it is now deleted entirely (#1806) —
-    /// `scripts/build-demo.sh` derives the demo from `NEXT_HTML` (the same
-    /// constant this test checks) rather than reading the legacy file.
-    ///
-    /// The standalone `mission-graph.html` shell dropped out of this check
-    /// the same way, for the same reason (#1868): it is deleted, and
-    /// `/mission/:id/graph` now redirects into `NEXT_HTML` rather than
-    /// serving a second document — see
-    /// `mission_graph_route_redirects_into_the_port`. `NEXT_HTML` is the
-    /// ONLY HTML shell the daemon serves as of #1868, so what was a loop
-    /// over two documents collapses to a direct check of the one that's
-    /// left rather than a loop of one.
+    /// Why: #1403, #1800, #1868.
     #[test]
     fn html_shell_declares_standalone_app() {
         assert!(
@@ -8189,10 +6980,7 @@
         );
     }
 
-    /// (#1403) The graph.json StepRow wire contract now carries the raw `kind`
-    /// the page gates the per-step token/turn meter on. Pins it so a
-    /// rename/removal fails here rather than silently disabling every step
-    /// meter on the mission-graph page.
+    /// Why: #1403.
     #[test]
     fn step_row_serializes_raw_kind() {
         let row = crate::mission_graph::StepRow {
@@ -8213,22 +7001,17 @@
         let v = serde_json::to_value(&row).unwrap();
         assert_eq!(v["kind"], "dispatch.internal");
         assert_eq!(v["label"], "Dispatch");
-        // (#1432 item 4) Backfill fields are absent when None (lenient wire).
+        // Why: #1432.
         assert!(v.get("tokensFinal").is_none());
         assert!(v.get("turnsFinal").is_none());
-        // (#2902 step 2a) The endpoint-presence `cloud`/`localOk` fields
-        // are gone from the wire entirely.
+        // Why: #2902.
         assert!(v.get("cloud").is_none());
         assert!(v.get("localOk").is_none());
-        // (#1481) `model` is absent when None so a modelless step (procedural
-        // / Tier 3) never renders an empty chip on the page.
+        // Why: #1481.
         assert!(v.get("model").is_none());
     }
 
-    /// (#1481) A step row carrying a resolved model serializes it under the
-    /// `model` key (single word — camelCase is a no-op) so the page can render
-    /// the seat's model chip. Pins the wire name against a future rename that
-    /// would silently blank every seat card's model.
+    /// Why: #1481.
     #[test]
     fn step_row_serializes_resolved_model() {
         let row = crate::mission_graph::StepRow {
@@ -8250,11 +7033,7 @@
         assert_eq!(v["model"], "darkmux:qwen/qwen3.6-27b");
     }
 
-    /// (#881 parity) The graph.json route must ride the SAME remote-only
-    /// bearer gate as `/missions`/`/phases`/`/lab/runs` — guards against a
-    /// future refactor special-casing the mission-graph surface out of
-    /// `auth_mw`. Mirrors `lab_runs_requires_token_from_remote_peer`
-    /// exactly.
+    /// Why: #881.
     #[tokio::test]
     #[serial_test::serial]
     async fn mission_graph_json_requires_token_from_remote_peer() {
@@ -8306,10 +7085,6 @@
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
-    /// A mission with phase data but NO task/step graph underneath any
-    /// phase (a legacy pre-registry instance, or a freeform hand-authored
-    /// mission) renders phases-only with a note — never an error (item 6,
-    /// graceful degradation).
     #[tokio::test]
     #[serial_test::serial]
     async fn mission_graph_json_legacy_mission_is_phases_only_with_a_note() {
@@ -8341,13 +7116,7 @@
         assert_eq!(json["edges"].as_array().unwrap().len(), 0);
     }
 
-    /// Full shape test: a hand-built mission with a fan-in (two upstream
-    /// tasks feeding one downstream task) exercises phase→task containment
-    /// AND task-level `depends_on` edges (#1401: steps render as ROWS
-    /// inside their owning task node, not separate nodes — the derived
-    /// step-granularity fan-in edges retired along with the step nodes
-    /// they connected; the fan-in now shows as two edges converging
-    /// directly on the downstream TASK).
+    /// Why: #1401.
     #[tokio::test]
     #[serial_test::serial]
     async fn mission_graph_json_fan_in_shape() {
@@ -8465,21 +7234,17 @@
         assert_eq!(json["legacy"], false);
 
         let nodes = json["nodes"].as_array().unwrap();
-        // (#1401) 1 phase + 3 tasks — NO separate step nodes anymore.
+        // Why: #1401.
         assert_eq!(nodes.len(), 4, "{nodes:?}");
         let node = |id: &str| nodes.iter().find(|n| n["id"] == id).unwrap_or_else(|| panic!("missing node {id}: {nodes:?}"));
         assert_eq!(node("task-a")["status"], "complete");
         assert_eq!(node("task-b")["status"], "running");
         assert_eq!(node("task-c")["status"], "planned");
 
-        // (#1398) label falls back to `id` when no display_name is set;
-        // task-c's explicit display_name wins over its id.
+        // Why: #1398.
         assert_eq!(node("task-a")["label"], "task-a");
         assert_eq!(node("task-c")["label"], "Dedup");
 
-        // (#1401) The steps a task carries render as an array of rows on
-        // ITS OWN node — kind display name resolved via `resolve_step_label`
-        // ("procedural.noop" -> "No-op").
         let task_a_steps = node("task-a")["steps"].as_array().unwrap();
         assert_eq!(task_a_steps.len(), 1, "{task_a_steps:?}");
         assert_eq!(task_a_steps[0]["id"], "task-a-step");
@@ -8490,15 +7255,7 @@
         let task_b_steps = node("task-b")["steps"].as_array().unwrap();
         assert_eq!(task_b_steps[0]["status"], "running");
 
-        // ── Wire-casing CONTRACT (review-gate MF1). The page's JS reads
-        // `n.parentId` in computeLayout — the first cut serialized
-        // `parent_id` while the JS read `parentId`, so every task grouped
-        // under a missing parent and the whole layout collapsed to the
-        // origin. Pin the EXACT camelCase keys the JS reads on node
-        // objects, the ABSENCE of the snake_case forms, and the envelope's
-        // deliberate snake_case (the JS reads `g.mission_id`), so a rename
-        // on either side fails here instead of silently flattening the
-        // layout.
+        // The page's JS reads these exact keys; a rename on either side collapses the layout.
         assert_eq!(node("task-a")["parentId"], "p1");
         assert!(
             node("task-a")["parent_id"].is_null(),
@@ -8519,16 +7276,11 @@
         assert!(has_edge("p1", "task-a", "contains"));
         assert!(has_edge("p1", "task-b", "contains"));
         assert!(has_edge("p1", "task-c", "contains"));
-        // The fan-in: BOTH upstream TASKS converge directly on the
-        // downstream task — no step-level detour (#1401).
         assert!(has_edge("task-a", "task-c", "depends_on"));
         assert!(has_edge("task-b", "task-c", "depends_on"));
-        // No "contains" edges into step ids — steps aren't nodes anymore.
         assert!(!edges.iter().any(|e| e["target"] == "task-a-step"));
 
-        // (review-gate C7) No duplicate edge ids — React keys must be
-        // unique; a duplicate depends_on entry on a Task must not emit
-        // the same edge twice.
+        // React keys must be unique: a duplicate `depends_on` emits one edge.
         let mut ids: Vec<&str> = edges.iter().filter_map(|e| e["id"].as_str()).collect();
         let before = ids.len();
         ids.sort_unstable();
@@ -8536,14 +7288,7 @@
         assert_eq!(ids.len(), before, "duplicate edge ids in {edges:?}");
     }
 
-    /// (#2406) The issue's own exact live scenario, through the REAL
-    /// `/mission/:id/graph.json` route: one phase, 12 tasks — 7 complete, 1
-    /// errored, 4 still running. Before this fix, the phase-level rollup
-    /// reused `derive_task_status`'s "any Error wins" one level too high,
-    /// so this exact shape would have rendered the phase `error` while
-    /// eleven other units were doing real work (or `abandoned` once the
-    /// mission finalized). The fix: `running` (the phase is not over) with
-    /// the breakdown named in `statusNote`.
+    /// Why: #2406.
     #[tokio::test]
     #[serial_test::serial]
     async fn mission_graph_json_live_mixed_phase_renders_running_with_counts() {
@@ -8554,7 +7299,6 @@
         save_test_mission(&mission);
         save_test_phase(&minimal_phase("p1", mission_id));
 
-        // 7 complete, 1 errored, 4 running — the issue's own numbers.
         let mut task_statuses: Vec<(String, darkmux_crew::types::NodeStatus)> = Vec::new();
         for i in 0..7 {
             task_statuses.push((format!("unit-{i}"), darkmux_crew::types::NodeStatus::Complete));
@@ -8623,35 +7367,9 @@
         assert!(note.contains("4 running"), "note: {note}");
     }
 
-    /// (#2343) THE end-to-end reproduction, at the wire boundary — not just
-    /// `derive_task_status`/`phase_task_rollup`/`phase_display_status`
-    /// returning the right enum in isolation, but the actual
-    /// `/mission/{id}/graph.json` JSON a client reads. Pins the CALL SITE
-    /// (`build_mission_graph`'s per-task rollup) that threads a step's
-    /// `started_ts` into the derivation, not just the helper.
-    ///
-    /// Fixture: a single task whose first step (`unit-0-map`) is
-    /// `Complete`, and whose second step (`unit-0-collect`) was ADMITTED
-    /// to a wave (`NodeStatus::Running`, per `run_step_graph`'s
-    /// admission-time flip) but never actually got a turn on its
-    /// concurrency-capped track — `started_ts: None`, exactly the shape
-    /// `run_step_graph`'s job closure leaves behind for a step still
-    /// queued behind an endpoint's concurrency/`dispatch_free_cap`. Before this fix the
-    /// task read `running` (any `NodeStatus::Running` step won,
-    /// unconditionally) for as long as that queueing lasted — the issue's
-    /// own "RUNNING for an hour with nothing running". It must now read
-    /// `waiting`, and — since this is the phase's ONLY task and the
-    /// persisted phase status is `Running` (`minimal_phase`'s default,
-    /// same shape the #2343 tie-break exception targets) — the phase node
-    /// must ALSO read `waiting`, not launder back to `running` on the
-    /// persisted-status tie.
+    /// Pins the call site that threads a step's `started_ts` into the rollup, not just the helper. Why: #2343.
     #[tokio::test]
-    // (#2343, post-review) `CrewDirGuard` sets a PROCESS-GLOBAL env var, and
-    // `serial_test` only serializes tests that carry the attribute — every
-    // other `CrewDirGuard::new()` test in this file has it. Without it here,
-    // this test raced its own siblings' guards: measured 18/25 failures under
-    // `--test-threads=32` with load (some runs failing twice, poisoning a
-    // sibling), 0/25 with the attribute.
+    // Serial: `CrewDirGuard` sets a process-global env var. Why: #2343.
     #[serial_test::serial]
     async fn mission_graph_json_admitted_not_dispatched_task_reads_waiting_not_running() {
         darkmux_types::run_in_own_process!();
@@ -8693,8 +7411,6 @@
         };
         darkmux_crew::lifecycle::save_step(mission_id, "p1", &map_step).unwrap();
 
-        // Admitted to a wave (`Running`) but never actually dispatched —
-        // `started_ts: None` is the whole point of this fixture.
         let collect_step = darkmux_crew::types::Step {
             id: "unit-0-collect".to_string(),
             task_id: "unit-0".to_string(),
@@ -8743,9 +7459,7 @@
              launder back to `running` on the persisted-status tie (#2343): {phase_node:?}"
         );
 
-        // (#3195) The step row says it too: the step waits for its slot, by
-        // the same rule as its task, beside the scheduler's own word. The
-        // finished step does not wait, and its row carries no `waiting`.
+        // Why: #3195.
         let steps = task_node["steps"].as_array().unwrap();
         let step = |id: &str| steps.iter().find(|s| s["id"] == id).cloned().unwrap_or_default();
         assert_eq!(step("unit-0-collect")["status"], "running", "{steps:?}");
@@ -8754,18 +7468,8 @@
         assert!(step("unit-0-map").get("waiting").is_none(), "absent when it does not wait: {steps:?}");
     }
 
-    /// (review-gate MF2a) The three production graph runners persist Step
-    /// JSONs only AFTER `run_step_graph` returns — so a page opened DURING
-    /// a run sees tasks whose `step_ids` name steps with no file on disk.
-    /// The builder must synthesize `planned` step ROWS for those ids
-    /// (#1401 — otherwise the SSE layer has nothing to flip when the
-    /// scheduler's `step start` records arrive). This fixture is exactly
-    /// that mid-run shape: tasks persisted with `step_ids` + `depends_on`,
-    /// ZERO step files, and NO config-snapshot.json (a hand-built test
-    /// fixture, not a config-launched mission) — so the kind-recovery path
-    /// (#1402) has nothing to recover from, and the row's label falls back
-    /// to the step id itself (the fallback chain's SECOND-to-last rung,
-    /// not the deep "unknown" — see `resolve_step_label`'s doc).
+    /// Graph runners persist steps only after the graph returns, so a mid-run page has none on disk.
+    /// Why: #1401, #1402.
     #[tokio::test]
     #[serial_test::serial]
     async fn mission_graph_json_synthesizes_planned_steps_for_unpersisted_step_files() {
@@ -8799,7 +7503,6 @@
             phase_id: "p1".to_string(),
             description: "task b".to_string(),
             display_name: None,
-            // Two steps — both must synthesize a row, in order.
             step_ids: vec!["task-b-step-1".to_string(), "task-b-step-2".to_string()],
             depends_on: vec!["task-a".to_string()],
             reads: Vec::new(),
@@ -8811,7 +7514,6 @@
         for t in [&task_a, &task_b] {
             darkmux_crew::lifecycle::save_task(mission_id, t).unwrap();
         }
-        // Deliberately NO save_step calls — the mid-run disk state.
 
         let app = build_router_local(PathBuf::new());
         let response = app
@@ -8829,8 +7531,6 @@
         assert_eq!(json["legacy"], false);
 
         let nodes = json["nodes"].as_array().unwrap();
-        // (#1401) 1 phase + 2 tasks — NO separate step nodes, synthesized
-        // or otherwise.
         assert_eq!(nodes.len(), 3, "{nodes:?}");
         let node = |id: &str| {
             nodes
@@ -8859,7 +7559,6 @@
             assert_eq!(row["status"], "planned");
         }
 
-        // Every dependency edge's BOTH endpoints exist as (task) nodes.
         let node_ids: std::collections::BTreeSet<&str> =
             nodes.iter().filter_map(|n| n["id"].as_str()).collect();
         let edges = json["edges"].as_array().unwrap();
@@ -8869,22 +7568,13 @@
                 assert!(node_ids.contains(id), "edge {e} references missing node {id}");
             }
         }
-        // Cross-task dep edge connects the TASKS directly (#1401) — no
-        // step-level detour, synthesized or otherwise.
         assert!(edges
             .iter()
             .any(|e| e["source"] == "task-a" && e["target"] == "task-b" && e["kind"] == "depends_on"));
     }
 
-    /// Slice out just the `STATUS_ACTIONS` map body from `graph.ts`'s source
-    /// (#1868 QA finding). The step-lifecycle actions this map holds ALSO
-    /// appear, independently, in this same file's `applyRecordToMetrics`
-    /// (`isStart`/`isTerminal`) — so a whole-file `contains()` scan can't
-    /// actually prove the STATUS_ACTIONS entry exists; deleting the map's own
-    /// step lines while leaving the metrics checks intact still passes.
-    /// Scoping the scan to the map's own body (up to its closing `]);`)
-    /// closes that gap; the `expect` turns "someone renamed/restructured the
-    /// map" into a loud failure instead of a silently-vacuous pass.
+    /// The map body only: the same actions appear in `applyRecordToMetrics`, so a whole-file scan is vacuous.
+    /// Why: #1868.
     fn graph_ts_status_actions_map() -> &'static str {
         let graph_ts = include_str!("../../../ui/src/lenses/mission/graph.ts");
         let (_, after) = graph_ts
@@ -8896,9 +7586,7 @@
         body
     }
 
-    /// How the viewer names `action` in code: `ACTION.<Variant>`, the
-    /// `ui/src/lib/ingest.ts` constant spelled with the Rust variant's own
-    /// name, so a Rust rename breaks the pin rather than drifting past it.
+    /// Spelled with the Rust variant's name, so a rename breaks the pin.
     fn ts_action_key(action: &darkmux_flow::FlowAction) -> String {
         let wire = action.as_str();
         let k = darkmux_flow::FlowAction::KNOWN_WIRE
@@ -8908,27 +7596,8 @@
         format!("ACTION.{}", darkmux_flow::FlowAction::VARIANT_NAMES[k])
     }
 
-    /// (review-gate C2) Pin the SSE action contract: the lens's
-    /// STATUS_ACTIONS map must hold every action the emitting side actually
-    /// writes (`scheduler::step_lifecycle_record`'s step start/complete/
-    /// error; `lifecycle::emit_phase_transition_record`'s phase start/
-    /// complete/abandon; the mission transition verbs). A rename on either
-    /// side must fail a test, not silently kill the live animation. The emit
-    /// side is pinned by darkmux-crew's own
-    /// `run_step_graph_emits_step_start_and_step_complete_records`; this
-    /// pins the lens side against the same `FlowAction` variants.
-    ///
-    /// Retargeted at `ui/src/lenses/mission/graph.ts`'s own `STATUS_ACTIONS`
-    /// map (#1868) — the standalone `mission-graph.html` page this test
-    /// used to scan is retired; the map itself moved verbatim into the
-    /// React port. `include_str!` reaches outside this crate into `ui/` on
-    /// purpose (test-only, `#[cfg(test)]`-gated via this module's own
-    /// `#[path]` attribute, so it never ships in the release binary) —
-    /// there is no Rust-side binding to pin against on the TS side of this
-    /// contract, so a text scan is the only mechanical tie available. Scans
-    /// [`graph_ts_status_actions_map`]'s SLICE, not the whole file — see
-    /// that helper's own doc for why the whole-file scan this test used to
-    /// run was provably vacuous for the three step-lifecycle literals.
+    /// A rename on either side must fail a test; the emit side is pinned in darkmux-crew.
+    /// Why: #1868.
     #[test]
     fn mission_graph_lens_pins_flow_action_strings() {
         use darkmux_flow::FlowAction;
@@ -8952,24 +7621,8 @@
         }
     }
 
-    /// (F3, #1397/#1399 gate remediation) The MECHANICAL tie between the
-    /// emit-side vocabulary constant and the lens-side consumer: iterates
-    /// `darkmux_crew::scheduler::STEP_LIFECYCLE_ACTIONS` itself (not a
-    /// re-typed list) and asserts each action appears in the lens's own
-    /// map. The test above pins the lens against a hand-written variant list
-    /// (covering the phase/mission verbs too, which have no shared Rust
-    /// constant yet);
-    /// this one guarantees that if the SCHEDULER's canonical step vocabulary
-    /// ever changes, this crate fails to build/pass until the lens's
-    /// STATUS_ACTIONS map catches up — the two hand-maintained lists (Rust
-    /// constant, TS map) can no longer drift silently.
-    ///
-    /// Retargeted at `ui/src/lenses/mission/graph.ts` (#1868) — same
-    /// retirement as the test above. Scans
-    /// [`graph_ts_status_actions_map`]'s SLICE, not the whole file — see
-    /// that helper's own doc; the naive whole-file scan cannot fail for any
-    /// of these three actions, because the same three also appear,
-    /// independently, in this file's `applyRecordToMetrics`.
+    /// Iterates `STEP_LIFECYCLE_ACTIONS` itself, so the Rust constant and the TS map cannot drift.
+    /// Why: #1397, #1399, #1868.
     #[test]
     fn mission_graph_lens_contains_every_scheduler_step_lifecycle_action() {
         let map = graph_ts_status_actions_map();
@@ -8984,18 +7637,7 @@
         }
     }
 
-    /// (item 7, #1512; #2310 P4d) Shape test against a REAL
-    /// review-config-interpreted graph: loads the embedded `review` mission
-    /// config and interprets it, persists the resulting
-    /// Mission/Phase/Task/Step graph, and asserts the graph.json node counts
-    /// match `review.json`'s own declared shape. Post-P4d that shape is the
-    /// crawl-blocks one: 5 phase nodes (plan, review, summarize, create-mods,
-    /// deliver) and the tasks the DOCUMENT declares statically — seven
-    /// `plan.sites` tasks, the summary task, and the deliver task. The
-    /// `review` phase's `unit-<rule>` tasks and `create-mods`' `create-mod`
-    /// are GROWN/pruned at run time from a plan step's output, so `interpret`
-    /// alone never mints them; that is what makes 9 tasks the honest number
-    /// here, not a regression.
+    /// `review` and `create-mods` tasks grow at run time, so `interpret` alone mints 9. Why: #1512, #2310.
     #[tokio::test]
     #[serial_test::serial]
     async fn mission_graph_json_review_config_interpreted_shape() {
@@ -9003,9 +7645,6 @@
         let _guard = CrewDirGuard::new();
         let loaded = darkmux_crew::mission_config::load("review").expect("embedded review config loads");
 
-        // `interpret` needs nothing beyond the document itself: every task
-        // it mints here is statically declared (the grown `unit-<rule>`
-        // tasks come later, from a plan step's real output).
         let params = darkmux_crew::mission_config::LaunchParams {
             phase_ids: std::collections::BTreeMap::new(),
             task_overrides: std::collections::BTreeMap::new(),
@@ -9046,24 +7685,17 @@
         let nodes = json["nodes"].as_array().unwrap();
         let count_kind = |kind: &str| nodes.iter().filter(|n| n["kind"] == kind).count();
         assert_eq!(count_kind("phase"), 5, "plan/review/summarize/create-mods/deliver: {nodes:?}");
-        // Seven `plan.sites` tasks (one per rule the document declares) +
-        // the summary task + the deliver task.
         assert_eq!(
             count_kind("task"),
             9,
             "expected 7 plan tasks + summary + deliver: {nodes:?}"
         );
-        // (#1401) No separate "step" node kind anymore — every task's
-        // steps render as rows on ITS OWN node instead.
         assert_eq!(count_kind("step"), 0, "steps are rows now, not nodes (#1401): {nodes:?}");
         let total_step_rows: usize = nodes
             .iter()
             .filter(|n| n["kind"] == "task")
             .map(|n| n["steps"].as_array().map(|a| a.len()).unwrap_or(0))
             .sum();
-        // The deliver task carries TWO rows (`records.gather` then
-        // `deliver.github_review`); every other task here carries ONE.
-        // 9 tasks: 7×plan(1) + summary(1) + deliver(2) = 10 step rows.
         assert_eq!(
             total_step_rows,
             10,
@@ -9072,13 +7704,7 @@
         assert_eq!(tasks.len(), 9);
         assert_eq!(steps.len(), 10);
 
-        // (#1402) Every row's label resolves through the real StepKind
-        // display-name fallback chain. This crate sees the Tier-1 builtins
-        // plus its own `mission.*` table; the launch-owned crawl-family
-        // kinds are registered by the LAUNCHER, not here, so their rows fall
-        // back to the raw kind id — which is the honest label a daemon that
-        // cannot construct the kind can offer (#2310 P4d retired the
-        // `review.*` lookup that used to reach into `darkmux-lab`).
+        // Launch-owned kinds are registered by the launcher, so their rows show the raw kind id. Why: #1402, #2310.
         let all_labels: Vec<String> = nodes
             .iter()
             .filter(|n| n["kind"] == "task")
@@ -9093,11 +7719,7 @@
         }
     }
 
-    /// (#1432 item 4) graph.json backfills a COMPLETED step's finalized
-    /// token/turn totals from the daemon's flow records at page load — so a
-    /// page opened after the dispatch ran shows the real total, not the idle
-    /// "· tok" placeholder (the SSE stream being tail-from-now). A step with
-    /// NO folded record stays absent (honest "no data", never a wrong zero).
+    /// Why: #1432.
     #[tokio::test]
     #[serial_test::serial]
     async fn mission_graph_json_backfills_completed_step_totals_from_flow_records() {
@@ -9109,7 +7731,6 @@
         save_test_mission(&minimal_mission(mission_id, vec![phase_id.to_string()]));
         save_test_phase(&minimal_phase(phase_id, mission_id));
 
-        // Two steps: one that ran (has a flow record), one that never did.
         let mk_task = |id: &str, step: &str| Task {
             repo_root: None,
             branch: None,
@@ -9143,19 +7764,13 @@
         darkmux_crew::lifecycle::save_step(mission_id, phase_id, &mk_step("ran-step", NodeStatus::Complete)).unwrap();
         darkmux_crew::lifecycle::save_step(mission_id, phase_id, &mk_step("idle-step", NodeStatus::Planned)).unwrap();
 
-        // A flows_dir carrying a dispatch-complete record for the ran step
-        // only. Named for TODAY's day stem (#1445 gate): the backfill scans
-        // only day files inside the mission's lifetime window, and this
-        // mission was just minted with created_ts = now — a hardcoded date
-        // would silently fall out of the window when run later.
+        // Today's day stem: the backfill scans only the mission's lifetime window. Why: #1445.
         let flows = TempDir::new().unwrap();
         let complete = serde_json::json!({
             "action": "dispatch.complete",
             "session_id": format!("{mission_id}.step.ran-step"),
             "payload": { "total_tokens": 99999, "total_turns": 7 }
         });
-        // The step's tokens are its usage records' sum: the terminal's own
-        // `total_tokens` (99999) is never read.
         let usage = serde_json::json!({
             "action": "telemetry.tokens", "category": "telemetry", "source": "tokens",
             "session_id": format!("{mission_id}.step.ran-step"),
@@ -9196,10 +7811,7 @@
         assert!(idle.get("turnsFinal").is_none());
     }
 
-    /// (#1432 item 4) A mixed-era mission (steps ran, but the daemon has NO
-    /// flow files on disk — e.g. rotated away, or a fresh checkout) backfills
-    /// nothing rather than erroring or inventing zeros. Same code path, empty
-    /// flows_dir.
+    /// Why: #1432.
     #[tokio::test]
     #[serial_test::serial]
     async fn mission_graph_json_backfill_absent_when_no_flow_records() {
@@ -9245,7 +7857,6 @@
         )
         .unwrap();
 
-        // Empty flows_dir (like the test router's own PathBuf::new()).
         let empty = TempDir::new().unwrap();
         let app = build_router_local(empty.path().to_path_buf());
         let response = app
@@ -9271,17 +7882,7 @@
         assert!(row.get("tokensFinal").is_none(), "no flow records -> no backfill");
     }
 
-    /// (#1488 follow-up — mission-graph phantom-tokens fix) The review
-    /// pipeline's step ids ("review-verify-step", "review-judge-step", …)
-    /// are literal constants reused by EVERY review mission instance, and
-    /// the backfill's day-file window has no upper bound — so a flow
-    /// record that genuinely correlates to this step's id can belong to a
-    /// DIFFERENT, earlier mission's real dispatch on the same-named step.
-    /// A step that has NOT started (`started_ts: None`, status planned)
-    /// must render NO token count even when such a record is present —
-    /// confirmed live against review-1e47c34023, whose planned verify step
-    /// read a phantom 46832 tokens folded from an unrelated same-day
-    /// mission's real verify run.
+    /// Review step ids repeat across missions, so a planned step must ignore a collided record. Why: #1488.
     #[tokio::test]
     #[serial_test::serial]
     async fn mission_graph_json_planned_step_shows_no_phantom_tokens_from_collided_record() {
@@ -9310,9 +7911,6 @@
             image: None,
         };
         darkmux_crew::lifecycle::save_task(mission_id, &task).unwrap();
-        // The step exists on disk (already scheduled) but has NOT started:
-        // no started_ts, status Planned — exactly the graph shape a
-        // dispatch.map verify seat has before its own dispatch begins.
         darkmux_crew::lifecycle::save_step(
             mission_id,
             phase_id,
@@ -9331,10 +7929,6 @@
         )
         .unwrap();
 
-        // A flow record that DOES correlate to "review-verify-step" by
-        // session id — simulating an unrelated, earlier mission's real,
-        // completed verify dispatch that happens to share this mission
-        // template's literal step id (the confirmed collision mechanism).
         let flows = TempDir::new().unwrap();
         let rec = serde_json::json!({
             "action": "dispatch.complete",
@@ -9378,12 +7972,7 @@
         assert!(row.get("turnsFinal").is_none());
     }
 
-    /// (#1914) The fleet-snapshot handoff a spawned `run-list` panel child
-    /// reads INSTEAD of its own Redis round trip (`write_fleet_snapshot_file`
-    /// / `read_fleet_snapshot_file` / `fleet_records_for_runs`'s env-var
-    /// override). A subprocess cannot reach `fleet_flow_records()`'s
-    /// in-process 2s cache no matter how warm it is — this is the plumbing
-    /// that lets it free-ride the daemon's own already-paid read instead.
+    /// Why: #1914.
     mod fleet_snapshot_handoff {
         use super::*;
         use serial_test::serial;
@@ -9397,13 +7986,6 @@
             })]
         }
 
-        /// Round-trip proof for every `SourceState` `fleet_flow_records`
-        /// ever actually constructs: what `write_fleet_snapshot_file`
-        /// writes, `read_fleet_snapshot_file` must read back identically —
-        /// same records, same state (age included for `Stale`). If this
-        /// drifts, a panel spawned while the daemon's OWN last read was
-        /// degraded would silently start reporting a healthier state than
-        /// the truth (or vice versa).
         #[test]
         fn snapshot_round_trips_every_source_state() {
             let cases = vec![
@@ -9433,9 +8015,6 @@
             }
         }
 
-        /// A missing file is a plumbing failure, not a data answer — the
-        /// reader must say "I couldn't read this" (`None`), never fabricate
-        /// an `Off` or an empty `Ok`.
         #[test]
         fn missing_snapshot_file_reads_as_none() {
             let path = std::path::Path::new(
@@ -9444,8 +8023,6 @@
             assert!(read_fleet_snapshot_file(path).is_none());
         }
 
-        /// Malformed JSON: same contract — `None`, never a panic and never
-        /// a fabricated state.
         #[test]
         fn malformed_snapshot_file_reads_as_none() {
             let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -9453,10 +8030,6 @@
             assert!(read_fleet_snapshot_file(file.path()).is_none());
         }
 
-        /// An unrecognized `kind` (a snapshot a FUTURE binary wrote, with a
-        /// state this one doesn't know about) must also fall back to
-        /// `None` rather than silently mapping onto the wrong
-        /// `SourceState` — lenient-on-read never means "guess".
         #[test]
         fn unknown_kind_reads_as_none() {
             let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -9464,15 +8037,7 @@
             assert!(read_fleet_snapshot_file(file.path()).is_none());
         }
 
-        /// The end-to-end contract `fleet_records_for_runs` promises the
-        /// CLI: when the env var points at a valid snapshot, the live
-        /// Redis path is never taken. Proven with a records payload that
-        /// could NOT have come from the live path — `DARKMUX_REDIS_URL` is
-        /// unset and this crate's test build resolves an empty config tier
-        /// (see the crate's `Cargo.toml` dev-dependency comment on
-        /// `test-support`), so the live path always degrades to `Off` with
-        /// no records; seeing `Ok` with the planted record is only
-        /// possible via the snapshot.
+        /// The test build's config tier is empty, so `Ok` with the planted record can only be the snapshot.
         #[test]
         #[serial]
         fn fleet_records_for_runs_prefers_a_valid_snapshot_over_a_live_read() {
@@ -9496,13 +8061,6 @@
             assert_eq!(read.records, planted.records);
         }
 
-        /// The fallback guard: the env var IS set, but the file it names
-        /// is gone (a stale or already-cleaned-up handoff). The CLI must
-        /// fall back to the normal live path — never fail the invocation,
-        /// and never silently claim `Ok` over nothing. With
-        /// `DARKMUX_REDIS_URL` unset, the live path's own honest answer is
-        /// `Off`/empty; seeing exactly that (not an error, not the
-        /// planted-elsewhere data) is the proof the fallback engaged.
         #[test]
         #[serial]
         fn fleet_records_for_runs_falls_back_when_the_snapshot_file_is_missing() {
@@ -9530,22 +8088,7 @@
             assert!(read.records.is_empty());
         }
 
-        /// (#1914) On-demand no-rows-lost proof against a LIVE fleet, in the
-        /// same spirit as `presence_roundtrip_against_live_redis`
-        /// (`darkmux-flow/src/presence.rs`): `#[ignore]` so CI without a
-        /// reachable Redis skips it; run with `cargo test -p darkmux-serve
-        /// --lib fleet_snapshot_matches_a_live_read -- --ignored --nocapture`
-        /// while `DARKMUX_REDIS_URL` points at a reachable Redis.
-        ///
-        /// Times a direct live read against the daemon's own path
-        /// (`fleet_flow_records`), snapshots it, then reads the snapshot
-        /// back through the EXACT path a spawned `run-list` child takes
-        /// (`fleet_records_for_runs`'s env-var override) — the same
-        /// function `src/run_list.rs` calls, so this is the real consumer
-        /// contract, not a proxy for it. Asserts byte-for-byte equal
-        /// `.records` and `.state`: not fewer, not more, not reordered —
-        /// the concrete "no row disappears" evidence for the handoff
-        /// mechanism itself.
+        /// `#[ignore]`: needs a reachable Redis (`-- --ignored`). Why: #1914.
         #[test]
         #[ignore]
         fn fleet_snapshot_matches_a_live_read() {
@@ -9589,22 +8132,7 @@
             assert_eq!(via_snapshot.state, live.state, "state must match exactly");
         }
 
-        /// (#1914) The strongest available proof, run against the REAL
-        /// compiled `darkmux run list --json` binary rather than the
-        /// library function directly: spawns the release binary twice —
-        /// once exactly as a bare terminal invocation always has (no env
-        /// var, its own live Redis read: the ONLY code path a bare
-        /// terminal invocation can ever take, unaffected by this feature),
-        /// once exactly as the daemon's `run-list` panel spawn now does
-        /// (`FLEET_SNAPSHOT_ENV_VAR` pointing at an already-fetched
-        /// snapshot) — and asserts the two invocations' `runs` arrays are
-        /// IDENTICAL in id/kind/status (order too, since both feed the
-        /// same union off the same underlying fleet read). `#[ignore]`:
-        /// needs a live Redis AND a release build at `target/release/
-        /// darkmux` (`cargo build --release --bin darkmux` first). Run with
-        /// `cargo test -p darkmux-serve --lib
-        /// fleet_snapshot_cli_end_to_end -- --ignored --nocapture` while
-        /// `DARKMUX_REDIS_URL` points at a reachable Redis.
+        /// `#[ignore]`: needs a live Redis and `target/release/darkmux`. Why: #1914.
         #[test]
         #[ignore]
         fn fleet_snapshot_cli_end_to_end_matches_a_bare_invocation() {
@@ -9647,12 +8175,9 @@
                 (elapsed, json)
             }
 
-            // Bare invocation: no env var. Exactly what a terminal always
-            // does, and exactly what a panel spawn did BEFORE this feature.
             let (bare_elapsed, bare_json) = run_list_json(&bin, None);
             eprintln!("bare `run list --json`: {bare_elapsed:?}");
 
-            // Snapshot invocation: exactly what a panel spawn does NOW.
             let read = super::fleet_flow_records();
             let file = write_fleet_snapshot_file(&read).expect("write snapshot");
             let (snapshot_elapsed, snapshot_json) =
@@ -9687,40 +8212,8 @@
         }
     }
 
-/// (#2019) The SERVED viewer must never carry a static-source meta.
-///
-/// `isStaticBuild()` is a single signal — the presence of
-/// `<meta name="darkmux-flow-src">` — and everything downstream keys on it:
-/// the console reads a committed panel map instead of `/panel/:id`, the
-/// machine lens reads a fixture instead of probing the host, the runs board
-/// reads a JSON file instead of `/runs`. One stray meta in this asset would
-/// silently turn every operator's live daemon into a replay of the marketing
-/// demo's fictional 256 GB fleet.
-///
-/// The same bundle ships to both surfaces on purpose — `scripts/build-demo.sh`
-/// copies THIS file and injects the metas on the way out, one-directionally.
-/// That direction is the whole isolation guarantee, and nothing but this test
-/// enforces it.
-///
-/// (#2027) Scans TAG SPANS, not lines. The first cut only inspected lines
-/// whose trimmed start was literally `<meta`, so this bypassed it entirely:
-///
-/// ```html
-/// <meta
-///   name="darkmux-flow-src"
-///   content="./demo-flow.jsonl" />
-/// ```
-///
-/// The line carrying the attribute does not start with `<meta`, so it was
-/// never scanned — and a browser parses that identically to the one-line
-/// form. `assets/next.html`'s `<head>` is hand-authored (it flows from
-/// `ui/index.html` through the build unmodified), so an editor soft-wrapping
-/// one long attribute line was enough to disable the only guard there is.
-/// Found by a QA agent that planted the mutation instead of reading the test.
-///
-/// Matching the SPAN also keeps the property the line scan was reaching for:
-/// the minified bundle legitimately contains `"darkmux-flow-src"` as the
-/// reader function's argument, and that is not inside a `<meta ...>` span.
+/// Scans tag spans, not lines: a soft-wrapped `<meta` once passed. The demo build injects it, one way.
+/// Why: #2019, #2027.
 #[test]
 fn served_viewer_ships_no_static_source_meta() {
     const FORBIDDEN: &[&str] = &[
@@ -9736,9 +8229,7 @@ fn served_viewer_ships_no_static_source_meta() {
     let mut rest = NEXT_HTML;
     while let Some(open) = rest.find("<meta") {
         let after = &rest[open..];
-        // An unterminated `<meta` is itself a reason to look: scan what is
-        // left rather than silently stopping, so a malformed tag cannot hide
-        // a forbidden name behind a missing `>`.
+        // An unterminated `<meta` is scanned to the end, so a missing `>` hides nothing.
         let span_end = after.find('>').map(|i| i + 1).unwrap_or(after.len());
         let span = &after[..span_end];
         for name in FORBIDDEN {
@@ -9756,15 +8247,7 @@ fn served_viewer_ships_no_static_source_meta() {
     }
 }
 
-/// (#2022) Every icon the manifest names must actually be servable.
-///
-/// The manifest and the route table are two independent lists, and nothing
-/// made them agree. Adding the maskable variant meant touching three places —
-/// the `include_bytes!`, a handler, a route — and forgetting any one of them
-/// leaves a manifest that promises an icon the daemon 404s. An installed PWA
-/// then silently falls back to a browser default, which is exactly the class
-/// of "looks configured, isn't" failure this file already guards for the
-/// static-source metas.
+/// Why: #2022.
 #[test]
 fn every_manifest_icon_has_a_route() {
     let manifest: serde_json::Value =
@@ -9782,9 +8265,7 @@ fn every_manifest_icon_has_a_route() {
     }
 }
 
-/// The icon paths `app()` actually serves. Test-only and INDEPENDENT of the
-/// router on purpose: deriving it from the router would make the check above
-/// compare the route table against itself.
+/// Independent of the router on purpose: derived from it, the check would compare it with itself.
 #[cfg(test)]
 const ROUTED_ICON_PATHS: &[&str] = &[
     "/icon-192.png",
@@ -9795,7 +8276,6 @@ const ROUTED_ICON_PATHS: &[&str] = &[
     "/apple-touch-icon.png",
 ];
 
-// ─── for_each_flow_record_in_day_range ───────────────────────────────────
 
 #[test]
 fn for_each_flow_record_in_day_range_bounds_to_the_window_days() {
@@ -9855,7 +8335,6 @@ fn for_each_flow_record_in_day_range_skips_the_schema_header_line() {
     assert_eq!(count, 1, "the schema header must not be visited as a record");
 }
 
-// ─── (#2413 M4) join_host_samples_into_session_records ──────────────────
 
 #[test]
 fn join_host_samples_pulls_in_window_machine_telemetry_and_drops_out_of_window() {
@@ -9905,9 +8384,7 @@ fn join_host_samples_pulls_in_window_machine_telemetry_and_drops_out_of_window()
     assert_eq!(stats.days_scanned, 1, "the run's whole window sits in one day file");
 }
 
-// (#2413 follow-up) A session's host samples are joined between its
-// `dispatch.start` and `dispatch.complete` bookends: when `start_ms` was never
-// found, no real run ever got a sample.
+// Why: #2413.
 #[test]
 fn join_host_samples_joins_between_a_sessions_dispatch_bookends() {
     let tmp = TempDir::new().unwrap();
@@ -9968,13 +8445,6 @@ fn join_host_samples_is_a_noop_when_the_session_carries_no_machine_uid() {
     assert_eq!(records, before, "no machine_uid on any session record — nothing to join against");
 }
 
-// (live finding, 2026-09-06) `machine_uid` must come from the dispatch-START
-// record — the client (`ui/src/lenses/session/sessionRun.ts`) gates on that
-// same field. Picking "the first record carrying a machine_uid" reads
-// whichever record happens to sort first, which on a cross-machine record
-// set can be a DIFFERENT machine's record than the one that actually ran
-// this dispatch — windowing the join against the wrong machine and
-// silently dropping every real sample.
 #[test]
 fn join_host_samples_windows_against_the_start_records_machine_not_just_the_first_seen() {
     let tmp = TempDir::new().unwrap();
@@ -9993,8 +8463,6 @@ fn join_host_samples_windows_against_the_start_records_machine_not_just_the_firs
     fs::write(tmp.path().join(format!("{day}.jsonl")), contents).unwrap();
 
     let mut records = vec![
-        // An earlier-sorted, non-bookend record carrying a DIFFERENT
-        // machine_uid than the one that actually ran the dispatch.
         serde_json::json!({
             "ts": "2026-01-01T00:00:00Z",
             "action": "operator.note",
@@ -10022,40 +8490,20 @@ fn join_host_samples_windows_against_the_start_records_machine_not_just_the_firs
     assert_eq!(telemetry[0]["machine_uid"], "m-real");
 }
 
-/// (#2698) `#[serial]` + a pinned budget: every assertion below is
-/// measured against `stale_after_ms()`, which is
-/// `inactivity_timeout_seconds() * 2` — a documented operator knob read
-/// live. Unpinned, this test is EXIT=0 with the knob unset and at `600`
-/// and EXIT=101 at both `1` (the "+5s" record is then already stale, so
-/// the grace window it asserts never applies) and `86400` (the
-/// deliberately-far-future sample at +1.5 days falls INSIDE a 2-day
-/// window and joins, so the count is 2, not 1). Both fixtures below name
-/// distances in seconds; the budget is the denominator they are compared
-/// against, so it has to be frozen too.
+/// Serial, budget pinned: every assertion is measured against `stale_after_ms()`. Why: #2698.
 #[test]
 #[serial_test::serial]
 fn join_host_samples_grants_the_grace_window_when_the_run_is_still_recent_at_request_time() {
     let _budget = darkmux_types::test_isolation::InactivityBudget::seconds(600);
-    // (#2413 round 3 CONSIDER 1) An open/abandoned run (no terminal yet)
-    // must NOT join every later machine-scoped sample forever — before
-    // this, `end_ms` fell back to `u64::MAX` on a missing terminal,
-    // which would collect every sample ever written after this run's
-    // start, on this machine, for the rest of time. This test is the
-    // "not stale yet" branch: `now_ms` is comfortably inside
-    // `stale_after_ms()` of the run's last seen record, so the grace
-    // window still applies (see the sibling hard-clamp test below for the
-    // other branch).
+    // Why: #2413.
     let tmp = TempDir::new().unwrap();
     let day = "2026-01-01";
-    // Comfortably inside the staleness allowance after the run's last
-    // seen record (00:00:30).
     let soon_after = serde_json::json!({
         "ts": "2026-01-01T00:00:40Z",
         "action": "machine.telemetry",
         "machine_uid": "m-1",
         "payload": {"cpu": 11},
     });
-    // Far beyond ANY reasonable staleness allowance.
     let long_after = serde_json::json!({
         "ts": "2026-01-02T12:00:00Z",
         "action": "machine.telemetry",
@@ -10079,7 +8527,6 @@ fn join_host_samples_grants_the_grace_window_when_the_run_is_still_recent_at_req
             "machine_uid": "m-1",
         }),
     ];
-    // 5s after the last-seen record — nowhere near `stale_after_ms()`.
     let last_own_ms = super::runs::parse_flow_ts("2026-01-01T00:00:30Z").unwrap() * 1000;
     let now_ms = last_own_ms + 5_000;
     join_host_samples_into_session_records(tmp.path(), &[], &mut records, now_ms);
@@ -10090,25 +8537,13 @@ fn join_host_samples_grants_the_grace_window_when_the_run_is_still_recent_at_req
     assert_eq!(telemetry[0]["payload"]["cpu"], serde_json::json!(11));
 }
 
-/// (#2698) Pinned for the same reason as its sibling above, and it is the
-/// OTHER direction of the same sensitivity: this test asserts a run a full
-/// day past its last record absorbs nothing, which stops being true the
-/// moment the budget exceeds half a day (at `86400` the window is 2 days,
-/// the run is not stale yet, the grace window applies and the sample
-/// joins).
+/// Why: #2698.
 #[test]
 #[serial_test::serial]
 fn join_host_samples_hard_clamps_when_the_run_is_already_stale_at_request_time() {
     let _budget = darkmux_types::test_isolation::InactivityBudget::seconds(600);
-    // (live finding, 2026-09-06) If liveness has ALREADY given up on this
-    // run by the time the request lands (`now_ms` is more than
-    // `stale_after_ms()` past the run's last seen record — the same
-    // staleness `any_dispatch_live_locally` judges a bookend abandoned
-    // by), the grace window must NOT be granted: a dead run has no
-    // business absorbing the NEXT run's host samples on this machine.
     let tmp = TempDir::new().unwrap();
     let day = "2026-01-01";
-    // Would have joined under the OLD unconditional grace window.
     let soon_after = serde_json::json!({
         "ts": "2026-01-01T00:00:40Z",
         "action": "machine.telemetry",
@@ -10133,8 +8568,6 @@ fn join_host_samples_hard_clamps_when_the_run_is_already_stale_at_request_time()
         }),
     ];
     let last_own_ms = super::runs::parse_flow_ts("2026-01-01T00:00:30Z").unwrap() * 1000;
-    // A full day past the last-seen record — comfortably past ANY
-    // reasonable `stale_after_ms()`.
     let now_ms = last_own_ms + 24 * 60 * 60 * 1000;
     join_host_samples_into_session_records(tmp.path(), &[], &mut records, now_ms);
 
@@ -10146,9 +8579,6 @@ fn join_host_samples_hard_clamps_when_the_run_is_already_stale_at_request_time()
     );
 }
 
-// (found live 2026-09-06) Before bounding the local walk to the run's own
-// day range, the join scanned EVERY day file on the machine (108 files /
-// 181 MB measured live) regardless of how narrow `[start_ms, end_ms]` was.
 #[test]
 fn join_host_samples_bounds_the_local_scan_to_the_runs_own_day_range() {
     let tmp = TempDir::new().unwrap();
@@ -10249,19 +8679,11 @@ fn join_host_samples_scans_both_days_when_the_run_spans_midnight() {
     assert_eq!(stats.days_scanned, 2, "the run's window spans exactly the two overlapping day files");
 }
 
-/// (#2476) `reap_dispatch_children_on_shutdown` must kill a REAL,
-/// currently-registered child — the exact new capability this fix adds
-/// to `darkmux serve`'s shutdown path. Proven directly against a real
-/// spawned `sleep` process registered the same way `dispatch_internal.
-/// rs`'s own docker/curl spawn sites do — no OS signal needed HERE:
-/// `shutdown_signal()`'s own `tokio::signal`-based detection is
-/// pre-existing, unmodified code, not what this fix changes. What's new
-/// is only what runs once that already-working detection fires, and
-/// that's what this test exercises.
+/// Why: #2476.
 #[test]
 #[serial_test::serial]
 fn reap_dispatch_children_on_shutdown_kills_a_real_registered_child() {
-    // (#3100) It raises the process-wide interrupt flag.
+    // Its own process: it raises the process-wide interrupt flag. Why: #3100.
     darkmux_types::run_in_own_process!();
     darkmux_types::child_registry::reset_for_test();
     darkmux_types::interrupt::reset_for_test();
@@ -10294,22 +8716,9 @@ fn reap_dispatch_children_on_shutdown_kills_a_real_registered_child() {
     darkmux_types::interrupt::reset_for_test();
 }
 
-// (#2479 audit — MUST FIX 3) The fleet cache's freshness gate and age
-// report must be wall-clock (`SystemTime`), not `Instant`, because the
-// data it caches is read from OTHER machines over Redis and the age is
-// reported outward as `Stale { age_ms }` — the OUTSIDE-WORLD bucket, not
-// the process's-own-activity one. Both functions take an explicit `now`
-// (the `_at` convention this audit follows elsewhere: `panel.rs`'s
-// `admit_manual_run_at`, `src/acp.rs`'s `idle_self_exit_loop_with`) so a
-// multi-hour sleep gap is directly unit-testable without sleeping the
-// real machine.
-// (#2765) The daemon's own listen-address resolution — see
-// `crate::resolve_listen_addr`'s doc for why the flags are `Option`s.
+// Why: #2765.
 mod serve_listen_addr {
 
-    /// The flag still wins outright — the CLI-beats-config convention every
-    /// other flag here follows. Adding a config tier must not take the
-    /// operator's explicit `--port` away from them.
     #[serial_test::serial]
     #[test]
     fn an_explicit_port_flag_beats_the_config_tier() {
@@ -10326,13 +8735,7 @@ mod serve_listen_addr {
         }
     }
 
-    /// …and with NO flag, the config tier is actually reachable. This is
-    /// the half that was structurally impossible before: `--port` carried a
-    /// clap `default_value`, so every invocation looked explicit and no
-    /// tier beneath it could ever be consulted. A restart that forgot the
-    /// flag therefore reverted to the built-in while the machine's proxy
-    /// still pointed at the operator's port, with nothing reporting an
-    /// error.
+    /// With no flag the config tier is reachable: a clap default made every flag look explicit. Why: #2765.
     #[serial_test::serial]
     #[test]
     fn an_absent_port_flag_falls_through_to_the_configured_value() {
@@ -10347,8 +8750,6 @@ mod serve_listen_addr {
         let (port, bind) = crate::resolve_listen_addr(None, None);
         assert_eq!(port, 8799);
         assert_eq!(bind, "0.0.0.0");
-        // And the client-side locator resolves from the SAME place, which
-        // is the whole point — a wildcard bind is probed on loopback.
         assert_eq!(darkmux_types::config_access::serve_client_addr(), "127.0.0.1:8799");
         unsafe {
             match prev_p {
@@ -10362,8 +8763,6 @@ mod serve_listen_addr {
         }
     }
 
-    /// Nothing set anywhere still lands on the documented built-in, so a
-    /// fresh install behaves exactly as it did before this block existed.
     #[serial_test::serial]
     #[test]
     fn no_flag_and_no_config_still_lands_on_the_documented_built_in() {
@@ -10388,18 +8787,7 @@ mod serve_listen_addr {
         }
     }
 
-    /// (#2782 C1) A bind failure carries the address it failed on.
-    ///
-    /// The banner that holds the address only prints after a SUCCESSFUL
-    /// bind, so an uncontextualized `io::Error` here is the operator's
-    /// ENTIRE stderr — and under `brew services` it respawn-loops a
-    /// context-free errno into `serve.err`. Diagnosable by elimination
-    /// while the port was always 8765; not since the port became whatever
-    /// `serve.port` resolves to.
-    ///
-    /// Squats an ephemeral loopback port and asks `run` for that exact one,
-    /// so the failure is EADDRINUSE rather than a privileged-port EACCES —
-    /// same code path, no root needed, and deterministic on any host.
+    /// Why: #2782.
     #[serial_test::serial]
     #[test]
     fn a_bind_failure_names_the_address_it_failed_on() {
@@ -10431,7 +8819,6 @@ mod serve_listen_addr {
             chain.contains("serve address"),
             "points at the row that prints the resolved value: {chain}"
         );
-        // The OS cause survives the added context rather than replacing it.
         assert!(
             chain.contains("in use") || chain.contains("os error 48"),
             "keeps the underlying io::Error: {chain}"
@@ -10457,17 +8844,7 @@ mod fleet_cache_wall_clock {
         assert!(!wall_clock_cache_is_fresh(captured, now, Duration::from_secs(2)));
     }
 
-    /// The actual defect this audit fixed: a snapshot captured just before
-    /// a multi-hour sleep must NOT read as fresh on wake, however small
-    /// the machine's own "process awake" clock says the gap was. Under
-    /// the prior `Instant`-based cache, this exact scenario — a snapshot
-    /// taken, then a multi-hour lid-close, then a request landing within
-    /// `FLEET_CACHE_TTL` of process-awake time after wake — read as fresh
-    /// with no staleness marker at all, because `Instant::elapsed()` does
-    /// not advance across a host sleep. This test asserts the wall-clock
-    /// replacement gets it right: a 4-hour gap is never "fresh" against a
-    /// 2s TTL, regardless of how the machine's monotonic clock behaved
-    /// across whatever happened in between.
+    /// `Instant` does not advance across a host sleep, so the cache is wall-clock. Why: #2479.
     #[test]
     fn fleet_cache_is_stale_after_a_simulated_multi_hour_sleep_gap() {
         let captured = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -10504,19 +8881,7 @@ mod fleet_cache_wall_clock {
              this audit exists to close"
         );
     }
-    /// (#2796) A roster entry that declares no `machine_uid` gets one resolved
-    /// from the daemon's own flow history, so the viewer's uid-based
-    /// consolidation (#2768) can fold it into the machine it names.
-    ///
-    /// The operator's real store is the motivating case: ten distinct
-    /// `machine_id` values across two `machine_uid`s, with the roster's
-    /// `laptop` entry last seen months ago — outside any window the UI can
-    /// rebuild aliases from, while that same machine was beating under a
-    /// different name.
-    ///
-    /// Serial, like every test that reaches `history_uids`: its one cache
-    /// slot is process-global, and a scan here replaces the slot another
-    /// test's TTL assertion depends on.
+    /// Serial: `history_uids`' one cache slot is process-global. Why: #2796, #2768.
     #[test]
     #[serial_test::serial]
     fn roster_uids_are_backfilled_from_flow_history_when_the_entry_declares_none() {
@@ -10553,7 +8918,6 @@ mod fleet_cache_wall_clock {
                 address: "studio:8765".into(),
                 description: None,
                 added_unix_ms: 2,
-                // The operator's own declaration must never be overwritten.
                 machine_uid: Some("DECLARED-WINS".into()),
                 loopback_intended: false,
                 node_id: None,
@@ -10591,12 +8955,6 @@ mod fleet_cache_wall_clock {
         );
     }
 
-    /// (4.0) `/fleet/roster`'s uid backfill over a pre-4.0 day file (spaced
-    /// bookends) resolves the same uid its dotted twin does. The route reads
-    /// only `machine_id`/`machine_uid`, never the action, so this pins that a
-    /// retired spelling cannot make a record unreadable here; it cannot be
-    /// red-proved by removing the upgrade, which this route does not depend on.
-    ///
     /// Serial: it replaces `history_uids`' one process-global cache slot.
     #[test]
     #[serial_test::serial]
@@ -10628,14 +8986,7 @@ mod fleet_cache_wall_clock {
         // flow-action-guard:allow-end
     }
 
-    /// The uid history is read through the daemon's day index: a pairing
-    /// written after the last read is seen on the next call, with no TTL to
-    /// wait out and no rescan of what was already read (the index's own
-    /// tests prove the incremental read).
-    ///
-    /// Serial, with every other test that reaches the daemon's one index
-    /// slot (the backfill tests here, and the `/fleet/roster` and fleet-view
-    /// tests): the slot is keyed by directory.
+    /// Serial with every test that reaches the daemon's one index slot.
     #[test]
     #[serial_test::serial]
     fn a_uid_pairing_written_after_a_read_is_seen_on_the_next() {
@@ -10664,18 +9015,12 @@ mod fleet_cache_wall_clock {
         let mut f = fs::OpenOptions::new().append(true).open(&day).unwrap();
         std::io::Write::write_all(&mut f, pair("studio", "UID-S").as_bytes()).unwrap();
         assert_eq!(uid_of("studio"), (Some("UID-S".into()), true), "the new pairing is read at once");
-        // The oldest day's pairing wins over a later one.
         fs::write(tmp.path().join("2026-10-01.jsonl"), pair("laptop", "UID-LATER")).unwrap();
         assert_eq!(uid_of("laptop").0.as_deref(), Some("UID-L"));
     }
 }
 
-/// (#3122) A live view whose record source ends (the Redis tail gives up
-/// after its consecutive XREAD failures) must end the response, so the
-/// browser reconnects onto the file tail and its reconnect reconcile fills the
-/// gap. The live channel never ends on its own, and while it held the
-/// connection open the tab kept a stream that delivered no more records:
-/// a finished run read RUNNING, then STALLED.
+/// Why: #3122.
 mod flow_stream_ends_with_its_records {
     use super::super::records_then_live;
     use axum::response::sse::Event;
@@ -10691,9 +9036,6 @@ mod flow_stream_ends_with_its_records {
         assert_eq!(all.len(), 2, "every record is delivered before the end");
     }
 
-    /// The same on the Redis path's other side: the local file tail of what
-    /// stays off the hub never ends either, so it must not hold the response
-    /// open once the hub tail has given up.
     #[tokio::test]
     async fn the_redis_path_ends_when_the_hub_tail_ends_though_the_local_tail_is_open() {
         let hub = stream::iter(vec!["a".to_string(), "stream.error".to_string()]).boxed();
