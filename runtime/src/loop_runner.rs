@@ -1,27 +1,3 @@
-//! The tool-call loop.
-//!
-//! Sends the conversation to LMStudio. If the model returns a
-//! `tool_calls` finish_reason, dispatches each tool, appends results,
-//! checks whether the context budget needs compaction, and re-sends.
-//! Loops until `stop`, or fails loudly on `length` / unexpected outcomes.
-//!
-//! Phase 6 added compaction via `crate::compaction`: token-count-aware
-//! middle-replace strategy that summarizes via a companion model.
-//!
-//! Phase 7 (#205) added SSE streaming for the main turn chat() call:
-//! delta chunks accumulate into the same `ChatResponse` shape the loop
-//! used to receive from non-streaming, and per-chunk `model.partial`
-//! events land in the trajectory so a second observer can `tail -F`
-//! and see the dispatch making progress mid-turn. The companion
-//! compactor model (`compaction::compact`) stays non-streaming — it's a
-//! short fire-and-forget summarization call where mid-turn observability
-//! doesn't matter.
-//!
-//! Still omitted (Phase 8+ if measurements show they're needed):
-//!
-//! - No retries on transient failures. A network blip aborts the loop.
-//! - No per-profile threshold derivation (compaction threshold is env-
-//!   tunable but global, not derived from active darkmux profile).
 
 use std::collections::HashSet;
 
@@ -46,298 +22,39 @@ use observed_dispatch as dispatch;
 use darkmux_trajectory::{FailedExec, MalformedReason};
 use crate::trajectory::Trajectory;
 
-// (#457) Cap on tool-call turns inside a single dispatch — REMOVED
-// as a hardcoded constant. Now passed as `Option<u32>` to `run()` via
-// the `--max-turns` runtime CLI flag; host derives the value from the
-// `DARKMUX_RUNTIME_MAX_TURNS` env var. Default `None` = unlimited.
-//
-// Pre-#457 this was a const `100`. Beat 47 run 5 hit it mid-coding
-// with 100 turns and an active edit loop; #416 named the fix as
-// "operator-tunable per profile, no default ceiling." The inactivity
-// timeout (#458) now catches the genuine-stuck case; a productive
-// dispatch making real progress turn-by-turn shouldn't be killed by
-// an arbitrary turn count.
 
-/// Per-call cap on completion tokens. LMStudio counts BOTH content
-/// tokens AND reasoning_content tokens against this cap (verified
-/// empirically — `usage.completion_tokens_details.reasoning_tokens`
-/// is included in the total). So the cap bounds runaway-reasoning
-/// emission too, not just runaway content.
-///
-/// **Why an absolute value, not a ratio of `n_ctx`** — this cap is a
-/// **failure-boundary**, not a context-budget allocation. A 14-min
-/// reasoning hang generates roughly the same token count regardless
-/// of whether context is 32K or 1M. Ratio-of-context would give a
-/// 1M-context operator 100K tokens per turn under a 10% ratio —
-/// "more RAM = more rope = worse outcomes," an anti-incentive. The
-/// cap should land below the unstuck-but-burning-tokens threshold
-/// AND above the legitimate-useful-turn ceiling — both bounded by
-/// the WORK shape, not the RAM tier.
-///
-/// **Why 10000** — 2× the observed max-useful-turn (5082 tokens
-/// across 170 turns in 4 baseline runs, lab notebook Beat 47).
-/// Comfortable ceiling for legitimately verbose turns; still well
-/// below the runaway-emission territory (~50K tokens in a 14-min
-/// reasoning hang per Beat 47 run 3). Roughly 22% above openclaw's
-/// `SELF_HOSTED_DEFAULT_MAX_TOKENS = 8192` — same defensive shape,
-/// slightly more headroom for thoughtful turns. (#415)
-///
-/// **(#2836 stage 2) Raised 10,000 -> 32,000, because the reason for 10,000
-/// stopped being true.**
-///
-/// Everything above describes a FAILURE BOUNDARY, and it was set low because
-/// the only way to notice a runaway was to stop and look — the per-call cap
-/// WAS the looking. Since stage 1 the runtime watches the stream as it
-/// arrives and runs the same degeneracy verdict at an observation cadence
-/// that costs nothing, so a runaway is caught by the thing that catches
-/// runaways, and this is free to be what it says it is.
-///
-/// Two of that paragraph's own premises are also now false. "A capped turn's
-/// reasoning is discarded entirely" — it is handed back as a prefill and the
-/// turn resumes. And the cap was never a spend limit: a turn is many CALLS
-/// (a checkpoint continuation does not consume a turn), so the same work
-/// arrives either way; a low cap only decides whether it comes as one
-/// uninterrupted call or several with a re-sent prefill between each,
-/// quadratic in the number of chops. Measured live: 8 calls and 20,000
-/// completion tokens inside ONE turn.
-///
-/// **Why 32,000.** Above the largest PRODUCTIVE call observed (18,875 tokens,
-/// the lifted-checkpoint proof run) with headroom, and well under the
-/// runaway-emission signature this constant was written against (~50K in a
-/// 14-min hang). It stays an absolute value for the reason argued above —
-/// work shape, not RAM tier.
-///
-/// It is enforced by the ENGINE, in tokens, on the wire. A first cut of
-/// stage 2 tried to enforce it client-side so it could land at a safe
-/// boundary; that failed because the runtime counts characters and the true
-/// ratio across 85 real calls spans 0.01 to 3.89 — no constant converts one
-/// to the other. See `stream_gate::StreamGate::ingest`.
-///
-/// (#1221) This is now the DEFAULT, overridable per dispatch via the
-/// `--max-tokens-per-call` runtime flag (host tier:
-/// `DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL` env > `runtime.max_tokens_per_call`
-/// config). The 10000 was calibrated on NON-reasoning models; on
-/// thinking-family models it truncates PRODUCTIVE reasoning (a capped turn's
-/// reasoning is discarded entirely), so reasoning-heavy dispatches raise it
-/// explicitly. No fixed number wins both ways — content-based stopping is
-/// the tracked real fix; this knob is the near-term control.
-/// (#1221) The per-call bound for ANSWER output — the model's committed text,
-/// not its scratch work.
-///
-/// Large on purpose. Chopping a long answer buys no degeneracy signal (an
-/// answer is not a thought) and every continuation re-sends the accumulation,
-/// so the cost of a small value here is quadratic in the number of chops.
-///
-/// The reasoning check-in rate is the SEPARATE constant below. These were one
-/// number until they were split, and the split is what this doc block is
-/// distinguishing: the text that used to sit here described the interval while
-/// being attached to this constant, which is how the two got conflated in the
-/// first place.
-///
-/// Override: `DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL` env >
-/// `runtime.max_tokens_per_call` config > this default.
+/// Why 32,000, an absolute value enforced by the engine: #2836.
 const MAX_TOKENS_PER_CALL: u32 = 32_000;
 
-/// (#1221) How far the model reasons between check-ins — a SAMPLING RATE, not a
-/// bound on thinking. A turn may span any number of these.
-///
-/// Deliberately separate from `MAX_TOKENS_PER_CALL` because the two want
-/// opposite values and were briefly the same number, which is a bug waiting to
-/// happen in both directions:
-///
-/// - Sampling a THOUGHT wants SMALL. It catches a loop early, and continuing
-///   costs nothing the model can perceive.
-/// - Bounding an ANSWER wants LARGE. Chopping a 4000-token findings JSON into
-///   four calls buys no degeneracy signal — an answer is not a thought — and
-///   each continuation re-sends the whole accumulation, so the cost is
-///   quadratic in the number of chops.
-///
-/// One number could only ever be wrong for one of them. The loop picks per
-/// call, by which region the turn is in.
+/// Why separate from MAX_TOKENS_PER_CALL, and small: #1221.
 const REASONING_CHECKPOINT_INTERVAL: u32 = 1000;
 
-/// (#2171) The GENERATION check-in — bounds every call that does NOT carry
-/// the reasoning bound above, not just reasoning ones. #2166 made the
-/// reasoning check-in apply only once a dispatch has proven it reasons
-/// (`dispatch_has_reasoned`); before that point every call — including a
-/// non-thinking model's entire dispatch — carried `MAX_TOKENS_PER_CALL`
-/// (10000) with NO check-in at all. Devstral (dense 24B, ~10-20 tok/s on an
-/// M1 Max) needed 8-16 minutes to exhaust that bound, longer than the
-/// default 600s inactivity budget, and LMStudio's tool-call parser buffered
-/// rather than streamed — zero chunks, so `last_proof_of_work` never reset
-/// and the host hard-killed the container at exit 137 with no envelope.
-/// Before #2164 the 1000-token reasoning check-in incidentally kept every
-/// call short enough to heartbeat; this restores that property for
-/// non-reasoning calls specifically, without reintroducing the "reduce your
-/// reasoning" nudge on a model that was never reasoning in the first place
-/// (that nudge stays gated on the REASONING bound — see `sent_reasoning_bound`
-/// at the cap-selection site).
-///
-/// Sized to fit a real tool-call batch (larger than the 1000-token thought
-/// sample, far smaller than the 10000-token answer ceiling it replaces as
-/// the effective per-call cap for non-reasoning calls).
-///
-/// Override: `DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL` env >
-/// `runtime.generation_checkpoint_interval_tokens` config > this default.
+/// Why non-reasoning calls get their own check-in: #2171.
 const GENERATION_CHECKPOINT_INTERVAL: u32 = 4000;
 
-// (#457) Per-dispatch cumulative-completion-tokens cap — REMOVED as
-// a hardcoded constant. Now passed as `Option<u32>` to `run()` via
-// the `--max-tokens` runtime CLI flag; host derives the value from
-// the `DARKMUX_RUNTIME_MAX_TOKENS` env var. Default `None` =
-// unlimited.
-//
-// Pre-#457 this was a const `250_000`. Same reframe as `MAX_TURNS`:
-// absolute caps embed a guess about how long good work should take,
-// which doesn't generalize across the workload distribution operators
-// will encounter. The inactivity timeout (#458) catches the
-// genuine-stuck case; the operator can layer their own ceiling here
-// for cost-conscious cloud-billed or supervised-only dispatches.
 
-/// (#414 PR A) Per-dispatch budget for intra-turn stall recoveries.
-/// Each recovery costs one extra chat() call + a small nudge message;
-/// the budget caps the cost while still tolerating a transient stall.
-///
-/// **Why 2** — Beat 47/48 showed runs that hit one runaway-reasoning
-/// turn then recovered on the next normal call. A budget of 2 gives
-/// the loop one "free" retry after the first stall, plus a second if
-/// the next turn also stalls. A stall RATE that high is the pathology
-/// signal — escalate rather than burn more turns trying.
-///
-/// # What this budget bounds, and what it does NOT (#2229)
-///
-/// Until #2229 the counter had no pay-down site at all — one `= 0` init
-/// and two `saturating_add` bumps — so it was a LIFETIME budget wearing
-/// CONSECUTIVE wording, and a thousand productive turns between two
-/// unrelated stalls still escalated the dispatch. It now DECAYS BY ONE
-/// (`saturating_sub(1)`) on each dispatching call that opens a fresh
-/// TURN.
-///
-/// **Decay, not a reset to zero.** A hard `= 0` bounds only BACK-TO-BACK
-/// stalls: one dispatched call between two stalls wipes the counter
-/// entirely. Under decay the counter tracks a stall RATE, so:
-///
-/// - **Bounded** — any sustained ratio ABOVE one stall per productive
-///   turn. At 2:1 the counter nets +1 per cycle and reaches the budget;
-///   pinned by `a_two_to_one_stall_ratio_still_escalates`.
-/// - **Bounded** — isolated stalls arbitrarily far apart are now
-///   FORGIVEN rather than escalating, which is #2229's actual bug.
-/// - **NOT bounded — an exact 1:1 alternation** (stall, work, stall,
-///   work, …). The counter oscillates 1,0,1,0 and never reaches the
-///   budget. Measured: a model alternating a stall with one identical
-///   trivial `read` ran 40 turns without escalating, and nothing else in
-///   the loop stops it either — the #418 cycle detector and #419
-///   failure-rate detector are both warn-only, and the HOST inactivity
-///   watchdog is reset by the trivial call's own successful
-///   `tool.completed`. That shape is bounded ONLY by `max_turns` /
-///   `max_cumulative_tokens`, which are operator-opt-in and default
-///   `None`. Closing it needs a second, absolute bound; that is a
-///   deliberately deferred decision, NOT an oversight, and this note is
-///   here so the next reader does not mistake the gap for a claim.
-///
-/// The decay fires only on a call that opened a NEW turn — a #1221
-/// checkpoint continuation is the same logical turn resuming (`turns`
-/// was not incremented for it), and refunding a recovery the same turn
-/// just spent is not progress. That guard is the one asymmetry from
-/// `MAX_CONSECUTIVE_MALFORMED_TURNS` below: that counter increments in
-/// ONE arm and resets in that same arm, so it is genuinely arm-local;
-/// this one increments in TWO arms (the `"tool_calls"` empty-calls
-/// recovery, and the `"length"` arm via `recover_intra_turn_stall`) and
-/// decays in one. Same site, NOT the same shape.
+/// Why 2: #414. Decays by one per new turn, so an exact 1:1 stall/work
+/// alternation never escalates (a known, deferred gap): #2229.
 const MAX_STALL_RECOVERIES: u32 = 2;
 
-/// (#2169 merge-gate finding 4) How many CONSECUTIVE turns of "every
-/// tool_call this turn was invalid/ungranted, nothing dispatched" the loop
-/// tolerates before escalating. Same shape as `MAX_STALL_RECOVERIES` above
-/// (a small budget, not "warn forever") but a stricter K=3: unlike a
-/// runaway-reasoning stall — which a nudge can plausibly break — a model
-/// that keeps emitting names that were never in its own function-calling
-/// schema is not going to self-correct by getting MORE turns to try again
-/// with the same broken habit. 3 gives it the queued feedback message's one
-/// real chance (queued on turn N, drained at the top of turn N+1) plus one
-/// more turn to prove the nudge didn't land before giving up.
+/// Why 3: #2169.
 const MAX_CONSECUTIVE_MALFORMED_TURNS: u32 = 3;
 
-/// (#854) How many consecutive turns of an IDENTICAL `usage.prompt_tokens`
-/// (while the message thread keeps growing) flags the endpoint's reported
-/// context count as stale. A healthy, growing conversation strictly increases
-/// prompt_tokens every turn (each turn appends the assistant message + tool
-/// results to the next prompt), so a value frozen for several turns is an
-/// endpoint misreport — observed on a turboquant MLX build, where the count
-/// stuck at 48109 for 8+ turns and silently suppressed compaction into a
-/// degenerate cycle. Set conservatively (4 identical reports) so a single
-/// coincidental repeat never trips it.
-///
-/// Assumes the endpoint reports EXACT prompt-token counts (the local LMStudio /
-/// Ollama / llama.cpp path does). On an endpoint that ROUNDS/BUCKETS the count,
-/// a slowly-growing thread can sit at the same bucket for several turns and trip
-/// this — but the substitution below is `estimate.max(reported)`, so it can only
-/// ever make compaction fire EARLIER, never suppress one (it cannot reintroduce
-/// the #854 cycle); the worst case on such an endpoint is a marginally-early
-/// compaction. The substitute estimator inherits the runtime's chars/4
-/// (~4-chars-per-token) proxy, so on pathologically token-dense content
-/// (CJK / base64 / minified) it can under-fire — still strictly better than the
-/// status quo, where compaction never fired at all. A token-dense-aware divisor
-/// for this path specifically would be a separate refinement if under-firing
-/// surfaces on real workloads.
+/// Why: #854.
 const STALE_PROMPT_TOKENS_TURNS: u32 = 3;
 
-/// (#2793) How many CONSECUTIVE compactions may leave the thread above the
-/// occupancy that triggers compaction before the runtime says so out loud.
-///
-/// Five rather than two: a couple of unproductive compactions in a row is
-/// ordinary on a thread whose per-turn tool output happens to match what the
-/// compactor can reclaim, and calling that out would be noise. Five in a row
-/// is a shape — the compactor's achievable floor is above its own trigger,
-/// so every remaining turn pays a compactor dispatch and none of them buys a
-/// turn without one. Measured on the dogfood run that produced #2793: 44
-/// compactions across 50 turns.
+/// Why five: #2793.
 const UNPRODUCTIVE_COMPACTION_TURNS: u32 = 5;
 
-/// (#3013) Consecutive compactions whose next turn re-reads what the turn
-/// before it read, before the run escalates. The same five as
-/// [`UNPRODUCTIVE_COMPACTION_TURNS`], for the same reason: one or two repeats
-/// are ordinary (the model needs a file it just lost from context); five in a
-/// row is a shape.
+/// Why five: #3013.
 const COMPACTION_REREAD_TURNS: u32 = 5;
 
-/// (#465) Test-cadence-drift detector — REDESIGNED from #457's
-/// edits-since-last-bash counter. The prior shape mis-fired on
-/// productive multi-file edit campaigns and missed genuine
-/// single-file thrash (Beat 54 N=5). New shape: track the most
-/// recently edited path + a same-file repetition counter.
-///
-/// - Edit/write to a NEW path → reset counter to 1, remember path
-///   (path is normalized lexically first, #471, so `./src/x` and
-///   `src/x` aren't seen as different files)
-/// - Edit/write to the SAME path as last edit → increment counter
-/// - Edit/write with unparseable/path-less args → HOLD state (#472):
-///   no increment, no reset — a transient malformed edit must not
-///   erase an in-progress thrash run
-/// - Bash → reset both (verification cleared the slate)
-/// - Counter hits THRESHOLD → fire signal, edge-trigger reset
-///
-/// Multi-file campaign (one edit per file) never trips. Single-
-/// file thrash trips at the 3rd consecutive edit. The path is
-/// surfaced into the feedback nudge so the model knows which file
-/// it's been thrashing on.
+/// Why same-file repetition, not edits since the last bash: #465.
 const TEST_CADENCE_DRIFT_THRESHOLD: u32 = 3;
 
-/// (#2792) Smallest tool-result body the LAST-RESORT pre-send trim will touch.
-///
-/// Deliberately far below the soft path's 4,000-byte threshold. That constant
-/// protects ordinary short results from a trim whose purpose is reclaiming
-/// slack; this one runs only when the request is already over the declared
-/// window and the alternative is sending something known to be refused. 512
-/// keeps head + marker + tail meaningfully shorter than what it replaces while
-/// still reaching the many-medium-results shape that made the first revision
-/// of this bound reclaim nothing.
+/// Why 512, far below the soft trim's 4,000: #2792.
 const HARD_TRIM_MIN_BODY_BYTES: usize = 512;
 
-/// (#854) Update the consecutive-frozen-turns counter for the endpoint's
-/// reported prompt-token count. Incremented when `current` equals the previous
-/// turn's value (frozen); reset to 0 on any change — growth is healthy, and a
-/// drop is the legitimate post-compaction shrink. Pure, for testability.
 fn update_frozen_prompt_turns(prev: Option<u32>, current: u32, frozen: u32) -> u32 {
     match prev {
         Some(p) if current == p => frozen.saturating_add(1),
@@ -345,204 +62,51 @@ fn update_frozen_prompt_turns(prev: Option<u32>, current: u32, frozen: u32) -> u
     }
 }
 
-/// (#2836) No longer says "up to the per-call cap", because that is usually
-/// false now and this is text the MODEL reads.
-///
-/// The message is sent on two paths. One is a call that returned
-/// `tool_calls` with nothing in it. The other is a call the RUNTIME ended
-/// after its own degeneracy check fired — which reached no cap at all; the
-/// runtime stopped reading. Since the ceiling moved to 32,000 and the
-/// check-in came off the wire entirely, a genuine cap hit is now the rare
-/// case rather than the usual one.
-///
-/// A model told it hit a cap it did not hit may reasonably conclude its
-/// output was truncated and that the right response is to be briefer, which
-/// is not what either path is asking for. The wording now states only what
-/// is observably true on both — no tool call, no final answer — and asks
-/// for one of them. Per the model-facing doctrine in CLAUDE.md this stays
-/// directive and literal, and keeps the `[darkmux-runtime]` provenance
-/// prefix.
+/// Why this wording: #2836.
 const STALL_NUDGE_MESSAGE: &str = "[darkmux-runtime] Your previous response \
 ended without a tool call and without a final answer. Please either invoke \
 a tool to make progress, or provide a direct final answer.";
 
-/// How the loop terminated. Distinguishes "model said stop" from
-/// "loop hit the safety cap and gave up" — semantically different
-/// outcomes for downstream consumers (a max_turns hit means the
-/// reply is partial/wedged and a re-dispatch with a fresh session
-/// might be the right move; a stop means use the reply).
-///
-/// Pre-fix the MAX_TURNS path was an `Err(...)` indistinguishable
-/// from infrastructure failures (Docker died, LMStudio went away).
-/// Operators reading the JSON envelope's `result` field saw `error`
-/// for both cases; structured terminal reason lets the runtime emit
-/// `result: "max_turns"` instead. (#325)
+/// Why a typed terminal reason, not an `Err`: #325.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalReason {
-    /// Model returned finish_reason=stop.
     Stop,
-    /// Loop hit MAX_TURNS without reaching a stop. Reply is whatever
-    /// the last assistant message produced — likely partial.
     MaxTurns,
-    /// (#377) Operator-set bound was hit and the dispatch escalated
-    /// out of local-tier rather than continuing. The bound + the
-    /// specific condition that fired live in [`EscalationReason`].
-    /// Salvageable state (final messages, partial work) is in the rest
-    /// of [`LoopOutcome`], and the completed turns are in the
-    /// trajectory, so the frontier-tier handoff skill can pick up where
-    /// local-tier left off. KISS-
-    /// doubled (Beat 44 closure): bound the cost, don't optimize it.
     EscalationTriggered(EscalationReason),
 }
 
-/// (#377) Which operator-set bound was crossed when an
-/// [`TerminalReason::EscalationTriggered`] terminal fires. Designed
-/// as an enum (not a single variant on TerminalReason) so future
-/// escalation conditions — token-budget exhaustion, hang-timeout,
-/// role-explicit bail — can join under the same terminal without
-/// fragmenting the JSON envelope's `result` field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscalationReason {
-    /// Compaction count reached the operator-configured
-    /// `bail_after_compactions` threshold (typed field
-    /// `profile.runtime.compaction.reserve.bail_after_compactions`,
-    /// schema landed in #357, consumer in #377).
     CompactionLimitReached,
-    /// (#423) Sum of `usage.completion_tokens` across all turns
-    /// crossed [`MAX_CUMULATIVE_COMPLETION_TOKENS`]. Catches the
-    /// "death by a thousand cuts" pattern that per-call max_tokens
-    /// (#415) and MAX_TURNS individually don't: a dispatch can stay
-    /// under both individual caps yet still burn through hundreds of
-    /// thousands of cumulative tokens. Salvageable partial state
-    /// flows through `LoopOutcome` as with the other escalation
-    /// reasons.
     CumulativeTokensExceeded,
-    /// (#2805) Compaction is running every turn and cannot get the thread
-    /// below the occupancy that triggers it — so every remaining turn will
-    /// pay a compactor dispatch and none will buy a turn without one.
-    ///
-    /// Distinct from [`CompactionLimitReached`], which fires on a COUNT the
-    /// operator set. This fires on a STATE the runtime can prove: N
-    /// consecutive compactions installed and each left occupancy at or above
-    /// the trigger. #2793 added the detection; this escalates on it, because
-    /// naming a runaway is not the same as ending one.
-    ///
-    /// Measured twice on the same workload before this existed: 50 turns /
-    /// 1.05M prompt tokens, then 124 turns / 2.25M, neither converging,
-    /// both stopped by hand. Every bound that could have ended them is
-    /// absent by default — `max_turns` uncapped, `bail_after_compactions`
-    /// disabled, and the inactivity deadline never fires on a dispatch that
-    /// is busy. This is the one that does not need the operator to have
-    /// predicted the failure in advance.
+    /// Why: #2805.
     CompactionUnproductive,
-    /// (#3013) Every compaction succeeds, and the turn after each one
-    /// inspects exactly what the turn before it did: the model re-reads the
-    /// files the summary told it not to. Distinct from
-    /// [`CompactionUnproductive`], which needs the thread to stay above the
-    /// trigger; here each compaction is productive and the loop is in the
-    /// WORK, so no occupancy counter ever grows. Fires after
-    /// [`COMPACTION_REREAD_TURNS`] consecutive repeats.
+    /// Why: #3013.
     CompactionRereadLoop,
-    /// (#414 PR A) Intra-turn stall recovery budget
-    /// ([`MAX_STALL_RECOVERIES`], operator-overridable via
-    /// `runtime.max_stall_recoveries` — #2190) exhausted. Fires when the
-    /// model returned `finish_reason=length` with no content and no
-    /// tool_calls more times than the budget allows — the GENUINE
-    /// runaway-reasoning shape: a turn cut at a bound while still writing
-    /// reasoning. The recovery nudge isn't breaking the pattern, so the
-    /// dispatch escalates rather than burn more turns on the same stall.
-    ///
-    /// (#2190) Deliberately does NOT cover `finish_reason=tool_calls` with
-    /// an empty `tool_calls` array — see [`EmptyToolCallsExhausted`] for
-    /// that shape, split out because it is a DIFFERENT failure with a
-    /// different cause (a protocol-shaped model/parser miss, not a
-    /// reasoning cut) and conflating the two sent a live diagnosis down
-    /// the wrong path twice.
+    /// `finish_reason=length` with no content and no tool calls: #414, #2190.
     IntraTurnStallExhausted,
-    /// (#2190) Same bounded recovery-budget mechanism as
-    /// [`IntraTurnStallExhausted`] (same
-    /// [`MAX_STALL_RECOVERIES`]/`runtime.max_stall_recoveries` budget,
-    /// same drop-and-nudge recovery), but for a DIFFERENT shape: the model
-    /// returned `finish_reason=tool_calls` with an EMPTY `tool_calls`
-    /// array — it claimed it was calling a tool and produced none. This is
-    /// NOT a reasoning-loop pathology (measured live: Devstral via
-    /// LMStudio hit this three turns running at ~19k context, emitting
-    /// 286-648 completion tokens each time — nowhere near any per-call
-    /// bound, so "runaway reasoning" was factually wrong for this shape).
-    /// Split into its own kind so the diagnosis names the real cause: a
-    /// protocol-shaped model/parser miss (same Devstral+LMStudio parser
-    /// family as #2169/#2182), not a stuck thought.
+    /// Why split from `IntraTurnStallExhausted`: #2190.
     EmptyToolCallsExhausted,
-    /// (#2171) A turn kept hitting the GENERATION check-in
-    /// (`generation_checkpoint_interval_tokens`) more times than
-    /// `answer_max_tokens / generation_checkpoint_interval_tokens` allows.
-    /// Deliberately bounded by a continuation COUNT, unlike the reasoning
-    /// check-in's continuations (which have no count and are bounded only by
-    /// the context window, [`Self::TurnContinuationsExhausted`], #3074): a
-    /// thought is expected to run long,
-    /// but a single answer/tool-call turn that never converges after
-    /// `answer_max_tokens` worth of generation-bound continuations is a
-    /// model that will not stop on its own, and the alternative is the
-    /// same unbounded-continuation shape the reasoning check-in already
-    /// tolerates for a region where it should NOT be tolerated.
+    /// Why bounded by a continuation count: #2171.
     GenerationCheckpointBudgetExhausted,
-    /// (#3074) One logical turn kept continuing past a checkpoint until the
-    /// tokens it generated reached the context window. Every continuation
-    /// resends the thought carried so far, so a turn that long cannot be
-    /// resumed again: the next request would overflow the window. This is the
-    /// bound on the open-ended REASONING check-in (and on any continuation),
-    /// derived from the window rather than guessed, and it exists because
-    /// `max_turns` does not count continuations (#1221) and the inactivity
-    /// deadline resets on every streamed chunk. Absent a configured context
-    /// window there is nothing to derive it from, so no bound applies.
+    /// Why bounded by the context window: #3074.
     TurnContinuationsExhausted,
-    /// (#2169 merge-gate finding 4) `MAX_CONSECUTIVE_MALFORMED_TURNS`
-    /// consecutive turns each dispatched ZERO real tool calls — every
-    /// `tool_calls` entry named either a non-tool or a real tool this
-    /// dispatch wasn't granted. Nothing bounds this under default config
-    /// (max_turns/max_cumulative_tokens are operator-opt-in and default
-    /// `None`; #419's cascade detector is warn-only; a `model.partial`
-    /// heartbeat keeps the host watchdog's deadline alive regardless of
-    /// whether any of it is PRODUCTIVE) — pre-#2169 this pathology at
-    /// least burned visible tool-message-per-call noise; post-#2169 it is
-    /// QUIETER, so it needs its own explicit bound rather than relying on
-    /// an operator noticing a repeating detector line.
+    /// Why: #2169.
     MalformedToolCallsExhausted,
-    /// (#3707) The model made the same call and got the same result on
-    /// [`crate::cycle_detector::UNBROKEN_REPEAT_LIMIT`] turns in a row, with
-    /// no other call in between. The cycle detector's warning already
-    /// reached it (at the third repeat) and did not change course, and no
-    /// default bound ends such a run: measured live at 298 and then 3,604
-    /// identical calls, each stopped by hand.
+    /// Why: #3707.
     CycleUnbroken,
 }
 
-/// (#2190) The exact snake_case `escalation_*` string `lib.rs` emits as the
-/// JSON envelope's `result` field for a given [`EscalationReason`] — single
-/// source of truth so the envelope's `result` and the
-/// `dispatch.escalation.triggered` trajectory event's `reason` field can
-/// never name the same termination two different ways. Lives here (not in
-/// `lib.rs`) because this is where [`EscalationReason`] itself is defined —
-/// a match over the enum belongs next to the enum, not duplicated at every
-/// consumer.
 pub fn escalation_reason_str(reason: EscalationReason) -> &'static str {
     ESCALATION_REASON_STRS.iter().find(|(r, _)| *r == reason).map_or(ESCALATION_UNLISTED, |(_, s)| s)
 }
 
-/// (#3707) Each [`EscalationReason`]'s one wire spelling, as data: a table,
-/// not a match arm per reason, so the lookup stays one line however many
-/// reasons there are. `every_escalation_reason_has_one_wire_spelling` fails
-/// to compile when a reason is added to the enum, and fails when one is
-/// missing here.
 const ESCALATION_REASON_STRS: [(EscalationReason, &str); 10] = [
     (EscalationReason::CompactionLimitReached, "escalation_compaction_limit_reached"),
     (EscalationReason::CompactionUnproductive, "escalation_compaction_unproductive"),
     (EscalationReason::CompactionRereadLoop, "escalation_compaction_reread_loop"),
     (EscalationReason::CumulativeTokensExceeded, "escalation_cumulative_tokens_exceeded"),
     (EscalationReason::IntraTurnStallExhausted, "escalation_intra_turn_stall_exhausted"),
-    // (#2190) Deliberately NOT `..._exhausted`: the issue's own spec names
-    // this exact string, and it reads better than the suffix: the model
-    // didn't exhaust anything, it just returned nothing.
     (EscalationReason::EmptyToolCallsExhausted, "escalation_empty_tool_calls"),
     (EscalationReason::GenerationCheckpointBudgetExhausted, "escalation_generation_checkpoint_budget_exhausted"),
     (EscalationReason::TurnContinuationsExhausted, "escalation_turn_continuations_exhausted"),
@@ -550,57 +114,27 @@ const ESCALATION_REASON_STRS: [(EscalationReason, &str); 10] = [
     (EscalationReason::CycleUnbroken, "escalation_cycle_unbroken"),
 ];
 
-/// What [`escalation_reason_str`] returns for a reason missing from
-/// [`ESCALATION_REASON_STRS`]: still an `escalation_*`, so every consumer
-/// reads it as an escalation. A test proves no reason reaches it.
 const ESCALATION_UNLISTED: &str = "escalation_unlisted";
 
-/// Outcome of a completed loop run.
 #[derive(Debug)]
 pub struct LoopOutcome {
-    /// Why the loop terminated. See [`TerminalReason`].
     pub terminal_reason: TerminalReason,
-    /// Full conversation, in order, including system / user / assistant
-    /// / tool messages. The final assistant message has the model's
-    /// terminal response.
     pub messages: Vec<Message>,
 
-    /// (#1221) The turn's ANSWER text when the loop exits with a checkpoint
-    /// prefill still pending.
-    ///
-    /// `lib.rs` derives the deliverable as "the last assistant message", which
-    /// is the prefill on every non-terminal exit (escalation, cumulative cap,
-    /// max turns) — so the operator got the model's raw scratch work as its
-    /// answer. The loop knows which region is the answer; nothing downstream
-    /// should have to infer it from message order or delimiters.
+    /// Why not the last assistant message: #1221.
     pub final_answer: Option<String>,
-    /// (#2094 finding 8) The POST-CLAMP `turn_delay_ms` this dispatch
-    /// actually applied — i.e. `resolve_turn_delay_ms`'s output, not the
-    /// operator's raw configured value. Distinct from the recorded rests
-    /// (which describe what actually happened): this is the CADENCE the
-    /// runtime resolved once at startup and would apply to every rest,
-    /// known even on a dispatch that took zero rests (e.g. a single-turn
-    /// dispatch) — the effective knob, not a derived average.
+    /// The clamped value, not the configured one: #2094.
     pub turn_delay_effective_ms: u64,
 
-    /// (#799) Bash invocations that FAILED TO RUN (never executed) during the
-    /// dispatch — the verifier-fabrication backstop. Empty on an honest run.
+    /// Why: #799.
     pub failed_to_run: Vec<FailedExec>,
 }
 
 
-/// (#2094) Injectable sleep abstraction for the global inter-turn rest.
-/// `run()` uses [`RealSleeper`] in production; tests inject a recording
-/// sleeper so the exact call count + duration can be asserted without
-/// waiting in real time (the "no test sleeps for real longer than 10ms"
-/// discipline this project holds tests to).
 pub trait TurnSleeper {
     fn sleep(&self, ms: u64);
 }
 
-/// The production [`TurnSleeper`] — an actual `std::thread::sleep`. `ms ==
-/// 0` is a true no-op (no syscall at all), so the unconfigured (default)
-/// path costs nothing beyond the branch that decides to skip it.
 pub struct RealSleeper;
 
 impl TurnSleeper for RealSleeper {
@@ -611,27 +145,7 @@ impl TurnSleeper for RealSleeper {
     }
 }
 
-/// (#2094) Clamp an operator-configured `turn_delay_ms` below the
-/// inactivity timeout, and produce the loud warning to log when it does.
-/// A rest AT OR ABOVE the full timeout could by itself exhaust the
-/// deadline before the loop ever reaches its next proof-of-work signal, so
-/// anything at or above the timeout is clamped to HALF of it — never
-/// honored verbatim — rather than silently letting the operator's own
-/// pacing knob become the thing that kills their dispatch.
-///
-/// (#2094 second round, finding 4) The band was widened from "clamp at
-/// the full timeout" to "clamp at HALF the timeout"
-/// (`configured_ms * 2 >= budget_ms`) — a rest at, say, 60% of the
-/// timeout was previously honored verbatim, but a real turn's own
-/// latency plus the trajectory tailer's 250ms poll overhead sit on top of
-/// it, so an unclamped rest could still leave only a sliver of headroom
-/// before the deadline. Clamping at half guarantees at least half the
-/// budget remains for everything else.
-///
-/// `budget_ms == 0` is a degenerate operator setting (an effectively
-/// disabled watchdog) — never clamp against it: half of zero is zero,
-/// which would silently erase an intentional rest rather than protect
-/// anything. Pure + testable.
+/// Why clamp at half the timeout, and never against a zero budget: #2094.
 fn resolve_turn_delay_ms(configured_ms: u64, budget_secs: u64) -> (u64, Option<String>) {
     let budget_ms = budget_secs.saturating_mul(1000);
     if budget_ms == 0 || configured_ms.saturating_mul(2) < budget_ms {
@@ -647,18 +161,10 @@ fn resolve_turn_delay_ms(configured_ms: u64, budget_secs: u64) -> (u64, Option<S
     (clamped, Some(warning))
 }
 
-/// (#2094) Extend `deadline` forward by `rest_ms` — the runtime-side
-/// soft-inactivity clock is EXTENDED by a harness-owned rest, never reset
-/// to "just now" (that would grant more headroom than the rest actually
-/// cost) and never left untouched (that would let the rest silently
-/// consume inactivity budget as if the dispatch had gone quiet). Pure +
-/// testable; mirrors `resolve_turn_delay_ms`'s shape.
-/// A reported token count as the loop's `u32` counters hold it.
 fn saturating_u32(n: u64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// (#3707) The stderr line for an unbroken repeat's escalation.
 fn announce_cycle_unbroken(tool: &str, repeats: usize) {
     eprintln!(
         "darkmux-runtime: tool `{tool}` returned the same result on {repeats} turns in a row \
@@ -667,9 +173,6 @@ fn announce_cycle_unbroken(tool: &str, repeats: usize) {
     );
 }
 
-/// (#3013) The operator-visible line for the re-read loop escalation. The
-/// caller escalates, which records it and carries the turn's pending answer
-/// out as every other escalation does.
 fn announce_reread_loop(repeats: u32) {
     eprintln!(
         "darkmux-runtime: {repeats} compactions in a row were followed by a turn that \
@@ -679,9 +182,6 @@ fn announce_reread_loop(repeats: u32) {
     );
 }
 
-/// How the per-call-budget line names a turn's completion tokens: the
-/// endpoint's count, else the runtime's estimate marked as one, else the
-/// plain statement that the server reported none.
 fn completion_tokens_label(reported: Option<u32>, estimate: Option<u32>) -> String {
     match (reported, estimate) {
         (Some(n), _) => format!("{n} completion tokens"),
@@ -694,17 +194,7 @@ fn extend_deadline_by_rest(deadline: std::time::Instant, rest_ms: u64) -> std::t
     deadline + std::time::Duration::from_millis(rest_ms)
 }
 
-/// (#2094 finding 3b) The soft-inactivity clock's COMPLETE reaction to a
-/// fired rest — both effects the call site (the guarded rest block inside
-/// `run_with_sleeper`'s loop) must apply together: extend the deadline
-/// (via [`extend_deadline_by_rest`]) AND clear the edge-trigger warning
-/// flag, since a fresh rest buys a fresh chance before the next soft
-/// warning fires. Bundled into one function — rather than leaving the
-/// call site to invoke `extend_deadline_by_rest` and reset the flag as
-/// two separate statements — so the CALL SITE's wiring is pinned by a
-/// single, directly-testable seam: a mutation that deletes the call to
-/// this function is a one-line diff at the call site, not two lines that
-/// could be half-deleted and half-missed.
+/// Why one function for both effects: #2094.
 fn absorb_rest_into_soft_inactivity_clock(
     last_proof_of_work: std::time::Instant,
     rest_ms: u64,
@@ -712,49 +202,8 @@ fn absorb_rest_into_soft_inactivity_clock(
     (extend_deadline_by_rest(last_proof_of_work, rest_ms), false)
 }
 
-/// (#2774 tier 2) The host-set turn-delay half of the pace file's THIRD
-/// state — a duty-cycle instruction (`pause: false, turn_delay_ms:
-/// Some(ms)`) rather than a full pause. Reads the pace file ONCE (its
-/// caller, [`honor_pace_pause`], reads it again right after for the
-/// pause branch — see that function's own doc for why this is a
-/// deliberate second read rather than a shared one) and, if the file is
-/// carrying a live, non-expired, non-zero `turn_delay_ms`, sleeps that
-/// duration exactly once — through the SAME `resolve_turn_delay_ms`
-/// budget clamp the operator's own configured `turn_delay_ms` goes
-/// through (#2094), never around it — then records it as a rest through
-/// the SAME `absorb_rest_into_soft_inactivity_clock` path every other
-/// harness-owned rest uses, so a duty-cycled turn never looks like a
-/// stall to the inactivity watchdog.
-///
-/// A `pause: true` file is left entirely alone here (nothing to duty-cycle
-/// — the caller's while-loop handles the full pause), and staleness is
-/// judged by the SAME `written_at_ms`/`max_pause_ms` heartbeat contract
-/// `pause` uses — [`pace::PaceReader::pause_is_expired`], the same method
-/// the pause path calls, not the raw [`pace::PaceFile::is_expired`]
-/// underneath it. There is no separate rule for this field, matching the
-/// module doc's "no per-reason opt-out."
-///
-/// (#2774 round-9 MF2) That distinction is the whole of a real defect.
-/// The raw fn computes `now_ms.saturating_sub(written_at)`, which clamps
-/// to `0` for a FUTURE-dated stamp — "maximally fresh, forever, as long
-/// as the SAME future-dated stamp sits there unchanged", in `pace.rs`'s
-/// own words. `pause_is_expired` exists precisely to add the
-/// one-grace-interval guard over that, and it had been wired to ONE of
-/// its two call sites. Measured on the raw fn: a pace file stamped ~10^10
-/// ms in the future, read five times, slept the full 15,000ms every time
-/// with no decay. The container's Docker VM clock running ahead of the
-/// host is a skew direction `pace.rs` documents as real and expected, so
-/// a long crawl could throttle at every turn boundary for the rest of the
-/// dispatch with the governor dead and unable to re-stamp it away.
-///
-/// Sharing the reader's future-skew grace with the pause path is safe
-/// because the two branches are mutually exclusive on any one tick: this
-/// function returns before its staleness check whenever `pause` is true,
-/// and the caller's poll loop breaks on `!pace.pause` before reaching its
-/// own check. So at most ONE of them consults the grace per turn
-/// boundary, and the deliberate double read of the pace file documented
-/// on [`honor_pace_pause`] — which exists to keep these two checks from
-/// interfering — is preserved, not reintroduced.
+/// Staleness goes through `pause_is_expired` (future-stamp grace), never the
+/// raw `PaceFile::is_expired`: #2774.
 #[allow(clippy::too_many_arguments)]
 fn apply_pace_duty_cycle_delay(
     pace_reader: &mut pace::PaceReader,
@@ -773,13 +222,6 @@ fn apply_pace_duty_cycle_delay(
     }
     let Some(host_delay_ms) = pace.turn_delay_ms.filter(|&d| d > 0) else { return };
     if pace_reader.pause_is_expired(&pace, checkpoint::unix_ms(), max_pause_ms) {
-        // Abandoned duty-cycle instruction — the writer went dark, same
-        // staleness rule a pause uses, INCLUDING the stamp-in-the-future
-        // guard (#2774 round-9 MF2; see this fn's own doc). Silent:
-        // `honor_pace_pause`'s own expiry warning covers the "governor
-        // went quiet" case for the pause path; duplicating that warning
-        // here (for a NON-pause instruction that was never blocking
-        // anything) would be noise.
         return;
     }
     let (delay_ms, warning) = resolve_turn_delay_ms(host_delay_ms, inactivity_budget_secs);
@@ -789,34 +231,15 @@ fn apply_pace_duty_cycle_delay(
     if delay_ms == 0 {
         return;
     }
-    // (#2877) Recorded as the rest STARTS, carrying its planned length, so
-    // a live viewer can show the rest while it happens.
+    // Why recorded as the rest starts: #2877.
     trajectory.append_paced_rest(turns, delay_ms, "thermal-duty-cycle", pace.state.as_deref());
     sleeper.sleep(delay_ms);
     (*last_proof_of_work, *inactivity_soft_warning_fired_in_window) =
         absorb_rest_into_soft_inactivity_clock(*last_proof_of_work, delay_ms);
 }
 
-/// (#2114 finding 7) The pace-file pause wait, extracted so it can be
-/// called from BOTH the main loop's turn-boundary check AND the resume
-/// catch-up pass (`run_with_sleeper`'s pre-loop block) — a resume into an
-/// active thermal pause must not barrel through its undispatched tool
-/// calls before honoring it. Blocks in ≤2s increments, re-reading the
-/// pace file each increment; returns once the file says `pause: false`,
-/// is absent/malformed, or has expired past `max_pause_ms` (see
-/// `PaceFile::is_expired` — a stale stamp is treated as abandoned).
-///
-/// (#2774 tier 2) Calls [`apply_pace_duty_cycle_delay`] FIRST, as a
-/// prelude — that function does its own, SEPARATE read of the pace file
-/// rather than sharing this one, deliberately: a shared read would mean
-/// this function's `pause_is_expired` (which mutates the reader's
-/// future-skew-grace tracking, see that method's own doc) and the
-/// prelude's staleness check could consume the SAME grace interval twice
-/// on one tick. Reading twice costs one extra `fs::read_to_string` per
-/// turn boundary — cheap, and it keeps the two staleness checks from ever
-/// interfering with each other. The prelude is a no-op whenever the pace
-/// file is absent, paused, or carries no `turn_delay_ms`, which covers
-/// every dispatch that has never seen a duty-cycle instruction.
+/// Why the resume pass calls it too: #2114. Why the prelude reads the pace
+/// file again: #2774.
 #[allow(clippy::too_many_arguments)]
 fn honor_pace_pause(
     pace_reader: &mut pace::PaceReader,
@@ -861,7 +284,6 @@ fn honor_pace_pause(
             break;
         }
         let reason = pace.reason_or_default();
-        // (#2877) Recorded as each increment starts; see the duty-cycle rest.
         trajectory.append_paced_rest(turns, PACE_POLL_INCREMENT_MS, &reason, pace.state.as_deref());
         sleeper.sleep(PACE_POLL_INCREMENT_MS);
         (*last_proof_of_work, *inactivity_soft_warning_fired_in_window) =
@@ -869,47 +291,20 @@ fn honor_pace_pause(
     }
 }
 
-/// (#2114) Whether `elapsed_secs` since the last proof-of-work reset looks
-/// like a suspected host sleep/wake rather than a genuine stall: more than
-/// 2x the FULL inactivity budget elapsed in a single top-of-loop check. A
-/// live, responsive loop's soft-deadline check runs every iteration, so a
-/// real stall would already have crossed the (smaller) soft threshold and
-/// fired the warning well before reaching 2x the full budget — a jump
-/// straight past that line without an intervening soft warning is the
-/// signature of the process having been paused by something OUTSIDE the
-/// loop's own control (a host suspend pausing the Docker VM), not the loop
-/// itself going quiet. `inactivity_budget_secs == 0` never counts as a
-/// jump (an unbounded budget has no "2x" to exceed).
+/// Why 2x the full budget: #2114.
 fn is_suspected_sleep_wake_jump(elapsed_secs: u64, inactivity_budget_secs: u64) -> bool {
     inactivity_budget_secs > 0 && elapsed_secs > inactivity_budget_secs.saturating_mul(2)
 }
 
-/// (#1221) The deliverable must be TEXT, never markup.
-///
-/// A model handed a closed thought can still re-open one, and that scratch
-/// work must not become the answer. ANCHORED deliberately: this engages only
-/// when the text LEADS with an opener. An answer that merely quotes the
-/// delimiter mid-sentence — which is exactly what a reviewer of this file
-/// writes — is handed over verbatim. The unanchored version of this check is
-/// the same bug class as the `rfind("</think>")` that truncated a quoting
-/// answer, and it is not worth reintroducing to tidy up markup that a real
-/// continuation never emits.
+/// Why anchored to leading markup: #1221.
 fn as_deliverable_text(s: &str) -> String {
     let t = s.trim_start();
     let leads_with_markup = t.starts_with(crate::budget_request::THINK_OPEN.trim());
-    // A never-closed thought becomes the deliverable (see `deliverable`), and
-    // an inline-think family's accumulation carries its own opener wherever the
-    // first slice put it. Strip when the text LEADS with markup or when it
-    // carries an UNMATCHED opener — an answer that merely quotes the delimiter
-    // in passing quotes it in balance or not at all, and keeps its text.
     let unmatched_opener = t.matches(crate::budget_request::THINK_OPEN.trim()).count()
         > t.matches(crate::budget_request::THINK_CLOSE.trim()).count();
     if !leads_with_markup && !unmatched_opener {
         return s.to_string();
     }
-    // Markup-led: strip EVERY delimiter, not just the leading one. Text
-    // accumulated across checkpoints can carry more than one opener, and
-    // half-stripped markup is the worst of both.
     t.replace(crate::budget_request::THINK_OPEN, "")
         .replace(crate::budget_request::THINK_OPEN.trim_end(), "")
         .replace(crate::budget_request::THINK_CLOSE, "")
@@ -918,99 +313,33 @@ fn as_deliverable_text(s: &str) -> String {
         .to_string()
 }
 
-/// (#1221) Everything the loop knows about the turn currently in flight: its
-/// two output regions, and the prefill message that carries them back to the
-/// model.
-///
-/// **This type exists because the state machine was written as loose
-/// variables first, and that cost two shipped defects.** Message lifetime and
-/// region lifetime are ONE lifetime, but they were managed by six `let mut`s
-/// mutated at seven sites, so it was possible — and it happened twice — to
-/// clear the index while leaving the message it pointed at. An orphaned
-/// prefill is not a cosmetic mess: nothing downstream can reconstruct the
-/// answer from it, so `lib.rs` hands raw `<think>` markup over as the
-/// deliverable.
-///
-/// So every transition that touches the prefill takes `&mut Vec<Message>` and
-/// does both halves. There is no method that clears the state without removing
-/// the message, which is what makes the leak unrepresentable rather than
-/// merely avoided.
-///
-/// The whole lifecycle. Only `absorb` grows the regions, and nothing outside
-/// the other six methods may move the prefill:
-///
-/// ```text
-///   begin()    a new logical turn starts — abandon anything live, reset
-///   absorb_reply()  a slice arrives at the boundary: route it into a
-///                region (`absorb`), stitched first where the endpoint
-///                restarts (#3833)
-///   hand_back()  a checkpoint — replace the prefill with the whole
-///                accumulation so the model RESUMES instead of restarting
-///   add_notes()  (#3833) runtime notes go in ahead of a live prefill,
-///                which moves it, so it stays last
-///   fold()     a terminal finish — the answer region becomes the deliverable
-///   supersede()  a salvage: the message goes, the regions stay
-///   abandon()  recovery — the message and the state go together
-/// ```
-///
-/// (#3833) `as_sent` reads the prefill without moving it: the conversation a
-/// request carries, with the live prefill as a note where the endpoint
-/// would restart it (`continues_by_note`).
+/// Why one type owns the prefill and its regions: #1221, #3833.
 #[derive(Default)]
 struct TurnAccum {
-    /// The reasoning region: everything inside this turn's think block.
     thought: String,
-    /// The answer region: everything the model has committed as its answer.
     answer: String,
-    /// The thought's closing delimiter has been written into the prefill.
-    /// Once closed it STAYS closed — re-opening a think block around an answer
-    /// tells the model its answer was scratch work.
+    /// Stays closed once closed: #1221.
     think_closed: bool,
-    /// This turn wrote reasoning at all. A turn that writes a long ANSWER and
-    /// never reasons hits the interval exactly like a thinking turn does, and
-    /// wrapping that answer in `<think>` is the category error prefill
-    /// continuation exists to avoid.
     is_reasoning: bool,
-    /// The accumulated thought already begins with the model's own `<think>`
-    /// (an inline-think family's raw content), so the prefill must not add a
-    /// second one.
     carries_own_opener: bool,
-    /// Where this turn's prefill sits in `messages`, while one is live.
     prefill_at: Option<usize>,
-    /// A salvage removed the prefill and kept the regions (`supersede`): the
-    /// turn's banked work is in no message until the turn ends.
     superseded: bool,
-    /// (#3833) The endpoint restarts a trailing assistant message, so a
-    /// request carries the live prefill as a note (`as_sent`) and the reply
-    /// to it, which opens a new turn, is stitched onto the banked one
-    /// (`absorb`). Fixed for the dispatch: `clear` leaves it alone.
+    /// Why: #3833.
     continues_by_note: bool,
 }
 
 impl TurnAccum {
-    /// A new logical turn. Any prefill still live belonged to the PREVIOUS
-    /// turn and must go with it — this is the transition that used to clear
-    /// the index and leave the message, which is the whole reason this type
-    /// exists.
+    /// Why this drops the previous turn's prefill: #1221.
     fn begin(&mut self, messages: &mut Vec<Message>) {
         self.abandon(messages);
     }
 
-    /// (#3833) A reply's slice, into the region it belongs to. Where the endpoint restarts a trailing assistant message
-    /// (`continues_by_note`), the reply to a live prefill is a new turn, not
-    /// the same one resumed: a leading think block it opens is reasoning, and
-    /// the text it repeats from the banked region it continues is dropped
-    /// (`cut_turn::trim_overlap`). Everywhere else the slice is routed as it
-    /// arrives.
+    /// Why: #3833.
     fn absorb_reply(&mut self, reasoning: &str, content: &str) {
         let stitched = self.stitch(reasoning, content);
         self.absorb(&stitched.reasoning, &stitched.content);
     }
 
-    /// (#3833) A reply's slice as `absorb_reply` routes it, without routing
-    /// it: as it arrived, or, after a note on an endpoint that restarts,
-    /// stitched (a leading think block as reasoning, a repeat of the banked
-    /// tail dropped).
     fn stitch(&self, reasoning: &str, content: &str) -> Stitched {
         if !(self.continues_by_note && self.prefill_at.is_some()) {
             return Stitched { reasoning: reasoning.to_string(), content: content.to_string(), repeated: false };
@@ -1025,49 +354,17 @@ impl TurnAccum {
         Stitched { reasoning: new_reasoning.to_string(), content: new_content.to_string(), repeated }
     }
 
-    /// (#3833) Whether a call's slice adds nothing to the turn, so the length
-    /// arm spends the stall budget on it rather than checkpointing: it is
-    /// empty (the one test before #3833), or, after a note on an endpoint
-    /// that restarts, it was a repeat of the banked tail with less than
-    /// `cut_turn::MIN_OVERLAP_CHARS` left over. Without the second half a
-    /// model re-emitting its last output verbatim was trimmed to nothing on
-    /// every call, the turn never grew, and the run never ended.
+    /// Why a repeat of the banked tail also adds nothing: #3833.
     fn adds_nothing(&self, reasoning: &str, content: &str) -> bool {
         let s = self.stitch(reasoning, content);
         let left = s.reasoning.trim().chars().count() + s.content.trim().chars().count();
         left == 0 || (s.repeated && left < crate::cut_turn::MIN_OVERLAP_CHARS)
     }
 
-    /// Route a slice, as it arrived, into the region it belongs to. The ONLY
-    /// place the regions grow.
+    /// The only place the regions grow.
     fn absorb(&mut self, reasoning: &str, content: &str) {
-        // Once the thought is closed, everything that follows is the answer —
-        // INCLUDING text that itself contains `<think>` markup. Testing the
-        // inline delimiters first sent post-close slices back into the
-        // thought, so a concluded turn never accumulated an answer at all: the
-        // gate then read an empty answer region, decided the call had produced
-        // nothing, and dropped a turn that had produced plenty.
-        // The model may close the block ITSELF, and on the primary dispatch
-        // surface it is free to. The premise this region machine was built on —
-        // "under `response_format` the model CANNOT emit `</think>`" — is TRUE
-        // and was measured, but it only covers schema-constrained roles:
-        // 17 of the 29 built-in roles declare no `output_schema`, including
-        // `coder`, `code-reviewer` and `analyst`. For those the inline qwen-3.x
-        // family emits its own closer, and nothing here used to watch for it.
-        //
-        // The cost was measured twice, independently. A live 66-call analyst
-        // dispatch generated 26,181 completion tokens and delivered 1,116
-        // characters; a review probe reproduced the same shape and got a
-        // deliverable of `" ANSWER-PART-TWO and that is all."`. In both, the
-        // answer sat in the THOUGHT region because the close that separated
-        // them was read as ordinary thought text.
-        //
-        // This is NOT the `rfind("</think>")` that was removed. That one
-        // searched the whole ACCUMULATION for the LAST occurrence and
-        // TRUNCATED at it, so an answer quoting the delimiter lost its tail.
-        // This splits THIS slice at the FIRST close and keeps BOTH halves —
-        // nothing is discarded, so a quoted delimiter costs a misfiled
-        // sentence rather than a deleted answer.
+        // After the close everything is answer, and the model may close the block
+        // itself; the slice splits at the first close and keeps both halves: #1221.
         if !self.think_closed {
             if let Some(at) = content.find(crate::budget_request::THINK_CLOSE.trim()) {
                 let (before, after) = content.split_at(at);
@@ -1084,41 +381,18 @@ impl TurnAccum {
             }
         }
         if self.think_closed {
-            // Reasoning that arrives AFTER the close is still reasoning: it
-            // belongs inside the block, not in the deliverable. Appending it to
-            // the thought keeps it carried back (so the model does not
-            // re-derive it next call) while `prefill_body` still emits the
-            // closing delimiter after it, so the block stays closed. Dropping
-            // it silently — which this did — is the discard-the-work bug in
-            // miniature. Rare in practice: once darkmux supplies the opener the
-            // provider stops tagging continuations as reasoning (measured: 13
-            // API calls, exactly one `model.reasoning` event), so this is the
-            // shape that shows up on a family that keeps tagging.
+            // Reasoning after the close stays in the thought, never the deliverable: #1221.
             self.thought.push_str(reasoning);
             self.answer.push_str(content);
             return;
         }
-        // An INLINE-think model (the qwen 3.x line) cut mid-reasoning leaves an
-        // UNCLOSED `<think>`, and `extract_think_blocks` deliberately bails on
-        // those — so `reasoning_content` is empty for exactly the shape this
-        // feature exists to handle. Detect it from the delimiters instead.
-        //
-        // Anchored at the START, not counted anywhere in the string. An
-        // unanchored `opens > closes` misclassifies any answer that quotes the
-        // opening delimiter as reasoning; a real inline-think turn LEADS with
-        // it. On a continuation the model resumes inside the block darkmux
-        // handed back and emits no opener at all, which falls through to the
-        // continuing-a-thought branch below.
+        // Why detect an unclosed inline `<think>`, anchored at the start: #1221.
         let trimmed = content.trim_start();
         let opener = crate::budget_request::THINK_OPEN.trim();
         let closer = crate::budget_request::THINK_CLOSE.trim();
         if trimmed.starts_with(opener) && trimmed.matches(opener).count() > trimmed.matches(closer).count() {
             self.is_reasoning = true;
-            // Only the FIRST slice decides whether the accumulation carries its
-            // own opener, because the flag governs whether a `<think>` is
-            // prefixed to the WHOLE thought. Setting it unconditionally let a
-            // later inline slice delete the opener from an accumulation that
-            // began as `reasoning_content` and needed one.
+            // Only the first slice decides the opener: #1221.
             if self.thought.is_empty() {
                 self.carries_own_opener = true;
             }
@@ -1128,10 +402,6 @@ impl TurnAccum {
         if !reasoning.trim().is_empty() {
             self.is_reasoning = true;
             self.thought.push_str(reasoning);
-            // BOTH fields present means the model finished thinking and had
-            // begun answering when the boundary hit. Discarding `content` here
-            // silently deleted committed text on the modal thinking-model
-            // shape.
             if !content.is_empty() {
                 self.think_closed = true;
                 self.answer.push_str(content);
@@ -1139,70 +409,25 @@ impl TurnAccum {
             return;
         }
         if self.is_reasoning {
-            // Continuing a thought darkmux opened. After a prefill the provider
-            // stops tagging the continuation as reasoning — we supplied the
-            // opener, so it comes back as ordinary content. Measured: 13 API
-            // calls produced exactly ONE `model.reasoning` event.
+            // After a prefill the continuation arrives as plain content: #1221.
             self.thought.push_str(content);
         } else {
             self.answer.push_str(content);
         }
     }
 
-    /// Which bound the NEXT call carries. A turn starts in the reasoning region
-    /// (we cannot know whether it will think until it answers, and sampling
-    /// finely is the cheap mistake) and moves to the answer region once a
-    /// checkpoint shows the output is plain content, or once a degeneracy
-    /// verdict has closed the thought.
-    ///
-    /// (#2164) `false` here is ALSO what a brand-new, nothing-absorbed-yet
-    /// turn returns — this function cannot, by itself, tell "mid-thought
-    /// continuation" apart from "turn just began, unproven". That
-    /// distinction is NOT made inside `TurnAccum`: `absorb()` (and the
-    /// `is_reasoning` it sets) only ever runs for a turn that has already
-    /// been checkpointed at least once, so a turn that completes cleanly in
-    /// ONE call never touches this struct's reasoning state at all — the
-    /// dispatch-scoped "has this model ever reasoned" signal the per-call-cap
-    /// decision needs lives in the caller (`dispatch_has_reasoned`), derived
-    /// straight from each response's `per_turn_reasoning`, not from here.
-    ///
-    /// (#3614) A SUPERSEDED turn reads as a brand-new one. Its regions are
-    /// kept only so an escalation can hand them over (`pending_answer`); the
-    /// next call opens a new turn, and its bound is chosen before `begin`
-    /// clears them, so reading them here gave that turn the answer bound of
-    /// the turn before it.
+    /// Why a superseded turn reads as a new one: #3614. Whether the dispatch
+    /// reasons at all is the caller's `dispatch_has_reasoned`: #2164.
     fn in_answer_region(&self) -> bool {
         !self.superseded && (self.think_closed || (!self.is_reasoning && !self.answer.is_empty()))
     }
 
-    /// Whether the region currently being written is the thought.
     fn writing_thought(&self) -> bool {
         self.is_reasoning && !self.think_closed
     }
 
-    /// The region the degeneracy gate should judge — whichever one is being
-    /// written. Judging the thought unconditionally left a non-reasoning turn
-    /// measuring an empty string, so degeneracy could never fire and a
-    /// repeating answer spun forever.
-    ///
-    /// (#2836) **Falls back to the other region when the chosen one is
-    /// empty**, because that same failure had a mirror image nobody had hit
-    /// yet. A model that reasons exclusively through `reasoning_content`
-    /// earns one honest degenerate verdict; the remedy is `close_thought()`,
-    /// which flips the judged region to the ANSWER — and `absorb` keeps
-    /// routing reasoning to the thought, so the answer never fills. From
-    /// that point the judge read `""` and returned `continue` forever while
-    /// the model reasoned on, unwatched. Measured live: six consecutive
-    /// `judged_chars: 0, verdict: continue` records, then the dispatch died
-    /// on an exhausted budget.
-    ///
-    /// An empty region does not mean "clean", it means the model is not
-    /// writing there. A verdict computed over zero characters is a vacuous
-    /// pass, and this function is where it was manufactured.
-    ///
-    /// (#3614) Nothing, for a SUPERSEDED turn, for the reason
-    /// `in_answer_region` gives: the next call is a new turn, and seeding its
-    /// stream gate with the previous turn's text judged that text as its own.
+    /// Why fall back to the other region when the chosen one is empty: #2836.
+    /// Why nothing for a superseded turn: #3614.
     fn carried(&self) -> &str {
         if self.superseded {
             return "";
@@ -1219,24 +444,13 @@ impl TurnAccum {
         }
     }
 
-    /// A degeneracy verdict: close the thought so the model answers FROM it
-    /// rather than re-deriving it. Written into the accumulation, so every
-    /// later checkpoint keeps handing back a closed thought plus the answer so
-    /// far.
     fn close_thought(&mut self) {
         self.think_closed = true;
     }
 
-    /// The message that goes back out: the WHOLE accumulation, assembled from
-    /// the regions and never parsed back out of a blob.
     fn prefill_body(&self) -> String {
         let mut body = String::new();
         if !self.thought.is_empty() {
-            // The delimiter contract lives in `budget_request` and is pinned by
-            // its own tests; assembling the same bytes by hand here would be a
-            // second copy that drifts. `carries_own_opener` is the one case
-            // those helpers cannot express: the model's raw content already
-            // OPENS the block, so prefixing a second one nests it.
             body.push_str(&if self.carries_own_opener {
                 let mut t = self.thought.clone();
                 if self.think_closed {
@@ -1253,16 +467,7 @@ impl TurnAccum {
         body
     }
 
-    /// Hand the turn back as a prefill so the model RESUMES it.
-    ///
-    /// REPLACES the previous prefill rather than appending beside it. A live
-    /// 30-checkpoint dispatch showed the cost of appending: thirty sibling
-    /// assistant messages, each opening its own `<think>` around a truncated
-    /// copy of the same answer. The model was not resuming a thought; it
-    /// restarted the same one every call and could never converge.
-    ///
-    /// The prefill must remain LAST — anything appended after it ends the
-    /// assistant turn and turns a continuation back into a restart.
+    /// Replaces the previous prefill, which must stay last: #1221.
     fn hand_back(&mut self, messages: &mut Vec<Message>) {
         let body = self.prefill_body();
         self.remove_prefill(messages);
@@ -1270,12 +475,7 @@ impl TurnAccum {
         self.prefill_at = Some(messages.len() - 1);
     }
 
-    /// (#3833) The conversation a request carries. Where the endpoint
-    /// restarts a trailing assistant message, the live prefill is replaced,
-    /// in place, by the note carrying its text (`cut_turn::note`: the
-    /// conclude-now wording once the thought is closed), and dropped when it
-    /// has no text; the conversation itself keeps the prefill. Elsewhere it
-    /// is the conversation as it is.
+    /// Why: #3833.
     fn as_sent(&self, messages: &[Message]) -> Vec<Message> {
         let mut sent = messages.to_vec();
         let is_prefill = |i: usize| sent.get(i).is_some_and(|m| m.role == "assistant");
@@ -1289,9 +489,7 @@ impl TurnAccum {
         sent
     }
 
-    /// (#3833) Add runtime notes to the conversation without ending a live
-    /// prefill: they go in AHEAD of it, so it stays last. Appended after it,
-    /// a note closed the assistant turn and the model restarted it.
+    /// Why ahead of the prefill: #3833.
     fn add_notes(&mut self, messages: &mut Vec<Message>, notes: Vec<Message>) {
         match self.prefill_at {
             Some(i) if i < messages.len() => {
@@ -1302,25 +500,11 @@ impl TurnAccum {
         }
     }
 
-    /// A terminal finish. The deliverable is the ANSWER region plus whatever
-    /// this final call added — assembled, never recovered by searching for a
-    /// delimiter.
-    ///
-    /// A concluding turn returns only the SUFFIX (a continuation carries just
-    /// the new text), so without this fold the accumulated body stays orphaned
-    /// in the prefill one slot earlier and `lib.rs` — which takes the last
-    /// assistant message — hands over the tail and nothing else. That is the
-    /// MODAL path, not an edge case: most turns conclude rather than
-    /// degenerate.
+    /// Why the deliverable is folded, not found by delimiter: #1221.
     fn fold(&mut self, messages: &mut Vec<Message>, message: &mut Message) {
         if self.prefill_at.is_none() {
             return;
         }
-        // Route the TERMINAL slice through the same region logic as every other
-        // slice. It used to bypass `absorb` entirely and be appended raw, so a
-        // model that closed its own block on the last call handed its trailing
-        // scratch work AND a dangling `</think>` over as the answer. A terminal
-        // turn is not a different kind of output; it is the last one.
         let tail = message.content.clone().unwrap_or_default();
         self.absorb_reply("", &tail);
         message.content = Some(self.deliverable(""));
@@ -1328,43 +512,17 @@ impl TurnAccum {
         self.clear();
     }
 
-    /// The prefill MESSAGE has been superseded by a real assistant message,
-    /// but the turn is not over — remove the message, keep the accumulation.
-    ///
-    /// The one place message lifetime and region lifetime legitimately part.
-    /// A per-turn-cap salvage produces a genuine assistant message (cleared
-    /// content, recovered tool calls) that is about to be pushed. The prefill
-    /// standing in for it has done its job: it carried the accumulation back to
-    /// the model, and the model has now answered.
-    ///
-    /// Leaving it produces TWO CONSECUTIVE assistant messages, which is an
-    /// invalid conversation shape — measured: the next request returned HTTP
-    /// 500. Folding instead ends the turn early and restores content that
-    /// salvage deliberately cleared. Neither is right; the prefill simply needs
-    /// to go while the regions stay.
-    ///
-    /// The regions are then the turn's banked work and are in no message: the
-    /// salvaged message's content was cleared. They stay until the next call
-    /// opens a new turn (`begin`), so a run that ends before that call, on any
-    /// escalation of this tool turn, hands them over through `pending_answer`.
-    /// That is all they are kept for: that next call is chosen and gated as a
-    /// fresh turn (`in_answer_region`, `carried`), never steered by them.
+    /// Why the message goes and the regions stay: #1221, #3614.
     fn supersede(&mut self, messages: &mut Vec<Message>) {
         self.remove_prefill(messages);
         self.superseded = true;
     }
 
-    /// Give up on this turn: the message and the state go together. Used by the
-    /// recovery path and by `begin`.
     fn abandon(&mut self, messages: &mut Vec<Message>) {
         self.remove_prefill(messages);
         self.clear();
     }
 
-    /// The answer this turn would hand over if the run ended right now, while
-    /// the turn's banked work is in no final message: a prefill is still live,
-    /// or a salvage superseded it (`supersede`). Once folded, the deliverable
-    /// is already the last message and there is nothing to override.
     fn pending_answer(&self) -> Option<String> {
         if self.prefill_at.is_none() && !self.superseded {
             return None;
@@ -1377,22 +535,8 @@ impl TurnAccum {
         }
     }
 
-    /// What this turn hands the operator, given whatever the final call added.
-    ///
-    /// ONE rule, shared by `fold` and `pending_answer`, because they disagreed
-    /// and that meant the SAME run produced a different deliverable depending
-    /// on whether it ended on `stop` or on a cap.
-    ///
-    /// The answer region when the thought was CLOSED — then we can tell scratch
-    /// from answer, and the scratch stays out. When it was NEVER closed we
-    /// cannot, and the accumulation itself is the deliverable. That is not an
-    /// edge case: measured on a live 66-call dispatch, the provider tagged
-    /// reasoning on call 1 only, so every later call arrived as untagged
-    /// content and was classified as more thought. The answer region was empty
-    /// for the whole turn — 26,181 completion tokens generated, 1,116
-    /// characters delivered, starting mid-sentence. Handing over nothing, or
-    /// only the last slice, is the discard-the-turn bug this feature exists to
-    /// end.
+    /// Why one rule for `fold` and `pending_answer`, and the whole thought when
+    /// it never closed: #1221.
     fn deliverable(&self, tail: &str) -> String {
         let mut out = String::new();
         if !self.think_closed && !self.thought.trim().is_empty() {
@@ -1403,12 +547,11 @@ impl TurnAccum {
         as_deliverable_text(&out)
     }
 
-    /// Whether a prefill is live — i.e. whether this turn has work banked.
     fn has_prefill(&self) -> bool {
         self.prefill_at.is_some()
     }
 
-    /// Private: the two halves that must never be done separately.
+    /// The two halves that must never be done separately.
     fn remove_prefill(&mut self, messages: &mut Vec<Message>) {
         if let Some(i) = self.prefill_at.take() {
             if i < messages.len() {
@@ -1429,14 +572,7 @@ impl TurnAccum {
 }
 
 
-/// (#3833) Where a resumed turn's prefill is: the trailing assistant
-/// message, moved to the end if anything follows it. A checkpoint written
-/// before runtime notes went ahead of a live prefill can end
-/// `[.., prefill, note]`; taking the last message as the prefill pointed the
-/// turn at the note. Moving the notes ahead of the prefill is where
-/// `add_notes` puts them now. `None` when no assistant message is free of
-/// tool calls, or when anything but a `system` note follows the last one:
-/// then it is an earlier answer, not a prefill, and nothing moves.
+/// Why: #3833.
 fn seat_resumed_prefill(messages: &mut [Message]) -> Option<usize> {
     let i = messages.iter().rposition(|m| m.role == "assistant" && m.tool_calls.is_none())?;
     if !messages[i + 1..].iter().all(|m| m.role == "system") {
@@ -1446,46 +582,14 @@ fn seat_resumed_prefill(messages: &mut [Message]) -> Option<usize> {
     Some(messages.len() - 1)
 }
 
-/// (#3833) A reply's slice as it goes into the turn's regions
-/// (`TurnAccum::stitch`), and whether a repeat of the banked tail was
-/// dropped from it.
 struct Stitched {
     reasoning: String,
     content: String,
     repeated: bool,
 }
 
-/// (#2165, revised #2171) Which bound governed the request that just came
-/// back — derived from `sent_reasoning_bound`/`sent_generation_bound`/
-/// `per_call_cap`, the values the cap-selection block already resolves
-/// before every request. Emission sites downstream (salvage, intra-turn-
-/// stall recovery, checkpoint continuation) call this instead of
-/// re-deriving the region, so the answer can never disagree with what was
-/// actually sent.
-///
-/// THREE-way, not two: #2171 added a GENERATION check-in
-/// (`generation_checkpoint_interval_tokens`) that bounds any call NOT
-/// carrying the reasoning bound, tighter than the raw answer bound
-/// (`max_tokens_per_call`). `sent_reasoning_bound` and
-/// `sent_generation_bound` are mutually exclusive by construction at the
-/// cap-selection site (the same `if/else if/else` that picks `per_call_cap`
-/// picks these two flags), so checking reasoning first, then generation,
-/// then falling through to the raw answer bound reproduces exactly the
-/// priority the cap-selection block already applied.
-///
-/// (#2836 stage 1) **Which bound a cut names depends on which bound cut it**,
-/// and before this the two could not differ so nothing had to ask. Sending
-/// the check-in interval as `max_tokens` made the observation interval and
-/// the wire ceiling the same number; now a streamed call carries the
-/// ceiling and the interval only governs when the runtime LOOKS. A cut can
-/// therefore come from either, and they are different knobs with different
-/// values and different provenance.
-///
-/// Found by a live run, not by the suite: a call that ran to the 10,000
-/// token ceiling recorded `bound=reasoning_checkpoint_interval/1000` beside
-/// `slice_tokens=10000`. The operator reading that record would tune the
-/// check-in interval to fix a ceiling problem. `cut_bound` below routes on
-/// [`CutSource`] so the record names the knob that actually acted.
+/// Why three bounds, checked in this order: #2171. Why it can differ from
+/// the bound that cut the call: #2836.
 fn active_bound(sent_reasoning_bound: bool, sent_generation_bound: bool, per_call_cap: u32) -> BoundRef {
     let sources = bounds::bound_sources();
     if sent_reasoning_bound {
@@ -1497,13 +601,7 @@ fn active_bound(sent_reasoning_bound: bool, sent_generation_bound: bool, per_cal
     }
 }
 
-/// (#2836 stage 1) The bound that ACTUALLY ended this call.
-///
-/// A runtime abort is the observation interval doing its job, so it names
-/// the check-in knob via [`active_bound`]. A server `length` finish is the
-/// wire ceiling, so it names `max_tokens_per_call` and carries the ceiling's
-/// value. On the non-streamed path the two are the same number and this
-/// collapses to the old behavior, which is why no existing record changes.
+/// Why: #2836.
 fn cut_bound(
     cut: CutSource,
     sent_reasoning_bound: bool,
@@ -1511,17 +609,11 @@ fn cut_bound(
     per_call_cap: u32,
     wire_max_tokens: u32,
 ) -> BoundRef {
-    // The runtime's own abort IS the observation interval acting.
     if matches!(cut, CutSource::RuntimeAbort(_)) {
         return active_bound(sent_reasoning_bound, sent_generation_bound, per_call_cap);
     }
-    // Otherwise the SERVER stopped generating, and which knob that was
-    // depends on which number the wire carried. On the non-streamed path
-    // the wire still carries the check-in interval, so a `length` finish
-    // there is the check-in firing exactly as it always did — this must
-    // stay identical to pre-Stage-1 behavior, and seven regression tests
-    // say so. Only when the wire carries the ceiling instead (the streamed
-    // path) is a server cut a ceiling hit.
+    // On the non-streamed path the wire carries the check-in interval, so a
+    // `length` finish there is the check-in: #2836.
     if wire_max_tokens == per_call_cap {
         return active_bound(sent_reasoning_bound, sent_generation_bound, per_call_cap);
     }
@@ -1532,16 +624,8 @@ fn cut_bound(
     )
 }
 
-/// (#1221/#1123) The mechanics both non-checkpointable shapes share: drop the
-/// unusable response, spend one unit of the bounded recovery budget, record it,
-/// and nudge.
-///
-/// What the two callers do NOT share is the accumulation. An EMPTY completion
-/// says nothing about the work already banked, so that path keeps its prefill
-/// and stays on the same turn — discarding five productive checkpoints because
-/// the sixth call came back blank is precisely the bug this feature exists to
-/// end. A DEGENERATE accumulation is different: it is proven to be repeating,
-/// and handing it back guarantees more of it, so that path abandons it first.
+/// Why an empty completion keeps its prefill and a degenerate one does not:
+/// #1221, #1123.
 #[allow(clippy::too_many_arguments)]
 fn recover_intra_turn_stall(
     messages: &mut Vec<Message>,
@@ -1549,10 +633,6 @@ fn recover_intra_turn_stall(
     turns: u32,
     completion_tokens: Option<u32>,
     stall_recoveries_used: &mut u32,
-    // (#2190) The resolved budget (operator override, or MAX_STALL_RECOVERIES)
-    // — threaded in rather than read from the constant, so this shared
-    // recovery path honors `runtime.max_stall_recoveries` the same as every
-    // other call site.
     stall_recovery_budget: u32,
     bound: BoundRef,
 ) {
@@ -1567,55 +647,7 @@ fn recover_intra_turn_stall(
     );
 }
 
-/// Run the tool-call loop to completion.
-///
-/// `trajectory` records each significant event (model.completed,
-/// tool.completed, compaction). When the recorder was opened against
-/// an unwritable path, its methods are no-ops — the loop runs the same
-/// either way.
-///
-/// `streaming` switches the per-turn chat call between SSE-streamed
-/// (default; emits model.partial trajectory events as chunks arrive)
-/// and single-shot non-streaming (opt-out for tests/benchmarks where
-/// determinism or simpler trajectory size matters). The accumulated
-/// final response is identical either way; the rest of the loop
-/// (tool dispatch, compaction triggering, finish_reason handling)
-/// doesn't change.
-/// (#2094) Thin wrapper over [`run_with_sleeper`] — constructs the real
-/// [`RealSleeper`], defaults the workspace root to `/workspace`, and
-/// resumes nothing, so every pre-#2114 call site (35+ at the time #2094
-/// landed, all tests) keeps this exact signature and needs no change.
-/// Tests that want to assert the turn-delay rest's exact call
-/// count/duration call [`run_with_sleeper`] directly with a recording
-/// sleeper instead.
-///
-/// (#2114) No longer `lib.rs`'s entry point — production now calls
-/// [`run_resumable`], which takes the out-dir root and an optional
-/// checkpoint explicitly. This one is `#[cfg(test)]` because nothing in
-/// the non-test binary calls it anymore, but the bulk of this file's test
-/// suite still calls it and shouldn't have to care about a feature it
-/// isn't testing.
-///
-/// (#2114 finding 3) Each call gets its OWN fresh host tempdir as its
-/// out-dir rather than a hardcoded path: this fn only ever runs on the
-/// TEST host (never inside the container `lib.rs` drives), where neither
-/// `/darkmux-out` nor the old `/workspace` exist as writable paths. Before
-/// this, every turn-boundary checkpoint write inside a `run()`-based test
-/// failed and logged — 1,230 "failed to write checkpoint" lines across the
-/// 124 tests that exercise this wrapper, noise that could mask a real
-/// failure. Hand-rolled with a PID+nanos+counter suffix so parallel test
-/// threads (same PID) never collide.
-///
-/// (#2707) This paragraph used to end "the dir is left behind in the OS
-/// temp root rather than cleaned up, same tradeoff `dispatch_internal.rs`'s
-/// `host_out` makes" — which stopped being true when #2114 finding 8 added
-/// the `remove_dir_all` at the bottom of this function, and a comment that
-/// contradicts the code six screens below it is the kind of artifact a
-/// reader trusts by mistake. The dir IS removed, on both the Ok and the Err
-/// path. The comparison to `host_out` was also the wrong one: a real
-/// dispatch's out-dir is kept ON PURPOSE (it holds the run's prompt,
-/// trajectory and checkpoint for the operator to read afterward), so it is
-/// not a tradeoff this test-only wrapper shares.
+/// Why a test-only wrapper with its own temp out-dir: #2114.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -1657,48 +689,22 @@ pub fn run(
         max_cumulative_tokens,
         max_tokens_per_call,
         reasoning_checkpoint_interval,
-        // (#2171) `run()` is the test-only convenience wrapper — its own doc
-        // above already keeps its signature frozen against unrelated params
-        // (out_dir/resume_from). The generation check-in is the same shape:
-        // a neutral `u32::MAX` here means `min(answer_max_tokens, MAX) ==
-        // answer_max_tokens`, so every one of this wrapper's 120+ existing
-        // call sites keeps its pre-#2171 per-call-cap behavior unchanged. A
-        // test that wants to exercise the generation check-in itself calls
-        // `run_with_sleeper` directly (see the `_generation_checkpoint_*`
-        // tests) the same way the resume/pace tests already do for
-        // out_dir/resume_from.
+        // Neutral: `min(answer_max_tokens, u32::MAX)` keeps the answer bound: #2171.
         Some(u32::MAX),
-        // (#2190) `None` = the built-in `MAX_STALL_RECOVERIES` (2) — this
-        // wrapper's frozen signature (see its own doc above) carries no
-        // param for the new knob; a test exercising the override calls
-        // `run_with_sleeper` directly, same pattern as the generation
-        // check-in override above.
         None,
         feedback_templates,
         response_format,
         &out_dir,
-        // (v3 checkpoint schema, security audit) `run()` has no role
-        // concept of its own (see this fn's own doc — its 35+ callers
-        // never touch resume) — a fixed literal is fine since it never
-        // resumes (`None` below) and this test-only path's own
-        // checkpoint-write assertions don't inspect `role_id`.
         "test-role",
         None,
         &RealSleeper,
     );
-    // (#2114 finding 8) Best-effort cleanup -- without this, 124+ test runs
-    // each leave a tempdir behind (checkpoint.json carries the FULL
-    // conversation), so a long-lived dev machine accumulates hundreds of
-    // stale dirs with real transcript content in $TMPDIR. Runs regardless
-    // of Ok/Err so a failing test doesn't skip it.
+    // Runs on Ok and Err; the dir holds a full transcript: #2114.
     let _ = std::fs::remove_dir_all(&out_dir);
     result
 }
 
-/// (#3074) Mark `call` started on disk, then run it. The marker is written
-/// first so a kill while the tool runs leaves a checkpoint a resume can read
-/// (`checkpoint::ToolStart`). `dispatcher` is `tools::dispatch` in production;
-/// a test passes one that looks at the checkpoint mid-call.
+/// Why the marker is written first: #3074.
 fn dispatch_marked(
     start: &checkpoint::ToolStart<'_>,
     call: &ToolCall,
@@ -1708,21 +714,15 @@ fn dispatch_marked(
     dispatcher(&call.function.name, &call.function.arguments)
 }
 
-/// (#3074) What a resume's catch-up pass did with one call. `interrupted` means
-/// the call was reported to the model instead of run, so it is NOT a tool
-/// success: it is recorded as an outcome of its own and proves no work.
+/// Why an interrupted call is not a tool success: #3074.
 struct CaughtUp {
     run: crate::tools::ToolRun,
     interrupted: bool,
 }
 
-/// (#3074) The failure reason a surfaced-not-run call carries on its
-/// `tool.completed` record.
 const INTERRUPTED_NOT_RERUN: &str = "interrupted before the kill; not re-run on resume";
 
 impl CaughtUp {
-    /// A call that never ran is `Failed` ("did not run", `ok: false`), which
-    /// also keeps it out of the inactivity timer's proof-of-work.
     fn outcome(&self, tool_name: &str) -> crate::failure_rate::ToolOutcome {
         if self.interrupted {
             crate::failure_rate::ToolOutcome::Failed { reason: INTERRUPTED_NOT_RERUN.to_string() }
@@ -1732,8 +732,6 @@ impl CaughtUp {
     }
 }
 
-/// (#3074) One call of a resume's catch-up pass: surface it to the model if the
-/// checkpoint says it had already started, otherwise mark it and dispatch it.
 fn catch_up_dispatch(
     seed: Option<&checkpoint::RunCheckpoint>,
     idx: usize,
@@ -1747,8 +745,6 @@ fn catch_up_dispatch(
     }
 }
 
-// (#3074) Test seam for the LIVE loop's call site: a thread-local observer
-// runs at the moment a tool would execute, then the real dispatcher does.
 #[cfg(test)]
 thread_local! {
     static DISPATCH_OBSERVER: std::cell::RefCell<Option<Box<dyn Fn()>>> =
@@ -1765,16 +761,6 @@ fn observed_dispatch(name: &str, raw_args: &str) -> crate::tools::ToolRun {
     crate::tools::dispatch(name, raw_args)
 }
 
-/// (#2114) Production entry point for a dispatch that may pause against a
-/// host-driven pace file and/or resume a prior checkpoint. Kept SEPARATE
-/// from [`run`] rather than adding these two params there: `run`'s
-/// pre-#2114 signature has 35+ call sites (mostly tests exercising
-/// unrelated behavior — compaction, feedback injection, cycle detection —
-/// that have no reason to learn about pace files or checkpoints), and
-/// every one of them would otherwise need a `Path::new(trajectory::
-/// RUNTIME_OUT_BASE), None,` tacked onto its argument list for a feature
-/// it doesn't touch. `lib.rs` (the only real caller that needs a
-/// non-default out-dir root or a resume) calls this one instead.
 #[allow(clippy::too_many_arguments)]
 pub fn run_resumable(
     client: &LmStudioClient,
@@ -1789,34 +775,16 @@ pub fn run_resumable(
     max_cumulative_tokens: Option<u32>,
     max_tokens_per_call: Option<u32>,
     reasoning_checkpoint_interval: Option<u32>,
-    // (#2171) The GENERATION check-in — bounds every call that does NOT
-    // carry the reasoning bound. None = GENERATION_CHECKPOINT_INTERVAL.
     generation_checkpoint_interval: Option<u32>,
-    // (#2190) Per-dispatch budget for intra-turn stall recoveries (empty
-    // `tool_calls`, or a runaway-reasoning cut). None = MAX_STALL_RECOVERIES.
     max_stall_recoveries: Option<u32>,
     feedback_templates: std::collections::BTreeMap<String, String>,
     response_format: Option<serde_json::Value>,
-    // (#2114 finding 3) Container out-dir root — where `pace.json` and
-    // `checkpoint.json` live. Production is always `/darkmux-out`
-    // (`trajectory::RUNTIME_OUT_BASE`, always mounted read-write — see
-    // `dispatch_internal::volume_mounts`); tests pass a tempdir.
-    // Deliberately NOT `/workspace`: that mount is `:ro` for crawl-kind
-    // dispatches (#1959) and, when writable, is the operator's own repo —
-    // either produces a checkpoint write failure or an untracked file in
-    // the operator's checkout.
+    // Why not `/workspace`: #2114.
     out_dir: &std::path::Path,
-    // (v3 checkpoint schema, security audit) The role id THIS run is
-    // dispatched as — stamped into every `checkpoint.json` write so a
-    // LATER `--resume-from` can refuse, host-side, to resume a checkpoint
-    // recorded under a different role. Never validated here (the runtime
-    // has no concept of "which role is more permissive than which"); the
-    // host does that comparison entirely (`dispatch_internal::stage_
-    // resume_checkpoint`). See `checkpoint::RunCheckpoint::role_id`'s doc.
+    // Stamped into each checkpoint; the host refuses a resume under another
+    // role. Never validated here.
     role_id: &str,
-    // (#2114) `Some` when this dispatch is resuming a prior checkpoint
-    // (`--resume <path>` / `DARKMUX_RESUME_CHECKPOINT`) — `initial_messages`
-    // is then IGNORED in favor of the checkpoint's own message history.
+    // When `Some`, `initial_messages` is ignored: #2114.
     resume_from: Option<checkpoint::RunCheckpoint>,
 ) -> Result<LoopOutcome> {
     run_with_sleeper(
@@ -1846,16 +814,7 @@ pub fn run_resumable(
 #[allow(clippy::too_many_arguments)]
 fn run_with_sleeper(
     client: &LmStudioClient,
-    // (#1187 audit finding) ALWAYS a local-LMStudio client, never the remote
-    // brain — even when `client` is configured with a `chat_url`/auth header
-    // override for a remote endpoint. `compaction_cfg.compactor_model` is
-    // always a local utility-model id (never a remote deployment name), so
-    // routing a compaction request through a remote-configured client either
-    // silently burns the remote endpoint's budget on the wrong model (Azure,
-    // which ignores the body's `model` field — the deployment is in the URL)
-    // or 404s and fails the WHOLE dispatch (OpenAI-style endpoints, which
-    // validate `model` server-side) — and both fire on exactly the long,
-    // tool-heavy dispatch this feature exists for, not on a trivial smoke.
+    // Always local, never the remote brain's client: #1187.
     compactor_client: &LmStudioClient,
     model: &str,
     initial_messages: Vec<Message>,
@@ -1865,33 +824,15 @@ fn run_with_sleeper(
     compaction_cfg: &compaction::CompactionConfig,
     max_turns: Option<u32>,
     max_cumulative_tokens: Option<u32>,
-    // (#1221) Per-call completion-token bound for ANSWER output;
-    // None = MAX_TOKENS_PER_CALL.
     max_tokens_per_call: Option<u32>,
-    // (#1221) How far the model reasons between check-ins;
-    // None = REASONING_CHECKPOINT_INTERVAL. A separate knob from the answer
-    // bound above because the two want opposite values — see the constants.
     reasoning_checkpoint_interval: Option<u32>,
-    // (#2171) The GENERATION check-in — bounds every call that does NOT
-    // carry the reasoning bound. None = GENERATION_CHECKPOINT_INTERVAL.
     generation_checkpoint_interval: Option<u32>,
-    // (#2190) Per-dispatch budget for intra-turn stall recoveries: a useless
-    // turn (empty `tool_calls`, or a runaway-reasoning cut) counts one, a
-    // productive turn pays one back (#2229), and the loop escalates when the
-    // count reaches it. None = MAX_STALL_RECOVERIES (2).
     max_stall_recoveries: Option<u32>,
     feedback_templates: std::collections::BTreeMap<String, String>,
-    // (#1038) Optional `response_format` envelope (the role's output_schema,
-    // wrapped as json_schema). When set, every model turn is grammar-constrained
-    // to that shape — local-model JSON malformation becomes impossible.
     response_format: Option<serde_json::Value>,
-    // (#2114) See `run_resumable`'s doc on the same two params.
     out_dir: &std::path::Path,
-    // (v3 checkpoint schema, security audit) See `run_resumable`'s doc on
-    // the same param.
     role_id: &str,
     resume_from: Option<checkpoint::RunCheckpoint>,
-    // (#2094) Injectable rest sleeper — see [`TurnSleeper`]'s own doc.
     sleeper: &dyn TurnSleeper,
 ) -> Result<LoopOutcome> {
     let mut agent = loop_phases::AgentLoop::new(
@@ -1920,80 +861,25 @@ fn run_with_sleeper(
         initial_messages,
         resume_from.as_ref(),
     );
-    // DETECTOR STATE DOES NOT SURVIVE A RESUME, ON PURPOSE. The detectors
-    // above and below (cycle, failure rate, reasoning loop, malformed turns,
-    // the unproductive-compaction and re-read counters) start empty on every
-    // process, including one that resumes a checkpoint. Two facts make that
-    // correct rather than a gap:
-    //
-    // 1. A host pause (the thermal governor's `pace.json`) does NOT end the
-    //    process: the loop rests in bounded increments inside it (see
-    //    `pace`), so a paused run keeps every detector's window. Only a
-    //    kill followed by `--resume` restarts them, and that is an explicit
-    //    act by the host or the operator, not a runaway.
-    // 2. The bounds that stop a runaway are NOT detector state and DO carry
-    //    across the resume: the turn count, the cumulative completion
-    //    tokens (`max_cumulative_tokens`) and the compaction count
-    //    (`bail_after_compactions`) are all restored from the checkpoint. A
-    //    run killed and resumed every few turns still hits those.
-    //
-    // What a fresh window loses is the warn-only history of the last few
-    // tool calls, which a checkpoint does not record. The alternative,
-    // persisting the windows, would put a detector's schema in the
-    // checkpoint's compatibility contract for a heuristic whose failure mode
-    // is one extra warning.
+    // Detector state starts empty on a resume, on purpose; the runaway bounds
+    // (turns, cumulative tokens, compaction count) are restored.
     if let Some(outcome) = agent.resume_catch_up(resume_from.as_ref()) {
         return Ok(outcome);
     }
     agent.run()
 }
 
-/// (#2836 stage 1) What the in-stream observer needs to do its job.
-///
-/// Grouped rather than passed as two more positional arguments: the pair is
-/// one idea (how often to look, and at what), and `run_streaming_turn`'s
-/// argument list is already at the point where another bare `u32` beside a
-/// `&str` reads as noise.
 struct Watch<'a> {
-    /// How often the runtime looks — the interval that used to ride out as
-    /// `max_tokens` and truncate this call. It no longer reaches the
-    /// endpoint.
     interval: u32,
-    /// The turn's accumulation from earlier continuations, so the in-stream
-    /// verdict judges the same scope the post-hoc one does.
     carried: &'a str,
-    /// (#2889) How long the stream may go without a chunk before the loop
-    /// wakes to say the model is still writing a tool call. Production is
-    /// [`STREAM_TICK`]; a test passes milliseconds.
     tick: std::time::Duration,
 }
 
-/// (#2889) Cadence of the "still writing a tool call" event while the
-/// endpoint is silent. LM Studio names a tool call immediately, then
-/// generates its arguments without sending a byte and delivers them in one
-/// chunk; without a tick nothing is written during that silence and the
-/// viewer reads it as a stall. One second, under the host's two-second
-/// heartbeat coalescing (`HEARTBEAT_MIN_INTERVAL` in
-/// `crates/darkmux-crew/src/dispatch_internal.rs`), so every host window
-/// has an event to forward and the cadence the viewer sees is the host's,
-/// unchanged.
+/// Why one second, under the host's heartbeat coalescing: #2889.
 pub(crate) const STREAM_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// A stream event that is not a chunk, as `run_streaming_turn` records it.
-///
-/// (#2889) A tick (`Idle`): once a tool call is named, the silence IS the
-/// model writing its arguments, so say so, with the counts unchanged. Before
-/// a name arrives a silence is prompt processing or a pause, and this names
-/// nothing. Deliberately NOT proof of work: `last_proof_of_work` and the
-/// soft warning are left alone, and the host does not reset its watchdog on
-/// this event. A tick proves only that the runtime is waiting, which a wedged
-/// endpoint would also produce.
-///
-/// (#3210) The engine's prefill progress (`mlx_lm.server`'s keepalive
-/// lines): recorded for the host to carry on the heartbeat. An ADVANCING
-/// report (past `prompt_processed`, the most this call has reported) is
-/// proof of work, like a chunk: a wedged engine reports no new progress. A
-/// repeat of the same count proves only that the socket is open.
+/// Why a tick is not proof of work and advancing prefill progress is:
+/// #2889, #3210.
 fn between_chunks(
     event: &crate::lmstudio::StreamEvent,
     accumulator: &ChunkAccumulator,
@@ -2027,13 +913,7 @@ fn between_chunks(
     }
 }
 
-/// A stream that failed mid-call, as `run_streaming_turn` ends it.
-///
-/// (#2836 stage 2) A SILENT stream ends the call, handing back what it
-/// produced (`Ok`, the cut). (#3839) An endpoint that ended the stream
-/// refusing the model's tool call fails the call (`Err`, for the loop to
-/// recover the turn), its records written first (`close_refused_stream`).
-/// Anything else fails as it always has.
+/// Why a silent stream is `Ok` (#2836) and a refused tool call is `Err` (#3839).
 fn stream_failure(
     e: anyhow::Error,
     trajectory: &mut Trajectory,
@@ -2055,13 +935,7 @@ fn stream_failure(
     Err(e)
 }
 
-/// (#3839) A refused call's records, as a finished call's are written: its
-/// stream closed (the turn loop goes on, so an open stream would read as one
-/// still running), then the reasoning it streamed before the refusal, so the
-/// trajectory shows what the model was thinking when it wrote the call. The
-/// separate field as `run_streaming_turn` records it, closed inline blocks as
-/// `observe_reasoning` does. The refused call itself never reached the
-/// runtime (the endpoint parsed and kept it), so no tool call is counted.
+/// Why the stream is closed and its reasoning recorded: #3839.
 fn close_refused_stream(trajectory: &mut Trajectory, seq: u32, accumulator: &mut ChunkAccumulator, observations: u32) {
     trajectory.append_model_streaming_end(
         seq,
@@ -2079,30 +953,12 @@ fn close_refused_stream(trajectory: &mut Trajectory, seq: u32, accumulator: &mut
     }
 }
 
-/// Run one SSE-streamed turn: consume the chunk iterator, emit a
-/// `model.partial` trajectory event per chunk (stats only — no content
-/// in the events to keep `trajectory.jsonl` bounded), and return the
-/// accumulated `ChatResponse` shaped identically to a non-streaming
-/// response. (#205)
-///
-/// Reasoning content delivered via the separate-field stream
-/// (`Delta.reasoning_content`, the Qwen 3 / DeepSeek pattern) is
-/// extracted from the accumulator and emitted as a `model.reasoning`
-/// trajectory event with `format=separate-field`, mirroring the
-/// inline-`<think>`-tag path that the caller handles post-turn.
 fn run_streaming_turn(
     client: &LmStudioClient,
     request: &ChatRequest,
     seq: u32,
     trajectory: &mut Trajectory,
-    // (#2114 finding 5) Mirrors the host watchdog's #1222 shakedown-3
-    // fix: a `model.partial` chunk is transport-level liveness (the
-    // model is actively delivering tokens — a wedged server/network
-    // still dies), so it resets the runtime's own soft-inactivity clock
-    // the same way tool.completed/compaction do. Before this, only the
-    // HOST reset on partials; the runtime's soft warning could still
-    // fire mid-stream on a long legitimate turn even though the host's
-    // hard kill wouldn't.
+    // Why a chunk resets the runtime's own inactivity clock: #2114.
     last_proof_of_work: &mut std::time::Instant,
     inactivity_soft_warning_fired_in_window: &mut bool,
     watch: Watch<'_>,
@@ -2111,45 +967,24 @@ fn run_streaming_turn(
     trajectory.append_model_streaming_start(seq, system_chars, prompt_chars);
     let mut accumulator = ChunkAccumulator::new();
     let mut last_content_bytes: usize = 0;
-    // (#2887 F3) Resolved ONCE and reused for the gate's own bounds AND for
-    // stamping every trajectory event it writes below — two separate calls
-    // to `degeneracy_policy()` (as this used to read) can only ever agree
-    // by chance, since each is a fresh env read; a single value read once is
-    // the one true source for both.
+    // Read once, for the gate's bounds and every record it stamps: #2887.
     let policy = crate::detection::degeneracy_policy();
     let mut gate = StreamGate::new(
         crate::stream_gate::GateBounds { interval_tokens: watch.interval },
         crate::reasoning_loop::measure_and_judge,
         watch.carried,
-        // (#2846) The stream gate is the FIRST of two gates; suppressing only
-        // the checkpoint gate would still let this one cut generation short,
-        // which is a second variable.
+        // Why: #2846.
         policy.measures(),
         policy.acts(),
     );
     let mut cut = CutSource::None;
-    // (#3210) The most prompt tokens the engine has reported processed on
-    // this call: a report only proves work when it moves past this.
+    // A progress report proves work only when it moves past this: #3210.
     let mut prompt_processed: u64 = 0;
-    // (#2889) Ticking, so the loop wakes during a silence and can say the
-    // model is still writing a tool call — see `TickingStream`'s doc.
     let stream = client.chat_streaming_ticking(request, watch.tick)?;
     for chunk_result in stream {
-        // (#2836 stage 2) A SILENT stream ends the turn; it does not kill the
-        // dispatch.
-        //
-        // The read timeout used to propagate as an `Err`, which `lib.rs`
-        // turns into `result: "error"` with no deliverable — every banked checkpoint of a long turn lost because
-        // the endpoint stopped talking at the end of it. The runtime already
-        // knows how to end a call and hand the accumulation back; this routes
-        // an idle stream into that path instead of off a cliff.
-        //
-        // Genuine transport failures still propagate. The distinction is a
-        // typed marker, not a string match.
+        // Why a silent stream ends the turn instead of failing the dispatch: #2836.
         let chunk = match chunk_result {
             Ok(crate::lmstudio::StreamEvent::Chunk(c)) => c,
-            // (#2889, #3210) No chunk: a tick, or the engine's prefill
-            // progress. See `between_chunks`.
             Ok(event) => {
                 between_chunks(
                     &event,
@@ -2171,10 +1006,7 @@ fn run_streaming_turn(
         let cumulative = accumulator.content_bytes();
         let delta_bytes = cumulative.saturating_sub(last_content_bytes);
         last_content_bytes = cumulative;
-        // (#2877) `generated_chars` counts everything the model is emitting:
-        // answer content, the separate-field reasoning buffer, and streamed
-        // tool-call arguments, so the viewer's token-rate scope reads a real
-        // rate while a model reasons and while it writes a tool call.
+        // Why tool-call arguments count too: #2877.
         let generated_chars = accumulator.generated_bytes();
         trajectory.append_model_partial(
             seq,
@@ -2188,32 +1020,12 @@ fn run_streaming_turn(
         *last_proof_of_work = std::time::Instant::now();
         *inactivity_soft_warning_fired_in_window = false;
 
-        // (#2836 stage 1) Observe. A clean verdict costs zero tokens and
-        // emits nothing the model can see — the stream simply keeps going.
-        // Intervention happens ONLY on detection, which is the inversion
-        // this issue is about: the loop used to cut first and decide after.
+        // Why a clean verdict emits nothing: #2836.
         match gate.ingest(&chunk) {
             crate::stream_gate::GateAction::Continue => {}
-            // (#2844) A clean observation is RECORDED, not discarded.
-            //
-            // The ratio used to reach the trajectory only when the gate cut,
-            // so an engine the gate never cuts produced no samples at all:
-            // four clean LMStudio runs yielded zero, while splash yielded 58.
-            // That is backwards from what is needed to ask whether one
-            // threshold suits both engines, and it is why darkmux could not
-            // answer that question about its own detector.
-            //
-            // These are cheap — one small record per observation boundary,
-            // a few per call — and they are the only way the threshold's
-            // margin can be checked against a distribution rather than
-            // against the corpus it was originally set on.
+            // Why clean observations are recorded: #2844.
             crate::stream_gate::GateAction::Observed { slice_chars, ratio, would_abort } => {
-                // (#2846) `would_abort` carries the suppressed finding. The
-                // record says the output WAS repeating even though the call
-                // was allowed to continue, which is the counterfactual the
-                // `record` (and `warn`) policy exists to produce. Recording it
-                // as `false` here would make such a run indistinguishable from
-                // a clean one, and the policy would measure nothing.
+                // Why the suppressed finding is recorded: #2846.
                 trajectory.append_gate_observation(
                     seq,
                     gate.observations(),
@@ -2222,10 +1034,6 @@ fn run_streaming_turn(
                     watch.interval,
                     would_abort,
                     policy.as_str(),
-                    // (#2887 F3) `Observed` never itself ends the call — that
-                    // is the branch's whole definition (see `GateAction`'s
-                    // own doc) — so this observation never acted, degenerate
-                    // or not.
                     false,
                 );
             }
@@ -2238,9 +1046,6 @@ fn run_streaming_turn(
                     watch.interval,
                     true,
                     policy.as_str(),
-                    // (#2887 F3) This observation's own verdict is what
-                    // ends the call — the `append_gate_abort` call just
-                    // below is for this SAME moment.
                     true,
                 );
                 eprintln!(
@@ -2250,13 +1055,7 @@ fn run_streaming_turn(
                      call was in flight. (#2836)",
                     gate.observations()
                 );
-                // (#2836) The gate's OWN verdict, recorded. Without this a
-                // runtime abort is the one cut in the system whose reason
-                // cannot be read back: `slice_tokens` is null (no usage ever
-                // arrives) and the `tail_ratio` on the checkpoint record
-                // downstream is the POST-HOC judge's number, computed over a
-                // different slice. Two judges disagreeing on one turn is
-                // exactly the failure this needs to be able to see.
+                // Why the gate's own verdict is recorded: #2836.
                 trajectory.append_gate_abort(
                     seq,
                     gate.observations(),
@@ -2267,12 +1066,7 @@ fn run_streaming_turn(
                     policy.as_str(),
                 );
                 cut = CutSource::RuntimeAbort(AbortReason::Degenerate);
-                // Leaving the loop drops the `TickingStream`, whose drop
-                // shuts the socket down at once (#2889 review) — its reader
-                // thread may be blocked in a read that would otherwise hold
-                // the connection open for the whole read timeout. The half-
-                // read connection never returns to ureq's pool. LMStudio
-                // logs `Client disconnected. Stopping generation...`.
+                // Dropping the `TickingStream` shuts the socket at once: #2889.
                 break;
             }
         }
@@ -2288,44 +1082,16 @@ fn run_streaming_turn(
         .and_then(|c| c.message.tool_calls.as_ref())
         .map(|tc| tc.len())
         .unwrap_or(0);
-    // (#2836 stage 1) A runtime abort never receives the final chunk, so
-    // `finish_reason` and `usage` never arrive — the loop cannot decide
-    // without ending the call, which is why the terminal state is
-    // synthesized here rather than read off the wire. `"length"` is
-    // deliberate: it routes into the arm that already knows how to close a
-    // thought and hand the accumulation back, and `CutSource` carries the
-    // provenance that a token comparison could not (see `is_ours_confirmed`
-    // / `is_ours_or_unknown`, which both answer correctly for an abort with
-    // no usage at all).
+    // An abort gets no final chunk, so its finish is synthesized as "length": #2836.
     if matches!(cut, CutSource::RuntimeAbort(_)) {
         if let Some(choice) = response.choices.first_mut() {
             choice.finish_reason = "length".to_string();
         }
         response.usage = None;
     }
-    // (B1) The only count a cut call has: what the runtime itself saw
-    // stream past before it ended the call. Marked as an estimate all the
-    // way to the trajectory; never folded in as a reported figure.
     let estimated_completion_tokens = matches!(cut, CutSource::RuntimeAbort(_))
         .then(|| saturating_u32(generated_bytes.div_ceil(crate::stream_gate::CHARS_PER_TOKEN) as u64));
-    // (#2836) Stamped ONLY on a call that emitted no tool calls, and the
-    // restriction is the whole point rather than a nicety.
-    //
-    // This number exists to check `CHARS_PER_TOKEN`, the constant that
-    // converts the operator's token-denominated check-in interval into the
-    // character cadence the gate actually counts. The gate counts TEXT —
-    // reasoning and content deltas — and deliberately does not accumulate
-    // tool-call argument fragments. `completion_tokens` counts everything
-    // the model generated, arguments included. On a tool-calling call the
-    // denominator therefore contains tokens whose characters are absent
-    // from the numerator, and the ratio collapses: measured live, a median
-    // of 1.58 and a floor of 0.25 on tool-calling calls against 3.93 on
-    // text-only ones, where the constant is right.
-    //
-    // Emitting the collapsed value would have been worse than emitting
-    // nothing: it reads like a calibration, so the obvious conclusion from
-    // a run's median is that the constant is 2x too high and the cadence
-    // should be halved. It is not, and it should not be.
+    // Why only on a call with no tool calls: #2836.
     let chars_per_token = response
         .usage
         .as_ref()
@@ -2342,74 +1108,16 @@ fn run_streaming_turn(
     );
     if let Some(reasoning) = reasoning_content {
         trajectory.append_model_reasoning(seq, &reasoning, "separate-field");
-        // (#406) Surface reasoning_content on the response message so
-        // the caller's plain-text-tool-call promoter can scan it.
-        // Without this the streaming path loses the reasoning field
-        // before promotion runs — and Qwen 3.x thinking-mode bails
-        // ride in reasoning, not content.
+        // Why reasoning stays on the message for the promoter: #406.
         if let Some(choice) = response.choices.first_mut() {
             choice.message.reasoning_content = Some(reasoning);
         }
     }
-    // (#2836) Stage 0 drives the stream to its end and never ends it
-    // itself, so the runtime is never the cutter here. Stage 1 feeds each
-    // chunk to a `StreamGate` and reports `RuntimeAbort` when it
-    // intervenes; the caller already routes on this field.
     Ok(StreamOutcome { response, cut, estimated_completion_tokens })
 }
 
-/// Measure per-turn context size: returns `(system_chars, prompt_chars)`.
-/// `system_chars` is the total length of system-role message content;
-/// `prompt_chars` is the total length of every other message — user
-/// content, assistant text, assistant tool-call args (function name +
-/// arguments JSON string), tool-result content. Stamped on
-/// `model.streaming.start` (#361) so operators can read per-turn
-/// context growth straight from the trajectory, independent of
-/// whether LMStudio's `usage` field arrived (#360).
-///
-/// **Counting choice**: we measure what the MODEL ATTENDS TO, not the
-/// wire-framing bytes. `tool_call.id` / `tool_call.kind` (always
-/// `"function"`) / message-envelope fields are excluded — those are
-/// transport-shape that doesn't carry semantic information the model
-/// reasons over. Future telemetry layers that need wire bytes (for
-/// API-cost calculations) should compute that separately rather than
-/// extend this function.
-/// (#479) Test whether the assistant message has at least one tool call
-/// with well-formed JSON arguments. Used by the per-turn-cap salvage
-/// path: when `finish_reason=length` lands with `completion_tokens` at
-/// the cap, the runtime salvages the tool call(s) ONLY when their args
-/// are well-formed JSON (i.e., the model finished emitting the call
-/// before being truncated on a subsequent reasoning run-on). Partial
-/// JSON args are NOT salvageable — dispatching with broken args would
-/// produce noise. The existing bail handles that case.
-/// (#1050) Reasoning-channel fallback for thinking models. On a TERMINAL turn
-/// (no tool calls) with empty content, the qwen3_5-family models route their
-/// entire answer into `reasoning_content` and leave `content` empty — so
-/// `final_assistant` would come back empty (every dispatch to them yields
-/// nothing). Promote the reasoning into `content` so the answer (e.g. the
-/// pr-reviewer's grammar-constrained JSON, which lands there) isn't lost.
-///
-/// Then ALWAYS strip `reasoning_content` — it must never enter the conversation
-/// history that's replayed to LMStudio on later turns (#406: reasoning-in-
-/// history caused a recursive-feedback regression). The promotion is safe under
-/// that invariant precisely because a no-tool-call turn is *terminal*: this
-/// message is the final answer and is never sent back on a subsequent request.
-/// A tool-call turn is left untouched (reasoning is just thinking; the tool call
-/// is the action) and its reasoning is stripped as before.
-///
-/// Also skips promotion on a `finish_reason == "length"` turn: that
-/// empty-content, reasoning-dump shape is the per-call-cap runaway the #414
-/// stall-recovery handles (pop, nudge, retry). Promoting there would lift a
-/// *truncated* dump into the answer AND make the content look non-empty,
-/// disabling that recovery. The reported bug is empty content on *successful*
-/// (`stop`) terminal turns.
-/// Resolve the finish reason the loop ACTS on. Presence of tool calls is
-/// ground truth; the wire's `finish_reason` is advisory: Google's
-/// OpenAI-compat layer finishes tool-calling turns with `"stop"` (observed
-/// live 2026-07-06 on gemini-3.1-pro — the turn carried a complete tool
-/// call, the stop arm ended the dispatch at turn 1 with empty content and
-/// the tool never ran). A salvaged per-turn-cap turn (#479) also acts as
-/// tool_calls, as before.
+/// Tool calls present means "tool_calls" whatever the wire says: Google's
+/// OpenAI-compat layer ends tool-calling turns with "stop".
 fn resolve_finish_reason(
     finish_reason: &str,
     has_tool_calls: bool,
@@ -2422,19 +1130,8 @@ fn resolve_finish_reason(
     }
 }
 
-/// (#2164) Returns the `reasoning_content` this call captured BEFORE any
-/// promotion or stripping happened — including on a turn where the strip
-/// below is about to wipe it. A caller that needs to know whether THIS
-/// response reasoned at all (e.g. `dispatch_has_reasoned`) MUST read this
-/// return value, not `msg.reasoning_content` after the call returns: for a
-/// terminal `tool_calls`/`stop` turn, `reasoning_content` has already been
-/// cleared to `None` by the time this function returns, and the field never
-/// makes it into `per_turn_reasoning` (assembled later, downstream of this
-/// call) at all. Found live during #2164 review: a probe with
-/// `reasoning_content` + tool calls + `finish_reason: "tool_calls"` sent
-/// turn 2 out under the ANSWER bound and fired the "no reasoning region"
-/// detector — for a model that DID reason, because the field was already
-/// gone by the time anything downstream looked for it.
+/// Returns the reasoning captured before stripping; read this, not the
+/// message afterward: #2164.
 fn promote_terminal_reasoning(msg: &mut Message, finish_reason: &str) -> Option<String> {
     let captured_before_strip = msg.reasoning_content.clone();
     let has_tools = msg.tool_calls.as_ref().is_some_and(|t| !t.is_empty());
@@ -2446,19 +1143,7 @@ fn promote_terminal_reasoning(msg: &mut Message, finish_reason: &str) -> Option<
             }
         }
     }
-    // (#1221) EXCEPT on a length finish. The strip exists so a normal turn's
-    // reasoning is not echoed back to the model on the next call — the usual
-    // convention, and correct. But a length turn is the one case that must
-    // carry its reasoning forward: the checkpoint gate hands it back inside the
-    // think region so the model RESUMES instead of restarting, and it cannot do
-    // that with a field this function already emptied.
-    //
-    // Ordering is why this has to live here rather than at the call site:
-    // `promote_terminal_reasoning` runs immediately after the response lands,
-    // while `per_turn_reasoning` — what the gate reads — is assembled much
-    // later. Clearing here made the gate see an empty string and take the
-    // "no reasoning to hand back" fallback on every single checkpoint,
-    // silently reducing the feature to a no-op.
+    // Why a length finish keeps its reasoning, and why here: #1221.
     if finish_reason != "length" {
         msg.reasoning_content = None;
     }
@@ -2477,24 +1162,11 @@ fn assistant_message_has_well_formed_tool_calls(msg: &Message) -> bool {
         .unwrap_or(false)
 }
 
-/// (#479) Count tool calls with well-formed JSON arguments. Companion
-/// to `assistant_message_has_well_formed_tool_calls` — the boolean
-/// predicate is for the detection decision; this returns the exact
-/// count for the trajectory event + operator-visible eprintln. Sharing
-/// the "well-formed" definition between predicate + count keeps the
-/// two in sync if the definition ever evolves.
-/// (#1959) Keep only the tool calls whose arguments actually parse.
-///
-/// The companion to `count_well_formed_tool_calls` — that one reports, this
-/// one enforces, and for most of this feature's life only the reporting half
-/// existed. Applied ONLY on the salvage path: everywhere else a malformed
-/// tool call is the model's own output and belongs in the transcript, where
-/// the failure-rate detector can see it. Here it is an artifact of OUR cut.
+/// Salvage path only; elsewhere a malformed call belongs in the transcript: #1959.
 fn retain_well_formed_tool_calls(msg: &mut Message) {
     if let Some(tcs) = msg.tool_calls.as_mut() {
         tcs.retain(tool_call_is_well_formed);
-        // An empty vector is not the same as no tool calls: `resolve_finish_reason`
-        // asks whether any remain, and a `Some([])` would answer "yes".
+        // `Some([])` would read as "has tool calls".
         if tcs.is_empty() {
             msg.tool_calls = None;
         }
@@ -2514,44 +1186,16 @@ fn count_well_formed_tool_calls(msg: &Message) -> usize {
         .unwrap_or(0)
 }
 
-// ─── (#2169) malformed structured tool-call names ──────────────────────
 
-/// The `tool` role message body every invalid-name call's `tool_call_id`
-/// gets. The OpenAI-compatible chat-completions protocol LM Studio
-/// implements requires exactly one `tool` message per id in the
-/// assistant's `tool_calls` array — omitting one for calls that get
-/// coalesced into a single feedback note is rejected by the endpoint on
-/// the NEXT request (a missing tool_call_id reference). Rather than
-/// repeat the full "N tool call(s) carried names that are not tools…"
-/// text N times (which is the shape #2169 exists to STOP — one turn was
-/// observed producing 48 near-duplicate error strings), every invalid
-/// call gets this short constant body; the ONE synthetic feedback
-/// message queued alongside it (`FeedbackInjector::queue_malformed_tool_names`)
-/// carries the real explanation + the tool list, and is what the model
-/// actually reads to correct course. This is the "one message per id
-/// with a short constant body" option named in PR #2169's description —
-/// `Message::tool_result` already builds exactly this shape, so no new
-/// message constructor was needed.
+/// One short body per invalid call's `tool_call_id`, which the protocol
+/// requires; the one feedback message carries the explanation: #2169.
 const MALFORMED_TOOL_CALL_RESULT_BODY: &str =
     "[darkmux-runtime] not executed — this call's name is not a real tool. \
      See the system note this turn for the full explanation and the list of \
      tools you can actually call.";
 
-/// Sanitize a malformed tool-call `name` before any part of it rides into
-/// a trajectory event (and from there, a flow record, and potentially an
-/// HTTP header on a hook delivery — #2178's `sanitize_header_value` in
-/// `darkmux-flow` filters the SAME allowlist at that later boundary; this
-/// is the same idea applied at the point of origin so the value is
-/// already clean by the time it reaches any downstream sink). Model
-/// output is untrusted content — Devstral's sliced-`[TOOL_CALLS]` name
-/// has been observed carrying newlines and arbitrary punctuation from
-/// quoted code.
-///
-/// Allowlist: tab, space, and the visible ASCII range `0x21..=0x7E` —
-/// anything else (including CR/LF) becomes `_`. Capped at 40 chars: enough
-/// to recognize the pattern (a snippet of quoted code, the `[TOOL_CALLS]`
-/// marker itself), never enough to leak the model's full generation into
-/// telemetry.
+/// Model output is untrusted: printable ASCII only, 40 chars, before it
+/// reaches any record or header: #2169, #2178.
 fn sanitize_sample_name_prefix(raw: &str) -> String {
     const MAX_LEN: usize = 40;
     raw.chars()
@@ -2566,16 +1210,10 @@ fn sanitize_sample_name_prefix(raw: &str) -> String {
                 '_'
             }
         })
-        // Every char post-filter is a single ASCII byte, so char-count
-        // truncation here is also byte-count truncation of the result.
         .take(MAX_LEN)
         .collect()
 }
 
-/// Classify why `name` fell outside `allowed_tool_names` — see
-/// [`MalformedReason`]'s doc for what distinguishes the two cases.
-/// (#479, #2963) Whether a tool call's arguments parse: the one predicate
-/// the salvage's `retain_well_formed_tool_calls` and `plan_tool_calls` share.
 fn tool_call_is_well_formed(tc: &ToolCall) -> bool {
     serde_json::from_str::<serde_json::Value>(&tc.function.arguments).is_ok()
 }
@@ -2588,41 +1226,7 @@ fn classify_invalid_tool_call(name: &str) -> MalformedReason {
     }
 }
 
-/// Partition a turn's structured tool calls into THREE buckets — (1)
-/// dispatchable, (2) a real darkmux tool this dispatch wasn't granted, (3)
-/// not a real tool at all — BEFORE any of them reach `tools::dispatch`
-/// (#2169). (#2963) It follows the turn's plan (`plan_tool_calls`, made
-/// before `model.completed` was written) rather than re-deciding by name,
-/// so the calls that run are exactly the ones that record left unmarked; a
-/// `Discarded` call (cut off mid-arguments by the #479 salvage) falls in no
-/// bucket. See [`MalformedReason`]'s doc for why buckets (2) and (3)
-/// are kept separate rather than one "invalid" bucket.
-///
-/// Structured `tool_calls` come back from LM Studio's API already
-/// parsed — unlike the plain-text promoter (`plain_text_tool_calls.rs`),
-/// which validates every name against `allowed_tool_names` before it ever
-/// becomes a `ToolCall`, nothing upstream of this point checked a
-/// STRUCTURED call's name pre-#2169. Partitioning here — before
-/// `calls_snapshot` is captured, before the dispatch loop, before the
-/// cycle/failure-rate detectors ever see a call — means neither an
-/// invalid-name nor an ungranted-real-tool call can ever reach
-/// `tools::dispatch`, never reach `FailureRateDetector::record`/
-/// `CycleDetector::record` (so neither can contribute to the #419
-/// consecutive-failure cascade), and never gets checkpointed as a
-/// "pending" call a resume would replay.
-///
-/// Applies uniformly to every source of a turn's `calls`: an organic
-/// `finish_reason=tool_calls` response, AND a #479 per-turn-cap salvage
-/// (salvage sets `assistant_message.tool_calls` to the well-formed-JSON
-/// subset via `retain_well_formed_tool_calls`, then routes through the
-/// SAME `"tool_calls"` match arm this partition lives in) — salvage
-/// filters on JSON well-formedness, this filters on name membership; the
-/// two are orthogonal and a salvaged batch gets both. Composes the same
-/// way with #2171/#2176's generation-checkpoint-bound salvage, which
-/// re-enters this exact arm too — see
-/// `generation_bound_salvage_and_malformed_names_compose_on_the_same_turn`
-/// in this module's tests for a probe through `run_with_sleeper` that
-/// exercises both on one turn.
+/// Why calls are partitioned before dispatch, by the turn's plan: #2169, #2963.
 fn partition_by_plan(
     calls: Vec<ToolCall>,
     plan: &[CallFate],
@@ -2641,30 +1245,16 @@ fn partition_by_plan(
     (granted, ungranted, not_a_tool)
 }
 
-/// (#2963) What becomes of one tool call a model returned. Decided once per
-/// turn, before `model.completed` is written (`plan_tool_calls`), and then
-/// followed by the dispatch (`partition_by_plan`), so the record's
-/// `runs: false` marks and what actually runs cannot disagree.
+/// Why decided once, before `model.completed`: #2963.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallFate {
-    /// Dispatched to its tool.
     Runs,
-    /// A real tool this dispatch was not granted (#2169).
     NotGranted,
-    /// Not a tool at all (#2169).
     NotATool,
-    /// Never reaches the partition: cut off mid-arguments and dropped by the
-    /// #479 salvage, or on a turn that dispatches nothing (the #2836 discard,
-    /// a `length` finish, a context overflow).
+    /// Cut off mid-arguments (#479), or on a turn that dispatches nothing.
     Discarded,
 }
 
-/// (#2963) The fate of each of a turn's tool calls, in their order. A turn
-/// that does not dispatch its calls (`dispatches` false) discards them all;
-/// a #479 salvage discards the ones whose arguments do not parse
-/// (`tool_call_is_well_formed`, the predicate `retain_well_formed_tool_calls`
-/// uses); the rest are sorted by name, as #2169's partition always did: a
-/// granted call runs, a real ungranted tool and a non-tool do not.
 fn plan_tool_calls(
     calls: &[ToolCall],
     dispatches: bool,
@@ -2681,8 +1271,7 @@ fn plan_tool_calls(
             } else {
                 match classify_invalid_tool_call(&call.function.name) {
                     MalformedReason::RealToolNotGranted => CallFate::NotGranted,
-                    // `Unknown` is a reader's value (#3035); this classifier
-                    // never returns it.
+                    // `Unknown` is a reader's value: #3035.
                     MalformedReason::NotATool | MalformedReason::Unknown => CallFate::NotATool,
                 }
             }
@@ -2690,21 +1279,6 @@ fn plan_tool_calls(
         .collect()
 }
 
-/// Handle ONE reason-bucket of a turn's non-dispatchable tool calls
-/// (#2169): never dispatch them, coalesce into ONE feedback message worded
-/// SPECIFICALLY for `reason` (see [`MalformedReason`]'s doc — the two
-/// reasons need different wording, not just a different counter), emit ONE
-/// `dispatch.tool.malformed_names` trajectory event carrying `reason` +
-/// this bucket's own count + a sample name, and satisfy the OpenAI
-/// tool-message-per-`tool_call_id` protocol with
-/// `MALFORMED_TOOL_CALL_RESULT_BODY`'s short constant body (same body for
-/// both reasons — the reason-specific explanation lives in the ONE
-/// feedback message, not repeated per call). No-op when `calls` is empty.
-///
-/// Called once per bucket at the call site — a turn carrying BOTH an
-/// ungranted-real-tool call and a not-a-tool call gets TWO events, TWO
-/// feedback messages, correctly separated telemetry, rather than one
-/// muddled bucket.
 #[allow(clippy::too_many_arguments)]
 fn handle_invalid_tool_calls(
     calls: &[ToolCall],
@@ -2720,8 +1294,6 @@ fn handle_invalid_tool_calls(
         return;
     }
     let count = calls.len() as u32;
-    // One representative name is enough to recognize the pattern; the
-    // trajectory event's `count` already names how many there were.
     let sample_name_prefix = sanitize_sample_name_prefix(&calls[0].function.name);
     eprintln!(
         "darkmux-runtime: ⚠ {reason:?} — {count} structured tool call(s) this turn \
@@ -2739,9 +1311,6 @@ fn handle_invalid_tool_calls(
             feedback_injector.queue_malformed_tool_names(count as usize, &tools_str);
         }
         MalformedReason::RealToolNotGranted => {
-            // Unlike the not-a-tool case, these names ARE meaningful — the
-            // model named a real tool, just one it doesn't have. Naming
-            // which one(s) in the feedback is the corrective signal.
             let mut offending: Vec<&str> =
                 calls.iter().map(|c| c.function.name.as_str()).collect();
             offending.sort_unstable();
@@ -2763,24 +1332,12 @@ fn handle_invalid_tool_calls(
     }
 }
 
-/// (#465) Extract the `path` field from a tool call's JSON arguments —
-/// used by the test-cadence-drift detector to recognize "same file
-/// edited again" vs "moved to a different file" without coupling to
-/// the typed `EditArgs`/`WriteArgs` structs in the tools module.
-///
-/// Returns `None` if the JSON doesn't parse, or if `path` is missing
-/// or non-string. Callers degrade safely on `None` (don't increment
-/// the repetition counter — treat as "unknown target").
 fn extract_edit_target_path(raw_args: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(raw_args)
         .ok()
         .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(String::from))
         .map(|p| {
-            // (#471) Lexically normalize so `./src/lib.rs`, `src/lib.rs/`,
-            // and `src/../src/lib.rs` all compare equal in the same-file
-            // drift check. Purely lexical — no filesystem access (the
-            // sandbox path may not exist on the host, and canonicalize
-            // would add a syscall per edit).
+            // Lexical only: the sandbox path may not exist on the host: #471.
             let n = normalize_path_lexical(&p);
             if n.is_empty() {
                 p
@@ -2790,24 +1347,17 @@ fn extract_edit_target_path(raw_args: &str) -> Option<String> {
         })
 }
 
-/// (#3074) Whether one logical turn has generated as many tokens as the
-/// context window holds. Without a configured window there is nothing to
-/// derive the bound from, so it never is.
 fn turn_fills_window(context_window: Option<u32>, turn_tokens: u32) -> bool {
     context_window.is_some_and(|window| turn_tokens >= window)
 }
 
-/// Which bound ended a turn's run of checkpoint continuations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContinuationLimit {
-    /// (#2171) The generation check-in's continuation count.
     GenerationBudget,
-    /// (#3074) The turn generated as many tokens as the context window holds.
     ContextWindow,
 }
 
 impl ContinuationLimit {
-    /// The bound that applies, the more specific count first.
     fn reached(generation_budget_exhausted: bool, window_filled: bool) -> Option<Self> {
         match (generation_budget_exhausted, window_filled) {
             (true, _) => Some(Self::GenerationBudget),
@@ -2824,7 +1374,6 @@ impl ContinuationLimit {
     }
 }
 
-/// The numbers [`continuation_limit_outcome`] reports.
 struct ContinuationFacts<'a> {
     turns: u32,
     turn_tokens: u32,
@@ -2838,8 +1387,6 @@ struct ContinuationFacts<'a> {
     answer_max_tokens: u32,
 }
 
-/// The escalation for a turn that ran out of checkpoint continuations: say so
-/// on stderr, record it, and hand the banked work on.
 fn continuation_limit_outcome(
     trajectory: &mut Trajectory,
     limit: ContinuationLimit,
@@ -2885,46 +1432,18 @@ fn continuation_limit_outcome(
     }
 }
 
-/// Inactivity soft-warning threshold (seconds) for a given budget (#466,
-/// hardened in #474). The linear 75% point, floored so it never fires on
-/// loop iteration 1 (budget=1 → 0 without the floor) and held strictly
-/// below the budget so a soft warning always precedes the host's hard
-/// kill.
-///
-/// We deliberately do NOT impose an absolute minimum headroom (e.g.
-/// "always ≥30s before the kill"). For any budget below ~120s such a cap
-/// forces the warning earlier than 75% — and for small budgets it
-/// collapses to "fire on iteration 1" and becomes non-monotonic (a 31s
-/// budget would warn EARLIER than a 30s one — the bug #474's first cut
-/// shipped). Proportional 25% headroom is the coherent, monotonic model;
-/// the hard kill at 100% is the unconditional safety net for the
-/// small-budget edge.
+/// Why 75% with no absolute minimum headroom: #474.
 fn inactivity_soft_threshold_secs(budget_secs: u64) -> u64 {
-    // (#3074) `0` is UNBOUNDED: the host sets no deadline, so there is no
-    // kill to warn about and the threshold can never be reached.
+    // 0 is unbounded: #3074.
     if budget_secs == 0 {
         return u64::MAX;
     }
     const RATIO: f64 = 0.75;
     let linear = ((budget_secs as f64) * RATIO) as u64;
-    // clamp(low, high): never zero; never >= budget (always some headroom).
     linear.clamp(1, budget_secs.saturating_sub(1).max(1))
 }
 
-/// One step of the same-file test-cadence-drift state machine (#465/#472).
-/// Given the just-edited path (`None` when the edit args were malformed or
-/// path-less), the previously-edited path, the current consecutive-edit
-/// counter, and the fire threshold, returns the new
-/// `(last_edited_path, counter, fired_path)`:
-///
-/// - same path as last → increment the counter
-/// - a new path        → reset counter to 1, remember the path
-/// - `None` (#472)      → HOLD state: neither increment nor reset, so a
-///   transient malformed-args edit can't erase an in-progress thrash run
-/// - counter reaches `threshold` → `fired_path = Some(path)` and the
-///   counter + path edge-reset, so the next nudge needs another full run
-///
-/// Pure + total so the detector is unit-testable independent of `run()`.
+/// A malformed or path-less edit holds state: #472.
 fn cadence_drift_step(
     path: Option<&str>,
     last_edited_path: Option<String>,
@@ -2945,10 +1464,6 @@ fn cadence_drift_step(
     }
 }
 
-/// Lexically clean a path: drop `.` components, fold `..` against the
-/// preceding normal component, and drop trailing separators — without
-/// touching the filesystem (unlike `Path::canonicalize`). Leading `..`
-/// (no preceding component to pop) is preserved. (#471)
 fn normalize_path_lexical(p: &str) -> String {
     use std::path::{Component, Path, PathBuf};
     let mut out = PathBuf::new();
@@ -2970,115 +1485,30 @@ fn normalize_path_lexical(p: &str) -> String {
     out.to_string_lossy().into_owned()
 }
 
-/// (#1001) BLAKE3 hex of a tool's target file at detector-firing time, so a
-/// caution keyed to a file can later be ranked DOWN as stale when that file's
-/// content has since changed (the staleness check in #1002 recomputes with the
-/// same algorithm). Derives the file from the tool's `path` arg; best-effort —
-/// a non-file tool (no `path`), an absent/unreadable file, or a file past the
-/// size guard yields `None` (no hash, never a misleading one). The guard bounds
-/// the read so a pathological file can't stall the loop. BLAKE3 (not std
-/// `DefaultHasher`) because this hash is persisted and compared across
-/// dispatches/versions — it must be stable forever.
+/// BLAKE3 because the hash is persisted and compared across versions: #1001.
 fn detector_code_hash(canonical_args: &str) -> Option<String> {
-    /// 10 MiB — far above any source file a coder dispatch edits; a larger
-    /// "file" is almost certainly not code, so skip rather than read it all.
     const MAX_HASH_BYTES: u64 = 10 * 1024 * 1024;
-    // The model's `path` is resolved as the file tools resolve it: a relative
-    // one against the run's workspace root (`/workspace` in a container, the
-    // host path a sandbox on the host names, #3654), an absolute one as
-    // itself. The worst case is a `None` hash (a missed staleness signal),
-    // never a wrong-file hash for a path that doesn't resolve — best-effort
-    // by design.
+    // Why resolved as the file tools resolve it: #3654.
     let path = serde_json::from_str::<serde_json::Value>(canonical_args)
         .ok()?
         .get("path")?
         .as_str()?
         .to_owned();
-    // One open, never a named pipe or device (a swap after a separate check
-    // could block the loop for ever), refused unread over the cap.
+    // One open, never a named pipe or device, so the loop cannot block.
     let path = crate::tools::workspace::root().join(path);
     let bytes = crate::tools::workspace::read_whole_regular_bytes(&path, MAX_HASH_BYTES).ok()?;
     Some(blake3::hash(&bytes).to_hex().to_string())
 }
 
-/// (#2792) The occupancy the compaction decision is made against.
-///
-/// `latest_prompt_tokens` is what the endpoint reported for the request that
-/// ALREADY WENT OUT. By the time this is consulted, the loop has appended the
-/// assistant turn and every tool result it produced, so that number describes
-/// a SMALLER conversation than the one about to be sent. Deciding on it alone
-/// lets one large tool result carry the next request straight past the
-/// declared context window with nothing compacting in between — measured on a
-/// real run as a turn reporting 6,290 followed by a request of 38,446 against
-/// a declared 32,000.
-///
-/// That is a hard failure, not a slow one: a model loaded at the window its
-/// profile declares answers the oversized request with HTTP 400 ("the number
-/// of tokens to keep from the initial prompt is greater than the context
-/// length"). It went unnoticed only because the loaded instance was larger
-/// than the declared window and the request fit anyway.
-///
-/// So the local chars/4 estimate over the CURRENT thread is taken every turn,
-/// and the larger of the two wins. Taking the max — rather than preferring the
-/// estimate — keeps the endpoint's own count authoritative whenever it is the
-/// bigger number (it is the ground truth for everything already sent, and
-/// chars/4 under-counts some tokenizations), so this can only ever move a
-/// compaction EARLIER, never later. #854 introduced this estimate for the
-/// narrower stale-count case; the estimate was always the right input, and the
-/// staleness gate was the accident.
-///
-/// **What this does NOT guarantee, stated so the bound is not mistaken for a
-/// promise (#2792 merge-gate).** Measuring occupancy correctly is necessary
-/// and not sufficient: the compaction it asks for can still be vetoed, and
-/// then the oversized request goes out anyway. Each of these was proven
-/// against a declared 32,000 window:
-///
-/// - `conversation_long_enough_to_compact` needs `PRESERVE_HEAD + 1 +
-///   PRESERVE_TAIL` = 7 messages. Turn 2 after a large first read is 4
-///   messages, so nothing compacts — and "read this large file and summarize
-///   it" is the modal opening move for a coder role.
-/// - Weight sitting in the PRESERVED TAIL is untouchable. Measured: a thread
-///   at 50,047 still measured 50,009 after annihilating its entire
-///   compactable middle — better than any real compaction could do.
-/// - `compactor_model: None` vetoes unconditionally.
-/// - Turn 1 has no compaction gate at all.
-/// - The `"length"` (#1221 checkpoint) arm re-enters the request build with
-///   no occupancy check.
-///
-/// So this narrows the window; it does not close it. Closing it needs a
-/// pre-send bound against `context_window` with a defined non-fatal
-/// behavior, tracked separately. What IS now true is the thing #2792 was
-/// filed about: the compaction trigger sees the thread about to be SENT
-/// rather than the one already sent.
-///
-/// An operator-facing diagnostic for the remaining cases was written and then
-/// CUT from this PR (round-3 merge gate). Placed before the compaction it
-/// described, it predicted that compaction's outcome from the previous turn's
-/// and printed a confident falsehood on this PR's own fixture — "~30084
-/// tokens … the endpoint will REFUSE this request" on a turn whose next
-/// request was 146 tokens — and burned its once-per-dispatch latch doing so,
-/// silencing the genuine case it existed for. It belongs AFTER the compaction
-/// block with occupancy recomputed, which is a different change; tracked
-/// separately rather than landed half-right on a release blocker.
+/// Why the larger of the last report and the current thread's estimate, and
+/// what that does not guarantee: #2792.
 fn effective_prompt_occupancy(
     messages: &[Message],
     latest_prompt_tokens: u32,
     anchor: Option<PromptAnchor>,
 ) -> u32 {
     let (sys_chars, prompt_chars) = measure_request_context(messages);
-    // `tools_chars: 0` — this decision never had access to the tools schema
-    // and still doesn't. With an anchor the schema's real cost is already
-    // inside `anchor.tokens`.
-    //
-    // THE ANCHORLESS PATH KEEPS chars/4 (round-5 merge gate). The 2.75 ruler
-    // is right for the pre-send BOUND, a last-resort guard that must err
-    // high. Letting it reach this decision as well would move the compaction
-    // TRIGGER 45% earlier on every turn with no ground truth to justify it —
-    // turn one, any usage-less turn, every post-compaction and post-trim turn
-    // — which is a real behavior change to the thing that actually keeps the
-    // thread bounded, and nothing here measured it. So the anchored estimate
-    // is used exactly where the anchored branch applies, and this decision is
-    // otherwise left on the ruler it has always used.
+    // The anchorless path keeps chars/4, not the 2.75 ruler: #2792.
     let message_chars = sys_chars + prompt_chars;
     let estimate = match anchor {
         Some(a) if message_chars >= a.chars => estimate_prompt_tokens(message_chars, 0, anchor),
@@ -3087,57 +1517,17 @@ fn effective_prompt_occupancy(
     estimate.max(latest_prompt_tokens)
 }
 
-/// (#2792 round-4) Chars-per-token ruler for content the endpoint has not
-/// counted yet.
-///
-/// Deliberately below chars/4, and the number is measured rather than picked.
-/// On the dogfood run that reopened #2792, one turn added 94,312 characters
-/// and the endpoint's prompt count grew by 32,144 tokens — **2.93 characters
-/// per token**. That is what a thread of tool results and tool-call arguments
-/// costs; chars/4 is a prose ruler (3.94 on this project's own TypeScript
-/// fixture) applied to content that is mostly not prose.
-///
-/// The conservatism is nearly free BECAUSE of the anchor below: it is applied
-/// only to one turn's new characters, never to the whole thread, so erring
-/// low here does not shrink the usable window the way a flat 2.75 ruler over
-/// everything would.
+/// Why 2.75: #2792.
 const UNCOUNTED_CHARS_PER_TOKEN: f64 = 2.75;
 
-/// (#2792 round-4) What the endpoint counted, for exactly which characters.
-///
-/// `usage.prompt_tokens` is ground truth — the tokenizer's own answer for the
-/// request that just went out, including the system message, the chat
-/// template's per-message envelope, and the tools schema, none of which
-/// `measure_request_context` can see. Pairing it with the characters measured
-/// for that same request turns the next turn's estimate from "guess the whole
-/// thread" into "carry an exact number forward and guess only the delta".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PromptAnchor {
-    /// Message characters measured for the request that was sent, on the same
-    /// basis `measure_request_context` returns. Deliberately EXCLUDES the
-    /// tools schema: the schema is constant across a dispatch, so leaving it
-    /// out of both sides cancels in the delta, while `tokens` below already
-    /// carries its true cost.
+    /// Excludes the tools schema, which cancels in the delta: #2792.
     pub(crate) chars: usize,
-    /// `usage.prompt_tokens` the endpoint reported for that request.
     pub(crate) tokens: u32,
 }
 
-/// (#2792 round-4) Estimate the prompt tokens of the thread about to be sent.
-///
-/// With an anchor, everything up to the last send is exact and only the new
-/// characters are estimated. Against the measured dogfood turn this lands
-/// within 6% (40,585 estimated vs 38,434 actual) where chars/4 was 27% low
-/// (30,132) — low enough that the bound did not fire on the one send it
-/// existed to catch.
-///
-/// Without an anchor (turn 1, or a thread that SHRANK since the last send
-/// because something trimmed it, which invalidates the delta) it falls back
-/// to the flat ruler over everything, tools schema included.
-///
-/// In every case the chars/4 estimate this decision used BEFORE the anchor
-/// existed is kept as a floor, so an endpoint that freezes or under-reports
-/// its count cannot talk the bound down. See the body.
+/// Why anchored, with chars/4 as a floor: #2792, #854.
 pub(crate) fn estimate_prompt_tokens(
     message_chars: usize,
     tools_chars: usize,
@@ -3151,27 +1541,11 @@ pub(crate) fn estimate_prompt_tokens(
         }
         _ => (total as f64 / UNCOUNTED_CHARS_PER_TOKEN) as u32,
     };
-    // THE ANCHOR MAY NEVER LOWER AN ESTIMATE. `usage.prompt_tokens` is ground
-    // truth only while the endpoint is telling the truth, and #854 exists
-    // because it sometimes FREEZES — reporting the same count turn after turn
-    // while the thread grows. An anchor built on a frozen count has its
-    // `chars` refreshed every turn and its `tokens` stuck, so the delta
-    // collapses to nothing and the estimate follows it down. Two #854
-    // regression tests caught exactly that, which is the whole reason this
-    // floor is here.
-    //
-    // chars/4 is the ruler this decision used before the anchor existed, so
-    // keeping it as a FLOOR makes the change one-directional: never lower
-    // than it was, higher whenever ground truth says the thread is heavier
-    // than characters suggest. A lying endpoint degrades to the old behavior
-    // instead of defeating the bound.
+    // The anchor may never lower an estimate (a frozen endpoint count): #854.
     let flat_floor = (total / 4) as u32;
     anchored.max(flat_floor)
 }
 
-/// (#3679) darkmux's reason for a request the pre-send bound judged
-/// unfittable, put first on the error when the endpoint then refuses it, so
-/// the run does not end on the engine's words alone.
 pub(crate) fn unfit_reason(estimated: u32, window: u32) -> String {
     format!(
         "this request was estimated at ~{estimated} tokens against the {window}-token window this profile \
@@ -3180,8 +1554,6 @@ pub(crate) fn unfit_reason(estimated: u32, window: u32) -> String {
     )
 }
 
-/// (#3679) `e`, with darkmux's reason first when the request was judged
-/// unfittable before it went out.
 pub(crate) fn with_unfit_reason(e: anyhow::Error, unfit: Option<&str>) -> anyhow::Error {
     match unfit {
         Some(reason) => e.context(reason.to_string()),
@@ -3189,31 +1561,7 @@ pub(crate) fn with_unfit_reason(e: anyhow::Error, unfit: Option<&str>) -> anyhow
     }
 }
 
-/// (#2792 round-4) The inverse of [`estimate_prompt_tokens`]: how many MESSAGE
-/// characters fit in `window` tokens, which is what `hard_trim_to_fit` takes.
-///
-/// Inverting the same function the bound decided with is the point — a budget
-/// derived on a different ruler than the measurement would either trim to a
-/// target that still measures over (an infinite no-op) or over-trim.
-///
-/// When the anchor alone already meets or exceeds the window, there is no
-/// headroom to spend and the anchor cannot be reasoned down (a trim removes
-/// characters the endpoint already counted, so the pairing no longer holds);
-/// the flat ruler is the honest degradation.
-/// (#2792 round-5) Why the bound could not bring the request inside the
-/// window, as a pure selection over what the trim actually found.
-///
-/// Extracted so the four arms can be tested. The one that mattered was
-/// unreachable from any test: it needed a thread holding trimmable results
-/// that the trimmer declined, which the round-4 budget defect produced and
-/// the round-5 fix removes.
-///
-/// The arm this function exists to keep honest is the last one. It used to
-/// read "the weight is not in tool results", and it is reached precisely when
-/// there ARE trimmable tool results — so it asserted the opposite of its own
-/// condition, and sent the operator to raise `n_ctx` when clearing results
-/// would have worked. That is the second time this diagnostic has stated
-/// something its inputs contradict.
+/// Why each arm, and the last one's wording: #2792.
 pub(crate) fn why_the_bound_could_not_fit(
     results_trimmed: usize,
     trimmable: usize,
@@ -3236,7 +1584,6 @@ pub(crate) fn message_chars_budget(
     tools_chars: usize,
     anchor: Option<PromptAnchor>,
 ) -> usize {
-    // Inverse of the flat branch, and of the chars/4 floor.
     let flat_budget =
         ((window as f64 * UNCOUNTED_CHARS_PER_TOKEN) as usize).saturating_sub(tools_chars);
     let floor_budget = (window as usize).saturating_mul(4).saturating_sub(tools_chars);
@@ -3245,43 +1592,14 @@ pub(crate) fn message_chars_budget(
             let headroom = (window - a.tokens) as f64 * UNCOUNTED_CHARS_PER_TOKEN;
             a.chars.saturating_add(headroom as usize)
         }
-        // THE TWO FUNCTIONS MUST BRANCH ON THE SAME REGION (round-5 merge
-        // gate). This arm used to fall through to `flat_budget` alone, which
-        // branches on a DIFFERENT predicate than the estimate does: the
-        // estimate takes its anchored branch whenever `message_chars >=
-        // a.chars`, regardless of how `a.tokens` compares to the window. So
-        // for an anchor at or past the window the budget handed back
-        // 2.75 x window characters — larger than the thread — and
-        // `hard_trim_to_fit` returned at its `current <= target_bytes` early
-        // exit having trimmed NOTHING, while the estimate above still read
-        // 59% over. The bound went inert, printed its over-window figure, and
-        // sent the request.
-        //
-        // That is reachable, and specifically in the configuration this bound
-        // was written to police: `a.tokens` is verbatim `usage.prompt_tokens`,
-        // so `a.tokens >= window` means the endpoint ACCEPTED a request at or
-        // past the declared window — which is what happens when the loaded
-        // n_ctx exceeds the n_ctx the profile declares. This file's own note
-        // on `effective_prompt_occupancy` records that as the observed state.
-        //
-        // When the anchor alone meets the window, no char count at or above
-        // `a.chars` can get under it on the anchored ruler. The only region
-        // that can is BELOW the anchor, where the flat branch applies — so
-        // the budget is the flat inverse, capped strictly under `a.chars` so
-        // the estimate actually lands in that branch.
+        // Must branch on the same region as the estimate, or the trim goes inert:
+        // #2792.
         Some(a) => flat_budget.min(a.chars.saturating_sub(1)),
         None => flat_budget,
     };
-    // The estimate is the MAX of the anchored figure and the chars/4 floor,
-    // so the budget is the MIN of their inverses — whichever constraint binds
-    // first.
     anchored.min(floor_budget)
 }
 
-/// System and prompt characters of the conversation as the loop holds it: a
-/// late `[darkmux-runtime]` note or a structured compaction summary counts as
-/// system, though the wire sends it as a user message
-/// (`lmstudio::late_system_notes_as_user`).
 pub(crate) fn measure_request_context(messages: &[Message]) -> (usize, usize) {
     let mut system_chars = 0usize;
     let mut prompt_chars = 0usize;
@@ -3306,12 +1624,7 @@ pub(crate) fn measure_request_context(messages: &[Message]) -> (usize, usize) {
     (system_chars, prompt_chars)
 }
 
-/// (#372 T2-C) Best-effort write of the parsed structured-compaction
-/// output to `<runtime_dir>/compaction-<generation>.json`. Creates
-/// the parent directory if needed. Write failures log to stderr but
-/// do NOT propagate — persistence is observability (replay,
-/// methodology research, cross-phase memory) not correctness, per
-/// #352 "persistence falls out for free" framing.
+/// Best effort: persistence is observability, not correctness: #372.
 fn persist_structured_compaction_output(
     runtime_dir: &std::path::Path,
     generation: u32,
@@ -3341,21 +1654,7 @@ fn persist_structured_compaction_output(
     }
 }
 
-/// Extract `<think>...</think>` block contents from a string. Returns
-/// each block's inner text (without the tags) in order. Returns empty
-/// vec when no blocks are present.
-///
-/// Used to surface reasoning content as separate trajectory events
-/// (#204). qwen 3.x thinking-mode models emit reasoning inline in the
-/// assistant message content wrapped in these tags; we extract for the
-/// flow stream + viewer but leave the original content untouched.
-///
-/// Implementation is a tag-scan, not a regex — keeps the runtime free of
-/// regex deps. It is FIRST-CLOSE-WINS: each `<think>` pairs with the next
-/// `</think>`, so a (rare) nested `<think>` inside another would mis-segment
-/// rather than nest by outermost boundary. Acceptable — qwen 3.x
-/// thinking-mode doesn't emit nested think tags. Malformed (unclosed) tags
-/// are ignored. (#905: doc corrected to match the first-close-wins behavior.)
+/// First close wins; nested tags mis-segment: #905.
 fn extract_think_blocks(content: &str) -> Vec<String> {
     const OPEN: &str = "<think>";
     const CLOSE: &str = "</think>";
@@ -3367,7 +1666,6 @@ fn extract_think_blocks(content: &str) -> Vec<String> {
             blocks.push(content[start..start + close_offset].to_string());
             cursor = start + close_offset + CLOSE.len();
         } else {
-            // Unclosed tag — stop scanning to avoid runaway capture.
             break;
         }
     }
