@@ -62,6 +62,25 @@ darkmux release.
   (`install_only_stripped`, release 20261215) for Apple Silicon and glibc Linux on ARM and x86-64,
   supplied only where a workload declares it: nothing is fetched for a sandbox that does not.
   `darkmux doctor` has a `managed python` row.
+- **PostgreSQL 17 is a managed runtime, and a Seatbelt sandbox can run it (#3834).** A workload
+  that declares `{"postgres": "17"}` gets theseus-rs/postgresql-binaries release 17.12.0
+  (PostgreSQL 17.12) for Apple Silicon and glibc Linux on ARM and x86-64, SHA-256 checked, first on
+  PATH, and fetched only where declared; never the host's Homebrew PostgreSQL in its place. A
+  Seatbelt sandbox that gets it is a local server's: it may use System V shared memory and
+  semaphores (which PostgreSQL takes at start), bind and reach Unix sockets in its own tmp under
+  either network, and has a `TMPDIR` short enough for a socket's 103-byte path (`/tmp/dmx-<hash>`,
+  a link to its own tmp that it removes when it ends). System V IPC has no Seatbelt filter, so such
+  a sandbox can read any System V object whose mode lets its user in, and remove it, which
+  crash-restarts a host PostgreSQL whose semaphores it removes; PostgreSQL cannot run without the
+  grant (its macOS build uses System V semaphores, and its shared memory makes a System V interlock
+  segment). When such a sandbox ends, however it ends, the objects its own PostgreSQL declares (its
+  `postmaster.pid` under the sandbox's tmp: the segment it created, and the sets after its data
+  folder's inode whose magic semaphore its postmaster set) are freed, a killed server's included, and nothing that
+  existed when the sandbox started; whatever else a sandbox leaves stays in the kernel (#3867).
+  Landlock
+  cannot give it a short enough path yet: `lab run` refuses such a workload under Landlock at its
+  preflight, and `lab doctor` warns. Under Docker a declared PostgreSQL is measured in the image as
+  its server prints it (`17.7`). `darkmux doctor` has a `managed postgres` row.
 
 ### Fixed
 

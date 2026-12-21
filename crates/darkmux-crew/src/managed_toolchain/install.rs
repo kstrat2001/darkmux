@@ -103,6 +103,7 @@ impl Installed {
             root: self.dir.clone(),
             bin: self.bin(),
             env: self.env.clone(),
+            local_server: super::declared::runtime_named(self.pin.runtime).is_some_and(|r| r.local_server),
         }
     }
 }

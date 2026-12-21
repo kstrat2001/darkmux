@@ -30,7 +30,7 @@ fn a_run_in(dir: &Path) -> RunIn {
 }
 
 fn a_toolchain(dir: &Path) -> Toolchain {
-    Toolchain { path: Some(format!("{}:/usr/bin:/bin", dir.join("node/bin").display())), read_only: vec![dir.join("node")], identity: "node=x".into(), env: Vec::new() }
+    Toolchain { path: Some(format!("{}:/usr/bin:/bin", dir.join("node/bin").display())), read_only: vec![dir.join("node")], identity: "node=x".into(), env: Vec::new(), local_server: false }
 }
 
 /// (#3112) A Seatbelt preview's policy: every path where the sandbox sees

@@ -339,3 +339,40 @@ fn a_probes_scratch_holds_an_empty_tree_and_a_failure_names_it() {
     assert!(err.starts_with(&format!("creating {}", file.display())), "{err}");
     assert!(err.contains("/tree: "), "{err}");
 }
+
+/// (#3834) A workload that declares a runtime running a server of its own
+/// (PostgreSQL) is refused at the preflight where the run's sandbox cannot
+/// hold one (Landlock today), naming the workload, the runtime and the way
+/// to a container, and nothing is fetched; under Seatbelt its build is
+/// installed (the test build's fixture) as any declared runtime's is.
+#[test]
+fn the_preflight_refuses_a_local_server_where_its_sandbox_cannot_hold_one() {
+    darkmux_types::run_in_own_process!();
+    let pg = loaded(serde_json::json!({"postgres": "17"}));
+    let why = preflight(&pg, &placed(BackendKind::Landlock, false)).unwrap_err().to_string();
+    assert!(why.contains("workload \"w\"") && why.contains("PostgreSQL") && why.contains("runtime.sandbox docker"), "{why}");
+    if let Some(dir) = install_of("postgres", "17.12.0") {
+        assert!(!dir.exists(), "nothing was fetched for a refused run");
+        if darkmux_crew::managed_toolchain::POSTGRES.pins.iter().any(|p| Some(p.platform) == darkmux_platform::current().node_release_platform()) {
+            preflight(&pg, &placed(BackendKind::Seatbelt, false)).unwrap();
+            assert!(dir.join("bin/postgres").is_file(), "installed under Seatbelt");
+        }
+    }
+}
+
+/// (#3834) Under Docker a declared PostgreSQL is measured in the image as
+/// its server prints it (`postgres (PostgreSQL) 17.7 (Debian ...)`, two
+/// numbers): the order-migration image's 17 is what `"17"` names and what
+/// the manifest records; a 16 image is refused naming both versions.
+#[test]
+fn a_docker_runs_postgres_is_measured_as_its_server_prints_it() {
+    let image = |pg: &'static str| move |_: &str, command: &str| match command {
+        "postgres --version" => Ok(format!("postgres (PostgreSQL) {pg} (Debian {pg}-1.pgdg120+1)\n")),
+        other => Err(format!("no {other}")),
+    };
+    let workload = pinned(Some("order-migration-eval:local"), serde_json::json!({"postgres": "17"}));
+    let measured = preflight_with(&workload, &placed(BackendKind::Docker, false), &pinned_or_runtime, &image("17.7")).unwrap();
+    assert_eq!(measured, [("postgres".to_string(), "17.7".to_string())].into());
+    let why = preflight_with(&workload, &placed(BackendKind::Docker, false), &pinned_or_runtime, &image("16.4")).unwrap_err().to_string();
+    assert!(why.contains("PostgreSQL 17") && why.contains("PostgreSQL 16.4") && why.contains("postgres --version"), "{why}");
+}

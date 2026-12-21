@@ -246,17 +246,18 @@ mkdir -m 700 "$d/tmp" && printf '%s' "$2" > "$d/profile.sb" && printf '%s' "$3" 
 /// stopped the program ([`WATCH`]): then its reason, written to `$d/limit`,
 /// is the last line instead of the shell's "Killed: 9".
 const LAUNCH: &str = r#"wd=$1; pids=$2; mem=$3; memtext=$4; shift 4
-echo $$ > "$d/pid" && st=$(/usr/bin/env -i TZ=UTC0 /bin/ps -o lstart= -p $$) && [ -n "$st" ] && printf 'utc:%s\n' "$st" > "$d/started" || exit 125
+echo $$ > "$d/pid" && st=$(/usr/bin/env -i TZ=UTC0 /bin/ps -o lstart= -p $$) && [ -n "$st" ] && printf 'utc:%s\n' "$st" > "$d/started" || { {RM}; exit 125; }
 {GUARD} "$$" </dev/null >/dev/null 2>&1 &
 guard=$!
 if [ -n "$mem" ]; then {WATCH} "$$" "$mem" "$guard" "$d/limit" "$memtext" </dev/null >/dev/null 2>&1 & fi
+[ ! -f "$d/link" ] || /usr/bin/ipcs -m -s > "$d/ipc-before" 2>/dev/null || { {RM}; exit 125; }
 trap : TERM INT HUP
-[ -z "$wd" ] || cd "$wd" || { rm -rf "$d"; exit 125; }
-[ -n "$1" ] || { echo "seatbelt: no program to run (a policy needs an entrypoint)" >&2; rm -rf "$d"; exit 125; }
+[ -z "$wd" ] || cd "$wd" || { {RM}; exit 125; }
+[ -n "$1" ] || { echo "seatbelt: no program to run (a policy needs an entrypoint)" >&2; {RM}; exit 125; }
 nproc=
 if [ -n "$pids" ]; then
   n=$(/bin/ps -A -o uid= | /usr/bin/awk -v u="$(/usr/bin/id -u)" '$1 == u { n++ } END { print n + 0 }')
-  [ "$n" -gt 0 ] 2>/dev/null || { echo "seatbelt: could not count this user's processes" >&2; rm -rf "$d"; exit 125; }
+  [ "$n" -gt 0 ] 2>/dev/null || { echo "seatbelt: could not count this user's processes" >&2; {RM}; exit 125; }
   nproc=$((n + pids)); h=$(ulimit -Hu)
   [ "$h" = unlimited ] || [ "$nproc" -le "$h" ] || nproc=$h
 fi
@@ -335,13 +336,74 @@ done
 /// The launcher's end: the directory removed, the program's status its
 /// own. What the program left running in the group is ended by the
 /// launcher's guard ([`LAUNCH`]), once the launcher is gone.
-const LAUNCHED: &str = r#"rm -rf "$d"
+const LAUNCHED: &str = r#"{RM}
 exit $rc
 "#;
 
+/// (#3834) Removes `$d`, and first the short `TMPDIR` link it recorded
+/// ([`SeatbeltBackend::short_tmp`]) when that is still its own link.
+/// (#3834 review) Before that, a local server's sandbox frees the System V
+/// objects its own PostgreSQL declares ([`FREE`]).
+const RM_DIR: &str = concat!(
+    r#"{ [ ! -f "$d/ipc-before" ] || "#,
+    FREE!(),
+    r#" "$d"; l=$(cat "$d/link" 2>/dev/null) && [ "$(readlink "$l")" = "$d/tmp" ] && rm -f "$l"; rm -rf "$d"; }"#
+);
+
+/// (#3834 review) Perl that frees, given the sandbox's directory, what each
+/// PostgreSQL whose data folder is under the sandbox's `tmp` declares, and
+/// nothing else. Each `postmaster.pid` names the postmaster (line 1) and its
+/// segment (line 7, `"%9lu %9lu"`: key and id, `sysv_shmem.c`, PG 16 and
+/// 17). The segment is freed by that id when it still has that key and the
+/// postmaster created it (its cpid). The semaphore sets are found as
+/// `sysv_sema.c` makes them: `nextSemaKey` starts at the data folder's inode
+/// and each set takes the next free key after it, skipping keys in use. So
+/// the keys after the inode are walked while one is in use (any owner's; the
+/// first free key ends the walk, since this postmaster never left one
+/// behind it), and a set there is freed only when PostgreSQL's magic value
+/// (537) is in its last semaphore and that semaphore's last `semop` was this
+/// postmaster's: `IpcSemaphoreCreate` sets it and unlocks it itself, and no
+/// other code uses that semaphore. Every object must also be made or changed
+/// no earlier than the sandbox started, and none that existed then (the
+/// launcher's snapshot, `ipc-before`) is ever freed. Nothing at all is freed
+/// for a `postmaster.pid` whose pid runs now as a process that started after
+/// the file was last written: the postmaster died and another process,
+/// perhaps an outside server with a neighboring data folder, has its pid. A
+/// pid reused within the same second as the file's write is not told apart. Never attributed by
+/// process alone: a pid is reused within minutes on a busy Mac (#3834
+/// review). Anything else a sandbox leaves (a program's own objects, a
+/// server whose data folder is elsewhere) stays in the kernel (#3867). It
+/// runs outside the sandbox, as its user. No single quote: it runs inside
+/// one.
+macro_rules! FREE {
+    () => {
+        concat!(
+            r#"/usr/bin/perl -e 'use IPC::SysV qw(IPC_RMID GETVAL GETPID); use IPC::Semaphore; use IPC::SharedMem; use Time::Local; my ($d) = @ARGV; "#,
+            r#"my %mon; @mon{qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)} = (0 .. 11); "#,
+            r#"sub at { my @w = split(" ", $_[0] // ""); @w == 5 ? timegm(reverse(split(/:/, $w[3])), $w[2], $mon{$w[1]} // 0, $w[4]) : 0 } "#,
+            r#"open(my $sf, "<", "$d/started") or exit 0; my $since = at(substr(<$sf> // "", 4)) or exit 0; "#,
+            r#"my %old; open(my $b, "<", "$d/ipc-before") or exit 0; for (<$b>) { my @c = split; $old{"$c[0]$c[1]"} = 1 if @c > 1 } "#,
+            r#"my %now = map { my ($p, @t) = split; ($p, join(" ", @t)) } `/usr/bin/env -i TZ=UTC0 /bin/ps -A -o pid=,lstart=`; "#,
+            r#"my (%ipc, %keyed); for (`/usr/bin/ipcs -m -s`) { my @c = split; next unless @c > 2 && $c[0] =~ /^[ms]$/ && $c[2] =~ /^0x/; "#,
+            r#"$keyed{$c[0]}{hex($c[2])} = 1; $ipc{$c[0]}{hex($c[2])} = $c[1] unless $old{"$c[0]$c[1]"} } "#,
+            r#"for my $pm (`/usr/bin/find "$d/tmp" -maxdepth 6 -name postmaster.pid -type f 2>/dev/null`) { chomp $pm; open(my $h, "<", $pm) or next; my @l = <$h>; close $h; "#,
+            r#"(my $data = $pm) =~ s{/postmaster\.pid$}{}; my @st = stat $data or next; my $base = $st[1] & 0xffffffff; "#,
+            r#"my ($pid) = split(" ", $l[0] // ""); my ($key, $shm) = split(" ", $l[6] // ""); next unless ($pid // "") =~ /^\d+$/; "#,
+            r#"next if exists $now{$pid} && at($now{$pid}) > (stat $pm)[9]; "#,
+            r#"if (defined $shm && ($ipc{m}{$key} // "") eq $shm) { my $m = (bless { _id => $shm }, "IPC::SharedMem")->stat; "#,
+            r#"shmctl($shm, IPC_RMID, 0) if $m && $m->ctime >= $since && $m->cpid == $pid } "#,
+            r#"for (my $k = $base + 1; $keyed{s}{$k}; $k++) { my $id = $ipc{s}{$k} // next; my $sid = $id; my $s = (bless \$sid, "IPC::Semaphore")->stat or next; my $last = $s->nsems - 1; "#,
+            r#"next if $s->ctime < $since || (semctl($id, $last, GETVAL, 0) // -1) != 537 || (semctl($id, $last, GETPID, 0) // -1) != $pid; "#,
+            r#"semctl($id, 0, IPC_RMID, 0) } }'"#
+        )
+    };
+}
+use FREE;
+
 /// The whole launcher script.
 fn launcher() -> String {
-    format!("{}{LAUNCHED}", LAUNCH.replacen("{GUARD}", GUARD, 1).replacen("{WATCH}", WATCH, 1).replacen("{CARRY}", CARRY, 1))
+    let launch = LAUNCH.replacen("{GUARD}", GUARD, 1).replacen("{WATCH}", WATCH, 1).replacen("{CARRY}", CARRY, 1);
+    format!("{launch}{LAUNCHED}").replace("{RM}", RM_DIR)
 }
 
 /// The prefix of the variables that carry a policy's environment through
@@ -499,6 +561,10 @@ impl SeatbeltBackend {
             // runs its databases and model servers (#3553 review).
             Network::None => {}
         }
+        // (#3834) Last, so it wins over the network's denials.
+        if policy.local_server {
+            p.push_str(&Self::local_server_rules(dir));
+        }
         p
     }
 
@@ -509,6 +575,21 @@ impl SeatbeltBackend {
         let named = |op: &str, prefixes: &[&str]| format!("(allow {op} {})\n", join(prefixes.iter().map(|p| format!("(ipc-posix-name-prefix {})", quote(p)))));
         let services = join(ALLOWED_SERVICES.iter().map(|s| format!("(global-name {})", quote(s))));
         format!("{}{}(allow mach-lookup {services})\n", named("ipc-posix-sem", IPC_SEMAPHORE_PREFIXES), named("ipc-posix-shm", IPC_SHARED_MEMORY_PREFIXES))
+    }
+
+    /// (#3834) A local server's grants: System V IPC, Unix sockets in its own
+    /// `tmp`, and metadata on the way there from its short `TMPDIR`.
+    fn local_server_rules(dir: &Path) -> String {
+        let tmp = subpath(&canonical(&dir.join("tmp")));
+        let shared = canonical(Path::new("/tmp"));
+        let short = Self::short_tmp(dir);
+        let link = shared.join(Path::new(&short).file_name().unwrap_or_default());
+        let way = ["/tmp".into(), shared, link].map(|p: PathBuf| format!("(literal {})", quote(&p.to_string_lossy())));
+        format!(
+            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata {})\n\
+             (allow network-bind (local unix-socket {tmp}))\n(allow network-outbound (remote unix-socket {tmp}))\n",
+            way.join(" ")
+        )
     }
 
     /// What the default network may bind and take in: with `ports` named,
@@ -693,11 +774,14 @@ impl SeatbeltBackend {
     }
 
     /// The environment a sandbox sees: the policy's, a `PATH` when it names
-    /// none, and `HOME` and `TMPDIR` in its own `tmp` when it names none.
+    /// none, and `HOME` and `TMPDIR` in its own `tmp` when it names none
+    /// (#3834: a local server's `TMPDIR` is its short link to that `tmp`,
+    /// [`Self::short_tmp`]).
     fn environment(policy: &SandboxPolicy, dir: &Path) -> Vec<(String, String)> {
         let mut env = policy.env.clone();
         let tmp = canonical(&dir.join("tmp")).to_string_lossy().into_owned();
-        for (key, value) in crate::DEFAULTED_ENV.into_iter().zip([DEFAULT_PATH.to_string(), tmp.clone(), tmp]) {
+        let tmpdir = if policy.local_server { Self::short_tmp(dir) } else { tmp.clone() };
+        for (key, value) in crate::DEFAULTED_ENV.into_iter().zip([DEFAULT_PATH.to_string(), tmp, tmpdir]) {
             if !env.iter().any(|(k, _)| k == key) {
                 env.push((key.to_string(), value));
             }
@@ -801,7 +885,7 @@ fn last_of_each(env: impl IntoIterator<Item = (String, String)>) -> Vec<(String,
 /// directory this backend did not write ([`OURS`]), and one whose sandbox
 /// may still run ([`UNDECIDED`]).
 fn remove_script() -> String {
-    format!("{OURS} || exit 0\n{SETTLE}\nif {ALIVE}; then kill -KILL -- \"-$pid\" 2>/dev/null; g=$pid\n{DRAIN}elif {UNDECIDED}; then exit 0\nfi\nrm -rf \"$d\"; exit 0")
+    format!("{OURS} || exit 0\n{SETTLE}\nif {ALIVE}; then kill -KILL -- \"-$pid\" 2>/dev/null; g=$pid\n{DRAIN}elif {UNDECIDED}; then exit 0\nfi\n{RM_DIR}; exit 0")
 }
 
 /// Lists the sandboxes under `$1`, skipping any directory this backend did
@@ -957,6 +1041,11 @@ pub(crate) fn join(parts: impl Iterator<Item = String>) -> String {
     parts.collect::<Vec<_>>().join(" ")
 }
 
+/// (#3834) The 64-bit FNV-1a hash of `bytes`: a stable short name.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
 /// `s` as one POSIX `sh` word: single-quoted, each `'` written `'\''`, so
 /// nothing in it (a space, `$(...)`, a backtick) is shell syntax. Every
 /// host path put into a script a sandbox runs goes through it (#3846).
@@ -976,6 +1065,17 @@ fn limit_args(limits: &Limits) -> Result<[String; 3], String> {
 }
 
 impl SeatbeltBackend {
+    /// (#3834) The short link to the `tmp` of the sandbox at `dir` that a
+    /// local server's sandbox has as its `TMPDIR` ([`SandboxPolicy::local_server`]):
+    /// `/tmp/dmx-<12 hex>`, from a hash of `dir`, so one sandbox has one link
+    /// and its directory's length never reaches the socket's path. `/tmp` is
+    /// shared by every user of the Mac: the launcher makes the link only
+    /// where nothing is ([`link_step`]), and refuses the sandbox when what
+    /// is there is not its own link.
+    pub(crate) fn short_tmp(dir: &Path) -> String {
+        format!("/tmp/dmx-{:012x}", fnv1a(dir.to_string_lossy().as_bytes()) & 0xffff_ffff_ffff)
+    }
+
     /// What `run` and `create` need before they plan anything: the
     /// sandbox's directory and the launcher's limit arguments, or the
     /// command that refuses the policy (a name that could leave the state
@@ -983,7 +1083,43 @@ impl SeatbeltBackend {
     fn planned(policy: &SandboxPolicy) -> Result<(PathBuf, [String; 3]), Box<Command>> {
         let dir = dir_of(&policy.name).ok_or_else(|| Box::new(refused(&policy.name)))?;
         let limits = limit_args(&policy.limits).map_err(|why| Box::new(crate::failing(&why)))?;
+        if let Some(why) = Self::socket_refusal(policy, &dir) {
+            return Err(Box::new(crate::failing(&format!("seatbelt: {why}"))));
+        }
         Ok((dir, limits))
+    }
+
+    /// (#3834) Why a local server's sandbox at `dir` cannot hold its socket
+    /// under the `TMPDIR` it gets (one its policy names that is too long),
+    /// or `None`: a sandbox that runs no local server, or whose `TMPDIR` fits.
+    fn socket_refusal(policy: &SandboxPolicy, dir: &Path) -> Option<String> {
+        if !policy.local_server {
+            return None;
+        }
+        let env = Self::environment(policy, dir);
+        let tmpdir = env.iter().rev().find(|(k, _)| k == "TMPDIR").map(|(_, v)| v.as_str()).unwrap_or_default();
+        crate::socket_room_refusal(tmpdir, crate::SEATBELT_SOCKET_PATH_MAX)
+    }
+
+    /// (#3834) The step after [`PREPARE`] that makes a local server's short
+    /// `TMPDIR` ([`Self::short_tmp`]), a link to the sandbox's `tmp`, and
+    /// records it in `$d/link` for [`RM_DIR`]; empty for any other sandbox.
+    /// `ln` makes it only where nothing is; whatever is there after (an
+    /// earlier sandbox's link of the same name, which is the same link, or
+    /// something another user of `/tmp` put there) is used only when it is
+    /// that link and the current user owns it, else the sandbox is refused.
+    fn link_step(policy: &SandboxPolicy, dir: &Path) -> String {
+        if !policy.local_server {
+            return String::new();
+        }
+        format!(
+            r#"l={}; ln -sn "$d/tmp" "$l" 2>/dev/null
+if [ -L "$l" ] && [ "$(/usr/bin/stat -f %u "$l")" = "$(/usr/bin/id -u)" ] && [ "$(readlink "$l")" = "$d/tmp" ]; then printf '%s' "$l" > "$d/link" || {{ rm -f "$l"; rm -rf "$d"; exit 125; }}
+else rm -rf "$d"; echo "seatbelt: could not link $l to the sandbox's tmp, its local server's TMPDIR: something else is there" >&2; exit 125
+fi
+"#,
+            sh_quote(&Self::short_tmp(dir))
+        )
     }
 
     /// `create`'s command, built and never run: the one that writes the
@@ -1000,7 +1136,8 @@ impl SeatbeltBackend {
         let start = Self::start_script(policy, &dir, limits);
         let args = vec![dir.to_string_lossy().into_owned(), Self::profile(policy, &dir), Self::labels(policy), start];
         let env = [("PATH".into(), DEFAULT_PATH.into()), (CREATED_ENV.into(), Self::env_file(policy, &dir))];
-        let cmd = Self::script(&format!("{PREPARE}{WRITE_CREATED}"), &args, &env);
+        let link = Self::link_step(policy, &dir);
+        let cmd = Self::script(&format!("{PREPARE}{link}{WRITE_CREATED}"), &args, &env);
         (cmd, handle)
     }
 
@@ -1086,7 +1223,8 @@ impl SandboxBackend for SeatbeltBackend {
         ];
         args.extend(limits);
         args.extend(Self::program(policy));
-        let mut cmd = Self::launcher_script(&format!("{PREPARE}shift 3\n{}", launcher()), &args, &Self::launcher_environment(policy, &dir));
+        let link = Self::link_step(policy, &dir);
+        let mut cmd = Self::launcher_script(&format!("{PREPARE}{link}shift 3\n{}", launcher()), &args, &Self::launcher_environment(policy, &dir));
         if !policy.stdin {
             cmd.stdin(Stdio::null());
         }
@@ -1116,13 +1254,13 @@ if {ALIVE}; then
   g=$pid
 {DRAIN}elif {UNDECIDED}; then exit 0
 fi
-rm -rf "$d"; exit 0"#
+{RM_DIR}; exit 0"#
         );
         Self::on_dir(handle, &script, &[grace.as_secs().to_string()])
     }
 
     fn kill(&self, handle: &SandboxHandle) -> Command {
-        Self::on_dir(handle, &format!("{OURS} || exit 1\n{SETTLE}\n{ALIVE} || exit 1\nkill -KILL -- \"-$pid\" || exit 1\ng=$pid\n{DRAIN}rm -rf \"$d\""), &[])
+        Self::on_dir(handle, &format!("{OURS} || exit 1\n{SETTLE}\n{ALIVE} || exit 1\nkill -KILL -- \"-$pid\" || exit 1\ng=$pid\n{DRAIN}{RM_DIR}"), &[])
     }
 
     fn remove(&self, handle: &SandboxHandle) -> Command {
@@ -1182,6 +1320,10 @@ mod limits_tests;
 mod reach_tests;
 
 #[cfg(test)]
+#[path = "seatbelt_server_tests.rs"]
+mod server_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -1204,6 +1346,7 @@ mod tests {
             workdir: None,
             entrypoint: Some("/bin/echo".into()),
             command: vec!["hi".into()],
+            local_server: false,
         }
     }
 

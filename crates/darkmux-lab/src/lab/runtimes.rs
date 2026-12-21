@@ -73,12 +73,25 @@ pub(crate) fn preflight_with(loaded: &LoadedWorkload, placement: &RunPlacement, 
     if workload.runtimes.is_empty() {
         return Ok(BTreeMap::new());
     }
+    refuse_local_server(loaded, placement)?;
     let measured = match in_docker(placement) {
         true => measure_image(loaded, &image_of(loaded.manifest.workload.image.as_deref(), placement)?, probe)?,
         false => BTreeMap::new(),
     };
     install_here(loaded, placement)?;
     Ok(measured)
+}
+
+/// (#3834) Refuse a workload whose declared runtime runs a server of its own
+/// (PostgreSQL) when the run's sandbox cannot hold one (Landlock today),
+/// before anything is fetched or any model loads.
+fn refuse_local_server(loaded: &LoadedWorkload, placement: &RunPlacement) -> Result<()> {
+    let workload = &loaded.manifest.workload;
+    let Ok(kind) = placement.sandbox else { return Ok(()) };
+    match declared::local_server_problem(&workload.runtimes, kind) {
+        Some(why) => bail!("workload \"{}\": {why}", workload.id),
+        None => Ok(()),
+    }
 }
 
 /// Whether a run placed by `placement` does its model's work in an image.
@@ -132,7 +145,7 @@ pub(crate) fn measure_one(name: &str, declared: &str, image: &str, label: &str, 
     let (display, command) = (runtime.display, runtime.version_command);
     let printed = probe(image, command)
         .map_err(|why| format!("darkmux could not read the {display} version in image `{label}` (`{command}`: {})", cut(&why)))?;
-    let exact = declared::version_printed(&printed).ok_or_else(|| {
+    let exact = declared::version_printed(runtime, &printed).ok_or_else(|| {
         format!("image `{label}` printed no {display} version darkmux reads for `{command}` ({})", cut(&printed))
     })?;
     if !declared::names_version(declared, &exact) {

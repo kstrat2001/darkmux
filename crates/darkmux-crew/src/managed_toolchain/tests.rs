@@ -432,7 +432,8 @@ fn the_first_use_installs_a_verified_node_and_later_uses_fetch_nothing() {
         darkmux_sandbox::toolchain::Managed {
             root: got.dir.clone(),
             bin: got.dir.join("bin"),
-            env: got.env.clone()
+            env: got.env.clone(),
+            local_server: false,
         }
     );
     assert_eq!(
@@ -1289,6 +1290,7 @@ mod live {
                 "-c".into(),
                 "echo \"$NODE_OPTIONS\"; command -v node; node serve.cjs".into(),
             ],
+            local_server: toolchain.local_server,
         };
         let (cmd, _) = backend.run(&policy);
         let ran = crate::bounded_command::run_bounded(cmd, Duration::from_secs(60));

@@ -110,7 +110,7 @@ fn the_python_pins_are_stripped_install_only_builds_of_the_newest_3_13() {
     assert!(NODE.pins.iter().all(|p| p.program == "node"));
     assert!(RUNTIMES.iter().any(|r| r.name == "python"));
     let defaults: Vec<(&str, bool)> = RUNTIMES.iter().map(|r| (r.name, r.by_default)).collect();
-    assert_eq!(defaults, [("node", true), ("python", false)]);
+    assert_eq!(defaults, [("node", true), ("python", false), ("postgres", false)]);
 }
 
 /// (#3831) The version rule: a major, a major and minor, or an exact
@@ -469,10 +469,10 @@ fn a_runtime_with_no_default_is_supplied_when_declared() {
 /// the image has.
 #[test]
 fn a_declaration_names_an_exact_version_by_its_leading_numbers() {
-    assert_eq!(declared::version_printed("v24.22.3\n").as_deref(), Some("24.22.3"));
-    assert_eq!(declared::version_printed("Python 3.13.1\n").as_deref(), Some("3.13.1"));
+    assert_eq!(declared::version_printed(&NODE, "v24.22.3\n").as_deref(), Some("24.22.3"));
+    assert_eq!(declared::version_printed(&PYTHON, "Python 3.13.1\n").as_deref(), Some("3.13.1"));
     for none in ["", "v24", "node: not found", "Python 3.13", "24.22.3.1", "v24.x.3"] {
-        assert_eq!(declared::version_printed(none), None, "{none:?}");
+        assert_eq!(declared::version_printed(&PYTHON, none), None, "{none:?}");
     }
     assert!(declared::names_version("24", "24.22.3"));
     assert!(declared::names_version("3.13", "3.13.1"));

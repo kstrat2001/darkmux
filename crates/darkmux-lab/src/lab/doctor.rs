@@ -99,14 +99,17 @@ fn runtime_findings(workload: &crate::workloads::types::WorkloadSpec, sandbox: B
 /// [`runtime_findings`] on `platform`: a declaration no machine could supply
 /// (a runtime darkmux does not manage, a version it does not read or pin)
 /// under any sandbox; under a sandbox on the host also one with no build
-/// pinned for this machine. Under Docker the image supplies the runtimes.
+/// pinned for this machine, and (#3834) a runtime that runs a server of its
+/// own where the sandbox cannot hold one. Under Docker the image supplies
+/// the runtimes.
 fn runtime_findings_on(workload: &crate::workloads::types::WorkloadSpec, sandbox: BackendKind, platform: Option<&str>) -> Vec<String> {
     use darkmux_crew::managed_toolchain::declared;
     let problems = declared::problems(&workload.runtimes);
     if !problems.is_empty() || !sandbox.on_host() {
         return problems;
     }
-    declared::resolve(&workload.runtimes, platform).err().into_iter().collect()
+    let server = declared::local_server_problem(&workload.runtimes, sandbox);
+    server.into_iter().chain(declared::resolve(&workload.runtimes, platform).err()).collect()
 }
 
 /// (#3830) What `workload` needs from `sandbox` that it will not get there
@@ -455,6 +458,13 @@ mod tests {
         assert!(runtime_findings_on(&python, BackendKind::Docker, Some("darwin-x64")).is_empty(), "Docker: the image supplies it");
         assert!(runtime_findings_on(&python, BackendKind::Seatbelt, Some("darwin-arm64")).is_empty());
         assert!(runtime_findings_on(&spec(serde_json::json!({"rubby": "3"})), BackendKind::Docker, Some("darwin-arm64"))[0].contains("`rubby`"));
+        // (#3834) A runtime that runs a server of its own, where the sandbox
+        // cannot hold one.
+        let pg = spec(serde_json::json!({"postgres": "17"}));
+        let landlock = runtime_findings_on(&pg, BackendKind::Landlock, Some("linux-x64"));
+        assert!(landlock.len() == 1 && landlock[0].contains("PostgreSQL, which runs a server of its own"), "{landlock:?}");
+        assert!(runtime_findings_on(&pg, BackendKind::Seatbelt, Some("darwin-arm64")).is_empty());
+        assert!(runtime_findings_on(&pg, BackendKind::Docker, Some("linux-x64")).is_empty());
     }
 
     /// (#3830) A workload that does not load cannot be checked: a warning

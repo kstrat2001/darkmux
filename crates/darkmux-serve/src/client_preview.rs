@@ -1126,6 +1126,9 @@ pub fn preview_policy(spec: &ContainerSpec) -> SandboxPolicy {
         // sandbox on the host has no image, and runs the host's shell.
         entrypoint: Some(if spec.backend.on_host() { "/bin/sh" } else { "sh" }.to_string()),
         command: vec!["-c".to_string(), spec.script.clone()],
+        // (#3834) A preview gets no runtime a lab workload declares, and only
+        // a declared one (PostgreSQL) runs a server of its own.
+        local_server: false,
     }
 }
 

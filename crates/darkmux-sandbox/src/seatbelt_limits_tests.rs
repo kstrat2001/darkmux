@@ -52,6 +52,7 @@ fn perl(name: &str, limits: Limits, script: &str) -> SandboxPolicy {
         workdir: None,
         entrypoint: Some("/usr/bin/perl".into()),
         command: vec!["-e".into(), script.into()],
+        local_server: false,
     }
 }
 

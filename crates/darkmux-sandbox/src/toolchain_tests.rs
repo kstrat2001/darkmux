@@ -206,7 +206,7 @@ fn a_managed_node(home: &Path) -> Managed {
     program(&root.join("bin/node"), "\x7fELF");
     program(&root.join("lib/node_modules/npm/bin/npm-cli.js"), "#!/usr/bin/env node\n");
     link(Path::new("../lib/node_modules/npm/bin/npm-cli.js"), &root.join("bin/npm"));
-    Managed { bin: root.join("bin"), root, env: vec![("NODE_OPTIONS".into(), "--require \"/p.cjs\"".into())] }
+    Managed { bin: root.join("bin"), root, env: vec![("NODE_OPTIONS".into(), "--require \"/p.cjs\"".into())], local_server: false }
 }
 
 /// (#3561) A managed toolchain is searched before the host's PATH: npm and
@@ -254,6 +254,34 @@ fn a_managed_toolchain_goes_over_a_backends_own_path() {
     assert_eq!(got.identity, format!("managed={}", managed.root.display()));
     assert_eq!(got.env, managed.env);
     assert_eq!(with_managed(&[], "/usr/bin:/bin"), Toolchain { path: Some("/usr/bin:/bin".into()), ..Toolchain::default() });
+    assert!(!got.local_server, "Node runs no server of its own");
+}
+
+/// (#3834) A toolchain runs a local server when any of its managed
+/// runtimes does (PostgreSQL), over a backend's PATH and in a preview's
+/// resolve alike; with none that does, it does not.
+#[test]
+fn a_toolchain_runs_a_local_server_when_one_of_its_runtimes_does() {
+    let host = a_fake_host();
+    let node = a_managed_node(&host.home);
+    let postgres = Managed { local_server: true, ..node.clone() };
+    assert!(with_managed(&[node.clone(), postgres.clone()], "/usr/bin").local_server);
+    assert!(!with_managed(std::slice::from_ref(&node), "/usr/bin").local_server);
+    let system = host.system.clone();
+    let reads = move |p: &Path| p.starts_with(&system);
+    let path = host.path_var();
+    let ask = |managed: Vec<Managed>| Ask {
+        commands: vec!["npm run dev"],
+        workdir: None,
+        path_var: &path,
+        home: Some(&host.home),
+        reads: &reads,
+        managed,
+        placed: "x".into(),
+        runs_with: "y",
+    };
+    assert!(resolve(&ask(vec![postgres])).unwrap().local_server);
+    assert!(!resolve(&ask(vec![node])).unwrap().local_server);
 }
 
 /// (#3561) A managed toolchain's environment is appended to what the

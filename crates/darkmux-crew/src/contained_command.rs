@@ -171,6 +171,8 @@ pub fn policy_with(
                 run.command
             ),
         ],
+        // (#3834) A managed runtime that runs a server of its own (PostgreSQL).
+        local_server: toolchain.local_server,
     }
 }
 
@@ -866,6 +868,46 @@ mod tests {
         let r = Run { runtimes: &unpinned, ..r };
         let refused = with_env(&env, || run(&seatbelt, &r, Duration::from_secs(60))).unwrap_err().0;
         assert!(refused.contains("Node 25") && refused.contains("runtime.sandbox docker"), "{refused}");
+    }
+
+    /// (#3834, the central claim) A contained run under Seatbelt whose
+    /// workload declares `{"postgres": "17"}` runs darkmux's PostgreSQL 17
+    /// (the test build's local fixture of it), never the host's, and its
+    /// sandbox is a local server's: with no network it binds and reaches a
+    /// Unix socket under its `TMPDIR`, which is short enough for one, though
+    /// its own `tmp` is not. A run that declares nothing gets none of that.
+    #[test]
+    #[serial_test::serial]
+    fn a_seatbelt_contained_run_that_declares_postgres_runs_it_as_a_local_server() {
+        darkmux_types::run_in_own_process!();
+        let Some(platform) = darkmux_platform::current().node_release_platform() else { return };
+        if !darkmux_sandbox::SeatbeltBackend::available() || !crate::managed_toolchain::POSTGRES.pins.iter().any(|p| p.platform == platform) {
+            return;
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let tree = root.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+        let declared: crate::managed_toolchain::Declarations = [("postgres".to_string(), "17".to_string())].into();
+        let socket = r#"perl -MIO::Socket::UNIX -e 'my $p = "$ENV{TMPDIR}/.s.PGSQL.5432"; my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM(), Local => $p, Listen => 1); print $s && IO::Socket::UNIX->new(Type => SOCK_STREAM(), Peer => $p) ? "reached\n" : "refused: $!\n"'"#;
+        let command = format!("postgres --version; command -v postgres; echo \"$TMPDIR\"; {socket}");
+        let r = Run { command: &command, tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test", runtimes: &declared };
+        let seatbelt = Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt);
+        let env = [("DARKMUX_SANDBOX", std::ffi::OsStr::new("seatbelt")), (darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path().as_os_str())];
+        let ran = with_env(&env, || run(&seatbelt, &r, Duration::from_secs(60)));
+        let Ok(Bounded::Finished { success: true, stdout, .. }) = ran else { panic!("{ran:?}") };
+        let out = String::from_utf8_lossy(&stdout).into_owned();
+        let lines: Vec<&str> = out.lines().collect();
+        let bin = darkmux_types::config_access::toolchains_dir().join(format!("postgres-17.12.0-{platform}/bin"));
+        assert_eq!(lines[0], "postgres (PostgreSQL) 17.12", "{out}");
+        assert_eq!(lines[1], bin.join("postgres").display().to_string(), "{out}");
+        assert!(lines[2].starts_with("/tmp/dmx-"), "a short TMPDIR: {out}");
+        assert_eq!(lines[3], "reached", "{out}");
+        let plain = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: &format!("echo \"$TMPDIR\"; {socket}"), ..r };
+        let ran = with_env(&env, || run(&seatbelt, &plain, Duration::from_secs(60)));
+        let Ok(Bounded::Finished { stdout, .. }) = ran else { panic!("{ran:?}") };
+        let out = String::from_utf8_lossy(&stdout).into_owned();
+        assert!(!out.contains("/tmp/dmx-") && out.contains("refused"), "no local server without PostgreSQL: {out}");
     }
 
     /// (#3831) Tests run on the host (`runtime.tests_on_host`) get the

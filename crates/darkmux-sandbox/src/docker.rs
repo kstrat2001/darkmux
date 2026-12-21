@@ -332,6 +332,7 @@ mod tests {
             workdir: None,
             entrypoint: None,
             command: Vec::new(),
+            local_server: false,
         }
     }
 

@@ -105,4 +105,6 @@ pub const PYTHON: Runtime = Runtime {
     by_default: false,
     version_command: "python3 --version",
     series_parts: 2,
+    printed_parts: 3,
+    local_server: false,
 };

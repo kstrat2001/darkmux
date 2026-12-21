@@ -60,6 +60,9 @@ pub struct Toolchain {
     /// environment, each value appended to the variable the policy already
     /// carries, never replacing it ([`Toolchain::append_env`]).
     pub env: Vec<(String, String)>,
+    /// (#3834) One of darkmux's toolchains runs a server of its own
+    /// (PostgreSQL): the policy's [`crate::SandboxPolicy::local_server`].
+    pub local_server: bool,
 }
 
 impl Toolchain {
@@ -102,6 +105,9 @@ pub struct Managed {
     /// What it adds to a sandbox's environment, appended to each variable
     /// (Node's `NODE_OPTIONS=--require "<preload>"`).
     pub env: Vec<(String, String)>,
+    /// (#3834) It runs a server of its own (PostgreSQL), so a sandbox that
+    /// gets it is a [`crate::SandboxPolicy::local_server`].
+    pub local_server: bool,
 }
 
 /// (#3561) `managed` over `base_path` (a backend's own PATH): each `bin`
@@ -113,6 +119,7 @@ pub fn with_managed(managed: &[Managed], base_path: &str) -> Toolchain {
         read_only: managed.iter().map(|m| m.root.clone()).collect(),
         identity: managed.iter().map(|m| format!("managed={}", m.root.display())).collect::<Vec<_>>().join(";"),
         env: managed.iter().flat_map(|m| m.env.iter().cloned()).collect(),
+        local_server: managed.iter().any(|m| m.local_server),
     }
 }
 
@@ -524,7 +531,8 @@ pub fn resolve(ask: &Ask) -> Result<Toolchain, String> {
         .collect();
     found.identity.sort();
     let env = ask.managed.iter().flat_map(|m| m.env.iter().cloned()).collect();
-    Ok(Toolchain { path: Some(inside.join(":")), read_only: found.read_only, identity: found.identity.join(";"), env })
+    let local_server = ask.managed.iter().any(|m| m.local_server);
+    Ok(Toolchain { path: Some(inside.join(":")), read_only: found.read_only, identity: found.identity.join(";"), env, local_server })
 }
 
 /// Whether PATH folder `dir` stays on the sandbox's PATH for grant `g`: it
