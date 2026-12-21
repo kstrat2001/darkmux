@@ -1,30 +1,5 @@
-//! darkmux-runtime — the container-bounded agent runtime.
-//!
-//! A library with one entry, [`main_with`], so it runs two ways that behave
-//! identically: the `darkmux-runtime` binary (`src/main.rs`, the Docker
-//! image's entrypoint), and the hidden `darkmux runtime` subcommand of the
-//! darkmux binary itself, which a Seatbelt sandbox runs with no separate
-//! build (#3112).
-//!
-//! Composition:
-//!
-//! - LMStudio HTTP client (`lmstudio` module)
-//! - Tool-call loop (`loop_runner` module)
-//! - Tool palette: `search`, `read`, `edit`, `write`, `bash`, `echo`
-//!   (echo retained for sanity-check unit tests; not in the production
-//!   dispatch palette — see `runtime/src/lib.rs::prepare_dispatch`)
-//! - Token-count-aware compaction (`compaction` module)
-//! - Per-dispatch trajectory recorder (`trajectory` module)
-//!
-//! Subcommands:
-//!
-//! - `--check`            → container environment probe
-//! - `--version`          → version
-//! - `run --model <id> --system <text> --prompt <text>` →
-//!   run a single tool-call loop to completion; print the final
-//!   assistant message and the run's counts (read back from its trajectory)
-//!
-//! See `README.md` for the architectural context.
+//! darkmux-runtime: one entry, [`main_with`], run by the `darkmux-runtime` binary and by
+//! darkmux's hidden `runtime` subcommand, which behave identically: #3112.
 
 use std::env;
 use std::path::Path;
@@ -64,11 +39,8 @@ use tools::Tool;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The runtime, given its arguments WITHOUT the program name (`args[0]` is
-/// the subcommand). Everything the process shows the outside world comes
-/// from here: stdout, stderr, the exit code, and the signal handlers a
-/// dispatch installs. Its caller adds nothing: `src/main.rs`, and darkmux's
-/// `runtime` subcommand, which hands over before darkmux reads any setting.
+/// The runtime, given its arguments without the program name. Everything the process shows
+/// the outside world comes from here; its callers add nothing: #3112.
 pub fn main_with(args: &[String]) -> ExitCode {
     let subcommand = args.first().map(String::as_str);
 
@@ -107,8 +79,6 @@ pub fn main_with(args: &[String]) -> ExitCode {
     }
 }
 
-/// Container environment probe. First thing a dispatch can run to
-/// verify the workspace mount + container layout are sound.
 fn run_check() -> ExitCode {
     let mut all_ok = true;
 
@@ -153,7 +123,6 @@ fn test_workspace_writable(workspace: &Path) -> bool {
     true
 }
 
-/// `darkmux-runtime run --model <id> --system <text> --prompt <text>` driver.
 fn run_dispatch(args: &[String]) -> ExitCode {
     match prepare_dispatch(args) {
         Ok(dispatch) => dispatch.run(),
@@ -161,47 +130,28 @@ fn run_dispatch(args: &[String]) -> ExitCode {
     }
 }
 
-/// A dispatch ready to run: its flags, its first messages, its clients and
-/// its tools, every startup refusal before the status line already passed.
 struct Dispatch {
-    /// What the loop and the output still read; `model`, `prompt`,
-    /// `system` and `endpoints` are taken out.
     args: RunArgs,
     model: String,
     initial_messages: Vec<Message>,
     resume_from: Option<checkpoint::RunCheckpoint>,
-    /// (#2114) The envelope's `resumed_from`, when a checkpoint was loaded.
+    /// Why: #2114.
     resumed_from: Option<darkmux_trajectory::ResumedFrom>,
     client: LmStudioClient,
     compactor_client: LmStudioClient,
     tools: Vec<Tool>,
 }
 
-/// Parse and check the flags, build the first messages, load (and later
-/// validate) any resume checkpoint, read the stdin auth and build the
-/// clients, in that order: the first refusal wins.
+/// The first refusal wins.
 fn prepare_dispatch(argv: &[String]) -> Result<Dispatch, Refusal> {
     let mut args = parse_run_args(argv, std::env::var("DARKMUX_RESUME_CHECKPOINT").ok())?;
     let (model, prompt) = required_model_and_prompt(args.model.take(), args.prompt.take())?;
-    // (contract 6) `--system` is sent byte for byte as the host passed it:
-    // the host hashed exactly that text into `dispatch.start`'s
-    // `system_sha256`, so it names the workspace where this sandbox sees it
-    // already (`darkmux-crew`'s `system_prompt_as_sent`). Only the built-in
-    // default, which no host hashed, is renamed here.
-    // (#3112 review) A user's message names `/workspace` too (a mission config
-    // written before `${WORKSPACE_ROOT}`): renamed at a path boundary only, and
-    // byte-identical under the default root.
+    // Contract 6: `--system` is sent byte for byte as the host hashed it; only the built-in
+    // default is renamed. Why a user's message is renamed at a path boundary: #3112.
     let system_prompt = args.system.take().unwrap_or_else(|| tools::workspace::describing_root(&default_system_prompt()));
     let prompt = tools::workspace::naming_root(&prompt);
 
-    // (#2386) The finding-key identity this dispatch mints under, plus the
-    // brief it was given. `create_finding` returns the real key
-    // (`<execution-id>/<seq>`) so the model has the address to name in a
-    // `create_mod`'s `for`, and `create_mod` can refuse a key that names
-    // neither a finding this run recorded nor one this brief handed it —
-    // the shape check alone accepted the tool description's own example,
-    // which a reviewer seat then copied onto six mods that linked to
-    // nothing. Set BEFORE the loop starts, from the values the host passed.
+    // Why set before the loop starts: #2386.
     crate::tools::set_dispatch_context(args.execution_id.clone(), &prompt);
 
     let initial_messages = vec![
@@ -209,13 +159,7 @@ fn prepare_dispatch(argv: &[String]) -> Result<Dispatch, Refusal> {
         Message::user(prompt),
     ];
 
-    // (#2114) Load the checkpoint (if `--resume`/`DARKMUX_RESUME_CHECKPOINT`
-    // named one) BEFORE the loop runs — `initial_messages` above is built
-    // unconditionally (the host always supplies `--system`/`--prompt`) but
-    // gets discarded by `loop_runner::run` in favor of the checkpoint's own
-    // history when `resume_from` is `Some`. A missing/corrupt checkpoint
-    // fails the dispatch loudly here, before anything else runs, rather
-    // than silently starting fresh under a name that looked like a resume.
+    // A missing or corrupt checkpoint fails loudly here, never a silent fresh start: #2114.
     let resume_from = load_resume_checkpoint(args.resume_checkpoint_path.as_deref())?;
     let resumed_from = args
         .resume_checkpoint_path
@@ -226,40 +170,11 @@ fn prepare_dispatch(argv: &[String]) -> Result<Dispatch, Refusal> {
             turn_index: u64::from(turn_index),
         });
 
-    // (#1187 audit finding) Build the compactor's client from `base_url`,
-    // and NEVER apply `--chat-url`/
-    // `--auth-header-stdin` to it — the compactor always talks to local
-    // LMStudio, even on a remote-brain dispatch. See the doc comment on
-    // `loop_runner::run`'s `compactor_client` parameter for why routing
-    // the compactor through a remote-configured client is wrong, not just
-    // different (it silently burns the wrong model's budget on Azure, or
-    // 404s and fails the whole dispatch on OpenAI-style endpoints).
-    //
-    // (#3207) The one exception: a utility model on an UNMANAGED endpoint
-    // (`--compactor-chat-url`), which is the compactor's OWN endpoint, never
-    // the brain's, with its own dialect and its own auth header.
-    //
-    // (#1187) Auth headers are read from stdin ONCE at startup — never a CLI
-    // arg (ps-visible), never an env var (visible to every process, no
-    // permission gate), never a file (bash has no `/workspace`-escape check,
-    // so any secret-bearing file the container can see is reachable by a
-    // model-issued `cat` at any point during the run — stdin leaves no such
-    // FILESYSTEM artifact, since nothing is ever written to disk; see the
-    // longer note on `EndpointArgs::auth_header_stdin` for the residual
-    // in-memory exposure this does NOT close). A parse/read failure is
-    // fatal (exit 2): a remote-brain dispatch with a broken auth pipe would
-    // otherwise proceed unauthenticated and fail confusingly on the FIRST
-    // model call instead of loudly at startup. (#3207) The brain's header and
-    // the compactor's share the one blob (`read_stdin_auth`).
+    // The compactor never gets the brain's `--chat-url` or auth, except its own unmanaged
+    // endpoint: #1187, #3207. Why auth comes over stdin, read once: #1187.
     let (client, compactor_client) = build_clients(std::mem::take(&mut args.endpoints))?;
 
-    // Tool order matters — LLMs have positional bias when picking between
-    // plausible candidates. Order reflects the workflow we want the model
-    // to consider: locate first (search), then read content, then modify
-    // (edit/write), with bash as the general-purpose escape hatch.
-    // `Tool::Echo` is excluded — it was a Phase 2 round-trip probe with
-    // no use in real dispatches; sending it adds tool-catalog overhead
-    // the model would never invoke.
+    // Why this order, and why `Tool::Echo` is left out: #198.
     let full_catalog = [Tool::Search, Tool::Read, Tool::Edit, Tool::Write, Tool::Bash];
     let tools = advertised_tools(&full_catalog, args.allowed_tools.as_deref());
 
@@ -283,8 +198,6 @@ fn prepare_dispatch(argv: &[String]) -> Result<Dispatch, Refusal> {
 }
 
 impl Dispatch {
-    /// The status line, the compaction-input refusal, then the run itself:
-    /// trajectory, loop, `dispatch.complete`, output and exit code.
     fn run(self) -> ExitCode {
         let Dispatch {
             args,
@@ -302,11 +215,7 @@ impl Dispatch {
             return e.exit();
         }
 
-        // (#2268) The advertised set is a FACT about this run and belongs in
-        // the artifact: the crawler's `create_finding` was silently absent from
-        // every request for two releases, and the first place that was visible
-        // was the model's own reasoning ("The tools I have are: search, read,
-        // bash"). Recorded on `dispatch.start` so the next such gap is a grep.
+        // Why the advertised set is recorded: #2268.
         let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         let mut traj = open_trajectory(&model, &initial_messages, &tool_names);
 
@@ -330,9 +239,7 @@ impl Dispatch {
             args.max_stall_recoveries,
             args.feedback_templates,
             response_format,
-            // (#2114 finding 3) pace.json / checkpoint.json live in the
-            // out-dir mount, not the workspace — see `loop_runner::
-            // run_resumable`'s doc on this param for why.
+            // Why the out-dir, not the workspace: #2114.
             &trajectory::out_base(),
             args.role_id.as_deref().unwrap_or_default(),
             resume_from,
@@ -350,10 +257,7 @@ impl Dispatch {
     }
 }
 
-/// System prompt: a default that names the runtime + names the
-/// available tools. Real dispatches override this via --system with
-/// the role's .md prompt (see darkmux's dispatch path). Model-facing text
-/// (contract 6): moved here verbatim, never reworded.
+/// Model-facing text (contract 6): never reworded.
 fn default_system_prompt() -> String {
     "You are running inside the darkmux-runtime container. \
      You have access to six tools:\n\
@@ -372,157 +276,62 @@ fn default_system_prompt() -> String {
         .into()
 }
 
-/// The flags of `darkmux-runtime run`, as parsed by [`parse_run_args`].
-///
-/// Parsed by hand to keep zero clap dependency in the runtime.
+/// Parsed by hand, so the runtime has no clap dependency: #3235.
 #[derive(Debug, Default)]
 struct RunArgs {
     model: Option<String>,
     prompt: Option<String>,
     system: Option<String>,
-    // (#2114) Path to a `checkpoint.json` (under the out-dir mount,
-    // `/darkmux-out` in production) written by a prior,
-    // interrupted dispatch. When set, the loop reloads the checkpoint's
-    // message history instead of starting from `--system`/`--prompt` — see
-    // `checkpoint::read_checkpoint`. `--resume` takes precedence over the
-    // env var when both are present (flag wins, matching the CLI-over-env
-    // precedence every other runtime flag/env pair in this file follows).
+    // `--resume` wins over the env var: #2114.
     resume_checkpoint_path: Option<String>,
-    // (v3 checkpoint schema, security audit, #2114 resume follow-up) The
-    // role id THIS dispatch is running as — host-supplied, since the
-    // runtime has no other way to know it. Stamped into every
-    // `checkpoint.json` write so a LATER `--resume-from` can refuse,
-    // host-side, to resume a checkpoint recorded under a different role
-    // (`dispatch_internal::stage_resume_checkpoint`). NOT required for a
-    // fresh (non-resuming) dispatch to run — an absent/empty value just
-    // means a future resume attempt's role comparison will (correctly)
-    // never match anything but another equally-unlabeled checkpoint.
-    // Absent reads as the empty string.
+    // Stamped into each checkpoint; the host refuses a resume under another role: #3894.
     role_id: Option<String>,
-    // (#2386) The host's session id — the `<dispatch>` half of every
-    // finding key this dispatch's `create_finding` calls will be
-    // stored under (`dispatch_internal.rs::materialize_finding`
-    // builds `<execution_id>/<emit_seq>`). Optional: a host that does
-    // not pass it leaves the runtime unable to name a key, and both
-    // tools fall back to their pre-#2386 behavior rather than
-    // guessing one.
+    // Why: #2386.
     execution_id: Option<String>,
-    // (#1038) Raw JSON-schema string for the role's output, wrapped into an
-    // LMStudio json_schema response_format before the loop. None ⇒ free-form.
+    // Why: #1038.
     response_schema: Option<String>,
     endpoints: EndpointArgs,
-    // Streaming is on by default (#205). Operators / tests pass
-    // `--no-stream` to fall back to the Phase 2 single-shot path —
-    // useful for deterministic benchmarks or when a runtime regression
-    // is suspected to involve the streaming layer specifically.
+    // Why streaming is the default: #205.
     streaming: bool,
-    // `--json` flips stdout to a single structured envelope at end of
-    // dispatch (Phase-A). Default stays human-readable for direct CLI
-    // use; JSON is opt-in for consumers like the qa-review skill that
-    // need machine-parseable output. All progress/status lines go to
-    // stderr when JSON is set so stdout is clean for `jq`.
     json_mode: bool,
-    // `--allowed-tools <comma-separated-names>` filters the runtime's
-    // hardcoded tool catalog to a subset (computed dispatcher-side from
-    // the role's tool_palette.allow minus tool_palette.deny). When
-    // absent, the runtime exposes the full catalog (back-compat).
-    //
-    // The catalog IS the capability surface — the model can only call
-    // tools that appear in the `tools[]` field of the chat-completions
-    // request. Filtering here ensures denied tools never reach the
-    // model, regardless of whether the model follows its system-prompt
-    // doctrine. Pre-filter, a model could ignore "you must not edit"
-    // in the system prompt and call `edit` anyway because the tool
-    // existed in the catalog.
+    // The catalog is the capability surface: a tool not in it cannot be called: #341.
     allowed_tools: Option<Vec<String>>,
     compaction: CompactionArgs,
-    // (#457) Operator-opt-in caps on per-dispatch turn count + cumulative
-    // completion tokens. Host derives from `DARKMUX_RUNTIME_MAX_TURNS` /
-    // `DARKMUX_RUNTIME_MAX_TOKENS` env vars. Both default unlimited;
-    // the inactivity timeout (#458) catches the genuine-stuck case.
+    // Why: #457.
     max_turns: Option<u32>,
     max_tokens: Option<u32>,
-    // (#1221) Per-call completion-token cap override. Host derives from
-    // `DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL`. None = the built-in default
-    // (`loop_runner::MAX_TOKENS_PER_CALL` = 10000).
+    // Why: #1221.
     max_tokens_per_call: Option<u32>,
     reasoning_checkpoint_interval: Option<u32>,
-    // (#2171) Host derives from `DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL`.
-    // None = the built-in default (`loop_runner::GENERATION_CHECKPOINT_INTERVAL`
-    // = 4000).
+    // Why: #2171.
     generation_checkpoint_interval: Option<u32>,
-    // (#2190) The stall-recovery budget override — how many useless
-    // turns (empty `tool_calls`, or a runaway-reasoning cut) the
-    // runtime tolerates before escalating out of local-tier. Host derives from
-    // `DARKMUX_RUNTIME_MAX_STALL_RECOVERIES` / `config.runtime.
-    // max_stall_recoveries`. None = the built-in default
-    // (`loop_runner::MAX_STALL_RECOVERIES` = 2). No `-source` companion
-    // flag — unlike the three per-call knobs above, this budget isn't a
-    // `BoundKind` the runtime stamps per-hit provenance for.
+    // Why: #2190.
     max_stall_recoveries: Option<u32>,
     bound_sources: BoundSourceArgs,
-    // (#457 Step 2) Per-role feedback-template overrides. Dispatcher
-    // serializes Role.feedback_templates to JSON; runtime parses into
-    // a BTreeMap<signal_kind, template_string>. Empty/absent = the
-    // FeedbackInjector uses its hardcoded defaults.
+    // Why: #457.
     feedback_templates: std::collections::BTreeMap<String, String>,
 }
 
-/// The compaction flags, as the host derived them from
-/// `profile.runtime.compaction.*`.
 #[derive(Debug, Default)]
 struct CompactionArgs {
-    // (#368 / #482) Compaction config flags — explicit values from the
-    // host (which derives them from `profile.runtime.compaction.*` in
-    // the typed schema landed in #357). The runtime requires at least
-    // one of `--context-window` or `--compact-threshold-tokens` per
-    // #482's `validate_compaction_cli_inputs`; the absolute fallback
-    // const that pre-#482 covered the all-None case is gone. Env vars
-    // are NOT consulted.
+    // Why no env-var fallback: #368. Why one of `--context-window` or a threshold is required: #482.
     compact_threshold_tokens: Option<u32>,
     compactor_model: Option<String>,
-    // (#2808) The window the COMPACTOR loads at, resolved host-side by
-    // `resolve_compactor_load_window` and passed through so compaction can
-    // size its excerpt to the model that has to READ it. Absent ⇒ unbounded,
-    // exactly as before.
+    // Why: #2808.
     compactor_context_window: Option<u32>,
-    // (#368) Formula-based trigger: max_history_share fraction +
-    // loaded context_window. Mirrors openclaw's `maxHistoryShare`.
-    // Both must be set for the formula trigger to activate; either
-    // missing → formula disabled, absolute-threshold-only behavior.
+    // Why: #368.
     compact_threshold_ratio: Option<f32>,
     context_window: Option<u32>,
-    // (#372 T2-C) Compaction strategy override. When None, runtime
-    // uses default Narrative; operator opts into tier-2 by setting
-    // `profile.runtime.compaction.strategy: "structured-slot"` which
-    // host plumbs via `--compact-strategy structured-slot`.
+    // Why: #372.
     compact_strategy: Option<compaction::CompactionStrategy>,
-    // (#377) Escalation bound — after this many compactions, the
-    // runtime exits with TerminalReason::EscalationTriggered. Host
-    // plumbs from `profile.runtime.compaction.reserve.bail_after_compactions`
-    // (typed field landed in #357; consumer is #377). None = unbounded.
+    // Why: #377.
     bail_after_compactions: Option<u32>,
-    // (#383) Operator-tunable custom instructions for the compactor.
-    // Host plumbs from `profile.runtime.compaction.custom_instructions`
-    // (typed field, schema-isolation doctrine). None = no augmentation.
+    // Why: #383.
     compactor_custom_instructions: Option<String>,
 }
 
 impl CompactionArgs {
-    /// (#482) Fail loud if neither the loaded model's context window nor
-    /// an explicit absolute threshold is known — pre-#482 the runtime
-    /// silently fell through to a hardcoded const, which made every
-    /// compaction decision downstream uncorrelated with the actual
-    /// model envelope. The standard host path (`darkmux dispatch`,
-    /// `darkmux lab run`) always supplies `--context-window` from the
-    /// primary model's `n_ctx`; this check catches direct callers that
-    /// bypass the host (or profiles missing a Primary model).
-    ///
-    /// Pre-flight ordering: validator runs BEFORE `Trajectory::open` so
-    /// a contract failure doesn't leave a dangling `dispatch_start`
-    /// record under `/workspace/.darkmux-runtime/trajectory.jsonl`
-    /// ("dispatch started → no further records" reads like a crash to
-    /// log scrapers).
+    /// Why refuse, and why before `Trajectory::open`: #482.
     fn validate(&self) -> Result<(), Refusal> {
         compaction::validate_compaction_cli_inputs(
             self.compact_threshold_tokens,
@@ -532,11 +341,7 @@ impl CompactionArgs {
         .map_err(|msg| Refusal::new(format!("error: {msg}")))
     }
 
-    /// (#368) Compaction config from explicit CLI args; no env-var
-    /// fallback (operator's tuning surface is the profile JSON, not
-    /// shell env). The host's `dispatch_via_internal` derives values
-    /// from `profile.runtime.compaction.*` and passes them as flags.
-    /// Prints the no-compactor disclosure when it applies.
+    /// Why no env-var fallback: #368.
     fn into_config(self) -> compaction::CompactionConfig {
         let compaction_cfg = compaction::CompactionConfig::from_overrides_with_bail_and_custom(
             self.compact_threshold_tokens,
@@ -550,14 +355,7 @@ impl CompactionArgs {
             self.bail_after_compactions,
             self.compactor_custom_instructions,
         );
-        // (MUST FIX 1, #2571 follow-up) Disclose at startup, loudly, when this
-        // dispatch is about to run with no compactor bound but a real
-        // compaction trigger configured — either a context window (the
-        // formula/window-derived trigger) or an absolute
-        // `--compact-threshold-tokens` with no window at all. Before this there
-        // was no signal anywhere — no message, no trajectory event, no flow
-        // record, no envelope field — so a zero compaction count read
-        // identically to "never needed one."
+        // Why disclose a run with no compactor: #2571.
         if let Some(msg) = compaction::compactor_disclosure_message(&compaction_cfg) {
             eprintln!("{msg}");
         }
@@ -565,29 +363,17 @@ impl CompactionArgs {
     }
 }
 
-/// The `--<flag>-source` companions: where each per-call knob's value
-/// was resolved, host-side.
 #[derive(Debug, Default)]
 struct BoundSourceArgs {
-    // (#2165) Provenance for the three per-call knobs (`--max-tokens-per-call`,
-    // `--reasoning-checkpoint-interval`, `--generation-checkpoint-interval`) — which of
-    // `env(DARKMUX_RUNTIME_*)` / `config.json` / built-in resolved the
-    // value the host just forwarded. The host computes this via
-    // `darkmux_types::config_access`'s `_with_source` accessors (this crate
-    // can't depend on `darkmux-types` — see `runtime/Cargo.toml`'s doc) and
-    // passes it as a companion `--<flag>-source` flag. Unrecognized/absent
-    // falls to "built-in" via `BoundSource::from_cli_str`.
+    // Why: #2165.
     max_tokens_per_call_source: Option<String>,
     reasoning_checkpoint_interval_source: Option<String>,
-    // (#2171 rebase onto #2165) Same companion-source pattern, for the
-    // generation check-in.
+    // Why: #2171.
     generation_checkpoint_interval_source: Option<String>,
 }
 
 impl BoundSourceArgs {
-    /// (#2165) Stamp the resolved bound provenance ONCE, before the loop
-    /// starts — every emission site downstream reads it back via
-    /// `bounds::bound_sources()` rather than re-deriving it.
+    /// Stamped once, before the loop starts: #2165.
     fn stamp(&self) {
         bounds::set_bound_sources(bounds::BoundSources {
             reasoning_checkpoint_interval: bounds::BoundSource::from_cli_str(
@@ -596,8 +382,7 @@ impl BoundSourceArgs {
             max_tokens_per_call: bounds::BoundSource::from_cli_str(
                 self.max_tokens_per_call_source.as_deref().unwrap_or(""),
             ),
-            // (#2171 rebase onto #2165) Same companion-source pattern, for the
-            // generation check-in.
+            // Why: #2171.
             generation_checkpoint_interval: bounds::BoundSource::from_cli_str(
                 self.generation_checkpoint_interval_source.as_deref().unwrap_or(""),
             ),
@@ -605,67 +390,30 @@ impl BoundSourceArgs {
     }
 }
 
-/// Where the brain and the compactor are reached (`--base-url`,
-/// `--chat-url`, `--dialect`, `--auth-header-stdin` and the compactor's own
-/// endpoint flags); [`build_clients`] turns them into clients.
 #[derive(Debug, Default)]
 struct EndpointArgs {
     base_url: Option<String>,
-    // (#1187) Agentic-remote dispatch: when the "brain" is a remote OpenAI-
-    // compatible endpoint (Azure OpenAI, OpenAI, ...) instead of local
-    // LMStudio, the host passes the FULL chat-completions URL here (Azure
-    // needs a `?api-version=` query string that `base_url` + the client's
-    // unconditional `/chat/completions` suffix can't express). When set,
-    // this overrides `base_url` for request routing.
+    // Why a full URL: #1187.
     chat_url: Option<String>,
-    // (#2902) The endpoint's declared request dialect, when it differs from
-    // what `--chat-url` presence implies.
+    // Why: #2902.
     dialect: Option<lmstudio::Dialect>,
-    // (#3833) What the brain's endpoint does with a trailing assistant
-    // message, when it does not continue it (`--assistant-prefill`).
+    // Why: #3833.
     assistant_prefill: Option<cut_turn::AssistantPrefill>,
-    // (#1187) When true, read the remote endpoint's auth header as JSON
-    // (`{"header": "...", "value": "..."}`) from stdin ONCE at startup — the
-    // host pipes it in immediately after spawning this container (with `-i`)
-    // and closes the pipe. Deliberately NOT a mounted file: `bash` has no
-    // `/workspace`-escape check (it's the general-purpose escape hatch), so
-    // a secret-bearing file anywhere the container can see is reachable by
-    // a model-issued `cat` at any point during the run. Stdin is read
-    // exactly once, before the agent loop (and any tool call) exists, and
-    // leaves no FILESYSTEM artifact afterward (host or container). This
-    // closes the file-based exposure entirely, but is not a complete
-    // isolation boundary: the secret still lives in this process's memory
-    // for the dispatch's duration, and a same-uid `bash` process could in
-    // principle attempt `/proc/<this-process's-pid>/mem` inspection
-    // depending on the host's `kernel.yama.ptrace_scope` — a residual risk
-    // `--cap-drop=ALL` doesn't close (it blocks `ptrace()`, not a same-uid
-    // `/proc/<pid>/mem` read). (#2481) Since `docker run --init` gave the
-    // container a real PID 1 (docker's tini, which reaps the orphans #2215's
-    // bash-tool fix can leave behind), this process is PID 2, not PID 1 —
-    // the attack this note describes is unaffected (same-uid `/proc/<pid>/mem`
-    // access doesn't care which pid), but a reader shouldn't infer this
-    // process is still the container's init.
-    // False when the remote endpoint declares no auth (or no remote brain).
+    // Why stdin, never a file, env var or argv, and the in-memory exposure it does not close:
+    // #1187, #2481.
     auth_header_stdin: bool,
-    // (#3207) The compactor on an UNMANAGED utility endpoint: its full
-    // chat-completions URL, its dialect, and whether its auth header rides
-    // the stdin blob (under `compactor`). All absent: the compactor talks to
-    // LM Studio at `--base-url`, as before.
+    // Why: #3207.
     compactor: CompactorEndpointArgs,
 }
 
-/// A dispatch refused before it starts (a bad flag, an unreadable
-/// checkpoint, a broken auth pipe): the stderr line, and whether it exits
-/// through `std::process::exit(2)` rather than returning exit code 2. The
-/// exit code is the same; the check-in interval flags have always used the
-/// former.
+/// A dispatch refused before it starts. The check-in interval flags exit through
+/// `std::process::exit(2)`; the exit code is the same.
 #[derive(Debug, PartialEq)]
 struct Refusal {
     message: String,
     process_exit: bool,
 }
 
-/// The flags whose refusals exit through `std::process::exit(2)`.
 const PROCESS_EXIT_FLAGS: [&str; 4] = [
     "--reasoning-checkpoint-interval",
     "--reasoning-checkpoint-interval-source",
@@ -674,17 +422,14 @@ const PROCESS_EXIT_FLAGS: [&str; 4] = [
 ];
 
 impl Refusal {
-    /// `message`, exiting 2 by return.
     fn new(message: String) -> Self {
         Refusal { message, process_exit: false }
     }
 
-    /// `message`, refusing `flag` the way that flag always exits.
     fn refuse(flag: &str, message: String) -> Self {
         Refusal { message, process_exit: PROCESS_EXIT_FLAGS.contains(&flag) }
     }
 
-    /// Print the refusal and exit 2.
     fn exit(self) -> ExitCode {
         eprintln!("{}", self.message);
         if self.process_exit {
@@ -694,7 +439,6 @@ impl Refusal {
     }
 }
 
-/// The value after `flag`, or the "`flag` requires a value" refusal.
 fn required<'a>(flag: &str, value: Option<&'a String>) -> Result<&'a String, Refusal> {
     value.ok_or_else(|| Refusal::refuse(flag, format!("{flag} requires a value")))
 }
@@ -702,7 +446,7 @@ fn required<'a>(flag: &str, value: Option<&'a String>) -> Result<&'a String, Ref
 type TextSlot = fn(&mut RunArgs) -> &mut Option<String>;
 type CountSlot = fn(&mut RunArgs) -> &mut Option<u32>;
 
-/// Flags that take any string, stored as given. A later repeat wins.
+/// A later repeat wins.
 const TEXT_FLAGS: [(&str, TextSlot); 14] = [
     ("--model", |a| &mut a.model),
     ("--prompt", |a| &mut a.prompt),
@@ -720,8 +464,6 @@ const TEXT_FLAGS: [(&str, TextSlot); 14] = [
     ("--generation-checkpoint-interval-source", |a| &mut a.bound_sources.generation_checkpoint_interval_source),
 ];
 
-/// Flags that take a `u32`: the slot, the smallest value accepted, and the
-/// noun the refusal names.
 const COUNT_FLAGS: [(&str, CountSlot, u32, &str); 10] = [
     ("--compact-threshold-tokens", |a| &mut a.compaction.compact_threshold_tokens, 0, "a positive integer"),
     ("--compactor-context-window", |a| &mut a.compaction.compactor_context_window, 0, "a positive integer"),
@@ -735,9 +477,7 @@ const COUNT_FLAGS: [(&str, CountSlot, u32, &str); 10] = [
     ("--max-tokens", |a| &mut a.max_tokens, 0, "a positive integer"),
 ];
 
-/// Parse `run`'s flags. `resume_env` is `DARKMUX_RESUME_CHECKPOINT`, which
-/// `--resume` overrides. Refuses the first bad flag; never checks that the
-/// required flags are present ([`RunArgs::take_model_and_prompt`] does).
+/// Refuses the first bad flag; [`RunArgs::take_model_and_prompt`] checks presence.
 fn parse_run_args(args: &[String], resume_env: Option<String>) -> Result<RunArgs, Refusal> {
     let mut parsed =
         RunArgs { resume_checkpoint_path: resume_env, streaming: true, ..RunArgs::default() };
@@ -749,7 +489,7 @@ fn parse_run_args(args: &[String], resume_env: Option<String>) -> Result<RunArgs
 }
 
 impl RunArgs {
-    /// Apply one flag (and its value): how many arguments it consumed.
+    /// Returns how many arguments the flag consumed.
     fn apply(&mut self, flag: &str, value: Option<&String>) -> Result<usize, Refusal> {
         if let Some((_, slot)) = TEXT_FLAGS.iter().find(|(f, _)| *f == flag) {
             *slot(self) = Some(required(flag, value)?.clone());
@@ -762,7 +502,6 @@ impl RunArgs {
         self.apply_switch(flag).map_or_else(|| self.apply_special(flag, value), Ok)
     }
 
-    /// The flags that take no value.
     fn apply_switch(&mut self, flag: &str) -> Option<usize> {
         match flag {
             "--auth-header-stdin" => self.endpoints.auth_header_stdin = true,
@@ -773,8 +512,6 @@ impl RunArgs {
         Some(1)
     }
 
-    /// The flags with their own value rules, then the compactor's endpoint
-    /// flags, then the unknown-flag refusal.
     fn apply_special(&mut self, flag: &str, value: Option<&String>) -> Result<usize, Refusal> {
         match flag {
             "--prompt-file" => self.apply_prompt_file(flag, value),
@@ -788,8 +525,7 @@ impl RunArgs {
         }
     }
 
-    // (#3207) The compactor's own unmanaged endpoint, parsed in one
-    // place (`CompactorEndpointArgs::parse`); anything else is unknown.
+    // Why: #3207.
     fn apply_compactor_endpoint(&mut self, flag: &str, value: Option<&String>) -> Result<usize, Refusal> {
         match self.endpoints.compactor.parse(flag, value) {
             Ok(Some(consumed)) => Ok(consumed),
@@ -832,10 +568,7 @@ impl RunArgs {
         Ok(2)
     }
 
-    // (#386) Read the user prompt from a mounted file instead of argv,
-    // so a substantial brief never lands on the `docker run` command
-    // line (where it would hit ARG_MAX and show up in `ps`). The host
-    // writes the message into a per-dispatch mount; this reads it back.
+    // Why a file, not argv: #386.
     fn apply_prompt_file(&mut self, flag: &str, value: Option<&String>) -> Result<usize, Refusal> {
         if self.prompt.is_some() {
             return Err(Refusal::refuse(
@@ -863,8 +596,7 @@ impl RunArgs {
         Ok(2)
     }
 
-    /// Bad JSON warns and keeps whatever was set before (the defaults,
-    /// unless an earlier `--feedback-templates-json` parsed).
+    /// Bad JSON warns and keeps whatever was set before.
     fn apply_feedback_templates(&mut self, flag: &str, value: Option<&String>) -> Result<usize, Refusal> {
         let v = value.ok_or_else(|| {
             Refusal::refuse(flag, "--feedback-templates-json requires a JSON-string value".into())
@@ -881,7 +613,6 @@ impl RunArgs {
     }
 }
 
-/// A `u32` flag's value, at least `min`, or the refusal naming `noun`.
 fn parse_count(flag: &str, v: &str, min: u32, noun: &str) -> Result<u32, Refusal> {
     v.parse::<u32>()
         .ok()
@@ -889,8 +620,7 @@ fn parse_count(flag: &str, v: &str, min: u32, noun: &str) -> Result<u32, Refusal
         .ok_or_else(|| Refusal::refuse(flag, format!("{flag} requires {noun} (got: {v})")))
 }
 
-/// `--model` and `--prompt`, which every dispatch needs; `--model` is
-/// checked first.
+/// `--model` is checked first.
 fn required_model_and_prompt(
     model: Option<String>,
     prompt: Option<String>,
@@ -901,32 +631,8 @@ fn required_model_and_prompt(
     Ok((model, prompt))
 }
 
-/// (Security audit, #2114 resume follow-up) Refuses a CROSS-ROLE or
-/// CROSS-PROMPT resume — a checkpoint written under a different role,
-/// or a different system prompt than the one THIS run was launched
-/// with. It does NOT defend against a SAME-ROLE forgery: a resume
-/// replays `pending_tool_calls` verbatim (name checked against this
-/// run's own tool allowlist, arguments never validated), and restores
-/// every prior assistant/tool message from the file with zero
-/// validation at all. `/darkmux-out` stays read-write even when
-/// `/workspace` is `:ro` (crawl-kind dispatches), so a prompt-injected
-/// model can still get a same-role checkpoint's tool arguments — or
-/// its non-pending history — to say whatever it wants, and a later
-/// `--resume-from` under the SAME role replays it. Checkpoint
-/// integrity (making the file itself untamperable by the model it's
-/// checkpointing) is a follow-up: the real fix is uid separation
-/// between the runtime process and the tool-executing processes
-/// inside the container, so a tool call can never write the runtime's
-/// own checkpoint file. See `checkpoint::validate_for_resume`'s own
-/// doc for the full accounting, and `--resume-from`'s CLI help
-/// (`src/cli.rs`, host side) for the operator-facing version of this
-/// warning. The system-message comparison is against the fresh one
-/// lib.rs just built, at `initial_messages[0]` (never the file's own
-/// claim) — compaction never rewrites it: `compaction::PRESERVE_HEAD`
-/// keeps index 0 untouched across every compaction generation. A
-/// THIRD leg (workspace mount-mode/path) is closed entirely host-side
-/// — this runtime process has no visibility into it at all; see
-/// `dispatch_internal::stage_resume_checkpoint`'s own doc.
+/// Refuses a cross-role or cross-prompt resume; not a same-role forgery: #2114. The full
+/// accounting is on `checkpoint::validate_for_resume`.
 fn validate_resume(
     resume_from: Option<&checkpoint::RunCheckpoint>,
     resume_checkpoint_path: Option<&str>,
@@ -940,9 +646,6 @@ fn validate_resume(
         .map_err(|e| Refusal::new(format!("--resume {}: {e:#}", resume_checkpoint_path.unwrap_or(""))))
 }
 
-/// Status lines go to stderr in JSON mode so stdout stays clean for
-/// `jq`-style consumers. In human-readable mode they print to stdout
-/// alongside the eventual final-message block.
 fn print_dispatching_line(json_mode: bool, model: &str) {
     if json_mode {
         eprintln!("dispatching to model: {model}");
@@ -952,9 +655,7 @@ fn print_dispatching_line(json_mode: bool, model: &str) {
     }
 }
 
-/// The checkpoint `--resume`/`DARKMUX_RESUME_CHECKPOINT` named, if any. A
-/// missing/corrupt checkpoint is refused rather than silently starting
-/// fresh under a name that looked like a resume.
+/// A missing or corrupt checkpoint is refused, never a silent fresh start: #2114.
 fn load_resume_checkpoint(path: Option<&str>) -> Result<Option<checkpoint::RunCheckpoint>, Refusal> {
     path.map(|path| {
         checkpoint::read_checkpoint(Path::new(path))
@@ -963,7 +664,6 @@ fn load_resume_checkpoint(path: Option<&str>) -> Result<Option<checkpoint::RunCh
     .transpose()
 }
 
-/// `--compact-threshold-ratio`: a fraction in 0.1-0.9.
 fn parse_ratio(flag: &str, v: &str) -> Result<f32, Refusal> {
     let f = v.parse::<f32>().map_err(|_| {
         Refusal::refuse(flag, format!("--compact-threshold-ratio requires a fraction in 0.1-0.9 (got: {v})"))
@@ -977,22 +677,18 @@ fn parse_ratio(flag: &str, v: &str) -> Result<f32, Refusal> {
     Ok(f)
 }
 
-/// `--allowed-tools`: the comma-separated names, trimmed, blanks dropped.
 fn parse_tool_list(v: &str) -> Vec<String> {
     v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
-/// Open the trajectory recorder against the mounted out-dir (SEPARATE
-/// from /workspace so the runtime never writes its own bookkeeping into
-/// the tree it's operating on). The container is --rm, so this is what
-/// survives it. Installs the signal handler and records `dispatch.start`.
+/// Why the out-dir, separate from /workspace: #611.
 fn open_trajectory(
     model: &str,
     initial_messages: &[Message],
     tool_names: &[&str],
 ) -> trajectory::Trajectory {
     let mut traj = trajectory::Trajectory::open(&trajectory::out_base());
-    // (#3014) A SIGTERM/SIGINT closes the trajectory with `interrupted`.
+    // Why: #3014.
     interrupt::install_for(&traj);
     let system_chars = initial_messages[0].content.as_deref().map(str::len).unwrap_or(0);
     let prompt_chars = initial_messages[1].content.as_deref().map(str::len).unwrap_or(0);
@@ -1000,17 +696,7 @@ fn open_trajectory(
     traj
 }
 
-/// (#1038) Wrap the role's output schema (--response-schema) into an LMStudio
-/// json_schema response_format so every model turn is grammar-constrained to
-/// that shape. Invalid/absent schema ⇒ None ⇒ free-form (today's behavior).
-/// `strict: true` is deliberate and DIFFERS from the compactor's
-/// `structured_output_response_format_schema()` (strict: false, which keeps
-/// forward-compat tolerance for unknown fields): a role's output feeds a
-/// downstream parser that wants a hard contract, so the schema is authored
-/// strict-safe (every property in `required`, `additionalProperties: false`,
-/// optionals nullable via `anyOf` — NOT the `"type":["string","null"]` union,
-/// which LMStudio's grammar compiler rejects with "'type' must be a string").
-/// Don't "unify" the two paths — the divergence is by use case.
+/// Why `strict: true`, unlike the compactor's schema; do not unify the two: #1038, #1040.
 fn response_format_for(response_schema: Option<&str>) -> Option<serde_json::Value> {
     response_schema.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).map(|schema| {
         serde_json::json!({
@@ -1020,7 +706,6 @@ fn response_format_for(response_schema: Option<&str>) -> Option<serde_json::Valu
     })
 }
 
-/// The loop's error, printed; `None` stands for it from here on.
 fn outcome_or_report(
     run_result: anyhow::Result<loop_runner::LoopOutcome>,
 ) -> Option<loop_runner::LoopOutcome> {
@@ -1033,27 +718,13 @@ fn outcome_or_report(
     }
 }
 
-/// Three-way result discrimination (#325):
-///   - Some(outcome) + terminal_reason=Stop  → "stop"
-///   - Some(outcome) + terminal_reason=MaxTurns → "max_turns"
-///   - None (loop errored) → "error"
-///
-/// Pre-fix MAX_TURNS was an Err indistinguishable from
-/// infrastructure failures; structured terminal reason lets
-/// downstream consumers (qa-review skill, lab adapter, future
-/// heuristic engine) tell "model got stuck" from "container died."
+/// Why a typed result, not an `Err`: #325.
 fn result_str(outcome: Option<&loop_runner::LoopOutcome>) -> &'static str {
     match outcome {
         Some(o) => match o.terminal_reason {
             loop_runner::TerminalReason::Stop => "stop",
             loop_runner::TerminalReason::MaxTurns => "max_turns",
-            // (#377) The `result` field is operator-visible in the JSON
-            // envelope; consumers (qa-review skill, lab adapter, future
-            // heuristic engine) branch on it. (#2190) Delegates to
-            // `loop_runner::escalation_reason_str` — the single source of
-            // truth for the mapping, so the envelope's `result` and the
-            // `dispatch.escalation.triggered` trajectory event's `reason`
-            // can never drift apart.
+            // One mapping for the envelope and the trajectory event: #2190.
             loop_runner::TerminalReason::EscalationTriggered(reason) => {
                 loop_runner::escalation_reason_str(reason)
             }
@@ -1062,10 +733,7 @@ fn result_str(outcome: Option<&loop_runner::LoopOutcome>) -> &'static str {
     }
 }
 
-/// Whether success or failure, close the trajectory. Every count of this
-/// execution (turns, tokens, rests) is in the trajectory already, written
-/// as it happened; the host folds it, so nothing here restates a total.
-/// Returns the wall time it recorded.
+/// Every count is already in the trajectory; nothing here restates a total.
 fn close_trajectory(
     traj: &mut trajectory::Trajectory,
     result_str: &str,
@@ -1076,11 +744,7 @@ fn close_trajectory(
     wall_ms
 }
 
-/// (#1221) Prefer the answer the LOOP identified. "Last assistant
-/// message" is the checkpoint prefill on every non-terminal exit, so
-/// re-deriving it here handed the operator the model's raw scratch work
-/// as its answer. Falls back to the last assistant message's content, then
-/// `<empty>`.
+/// Why the loop's answer, not the last assistant message: #1221.
 fn final_assistant(o: &loop_runner::LoopOutcome) -> String {
     o.final_answer
         .clone()
@@ -1095,8 +759,6 @@ fn final_assistant(o: &loop_runner::LoopOutcome) -> String {
         .unwrap_or_else(|| "<empty>".into())
 }
 
-/// A finished loop's output: the `--json` envelope, or the final message
-/// and the run summary.
 fn print_success(
     o: &loop_runner::LoopOutcome,
     json_mode: bool,
@@ -1107,14 +769,9 @@ fn print_success(
     let final_assistant = final_assistant(o);
     if json_mode {
         let mut envelope = build_json_envelope(result_str, Some(&final_assistant));
-        // (#799) Stamp the verifier-fabrication backstop: the bash commands
-        // that FAILED TO RUN this dispatch. The gate cross-checks a SIGNOFF's
-        // verification claims against this; empty on an honest run.
+        // Why: #799.
         envelope.failed_tool_invocations = Some(o.failed_to_run.clone());
-        // (#2114) `resumed_from`: path + the checkpoint's OWN turn
-        // index (where the dispatch resumed FROM, not where it ended
-        // up), present only when this dispatch actually reloaded a
-        // checkpoint.
+        // Why: #2114.
         envelope.resumed_from = resumed_from;
         println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".into()));
     } else {
@@ -1125,23 +782,19 @@ fn print_success(
     }
 }
 
-/// A failed loop's output: the error envelope, or a failure summary.
 fn print_failure(json_mode: bool, result_str: &str, wall_ms: u128, model: &str) {
     if json_mode {
         let envelope = build_json_envelope("error", None);
         println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".into()));
     } else {
-        // (#905) Human mode was silent on failure while the success path
-        // is verbose — print a failure summary so a non-JSON dispatch
-        // doesn't just vanish with a bare exit code.
+        // Why: #905.
         println!("--- dispatch failed ---");
         println!("model:  {model}");
         print_run_summary(result_str, wall_ms);
     }
 }
 
-/// The exit code: 1 when the loop failed or escalated, else 0 (a
-/// `max_turns` exit included).
+/// A `max_turns` exit is 0.
 fn exit_status(outcome: Option<&loop_runner::LoopOutcome>) -> u8 {
     match outcome {
         None => 1,
@@ -1150,25 +803,11 @@ fn exit_status(outcome: Option<&loop_runner::LoopOutcome>) -> u8 {
     }
 }
 
-/// Construct the `--json` envelope. Pure function — extracted so the
-/// schema is tested independently of the dispatch shell-out (which
-/// requires LMStudio + Docker). Same shape for success + error paths so
-/// consumers parse uniformly.
-///
-/// `final_assistant = None` produces a JSON `null` for the field — the
-/// error envelope uses this; a success envelope always carries a string.
-///
-/// Carries no counts. Turns, tokens and rests are in the trajectory the
-/// envelope points at, written as they happened; the host folds that one
-/// log (`darkmux_trajectory::TrajectoryFold`) and adds the `metrics` block
-/// its callers read, so no second tally exists to disagree with it.
+/// Carries no counts: the host folds the trajectory, so no second tally can disagree: #3894.
 fn build_json_envelope(result: &str, final_assistant: Option<&str>) -> darkmux_trajectory::RuntimeEnvelope {
     darkmux_trajectory::RuntimeEnvelope {
         result: Some(result.to_string()),
         final_assistant: final_assistant.map(str::to_string),
-        // Container-internal path where the runtime's own bookkeeping
-        // landed — the out-dir (SEPARATE from /workspace). Built from the
-        // shared trajectory constants so it can't drift from the write site.
         trajectory_path: Some(
             darkmux_trajectory::trajectory_path(&trajectory::out_base()).display().to_string(),
         ),
@@ -1177,8 +816,6 @@ fn build_json_envelope(result: &str, final_assistant: Option<&str>) -> darkmux_t
     }
 }
 
-/// Human mode's closing summary: this execution's counts, read back from
-/// its own trajectory through the one fold the host uses.
 fn print_run_summary(result: &str, wall_ms: u128) {
     let fold = darkmux_trajectory::TrajectoryFold::from_path(&darkmux_trajectory::trajectory_path(
         &trajectory::out_base(),
@@ -1189,10 +826,7 @@ fn print_run_summary(result: &str, wall_ms: u128) {
     println!("compactions:       {}", fold.compactions());
     println!("prompt tokens:     {}", fold.tokens.prompt);
     println!("completion tokens: {}", fold.tokens.completion);
-    // (#1444) Only printed when at least one call reported it: "not shown"
-    // reads as "unknown", never a fabricated 0. No "(subset of completion
-    // tokens)" gloss: whether reasoning sits inside completion is
-    // provider-specific, and this line does not know the provider.
+    // Why only when reported, and no gloss: #1444.
     if let Some(rt) = fold.tokens.reasoning {
         println!("reasoning tokens:  {rt}");
     }
@@ -1203,23 +837,7 @@ fn print_run_summary(result: &str, wall_ms: u128) {
     println!("wall:              {wall_ms}ms");
 }
 
-/// (#1187) Read the auth-header JSON from stdin ONCE and parse it. Reads to
-/// EOF — the host writes exactly one JSON blob and closes the pipe
-/// immediately after spawning this container, so `read_to_string` returns
-/// as soon as that write completes. Nothing is ever written to any
-/// filesystem: unlike a mounted file, there is no FILESYSTEM artifact for a
-/// `bash`-capable model to find at any point during the run — `bash` has no
-/// `/workspace`-escape check (it's the deliberate general-purpose escape
-/// hatch), so any secret-bearing FILE the container can see would be
-/// reachable via a plain `cat`. Stdin has no such window (this doesn't
-/// close every exposure vector — see the residual-risk note on
-/// `auth_header_stdin`'s declaration above). Returns `(header_name,
-/// header_value)` on success.
-/// (#1187, #3207) A model client: LM Studio at `base_url` (the runtime's
-/// default when absent), or the full `chat_url` of an endpoint darkmux does
-/// not manage, in its `dialect` and with its `auth` header. The brain's and
-/// the compactor's are built here from their own flags: the compactor never
-/// gets the brain's `--chat-url` or auth.
+/// The compactor never gets the brain's `--chat-url` or auth: #1187, #3207.
 fn build_client(
     base_url: Option<&str>,
     chat_url: Option<String>,
@@ -1242,8 +860,6 @@ fn build_client(
     client
 }
 
-/// The brain's client and the compactor's, in that order, after reading the
-/// stdin auth blob (a read or parse failure is refused).
 fn build_clients(endpoints: EndpointArgs) -> Result<(LmStudioClient, LmStudioClient), Refusal> {
     let EndpointArgs { base_url, chat_url, dialect, assistant_prefill, auth_header_stdin, compactor } = endpoints;
     let stdin_auth =
@@ -1254,17 +870,13 @@ fn build_clients(endpoints: EndpointArgs) -> Result<(LmStudioClient, LmStudioCli
         compactor.dialect,
         stdin_auth.compactor,
     );
-    // (#3833) The brain's only: a compaction request never ends on an
-    // assistant message.
+    // Why the brain's only: #3833.
     let client = build_client(base_url.as_deref(), chat_url, dialect, stdin_auth.brain)
         .with_assistant_prefill(assistant_prefill.unwrap_or_default());
     Ok((client, compactor_client))
 }
 
-/// (#3207) The compactor's own unmanaged endpoint, from
-/// `--compactor-chat-url`, `--compactor-dialect` and
-/// `--compactor-auth-header-stdin`. All absent: the compactor talks to LM
-/// Studio at `--base-url`, as before.
+/// Why: #3207.
 #[derive(Debug, Default, PartialEq)]
 struct CompactorEndpointArgs {
     chat_url: Option<String>,
@@ -1273,8 +885,7 @@ struct CompactorEndpointArgs {
 }
 
 impl CompactorEndpointArgs {
-    /// Parse `flag` (and its `value`): `Ok(Some(n))` consumed `n` arguments,
-    /// `Ok(None)` the flag is not one of these, `Err` the message to exit 2 on.
+    /// `Ok(None)`: not one of these flags.
     fn parse(&mut self, flag: &str, value: Option<&String>) -> Result<Option<usize>, String> {
         let needs_value = || value.cloned().ok_or_else(|| format!("{flag} requires a value"));
         match flag {
@@ -1295,16 +906,14 @@ impl CompactorEndpointArgs {
     }
 }
 
-/// (#1187, #3207) The auth headers piped over stdin: the brain's
-/// (`--auth-header-stdin`) and the compactor's
-/// (`--compactor-auth-header-stdin`), each `None` unless its flag is set.
+/// Why: #1187, #3207.
 #[derive(Debug, Default, PartialEq)]
 struct StdinAuth {
     brain: Option<(String, String)>,
     compactor: Option<(String, String)>,
 }
 
-/// Read stdin ONCE, and only when a flag asks for a header on it.
+/// Reads stdin once, and only when a flag asks for a header on it: #1187.
 fn read_stdin_auth(brain: bool, compactor: bool) -> Result<StdinAuth, String> {
     if !(brain || compactor) {
         return Ok(StdinAuth::default());
@@ -1315,8 +924,6 @@ fn read_stdin_auth(brain: bool, compactor: bool) -> Result<StdinAuth, String> {
     stdin_auth_from(&contents, brain, compactor)
 }
 
-/// The pure half of [`read_stdin_auth`]: each header the flags ask for,
-/// parsed from the one blob, the error naming the flag.
 fn stdin_auth_from(contents: &str, brain: bool, compactor: bool) -> Result<StdinAuth, String> {
     Ok(StdinAuth {
         brain: brain
@@ -1328,8 +935,7 @@ fn stdin_auth_from(contents: &str, brain: bool, compactor: bool) -> Result<Stdin
     })
 }
 
-/// (#3207) The compactor's header from the same stdin blob, under
-/// `{"compactor": {"header": "...", "value": "..."}}`.
+/// Why: #3207.
 fn parse_compactor_auth_header_json(contents: &str) -> Result<(String, String), String> {
     let v: serde_json::Value =
         serde_json::from_str(contents).map_err(|e| format!("invalid JSON: {e}"))?;
@@ -1342,9 +948,6 @@ fn parse_compactor_auth_header_json(contents: &str) -> Result<(String, String), 
     }
 }
 
-/// The brain's header from the stdin blob ([`read_stdin_auth`]), split out
-/// so the parsing/validation logic is unit-testable without touching the
-/// process's real stdin.
 fn parse_auth_header_json(contents: &str) -> Result<(String, String), String> {
     let v: serde_json::Value =
         serde_json::from_str(contents).map_err(|e| format!("invalid JSON: {e}"))?;
@@ -1356,43 +959,8 @@ fn parse_auth_header_json(contents: &str) -> Result<(String, String), String> {
     }
 }
 
-/// Filter the runtime's tool catalog by an allow-list of tool names
-/// (the role's tool_palette.allow minus tool_palette.deny, computed
-/// dispatcher-side and passed via `--allowed-tools`).
-///
-/// When `allowed` is `None`, returns the full catalog (back-compat for
-/// callers that haven't been updated to pass the flag).
-/// When `allowed` is `Some(list)`, returns only tools whose `name()`
-/// appears in the list.
-///
-/// **This is the runtime-side enforcement of role.tool_palette.deny.**
-/// Before this enforcement existed, every role saw all runtime tools
-/// regardless of its declared deny list — a model that ignored its
-/// .md system prompt's "you must not edit" doctrine could still call
-/// the edit tool because the tool existed in the catalog. With this
-/// filter, denied tools are never in the catalog the LMStudio chat-
-/// completions API sees, so the model cannot call them.
-/// (#2268) The tools this run ADVERTISES to the model. `full_catalog` is the
-/// general-purpose set every role can draw from; an explicit `--allowed-tools`
-/// list is authoritative and may name a tool that is NOT in the catalog
-/// (`create_finding` — crawler-only, deliberately kept out of the general
-/// catalog so a role with an empty palette never sees it). Before this, such
-/// a name was filtered against the catalog and vanished: the host passed
-/// `--allowed-tools read,search,bash,create_finding`, the runtime advertised
-/// `search,read,bash`, and since #2182 derived the execution allow-list from
-/// the ADVERTISED set, so the crawler could neither see nor call the one
-/// tool its role exists for. It had only ever worked because the pre-#2182
-/// structured path executed any `from_name`-resolvable call unadvertised.
-///
-/// Rule: catalog ∩ allow (catalog order, as before), then every allowed name
-/// the catalog lacks that `Tool::from_name` resolves (allow order), deduped.
-/// An allowed name nothing resolves is reported on stderr and ignored — the
-/// host validates role vocabulary, so this is a host/runtime version skew
-/// signal. Note the host keeps a successful unit's stderr only as a byte
-/// count (`stderr_excerpt` is `None` on exit 0), so on the crawl path the
-/// durable signal is the artifact instead: `tools_requested` on the host's
-/// `dispatch start` record versus `tools` on the trajectory's.
-/// `None` (no list) is the full catalog, unchanged.
+/// Why an allow-list is enforced here: #341. Why an allowed name outside the catalog is
+/// still advertised: #2268.
 fn advertised_tools(full_catalog: &[Tool], allowed: Option<&[String]>) -> Vec<Tool> {
     let mut tools = filter_tools_by_allowed(full_catalog, allowed);
     if let Some(names) = allowed {
@@ -1428,7 +996,6 @@ fn filter_tools_by_allowed(tools: &[Tool], allowed: Option<&[String]>) -> Vec<To
 mod tests {
     use super::*;
 
-    // ─── tool catalog filter (runtime-side enforcement of role tool_palette) ──
 
     #[test]
     fn filter_tools_allowed_none_returns_full_catalog() {
@@ -1449,9 +1016,7 @@ mod tests {
         );
     }
 
-    // (#2268) RED before the fix: `create_finding` is a real tool with a
-    // `from_name` mapping, is named by the crawler role's palette, and was
-    // never advertised because it is not in `full_catalog`.
+    // Why: #2268.
     #[test]
     fn every_named_tool_is_advertised_when_the_allow_list_names_it() {
         let full = [Tool::Search, Tool::Read, Tool::Edit, Tool::Write, Tool::Bash];
@@ -1470,13 +1035,10 @@ mod tests {
     #[test]
     fn advertised_tools_keeps_catalog_order_then_appends_extras_in_allow_order() {
         let full = [Tool::Search, Tool::Read, Tool::Edit, Tool::Write, Tool::Bash];
-        // the crawler's palette as the host actually emits it (`read` → read,search;
-        // `exec` → bash; then create_finding): catalog members come out in CATALOG
-        // order regardless of allow order, then the extra — so create_finding is LAST.
+        // Catalog members in catalog order, then the extra: #2268.
         let allow: Vec<String> = ["read", "search", "bash", "create_finding"].iter().map(|s| s.to_string()).collect();
         let names: Vec<&str> = advertised_tools(&full, Some(&allow)).iter().map(|t| t.name()).collect();
         assert_eq!(names, vec!["search", "read", "bash", "create_finding"]);
-        // and allow order does not change that
         let allow2: Vec<String> = ["create_finding", "bash", "read", "search"].iter().map(|s| s.to_string()).collect();
         let names2: Vec<&str> = advertised_tools(&full, Some(&allow2)).iter().map(|t| t.name()).collect();
         assert_eq!(names2, names);
@@ -1527,18 +1089,14 @@ mod tests {
         let full = [Tool::Search, Tool::Read, Tool::Edit, Tool::Write, Tool::Bash];
         let allow: Vec<String> = vec!["bash".into(), "read".into()];
         let result = filter_tools_by_allowed(&full, Some(&allow));
-        // Order should follow the input catalog (Read before Bash),
-        // not the allow-list arg order. LMStudio's tool-call bias is
-        // sensitive to position; the catalog order is the contract.
+        // The catalog order is the contract: #198.
         assert_eq!(result.len(), 2);
         assert!(matches!(result[0], Tool::Read));
         assert!(matches!(result[1], Tool::Bash));
     }
 
-    // ─── parse_auth_header_json (#1187 stdin auth) ───────────────────
 
-    /// (#3207) The compactor's header rides the same stdin blob, under
-    /// `compactor`, beside (or without) the brain's.
+    /// Why: #3207.
     #[test]
     fn the_compactor_header_is_read_from_its_own_key_in_the_stdin_blob() {
         let both = r#"{"header":"api-key","value":"brain","compactor":{"header":"Authorization","value":"Bearer util"}}"#;
@@ -1553,8 +1111,6 @@ mod tests {
         assert!(parse_compactor_auth_header_json(r#"{"header":"h","value":"v"}"#).is_err());
     }
 
-    /// (#3207) The compactor's flags parse into their own struct; anything
-    /// else is not theirs; a bad dialect or a missing value is refused.
     #[test]
     fn the_compactor_endpoint_flags_parse_on_their_own() {
         let mut c = CompactorEndpointArgs::default();
@@ -1580,10 +1136,7 @@ mod tests {
         assert!(stdin_auth_from(r#"{"header":"h","value":"v"}"#, true, true).unwrap_err().starts_with("--compactor-auth-header-stdin"));
     }
 
-    /// (#3207) A utility model on an UNMANAGED endpoint: the compaction call
-    /// goes to that endpoint's chat URL (never LM Studio at `base_url`), with
-    /// the bare compactor id, the endpoint's dialect (`max_tokens`) and its
-    /// auth header.
+    /// Why: #3207.
     #[test]
     #[serial_test::serial]
     fn a_compactor_on_an_unmanaged_endpoint_is_sent_there_with_its_dialect_and_auth() {
@@ -1653,20 +1206,15 @@ mod tests {
     #[test]
     fn json_envelope_success_carries_final_assistant_and_no_counts() {
         let env = serde_json::to_value(build_json_envelope("stop", Some("hello world"))).unwrap();
-        // Top-level contract — qa-review + lab adapter parse these.
         assert_eq!(env["result"], "stop");
         assert_eq!(env["final_assistant"], "hello world");
         assert_eq!(env["trajectory_path"], "/darkmux-out/.darkmux-runtime/trajectory.jsonl");
-        // The counts live in the trajectory, which the host folds into the
-        // `metrics` block it hands its callers. A second tally here is the
-        // metrics.json this replaced.
+        // No second tally: #3894.
         assert!(env.get("metrics").is_none(), "{env}");
     }
 
     #[test]
     fn json_envelope_error_carries_null_final_assistant() {
-        // Failure path emits same envelope shape so consumers can parse
-        // uniformly without branching on success/error.
         let env = serde_json::to_value(build_json_envelope("error", None)).unwrap();
         assert_eq!(env["result"], "error");
         assert!(env["final_assistant"].is_null(), "error envelope must have null final_assistant");
@@ -1675,22 +1223,15 @@ mod tests {
 
     #[test]
     fn json_envelope_serializes_as_single_line() {
-        // qa-review parses with `jq -c` — verify the serialized form is
-        // single-line + valid JSON. (No surprise whitespace, etc.)
         let env = serde_json::to_value(build_json_envelope("stop", Some("x"))).unwrap();
         let s = serde_json::to_string(&env).unwrap();
         assert!(!s.contains('\n'), "envelope must serialize on one line; got: {s}");
-        // Round-trip must produce identical structure.
         let back: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(back, env);
     }
 
     #[test]
     fn json_envelope_handles_final_assistant_with_special_chars() {
-        // The final assistant message can contain newlines, quotes,
-        // backslashes — serde_json must escape them so the envelope
-        // stays parseable. Regression guard for "naive println escaping"
-        // mistakes that would tempt a future refactor.
         let tricky = "line1\nline2\twith \"quotes\" and \\backslash";
         let env = serde_json::to_value(build_json_envelope("stop", Some(tricky))).unwrap();
         let s = serde_json::to_string(&env).unwrap();
@@ -1698,7 +1239,6 @@ mod tests {
         assert_eq!(back["final_assistant"], tricky);
     }
 
-    // ─── run's flag parser and the pure pieces split out of run_dispatch ──
 
     fn argv(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
@@ -1854,8 +1394,7 @@ mod tests {
         assert_eq!(a.allowed_tools, Some(vec!["read".to_string(), "bash".to_string()]));
     }
 
-    /// (#3833) `--assistant-prefill` takes the host's two spellings, and
-    /// absent it is unset (the client then continues, as it always did).
+    /// Why: #3833.
     #[test]
     fn the_assistant_prefill_flag_takes_the_hosts_spellings() {
         assert_eq!(parse(&[]).unwrap().endpoints.assistant_prefill, None);

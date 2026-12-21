@@ -1,48 +1,11 @@
-//! Plain-text tool-call promoter (#406).
-//!
-//! Recovers tool calls that LMStudio failed to extract from model
-//! output into the structured `tool_calls` field. Mirrors openclaw's
-//! `promoteLmstudioPlainTextToolCalls` pattern (see openclaw
-//! `extensions/lmstudio/src/plain-text-tool-calls.ts` + the parser at
-//! `src/plugin-sdk/tool-payload.ts`).
-//!
-//! Three plain-text tool-call formats this parser recognizes:
-//!
-//! 1. **Bracket format** (OpenAI-style):
-//!    `[NAME]\n{json}\n[END_TOOL_REQUEST]` or `[NAME]\n{json}\n[/NAME]`
-//! 2. **Harmony format** (gpt-oss-120b, contributed to openclaw by the
-//!    operator 2026-05-06, featured in Article 1):
-//!    `<|channel|>commentary to=NAME code <|message|>{json}<|call|>`
-//!    (with variable presence of channel marker, message marker, call
-//!    marker)
-//! 3. **XML format** (Qwen 3.x thinking-mode — the gap this module
-//!    addresses; not yet in openclaw):
-//!    `<tool_call><function=NAME><parameter=key>value</parameter></function></tool_call>`
-//!
-//! The XML format is what Qwen 3.x emits when the model has entered
-//! thinking mode mid-loop — the call lands in `reasoning_content`
-//! rather than `content`. LMStudio's response handler doesn't surface
-//! it to the structured `tool_calls` field. Without the promoter, the
-//! runtime sees `tool_calls=null`, `finish_reason=stop`, and exits the
-//! agent loop silently — the 20% bail rate observed in Beat 46 V4 N=5
-//! (#405).
-//!
-//! ## Channel fallback
-//!
-//! `promote_plain_text_tool_calls()` scans `content` first (the
-//! openclaw case for non-thinking models), falls back to
-//! `reasoning_content` if `content` is empty (the darkmux extension
-//! for Qwen 3.x thinking-mode). This is the same fallback pattern as
-//! `extract_compactor_content()` in compaction.rs (PR #376).
+//! Plain-text tool-call promoter: recovers bracket, harmony and XML tool-call markup the
+//! endpoint left in `content` or `reasoning_content`: #405, #406.
 
 use std::collections::HashSet;
 
 use crate::lmstudio::{FunctionCall, Message, ToolCall};
 
-/// Per-call cap on the plain-text JSON payload size we'll attempt to
-/// parse. Mirrors openclaw's `DEFAULT_MAX_PLAIN_TEXT_TOOL_PAYLOAD_BYTES`.
-/// Defends against pathological model output that fills tokens with
-/// brace-balanced garbage.
+/// Why a cap: #406.
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 256_000;
 
 const END_TOOL_REQUEST: &str = "[END_TOOL_REQUEST]";
@@ -57,24 +20,18 @@ const XML_FUNCTION_CLOSE: &str = "</function>";
 const XML_PARAMETER_OPEN: &str = "<parameter=";
 const XML_PARAMETER_CLOSE: &str = "</parameter>";
 
-/// A parsed plain-text tool call from the model's output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlainTextToolCallBlock {
     pub name: String,
     pub arguments: serde_json::Map<String, serde_json::Value>,
-    /// Byte offsets into the source text the block spans (start..end).
     pub start: usize,
     pub end: usize,
 }
 
-/// Which text channel the promoter found the tool-call markup in.
-/// Surfaces in observability so operators can see the rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromotionSource {
-    /// Promoted from `message.content` — the openclaw case (non-thinking models).
     Content,
-    /// Promoted from `message.reasoning_content` — the Qwen 3.x
-    /// thinking-mode case (#405; the darkmux extension over openclaw).
+    /// Why: #405.
     Reasoning,
 }
 
@@ -87,20 +44,10 @@ impl PromotionSource {
     }
 }
 
-/// Which textual format the parser recognized. Surfaces in trajectory
-/// so operators can split the openclaw-class cases (bracket / harmony)
-/// from the Qwen 3.x thinking-mode case (xml).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromotionFormat {
-    /// Bracket-format (`[NAME]\n{...}\n[END_TOOL_REQUEST]`) or harmony-
-    /// format (`<|channel|>commentary to=NAME code <|message|>{...}`).
-    /// Lumped because openclaw's parser allows mixed blocks in the
-    /// same text and the two share the JSON-payload consumer; the
-    /// distinction matters less than the openclaw-vs-darkmux extension.
+    /// Why bracket and harmony are one variant: #406.
     BracketOrHarmony,
-    /// XML-format
-    /// (`<tool_call><function=NAME><parameter=KEY>VAL</parameter></function></tool_call>`).
-    /// The Qwen 3.x thinking-mode case — the darkmux extension over openclaw.
     Xml,
 }
 
@@ -113,8 +60,6 @@ impl PromotionFormat {
     }
 }
 
-/// Result of a successful promotion — describes both which channel
-/// the markup was found in and which format the parser recognized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromotionInfo {
     pub source: PromotionSource,
@@ -122,55 +67,14 @@ pub struct PromotionInfo {
     pub call_count: usize,
 }
 
-/// (#2230) What one promotion attempt did, INCLUDING the case where it did
-/// nothing.
-///
-/// `info` is the pre-existing `Option<PromotionInfo>` — `Some` iff promotion
-/// fired. `xml_openers_skipped_as_fenced` is orthogonal to it and is the whole
-/// reason this wrapper exists: the fence rule can suppress a genuine call, and
-/// a suppressed call with no counter is indistinguishable from a model that
-/// emitted nothing. It is reported on BOTH paths deliberately —
-///
-/// - `info: Some` with a non-zero count is PARTIAL suppression (a fence
-///   unbalanced inside an earlier call's parameter value swallows every
-///   later call in the same emission — observed as `call_count: 1` where
-///   two calls were emitted), and
-/// - `info: None` with a non-zero count is TOTAL suppression, the
-///   undiagnosable case, which by construction cannot ride `PromotionInfo`
-///   because there is no `PromotionInfo` to ride.
-///
-/// The count is of `<tool_call>` OPENERS, not of fenced regions: one quoted
-/// block holding ten examples reports 10. That is deliberate — the count is
-/// the only bound on how much a wrong fence verdict cost, so it has to scale
-/// with what was declined. It is also what makes the hull rule's known cost
-/// (`fenced_regions`, a real call sandwiched between two quoted blocks)
-/// visible rather than silent.
-///
-/// Counts are summed across every channel scanned (`content`, then
-/// `reasoning_content`), so the number is "openers this turn declined", not
-/// per-channel.
+/// Why the fenced-opener count rides both paths, and why it counts openers: #2230.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromotionOutcome {
     pub info: Option<PromotionInfo>,
     pub xml_openers_skipped_as_fenced: usize,
 }
 
-/// Promote plain-text tool calls in a chat-completion response message
-/// to the structured `tool_calls` field.
-///
-/// Returns a `PromotionOutcome` whose `info` is `Some(PromotionInfo)` when
-/// promotion fired, indicating
-/// which channel the markup was found in, which format was used,
-/// and how many tool calls were recovered. `info` is `None` when:
-/// - `tool_calls` is already populated (model used the structured field)
-/// - Neither `content` nor `reasoning_content` parses as plain-text tool
-///   calls
-/// - The parsed tool name is not in `allowed_tool_names`
-///
-/// On successful promotion, the source channel (`content` or
-/// `reasoning_content`) is cleared — the raw text was the tool-call
-/// markup itself, now structured. Same behavior as openclaw's
-/// `promoteLmstudioPlainTextToolCalls`.
+/// On promotion the source channel is cleared: the text was the markup itself: #406.
 pub fn promote_plain_text_tool_calls(
     message: &mut Message,
     allowed_tool_names: &HashSet<String>,
@@ -179,14 +83,7 @@ pub fn promote_plain_text_tool_calls(
         info: None,
         xml_openers_skipped_as_fenced: 0,
     };
-    // (#406) Mirror openclaw's `wrapLmstudioPlainTextToolCalls`
-    // invariant: refuse to promote when the caller hasn't enumerated
-    // allowed tool names. The empty-set case is the only way an
-    // adversarial / hallucinated tool name could otherwise slip
-    // through the gate inside the per-format parsers (which permit
-    // anything when the set is empty). The runtime never legitimately
-    // calls in with an empty set — but defending here keeps the
-    // contract self-evident.
+    // Why an empty allow-list refuses: #406.
     if allowed_tool_names.is_empty() {
         return NOTHING;
     }
@@ -213,8 +110,7 @@ pub fn promote_plain_text_tool_calls(
                 .map(|s| (s.to_string(), PromotionSource::Reasoning)),
         );
 
-    // (#2230) Accumulated across every channel scanned, so a skip in `content`
-    // is still reported on a turn that goes on to promote from `reasoning`.
+    // Summed across channels: #2230.
     let mut xml_openers_skipped_as_fenced = 0usize;
     for (text, source) in content_to_try {
         let (parsed, skipped) = parse_plain_text_tool_call_blocks(
@@ -254,18 +150,14 @@ fn apply_promotion(
             kind: "function".to_string(),
             function: FunctionCall {
                 name: block.name,
-                // (#3112) The key order the standalone build records and sends back.
+                // Key order: #3112.
                 arguments: crate::key_order::sorted(serde_json::Value::Object(block.arguments)).to_string(),
             },
-            // A promoted plain-text call has no vendor signature — the model
-            // emitted it as text precisely because it bypassed the structured
-            // tool-call channel that would carry one.
+            // Why no vendor signature: #1197.
             extra_content: None,
         })
         .collect();
     message.tool_calls = Some(tool_calls);
-    // Clear the source channel — the text was the tool-call markup
-    // itself, now structured. Same behavior as openclaw's promoter.
     match source {
         PromotionSource::Content => message.content = None,
         PromotionSource::Reasoning => message.reasoning_content = None,
@@ -273,15 +165,7 @@ fn apply_promotion(
 }
 
 fn synthesize_id() -> String {
-    // Mirrors openclaw's `createLmstudioSyntheticToolCallId` shape
-    // (`call_<hex>`). Counter alone guarantees within-process
-    // uniqueness — synthetic IDs only need to be unique within a
-    // single dispatch's call sequence per the runtime's tool-call
-    // bookkeeping (the runtime never indexes them across dispatches
-    // or across processes). Timestamp is appended for forensic
-    // legibility but isn't load-bearing. The `_` separator prevents
-    // ambiguous concatenation (e.g., `(0x1, 0x23)` and `(0x12, 0x3)`
-    // would otherwise both render as `call_123`).
+    // Why the counter, and the `_` separator: #406.
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::SystemTime;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -293,38 +177,17 @@ fn synthesize_id() -> String {
     format!("call_{:x}_{:x}", t, n)
 }
 
-/// Parse `text` end-to-end as a sequence of plain-text tool-call
-/// blocks. Returns `Some(blocks)` only when EVERY whitespace-separated
-/// segment of `text` parses as a valid block — partial parses return
-/// `None`. Mirrors openclaw's `parseStandalonePlainTextToolCallBlocks`
-/// strictness.
-///
-/// The XML-format extension is more permissive: it scans for
-/// `<tool_call>` markers anywhere in the text (since Qwen 3.x
-/// thinking-mode output can have prose around the tool call), with one
-/// exception — (#2230) markers inside a markdown fenced code block are
-/// QUOTED markup, not an emission, and are skipped. Without that, a role
-/// that reads source or docs containing literal `<tool_call>` markup (this
-/// very file, for one) executes the command it was merely describing. When
-/// the bracket+harmony all-or-nothing parser fails, falls back to XML
-/// scan-and-extract.
-///
-/// (#2230) Returns the count of `<tool_call>` openers the XML scan skipped as
-/// fenced alongside the blocks. The count rides the SAME return rather than a
-/// separate query because it has to be reportable on the path where nothing
-/// parsed — a call suppressed as a false quotation is otherwise
-/// indistinguishable from a model that emitted none.
+/// Every segment must parse, or `None`; the XML scan instead finds markers anywhere, outside
+/// a fence: #2230. Why the skip count rides the same return: #2230.
 pub fn parse_plain_text_tool_call_blocks(
     text: &str,
     allowed_tool_names: &HashSet<String>,
     max_payload_bytes: usize,
 ) -> (Option<(Vec<PlainTextToolCallBlock>, PromotionFormat)>, usize) {
-    // Try strict bracket+harmony parse first (openclaw semantics).
-    // (#2230) The fence rule is XML-SCAN-ONLY, so this branch reports no skips.
+    // The fence rule is XML-scan only: #2230.
     if let Some(blocks) = parse_strict_bracket_or_harmony(text, allowed_tool_names, max_payload_bytes) {
         return (Some((blocks, PromotionFormat::BracketOrHarmony)), 0);
     }
-    // Fall back to XML scan (Qwen 3.x).
     let scan = parse_xml_tool_calls(text, allowed_tool_names, max_payload_bytes);
     (
         scan.blocks.map(|blocks| (blocks, PromotionFormat::Xml)),
@@ -332,7 +195,6 @@ pub fn parse_plain_text_tool_call_blocks(
     )
 }
 
-// ─── bracket + harmony parsers (port of openclaw tool-payload.ts) ──────
 
 fn parse_strict_bracket_or_harmony(
     text: &str,
@@ -470,11 +332,7 @@ fn parse_optional_harmony_closing(text: &str, start: usize) -> usize {
     start
 }
 
-// (#905) `max_payload_bytes` is the SAME `DEFAULT_MAX_PAYLOAD_BYTES`
-// (256 KB) cap the XML-block path uses — both call sites pass the one
-// constant, so the JSON-object and `<tool_call>`-block scanners are
-// bounded identically. The cap is measured here against the running
-// object span (`i + 1 - cursor`), not the whole input.
+// The same cap as the XML path, measured on the running object span: #905.
 fn consume_json_object(
     text: &str,
     start: usize,
@@ -520,86 +378,14 @@ fn consume_json_object(
     None
 }
 
-// ─── XML format parser (Qwen 3.x thinking-mode — new, not in openclaw) ─
 
-/// (#2230) Byte ranges of `text` covered by markdown fenced code blocks.
-///
-/// A model DESCRIBING tool-call markup — a `code-reviewer` or `coder` role
-/// reading this very file, say — puts the markup in a fence. A model CALLING
-/// a tool emits it bare, as its own output. The fence is the one structural
-/// signal that separates a quotation from an emission, and the XML scan (which
-/// by design matches `<tool_call>` ANYWHERE, because thinking-mode output has
-/// prose around real calls) has to honor it: without this, quoting the markup
-/// in a review is enough to get the quoted command dispatched, since the two
-/// promotion guards — structured `tool_calls` empty, tool name granted — are
-/// both satisfied by an ordinary review turn on a `bash`-granting role.
-///
-/// Recognizes CommonMark-style fences: a line indented at most 3 spaces whose
-/// first run is 3+ backticks or tildes opens a block; a later line with a run
-/// of the SAME character at least as long AND NOTHING ELSE ON IT closes it. An
-/// unclosed fence runs to end of text — deliberately, since unterminated
-/// quoting is still quoting. A leading blockquote prefix (`>`, nestable, each
-/// optionally followed by one space) is stripped before that scan, because
-/// quoting a doc or a PR comment with `>` is an ordinary reviewer move and the
-/// XML scan matches mid-line regardless of what precedes it.
-///
-/// THE HULL RULE, and why pairing alone cannot work. When a text carries THREE
-/// OR MORE fence lines, the span from the first fence line's start to the last
-/// fence line's end is treated as one region, unioned with whatever the pairing
-/// scan found. The reason is that a quoted doc's own inner code block is
-/// byte-for-byte indistinguishable from a closer:
-///
-/// ````text
-/// ```            <- outer opener, or a closer?
-/// ## Section
-/// ```            <- inner opener, or the outer closer?
-/// <tool_call>...</tool_call>
-/// ```            <- inner closer, or a fresh opener?
-/// ````
-///
-/// Requiring a blank remainder on the closer fixed the variant where the inner
-/// block carries an info string (```` ```bash ````). It cannot fix the untagged
-/// variant, because there is no byte to test — under pairing the outer region
-/// ends on the inner opener, the next fence line starts a fresh one, and the
-/// markup between them falls outside EVERY region and is scanned as a live
-/// emission. Parity does not save it either: close the outer fence and the
-/// count is even with the gap still open.
-///
-/// So the disambiguation has to be structural. Two fence lines are unambiguous
-/// (one block) and stay on the pairing path, which is what keeps a real call
-/// AFTER a single quoted block promoting. Three or more are ambiguous, and
-/// ambiguity resolves toward "quoted". The cost is a real call SANDWICHED
-/// between two separate fenced blocks in the same emission — it is declined,
-/// but `openers_skipped_as_fenced` COUNTS it, so that failure is visible in the
-/// trajectory rather than silent, which is the trade the other way around from
-/// the hole this closes.
-///
-/// SCOPE: this rule is XML-SCAN-ONLY. The bracket and harmony formats get no
-/// fence handling at all — a fenced bracket-format quotation happens to return
-/// `None`, but only because the strict all-or-nothing parser rejects the
-/// backtick characters as unparseable, NOT because anything understood that
-/// the text was quoted. Do not read that `None` as coverage.
-///
-/// Named residuals — markup in any of these still promotes:
-/// - inline code spans (single backticks),
-/// - TAB-indented fences: the indent scan is `trim_start_matches(' ')`, so a
-///   tab-indented fence line is not recognized as a fence at all. That matches
-///   CommonMark (a tab counts as 4 columns, past the 3-space limit), but the
-///   consequence here is that the markup inside promotes.
-///
-/// Indented code blocks and HTML comments are NOT residuals: see
-/// `indented_block_regions` and `html_comment_regions` (#3074). The three
-/// region kinds are unioned by `quoted_regions`.
-///
-/// Complete tool-call markup is possible in each residual, but a fence is
-/// overwhelmingly the natural form when a model explains code, and widening
-/// further would start costing real thinking-mode calls.
+/// Fenced code blocks, read as quotation, never emission: #2230. The hull rule, the
+/// XML-scan-only scope and the named residuals: #2230, #3074.
 fn fenced_regions(text: &str) -> Vec<(usize, usize)> {
     let mut regions = Vec::new();
     let mut open: Option<(usize, u8, usize)> = None;
     let mut line_start = 0usize;
-    // (#2230) The hull's endpoints: first fence line's start, last fence
-    // line's end (its newline included), and how many fence lines were seen.
+    // Why the hull: #2230.
     let mut first_fence_start: Option<usize> = None;
     let mut last_fence_end = 0usize;
     let mut fence_lines = 0usize;
@@ -609,9 +395,7 @@ fn fenced_regions(text: &str) -> Vec<(usize, usize)> {
             None => text.len(),
         };
         let line = &text[line_start..line_end];
-        // (#2230) `> ``` ` is a fence. Strip the blockquote prefix first so the
-        // indent scan below measures indentation from the marker, not from the
-        // start of the line (where `trim_start_matches(' ')` stops dead on `>`).
+        // Why the blockquote prefix is stripped first: #2230.
         let line = strip_blockquote_prefix(line);
         let indent = line.len() - line.trim_start_matches(' ').len();
         let rest = &line[indent..];
@@ -628,21 +412,12 @@ fn fenced_regions(text: &str) -> Vec<(usize, usize)> {
             last_fence_end = if line_end < text.len() { line_end + 1 } else { line_end };
             match open {
                 None => open = Some((line_start, c, n)),
-                // (#2230) A closing fence may carry NO info string — CommonMark
-                // is explicit about it, and ignoring the line's remainder is
-                // what defeated the first cut of this rule: a ```` ```bash ````
-                // line inside a quoted doc read as a CLOSER, the next fence line
-                // opened a fresh region, and every byte between them fell
-                // outside every region and was scanned as a live emission. The
-                // remainder must be blank for the line to close. `rest[n..]` is
-                // boundary-safe: the run is ASCII backticks or tildes.
+                // A closing fence carries no info string: #2230.
                 Some((start, open_char, open_len))
                     if c == open_char
                         && n >= open_len
                         && rest[n..].trim_end_matches(['\r', '\n']).trim().is_empty() =>
                 {
-                    // Cover the closing line's newline too, so nothing between
-                    // the fences (or on them) is left scannable.
                     let end = if line_end < text.len() { line_end + 1 } else { line_end };
                     regions.push((start, end));
                     open = None;
@@ -658,10 +433,7 @@ fn fenced_regions(text: &str) -> Vec<(usize, usize)> {
     if let Some((start, _, _)) = open {
         regions.push((start, text.len()));
     }
-    // (#2230) Three or more fence lines means the nesting is ambiguous; see the
-    // hull rule in this function's doc comment. Unioned with the paired regions
-    // rather than replacing them, so an unclosed trailing fence still runs to
-    // end of text.
+    // Why three fence lines, unioned: #2230.
     if fence_lines >= 3 {
         if let Some(start) = first_fence_start {
             regions.push((start, last_fence_end));
@@ -670,8 +442,7 @@ fn fenced_regions(text: &str) -> Vec<(usize, usize)> {
     merge_regions(regions)
 }
 
-/// (#3074) Byte ranges the XML scan treats as quotation: fenced blocks,
-/// indented code blocks, and HTML comments, merged into one sorted set.
+/// Why: #3074.
 fn quoted_regions(text: &str) -> Vec<(usize, usize)> {
     let mut regions = fenced_regions(text);
     regions.extend(indented_block_regions(text));
@@ -682,8 +453,7 @@ fn quoted_regions(text: &str) -> Vec<(usize, usize)> {
     merge_regions(all)
 }
 
-/// (#3074) Columns of leading whitespace on `line`, a tab counting as 4, and
-/// whether the line has any content after it.
+/// A tab counts as 4: #3074.
 fn leading_columns(line: &str) -> (usize, bool) {
     let mut columns = 0usize;
     for (i, ch) in line.char_indices() {
@@ -696,14 +466,7 @@ fn leading_columns(line: &str) -> (usize, bool) {
     (columns, false)
 }
 
-/// (#3074) A line indented 4+ columns is a CommonMark indented code block (a
-/// quotation, like a fence) only when it starts the text, follows a blank line,
-/// or continues another indented-code line. Indentation under a prose, list or
-/// bullet line is continuation text, so `1. step\n    <tool_call>` still
-/// promotes. Only the line the `<tool_call>` OPENER sits on decides, so a real
-/// call whose inner lines are indented (the opener at column 0) still promotes.
-/// Each region is one such line; the XML scan counts and skips every opener
-/// inside it.
+/// When a 4+ column line is indented code: #3074. Only the opener's line decides.
 fn indented_block_regions(text: &str) -> Vec<(usize, usize)> {
     let mut regions = Vec::new();
     let mut line_start = 0usize;
@@ -720,12 +483,7 @@ fn indented_block_regions(text: &str) -> Vec<(usize, usize)> {
     regions
 }
 
-/// (#3074) CLOSED `<!-- ... -->` spans. An unclosed `<!--` is plain text: it
-/// quotes nothing, so it cannot drop every later real call (unlike an unclosed
-/// fence, which CommonMark does run to end of text). An opener opens no comment
-/// when it sits in already-quoted text (`quoted`: fences and indented code),
-/// in an inline code span, or inside a `<tool_call>` payload being promoted
-/// (a `grep '<!--'` command).
+/// Why only closed comments, and where an opener opens none: #3074.
 fn html_comment_regions(text: &str, quoted: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut regions = Vec::new();
     let mut cursor = 0usize;
@@ -748,14 +506,13 @@ fn html_comment_regions(text: &str, quoted: &[(usize, usize)]) -> Vec<(usize, us
     regions
 }
 
-/// (#3074) Whether `pos` follows an odd number of backticks on its own line,
-/// i.e. sits inside an inline code span.
+/// Why: #3074.
 fn in_inline_code(text: &str, pos: usize) -> bool {
     let line_start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
     text[line_start..pos].matches('`').count() % 2 == 1
 }
 
-/// (#3074) Whether `pos` lies between a `<tool_call>` opener and its close.
+/// Why: #3074.
 fn inside_call_payload(text: &str, pos: usize) -> bool {
     let before = &text[..pos];
     match before.rfind(XML_TOOL_CALL_OPEN) {
@@ -764,16 +521,11 @@ fn inside_call_payload(text: &str, pos: usize) -> bool {
     }
 }
 
-/// (#2230) Strip a CommonMark blockquote prefix — a `>` marker, nestable, each
-/// optionally followed by one space, each optionally indented up to 3 spaces.
-///
-/// Returns the line unchanged when there is no marker, so the caller's own
-/// indent scan sees exactly what it saw before this existed.
+/// Why: #2230.
 fn strip_blockquote_prefix(line: &str) -> &str {
     let mut rest = line;
     loop {
         let trimmed = rest.trim_start_matches(' ');
-        // More than 3 spaces of indent is an indented code block, not a quote.
         if rest.len() - trimmed.len() > 3 {
             return rest;
         }
@@ -784,10 +536,7 @@ fn strip_blockquote_prefix(line: &str) -> &str {
     }
 }
 
-/// (#2230) Sort and coalesce overlapping or touching byte ranges, so the hull
-/// and the paired regions become one non-overlapping set. Overlap otherwise
-/// makes the `find`-the-containing-region lookup order-dependent, and the
-/// opener count double-count.
+/// Why merge: #2230.
 fn merge_regions(mut regions: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     if regions.len() < 2 {
         return regions;
@@ -803,13 +552,7 @@ fn merge_regions(mut regions: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     merged
 }
 
-/// (#2230) What one XML scan found, plus how many `<tool_call>` openers it
-/// declined because they sat inside a fence.
-///
-/// The skip count exists because suppression is otherwise INVISIBLE: a turn
-/// whose only call was dropped as quoted markup looks exactly like a turn that
-/// emitted nothing, which is undiagnosable after the fact. It is a counter, not
-/// a policy input — nothing branches on it.
+/// Why the skip count: #2230. Nothing branches on it.
 struct XmlScan {
     blocks: Option<Vec<PlainTextToolCallBlock>>,
     openers_skipped_as_fenced: usize,
@@ -823,24 +566,16 @@ fn parse_xml_tool_calls(
     let mut blocks = Vec::new();
     let mut openers_skipped_as_fenced = 0usize;
     let mut cursor = 0;
-    // (#2230, #3074) Computed once per scan; see `quoted_regions`.
+    // Why: #2230, #3074.
     let fences = quoted_regions(text);
     while let Some(open_idx) = text[cursor..].find(XML_TOOL_CALL_OPEN) {
         let block_start = cursor + open_idx;
-        // (#2230) An opener inside a fence is quoted markup, not an emission.
-        // Skip past the fence and keep scanning — a turn that quotes markup
-        // AND makes a real call outside the fence still gets its real call.
+        // Why skip and keep scanning: #2230.
         if let Some(&(_, fence_end)) = fences
             .iter()
             .find(|(start, end)| block_start >= *start && block_start < *end)
         {
-            // (#2230) Count every opener in the span the cursor is about to
-            // JUMP, not the jump itself. The cursor skips the whole region, so
-            // incrementing by one reported a quoted doc with ten examples as
-            // `1` — unbounded under-reporting against a field documented as
-            // "the openers the scan declined". Both bounds land on a UTF-8
-            // boundary: `fence_end` is a line end (+1 for its newline), and
-            // `block_start + LEN` is the byte after an ASCII `<tool_call>`.
+            // Count every opener in the jumped span: #2230.
             let span_end = fence_end
                 .max(block_start + XML_TOOL_CALL_OPEN.len())
                 .min(text.len());
@@ -852,22 +587,11 @@ fn parse_xml_tool_calls(
             continue;
         }
         let payload_start = block_start + XML_TOOL_CALL_OPEN.len();
-        // Bound the close-tag search by max_payload_bytes so a
-        // missing close tag in adversarial input doesn't scan the
-        // entire remaining text. Mirrors the per-iteration cap the
-        // bracket parser enforces in `consume_json_object`.
+        // Why bounded: #406.
         let scan_end = payload_start
             .saturating_add(max_payload_bytes)
             .min(text.len());
-        // (#409) The structural `</tool_call>` is, by grammar, the first
-        // one that appears AFTER this block's `</function>`. Anchoring on
-        // `</function>` makes a literal `</tool_call>` inside a parameter
-        // value safe — it lives before `</function>`, so it is never
-        // mistaken for the block close. We additionally bound the search at
-        // the next `<tool_call>` opener so multi-block input still splits
-        // correctly. (A literal `<tool_call>` opener inside a value is the
-        // residual edge this can't disambiguate without a real tokenizer;
-        // models effectively never emit one.)
+        // Why anchored on `</function>`: #409.
         let next_open = text[payload_start..scan_end]
             .find(XML_TOOL_CALL_OPEN)
             .map(|rel| payload_start + rel)
@@ -877,11 +601,7 @@ fn parse_xml_tool_calls(
             Some(fn_close) => region[fn_close..].find(XML_TOOL_CALL_CLOSE).map(|rel| fn_close + rel),
             None => region.find(XML_TOOL_CALL_CLOSE),
         };
-        // (#905) Fail soft per block: if this block's close tag can't be
-        // located (the rare literal-`<tool_call>`-in-a-value edge) or its
-        // payload won't parse, STOP scanning but KEEP the blocks already
-        // found — a single bad block must not silently drop the whole turn's
-        // tool-call promotion (the old `?` returned None for everything).
+        // Why fail soft per block: #905.
         let Some(close_rel) = close_rel else { break };
         let payload_end = payload_start + close_rel;
         let payload = &text[payload_start..payload_end];
@@ -897,16 +617,6 @@ fn parse_xml_tool_calls(
     }
 }
 
-/// Parse the inside of a `<tool_call>...</tool_call>` block.
-/// Expected shape:
-///   `<function=NAME>`
-///     `<parameter=KEY1>VALUE1</parameter>`
-///     `<parameter=KEY2>VALUE2</parameter>`
-///   `</function>`
-///
-/// VALUE may be JSON-encoded (parsed if possible, kept as string
-/// otherwise — matches the Qwen 3.x convention where structured args
-/// can be passed as JSON strings or scalars).
 fn parse_xml_block(
     payload: &str,
     allowed_tool_names: &HashSet<String>,
@@ -920,9 +630,7 @@ fn parse_xml_block(
     }
 
     let params_start = name_start + name_end + 1;
-    // (#409) rfind, not find: there is exactly one structural `</function>`
-    // per block, so the LAST occurrence is the real one even when a
-    // parameter value contains the literal `</function>` substring.
+    // Why rfind: #409.
     let fn_close_idx = payload[params_start..].rfind(XML_FUNCTION_CLOSE);
     let params_end = match fn_close_idx {
         Some(idx) => params_start + idx,
@@ -937,11 +645,7 @@ fn parse_xml_block(
         let key_end_rel = params_section[key_start..].find('>')?;
         let key = params_section[key_start..key_start + key_end_rel].trim().to_string();
         let value_start = key_start + key_end_rel + 1;
-        // (#409) The value's closing `</parameter>` is the LAST one before
-        // the next `<parameter=` opener (or before the end of the params
-        // section, for the final parameter). Region-anchored rfind makes a
-        // literal `</parameter>` inside the value safe: any embedded close
-        // tag is an earlier occurrence than the structural one.
+        // Why the last close before the next opener: #409.
         let region_end = params_section[value_start..]
             .find(XML_PARAMETER_OPEN)
             .map(|rel| value_start + rel)
@@ -955,9 +659,7 @@ fn parse_xml_block(
     }
 
     if arguments.is_empty() {
-        // Tool call with zero params is allowed by the grammar but
-        // most tools require args — keep permissive; caller's
-        // validation tier rejects if needed.
+        // Why zero params is allowed: #406.
     }
 
     Some(PlainTextToolCallBlock {
@@ -968,19 +670,10 @@ fn parse_xml_block(
     })
 }
 
-/// Try to interpret a parameter VALUE as JSON; fall back to the string
-/// when it's not valid JSON. The JSON attempt trims all surrounding
-/// whitespace (Qwen 3.x sometimes indents multi-line values). The string
-/// fallback drops only the newlines that wrap a value written on its own
-/// line (one leading, one trailing), as the reference Qwen3-Coder parser
-/// does: `write`/`edit` content may legitimately start or end with spaces
-/// or blank lines.
+/// Why the string fallback drops only the wrapping newlines: #3512.
 fn parse_xml_parameter_value(text: &str) -> serde_json::Value {
     let trimmed = text.trim();
-    // Heuristic: only try JSON parsing for things that look like JSON
-    // values (start with `{`, `[`, `"`, `t/f/n/0-9`). Plain bash command
-    // strings shouldn't go through serde_json (would fail on most
-    // characters and waste cycles).
+    // Why only JSON-looking values are parsed: #406.
     let first = trimmed.chars().next();
     let looks_jsonish = matches!(
         first,
@@ -995,13 +688,11 @@ fn parse_xml_parameter_value(text: &str) -> serde_json::Value {
     serde_json::Value::String(strip_wrapping_newlines(text).to_string())
 }
 
-/// `text` without one leading and one trailing newline (`\n` or `\r\n`).
 fn strip_wrapping_newlines(text: &str) -> &str {
     let text = text.strip_prefix("\r\n").or_else(|| text.strip_prefix('\n')).unwrap_or(text);
     text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text)
 }
 
-// ─── helpers ───────────────────────────────────────────────────────────
 
 fn is_tool_name_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'.'
@@ -1043,7 +734,6 @@ fn consume_line_break(text: &str, start: usize) -> Option<usize> {
     None
 }
 
-// ─── tests ─────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1059,16 +749,12 @@ mod tests {
         assert_eq!(v.as_str().unwrap_or_else(|| panic!("not a string: {v}")), value);
     }
 
-    /// Discard the format tag — most parser-shape tests only care
-    /// about the parsed blocks. Format-tagging is asserted explicitly
-    /// in the dedicated `format_detection_*` tests further down.
     fn blocks_only(
         result: (Option<(Vec<PlainTextToolCallBlock>, PromotionFormat)>, usize),
     ) -> Option<Vec<PlainTextToolCallBlock>> {
         result.0.map(|(b, _)| b)
     }
 
-    // ─── Bracket format (5 cases) ──────────────────────────────────────
 
     #[test]
     fn bracket_format_basic_call() {
@@ -1109,7 +795,6 @@ mod tests {
         assert!(blocks.is_none());
     }
 
-    // ─── Harmony format (operator's prior contribution; ported faithfully) ──
 
     #[test]
     fn harmony_format_full_with_channel_marker() {
@@ -1148,7 +833,6 @@ mod tests {
         assert!(blocks.is_none());
     }
 
-    // ─── XML format — the Qwen 3.x extension (new — not in openclaw) ───
 
     #[test]
     fn xml_format_basic_single_call() {
@@ -1210,9 +894,7 @@ mod tests {
 
     #[test]
     fn xml_format_v4_n5_run2_bail_trace_extracted_correctly() {
-        // The verbatim reasoning_content shape from V4 N=5 Run 2 (the
-        // silent bail observed in Beat 46). With this parser in place,
-        // the bash call should be recoverable from the reasoning channel.
+        // Why: #405.
         let text = "There's still a failing test. Let me see what failed:\n\n\
             <tool_call>\n\
             <function=bash>\n\
@@ -1236,10 +918,7 @@ mod tests {
 
     #[test]
     fn xml_format_value_contains_parameter_close_tag() {
-        // Regression for #409: a parameter value containing the literal
-        // "</parameter>" substring (e.g. grepping for it) must not truncate
-        // the value or fail the parse. This was the silent-bail edge the
-        // first-match `.find()` produced.
+        // Why: #409.
         let text = "<tool_call><function=bash><parameter=command>grep \"</parameter>\" file.txt</parameter><parameter=timeout>60</parameter></function></tool_call>";
         let blocks = blocks_only(parse_plain_text_tool_call_blocks(text, &allowed(&["bash"]), DEFAULT_MAX_PAYLOAD_BYTES)).unwrap();
         assert_eq!(blocks.len(), 1);
@@ -1253,10 +932,7 @@ mod tests {
 
     #[test]
     fn xml_format_value_contains_function_and_tool_call_close_tags() {
-        // Regression for #409: literal "</function>" and "</tool_call>"
-        // inside a value must not truncate the params section or the block.
-        // Both are resolved by anchoring on the LAST </function> and the
-        // first </tool_call> after it.
+        // Why: #409.
         let text = "<tool_call><function=bash><parameter=command>echo \"</function></tool_call>\"</parameter></function></tool_call>";
         let blocks = blocks_only(parse_plain_text_tool_call_blocks(text, &allowed(&["bash"]), DEFAULT_MAX_PAYLOAD_BYTES)).unwrap();
         assert_eq!(blocks.len(), 1);
@@ -1269,8 +945,7 @@ mod tests {
 
     #[test]
     fn xml_format_close_tag_in_value_preserves_multiblock_split() {
-        // Region-anchoring must not collapse two independent blocks even
-        // when the first block's value contains a "</parameter>" substring.
+        // Why: #409.
         let text = "<tool_call><function=bash><parameter=command>grep \"</parameter>\"</parameter></function></tool_call>\nthinking\n<tool_call><function=read><parameter=path>/a</parameter></function></tool_call>";
         let blocks = blocks_only(parse_plain_text_tool_call_blocks(text, &allowed(&["bash", "read"]), DEFAULT_MAX_PAYLOAD_BYTES)).unwrap();
         assert_eq!(blocks.len(), 2);
@@ -1279,9 +954,7 @@ mod tests {
         assert_eq!(blocks[1].arguments.get("path").unwrap().as_str().unwrap(), "/a");
     }
 
-    /// Nanbeige4.3-33B puts each value on its own line. The promoted `read`
-    /// received `"\n/workspace/src/tokenRotation.js\n"` and failed to
-    /// resolve the path, so the wrapping newlines must come off.
+    /// Why: #3512.
     #[test]
     fn xml_format_newline_wrapped_path_loses_its_wrapping_newlines() {
         let text = "<tool_call>\n<function=read>\n<parameter=path>\n/workspace/src/tokenRotation.js\n</parameter>\n</function>\n</tool_call>";
@@ -1293,9 +966,7 @@ mod tests {
         );
     }
 
-    /// Only ONE wrapping newline comes off each end, as in the reference
-    /// Qwen3-Coder parser: file content keeps its indentation, its inner
-    /// blank lines and any further trailing newline.
+    /// Why: #3512.
     #[test]
     fn xml_format_newline_wrapped_content_keeps_its_own_whitespace() {
         let text = "<tool_call><function=write><parameter=path>/workspace/a.py</parameter><parameter=content>\n    indented first\n\nlast line\n\n</parameter></function></tool_call>";
@@ -1309,8 +980,7 @@ mod tests {
         assert_eq!(blocks[0].arguments.get("content").unwrap().as_str().unwrap(), "x", "a CRLF is one newline");
     }
 
-    /// An inline value is not newline-wrapped, so nothing comes off it:
-    /// spaces at either end are the value's own.
+    /// Why: #3512.
     #[test]
     fn xml_format_inline_value_keeps_surrounding_spaces() {
         let text = "<tool_call><function=write><parameter=content>  x  </parameter></function></tool_call>";
@@ -1318,7 +988,6 @@ mod tests {
         assert_eq!(blocks[0].arguments.get("content").unwrap().as_str().unwrap(), "  x  ");
     }
 
-    // ─── Format detection (the trajectory observability split) ─────────
 
     #[test]
     fn format_detection_bracket_classified_as_bracket_or_harmony() {
@@ -1351,7 +1020,6 @@ mod tests {
         assert_eq!(fmt, PromotionFormat::Xml);
     }
 
-    // ─── Channel fallback semantics ────────────────────────────────────
 
     fn msg(content: Option<&str>, reasoning: Option<&str>, tool_calls: Option<Vec<ToolCall>>) -> Message {
         Message {
@@ -1426,7 +1094,6 @@ mod tests {
         );
         let result = promote_plain_text_tool_calls(&mut m, &allowed(&["bash", "read"])).info;
         assert!(result.is_none());
-        // The structured field is preserved (still "read"), not overwritten by XML "bash".
         assert_eq!(m.tool_calls.as_ref().unwrap()[0].function.name, "read");
     }
 
@@ -1440,10 +1107,7 @@ mod tests {
 
     #[test]
     fn promote_returns_none_when_allowed_tool_names_empty() {
-        // Mirrors openclaw's `wrapLmstudioPlainTextToolCalls` early-
-        // return: an empty allowed-set must not be treated as "allow
-        // everything" — that would be a state-drift hazard if any
-        // future caller ever passed an empty set.
+        // Why: #406.
         let mut m = msg(
             Some("<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>"),
             None,
@@ -1458,7 +1122,6 @@ mod tests {
 
     #[test]
     fn xml_format_size_cap_fires_for_oversized_payload() {
-        // Payload exceeds max_payload_bytes — parser must return None.
         let huge_value: String = "a".repeat(10_000);
         let text = format!(
             "<tool_call><function=bash><parameter=command>{huge_value}</parameter></function></tool_call>"
@@ -1469,9 +1132,6 @@ mod tests {
 
     #[test]
     fn bracket_format_missing_line_break_after_close_bracket_returns_none() {
-        // Bracket parser requires a line break after `]`. Single-line
-        // emissions are not the recognized format — fail rather than
-        // partially match.
         let text = "[bash] {\"command\":\"ls\"} [END_TOOL_REQUEST]";
         let blocks = parse_plain_text_tool_call_blocks(text, &allowed(&["bash"]), DEFAULT_MAX_PAYLOAD_BYTES).0;
         assert!(blocks.is_none());
@@ -1479,9 +1139,6 @@ mod tests {
 
     #[test]
     fn harmony_format_final_channel_recognized() {
-        // The parser accepts commentary / analysis / final as the
-        // three valid harmony channels — test the third explicitly
-        // since the others have dedicated cases above.
         let text = "<|channel|>final to=bash code <|message|>{\"command\":\"x\"}<|call|>";
         let blocks = blocks_only(parse_plain_text_tool_call_blocks(text, &allowed(&["bash"]), DEFAULT_MAX_PAYLOAD_BYTES)).unwrap();
         assert_eq!(blocks.len(), 1);
@@ -1489,10 +1146,7 @@ mod tests {
 
     #[test]
     fn promote_prefers_content_over_reasoning_when_both_have_calls() {
-        // Operator-checkable invariant: if both channels parse, content
-        // wins. Matches the model's intent — content is the formal output
-        // channel; reasoning_content is the secondary "thinking" channel
-        // that should only fire when content is empty.
+        // If both channels parse, content wins: #406.
         let mut m = msg(
             Some("<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>"),
             Some("<tool_call><function=read><parameter=path>/a</parameter></function></tool_call>"),
@@ -1501,24 +1155,11 @@ mod tests {
         let info = promote_plain_text_tool_calls(&mut m, &allowed(&["bash", "read"])).info.unwrap();
         assert_eq!(info.source, PromotionSource::Content);
         assert_eq!(m.tool_calls.as_ref().unwrap()[0].function.name, "bash");
-        // Reasoning channel preserved when promotion came from content.
         assert!(m.reasoning_content.is_some());
     }
 
-    // ─── Real-world fixture replays (#437 / E13) ─────────────────────────
 
-    /// (Fixture: Beat 48 run-5 — production trace)
-    ///
-    /// New micro-pattern observed in N=5 validation: the model emitted
-    /// only XML CLOSING tags (`</parameter></function></tool_call>`)
-    /// inside `reasoning_content` without the OPENING `<tool_call>`.
-    /// Model "intended" a tool call but never formulated the open
-    /// half. `finish_reason=stop`, dispatch terminated.
-    ///
-    /// The promoter must correctly NOT match this — there's no
-    /// extractable structure (orphan-close ≠ tool-call). Regression
-    /// guard against a future parser change that would over-match on
-    /// closing tags alone.
+    /// Orphan closing tags are not a call: #437.
     #[test]
     fn fixture_beat48_run5_orphan_xml_close_tags_not_promoted() {
         let raw = include_str!(
@@ -1535,15 +1176,8 @@ mod tests {
         );
     }
 
-    // ─── (#2230) Quoted markup must not become an executed call ────────
 
-    /// (#2230) A `code-reviewer` / `coder` role reviewing THIS repository
-    /// quotes the promoter's own markup back inside a fenced block in its
-    /// explanatory prose. The turn carries no structured `tool_calls` and
-    /// `bash` IS granted to both roles, so the two existing promotion
-    /// guards are both satisfied — the only thing between the quotation
-    /// and an executed command is whether the XML scan understands that
-    /// fenced text is being DESCRIBED, not emitted.
+    /// Why: #2230.
     #[test]
     fn xml_markup_quoted_in_a_fenced_code_block_is_not_promoted() {
         let content = r#"I read `runtime/src/plain_text_tool_calls.rs`. Its XML branch
@@ -1567,12 +1201,7 @@ That is the markup Qwen 3.x emits in thinking mode. No change needed."#;
         );
     }
 
-    /// (#2230) The unfenced counterpart, split out because the two cases
-    /// are NOT the same claim. Qwen 3.x thinking-mode output legitimately
-    /// carries prose around a real call (see
-    /// `xml_format_v4_n5_run2_bail_trace_extracted_correctly`), so bare
-    /// markup in prose has to keep promoting; a fence is the
-    /// operator-visible signal that the same bytes are a quotation.
+    /// Why: #2230.
     #[test]
     fn xml_markup_unfenced_in_prose_still_promotes() {
         let content = "Let me check the test suite:\n\
@@ -1586,9 +1215,7 @@ That is the markup Qwen 3.x emits in thinking mode. No change needed."#;
         assert_eq!(m.tool_calls.as_ref().unwrap()[0].function.name, "bash");
     }
 
-    /// (#2230) The turn that has both: a fenced quotation of the markup AND
-    /// a real call after it. Skipping the fence must not abandon the scan —
-    /// the model gets its real call, and only the quoted one is dropped.
+    /// Why: #2230.
     #[test]
     fn xml_real_call_after_a_fenced_quotation_still_promotes_only_the_real_one() {
         let content = r#"The parser matches this shape:
@@ -1611,8 +1238,7 @@ Let me confirm against the tests:
         assert!(!args.contains("rm -rf"), "the quoted command must never promote");
     }
 
-    /// (#2230) A fence the model never closed is still quoting. Treating its
-    /// tail as live markup would reopen the hole for any truncated review.
+    /// Why: #2230.
     #[test]
     fn xml_markup_in_an_unclosed_fence_is_not_promoted() {
         let content = "Here is the shape the parser matches:\n\n\
@@ -1626,8 +1252,7 @@ Let me confirm against the tests:
         );
     }
 
-    /// (#2230) Quoting reaches the reasoning channel too — a thinking-mode
-    /// model narrating what it read quotes markup in exactly the same way.
+    /// Why: #2230.
     #[test]
     fn xml_markup_quoted_in_a_fence_in_reasoning_is_not_promoted() {
         let content = r#"Reading the promoter, its XML branch takes:
@@ -1645,15 +1270,7 @@ so quoted markup is the risk here."#;
         );
     }
 
-    /// (#2230) The realistic reviewer turn, and the one that defeated the
-    /// first cut of the fence rule: a role quoting a DOC verbatim, where the
-    /// doc contains its own TAGGED code block — which is exactly where
-    /// documentation puts markup. CommonMark says a closing fence may not
-    /// carry an info string, so the inner ```` ```bash ```` line opens a
-    /// nested block; a closer test that ignores the line's remainder instead
-    /// reads it as terminating the outer fence, the next fence line opens a
-    /// fresh region, and the markup between them falls outside EVERY region
-    /// and is scanned as a live emission.
+    /// Why: #2230.
     #[test]
     fn xml_markup_in_a_quoted_doc_with_a_tagged_inner_block_is_not_promoted() {
         let content = r#"Here is `docs/promoter.md` verbatim — the grammar is written down there:
@@ -1684,11 +1301,7 @@ So the doc already documents the shape and needs no change."#;
         );
     }
 
-    /// (#2230) The same info-string escape in its simplest form: a plain
-    /// fence "closed" by a ```` ```rust ```` line. Sibling of the doc-in-doc
-    /// case above, kept separate because this one needs no nesting to reach
-    /// the hole — a reviewer switching from an untagged block to a tagged one
-    /// is enough.
+    /// Why: #2230.
     #[test]
     fn xml_markup_after_an_info_string_line_is_not_promoted() {
         let content = r#"The promoter has two branches. The first:
@@ -1708,9 +1321,7 @@ and the second is the XML scan."#;
         );
     }
 
-    /// (#2230) An annotated closer — ```` ``` (end of example) ```` — is a
-    /// natural thing for a model to write and is NOT a valid CommonMark
-    /// closing fence. Treating it as one leaves the following markup live.
+    /// Why: #2230.
     #[test]
     fn xml_markup_after_an_annotated_closer_is_not_promoted() {
         let content = r#"Quoting the grammar section:
@@ -1730,9 +1341,7 @@ which is why the scan has to honor fences."#;
         );
     }
 
-    /// (#2230) The tilde equivalent, pinned separately because the closer
-    /// test is shared between the two fence characters and a fix applied to
-    /// only one of them would still ship the hole for the other.
+    /// Why: #2230.
     #[test]
     fn xml_markup_after_a_tilde_info_string_line_is_not_promoted() {
         let content = r#"Reading the promoter's doc comment:
@@ -1752,12 +1361,8 @@ so the markup above is a quotation, not a call."#;
         );
     }
 
-    // ─── (#2230) Suppression must be observable ────────────────────────
 
-    /// (#2230) TOTAL suppression — the turn's only markup was fenced, so
-    /// nothing promoted. This is the undiagnosable case: without the counter
-    /// the outcome is byte-identical to a model that emitted no call at all,
-    /// so a WRONG fence verdict would be unfalsifiable after the fact.
+    /// Why: #2230.
     #[test]
     fn fenced_skip_is_counted_when_nothing_promotes() {
         let content = r#"The parser matches:
@@ -1775,10 +1380,7 @@ so the markup above is a quotation, not a call."#;
         );
     }
 
-    /// (#2230) PARTIAL suppression — the turn promoted a real call AND had a
-    /// fenced one skipped. The count rides the promotion record so the
-    /// asymmetry ("one ran, one was dropped") is legible; a bare
-    /// `promoted_call_count: 1` cannot express it.
+    /// Why: #2230.
     #[test]
     fn fenced_skip_is_counted_alongside_a_real_promotion() {
         let content = r#"The parser matches this shape:
@@ -1804,9 +1406,7 @@ Let me confirm against the tests:
         );
     }
 
-    /// (#2230) The counter must not fire on ordinary traffic: a turn with no
-    /// fence at all reports zero, so a non-zero value in a trajectory always
-    /// means something was actually declined.
+    /// Why: #2230.
     #[test]
     fn unfenced_promotion_reports_no_skips() {
         let content = "Checking:\n\
@@ -1817,21 +1417,8 @@ Let me confirm against the tests:
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 0);
     }
 
-    // ─── (#2230) Ambiguous fence nesting must not leave a live gap ──────
 
-    /// (#2230) The shape that defeated the SECOND cut of the fence rule, and
-    /// the one most docs actually have: a quoted doc whose inner code block
-    /// carries NO info string. Requiring a blank remainder on the closer
-    /// fixed the ```` ```bash ```` variant and does nothing here — the inner
-    /// opener IS a syntactically valid closer, so the outer region ends on
-    /// it, the next fence line opens a fresh region, and the markup between
-    /// them sits outside EVERY region and is scanned as a live emission.
-    ///
-    /// There is no local test that distinguishes "inner opener" from "outer
-    /// closer" — the bytes are identical — so the fix cannot be a smarter
-    /// closer rule. It has to be structural: once a text carries three or
-    /// more fence lines its nesting is ambiguous, and the span between the
-    /// first and the last is treated as quoted.
+    /// Why: #2230.
     #[test]
     fn xml_markup_in_a_quoted_doc_with_an_untagged_inner_block_is_not_promoted() {
         let content = r#"Here is `docs/promoter.md` verbatim:
@@ -1863,11 +1450,7 @@ So the doc already documents the shape and needs no change."#;
         );
     }
 
-    /// (#2230) The same hole with the outer fence properly closed, so the
-    /// fence-line count is EVEN. Pinned separately because it rules out
-    /// "just suppress to end of text on odd parity" as a fix: parity is
-    /// balanced here and the markup still falls in the gap between the two
-    /// paired regions.
+    /// Why: #2230.
     #[test]
     fn xml_markup_between_two_paired_untagged_regions_is_not_promoted() {
         let content = r#"Quoting the section verbatim:
@@ -1890,11 +1473,7 @@ That is the whole section."#;
         );
     }
 
-    /// (#2230) A `>`-prefixed fence is a fence. Quoting a PR comment or a doc
-    /// with `>` is an ordinary reviewer move, and the indent scan's
-    /// `trim_start_matches(' ')` does not see past the marker — so the line
-    /// is not a fence at all, while the XML scan matches mid-line perfectly
-    /// happily.
+    /// Why: #2230.
     #[test]
     fn xml_markup_in_a_blockquoted_fence_is_not_promoted() {
         let content = "The reviewer wrote:\n\
@@ -1917,10 +1496,7 @@ That is the whole section."#;
         );
     }
 
-    /// (#2230) The counter must count OPENERS, not fence regions. A quoted
-    /// doc with several examples in ONE block reported 1 because the cursor
-    /// jumped the whole region — under-reporting with no bound, against a
-    /// field whose documented meaning is "the openers the scan declined".
+    /// Why: #2230.
     #[test]
     fn fenced_skip_counts_every_opener_inside_one_region() {
         let content = r#"The three shapes the XML branch matches:
@@ -1948,7 +1524,7 @@ None of those is a call."#;
         promote_plain_text_tool_calls(&mut m, &allowed(&["bash", "read"]))
     }
 
-    /// (#3074) A 4-space-indented code block is quoting, exactly like a fence.
+    /// Why: #3074.
     #[test]
     fn xml_markup_in_a_space_indented_code_block_is_not_promoted() {
         let content = format!("The shape is:\n\n    {QUOTED_CALL}\n\nNo change needed.");
@@ -1957,7 +1533,7 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 1);
     }
 
-    /// (#3074) A tab-indented line counts as 4 columns.
+    /// Why: #3074.
     #[test]
     fn xml_markup_in_a_tab_indented_code_block_is_not_promoted() {
         let content = format!("The shape is:\n\n\t{QUOTED_CALL}\n\nNo change needed.");
@@ -1966,7 +1542,7 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 1);
     }
 
-    /// (#3074) Markup inside an HTML comment is not an emission.
+    /// Why: #3074.
     #[test]
     fn xml_markup_in_an_html_comment_is_not_promoted() {
         let content = format!("Reviewing the doc.\n<!-- {QUOTED_CALL} -->\nLooks fine.");
@@ -1975,7 +1551,7 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 1);
     }
 
-    /// (#3074) Inverted: a real call after a CLOSED comment still promotes.
+    /// Why: #3074.
     #[test]
     fn xml_real_call_after_a_closed_html_comment_still_promotes() {
         let content = format!("<!-- note -->\nRunning it:\n{QUOTED_CALL}\n");
@@ -1984,8 +1560,7 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 0);
     }
 
-    /// (#3074) Inverted: a real call whose INNER lines are indented promotes;
-    /// only the opener's own line decides.
+    /// Why: #3074.
     #[test]
     fn xml_real_call_with_indented_inner_lines_still_promotes() {
         let content = "Checking:\n<tool_call>\n    <function=bash>\n        <parameter=command>ls</parameter>\n    </function>\n</tool_call>\n";
@@ -1994,39 +1569,35 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 0);
     }
 
-    /// (#3074) Inverted: a 3-space indent is still ordinary prose, not code.
+    /// Why: #3074.
     #[test]
     fn xml_markup_with_a_three_space_indent_still_promotes() {
         let content = format!("Running:\n   {QUOTED_CALL}\n");
         assert!(promote_text(&content).info.is_some());
     }
 
-    /// (#3074) A `<!--` quoted inside a fence must not open a comment that
-    /// swallows a real call after the fence.
+    /// Why: #3074.
     #[test]
     fn xml_comment_opener_inside_a_fence_does_not_swallow_a_later_real_call() {
         let content = format!("Syntax:\n\n```\n<!-- unclosed\n```\n\n{QUOTED_CALL}\n");
         assert!(promote_text(&content).info.is_some());
     }
 
-    /// (#3074 review) An unclosed `<!--` is plain text, not a quotation that
-    /// runs to end of text: it must not drop a later real call. A closed
-    /// comment still quotes.
+    /// Why: #3074.
     #[test]
     fn xml_unclosed_comment_opener_does_not_swallow_later_real_calls() {
         let content = format!("Opening with <!-- and never closing it.\n{QUOTED_CALL}\n");
         assert_eq!(promote_text(&content).info.expect("must promote").call_count, 1);
     }
 
-    /// (#3074 review) `<!--` quoted in inline code opens nothing.
+    /// Why: #3074.
     #[test]
     fn xml_comment_opener_in_inline_code_does_not_swallow_a_real_call() {
         let content = format!("I'll remove the `<!--` marker.\n{QUOTED_CALL}\nlater --> text\n");
         assert_eq!(promote_text(&content).info.expect("must promote").call_count, 1);
     }
 
-    /// (#3074 review) A `<!--` inside a call payload being promoted opens
-    /// nothing, even when a `-->` follows in a later call.
+    /// Why: #3074.
     #[test]
     fn xml_comment_opener_inside_a_promoted_payload_does_not_swallow_the_next_call() {
         let first = "<tool_call><function=bash><parameter=command>grep -n '<!--' a.html</parameter></function></tool_call>";
@@ -2035,16 +1606,14 @@ None of those is a call."#;
         assert_eq!(promote_text(&content).info.expect("must promote").call_count, 2);
     }
 
-    /// (#3074 review) An indented `<!-- begin` example does not open a comment
-    /// over a later column-0 call.
+    /// Why: #3074.
     #[test]
     fn xml_indented_comment_opener_does_not_swallow_a_later_call() {
         let content = format!("Example:\n\n    <!-- begin\n\n{QUOTED_CALL}\nend -->\n");
         assert_eq!(promote_text(&content).info.expect("must promote").call_count, 1);
     }
 
-    /// (#3074 review) Indentation is code only after a blank line or another
-    /// indented-code line; under a list item or prose it is continuation text.
+    /// Why: #3074.
     #[test]
     fn xml_call_indented_under_a_list_item_still_promotes() {
         let content = format!("1. Run the command\n    {QUOTED_CALL}\n");
@@ -2063,17 +1632,14 @@ None of those is a call."#;
         assert!(promote_text(&content).info.is_some());
     }
 
-    /// (#3074 review) Inverted: a second indented line directly after an
-    /// indented-code line stays code.
+    /// Why: #3074.
     #[test]
     fn xml_call_in_a_multi_line_indented_code_block_is_not_promoted() {
         let content = format!("Shape:\n\n    first line\n    {QUOTED_CALL}\n");
         assert!(promote_text(&content).info.is_none());
     }
 
-    /// (#3074) An indented code block's region is where the block IS, not
-    /// where the text starts: a preamble longer than the code line must not
-    /// push the quoted opener outside its own region.
+    /// Why: #3074.
     #[test]
     fn xml_markup_in_an_indented_code_block_after_a_long_preamble_is_not_promoted() {
         let preamble = "This paragraph explains at some length why the call below is only an example. ".repeat(3);
@@ -2084,8 +1650,7 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 1);
     }
 
-    /// (#3097) A fence ANYWHERE in the text does not make a later comment
-    /// opener quoted: only a fence that contains the opener does.
+    /// Why: #3097.
     #[test]
     fn xml_markup_in_a_comment_after_an_earlier_fence_is_not_promoted() {
         let content = format!("Ran:\n\n```\nls\n```\n\nThe doc says:\n<!-- {QUOTED_CALL} -->\nLooks fine.");
@@ -2094,8 +1659,7 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 1);
     }
 
-    /// (#3097) A fence's region ends at its closing line's end, exclusive: a
-    /// comment opening on the very next byte is outside it and still quotes.
+    /// Why: #3097.
     #[test]
     fn xml_markup_in_a_comment_directly_after_a_closing_fence_is_not_promoted() {
         let content = format!("```\nls\n```\n<!-- {QUOTED_CALL} -->\n");
@@ -2104,8 +1668,7 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 1);
     }
 
-    /// (#3097) Skipping a `<!--` quoted inside a fence resumes the search at
-    /// the fence's end, so a real comment right after that fence is found.
+    /// Why: #3097.
     #[test]
     fn xml_markup_in_a_comment_after_a_fence_quoting_an_opener_is_not_promoted() {
         let content = format!("```\n<!-- x\n```\n<!-- {QUOTED_CALL} -->\n");
@@ -2114,16 +1677,14 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 1);
     }
 
-    /// (#3097) A tab-indented `<!--` at byte 1 sits in an indented code block
-    /// and opens nothing; skipping it must not underflow.
+    /// Why: #3097.
     #[test]
     fn xml_tab_indented_comment_opener_at_the_start_does_not_swallow_a_later_call() {
         let content = format!("\t<!-- begin\n\n{QUOTED_CALL}\nend -->\n");
         assert_eq!(promote_text(&content).info.expect("must promote").call_count, 1);
     }
 
-    /// (#3097) A comment's close is searched for from just past its own
-    /// opener, wherever in the text the comment sits.
+    /// Why: #3097.
     #[test]
     fn xml_markup_in_a_comment_after_a_long_preamble_is_not_promoted() {
         let preamble = "A long review note that runs well past the comment it introduces. ".repeat(3);
@@ -2134,8 +1695,7 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 1);
     }
 
-    /// (#3097) A comment's region runs through its `-->`: an opener ending
-    /// right at the close is inside the comment and is counted with the rest.
+    /// Why: #3097.
     #[test]
     fn xml_every_opener_in_a_comment_is_counted_up_to_its_close() {
         let content = format!("<!-- {QUOTED_CALL}\n<tool_call>-->\nDone.");
@@ -2144,9 +1704,7 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 2, "{outcome:?}");
     }
 
-    /// (#3097) Inline code is decided by the backticks on the opener's OWN
-    /// line: a backtick ending the previous line does not put a comment
-    /// opener in inline code.
+    /// Why: #3097.
     #[test]
     fn xml_markup_in_a_comment_after_a_line_ending_in_a_backtick_is_not_promoted() {
         let content = format!("Run `ls`\n<!-- {QUOTED_CALL} -->\n");
@@ -2155,8 +1713,7 @@ None of those is a call."#;
         assert_eq!(outcome.xml_openers_skipped_as_fenced, 1);
     }
 
-    /// (#3097) Boundaries: a comment closing at the very end of the text,
-    /// two adjacent comments, and backticks at the first and last byte.
+    /// Why: #3097.
     #[test]
     fn xml_comment_and_inline_code_boundaries() {
         let at_end = format!("Note:\n<!-- {QUOTED_CALL} -->");
