@@ -1,15 +1,5 @@
-//! (#3112) Previews in a sandbox on the host ([`BackendKind::on_host`]:
-//! Seatbelt now, Landlock later): no image, so the recipe runs darkmux's
-//! verified Node (#3561, [`darkmux_crew::managed_toolchain`]) and this machine's
-//! own toolchain, granted read-only ([`darkmux_sandbox::toolchain`]); no
-//! published port, so the dev server
-//! binds host ports itself. The kernel holds it to its two assigned ports
-//! (the policy names them: no bind and no inbound traffic on any other
-//! local port), but not to the loopback (#3559), so darkmux reads what
-//! listens on those two ports from the kernel's socket table
-//! ([`exposed_in`]). A stop kills only the sandbox's own process group;
-//! anything still listening on its ports afterwards is reported, never
-//! killed ([`lingering`]).
+//! Previews in a sandbox on the host: no image and no published port, so the dev server binds host ports itself. Why: #3112.
+//! The kernel holds it to its two ports but not to the loopback (#3559); a stop kills only its process group.
 
 use super::{ContainerSpec, PreviewContainers, Recipe};
 use crate::client_wire::PreviewStage;
@@ -21,9 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// (#3112) The host toolchain `recipe` runs with under `kind`, found on
-/// `path_var` with darkmux's own toolchains (`managed`, #3561) first: see
-/// [`darkmux_sandbox::toolchain`] for what is granted and refused.
+/// darkmux's own toolchains (`managed`) come first on `path_var`. Why: #3561.
 pub(crate) fn resolve_toolchain(
     recipe: &Recipe,
     kind: BackendKind,
@@ -46,10 +34,7 @@ pub(crate) fn resolve_toolchain(
     })
 }
 
-/// (#3561) The verified runtimes (Node) a preview of `workdir` runs, each
-/// fetched on first use with `getting_<runtime>` as its stage meanwhile;
-/// one the project does not declare and that cannot be had is skipped,
-/// said on the serve log.
+/// Each fetched on first use; one the project does not declare and that cannot be had is skipped. Why: #3561.
 fn managed_runtimes(workdir: &Path, stage: &dyn Fn(Option<PreviewStage>)) -> Result<Vec<darkmux_crew::managed_toolchain::Installed>, String> {
     use darkmux_crew::managed_toolchain::{for_sandbox, Note};
     for_sandbox(&[workdir], &darkmux_crew::managed_toolchain::NONE_DECLARED, darkmux_flow::payload::ToolchainUse::Preview, None, &mut |n| {
@@ -60,10 +45,7 @@ fn managed_runtimes(workdir: &Path, stage: &dyn Fn(Option<PreviewStage>)) -> Res
     })
 }
 
-/// (#3561) The stage a preview shows for a step: `getting_<runtime>` while
-/// a fetch runs, and none once it ended, however it ended (installed,
-/// failed, or skipped for a project that declares no version), so a
-/// preview never sticks at it.
+/// None once a fetch ended, however it ended, so a preview never sticks at it. Why: #3561.
 pub(crate) fn preview_stage(n: &darkmux_crew::managed_toolchain::Note) -> Option<PreviewStage> {
     use darkmux_crew::managed_toolchain::Note;
     match n {
@@ -72,14 +54,11 @@ pub(crate) fn preview_stage(n: &darkmux_crew::managed_toolchain::Note) -> Option
     }
 }
 
-/// The listeners bound beyond the loopback: every address (`0.0.0.0`,
-/// `::`) or any other address not on it.
+/// Every address (`0.0.0.0`, `::`) or any other address not on the loopback.
 pub(crate) fn beyond_loopback(listeners: &[PortListener]) -> Vec<PortListener> {
     listeners.iter().filter(|l| !l.on_loopback()).cloned().collect()
 }
 
-/// Why a preview on the host was stopped: each listener beyond the
-/// loopback on its two ports, what darkmux gave the dev server, the fix.
 pub(crate) fn exposure_reason(kind: BackendKind, exposed: &[(u16, PortListener)], port: u16, hmr_port: u16) -> String {
     let named: Vec<String> = exposed
         .iter()
@@ -103,8 +82,7 @@ pub(crate) fn exposure_reason(kind: BackendKind, exposed: &[(u16, PortListener)]
     )
 }
 
-/// Why a dev server on the host never answered on `port`, from what
-/// listens on it (`None`: unknown).
+/// `None` listeners: unknown.
 pub(crate) fn not_ready_reason(kind: BackendKind, port: u16, listeners: Option<&[PortListener]>) -> String {
     let sandbox = darkmux_sandbox::placed_in(kind);
     let v6_loopback = std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
@@ -122,11 +100,7 @@ pub(crate) fn not_ready_reason(kind: BackendKind, port: u16, listeners: Option<&
     }
 }
 
-/// The listeners beyond the loopback on `ports`, as `platform` reads them
-/// from the kernel's socket table (not by process, which one that keeps
-/// forking can race). Each port's read is asked once more when it does not
-/// read; a second miss is an error naming why (the watch then stops the
-/// preview: it cannot vouch for it), never "nothing listens".
+/// From the kernel's socket table, not by process (a forking one races); a second miss is an error. Why: #3112.
 pub(crate) fn exposed_in(platform: &dyn darkmux_platform::Platform, kind: BackendKind, ports: [u16; 2]) -> Result<Vec<(u16, PortListener)>, String> {
     let mut exposed = Vec::new();
     for port in ports {
@@ -145,20 +119,12 @@ pub(crate) fn exposed_in(platform: &dyn darkmux_platform::Platform, kind: Backen
     Ok(exposed)
 }
 
-/// The production [`PreviewContainers`] for a sandbox on the host: the
-/// backend's own commands for the preview's policy, this machine's
-/// toolchain, and the listener watch through `darkmux-platform`.
 pub struct OnHost {
     kind: BackendKind,
-    /// The backend whose commands make, start and remove its sandboxes:
-    /// `kind`'s own, or a test's.
     backend: &'static dyn darkmux_sandbox::SandboxBackend,
-    /// Each running preview's two ports, by its sandbox's name, for the
-    /// report after a stop.
     pub(crate) ports: Mutex<HashMap<String, [u16; 2]>>,
 }
 
-/// How long one lifecycle command of a sandbox on the host may take.
 const CALL_BOUND: Duration = Duration::from_secs(30);
 
 impl OnHost {
@@ -166,7 +132,6 @@ impl OnHost {
         OnHost::with_backend(darkmux_sandbox::backend_of(kind))
     }
 
-    /// One whose sandboxes are `backend`'s, of its kind.
     pub(crate) fn with_backend(backend: &'static dyn darkmux_sandbox::SandboxBackend) -> Self {
         OnHost { kind: backend.kind(), backend, ports: Mutex::new(HashMap::new()) }
     }
@@ -176,11 +141,7 @@ impl OnHost {
     }
 }
 
-/// (#3112 review) What still listens on a stopped preview's `ports`, one
-/// serve-log line each. Reported, never killed: nothing ties a port's holder
-/// to the sandbox once it left the sandbox's process group (the ports come
-/// from the ephemeral range, so another app may hold one by chance), and a
-/// stop kills only what it can prove is the sandbox's.
+/// Reported, never killed: nothing ties a port's holder to the sandbox once it left its process group. Why: #3112.
 pub(crate) fn lingering(platform: &dyn darkmux_platform::Platform, name: &str, ports: [u16; 2]) -> Vec<String> {
     ports
         .iter()
@@ -200,14 +161,12 @@ impl PreviewContainers for OnHost {
         self.kind
     }
 
-    /// No image: the sandbox's own name stands in for one, and the
-    /// toolchain's identity is what the install fingerprint counts.
+    /// No image: the sandbox's name stands in, and the toolchain's identity is what the install fingerprint counts.
     fn image_and_user(&self) -> Result<(String, Option<String>), String> {
         Ok((darkmux_sandbox::setting_value(self.kind).to_string(), None))
     }
 
-    /// (#3561) darkmux's verified Node first (with its listen preload), then
-    /// this machine's PATH.
+    /// Why: #3561.
     fn toolchain(&self, recipe: &Recipe, workdir: &Path, stage: &dyn Fn(Option<PreviewStage>)) -> Result<Toolchain, String> {
         let installed = managed_runtimes(workdir, stage)?;
         let home = std::env::var_os("HOME").map(PathBuf::from).map(|h| h.canonicalize().unwrap_or(h));
@@ -240,10 +199,7 @@ impl PreviewContainers for OnHost {
         let handle = self.handle(name);
         let mut cmd = self.backend.start(&handle);
         cmd.stdin(std::process::Stdio::null()).stdout(out).stderr(err);
-        // The backend's launcher leads a process group of its own (under
-        // Seatbelt, a session of its own, #3559, so no group is set here: a
-        // group leader cannot start a session): a Ctrl-C at `client serve`
-        // reaches darkmux, which removes every preview itself.
+        // No group set: under Seatbelt the launcher leads its own session, and a group leader cannot start one. Why: #3559.
         cmd.spawn().map_err(|e| format!("starting the preview's sandbox: {e}"))
     }
 

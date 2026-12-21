@@ -1,32 +1,5 @@
-//! (#1637) Browser-test fixtures GENERATED from the wire types.
-//!
-//! Two of the six bad tests written on 2026-08-04 came from the same hole:
-//! nothing connects the Rust structs that emit `/runs` and `graph.json` to the
-//! JSON the Playwright specs hand-feed them. A type-safety gap sitting between
-//! two type-safe halves. The graph node shape was hand-written wrong twice in
-//! one session, and each time the only symptom was a page that rendered
-//! nothing — which reads as "my selector is wrong", not "my fixture is wrong",
-//! so the wrong lesson gets learned.
-//!
-//! These tests serialize an exemplar of each wire type into
-//! `tests/fixtures/generated/` and assert the checked-in file still matches.
-//! So:
-//!
-//!   - a spec building on a generated fixture cannot feed a shape the server
-//!     could never produce;
-//!   - adding, renaming or retyping a field FAILS here until the fixture is
-//!     regenerated, at which point every spec sees the new shape;
-//!   - the diff in review shows the wire change explicitly, rather than it
-//!     landing invisibly because no consumer happened to break.
-//!
-//! Regenerate with `DARKMUX_REGENERATE_FIXTURES=1 cargo test -p darkmux-serve
-//! wire_fixtures`. Deliberately NOT automatic: a wire shape changing silently
-//! because a test rewrote its own expectation is the failure this exists to
-//! prevent.
-//!
-//! Golden files rather than a schema crate — no new dependency (the dep set is
-//! deliberately small), and a concrete example is more useful to a spec author
-//! than a schema is.
+//! Browser-test fixtures generated from the wire types, so a spec cannot feed a shape the server never produces. Why: #1637.
+//! Regenerate on purpose only: `DARKMUX_REGENERATE_FIXTURES=1 cargo test -p darkmux-serve wire_fixtures`.
 
 #[cfg(test)]
 mod tests {
@@ -43,8 +16,7 @@ mod tests {
             .join("../../tests/fixtures/generated")
     }
 
-    /// Write-or-assert. The whole point is that a shape change is LOUD, so the
-    /// default path only ever compares; rewriting takes an explicit env var.
+    /// The default path only compares; rewriting takes an explicit env var. Why: #1637.
     fn golden(name: &str, value: &impl serde::Serialize) {
         let dir = fixture_dir();
         let path = dir.join(name);
@@ -64,8 +36,7 @@ mod tests {
             )
         });
 
-        // Compared as parsed JSON, not as text: two objects with the same keys
-        // and values are the same wire shape whatever order the keys print in.
+        // Compared as parsed JSON: key order is not wire shape.
         let on_disk: serde_json::Value = serde_json::from_str(&on_disk)
             .unwrap_or_else(|e| panic!("generated fixture `{}` is not JSON ({e})", path.display()));
         let served = serde_json::to_value(value).expect("wire type must serialize");
@@ -79,11 +50,7 @@ mod tests {
         );
     }
 
-    /// The daemon serves an archived record's keys in the order the archive
-    /// holds them, in every build of this crate. `serde_json` sorts object
-    /// keys unless its `preserve_order` feature is on, and a dependency of the
-    /// binary turns it on, so before the workspace declared it once the key
-    /// order on the wire depended on which crates were linked.
+    /// `serde_json` sorts keys unless `preserve_order` is on, so the order once depended on which crates were linked.
     #[tokio::test]
     async fn served_records_keep_the_archives_key_order() {
         let body = String::from_utf8(serve_archive().await).unwrap();
@@ -94,7 +61,6 @@ mod tests {
         assert!(ts < level && level < action, "keys left the archive's order: {first}");
     }
 
-    /// `/flow-mission/<id>` over a one-day archive, as the served bytes.
     async fn serve_archive() -> Vec<u8> {
         use tower::ServiceExt;
         let m = "review-1785400940-abc123";
@@ -119,13 +85,7 @@ mod tests {
         axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap().to_vec()
     }
 
-    /// A `/runs` row with every optional field POPULATED.
-    ///
-    /// Populated rather than minimal on purpose: a spec author copying this
-    /// sees the full vocabulary available to them. The DEGRADED shapes (fields
-    /// absent, unknown values) stay hand-written in `runs-degraded-fixture.json`
-    /// — those are deliberately things the server would not emit, so generating
-    /// them from the type would be a contradiction.
+    /// Populated on purpose; degraded shapes stay hand-written in `runs-degraded-fixture.json`.
     #[test]
     fn runs_row_wire_shape() {
         let run = Run {
@@ -141,28 +101,13 @@ mod tests {
             completed_ts: None,
             updated_ts: Some(1_785_401_200),
             tracked: true,
-            // (#1915) Populated even though this exemplar is `tracked:
-            // true` (which opens via `#mission=<id>`, not this field) —
-            // "every optional field populated" is the whole point of this
-            // fixture, and a spec author copying it should see the full
-            // wire vocabulary, not infer that `session_id` only ever
-            // shows up on an untracked row.
+            // Populated though `tracked: true`: every optional field is shown. Why: #1915.
             dispatch_id: Some("crew-dispatch-pr-reviewer-1785400940-136e76-0".to_string()),
-            // (#1907) This exemplar's `status` is `Running`, so `None` here
-            // is the honest value — `abandoned_reason` is only ever `Some`
-            // alongside `RunStatus::Abandoned` (see that field's own doc).
-            // The degraded-shape sibling `runs-degraded-fixture.json` (hand-
-            // written, not generated from this type) already covers an
-            // `abandoned` row with the field entirely ABSENT, which is the
-            // more useful exemplar for this field: it proves an old server
-            // response with no `abandoned_reason` at all still deserializes
-            // leniently, the same "lenient-on-read WIRE shape" this module's
-            // own header doc names for every other optional field.
+            // `None` is honest for a running row; the absent field is in `runs-degraded-fixture.json`. Why: #1907.
             abandoned_reason: None,
-            // (#2902 step 2b) Populated, like every other optional field here.
+            // Populated, like every other optional field here. Why: #2902.
             tokens: Some(48_120),
-            // Lab rows only (a mission has no workload or verify); the
-            // lab shape is covered by the `/runs` lab-row tests.
+            // Lab rows only; the lab shape is covered by the `/runs` lab-row tests.
             workload: None,
             verify_passed: None,
             relay: None,
@@ -174,14 +119,7 @@ mod tests {
         golden("runs-row.json", &run);
     }
 
-    /// One `graph.json` snapshot with a phase, a task, and steps in three
-    /// different states.
-    ///
-    /// The step states are not decoration. A planned step must show no tokens
-    /// (#1481's phantom-token gate) and a running one must show a live clock,
-    /// so an exemplar that only carried a happy step would let a spec build a
-    /// graph that cannot exercise the thing it means to test. (#2902 step 2a:
-    /// the `cloud`/`localOk` fields are gone from the wire.)
+    /// A planned step shows no tokens (#1481) and a running one a live clock, so all three states are here.
     #[test]
     fn mission_graph_wire_shape() {
         let graph = MissionGraph {
@@ -203,14 +141,7 @@ mod tests {
                     abandoned_reason: None,
                 },
                 GraphNode {
-                    // (#1637) The adjudicate phase MUST exist: the contract
-                    // spec caught the first draft naming it as a parent
-                    // without including it, and the page rendered one node
-                    // instead of two. The server never emits a task whose
-                    // parent phase is absent, so an exemplar that did was
-                    // teaching specs a shape that cannot occur — precisely
-                    // the failure this file exists to prevent, in the file
-                    // itself.
+                    // The server never emits a task whose parent phase is absent. Why: #1637.
                     id: "phase-adjudicate".to_string(),
                     label: "Adjudicate".to_string(),
                     kind: NodeKind::Phase,
@@ -229,8 +160,7 @@ mod tests {
                     label: "Judge".to_string(),
                     kind: NodeKind::Task,
                     status: GraphNodeStatus::Task(TaskDisplayStatus::Running),
-                    // The field a hand-written fixture omitted twice, which is
-                    // why the page rendered nothing: steps hang off a TASK.
+                    // Steps hang off a TASK: the field a hand-written fixture omitted twice.
                     parent_id: Some("phase-adjudicate".to_string()),
                     started_ts: Some(1_785_404_428),
                     completed_ts: None,
@@ -268,9 +198,7 @@ mod tests {
                             abandoned_reason: None,
                         },
                         StepRow {
-                            // Neither flag: an errored hosted seat is
-                            // indistinguishable from a local one on `cloud`
-                            // alone, and must read as UNKNOWN (#1626).
+                            // Neither flag: an errored hosted seat must read as UNKNOWN (#1626).
                             id: "judge-unknown".to_string(),
                             label: "Judge".to_string(),
                             kind: "dispatch.map".to_string(),

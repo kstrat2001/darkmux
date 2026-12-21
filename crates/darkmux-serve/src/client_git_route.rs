@@ -1,39 +1,5 @@
-//! (#3681) `POST /client/workspaces/{name}/git`: plain git on a paired
-//! app's workspace, from a short list of verbs, so an app never rebuilds
-//! git itself (#3597).
-//!
-//! | verb | does | lock |
-//! |---|---|---|
-//! | `status` | branch, head, ahead/behind, dirty, what holds the copy: local refs only | no |
-//! | `fetch` | the remote's branches into `refs/remotes/origin/*` | yes |
-//! | `push` | `HEAD` to the same branch on the remote, fast-forward only | yes |
-//! | `merge_main` | `origin/<default>` (as last fetched) into the branch | yes |
-//! | `revert` | a new commit undoing one of the branch's own commits | yes |
-//! | `diff` | the branch's files against its base or its upstream | no |
-//! | `new_task` | after a merge, a new branch from the merged main, carrying what came after (#3684) | yes |
-//!
-//! Anything else is refused by name, and each verb takes a fixed shape of
-//! arguments: no free-form git. Every local call goes through
-//! [`crate::client_git`] (the repository darkmux holds, never one a run can
-//! write); the network calls through `client_workspace::git_network`, the
-//! one spawn that keeps the operator's credential helpers.
-//!
-//! **The lock.** A verb that changes the copy or its refs holds it
-//! (`git:<verb>`, [`crate::client_pairing::take_copy`]) for its whole run,
-//! with the workspace's name held shared, so `client workspace rm` waits.
-//! While anything else holds it (a run, an Undo, a hand edit, a clean
-//! preview start, another verb) the verb is refused: 409 `work_copy_busy`
-//! naming the holder. Not covered: a `darkmux dispatch --workdir` someone
-//! runs by hand in a workspace.
-//!
-//! **The token.** `fetch` and `push` take GitHub's token per call. It reaches
-//! git only through `GIT_ASKPASS` on that one git process: this darkmux
-//! binary, started by git in askpass mode ([`ASKPASS_ENV`]), answers
-//! `x-access-token` and the token, and only for a prompt naming
-//! `https://github.com`. With a token no credential helper runs at all, so
-//! nothing stores it. It is never written to disk, config, the Keychain, the
-//! flow stream or a log, and it is scrubbed from any git error darkmux
-//! repeats ([`scrub`]). A token for a remote not on `github.com` is refused.
+//! Plain git on a paired app's workspace from a short list of verbs with fixed argument shapes: no free-form git. Why: #3681, #3597.
+//! A token reaches git only through `GIT_ASKPASS` for `https://github.com`, no helper runs, and it is never stored or logged.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -51,21 +17,16 @@ use crate::client_pairing::{self as cp, ClientPath, ClientServerState};
 use crate::client_wire::{ClientError, GitBusy, GitMerged, GitNewTask, GitPushed, GitReply, GitReverted, GitStatus, GitUpstream};
 use darkmux_types::client_code::ClientCode;
 
-/// Set to `1` on a git child: this binary, started as its `GIT_ASKPASS`,
-/// answers the prompt instead of running as darkmux.
+/// This binary, started as git's `GIT_ASKPASS`, answers the prompt instead of running as darkmux.
 pub const ASKPASS_ENV: &str = "DARKMUX_GIT_ASKPASS";
-/// The token, on that one git child only.
+/// On that one git child only.
 const TOKEN_ENV: &str = "DARKMUX_GIT_TOKEN";
-/// How long one fetch or push may take.
 const NET_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// How the git route reaches a remote.
 #[derive(Debug)]
 pub struct GitNet {
-    /// The program git runs as `GIT_ASKPASS`: this darkmux binary.
     askpass: PathBuf,
-    /// Settings after the transport rules (tests allow a `file://` remote
-    /// and point `https://github.com/` at one).
+    /// Tests allow a `file://` remote and point `https://github.com/` at one.
     extra: Mutex<Vec<String>>,
 }
 
@@ -74,12 +35,10 @@ impl GitNet {
         GitNet { askpass: exe, extra: Mutex::new(Vec::new()) }
     }
 
-    /// Tests: local `file://` remotes allowed.
     pub fn for_tests() -> Self {
         GitNet { askpass: PathBuf::from("/nonexistent/darkmux-askpass"), extra: Mutex::new(vec!["protocol.file.allow=always".to_string()]) }
     }
 
-    /// Tests: more settings for every network call.
     pub fn add_setting(&self, setting: &str) {
         self.extra.lock().unwrap().push(setting.to_string());
     }
@@ -89,8 +48,7 @@ impl GitNet {
     }
 }
 
-/// GitHub's token, as an app sends it: never shown (`Debug` redacts it),
-/// never serialized.
+/// Never shown (`Debug` redacts it), never serialized.
 #[derive(Deserialize, Clone)]
 #[serde(transparent)]
 pub struct GitToken(String);
@@ -207,7 +165,7 @@ enum Against {
     Upstream,
 }
 
-/// The verb's arguments, read strictly: `null` (left out) is `{}`.
+/// Read strictly: `null` (left out) is `{}`.
 fn args_of<T: serde::de::DeserializeOwned>(verb: GitVerb, args: &serde_json::Value) -> Result<T, Refused> {
     let v = match args {
         serde_json::Value::Null => serde_json::json!({}),
@@ -218,7 +176,6 @@ fn args_of<T: serde::de::DeserializeOwned>(verb: GitVerb, args: &serde_json::Val
     })
 }
 
-/// A verb with its arguments read.
 enum Asked {
     Status,
     Diff(Against),
@@ -230,8 +187,7 @@ enum Asked {
 }
 
 impl Asked {
-    /// `req` read strictly, before anything is held, so a malformed call
-    /// never holds the copy.
+    /// Read before anything is held, so a malformed call never holds the copy.
     fn of(req: &GitBody) -> Result<Asked, Refused> {
         let (verb, args) = (req.verb, &req.args);
         match verb {
@@ -289,7 +245,6 @@ fn internal(e: impl std::fmt::Display) -> Refused {
     Box::new(cp::internal(anyhow::anyhow!("{e}")))
 }
 
-/// One verb on `client`'s workspace `name`, blocking.
 fn git_verb(st: &ClientServerState, client: &cp::ApprovedClient, name: &str, req: &GitBody) -> Result<GitReply, Refused> {
     let asked = Asked::of(req)?;
     let dir = cp::owned_workspace(st, client, name)?;
@@ -301,15 +256,12 @@ fn git_verb(st: &ClientServerState, client: &cp::ApprovedClient, name: &str, req
     }
 }
 
-/// [`changed`], with the workspace's name held shared and its work copy's
-/// lock taken (`git:<verb>`).
 fn held_and_changed(st: &ClientServerState, name: &str, (wc, dir): (&WorkCopy, &Path), verb: GitVerb, asked: Asked) -> Result<GitReply, Refused> {
     let _name = cp::held_in_use(st, name)?;
     let _copy = cp::take_copy(st, dir, &format!("git:{}", verb.word()))?;
     changed(st, name, wc, dir, asked)
 }
 
-/// A verb that changes the copy or its refs, run while it is held.
 fn changed(st: &ClientServerState, name: &str, wc: &WorkCopy, dir: &Path, asked: Asked) -> Result<GitReply, Refused> {
     match asked {
         Asked::Fetch(a) => fetch(st, name, wc, dir, a).map(GitReply::Fetch),
@@ -321,20 +273,16 @@ fn changed(st: &ClientServerState, name: &str, wc: &WorkCopy, dir: &Path, asked:
     }
 }
 
-// ─── status ──────────────────────────────────────────────────────────────
 
 fn line(wc: &WorkCopy, args: &[&str]) -> Option<String> {
     client_git::line(wc, args).filter(|l| !l.is_empty())
 }
 
-/// Commits in `range` (`a..b`).
 fn count(wc: &WorkCopy, range: &str) -> Option<u64> {
     line(wc, &["rev-list", "--count", range]).and_then(|n| n.parse().ok())
 }
 
-/// The commit this branch left its main version at: the merge-base with
-/// `origin/<default>`, or a template project's own first commit
-/// (`changes_base`); with that main branch's name.
+/// The merge-base with `origin/<default>`, or a template project's own first commit (`changes_base`).
 fn base_of(st: &ClientServerState, name: &str, wc: &WorkCopy) -> Option<(String, String)> {
     let (default, branch) = cp::changes_base(st, wc, name).ok()?;
     let base = match default.starts_with("origin/") {
@@ -344,7 +292,7 @@ fn base_of(st: &ClientServerState, name: &str, wc: &WorkCopy) -> Option<(String,
     Some((base, branch))
 }
 
-/// The work copy as its local refs have it: no network.
+/// No network: local refs only.
 pub(crate) fn status(st: &ClientServerState, name: &str, wc: &WorkCopy, dir: &Path) -> GitStatus {
     let branch = line(wc, &["branch", "--show-current"]).unwrap_or_default();
     let head = line(wc, &["rev-parse", "--verify", "--quiet", "HEAD"]);
@@ -389,9 +337,8 @@ pub(crate) fn status(st: &ClientServerState, name: &str, wc: &WorkCopy, dir: &Pa
     }
 }
 
-// ─── The network ─────────────────────────────────────────────────────────
 
-/// `token`'s text taken out of `text` (git may repeat a URL or a prompt).
+/// git may repeat a URL or a prompt.
 pub(crate) fn scrub(text: &str, token: Option<&GitToken>) -> String {
     match token {
         Some(t) if !t.0.is_empty() => text.replace(&t.0, "<token>"),
@@ -399,9 +346,7 @@ pub(crate) fn scrub(text: &str, token: Option<&GitToken>) -> String {
     }
 }
 
-/// How [`net_git`] reaches the remote: with a token (only for a
-/// `github.com` remote, through askpass, no helper, to its https URL), or
-/// without (the operator's own helpers and ssh, to `origin` or the URL).
+/// With a token: only `github.com`, through askpass, no helper; without: the operator's own helpers and ssh.
 fn net_plan(wc: &WorkCopy, what: &str, token: Option<&GitToken>, remote: &str, to_url: bool) -> Result<(Vec<String>, bool), Refused> {
     use crate::client_workspace as ws;
     match token {
@@ -414,9 +359,7 @@ fn net_plan(wc: &WorkCopy, what: &str, token: Option<&GitToken>, remote: &str, t
     }
 }
 
-/// `git --git-dir=<held> <args>` over the network, where [`TARGET`] in
-/// `args` becomes the remote ([`net_plan`]). Refused before git runs when
-/// the repository's own config sets a network key no override switches off.
+/// Refused before git runs when the repository's own config sets a network key no override switches off.
 fn net_git(
     st: &ClientServerState,
     wc: &WorkCopy,
@@ -439,8 +382,7 @@ fn net_git(
     let extra_owned = st.git_net.extra();
     let extra: Vec<&str> = extra_owned.iter().map(String::as_str).collect();
     let askpass = st.git_net.askpass.clone();
-    // git's messages in English, so an authentication failure is told
-    // apart ([`auth_failed`]).
+    // git's messages in English, so an authentication failure is told apart ([`auth_failed`]).
     let mut env: Vec<(&str, &std::ffi::OsStr)> = vec![("LC_ALL", "C".as_ref())];
     if let Some(t) = token {
         env.extend([("GIT_ASKPASS", askpass.as_os_str()), (ASKPASS_ENV, "1".as_ref()), (TOKEN_ENV, t.0.as_ref())]);
@@ -449,13 +391,9 @@ fn net_git(
     ws::git_network(&net, &extra, &full, &env, NET_TIMEOUT).map_err(|e| coded(failed, format!("not {what}: {}", scrub(&e, token))))
 }
 
-/// Where [`net_git`] puts the remote in its arguments.
 const TARGET: &str = "\u{0}target";
 
-/// git's error lines, scrubbed, for a person.
-/// (#3681) git's failure was the remote refusing the credential (an expired
-/// or revoked token, or none for a private repository): the app renews its
-/// sign-in and tries once more (`auth_failed`).
+/// The remote refused the credential: the app renews its sign-in and tries once more. Why: #3681.
 fn auth_failed(out: &crate::client_workspace::NetOutput) -> bool {
     let err = out.stderr.to_ascii_lowercase();
     ["authentication failed", "could not read username", "could not read password", "invalid username or password",
@@ -470,7 +408,6 @@ fn why(out: &crate::client_workspace::NetOutput, token: Option<&GitToken>) -> St
     scrub(&std::iter::once(said.as_str()).chain(lines).collect::<Vec<_>>().join("; "), token)
 }
 
-/// [`net_git`] that must succeed; `code` when git fails.
 fn net_ok(
     st: &ClientServerState,
     wc: &WorkCopy,
@@ -495,7 +432,6 @@ fn fetch(st: &ClientServerState, name: &str, wc: &WorkCopy, dir: &Path, args: Fe
     Ok(status(st, name, wc, dir))
 }
 
-/// `owner/name` or a repo URL, as `github.com/owner/name`.
 fn repo_named(repo: &str) -> Option<String> {
     let url = match repo.contains("://") || repo.starts_with("git@") {
         true => repo.to_string(),
@@ -504,9 +440,7 @@ fn repo_named(repo: &str) -> Option<String> {
     crate::client_workspace::normalize_repo_url(&url)
 }
 
-/// Where a push goes, and whether it is a template project's first: the
-/// work copy's own remote (`repo`, when sent, must name it), or for a
-/// project made from a template with no remote yet, `repo`.
+/// `repo`, when sent, must name the work copy's own remote; a template project with no remote yet pushes to `repo`.
 fn push_remote(st: &ClientServerState, name: &str, wc: &WorkCopy, repo: Option<&str>) -> Result<(String, bool), Refused> {
     let asked = repo
         .map(|r| repo_named(r).ok_or_else(|| coded(ClientCode::BadRequest, format!("{r:?} is not a repository (owner/name)"))))
@@ -525,8 +459,7 @@ fn is_template_project(st: &ClientServerState, name: &str) -> Result<bool, Refus
     Ok(crate::client_workspace::template_commit_of(&base, name).is_some())
 }
 
-/// A template project shares no history with anything, so its first push
-/// goes only into a repository with no branches or tags at all.
+/// A template project shares no history, so its first push goes only into a repository with no branches or tags.
 fn check_empty_remote(st: &ClientServerState, wc: &WorkCopy, token: Option<&GitToken>, remote: &str) -> Result<(), Refused> {
     let out = net_ok(st, wc, ("pushed", ClientCode::PushFailed), token, (remote, true), &["ls-remote", TARGET])?;
     match out.stdout.trim().is_empty() {
@@ -538,8 +471,6 @@ fn check_empty_remote(st: &ClientServerState, wc: &WorkCopy, token: Option<&GitT
     }
 }
 
-/// Why a push git refused failed: the remote's branch moved (its
-/// `--porcelain` line says rejected), or something else.
 fn push_refusal(out: &crate::client_workspace::NetOutput, token: Option<&GitToken>, branch: &str, remote: &str) -> Refused {
     let moved = |l: &str| ["non-fast-forward", "fetch first", "rejected"].iter().any(|w| l.contains(w));
     match out.stdout.lines().any(|l| l.starts_with('!') && moved(l)) {
@@ -552,9 +483,7 @@ fn push_refusal(out: &crate::client_workspace::NetOutput, token: Option<&GitToke
     }
 }
 
-/// After a push: a template project's new `origin`, and the
-/// remote-tracking ref a push to a URL does not move, so `status` on every
-/// device sees what the remote now has.
+/// A push to a URL does not move the remote-tracking ref, so it is set here for `status` on every device.
 fn record_push(wc: &WorkCopy, branch: &str, head: &str, remote: &str, first: bool) -> Result<(), Refused> {
     if first {
         client_git::quiet(wc, &["remote", "add", "origin", &format!("https://{remote}.git")])
@@ -568,15 +497,13 @@ fn record_push(wc: &WorkCopy, branch: &str, head: &str, remote: &str, first: boo
     Ok(())
 }
 
-/// The branch a push sends, and its head.
 fn push_head(wc: &WorkCopy) -> Result<(String, String), Refused> {
     let branch = line(wc, &["branch", "--show-current"]).ok_or_else(|| conflict("the work copy isn't on a branch"))?;
     let head = line(wc, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok_or_else(|| conflict("there is nothing to push yet"))?;
     Ok((branch, head))
 }
 
-/// A template project's first push goes only into an empty repository;
-/// any other push only from a branch of the work copy's own.
+/// Any push but a template's first goes only from a branch of the work copy's own.
 fn check_push(st: &ClientServerState, name: &str, wc: &WorkCopy, token: Option<&GitToken>, (remote, first): (&str, bool), branch: &str) -> Result<(), Refused> {
     match first {
         true => check_empty_remote(st, wc, token, remote),
@@ -598,15 +525,12 @@ fn push(st: &ClientServerState, name: &str, wc: &WorkCopy, args: PushArgs) -> Re
     Ok(GitPushed { branch, head, remote, added_origin: first })
 }
 
-// ─── merge_main ──────────────────────────────────────────────────────────
 
 fn is_dirty(wc: &WorkCopy) -> bool {
     client_git::run(wc, None, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|o| !o.stdout.is_empty())
 }
 
-/// The remote's main branch (`origin/<default>`) a merge may bring in, and
-/// its tip: refused for a copy with no remote, no fetched main, no branch,
-/// or uncommitted changes.
+/// Refused for a copy with no remote, no fetched main, no branch, or uncommitted changes.
 fn mergeable_main(wc: &WorkCopy) -> Result<(String, String), Refused> {
     if crate::client_workspace::origin_of(wc).is_none() {
         return Err(coded(ClientCode::NoOrigin, "this project has no remote, so there is no main version to bring in"));
@@ -621,8 +545,7 @@ fn mergeable_main(wc: &WorkCopy) -> Result<(String, String), Refused> {
     Ok((main, tip))
 }
 
-/// A merge git stopped: aborted, so the tree is as it was, and refused
-/// naming the conflicting files when there are any.
+/// Aborted, so the tree is as it was; refused naming the conflicting files.
 fn merge_refusal(wc: &WorkCopy, main: &str, e: &str) -> Refused {
     let paths: Vec<String> =
         line(wc, &["diff", "--name-only", "--diff-filter=U"]).map(|l| l.lines().map(str::to_string).collect()).unwrap_or_default();
@@ -654,21 +577,17 @@ fn merge_main(wc: &WorkCopy) -> Result<GitMerged, Refused> {
     Ok(GitMerged { fast_forward: head == tip, head, up_to_date: false })
 }
 
-// ─── revert ──────────────────────────────────────────────────────────────
 
-/// A commit id an app may name: 7 to 40 lowercase hex digits.
 fn valid_commit(c: &str) -> bool {
     (7..=40).contains(&c.len()) && c.chars().all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
 }
 
-/// The commit id in a "This reverts commit <id>." line.
 fn reverted_in(line: &str) -> Option<String> {
     let rest = line.trim().strip_prefix("This reverts commit ")?;
     let id: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
     (id.len() >= 7).then_some(id)
 }
 
-/// Which commit each revert in `range` undid, as (revert, reverted).
 fn reverts_in(wc: &WorkCopy, range: &str) -> Vec<(String, String)> {
     let Some(log) = client_git::run(wc, None, &["log", "--format=%H%x1f%B%x1e", range]) else { return Vec::new() };
     String::from_utf8_lossy(&log.stdout)
@@ -680,8 +599,7 @@ fn reverts_in(wc: &WorkCopy, range: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `commit` as a full id, when it is one of this branch's own non-merge
-/// commits (first-parent, since it left the main version).
+/// Only this branch's own non-merge commits (first-parent, since it left the main version).
 fn own_commit(st: &ClientServerState, name: &str, wc: &WorkCopy, commit: &str) -> Result<String, Refused> {
     if !valid_commit(commit) {
         return Err(coded(ClientCode::BadRequest, format!("{commit:?} is not a commit id")));
@@ -700,14 +618,11 @@ fn own_commit(st: &ClientServerState, name: &str, wc: &WorkCopy, commit: &str) -
     }
 }
 
-/// Whether `id` (possibly short) names `sha`.
 fn names(id: &str, sha: &str) -> bool {
     sha.starts_with(id) || id.starts_with(sha)
 }
 
-/// Refused when `full` is already undone, or when a later commit still
-/// standing changed one of its `files` (undo that first). A later change
-/// that was itself undone leaves the files as they were: it doesn't count.
+/// A later change that was itself undone leaves the files as they were: it does not count.
 fn check_undoable(wc: &WorkCopy, full: &str, files: &[String]) -> Result<(), Refused> {
     let later = format!("{full}..HEAD");
     let reverts = reverts_in(wc, &later);
@@ -746,25 +661,19 @@ fn revert(st: &ClientServerState, name: &str, wc: &WorkCopy, commit: &str) -> Re
     Ok(GitReverted { commit: full, revert, files })
 }
 
-// ─── new_task (#3684) ────────────────────────────────────────────────────
 
-/// A full commit id: 40 lowercase hex digits.
 fn full_id(c: &str) -> bool {
     c.len() == 40 && valid_commit(c)
 }
 
-/// Whether the task's branch is the one GitHub merged: its upstream, as
-/// last fetched or pushed, is `merged_head`. Not (already moved, by this
-/// device or another; or never sent): nothing to do.
+/// Not merged (already moved, by this device or another; or never sent): nothing to do.
 fn is_merged_task(wc: &WorkCopy, merged_head: &str) -> Option<String> {
     let branch = line(wc, &["branch", "--show-current"])?;
     let upstream = line(wc, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")])?;
     (upstream == merged_head).then_some(branch)
 }
 
-/// The remote's main, as fetched, when it holds `merge_sha`; else the app
-/// fetches first (`stale_main`), so a task never starts from the main
-/// before the merge.
+/// Else the app fetches first (`stale_main`), so a task never starts from the main before the merge.
 fn merged_main(wc: &WorkCopy, merge_sha: &str) -> Result<String, Refused> {
     let main = crate::client_workspace::remote_default_of(wc)
         .ok_or_else(|| coded(ClientCode::NoOrigin, "this project has no remote main version to start from"))?;
@@ -774,21 +683,13 @@ fn merged_main(wc: &WorkCopy, merge_sha: &str) -> Result<String, Refused> {
     }
 }
 
-/// Puts back a `new_task` that couldn't carry the later commits: the new
-/// branch gone, the work copy on its branch as it was.
 fn back_to(wc: &WorkCopy, old: &str, new: &str) {
     let _ = client_git::quiet(wc, &["cherry-pick", "--abort"]);
     let _ = client_git::quiet(wc, &["switch", "--quiet", "--discard-changes", old]);
     let _ = client_git::quiet(wc, &["branch", "-D", new]);
 }
 
-/// (#3684) After GitHub merged the task: the work copy moves onto a new
-/// branch of its bot's cut from the remote's main (which must hold the
-/// merge), carrying the commits made here after the merge, in order. Only
-/// when this branch is the one that was merged, so a second device's call,
-/// or one after the move, changes nothing (`moved: false`). Uncommitted
-/// changes (`dirty`) and a later commit that doesn't apply (`merge_conflict`,
-/// with its files) change nothing.
+/// Only when this branch is the one merged, so a second device's call changes nothing (`moved: false`). Why: #3684.
 fn new_task(st: &ClientServerState, name: &str, wc: &WorkCopy, a: &NewTaskArgs) -> Result<GitNewTask, Refused> {
     check_new_task_args(a)?;
     let Some(old) = is_merged_task(wc, &a.merged_head) else {
@@ -805,7 +706,6 @@ fn new_task(st: &ClientServerState, name: &str, wc: &WorkCopy, a: &NewTaskArgs) 
     Ok(GitNewTask { moved: true, branch: new, head: line(wc, &["rev-parse", "HEAD"]), carried: later.len() as u64 })
 }
 
-/// `new_task`'s commit ids are whole ones, never abbreviations.
 fn check_new_task_args(a: &NewTaskArgs) -> Result<(), Refused> {
     if !full_id(&a.merged_head) || !full_id(&a.merge_sha) {
         return Err(coded(ClientCode::BadRequest, "`merged_head` and `merge_sha` must be full commit ids"));
@@ -813,21 +713,18 @@ fn check_new_task_args(a: &NewTaskArgs) -> Result<(), Refused> {
     Ok(())
 }
 
-/// The commits on this branch after `merged_head`, oldest first.
 fn made_after(wc: &WorkCopy, merged_head: &str) -> Vec<String> {
     line(wc, &["rev-list", "--reverse", &format!("{merged_head}..HEAD")])
         .map(|l| l.lines().map(str::to_string).collect())
         .unwrap_or_default()
 }
 
-/// A new bot branch name for the workspace's next task.
 fn next_branch(st: &ClientServerState, name: &str) -> Result<String, Refused> {
     let base = (st.worktrees_base)().map_err(internal)?;
     cp::new_bot_branch(&cp::bot_slug(crate::client_workspace::bot_of(&base, name).as_deref()))
 }
 
-/// The commits made after the merge, onto the new branch in order; on
-/// the first that doesn't apply, everything is put back ([`back_to`]).
+/// On the first that does not apply, everything is put back ([`back_to`]).
 fn carry(wc: &WorkCopy, later: &[String], old: &str, new: &str) -> Result<(), Refused> {
     cp::ensure_identity(wc).map_err(internal)?;
     for commit in later {
@@ -840,7 +737,6 @@ fn carry(wc: &WorkCopy, later: &[String], old: &str, new: &str) -> Result<(), Re
     Ok(())
 }
 
-/// Why the commits made after the merge couldn't come along.
 fn carry_refusal(e: String, paths: Vec<String>) -> Refused {
     if paths.is_empty() {
         return conflict(format!("couldn't carry the changes made after the merge: {e}"));
@@ -857,7 +753,6 @@ fn carry_refusal(e: String, paths: Vec<String>) -> Refused {
     ))
 }
 
-// ─── diff ────────────────────────────────────────────────────────────────
 
 fn diff(st: &ClientServerState, name: &str, wc: &WorkCopy, against: Against) -> Result<crate::client_wire::BranchChanges, Refused> {
     match against {
@@ -875,11 +770,8 @@ fn upstream_diff(wc: &WorkCopy) -> Result<crate::client_wire::BranchChanges, Ref
     Ok(crate::client_wire::BranchChanges { base: upstream, base_branch: branch.clone(), head, branch, files })
 }
 
-// ─── askpass ─────────────────────────────────────────────────────────────
 
-/// What darkmux, as git's askpass, answers `prompt` with: `x-access-token`
-/// for GitHub's username prompt and `token` for its password prompt; for
-/// any other host, nothing.
+/// For any host but GitHub, nothing.
 pub fn askpass_answer(prompt: &str, token: &str) -> Option<String> {
     let (kind, host) = prompt_kind_and_host(prompt)?;
     if !host.eq_ignore_ascii_case("github.com") {
@@ -892,27 +784,20 @@ pub fn askpass_answer(prompt: &str, token: &str) -> Option<String> {
     }
 }
 
-/// git's prompt `<Kind> for 'https://[user@]host/…': ` as its kind and
-/// host; nothing for any prompt not about an https address.
 fn prompt_kind_and_host(prompt: &str) -> Option<(&str, &str)> {
     let (kind, rest) = prompt.split_once(" for '")?;
     let url = rest.rsplit_once('\'')?.0;
-    // Only an https prompt (read by hand: endpoints are resolved elsewhere,
-    // and this is no endpoint, only a check of git's prompt).
+    // Read by hand: this is no endpoint, only a check of git's prompt.
     const HTTPS: &str = "https://";
     let host = url.starts_with(HTTPS).then(|| &url[HTTPS.len()..])?;
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
     Some((kind, host.split('/').next()?))
 }
 
-/// This binary as git's askpass ([`ASKPASS_ENV`] set): the answer on
-/// stdout, or nothing and exit 1.
 pub fn askpass_main() -> std::process::ExitCode {
     askpass_reply(std::env::args().nth(1), std::env::var(TOKEN_ENV).ok(), &mut std::io::stdout())
 }
 
-/// [`askpass_main`] for a given prompt and token, writing the answer to
-/// `out`.
 fn askpass_reply(prompt: Option<String>, token: Option<String>, out: &mut impl std::io::Write) -> std::process::ExitCode {
     let answer = askpass_answer(&prompt.unwrap_or_default(), &token.unwrap_or_default());
     match answer.map(|a| writeln!(out, "{a}")) {

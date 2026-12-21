@@ -1,46 +1,5 @@
-//! (#3560) `client serve`'s remote reach: with `clients.remote` set to
-//! `tailscale`, the client port is published on this machine's tailnet over
-//! HTTPS by `tailscale serve` (run in the background, proxying to the
-//! loopback listener), and removed again on shutdown, Ctrl-C included.
-//! darkmux adds no listener off loopback: the tailnet's own daemon terminates
-//! TLS and forwards to `127.0.0.1:<port>`.
-//!
-//! **Reach, then access.** This module only makes the port reachable, and
-//! says which entry requests arrive through ([`Started::serving`]). The
-//! request gate ([`crate::client_pairing`]'s `admitted`) answers a request
-//! through that entry only from a paired device: its bearer token, and the
-//! tailnet user and device recorded for that token ([`crate::client_tailnet`]);
-//! a device pairs through it only with an approval on this Mac. With no entry
-//! served, every request not from this machine is refused.
-//!
-//! **Only darkmux's own entry is ever changed.** An entry is darkmux's when a
-//! record of it is on disk ([`overlay::PublishedRecord`], written before the
-//! entry is published, deleted once it is removed) AND the serve
-//! configuration still shows it exactly as darkmux published it
-//! ([`overlay::AtPort::Exactly`]: one HTTPS port, one handler at `/`, the
-//! loopback target, no Funnel). Anything else on the port, the operator's,
-//! is never removed or overwritten: darkmux then serves this machine only and
-//! says why. An identical entry with no record is used but never removed. A
-//! publish that lands in a shape darkmux did not ask for is left up, and the
-//! log names it and the command that removes it: darkmux cannot tell that
-//! shape from an operator's entry, so it does not remove it.
-//!
-//! **A killed `client serve` leaves its entry behind**, with its record. The
-//! next `client serve` on that port (which can only start once the killed
-//! one's listener is gone) removes it before publishing again.
-//!
-//! **Off never publishes, and runs the tool only to remove an entry its own
-//! record proves it left.** With `clients.remote` off and no record, nothing
-//! here runs the tool. With a record, a read of the machine's current name
-//! and one of `serve status`, and one removal only when the tailnet shows
-//! that entry exactly under that name; then the record goes. (This is `client serve` alone: `darkmux doctor`, viewer links in
-//! fleet mode and the fleet identity provider run the tool on their own.)
-//!
-//! **Removal names its mount** (`--set-path=/`, [`ServeEntry::remove_args`]):
-//! with none, Tailscale removes every handler on the port. And it always
-//! acts on the machine's current name, so an entry left under a name the
-//! machine had before a rename is reported with remedies that work
-//! ([`overlay::renamed_reason`]), never retried.
+//! `client serve` publishes its port on the tailnet by `tailscale serve`; darkmux adds no listener off loopback. Why: #3560.
+//! Only darkmux's own entry (a record on disk AND shown exactly as published) is ever changed; off never publishes.
 
 use crate::client_wire::ClientRemote;
 use darkmux_fleet::overlay::{self, AtPort, PublishedRecord, ServeEntry};
@@ -48,8 +7,7 @@ use darkmux_types::config::ClientsRemote;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// What the lifecycle runs against: the tool, the directory of records,
-/// and the bounds. Production finds them here; tests hand in a fake tool.
+/// Production finds them here; tests hand in a fake tool.
 #[derive(Debug, Clone)]
 pub struct Rig {
     pub bin: String,
@@ -60,8 +18,6 @@ pub struct Rig {
 }
 
 impl Rig {
-    /// The tool as every darkmux caller finds it, the records under this
-    /// machine's darkmux root.
     pub fn production() -> Self {
         let root = darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser).root;
         Rig {
@@ -78,10 +34,7 @@ impl Rig {
     }
 }
 
-/// What a start did: what `whoami` reports, the entry paired devices'
-/// requests arrive through (the one published, or an identical one found),
-/// the entry this process must remove on shutdown (only one it published),
-/// and the serve-log lines.
+/// The entry to remove on shutdown is only one this process published.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Started {
     pub wire: ClientRemote,
@@ -92,11 +45,9 @@ pub struct Started {
 
 const LOG: &str = "darkmux client serve:";
 
-/// The line that says who the URL answers, for every published log line.
 const NOT_ACCESS: &str = "a device pairs through it only with an approval on this Mac, and is then answered with its \
                           token, as the tailnet user and from the device it paired as";
 
-/// The start, for the listener bound on loopback `port`.
 pub fn start(remote: ClientsRemote, port: u16, rig: &Rig) -> Started {
     match remote {
         ClientsRemote::Off => start_off(port, rig),
@@ -104,11 +55,7 @@ pub fn start(remote: ClientsRemote, port: u16, rig: &Rig) -> Started {
     }
 }
 
-/// Off: never publishes. A record left from an earlier run gets one read of
-/// this machine's current name and one `serve status` read and, when the
-/// tailnet shows its entry exactly under that name, one removal ([`reap`]);
-/// an entry under an earlier name is reported, never removed. No record, no
-/// tool call.
+/// Off never publishes; a left record gets a name read, a status read, and one exact removal. Why: #3560.
 fn start_off(port: u16, rig: &Rig) -> Started {
     let log = match overlay::read_record(&rig.record(port)) {
         Some(rec) => reap_while_off(&rec, rig),
@@ -117,7 +64,7 @@ fn start_off(port: u16, rig: &Rig) -> Started {
     Started { wire: ClientRemote::off(), serving: None, owned: None, log }
 }
 
-/// [`start_off`]'s reap: nothing is removed unless both reads answer.
+/// Nothing is removed unless both reads answer.
 fn reap_while_off(rec: &PublishedRecord, rig: &Rig) -> Vec<String> {
     let cannot = |what: &str, e: String| {
         vec![format!(
@@ -141,14 +88,12 @@ fn reap_while_off(rec: &PublishedRecord, rig: &Rig) -> Vec<String> {
     log
 }
 
-/// Not published: `reason` (which names the fix) for `whoami` and the log.
+/// `reason` names the fix.
 fn unavailable(reason: String, mut log: Vec<String>) -> Started {
     log.push(format!("{LOG} clients.remote is tailscale, but {reason}; serving this machine only"));
     Started { wire: ClientRemote::unavailable(reason), serving: None, owned: None, log }
 }
 
-/// On: the network checked, a stale entry of darkmux's reaped, then the
-/// entry published unless something else holds the port.
 fn start_tailnet(port: u16, rig: &Rig) -> Started {
     let net = overlay::local_network(&rig.bin, rig.timeout);
     if let Some(u) = net.unusable() {
@@ -182,10 +127,7 @@ fn start_tailnet(port: u16, rig: &Rig) -> Started {
     }
 }
 
-/// The serve configuration, after the entry a killed `client serve` left on
-/// `port` (its record on disk) was dealt with ([`reap`]); `Err` with the
-/// reason when it cannot be read, or the left entry is under an earlier
-/// name of this machine (`host` is the current one).
+/// `Err` when it cannot be read, or the left entry is under an earlier name (`host` is the current one).
 fn serve_status_after_reap(port: u16, host: &str, rig: &Rig, log: &mut Vec<String>) -> Result<Vec<u8>, String> {
     let status = overlay::serve_status(&rig.bin, rig.timeout).map_err(|e| format!("{e:#}"))?;
     let Some(rec) = overlay::read_record(&rig.record(port)) else { return Ok(status) };
@@ -196,22 +138,14 @@ fn serve_status_after_reap(port: u16, host: &str, rig: &Rig, log: &mut Vec<Strin
     }
 }
 
-/// What [`reap`] did with a record's entry.
 enum Reaped {
-    /// Removed it.
     Removed,
-    /// Changed nothing on the tailnet.
     Untouched,
-    /// It is darkmux's, under an earlier name of this machine, and cannot be
-    /// removed: the reason, naming the remedies.
+    /// It cannot be removed: the reason, naming the remedies.
     Blocked(String),
 }
 
-/// Deals with the entry `rec` says an earlier `client serve` published,
-/// against `status`: removed when the tailnet shows it exactly (the record
-/// then goes), left when it changed or is gone (the record goes too), and
-/// kept, with its record, when it cannot be read, the removal fails, or it
-/// is under a name other than `current`, this machine's name now.
+/// Removed when shown exactly; the record kept when unreadable, when the removal fails, or under another name.
 fn reap(rec: &PublishedRecord, status: &[u8], current: &str, rig: &Rig, log: &mut Vec<String>) -> Reaped {
     let path = rig.record(rec.entry.port);
     let url = rec.entry.url();
@@ -247,8 +181,7 @@ fn reap(rec: &PublishedRecord, status: &[u8], current: &str, rig: &Rig, log: &mu
     }
 }
 
-/// Records, publishes and checks the entry. The record goes first, so a
-/// kill between publish and record can never leave an entry with no record.
+/// The record goes first, so a kill between publish and record never leaves an entry with no record.
 fn publish_owned(entry: ServeEntry, rig: &Rig, log: Vec<String>) -> Started {
     let path = rig.record(entry.port);
     let rec = PublishedRecord { entry: entry.clone(), pid: rig.pid };
@@ -279,10 +212,7 @@ fn publish_owned(entry: ServeEntry, rig: &Rig, log: Vec<String>) -> Started {
     Started { wire: ClientRemote::available(entry.url()), serving: Some(entry.clone()), owned: Some(entry), log }
 }
 
-/// After a publish that failed or did not show: an entry that is there
-/// exactly is removed ([`stop`]); otherwise the record goes, unless the
-/// tailnet could not be read (a publish cut off by its bound may still have
-/// landed, so the next start looks again).
+/// A publish cut off by its bound may still have landed, so an unreadable tailnet keeps the record.
 fn undo(entry: &ServeEntry, rig: &Rig) -> Vec<String> {
     match overlay::serve_status(&rig.bin, rig.timeout).ok().map(|s| overlay::at_port(&s, entry)) {
         Some(Ok(AtPort::Exactly)) => stop(entry, rig),
@@ -304,9 +234,7 @@ fn undo(entry: &ServeEntry, rig: &Rig) -> Vec<String> {
     }
 }
 
-/// Removes `entry`, which this process published, if the tailnet still shows
-/// it exactly; its record is deleted unless the removal failed (then the
-/// next start retries). Returns the serve-log lines.
+/// Its record is deleted unless the removal failed (then the next start retries).
 pub fn stop(entry: &ServeEntry, rig: &Rig) -> Vec<String> {
     let path = rig.record(entry.port);
     let status = match overlay::serve_status(&rig.bin, rig.timeout) {

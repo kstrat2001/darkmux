@@ -1,31 +1,13 @@
-//! (#3543) No test in this crate changes an environment variable that other
-//! programs read (`PATH`, `HOME`, `TMPDIR`, `GIT_*`) while sharing its
-//! process with other tests.
-//!
-//! Every child a test spawns copies this process's environment, so under
-//! `cargo test` (every test of the crate a thread of one process) a test that
-//! points `GIT_CONFIG_GLOBAL` at a fixture of its own reaches every other
-//! test's git meanwhile, and `#[serial]` holds back only other serial tests.
-//! A test that needs one of these set process-wide runs in a process of its
-//! own: `darkmux_types::run_in_own_process!()` as its first statement.
-//!
-//! A text scan, so a lint: a function in `src/` that calls
-//! `std::env::set_var`/`remove_var` and names one of these variables as a
-//! string literal must run in its own process, or every function that calls
-//! it must. A function calling such a helper that takes its keys as
-//! arguments, and naming one of the variables, must too. A name reached only
-//! through a constant defined elsewhere is not seen.
+//! A lint: no test changes a child-read variable (`PATH`, `HOME`, `TMPDIR`, `GIT_*`) while sharing its process. Why: #3543.
+//! A text scan: a name reached only through a constant defined elsewhere is not seen.
 
 use std::path::{Path, PathBuf};
 
-/// One function of a source file, as the scan sees it.
 #[derive(Debug)]
 struct Func {
-    /// `name`, or `Type::name` for a method.
     callee: String,
     line: usize,
     body: String,
-    /// Declared `pub` in any form: callable from other files.
     visible: bool,
 }
 
@@ -34,8 +16,7 @@ impl Func {
         self.body.contains("env::set_var(") || self.body.contains("env::remove_var(")
     }
 
-    /// Whether a line of the body invokes the macro: a statement of its
-    /// own, so a comment or a string naming it does not count.
+    /// A statement of its own, so a comment or a string naming it does not count.
     fn own_process(&self) -> bool {
         self.body.lines().map(str::trim).any(|l| {
             matches!(
@@ -45,8 +26,7 @@ impl Func {
         })
     }
 
-    /// Whether it sets or removes a variable whose name it is handed (not a
-    /// `"…"` literal): which one is up to callers it may not see.
+    /// Not a `"…"` literal: which variable is up to callers it may not see.
     fn sets_env_by_argument(&self) -> bool {
         ["env::set_var(", "env::remove_var("].iter().any(|call| {
             self.body
@@ -55,8 +35,6 @@ impl Func {
         })
     }
 
-    /// Whether other files' callers decide if it reaches a child-read
-    /// variable: callable from them, and setting one or a handed-in name.
     fn is_a_shared_env_helper(&self) -> bool {
         self.visible
             && self.sets_env()
@@ -78,7 +56,6 @@ impl Func {
     }
 }
 
-/// Whether `body` holds a `"GIT_…"` literal: a variable git reads.
 fn names_a_git_var(body: &str) -> bool {
     body.match_indices("\"GIT_").any(|(at, _)| {
         let rest = &body[at + 5..];
@@ -87,8 +64,6 @@ fn names_a_git_var(body: &str) -> bool {
     })
 }
 
-/// Whether the match at `at` is a call, not the start of a longer name or
-/// the function's own definition.
 fn is_a_call_at(body: &str, at: usize) -> bool {
     let before = &body[..at];
     let joined = before
@@ -98,8 +73,6 @@ fn is_a_call_at(body: &str, at: usize) -> bool {
     !joined && !before.ends_with("fn ")
 }
 
-/// `line` (already trimmed) without its `pub`, `pub(crate)`, `pub(super)`
-/// or `pub(in …)` prefix; `None` when it has none.
 fn strip_visibility(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("pub")?;
     let rest = match rest.strip_prefix('(') {
@@ -109,7 +82,6 @@ fn strip_visibility(line: &str) -> Option<&str> {
     rest.strip_prefix(' ')
 }
 
-/// The name in a `fn` line, if the line starts one.
 fn fn_name(line: &str) -> Option<&str> {
     let rest = line.trim_start();
     let rest = strip_visibility(rest).unwrap_or(rest);
@@ -119,7 +91,6 @@ fn fn_name(line: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-/// The type an `impl` line is for (`impl X`, `impl<T> Trait for X<T>`).
 fn impl_type(line: &str) -> Option<&str> {
     let rest = line.trim_start().strip_prefix("impl")?;
     let rest = match rest.strip_prefix('<') {
@@ -137,8 +108,7 @@ fn indent(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
-/// The last line of the item that starts at `start`: the first later line
-/// that is `}` at the item's own indent (sources here are formatted).
+/// Sources here are formatted: the first later `}` at the item's own indent.
 fn item_end(lines: &[&str], start: usize) -> usize {
     let at = indent(lines[start]);
     if lines[start].trim_end().ends_with('}') {
@@ -149,7 +119,6 @@ fn item_end(lines: &[&str], start: usize) -> usize {
         .unwrap_or(lines.len() - 1)
 }
 
-/// The type of the `impl` block line `i` sits in, if any.
 fn enclosing_impl<'a>(lines: &[&'a str], i: usize) -> Option<&'a str> {
     let at = indent(lines[i]);
     let start = (0..i)
@@ -158,8 +127,7 @@ fn enclosing_impl<'a>(lines: &[&'a str], i: usize) -> Option<&'a str> {
     impl_type(lines[start]).filter(|_| item_end(lines, start) >= i)
 }
 
-/// Every function in `source`, nested ones included (an outer function's
-/// body then holds its nested functions' text as well).
+/// Nested ones included: an outer body holds their text too.
 fn functions(source: &str) -> Vec<Func> {
     let lines: Vec<&str> = source.lines().collect();
     let mut out = Vec::new();
@@ -180,8 +148,6 @@ fn functions(source: &str) -> Vec<Func> {
     out
 }
 
-/// Each function of `funcs` that changes a variable other programs read
-/// while sharing its process: `file:line callee` for each.
 fn offenders(file: &str, funcs: &[Func]) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -194,8 +160,7 @@ fn offenders(file: &str, funcs: &[Func]) -> Vec<String> {
             .iter()
             .filter(|f| f.names_a_child_read_var() && calls_an_env_helper(f, funcs)),
     );
-    // A helper other files can call has callers this file cannot see: it
-    // must be private to its file, or run in its own process itself.
+    // Callers in other files are out of sight: private to its file, or in its own process itself.
     out.extend(
         funcs
             .iter()
@@ -222,13 +187,11 @@ fn offenders(file: &str, funcs: &[Func]) -> Vec<String> {
     out
 }
 
-/// A `Drop` that puts back what its constructor set: the constructor's
-/// callers are the ones checked.
+/// A `Drop` that puts back what its constructor set; the constructor's callers are checked.
 fn is_a_restore(f: &Func) -> bool {
     f.callee.ends_with("::drop")
 }
 
-/// Whether `f` calls a function of `funcs` that sets variables it is handed.
 fn calls_an_env_helper(f: &Func, funcs: &[Func]) -> bool {
     funcs.iter().any(|h| {
         h.line != f.line && h.sets_env() && !h.names_a_child_read_var() && f.calls(&h.callee)
@@ -270,7 +233,6 @@ fn no_test_changes_a_variable_other_programs_read_while_sharing_its_process() {
     );
 }
 
-// ─── The scan itself ─────────────────────────────────────────────────────
 
 fn offenders_in(source: &str) -> Vec<String> {
     offenders("f.rs", &functions(source))
@@ -316,8 +278,7 @@ fn only_the_macro_invoked_counts_as_its_own_process() {
 
 #[test]
 fn an_env_setting_helper_seen_outside_its_file_is_flagged_where_it_is() {
-    // Its callers in other files are out of this file's sight, so even an
-    // own-process caller here does not clear it.
+    // Its callers in other files are out of sight, so an own-process caller here does not clear it.
     let source =
         "pub(crate) fn with_path() {\n    unsafe { std::env::set_var(\"PATH\", \"x\") };\n}\n\
                   fn own() {\n    darkmux_types::run_in_own_process!();\n    with_path();\n}\n";

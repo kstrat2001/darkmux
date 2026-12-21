@@ -1,7 +1,4 @@
-//! (#3112) Client previews in a sandbox on the host (Seatbelt): placement,
-//! the loopback host, the listener watch, the post-stop sweep, the backend a
-//! preview is stopped in, and a backend switch's `node_modules`. The
-//! toolchain grant's own tests are `darkmux_sandbox::toolchain`'s.
+//! Why: #3112. The toolchain grant's own tests are `darkmux_sandbox::toolchain`'s.
 
 use super::*;
 use darkmux_platform::PortListener;
@@ -10,7 +7,6 @@ fn a_recipe(v: serde_json::Value) -> Recipe {
     parse_recipe(&v.to_string()).unwrap()
 }
 
-/// A run in a sandbox on the host, as a start builds it.
 fn a_run_in(dir: &Path) -> RunIn {
     let ws = dir.join("ws/site");
     std::fs::create_dir_all(&ws).unwrap();
@@ -33,11 +29,7 @@ fn a_toolchain(dir: &Path) -> Toolchain {
     Toolchain { path: Some(format!("{}:/usr/bin:/bin", dir.join("node/bin").display())), read_only: vec![dir.join("node")], identity: "node=x".into(), env: Vec::new(), local_server: false }
 }
 
-/// (#3112) A Seatbelt preview's policy: every path where the sandbox sees
-/// it (the workspace and the heartbeat at their host paths, the watchdog
-/// reading the host path), a host shell as its program, its toolchain and
-/// its own log read only, PATH to the toolchain, no container user and no
-/// `HOME=/tmp` (the sandbox gives it a private home).
+/// No `HOME=/tmp`: the sandbox gives it a private home. Why: #3112.
 #[test]
 fn a_seatbelt_preview_sees_its_paths_where_they_are_and_runs_the_host_shell() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -48,7 +40,6 @@ fn a_seatbelt_preview_sees_its_paths_where_they_are_and_runs_the_host_shell() {
     let policy = preview_policy(&spec);
     assert_eq!(policy.workdir.as_deref(), Some(root.join("ws/site").to_str().unwrap()));
     assert_eq!(policy.entrypoint.as_deref(), Some("/bin/sh"));
-    // (#3112) The sandbox memory setting, `4g` unless the operator set one.
     assert_eq!(policy.limits.memory.as_deref(), Some(darkmux_types::config_access::SANDBOX_MEMORY_DEFAULT));
     assert_eq!(policy.user, None, "Seatbelt runs as the caller");
     let ro: Vec<&Path> = policy.mounts.iter().filter(|m| m.access == Access::ReadOnly).map(|m| m.host.as_path()).collect();
@@ -63,11 +54,7 @@ fn a_seatbelt_preview_sees_its_paths_where_they_are_and_runs_the_host_shell() {
     assert_eq!(policy.ports, vec![4100, 4200], "the same two ports, chosen the same way");
 }
 
-/// (#3112) darkmux gives the dev server a loopback host on the host: a
-/// recipe's every-address HOST (`0.0.0.0`, `::`) and `{host}` become
-/// `127.0.0.1`, so a recipe written for Docker runs unchanged. Under Docker
-/// `{host}` is `0.0.0.0` (the container's port is published on loopback)
-/// and every other value is as written.
+/// A recipe written for Docker runs unchanged. Why: #3112.
 #[test]
 fn the_dev_server_host_is_loopback_on_the_host_and_every_address_in_a_container() {
     let recipe = a_recipe(serde_json::json!({
@@ -85,15 +72,11 @@ fn the_dev_server_host_is_loopback_on_the_host_and_every_address_in_a_container(
     assert_eq!(container_env(&recipe, 4100, 4200), docker, "Docker's environment is the one it always was");
 }
 
-/// (#3112) Only a listener beyond the loopback counts as exposed: every
-/// address (`0.0.0.0`, `::`) and a LAN address do; `127.x`, `::1` and
-/// `::ffff:127.x` do not. The reason names each one, the ports darkmux gave
-/// the preview, and the fix.
+/// Why: #3112.
 #[test]
 fn a_listener_beyond_the_loopback_is_exposed_and_named() {
     let at = |pid, addr: &str, scope: Option<&str>| PortListener { pid: Some(pid), addr: Some(addr.parse().unwrap()), text: addr.to_string(), scope: scope.map(str::to_string) };
-    // An IPv6 address netstat cut short is no address: never loopback, even
-    // when what is left of it starts like one.
+    // An IPv6 address netstat cut short is no address, never loopback.
     let cut = PortListener { pid: Some(5), addr: None, text: "::1:2:3:4:5:6:7".into(), scope: None };
     let all = vec![at(1, "127.0.0.1", None), at(1, "::1", None), at(1, "::ffff:127.0.0.1", None), at(1, "fe80::1", Some("lo0")), at(2, "::", None), at(3, "0.0.0.0", None), at(3, "192.168.1.5", None), at(4, "fe80::1", Some("en0")), cut.clone()];
     let exposed = on_host::beyond_loopback(&all);
@@ -105,8 +88,7 @@ fn a_listener_beyond_the_loopback_is_exposed_and_named() {
     }
 }
 
-/// (#3112) Why a dev server on the host never answered, from what its
-/// group listens on: nothing, IPv6 loopback only, or loopback but no answer.
+/// Why: #3112.
 #[test]
 fn an_on_host_dev_server_that_never_answered_says_why_from_its_listeners() {
     let at = |addr: &str| PortListener { pid: Some(1), addr: Some(addr.parse().unwrap()), text: addr.to_string(), scope: None };
@@ -120,7 +102,6 @@ fn an_on_host_dev_server_that_never_answered_says_why_from_its_listeners() {
     assert!(unknown.contains("didn't answer on port 4100"), "{unknown}");
 }
 
-/// A workspace whose own recipe is `recipe`.
 fn a_workspace(dir: &Path, recipe: serde_json::Value) -> PathBuf {
     let wt = dir.join("base/w");
     std::fs::create_dir_all(wt.join(".darkmux")).unwrap();
@@ -139,8 +120,6 @@ fn until_status(previews: &Previews, name: &str, want: &[&str], within: Duration
     }
 }
 
-/// Previews whose Seatbelt backend is an on-host emulator and whose Docker
-/// backend is another; returns both emulators.
 fn two_backends(dir: &Path) -> (Previews, Arc<HostEmulator>, Arc<HostEmulator>) {
     let docker = Arc::new(HostEmulator::default());
     let seatbelt = Arc::new(HostEmulator::default());
@@ -149,28 +128,21 @@ fn two_backends(dir: &Path) -> (Previews, Arc<HostEmulator>, Arc<HostEmulator>) 
     (previews, docker, seatbelt)
 }
 
-/// Whether this host can list a port's sockets (the watch's source); the
-/// tests that need it return early where it cannot.
+/// The tests that need it return early where it cannot.
 fn host_lists_sockets() -> bool {
     darkmux_platform::current().tcp_port_listeners(1).is_some()
 }
 
-/// A dev server that binds `host` (a Python expression: a literal address
-/// written into its command, or `os.environ['HOST']`) on `$PORT` and
-/// answers every request 200.
+/// `host` is a Python expression: a literal address, or `os.environ['HOST']`.
 fn serve_on(host: &str) -> String {
     format!(
         "exec /usr/bin/python3 -c \"import http.server as h,os\nclass Q(h.BaseHTTPRequestHandler):\n  def do_GET(s): s.send_response(200); s.end_headers(); s.wfile.write(b'ok')\n  def log_message(s,*a): pass\nh.HTTPServer(({host}, int(os.environ['PORT'])), Q).serve_forever()\""
     )
 }
 
-/// The host from the recipe's `HOST`.
 const HOST_ENV: &str = "os.environ['HOST']";
 
-/// (#3112) On the host a dev server that binds every address is stopped
-/// before its preview is handed over as ready, saying what listened where;
-/// one on the loopback runs and stays ready across several watches. Runs
-/// the real listener watch against the emulated sandbox's process group.
+/// Why: #3112.
 #[test]
 fn a_preview_on_the_host_that_listens_beyond_the_loopback_is_stopped() {
     if !host_lists_sockets() {
@@ -178,8 +150,7 @@ fn a_preview_on_the_host_that_listens_beyond_the_loopback_is_stopped() {
     }
     let dir = tempfile::TempDir::new().unwrap();
     let (previews, _docker, seatbelt) = two_backends(dir.path());
-    // Only the read as it first answers can catch it: the periodic one is
-    // a minute away.
+    // Only the read as it first answers can catch it: the periodic one is a minute away.
     let previews = previews.with_exposure_every(Duration::from_secs(60));
     let wt = a_workspace(dir.path(), serde_json::json!({"schema_version": "1.0", "command": serve_on("'0.0.0.0'"), "env": {"PORT": "{port}"}}));
     previews.start_in(BackendKind::Seatbelt, "w", &wt, &RecipeSource::Checkout(wt.clone())).unwrap();
@@ -202,11 +173,7 @@ fn a_preview_on_the_host_that_listens_beyond_the_loopback_is_stopped() {
     previews.stop("w");
 }
 
-/// (#3112) Once ready, a listener that appears beyond the loopback later
-/// (a second server the code starts) stops the preview at the next watch.
-/// (#3619) The second server starts once the test has seen the preview
-/// ready (it waits for a file the test writes then), never after a guessed
-/// time, so a slow start cannot let it appear first.
+/// The second server starts once the test saw ready, never after a guessed time. Why: #3112, #3619.
 #[test]
 fn a_listener_that_appears_after_ready_stops_the_preview() {
     if !host_lists_sockets() {
@@ -227,10 +194,7 @@ fn a_listener_that_appears_after_ready_stops_the_preview() {
     assert!(v["error"].as_str().unwrap().contains("beyond this Mac's loopback"), "{v}");
 }
 
-/// (#3112) A preview is stopped in the backend it was started in: one
-/// started under Seatbelt is created and removed by Seatbelt's runner, never
-/// Docker's, and one started under Docker by Docker's, whatever is selected
-/// when it stops.
+/// Why: #3112.
 #[test]
 fn a_preview_is_stopped_in_the_backend_it_started_in() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -262,18 +226,12 @@ fn a_preview_is_stopped_in_the_backend_it_started_in() {
     assert_eq!(seatbelt.removed.lock().unwrap().len(), 1);
 }
 
-/// (#3112) A workspace installed under one backend and previewed under
-/// another reinstalls: its `unless_exists` path (Linux-built `node_modules`
-/// from Docker, which this Mac's node cannot load) is deleted in darkmux's
-/// workspace copy and the install runs, and the preview log and the serve
-/// log say so. The same backend again skips the install and deletes
-/// nothing; the record names the backend that made it.
+/// Linux-built `node_modules` from Docker cannot load on this Mac's node. Why: #3112.
 #[test]
 fn a_backend_switch_reinstalls_saying_what_it_deleted() {
     let dir = tempfile::TempDir::new().unwrap();
     let (previews, _docker, seatbelt) = two_backends(dir.path());
-    // (#3619) Looked at once a second, as on a loaded machine: each start
-    // waits for the record, never for a guessed time.
+    // Looked at once a second, as on a loaded machine: no guessed time (#3619).
     let previews = previews.with_look_every(Duration::from_secs(1));
     let recipe = serde_json::json!({
         "schema_version": "1.0", "command": "sleep 30",
@@ -292,8 +250,7 @@ fn a_backend_switch_reinstalls_saying_what_it_deleted() {
     let log = dir.path().join("p/w.log");
     let run_once = |want_spec: usize| {
         previews.start_in(BackendKind::Seatbelt, "w", &wt, &source).unwrap();
-        // Serving once it has left `installing`: the install that ran is
-        // recorded before the preview reads as starting.
+        // The install that ran is recorded before the preview reads as starting.
         let serving = (0..400).any(|_| {
             let created = seatbelt.specs.lock().unwrap().len() >= want_spec;
             let serving = created && matches!(previews.status("w").unwrap().status.as_str(), "starting" | "ready") && log_has(&log, SERVING_LINE);
@@ -317,12 +274,7 @@ fn a_backend_switch_reinstalls_saying_what_it_deleted() {
     assert_eq!(std::fs::read_to_string(wt.join("installs.txt")).unwrap().lines().count(), 1, "and skips the install");
 }
 
-/// (#3112) A real Seatbelt preview: it serves the workspace, its
-/// environment holds nothing `client serve` was started with, it cannot
-/// read a host path beside the workspace, it binds the loopback though its
-/// recipe asks for every address, and a stop ends its whole process group.
-/// macOS only (it needs `sandbox-exec`); the Docker twin is the opt-in
-/// `a_preview_runs_in_the_runtime_image_with_no_host_files_or_host_env`.
+/// macOS only (it needs `sandbox-exec`). Why: #3112.
 #[test]
 #[serial_test::serial]
 fn a_seatbelt_preview_runs_with_no_host_files_or_host_env() {
@@ -355,9 +307,7 @@ fn a_seatbelt_preview_runs_with_no_host_files_or_host_env() {
     assert!(gone, "a stop ends the whole process group");
 }
 
-/// (#3112) A Seatbelt preview's watchdog ends it once the heartbeat goes
-/// stale, and with it everything its script started (a dev server still
-/// running), counting looks not the clock. Driven with a 0.1 s watch.
+/// Counting looks, not the clock. Why: #3112.
 #[test]
 #[serial_test::serial]
 fn a_stale_seatbelt_preview_ends_with_its_dev_server() {
@@ -385,8 +335,7 @@ fn a_stale_seatbelt_preview_ends_with_its_dev_server() {
         child.try_wait().unwrap()
     });
     let grown = |f: &Path| std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-    // The launcher's guard empties the group a moment after the launcher
-    // exits (it looks every 50 ms; a loaded CI runner is slower): let it.
+    // The launcher's guard empties the group a moment after it exits (it looks every 50 ms; CI is slower).
     std::thread::sleep(Duration::from_millis(600));
     let after = grown(&at.workdir.join("beat.txt"));
     std::thread::sleep(Duration::from_millis(800));
@@ -405,8 +354,7 @@ fn a_stale_seatbelt_preview_ends_with_its_dev_server() {
     assert_eq!(later, after, "the dev server outlived its stale preview");
 }
 
-/// (#3112) A backend previews have no runner for is refused, naming it and
-/// the way to a container; it never runs in another backend.
+/// Why: #3112.
 #[test]
 fn a_backend_with_no_preview_runner_is_refused() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -419,10 +367,7 @@ fn a_backend_with_no_preview_runner_is_refused() {
     assert!(docker.specs.lock().unwrap().is_empty(), "nothing ran in Docker instead");
 }
 
-/// (#3112) The watch reads a group's listeners through the platform: an
-/// unreadable read is asked again, and only two in a row stop the preview,
-/// saying darkmux cannot vouch for it and the way to a container; a
-/// listener beyond the loopback is reported, one on it is not.
+/// Why: #3112.
 #[test]
 fn the_watch_asks_once_more_then_stops_what_it_cannot_read() {
     use std::sync::atomic::AtomicU32;
@@ -438,9 +383,7 @@ fn the_watch_asks_once_more_then_stops_what_it_cannot_read() {
     assert!(why.contains("cannot read what listens on its port 5") && why.contains("darkmux config set runtime.sandbox docker"), "{why}");
 }
 
-/// (#3112 review, BLOCKER C) After a stop, what still listens on the
-/// preview's ports is reported (address, port, pid), never killed: the
-/// report is a line per listener and the stop has no way to kill at all.
+/// Why: #3112.
 #[test]
 fn what_lingers_on_a_stopped_previews_ports_is_reported() {
     let holder = PortListener { pid: Some(7), addr: Some("0.0.0.0".parse().unwrap()), text: "*".into(), scope: None };
@@ -451,7 +394,6 @@ fn what_lingers_on_a_stopped_previews_ports_is_reported() {
     assert!(on_host::lingering(&darkmux_platform::FakePlatform::default(), "w", [4100, 4200]).is_empty());
 }
 
-/// A real Seatbelt preview's sandbox root for the duration of a test.
 struct StateDir {
     dir: tempfile::TempDir,
     prev: Option<std::ffi::OsString>,
@@ -478,24 +420,16 @@ impl Drop for StateDir {
     }
 }
 
-/// Previews in real Seatbelt sandboxes (the production runner, its
-/// toolchain found on this PATH), watched every 0.2 s.
 fn real_seatbelt(dir: &Path) -> Previews {
     Previews::new(dir.join("p"), Arc::new(OnHost::new(BackendKind::Seatbelt)))
         .with_exposure_every(Duration::from_millis(200))
 }
 
-/// Whether anything listens on `port`.
 fn listened(port: u16) -> bool {
     darkmux_platform::current().tcp_port_listeners(port).is_some_and(|l| !l.is_empty())
 }
 
-/// The fork-hopping dev server: the first process stays (so the dev server
-/// has not exited) and hands the socket to a child that hops: forks, and the
-/// parent exits, over and over, so no one pid holds it for more than a few
-/// milliseconds. Every process ends by itself after `HOP_FOR` seconds (60
-/// unless set), so a test run that is killed before the preview watch stops
-/// it cannot leave hoppers forking for good.
+/// Hands the socket down a chain of forks so no pid holds it long; ends itself after `HOP_FOR` s (60), so a killed run leaves none.
 const HOPPER: &str = "import os, socket, time; d = time.time() + float(os.environ.get('HOP_FOR', '60')); s = socket.socket(); s.bind(('0.0.0.0', int(os.environ['PORT']))); s.listen()
 if os.fork():
     s.close(); time.sleep(max(0, d - time.time())); os._exit(0)
@@ -503,8 +437,7 @@ while time.time() < d:
     if os.fork(): os._exit(0)
     time.sleep(0.005)";
 
-/// A child leading its own process group: dropping it kills the whole group
-/// and reaps the child.
+/// Dropping it kills the whole group and reaps the child.
 struct GroupKill(std::process::Child);
 
 impl Drop for GroupKill {
@@ -515,8 +448,6 @@ impl Drop for GroupKill {
     }
 }
 
-/// The hopper fixture ends by itself: run outside any sandbox with a short
-/// life, its port is free again soon after, with no watch to stop it.
 #[test]
 fn the_fork_hopper_fixture_ends_by_itself() {
     use std::os::unix::process::CommandExt;
@@ -540,12 +471,7 @@ fn the_fork_hopper_fixture_ends_by_itself() {
     assert!(freed, "the hopper still holds {port} 6 s after its 1 s life");
 }
 
-/// (#3112 review, BLOCKER 1) A dev server that binds every address and then
-/// keeps forking a new pid (each child inheriting the socket, the parent
-/// exiting) is still stopped: the watch reads the port from the kernel's
-/// socket table, not by walking the sandbox's processes, which the hopper
-/// races. Through the real runner: its `python3 -c "..."` (quotes holding
-/// `;` and `(`) is resolved on this PATH. Afterwards the port is free.
+/// The watch reads the kernel's socket table, not the sandbox's processes, which the hopper races. Why: #3112.
 #[test]
 #[serial_test::serial]
 fn a_fork_hopping_listener_on_every_address_is_stopped() {
@@ -570,9 +496,7 @@ fn a_fork_hopping_listener_on_every_address_is_stopped() {
     assert!(free, "the hopper still holds port {port}");
 }
 
-/// (#3112 review, BLOCKER 1) A listener on a port darkmux did not assign is
-/// refused by the kernel (the sandbox may bind only its app and HMR ports),
-/// whatever address it asks for; the assigned port still serves.
+/// Why: #3112.
 #[test]
 #[serial_test::serial]
 fn a_listener_on_an_unassigned_port_is_refused_by_the_kernel() {
@@ -604,9 +528,7 @@ refused 0.0.0.0 1
 ", "binds on port {other}");
 }
 
-/// Kills, when dropped, the process listening on `port` whose command
-/// line holds `marker` (and nothing else), so a test that records an escape
-/// never leaves the escapee behind.
+/// So a test that records an escape never leaves the escapee behind.
 struct KillListener {
     port: u16,
     marker: &'static str,
@@ -635,11 +557,7 @@ impl Drop for KillListener {
     }
 }
 
-/// (#3112 review, MAJOR E; #3559) A dev server that moves to a process
-/// group of its own (`setpgid`) is ended by a stop all the same: a Seatbelt
-/// sandbox leads a session of its own, and the stop ends every process in
-/// it. (Only one that starts a session of its own, `setsid`, outlives it.)
-/// Nothing answers on its old port after the stop.
+/// A Seatbelt sandbox leads its own session; only a `setsid` outlives it. Why: #3112, #3559.
 #[test]
 #[serial_test::serial]
 fn a_dev_server_that_leaves_the_group_is_ended_by_the_stop() {
@@ -666,9 +584,7 @@ fn a_dev_server_that_leaves_the_group_is_ended_by_the_stop() {
     assert!(!http_ok(port, "/"), "the server that left the group outlived the stop on port {port}");
 }
 
-/// (#3112 review, BLOCKER C) A stop never kills a process outside the
-/// sandbox: a program the user started after the preview, listening on the
-/// preview's unused HMR port, is still running after the stop.
+/// Why: #3112.
 #[test]
 #[serial_test::serial]
 fn a_stop_never_kills_a_process_outside_the_sandbox() {
@@ -698,9 +614,7 @@ fn a_stop_never_kills_a_process_outside_the_sandbox() {
     assert!(alive, "a stop killed a process outside the sandbox");
 }
 
-/// (#3112 review, BLOCKER A) A listen with no bind (the kernel would give
-/// it an ephemeral port on every address, which the watch never reads) is
-/// refused by the kernel; the assigned port still serves.
+/// The kernel would give it an ephemeral port on every address, which the watch never reads. Why: #3112.
 #[test]
 #[serial_test::serial]
 fn an_unbound_listen_is_refused_by_the_kernel() {
@@ -727,11 +641,7 @@ except OSError as e:
     assert_eq!(std::fs::read_to_string(wt.join("probe.txt")).unwrap_or_default(), "refused 1\n");
 }
 
-/// (#3112 review, MINOR 6) `{host}` is new meaning in the recipe format, so
-/// it is schema 1.1: a 1.1 recipe gets the dev server's address there; a
-/// 1.0 recipe keeps `{host}` as the text it always was (in every sandbox),
-/// and a darkmux that reads only 1.0 refuses a 1.1 recipe as newer rather
-/// than pass `{host}` through. This darkmux reads both.
+/// `{host}` is new meaning, so recipe schema 1.1; a 1.0 recipe keeps it as text. Why: #3112.
 #[test]
 fn host_is_recipe_schema_1_1_and_a_1_0_recipe_keeps_its_meaning() {
     assert_eq!(darkmux_types::data_version::PREVIEW_RECIPE_SCHEMA_VERSION, "1.1");
@@ -747,9 +657,7 @@ fn host_is_recipe_schema_1_1_and_a_1_0_recipe_keeps_its_meaning() {
     assert_eq!(older_reader.as_deref(), Some("1.1"), "a 1.0 reader refuses a 1.1 recipe as newer");
 }
 
-/// (#3112 review, MINOR 9) A backend switch never deletes in the user's
-/// own checkout: a workspace that is its own checkout is refused before
-/// anything is deleted, the same guard `clean` has.
+/// Why: #3112.
 #[test]
 fn a_backend_switch_never_deletes_in_the_users_own_checkout() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -763,9 +671,7 @@ fn a_backend_switch_never_deletes_in_the_users_own_checkout() {
     assert!(at.workdir.join("node_modules").is_dir(), "nothing deleted in the user's checkout");
 }
 
-/// (#3112 review, MINOR 5) The reinstall deletes through the same guard as
-/// `clean` (`remove_inside`): an `unless_exists` path under a folder that is
-/// a link out of the workspace is refused, and nothing outside is deleted.
+/// Why: #3112.
 #[test]
 fn a_backend_switch_never_deletes_through_a_linked_folder() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -780,9 +686,7 @@ fn a_backend_switch_never_deletes_through_a_linked_folder() {
     assert!(outside.join("node_modules/keep").is_dir(), "deleted outside the workspace");
 }
 
-/// (#3112 review, MINOR 7) A preview on the host names its sandbox as a
-/// sandbox, never a container: its start line, a start that never came,
-/// and a stale heartbeat. Docker's wording is the one it always was.
+/// Why: #3112.
 #[test]
 fn a_preview_on_the_host_is_never_called_a_container() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -802,12 +706,7 @@ fn a_preview_on_the_host_is_never_called_a_container() {
     assert_eq!(exit_reason(&recipe, &log, Err(std::io::Error::other("gone"))), "the preview's container stopped itself: darkmux stopped answering");
 }
 
-/// (#3561) A preview on the host runs darkmux's verified Node for its
-/// workspace (the test build's local fixture of it, under this test's own
-/// `DARKMUX_HOME`): a first use shows `getting_node` as its stage and then
-/// none, its `npm` and `node` resolve to the managed install, whose folder
-/// is the toolchain's grant and whose `bin` is first on the PATH; a second
-/// start fetches nothing.
+/// Why: #3561.
 #[test]
 #[serial_test::serial]
 fn a_preview_on_the_host_runs_the_managed_node_its_workspace_declares() {
@@ -837,9 +736,7 @@ fn a_preview_on_the_host_runs_the_managed_node_its_workspace_declares() {
     assert_eq!(again.unwrap(), first, "a second start resolved another toolchain");
 }
 
-/// (#3561) A preview on the host appends the managed Node's listen preload
-/// to the recipe's own `NODE_OPTIONS`, never replacing it; a container
-/// (whose toolchain is its image's) gets none.
+/// Why: #3561.
 #[test]
 fn a_preview_appends_the_listen_preload_to_the_recipes_node_options() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -855,9 +752,7 @@ fn a_preview_appends_the_listen_preload_to_the_recipes_node_options() {
     assert_eq!(options, ["--max-old-space-size=4096"]);
 }
 
-/// (#3561) A preview shows `getting_node` only while a fetch runs: once it
-/// ends, installed, failed or skipped (a project that declares no Node
-/// version runs without it), the stage is gone, so a preview never sticks.
+/// Why: #3561.
 #[test]
 fn a_preview_stage_ends_however_the_fetch_ends() {
     use darkmux_crew::managed_toolchain::{Note, NODE};
@@ -873,9 +768,7 @@ fn a_preview_stage_ends_however_the_fetch_ends() {
     }
 }
 
-/// A backend whose make and start are the shell scripts a test names, its
-/// stop and remove `true`, each call appended to the file `calls`. Nothing
-/// else of it is used.
+/// Make and start are the test's shell scripts, stop and remove `true`, each call appended to `calls`.
 struct Scripted {
     create: &'static str,
     start: &'static str,
@@ -923,7 +816,6 @@ impl darkmux_sandbox::SandboxBackend for Scripted {
     }
 }
 
-/// A preview's spec, its ports two nothing listens on.
 fn a_spec_in(dir: &Path) -> ContainerSpec {
     let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     ContainerSpec {
@@ -941,9 +833,7 @@ fn a_spec_in(dir: &Path) -> ContainerSpec {
     }
 }
 
-/// (#3575 CRAP) A preview on the host is made, started (its output in its
-/// log) and removed by its backend's own commands, in that order, its
-/// ports kept from the make until the remove.
+/// Why: #3575.
 #[test]
 fn an_on_host_preview_is_made_started_and_removed_by_its_backend() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -961,8 +851,6 @@ fn an_on_host_preview_is_made_started_and_removed_by_its_backend() {
     assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "create\nstart\nstop\nremove\n");
 }
 
-/// A make that fails says what the backend said, and keeps no ports; a
-/// start whose log cannot be opened says so, starting nothing.
 #[test]
 fn an_on_host_preview_that_cannot_be_made_or_logged_says_why() {
     let dir = tempfile::TempDir::new().unwrap();

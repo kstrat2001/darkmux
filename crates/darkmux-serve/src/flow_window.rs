@@ -1,42 +1,5 @@
-//! (#2891) The flow day files the daemon's `/runs` folds, read once and kept.
-//!
-//! `/runs` folds every record of its window (14 days of day files) on every
-//! request, and the viewer polls it every few seconds. Reading that history
-//! from disk and parsing it from scratch was most of the request's cost, and
-//! it grows by a day file a day. A [`FlowRecordStore`] remembers, per day
-//! file, how far it has read and the lines it kept, so a later read touches
-//! only the bytes appended since. Nothing is served from a timer: every read
-//! stats each file in the window, so a record written a moment ago is in the
-//! next build.
-//!
-//! What it keeps is the line text, not parsed JSON: a parsed
-//! `serde_json::Value` costs several times its text in memory, and the store
-//! lives as long as the daemon. A kept line is parsed again as it is folded,
-//! one record at a time, so a build never holds the window parsed. Only the
-//! daemon uses a store; a one-shot build (`darkmux run list`) walks the files
-//! once and holds nothing.
-//!
-//! What a read yields is exactly what a from-scratch walk of the same bytes
-//! would visit, in the same order:
-//!
-//! - Day files are `YYYY-MM-DD.jsonl`, dated at or after the window's cutoff,
-//!   in name order.
-//! - Each newline-terminated line is trimmed and parsed; blank lines,
-//!   unparseable lines and the schema header are skipped.
-//! - A line that is not UTF-8 ends that file's walk, as `BufRead::lines`
-//!   ending on its error did.
-//! - The bytes after the last newline (a record still being written, or a
-//!   last line with no newline) are read as one more line on every read and
-//!   never kept, so the next read sees them whole.
-//! - A record the store's `keep` predicate refuses is not kept. The predicate
-//!   must name only records every consumer would ignore.
-//!
-//! Flow archives are append-only and never rewritten (`docs/agents/CONTRACTS.md`,
-//! schema versioning). A file that breaks that anyway is read again from its
-//! start when the store can tell: its identity changed (device and inode,
-//! a rotation), it is now shorter than what was read (a truncation), or the
-//! last bytes read differ (a rewrite in place). A file that is gone, or that
-//! left the window, is forgotten.
+//! The `/runs` window's day files, read once and kept as line text (parsed JSON costs several times more); a read takes only appended bytes. Why: #2891.
+//! A read yields exactly what a from-scratch walk of the same bytes visits; a rewritten file is read again from its start.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -45,24 +8,19 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-/// How many bytes before the end of what was read are compared to notice a
-/// rewrite that kept the file's identity and did not shorten it.
+/// Notices a rewrite that kept the file's identity and did not shorten it.
 const FINGERPRINT_BYTES: u64 = 64;
 
-/// One day file's kept lines as of a read, then the unterminated tail's.
 struct DayLines {
     committed: Arc<Vec<Box<str>>>,
     tail: Vec<Box<str>>,
 }
 
-/// Every kept line of a window's day files, oldest file first.
 #[derive(Default)]
 pub(crate) struct WindowRecords(Vec<DayLines>);
 
 impl WindowRecords {
-    /// Feed `h` what changes when a kept line is added, dropped or rewritten:
-    /// each day's kept-line count, its newest kept line and its unterminated
-    /// tail. A line the store does not keep changes nothing here.
+    /// A line the store does not keep changes nothing here.
     pub(crate) fn hash_into(&self, h: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         self.0.len().hash(h);
@@ -73,12 +31,10 @@ impl WindowRecords {
         }
     }
 
-    /// Visit each kept record in order, parsed one at a time.
     pub(crate) fn for_each(&self, mut visit: impl FnMut(&Value)) {
         for day in &self.0 {
             for line in day.committed.iter().chain(day.tail.iter()) {
-                // Every kept line parsed once already; a line that somehow no
-                // longer does is skipped, as the walk skips one.
+                // A line that somehow no longer parses is skipped, as the walk skips one.
                 if let Some(v) = darkmux_flow::reader::parse_value(line) {
                     visit(&v);
                 }
@@ -87,9 +43,7 @@ impl WindowRecords {
     }
 }
 
-/// The kept day files of one flows directory. One slot, keyed by directory:
-/// a read of another directory starts over. Single-flight: the lock is held
-/// across a read, so concurrent callers read new bytes once.
+/// One slot, keyed by directory; single-flight: the lock is held across a read.
 pub(crate) struct FlowRecordStore {
     keep: fn(&Value) -> bool,
     slot: Mutex<Option<DirState>>,
@@ -98,8 +52,7 @@ pub(crate) struct FlowRecordStore {
 struct DirState {
     dir: PathBuf,
     files: BTreeMap<String, DayFile>,
-    /// Lines parsed off disk over this state's life: how a test proves a
-    /// repeat read read nothing.
+    /// How a test proves a repeat read read nothing.
     #[cfg(test)]
     lines_parsed: u64,
 }
@@ -113,7 +66,7 @@ pub(crate) struct FileId {
 #[derive(Default)]
 struct DayFile {
     id: Option<FileId>,
-    /// Bytes read and kept: always the end of a newline.
+    /// Always the end of a newline.
     committed: u64,
     last: Vec<u8>,
     lines: Arc<Vec<Box<str>>>,
@@ -132,9 +85,7 @@ impl FlowRecordStore {
         Self { keep, slot: Mutex::new(None) }
     }
 
-    /// The window's kept lines: day files in `flows_dir` dated at or after
-    /// `cutoff`. Kept files dated before it, or no longer on disk, are
-    /// forgotten.
+    /// Kept files dated before `cutoff`, or no longer on disk, are forgotten.
     pub(crate) fn read(&self, flows_dir: &Path, cutoff: &str) -> WindowRecords {
         let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
         if slot.as_ref().map(|s| s.dir.as_path()) != Some(flows_dir) {
@@ -149,7 +100,6 @@ impl FlowRecordStore {
         state.read(cutoff, self.keep)
     }
 
-    /// Lines parsed off disk so far for the directory last read.
     #[cfg(test)]
     pub(crate) fn lines_parsed(&self) -> u64 {
         self.slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map_or(0, |s| s.lines_parsed)
@@ -166,8 +116,7 @@ impl DirState {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let Some(name) = file_name.to_str() else { continue };
-            // A plain length check, not calendar validation: the goal is
-            // bounding which files get opened.
+            // A length check, not calendar validation: it bounds which files get opened.
             let Some(date) = name.strip_suffix(".jsonl").filter(|d| d.len() == 10) else {
                 continue;
             };
@@ -195,9 +144,7 @@ impl DirState {
 }
 
 impl DayFile {
-    /// Bring this file's kept lines up to date with the bytes on disk.
-    /// Returns the unterminated tail's line, or `None` when the file cannot
-    /// be read (a walk skips it).
+    /// `None` when the file cannot be read (a walk skips it).
     fn refresh(&mut self, path: &Path, keep: fn(&Value) -> bool, parsed: &mut u64) -> Option<Vec<Box<str>>> {
         let mut file = std::fs::File::open(path).ok()?;
         let len = self.check(&mut file)?;
@@ -216,11 +163,7 @@ impl DayFile {
         Some(self.tail(&buf[complete..], keep, parsed))
     }
 
-    /// The file's length, after starting this file over when it is not the
-    /// one read last time: another identity (a rotation), shorter than what
-    /// was read (a truncation; checked first so `len - start` cannot
-    /// underflow, though a shorter file also fails the fingerprint), or
-    /// different last bytes (a rewrite in place).
+    /// Shorter is checked first, so `len - start` cannot underflow.
     fn check(&mut self, file: &mut std::fs::File) -> Option<u64> {
         let meta = file.metadata().ok()?;
         let (len, id) = (meta.len(), file_id(&meta));
@@ -230,8 +173,6 @@ impl DayFile {
         Some(len)
     }
 
-    /// Keep the wanted lines of `whole` (newline-terminated lines), stopping
-    /// the file at a non-UTF-8 one.
     fn keep_lines(&mut self, whole: &[u8], keep: fn(&Value) -> bool, parsed: &mut u64) {
         let Some((_, lines)) = whole.split_last() else { return };
         let mut fresh = Vec::new();
@@ -246,8 +187,7 @@ impl DayFile {
             }
         }
         if !fresh.is_empty() {
-            // Copies the file's lines only while a concurrent build still
-            // holds the previous read's snapshot of them.
+            // Copies only while a concurrent build still holds the previous snapshot.
             Arc::make_mut(&mut self.lines).extend(fresh);
         }
     }
@@ -264,8 +204,7 @@ impl DayFile {
     }
 }
 
-/// The last [`FINGERPRINT_BYTES`] of a file's first `upto` bytes (shorter
-/// when unreadable, which then fails to match a full print).
+/// Shorter when unreadable, which then fails to match a full print.
 pub(crate) fn last_bytes(file: &mut std::fs::File, upto: u64) -> Vec<u8> {
     let n = upto.min(FINGERPRINT_BYTES);
     let mut buf = Vec::with_capacity(n as usize);
@@ -318,8 +257,7 @@ mod tests {
         v.get("session_id").is_some()
     }
 
-    /// The walk `/runs` made before #2891 (`for_each_flow_record_from`),
-    /// kept verbatim as the oracle every read must equal.
+    /// The walk `/runs` made before #2891, kept verbatim as the oracle.
     fn oracle(dir: &Path, cutoff: &str, keep: fn(&Value) -> bool) -> Vec<Value> {
         use std::io::BufRead;
         let mut out = Vec::new();
@@ -368,7 +306,6 @@ mod tests {
         f.write_all(bytes).unwrap();
     }
 
-    /// Assert the long-lived store, a fresh store and the oracle agree.
     fn agree(store: &FlowRecordStore, dir: &Path, cutoff: &str, step: &str) {
         let kept = flat(&store.read(dir, cutoff));
         let fresh = flat(&FlowRecordStore::new(store.keep).read(dir, cutoff));
@@ -439,8 +376,7 @@ mod tests {
         agree(&store, dir, "2026-01-01", "the earlier cutoff again");
     }
 
-    /// A replacement file whose first and last parsed bytes match and that
-    /// is longer: only its identity tells it from an append.
+    /// Only its identity tells it from an append.
     #[test]
     fn a_replaced_file_is_read_again_even_when_its_ends_match() {
         let tmp = TempDir::new().unwrap();

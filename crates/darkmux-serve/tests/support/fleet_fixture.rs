@@ -1,25 +1,9 @@
-//! A realistic fleet work stream, for the fleet-window tests and the memory
-//! and latency measurements of #3217. Shared by `src/lib_tests.rs` (through
-//! `#[path]`) and `tests/fleet_window_memory.rs`, so the equality tests and the
-//! measurements read the same shape.
-//!
-//! The shape follows real records (field names and sizes, no content): the
-//! sixteen top-level fields a dispatch-grain record carries, and each
-//! action's payload keys. Missions of three role executions, each a
-//! `dispatch.start` with its prompt, then tool calls with their results,
-//! reasoning, heartbeats, turns, usage, context, compaction and step
-//! records, then a terminal. About 2.2 KB of record text on average, the
-//! hub's measured mean (22.2 MB over 10,000 entries). Every
-//! payload a `/runs` reader acts on is present with a value that changes the
-//! row: `beats`, `endpoint`, `stop_reason`, `wait_ms`, `later_step_planned`, a
-//! degraded `run.complete`, a `mission.start` `config_id`, token counts.
-//!
-//! Timestamps are relative to `now_secs` (the caller passes the real clock),
-//! so the default 14-day scan window always holds every record.
+//! A realistic fleet work stream (real field names and sizes, no content), shared with `fleet_window_memory`. Why: #3217.
+//! Timestamps are relative to `now_secs`, so the default 14-day scan window holds every record.
 
 #![allow(dead_code)]
 
-/// `YYYY-MM-DDTHH:MM:SSZ` for an epoch second (the flow schema's spelling).
+/// `YYYY-MM-DDTHH:MM:SSZ`, the flow schema's spelling.
 pub fn iso(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -41,19 +25,16 @@ pub fn iso(secs: u64) -> String {
     )
 }
 
-/// Deterministic filler text of `len` bytes, varied by `seed` so no two
-/// records share a payload.
+/// Varied by `seed` so no two records share a payload.
 fn text(seed: usize, len: usize) -> String {
     let base =
         format!("line {seed}: the agent read the file, ran the tests, and noted what failed. ");
     base.repeat(len / base.len() + 1)[..len].to_string()
 }
 
-/// `n` work-stream records, oldest first, the newest `now_secs - 1`.
 pub fn realistic_records(n: usize, now_secs: u64) -> Vec<serde_json::Value> {
     use serde_json::json;
     let mut out = Vec::with_capacity(n);
-    // One record every 15 seconds: 10,000 records span about 42 hours.
     let start = now_secs.saturating_sub(15 * n as u64 + 1);
     let mut mission = 0usize;
     while out.len() < n {
@@ -64,7 +45,6 @@ pub fn realistic_records(n: usize, now_secs: u64) -> Vec<serde_json::Value> {
             ("example-studio", "00000000-0000-4000-8000-ABCDEF000002")
         };
         let mut recs: Vec<serde_json::Value> = Vec::new();
-        // The sixteen top-level fields a dispatch-grain record carries.
         let base = |action: &str,
                     category: &str,
                     source: &str,
@@ -249,8 +229,7 @@ pub fn realistic_records(n: usize, now_secs: u64) -> Vec<serde_json::Value> {
                 ));
             }
         }
-        // A usage record written under a spelling this binary does not know:
-        // the usage fold still counts it by its category and source.
+        // An unknown usage spelling: the usage fold still counts it by category and source.
         if mission.is_multiple_of(5) {
             // flow-action-guard:allow — a deliberately unknown action: the usage fold counts it by category and source
             recs.push(base("telemetry.usage_legacy", "telemetry", "tokens", &run_sid, None, json!({ "prompt_tokens": 7_000, "completion_tokens": 300, "total_tokens": 7_300, "endpoint": "lmstudio:127.0.0.1:1234/qwen3-coder" })));
@@ -276,9 +255,7 @@ pub fn realistic_records(n: usize, now_secs: u64) -> Vec<serde_json::Value> {
             None,
             json!({ "outcome": "done" }),
         ));
-        // An ad-hoc dispatch beside every other mission (no mission: its own
-        // row), ending three ways a payload decides: stopped by the operator,
-        // a step that says a later one is planned (so not an ending), done.
+        // An ad-hoc dispatch beside every other mission, ending three ways a payload decides.
         if mission.is_multiple_of(2) {
             let sid = format!("adhoc-{mission:04}-dispatch");
             let exec = format!("exec-adhoc-{mission:x}");
@@ -332,9 +309,7 @@ pub fn realistic_records(n: usize, now_secs: u64) -> Vec<serde_json::Value> {
     for (i, r) in out.iter_mut().enumerate() {
         r["ts"] = serde_json::json!(iso(start + 15 * i as u64));
     }
-    // The last two: an ad-hoc dispatch that went quiet half an hour ago,
-    // past the staleness budget but inside the hour-long budget wait it
-    // announced, so it still reads as running.
+    // Quiet half an hour: past the staleness budget, inside its announced budget wait, so still running.
     if n >= 2 {
         let quiet = iso(now_secs.saturating_sub(1_800));
         let common = json!({ "ts": quiet, "level": "info", "category": "work", "tier": "routine", "stage": "dispatch", "handle": "coder",

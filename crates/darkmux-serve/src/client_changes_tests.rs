@@ -1,22 +1,18 @@
-//! Tests for `client_changes`: every kind of change reads back exactly as the
-//! per-file reader it replaced read it, and the read costs a fixed number of
-//! git calls whatever the branch holds.
+//! Why: #3531.
 
 use super::*;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// `owned`, borrowed as entries.
 fn borrow(owned: &[(String, Vec<u8>, Vec<u8>)]) -> Vec<Entry<'_>> {
     owned.iter().map(|(m, c, p)| (m.as_str(), c.as_slice(), p.as_slice())).collect()
 }
 
-/// A file in a test tree: its mode, its content (for a gitlink, the commit
-/// id it records), and its path as raw bytes.
+/// Mode, content (a gitlink's commit id), and the path as raw bytes.
 type Entry<'a> = (&'a str, &'a [u8], &'a [u8]);
 
-/// Plain git in the test repository (tests are outside the host-git rule).
+/// Plain git: tests are outside the host-git rule.
 fn raw_git(dir: &Path, index: Option<&Path>, args: &[&OsStr], input: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let mut cmd = Command::new("git");
@@ -50,9 +46,7 @@ fn init_repo(dir: &Path) -> WorkCopy {
     }
 }
 
-/// A commit of exactly `entries`, written through a scratch index, so any
-/// path (a newline in it, bytes that are not UTF-8) and any mode go in as
-/// given, never through the file system.
+/// Through a scratch index, so any path and mode go in as given, never through the file system.
 fn commit_of(dir: &Path, entries: &[Entry], parent: Option<&str>) -> String {
     let scratch = tempfile::tempdir().unwrap();
     let index = scratch.path().join("index");
@@ -80,8 +74,7 @@ fn commit_of(dir: &Path, entries: &[Entry], parent: Option<&str>) -> String {
     git_str(dir, &args)
 }
 
-/// The reader `branch_files` replaced, kept as the oracle: `git show` and
-/// `git ls-tree` for each changed file.
+/// The per-file reader `branch_files` replaced, kept as the oracle.
 fn per_file_oracle(wc: &WorkCopy, base: &str, head: &str, cap: usize) -> Result<Vec<BranchFile>, ChangesError> {
     let git = |args: &[&str]| crate::client_git::run(wc, None, args);
     let Some(listing) = git(&["diff", "--no-renames", "--name-status", "-z", base, head]) else {
@@ -120,7 +113,6 @@ fn per_file_oracle(wc: &WorkCopy, base: &str, head: &str, cap: usize) -> Result<
     Ok(files)
 }
 
-/// What `/changes` would send for a read: the files' JSON, or the error.
 fn sent(read: Result<Vec<BranchFile>, ChangesError>) -> String {
     match read {
         Ok(files) => serde_json::to_string(&files).unwrap(),
@@ -128,8 +120,6 @@ fn sent(read: Result<Vec<BranchFile>, ChangesError>) -> String {
     }
 }
 
-/// One line per file (path, then `deleted` or mode and content length), or
-/// the error: the shape each scenario is pinned to.
 fn summary(read: &Result<Vec<BranchFile>, ChangesError>) -> String {
     match read {
         Err(e) => format!("{e:?}"),
@@ -202,8 +192,7 @@ fn scenarios() -> Vec<Scenario> {
             ],
             r#""*.glob" 100644 2 | "-dash" 100644 2 | "a:b" 100644 2 | "new\nline.txt" 100644 2 | "quote\"tab\t.txt" 100644 2 | "with space.txt" 100644 2 | "日本.txt" 100644 2"#,
         ),
-        // A name that is not UTF-8 reaches the reply as its lossy form; a
-        // changed one cannot be read back by that name.
+        // A non-UTF-8 name reaches the reply in lossy form; a changed one cannot be read back by it.
         scenario("non-UTF-8 name, added", vec![KEEP], vec![KEEP, ("100644", b"x\n", b"bad\xff.txt")], "Unreadable(\"bad\u{fffd}.txt\")"),
         scenario("non-UTF-8 name, deleted", vec![KEEP, ("100644", b"x\n", b"bad\xff.txt")], vec![KEEP], "\"bad\u{fffd}.txt\" deleted"),
         scenario("submodule", vec![KEEP], vec![KEEP, ("160000", SUBMODULE_COMMIT, b"sub")], r#"Unreadable("sub")"#),
@@ -239,8 +228,6 @@ fn scenarios() -> Vec<Scenario> {
     ]
 }
 
-/// Every kind of change reads back byte for byte as the per-file reader
-/// read it, and as each scenario pins.
 #[test]
 fn every_kind_of_change_reads_back_exactly_as_the_per_file_reader_did() {
     for s in scenarios() {
@@ -254,14 +241,11 @@ fn every_kind_of_change_reads_back_exactly_as_the_per_file_reader_did() {
     }
 }
 
-/// A branch of every readable kind at once, in git's order, reads back as
-/// the per-file reader read it.
 #[test]
 fn a_mixed_branch_reads_back_exactly_as_the_per_file_reader_did() {
     let readable: Vec<Scenario> = scenarios().into_iter().filter(|s| s.cap == MAX && !s.expect.starts_with("Unreadable")).collect();
     let dir = tempfile::tempdir().unwrap();
     let wc = init_repo(dir.path());
-    // Each scenario in a folder of its own, so their paths never collide.
     let prefixed = |entries: &[Entry<'static>], i: usize| -> Vec<(String, Vec<u8>, Vec<u8>)> {
         entries
             .iter()
@@ -281,8 +265,7 @@ fn a_mixed_branch_reads_back_exactly_as_the_per_file_reader_did() {
     assert_eq!(sent(new), sent(per_file_oracle(&wc, &base_commit, &head_commit, MAX)));
 }
 
-/// Reading a branch's files runs nothing the repository's config names: a
-/// smudge filter and a textconv driver assigned to every file stay unrun.
+/// Why: #3531.
 #[test]
 fn reading_the_files_runs_no_filter_or_textconv_the_repository_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -301,9 +284,7 @@ fn reading_the_files_runs_no_filter_or_textconv_the_repository_names() {
     assert!(!marker.exists(), "reading the files ran the repository's filter or textconv");
 }
 
-/// A submodule whose commit this repository happens to hold is refused like
-/// any other: its commit is not file content. (The per-file reader sent
-/// `git show`'s rendering of that commit as the file.)
+/// Why: #3531.
 #[test]
 fn a_submodule_whose_commit_the_repository_holds_is_unreadable() {
     let dir = tempfile::tempdir().unwrap();
@@ -313,8 +294,6 @@ fn a_submodule_whose_commit_the_repository_holds_is_unreadable() {
     assert_eq!(summary(&branch_files(&wc, &base, &head, MAX)), r#"Unreadable("sub")"#);
 }
 
-/// A read refused for size returns at once, even with megabytes still to
-/// come from git.
 #[test]
 fn a_read_past_the_cap_stops_with_git_still_sending() {
     let dir = tempfile::tempdir().unwrap();
@@ -325,8 +304,7 @@ fn a_read_past_the_cap_stops_with_git_still_sending() {
     assert_eq!(summary(&branch_files(&wc, &base, &head, 1024)), "TooLarge");
 }
 
-/// Ten thousand files read in full: more blob ids (410 KB) than the pipe
-/// and git's read buffer hold while git's answers wait to be read.
+/// More blob ids (410 KB) than the pipe and git's read buffer hold. Why: #3531.
 #[test]
 fn a_branch_of_thousands_of_files_reads_in_full() {
     let dir = tempfile::tempdir().unwrap();
@@ -342,7 +320,6 @@ fn a_branch_of_thousands_of_files_reads_in_full() {
     assert!(files.iter().all(|f| f.content.as_deref().and_then(crate::client_workspace::base64_decode).as_deref() == Some(body.as_slice())));
 }
 
-/// The git found first on `PATH`.
 fn real_git() -> std::path::PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|d| d.join("git"))
@@ -350,8 +327,7 @@ fn real_git() -> std::path::PathBuf {
         .expect("git on PATH")
 }
 
-/// Runs `f` with a `git` on `PATH` that logs each call's arguments (one
-/// line each) to `log`, then runs the real git.
+/// Logs each call's arguments to `log`, one line each, then runs the real git.
 fn with_logged_git<T>(log: &Path, f: impl FnOnce() -> T) -> T {
     use std::os::unix::fs::PermissionsExt;
     let shim = tempfile::tempdir().unwrap();
@@ -369,7 +345,6 @@ fn with_logged_git<T>(log: &Path, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// How many git processes reading `files` changed files spawns.
 fn git_calls_for(files: usize) -> usize {
     let dir = tempfile::tempdir().unwrap();
     let wc = init_repo(dir.path());
@@ -386,13 +361,7 @@ fn git_calls_for(files: usize) -> usize {
     calls.lines().filter(|l| l.contains(&tree)).count()
 }
 
-/// Reading a branch's files costs the same few git calls for 1 file or 40,
-/// not a `show` and an `ls-tree` (each with its config read) per file.
-///
-/// Runs in its own process: the logging `git` goes on `PATH`, which every
-/// test in this binary reads, and `#[serial]` holds back only other serial
-/// tests. Under `cargo test` (one process) a test spawning git alongside
-/// found the shim, whose folder was then deleted under it.
+/// Own process: the logging `git` goes on `PATH`, which every test in this binary reads. Why: #3542.
 #[test]
 fn reading_a_branch_costs_a_fixed_number_of_git_calls() {
     darkmux_types::run_in_own_process!();

@@ -1,16 +1,11 @@
-//! An image a paired app adds to a workspace (#3545): the bytes it sent,
-//! checked for what they are, and the name darkmux gives them. Pure logic;
-//! the route is `client_pairing::workspace_image_handler`.
+//! An image a paired app adds to a workspace. Why: #3545.
 
-/// The largest image darkmux takes, decoded.
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
-/// The folder images go in, from the work copy's root. A Vite (or most any
-/// static) site serves it at `/`, so `public/images/x.png` is `/images/x.png`.
+/// A static site serves it at `/`: `public/images/x.png` is `/images/x.png`. Why: #3545.
 pub const IMAGE_FOLDER: &str = "public/images";
 
-/// The kinds darkmux takes, by their first bytes, never by the name the app
-/// sent. SVG is not among them: it can carry script.
+/// By first bytes, never the sent name. No SVG: it can carry script. Why: #3545.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("png")
@@ -25,8 +20,6 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Standard base64 (padding optional, ASCII whitespace ignored), or `None`
-/// when it is not that.
 pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
     fn value(c: u8) -> Option<u32> {
         match c {
@@ -62,10 +55,7 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The file's name: a slug of the name the app sent (its stem, lowercase
-/// ASCII letters and digits joined by `-`, at most 40 characters, `image`
-/// when nothing is left), a short hash of the bytes, and the sniffed kind.
-/// Never a folder and never a dot file, whatever was sent.
+/// Never a folder and never a dot file, whatever was sent. Why: #3545.
 pub fn file_name(sent: &str, bytes: &[u8], kind: &str) -> String {
     let stem = sent.rsplit(['/', '\\']).next().unwrap_or("");
     let stem = stem.rsplit_once('.').map_or(stem, |(s, _)| s);
@@ -85,7 +75,7 @@ pub fn file_name(sent: &str, bytes: &[u8], kind: &str) -> String {
     format!("{slug}-{:08x}.{kind}", fnv1a(bytes) as u32)
 }
 
-/// FNV-1a, 64-bit: tells two images apart in a name, not a security hash.
+/// Not a security hash: it only tells two images apart in a name.
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3)
@@ -110,8 +100,6 @@ mod tests {
         assert_eq!(sniff(b""), None);
     }
 
-    /// (review) RIFF is a container: a WAV or an AVI starts with it too,
-    /// and is not an image.
     #[test]
     fn a_riff_file_that_is_not_webp_is_refused() {
         assert_eq!(sniff(b"RIFF\x24\0\0\0WAVEfmt "), None);
