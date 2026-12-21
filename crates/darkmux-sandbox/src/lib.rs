@@ -21,7 +21,7 @@ use std::process::Command;
 pub mod docker;
 pub use docker::DockerBackend;
 pub mod seatbelt;
-pub use seatbelt::{sh_quote, sh_word, SeatbeltBackend};
+pub use seatbelt::{sh_quote, SeatbeltBackend};
 pub mod landlock;
 pub use landlock::LandlockBackend;
 pub mod toolchain;

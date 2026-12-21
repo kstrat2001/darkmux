@@ -171,6 +171,7 @@ pub(crate) fn in_image(image: &str, command: &str) -> std::result::Result<String
         mounts: &[],
         user: None,
         name_prefix: "darkmux-probe",
+        env: &[],
         runtimes: &managed_toolchain::NONE_DECLARED,
     };
     let placement = Placement::Container(image.to_string(), darkmux_sandbox::BackendKind::Docker);

@@ -286,7 +286,10 @@ fn a_started_sandboxs_program_sees_the_policys_environment() {
     // test included) can hold it by chance.
     let token = format!("tok{}x{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let secret = format!("{token} 'q' $HOME `x`\nline two");
-    let mut p = perl("darkmux-env-2", Limits::default(), "sleep 1; print $ENV{API_KEY};");
+    // This sandbox's own program, told apart in the listing by a marker on
+    // its argv (never the value).
+    let marker = format!("mark{}x{}", std::process::id(), token.len() * 7919);
+    let mut p = perl("darkmux-env-2", Limits::default(), &format!("sleep 1; print $ENV{{API_KEY}}; # {marker}"));
     p.env = vec![("API_KEY".into(), secret.clone())];
     let (mut create, handle) = SeatbeltBackend.create(&p);
     assert!(create.status().unwrap().success());
@@ -305,23 +308,12 @@ fn a_started_sandboxs_program_sees_the_policys_environment() {
     let ps = Command::new("/bin/ps").args(["-A", "-ww", "-o", "args="]).output().unwrap();
     let listing = String::from_utf8_lossy(&ps.stdout).into_owned();
     let out = child.wait_with_output().unwrap();
-    assert!(listing.contains("sandbox-exec"), "the listing saw the running sandbox: {listing}");
+    assert!(listing.lines().any(|l| l.contains(&marker) && l.contains("perl")), "the listing did not show this sandbox's program");
     let carrying: Vec<&str> = listing.lines().filter(|l| l.contains(&token)).collect();
     assert!(carrying.is_empty(), "a process carries the value on its argv: {carrying:?}");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), secret, "{out:?}");
     assert!(!left, "the environment file outlived its loading");
-}
-
-/// (#3846 review) A plain word is itself; anything a shell could read as
-/// syntax, or nothing at all, is quoted.
-#[test]
-fn a_plain_word_stays_as_it_is_and_anything_else_is_quoted() {
-    assert_eq!(crate::sh_word("/Users/k/.darkmux/sandboxes/run-1_a.b"), "/Users/k/.darkmux/sandboxes/run-1_a.b");
-    assert_eq!(crate::sh_word("/a b"), "'/a b'");
-    assert_eq!(crate::sh_word("/it's"), r"'/it'\''s'");
-    assert_eq!(crate::sh_word("/$(x)"), "'/$(x)'");
-    assert_eq!(crate::sh_word(""), "''");
 }
 
 /// (#3848 review) A created sandbox whose environment file is gone is

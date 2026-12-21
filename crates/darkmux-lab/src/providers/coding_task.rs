@@ -479,26 +479,30 @@ impl WorkloadProvider for CodingTaskProvider {
     }
 }
 
-/// Substitute `${SANDBOX_DIR}` / `${SANDBOX}` in a workload prompt or
-/// command with the sandbox's path as its reader sees it. This is what lets
-/// a workload manifest be portable: it names `${SANDBOX_DIR}` and the run
-/// supplies the path. A dispatched prompt and a contained verify command see
-/// the sandbox where their sandbox places it: `/workspace` in a container (a
-/// host path there is a file the agent cannot find, and an empty
-/// trajectory), its own host path in a sandbox on the host (#3112); a verify
-/// command on the host sees the host path.
+/// Substitute `${SANDBOX_DIR}` / `${SANDBOX}` in a workload prompt or a
+/// verify `cwd` with the sandbox's path as its reader sees it. This is what
+/// lets a workload manifest be portable: it names `${SANDBOX_DIR}` and the
+/// run supplies the path. A dispatched prompt and a contained verify command
+/// see the sandbox where their sandbox places it: `/workspace` in a
+/// container (a host path there is a file the agent cannot find, and an
+/// empty trajectory), its own host path in a sandbox on the host (#3112); a
+/// verify command on the host sees the host path. A verify command itself
+/// is never rewritten: its shell expands the same names from its
+/// environment ([`sandbox_env`], #3846 review).
 fn expand_placeholders_with(input: &str, view_path: &str) -> String {
     input
         .replace("${SANDBOX_DIR}", view_path)
         .replace("${SANDBOX}", view_path)
 }
 
-/// (#3846 review) [`expand_placeholders_with`] for a shell command (a
-/// verify command, which becomes a contained command's `sh -c` script): the
-/// path as one shell word ([`darkmux_sandbox::sh_word`]), since in a sandbox
-/// on the host it is a host path, which may hold a space, a quote or `$(`.
-fn expand_command_placeholders(command: &str, view_path: &str) -> String {
-    expand_placeholders_with(command, &darkmux_sandbox::sh_word(view_path))
+/// (#3846 review) The variables a verify command names the sandbox by,
+/// `${SANDBOX_DIR}` and `${SANDBOX}`, each the sandbox's path as the
+/// command sees it: given in the command's environment for its shell to
+/// expand, never put into its text, where a host path's quote or `$(` (a
+/// sandbox on the host sees it as it is) would be shell syntax. Quoted
+/// (`cd "${SANDBOX_DIR}"`), any path works.
+fn sandbox_env(view_path: &str) -> Vec<(String, String)> {
+    ["SANDBOX_DIR", "SANDBOX"].iter().map(|k| (k.to_string(), view_path.to_string())).collect()
 }
 
 fn manifest_seed_path(loaded: &LoadedWorkload) -> Option<String> {
@@ -1203,6 +1207,8 @@ pub(crate) struct VerifyPlan {
     runner: TestRunner,
     command: String,
     workdir: String,
+    /// (#3846 review) The variables naming the sandbox ([`sandbox_env`]).
+    env: Vec<(String, String)>,
 }
 
 /// The prompt as dispatched, and the verify plan: everything a run resolves
@@ -1232,7 +1238,8 @@ pub(crate) fn verify_plan(
     let runner = runner(loaded)?;
     let view = runner.view(sandbox_dir);
     Ok(Some(VerifyPlan {
-        command: expand_command_placeholders(cmd_raw, &view),
+        command: cmd_raw.clone(),
+        env: sandbox_env(&view),
         workdir: verify_workdir(spec.cwd.as_deref(), &view)?,
         runner,
     }))
@@ -1264,6 +1271,7 @@ fn run_verify_command(
         mounts: &[],
         user: plan.runner.user.clone(),
         name_prefix: "darkmux-verify",
+        env: &plan.env,
     };
     let ran = contained_command::run(&plan.runner.placement, &run, darkmux_crew::bounded_command::configured_timeout());
     let (passed, details, output) = verify_result(ran, &plan.command, &plan.runner)?;
@@ -3205,27 +3213,76 @@ mod tests {
         spec
     }
 
-    /// (#3846 review) A sandbox whose host path holds a space, an
-    /// apostrophe and `$(...)` (a `DARKMUX_HOME` like that, where a
-    /// sandbox on the host sees it as it is) is one word in the verify
-    /// command: the command finds the sandbox, and nothing in the path
-    /// runs. A plain path is substituted as it is, so a manifest that
-    /// double-quotes the placeholder keeps working.
-    #[test]
-    fn a_sandbox_path_with_shell_syntax_is_one_word_in_the_verify_command() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path().join("Kain's home $(touch pwned) `touch pwned2`");
+    /// A sandbox folder whose host path holds a space, an apostrophe, a
+    /// non-ASCII letter, `$(...)` and a backtick (a `DARKMUX_HOME` like
+    /// that), with the marker file a verify command looks for.
+    fn an_evil_sandbox(tmp: &Path) -> (PathBuf, PathBuf) {
+        let home = tmp.join("Kain's hôme $(touch pwned) `touch pwned2`");
         let sandbox = home.join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         fs::write(sandbox.join("marker"), "").unwrap();
-        let loaded = make_loaded(verify_spec("test -f ${SANDBOX_DIR}/marker && cd ${SANDBOX} && test -f marker"), tmp.path().to_path_buf());
-        let outcome = verify_on_host(&loaded, tmp.path(), &sandbox).unwrap();
-        let out = fs::read_to_string(tmp.path().join("verify-output.txt")).unwrap_or_default();
-        assert!(outcome.passed, "the command did not find the sandbox: {out}");
+        (home, sandbox)
+    }
+
+    /// Nothing the evil path names ran, in any folder it could run in.
+    fn nothing_planted(dirs: &[&Path]) {
         for planted in ["pwned", "pwned2"] {
-            assert!(!sandbox.join(planted).exists() && !home.join(planted).exists() && !tmp.path().join(planted).exists(), "the path ran `touch {planted}`");
+            assert!(dirs.iter().all(|d| !d.join(planted).exists()), "the path ran `touch {planted}`");
         }
-        assert_eq!(expand_command_placeholders("cd \"${SANDBOX_DIR}\"", "/plain/sand-box_1.x"), "cd \"/plain/sand-box_1.x\"");
+    }
+
+    /// The two forms a verify command names the sandbox in: quoted, which
+    /// works for any path, and unquoted, which may split a path but never
+    /// runs what is in it.
+    const QUOTED: &str = "test -f \"${SANDBOX_DIR}/marker\" && cd \"${SANDBOX}\" && test -f marker";
+    const UNQUOTED: &str = "test -f ${SANDBOX_DIR}/marker; cd ${SANDBOX}; true";
+
+    /// (#3846 review) A verify command names the sandbox through
+    /// `${SANDBOX_DIR}` / `${SANDBOX}`, which the shell expands from the
+    /// command's environment, never through text put into the command: run
+    /// on the host, a quoted name finds a sandbox whose path holds shell
+    /// syntax, and neither form runs anything in it.
+    #[test]
+    fn a_verify_command_names_any_sandbox_path_through_its_environment() {
+        let tmp = TempDir::new().unwrap();
+        let (home, sandbox) = an_evil_sandbox(tmp.path());
+        let loaded = make_loaded(verify_spec(QUOTED), tmp.path().to_path_buf());
+        let plan = verify_plan(&loaded, &sandbox, |_| Ok(TestRunner::host())).unwrap().unwrap();
+        assert_eq!(plan.command, QUOTED, "the command is never rewritten");
+        let outcome = run_verify_command(Some(&plan), tmp.path(), &sandbox).unwrap().unwrap();
+        let out = fs::read_to_string(tmp.path().join("verify-output.txt")).unwrap_or_default();
+        assert!(outcome.passed, "the quoted name did not find the sandbox: {out}");
+        let loaded = make_loaded(verify_spec(UNQUOTED), tmp.path().to_path_buf());
+        verify_on_host(&loaded, tmp.path(), &sandbox).unwrap();
+        nothing_planted(&[tmp.path(), &home, &sandbox]);
+    }
+
+    /// (#3846 review) The same under Seatbelt, live: the contained command
+    /// is given the sandbox's path in its environment, and the quoted name
+    /// finds it.
+    #[test]
+    #[serial_test::serial]
+    fn a_seatbelt_verify_command_names_any_sandbox_path_through_its_environment() {
+        if !darkmux_sandbox::SeatbeltBackend::available() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let (home, sandbox) = an_evil_sandbox(tmp.path());
+        let state = TempDir::new().unwrap();
+        let prev = std::env::var_os(darkmux_sandbox::seatbelt::STATE_DIR_ENV);
+        unsafe { std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path()) };
+        let mut outcomes = Vec::new();
+        for command in [QUOTED, UNQUOTED] {
+            let loaded = make_loaded(verify_spec(command), tmp.path().to_path_buf());
+            let plan = verify_plan(&loaded, &sandbox, |l| TestRunner::for_workload(l, &placed(darkmux_sandbox::BackendKind::Seatbelt))).unwrap();
+            outcomes.push((run_verify_command(plan.as_ref(), tmp.path(), &sandbox), fs::read_to_string(tmp.path().join("verify-output.txt")).unwrap_or_default()));
+        }
+        unsafe {
+            match prev { Some(v) => std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, v), None => std::env::remove_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV) }
+        }
+        let (quoted, out) = &outcomes[0];
+        assert!(quoted.as_ref().unwrap().as_ref().unwrap().passed, "the quoted name did not find the sandbox: {out}");
+        nothing_planted(&[tmp.path(), &home, &sandbox]);
     }
 
     /// No verify command needs no runner at all: no Docker is asked for.

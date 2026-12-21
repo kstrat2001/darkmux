@@ -942,7 +942,7 @@ fn docker_gate_placement(image: Option<&str>) -> Result<GatePlacement, String> {
 /// The shape of one gate run: the scratch copy, no other mount, the image's
 /// own user.
 fn gate_run<'a>(command: &'a str, checkout: &'a Path) -> crate::contained_command::Run<'a> {
-    crate::contained_command::Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command, tree: checkout, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-gate" }
+    crate::contained_command::Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command, tree: checkout, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-gate", env: &[] }
 }
 
 impl GatePlacement {

@@ -885,19 +885,6 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// (#3846 review) `s` as one POSIX `sh` word, as it is when every character
-/// is one no shell reads as syntax (letters, digits, `/._-+,:=@%`), else
-/// [`sh_quote`]d. A plain path then stays as it was where a command
-/// already quotes it (`cd "${SANDBOX_DIR}"`).
-pub fn sh_word(s: &str) -> String {
-    let plain = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:=@%".contains(c));
-    if plain {
-        s.to_string()
-    } else {
-        sh_quote(s)
-    }
-}
-
 /// The launcher's `$2` to `$4`: the processes the sandbox may add to its
 /// user's, and its memory limit in bytes and as a person reads it, each
 /// empty for none. `Err` names a memory limit that is not one

@@ -14,7 +14,9 @@
 //! home (`~/.cargo`, `~/.lmstudio`) or a git repository's root, judged both
 //! as PATH spells the folder and where its links and `..` lead (a sandbox
 //! is granted where a mount resolves, so `~/bin -> ~` is the home): where
-//! the program's folder is one of those, only the program's file is granted.
+//! the program's folder is one of those, only the program's file is granted,
+//! and the folder stays on PATH so the program still runs by name (a PATH
+//! search runs the file and lists nothing).
 //! A granted folder that is itself a link (`~/.local/bin -> ~/dotfiles/bin`)
 //! is reached through it: the sandbox may read the link, never beside it.
 //!
@@ -517,12 +519,21 @@ pub fn resolve(ask: &Ask) -> Result<Toolchain, String> {
     let inside: Vec<String> = found
         .dirs
         .iter()
-        .filter(|d| (ask.reads)(d) || found.read_only.iter().any(|g| d.starts_with(g)))
+        .filter(|d| (ask.reads)(d) || found.read_only.iter().any(|g| on_path_through(d, g)))
         .map(|d| d.display().to_string())
         .collect();
     found.identity.sort();
     let env = ask.managed.iter().flat_map(|m| m.env.iter().cloned()).collect();
     Ok(Toolchain { path: Some(inside.join(":")), read_only: found.read_only, identity: found.identity.join(";"), env })
+}
+
+/// Whether PATH folder `dir` stays on the sandbox's PATH for grant `g`: it
+/// is in the grant, or (#3847 review) holds it, a program granted alone
+/// because its folder is too wide. A PATH search only runs the program's
+/// file, never lists the folder, so it still runs by name and nothing else
+/// there is read.
+fn on_path_through(dir: &Path, g: &Path) -> bool {
+    dir.starts_with(g) || g.parent() == Some(dir)
 }
 
 /// Why `name` (which `program` runs, or is) could not be found.

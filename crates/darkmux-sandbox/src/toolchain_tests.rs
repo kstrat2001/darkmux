@@ -580,3 +580,25 @@ fn a_version_folder_linked_to_the_home_never_grants_the_home() {
     let granted: Vec<PathBuf> = toolchain.read_only.iter().map(|p| crate::seatbelt::canonical(p)).collect();
     assert!(!granted.contains(&home), "the home is granted: {:?}", toolchain.read_only);
 }
+
+/// (#3847 review) A program on PATH whose folder is too wide to grant (a
+/// git repository's root) is granted alone, and its folder stays on PATH,
+/// so it still runs by name, a later PATH folder's programs too, and
+/// nothing else in its folder is read.
+#[test]
+#[serial_test::serial]
+fn a_program_granted_alone_still_runs_by_name() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let repo = home.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    program(&repo.join("tool"), "#!/bin/sh\necho ran \"$@\"\n");
+    std::fs::write(repo.join("secret"), "s3cret").unwrap();
+    let path = format!("{}:/bin:/usr/bin", repo.display());
+    let toolchain = seatbelt_toolchain(vec!["tool hi"], &path, &home);
+    assert_eq!(toolchain.read_only, vec![repo.join("tool")], "the program alone");
+    assert_eq!(toolchain.path.as_deref(), Some(path.as_str()), "its folder stays on PATH");
+    let script = format!("tool hi && echo after; cat {} 2>/dev/null && echo LEAKED; ls {} 2>/dev/null && echo LISTED; true", repo.join("secret").display(), repo.display());
+    let Some(out) = run_in_seatbelt(&toolchain, &script) else { return };
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ran hi\nafter\n", "{out:?}");
+}
