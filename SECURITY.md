@@ -30,15 +30,16 @@ for the case that established this).
 
 ## Supported versions
 
-As of v1.0.0, darkmux follows semver. The current `2.x` line receives security
-fixes and maintenance. Older major versions (`0.x`, `1.x`) get no backports;
-upgrade to the `2.x` line to receive fixes. Pin a version for reproducibility,
-but track the `2.x` line for security updates.
+As of v1.0.0, darkmux follows semver. The current `5.x` line receives security
+fixes and maintenance, shipped as a new `5.x` release. Older major versions
+(`0.x` through `3.x`; there was no `4.x` release, the line went from 3.13.0 to
+5.0.0) get no backports; upgrade to the `5.x` line to receive fixes. Pin a
+version for reproducibility, but track the `5.x` line for security updates.
 
 | Version | Supported |
 | ------- | --------- |
-| `2.x` (current) + `main` | ✅ |
-| `1.x` and older | ❌ (upgrade to `2.x`) |
+| `5.x` (current) + `main` | ✅ |
+| `3.x` and older | ❌ (upgrade to `5.x`) |
 
 ## Threat model
 
@@ -50,8 +51,8 @@ frame:
 ### What darkmux defends
 
 - **The observability viewer escapes all record-derived content.** Flow records
-  can carry attacker-influenced strings (a container tool can write its own
-  trajectory events — see *Known limitations* below). The viewer
+  can carry attacker-influenced strings (a tool in a dispatch's sandbox can write
+  its own trajectory events; see *Known limitations* below). The viewer
   (`darkmux serve`) HTML-escapes every record field it renders and routes all
   click handling through a single delegated listener with no inline event
   handlers, so a crafted identifier in a flow record cannot execute script in
@@ -71,7 +72,10 @@ frame:
   iframe on any site read the daemon's read routes; it no longer is).
 - **No shell interpolation of untrusted strings.** Dispatch invokes Docker and
   subprocesses through argument vectors (`Command::arg`), not a shell string, so
-  record/identifier values cannot inject shell commands. Operator-supplied
+  record/identifier values cannot inject shell commands. Seatbelt and Landlock
+  sandboxes are run by fixed `/bin/sh -c` scripts that take each value as a
+  positional argument, and the few host paths that must sit inside a shell
+  command are quoted first (`darkmux_sandbox::sh_quote`). Operator-supplied
   identifiers (e.g. `mission_id`) are validated against an identifier charset at
   the CLI boundary.
 - **Path parameters are validated.** The daemon's date-scoped flow endpoints
@@ -82,13 +86,33 @@ frame:
 
 - **AI-generated code is not sandboxed for security.** The internal runtime
   runs each dispatch in the sandbox `runtime.sandbox` names, with
-  kernel-enforced *workspace* isolation: on a Mac by default, macOS Seatbelt
-  (`sandbox-exec`), which lets the run read only the system's own paths and
-  its mounts and write only its mounts and its own directory, but runs it as
-  you, on the host, with no memory or process limit; under `docker`, a
-  per-invocation Docker container, which on macOS is a VM boundary. Either is
-  better than a bare directory, and neither is a guarantee against a
-  determined adversary. Run only on a machine where that risk is acceptable. (See [DISCLAIMER.md](./DISCLAIMER.md).)
+  kernel-enforced *workspace* isolation.
+  - On a Mac by default, macOS Seatbelt (`sandbox-exec`). The run reads the
+    system's own programs and libraries (Homebrew's included) and its mounts
+    (darkmux's own verified Node.js among them), never the rest of your home,
+    and writes only its writable mounts and its own directory, but it runs as
+    you, on the host. Its process limit is the kernel's
+    `RLIMIT_NPROC`, which macOS counts per user: it stops a fork bomb, but the
+    room is shared with every other process of yours. Its memory limit
+    (`sandbox.memory`, default `4g`) is a once-a-second watch on its resident
+    memory that stops the run once it is over, not a ceiling the kernel
+    holds; a process that starts a session of its own (`setsid`) is neither
+    counted nor stopped.
+  - On a Linux whose kernel supports it (Landlock ABI 6, Linux 6.12, and
+    unprivileged user namespaces), Landlock: user, mount and pid namespaces
+    (and a network namespace when the run has no network) with Landlock on
+    top. The run sees only the system's programs and libraries, `/etc` without
+    its secrets, its mounts and its own directory, but it runs as you, on the
+    host, with no memory or process limit.
+  - Under `docker` (the default where neither runs, and the opt-in
+    anywhere), a per-invocation Docker container, which holds both limits in
+    its cgroup and on macOS is a VM boundary.
+
+  Under Seatbelt and Landlock, a dispatch's TCP listeners are read every
+  second and one beyond the loopback stops it: detection with a window, not
+  a boundary. Each sandbox is better than a bare directory, and none is a
+  guarantee against a determined adversary. Run only on a machine where that
+  risk is acceptable. (See [DISCLAIMER.md](./DISCLAIMER.md).)
 - **The daemon's reads are unauthenticated by default.** With `serve.read_auth`
   off (the default), anyone who can reach the daemon, directly or through
   `tailscale serve`, can read your flow records and load the viewer, whether or
@@ -193,17 +217,18 @@ frame:
 These are accepted, documented gaps — not undisclosed vulnerabilities:
 
 - **Trajectory event injection ([#237](https://github.com/kstrat2001/darkmux/issues/237)).**
-  Container tools can write to the dispatch trajectory file, which the host
+  Tools in a dispatch's sandbox (its container, under Docker) can write to the
+  dispatch trajectory file, which the host
   tailer turns into flow records. The identifier fields on those records
   (`session_id`, `machine_id`, `handle`, `model`, `mission_id`) are **stamped by
-  the host** from the dispatch context, not read from the container — so a
-  container influences only the record *payload* (tool name, finish reason,
+  the host** from the dispatch context, not read from the sandbox, so a
+  sandbox influences only the record *payload* (tool name, finish reason,
   reasoning text, detector detail). That payload is (a) output-encoded at the
   viewer, so it can't execute script, and (b) **size-bounded at ingest** so a
-  container can't inject a pathologically large field into the flow stream /
+  sandbox can't inject a pathologically large field into the flow stream /
   audit chain / Redis (`reasoning_text` ≤ 256 KiB; `tool_name` / `finish_reason`
-  / detector `detail` ≤ 4 KiB). The residual is that a container can still emit
-  *plausible* (well-formed, in-bounds) telemetry about its own run — a
+  / detector `detail` ≤ 4 KiB). The residual is that a sandbox can still emit
+  *plausible* (well-formed, in-bounds) telemetry about its own run: a
   self-affecting concern bounded by the operator's per-dispatch caps, not a
   cross-trust-boundary one.
 - **CORS origin normalization ([#289](https://github.com/kstrat2001/darkmux/issues/289)).**

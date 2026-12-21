@@ -11,7 +11,7 @@ darkmux turns a Mac (or a few of them on a tailnet) into a working local-AI flee
 
 **[darkmux.com](https://darkmux.com) · [Live demo](https://darkmux.com/demo) — watch a real mission replay in your browser. Nothing to install.**
 
-> **Read before running.** darkmux orchestrates AI tools that execute on your machine. It drives the model servers on your machine (LM Studio, Tensorfold, Recursive's Flint, or one you run) and, in lab mode, runs AI-generated code in a working directory that is **not a security sandbox**. AI agents can behave unexpectedly; use darkmux on a machine where that is acceptable. Performance numbers here and in the articles were measured on the author's hardware and will differ on yours. See [DISCLAIMER.md](./DISCLAIMER.md). MIT licensed, no warranty.
+> **Read before running.** darkmux orchestrates AI tools that execute on your machine. It drives the model servers on your machine (LM Studio, Tensorfold, Recursive's Flint, or one you run) and, on dispatch and in lab mode, runs AI-generated code in a sandbox that isolates its workspace but is **not a hardened security boundary**. AI agents can behave unexpectedly; use darkmux on a machine where that is acceptable. Performance numbers here and in the articles were measured on the author's hardware and will differ on yours. See [DISCLAIMER.md](./DISCLAIMER.md). MIT licensed, no warranty.
 
 ## Install
 
@@ -23,7 +23,7 @@ darkmux init      # config + profiles + agent skills (never overwrites)
 darkmux doctor    # pre-flight: engines, models, sandbox, runtime, RAM
 ```
 
-You need one engine with one model: a local server or a hosted seat (next section). `darkmux init` finds the engines already installed on the machine and lists them. Dispatches run in the operating system's own sandbox, with nothing to install: Seatbelt on a Mac, Landlock on Linux where the kernel supports it, else Docker. [Docker](https://www.docker.com/products/docker-desktop) is optional everywhere (`darkmux config set runtime.sandbox docker`); under it the runtime image pulls from GHCR on first use. Building from source, hub setup, updating, configuration: [docs/OPERATIONS.md](docs/OPERATIONS.md) · [full guide](https://darkmux.com/guide/).
+You need one engine with one model: a local server or a hosted seat (next section). `darkmux init` finds the engines already installed on the machine and lists them. Dispatches run in the operating system's own sandbox, with nothing to install: Seatbelt on a Mac, Landlock on Linux where the kernel supports it, else Docker. [Docker](https://www.docker.com/products/docker-desktop) is optional wherever Seatbelt or Landlock runs (`darkmux config set runtime.sandbox docker`); under it the runtime image pulls from GHCR on first use. Under Seatbelt or Landlock a dispatch runs the system's own programs (and Homebrew's, on a Mac), never a toolchain under your home (`~/.nvm`, `~/.cargo/bin`, `~/.local/bin`, a version manager's shims), and on first use darkmux downloads a pinned, checksum-verified Node.js into `~/.darkmux/toolchains/` for it ([docs/OPERATIONS.md](docs/OPERATIONS.md#on-a-host-sandbox-seatbelt-landlock)). Building from source, hub setup, updating, configuration: [docs/OPERATIONS.md](docs/OPERATIONS.md) · [full guide](https://darkmux.com/guide/).
 
 ## Where the models run
 
@@ -42,12 +42,14 @@ A machine with no local models still runs full reviews on hosted seats. `darkmux
 ## Your first mission
 
 ```bash
-darkmux profile scan                  # match your downloaded models into profiles
+darkmux profile scan                  # list downloaded models no profile covers yet (writes nothing)
 darkmux lab characterize              # "QA my Mac": smoke workload in, verdict out
-darkmux dispatch coder "add a smoke test for src/lib.rs"
+darkmux dispatch coder --workdir . "add a smoke test for src/lib.rs"
 darkmux radio "review this branch"    # its committed changes, reviewed by a local crew (asks first)
 darkmux serve                         # live fleet view at http://localhost:8765
 ```
+
+`--workdir .` gives the dispatch this directory to work in; without it, a dispatch gets a fresh, empty temporary directory. In a checkout whose `.git` is a directory, the run can edit files but `.git` is mounted read-only, so it cannot commit, stash or check out; `--workdir-git-writable` lets a role commit in place. `profile scan` only reads: `darkmux init` writes your starter `profiles.json`, and `darkmux profile draft` prints a profile to paste into it.
 
 Every mission runs as a live task graph you can watch from any device on your tailnet, including your phone.
 

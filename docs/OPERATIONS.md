@@ -16,9 +16,9 @@ Not *designed* as team tooling or a multi-tenant platform. The technical surface
 
 ## How darkmux runs
 
-With just LMStudio, darkmux dispatches through its own built-in, sandboxed runtime: no external agent runtime to install or configure. The sandbox is `runtime.sandbox`: macOS's own Seatbelt by default on a Mac (nothing to install), Docker by default on Linux and the opt-in on a Mac. This is the only dispatch path: `darkmux dispatch`, `darkmux lab run`, and the mission/phase lifecycle all run through it. (Earlier versions offered an opt-in shell-out to a separately-installed agent runtime; that path was removed pre-1.0 to keep the build and test surface small. See [#1405](https://github.com/kstrat2001/darkmux/issues/1405).)
+With just LMStudio, darkmux dispatches through its own built-in, sandboxed runtime: no external agent runtime to install or configure. The sandbox is `runtime.sandbox`: macOS's own Seatbelt by default on a Mac, Landlock by default on a Linux whose kernel can confine a process (both need nothing installed), Docker everywhere else and the opt-in on either. This is the only dispatch path: `darkmux dispatch`, `darkmux lab run`, and the mission/phase lifecycle all run through it. (Earlier versions offered an opt-in shell-out to a separately-installed agent runtime; that path was removed pre-1.0 to keep the build and test surface small. See [#1405](https://github.com/kstrat2001/darkmux/issues/1405).)
 
-See [DESIGN.md](DESIGN.md) for the implementation reasoning.
+See [DESIGN.md](../DESIGN.md) for the implementation reasoning.
 
 ## Many machines become one
 
@@ -51,13 +51,13 @@ The third one is opt-in (the daemon binds localhost by default for safety). To e
 
 ### Prerequisites
 
-**Out of the box on a Mac, darkmux works with LMStudio alone.** Nothing else is required for the full dispatch + lab path: dispatches run in macOS's own sandbox (Seatbelt). On Linux, and on a Mac that opts in, Docker is the sandbox. Other agent runtimes are opt-in.
+**Out of the box on a Mac, darkmux works with LMStudio alone.** Nothing else is required for the full dispatch + lab path: dispatches run in macOS's own sandbox (Seatbelt). On a Linux whose kernel can confine a process (Landlock ABI 6, Linux 6.12, and unprivileged user namespaces) they run in Landlock, also with nothing to install. Docker is the sandbox on any other host, and on a Mac or such a Linux that opts in. Other agent runtimes are opt-in.
 
 | Required | Why | Install |
 |---|---|---|
 | **[LMStudio](https://lmstudio.ai/)** | Loads/unloads models. darkmux drives it via the `lms` CLI. | macOS / Windows / Linux installer |
 | **At least one model in LMStudio** | Nothing to dispatch to without one. | Download via the LMStudio UI; verify with `lms ls`. |
-| **[Docker](https://www.docker.com/products/docker-desktop)** (optional on macOS) | The sandbox when `runtime.sandbox` is `docker`: the default on Linux, and the opt-in on a Mac (`darkmux config set runtime.sandbox docker`). Client previews run in whichever sandbox is selected, Seatbelt included. Each dispatch then runs in a per-invocation `darkmux-runtime` container with kernel-enforced workspace isolation. darkmux pulls the version-pinned image from GHCR on demand (or `docker build --build-arg DARKMUX_VERSION=<version> -f runtime/Dockerfile -t darkmux-runtime:latest .` from the root of a source checkout at that version; a local image whose version label does not match the binary is skipped, #2923). **Required only for that dispatch + lab path:** the `machine` / `profile` read core needs only LMStudio + a model. | Docker Desktop or equivalent daemon |
+| **[Docker](https://www.docker.com/products/docker-desktop)** (optional wherever Seatbelt or Landlock runs) | The sandbox when `runtime.sandbox` is `docker`: the default where neither Seatbelt nor Landlock runs, and the opt-in anywhere (`darkmux config set runtime.sandbox docker`). Client previews run in Docker or Seatbelt; under Landlock a preview is refused for now, naming the setting. Each dispatch then runs in a per-invocation `darkmux-runtime` container with kernel-enforced workspace isolation. darkmux pulls the version-pinned image from GHCR on demand (or `docker build --build-arg DARKMUX_VERSION=<version> -f runtime/Dockerfile -t darkmux-runtime:latest .` from the root of a source checkout at that version; a local image whose version label does not match the binary is skipped, #2923). **Required only for that dispatch + lab path:** the `machine` / `profile` read core needs only LMStudio + a model. | Docker Desktop or equivalent daemon |
 
 > **`brew install` needs no toolchain.** Homebrew handles the build for you (and bottled binaries, once published, ship precompiled). The **Rust toolchain** is required only if you build from source (Option B below), which documents `rustup` at its first step.
 
@@ -86,7 +86,7 @@ brew services start darkmux
 
 > **If `brew install` refuses with "untrusted tap":** newer Homebrew gates third-party taps behind an explicit trust step. Run `brew trust kstrat2001/tap` once, then re-run the install. (Older Homebrew versions don't require this and won't show the prompt.)
 
-The brew formula installs both the `darkmux` binary AND a keychain-aware wrapper script (`libexec/darkmux-serve-wrapped`) that resolves `DARKMUX_REDIS_URL` from macOS Keychain at process-start, so the Redis password never lives in the launchd plist. See [the always-on hub guide](docs/guide/always-on-hub.html) for the production-grade setup.
+The brew formula installs both the `darkmux` binary AND a keychain-aware wrapper script (`libexec/darkmux-serve-wrapped`) that resolves `DARKMUX_REDIS_URL` from macOS Keychain at process-start, so the Redis password never lives in the launchd plist. See [the always-on hub guide](guide/always-on-hub.html) for the production-grade setup.
 
 **Scope of the brew install.** What you get: the `darkmux` CLI (dispatch, mission, machine, profile, flow, doctor, init), the `serve` daemon, the keychain wrapper, and the bundled skills. Under `runtime.sandbox docker`, the `darkmux-runtime` Docker image that `darkmux dispatch` / `darkmux lab run` need is **not bundled in the formula** but you don't build it by hand: on the first dispatch with no local image, darkmux **pulls the version-pinned image from GHCR on demand** (`ghcr.io/kstrat2001/darkmux-runtime:<version>`, [#759](https://github.com/kstrat2001/darkmux/issues/759)). You just need Docker running. (A `runtime/` source checkout + `docker build` is the offline/dev alternative.) So the brew path is a complete install end to end: the `machine` / `profile` core, the hub posture (Redis + serve), **and** local dispatches.
 
@@ -102,7 +102,8 @@ git clone https://github.com/kstrat2001/darkmux
 cd darkmux
 cargo install --path .      # builds the self-contained binary, drops it on $PATH
 
-# 3. Only under `runtime.sandbox docker` (Linux's default, a Mac's opt-in):
+# 3. Only under `runtime.sandbox docker` (the default where Seatbelt and
+#    Landlock cannot run, the opt-in anywhere else):
 #    build the internal-runtime container image (one-time, ~50 MB). The
 #    build-arg stamps the version label; dispatch skips an image whose label
 #    does not match the installed binary (#2923).
@@ -181,6 +182,8 @@ brew upgrade darkmux                  # picks up the latest tagged release
 brew services restart darkmux         # if you're running the daemon
 ```
 
+Restart the daemon after every upgrade: under Seatbelt or Landlock, a darkmux process whose executable was replaced refuses to dispatch until it restarts ([On a host sandbox](#on-a-host-sandbox-seatbelt-landlock)).
+
 For `--HEAD` installs, `brew upgrade --HEAD darkmux` pulls the latest commit on main instead.
 
 **If you installed from source via cargo:**
@@ -189,6 +192,8 @@ For `--HEAD` installs, `brew upgrade --HEAD darkmux` pulls the latest commit on 
 git pull
 cargo install --path . --force
 ```
+
+Restart a running `darkmux serve` after the reinstall, for the same reason.
 
 The `--force` flag tells cargo to replace the existing binary even when the source path or version metadata hasn't changed. Without it, cargo can silently skip the reinstall and leave you running an older binary while reporting the same `darkmux --version`. If a new feature (like `lab fixture register`) is missing despite a fresh `git pull`, that's the most likely cause. Re-run with `--force`.
 
@@ -217,7 +222,7 @@ Bigger context wins long tasks. Slim config wins bounded tasks. **No static conf
 
 darkmux is a CLI binary, not an HTTP proxy. Your frontier session (Claude Code) invokes `darkmux` verbs directly to operate four substrates:
 
-1. **Mission + phase orchestration.** `darkmux dispatch <role>` invokes a per-role-pinned agent (coder, code-reviewer, crawler, …) via the in-house container-bounded runtime. `darkmux mission launch <config>` mints the running mission instance and drives it as a task graph, gated on operator sign-off, finalizing into a typed envelope. Each dispatch emits a flow record carrying provenance: `machine_id`, role, model, mission, phase.
+1. **Mission + phase orchestration.** `darkmux dispatch <role>` invokes a per-role-pinned agent (coder, code-reviewer, crawler, …) via the in-house sandboxed runtime. `darkmux mission launch <config>` mints the running mission instance and drives it as a task graph, gated on operator sign-off, finalizing into a typed envelope. Each dispatch emits a flow record carrying provenance: `machine_id`, role, model, mission, phase.
 
 2. **Model residency (internal).** A dispatch loads the models a named profile in `~/.darkmux/profiles.json` declares, under the resident RAM budget, and unloads to make room when the budget requires it. This is the old profile multiplexer, now an internal capability: you declare profiles, darkmux loads them at dispatch time. The `swap` verb that used to drive it by hand is retired. `~10s` wall to load.
 
@@ -259,7 +264,7 @@ The `m-series-128` provider's rules are empirically validated against lab measur
 
 ## Runtime
 
-`darkmux dispatch` uses the **internal runtime** by default: an in-house Rust agent loop running in the sandbox `runtime.sandbox` names (`darkmux doctor`'s `sandbox` row shows which, and where the value came from). On a Mac the default is `seatbelt`, macOS's own `sandbox-exec`: the runtime runs on the host, writing only its workspace tempdir. On a Linux whose kernel can confine a process (Landlock ABI 6 and unprivileged user namespaces) the default is `landlock`, the kernel's own namespaces and Landlock, run the same way. Under `docker` (the default elsewhere, `darkmux config set runtime.sandbox docker` to choose it), it runs inside a per-dispatch `darkmux-runtime` Docker container with a mounted workspace tempdir. Kernel-enforced workspace isolation either way, no cross-task context leak by construction. Under Docker, the image is small (~50 MB) and built once from `runtime/`:
+`darkmux dispatch` uses the **internal runtime** by default: an in-house Rust agent loop running in the sandbox `runtime.sandbox` names (`darkmux doctor`'s `sandbox` row shows which, and where the value came from). On a Mac the default is `seatbelt`, macOS's own `sandbox-exec`: the runtime runs on the host, writing only its workspace, its out-dir and its own directory. On a Linux whose kernel can confine a process (Landlock ABI 6 and unprivileged user namespaces) the default is `landlock`, the kernel's own namespaces and Landlock, run the same way. Under `docker` (the default elsewhere, `darkmux config set runtime.sandbox docker` to choose it), it runs inside a per-dispatch `darkmux-runtime` Docker container with a mounted workspace tempdir. Kernel-enforced workspace isolation either way, no cross-task context leak by construction. Under Docker, the image is small (~50 MB) and built once from `runtime/`:
 
 ```bash
 # build the image once from the darkmux repo root, stamped with the version
@@ -283,9 +288,18 @@ release image it says so and names the build command for a matching one.
 `darkmux doctor`'s `runtime image freshness` row shows what is on the
 machine.
 
+### On a host sandbox (Seatbelt, Landlock)
+
+Under `seatbelt` or `landlock` there is no image: a dispatch runs this machine's own programs, read-only, and darkmux's own runtime (the `darkmux runtime` subcommand of the same executable). What that means in practice:
+
+- **Your home's toolchains are not there.** A dispatch's `PATH` is the system's (under Seatbelt, Homebrew's `/opt/homebrew/bin` and `/usr/local/bin` too), with darkmux's own toolchains first. Nothing else under your home is readable, so a toolchain installed there (`~/.nvm`, rustup's `~/.cargo/bin`, `~/.local/bin`, pyenv or rbenv shims) does not run in a dispatch or a contained command (a lab run's verify command or grader suite, the mods gate). A client preview under Seatbelt is different: its recipe's programs are found on the `PATH` `darkmux client serve` runs with and their folders granted read-only, but a version manager's shim is refused (put the real install's `bin` on `PATH`).
+- **darkmux supplies Node.js itself.** On first need, darkmux downloads a pinned Node.js release from `nodejs.org` with `curl` (so that first run needs `curl` and access to `nodejs.org`), checks it against its pinned SHA-256 and installs it atomically under `~/.darkmux/toolchains/<runtime>-<version>-<platform>/`; later runs reuse it. The version is the one the workspace declares (`.nvmrc`, then `.node-version`, then `package.json`'s `engines.node`), else the default LTS line (26). Builds are pinned for macOS and glibc Linux, on arm64 and x64. A version the project declares must be had: when it cannot be (offline, a version or machine with no pinned build, musl Linux included, a checksum that does not match), the sandbox is refused. One the project does not declare is best effort: when it cannot be had, the sandbox runs without Node, with a warning. A host or unverified binary is never used in its place. Python is supplied only where a lab workload declares it (`workload.runtimes`), from a pinned `python-build-standalone` build. Each fetch writes `toolchain.fetch`, then `toolchain.ready` or `toolchain.error`, to the flow records.
+- **`--image` is refused.** Such a sandbox runs this machine's programs, not an image; the refusal names the way back to Docker (`darkmux config set runtime.sandbox docker`).
+- **Restart a long-running darkmux after an upgrade.** A dispatch runs the runtime of the executable its process started from, and only while that same file is still there. A process whose executable was replaced since it started (an upgrade, a reinstall, `brew cleanup`), most often the `darkmux serve` daemon, refuses to dispatch until it restarts.
+
 The `lab` subcommand mirrors `dispatch`'s contract: the internal runtime, no external agent runtime to install or configure. The `machine` / `profile` subcommands don't depend on any runtime at all. They read LMStudio and the registry directly.
 
-This means **darkmux's dispatch path needs nothing beyond LMStudio on a Mac** (and Docker under `runtime.sandbox docker`): `dispatch` ships with a self-contained internal runtime, so a new user never installs a second agent-runtime tool to get going. The empirical findings in the article series were measured against this runtime.
+This means **darkmux's dispatch path needs nothing beyond LMStudio on a Mac**, or on a Linux that runs Landlock (and Docker under `runtime.sandbox docker`): `dispatch` ships with a self-contained internal runtime, so a new user never installs a second agent-runtime tool to get going. The empirical findings in the article series were measured against this runtime.
 
 ### Internal-runtime safety net + model-facing telemetry
 
