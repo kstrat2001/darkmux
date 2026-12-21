@@ -1,35 +1,5 @@
-//! Agent tool implementations.
-//!
-//! Tools shipped in the runtime palette:
-//!
-//! - `echo`   — round-trip probe, retained for unit-test coverage only;
-//!   NOT exposed in the dispatch palette — see `lib.rs`
-//! - `bash`   — run a bash command with cwd=/workspace
-//! - `read`   — read a file from inside /workspace (requires offset+limit)
-//! - `write`  — write a file to inside /workspace
-//! - `edit`   — apply one or more targeted patches via `edits[]` array
-//! - `search` — find a substring pattern in a file or directory tree
-//!
-//! The shape converged through an empirical-evaluation arc against the
-//! canonical Article 2 long-agentic refresh-token QA workload. The
-//! load-bearing findings: `edits[]` array shape on `edit` enables batch
-//! reasoning; required `offset`/`limit` on `read` forces deliberate
-//! region thinking; `search` complements read for locating-by-name.
-//! Attempts to make `read` array-shaped (`regions[]`) broke the model's
-//! ability to call it (70% serde error rate); some tools are too
-//! canonical for restructuring. Full reasoning in lab notebook Beats
-//! 27-29.
-//!
-//! The path-validation contract is enforced in `workspace.rs` and is
-//! the security-critical piece. Every Read / Write / Bash invocation
-//! routes through it.
-//!
-//! Each tool implements:
-//! - a stable `name`
-//! - an LLM-facing `description`
-//! - a JSON-Schema for `parameters` the model emits
-//! - an `execute(args) -> Result<String>` that returns the text put
-//!   back into the conversation as a `role: tool` message
+//! The agent's tools. Every path a tool takes goes through `workspace.rs`.
+//! Why these shapes (required read offset/limit, edit's `edits[]`): #196.
 
 pub mod workspace;
 
@@ -44,37 +14,18 @@ use workspace::{
     read_regular, read_whole_regular, resolve_read, resolve_write, write_file_nofollow,
 };
 
-/// Hard cap on how much content a Read tool returns. Anything bigger
-/// gets truncated with a marker so the model knows. Keeps a single
-/// tool result from blowing the context window on its own.
 const READ_MAX_BYTES: usize = 1024 * 1024; // 1 MB
 
-/// The most of one file `search` reads: as much as `read` can show of it.
 const SEARCH_FILE_MAX_BYTES: u64 = READ_MAX_BYTES as u64;
 
-/// The largest file `edit` and `create_finding` take whole.
 const WHOLE_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// (#3073) Cap on how much of ONE stream (stdout or stderr) of a Bash command
-/// reaches the model. The rest is read and dropped, never buffered, so a
-/// command that prints without end can neither exhaust the container's memory
-/// nor put the whole output into the next request.
+/// Why the rest is drained and dropped, never buffered: #3073.
 const BASH_STREAM_MAX_BYTES: usize = 256 * 1024;
 
-/// Default cap on how long a Bash command can run before timing out.
-/// Overridable per-invocation via the tool's `timeout_seconds` arg.
 const BASH_DEFAULT_TIMEOUT_SECS: u64 = 30;
 
-/// All tools the runtime can dispatch in this phase.
-/// (#2268) The tool set is declared ONCE: this macro emits the enum,
-/// `Tool::ALL`, `Tool::name`, and `Tool::from_name` from a single
-/// `Variant => "wire_name"` list, so a tool cannot exist in one of them and
-/// not the others. The first version of this fix kept a hand-typed `ALL`
-/// beside the enum and a hand-typed count in a test; review proved that a
-/// variant added to the enum and to every match arm — the edit a developer
-/// is actually compelled to make — left `ALL` stale with the suite green.
-/// Membership is structural now, not asserted. (`description` stays a plain
-/// exhaustive match below: long strings, and the compiler already forces it.)
+/// Why one macro declares the enum, `ALL`, `name` and `from_name`: #2268.
 macro_rules! tools {
     ($($variant:ident => $wire:literal),+ $(,)?) => {
         #[derive(Debug, Clone, Copy)]
@@ -83,17 +34,14 @@ macro_rules! tools {
         }
 
         impl Tool {
-            /// Every variant, in declaration order — the one list.
             pub const ALL: &'static [Tool] = &[$(Tool::$variant),+];
 
-            /// The wire name the model calls this tool by.
             pub fn name(self) -> &'static str {
                 match self {
                     $(Tool::$variant => $wire),+
                 }
             }
 
-            /// Resolve a wire name; `None` for a name that is not a tool.
             pub fn from_name(name: &str) -> Option<Self> {
                 match name {
                     $($wire => Some(Tool::$variant),)+
@@ -116,11 +64,7 @@ tools! {
 }
 
 impl Tool {
-    /// (#2963) Whether this tool's arguments carry a `path` naming the file
-    /// or directory it works on. The trajectory records that argument, and
-    /// only that one, on each `model.completed` tool call so the viewer can
-    /// name the file of the call running now. Exhaustive, so a new tool
-    /// decides.
+    /// Why only the path argument is recorded: #2963.
     pub fn takes_path(self) -> bool {
         match self {
             Tool::Read | Tool::Write | Tool::Edit | Tool::Search => true,
@@ -128,11 +72,8 @@ impl Tool {
         }
     }
 
-    /// (#3074) Whether running this tool a second time could change anything
-    /// the first run already changed. A resume marks these as started before
-    /// dispatch (`checkpoint::ToolStart`) so it never replays one silently.
-    /// `echo` only returns its text; a read or search only looks. Exhaustive,
-    /// so a new tool decides.
+    /// Could a second run change what the first changed? A resume marks these
+    /// started before dispatch so it never replays one silently: #3074.
     pub fn may_change_workspace(self) -> bool {
         match self {
             Tool::Bash | Tool::Write | Tool::Edit | Tool::CreateFinding | Tool::CreateMod => true,
@@ -140,10 +81,7 @@ impl Tool {
         }
     }
 
-    /// Whether this tool only LOOKS at the workspace: it changes nothing and
-    /// its result is what it read. A repeat of these after a compaction is a
-    /// re-read; a repeat of anything else may be progress. Exhaustive, so a
-    /// new tool decides.
+    /// A repeat of these after a compaction is a re-read: #3013.
     pub fn inspects_only(self) -> bool {
         match self {
             Tool::Read | Tool::Search => true,
@@ -512,8 +450,6 @@ impl Tool {
 
 }
 
-/// A parameters schema with its descriptions naming this run's workspace
-/// root ([`workspace::describing_root`]); unchanged under the default root.
 fn schema_naming_root(schema: serde_json::Value) -> serde_json::Value {
     match schema {
         serde_json::Value::String(s) => serde_json::Value::String(workspace::describing_root(&s)),
@@ -523,19 +459,8 @@ fn schema_naming_root(schema: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Dispatch a tool by name with raw JSON args. Returns the string the
-/// runtime should put back into the conversation as a `role: tool`
-/// message. Tool-execution errors are converted to a returned error
-/// message string (not panics) so the model gets a chance to recover.
-///
-/// (#424) When the error came from argument parsing (the per-tool
-/// `serde_json::from_str` failing with a "parsing X arguments"
-/// context), the error message is enriched with the tool's
-/// JSON-Schema. Without this enrichment the model sees a generic
-/// parse failure and may retry with the same wrong shape; with the
-/// schema in the result message the model has concrete signal about
-/// what shape is expected. Reduces wasted-turn cycles where the
-/// agent keeps emitting args that don't match the tool contract.
+/// Errors come back as text so the model can recover; an argument parse error
+/// carries the tool's schema: #424.
 pub fn dispatch(name: &str, raw_args: &str) -> ToolRun {
     match Tool::from_name(name) {
         Some(tool) => match tool.execute(raw_args) {
@@ -549,22 +474,8 @@ pub fn dispatch(name: &str, raw_args: &str) -> ToolRun {
     }
 }
 
-/// What one tool call produced: the text that goes back into the
-/// conversation as the `role: tool` message, plus — for an ACCEPTED
-/// `create_finding` call only — the model's emission (#2272).
-///
-/// `emitted` is the tool's arguments exactly as the model sent them, parsed
-/// and nothing more: darkmux does not know what is inside it and must not,
-/// because it has no idea where the record will end up. A hook's transform
-/// composes whatever its destination needs from the record's METADATA (crawl,
-/// unit, rule, source, sha, model, timestamp, `emit_seq`) plus this blob.
-/// Today function calling delivers it as a JSON object; the field's type is
-/// "opaque value", not "finding". The trajectory's `args` is a 512-char
-/// viewer preview and cannot carry it — that is the bug this closes.
-///
-/// `emit_seq` is the 1-based ordinal of this acceptance within the dispatch
-/// (the findings-file count, so it survives a resume). Every other tool, and
-/// every rejected report, carries `None` for both.
+/// `emitted` is the model's arguments, opaque to darkmux, set only for an
+/// accepted `create_finding` or `create_mod`: #2272.
 #[derive(Debug)]
 pub struct ToolRun {
     pub result: String,
@@ -578,25 +489,8 @@ impl ToolRun {
     }
 }
 
-/// (#424) Format a tool-dispatch error message. Preserves the
-/// `"tool 'NAME' returned error:"` prefix that #419's failure-rate
-/// detector matches against. For argument-parsing errors, appends
-/// the tool's JSON-Schema so the model can correct its arg shape on
-/// the next turn rather than blindly retrying.
-///
-/// **Detection safety**: the substring marker `"parsing {name}
-/// arguments"` is bounded on BOTH sides by literal text from the
-/// `with_context` calls in each `execute_*` function. Adding a new
-/// tool with a name that's a substring of an existing tool's name
-/// (e.g., `"bashlike"` vs `"bash"`) does NOT cause cross-pollution
-/// because the trailing ` arguments` boundary forces an exact name
-/// match — the marker `"parsing bash arguments"` does not appear in
-/// the message `"parsing bashlike arguments"`. Adversarial / model-
-/// supplied `raw_args` content can contain the marker text only for
-/// the same tool's own marker (the `{name}` in the marker is the
-/// dispatch-time tool name, not anything from `raw_args`), so the
-/// only side effect is the same tool's schema being appended to a
-/// non-parse error path — harmless.
+/// Keeps the prefix the failure-rate detector matches (#419); only a parse
+/// error appends the schema: #424.
 fn format_dispatch_error(tool: Tool, name: &str, e: &anyhow::Error) -> String {
     let err_str = format!("{e:#}");
     let arg_parse_marker = format!("parsing {name} arguments");
@@ -615,7 +509,6 @@ fn format_dispatch_error(tool: Tool, name: &str, e: &anyhow::Error) -> String {
     }
 }
 
-// ─── echo ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 struct EchoArgs {
@@ -628,7 +521,6 @@ fn execute_echo(raw_args: &str) -> Result<String> {
     Ok(args.text)
 }
 
-// ─── bash ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 struct BashArgs {
@@ -646,19 +538,9 @@ fn execute_bash(raw_args: &str, workspace_root: &Path) -> Result<String> {
         .unwrap_or(BASH_DEFAULT_TIMEOUT_SECS)
         .min(300);
 
-    // Use `timeout` (from coreutils, present on Alpine + most Linux) so
-    // we don't hand-roll a Rust timeout. macOS stock doesn't ship
-    // `timeout` in PATH; falling back to direct bash there lets the
-    // unit tests run on the host without forcing every dev to brew
-    // install coreutils. In production (Alpine container), `timeout`
-    // is always present.
-    //
-    // If `timeout` fires, exit code is 124 — we surface that marker
-    // explicitly in the returned text.
+    // Why coreutils `timeout` where present and plain bash where not: #3894.
     let shell = shell_for_commands();
-    // (#905) Capture once: gates BOTH the wrapper choice and the TIMED-OUT
-    // marker below, so a user command that happens to exit 124 isn't
-    // mislabeled as a timeout when the wrapper was never used.
+    // Why captured once: #905.
     let used_timeout = has_timeout_command();
     let mut cmd = if used_timeout {
         let mut c = Command::new("timeout");
@@ -671,18 +553,7 @@ fn execute_bash(raw_args: &str, workspace_root: &Path) -> Result<String> {
     };
     cmd.current_dir(workspace_root);
 
-    // (#2215) `timeout` (when present) only signals its DIRECT child — the
-    // shell — never anything the command backgrounds (`cmd &`, the shape
-    // `npx vitest` and friends leave behind: a live vite/esbuild dev-server
-    // process). And on a host with no `timeout` binary at all (the else
-    // branch above), NOTHING bounds the command. Either way a grandchild
-    // that inherits stdout/stderr keeps the pipe open long after the
-    // command itself is done, and a plain `.output()` blocks reading to
-    // EOF for as long as that grandchild lives — not the command's own
-    // bound. `run_bash_bounded` closes both gaps: it puts the whole
-    // invocation in its own process group and, once the command has
-    // exited (or our own deadline fires), kills the GROUP if the drains
-    // haven't reached EOF on their own within a short grace window.
+    // Why a process-group bound beyond `timeout`: #2215.
     let bounded = run_bash_bounded(
         cmd,
         Duration::from_secs(timeout_secs.saturating_add(BASH_GROUP_KILL_SLACK_SECS)),
@@ -693,18 +564,7 @@ fn execute_bash(raw_args: &str, workspace_root: &Path) -> Result<String> {
     let stderr = capped_text(&bounded.stderr, "stderr");
     let exit_code = bounded.exit_code.unwrap_or(-1);
 
-    // Two DIFFERENT outcomes, two different things to tell the model.
-    //
-    // A timeout — the coreutils wrapper's own 124, or this runner's
-    // deadline stepping in where there was no `timeout` binary — means the
-    // command was still running when its time ran out.
-    //
-    // A leftover kill means the opposite: the command FINISHED, on its own,
-    // inside its bound, and something it left running kept the output
-    // stream open afterwards. Reporting that as "TIMED OUT" (which it was,
-    // before #2215's review) tells a model that its successful command
-    // failed, and invites it to retry work that already succeeded — so it
-    // gets its own marker, naming the one thing that avoids the kill.
+    // A timeout and a killed leftover mean opposite things to the model: #2215.
     let timed_out_marker = if (used_timeout && exit_code == 124) || bounded.forced_timeout {
         format!(" (TIMED OUT after {timeout_secs}s)")
     } else if bounded.killed_leftovers {
@@ -723,29 +583,14 @@ fn execute_bash(raw_args: &str, workspace_root: &Path) -> Result<String> {
     ))
 }
 
-/// (#2215) Extra slack, beyond the tool's own `timeout_secs`, before
-/// [`run_bash_bounded`] forcibly steps in. Gives the coreutils `timeout`
-/// wrapper (when present) room to fire its OWN SIGTERM and report exit 124
-/// first — our own deadline is the backstop for the two cases it can't
-/// cover (no `timeout` binary at all; something the command backgrounded
-/// outliving the direct child `timeout` already killed), not a race against
-/// it.
+/// Why slack past the tool's own timeout: #2215.
 const BASH_GROUP_KILL_SLACK_SECS: u64 = 3;
 
-/// (#2215) How long, after the command's own process has exited (or our
-/// deadline in [`run_bash_bounded`] fires), the stdout/stderr drain threads
-/// get to reach EOF on their own before something the command left running
-/// is judged to be holding the pipe open and the whole process GROUP is
-/// killed to force it closed. A normal command's drains are already at (or
-/// a syscall away from) EOF the instant it exits — this is only reachable
-/// when a backgrounded grandchild inherited the pipe.
+/// Why a grace before the group kill: #2215.
 const GRANDCHILD_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// How often [`run_bash_bounded`]'s deadline loop polls `try_wait`.
 const BASH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// One stream of a bash command: the first [`BASH_STREAM_MAX_BYTES`] it wrote,
-/// and how many bytes it wrote in all.
 #[derive(Default)]
 struct CappedStream {
     kept: Vec<u8>,
@@ -760,8 +605,6 @@ impl CappedStream {
     }
 }
 
-/// The text of a captured stream, with a marker naming the dropped byte count
-/// when the cap cut it short.
 fn capped_text(stream: &CappedStream, name: &str) -> String {
     let text = String::from_utf8_lossy(&stream.kept);
     match stream.total - stream.kept.len() {
@@ -770,66 +613,23 @@ fn capped_text(stream: &CappedStream, name: &str) -> String {
     }
 }
 
-/// What one bounded bash invocation produced.
 struct BoundedBash {
     exit_code: Option<i32>,
     stdout: CappedStream,
     stderr: CappedStream,
-    /// `true` when THIS runner's own deadline (or the post-exit drain
-    /// grace) had to kill the process group directly — as opposed to the
-    /// coreutils `timeout` wrapper reporting its own exit 124. Distinct
-    /// from `used_timeout && exit_code == 124` in `execute_bash`: this
-    /// covers the case that wrapper cannot: no `timeout` binary at all.
-    ///
-    /// Means the command was STILL RUNNING when its time ran out —
-    /// distinct from [`killed_leftovers`](Self::killed_leftovers), which
-    /// is the command finishing on its own and something it left behind
-    /// being killed after it.
+    /// This runner's own deadline killed the group: the command was still running: #2215.
     forced_timeout: bool,
-    /// `true` when the command exited ON ITS OWN, within its bound, but
-    /// something it left running still held the stdout/stderr pipe open
-    /// past [`GRANDCHILD_DRAIN_GRACE`] and had to be killed — the #2215
-    /// mechanism. The command itself did NOT time out; conflating the two
-    /// reports `exit: 0 (TIMED OUT after 1s)` for a command that succeeded
-    /// in milliseconds, which is a false statement to the model reading
-    /// this tool result.
+    /// The command exited in time but something it left held the pipe: #2215.
     killed_leftovers: bool,
 }
 
-/// Which pipe a drain thread is reading — the two have different types and
-/// this keeps the one drain body shared between them. Mirrors
-/// `darkmux-crew`'s `bounded_command::DrainSource` — same shape, same
-/// reasoning, duplicated rather than shared because `runtime/` is a
-/// separate, non-workspace crate built into the container image and does
-/// not depend on the host-side crew crates.
+/// Duplicates darkmux-crew's `bounded_command`, which this crate cannot depend on: #2215.
 enum BashDrainSource {
     Out(std::process::ChildStdout),
     Err(std::process::ChildStderr),
 }
 
-/// (#2215) Run `cmd` with a hard deadline, in its OWN process group, so a
-/// backgrounded grandchild that inherits its stdout/stderr can never hold
-/// `execute_bash` hostage past the tool's own timeout.
-///
-/// Mechanism (same shape as `darkmux-crew`'s `bounded_command::run_bounded`,
-/// the sibling fix for the identical class of bug at the step-command
-/// layer, #2310/#2361): `spawn` + `try_wait` polling, stdout/stderr drained
-/// on background threads into shared buffers (never `read_to_end`/`.output()`
-/// directly — that call reads to EOF, which is exactly the hang this exists
-/// to close), and a hard kill of the whole process GROUP — not just the
-/// spawned pid.
-///
-/// The kill fires on either of two conditions, which the returned
-/// [`BoundedBash`] keeps DISTINCT because they mean opposite things to the
-/// model reading the tool result:
-///
-/// - `deadline` elapses with the command still running → `forced_timeout`.
-///   Killed immediately, before the drain grace: an EOF cannot arrive while
-///   the command that holds the pipe is still alive, so waiting first would
-///   only let it run further past its bound.
-/// - the command exits ON ITS OWN and the drains still haven't reached EOF
-///   within [`GRANDCHILD_DRAIN_GRACE`] → `killed_leftovers`. The command
-///   succeeded; something it left running is holding the pipe.
+/// Why a deadline and a process-group kill, with the two outcomes kept apart: #2215.
 fn run_bash_bounded(mut cmd: Command, deadline: Duration) -> Result<BoundedBash> {
     use std::io::Read;
 
@@ -839,12 +639,7 @@ fn run_bash_bounded(mut cmd: Command, deadline: Duration) -> Result<BoundedBash>
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        // Moves the CHILD into a NEW process group of its own (pgid ==
-        // its own pid) — never darkmux-runtime's own group. Every process
-        // the command forks (the shell, `timeout`, anything backgrounded)
-        // inherits this same group by default, which is what lets a single
-        // `kill -<pgid>` below reach a grandchild the command never told us
-        // about.
+        // Why its own group: #2215.
         cmd.process_group(0);
     }
 
@@ -875,17 +670,11 @@ fn run_bash_bounded(mut cmd: Command, deadline: Duration) -> Result<BoundedBash>
                     }
                 }
             }
-            // The receiver may already be gone (a prior EOF already
-            // satisfied every wait this function does) — never panic here.
             let _ = tx.send(());
         });
     }
     drop(eof_tx);
 
-    // Poll for the command's OWN exit, up to `deadline`. `Ok(None)` from
-    // `try_wait` just means "still running"; `Err` (rare — e.g. the pid
-    // already reaped from under us) is treated the same as "not exited",
-    // since the deadline/kill path below is safe to run either way.
     let started = Instant::now();
     let mut exit_status = None;
     let mut forced_timeout = false;
@@ -902,20 +691,11 @@ fn run_bash_bounded(mut cmd: Command, deadline: Duration) -> Result<BoundedBash>
     }
 
     if forced_timeout {
-        // The command is STILL RUNNING and out of time. Kill the group
-        // FIRST — waiting out `GRANDCHILD_DRAIN_GRACE` before killing
-        // would be waiting for an EOF that cannot arrive (the live
-        // command is itself holding the pipe), i.e. paying the grace to
-        // learn something already known, and letting the command run that
-        // much past its own bound. The pid has NOT been reaped here, so
-        // it is safe to signal directly as well as through the group.
+        // Why kill before the drain grace: #2215.
         kill_bash_group(pid, true);
         reap_bounded(&mut child, &mut exit_status);
     }
 
-    // Give the drains a short, bounded grace window to reach EOF on their
-    // own — the ordinary case, where nothing else was left running (and,
-    // after the kill above, the timed-out case too).
     let mut eofs_seen = 0u8;
     let grace_deadline = Instant::now() + GRANDCHILD_DRAIN_GRACE;
     while eofs_seen < 2 {
@@ -929,26 +709,12 @@ fn run_bash_bounded(mut cmd: Command, deadline: Duration) -> Result<BoundedBash>
         }
     }
 
-    // Reaching here with a drain still open means SOMETHING the command
-    // left running is holding the pipe (the #2215 mechanism) — killing
-    // only `pid` would never reach it, because it is a grandchild that
-    // re-parented away the moment the shell exited. The GROUP is ours (the
-    // child was moved into its own above), so this reaches exactly what
-    // the command left behind and nothing else.
+    // Why the group, not the pid: #2215.
     let killed_leftovers = eofs_seen < 2 && !forced_timeout;
     if eofs_seen < 2 {
-        // `pid` itself is already reaped by now (`try_wait` above, or
-        // `reap_bounded`), so signal ONLY the group: the pgid stays
-        // reserved while any member lives, and the member holding the pipe
-        // is exactly that. The bare pid, by contrast, is free to be
-        // recycled once reaped — so it is deliberately NOT signalled here,
-        // the one place this runner is stricter than its `darkmux-crew`
-        // sibling.
+        // Only the group once the pid is reaped, since a reaped pid can be recycled: #3894.
         kill_bash_group(pid, false);
-        // The kill releases the pipe; the drains should hit EOF promptly
-        // now. Bounded wait so a kill that somehow reached nothing can't
-        // reintroduce an unbounded hang — whatever was captured before
-        // this point is still returned.
+        // Why bounded: #2215.
         let final_deadline = Instant::now() + Duration::from_secs(1);
         while eofs_seen < 2 {
             let remaining = final_deadline.saturating_duration_since(Instant::now());
@@ -974,11 +740,7 @@ fn run_bash_bounded(mut cmd: Command, deadline: Duration) -> Result<BoundedBash>
     })
 }
 
-/// Reap a child we have just killed, bounded — the group is dead or dying,
-/// so this resolves within a poll tick or two. Bounded rather than
-/// `child.wait()` because an unbounded wait here is the same shape of
-/// hazard this whole module exists to remove: a process wedged in
-/// uninterruptible sleep would hold the dispatch open forever.
+/// Why bounded, not `child.wait()`: #2215.
 fn reap_bounded(child: &mut std::process::Child, exit_status: &mut Option<std::process::ExitStatus>) {
     let reap_deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < reap_deadline {
@@ -990,25 +752,8 @@ fn reap_bounded(child: &mut std::process::Child, exit_status: &mut Option<std::p
     }
 }
 
-/// SIGKILL the process group `pid` leads (`kill(-pid, SIGKILL)`), and —
-/// only when `also_signal_pid` says the child has NOT yet been reaped —
-/// the pid itself as a backstop for a child whose `process_group(0)` did
-/// not take, which is still in darkmux-runtime's OWN group and therefore
-/// unreachable by the negative-pid signal. (Signalling `-getpgrp()` to
-/// cover that case would take the runtime down with it, so it is never
-/// done.)
-///
-/// The signal goes through `kill(2)` directly rather than shelling out to
-/// a `kill` BINARY, for two reasons. (1) The binary is a dependency on the
-/// IMAGE, not on this crate: the runtime image is alpine, so `kill` is a
-/// busybox applet whose handling of a negative pid is a property of that
-/// applet, not of POSIX — and a BYO `--image` (#703) may ship a different
-/// one, or none. A group kill that silently reaches nothing is exactly the
-/// #2215 bug back again, just quieter. (2) This is the one code path that
-/// has to work when the container is at its `--pids-limit`, where spawning
-/// a helper process is itself what fails. Declaring the symbol keeps the
-/// runtime's deliberately tiny dep set unchanged — `std` links libc on
-/// every unix target, so `kill` is already there.
+/// Why `kill(2)` directly, not a `kill` binary, and the pid only before it is
+/// reaped: #3894.
 #[cfg(unix)]
 fn kill_bash_group(pid: u32, also_signal_pid: bool) {
     extern "C" {
@@ -1016,9 +761,8 @@ fn kill_bash_group(pid: u32, also_signal_pid: bool) {
     }
     const SIGKILL: i32 = 9;
     let pid = pid as i32;
-    // SAFETY: `kill(2)` takes two integers and returns one; there is no
-    // memory involved. A pid that no longer exists simply returns ESRCH,
-    // which is why both calls are unconditional-and-ignored.
+    // SAFETY: `kill(2)` takes two integers and touches no memory; a pid that is
+    // gone returns ESRCH, so both results are ignored.
     unsafe {
         kill(-pid, SIGKILL);
         if also_signal_pid {
@@ -1030,11 +774,8 @@ fn kill_bash_group(pid: u32, also_signal_pid: bool) {
 #[cfg(not(unix))]
 fn kill_bash_group(_pid: u32, _also_signal_pid: bool) {}
 
-/// Probe whether the `timeout` command is available. Alpine has it via
-/// coreutils-default-symlinks; stock macOS doesn't.
 fn has_timeout_command() -> bool {
-    // (#905) Cache the probe — `execute_bash` calls this on every command and
-    // the answer can't change within a dispatch; mirrors `shell_for_commands`.
+    // Why cached: #905.
     static HAS_TIMEOUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HAS_TIMEOUT.get_or_init(|| {
         Command::new("sh")
@@ -1046,12 +787,7 @@ fn has_timeout_command() -> bool {
     })
 }
 
-/// (#703 Slice 2) The shell to run agent `bash`-tool commands under. Prefer
-/// `bash` (the default image ships it and most commands assume it), but fall
-/// back to `sh` when bash isn't installed — so darkmux can inject into
-/// bare-alpine / minimal operator images that ship only busybox `sh`. Probed
-/// once via `sh` (which every Linux image has). The agent's tool is named
-/// `bash` regardless; this is just which interpreter actually runs the string.
+/// Why bash with an `sh` fallback: #703.
 fn shell_for_commands() -> &'static str {
     use std::sync::OnceLock;
     static SHELL: OnceLock<&'static str> = OnceLock::new();
@@ -1070,29 +806,13 @@ fn shell_for_commands() -> &'static str {
     })
 }
 
-// ─── read ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 struct ReadArgs {
     path: String,
     /// 1-indexed line number to start reading at.
     offset: u64,
-    /// Max lines to return. `0` means "read everything from offset to
-    /// EOF" — the explicit-opt-in escape hatch. Forcing offset and limit
-    /// to be required parameters (rather than optional with defaults)
-    /// is a deliberate Phase 6i design choice: the model has to think
-    /// about what it actually needs before reading, and "I really need
-    /// the whole file" becomes a conscious decision (limit=0) rather
-    /// than the silent default.
-    ///
-    /// Phase 6l revert note: read does NOT take a `regions[]` array.
-    /// Read is a "standard" tool whose canonical shape (path, offset,
-    /// limit) is deeply burned into LLM training distributions; trying
-    /// to restructure it into a nested array broke the model's ability
-    /// to call it at all (70% serde error rate in Phase 6l). If the
-    /// model needs multiple reads in the same turn, it can emit
-    /// multiple `read` tool_calls in one assistant response — the
-    /// OpenAI tool-calling format supports that natively.
+    /// `0` reads to EOF. Why offset and limit are required, and why no `regions[]`: #196.
     limit: u64,
 }
 
@@ -1106,10 +826,6 @@ fn execute_read(raw_args: &str, workspace_root: &Path) -> Result<String> {
 
     let path = resolve_read(&args.path, workspace_root)?;
 
-    // Never more than the 1MB safety cap is read, even when limit=0, and
-    // never a named pipe or device (`read_regular`). The cap is the last line
-    // of defense against a model accidentally asking for an enormous binary;
-    // the offset/limit pair is the first.
     let start = read_regular(&path, READ_MAX_BYTES as u64)
         .with_context(|| format!("reading file: {:?}", workspace::shown(&path)))?;
 
@@ -1147,23 +863,11 @@ fn execute_read(raw_args: &str, workspace_root: &Path) -> Result<String> {
     Ok(format!("{sliced}{footer}"))
 }
 
-/// Slice `content` to lines [offset .. offset+limit). Returns just the
-/// sliced text (no footer). `limit == 0` means "from offset to EOF".
 fn slice_lines(content: &str, offset: u64, limit: u64) -> String {
     slice_lines_with_info(content, offset, limit).0
 }
 
-/// Like `slice_lines` but also returns (lines_returned, end_offset).
-/// end_offset is the 1-indexed line number of the last line returned
-/// (so the next region begins at end_offset+1).
-///
-/// (#2267) Every returned line carries its own 1-indexed FILE line number as
-/// `N: content` — the same `path:line:content` vocabulary `search` already
-/// emits, minus the path this call already named. Unnumbered output made the
-/// model count lines by hand to find the one it had been asked about (26% of
-/// one measured turn's reasoning was retyped source), and that cost lands in
-/// generation, where no tool-call metric sees it. No padding: alignment would
-/// buy nothing and every space is a token.
+/// Why every line carries its file line number: #2267.
 fn slice_lines_with_info(content: &str, offset: u64, limit: u64) -> (String, u64, u64) {
     let start = offset.saturating_sub(1) as usize;
     let all_lines: Vec<&str> = content.lines().skip(start).collect();
@@ -1180,7 +884,6 @@ fn slice_lines_with_info(content: &str, offset: u64, limit: u64) -> (String, u64
     (numbered, returned, end_offset)
 }
 
-// ─── write ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 struct WriteArgs {
@@ -1188,10 +891,7 @@ struct WriteArgs {
     content: String,
 }
 
-/// (#2267 review) Does `text` look like a `read` result pasted back — every
-/// non-empty line carrying a `N: ` prefix with consecutive N? Two or more such
-/// lines is the signature; a file whose lines merely start with numbers (a
-/// YAML mapping, a numbered list) does not count up by one from line to line.
+/// Why consecutive numbered lines mark a pasted `read` result: #2267.
 fn looks_like_read_echo(text: &str) -> bool {
     let mut expected: Option<u64> = None;
     let mut seen = 0usize;
@@ -1218,9 +918,7 @@ fn execute_write(raw_args: &str, workspace_root: &Path) -> Result<String> {
     execute_write_hooked(raw_args, workspace_root, &|_| {})
 }
 
-/// `execute_write` with a hook that runs between the resolve and the open, so
-/// a test can plant the post-resolve symlink race on the tool path itself
-/// (#3073). Production passes a no-op.
+/// A test seam between the resolve and the open: #3073.
 fn execute_write_hooked(
     raw_args: &str,
     workspace_root: &Path,
@@ -1240,9 +938,7 @@ fn execute_write_hooked(
     write_resolved(&path, &args.content)
 }
 
-/// Write to an already-resolved path. Separate from `execute_write` so the
-/// resolve-then-open window is a testable seam (#3073): the open is
-/// `O_NOFOLLOW`, so a symlink planted after the resolve is refused.
+/// The open is `O_NOFOLLOW`, so a symlink planted after the resolve is refused: #3073.
 fn write_resolved(path: &Path, content_str: &str) -> Result<String> {
     let path = path.to_path_buf();
     write_file_nofollow(&path, content_str.as_bytes())
@@ -1255,7 +951,6 @@ fn write_resolved(path: &Path, content_str: &str) -> Result<String> {
     ))
 }
 
-// ─── edit ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 struct EditOp {
@@ -1275,7 +970,6 @@ fn execute_edit(raw_args: &str, workspace_root: &Path) -> Result<String> {
     execute_edit_hooked(raw_args, workspace_root, &|_| {})
 }
 
-/// `execute_edit` with the same post-resolve hook as `execute_write_hooked`.
 fn execute_edit_hooked(
     raw_args: &str,
     workspace_root: &Path,
@@ -1293,16 +987,12 @@ fn execute_edit_hooked(
         return Err(anyhow!("edit: edits[] must contain at least one entry"));
     }
 
-    // (#3073) Resolve to the canonical in-workspace target (an in-workspace
-    // symlink such as CLAUDE.md -> AGENTS.md edits its target; an outside
-    // target is refused), then open that target with O_NOFOLLOW so a
-    // final-component swap after the resolve is refused too.
+    // Why resolve, then open with `O_NOFOLLOW`: #3073.
     let path = resolve_read(&args.path, workspace_root)?;
     after_resolve(&path);
     edit_resolved(&path, &args.edits)
 }
 
-/// Apply edits to an already-resolved path; the `O_NOFOLLOW` seam for edit.
 fn edit_resolved(path: &Path, edits: &[EditOp]) -> Result<String> {
     let path = path.to_path_buf();
     let original = read_whole_regular(&path, WHOLE_FILE_MAX_BYTES)
@@ -1371,13 +1061,7 @@ fn apply_edits(
     Ok((content, total_replacements))
 }
 
-// ─── search ───────────────────────────────────────────────────────────────
 
-/// Directories the recursive walk auto-skips. These are conventional
-/// dependency / build-output / VCS dirs that almost never contain code
-/// the operator wants to search and that hugely inflate result counts
-/// if visited. Hidden directories (`.git`, `.cache`, anything starting
-/// with `.`) are skipped via the leading-dot check, not this list.
 const SEARCH_EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
     "dist",
@@ -1386,9 +1070,6 @@ const SEARCH_EXCLUDED_DIRS: &[&str] = &[
     "coverage",
 ];
 
-/// Per-match line length cap. Lines longer than this are truncated with
-/// a `...` marker so a single absurdly-long minified-JS line can't blow
-/// the whole result payload.
 const SEARCH_LINE_MAX_CHARS: usize = 200;
 
 #[derive(Debug, Deserialize)]
@@ -1445,20 +1126,15 @@ fn execute_search(raw_args: &str, workspace_root: &Path) -> Result<String> {
     }
 }
 
-/// What a search found: its matches, and the files it searched only the
-/// first [`SEARCH_FILE_MAX_BYTES`] of.
 #[derive(Default)]
 struct Found {
     hits: Vec<String>,
     cut: Vec<String>,
 }
 
-/// How many cut files [`Found::cut_note`] names before it only counts.
 const SEARCH_CUT_NAMED: usize = 10;
 
 impl Found {
-    /// A line telling the model which files were searched only in part, or
-    /// nothing when none was.
     fn cut_note(&self) -> String {
         if self.cut.is_empty() {
             return String::new();
@@ -1472,8 +1148,6 @@ impl Found {
     }
 }
 
-/// The text of what a search read of a file: `None` for a file that is not
-/// UTF-8 text. A cut that splits a character keeps what comes before it.
 fn searchable_text(start: &workspace::FileStart) -> Option<&str> {
     match std::str::from_utf8(&start.bytes) {
         Ok(text) => Some(text),
@@ -1493,9 +1167,6 @@ fn search_file(
         return;
     }
 
-    // At most the first SEARCH_FILE_MAX_BYTES, from a regular file only.
-    // Binary / non-UTF8 files are silently skipped (the model wanted text
-    // matches; returning mojibake helps nobody).
     let Ok(start) = read_regular(path, SEARCH_FILE_MAX_BYTES) else { return };
     let Some(content) = searchable_text(&start) else { return };
 
@@ -1532,8 +1203,6 @@ fn search_dir(dir: &Path, ws_root: &Path, pattern: &str, found: &mut Found, max:
         Err(_) => return,
     };
 
-    // Collect + sort for deterministic output. Bounded by directory size
-    // (worst case: one big directory; we still cap by max_results below).
     let mut sorted: Vec<_> = entries.filter_map(|e| e.ok()).collect();
     sorted.sort_by_key(|e| e.file_name());
 
@@ -1545,9 +1214,6 @@ fn search_dir(dir: &Path, ws_root: &Path, pattern: &str, found: &mut Found, max:
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
-        // Skip hidden (any leading-dot name — covers .git, .cache, .next,
-        // .env files we don't want to surface, etc.) and the excluded
-        // dependency / build dirs.
         if name_str.starts_with('.') {
             continue;
         }
@@ -1555,9 +1221,6 @@ fn search_dir(dir: &Path, ws_root: &Path, pattern: &str, found: &mut Found, max:
             continue;
         }
 
-        // symlink_metadata: does NOT follow symlinks. We use this to (a)
-        // detect symlinks and skip them and (b) get the actual type of
-        // non-symlink entries.
         let sym_meta = match std::fs::symlink_metadata(entry.path()) {
             Ok(m) => m,
             Err(_) => continue,
@@ -1580,8 +1243,7 @@ mod bounds_tests;
 
 #[cfg(test)]
 mod tests {
-    /// (#3074) Which tools a resume must not replay silently. Exhaustive over
-    /// `Tool::ALL`, so a new tool has to be classified here too.
+    /// Exhaustive over `Tool::ALL`, so a new tool is classified here too: #3074.
     #[test]
     fn may_change_workspace_for_every_tool() {
         for tool in Tool::ALL {
@@ -1593,19 +1255,11 @@ mod tests {
         }
     }
 
-    // (#2268) `Tool::ALL`, `name`, and `from_name` are generated from one
-    // list by the `tools!` macro, so membership cannot drift and a round-trip
-    // through `from_name` is true by construction (review round 3: such a
-    // test pinned only the one literal it named). What a generated list CAN
-    // still get wrong is the WIRE NAMES themselves — a typo, a duplicate, a
-    // reorder — and those are the model-facing contract. So: a golden of the
-    // whole set, in order. Adding a tool is a deliberate edit here too.
+    // The wire names are the model-facing contract, so the whole set is a golden: #2268.
     #[test]
     fn the_wire_name_set_is_exactly_this() {
         let names: Vec<&str> = super::Tool::ALL.iter().map(|t| t.name()).collect();
         assert_eq!(names, ["echo", "bash", "read", "write", "edit", "search", "create_finding", "create_mod"]);
-        // and no two variants share a wire name (a duplicate would also be an
-        // unreachable-pattern error under -D warnings in from_name)
         let mut sorted = names.clone();
         sorted.sort_unstable();
         sorted.dedup();
@@ -1620,7 +1274,6 @@ mod tests {
         tempfile::Builder::new().prefix("darkmux-runtime-tools-test").tempdir().expect("create tempdir")
     }
 
-    // ─── echo ─────────────────────────────────────────────────────────────
 
     #[test]
     fn echo_returns_text_arg() {
@@ -1634,7 +1287,6 @@ mod tests {
         assert!(result.contains("not available"));
     }
 
-    // ─── bash ─────────────────────────────────────────────────────────────
 
     #[test]
     fn bash_returns_stdout_and_exit_code() {
@@ -1645,10 +1297,7 @@ mod tests {
         assert!(result.contains("from-bash"));
     }
 
-    /// (#3073) A command's output is capped per stream: the tool result
-    /// carries the first `BASH_STREAM_MAX_BYTES`, a marker naming how many
-    /// bytes were dropped, and the command still runs to completion (the
-    /// drain keeps reading, so a full pipe never blocks it).
+    /// Why: #3073.
     #[test]
     fn bash_caps_each_stream_and_says_how_much_was_dropped() {
         let ws = fresh_workspace();
@@ -1700,33 +1349,8 @@ mod tests {
         );
     }
 
-    /// (#2215) A command that backgrounds a detached grandchild (`cmd &`,
-    /// e.g. `npx vitest` leaving a vite/esbuild dev-server process behind)
-    /// hangs `execute_bash` for as long as that grandchild lives, REGARDLESS
-    /// of `timeout_seconds` — not just past it, indefinitely.
-    ///
-    /// Mechanism: the grandchild inherits the shell's stdout/stderr file
-    /// descriptors. `timeout` (the wrapper `execute_bash` shells out to on
-    /// Linux) only signals its DIRECT child — the shell — never the whole
-    /// process group, so killing the shell (or the shell simply finishing,
-    /// as it does here with no `timeout` binary on the macOS test host —
-    /// `has_timeout_command()` is false) leaves the grandchild's copy of the
-    /// write end of the pipe open. `Command::output()` reads stdout/stderr
-    /// to EOF before returning, and EOF never arrives until EVERY process
-    /// holding the write end closes it — so the read blocks for the
-    /// grandchild's full lifetime, not the command's.
-    ///
-    /// This is the runtime-side mechanism behind #2215's field report: a
-    /// dispatch wedged with `darkmux-runtime` (PID 1) blocked and six zombie
-    /// `timeout` children (already exited, unreaped because the parent never
-    /// returned from this exact read), on tool-heavy dispatches running
-    /// `npx vitest`. Bounded to 3s here with `sleep 5` as the stand-in
-    /// grandchild — proportionally identical to the field case's minutes-long
-    /// dev-server holds, just fast enough to run in CI.
-    ///
-    /// Run on a background thread with a bounded `recv_timeout` so a
-    /// reproduction of the bug fails LOUDLY (the assertion below) instead of
-    /// hanging the test binary forever.
+    /// Why: #2215. Runs on a thread with a bounded `recv_timeout` so the bug fails
+    /// loudly instead of hanging the test binary.
     #[test]
     fn bash_does_not_hang_past_a_backgrounded_grandchild_holding_the_pipe() {
         let ws = fresh_workspace();
@@ -1740,8 +1364,6 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = execute_bash(&raw, &ws_path);
-            // The receiver may already have given up (test failed and
-            // moved on) — a dropped receiver must not panic this thread.
             let _ = tx.send(result);
         });
 
@@ -1754,21 +1376,14 @@ mod tests {
              direct child and keeps the pipe open)"
         );
     }
-    // ─── (#2215 review) executed bound-and-kill verification ──────────────
 
-    /// A sleep duration no other process on this machine is using — the
-    /// test binary's own pid as a fractional part, so a leftover from an
-    /// EARLIER run (or another worktree's suite) can never satisfy the
-    /// `pgrep` these tests do. Mirrors `darkmux-crew`'s `bounded_command`
-    /// tests, which prove the same property for the step-command layer.
+    /// Unique per test binary, so a leftover from another run cannot satisfy `pgrep`.
     #[cfg(unix)]
     fn sleep_marker(tag: u32) -> String {
         format!("221{tag}.{}", std::process::id())
     }
 
-    /// Surviving pids for `sleep <marker>`, retried for up to ~3s — the
-    /// group kill is delivered synchronously but the kernel reaps
-    /// asynchronously. Empty string = nothing left.
+    /// Retried for ~3s: the kill is synchronous, the reaping is not.
     #[cfg(unix)]
     fn sleep_survivors(m: &str) -> String {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -1785,11 +1400,7 @@ mod tests {
         }
     }
 
-    /// (#2215) The bound RETURNS, and the process it left behind is GONE.
-    /// Returning promptly alone would still leak the grandchild — and a
-    /// leak inside a `--pids-limit=512` container is the same wedge one
-    /// dispatch later. The marker is a unique sleep duration so `pgrep`
-    /// can only match this test's own descendant.
+    /// Why: #2215.
     #[test]
     #[cfg(unix)]
     fn the_group_kill_reaches_the_grandchild_that_held_the_pipe() {
@@ -1812,10 +1423,6 @@ mod tests {
         assert!(elapsed < Duration::from_secs(8), "took {elapsed:?}");
         assert!(out.contains("parent-done"), "the command's own output is still captured: {out}");
         assert!(left.is_empty(), "the pipe-holding grandchild survived the group kill: {left}");
-        // The command SUCCEEDED — it must not be reported to the model as
-        // a timeout, which is what conflating the two outcomes did before
-        // this review: `exit: 0 (TIMED OUT after 1s)` for a command that
-        // finished in milliseconds, inviting a retry of work that worked.
         assert!(out.starts_with("exit: 0"), "the command's own exit is reported: {out}");
         assert!(
             !out.contains("TIMED OUT"),
@@ -1827,11 +1434,7 @@ mod tests {
         );
     }
 
-    /// The bound must not be trigger-happy: a command that legitimately
-    /// runs for a while, emits output the whole time, and finishes INSIDE
-    /// its own `timeout_seconds` is never killed and never marked timed
-    /// out. Without this, making the runner kill unconditionally would
-    /// leave the test above green.
+    /// Without this, a runner that always kills would leave the test above green.
     #[test]
     #[cfg(unix)]
     fn a_productive_command_inside_its_own_timeout_is_neither_killed_nor_marked() {
@@ -1850,17 +1453,12 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(1500), "it really did run for a while: {elapsed:?}");
     }
 
-    /// (#2215) The runner's OWN deadline is a real bound even with no
-    /// `timeout` binary in PATH (stock macOS; any image whose busybox was
-    /// built without the applet) — the case where, before this fix,
-    /// NOTHING bounded the command at all. The group kill must reach the
-    /// direct child too, not only what it forked.
+    /// Why: #2215.
     #[test]
     #[cfg(unix)]
     fn with_no_timeout_binary_the_runners_own_deadline_still_kills_the_command() {
         if has_timeout_command() {
-            // On a host that HAS `timeout`, the coreutils wrapper fires
-            // first and this test would be measuring that instead.
+            // Where `timeout` exists it fires first, and this would measure that instead.
             return;
         }
         let ws = fresh_workspace();
@@ -1881,12 +1479,8 @@ mod tests {
         assert!(left.is_empty(), "the command survived its own deadline: {left}");
     }
 
-    // ─── create_finding: harness-captured context (#1959) ─────────────────
 
-    // The tier that PRODUCES candidates must not also author what the tier
-    // that JUDGES them gets to see. These assert the runtime reads the source
-    // itself, so a crawler cannot hand its judge a context that flatters its
-    // own finding.
+    // Why the runtime reads the source itself: #3894.
     fn finding_workspace(body: &str) -> tempfile::TempDir {
         let ws = fresh_workspace();
         std::fs::create_dir_all(ws.path().join("src")).unwrap();
@@ -1916,11 +1510,7 @@ mod tests {
         execute_create_finding(&raw, out, ws).unwrap().result
     }
 
-    /// (#2431 round 3) `answer` — a `confirm: "question"` rule's
-    /// structured yes/no/partly/cannot_tell field (`Tool::CreateFinding`'s
-    /// schema) — used to ride only the flow record's `emitted: verbatim`,
-    /// never the on-disk `FINDINGS_FILE` copy `crawl::unit_step`'s own
-    /// summary machinery can read directly. Parity: it is there now too.
+    /// Why: #2431.
     #[test]
     fn the_on_disk_record_carries_the_models_structured_answer() {
         let ws = finding_workspace(&numbered_src(5, 2, "  if (a && b) {"));
@@ -1935,10 +1525,6 @@ mod tests {
         assert_eq!(record["answer"], serde_json::json!("cannot_tell"), "{record}");
     }
 
-    /// A call with no `answer` at all (every non-question rule, and any
-    /// question rule a unit forgot) records `null`, never a missing key
-    /// that would make a consumer's `.get("answer")` ambiguous between
-    /// "omitted" and "this finding predates the field".
     #[test]
     fn the_on_disk_record_carries_a_null_answer_when_the_model_omitted_it() {
         let ws = finding_workspace(&numbered_src(5, 2, "  if (a && b) {"));
@@ -1950,12 +1536,7 @@ mod tests {
 
     #[test]
     fn an_accepted_report_returns_the_emission_verbatim_with_its_ordinal_and_a_rejected_one_returns_none() {
-        // (#2272) The trajectory's `args` is a 512-char viewer preview and
-        // cannot carry a crawl's product. What the model handed the tool
-        // comes back VERBATIM — darkmux does not know what is inside it;
-        // a hook's transform composes the destination payload from the
-        // record's metadata plus this blob — with the per-dispatch ordinal
-        // a transform can interpolate as an emit number.
+        // Why: #2272.
         let ws = finding_workspace(&numbered_src(20, 7, "  if (a && b && c) {"));
         let out = tempfile::tempdir().unwrap();
         let why = "y".repeat(2_000);
@@ -1986,14 +1567,7 @@ mod tests {
         assert!(rejected.emitted.is_none() && rejected.emit_seq.is_none(), "a rejected report emits nothing");
     }
 
-    /// (#2386 MF2) `execute_create_finding`'s key hand-back is unpinned at
-    /// its own call site without this — nothing above exercises the
-    /// KEY-BEARING branch of the RESULT text end to end (the test above
-    /// calls the no-identity form on purpose, and gets "Recorded." with no
-    /// key). Drives `execute_create_finding_with` directly with an
-    /// explicit dispatch identity, mirroring `execute_create_mod_with`'s
-    /// own test seam, and asserts the RESULT the model actually reads
-    /// carries the backticked key.
+    /// Why: #2386.
     #[test]
     fn execute_create_finding_with_hands_the_backticked_key_back_in_the_result() {
         let ws = finding_workspace(&numbered_src(5, 2, "  if (a && b) {"));
@@ -2008,10 +1582,7 @@ mod tests {
         assert_eq!(run.emit_seq, Some(1));
     }
 
-    // (#2267 review) A source line that ITSELF begins with `N: ` on line N:
-    // the compliant quote (prefix stripped) and the verbatim read quote
-    // (prefix kept) must BOTH be accepted — the first version accepted only
-    // the verbatim one and rejected the form its own description asks for.
+    // Why both forms: #2267.
     #[test]
     fn a_line_that_literally_starts_with_its_own_number_is_accepted_in_both_quote_forms() {
         let ws = finding_workspace(&numbered_src(90, 82, "82: foo"));
@@ -2032,9 +1603,7 @@ mod tests {
         assert!(r.starts_with("Recorded."), "{r}");
     }
 
-    // (#2267 review, MUST FIX) The numbering is on EVERY read, and the coder
-    // role reads then edits/writes. Prose in the description is not a guard:
-    // the runtime refuses to write line-numbered content back into a file.
+    // Why: #2267.
     #[test]
     fn write_refuses_content_that_still_carries_reads_line_prefixes() {
         let ws = fresh_workspace();
@@ -2050,8 +1619,6 @@ y = 2
 
     #[test]
     fn write_accepts_content_whose_lines_merely_start_with_a_number() {
-        // Not consecutive-from-somewhere, so not a read echo — a real file
-        // may start lines with `N: ` (a YAML mapping, a numbered list).
         let ws = fresh_workspace();
         let raw = serde_json::json!({"path": "list.md", "content": "1: apples\n1: pears\n7: plums\n"}).to_string();
         let r = execute_write(&raw, ws.path()).unwrap();
@@ -2072,7 +1639,6 @@ y = 2
         assert_eq!(fs::read_to_string(ws.path().join("a.py")).unwrap(), "x = 1\ny = 2\nz = 3\n");
     }
 
-    // ─── create_mod (#2265) ───────────────────────────────────────────────
 
     fn mod_workspace() -> tempfile::TempDir {
         let ws = fresh_workspace();
@@ -2087,10 +1653,6 @@ y = 2
         serde_json::from_str(line).expect("valid json")
     }
 
-    /// The accepted shape, whole: the emission is the model's arguments
-    /// untouched, the ordinal is the file's own line count (so it survives a
-    /// resume), and the recorded line carries the kit VERBATIM plus each
-    /// attachment's bytes.
     #[test]
     fn an_accepted_mod_records_a_line_and_returns_its_emission_verbatim() {
         let ws = mod_workspace();
@@ -2106,9 +1668,6 @@ y = 2
         assert!(run.result.starts_with("Recorded mod 1"), "{}", run.result);
         let emitted = run.emitted.expect("an accepted mod returns its emission");
         let mut expected: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        // Verbatim EXCEPT `attach`, which becomes the resolved list the host
-        // reads — see `the_emission_carries_resolved_attachments_in_the_shape_
-        // the_host_reads` for why the model's path strings cannot ride.
         expected["attach"] = serde_json::json!([
             {"path": "src/patch.diff", "bytes": "LS0tIGEKKysrIGIK"}
         ]);
@@ -2134,9 +1693,6 @@ y = 2
         assert_eq!(second.emit_seq, Some(2), "the ordinal is the mods-file count");
     }
 
-    /// A mod with neither `for` nor `attach` is ordinary: the kit alone is a
-    /// complete mod, and a model that does not know the finding key must
-    /// still be able to record the change it made.
     #[test]
     fn a_kit_alone_is_a_complete_mod() {
         let ws = mod_workspace();
@@ -2153,11 +1709,6 @@ y = 2
         assert_eq!(rec["attach"], serde_json::json!([]));
     }
 
-    /// Every rejection: names what to fix, records nothing, counts nothing,
-    /// and emits nothing. A `for` key that could address no finding is
-    /// refused HERE — the host must only ever see addressable keys, and a
-    /// rejection the model can read is louder than a host-side stderr line
-    /// it never sees.
     #[test]
     fn a_mod_is_refused_for_an_empty_kit_an_unaddressable_for_key_or_a_bad_attachment() {
         let ws = mod_workspace();
@@ -2192,15 +1743,11 @@ y = 2
             "a refused mod writes no line at all"
         );
 
-        // Malformed arguments get a teaching response, never an Err — a tool
-        // that errors reads to a model as "this tool is broken".
         let run = execute_create_mod("{not json", out.path(), ws.path()).unwrap();
         assert!(run.result.starts_with("NOT RECORDED"), "{}", run.result);
         assert!(run.result.contains("kit"), "the teaching response shows the shape: {}", run.result);
     }
 
-    /// The attachment cap is a REFUSAL, not a truncation: half a file is not
-    /// the data the kit needs, and the emission rides a flow record.
     #[test]
     fn an_attachment_over_the_cap_is_refused_with_its_size() {
         let ws = mod_workspace();
@@ -2227,8 +1774,6 @@ y = 2
         assert!(!out.path().join(MODS_FILE).exists(), "nothing recorded");
     }
 
-    /// Binary content survives the round trip — an attachment is bytes, not
-    /// text, and a kit's data may be an image or a compiled artifact.
     #[test]
     fn an_attachment_is_encoded_as_bytes_not_text() {
         let ws = mod_workspace();
@@ -2263,36 +1808,15 @@ y = 2
         out
     }
 
-    /// The fixture both sides of the runtime->host boundary read — the
-    /// canonical copy lives at repo-root `tests/fixtures/create_mod_wire.json`
-    /// (`crates/darkmux-crew` reads it directly from there). This is a
-    /// VENDORED read-only copy at `runtime/tests/fixtures/` instead of
-    /// `../tests/fixtures/` one directory up (#2544): the runtime crate is
-    /// its own standalone Cargo workspace (see `runtime/Cargo.toml`'s own
-    /// comment), and `cargo mutants --manifest-path runtime/Cargo.toml
-    /// --copy-vcs true` copies ONLY `runtime/` into its scratch build dir —
-    /// confirmed via its own `copy_tree` debug log — so a path reaching one
-    /// directory above `runtime/` doesn't exist there and failed the
-    /// mutation run's BASELINE (exit 4, nothing ever tested) on every
-    /// invocation, mutant or not. `tests/runtime_fixtures_in_sync.rs` (at
-    /// the repo root) is the guard against the vendored copy silently
-    /// drifting from the canonical one — regenerate this file from the
-    /// canonical copy if that guard fails, never hand-edit it out of sync.
-    /// Loaded at test RUNTIME (never `include_str!`), so the Docker image
-    /// build — which compiles this crate with no test targets — is
-    /// unaffected either way.
+    /// A vendored copy of repo-root `tests/fixtures/create_mod_wire.json`, kept in sync
+    /// by `tests/runtime_fixtures_in_sync.rs`: #2544.
     fn wire_fixture() -> serde_json::Value {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/create_mod_wire.json");
         serde_json::from_str(&std::fs::read_to_string(&path).expect("the wire fixture")).unwrap()
     }
 
-    /// (#2265 review, CRITICAL 1) The emission is the model's arguments with
-    /// `attach` REPLACED by the resolved `[{path, bytes}]` list — the shape
-    /// the HOST reads. The first version emitted the model's path strings,
-    /// so an accepted mod WITH an attachment recorded nothing at all: the
-    /// host read `a["path"]`, found a string, and bailed. Both sides now
-    /// assert against this one fixture.
+    /// Why: #2265.
     #[test]
     fn the_emission_carries_resolved_attachments_in_the_shape_the_host_reads() {
         let fx = wire_fixture();
@@ -2312,12 +1836,7 @@ y = 2
         );
     }
 
-    /// The two `for`-key predicates must agree, or a key the model is allowed
-    /// to send is a mod the host silently drops. One table, both crates.
-    ///
-    /// (#2544) Same vendored-copy reasoning as `wire_fixture` above — see
-    /// its doc comment. Canonical copy: repo-root
-    /// `tests/fixtures/finding_key_cases.json`.
+    /// Why a shared table, and why vendored: #2544.
     #[test]
     fn the_for_key_predicate_agrees_with_the_hosts_on_the_shared_table() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2335,14 +1854,10 @@ y = 2
         }
     }
 
-    /// The attachment budget is TOTAL and sized so the emission stays under
-    /// the host's own 64 KiB bound: an emission cut in half loses the kit,
-    /// which is the whole product of the call.
     #[test]
     fn attachments_are_bounded_in_total_so_the_emission_never_truncates() {
         let ws = mod_workspace();
         let out = tempfile::tempdir().unwrap();
-        // Two files, each under any per-file limit, together over the budget.
         let half = (MAX_ATTACHMENT_TOTAL_BYTES / 2) + 1024;
         std::fs::write(ws.path().join("a.bin"), vec![1u8; half as usize]).unwrap();
         std::fs::write(ws.path().join("b.bin"), vec![2u8; half as usize]).unwrap();
@@ -2360,8 +1875,6 @@ y = 2
         );
         assert!(!out.path().join(MODS_FILE).exists(), "nothing recorded");
 
-        // And the whole emission is bounded too, so a huge kit plus a legal
-        // attachment cannot push it past what the host will forward.
         let big_kit = "x".repeat(MAX_EMISSION_BYTES + 10);
         let run = execute_create_mod(
             &serde_json::json!({"kit": big_kit}).to_string(),
@@ -2373,9 +1886,7 @@ y = 2
         assert!(run.result.contains("65536"), "names the bound: {}", run.result);
     }
 
-    /// (#2265 review, NIT 7) `for` as a bare string is the near-miss a model
-    /// makes when it has exactly one finding. Accept it as a one-element
-    /// list rather than handing back a generic parse failure.
+    /// Why: #2265.
     #[test]
     fn a_single_for_key_may_be_a_bare_string() {
         let ws = mod_workspace();
@@ -2390,8 +1901,6 @@ y = 2
         assert_eq!(last_mod(out.path())["for"], serde_json::json!(["sess-a/1"]));
     }
 
-    /// `create_mod` is palette-named, exactly like `create_finding`: a role
-    /// that does not name it never sees it.
     #[test]
     fn create_mod_is_in_the_tool_list_and_is_not_a_general_catalog_tool() {
         assert!(matches!(Tool::from_name("create_mod"), Some(Tool::CreateMod)));
@@ -2403,16 +1912,8 @@ y = 2
         assert!(schema["properties"]["attach"].is_object());
     }
 
-    // ─── (#2386) no invented finding key anywhere the model can read ──
 
-    /// The measured defect: the description said "the form
-    /// `<dispatch>/<seq>`, e.g. `sess-abc/1`", and a reviewer seat
-    /// (qwen3.6-35b-a3b-turboquant-mlx, mission
-    /// `review-v2-1788589360-944ac8`) copied the example onto six mods,
-    /// plus the `sess-1` variations it derived from it. Every model-facing
-    /// string this tool can emit is checked, not just the description: the
-    /// schema the model is handed, the teaching shape every refusal ends
-    /// with, and the shape refusal itself.
+    /// Why: #2386.
     #[test]
     fn no_model_facing_create_mod_text_contains_an_example_finding_key() {
         let schema = Tool::CreateMod.parameters_schema().to_string();
@@ -2436,9 +1937,6 @@ y = 2
         }
     }
 
-    /// Removing the example is only half of it — a model with no key at all
-    /// would omit `for` and the link would be lost anyway. Every one of
-    /// those strings must say WHERE a real key comes from.
     #[test]
     fn create_mod_text_points_the_model_at_the_key_create_finding_returned() {
         for (what, text) in [
@@ -2450,25 +1948,18 @@ y = 2
         }
     }
 
-    /// The other half of the repair: `create_finding` hands the key back, so
-    /// the model HAS one to name. Before #2386 it answered "Recorded." and
-    /// the only key-shaped text in its whole context was the example above.
     #[test]
     fn create_finding_hands_back_the_key_the_store_will_use() {
         let m = recorded_finding_message(Some(&finding_key_for("sess-x", 3)), 3, 17);
         assert!(m.contains("`sess-x/3`"), "the key the host will file this under: {m}");
         assert!(m.contains("create_mod"), "and what it is FOR: {m}");
         assert!(m.contains("3 finding(s) so far, 17 remaining"), "budget back-pressure kept: {m}");
-        // A host that passed no --execution-id gets the pre-#2386 wording
-        // rather than an invented key.
         let none = recorded_finding_message(None, 1, 19);
         assert!(none.starts_with("Recorded. "), "{none}");
         assert!(!none.contains('/'), "no key is better than a guessed one: {none}");
     }
 
-    /// The key form MUST equal the host's own
-    /// `findings::build_record` -> `format!("{execution_id}/{seq}")`. A key the
-    /// model is told to use that the store files elsewhere is worse than none.
+    /// Must equal the host's `findings::build_record` key: #2386.
     #[test]
     fn the_key_form_is_session_slash_seq() {
         assert_eq!(finding_key_for("step-abc", 1), "step-abc/1");
@@ -2490,7 +1981,6 @@ y = 2
         assert!(none_yet.contains("recorded none"), "{none_yet}");
     }
 
-    /// The parroted key, exactly as it arrived in the live run.
     #[test]
     fn an_invented_key_from_another_dispatch_is_rejected() {
         let r = refuse_for_key("sess-abc/1", Some("crawl-unit-0001"), 2, "your brief text")
@@ -2499,20 +1989,13 @@ y = 2
         assert!(r.contains("sess-abc/1") && r.contains("does not name it"), "{r}");
     }
 
-    /// The coder seat's ordinary case: the finding was recorded by an
-    /// EARLIER dispatch and handed over in this one's brief, which
-    /// `findings::brief_block` renders as `<finding key="...">`. Refusing
-    /// that would break the review pipeline's whole finding -> mod path.
     #[test]
     fn a_foreign_key_this_dispatch_was_briefed_with_is_accepted() {
         let brief = "<finding key=\"crawl-x-0001/2\">\n context: ...\n</finding>";
         assert_eq!(refuse_for_key("crawl-x-0001/2", Some("me"), 0, brief), None);
     }
 
-    /// (#2386 review, item 3) The brief check was `brief.contains(key)`.
-    /// Probe 1 — PREFIX: a brief handing over `crawl-x/11` must not also
-    /// hand over `crawl-x/1`, which is a different finding and a substring
-    /// of the first.
+    /// Why: #2386.
     #[test]
     fn a_key_that_is_only_a_prefix_of_a_briefed_key_is_rejected() {
         let brief = "<finding key=\"crawl-x/11\">\n context: ...\n</finding>";
@@ -2521,30 +2004,21 @@ y = 2
         assert!(r.starts_with("REJECTED:"), "{r}");
     }
 
-    /// Probe 2 — PROSE: a key spelled in a sentence, a kit, or an earlier
-    /// mod's text is a MENTION, not a handover. Only the `key="…"` attribute
-    /// of a `<finding …>` tag hands a key over.
     #[test]
     fn a_key_merely_mentioned_in_prose_is_not_a_handover() {
         let brief = "Earlier someone proposed a change for sess-old/4; do not repeat it.";
         let r = refuse_for_key("sess-old/4", Some("me"), 0, brief).expect("refused");
         assert!(r.contains("does not name it"), "{r}");
-        // And a `key="…"` outside a `<finding>` opening tag is not one either.
         let sneaky = "<mod key=\"mod-1-aaa\">kit mentions key=\"sess-old/4\"</mod>";
         assert!(refuse_for_key("sess-old/4", Some("me"), 0, sneaky).is_some());
     }
 
-    /// Probe 3 — CANONICAL SEQ: `sess-a/02` and `sess-a/2` are ONE address
-    /// (`mods::canonical_finding_key` renumbers on the host). Both branches
-    /// of the check must agree with that and with each other.
     #[test]
     fn a_briefed_key_matches_across_seq_zero_padding() {
         let brief = "<finding key=\"sess-a/02\">x</finding>";
         assert_eq!(refuse_for_key("sess-a/2", Some("me"), 0, brief), None, "padded brief, bare for");
         let brief2 = "<finding key=\"sess-a/2\">x</finding>";
         assert_eq!(refuse_for_key("sess-a/02", Some("me"), 0, brief2), None, "bare brief, padded for");
-        // The same-dispatch branch canonicalizes too, so the two halves of
-        // this check never disagree about one address.
         assert_eq!(refuse_for_key("me/02", Some("me"), 2, ""), None);
         assert!(refuse_for_key("me/03", Some("me"), 2, "").is_some());
     }
@@ -2558,10 +2032,7 @@ y = 2
         assert!(brief_finding_keys("no tags here key=\"c/1\"").is_empty());
     }
 
-    /// (#2386 C9) `<findings …>` and `<finding-x …>` are not the `<finding
-    /// …>` tag `findings::brief_block` renders — a bare `<finding` prefix
-    /// match would read either as a hit and hand the model a key it never
-    /// actually received.
+    /// Why: #2386.
     #[test]
     fn brief_finding_keys_never_matches_a_finding_prefixed_tag_name() {
         assert!(
@@ -2572,14 +2043,11 @@ y = 2
             brief_finding_keys("<finding-x key=\"a/1\">body</finding-x>").is_empty(),
             "a hyphen-suffixed tag name is not a finding tag"
         );
-        // The real tag still matches.
         let keys = brief_finding_keys("<finding key=\"a/1\">body</finding>");
         assert!(keys.contains("a/1"), "{keys:?}");
     }
 
-    /// (#2386 review, item 4) The degraded mode must ANNOUNCE itself — a
-    /// silent fallback is what makes a host/image version mismatch present
-    /// as "mods link to nothing" with no way back to the cause.
+    /// Why: #2386.
     #[test]
     fn a_dispatch_with_no_execution_id_says_so_and_one_with_an_id_stays_quiet() {
         let notice = leniency_notice(None).expect("the degraded mode announces itself");
@@ -2588,16 +2056,11 @@ y = 2
         assert_eq!(leniency_notice(Some("step-x")), None, "a grounded dispatch says nothing");
     }
 
-    /// A runtime the host never told who it is cannot tell an invented key
-    /// from one of its own, so it accepts — a false refusal costs the model
-    /// its entire call, and the host still drops an unusable link.
     #[test]
     fn without_a_dispatch_identity_the_check_is_lenient() {
         assert_eq!(refuse_for_key("sess-abc/1", None, 0, ""), None);
     }
 
-    /// End to end through the tool: a `for` key this run never recorded is
-    /// NOT RECORDED, and nothing lands in `mods.jsonl`.
     #[test]
     fn create_mod_refuses_an_unrecorded_for_key_and_writes_nothing() {
         let ws = fresh_workspace();
@@ -2618,8 +2081,6 @@ y = 2
         );
     }
 
-    /// And the accept side still writes: the same call with a key this run
-    /// DID record goes through unchanged.
     #[test]
     fn create_mod_still_records_when_the_for_key_is_this_runs_own() {
         let ws = finding_workspace(&numbered_src(40, 10, "    let _ = risky();"));
@@ -2663,10 +2124,6 @@ y = 2
 
     #[test]
     fn a_quote_that_disagrees_with_the_cited_line_is_rejected_not_silently_corrected() {
-        // The realistic cause is a WRONG LINE NUMBER, not sloppy transcription.
-        // Recording the file's version anyway would attach evidence the model
-        // never examined to a `why` describing different code — a coherent-
-        // looking record that is wrong, which is worse than no record.
         let ws = finding_workspace(&numbered_src(60, 30, "    let _ = actual();"));
         let out = fresh_workspace();
         let resp = report(ws.path(), out.path(), 30, "    let _ = what_the_model_claimed();");
@@ -2685,8 +2142,6 @@ y = 2
 
     #[test]
     fn whitespace_alone_does_not_count_as_a_mismatch() {
-        // Rejecting on indentation would make the guard hostile rather than
-        // useful — the model is quoting from a rendered `read` result.
         let ws = finding_workspace(&numbered_src(60, 30, "    let _ = actual();"));
         let out = fresh_workspace();
         let resp = report(ws.path(), out.path(), 30, "let _ = actual();");
@@ -2747,13 +2202,8 @@ y = 2
         assert_eq!(rec["context_end"], 32);
     }
 
-    // ─── read ─────────────────────────────────────────────────────────────
 
-    // (#2267) `read` hands back `N: content`, N being the line's own number in
-    // the FILE. Measured cost of not doing this: on crawl mission
-    // `crawl-1788339231-148c18` a model spent 26% of one turn's reasoning
-    // retyping source as `NNN: …` to locate a line by hand, because the unit
-    // prompt named `App.tsx:186` and `read` returned 198 unnumbered lines.
+    // Why: #2267.
 
     #[test]
     fn read_numbers_each_line_with_its_own_file_line_number() {
@@ -2786,8 +2236,7 @@ y = 2
     #[test]
     fn read_byte_cap_branch_numbers_from_the_offset() {
         let ws = fresh_workspace();
-        // Each line is 16 bytes, so this comfortably exceeds READ_MAX_BYTES and
-        // the truncating branch is the one that renders.
+        // 16-byte lines, so this exceeds READ_MAX_BYTES.
         let content: String = (1..=200_000).map(|i| format!("{i:0>14}\n")).collect();
         assert!(content.len() > READ_MAX_BYTES);
         fs::write(ws.path().join("big.txt"), content).unwrap();
@@ -2803,9 +2252,6 @@ y = 2
 
     #[test]
     fn create_finding_accepts_evidence_that_kept_its_own_line_prefix() {
-        // The model quotes what `read` handed it, prefix and all. That is the
-        // literal line it examined, so it is accepted rather than rejected as
-        // a mismatch.
         let ws = finding_workspace(&numbered_src(100, 82, "    let _ = risky();"));
         let out = fresh_workspace();
         let msg = report(ws.path(), out.path(), 82, "82:     let _ = risky();");
@@ -2816,9 +2262,6 @@ y = 2
 
     #[test]
     fn create_finding_rejects_a_prefix_naming_a_different_line() {
-        // Only the CITED line's own prefix is strippable. `83: ` on a finding
-        // that cites line 82 is exactly the wrong-line-number error the
-        // mismatch guard exists to catch.
         let ws = finding_workspace(&numbered_src(100, 82, "    let _ = risky();"));
         let out = fresh_workspace();
         let msg = report(ws.path(), out.path(), 82, "83:     let _ = risky();");
@@ -2853,9 +2296,6 @@ y = 2
         let raw =
             serde_json::json!({"path": "a.txt", "offset": 1, "limit": 0}).to_string();
         let result = execute_read(&raw, ws.path()).unwrap();
-        // (#2267) Was `starts_with("line one\nline two\nline three")`. Numbering
-        // applies to the whole-file read too, so this is flipped to the numbered
-        // form rather than relaxed — it still pins the exact rendering.
         assert!(result.starts_with("1: line one\n2: line two\n3: line three"), "{result}");
         assert!(result.contains("read entire file"));
         assert!(result.contains("3 lines total"));
@@ -2946,7 +2386,6 @@ y = 2
         );
     }
 
-    // ─── write ────────────────────────────────────────────────────────────
 
     #[test]
     fn write_creates_file_in_workspace() {
@@ -2992,7 +2431,6 @@ y = 2
         let _ = fs::remove_file(&outside);
     }
 
-    // ─── edit ─────────────────────────────────────────────────────────────
 
     #[test]
     fn edit_single_replaces_unique_occurrence() {
@@ -3021,7 +2459,6 @@ y = 2
         .to_string();
         let err = execute_edit(&raw, ws.path()).unwrap_err();
         assert!(err.to_string().contains("appears 3 times"));
-        // File unchanged
         let after = fs::read_to_string(ws.path().join("a.txt")).unwrap();
         assert_eq!(after, "foo foo foo");
     }
@@ -3089,7 +2526,6 @@ y = 2
         })
         .to_string();
         let err = execute_edit(&raw, ws.path()).unwrap_err();
-        // resolve_read fails at canonicalize when the file doesn't exist
         assert!(err.to_string().contains("resolving"));
     }
 
@@ -3228,9 +2664,6 @@ y = 2
     fn edit_batch_later_edit_sees_earlier_edit_result() {
         let ws = fresh_workspace();
         fs::write(ws.path().join("a.txt"), b"hello world").unwrap();
-        // First edit produces "hello spike"; second edit operates on
-        // that result and changes "spike" to "rocket". This verifies
-        // the "applied against current state" contract.
         let raw = serde_json::json!({
             "path": "a.txt",
             "edits": [
@@ -3249,8 +2682,6 @@ y = 2
     fn edit_batch_is_atomic_on_failure() {
         let ws = fresh_workspace();
         fs::write(ws.path().join("a.txt"), b"hello world").unwrap();
-        // Second edit's old_string doesn't exist — the whole call must
-        // fail without modifying the file.
         let raw = serde_json::json!({
             "path": "a.txt",
             "edits": [
@@ -3262,13 +2693,10 @@ y = 2
         let err = execute_edit(&raw, ws.path()).unwrap_err();
         assert!(err.to_string().contains("edits[1]"));
         assert!(err.to_string().contains("not found"));
-        // File MUST be unchanged — the first edit's in-memory mutation
-        // never reached disk.
         let after = fs::read_to_string(ws.path().join("a.txt")).unwrap();
         assert_eq!(after, "hello world");
     }
 
-    // ─── search ───────────────────────────────────────────────────────────
 
     #[test]
     fn search_finds_pattern_in_single_file() {
@@ -3411,12 +2839,7 @@ y = 2
         assert!(!result.contains("binary.bin"));
     }
 
-    // ─── dispatch (integration with tool resolution) ──────────────────────
 
-    /// Convenience helper that lets the test specify a workspace root
-    /// for tools that would otherwise hit the hardcoded /workspace.
-    /// Phase 4 will plumb the workspace into the runtime properly;
-    /// for now this just exercises the function logic in tests.
     fn dispatch_inside_workspace(name: &str, raw_args: &str, ws: &Path) -> String {
         match Tool::from_name(name) {
             Some(Tool::Read) => match execute_read(raw_args, ws) {
@@ -3435,13 +2858,9 @@ y = 2
         }
     }
 
-    // ─── #424: tool-argument pre-flight ───────────────────────────────────
 
     #[test]
     fn dispatch_arg_parse_error_message_includes_schema_for_bash() {
-        // Malformed JSON: `command` field missing. dispatch should
-        // return an error string that includes the bash JSON-Schema
-        // so the model can correct on the next turn.
         let result = dispatch("bash", r#"{"not_command": "ls"}"#).result;
         assert!(
             result.contains("EXPECTED argument schema for 'bash'"),
@@ -3451,7 +2870,6 @@ y = 2
             result.contains("\"command\""),
             "schema must mention the expected `command` field. Got: {result}"
         );
-        // Preserves the #419 failure-rate-detection prefix.
         assert!(
             result.starts_with("tool 'bash' returned error:"),
             "must preserve the failure-marker prefix #419 depends on. Got: {result}"
@@ -3460,7 +2878,6 @@ y = 2
 
     #[test]
     fn dispatch_arg_parse_error_message_includes_schema_for_read() {
-        // Read requires `path`, `offset`, `limit`. Sending none of them.
         let result = dispatch("read", r#"{}"#).result;
         assert!(result.contains("EXPECTED argument schema for 'read'"));
         assert!(result.contains("\"path\""));
@@ -3478,18 +2895,7 @@ y = 2
 
     #[test]
     fn dispatch_non_arg_parse_error_does_not_add_schema() {
-        // A non-arg-parse error path — `read` with a well-shaped
-        // args object but a path that doesn't exist in the test
-        // environment. The arg-parser succeeds; the error fires
-        // downstream (file IO). Should still get wrapped with the
-        // "tool 'NAME' returned error:" prefix but NOT augmented
-        // with the schema — schema enrichment is specific to the
-        // arg-parsing failure mode #424 targets.
-        //
-        // Using `read` with a definitely-nonexistent path rather
-        // than `bash`-can't-spawn-in-/workspace because the latter
-        // is environment-dependent (silently becomes a different
-        // test if execute_bash ever tolerates a missing cwd).
+        // A missing file, not a missing cwd: a bash failure here would depend on the host.
         let result = dispatch(
             "read",
             r#"{"path": "/definitely/not/a/real/path", "offset": 1, "limit": 0}"#,
@@ -3506,7 +2912,6 @@ y = 2
 
     #[test]
     fn dispatch_successful_call_returns_unaugmented_result() {
-        // No error, no schema in output.
         let result = dispatch("echo", r#"{"text": "hi"}"#).result;
         assert_eq!(result, "hi");
         assert!(!result.contains("EXPECTED argument schema"));
@@ -3514,8 +2919,6 @@ y = 2
 
     #[test]
     fn dispatch_unknown_tool_does_not_add_schema() {
-        // Unknown tools never had a schema-aware path — message
-        // shape preserved.
         let result = dispatch("nonexistent_tool", r#"{}"#).result;
         assert!(result.contains("not available"));
         assert!(!result.contains("EXPECTED argument schema"));
@@ -3523,51 +2926,17 @@ y = 2
 
     #[test]
     fn dispatch_arg_parse_error_includes_underlying_serde_error() {
-        // Should preserve serde's specific error message so the model
-        // gets BOTH "what was wrong" and "what's expected" in one
-        // result.
         let result = dispatch("echo", r#"{"wrong_field": "hi"}"#).result;
-        // serde error names the missing field
         assert!(result.contains("text"), "must mention the expected field name. Got: {result}");
-        // schema also included
         assert!(result.contains("EXPECTED argument schema for 'echo'"));
     }
 }
 
-// ─── (#2386) this dispatch's finding-key identity ─────────────────────────
-//
-// The finding STORE is host-side: `dispatch_internal.rs::materialize_finding`
-// keys every accepted `create_finding` call as `<execution-id>/<emit_seq>`.
-// Until #2386 the runtime knew neither half, so `create_finding` could only
-// answer "Recorded." — the model had no key to name in a later `create_mod`'s
-// `for`, and the only key text anywhere in its context was the tool
-// description's own invented example (`sess-abc/1`). A reviewer seat copied
-// it onto six mods in one live run; each was stored as a link to nothing, so
-// the coder phase redid work that had already been done.
-//
-// The host now passes `--execution-id`, which is enough for both halves of the
-// repair: `create_finding` hands back the REAL key, and `create_mod` can tell
-// a key this run actually minted (or was handed in its brief) from one the
-// model invented.
+// This dispatch's finding-key identity: #2386.
 static EXECUTION_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static DISPATCH_BRIEF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Record what this dispatch is, once, before the loop runs. `execution_id` is
-/// `None` when the host passed no `--execution-id` (an older host, or a
-/// non-dispatch invocation), which leaves both tools at their pre-#2386
-/// behavior rather than guessing an identity.
-/// (#2386 review, item 4) What a dispatch with no `--execution-id` says on
-/// stderr — `None` when there is nothing to say.
-///
-/// Without an id this runtime silently drops to pre-#2386 behavior:
-/// `create_finding` returns no key, and `create_mod` accepts any shape-valid
-/// `for`. The usual cause is a version mismatch (an OLD darkmux binary
-/// driving a NEW image), and the symptom — mods that link to nothing — shows
-/// up far from the cause. One line here is the difference between a
-/// diagnosable mismatch and a mystery.
-///
-/// A `[darkmux-runtime]` prefix, per the self-identifying-provenance
-/// convention for text the runtime speaks in its own voice.
+/// Why a dispatch with no `--execution-id` says so on stderr: #2386.
 fn leniency_notice(execution_id: Option<&str>) -> Option<&'static str> {
     execution_id.is_none().then_some(
         "[darkmux-runtime] no --execution-id was passed: finding keys cannot be grounded on this \
@@ -3594,20 +2963,7 @@ fn dispatch_brief() -> &'static str {
     DISPATCH_BRIEF.get().map(String::as_str).unwrap_or("")
 }
 
-/// The key `create_finding`'s host-side record will carry for the `seq`-th
-/// finding of this dispatch — the address the model names in `create_mod`'s
-/// `for`. `None` when this run has no identity to build one from.
-///
-/// It MUST agree with `crate::findings::build_record`'s own
-/// `format!("{execution_id}/{seq}")` on the host: a key the model is told to
-/// use and the store then files under a different address is worse than no
-/// key at all.
-///
-/// (#2386 MF2) Takes the dispatch identity IN rather than reading the
-/// process-wide `execution_id()` itself — mirrors `execute_create_mod_with`'s
-/// own reason for existing (a test that needs an identity should not have
-/// to set an `OnceLock` every later test in the binary would then inherit).
-/// The real call site (`execute_create_finding`) passes `execution_id()`.
+/// Must agree with the host's `findings::build_record` key: #2386.
 fn finding_key_with(my_dispatch: Option<&str>, seq: usize) -> Option<String> {
     my_dispatch.map(|d| finding_key_for(d, seq))
 }
@@ -3616,33 +2972,18 @@ fn finding_key_for(dispatch: &str, seq: usize) -> String {
     format!("{dispatch}/{seq}")
 }
 
-/// The `create_finding` response text. Pure, so the key-bearing and
-/// key-less forms are both testable without touching the process-wide
-/// dispatch identity.
 fn recorded_finding_message(key: Option<&str>, recorded: usize, remaining: usize) -> String {
-    // Back-pressure through the return value: the model is TOLD where it
-    // stands so it can self-limit, and the cap enforces it regardless. Soft
-    // signal plus hard bound, the same shape as the inactivity budget.
     let tail = format!(
         "{recorded} finding(s) so far, {remaining} remaining in this run's budget. \
          Continue examining the scope; report the next one when you find it."
     );
     match key {
-        // The key is FIRST and quoted, because it is the one part of this
-        // response the model has to carry forward into another call.
         Some(k) => format!("Recorded finding `{k}`. Name `{k}` in `for` if you propose a change for it with `create_mod`. {tail}"),
         None => format!("Recorded. {tail}"),
     }
 }
 
-/// Split a key into `(dispatch, seq)` with the seq PARSED — the one place
-/// this crate decides what a key means.
-///
-/// **Must agree with the host's `mods::canonical_finding_key`**, which
-/// renumbers the seq so `sess-a/01` and `sess-a/1` are one address. Comparing
-/// raw text instead lets the two halves of this check disagree with each
-/// other and with the store: `/02` in a brief would not match `/2` in a
-/// `for`, while the same-dispatch branch (which parses) would accept it.
+/// Must agree with the host's `mods::canonical_finding_key`: #2386.
 fn canonical_parts(key: &str) -> Option<(&str, u64)> {
     let (dispatch, seq) = key.rsplit_once('/')?;
     Some((dispatch, seq.parse().ok()?))
@@ -3653,28 +2994,14 @@ fn canonical_key(key: &str) -> Option<String> {
     Some(format!("{dispatch}/{seq}"))
 }
 
-/// Every finding key this dispatch's brief DECLARES, canonical — read only
-/// from the `key="…"` attribute of a `<finding …>` opening tag, which is the
-/// shape `findings::brief_block` renders.
-///
-/// **Not a substring search.** The first version asked `brief.contains(key)`,
-/// which accepts three things it should not: `crawl-x/1` whenever the brief
-/// mentions `crawl-x/11` (a prefix of a longer key), any key a kit or a prose
-/// sentence happens to spell (a mention is not a handover), and — because it
-/// compares raw text — it disagrees with the same-dispatch branch about
-/// `/02` versus `/2`. A key is handed over by the brief's own structure or it
-/// is not handed over.
+/// Read only from the `key=` of a `<finding ...>` opening tag, never a substring
+/// search: #2386.
 fn brief_finding_keys(brief: &str) -> std::collections::BTreeSet<String> {
     let mut keys = std::collections::BTreeSet::new();
     let mut rest = brief;
-    // (#2386 C9) The trailing space is the attribute boundary — `find`ing
-    // the bare `<finding` prefix also matches `<findings …>` and
-    // `<finding-x …>`, neither of which is the tag `findings::brief_block`
-    // renders.
+    // Why the trailing space: #2386.
     while let Some(at) = rest.find("<finding ") {
         let after = &rest[at + "<finding ".len()..];
-        // Bound the search to THIS opening tag, so a `key="…"` in some later
-        // element's body can never be read as this one's attribute.
         let tag = match after.find('>') {
             Some(end) => &after[..end],
             None => after,
@@ -3692,27 +3019,8 @@ fn brief_finding_keys(brief: &str) -> std::collections::BTreeSet<String> {
     keys
 }
 
-/// (#2386) Whether a `for` key can address a finding AT ALL from inside this
-/// dispatch, and why not when it cannot. `None` = accept.
-///
-/// Two, and only two, sources give a model a real finding key:
-///
-/// 1. a `create_finding` call THIS run made (`<my-session>/<seq>`, and the
-///    seq cannot run ahead of what has actually been recorded), or
-/// 2. a `<finding key="…">` block in this dispatch's own brief — the coder
-///    seat's ordinary case, where the finding was recorded by an EARLIER
-///    dispatch (`findings::brief_block` renders the key verbatim).
-///
-/// Anything else was invented. Refusing it here rather than host-side is
-/// deliberate and is the whole point: the host's materializer runs after the
-/// tool already answered, so its only options are to drop the link silently
-/// or throw away a good kit. At the tool boundary the model READS the
-/// refusal and can call again with the right key — `failure_rate.rs`
-/// classifies a `REJECTED:` reply from this tool as a repairable failure.
-///
-/// Lenient when this run has no identity (`execution_id()` is `None`): a
-/// runtime the host did not tell who it is cannot distinguish (1) from an
-/// invention, and a false refusal costs the model its whole call.
+/// `None` accepts. Why only this run's findings and the brief's, why at the tool
+/// boundary, and why lenient with no identity: #2386.
 fn refuse_for_key(key: &str, my_dispatch: Option<&str>, recorded: usize, brief: &str) -> Option<String> {
     let me = my_dispatch?;
     let (dispatch, n) = canonical_parts(key)?;
@@ -3743,70 +3051,25 @@ fn refuse_for_key(key: &str, my_dispatch: Option<&str>, recorded: usize, brief: 
     ))
 }
 
-// ─── create_finding ───────────────────────────────────────────────────────
-//
-// (#1959) The crawler's output channel, and a DIFFERENT shape from escalation.
-//
-//   escalation  harness-produced, terminal, "I cannot proceed"      0 or 1
-//   finding     MODEL-produced, mid-run, "here is an artifact"      0..N
-//
-// A finding is a CLAIM, unconfirmed by construction — which is exactly why it
-// needs to be structured rather than narrated. A tool call is structured by
-// construction; prose has to be parsed, and parsing model prose for structure
-// is the same class of mistake as searching for a `</think>` the model may
-// never emit.
-//
-// Findings append to their own file beside the trajectory rather than routing
-// through it. Three things fall out for free: the run's accumulation file IS
-// this file, a killed run keeps every finding already reported, and the tool
-// needs no shared state — the line count IS the count.
+// The crawler's output channel: #1959.
 
-/// Hard ceiling per dispatch. A crawler reporting more than this from one
-/// scope is not being thorough, it is pattern-matching noise — so the cap is
-/// also a signal, not just a limit (see the returned `budget_remaining`, and
-/// the finding-rate invariant in #1956).
+/// Why a cap: #1956.
 const MAX_FINDINGS_PER_DISPATCH: usize = 40;
 
-/// (#1959) Lines of source captured either side of a finding's cited line.
-///
-/// Sized from a measured triage pass: every one of ten findings on the first
-/// real corpus was judgeable inside +/-30, with zero NEEDS-WIDER-CONTEXT
-/// verdicts, including one whose severity turned on code ~20 lines BELOW the
-/// cited line. Widen only against evidence that a real judgment needed more.
+/// Why 30: #3894.
 const FINDING_CONTEXT_LINES: usize = 30;
 
-/// The harness's own view of a cited line and its surroundings.
-///
-/// **Read from disk by the runtime, never supplied by the model.** That is the
-/// whole point: the triage tier downstream judges real source rather than the
-/// crawler's account of it, so the adversarial boundary between the tier that
-/// PRODUCES candidates and the tier that JUDGES them survives the hand-off. A
-/// model that could write its own context could also write a context that
-/// justifies its own finding.
-///
-/// It also makes "cite the line" true by construction instead of by check: the
-/// recorded `evidence` IS the file's line, so the post-hoc guard that compares
-/// them can only ever pass. What that guard becomes instead is a MODEL-QUALITY
-/// signal — `evidence_mismatch` records that the crawler misquoted, which is
-/// worth surfacing and is not the same thing as an invalid finding.
+/// Read from disk by the runtime, never supplied by the model: #3894.
 struct FindingContext {
     evidence: String,
     context: String,
     start: usize,
     end: usize,
     mismatch: bool,
-    /// (#2267) Whether the model's quote arrived carrying `read`'s own
-    /// `N: ` prefix. Recorded so a later reader can tell which form the
-    /// tier produced without re-deriving it.
+    /// Why: #2267.
     evidence_had_line_prefix: bool,
 }
 
-/// Resolve the cited file, verify the line exists, and capture the window.
-///
-/// Returns `Err` with a model-facing reason when the citation does not resolve —
-/// the caller turns that into a REJECTED response that costs no budget. This is
-/// the mechanical evidence guard moved to the point of REPORT, so a finding that
-/// cannot point at code never reaches an artifact, let alone a frontier token.
 fn capture_finding_context(
     file: &str,
     line: u32,
@@ -3827,8 +3090,6 @@ fn capture_finding_context(
     }
     let start = n.saturating_sub(FINDING_CONTEXT_LINES).max(1);
     let end = (n + FINDING_CONTEXT_LINES).min(lines.len());
-    // Numbered, so a downstream judge can cite precisely from the window alone
-    // without re-deriving offsets.
     let context = lines[start - 1..end]
         .iter()
         .enumerate()
@@ -3836,25 +3097,13 @@ fn capture_finding_context(
         .collect::<Vec<_>>()
         .join("\n");
     let evidence = lines[n - 1].to_string();
-    // (#2267) `read` hands lines back as `N: content`, so a model quoting what
-    // it was shown may quote the prefix too. That is the line it examined, not
-    // a paraphrase, so accept it — but strip ONLY this line's own exact prefix
-    // (`{line}: `). A generic `\d+: ` strip would silently repair a citation
-    // naming the WRONG line, which is the error this guard exists to catch, and
-    // would also mangle source lines that legitimately begin with digits and a
-    // colon.
-    // (#2267 review) Accept EITHER form: the compliant quote (prefix
-    // stripped) and the verbatim read quote (prefix kept). A source line that
-    // itself begins with `{n}: ` on line n makes them differ, and the first
-    // version rejected exactly the form its own description asks for.
+    // Strip only this line's own prefix, and accept both forms: #2267.
     let own_prefix = format!("{n}: ");
     let claimed_ns = claimed.trim_start();
     let stripped = claimed_ns.strip_prefix(own_prefix.as_str()).unwrap_or(claimed_ns);
     let mismatch = !claimed.trim().is_empty()
         && stripped.trim() != evidence.trim()
         && claimed_ns.trim() != evidence.trim();
-    // Set only when the STRIPPED form is the one that matched — a verbatim
-    // quote of a line that itself starts with `{n}: ` carried no read prefix.
     let evidence_had_line_prefix = stripped.len() != claimed_ns.len() && stripped.trim() == evidence.trim();
     Ok(FindingContext {
         evidence,
@@ -3868,17 +3117,7 @@ fn capture_finding_context(
 
 pub const FINDINGS_FILE: &str = "findings.jsonl";
 
-/// Argument names are ALIASED, deliberately.
-///
-/// Measured on the first live crawl: a model that had just made 13 `read`
-/// calls filled this tool with `read`'s parameter names — `{path, offset}`
-/// instead of `{file, line}`. It pattern-matched the neighbouring tool's
-/// argument shape rather than reading this schema, which is a real
-/// small-model failure mode and not something to prompt away.
-///
-/// Being liberal in what we accept costs one serde attribute and removes an
-/// entire class of failure. The schema still ADVERTISES `file`/`line`; these
-/// aliases just stop a near-miss from being a total loss.
+/// Why the argument names are aliased: #3894.
 #[derive(Debug, Deserialize)]
 struct CreateFindingArgs {
     #[serde(alias = "path", alias = "file_path", alias = "filename")]
@@ -3901,35 +3140,14 @@ fn execute_create_finding(
     execute_create_finding_with(raw_args, out_dir, workspace_root, execution_id())
 }
 
-/// (#2386 MF2) The same tool with its dispatch identity passed IN —
-/// mirrors `execute_create_mod_with`'s own seam and reason for existing.
-/// `finding_key`'s return riding the tool's RESULT text is otherwise
-/// unpinned: deleting the call and returning `recorded_finding_message`
-/// with `None` instead leaves the bin/lib suites green (`recorded_
-/// finding_message` alone is tested against both forms, but nothing
-/// previously exercised `execute_create_finding[_with]` actually calling
-/// the key-bearing form end to end).
+/// The dispatch identity passed in, as a test seam: #2386.
 fn execute_create_finding_with(
     raw_args: &str,
     out_dir: &Path,
     workspace_root: &Path,
     my_dispatch: Option<&str>,
 ) -> Result<ToolRun> {
-    // NEVER return Err from a model-facing tool.
-    //
-    // Measured on the first live crawl: one malformed call returned an error,
-    // and the model concluded "the create_finding tool is not available in
-    // this runtime" and abandoned the channel entirely for the rest of the
-    // run — falling back to narrating findings in prose, where nothing could
-    // record them. It never retried.
-    //
-    // A tool ERROR reads to a model as "this tool is broken or absent." A tool
-    // RESPONSE reads as "try again, differently." So a malformed call gets a
-    // teaching response showing exactly what a correct call looks like, and
-    // the run continues.
-    // (#2272) The emission, verbatim, kept from the ONE parse the runtime
-    // already does — before the struct below normalizes aliases and drops
-    // whatever keys it does not know. This is what rides the event.
+    // Never `Err` from a model-facing tool (#3894); the emission is kept verbatim: #2272.
     let verbatim: Option<serde_json::Value> = serde_json::from_str(raw_args).ok();
     let args: CreateFindingArgs = match serde_json::from_str(raw_args) {
         Ok(a) => a,
@@ -3953,9 +3171,6 @@ fn execute_create_finding_with(
             .to_string()));
     }
 
-    // "Cite the line", enforced at the tool boundary rather than in triage.
-    // A finding that cannot point at code is not a finding, and rejecting it
-    // here costs nothing — no frontier token is ever spent on it.
     if args.evidence.trim().is_empty() {
         return Ok(ToolRun::text("REJECTED: `evidence` was empty. Copy the source line verbatim \
                    from the file and call again. This did not count against your budget."
@@ -3967,10 +3182,6 @@ fn execute_create_finding_with(
             .to_string()));
     }
 
-    // Resolve the citation against real source BEFORE anything is recorded. A
-    // finding that cannot point at code is not a finding, and rejecting it here
-    // costs nothing — no artifact, no frontier token. The captured window rides
-    // along so the triage tier never has to open the tree.
     let captured = match capture_finding_context(
         &args.file,
         args.line,
@@ -3985,16 +3196,7 @@ fn execute_create_finding_with(
             )));
         }
     };
-    // A quote that does not match the cited line is a WRONG LINE NUMBER far more
-    // often than a sloppy transcription, and silently keeping the file's version
-    // would be the worse failure of the two: the record would carry evidence the
-    // model never examined, attached to a `why` describing different code. So
-    // refuse it and hand back what is actually there, which is enough for the
-    // model to correct the line by itself.
-    //
-    // This is also what the crawler role's own prompt has always promised
-    // ("a report whose evidence is a paraphrase rather than the actual line is
-    // rejected and does not count") — the code now keeps that promise.
+    // Why a mismatched quote is refused, not repaired: #3894.
     if captured.mismatch {
         let actual = captured.evidence.trim();
         return Ok(ToolRun::text(format!(
@@ -4020,9 +3222,6 @@ fn execute_create_finding_with(
         )));
     }
 
-    // `evidence` and `context` are the HARNESS's, read from disk, and by this
-    // point the model's own quote has been checked against them. `why` is the
-    // model's claim and stays unverified by design.
     let record = serde_json::json!({
         "file": args.file,
         "line": args.line,
@@ -4033,14 +3232,7 @@ fn execute_create_finding_with(
         "context_end": captured.end,
         "evidence_had_line_prefix": captured.evidence_had_line_prefix,
         "why": args.why,
-        // (#2431 round 3) Parity with the EVENT payload (`emitted:
-        // verbatim`, below): the model's own structured `answer` (a
-        // `confirm: "question"` rule's yes/no/partly/cannot_tell field —
-        // `Tool::CreateFinding`'s schema documents it) rode the flow
-        // record but never this on-disk copy, so a reader of the
-        // container-local `FINDINGS_FILE` alone (rather than the flow
-        // stream) saw a finding with no `answer` at all. `None` when the
-        // model omitted it, same as every other optional key here.
+        // Why: #2431.
         "answer": verbatim.as_ref().and_then(|v| v.get("answer")),
         "ts": crate::trajectory::unix_ms(),
     });
@@ -4060,8 +3252,7 @@ fn execute_create_finding_with(
 
     let recorded = count + 1;
     let remaining = MAX_FINDINGS_PER_DISPATCH.saturating_sub(recorded);
-    // (#2386) `recorded` IS the `emit_seq` the host keys the stored record
-    // by, so the key handed back here is the address the store will use.
+    // `recorded` is the `emit_seq` the host keys the record by: #2386.
     Ok(ToolRun {
         result: recorded_finding_message(finding_key_with(my_dispatch, recorded).as_deref(), recorded, remaining),
         emitted: verbatim,
@@ -4069,64 +3260,23 @@ fn execute_create_finding_with(
     })
 }
 
-// ─── create_mod ───────────────────────────────────────────────────────────
-//
-// (#2265) The MOD channel: how something could change, recorded from inside a
-// dispatch. Its sibling `create_finding` records WHAT was observed; this one
-// records the HOW, as a KIT — instructions and/or data in whatever form the
-// model chose, stored verbatim and never parsed.
-//
-// Same shape as the finding channel for the same reasons: a per-dispatch
-// append-only file beside the trajectory (so a killed run keeps every mod
-// already recorded, and the line count IS the ordinal), a model-facing
-// response that never returns `Err` (a tool that errors reads to a model as
-// "this tool is broken" and gets abandoned), and an `emitted` that rides the
-// `tool.completed` event so the host can materialize the durable record.
+// The mod channel: #2265.
 
-/// The per-dispatch mod file, beside `findings.jsonl` in the runtime dir.
 pub const MODS_FILE: &str = "mods.jsonl";
 
-/// TOTAL raw bytes of attachments one mod may carry, before encoding.
-///
-/// **Sized against the HOST's emission bound, not against what a file system
-/// would tolerate.** The emission rides a `dispatch.tool` flow record, which
-/// `bound_emitted` cuts at 64 KiB — and a cut emission has no `kit` at all, so
-/// an over-large attachment would silently cost the model the entire product
-/// of its call. Base64 costs 4 bytes per 3, so 40 KiB raw is ~54.6 KiB
-/// encoded and leaves room for the kit and the JSON around it. The first
-/// version's 1 MiB per-file ceiling was ~20x past the point where the record
-/// stopped carrying the kit.
-///
-/// A file bigger than this is `darkmux mod create --attach` territory: that
-/// producer runs on the host, copies from a path, and rides no flow record.
+/// Why 40 KiB, sized against the host's emission bound: #2265.
 const MAX_ATTACHMENT_TOTAL_BYTES: u64 = 40 * 1024;
 
-/// Bound on the SERIALIZED emission, mirroring the host's `MAX_EMITTED_BYTES`
-/// (`crates/darkmux-crew/src/dispatch_internal.rs`). Checked here so the
-/// truncation is never reachable from this tool: over the bound the call is
-/// REFUSED with something the model can act on, rather than accepted and then
-/// quietly stripped of its kit somewhere downstream.
+/// Mirrors the host's `MAX_EMITTED_BYTES`, so over it the call is refused, never cut: #2265.
 pub const MAX_EMISSION_BYTES: usize = 64 * 1024;
 
-/// The teaching response every refusal ends with — a model that cannot read a
-/// rejection cannot correct it, and a `create_mod` that reads as broken gets
-/// abandoned the way `create_finding` was on the first live crawl.
-///
-/// (#2386) The `for` slot is a PLACEHOLDER, never a literal key. The first
-/// version showed `["sess-abc/1"]` here and in the description, and a
-/// reviewer seat copied that example onto six mods in one live run —
-/// every one of them a link to a finding that does not exist. A model with
-/// no key of its own reads an example key as an answer.
+/// Why a placeholder, never a literal key: #2386.
 const CREATE_MOD_SHAPE: &str = "\n\n  {\"for\": [\"<the key create_finding returned>\"], \
      \"kit\": \"<the change, as instructions and/or data>\", \
      \"attach\": [\"path/inside/the/workspace\"]}\n\n\
      Only `kit` is required. Nothing was recorded.";
 
-/// Accept `"for": "sess-a/1"` as well as `"for": ["sess-a/1"]`.
-///
-/// A model with exactly ONE finding writes the bare string; refusing that with
-/// a generic parse error teaches nothing and costs the whole call. Same
-/// liberal-in-what-we-accept reasoning as `CreateFindingArgs`'s aliases.
+/// Accepts a bare string as a one-element list: #2265.
 fn string_or_list<'de, D>(d: D) -> std::result::Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -4145,8 +3295,6 @@ where
 
 #[derive(Debug, Deserialize)]
 struct CreateModArgs {
-    /// Findings this change addresses. Optional and may be empty: a model that
-    /// does not know a finding key still made the change.
     #[serde(
         default,
         rename = "for",
@@ -4155,39 +3303,19 @@ struct CreateModArgs {
         deserialize_with = "string_or_list"
     )]
     r#for: Vec<String>,
-    /// The change itself. Required, stored verbatim, never parsed.
     #[serde(default, alias = "change", alias = "instructions")]
     kit: String,
-    /// Workspace-relative paths copied into the mod.
     #[serde(default, alias = "attachments", alias = "files")]
     attach: Vec<String>,
 }
 
-/// Whether a string could address a finding: `<dispatch>/<seq>`, split on the
-/// LAST separator, with a dispatch half that is a safe path segment and a seq
-/// that parses.
-///
-/// **Validated HERE rather than host-side**, deliberately. The host cannot
-/// teach the model anything — a stderr line on a successful dispatch is kept
-/// only as a byte count — so a key that can address no finding has to be
-/// refused where the model will read the refusal and can call again with the
-/// right one. It also means the host only ever sees addressable keys, which
-/// is what lets it canonicalize without a second failure mode.
-///
-/// The canonical FORM (`sess-a/01` and `sess-a/1` are one address) is the
-/// host's to compute — `mods::canonical_finding_key` — because the store is
-/// what has to agree with itself. This checks shape only.
+/// Why validated here, not on the host: #2265.
 fn finding_key_shape_ok(key: &str) -> bool {
     let Some((dispatch, seq)) = key.rsplit_once('/') else {
         return false;
     };
-    // EXACTLY `findings::is_safe_dispatch_segment` (darkmux-crew), duplicated
-    // rather than shared because this crate cannot depend on the workspace —
-    // and pinned to its twin by `the_for_key_predicate_agrees_with_the_hosts_
-    // on_the_shared_table`, which reads the same checked-in table the host's
-    // own test reads. A rule that drifts here is a mod the host drops: the
-    // first version omitted the `/` check, so `sess/extra/1` passed the model-
-    // facing gate and then failed silently on the far side.
+    // Exactly darkmux-crew's `findings::is_safe_dispatch_segment`, pinned by a shared
+    // table test: #2544.
     !dispatch.is_empty()
         && !dispatch.starts_with('.')
         && !dispatch.contains('/')
@@ -4196,10 +3324,6 @@ fn finding_key_shape_ok(key: &str) -> bool {
         && seq.parse::<u64>().is_ok()
 }
 
-/// Standard base64, inline rather than a dependency (the dep set is
-/// deliberately small; this is the whole encoder). An attachment is BYTES —
-/// an image, a compiled artifact — and JSON strings hold only valid UTF-8, so
-/// the bytes are encoded rather than lossily stringified.
 fn b64_encode(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -4214,13 +3338,10 @@ fn b64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Production entry: this dispatch's own identity and brief, read from the
-/// process-wide context the host set before the loop started.
 fn execute_create_mod(raw_args: &str, out_dir: &Path, workspace_root: &Path) -> Result<ToolRun> {
     execute_create_mod_with(raw_args, out_dir, workspace_root, execution_id(), dispatch_brief())
 }
 
-/// Why an `attach` path could not be carried: not a file, or unreadable.
 fn attachment_unreadable(rel: &str, e: &anyhow::Error) -> String {
     if e.downcast_ref::<workspace::NotRegular>().is_some() {
         format!(
@@ -4232,10 +3353,7 @@ fn attachment_unreadable(rel: &str, e: &anyhow::Error) -> String {
     }
 }
 
-/// (#2386) The same tool with its dispatch context passed IN — the form the
-/// tests drive, so a test that needs an identity does not have to set a
-/// process-wide `OnceLock` that every later test in the binary would then
-/// inherit.
+/// The dispatch context passed in, as a test seam: #2386.
 fn execute_create_mod_with(
     raw_args: &str,
     out_dir: &Path,
@@ -4243,11 +3361,7 @@ fn execute_create_mod_with(
     my_dispatch: Option<&str>,
     brief: &str,
 ) -> Result<ToolRun> {
-    // NEVER return Err from a model-facing tool — see
-    // `execute_create_finding`'s own doc for the measured reason.
-    // (#2265) The emission, verbatim, from the ONE parse the runtime already
-    // does — before the struct below normalizes aliases and drops keys it does
-    // not know. This is what rides the event and becomes the host's record.
+    // Never `Err` from a model-facing tool (#3894); the emission is kept verbatim: #2265.
     let verbatim: Option<serde_json::Value> = serde_json::from_str(raw_args).ok();
     let args: CreateModArgs = match serde_json::from_str(raw_args) {
         Ok(a) => a,
@@ -4266,8 +3380,6 @@ fn execute_create_mod_with(
              you write it.{CREATE_MOD_SHAPE}"
         )));
     }
-    // A key of the wrong shape can address no finding, so it would be stored
-    // as a link nothing could follow. Refused with the form, not repaired.
     if let Some(bad) = args.r#for.iter().find(|k| !finding_key_shape_ok(k)) {
         return Ok(ToolRun::text(format!(
             "NOT RECORDED — {bad:?} in `for` is not a finding key. A key is the \
@@ -4277,12 +3389,7 @@ fn execute_create_mod_with(
              addresses.{CREATE_MOD_SHAPE}"
         )));
     }
-    // (#2386) The shape is right; now — can this key address a finding at
-    // all? A key naming this run's own dispatch must name a finding this run
-    // actually recorded, and a key naming any other dispatch must be one
-    // this dispatch's message handed it. Anything else was invented, and a
-    // stored link nothing can follow is exactly what `canonical_for_keys`'s
-    // own doc says it exists to prevent.
+    // Why: #2386.
     {
         let recorded = std::fs::read_to_string(out_dir.join(FINDINGS_FILE))
             .unwrap_or_default()
@@ -4296,8 +3403,6 @@ fn execute_create_mod_with(
         }
     }
 
-    // Attachments are read BEFORE anything is written, so a mod is never
-    // recorded naming a file it does not carry.
     let mut attached: Vec<serde_json::Value> = Vec::new();
     let mut total_bytes: u64 = 0;
     for rel in &args.attach {
@@ -4311,14 +3416,11 @@ fn execute_create_mod_with(
                 )));
             }
         };
-        // One open, never a named pipe or device, and never more read than
-        // the whole budget (and a byte to tell the file is larger).
         let start = match read_regular(&path, MAX_ATTACHMENT_TOTAL_BYTES) {
             Ok(start) => start,
             Err(e) => return Ok(ToolRun::text(attachment_unreadable(rel, &e))),
         };
-        // A cap is a REFUSAL, not a truncation: half a file is not the data the
-        // kit needs, and the emission rides a flow record the host bounds.
+        // A refusal, not a truncation: #2265.
         total_bytes += start.size;
         if total_bytes > MAX_ATTACHMENT_TOTAL_BYTES || !start.whole {
             return Ok(ToolRun::text(format!(
@@ -4338,20 +3440,10 @@ fn execute_create_mod_with(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // The line count IS the ordinal, so it survives a resume — the same
-    // property the findings file has, for the same reason.
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let count = existing.lines().filter(|l| !l.trim().is_empty()).count();
 
-    // (#2265 review, CRITICAL 1) The emission is the model's arguments
-    // VERBATIM, with ONE substitution: `attach` becomes the RESOLVED
-    // `[{path, bytes}]` list. The host has no access to this container's
-    // workspace, so the model's path strings would name files it can never
-    // open — the first version emitted them, and every accepted mod with an
-    // attachment vanished on the far side. Every other key, including ones
-    // darkmux does not know, rides untouched. An alias key the model used
-    // (`files`, `attachments`) stays verbatim beside the canonical `attach`
-    // the host reads.
+    // Why `attach` becomes the resolved list: #2265.
     let emitted = verbatim.map(|mut v| {
         if !attached.is_empty() {
             if let Some(obj) = v.as_object_mut() {
@@ -4360,9 +3452,7 @@ fn execute_create_mod_with(
         }
         v
     });
-    // The whole emission is bounded HERE so the host's own bound is never
-    // reached: over there, an over-size emission is replaced by a truncation
-    // marker with no `kit` in it at all, and the kit is the product.
+    // Why bounded here: #2265.
     if let Some(e) = &emitted {
         let size = e.to_string().len();
         if size > MAX_EMISSION_BYTES {
@@ -4378,7 +3468,6 @@ fn execute_create_mod_with(
     let record = serde_json::json!({
         "seq": count + 1,
         "for": args.r#for,
-        // Byte-exact. darkmux never types a kit and never opens it.
         "kit": args.kit,
         "attach": attached,
         "ts": crate::trajectory::unix_ms(),
