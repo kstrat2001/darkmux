@@ -1,18 +1,5 @@
-//! The conversions from a host probe's readings to the wire shapes of a host reading.
-//!
-//! The shapes themselves are `darkmux_flow::payload` types, one typed definition for every
-//! consumer.
-//!
-//! Two surfaces carry these objects: `GET /machine/resources`' `load` block and
-//! the periodic `machine.telemetry` flow record's payload. Each used to build the object by hand with
-//! `json!`, so the wire shape lived in the builders and in a hand-written
-//! TypeScript copy. Here it is a `Serialize` type, and the TypeScript twin is
-//! generated from it.
-//!
-//! A field the probe could not read serializes as JSON `null`, never as a zero:
-//! "not measured" and "measured, and idle" are different claims and the viewer
-//! renders them differently. So the `Option` fields here are always present on
-//! the wire.
+//! The conversions from a host probe's readings to the `darkmux_flow::payload` wire shapes.
+//! An unread field serializes as `null`, never `0`: "not measured" and "idle" differ (#2108).
 
 pub use darkmux_flow::payload::{
     BatteryCharge, BatteryHealthNow, CpuClusterNow, HostSampleNow, LoadWindow, MachineLoad, MetricWindow, PowerNow,
@@ -22,7 +9,6 @@ pub use darkmux_flow::payload::{
 use super::battery::{BatteryHealth, BatterySample};
 use super::{CpuCluster, HostSampleFull, MwStats, PowerSample, ThermalSample, ThermalWindow};
 
-/// One host reading's "now" shape, plus the wall-clock it was taken at.
 pub fn host_sample_now(s: &HostSampleFull, sampled_at_ms: u64) -> HostSampleNow {
     HostSampleNow {
         sampled_at_ms,
@@ -55,7 +41,6 @@ impl From<&ThermalSample> for ThermalNow {
     }
 }
 
-/// The rails' wire shape, or `None` for a reading that has no rails.
 pub fn rails_now(p: &PowerSample) -> Option<PowerNow> {
     Some(PowerNow {
         cpu: p.cpu_mw?.round() as i64,

@@ -1,32 +1,17 @@
-//! (#2108) Mach kernel-counter reads: per-core CPU tick deltas, perf-level
-//! (cluster) topology, and physical-memory pressure.
-//!
-//! Everything here is a KERNEL COUNTER READ — no process spawn, no model
-//! dispatch, no Metal work (CLAUDE.md "the observer must not join the
-//! observed", constraint 1). Measured on an M5 Max / macOS 26:
-//! `host_processor_info` ≈ 0.009 ms, `host_statistics64` ≈ 0.001 ms. The
-//! `top -l 1 -n 0` shell-out this replaces cost ~700-900 ms per sample AND
-//! reported a since-boot average on its first (only) reading, so every CPU
-//! number darkmux recorded before #2108 was both expensive and wrong-ish.
-//!
-//! The pure parts (cluster→core-index mapping, tick-delta arithmetic,
-//! memory-pressure arithmetic) are separated from the two `unsafe` reads so
-//! they can be unit-tested with plain integers.
+//! (#2108) Mach kernel-counter reads: no spawn, no model call (the observer must not join the observed).
+//! The pure arithmetic is split from the two `unsafe` reads so it tests with plain integers.
 
-/// One `hw.perflevelN` entry. `index` is the sysctl's own N — **0 is the
-/// HIGHEST-performance tier** ("Super" on M5, "Performance" on M1-M4).
+/// `index` is the sysctl's N: 0 is the HIGHEST-performance tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerfLevel {
     pub index: usize,
     pub name: String,
     pub logical_cpus: usize,
-    /// (#3275) Where this level's CPUs sit in [`per_core_ticks`]'s list, when
-    /// the platform names them (Linux: a tier's CPUs need not be one block).
+    /// (#3275) This level's positions in [`per_core_ticks`]'s list, when the platform names them;
     /// `None` on macOS, where [`core_ranges`]'s block rule holds.
     pub tick_positions: Option<Vec<usize>>,
 }
 
-/// One core's four mach tick counters (`PROCESSOR_CPU_LOAD_INFO`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CoreTicks {
     pub user: u32,
@@ -35,19 +20,8 @@ pub struct CoreTicks {
     pub nice: u32,
 }
 
-/// Map perf levels onto the mach core-index blocks they occupy.
-///
-/// **Core indices run LOWEST tier first, which is the REVERSE of the
-/// `hw.perflevelN` numbering.** Verified empirically on this M5 Max
-/// (2026-08-29): with `hw.perflevel0 = Super(6)` and `hw.perflevel1 =
-/// Performance(12)`, six `QOS_CLASS_USER_INTERACTIVE` spinners saturated
-/// mach cores 12-17 while six `QOS_CLASS_BACKGROUND` spinners saturated
-/// cores 0-5. The same rule reproduces the long-known M1 layout (perflevel0
-/// = P(8), perflevel1 = E(2) → the two E cores are cpu0/cpu1), so it is a
-/// property of the ordering convention rather than of this one chip.
-///
-/// Returns one range per level, ALIGNED WITH `levels` (so `ranges[i]` is
-/// `levels[i]`'s block), not in core order. Pure — no syscall.
+/// Core indices run LOWEST tier first, the reverse of `hw.perflevelN` (Why: #3914).
+/// The ranges align with `levels`, not core order.
 pub fn core_ranges(levels: &[PerfLevel]) -> Vec<std::ops::Range<usize>> {
     let mut ranges = vec![0usize..0usize; levels.len()];
     let mut base = 0usize;
@@ -71,9 +45,7 @@ pub fn level_positions(levels: &[PerfLevel]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// Busy percent over the cores at `positions`, from two tick snapshots: the
-/// same arithmetic as [`range_busy_pct`], for a set that need not be one
-/// block. `None` for an empty set or a position past either snapshot.
+/// Busy percent over the cores at `positions`; `None` for an empty set or a position past either snapshot.
 pub fn positions_busy_pct(prev: &[CoreTicks], cur: &[CoreTicks], positions: &[usize]) -> Option<u64> {
     if positions.is_empty() || positions.iter().any(|&i| i >= prev.len() || i >= cur.len()) {
         return None;
@@ -93,18 +65,8 @@ pub fn positions_busy_pct(prev: &[CoreTicks], cur: &[CoreTicks], positions: &[us
     Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0).round() as u64)
 }
 
-/// Busy percent over one core-index range, from two tick snapshots.
-///
-/// `busy = user + system + nice`, `total = busy + idle`, both measured as
-/// the DELTA between snapshots — so the result is a TRUE mean over the
-/// interval between the two reads, not a since-boot average (which is
-/// exactly what `top -l 1`'s single sample reported). `None` when the range
-/// is out of bounds for either snapshot or when no ticks elapsed (a zero
-/// denominator is "not measured", never 0%).
-///
-/// Tick counters are `u32` and wrap; `wrapping_sub` is correct across a wrap
-/// as long as fewer than 2^32 ticks (≈497 days at 100 Hz) elapsed between
-/// snapshots. Pure.
+/// A true interval mean from tick deltas, not a since-boot average; zero elapsed ticks is `None`, never 0%.
+/// `wrapping_sub` holds across one u32 wrap (about 497 days at 100 Hz).
 pub fn range_busy_pct(
     prev: &[CoreTicks],
     cur: &[CoreTicks],
@@ -113,19 +75,8 @@ pub fn range_busy_pct(
     positions_busy_pct(prev, cur, &range.clone().collect::<Vec<_>>())
 }
 
-/// Memory-pressure percent from raw `vm_statistics64` page counts.
-///
-/// **Deliberately byte-identical in semantics to the `vm_stat`-parsing
-/// [`crate::telemetry_sampler::mem_percent_from_vm_stat`] it replaces**, so
-/// the number the viewer renders does not move when the SOURCE moves from a
-/// shell-out to a kernel counter. `vm_stat` prints `Pages free` as
-/// `free_count - speculative_count` and `Pages speculative` as
-/// `speculative_count`; that parser then counts free + inactive +
-/// speculative as available, which reduces to `free_count + inactive_count`
-/// here. Cross-checked live on this machine (2026-08-29): both paths
-/// reported 51%.
-///
-/// `None` when `total_bytes` or `page_size` is 0. Pure.
+/// Same semantics as the [`crate::telemetry_sampler::mem_percent_from_vm_stat`] it replaced, so the viewer's
+/// number does not move with its source (Why: #3914).
 pub fn mem_pct_from_pages(
     free_count: u64,
     inactive_count: u64,
@@ -143,11 +94,7 @@ pub fn mem_pct_from_pages(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-// `libc` deprecates `mach_host_self`/`mach_task_self` in favor of the `mach2`
-// crate. Taking that advice means a new direct dependency for two symbols
-// that are stable Darwin ABI and are not going anywhere; #2108 adds `libc`
-// and nothing else on purpose (CLAUDE.md: "don't add dependencies casually").
-// The deprecation is a packaging opinion, not an ABI warning.
+// `mach_host_self`/`mach_task_self` are stable Darwin ABI; #2108 takes `libc` alone rather than `mach2`.
 #[allow(deprecated)]
 mod imp {
     use super::{CoreTicks, PerfLevel};
@@ -157,9 +104,8 @@ mod imp {
         let cname = CString::new(name).ok()?;
         let mut out: u32 = 0;
         let mut len = std::mem::size_of::<u32>();
-        // SAFETY: `out`/`len` are a correctly-sized u32 destination for an
-        // integer sysctl; a non-zero return leaves `out` untouched and we
-        // discard it.
+        // SAFETY: `out`/`len` are a correctly sized u32 destination for an integer sysctl; a non-zero return
+        // leaves `out` untouched and we discard it.
         let rc = unsafe {
             libc::sysctlbyname(
                 cname.as_ptr(),
@@ -224,9 +170,7 @@ mod imp {
         Some(String::from_utf8_lossy(s).into_owned())
     }
 
-    /// Enumerate `hw.perflevelN` — index 0 is the highest-performance tier.
-    /// Empty when the host reports no perf levels (Intel, or a kernel that
-    /// predates the sysctl), which the caller renders as `cpu_clusters: null`.
+    /// Index 0 is the highest-performance tier; empty when the host reports none (`cpu_clusters: null`).
     pub fn perf_levels() -> Vec<PerfLevel> {
         let n = sysctl_u32("hw.nperflevels").unwrap_or(0) as usize;
         (0..n)
@@ -239,17 +183,13 @@ mod imp {
             .collect()
     }
 
-    /// One `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` read — per-core
-    /// cumulative tick counters, in mach core-index order. `None` on any
-    /// kernel error (which degrades the whole CPU block to null rather than
-    /// substituting a fabricated reading).
+    /// `None` on any kernel error, which degrades the CPU block to null rather than a fabricated reading.
     pub fn per_core_ticks() -> Option<Vec<CoreTicks>> {
         let mut cpu_count: libc::natural_t = 0;
         let mut info: libc::processor_info_array_t = std::ptr::null_mut();
         let mut info_count: libc::mach_msg_type_number_t = 0;
-        // SAFETY: the out-params are the shapes host_processor_info documents;
-        // on KERN_SUCCESS it hands back a vm_allocate'd array we own and free
-        // below, and on failure it writes nothing we read.
+        // SAFETY: out-params in the shapes `host_processor_info` documents; on KERN_SUCCESS it returns a
+        // vm_allocate'd array we own and free below, and on failure writes nothing we read.
         let kr = unsafe {
             libc::host_processor_info(
                 libc::mach_host_self(),
@@ -279,9 +219,8 @@ mod imp {
                 nice: s[libc::CPU_STATE_NICE as usize] as u32,
             });
         }
-        // SAFETY: freeing exactly the allocation host_processor_info handed us,
-        // with the byte length it reported. Not freeing it leaks ~300 bytes per
-        // sample, which at a 2s cadence is a real leak over a long dispatch.
+        // SAFETY: frees exactly the allocation `host_processor_info` handed us, with the byte length it
+        // reported; not freeing it leaks ~300 bytes per sample.
         unsafe {
             libc::vm_deallocate(
                 libc::mach_task_self(),
@@ -292,8 +231,6 @@ mod imp {
         (!out.is_empty()).then_some(out)
     }
 
-    /// Memory pressure via `host_statistics64(HOST_VM_INFO64)` + `hw.memsize`
-    /// — the kernel-counter twin of the `vm_stat` + `sysctl` shell-out pair.
     pub fn mem_pct() -> Option<u64> {
         let total = sysctl_u64("hw.memsize")?;
         let mut st: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
@@ -321,11 +258,8 @@ mod imp {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use imp::{mem_pct, per_core_ticks, perf_levels};
 
-// Not Apple Silicon macOS: the readings come from the platform strategy
-// (`darkmux_platform`: `/proc/stat`, `cpufreq`, `/proc/meminfo` on Linux;
-// nothing elsewhere), reported as "not measured" when it has none rather
-// than a fabricated zero. The pure helpers above stay compiled and tested
-// everywhere so the arithmetic is covered on any CI host.
+// Not Apple Silicon macOS: readings come from `darkmux_platform`, "not measured" when it has none.
+// The pure helpers stay compiled everywhere so CI covers the arithmetic.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub fn perf_levels() -> Vec<PerfLevel> {
     darkmux_platform::current()
@@ -337,8 +271,7 @@ pub fn perf_levels() -> Vec<PerfLevel> {
 }
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub fn per_core_ticks() -> Option<Vec<CoreTicks>> {
-    // The platform's counters are 64-bit; `range_busy_pct` takes deltas with
-    // `wrapping_sub` on u32, which truncation keeps correct.
+    // `range_busy_pct` takes u32 `wrapping_sub` deltas, which truncating the 64-bit counters keeps correct.
     let ticks = darkmux_platform::current().cpu_ticks()?;
     Some(
         ticks
@@ -362,9 +295,7 @@ mod tests {
 
     #[test]
     fn core_ranges_put_the_lowest_tier_at_the_lowest_core_indices() {
-        // This machine (M5 Max): perflevel0 = Super(6), perflevel1 =
-        // Performance(12). Measured with QoS-pinned spinners: USER_INTERACTIVE
-        // saturated cores 12-17, BACKGROUND saturated cores 0-5.
+        // M5 Max, measured with QoS-pinned spinners: USER_INTERACTIVE saturated 12-17, BACKGROUND 0-5.
         let levels = vec![lvl(0, "Super", 6), lvl(1, "Performance", 12)];
         let r = core_ranges(&levels);
         assert_eq!(r[0], 12..18, "Super (perflevel0) occupies the HIGH indices");
@@ -393,7 +324,6 @@ mod tests {
 
     #[test]
     fn positions_busy_pct_reads_a_set_that_is_not_one_block() {
-        // (#3275) cpu0 and cpu2 fully busy, cpu1 idle: positions [0, 2] are 100%.
         let prev = vec![CoreTicks::default(); 3];
         let busy = CoreTicks { user: 10, ..CoreTicks::default() };
         let idle = CoreTicks { idle: 10, ..CoreTicks::default() };
@@ -401,7 +331,6 @@ mod tests {
         assert_eq!(positions_busy_pct(&prev, &cur, &[0, 2]), Some(100));
         assert_eq!(positions_busy_pct(&prev, &cur, &[1]), Some(0));
         assert_eq!(positions_busy_pct(&prev, &cur, &[3]), None, "past the snapshot");
-        // A named set wins over the block rule; a level without one keeps it.
         let levels = vec![
             PerfLevel { index: 0, name: "Performance".into(), logical_cpus: 2, tick_positions: Some(vec![0, 2]) },
             lvl(1, "Efficiency", 1),
@@ -411,7 +340,6 @@ mod tests {
 
     #[test]
     fn range_busy_pct_is_a_true_delta_mean() {
-        // Two cores, each +25 busy / +75 idle over the interval → 25%.
         let prev = vec![ticks(100, 0, 900, 0), ticks(100, 0, 900, 0)];
         let cur = vec![ticks(120, 5, 975, 0), ticks(120, 5, 975, 0)];
         assert_eq!(range_busy_pct(&prev, &cur, &(0..2)), Some(25));
@@ -446,10 +374,7 @@ mod tests {
 
     #[test]
     fn mem_pct_from_pages_matches_the_vm_stat_parser_semantics() {
-        // Same scenario as telemetry_sampler's
-        // `mem_percent_from_vm_stat_counts_speculative_as_available`:
-        // vm_stat would print free=2_000_000, speculative=1_000_000,
-        // inactive=2_500_000, so free_count = 3_000_000 here.
+        // Same scenario as telemetry_sampler's `mem_percent_from_vm_stat_counts_speculative_as_available`.
         let got = mem_pct_from_pages(3_000_000, 2_500_000, 16384, 137_438_953_472);
         let want = crate::telemetry_sampler::mem_percent_from_vm_stat(
             "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
