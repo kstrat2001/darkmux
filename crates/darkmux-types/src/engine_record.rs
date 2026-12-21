@@ -1,23 +1,5 @@
-//! (#3448) The record of each engine server darkmux started (DESIGN.md,
-//! "Engine servers darkmux starts").
-//!
-//! A server darkmux starts outlives the darkmux process that started it, so
-//! "its parent is darkmux" cannot be what makes it darkmux's: a daemon
-//! restart, or a CLI dispatch that exits, leaves the server reparented. The
-//! record is what does. One small JSON file per endpoint,
-//! `<darkmux-home>/run/engines/<endpoint>.json`, written atomically when the
-//! server starts and removed when darkmux stops it.
-//!
-//! A server is darkmux's only while its record matches the live process: the
-//! pid AND the process start stamp (`Platform::process_start_stamp`). A pid
-//! whose process exited, or was reused by another process, makes the record
-//! stale, and darkmux never signals that pid (contract 4). A record this
-//! darkmux cannot read (another schema, a corrupt file) claims nothing.
-//!
-//! The directory is the user's own, as `config.json` is: a record edited by
-//! hand to name a live process with its real start stamp would read as
-//! darkmux's, since nothing here compares the process's command line. The
-//! trust boundary is the home directory, not this file.
+//! The record of each engine server darkmux started: a server is darkmux's only while its record's pid
+//! and start stamp match the live process. The trust boundary is the home directory. Why: #3448.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -99,11 +81,8 @@ pub fn dir() -> PathBuf {
 /// 255-byte limit with room for the temp and lock suffixes.
 const MAX_NAME_BYTES: usize = 200;
 
-/// The file an endpoint's record lives in. An endpoint id is the
-/// operator's text, so every byte outside `[a-z0-9._-]` (uppercase
-/// included, so a case-insensitive disk never merges two ids), and a
-/// leading `.`, is written `%XX`: no id can name a path outside `dir` or a
-/// hidden file, and two ids never share a file.
+/// Every byte outside `[a-z0-9._-]`, and a leading `.`, is written `%XX`: no escape, no hidden file,
+/// no two ids sharing a file (case-insensitive disks included).
 pub fn path_in(dir: &Path, endpoint: &str) -> PathBuf {
     dir.join(format!("{}.json", file_stem(endpoint)))
 }
@@ -164,9 +143,7 @@ fn record_lock(dir: &Path, endpoint: &str) -> std::io::Result<crate::flock::Floc
     crate::flock::lock_exclusive(&lock).map_err(|e| std::io::Error::other(format!("{e:#}")))
 }
 
-/// Write `rec` atomically (a temp file of this writer's own, created fresh
-/// so a planted file or symlink is never written through, then renamed over
-/// the record), creating `dir` as needed.
+/// Atomically, through a fresh temp file of this writer's own, so nothing planted is written through.
 pub fn write_in(dir: &Path, rec: &EngineRecord) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -231,9 +208,7 @@ fn parse(text: &str) -> Result<EngineRecord, String> {
     Ok(rec)
 }
 
-/// Every record in `dir`, and every file there that could not be used: one
-/// this darkmux cannot read, a symlink, or one whose record names another
-/// endpoint than its file is for. A missing `dir` is no records.
+/// Every record in `dir`, and every file there that could not be used. A missing `dir` is no records.
 pub fn list_in(dir: &Path) -> (Vec<EngineRecord>, Vec<UnreadableRecord>) {
     let (mut records, mut unreadable) = (Vec::new(), Vec::new());
     if let Err(why) = real_dir(dir) {
@@ -267,10 +242,8 @@ fn list_one(dir: &Path, path: &Path) -> Result<EngineRecord, String> {
     Ok(rec)
 }
 
-/// Remove `rec`'s file only while it still records the same server (pid and
-/// start stamp), compared and removed under the record lock, so a stop never
-/// deletes the record of a server another darkmux process started on that
-/// endpoint since. `Ok(true)` when removed.
+/// Compared and removed under the record lock, only while it names the same server. `Ok(true)` when
+/// removed.
 pub fn remove_if_in(dir: &Path, rec: &EngineRecord) -> std::io::Result<bool> {
     let _lock = record_lock(dir, &rec.endpoint)?;
     match read_in(dir, &rec.endpoint) {
@@ -378,9 +351,7 @@ mod tests {
         assert!(!remove_if_in(dir.path(), &second).unwrap(), "already gone");
     }
 
-    /// (#3455 review) Two writers of one endpoint never share a temp file, so
-    /// a write that reports `Ok` always leaves a readable record and no write
-    /// fails because another renamed its temp file away.
+    /// Why: #3455.
     #[test]
     fn concurrent_writers_of_one_endpoint_never_lose_the_record() {
         let dir = tempfile::tempdir().unwrap();
@@ -431,9 +402,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious", "a planted temp symlink is not written through");
     }
 
-    /// (#3455 review) Ids that differ only in case get different files, so a
-    /// case-insensitive disk (macOS's default) never merges them; and a file
-    /// whose record names another endpoint than its own name is refused.
+    /// Why: #3455.
     #[test]
     fn ids_that_differ_in_case_never_share_a_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -451,9 +420,7 @@ mod tests {
         assert!(unreadable.iter().any(|u| u.why.contains("names endpoint")), "{unreadable:?}");
     }
 
-    /// (#3455 review) A record naming pid 0 or 1 claims nothing, and an empty
-    /// or over-long endpoint id is refused rather than written somewhere no
-    /// listing finds.
+    /// Why: #3455.
     #[test]
     fn impossible_records_and_ids_are_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -468,9 +435,7 @@ mod tests {
         assert!(write_in(dir.path(), &rec(&"é".repeat(60), 100, 1)).is_err(), "an id too long for a file name");
     }
 
-    /// (#3455 review) An unreadable file is an error, never "no record"; a
-    /// file that is not `.json` is not a record; and a stop compares the
-    /// start stamp, not only the pid.
+    /// Why: #3455.
     #[test]
     fn io_errors_other_files_and_stamps_each_decide() {
         let dir = tempfile::tempdir().unwrap();
@@ -496,9 +461,7 @@ mod tests {
         assert!(read_in(dir.path(), "tf").unwrap().is_some());
     }
 
-    /// (#3455 re-review) The compare-and-remove holds the record lock, so it
-    /// waits for a writer holding it; and a lock file planted as a symlink
-    /// is refused rather than created through.
+    /// Why: #3455.
     #[test]
     fn remove_waits_for_the_record_lock_and_a_symlinked_lock_is_refused() {
         let dir = tempfile::tempdir().unwrap();

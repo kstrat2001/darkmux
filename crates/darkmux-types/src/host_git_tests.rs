@@ -172,9 +172,7 @@ use super::fixture::{git, AttrPlace, PlantedWorktree, TreeChange};
 
 #[test]
 fn a_planted_git_dir_runs_its_commands_under_plain_git() {
-    // The fixture can fail: plain git in the tree runs every planted
-    // command. Without this, the tests below could pass on a fixture that
-    // never armed.
+    // The fixture can fail: plain git in the tree runs every planted command.
     let f = PlantedWorktree::new();
     f.plant(TreeChange::Content);
     let _ = Command::new("git").current_dir(&f.wt).args(["status", "--porcelain"]).output().unwrap();
@@ -221,9 +219,7 @@ fn trusted_mode_runs_nothing_a_planted_repo_config_names_wherever_the_attributes
 
 #[test]
 fn a_submodule_the_run_planted_runs_nothing_under_run_written_mode() {
-    // git checks a populated submodule's work tree with a CHILD git that
-    // discovers the submodule's own `.git` and drops the parent's `-c`
-    // settings. `diff.ignoreSubmodules=dirty` is what keeps it from spawning.
+    // A child git checks a populated submodule and drops the parent's `-c` settings.
     let tmp = tempfile::TempDir::new().unwrap();
     let sub_src = tmp.path().join("subsrc");
     std::fs::create_dir_all(&sub_src).unwrap();
@@ -254,9 +250,7 @@ fn a_submodule_the_run_planted_runs_nothing_under_run_written_mode() {
     ));
     std::fs::write(&cfg, config).unwrap();
     std::fs::write(wt.join("sub").join(".gitattributes"), "* filter=x\n").unwrap();
-    // The run also edits the work tree's `.gitmodules`: a per-submodule
-    // `ignore` there beats `diff.ignoreSubmodules` from `-c`; only the
-    // command-line `--ignore-submodules` beats it.
+    // A per-submodule `ignore` in `.gitmodules` beats `-c`; only `--ignore-submodules` beats it.
     let mut gitmodules = std::fs::read_to_string(wt.join(".gitmodules")).unwrap();
     gitmodules.push_str("\tignore = none\n");
     std::fs::write(wt.join(".gitmodules"), gitmodules).unwrap();
@@ -284,10 +278,7 @@ fn a_submodule_the_run_planted_runs_nothing_under_run_written_mode() {
     assert!(!clean_marker.exists(), "the planted submodule's clean filter ran on the host");
 }
 
-/// An inherited `GIT_CONFIG` makes `git config` read that one file instead
-/// of the repository's config, so the driver read would find no filter and
-/// pass none empty, while the commands that follow (which ignore
-/// `GIT_CONFIG`) still run the repository's filter.
+/// An inherited `GIT_CONFIG` must not hide a repository filter from the driver read.
 #[test]
 #[serial_test::serial]
 fn an_inherited_git_config_does_not_hide_a_repo_filter() {

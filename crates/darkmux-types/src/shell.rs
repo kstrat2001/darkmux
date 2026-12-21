@@ -1,9 +1,6 @@
 //! Shell quoting for commands darkmux prints for an operator to paste.
 
-/// Shell-quote one argument for a command an operator is expected to PASTE.
-/// A path with a space in it (`~/My Projects/...`) otherwise produces a
-/// command that silently means something else. Plain words pass through
-/// unquoted so the common case stays readable.
+/// Shell-quote one argument for a command an operator pastes; plain words pass through unquoted.
 pub fn quote(s: &str) -> String {
     if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-./:@+=,".contains(&b)) {
         s.to_string()

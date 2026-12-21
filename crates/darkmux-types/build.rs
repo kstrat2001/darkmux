@@ -1,40 +1,5 @@
-//! (#1129) Capture a build tag at build time so the observability viewer
-//! header, `darkmux doctor`, and `--version` can show WHICH build is running.
-//! The package version (`CARGO_PKG_VERSION`) doesn't change between releases,
-//! so it alone can't tell an operator whether a daemon has their latest code
-//! — or whether it's a packaged release at all.
-//!
-//! Precedence for the tag (`darkmux_types::build_version()` reads it). A git
-//! checkout with changes is never a release, flag or not: it shows as in 3.
-//! Cargo's own `.cargo-ok` marker in a `cargo install --git` checkout is not
-//! a change (#3380). That checkout carries no tags, so a tagged install is a
-//! release through `DARKMUX_RELEASE` (1), with git still naming the commit.
-//!   1. **release** — `DARKMUX_RELEASE` is set. The Homebrew stable formula
-//!      stamps this (it builds from a release tarball with no `.git`, so the
-//!      git fallback below would otherwise leave it indistinguishable from a
-//!      bare source build) and, alongside it, `DARKMUX_COMMIT` with the full
-//!      commit of the tag the formula's `url` points at — a tarball has no
-//!      `.git`, so without the env the commit would stay empty (#3373). Shows
-//!      `<version> (release)`, or `<version> (release a1b2c3d)` when the
-//!      commit is known. A `DARKMUX_COMMIT` that is not 40 hex characters is
-//!      ignored, the same as unset.
-//!   2. **release, from git** — a clean checkout whose `HEAD` carries the tag
-//!      `v<version>`. Shows `<version> (release a1b2c3d)`.
-//!   3. **git SHA** — any other git checkout (dev build, or `brew install
-//!      --HEAD`): short SHA with a `✱` suffix when the tree is dirty. Shows
-//!      `<version> (a1b2c3d✱)`.
-//!   4. **empty** — no release flag, no git: source tarball build. Shows the
-//!      version alone.
-//!
-//! Beside the tag it bakes the full commit (`DARKMUX_BUILD_COMMIT`) and the
-//! kind (`DARKMUX_BUILD_KIND`: `release`, `dev`, or empty when neither is
-//! known), which `darkmux_types::build_info()` reads, so a run records what
-//! built the darkmux that ran it. When git is unavailable (a release tarball)
-//! the full commit rides in the `DARKMUX_COMMIT` env var instead (#3373).
-//!
-//! Dep-free by design (CLAUDE.md: "don't add dependencies casually") — it
-//! shells to `git`. Lives in the foundation crate so serve + doctor + the
-//! binary all read one source of truth.
+//! Bakes the build tag, full commit and kind: `DARKMUX_RELEASE` is a release, else a clean checkout at
+//! `v<version>`, else the git SHA (`✱` when dirty), else empty. Why: #1129, #3373, #3380.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,9 +7,7 @@ fn main() {
     let git = git_state();
     let flagged = std::env::var_os("DARKMUX_RELEASE").is_some();
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
-    // (#3373) A release tarball has no `.git`, so git can't name the commit;
-    // the formula stamps it here. Only a full 40-char hex SHA is accepted.
-    // Git still wins when it can speak.
+    // Why: #3373.
     let env_commit_raw = std::env::var("DARKMUX_COMMIT").ok();
     let env_commit = env_commit_raw
         .as_deref()
@@ -55,16 +18,13 @@ fn main() {
     println!("cargo:rustc-env=DARKMUX_BUILD_KIND={kind}");
     println!("cargo:rustc-env=DARKMUX_BUILD_COMMIT={}", git.as_ref().map(|g| g.commit.as_str()).or(env_commit.as_deref()).unwrap_or(""));
 
-    // Re-run when the release flag, the commit env, or HEAD moves, so the
-    // baked tag can't go stale across rebuilds.
+    // Re-run when the release flag, the commit env or HEAD moves.
     println!("cargo:rerun-if-env-changed=DARKMUX_RELEASE");
     println!("cargo:rerun-if-env-changed=DARKMUX_COMMIT");
     for path in git_watch_paths() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
-    // A release claim must not outlive an edit: HEAD and the index do not
-    // move when a tracked file is changed and left unstaged, so watch the
-    // tracked tree itself. Only for a release, so a dev rebuild stays cheap.
+    // A release claim must not outlive an unstaged edit, so a release watches the tracked tree.
     if kind == "release" && git.is_some() {
         for path in tracked_top_level() {
             println!("cargo:rerun-if-changed={}", path.display());
@@ -84,16 +44,8 @@ fn tracked_top_level() -> Vec<PathBuf> {
     tops.into_iter().map(|t| Path::new(&root).join(t)).filter(|p| p.exists()).collect()
 }
 
-/// The git files whose change means the tag may have moved: `HEAD` and the
-/// index in THIS checkout's git dir, plus the branch ref `HEAD` points at.
-///
-/// (#2976) Asked of git rather than hardcoded as `../../.git/…`. In a git
-/// worktree `.git` is a FILE pointing elsewhere, so those paths never existed,
-/// and cargo re-runs a build script whose watched path is missing on EVERY
-/// build: `darkmux-types` rebuilt each time, relinking every binary above
-/// it. Only existing paths are emitted, for the same reason. No git (a
-/// release tarball) emits nothing, and the env watch alone keeps the script
-/// from re-running.
+/// The git files whose change may move the tag, asked of git (a worktree's `.git` is a file); only
+/// existing paths, or cargo re-runs every build. Why: #2976.
 fn git_watch_paths() -> Vec<PathBuf> {
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let Some(out) = git_stdout(&["rev-parse", "--git-dir", "--git-common-dir"]) else {
@@ -171,9 +123,7 @@ fn build_tag(
     env_commit: Option<&str>,
 ) -> (String, &'static str) {
     match git {
-        // A release tarball has no `.git`, so the commit can only ride in the
-        // env the formula stamps (#3373). A missing or non-SHA value stays a
-        // bare `(release)` — still a release, just one the lab can't name.
+        // Why: #3373.
         None if flagged => tarball_release(env_commit),
         None => (String::new(), ""),
         Some(g) if g.dirty => (format!("{}\u{2731}", g.short), "dev"),
@@ -192,10 +142,7 @@ fn tarball_release(env_commit: Option<&str>) -> (String, &'static str) {
     }
 }
 
-/// A full git SHA (40 hex characters). Surrounding whitespace is ignored.
-/// A short SHA, a tag name, or other text is refused so it is not baked.
-/// This does not distinguish a commit from an annotated-tag object id —
-/// both are 40 hex chars; the formula comment says to peel with `^{commit}`.
+/// A full git SHA (40 hex characters), whitespace ignored; it cannot tell a commit from a tag object.
 fn accepted_commit(raw: &str) -> Option<&str> {
     let c = raw.trim();
     (c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit())).then_some(c)
@@ -230,9 +177,7 @@ mod tests {
         assert_eq!((tag.as_str(), kind), ("", ""));
     }
 
-    /// (#3380) `cargo install --git` builds from cargo's own checkout, which
-    /// holds an untracked `.cargo-ok` marker cargo writes there. That marker is
-    /// not a change to darkmux's source, so it must not make the build `dev`.
+    /// Why: #3380.
     #[test]
     fn cargo_checkout_marker_is_not_a_change() {
         assert!(!porcelain_is_dirty(""));

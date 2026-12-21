@@ -1,59 +1,5 @@
-//! Process-wide SIGINT (Ctrl-C) / SIGTERM / SIGHUP flag, for a synchronous
-//! CLI loop that needs to notice an interrupt BETWEEN units of work rather
-//! than mid-syscall.
-//!
-//! `libc` is already a dependency of this crate (`flock.rs`,
-//! `residency_lease.rs`, `style.rs`); this module is the natural home for a
-//! raw signal handler rather than pulling a signal-handling crate into the
-//! workspace for these callers (#1959 packet 2, `darkmux mission launch
-//! crawl` — a sequential unit loop that checks this flag after each
-//! dispatch returns and stops cleanly with `stopped_by: "interrupted"`
-//! rather than being torn down mid-dispatch; #2124, `darkmux mission launch
-//! review` — a supervisor thread polls this flag while the pipeline runs on
-//! a worker thread, so a `kill <pid>` (SIGTERM) mid-probe still leaves a
-//! terminal mission record instead of an orphaned Active mission; #2131
-//! generalized both of these — plus the third launcher, `darkmux mission
-//! launch` for generic graphs + coder-phase, which had NO signal handling
-//! at all before — onto one shared `darkmux`-crate guard,
-//! `launch_guard::LaunchFinalizeGuard`, and every launcher now installs
-//! ALL THREE signals via its `arm()`; see that module's own doc).
-//!
-//! **SIGHUP (#2124 pty-test finding).** `install_hup` exists because of a
-//! measured, NOT hypothetical failure mode: when `darkmux mission launch
-//! review` runs as a plain child of some OTHER foreground process sharing
-//! its process group (a non-interactive wrapper SCRIPT, job control off —
-//! darkmux deliberately never calls `setpgid` itself; see `darkmux_types::
-//! child_registry`'s module doc for why), and that OTHER process is the
-//! session leader holding the controlling terminal, a Ctrl-C that kills
-//! the wrapper (no handler of its own) makes the kernel tear down the
-//! session's controlling terminal — which sends SIGHUP to every SURVIVING
-//! member of the terminal's foreground process group, darkmux included.
-//! Proven via a pty test: without a SIGHUP handler, darkmux died silently
-//! (unhandled SIGHUP's default disposition is terminate) with its mission
-//! left `active` — no different from the original #2124 bug, just a new
-//! trigger. `install_hup` closes that gap the same cooperative way
-//! SIGINT/SIGTERM already do.
-//!
-//! SIGINT, SIGTERM, and SIGHUP share ONE flag ([`INTERRUPTED`]) — a caller
-//! that wants "stop cleanly on any of them" polls [`is_set`] once,
-//! regardless of which signal arrived; a caller that only cares about one
-//! would simply never call [`install_term`]/[`install_hup`] — though as of
-//! #2131 every `darkmux mission launch` launcher (crawl included, which
-//! installed SIGINT only before that fix) calls all three via
-//! `launch_guard::arm()`, so this degrees-of-freedom note is aspirational
-//! for a FUTURE caller today, not a description of a current one. Each
-//! signal keeps its OWN escalation counter so the
-//! "two presses, then the OS default disposition comes back" escape hatch
-//! (see [`on_sigint`]'s doc) works independently per signal — a SIGINT
-//! then a SIGTERM is two DIFFERENT first deliveries, not one signal's
-//! second.
-//!
-//! Deliberately minimal: one flag, set once, never cleared. A process that
-//! wants "handle Ctrl-C/TERM for this one operation" installs the
-//! handler(s), polls [`is_set`] in its own loop, and exits — it does not
-//! need the flag to reset for a second unrelated operation in the same
-//! process, and darkmux's CLI is one-shot-per-invocation, so that
-//! limitation costs nothing today.
+//! One process-wide flag for SIGINT, SIGTERM and SIGHUP, set once and never cleared, that a synchronous
+//! loop polls between units of work; each signal keeps its own escalation count. Why: #1959, #2124, #2131.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
@@ -62,45 +8,27 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// (#3073-P3-1) The last OS signal received, or 0 if none.
 static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-/// Whether the run's own wall-clock bound raised [`INTERRUPTED`] (no signal
-/// had landed before it): see [`mark_bound_exceeded`]. Never resets in
-/// production, like [`INTERRUPTED`].
+/// Whether the run's own wall-clock bound, not a signal, raised [`INTERRUPTED`]. Never resets.
 static BOUND_EXCEEDED: AtomicBool = AtomicBool::new(false);
 
-/// How many SIGINTs this process has received since [`install`]. Exists
-/// purely to drive the second-signal escape hatch below — nothing reads
-/// the count itself.
+/// Drives the second-signal escape hatch only.
 static SIGINT_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// (#2124) How many SIGTERMs this process has received since
-/// [`install_term`] — the SIGTERM twin of [`SIGINT_COUNT`], counted
-/// separately so the two signals' escalation ladders don't interfere.
+/// Why: #2124.
 static SIGTERM_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// (#2124) SIGHUP twin of [`SIGTERM_COUNT`] — see this module's own doc
-/// for why SIGHUP needs the same treatment.
+/// Why: #2124.
 static SIGHUP_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Shared handler body for both signals: set the flag, bump `count`, and
-/// restore the OS default disposition for `signum` on the second delivery
-/// — see [`on_sigint`]'s doc for why. `Ordering::SeqCst` from inside a
-/// signal handler is unusual but safe here: nothing else runs concurrently
-/// with this handler (single OS-level interrupt), and the only operations
-/// performed are these atomic stores plus one more `signal(2)` call — no
-/// allocation, no locking, no anything else the async-signal-safety rules
-/// would forbid (`signal(2)` itself is on POSIX's async-signal-safe list).
+/// Set the flag, bump `count`, and restore the default disposition on the second delivery.
+/// Async-signal-safe: atomic stores and `signal(2)` only.
 fn deliver(signum: libc::c_int, count: &AtomicU32) {
     INTERRUPTED.store(true, Ordering::SeqCst);
     LAST_SIGNAL.store(signum, Ordering::SeqCst);
     wake_sleepers();
     let n = count.fetch_add(1, Ordering::SeqCst) + 1;
     if n >= 2 {
-        // (#1959 merge-gate finding 13) A caller that never polls `is_set`
-        // for some reason (a bug, a stuck loop upstream of the poll point)
-        // would otherwise make the signal do NOTHING past the first
-        // delivery — no escape hatch at all. Restoring the OS default
-        // disposition here means a THIRD delivery kills the process the
-        // normal way, same as any process that never installed a handler.
+        // A caller that never polls would leave no escape hatch: a third delivery kills normally. Why: #1959.
         unsafe {
             libc::signal(signum, libc::SIG_DFL);
         }
@@ -111,29 +39,16 @@ extern "C" fn on_sigint(signum: libc::c_int) {
     deliver(signum, &SIGINT_COUNT);
 }
 
-/// (#2124) SIGTERM twin of [`on_sigint`] — same shared-flag, own
-/// escalation counter.
 extern "C" fn on_sigterm(signum: libc::c_int) {
     deliver(signum, &SIGTERM_COUNT);
 }
 
-/// (#2124) SIGHUP twin of [`on_sigint`] — same shared-flag, own
-/// escalation counter. See this module's own doc for why SIGHUP needs a
-/// handler at all.
+/// Why: #2124.
 extern "C" fn on_sighup(signum: libc::c_int) {
     deliver(signum, &SIGHUP_COUNT);
 }
 
-/// Install the SIGINT handler for this process. Idempotent — calling it
-/// more than once just re-installs the same handler and resets the
-/// signal count, so a caller that (re)installs before starting a new
-/// operation gets the full two-chances-then-default behavior again. Safe
-/// to call from a synchronous CLI entry point; replaces the default "kill
-/// the process" SIGINT action with "set a flag the caller polls", so the
-/// caller decides when and how to stop rather than the OS tearing it down
-/// mid-operation — until a SECOND signal arrives, at which point the
-/// default disposition comes back (see [`on_sigint`]'s doc) so a third
-/// press still works as an unconditional kill.
+/// Idempotent: re-installing resets the count. Two deliveries set the flag; the third kills.
 pub fn install() {
     SIGINT_COUNT.store(0, Ordering::SeqCst);
     unsafe {
@@ -141,10 +56,7 @@ pub fn install() {
     }
 }
 
-/// (#2124) Install the SIGTERM handler for this process — the `kill <pid>`
-/// signal (no `-9`), which defaults to killing the process outright. Same
-/// idempotent, two-chances-then-default shape as [`install`]; a caller
-/// that wants BOTH signals handled calls this AND [`install`].
+/// SIGTERM (`kill <pid>`), the same shape as [`install`]. Why: #2124.
 pub fn install_term() {
     SIGTERM_COUNT.store(0, Ordering::SeqCst);
     unsafe {
@@ -152,11 +64,7 @@ pub fn install_term() {
     }
 }
 
-/// (#2124) Install the SIGHUP handler for this process — see this
-/// module's own doc for the measured failure mode this closes (a
-/// controlling terminal torn down out from under a surviving process in
-/// the same foreground process group). Same idempotent,
-/// two-chances-then-default shape as [`install`].
+/// SIGHUP: a torn-down controlling terminal must not kill a surviving launcher silently. Why: #2124.
 pub fn install_hup() {
     SIGHUP_COUNT.store(0, Ordering::SeqCst);
     unsafe {
@@ -164,18 +72,11 @@ pub fn install_hup() {
     }
 }
 
-/// The phrase every dispatch error carries when an operator signal (or the
-/// wall-clock bound, which raises the same flag) killed it mid-flight. A step
-/// whose error contains it ended BECAUSE of the interrupt, not for a reason of
-/// its own; `mission_launch` reads it to tell the two apart.
+/// The phrase a dispatch error carries when a signal or the wall-clock bound stopped it;
+/// `mission_launch` reads it.
 pub const INTERRUPTED_BY_SIGNAL: &str = "interrupted by an operator signal";
 
-/// (#3074) The launch-boundary guard: `Err` naming `context` once a signal
-/// has been observed, `Ok` otherwise. Called before each scheduler wave, each
-/// spawn and the launcher's finalize, so a run that was interrupted never
-/// starts more work and never closes as a success. The error carries
-/// [`INTERRUPTED_BY_SIGNAL`], the marker `mission_launch` already reads to
-/// tell an interrupted step from one that failed for its own reason.
+/// Why: #3074.
 pub fn bail_if_set(context: &str) -> anyhow::Result<()> {
     if is_set() {
         anyhow::bail!("{INTERRUPTED_BY_SIGNAL}: {context}");
@@ -183,16 +84,11 @@ pub fn bail_if_set(context: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether SIGINT, SIGTERM, or SIGHUP has been received since [`install`]/
-/// [`install_term`]/[`install_hup`] was called. Never resets — see the
-/// module doc.
 pub fn is_set() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
 
-/// (#3073-P3-1) The OS signal number that triggered the interrupt, if a real (or simulated)
-/// signal was received. Returns `None` if interrupted by `mark_interrupted`
-/// without an OS signal.
+/// Why: #3073.
 pub fn received_signal() -> Option<i32> {
     let s = LAST_SIGNAL.load(Ordering::SeqCst);
     if s != 0 {
@@ -202,17 +98,8 @@ pub fn received_signal() -> Option<i32> {
     }
 }
 
-/// The operator's stop, as every record of a run's ending names it: the
-/// signal that set the flag (`SIGINT`, `SIGTERM`, `SIGHUP`), or `interrupted`
-/// when a long-lived host raised it on its own shutdown ([`mark_interrupted`]).
-/// `None` while nothing has stopped this process, and `None` when the run's
-/// own wall-clock bound raised the flag ([`mark_bound_exceeded`]): a bound is
-/// not an operator's stop ("aborted" means a human tore the run down, #2462).
-///
-/// The ONE decider of "the operator stopped this": an execution's
-/// `dispatch.error`, a run's `run.error`, a mission's envelope and a lab run's
-/// record each name the stop from it when the ending they record is not clean,
-/// so the run's row and the flow's lifecycle rule read the same ending.
+/// The one decider of an operator's stop: the signal's name, `interrupted` for a host's own shutdown,
+/// and `None` for the wall-clock bound. Why: #2462, #3158.
 pub fn stop_reason() -> Option<&'static str> {
     if !is_set() || bound_exceeded() {
         return None;
@@ -229,9 +116,7 @@ pub fn stop_reason() -> Option<&'static str> {
 /// `sleep` makes it. Read by every raiser, the signal handler included.
 static WAKE_WRITE: AtomicI32 = AtomicI32::new(-1);
 
-/// The read end of the wake pipe, made by the first caller: both ends
-/// close-on-exec (a child never inherits them) and non-blocking (a raiser
-/// never blocks on a full pipe). `None` when the pipe could not be made.
+/// Both ends close-on-exec and non-blocking; `None` when the pipe could not be made.
 fn wake_pipe() -> Option<libc::c_int> {
     static PIPE: std::sync::OnceLock<Option<libc::c_int>> = std::sync::OnceLock::new();
     *PIPE.get_or_init(|| {
@@ -250,10 +135,7 @@ fn wake_pipe() -> Option<libc::c_int> {
     })
 }
 
-/// Wake every [`sleep`]: one byte into the wake pipe, which stays there, so
-/// every sleeper, now and later, sees it readable. Called after the flag is
-/// raised. Async-signal-safe (an atomic load and `write(2)`), so the signal
-/// handler calls it too.
+/// The byte stays in the pipe, so every sleeper now and later wakes. Async-signal-safe.
 fn wake_sleepers() {
     let fd = WAKE_WRITE.load(Ordering::SeqCst);
     if fd >= 0 {
@@ -264,16 +146,8 @@ fn wake_sleepers() {
     }
 }
 
-/// Sleep for `d`, or until the flag is raised, whichever comes first: `true`
-/// when the stop ended the wait (or had already landed), `false` when `d`
-/// ran out. Every raiser (a signal, [`mark_interrupted`],
-/// [`mark_bound_exceeded`]) wakes it at once, so a backoff never holds a
-/// stopped run for its full length. The wait blocks on a pipe the raiser
-/// writes, never a polling loop. The pipe is made by the first call and its
-/// fd stored before the flag is read, and a raiser stores the flag before it
-/// reads the fd, so a stop that lands while the pipe is being made is seen
-/// one way or the other. Should the pipe not be made (no fds left), it
-/// sleeps the whole `d`.
+/// Sleep for `d` or until the flag is raised: `true` when the stop ended it. Blocks on the wake pipe;
+/// the flag is stored before the fd is read on both sides, so no stop is missed. Why: #3646.
 pub fn sleep(d: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + d;
     let Some(fd) = wake_pipe() else {
@@ -288,7 +162,7 @@ pub fn sleep(d: std::time::Duration) -> bool {
         if left.is_zero() {
             return false;
         }
-        // At least 1 ms: a sub-millisecond rest rounds to 0, which would spin.
+        // At least 1 ms: a sub-millisecond rest rounds to 0 and would spin.
         let ms = left.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
         let mut wake = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         // A signal (EINTR) or a byte ends the poll early; the loop reads why.
@@ -298,46 +172,14 @@ pub fn sleep(d: std::time::Duration) -> bool {
     }
 }
 
-/// (#2476) Set [`INTERRUPTED`] directly, WITHOUT installing (or touching)
-/// any `libc::signal(2)` disposition — the production twin of
-/// [`simulate_sigint_for_test`] etc., callable from a normal (non-test)
-/// build.
-///
-/// **Why this exists instead of every long-lived host calling
-/// [`install`]/[`install_term`]/[`install_hup`].** Those functions call
-/// raw `libc::signal(2)`, which unconditionally REPLACES whatever handler
-/// currently owns that signal's disposition. `darkmux acp` and `darkmux
-/// serve` are long-lived hosts that already run their OWN async signal
-/// detection via `tokio::signal` (`signal-hook-registry` under the hood,
-/// which chains multiple listeners for the same signal cooperatively). A
-/// raw `libc::signal()` call installed on top would silently clobber that
-/// chain — not add to it — breaking the host's own already-working
-/// graceful-shutdown detection instead of complementing it. A host that
-/// has ALREADY detected an operator-requested shutdown through its own
-/// `tokio::signal` listener calls `mark_interrupted` so every OTHER
-/// `is_set()` consumer in the process (the docker-container trajectory
-/// tailer, the hosted `curl` post-wait reclassification in
-/// `dispatch_internal.rs`) reacts exactly as if a raw signal had landed
-/// here — without a second, conflicting signal handler ever being
-/// installed.
-///
-/// Deliberately gets the SAME never-resets contract as a real signal (see
-/// the module doc) — a long-lived host that calls this is, by convention,
-/// also the one about to reap its own children and exit; nothing in this
-/// codebase calls it and then keeps dispatching normally afterward. See
-/// `darkmux acp`'s and `darkmux serve`'s own shutdown-signal handling for
-/// the two production call sites.
+/// Set the flag without touching any `signal(2)` disposition, for a host with its own `tokio::signal`
+/// listener that a raw handler would clobber. Never resets. Why: #2476.
 pub fn mark_interrupted() {
     INTERRUPTED.store(true, Ordering::SeqCst);
     wake_sleepers();
 }
 
-/// (#2678, #3074) The run's own wall-clock bound fired: raise the flag the way
-/// [`mark_interrupted`] does, so the run winds down through the same graceful
-/// abort a signal drives, and record the bound as the cause UNLESS a signal
-/// already landed (a Ctrl-C followed by the bound firing during wind-down is
-/// the operator's stop). [`bound_exceeded`] reads the cause; [`stop_reason`]
-/// names no stop for it.
+/// Why: #2678, #3074.
 pub fn mark_bound_exceeded() {
     if !is_set() {
         BOUND_EXCEEDED.store(true, Ordering::SeqCst);
@@ -358,33 +200,21 @@ pub fn set_bound_exceeded_for_test(exceeded: bool) {
     BOUND_EXCEEDED.store(exceeded, Ordering::SeqCst);
 }
 
-/// Test-only: deliver a simulated SIGINT without installing a real signal
-/// handler or sending a real OS signal — calls the internal handler
-/// directly, exercising the exact same code path a real Ctrl-C would.
-/// Gated the same way `darkmux-types`'s other test-support hooks are
-/// (`cfg(any(test, feature = "test-support"))`, e.g. `paths.rs`/`config_
-/// access.rs`) — unreachable from any production build. A caller in
-/// ANOTHER crate (e.g. `darkmux`'s own launcher tests, which can't
-/// see the private `on_sigint` fn directly) enables the `test-support`
-/// feature on its dev-dependency to reach this.
+/// Test-only: call the SIGINT handler directly, without a real signal.
 #[cfg(any(test, feature = "test-support"))]
 pub fn simulate_sigint_for_test() {
     assert_own_process();
     on_sigint(libc::SIGINT);
 }
 
-/// (#3100) Test-only: raise the flag the way [`mark_interrupted`] does, from
-/// a test that runs in a process of its own. The flag is read by code every
-/// other test in a shared `cargo test` process runs (the scheduler starts no
-/// wave once it is set), so a test raising it there fails its neighbors.
+/// Why: #3100.
 #[cfg(any(test, feature = "test-support"))]
 pub fn raise_for_test() {
     assert_own_process();
     mark_interrupted();
 }
 
-/// (#3100) The guard every test-only raiser runs: refuse to raise the
-/// process-wide flag where other tests share the process.
+/// Why: #3100.
 #[cfg(any(test, feature = "test-support"))]
 fn assert_own_process() {
     assert!(
@@ -394,29 +224,19 @@ fn assert_own_process() {
     );
 }
 
-/// (#2124) Test-only: deliver a simulated SIGTERM the same way
-/// [`simulate_sigint_for_test`] delivers a simulated SIGINT.
 #[cfg(any(test, feature = "test-support"))]
 pub fn simulate_sigterm_for_test() {
     assert_own_process();
     on_sigterm(libc::SIGTERM);
 }
 
-/// (#2124) Test-only: deliver a simulated SIGHUP the same way
-/// [`simulate_sigint_for_test`] delivers a simulated SIGINT.
 #[cfg(any(test, feature = "test-support"))]
 pub fn simulate_sighup_for_test() {
     assert_own_process();
     on_sighup(libc::SIGHUP);
 }
 
-/// Test-only: reset the flag and ALL THREE signal counts back to their
-/// pre-[`install`]/[`install_term`]/[`install_hup`] state. `is_set` never
-/// resets in production (see the module doc) — a caller using
-/// [`simulate_sigint_for_test`]/[`simulate_sigterm_for_test`]/
-/// [`simulate_sighup_for_test`] needs its own way to keep back-to-back
-/// tests in the SAME process from contaminating each other via this
-/// process-wide flag.
+/// Test-only: reset the flag and all three signal counts.
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_for_test() {
     INTERRUPTED.store(false, Ordering::SeqCst);
@@ -436,25 +256,8 @@ fn drain_wake_pipe() {
     while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
 }
 
-/// (#2131 review round 2, NEW-5; round 4, F6) Test-only: restore SIGINT,
-/// SIGTERM, and SIGHUP to their OS-default disposition. [`reset_for_test`]
-/// above only resets THIS module's own flag/counters — it never touches
-/// the real signal disposition, and neither do [`simulate_sigint_for_test`]/
-/// [`simulate_sigterm_for_test`]/[`simulate_sighup_for_test`] (they call
-/// the internal handler function directly, never `signal(2)`). A test
-/// that instead calls [`install`]/[`install_term`]/[`install_hup`] (or,
-/// one level up, `darkmux`'s own `launch_guard::arm`, which calls all
-/// three together) to prove the REAL handler gets wired up needs this:
-/// `signal(2)` dispositions are process-wide and persist across
-/// `install*` calls until something changes them back, so skipping this
-/// would leave a custom handler installed for every LATER test in the
-/// same test binary process, whether or not that test itself calls
-/// `install`/`install_term`/`install_hup` again. All three signals are
-/// restored — even a test that only sends itself a real SIGTERM/SIGHUP
-/// (never a real SIGINT, which could be disruptive to send to a live
-/// test process) still installed a SIGINT handler as a side effect if it
-/// went through `arm()`, which always calls [`install`] alongside the
-/// other two.
+/// Test-only: restore all three signals to their default disposition after a test that installed
+/// the real handlers. Why: #2131.
 #[cfg(any(test, feature = "test-support"))]
 pub fn restore_default_for_test() {
     unsafe {
@@ -471,11 +274,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn is_set_reflects_a_raised_flag() {
-        // (#3100) It raises the process-wide interrupt flag.
         crate::run_in_own_process!();
-        // Reset for test isolation — other tests in this binary may have
-        // already set the process-wide flag via a real SIGINT delivery
-        // (there won't be one in CI, but the store is here for hygiene).
         INTERRUPTED.store(false, Ordering::SeqCst);
         assert!(!is_set());
         on_sigint(libc::SIGINT);
@@ -488,7 +287,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn bail_if_set_errs_with_the_marker_once_interrupted() {
-        // (#3100) It raises the process-wide interrupt flag.
         crate::run_in_own_process!();
         reset_for_test();
         assert!(bail_if_set("before wave").is_ok());
@@ -498,18 +296,10 @@ mod tests {
         reset_for_test();
     }
 
-    /// (#2476) `mark_interrupted` sets the SAME flag a real signal sets,
-    /// without going anywhere near `libc::signal(2)` — proven here by
-    /// checking the SIGINT disposition is untouched (`libc::signal`
-    /// returns the PREVIOUS handler; re-installing `SIG_DFL` and reading
-    /// back what it replaced tells us whether `mark_interrupted` changed
-    /// it). Real-signal-delivery coverage for the two production callers
-    /// (`darkmux acp`, `darkmux serve`) lives in each host's own test
-    /// module, not here — this module owns only the flag's own contract.
+    /// Why: #2476.
     #[test]
     #[serial_test::serial]
     fn mark_interrupted_sets_the_flag_without_touching_sigint_disposition() {
-        // (#3100) It raises the process-wide interrupt flag.
         crate::run_in_own_process!();
         INTERRUPTED.store(false, Ordering::SeqCst);
         let before = unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
@@ -530,18 +320,10 @@ mod tests {
         INTERRUPTED.store(false, Ordering::SeqCst);
     }
 
-    /// (#1959 merge-gate finding 13) No real signals are sent — the
-    /// handler function is called directly, twice, and the disposition is
-    /// read back via `libc::signal`'s own "returns the PREVIOUS handler"
-    /// contract (POSIX has no separate getter for a `signal(2)`-style
-    /// handler): install `on_sigint` again and check what it replaced. If
-    /// the returned previous handler is `SIG_DFL`, the process's real
-    /// disposition had already been restored to default by the second
-    /// `on_sigint` call under test.
+    /// The disposition is read back from `libc::signal`'s return value (the previous handler). Why: #1959.
     #[test]
     #[serial_test::serial]
     fn second_sigint_restores_default_disposition_so_a_third_ctrl_c_kills_normally() {
-        // (#3100) It raises the process-wide interrupt flag.
         crate::run_in_own_process!();
         INTERRUPTED.store(false, Ordering::SeqCst);
         SIGINT_COUNT.store(0, Ordering::SeqCst);
@@ -566,7 +348,6 @@ mod tests {
              is_set() still has a THIRD Ctrl-C that kills the process the normal way"
         );
 
-        // Leave shared state clean for whichever test runs next.
         INTERRUPTED.store(false, Ordering::SeqCst);
         SIGINT_COUNT.store(0, Ordering::SeqCst);
     }
@@ -574,7 +355,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn signal_handlers_record_received_signal_number() {
-        // (#3100) It raises the process-wide interrupt flag.
         crate::run_in_own_process!();
         reset_for_test();
         assert_eq!(received_signal(), None);
@@ -600,9 +380,7 @@ mod tests {
         of(usage.ru_utime) + of(usage.ru_stime)
     }
 
-    /// A sleep nothing stops runs its whole length, says so, and blocks the
-    /// whole time rather than spinning: it uses a sliver of the CPU a busy
-    /// loop over its length would.
+    /// A sleep nothing stops runs its whole length and blocks rather than spins.
     fn assert_sleeps_blocked(d: std::time::Duration) {
         let (t0, cpu0) = (std::time::Instant::now(), cpu_time());
         assert!(!sleep(d), "nothing stopped it");
@@ -614,19 +392,14 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn sleep_runs_its_length_when_nothing_stops_it() {
-        // It reads the process-wide interrupt flag another test may raise.
         crate::run_in_own_process!();
         reset_for_test();
         assert_sleeps_blocked(std::time::Duration::from_millis(200));
     }
 
-    /// Every raiser wakes a sleep at once: the signal handler (through the
-    /// shared handler body), a host's `mark_interrupted`, and the run's own
-    /// wall-clock bound. A sleep started after the stop returns at once too.
     #[test]
     #[serial_test::serial]
     fn every_raiser_wakes_a_sleep_at_once() {
-        // (#3100) It raises the process-wide interrupt flag.
         crate::run_in_own_process!();
         let long = std::time::Duration::from_secs(5);
         for (name, raise) in [
@@ -648,19 +421,14 @@ mod tests {
             assert!(sleep(long), "{name}: a sleep after the stop reports it");
             assert!(t0.elapsed() < std::time::Duration::from_millis(500), "{name}: {:?}", t0.elapsed());
         }
-        // A reset empties the wake pipe: the next sleep blocks again.
         reset_for_test();
         assert_sleeps_blocked(std::time::Duration::from_millis(200));
     }
 
-    /// (#3100) Each test-only raiser raises the flag it names, as the real
-    /// handler or `mark_interrupted` would: a caller in another crate relies on
-    /// it to drive its interrupt path, and a raiser that silently did nothing
-    /// would turn that caller's interrupt test into a no-signal run.
+    /// Why: #3100.
     #[test]
     #[serial_test::serial]
     fn each_test_raiser_raises_the_flag_it_names() {
-        // (#3100) It raises the process-wide interrupt flag.
         crate::run_in_own_process!();
         for (raise, signal) in [
             (simulate_sigint_for_test as fn(), Some(libc::SIGINT)),
@@ -676,13 +444,10 @@ mod tests {
         reset_for_test();
     }
 
-    /// (#3100) The raisers refuse, before raising anything, in a process other
-    /// tests share. Here that process is simulated by clearing both signals
-    /// `is_own_process` reads, which this test may do because it runs alone.
+    /// Why: #3100.
     #[test]
     #[serial_test::serial]
     fn a_test_raiser_refuses_in_a_shared_process_before_raising() {
-        // (#3100) It would raise the process-wide interrupt flag.
         crate::run_in_own_process!();
         reset_for_test();
         std::env::remove_var("NEXTEST_EXECUTION_MODE");

@@ -1,17 +1,5 @@
-//! Where the running `darkmux serve` daemon actually bound (#3007).
-//!
-//! The daemon's address can differ from what config resolves: `darkmux serve
-//! --port 8766` beats `serve.port`, and only the daemon knows it. So the
-//! daemon writes ONE small record, `<darkmux-home>/run/daemon.json`
-//! (`{"pid", "host", "port"}`), once it has bound, and removes it on clean
-//! shutdown. Every client on this machine resolves the daemon's address
-//! through `config_access::serve_client_endpoint`, which prefers a live
-//! record over env, config and the built-in default.
-//!
-//! A record whose pid is not alive (the daemon was SIGKILLed) is ignored, and
-//! a daemon only ever removes a record it wrote itself (matching pid), so a
-//! second daemon started on another port is not unrecorded by the first one
-//! exiting.
+//! Where the running `darkmux serve` daemon bound: `<darkmux-home>/run/daemon.json`, preferred by
+//! clients while its pid lives, removed only by the daemon that wrote it. Why: #3007.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -54,9 +42,7 @@ pub struct DaemonRecordGuard {
     pid: u32,
 }
 
-/// Record that this process is the daemon, bound at `host:port`. Returns a
-/// guard that removes the record on drop. Best-effort: a home that cannot be
-/// written leaves clients on the env/config/default tiers, as before.
+/// Returns a guard that removes the record on drop. Best-effort.
 pub fn publish(host: &str, port: u16) -> DaemonRecordGuard {
     publish_in(&crate::paths::user_root_guarded(), host, port)
 }

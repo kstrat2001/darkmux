@@ -1,37 +1,11 @@
-//! (#3488, #2898) Ports for the servers a test starts: one allocator for
-//! every darkmux test process, whatever crate it belongs to.
-//!
-//! Binding port 0, reading the number and dropping the listener leaves a
-//! gap until the server binds it, and the number is an EPHEMERAL port: the
-//! kind the OS gives every other `bind(0)` on the machine and uses as the
-//! source port of every outgoing connection. Two test processes can be
-//! handed the same one, and a start then sees the other test's server
-//! answer on its port.
-//!
-//! [`pick_fixture_port`] closes that gap for every test that uses it:
-//!
-//! - The port comes from [`FIXTURE_PORT_RANGE`], below every OS ephemeral
-//!   range (Linux assigns 32768-60999, macOS 49152-65535), so no `bind(0)`
-//!   and no outgoing connection is ever given it.
-//! - It is reserved with an exclusive `flock` on `<port>.lock` in
-//!   [`lock_dir`], held until this process exits. `flock` conflicts between
-//!   two opens of one file even within one process, so the reservation
-//!   covers libtest (a binary's tests run as threads) and nextest (each test
-//!   is its own process).
-//! - The lock directory is one fixed path per user, not under `TMPDIR`, so
-//!   processes with different `TMPDIR`s (the state-leak check gives each
-//!   unit its own) still exclude each other. Lock files are never removed
-//!   (unlinking a lock file another process may be opening is a race), so
-//!   the directory holds at most one empty file per port in the range.
-//!
-//! A process outside the test suite that starts listening on that exact
-//! number inside the gap is the one case no test can prevent.
+//! Ports for the servers a test starts: below every OS ephemeral range, reserved by an exclusive `flock`
+//! on `<port>.lock` in one per-user directory, held until the process exits. Why: #2898, #3488.
 
 use crate::flock::FlockGuard;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Fixture ports: below every OS ephemeral range. See the module doc.
+/// Fixture ports: below every OS ephemeral range (Linux 32768-60999, macOS 49152-65535).
 pub const FIXTURE_PORT_RANGE: std::ops::Range<u16> = 20_000..32_768;
 
 /// How many random candidates [`pick_fixture_port`] tries before giving up.
@@ -57,27 +31,19 @@ pub fn pick_fixture_port() -> Result<u16, String> {
     ))
 }
 
-/// [`pick_fixture_port`], for a test that has no use for the error.
-///
-/// # Panics
-///
-/// When no port in the range is free.
+/// [`pick_fixture_port`], panicking when no port in the range is free.
 pub fn fixture_port() -> u16 {
     pick_fixture_port().unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// The one lock directory for every darkmux test process of this user. Not
-/// under `TMPDIR`: two test processes with different `TMPDIR`s must still
-/// see each other's reservations.
+/// Not under `TMPDIR`: processes with different `TMPDIR`s must still see each other's reservations.
 pub fn lock_dir() -> PathBuf {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
     PathBuf::from(format!("/tmp/darkmux-fixture-ports-{uid}"))
 }
 
-/// The cross-process reservation for `port`: an exclusive, non-blocking
-/// `flock` on its lock file in [`lock_dir`]. `None` when anyone, this
-/// process included, already holds it.
+/// An exclusive, non-blocking `flock`; `None` when anyone, this process included, holds it.
 pub fn reserve(port: u16) -> Option<FlockGuard> {
     reserve_in(&lock_dir(), port)
 }

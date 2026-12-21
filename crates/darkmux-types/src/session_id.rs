@@ -1,37 +1,5 @@
-//! The one session identity (4.0).
-//!
-//! A session id ties a family of flow records together: the viewer joins
-//! records by it, the dispatch bookends pair on it, presence keys on it, a
-//! budget wait is ended on it. Every session belongs to exactly one RUN, and
-//! the type says so: a [`SessionId`] cannot be built without a [`RunId`], so
-//! two launches of one config can never share a session, a presence key or a
-//! budget record.
-//!
-//! [`SessionId::wire`] is the only way to a string. It stays inside the fleet
-//! charset `[A-Za-z0-9._-]`, begins with its run, and is injective: two
-//! different identities never share a wire string ([`SessionId::parse`] reads
-//! one back exactly). Grammar, `.`-separated:
-//!
-//! ```text
-//! wire     = run [ "." run-kind ] "." kind { "." field }
-//! run-kind = "lab" | "solo"                (absent: a mission run)
-//! kind     = "run"                         (no field)
-//!          | "phase" | "task" | "step"     (the phase, task or step id)
-//!          | "adhoc"                       (role, nonce)
-//!          | "relay"                       (peer, then the sender's wire, verbatim)
-//! ```
-//!
-//! Every component is escaped, except a relay's LAST one: `[A-Za-z0-9-]` is kept, any other byte is
-//! written `_XX` (two uppercase hex digits), so a component never contains
-//! the `.` separator. A relay ends with the sender's own wire string,
-//! unescaped: it is last and the peer before it is escaped, so the split is
-//! still unambiguous, and an id the sender printed is a plain substring of
-//! the receiver's. Ids with no `_` or `.` read as written:
-//! `review-1790000000-ab12cd.task.probe`.
-//!
-//! A record whose `session_id` is not in this grammar (an archive from before
-//! 4.0 carries free-form strings such as `task-{t}-{m}`) names no session:
-//! [`SessionId::parse`] refuses it, and no consumer sniffs a prefix itself.
+//! The one session identity: a [`SessionId`] cannot exist without its [`RunId`], and
+//! [`SessionId::wire`] is its only string form (grammar and invariants: #3906).
 
 use std::fmt;
 
@@ -120,12 +88,8 @@ impl RunId {
     }
 }
 
-/// The most relay levels [`SessionId::parse`] accepts. A fleet relay is one
-/// hop today (a job names a registry profile on its receiver, and a receiver
-/// does not re-relay), so 8 leaves generous headroom plus margin while keeping
-/// the recursive derives on [`SessionId`] safe on any parsed value. No shorter
-/// bound on the wire string exists in this crate: the job's own length limit
-/// lives in `darkmux-fleet`.
+/// The most relay levels [`SessionId::parse`] accepts: a relay is one hop today, and the cap keeps the
+/// recursive derives safe.
 pub const MAX_RELAY_DEPTH: usize = 8;
 
 impl fmt::Display for RunId {
@@ -147,22 +111,14 @@ pub enum SessionKind {
     Task { task: String },
     /// One step's own dispatch (`dispatch.internal` by default).
     Step { step: String },
-    /// A dispatch that is not a graph node of its run: a top-level
-    /// `dispatch`, a lab dispatch, a crawl unit, a radio seat, a phase
-    /// review, a fleet phase fan-out. `nonce` makes it unique in the run.
+    /// A dispatch that is not a graph node of its run; `nonce` makes it unique in the run.
     Adhoc { role: String, nonce: String },
-    /// A fleet receiver running work a peer submitted: the sender's own
-    /// session, and the peer it came from. Its run is a standalone run named
-    /// after the sender's, so the receiver groups a sender's run together
-    /// but never stamps it as a mission: a submitted job is never
-    /// attributed to one of the receiver's own missions, whatever id the
-    /// sender names.
+    /// A fleet receiver running a peer's work: a standalone run named after the sender's, never one of
+    /// the receiver's missions.
     Relay { sender: Box<SessionId>, peer: String },
 }
 
-/// One session: which session, within which run. The fields are private so
-/// the relay invariant (a relay's run is the standalone twin of its
-/// sender's) holds by construction.
+/// The fields are private so a relay's run is the standalone twin of its sender's by construction.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionId {
     kind: SessionKind,
@@ -191,9 +147,7 @@ impl SessionId {
         SessionId { kind: SessionKind::Adhoc { role: role.into(), nonce: nonce.into() }, run }
     }
 
-    /// A receiver's session for work `peer` submitted under `sender`. Its
-    /// run is the standalone twin of the sender's (see
-    /// [`SessionKind::Relay`]).
+    /// Its run is the standalone twin of the sender's.
     pub fn relay(sender: SessionId, peer: impl Into<String>) -> Self {
         let run = RunId { kind: RunIdKind::Standalone, id: sender.run.id.clone() };
         SessionId { kind: SessionKind::Relay { sender: Box::new(sender), peer: peer.into() }, run }
@@ -258,18 +212,10 @@ impl SessionId {
         parts.join(".")
     }
 
-    /// Read a wire string back: the exact inverse of [`SessionId::wire`].
-    /// Strict: anything [`SessionId::wire`] would not have written is an
-    /// error.
-    ///
-    /// Relay nesting is capped at [`MAX_RELAY_DEPTH`], so no value this returns
-    /// is deep enough to overflow the stack in a derived `Clone`, `PartialEq`,
-    /// `Hash` or `Debug`.
+    /// The exact, strict inverse of [`SessionId::wire`]; relay nesting is capped at [`MAX_RELAY_DEPTH`].
     pub fn parse(wire: &str) -> Result<Self, IdError> {
         let bad = |why: &str| IdError(format!("session id {wire:?}: {why}"));
-        // Peel `relay.<peer>.` layers in a loop (a relay's tail is the sender's
-        // whole wire), parse the innermost non-relay once, then wrap outward.
-        // Linear in the string, no recursion: a crafted id can nest arbitrarily.
+        // Iterative: a crafted id can nest arbitrarily deep.
         let mut layers: Vec<(RunId, String)> = Vec::new();
         let mut comps: Vec<&str> = wire.split('.').collect();
         let mut at = 0;
@@ -428,9 +374,7 @@ impl schemars::JsonSchema for SessionId {
     }
 }
 
-/// Which session a step kind's own dispatch records land under, as the kind
-/// DECLARES it. The run comes from whoever runs the step, never from the
-/// kind: [`SessionScope::session`] composes the two.
+/// Which session a step kind's dispatch records land under; the run comes from whoever runs the step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionScope {
     /// The kind never dispatches (`procedural.*`, store operations).
@@ -509,9 +453,7 @@ mod tests {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     }
 
-    /// Every variant, one example each, with the production mint each one
-    /// stands for. The exhaustive match fails to compile when a variant is
-    /// added without a row here.
+    /// The exhaustive match fails to compile when a variant has no row here.
     #[test]
     fn every_mint_site_maps_to_one_variant() {
         let run = m("review-1790000000-ab12cd");
@@ -565,9 +507,7 @@ mod tests {
         assert_eq!(SessionScope::None.session(&m("launch-a"), "t1", "s1"), None);
     }
 
-    /// A deterministic generator (a fixed-seed LCG: no clock, no
-    /// dependency) over an adversarial alphabet: the separator, the escape
-    /// byte, look-alike hex, the tag words, multi-byte text, empty strings.
+    /// A fixed-seed generator over an adversarial alphabet.
     struct Gen(u64);
     impl Gen {
         fn next(&mut self) -> u64 {
@@ -606,9 +546,7 @@ mod tests {
         }
     }
 
-    /// `wire()` stays in the fleet charset and is injective: across 20 000
-    /// generated identities of every variant, no two different identities
-    /// share a wire string, and every wire string reads back to its own.
+    /// No two of 20 000 generated identities share a wire string, and each reads back to itself.
     #[test]
     fn wire_stays_in_the_fleet_charset_and_is_injective() {
         let mut g = Gen(0x5eed);
@@ -668,9 +606,7 @@ mod tests {
         assert!(err.0.contains("nests deeper"), "{err:?}");
     }
 
-    /// A crafted relay id arrives from a job body, a peer's reply or a
-    /// presence beat. A 50,000-level one is refused quickly, on a small
-    /// stack, before any recursive derive can see it.
+    /// A 50,000-level relay id is refused fast, on a small stack.
     #[test]
     fn a_hostile_deep_relay_is_refused_fast_on_a_small_stack() {
         let handle = std::thread::Builder::new()
