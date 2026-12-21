@@ -234,15 +234,23 @@ fn a_start_script_carries_the_limits_between_the_workdir_and_the_program() {
     assert!(!env.contains("export TMPDIR="), "never the launcher's own: {env}");
 }
 
-/// A memory limit Docker would read as no limit (`0`) is refused by both
-/// backends before anything runs, Docker's without calling `docker`.
+/// A memory limit Docker would read as no limit (`0`) is refused by every
+/// backend before anything runs, Docker's without calling `docker`, and
+/// (#3852) Landlock's though it holds no limit.
 #[test]
 #[serial_test::serial]
-fn a_zero_memory_limit_is_refused_by_both_backends() {
+fn a_zero_memory_limit_is_refused_by_every_backend() {
     let _state = StateDir::new();
     let limits = Limits { memory: Some("0".into()), pids: None };
     let policy = perl("darkmux-limits-zero", limits, "print \"ran\\n\";");
-    for (name, (mut cmd, _)) in [("seatbelt", SeatbeltBackend.run(&policy)), ("docker", crate::DockerBackend.run(&policy)), ("docker create", crate::DockerBackend.create(&policy))] {
+    let planned = [
+        ("seatbelt", SeatbeltBackend.run(&policy)),
+        ("docker", crate::DockerBackend.run(&policy)),
+        ("docker create", crate::DockerBackend.create(&policy)),
+        ("landlock", crate::LandlockBackend.run(&policy)),
+        ("landlock create", crate::LandlockBackend.create(&policy)),
+    ];
+    for (name, (mut cmd, _)) in planned {
         assert_ne!(cmd.get_program(), "docker", "{name} would run docker");
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(125), "{name}: {out:?}");
