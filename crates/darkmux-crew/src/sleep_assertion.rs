@@ -41,12 +41,8 @@ mod imp {
         pub fn create(reason: &str) -> Option<Self> {
             let c_type = CString::new(ASSERTION_TYPE_NAME).ok()?;
             let c_reason = CString::new(reason).ok()?;
-            // SAFETY: both CStrings outlive this call (dropped at the end
-            // of the function, after `IOPMAssertionCreateWithName` has
-            // already copied their contents into the two CFStrings).
-            // `alloc: NULL` uses the default allocator, matching every
-            // other `CFStringCreateWithCString` call in this codebase
-            // (`host_probe::iokit::CFString::new`).
+            // SAFETY: both CStrings outlive the call, which copies them into the CFStrings; `alloc: NULL` is the
+            // default allocator, as in `host_probe::iokit::CFString::new`.
             unsafe {
                 let type_ref =
                     CFStringCreateWithCString(std::ptr::null(), c_type.as_ptr(), K_CF_STRING_ENCODING_UTF8);
@@ -74,8 +70,7 @@ mod imp {
 
     impl Drop for Held {
         fn drop(&mut self) {
-            // SAFETY: `self.0` is a valid assertion id returned by a prior
-            // successful `IOPMAssertionCreateWithName`, released at most
+            // SAFETY: `self.0` is a valid id from a successful `IOPMAssertionCreateWithName`, released at most
             // once (owned by this `Held`, dropped once).
             unsafe {
                 IOPMAssertionRelease(self.0);

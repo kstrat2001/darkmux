@@ -173,10 +173,8 @@ mod imp {
     fn with_internal_power_source<T>(
         mut f: impl FnMut(iokit::CFDictionaryRef) -> Option<T>,
     ) -> Option<T> {
-        // SAFETY: `blob`/`list` are owned CF objects released on every exit
-        // path; `IOPSGetPowerSourceDescription` returns a BORROWED
-        // dictionary valid while `blob` lives, so it is only read before
-        // either release. Every accessor type-checks before dereferencing.
+        // SAFETY: `blob`/`list` are owned and released on every exit path; the BORROWED description dictionary
+        // is read only while `blob` lives, and every accessor type-checks before dereferencing.
         unsafe {
             let blob = IOPSCopyPowerSourcesInfo();
             if blob.is_null() {
@@ -264,9 +262,8 @@ mod imp {
             if out.is_some() {
                 return;
             }
-            // SAFETY: `props` is a live CFDictionary for the duration of the
-            // callback (`for_each_service` releases it after we return), and
-            // every accessor type-checks before dereferencing.
+            // SAFETY: `props` is a live CFDictionary for the callback (`for_each_service` releases it after we
+            // return), and every accessor type-checks before dereferencing.
             unsafe {
                 let lifetime = iokit::dict_dict(props, "BatteryData")
                     .and_then(|bd| iokit::dict_dict(bd, "LifetimeData"));
