@@ -19,39 +19,8 @@ struct EnvVarGuard {
 impl EnvVarGuard {
     fn set(key: &'static str, value: &Path) -> Self {
         let prev = std::env::var(key).ok();
-        // SAFETY: `set_var`/`remove_var` are unsafe because of the
-        // possibility of a concurrent `getenv` from another thread in
-        // this process. `#[serial_test::serial]` on every caller of this
-        // guard only bounds concurrency BETWEEN TESTS in this binary —
-        // it says nothing about threads a single test's own call to
-        // `dispatch()` spawns. The actual guarantee: this guard sets the
-        // var BEFORE `dispatch()` is called and restores it only AFTER
-        // `dispatch()` returns, and `dispatch_internal::dispatch` joins
-        // its watchdog/sampler/tailer threads on every ORDINARY
-        // (non-panicking) exit path before returning (see
-        // `dispatch_internal.rs`) — so by construction no thread
-        // `dispatch()` spawned is still alive, and therefore no thread
-        // still reading env, at either mutation point.
-        //
-        // (#2234 follow-up review; wording corrected #2641 follow-up
-        // review, CONSIDER 3) NOT true of a panicking `dispatch()` call:
-        // `StopFlagGuard`'s Drop on unwind only SIGNALS each background
-        // thread to stop (an atomic store) — it does not synchronously
-        // `.join()` any of them, so a thread can remain alive for up to
-        // its own poll interval, and longer if a tick is blocked in
-        // `lms list_loaded` (the sampler's own doc, `dispatch_internal.rs`,
-        // documents that call as able to stall up to ~30s — roughly 60x
-        // `SAMPLER_POLL_INTERVAL`'s 500ms, which bounds only the SLEEP
-        // between ticks, not a tick already in flight). This file's
-        // tests all call `dispatch()` and let it return normally (`Ok`
-        // or `Err`, never letting a panic propagate out of it), so the
-        // guarantee above holds for what these tests actually do — but it
-        // is a property of THIS file's call sequence, not an unconditional
-        // property of `dispatch()` itself, and would need re-stating if a
-        // future test here ever drove `dispatch()` into its panic path
-        // (e.g. via `mock_dispatch_proof`-style injected-panic testing of
-        // #2234's own guards). Also not something `serial_test` itself
-        // proves.
+        // SAFETY: set before `dispatch()` and restored after it returns, which joins its threads on every non-panicking
+        // exit, so no thread reads env at either mutation; a panicking `dispatch()` only signals them (#2641).
         unsafe { std::env::set_var(key, value) };
         EnvVarGuard { key, prev }
     }
@@ -641,12 +610,8 @@ impl PathPrependGuard {
             Some(existing) => format!("{}:{}", dir.display(), existing),
             None => dir.display().to_string(),
         };
-        // SAFETY: matches `EnvVarGuard`'s own safety note above — the
-        // guarantee is the call sequence (mutate before `dispatch()`,
-        // restore only after it returns, and `dispatch()` joins every
-        // thread it spawned on every exit path before returning), not
-        // `serial_test` alone. `serial_test` only bounds concurrency
-        // BETWEEN tests in this binary.
+        // SAFETY: as `EnvVarGuard`: mutated before `dispatch()` and restored after it returns, and `dispatch()`
+        // joins its threads first; `serial_test` only bounds concurrency between tests.
         unsafe { std::env::set_var("PATH", &joined) };
         PathPrependGuard { prev }
     }

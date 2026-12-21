@@ -113,9 +113,8 @@ impl EnvGuard {
         let mut saved = Vec::new();
         for (k, v) in pairs {
             saved.push((*k, std::env::var(k).ok()));
-            // SAFETY: same pattern as `mock_single_shot_proof.rs` — each
-            // `tests/*.rs` file is its own process and the two tests in this
-            // one are serialized by the guard's own restore.
+            // SAFETY: each `tests/*.rs` file is its own process, and its two tests are serialized by the guard's
+            // own restore.
             unsafe { std::env::set_var(k, v) };
         }
         EnvGuard { saved }

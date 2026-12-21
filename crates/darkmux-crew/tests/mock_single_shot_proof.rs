@@ -81,9 +81,7 @@ fn container_free_single_shot_dispatch_round_trips_through_a_real_http_mock_serv
     let profiles_path = write_mock_profiles_registry(registry_dir.path());
     let flows_dir = tempfile::tempdir().expect("tempdir for flow records");
 
-    // SAFETY (matches `mock_dispatch_proof.rs`'s own pattern for this exact
-    // env var): each `tests/*.rs` integration-test file is its own
-    // process, and no OTHER test in THIS file mutates DARKMUX_FLOWS_DIR, so
+    // SAFETY: each `tests/*.rs` file is its own process, and no other test here mutates DARKMUX_FLOWS_DIR, so
     // there is no cross-test race.
     let prev_flows_dir = std::env::var("DARKMUX_FLOWS_DIR").ok();
     unsafe { std::env::set_var("DARKMUX_FLOWS_DIR", flows_dir.path()) };
@@ -313,9 +311,8 @@ fn container_free_single_shot_dispatch_stamps_mission_id_resolved_from_phase() {
     const PHASE_ID: &str = "mock-phase-1645";
     write_mock_phase(crew_dir.path(), MISSION_ID, PHASE_ID);
 
-    // SAFETY: same reasoning as the sibling test above — this is the only
-    // OTHER test in this file, both are `#[serial_test::serial]`, so there
-    // is no cross-test race on either env var this test mutates.
+    // SAFETY: the only other test in this file, both `#[serial_test::serial]`, so no cross-test race on
+    // either env var.
     let prev_flows_dir = std::env::var("DARKMUX_FLOWS_DIR").ok();
     let prev_crew_dir = std::env::var("DARKMUX_HOME").ok();
     unsafe {
