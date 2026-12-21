@@ -7846,12 +7846,7 @@ mod tests {
         }
     }
 
-    // (#2595 review round 2, CONSIDER 5) A hand-authored config can declare
-    // a `dispatch.unit` step STATICALLY — no `grow` — and that step reaches
-    // `mission_config::interpret`'s own returned map, never `grow_phase`'s.
-    // These tests pin the exact composition `launch()` now runs at its own
-    // call site (`interpret` -> `stamp_unit_timeout` on `all_steps`, before
-    // that map's mint-time persist loop) without needing a real dispatch.
+    // Why: #2595.
     #[test]
     fn a_statically_declared_crawl_unit_step_is_stamped_when_the_flag_is_explicit() {
         let cfg: mission_config::MissionConfig = serde_json::from_value(serde_json::json!({
