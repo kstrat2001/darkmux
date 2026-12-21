@@ -1,6 +1,3 @@
-//! `darkmux lab submit` (and `login` / `logout`): sharing lab runs on the
-//! darkmux evals site. The bundle and the calls live in
-//! `darkmux_lab::lab::submit`; this is the command's reading and printing.
 
 use anyhow::{bail, Context, Result};
 use std::io::IsTerminal;
@@ -18,7 +15,6 @@ pub(crate) struct SubmitArgs {
     pub stated: submit::Stated,
 }
 
-/// `lab submit`, from its parsed command line: `login` / `logout`, or a submit.
 pub(crate) fn cmd_lab_submit(cmd: LabCmd) -> Result<i32> {
     let LabCmd::Submit {
         sub,
@@ -66,8 +62,6 @@ pub(crate) fn cmd_submit(args: SubmitArgs) -> Result<i32> {
     Ok(0)
 }
 
-/// A built bundle's notes to stderr, the bundle to its file, and to the site
-/// with the token stored for it (none is a dry run). Returns what to print.
 fn deliver(args: &SubmitArgs, built: &submit::Built, credential: Option<&upload::Credential>) -> Result<String> {
     for note in &built.notes {
         eprintln!("{note}");
@@ -81,7 +75,6 @@ fn deliver(args: &SubmitArgs, built: &submit::Built, credential: Option<&upload:
     Ok(wrote + &shared_text(&args.site, &built.fixture, &answer.body["data"]))
 }
 
-/// Where the bundle is written: `--out`, or for a dry run a file named for its first run.
 fn out_path(args: &SubmitArgs) -> Option<PathBuf> {
     args.out
         .clone()
@@ -89,7 +82,6 @@ fn out_path(args: &SubmitArgs) -> Option<PathBuf> {
         .or_else(|| args.dry_run.then(|| PathBuf::from(format!("darkmux-evals-{}.json", file_safe(&args.runs[0])))))
 }
 
-/// Writes the bundle to [`out_path`], saying so.
 fn write_out(args: &SubmitArgs, built: &submit::Built, text: &str) -> Result<String> {
     let Some(path) = out_path(args) else {
         return Ok(String::new());
@@ -98,7 +90,6 @@ fn write_out(args: &SubmitArgs, built: &submit::Built, text: &str) -> Result<Str
     Ok(format!("Wrote {}: {} run(s) of {}\n", path.display(), args.runs.len(), built.fixture))
 }
 
-/// Uploads the bundle; an answer outside 2xx is the site's refusal.
 fn send(args: &SubmitArgs, credential: &upload::Credential, text: &str) -> Result<upload::Answer> {
     // curl reads the body from a file, removed after. It holds nothing secret.
     static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -115,9 +106,7 @@ fn send(args: &SubmitArgs, credential: &upload::Credential, text: &str) -> Resul
     Ok(answer)
 }
 
-/// What the site took, as printed. Its urls and states are the site's own
-/// text, and a JSON `\u001b` decodes to a real ESC, so each is escaped
-/// (`escape_text`): shown, never acted on by the terminal.
+/// A JSON `\u001b` decodes to a real ESC, so the site's text is escaped. Why: #3641.
 fn shared_text(site: &str, fixture: &str, data: &serde_json::Value) -> String {
     use darkmux_types::user_files::escape_text as shown;
     let mut text = format!(
@@ -143,8 +132,6 @@ pub(crate) fn cmd_submit_token(sub: SubmitCmd) -> Result<i32> {
     Ok(0)
 }
 
-/// `login` (a token read from `input`, kept with `store`) or `logout`
-/// (`forget`), each for its `--site` only. Returns what to print.
 fn token_command(
     sub: SubmitCmd,
     input: &mut dyn std::io::BufRead,
@@ -168,8 +155,6 @@ fn token_command(
     login_with(&site, &line, store)
 }
 
-/// Checks a pasted token with the site, then keeps it for the site's origin
-/// with `store` (which says where). Returns what to print.
 fn login_with(site: &str, line: &str, store: impl FnOnce(&upload::Credential) -> Result<String>) -> Result<String> {
     let credential = upload::Credential::pasted(site, line.trim())?;
     let answer = upload::call(site, "GET", "/api/v1/account", &credential, None)?;
@@ -191,7 +176,6 @@ fn login_with(site: &str, line: &str, store: impl FnOnce(&upload::Credential) ->
     Ok(text)
 }
 
-/// A run id as part of a file name.
 fn file_safe(run: &str) -> String {
     let name = std::path::Path::new(run).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect()
@@ -202,8 +186,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The engine's details describe the engine named with --engine; alone
-    /// they are refused, never accepted and dropped.
     #[test]
     fn engine_details_need_the_engine() {
         use clap::Parser;
@@ -219,8 +201,7 @@ mod tests {
         }
     }
 
-    /// (#3397) `--hardware` takes the two endpoint values and refuses any
-    /// other, naming both.
+    /// Why: #3397.
     #[test]
     fn hardware_takes_its_two_values_only() {
         use clap::Parser;
@@ -236,13 +217,10 @@ mod tests {
         format!("{}{}", upload::TOKEN_PREFIX, "ab12".repeat(8))
     }
 
-    /// The test token, as stored for `site`.
     fn cred(site: &str) -> upload::Credential {
         upload::Credential::pasted(site, &token()).unwrap()
     }
 
-    /// A one-request HTTP server on this machine: answers `status` and
-    /// `body`, and hands back the request line it read.
     fn serve_once(status: u16, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -320,8 +298,7 @@ mod tests {
         assert!(server.join().unwrap().starts_with("POST /api/v1/uploads "));
     }
 
-    /// (#3400) A submit to another `--site` never carries evals.darkmux.com's
-    /// token: it is refused before curl runs (no "could not reach").
+    /// Why: #3400.
     #[test]
     fn a_submit_never_sends_one_sites_token_to_another() {
         let production = cred(submit::DEFAULT_SITE);
@@ -396,9 +373,7 @@ mod tests {
         assert_eq!(err, format!("{site} did not accept the token: Unknown token (HTTP 401)"));
     }
 
-    /// The site's answer is JSON, where `\u001b` decodes to a real ESC: an
-    /// eval or run url, or a run state, holding an OSC 0 title, a screen
-    /// clear or an OSC 52 clipboard write prints as text.
+    /// Why: #3641.
     #[test]
     fn a_hostile_site_answer_prints_inert() {
         let data: serde_json::Value = serde_json::from_str(

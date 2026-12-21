@@ -1,7 +1,3 @@
-//! `darkmux lab` command handlers. `LabCmd` itself (the arg surface) lives in
-//! `cli.rs`; this module owns the dispatch logic `cli::run` calls into. Each
-//! `LabCmd` arm unpacks its arguments and hands them to one handler below;
-//! `lab loop` (#986) lives in the `lab_loop` submodule.
 
 pub(crate) mod lab_loop;
 pub(crate) mod submit;
@@ -79,39 +75,18 @@ pub(crate) fn cmd_lab(sub: LabCmd) -> Result<i32> {
     }
 }
 
-/// `lab grade`: each run's checks, and exit 1 when any run fails or cannot
-/// be graded.
 fn cmd_lab_grade(runs: &[String], fixture: Option<&str>, record: bool) -> Result<i32> {
     Ok(lab::grade::grade_runs(runs, fixture.map(std::path::Path::new), record))
 }
 
-/// Run a lab verb that dispatches through `lab_run` under signal handling: the one exit path every such verb
-/// shares.
-///
-/// Installs the SIGTERM/SIGINT/SIGHUP handlers and the reap watchdog for the
-/// verb's lifetime. Without them a signal kills the process with no unwind,
-/// orphaning the dispatch's docker container or `curl` child (#2262, #2463).
-/// `lab_run` already writes a terminal `lifecycle.json` on any dispatch
-/// `Err`, and the dispatch's own bookend guard emits `dispatch.error`, so
-/// the handlers and the watchdog (which kills a registered `curl` child on
-/// the tool-less hosted path, see `spawn_reap_watchdog`) are all a lab verb
-/// adds. Armed once, ahead of the verb's whole run loop:
-/// `interrupt::is_set()` never resets, so one signal ends the whole
-/// invocation.
-///
-/// (#2462) A verb a signal ended exits 130, matching `mission launch`, so a
-/// wrapper script can tell "the operator stopped this" from a failure by
-/// exit code alone. `report_*`, not the bare `reap_and_exit_on_signal`: the
-/// force-exit runs before `main` prints the error, so the bare call would
-/// discard the interrupt message.
+/// Without the handlers a signal kills the process with no unwind, orphaning the dispatch's children.
+/// A verb a signal ended exits 130, like `mission launch`; `report_*` keeps the interrupt message. Why: #2262, #2462.
 fn signal_aware<T>(verb: impl FnOnce() -> Result<T>) -> Result<T> {
     crate::launch_guard::arm();
     let _reap_watchdog = crate::launch_guard::spawn_reap_watchdog();
     verb().inspect_err(crate::launch_guard::report_reap_and_exit_on_signal)
 }
 
-/// (#1465) `lab workload list`. `list_available` always includes the fixed,
-/// non-empty `EMBEDDED_WORKLOADS` set, so there is no empty-list case.
 fn cmd_lab_workload(sub: WorkloadCmd) -> Result<i32> {
     match sub {
         WorkloadCmd::List => {
@@ -123,8 +98,6 @@ fn cmd_lab_workload(sub: WorkloadCmd) -> Result<i32> {
     }
 }
 
-/// `lab run <workload>`: dispatch a workload `runs` times. The launcher only;
-/// reading recorded runs is `darkmux run`.
 fn cmd_lab_run_dispatch(
     workload: String,
     profile: Option<String>,
@@ -152,28 +125,23 @@ fn cmd_lab_run_dispatch(
     Ok(lab::run::exit_code(&outcomes))
 }
 
-/// One run's line under `lab run`'s batch summary. A note can quote what a
-/// verify command printed, which the model's code wrote, so the notes are
-/// escaped (`escape_text`): shown, never acted on by the terminal.
+/// A note can quote what a verify command printed, so notes are escaped. Why: #3641.
 fn batch_note_line(o: &lab::run::RunOutcome) -> String {
     format!("  {}: {}", o.run_id, darkmux_types::user_files::escape_text(&o.notes.join(" | ")))
 }
 
-/// `lab characterize`: a single `lab_run`, reported.
 fn cmd_lab_characterize(opts: lab::characterize::CharacterizeOpts) -> Result<i32> {
     let report = signal_aware(|| lab::characterize::characterize(&opts))?;
     lab::characterize::print_report(&report);
     Ok(lab::run::exit_code(&report.outcomes))
 }
 
-/// `lab tune`: `lab_run` with `--repeat N`, reported as a distribution.
 fn cmd_lab_tune(opts: lab::tune::TuneOpts) -> Result<i32> {
     let report = signal_aware(|| lab::tune::tune(&opts))?;
     lab::tune::print_report(&report);
     Ok(lab::run::exit_code(&report.outcomes))
 }
 
-/// (#1465, #491) `lab fixture list|register|unregister`.
 fn cmd_lab_fixture(sub: FixtureCmd) -> Result<i32> {
     let msg = match sub {
         FixtureCmd::List => lab::fixture_cli::cmd_list()?,
@@ -189,16 +157,13 @@ fn cmd_lab_fixture(sub: FixtureCmd) -> Result<i32> {
     Ok(0)
 }
 
-/// `lab doctor`: warnings first, so actionable items aren't buried behind a
-/// long list of passes (#498 QA).
+/// Warnings first, so actionable items are not buried behind passes. Why: #498.
 fn cmd_lab_doctor() -> Result<i32> {
     let report = lab::doctor::lab_doctor()?;
     print!("{}", lab_doctor_text(&report));
     Ok(lab_doctor_exit_code(&report))
 }
 
-/// What `lab doctor` prints: warnings, then (#3830) notes, then passes, then
-/// the counts. A note is printed but is not a warning.
 fn lab_doctor_text(report: &lab::doctor::DoctorReport) -> String {
     let mut out = String::new();
     for w in &report.warnings {
@@ -225,9 +190,7 @@ fn lab_doctor_text(report: &lab::doctor::DoctorReport) -> String {
     out
 }
 
-/// (#3830) `lab doctor`'s exit code: 1 when anything warns, else 0. A note
-/// (a pinned image a host sandbox does not use, the expected state until
-/// declared runtimes land, #3831) never changes it.
+/// A note never changes the exit code. Why: #3830.
 fn lab_doctor_exit_code(report: &lab::doctor::DoctorReport) -> i32 {
     if report.has_warnings() { 1 } else { 0 }
 }
@@ -236,8 +199,7 @@ fn lab_doctor_exit_code(report: &lab::doctor::DoctorReport) -> i32 {
 mod tests {
     use super::*;
 
-    /// (#3830) A note is printed, counted apart from warnings, and leaves
-    /// the exit code at 0; any warning makes it 1.
+    /// Why: #3830.
     #[test]
     fn a_lab_doctor_note_is_printed_but_never_fails_the_command() {
         let report = |warnings: &[&str], notes: &[&str]| lab::doctor::DoctorReport {
@@ -260,8 +222,6 @@ mod tests {
         assert!(lab_doctor_text(&clean).contains("1 pass, 0 warn (1 fixture checked)"), "no note count when there is none");
     }
 
-    /// A verify note holding an OSC 0 title, a screen clear and an OSC 52
-    /// clipboard write prints as text; plain notes print unchanged.
     #[test]
     fn a_batch_note_line_prints_a_hostile_note_inert() {
         let outcome = |notes: Vec<String>| lab::run::RunOutcome {

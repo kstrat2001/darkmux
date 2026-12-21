@@ -1,18 +1,5 @@
-//! `darkmux finding` (#2265) — read the finding store, and replay the flow
-//! stream into it.
-//!
-//! A finding is what was OBSERVED: an event from a role execution, keyed
-//! `<execution>/<seq>`, written once and never rewritten. The flow stream stays
-//! the audit trail; this directory is the queryable copy, so JSON on disk is
-//! the truth the same way it is for roles.
-//!
-//! **darkmux never interprets the emission.** `list` shows a truncated, compact
-//! preview of the raw JSON the model produced and nothing else — no parsed
-//! fields, no severity, no verdict (an escape sequence in it shown as text,
-//! as in `finding show`). A finding's location is domain-specific (a
-//! line for text, a page for a PDF, a rect for an image), so there is nothing
-//! for darkmux to read inside it. The filters below key on the record's own
-//! `context` — provenance the LAUNCHER supplied — never on the emission.
+//! darkmux never interprets the emission: `list` previews the raw JSON, and filters key on the
+//! launcher-supplied `context`, never on the emission. Why: #2265.
 
 use anyhow::Result;
 use darkmux_crew::findings::{self, FindingRecord};
@@ -29,11 +16,8 @@ pub struct FindingList<'a> {
     pub findings: Vec<&'a FindingRecord>,
 }
 
-/// How many characters of the raw emission `list` previews. Enough to
-/// recognize a finding, short enough to keep one finding on one line.
 const PREVIEW_CHARS: usize = 100;
 
-/// `finding list` — every record in the store, ts-ascending.
 pub fn list(
     mission: Option<&str>,
     execution: Option<&ExecutionId>,
@@ -45,10 +29,7 @@ pub fn list(
     let rows: Vec<&FindingRecord> = all
         .iter()
         .filter(|r| execution.is_none_or(|e| r.execution == e.as_str()))
-        // The mission is the RECORD's own field, not something inside the
-        // launcher's `context` blob (which carries workspace / source / sha /
-        // rule / unit and no mission at all). Reading it from `context` was
-        // #2288's live-proof gap: every filter matched except this one.
+        // The mission is the record's own field, not inside the launcher's `context`. Why: #2288.
         .filter(|r| mission.is_none_or(|m| r.mission_id.as_deref() == Some(m)))
         .filter(|r| rule.is_none_or(|x| context_rule(r).as_deref() == Some(x)))
         .collect();
@@ -59,9 +40,7 @@ pub fn list(
     }
 
     if rows.is_empty() {
-        // An empty RESULT and an empty STORE need different remedies, so they
-        // must not print the same line: one means "widen your filter", the
-        // other means "nothing has been recorded here yet".
+        // An empty result and an empty store need different remedies, so they print different lines.
         let filtered = mission.is_some() || execution.is_some() || rule.is_some();
         if filtered && !all.is_empty() {
             println!("(no findings match — {} in the store)", all.len());
@@ -86,7 +65,6 @@ pub fn list(
     Ok(0)
 }
 
-/// `finding show <execution>/<seq>` — one record, whole.
 pub fn show(key: &str, json: bool) -> Result<i32> {
     let root = config_access::findings_dir();
     let Some((execution, seq)) = findings::parse_key(key) else {
@@ -107,11 +85,7 @@ pub fn show(key: &str, json: bool) -> Result<i32> {
     }
 
     print!("{}", show_text(&rec)?);
-    // (#2265) The mods that name this finding — DERIVED by scanning the mod
-    // store, never stored on the finding. A finding is an event and is never
-    // rewritten, so the only stored link lives on the thing created later;
-    // this read turns it around. It prints LAST, so everything above stays
-    // byte-identical to what `finding show` printed before mods existed.
+    // Mods are derived from the mod store, never stored on the write-once finding; printed last. Why: #2265.
     let mod_root = config_access::mods_dir();
     let all_mods = darkmux_crew::mods::load_all_at(&mod_root)?;
     let naming = darkmux_crew::mods::mods_for(&all_mods, &rec.key);
@@ -124,9 +98,6 @@ pub fn show(key: &str, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// One `finding list` row: key, time, proposer, the launcher's context, and
-/// a preview of the emission. Every field a model or a peer can have written
-/// goes through `escape_text`, so an escape sequence is shown, not acted on.
 fn list_row(r: &FindingRecord) -> String {
     let mut context_bits: Vec<String> = Vec::new();
     if let Some(m) = r.mission_id.as_deref() {
@@ -150,11 +121,7 @@ fn list_row(r: &FindingRecord) -> String {
     )
 }
 
-/// `finding show`'s text for `rec`, up to its mods. The emission is the
-/// model's own argument object: pretty-printed when it is JSON so it is
-/// readable, raw otherwise, never interpreted. JSON escapes the C0 controls
-/// but not C1 or the bidi controls, so the printed form goes through
-/// `escape_text_keeping_lines` like every other field here.
+/// JSON escapes the C0 controls but not C1 or bidi, so the printed form is escaped too. Why: #3641.
 fn show_text(rec: &FindingRecord) -> Result<String> {
     let mut lines = vec![
         format!("finding   {}", shown(&rec.key)),
@@ -163,8 +130,6 @@ fn show_text(rec: &FindingRecord) -> Result<String> {
         format!("recorded  {}", shown(&rec.ts)),
         format!("tool      {}", shown(&rec.tool_name)),
     ];
-    // The dispatch's scope, printed only when it HAD one: a plain `darkmux
-    // dispatch` belongs to no mission, and a row of "(none)" would be noise.
     for (label, value) in [("mission", &rec.mission_id), ("phase", &rec.phase_id), ("step", &rec.step_id)] {
         lines.extend(value.as_deref().map(|v| format!("{label:<10}{}", shown(v))));
     }
@@ -184,10 +149,7 @@ fn show_text(rec: &FindingRecord) -> Result<String> {
     Ok(lines.join("\n") + "\n")
 }
 
-/// `finding sync` — the second producer. Replays the flow stream into the
-/// store for anything the live tailer missed (an older binary, a killed
-/// process). Idempotent: the materializer is write-once, so a second pass
-/// reports every record as already present.
+/// Replays what the live tailer missed (an older binary, a killed process). Why: #2265.
 pub fn sync(since: Option<&str>, json: bool) -> Result<i32> {
     let flows = config_access::flows_dir();
     let root = config_access::findings_dir();
@@ -202,9 +164,7 @@ pub fn sync(since: Option<&str>, json: bool) -> Result<i32> {
     println!("  created  {}", report.created);
     println!("  present  {}", report.present);
     if report.skipped_no_emission > 0 {
-        // Named, never dropped silently: these calls exist in the stream and
-        // CANNOT become records — the emission was not carried before FLOW
-        // 1.33.0, so there is nothing to store.
+        // Calls from before FLOW 1.33.0 carry no emission and cannot become records: named, never dropped.
         println!(
             "  skipped  {} (no emission — recorded before FLOW 1.33.0 carried one; \
 they exist in the stream but cannot become records)",
@@ -215,9 +175,6 @@ they exist in the stream but cannot become records)",
     Ok(0)
 }
 
-/// A record's `context.rule`, when the launcher named exactly one. Provenance
-/// only — the `emitted` blob is never read, and the mission scope is NOT here
-/// (it is the record's own field; see the `--mission` filter).
 fn context_rule(rec: &FindingRecord) -> Option<String> {
     match rec.context.as_ref()?.rule.as_ref()? {
         darkmux_flow::payload::RuleRef::One(id) => Some(id.clone()),
@@ -225,8 +182,6 @@ fn context_rule(rec: &FindingRecord) -> Option<String> {
     }
 }
 
-/// A one-line, TRUNCATED preview of the raw emission as compact JSON. Not an
-/// interpretation: whatever the model produced, clipped to fit a line.
 fn preview(emitted: &serde_json::Value) -> String {
     let compact = shown(&emitted.to_string());
     if compact.chars().count() <= PREVIEW_CHARS {
@@ -239,9 +194,7 @@ fn preview(emitted: &serde_json::Value) -> String {
 mod tests {
     use super::*;
 
-    /// An OSC 0 title, a screen clear and an OSC 52 clipboard write, as a
-    /// model can put them in a `create_finding` call, plus a C1 CSI and a
-    /// bidi override, which JSON does not escape.
+    /// Includes a C1 CSI and a bidi override, which JSON does not escape.
     const HOSTILE: &str = "\x1b]0;owned\x07\x1b[2J\x1b]52;c;aGk=\x07\u{9b}2J\u{202e}";
 
     fn record(text: &str) -> FindingRecord {
