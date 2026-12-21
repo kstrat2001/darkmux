@@ -1601,80 +1601,79 @@ fn terminal_echo_line(m: &crew::types::Mission, terminal: crew::types::MissionSt
 }
 
 fn terminate_mission(mission_id: &str, kind: MissionTerminal, reasoning: Option<&str>) -> Result<i32> {
-    use crew::loader::{load_missions, load_phases};
-    use crew::types::PhaseStatus;
-
-    fleet::validate_identifier("mission_id", mission_id)?;
-
-    let missions = load_missions()?;
-    let mission = missions
-        .iter()
-        .find(|m| m.id == mission_id)
-        .ok_or_else(|| anyhow::anyhow!("mission `{mission_id}` not found"))?
-        .clone();
-    let phases = load_phases()?;
-    let mut mine: Vec<crew::types::Phase> = phases
-        .into_iter()
-        .filter(|p| p.mission_id == mission_id)
-        .collect();
-    // Terminal in mission (phase_ids) order for a readable teardown log.
-    mine.sort_by_key(|p| {
-        mission
-            .phase_ids
-            .iter()
-            .position(|id| id == &p.id)
-            .unwrap_or(usize::MAX)
-    });
+    let (mission, mine) = load_mission_and_phases(mission_id)?;
 
     println!(
         "{}",
         style::header(&format!("▶ mission {}: {}", kind.verb(), mission_id))
     );
 
-    // A pure-planning mission (no worktrees) can be finalized/aborted from a
-    // non-git dir — the old `mission close` worked anywhere. Degrade the
-    // worktree teardown gracefully when there's no repo (#1463): phases still
-    // flip, the mission still closes.
+    // A pure-planning mission can be closed from a non-git dir: phases still flip. Why: #1463.
     let root = repo_root().ok();
     let conv = root.as_deref().and_then(crate::conventions::load);
+    tear_down_open_phases(root.as_deref(), &mission, &mine, conv.as_ref(), kind);
 
+    close_mission(mission_id, mission_terminal_status(kind), reasoning);
+    // Reconcile the steps whatever the close did: `mission status`'s step drift rules suggest this command. Why: #2310.
+    echo_reconciled_steps(mission_id);
+
+    // Only a finalize cues the debrief; an abort is a kill. Why: #1000.
+    if kind == MissionTerminal::Finalize {
+        nudge_mission_debrief(mission_id);
+    }
+    Ok(0)
+}
+
+fn load_mission_and_phases(mission_id: &str) -> Result<(crew::types::Mission, Vec<crew::types::Phase>)> {
+    fleet::validate_identifier("mission_id", mission_id)?;
+    let mission = crew::loader::load_missions()?
+        .into_iter()
+        .find(|m| m.id == mission_id)
+        .ok_or_else(|| anyhow::anyhow!("mission `{mission_id}` not found"))?;
+    let phases = phases_in_mission_order(&mission, crew::loader::load_phases()?);
+    Ok((mission, phases))
+}
+
+/// In `phase_ids` order, for a readable teardown log.
+fn phases_in_mission_order(mission: &crew::types::Mission, phases: Vec<crew::types::Phase>) -> Vec<crew::types::Phase> {
+    let mut mine: Vec<crew::types::Phase> = phases.into_iter().filter(|p| p.mission_id == mission.id).collect();
+    mine.sort_by_key(|p| mission.phase_ids.iter().position(|id| id == &p.id).unwrap_or(usize::MAX));
+    mine
+}
+
+fn tear_down_open_phases(
+    root: Option<&Path>,
+    mission: &crew::types::Mission,
+    phases: &[crew::types::Phase],
+    conv: Option<&crate::conventions::Conventions>,
+    kind: MissionTerminal,
+) {
+    use crew::types::PhaseStatus;
     let mut cleaned = 0usize;
-    for phase in &mine {
+    for phase in phases {
         if matches!(phase.status, PhaseStatus::Complete | PhaseStatus::Abandoned) {
-            continue; // already terminal — its recorded outcome stays honest
+            continue; // already terminal: its recorded outcome stays honest
         }
-        teardown_and_terminate_phase(root.as_deref(), &mission, phase, conv.as_ref(), kind);
+        teardown_and_terminate_phase(root, mission, phase, conv, kind);
         cleaned += 1;
     }
-    if cleaned == 0 && !mine.is_empty() {
+    if cleaned == 0 && !phases.is_empty() {
         println!("{}", style::dim("all phases already terminal: nothing to tear down"));
     }
+}
 
-    // Close the mission. Best-effort against an already-terminal mission (a
-    // graph/review run may have auto-closed it) — surface, don't fail.
-    //
-    // (#1627) The terminal reflects WHICH verb ran. `abort` used to write
-    // `Finalized` — the success terminal — so a torn-down mission and a
-    // completed one were the same value on disk and the board could not tell
-    // them apart. `kind` has always known the difference; it just wasn't
-    // reaching the status.
-    let terminal = match kind {
+/// The terminal names which verb ran. Why: #1627.
+fn mission_terminal_status(kind: MissionTerminal) -> crew::types::MissionStatus {
+    match kind {
         MissionTerminal::Abort => crew::types::MissionStatus::Aborted,
-        _ => crew::types::MissionStatus::Finalized,
-    };
+        MissionTerminal::Finalize => crew::types::MissionStatus::Finalized,
+    }
+}
+
+fn close_mission(mission_id: &str, terminal: crew::types::MissionStatus, reasoning: Option<&str>) {
     match crew::lifecycle::mission_terminal_with_reasoning(mission_id, terminal, reasoning) {
         Ok(m) => {
-            // (#1660) Echo the terminal that was actually WRITTEN. #1627 made
-            // `abort` store `Aborted` precisely so a teardown and a success
-            // are distinguishable — and this line kept printing "Finalized"
-            // for both. The board then filed the same mission under ABORTED,
-            // so one action told two stories.
-            //
-            // It misleads more than a human reader: a frontier session
-            // parsing this stdout sees a green check and the success
-            // terminal, and concludes the mission completed. `mission
-            // status` is the durable truth; this is the immediate one, and
-            // they have to agree.
+            // Echo the terminal actually written: `mission status` and this line must agree. Why: #1660.
             println!("{}", style::success(&terminal_echo_line(&m, terminal)));
         }
         Err(e) => eprintln!(
@@ -1682,15 +1681,9 @@ fn terminate_mission(mission_id: &str, kind: MissionTerminal, reasoning: Option<
             style::warn(&format!("mission `{mission_id}` not closed: {e:#}"))
         ),
     }
+}
 
-    // (#2310 fix-loop C2 / C2-2) Whatever the close above did or refused to
-    // do, reconcile the STEPS. Two paths reach here holding live steps the
-    // phase/mission machinery structurally cannot touch: an ALREADY-terminal
-    // mission (the close bails before its own #1504 reconcile ever runs),
-    // and an already-Complete phase (`phase_abandon` refuses one, so the
-    // reconcile it carries never reaches the steps under it). Both are what
-    // `mission status`'s two step-level drift rules fire on — and both rules
-    // suggest THIS command, so it has to actually be the remedy.
+fn echo_reconciled_steps(mission_id: &str) {
     let rolled = crew::lifecycle::reconcile_terminal_steps(mission_id);
     if !rolled.is_empty() {
         println!(
@@ -1702,14 +1695,6 @@ fn terminate_mission(mission_id: &str, kind: MissionTerminal, reasoning: Option<
             ))
         );
     }
-
-    // (#1000) A finalized mission is DONE — cue the debrief ceremony so its
-    // transient signal (cautions + corrections) becomes durable lessons for
-    // the next crew. An abort is a kill, not a success — no debrief cue.
-    if kind == MissionTerminal::Finalize {
-        nudge_mission_debrief(mission_id);
-    }
-    Ok(0)
 }
 
 /// `darkmux mission finalize` — the SUCCESS terminal (#1463). The frontier

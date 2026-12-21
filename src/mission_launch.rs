@@ -1978,16 +1978,53 @@ fn grow_phase(
     all_known: &[&str],
     declared_inputs: &std::collections::BTreeSet<String>,
     collected: &BTreeMap<String, serde_json::Value>,
-    // (#2595 review round 2, MUST FIX 1) The RAW `--timeout` flag — see
-    // `stamp_unit_timeout`'s own doc for why this must stay an `Option`
-    // rather than the caller's collapsed `.unwrap_or(600)` value.
     timeout_seconds: Option<u32>,
 ) -> Result<Vec<GrowthBatch>> {
+    let grow = PhaseGrowth {
+        phase,
+        real_phase_id,
+        real_task_ids,
+        tasks_by_id,
+        steps,
+        all_known,
+        declared_inputs,
+        collected,
+        timeout_seconds,
+    };
     let mut out: Vec<GrowthBatch> = Vec::new();
     for task_cfg in &phase.tasks {
         let Some(spec) = &task_cfg.grow else { continue };
+        let (last_step_id, last_step) = grow.producing_step(task_cfg, spec)?;
+        if last_step.status != crew::types::NodeStatus::Complete {
+            out.push(grow.zero_copies(task_cfg, spec, last_step_id, last_step.status));
+            continue;
+        }
+        out.push(grow.copies(task_cfg, spec, last_step_id, last_step)?);
+    }
+    Ok(out)
+}
 
-        let real_from = real_task_ids
+/// [`grow_phase`]'s inputs, shared by every template in the phase.
+struct PhaseGrowth<'a> {
+    phase: &'a mission_config::PhaseConfig,
+    real_phase_id: &'a str,
+    real_task_ids: &'a BTreeMap<String, Vec<String>>,
+    tasks_by_id: &'a BTreeMap<String, crew::types::Task>,
+    steps: &'a BTreeMap<String, crew::types::Step>,
+    all_known: &'a [&'a str],
+    declared_inputs: &'a std::collections::BTreeSet<String>,
+    collected: &'a BTreeMap<String, serde_json::Value>,
+    timeout_seconds: Option<u32>,
+}
+
+impl<'a> PhaseGrowth<'a> {
+    fn producing_step(
+        &self,
+        task_cfg: &mission_config::TaskConfig,
+        spec: &mission_config::GrowSpec,
+    ) -> Result<(&'a String, &'a crew::types::Step)> {
+        let real_from = self
+            .real_task_ids
             .get(&spec.from)
             .and_then(|ids| ids.first())
             .ok_or_else(|| {
@@ -1998,7 +2035,7 @@ fn grow_phase(
                     spec.from
                 )
             })?;
-        let producer = tasks_by_id.get(real_from).ok_or_else(|| {
+        let producer = self.tasks_by_id.get(real_from).ok_or_else(|| {
             anyhow!(
  "mission launch: task `{}` grows from `{}` (real id `{real_from}`), which has not run — a `grow.from` \
   must name a task in an EARLIER phase",
@@ -2013,7 +2050,7 @@ fn grow_phase(
                 spec.from
             )
         })?;
-        let last_step = steps.get(last_step_id).ok_or_else(|| {
+        let last_step = self.steps.get(last_step_id).ok_or_else(|| {
             anyhow!(
  "mission launch: task `{}` grows from `{}`, whose last step `{last_step_id}` is not in this run's \
   graph",
@@ -2021,47 +2058,46 @@ fn grow_phase(
                 spec.from
             )
         })?;
-        if last_step.status != crew::types::NodeStatus::Complete {
-            // (#2310 P4c-2b PR #2357 review MUST FIX C, proven live) A
-            // producer that ended `Error`/`Abandoned` used to `bail!` the
-            // WHOLE launch here — before this fix, every later phase
-            // (summarize, create-mods, and #2310 P4c-2b's own `deliver`)
-            // was never even attempted, which is exactly the "an errored
-            // run renders nothing" defect this arc exists to end
-            // (DESIGN.md's own retirement finding). Grow ZERO copies from
-            // this template instead — the SAME "grew nothing" shape a
-            // plan that legitimately produced zero items already takes
-            // (`event.minted.is_empty()`, printed below) — and CONTINUE
-            // to the next `task_cfg`/phase, carrying the producer's own
-            // status+step id as the batch's reason so a later `deliver`
-            // task's scope line can name what was never attempted
-            // (`records.gather`'s own not-Complete plan-step scan).
-            let reason = format!(
-                "task `{}` grows from `{}`, whose last step `{last_step_id}` ended {:?}, not Complete — \
-                 growing zero copies from this template",
-                task_cfg.id, spec.from, last_step.status
-            );
-            eprintln!("{}", style::warn(&format!("mission launch: {reason}")));
-            out.push((
-                crew::mission_config::grow::Grown {
-                    phase: real_phase_id.to_string(),
-                    task_template: task_cfg.id.clone(),
-                    from: spec.from.clone(),
-                    // (#2310 swarm F / S2-2) ONE meaning in every arm: the
-                    // producing STEP's id. This arm used to write `""` (a
-                    // third meaning alongside "an absolute host path" and
-                    // "the step's own output"), which read as "no source"
-                    // on the one growth that most needed to name one.
-                    source: last_step_id.clone(),
-                    items: 0,
-                    minted: Vec::new(),
-                },
-                Vec::new(),
-                BTreeMap::new(),
-                Some(ProducerError { step_id: last_step_id.clone(), status: last_step.status }),
-            ));
-            continue;
-        }
+        Ok((last_step_id, last_step))
+    }
+
+    /// An errored producer grows zero copies and the launch continues, so later phases still run. Why: #2310.
+    fn zero_copies(
+        &self,
+        task_cfg: &mission_config::TaskConfig,
+        spec: &mission_config::GrowSpec,
+        last_step_id: &str,
+        status: crew::types::NodeStatus,
+    ) -> GrowthBatch {
+        let reason = format!(
+            "task `{}` grows from `{}`, whose last step `{last_step_id}` ended {:?}, not Complete — \
+             growing zero copies from this template",
+            task_cfg.id, spec.from, status
+        );
+        eprintln!("{}", style::warn(&format!("mission launch: {reason}")));
+        (
+            crew::mission_config::grow::Grown {
+                phase: self.real_phase_id.to_string(),
+                task_template: task_cfg.id.clone(),
+                from: spec.from.clone(),
+                // Always the producing step's id. Why: #2310.
+                source: last_step_id.to_string(),
+                items: 0,
+                minted: Vec::new(),
+            },
+            Vec::new(),
+            BTreeMap::new(),
+            Some(ProducerError { step_id: last_step_id.to_string(), status }),
+        )
+    }
+
+    fn copies(
+        &self,
+        task_cfg: &mission_config::TaskConfig,
+        spec: &mission_config::GrowSpec,
+        last_step_id: &str,
+        last_step: &crew::types::Step,
+    ) -> Result<GrowthBatch> {
         let from_output = last_step
             .output
             .as_deref()
@@ -2077,10 +2113,6 @@ fn grow_phase(
             })?
             .to_string();
 
-        // (#2301) A producing step's output is inline JSON, a `ref`
-        // naming a file, or a bare path — `resolve_output_doc` reads all
-        // three, and `items_from_artifact` looks inside a typed envelope's
-        // `body` when it finds one.
         let (doc, whence) = crew::step_output::resolve_output_doc(&from_output).with_context(|| {
             format!(
  "mission launch: task `{}` grows from `{}`, whose output names `{from_output}`",
@@ -2090,33 +2122,24 @@ fn grow_phase(
         let items = crew::mission_config::items_from_artifact(&doc, &spec.items, &whence)
             .with_context(|| format!("mission launch: growing task `{}`", task_cfg.id))?;
 
-        // `{{from.output}}` renders the producer's output VERBATIM — a
-        // consumer reads it through `Output::read`, which takes a `ref`, a
-        // bare path or inline JSON alike.
         let growth = crew::mission_config::grow_task(task_cfg, spec, items, &from_output)
             .with_context(|| format!("mission launch: growing task `{}`", task_cfg.id))?;
         let (grown_tasks, mut grown_steps) = mission_config::interpret::interpret_grown(
             &growth.tasks,
-            &phase.id,
-            real_phase_id,
-            real_task_ids,
-            declared_inputs,
-            collected,
+            &self.phase.id,
+            self.real_phase_id,
+            self.real_task_ids,
+            self.declared_inputs,
+            self.collected,
         )
         .with_context(|| format!("mission launch: interpreting grown copies of `{}`", task_cfg.id))?;
 
-        // (#2595) See `stamp_unit_timeout`'s own doc.
-        stamp_unit_timeout(&mut grown_steps, timeout_seconds);
+        stamp_unit_timeout(&mut grown_steps, self.timeout_seconds);
 
-        // A grown copy's config, its grow keys and items substituted, must be
-        // one its kind accepts: refused here, before the copy runs.
         crew::step_config::gate::check_resolved(grown_steps.values().map(|s| (s.id.as_str(), s.kind.as_str(), &s.config)))
             .with_context(|| format!("mission launch: growing task `{}`", task_cfg.id))?;
 
-        // Same gate the statically-declared graph passes before it runs —
-        // a grown step naming a kind this binary can't construct must fail
-        // loudly here, not deep inside the scheduler.
-        if let Some(bad) = grown_steps.values().find(|s| !all_known.contains(&s.kind.as_str())) {
+        if let Some(bad) = grown_steps.values().find(|s| !self.all_known.contains(&s.kind.as_str())) {
             bail!(
  "mission launch: task `{}` grew step `{}` of kind `{}`, which this launcher cannot construct",
                 task_cfg.id,
@@ -2124,35 +2147,21 @@ fn grow_phase(
                 bad.kind
             );
         }
-
-        out.push((
+        Ok((
             crew::mission_config::grow::Grown {
-                phase: real_phase_id.to_string(),
+                phase: self.real_phase_id.to_string(),
                 task_template: task_cfg.id.clone(),
                 from: spec.from.clone(),
-                // (#2310 swarm F / S2-2) The producing STEP's id — one
-                // meaning, on the fleet stream, forever. #2301 put the
-                // RESOLVED artifact name here (`whence`), which is an
-                // ABSOLUTE host path whenever the producer wrote a file
-                // and the prose `"the step's own output"` when it did
-                // not: two more meanings, one of which leaks a host
-                // filesystem layout onto a stream that crosses machines
-                // (contract 3, the lab/fleet boundary). The artifact
-                // itself has not moved — it is this step's own `output`,
-                // readable from the run's own step record — so nothing is
-                // lost by naming the step instead of the path. `whence`
-                // stays the context string for the error paths above,
-                // where it is local and where a full path is the point.
-                source: last_step_id.clone(),
+                // Never a host path: this stream crosses machines (contract 3). Why: #2310.
+                source: last_step_id.to_string(),
                 items: items.len(),
                 minted: grown_tasks.iter().map(|t| t.id.clone()).collect(),
             },
             grown_tasks,
             grown_steps,
             None,
-        ));
+        ))
     }
-    Ok(out)
 }
 
 /// (#2300) Set a phase record's `task_ids` to exactly `ids`.
@@ -10930,6 +10939,82 @@ mod tests {
                  built-in tier instead of reporting a false `cli` provenance",
                 event.task_template
             );
+        }
+    }
+
+    type FixtureEdit = fn(&mut TwoTemplateCrawlPhaseFixture);
+
+    fn grow_fixture_error(edit: impl FnOnce(&mut TwoTemplateCrawlPhaseFixture), all_known: &[&str]) -> String {
+        let mut fixture = two_template_crawl_phase_fixture();
+        edit(&mut fixture);
+        let (phase, real_task_ids, tasks_by_id, steps) = fixture;
+        let declared_inputs = std::collections::BTreeSet::new();
+        let collected = BTreeMap::new();
+        let grown = grow_phase(&phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &declared_inputs, &collected, None);
+        match grown {
+            Ok(_) => panic!("the grow is refused"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    #[test]
+    fn grow_phase_refuses_a_template_whose_producer_link_is_missing_naming_the_link() {
+        let all_known = &[darkmux_lab::crawl::unit_step::DISPATCH_UNIT_KIND];
+        let cases: [(&str, FixtureEdit); 5] = [
+            ("which minted no task in this run", |f| {
+                f.1.clear();
+            }),
+            ("(real id `plan-task`), which has not run", |f| {
+                f.2.clear();
+            }),
+            ("which has no steps and so produces no output", |f| {
+                f.2.get_mut("plan-task").unwrap().step_ids.clear();
+            }),
+            ("whose last step `plan-step` is not in this run's graph", |f| {
+                f.3.clear();
+            }),
+            ("whose last step `plan-step` completed with no output", |f| {
+                f.3.get_mut("plan-step").unwrap().output = Some("  ".to_string());
+            }),
+        ];
+        for (expected, edit) in cases {
+            let msg = grow_fixture_error(edit, all_known);
+            assert!(msg.starts_with("mission launch: task `unit-rule-a` grows from `plan-task`"), "{msg}");
+            assert!(msg.contains(expected), "expected `{expected}` in: {msg}");
+        }
+    }
+
+    #[test]
+    fn grow_phase_refuses_a_producer_output_it_cannot_read_items_from() {
+        let all_known = &[darkmux_lab::crawl::unit_step::DISPATCH_UNIT_KIND];
+        let msg = grow_fixture_error(|f| f.3.get_mut("plan-step").unwrap().output = Some("/nonexistent/darkmux-plan.json".to_string()), all_known);
+        assert!(msg.starts_with("mission launch: task `unit-rule-a` grows from `plan-task`, whose output names `/nonexistent/darkmux-plan.json`"), "{msg}");
+        let msg = grow_fixture_error(|f| f.3.get_mut("plan-step").unwrap().output = Some(r#"{"other":[]}"#.to_string()), all_known);
+        assert!(msg.starts_with("mission launch: growing task `unit-rule-a`: "), "{msg}");
+    }
+
+    #[test]
+    fn grow_phase_refuses_a_grown_step_whose_kind_this_launcher_cannot_construct() {
+        let msg = grow_fixture_error(|_| {}, &["crawl.plan"]);
+        assert_eq!(
+            msg,
+            "mission launch: task `unit-rule-a` grew step `unit-rule-a-step-u1` of kind `dispatch.unit`, which this launcher cannot construct"
+        );
+    }
+
+    #[test]
+    fn grow_phase_grows_zero_copies_from_a_producer_that_did_not_complete() {
+        let (phase, real_task_ids, tasks_by_id, mut steps) = two_template_crawl_phase_fixture();
+        steps.get_mut("plan-step").unwrap().status = NodeStatus::Error;
+        let all_known = &[darkmux_lab::crawl::unit_step::DISPATCH_UNIT_KIND];
+        let batches = grow_phase(&phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &Default::default(), &BTreeMap::new(), Some(900))
+            .expect("an errored producer grows zero copies, never refuses the launch");
+        assert_eq!(batches.len(), 2);
+        for (event, grown_tasks, grown_steps, producer_error) in &batches {
+            assert_eq!((event.phase.as_str(), event.from.as_str(), event.source.as_str()), ("crawl-phase", "plan-task", "plan-step"));
+            assert_eq!((event.items, event.minted.len(), grown_tasks.len(), grown_steps.len()), (0, 0, 0, 0));
+            let err = producer_error.as_ref().expect("the producer's failure is carried");
+            assert_eq!((err.step_id.as_str(), err.status), ("plan-step", NodeStatus::Error));
         }
     }
 

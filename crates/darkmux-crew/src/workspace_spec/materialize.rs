@@ -439,51 +439,25 @@ fn resolve_one(
     source: &SourceSpec,
     mirror_root: &Path,
     opts: MaterializeOptions,
-    // This call's fetch generation for this source, read BEFORE it blocked
-    // on the workspace lock (#2399).
+    // Read before this call blocked on the workspace lock (#2399).
     gen_before: u64,
 ) -> Result<ResolvedSource> {
-    let fetch = opts.fetch;
+    let origin = checked_origin(source)?;
+    // Contained once, up front, so the clone can never run against an escaping path (#1959).
+    let mirror_path = contained_child(mirror_root, &format!("{}.git", source.id))
+        .with_context(|| format!("resolving mirror path for source '{}'", source.id))?;
+    quarantine_defective_mirror(source, &mirror_path, origin, opts.fetch)?;
+    clone_or_fetch_mirror(source, &mirror_path, origin, opts.fetch, gen_before)?;
+    let sha = resolve_ref_sha(source, &mirror_path, opts.fetch)?;
+    Ok(ResolvedSource { mirror_path, sha })
+}
+
+fn checked_origin(source: &SourceSpec) -> Result<&str> {
     let origin = source
         .origin()
         .ok_or_else(|| anyhow::anyhow!("source '{}' names neither `git` nor `path`", source.id))?;
-    // (#2577 review) `origin` is handed to `git clone` VERBATIM below, on
-    // a call with no `.current_dir()` set (`run_git(None, ...)`) — a
-    // RELATIVE local path there resolves against darkmux's own ambient
-    // working directory (`std::env::current_dir()`, inherited by the
-    // child process), the exact process-global `CwdPolicy` exists to
-    // keep off scheduler worker threads. Two Tier-2 step kinds
-    // (`crawl.plan`, `plan.sites`) each declare `CwdPolicy::
-    // NoAmbientDependency` on the strength of an audit of THIS call —
-    // proved live: the same relative-path spec run from three different
-    // ambient directories resolved three different sources (one success,
-    // two different failures).
-    //
-    // (#2612 review MUST-FIX 1) That audit — and the guard below it —
-    // used to check `source.path` alone. But `origin` above is
-    // `source.origin()`, which PREFERS `git` over `path`: `git` is only a
-    // remote URL by CONVENTION, never by type (`git clone
-    // ../sibling-repo` genuinely works, which is exactly how an operator
-    // ends up writing a relative `git:` value), so a relative `git:`
-    // origin reached this same unguarded clone with the OLD `path`-only
-    // check never firing. Proved live, reproducing the reviewer's own
-    // three-directory probe with `git` instead of `path`: the identical
-    // spec resolved to different outcomes depending only on the ambient
-    // directory the process happened to be standing in. Checking
-    // `origin` itself — via `origin_is_relative_local`, which recognizes
-    // a URL scheme and git's scp-like `user@host:path` shorthand as NOT
-    // local, so a real remote address is never refused — is what closes
-    // both fields with one check. `WorkspaceSpec::load` absolutizes a
-    // relative local origin (either field) against the spec FILE's own
-    // directory before this function ever sees it (a real convenience
-    // for an operator-authored spec), but `materialize()` is also called
-    // directly on a spec built as a struct literal that skips `load()`
-    // entirely — see `derive_workspace_spec`'s own doc and
-    // `a_spec_built_without_load_cannot_escape_the_workspaces_root_via_name`
-    // just below, which drives exactly that bypass for the sibling `name`
-    // containment. This is the JOIN those two kinds' declarations actually
-    // depend on, so it refuses here unconditionally rather than trust every
-    // caller to have gone through `load()` first.
+    // Why: #2577, #2612. A relative local origin (in `git` or `path`) would resolve against the ambient cwd here;
+    // refused unconditionally because a literal spec skips `load()`'s absolutizing.
     if origin_is_relative_local(origin) {
         bail!(
             "source '{}': origin '{origin}' is a relative local filesystem path — it is not \
@@ -496,118 +470,98 @@ fn resolve_one(
             source.id
         );
     }
-    // Compute the mirror path through the containment guard ONCE, up
-    // front, so the clone below can never run against an escaping path
-    // (#1959 second-round finding, carried over from `crawl::sources`);
-    // `checkout_one` does the same for the tree path.
-    let mirror_path = contained_child(mirror_root, &format!("{}.git", source.id))
-        .with_context(|| format!("resolving mirror path for source '{}'", source.id))?;
+    Ok(origin)
+}
 
-    // (#2399) The mirror is darkmux-owned cache state, so an existing one
-    // is VERIFIED before it is trusted — bare, and pointing at the origin
-    // this spec names. A mirror that fails either check is quarantined and
-    // re-cloned; darkmux never fetches into a repository that failed.
-    if mirror_path.exists() {
-        if let Some(defect) = mirror_defect(&mirror_path, origin) {
-            // (#2399 review) Quarantine ONLY when a re-clone can follow it.
-            // A `git`-origin mirror under --no-fetch cannot be rebuilt
-            // offline, so moving it aside there would strand the operator
-            // with neither a mirror nor a way to make one. Refuse instead,
-            // and say plainly that nothing was moved.
-            if !fetch && source.git.is_some() {
-                bail!(
-                    "mirror for source '{}' at {} failed its self-check ({defect}); it was left in place \
-                     because re-cloning it needs the network — run without --no-fetch once to quarantine \
-                     and rebuild it",
-                    source.id,
-                    mirror_path.display()
-                );
-            }
-            quarantine_mirror(&mirror_path, &source.id, &defect)?;
-        }
-    }
+/// --no-fetch is offline: a `git` origin needs the network; a `path` clone never does.
+fn offline_git_origin(fetch: bool, source: &SourceSpec) -> bool {
+    !fetch && source.git.is_some()
+}
 
-    let generation_key = fetch_key(&mirror_path, source.resolved_ref());
-
+/// (#2399) An existing mirror must be bare and point at this spec's origin, or it is quarantined and re-cloned.
+fn quarantine_defective_mirror(source: &SourceSpec, mirror_path: &Path, origin: &str, fetch: bool) -> Result<()> {
     if !mirror_path.exists() {
-        // --no-fetch promises "fully offline against whatever's already
-        // mirrored". A `git`-origin mirror that doesn't exist yet can only
-        // be populated over the network. A `path`-origin clone is
-        // local-filesystem-only regardless of `fetch` and is allowed
-        // through unconditionally.
-        if !fetch && source.git.is_some() {
+        return Ok(());
+    }
+    let Some(defect) = mirror_defect(mirror_path, origin) else {
+        return Ok(());
+    };
+    // (#2399) Quarantine only when a re-clone can follow: a `git` origin under --no-fetch cannot be rebuilt offline.
+    if offline_git_origin(fetch, source) {
+        bail!(
+            "mirror for source '{}' at {} failed its self-check ({defect}); it was left in place \
+             because re-cloning it needs the network — run without --no-fetch once to quarantine \
+             and rebuild it",
+            source.id,
+            mirror_path.display()
+        );
+    }
+    quarantine_mirror(mirror_path, &source.id, &defect)
+}
+
+fn clone_or_fetch_mirror(
+    source: &SourceSpec,
+    mirror_path: &Path,
+    origin: &str,
+    fetch: bool,
+    gen_before: u64,
+) -> Result<()> {
+    let generation_key = fetch_key(mirror_path, source.resolved_ref());
+    if !mirror_path.exists() {
+        if offline_git_origin(fetch, source) {
             bail!(
                 "mirror for source '{}' does not exist; run without --no-fetch once",
                 source.id
             );
         }
-        // (#2404 P4d round 3) `--no-hardlinks` forces a real byte-for-byte
-        // object COPY even when the origin is a local directory git could
-        // otherwise hardlink into instead. Measured against a 769MB local
-        // mirror: with `--no-hardlinks` the clone duplicated the full
-        // ~766MB of objects (0.76s); with hardlinking allowed, the clone's
-        // OWN genuinely-new disk footprint was ~108KB (0.05s) — objects
-        // shared with the source via hardlink rather than copied. That
-        // cost is only worth paying for a REMOTE (`git`) origin, where
-        // git's own clone protocol never hardlinks in the first place (the
-        // flag is a no-op there) and where a mid-clone crash leaving a
-        // hardlinked-into-nowhere mirror isn't a risk at all — the origin
-        // isn't even on this filesystem. For a LOCAL `path` origin, the
-        // flag turns every crawl/review source into a full duplicate of
-        // its own already-on-disk repository for no benefit.
-        let mirror_path_str = mirror_path.to_string_lossy();
-        let mut clone_args: Vec<&str> = vec!["clone", "--bare"];
-        clone_args.extend_from_slice(no_hardlinks_flag(source));
-        clone_args.extend_from_slice(&["--", origin, &mirror_path_str]);
-        run_git(
-            None,
-            &clone_args,
-            &format!("cloning source '{}' ({origin})", source.id),
-        )?;
-        // See `ensure_fetch_refspecs` for what is configured and why.
-        ensure_fetch_refspecs(&mirror_path, &source.id)?;
+        clone_mirror(source, mirror_path, origin)?;
         bump_fetch_generation(&generation_key);
     } else if fetch && !fetch_is_redundant(gen_before, fetch_generation(&generation_key)) {
-        // (#2310 P4d) An EXISTING mirror is brought up to the current
-        // refspec set before the fetch, not only at clone time — a mirror
-        // cloned before a refspec was added would otherwise never learn it,
-        // and the ref it cannot see fails as "not found" at rev-parse with
-        // no hint that a refspec was the cause.
-        ensure_fetch_refspecs(&mirror_path, &source.id)?;
-        run_git(
-            Some(&mirror_path),
-            &["fetch", "--prune", "--prune-tags", "origin"],
-            &format!("fetching source '{}'", source.id),
-        )?;
+        fetch_mirror(source, mirror_path)?;
         bump_fetch_generation(&generation_key);
     }
+    Ok(())
+}
 
+fn clone_mirror(source: &SourceSpec, mirror_path: &Path, origin: &str) -> Result<()> {
+    let mirror_path_str = mirror_path.to_string_lossy();
+    let mut clone_args: Vec<&str> = vec!["clone", "--bare"];
+    clone_args.extend_from_slice(no_hardlinks_flag(source));
+    clone_args.extend_from_slice(&["--", origin, &mirror_path_str]);
+    run_git(
+        None,
+        &clone_args,
+        &format!("cloning source '{}' ({origin})", source.id),
+    )?;
+    ensure_fetch_refspecs(mirror_path, &source.id)
+}
+
+fn fetch_mirror(source: &SourceSpec, mirror_path: &Path) -> Result<()> {
+    // (#2310) An existing mirror learns the current refspec set too, or a ref it cannot see fails as "not found".
+    ensure_fetch_refspecs(mirror_path, &source.id)?;
+    run_git(
+        Some(mirror_path),
+        &["fetch", "--prune", "--prune-tags", "origin"],
+        &format!("fetching source '{}'", source.id),
+    )?;
+    Ok(())
+}
+
+fn resolve_ref_sha(source: &SourceSpec, mirror_path: &Path, fetch: bool) -> Result<String> {
     let git_ref = source.resolved_ref();
-    let rev_parse_ref = |mirror_path: &Path| -> Result<std::process::Output> {
+    let rev_parse_ref = || -> Result<std::process::Output> {
         Command::new("git")
             .current_dir(mirror_path)
-            // `--end-of-options` is rev-parse's "stop parsing options" marker
-            // that still treats what follows as a revision — plain `--` before
-            // a rev-parse positional means "everything after is a path" and
-            // breaks every valid ref.
+            // `--end-of-options`, not `--`: after `--` rev-parse reads a path and breaks every valid ref.
             .args(["rev-parse", "--verify", "--end-of-options", &format!("{git_ref}^{{commit}}")])
             .output()
             .with_context(|| format!("running git rev-parse for source '{}'", source.id))
     };
-    let mut rev_out = rev_parse_ref(&mirror_path)?;
-    // (#2404 P4d round 3) The pull-heads namespace is no longer fetched
-    // unconditionally — see `fetch_pull_heads_once`'s own doc for the
-    // measured cost that moved it here. A miss against the ordinary
-    // heads+tags mirror is retried EXACTLY ONCE against that namespace —
-    // gated on `fetch` (mirrors both `git` and `path` origins: a `--no-
-    // fetch` run promised fully-offline behavior against whatever's
-    // already mirrored, so it must not reach out for a recovery fetch
-    // either) — which is what makes a fork PR's head resolve without
-    // paying the pull namespace's cost for every same-repo source that
-    // never needed it.
+    let mut rev_out = rev_parse_ref()?;
+    // (#2404) A miss is retried once against the pull-heads namespace, only when `fetch` (offline stays offline).
     if !rev_out.status.success() && fetch {
-        fetch_pull_heads_once(&mirror_path, &source.id, git_ref)?;
-        rev_out = rev_parse_ref(&mirror_path)?;
+        fetch_pull_heads_once(mirror_path, &source.id, git_ref)?;
+        rev_out = rev_parse_ref()?;
     }
     if !rev_out.status.success() {
         bail!(
@@ -616,8 +570,7 @@ fn resolve_one(
             stderr_of(&rev_out)
         );
     }
-    let sha = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
-    Ok(ResolvedSource { mirror_path, sha })
+    Ok(String::from_utf8_lossy(&rev_out.stdout).trim().to_string())
 }
 
 /// Check one resolved source out, detached, at `<snapshot>/<source id>`
@@ -3144,4 +3097,38 @@ mod tests {
         drop(other);
     }
 
+
+    fn source(git: Option<&str>, path: Option<&str>) -> SourceSpec {
+        SourceSpec {
+            id: "app".to_string(),
+            git: git.map(str::to_string),
+            path: path.map(str::to_string),
+            git_ref: None,
+            extras: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_source_naming_neither_git_nor_path_is_refused_by_name() {
+        let err = checked_origin(&source(None, None)).unwrap_err().to_string();
+        assert_eq!(err, "source 'app' names neither `git` nor `path`");
+    }
+
+    #[test]
+    fn an_absolute_or_remote_origin_is_kept_and_a_relative_one_refused() {
+        assert_eq!(checked_origin(&source(None, Some("/srv/app"))).unwrap(), "/srv/app");
+        assert_eq!(checked_origin(&source(Some("git@host:app"), Some("/srv/app"))).unwrap(), "git@host:app");
+        let err = checked_origin(&source(None, Some("../app"))).unwrap_err().to_string();
+        assert!(err.starts_with("source 'app': origin '../app' is a relative local filesystem path"), "{err}");
+    }
+
+    #[test]
+    fn only_a_git_origin_under_no_fetch_needs_a_network_it_does_not_have() {
+        let git = source(Some("https://example.com/app"), None);
+        let path = source(None, Some("/srv/app"));
+        assert!(offline_git_origin(false, &git));
+        assert!(!offline_git_origin(true, &git));
+        assert!(!offline_git_origin(false, &path));
+        assert!(!offline_git_origin(true, &path));
+    }
 }
