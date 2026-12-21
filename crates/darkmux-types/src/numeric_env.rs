@@ -1,21 +1,5 @@
-//! The numeric `DARKMUX_*` env vars, and the refusal of one that is set but
-//! does not read as its number.
-//!
-//! `config_access`'s numeric accessors (`pick_parsed`,
-//! `pick_parsed_with_source`, and an `env_str(..)` parsed in place) read a
-//! set but unreadable env var as unset, so
-//! `DARKMUX_RUNTIME_MAX_TOKENS=50k` would mean no cap at all, while the same
-//! value in `config.json` is refused as a wrong type. Every preflight refuses
-//! it instead (`config_enum::preflight` adds [`bad_values`]), and
-//! `darkmux doctor` fails it. The refusal names the variable, what kind of
-//! value it holds and the accepted form, never the value itself: an env var
-//! can hold a secret, and the message reaches stderr, doctor and the daemon's
-//! log.
-//!
-//! [`NUMERIC_ENV_VARS`] is every variable those accessors read, with the
-//! number type each parses (the type of the `config.json` field it
-//! overrides). `every_numeric_accessor_reads_a_registered_var` fails on a
-//! variable read there and missing here, or listed here and read nowhere.
+//! The numeric `DARKMUX_*` env vars, and the refusal of one set to a value that does not read as its number,
+//! which names the kind of value, never the value (it can be a secret). Why: #3655.
 
 use crate::config_enum::{InvalidSetting, SetIn};
 
@@ -95,9 +79,7 @@ pub static NUMERIC_ENV_VARS: &[(&str, Number)] = &[
     ("DARKMUX_LIVENESS_RETENTION_HOURS", Number::U64),
 ];
 
-/// What kind of value `raw` is, never the value: a number (out of range or
-/// fractional), a boolean, null, a quoted string, a list, an object, or
-/// plain text.
+/// What kind of value `raw` is, never the value itself.
 fn kind_of(raw: &str) -> &'static str {
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(serde_json::Value::Number(_)) => "a number",
@@ -134,10 +116,7 @@ pub fn bad_values() -> Vec<InvalidSetting> {
     bad_in(crate::config_access::env_str)
 }
 
-/// What every command prints about each [`bad_values`] entry, before any
-/// preflight: true on both kinds of command, since a command that starts
-/// work refuses after it, and any other reads the var as unset and runs.
-/// Never the value.
+/// What every command prints about each [`bad_values`] entry before any preflight. Never the value.
 pub fn notices() -> Vec<String> {
     bad_values().iter().map(notice).collect()
 }
@@ -154,10 +133,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    /// Every `pick_parsed`/`pick_parsed_with_source` call in
-    /// `config_access`'s production code that names its env var as a
-    /// literal, and every `env_str("..")` parsed as a number in the same
-    /// statement: the var, and the number type a turbofish names, if any.
+    /// Every numeric env read in `config_access`'s production code: the var, and the turbofish type if any.
     fn accessor_reads() -> BTreeMap<String, Option<String>> {
         let src = include_str!("config_access.rs");
         let src = src
@@ -204,9 +180,7 @@ mod tests {
         }
     }
 
-    /// The registry and the accessors agree: every var a numeric accessor
-    /// reads is registered, every registered var is read, and a turbofish
-    /// names the registered type.
+    /// Every var a numeric accessor reads is registered, every registered var is read, and a turbofish names its type.
     #[test]
     fn every_numeric_accessor_reads_a_registered_var() {
         let read = accessor_reads();

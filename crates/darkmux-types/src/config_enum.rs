@@ -1,98 +1,36 @@
-//! (#2947) Enum-typed settings: one declaration, one registry, one rule.
-//!
-//! **The rule.** An unregistered value in an enum-typed setting is bad
-//! config. It is never resolved to a fallback, in either direction. Every
-//! entry point that COULD consume it refuses at preflight (whether or not
-//! one particular run through it would read the value), naming the raw
-//! value, where it was set, and the valid values; `darkmux doctor` reports it
-//! as Fail; `darkmux config set` refuses it; and help lists the valid values
-//! with their meanings.
-//!
-//! **Reading stays lenient** (contract 7). Values are stored as strings in
-//! `config.json` and parsed here, at the accessor, so one typo never discards
-//! the whole document (the CONFIG 1.27 lesson: a derived enum's hard error
-//! on an unknown variant made `DarkmuxConfig::load_from`'s
-//! `unwrap_or_default()` drop every other setting). What this module changes
-//! is consumption: it refuses instead of guessing.
-//!
-//! **Two pieces, and everything else derives from them:**
-//!
-//! 1. [`ConfigEnum`], implemented through [`config_enum!`]. One declarative
-//!    block per enum gives each value its token and a one-line meaning. The
-//!    macro also generates an exhaustive `match` from variant to token, so a
-//!    variant added to the Rust enum without a row here fails to COMPILE
-//!    rather than drifting from the value list.
-//! 2. [`ENUM_SETTINGS`], the registry: each entry names the dotted
-//!    `config.json` key, the env var (if any), the enum, the shipped value,
-//!    and the entry-point [`Scope`]s that could consume it.
-//!
-//! From those two: the typed accessors (`config_access::fleet_mode` and
-//! friends) return the value or a [`BadEnumValue`]; [`preflight`] runs one
-//! pass per entry-point scope; `darkmux doctor` runs one generic check over
-//! [`bad_values`]; `darkmux config set` validates any registered key
-//! through [`EnumSetting::canonical`]; and help renders [`help_block`].
-//!
-//! **Adding an enum setting** is: implement [`ConfigEnum`] with
-//! [`config_enum!`], add an [`EnumSetting::of`] entry to [`ENUM_SETTINGS`],
-//! and write the typed accessor as a one-line call to
-//! `config_access::resolve_enum`. Nothing else. `fleet.mode` is exactly those
-//! three lines plus a `Scope` list. The conformance tests below iterate the
-//! registry, so the new entry inherits the preflight/doctor/config-set/help
-//! assertions without a test of its own, and `every_enum_in_the_config_schema_is_registered`
-//! fails until an enum declared in the config schema is registered.
+//! Enum-typed settings: one declaration ([`config_enum!`]), one registry ([`ENUM_SETTINGS`]), and an unregistered
+//! value refused by every entry point that could consume it, never resolved to a fallback. Why: #2947.
 
 use crate::config::DarkmuxConfig;
 use crate::config_access::Source;
 
-/// An enum whose values are tokens in a setting. Implement it with
-/// [`config_enum!`], never by hand: the macro is what ties the token table
-/// to the Rust variants with an exhaustive `match`.
+/// An enum whose values are tokens in a setting. Implement it with [`config_enum!`], never by hand.
 pub trait ConfigEnum: Copy + Eq + std::fmt::Debug + 'static {
     /// The Rust type name, so the unregistered-enum test can match a
     /// declaration in the schema source to its registry entry.
     const RUST_NAME: &'static str;
-    /// What one value of this enum IS, for messages ("thermal state").
     const KIND: &'static str;
-    /// `(token, meaning)` for every value, in declaration order.
     const TABLE: &'static [(&'static str, &'static str)];
-    /// Just the tokens, in declaration order.
     const TOKENS: &'static [&'static str];
-    /// Retired spellings: `(old token, the token it was renamed to)`. An old
-    /// token is still refused (it is not a value), but the refusal names
-    /// the new word instead of only listing the valid ones.
+    /// Retired spellings, `(old token, new token)`: still refused, but the refusal names the new word.
     const RETIRED: &'static [(&'static str, &'static str)];
 
-    /// The canonical token (lowercase, as stored in `config.json`).
     fn token(self) -> &'static str;
-    /// Exact-match lookup of a canonical token.
     fn from_token(canonical: &str) -> Option<Self>;
 
-    /// The operator-facing parse: trimmed and case-insensitive, so `Serious`
-    /// and ` serious ` mean `serious`. `None` for anything not in
-    /// [`Self::TABLE`]; the caller reports it, it never guesses.
+    /// The operator-facing parse: trimmed and case-insensitive; `None` for anything not in [`Self::TABLE`].
     fn parse(raw: &str) -> Option<Self> {
         Self::from_token(&raw.trim().to_ascii_lowercase())
     }
 
-    /// The one-line meaning of this value.
     fn meaning(self) -> &'static str {
         let t = self.token();
         Self::TABLE.iter().find(|(k, _)| *k == t).map(|(_, m)| *m).unwrap_or("")
     }
 }
 
-/// Implement [`ConfigEnum`] for an existing fieldless enum.
-///
-/// ```ignore
-/// config_enum!(FleetMode, "fleet position", [
-///     Standalone = "standalone" => "a single machine that coordinates nothing",
-///     Hub = "hub" => "the always-on coordinator",
-///     Peer = "peer" => "points at a hub",
-/// ]);
-/// ```
-///
-/// The generated `token` is an exhaustive `match`, so a variant with no row
-/// here is a compile error, and a row naming no variant is one too.
+/// Implement [`ConfigEnum`] for an existing fieldless enum. The generated `token` is an exhaustive `match`,
+/// so a variant with no row, or a row naming no variant, is a compile error.
 #[macro_export]
 macro_rules! config_enum {
     ($ty:ident, $kind:literal, [ $( $variant:ident = $token:literal => $meaning:literal ),+ $(,)? ]) => {
@@ -114,9 +52,7 @@ macro_rules! config_enum {
             const KIND: &'static str = $kind;
             const TABLE: &'static [(&'static str, &'static str)] = &[ $( ($token, $meaning) ),+ ];
             const TOKENS: &'static [&'static str] = &[ $( $token ),+ ];
-            // A retired spelling names the VARIANT it became, and its token
-            // comes from the same exhaustive match as `token()`, so a rename
-            // can never point at a word that is not a value.
+            // A retired spelling names the variant it became, so a rename cannot point at a word that is not a value.
             const RETIRED: &'static [(&'static str, &'static str)] =
                 &[ $( ($old, $ty::$new.__config_enum_token()) ),* ];
             fn token(self) -> &'static str {
@@ -129,15 +65,10 @@ macro_rules! config_enum {
     };
 }
 
-/// An entry point that consumes settings before it starts work. Each one
-/// calls [`preflight`] with its own scope before minting a run, a session,
-/// or a mission.
+/// An entry point that calls [`preflight`] with its own scope before minting a run, a session or a mission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
-    /// Every dispatch: the `darkmux dispatch` verb, and the dispatch
-    /// primitives (`crew::dispatch::dispatch`, `dispatch_local_single_shot`)
-    /// that radio, acp, mission steps, crawl units, the lab providers and
-    /// the fleet runner all route through.
+    /// Every dispatch, and the dispatch primitives radio, acp, missions, crawl, lab and the fleet runner route through.
     Dispatch,
     /// `darkmux mission launch` (and ACP panel launches, which call it).
     MissionLaunch,
@@ -147,14 +78,9 @@ pub enum Scope {
     /// Fleet work submission: the daemon's work-submission listener and the
     /// sending side, both of which build the identity provider.
     FleetSubmission,
-    /// `darkmux serve`: the daemon reads `config.json` for its bind address,
-    /// its read posture and its fleet listener, so it refuses one that fails
-    /// the schema before it binds anything.
+    /// `darkmux serve`: refuses a config that fails the schema before it binds anything.
     Serve,
-    /// `darkmux client serve`: the paired-app listener reads `config.json`
-    /// for `clients.profiles` (what an app may run), so it refuses one that
-    /// fails the schema (a misspelled `clients.profile` would otherwise read
-    /// as unset) before it listens.
+    /// `darkmux client serve`: refuses a config that fails the schema before it listens.
     ClientServe,
 }
 
@@ -168,7 +94,6 @@ impl Scope {
         Scope::ClientServe,
     ];
 
-    /// How the refusal names the entry point.
     pub fn label(self) -> &'static str {
         match self {
             Scope::Dispatch => "dispatch",
@@ -187,9 +112,7 @@ pub enum Read {
     /// One value: a scalar key, with the env tier above it when the entry
     /// has an env var.
     One(fn(&DarkmuxConfig) -> Option<&str>),
-    /// One value per item of a list (`hooks.rules[].match.level`): each as
-    /// `(its concrete path, raw value)`. No env tier and no shipped value:
-    /// an absent field means the item does not constrain it.
+    /// One value per list item, as `(concrete path, raw value)`; absent means the item does not constrain it.
     Each(fn(&DarkmuxConfig) -> Vec<(String, String)>),
 }
 
@@ -200,42 +123,28 @@ enum Shipped {
     None,
     /// The same token on every machine.
     Fixed(&'static str),
-    /// (#3112) This machine's answer (`runtime.sandbox`: the platform's
-    /// default sandbox), asked each time the setting resolves.
+    /// (#3112) This machine's answer (`runtime.sandbox`: the platform's default sandbox).
     Host(fn() -> &'static str),
 }
 
-/// One enum-typed setting. Built only through [`EnumSetting::of`] /
-/// [`EnumSetting::each`], which is what keeps `values` bound to a real
-/// [`ConfigEnum`].
+/// One enum-typed setting. Built only through [`EnumSetting::of`] / [`EnumSetting::each`].
 #[derive(Clone, Copy)]
 pub struct EnumSetting {
     /// The dotted `config.json` key (for a per-item setting, the pattern,
     /// e.g. `hooks.rules[].match.level`).
     pub key: &'static str,
-    /// The env var that overrides it, if it has one.
     pub env: Option<&'static str>,
-    /// [`ConfigEnum::RUST_NAME`] of the enum.
     pub rust_name: &'static str,
-    /// [`ConfigEnum::KIND`].
     pub kind: &'static str,
-    /// [`ConfigEnum::TABLE`].
     pub values: &'static [(&'static str, &'static str)],
-    /// [`ConfigEnum::RETIRED`].
     pub retired: &'static [(&'static str, &'static str)],
-    /// The value an absent setting resolves to: a fixed token of `values`,
-    /// or (#3112) this host's answer; pinned by
-    /// `every_shipped_value_is_a_registered_token`. Absent for a per-item
-    /// setting, where absent means "no constraint". Read it through
-    /// [`EnumSetting::shipped`].
+    /// The value an absent setting resolves to; read it through [`EnumSetting::shipped`].
     shipped: Shipped,
-    /// The entry points that could consume this setting, and so refuse on
-    /// a bad value, even for a run that would not read it (conservative on
-    /// purpose: bad config is bad config). Empty only with a `no_scope_reason`.
+    /// The entry points that could consume this setting, and so refuse a bad value even for a run that would not read it.
+    /// Empty only with a `no_scope_reason`.
     pub scopes: &'static [Scope],
     /// Why no entry point preflights this setting, when `scopes` is empty.
     pub no_scope_reason: Option<&'static str>,
-    /// Reads the stored (raw, unparsed) value(s) from the config document.
     pub read: Read,
 }
 
@@ -261,7 +170,6 @@ impl EnumSetting {
         }
     }
 
-    /// A per-item setting: one value per list item, no env tier.
     pub const fn each<T: ConfigEnum>(
         key: &'static str,
         scopes: &'static [Scope],
@@ -281,8 +189,7 @@ impl EnumSetting {
         }
     }
 
-    /// (#3112) A scalar setting whose absent value is this machine's
-    /// answer, `host_default()`, a token of `T`, rather than one fixed token.
+    /// (#3112) A scalar setting whose absent value is this machine's answer rather than one fixed token.
     pub const fn of_host<T: ConfigEnum>(
         key: &'static str,
         env: Option<&'static str>,
@@ -295,8 +202,6 @@ impl EnumSetting {
         setting
     }
 
-    /// The value an absent setting resolves to here, or `None` for a
-    /// per-item setting.
     pub fn shipped(&self) -> Option<&'static str> {
         match self.shipped {
             Shipped::None => None,
@@ -305,38 +210,30 @@ impl EnumSetting {
         }
     }
 
-    /// (#3112) Whether [`EnumSetting::shipped`] is this machine's answer
-    /// rather than the same token everywhere.
     pub fn shipped_by_host(&self) -> bool {
         matches!(self.shipped, Shipped::Host(_))
     }
 
-    /// The same entry, stating why no entry point consumes it.
     pub const fn with_no_scope_reason(mut self, reason: &'static str) -> Self {
         self.no_scope_reason = Some(reason);
         self
     }
 
-    /// Whether this is a per-item (list) setting.
     pub fn is_per_item(&self) -> bool {
         matches!(self.read, Read::Each(_))
     }
 
-    /// The canonical token for `raw` (trimmed, case-insensitive), or `None`.
-    /// What `darkmux config set` stores. A retired spelling is `None`: it
-    /// is not a value.
+    /// The canonical token for `raw` (trimmed, case-insensitive), as `darkmux config set` stores it; `None` for a retired spelling.
     pub fn canonical(&self, raw: &str) -> Option<&'static str> {
         let lower = raw.trim().to_ascii_lowercase();
         self.values.iter().map(|(t, _)| *t).find(|t| *t == lower)
     }
 
-    /// The token a retired spelling was renamed to, if `raw` is one.
     pub fn renamed(&self, raw: &str) -> Option<&'static str> {
         let lower = raw.trim().to_ascii_lowercase();
         self.retired.iter().find(|(old, _)| *old == lower).map(|(_, new)| *new)
     }
 
-    /// `a, b, c`.
     pub fn tokens_joined(&self) -> String {
         self.values.iter().map(|(t, _)| *t).collect::<Vec<_>>().join(", ")
     }
@@ -403,15 +300,12 @@ impl std::fmt::Display for SetIn {
     }
 }
 
-/// An unregistered value in an enum-typed setting. Its `Display` is the
-/// whole operator message: the raw value, where it was set, the valid
-/// values with their meanings, and the fix.
+/// An unregistered value in an enum-typed setting; its `Display` is the whole operator message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BadEnumValue {
     pub key: &'static str,
     pub kind: &'static str,
     pub raw: String,
-    /// When `raw` is a retired spelling: the token it was renamed to.
     pub renamed_to: Option<&'static str>,
     pub set_in: SetIn,
     pub values: &'static [(&'static str, &'static str)],
@@ -427,7 +321,6 @@ impl BadEnumValue {
         }
     }
 
-    /// The fix, for a doctor hint or the tail of a refusal.
     pub fn fix(&self) -> String {
         let tokens = match self.renamed_to {
             Some(new) => new.to_string(),
@@ -445,7 +338,6 @@ impl BadEnumValue {
         }
     }
 
-    /// `valid: a (meaning), b (meaning)`.
     pub fn valid_line(&self) -> String {
         let list = self.values.iter().map(|(t, m)| format!("{t} ({m})")).collect::<Vec<_>>().join("; ");
         format!("valid: {list}")
@@ -460,15 +352,8 @@ impl std::fmt::Display for BadEnumValue {
 
 impl std::error::Error for BadEnumValue {}
 
-/// Resolve one SCALAR setting against an explicit config and env lookup:
-/// `env > config.json > shipped`. Pure, so the precedence and the refusal
-/// are unit-tested without the process-wide config tier. An empty or
-/// whitespace-only value at either tier is unset (falls through), the same
-/// rule every other accessor in `config_access` follows.
-///
-/// Scalar-only by construction: a per-item setting has no single value to
-/// resolve, and asking for one is a programming error (it panics naming the
-/// key). Validate a per-item setting with [`bad_in`].
+/// Resolve one scalar setting: `env > config.json > shipped`; a blank value at either tier is unset.
+/// Panics on a per-item setting: validate those with [`bad_in`].
 pub fn resolve_in(
     setting: &EnumSetting,
     cfg: &DarkmuxConfig,
@@ -504,11 +389,7 @@ pub fn bad_in(setting: &EnumSetting, cfg: &DarkmuxConfig, env: impl Fn(&str) -> 
     }
 }
 
-/// (#2947 review C2) The bad `match.level` / `match.category` values in a
-/// set of hook rules: what `HookSink::new` refuses (the whole hooks sink,
-/// the established rule for a bad hook rule). Reads every per-item registry
-/// entry under `hooks.rules[]`, so a new hook enum field registered there is
-/// checked here with no change.
+/// The bad `match.level` / `match.category` values in hook rules, which `HookSink::new` refuses. Why: #2947.
 pub fn bad_hook_rule_values(rules: &[crate::config::HookRule]) -> Vec<BadEnumValue> {
     let cfg = DarkmuxConfig {
         hooks: Some(crate::config::HooksConfig { rules: Some(rules.to_vec()), ..Default::default() }),
@@ -521,12 +402,7 @@ pub fn bad_hook_rule_values(rules: &[crate::config::HookRule]) -> Vec<BadEnumVal
         .collect()
 }
 
-/// (#2902 step 5) Every unregistered budget `policy` in a profile registry:
-/// each `endpoints.<id>.limits.policy`. The same rule as a config enum: never resolved to a fallback, refused at
-/// preflight by every entry point that dispatches (`darkmux_profiles::
-/// preflight`), Fail in doctor. A per-endpoint enum lives in
-/// `profiles.json`, not `config.json`, so it is not an [`EnumSetting`]: this
-/// is its registry pass.
+/// Every unregistered budget `policy` in a profile registry (`endpoints.<id>.limits.policy`). Why: #2902.
 pub fn bad_endpoint_budget_policies(reg: &crate::ProfileRegistry) -> Vec<BadEnumValue> {
     use crate::endpoint::{BudgetPolicy, Lenient};
     fn raw_of(ep: &crate::ModelEndpoint) -> Option<String> {
@@ -552,12 +428,7 @@ pub fn bad_endpoint_budget_policies(reg: &crate::ProfileRegistry) -> Vec<BadEnum
     out
 }
 
-/// (#3397) Every unregistered `hardware` in a profile registry: each
-/// `endpoints.<id>.hardware`. Contract 9 like a budget `policy`: never
-/// resolved to a fallback (an unknown value is never read as either
-/// machine), refused at preflight by every entry point that dispatches
-/// (`darkmux_profiles::preflight`), since a lab run snapshots it, and Fail
-/// in doctor.
+/// Every unregistered `hardware` in a profile registry (`endpoints.<id>.hardware`). Why: #3397.
 pub fn bad_endpoint_hardware(reg: &crate::ProfileRegistry) -> Vec<BadEnumValue> {
     use crate::endpoint::{Hardware, Lenient};
     let mut out = Vec::new();
@@ -576,11 +447,7 @@ pub fn bad_endpoint_hardware(reg: &crate::ProfileRegistry) -> Vec<BadEnumValue> 
     out
 }
 
-/// (#3833) Every unregistered `assistant_prefill` in a profile registry:
-/// each `endpoints.<id>.assistant_prefill`. Contract 9 like `hardware`: never
-/// resolved to a fallback (an unknown value is never read as either), refused
-/// at preflight by every entry point that dispatches
-/// (`darkmux_profiles::preflight`), and Fail in doctor.
+/// Every unregistered `assistant_prefill` in a profile registry. Why: #3833.
 pub fn bad_endpoint_assistant_prefill(reg: &crate::ProfileRegistry) -> Vec<BadEnumValue> {
     use crate::endpoint::{AssistantPrefill, Lenient};
     let mut out = Vec::new();
@@ -599,12 +466,8 @@ pub fn bad_endpoint_assistant_prefill(reg: &crate::ProfileRegistry) -> Vec<BadEn
     out
 }
 
-/// (#3399 review) Every unmanaged endpoint whose host darkmux cannot read
-/// unambiguously (`ModelEndpoint::host_problem`): a client could reach a
-/// provider there that darkmux would not recognize, so neither the provider
-/// registry nor a declared `hardware` can be trusted for it. Refused at every
-/// dispatching preflight and Fail in doctor, naming `endpoints.<id>.url` and
-/// why, never the URL itself (it may carry credentials).
+/// Every unmanaged endpoint whose host darkmux cannot read unambiguously, named by path, never by URL
+/// (it may carry credentials). Why: #3399.
 pub fn invalid_endpoint_hosts(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting> {
     reg.endpoints
         .iter()
@@ -620,10 +483,7 @@ pub fn invalid_endpoint_hosts(reg: &crate::ProfileRegistry) -> Vec<InvalidSettin
         .collect()
 }
 
-/// (#3397) Every `hardware` declared where darkmux already knows the answer
-/// (`ModelEndpoint::misplaced_hardware`): on a managed endpoint, or on a host
-/// the provider registry lists. Refused at every dispatching preflight and
-/// Fail in doctor, naming `endpoints.<id>.hardware` and why.
+/// Every `hardware` declared where darkmux already knows the answer. Why: #3397.
 pub fn misplaced_endpoint_hardware(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting> {
     reg.endpoints
         .iter()
@@ -637,9 +497,7 @@ pub fn misplaced_endpoint_hardware(reg: &crate::ProfileRegistry) -> Vec<InvalidS
         .collect()
 }
 
-/// (#3448) Every profile model whose `engine_args` cannot be used as written
-/// (`ProfileModel::engine_args_problem`). Refused at every dispatching
-/// preflight and Fail in doctor, naming `profiles.<p>.models[<i>].engine_args`.
+/// Every profile model whose `engine_args` cannot be used as written. Why: #3448.
 pub fn invalid_engine_args(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting> {
     let mut out = Vec::new();
     for (pname, profile) in &reg.profiles {
@@ -661,12 +519,7 @@ pub fn invalid_engine_args(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting> 
     out
 }
 
-/// Every profile model whose explicit `identifier` collides with the name LM
-/// Studio gives a load made without one, or is set on a variant id, where it
-/// cannot tell one quantization's load from another's
-/// (`ProfileModel::identifier_problem`).
-/// Refused at every dispatching preflight and Fail in doctor, naming
-/// `profiles.<p>.models[<i>].identifier`.
+/// Every explicit `identifier` that collides with LM Studio's own name for a load, or is set on a variant id.
 pub fn colliding_identifiers(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting> {
     let mut out = Vec::new();
     for (pname, profile) in &reg.profiles {
@@ -685,13 +538,7 @@ pub fn colliding_identifiers(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting
     out
 }
 
-/// Every profile model whose `darkmux:` identifier (explicit, or its default
-/// `darkmux:<id>`) a model with a different id already loads under
-/// (`ProfileModel::darkmux_load_name`). Either model's dispatch would read the
-/// other's load as its own, the #1135 ghost. The same id in several profiles
-/// shares its identifier by design. Refused at every dispatching preflight and
-/// Fail in doctor, naming `profiles.<p>.models[<i>].identifier` and the model
-/// that has the identifier first.
+/// Every `darkmux:` identifier a model with a different id already loads under (the #1135 ghost).
 pub fn shared_darkmux_identifiers(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting> {
     let mut first: std::collections::BTreeMap<String, (String, &str)> = std::collections::BTreeMap::new();
     let mut out = Vec::new();
@@ -726,12 +573,7 @@ fn shared_identifier(at: &str, identifier: &str, other_at: &str, other_key: &str
     }
 }
 
-/// (#3448, #3453) The utility binding (`internal.utility`) on a server
-/// darkmux starts (Tensorfold, Flint): the utility jobs (compaction, radio
-/// routing) send to LM Studio or to an endpoint darkmux only sends to, and do
-/// not start servers. Refused at every dispatching preflight, naming the
-/// binding and its backend, rather than sent to LM Studio under that model's
-/// name.
+/// The utility binding on a server darkmux starts: utility jobs do not start servers. Why: #3448, #3453.
 pub fn utility_on_engine_server(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting> {
     use crate::endpoint::EndpointKind;
     let Some(Ok(EndpointKind::Managed(backend))) = reg.utility_endpoint().map(|ep| ep.kind()) else { return Vec::new() };
@@ -748,10 +590,7 @@ pub fn utility_on_engine_server(reg: &crate::ProfileRegistry) -> Vec<InvalidSett
     }]
 }
 
-/// (#3453) Every `"managed": "flint"` endpoint after the first (by id): rec
-/// holds a single-instance lock, so a machine runs one Flint server. Refused
-/// at every dispatching preflight and Fail in doctor, naming
-/// `endpoints.<id>.managed` and the endpoint already declared.
+/// Every `"managed": "flint"` endpoint after the first: rec holds a single-instance lock. Why: #3453.
 pub fn extra_flint_endpoints(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting> {
     use crate::endpoint::{EndpointKind, ManagedBackend};
     // `endpoints` is a BTreeMap, so "the first" is the same on every read.
@@ -769,19 +608,14 @@ pub fn extra_flint_endpoints(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting
         .collect()
 }
 
-/// A port something on this machine other than darkmux's engine servers
-/// listens on, and whose it is (`"LM Studio's (`lmstudio_url`)"`), for
-/// [`engine_port_collisions`].
+/// A port something other than darkmux's engine servers listens on here, and whose it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortOwner {
     pub port: u16,
     pub owner: String,
 }
 
-/// The ports LM Studio and darkmux's own daemon listen on here, as resolved
-/// now: LM Studio's from `lmstudio_url` when it names this machine, the
-/// daemon's `serve.port`, and a running daemon's own port when it differs
-/// (one started with `--port`).
+/// The ports LM Studio and darkmux's own daemon listen on here, as resolved now.
 pub fn machine_port_owners() -> Vec<PortOwner> {
     let mut owners = Vec::new();
     let lms = crate::config_access::lmstudio_url();
@@ -798,14 +632,8 @@ pub fn machine_port_owners() -> Vec<PortOwner> {
     owners
 }
 
-/// The ports darkmux's own services and LM Studio listen on here, as
-/// resolved now, whether or not they run: [`machine_port_owners`]' (LM
-/// Studio's when `lmstudio_url` names this machine, the daemon's
-/// `serve.port`, a running daemon's own), the fleet listener's
-/// (`fleet.listener.port`, bound to the overlay address) and `darkmux client
-/// serve`'s default ([`crate::config_access::CLIENT_SERVE_PORT`], on the
-/// loopback and published on the overlay). Sorted, once each. What a
-/// sandbox on the host is refused even before they listen.
+/// Every port darkmux's own services and LM Studio listen on here, sorted, once each: what a sandbox on the host
+/// is refused even before they listen.
 pub fn darkmux_service_ports() -> Vec<u16> {
     let owned = machine_port_owners().into_iter().map(|o| o.port);
     let started = [crate::config_access::fleet_listener_port(), crate::config_access::CLIENT_SERVE_PORT];
@@ -815,12 +643,7 @@ pub fn darkmux_service_ports() -> Vec<u16> {
     ports
 }
 
-/// Every engine endpoint (a server darkmux starts) whose `port` something
-/// else already uses: an engine endpoint before it (by id), or one of
-/// `owners` ([`machine_port_owners`]). Two servers cannot listen on one
-/// port, and darkmux would read the other's answer as a server it did not
-/// start. Refused at every dispatching preflight and Fail in doctor, naming
-/// `endpoints.<id>.port` and the other owner.
+/// Every engine endpoint whose `port` something else already uses: two servers cannot share a port.
 pub fn engine_port_collisions(reg: &crate::ProfileRegistry, owners: &[PortOwner]) -> Vec<InvalidSetting> {
     use crate::endpoint::EndpointKind;
     let mut seen: Vec<(u16, &str)> = Vec::new();
@@ -850,13 +673,8 @@ pub const LIMITS_SHAPE: &str = "`limits`: {\"window\": {\"period\": \"<n>m|<n>h|
      \"calls\": <integer>}, \"policy\": \"off\"|\"warn\"|\"wait\", \"warn_at\": <a fraction between 0 and 1>, \
      \"max_wait\": \"<n>m|<n>h|<n>d\", \"tokens_per_dispatch\": <integer>, \"concurrent_calls\": <integer>}";
 
-/// (#2902 step 5 review M2) Every endpoint `limits` that cannot be used as
-/// written: unreadable (one mistyped field, `"tokens": "2M"`, makes the whole
-/// value unreadable, and an unreadable budget must never silently count
-/// nothing), or readable but invalid (a set window whose `period` does not
-/// parse, `warn_at` outside (0, 1), `concurrent_calls` on a managed endpoint). An unregistered `policy` in readable
-/// limits is [`bad_endpoint_budget_policies`]'s, not this. Covers
-/// `endpoints.<id>`.
+/// Every endpoint `limits` that cannot be used as written; an unreadable budget must never silently count nothing.
+/// Why: #2902.
 pub fn invalid_endpoint_limits(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting> {
     use crate::endpoint::Lenient;
     fn problem(ep: &crate::ModelEndpoint) -> Option<String> {
@@ -885,22 +703,17 @@ pub fn invalid_endpoint_limits(reg: &crate::ProfileRegistry) -> Vec<InvalidSetti
     out
 }
 
-/// Every bad value in the registry right now, resolved through the live
-/// tiers. `darkmux doctor`'s generic check reports each as Fail.
+/// Every bad value in the registry right now, through the live tiers, for doctor.
 pub fn bad_values() -> Vec<BadEnumValue> {
     ENUM_SETTINGS.iter().flat_map(crate::config_access::enum_bad_values).collect()
 }
 
-/// The refusal a [`preflight`] returns: every bad value the scope
-/// consumes, all at once, so one run of the command reports the whole
-/// problem rather than one value per attempt.
+/// Every bad value the scope consumes, all at once, so one run reports the whole problem.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightRefusal {
     pub scope: Scope,
     pub bad: Vec<BadEnumValue>,
-    /// (#2902 step 5) Settings that are not a bad ENUM value but cannot be
-    /// used as written (an endpoint's unreadable `limits`, a window period
-    /// that does not parse, a numeric env var that does not read).
+    /// Settings that are not a bad enum value but cannot be used as written. Why: #2902.
     pub invalid: Vec<InvalidSetting>,
     /// User files the scope consumes that carry a key their schema does not
     /// know, or are not JSON (`crate::user_files`).
@@ -908,28 +721,22 @@ pub struct PreflightRefusal {
 }
 
 impl PreflightRefusal {
-    /// A refusal with nothing in it yet, for a caller that adds its own
-    /// passes.
     pub fn none(scope: Scope) -> Self {
         PreflightRefusal { scope, bad: Vec::new(), invalid: Vec::new(), files: Vec::new() }
     }
 
-    /// Nothing refused.
     pub fn is_empty(&self) -> bool {
         self.bad.is_empty() && self.invalid.is_empty() && self.files.is_empty()
     }
 
-    /// `Ok` when nothing is refused.
     pub fn into_result(self) -> Result<(), PreflightRefusal> {
         if self.is_empty() { Ok(()) } else { Err(self) }
     }
 }
 
-/// (#2902 step 5) A setting that cannot be used as written, where it is and
-/// what the valid shape is. Its `Display` is the operator line.
+/// A setting that cannot be used as written; its `Display` is the operator line. Why: #2902.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidSetting {
-    /// Where it was set (a `profiles.json` path).
     pub set_in: SetIn,
     /// What is wrong, e.g. the parser's own message.
     pub problem: String,
@@ -959,15 +766,8 @@ impl std::fmt::Display for PreflightRefusal {
 
 impl std::error::Error for PreflightRefusal {}
 
-/// The preflight pass for one entry point: every registered setting that
-/// `scope` consumes is resolved, and any bad value refuses. Call it before
-/// minting anything. Not skippable by `--skip-preflight`: that flag skips a
-/// Docker probe, and bad config is not a probe result that can be stale.
-///
-/// Every scope consumes `config.json`, so every scope also refuses one that
-/// carries a key its schema does not know (`crate::user_files`), and a
-/// numeric env var set to a value that does not read
-/// (`crate::numeric_env`).
+/// The preflight pass for one entry point. Not skippable by `--skip-preflight`: that flag skips a probe,
+/// and bad config cannot be stale.
 pub fn preflight(scope: Scope) -> Result<(), PreflightRefusal> {
     let bad: Vec<BadEnumValue> = ENUM_SETTINGS
         .iter()
@@ -975,23 +775,17 @@ pub fn preflight(scope: Scope) -> Result<(), PreflightRefusal> {
         .flat_map(crate::config_access::enum_bad_values)
         .collect();
     let files = crate::user_files::config_json_problems();
-    // (#3112) Every scope can start a sandbox (`runtime.sandbox`'s scopes).
     let mut invalid: Vec<InvalidSetting> = crate::config_access::sandbox_memory_problem().into_iter().collect();
-    // (#3827) Every scope can reach a model at LM Studio's address.
     invalid.extend(crate::config_access::lmstudio_url_problem());
-    // A numeric env var that does not read is refused by every scope, as a
-    // wrong-typed `config.json` value is.
     invalid.extend(crate::numeric_env::bad_values());
     PreflightRefusal { scope, bad, invalid, files }.into_result()
 }
 
-/// Look up a registered setting by its dotted key.
 pub fn setting(key: &str) -> Option<&'static EnumSetting> {
     ENUM_SETTINGS.iter().find(|s| s.key == key)
 }
 
-/// The help block every help surface prints: each enum setting, its env
-/// var, and its values with their meanings.
+/// The help block every help surface prints.
 pub fn help_block() -> String {
     let mut out = String::from("Enum-valued settings (any other value is refused):\n");
     for s in ENUM_SETTINGS {
@@ -1029,7 +823,6 @@ fn read_fleet_identity_provider(c: &DarkmuxConfig) -> Option<&str> {
 fn read_fleet_busy_policy(c: &DarkmuxConfig) -> Option<&str> {
     c.fleet.as_ref()?.busy_policy.as_deref()
 }
-/// `(hooks.rules[i].match.<field>, raw)` for every rule that sets `field`.
 fn hook_match_values(c: &DarkmuxConfig, field: &str, get: fn(&crate::config::HookMatch) -> Option<&str>) -> Vec<(String, String)> {
     let rules = c.hooks.as_ref().and_then(|h| h.rules.as_ref());
     rules
@@ -1055,13 +848,10 @@ const HOOK_RULE_NO_SCOPE: &str = "it is checked where the hooks sink is built (e
      writes flow records): a bad value refuses the WHOLE hooks sink, loudly, and the run continues \
      without it, the established rule for any bad hook rule (#2093)";
 
-/// Every consumer that runs a model: the thermal governor and the
-/// degeneracy detector both ride every dispatch, so every entry point that
-/// dispatches consumes them.
+/// The thermal governor and the degeneracy detector ride every dispatch.
 const DISPATCHING: &[Scope] = &[Scope::Dispatch, Scope::MissionLaunch, Scope::LabRun];
 
-/// THE registry of enum-typed settings. Order is the order help and doctor
-/// print in.
+/// The registry of enum-typed settings, in the order help and doctor print.
 pub static ENUM_SETTINGS: &[EnumSetting] = &[
     EnumSetting::of::<crate::config::DetectionPolicy>(
         "runtime.detection.degeneracy.policy",
@@ -1084,8 +874,7 @@ pub static ENUM_SETTINGS: &[EnumSetting] = &[
         DISPATCHING,
         read_thermal_resume_at,
     ),
-    // Read by every start of an engine server and every LM Studio load a
-    // dispatch makes, so every dispatching entry point refuses a bad value.
+    // Read by every engine server start and LM Studio load a dispatch makes.
     EnumSetting::of::<crate::config::PressureGate>(
         "runtime.memory.pressure_gate",
         Some("DARKMUX_MEMORY_PRESSURE_GATE"),
@@ -1093,10 +882,7 @@ pub static ENUM_SETTINGS: &[EnumSetting] = &[
         DISPATCHING,
         read_memory_pressure_gate,
     ),
-    // (#3112) Every entry point can start a sandbox: a dispatch (and every
-    // run made of dispatches), a lab run's tests, the mods gate a mission
-    // runs, a fleet job, the daemon's own launches and reapers, a paired
-    // app's work and previews.
+    // Every entry point can start a sandbox. Why: #3112.
     EnumSetting::of_host::<crate::config::SandboxKind>(
         "runtime.sandbox",
         Some("DARKMUX_SANDBOX"),
@@ -1123,13 +909,7 @@ pub static ENUM_SETTINGS: &[EnumSetting] = &[
         &[Scope::FleetSubmission, Scope::Serve],
         read_fleet_identity_provider,
     ),
-    // (#2916 stage 2) Read by the fleet listener, which runs the fleet
-    // submission preflight when it builds its identity provider. The serve
-    // daemon starts that listener, so `serve` refuses a bad value too
-    // (`fleet.identity.provider` above shares the reason). `fleet.mode` stays
-    // unscoped: nothing in the daemon or its listener reads it. (#3504) Every
-    // dispatch whose model is busy reads it too (`engine_dispatch::BusyWait`),
-    // so every entry point that dispatches refuses a bad value.
+    // Read by the fleet listener (which serve starts), and by every busy dispatch. Why: #2916, #3504.
     EnumSetting::of::<crate::config::BusyPolicy>(
         "fleet.busy_policy",
         Some("DARKMUX_FLEET_BUSY_POLICY"),
@@ -1137,8 +917,7 @@ pub static ENUM_SETTINGS: &[EnumSetting] = &[
         &[Scope::Dispatch, Scope::MissionLaunch, Scope::LabRun, Scope::FleetSubmission, Scope::Serve],
         read_fleet_busy_policy,
     ),
-    // (#3560) Read by `client serve` at its start, the only process that
-    // publishes (or removes) the client port's tailnet entry.
+    // Read by `client serve` at its start. Why: #3560.
     EnumSetting::of::<crate::config::ClientsRemote>(
         "clients.remote",
         Some("DARKMUX_CLIENTS_REMOTE"),
@@ -1146,19 +925,15 @@ pub static ENUM_SETTINGS: &[EnumSetting] = &[
         &[Scope::ClientServe],
         read_clients_remote,
     ),
-    // (#2947 review C2) A typo here used to match nothing, silently.
+    // Why: #2947.
     EnumSetting::each::<crate::config::HookLevel>("hooks.rules[].match.level", &[], read_hook_match_levels)
         .with_no_scope_reason(HOOK_RULE_NO_SCOPE),
     EnumSetting::each::<crate::config::HookCategory>("hooks.rules[].match.category", &[], read_hook_match_categories)
         .with_no_scope_reason(HOOK_RULE_NO_SCOPE),
 ];
 
-/// A config carrying `raw` at `setting`'s location: its dotted key for a
-/// scalar setting, or one list item for a per-item one
-/// (`hooks.rules[].match.level` becomes `{"hooks":{"rules":[{"match":
-/// {"level": raw}}]}}`). Built through JSON, so it goes through the same
-/// lenient read a hand-edited `config.json` does. For conformance tests in
-/// any crate that iterate [`ENUM_SETTINGS`].
+/// A config carrying `raw` at `setting`'s location, built through JSON so it takes the lenient read.
+/// For conformance tests in any crate that iterate [`ENUM_SETTINGS`].
 #[cfg(any(test, feature = "test-support"))]
 pub fn config_with_value(setting: &EnumSetting, raw: &str) -> DarkmuxConfig {
     fn nest(path: &str, leaf: serde_json::Value) -> serde_json::Value {
@@ -1171,7 +946,6 @@ pub fn config_with_value(setting: &EnumSetting, raw: &str) -> DarkmuxConfig {
     serde_json::from_value(root).expect("a string at an enum key always deserializes (lenient read)")
 }
 
-/// Where [`config_with_value`] puts the value, as a bad value names it.
 #[cfg(any(test, feature = "test-support"))]
 pub fn config_path_of(setting: &EnumSetting) -> String {
     setting.key.replace("[].", "[0].")
@@ -1179,9 +953,7 @@ pub fn config_path_of(setting: &EnumSetting) -> String {
 
 #[cfg(test)]
 mod tests {
-    /// darkmux's own service ports are refused before they listen: the
-    /// daemon's resolved `serve.port`, the fleet listener's, `client serve`'s
-    /// default, and LM Studio's when it is on this machine; once each, sorted.
+    /// darkmux's own service ports, once each, sorted.
     #[test]
     fn darkmux_service_ports_name_every_listener_darkmux_starts() {
         let ports = super::darkmux_service_ports();
@@ -1199,9 +971,7 @@ mod tests {
     }
 
 
-    /// (#3504) A busy dispatch reads `fleet.busy_policy`, so every entry
-    /// point that dispatches refuses a value it does not know, as the fleet
-    /// listener and the daemon do.
+    /// Why: #3504.
     #[test]
     fn every_dispatching_entry_point_refuses_a_bad_busy_policy() {
         let busy = setting("fleet.busy_policy").unwrap();
@@ -1209,7 +979,6 @@ mod tests {
             assert!(busy.scopes.contains(&scope), "{scope:?}");
         }
     }
-    /// Runs `body` with `var` set to `value`, restoring what it was.
     fn with_env_var(var: &str, value: &str, body: impl FnOnce()) {
         let prev = std::env::var(var).ok();
         unsafe { std::env::set_var(var, value) };
@@ -1220,11 +989,7 @@ mod tests {
         }
     }
 
-    /// A numeric env var that is set but does not parse was read as unset:
-    /// `DARKMUX_RUNTIME_MAX_TOKENS=50k` meant no cap at all, while the same
-    /// value in `config.json` is refused as a wrong type. Every entry point
-    /// refuses it, naming the variable, what its value is (never the value:
-    /// an env var can hold a secret) and the accepted form.
+    /// A set but unreadable numeric env var is refused by every preflight, never quoting the value. Why: #3655.
     #[test]
     #[serial_test::serial]
     fn a_set_but_unreadable_numeric_env_var_is_refused_by_every_preflight() {
@@ -1261,7 +1026,6 @@ mod tests {
         });
     }
 
-    /// The port a URL is dialed on: the one it names, else its scheme's.
     #[test]
     fn a_urls_port_is_the_one_it_names_else_its_schemes() {
         for (url, port) in [
@@ -1364,9 +1128,7 @@ mod tests {
         }
     }
 
-    /// The env tier beats the config tier, and a bad env value is refused
-    /// even when the config value is good: it is never skipped in favor of
-    /// the next tier.
+    /// A bad env value is refused even when the config value is good: never skipped for the next tier.
     #[test]
     fn resolve_in_env_tier_refuses_rather_than_falling_through() {
         for s in ENUM_SETTINGS.iter().filter(|s| s.env.is_some()) {
@@ -1396,10 +1158,7 @@ mod tests {
         }
     }
 
-    /// (#2947 rename) Conformance for retired spellings, generic over the
-    /// registry: every retired spelling of every entry is refused (it is not
-    /// a value) at both tiers, and the refusal names the word it was renamed
-    /// to, in its summary and in its fix.
+    /// Every retired spelling is refused at both tiers, and the refusal names its replacement. Why: #2947.
     #[test]
     fn every_retired_spelling_is_refused_naming_its_replacement() {
         let mut exercised = 0;
@@ -1437,9 +1196,7 @@ mod tests {
         assert!(!DetectionPolicy::Off.measures() && !DetectionPolicy::Off.acts() && !DetectionPolicy::Off.warns());
     }
 
-    /// (#2947) Help lists every valid value with its meaning, marks the shipped
-    /// one, and names each retired spelling with its replacement, for every
-    /// registered setting, in the block every help surface prints.
+    /// Help lists every value with its meaning, the shipped one, and each retired spelling. Why: #2947.
     #[test]
     fn help_lists_every_value_with_its_meaning_the_default_and_retired_spellings() {
         let block = help_block();
@@ -1485,9 +1242,7 @@ mod tests {
         check::<crate::endpoint::BudgetPolicy>();
     }
 
-    /// The production half of a source file: everything before its test
-    /// module, so an enum or a match arm written in a TEST (a review probe,
-    /// a fixture) never counts.
+    /// Everything before the test module, so an enum or match arm in a test never counts.
     fn production(src: &str) -> &str {
         src.find("#[cfg(test)]\nmod tests").map_or(src, |i| &src[..i])
     }
@@ -1529,8 +1284,7 @@ mod tests {
         }
     }
 
-    /// (#2947 review C2) The reviewer's three probes, committed: each shape
-    /// that stayed green before the scan was widened is recognized.
+    /// The review probe shapes are recognized. Why: #2947.
     #[test]
     fn the_scan_recognizes_the_review_probe_shapes() {
         assert_eq!(enum_decl("pub enum ZzProbeBudgetPolicy { Off, Warn }").as_deref(), Some("ZzProbeBudgetPolicy"));
@@ -1543,29 +1297,8 @@ mod tests {
         assert!(!is_literal_arm(r#"Some(x) => 1,"#));
     }
 
-    /// (#2947, widened in review C2) An enum-valued setting must be in the
-    /// registry. Three structural scans, each failing on a new unregistered
-    /// shape:
-    ///
-    /// 1. **Every `enum` in darkmux-types' production source, of ANY
-    ///    visibility** (the crate that owns the config schema and its
-    ///    accessors) is registered, is a per-endpoint `profiles.json` enum,
-    ///    or is on `NOT_SETTINGS` with the reason it is not a setting value.
-    ///    Review probes `pub enum ZzProbeBudgetPolicy` in `config_access.rs`
-    ///    and `pub(crate) enum ZzProbeMode` in `config.rs` both fail here.
-    /// 2. **Every `config_enum!` invocation in the WHOLE workspace** is
-    ///    used by a registry entry (or is a profile enum): a ConfigEnum
-    ///    declared in another crate cannot skip the registry.
-    /// 3. **No hand-rolled token parse at an accessor**: a string-literal
-    ///    match arm (`"hub" =>`) in `config_access.rs` / `config.rs`
-    ///    production code must be on `LITERAL_ARMS_ALLOWED` with a reason.
-    ///    That is the shape the three drifted settings had before #2947.
-    ///
-    /// **Limits, stated plainly.** A setting whose value is compared with
-    /// `==` against a literal OUTSIDE those two files, or an enum declared outside
-    /// darkmux-types that is matched on a config string without
-    /// `config_enum!`, is not seen: text scans find declarations and match
-    /// arms, not meaning. Those remain a review question.
+    /// Every enum in this crate, and every `config_enum!` in the workspace, is registered, and no accessor
+    /// hand-rolls a token parse. Text scans: an `==` on a literal elsewhere is not seen. Why: #2947.
     #[test]
     fn every_enum_in_the_config_schema_is_registered() {
         /// Enums in darkmux-types that are not the value of one setting.
@@ -1639,7 +1372,6 @@ mod tests {
         assert!(files.len() >= 10, "the darkmux-types scan found {} files", files.len());
         let registered = |n: &str| ENUM_SETTINGS.iter().any(|s| s.rust_name == n) || PROFILE_ENUMS.contains(&n);
 
-        // 1. Enums of any visibility in darkmux-types.
         let mut declared = Vec::new();
         for f in &files {
             let src = std::fs::read_to_string(f).unwrap();
@@ -1659,7 +1391,6 @@ mod tests {
             );
         }
 
-        // 2. Every `config_enum!` in the workspace is registered.
         let root = crate_src.join("../../..");
         let mut all = Vec::new();
         for d in ["src", "crates", "runtime/src"] {
@@ -1681,7 +1412,6 @@ mod tests {
         }
         assert!(invocations >= 8, "found only {invocations} config_enum! invocations");
 
-        // 3. No hand-rolled token parse in the accessor / schema files.
         let mut literal_arms_seen = 0;
         for file in ["config_access.rs", "config.rs"] {
             let src = std::fs::read_to_string(crate_src.join(file)).unwrap();
@@ -1712,15 +1442,11 @@ mod tests {
                 }
             }
         }
-        // Anti-vacuity: the scan must see the allowed boolean vocabulary's
-        // own arms, or it is not recognizing match arms at all.
+        // Anti-vacuity: the scan must see the boolean vocabulary's own arms.
         assert!(literal_arms_seen >= 2, "the literal-arm scan saw {literal_arms_seen} arms");
     }
 
-    /// (#3112) `runtime.sandbox` picks the sandbox every isolated run uses:
-    /// `DARKMUX_SANDBOX` over the key, `docker`, `seatbelt` or `landlock`, refused at
-    /// every entry point (each one can start a sandbox), and absent it is
-    /// this host's answer, never a fixed value.
+    /// `runtime.sandbox` is refused at every entry point, and absent it is this host's answer. Why: #3112.
     #[test]
     fn the_sandbox_setting_is_registered_with_this_hosts_default() {
         let s = setting("runtime.sandbox").expect("runtime.sandbox is registered");
@@ -1738,10 +1464,7 @@ mod tests {
         assert!(bad[0].to_string().contains("runtime.sandbox"), "{}", bad[0]);
     }
 
-    /// (#3560) `clients.remote` decides whether `client serve` is reached
-    /// from another device: `DARKMUX_CLIENTS_REMOTE` over the key, `off`
-    /// (the default, the same on every machine) or `tailscale`, refused by
-    /// `client serve`, the one entry point that reads it.
+    /// `clients.remote` is off by default and refused by `client serve`. Why: #3560.
     #[test]
     fn the_clients_remote_setting_is_registered_off_by_default() {
         let s = setting("clients.remote").expect("clients.remote is registered");
@@ -1757,16 +1480,13 @@ mod tests {
         assert!(bad_in(s, &config_with_value(s, "Tailscale"), no_env).is_empty(), "case-insensitive");
     }
 
-    /// `docs/ENVIRONMENT.md`'s row for each setting carries the value list
-    /// generated from the registry, verbatim, so the doc cannot list a value
-    /// the parser refuses or omit one it accepts.
+    /// The `docs/ENVIRONMENT.md` row for each setting carries the registry's value list verbatim.
     #[test]
     fn environment_doc_value_lists_match_the_registry() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/ENVIRONMENT.md");
         let doc = std::fs::read_to_string(path).unwrap();
         for s in ENUM_SETTINGS {
-            // The row whose FIRST cell names the env var (or, for a
-            // setting with no env var, any row naming the config key).
+            // The row whose first cell names the env var, or any row naming the key when there is none.
             let needle = match s.env {
                 Some(var) => format!("`{var}`"),
                 None => format!("`{}`", s.key),
