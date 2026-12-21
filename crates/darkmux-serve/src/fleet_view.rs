@@ -1,44 +1,5 @@
-//! The fleet view: one row per machine, each carrying that machine's own
-//! card. Every daemon gathers its own view (`GET /fleet/view`), and
-//! `darkmux machine list` prints the same gather, so any machine asking gets
-//! the same kind of answer with no hub in the way.
-//!
-//! **The channel.** A card comes from the peer's FLEET LISTENER
-//! (`GET /fleet/card`), the one surface that can say who is calling: it
-//! binds the overlay address, so it verifies the caller's node from the
-//! socket, which the daemon behind `tailscale serve` never can. There is no
-//! second channel and no fallback: `darkmux_fleet::peer_target` checks the
-//! roster address is the pinned overlay node before `darkmux_fleet::fleet_get`
-//! sends the fleet token, and a peer whose listener is off is shown as
-//! unreachable with a typed reason ([`UnreachableReason::ListenerOff`]).
-//! Cards never come from Redis: anything that can write the shared Redis
-//! could forge a key, and a card drives routing and data-boundary decisions.
-//!
-//! **Symmetry.** A machine sees a peer's card whether or not that peer lets
-//! it run work: the listener authenticates the caller and reports the grant
-//! as data, never as a gate ([`AcceptsState`]).
-//!
-//! **Every peer is dialed.** Presence is a display column ([`Liveness`]),
-//! never a gate: an unreadable or forged Redis cannot hide a machine that is
-//! up. The whole view is single-flight and cached for [`FLEET_VIEW_CACHE_TTL`]
-//! (recorded in the view as `cache_ttl_ms`, never adaptive).
-//!
-//! **This machine always has a row.** It is recognized by the verified node
-//! behind a roster address, else by hardware uid, else by name, and its card
-//! is built locally with no HTTP. A roster entry that is this machine under
-//! another name folds into that row (`is_this_machine`); when the roster has
-//! no entry for it the row has `entry: null`.
-//!
-//! **What a row can say.** Exactly one of: the peer's card; "card
-//! unavailable" (a darkmux with no card route, or a card this darkmux cannot
-//! read, each with its own [`UnavailableWhy`]); "mismatch" (the answering
-//! machine is not the one the roster entry names, so its card is not
-//! attributed); or "unreachable" with a typed reason. The view never fills in
-//! a fact a card did not state.
-//!
-//! **Forward compatibility.** Every enum here has an `unknown` arm a reader
-//! falls to for a value a newer darkmux invented. `Unknown` is never read as
-//! any known value.
+//! One row per machine with its own card, from the peer's fleet listener only: never Redis, which could forge one.
+//! Presence is display, never a gate; this machine always has a row; a view never fills in an unstated fact. Why: #3004.
 
 use darkmux_types::config::DeclaredFleetMode;
 use crate::machine_card::{gather_local_card, CardAccepts, CardGrant, ListenerCard, MachineCard, CARD_SCHEMA_VERSION};
@@ -51,31 +12,19 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long a gathered view is served before the next request gathers again.
-/// Recorded in every view as `cache_ttl_ms`.
 pub(crate) const FLEET_VIEW_CACHE_TTL: Duration = Duration::from_secs(5);
 
-/// The oldest a view is served to `/runs` while a new one is gathered behind
-/// it ([`ViewCache::get_behind`]). `/runs` polls at the TTL, so without it
-/// every poll while a run is running found the view just expired and waited
-/// for a gather. Three TTLs, not two: a poll can find the view a moment
-/// short of the TTL (so it starts no refresh), and the next one then finds
-/// it a moment past two TTLs.
+/// Three TTLs, not two: a poll can find the view just short of the TTL, and the next just past two. Why: #3534.
 pub(crate) const FLEET_VIEW_STALE_BOUND: Duration = Duration::from_secs(3 * FLEET_VIEW_CACHE_TTL.as_secs());
 
-/// The longest ONE card request to a peer may take, overall: connecting,
-/// sending and reading the answer. The identity check and DNS before it are
-/// bounded by their own limits, not by this one.
+/// The identity check and DNS before it are bounded by their own limits, not by this one.
 const PEER_CARD_TIMEOUT: Duration = Duration::from_millis(2000);
 
-/// The longest a refusal sentence from a peer's listener is kept.
 const PEER_REASON_MAX_CHARS: usize = 400;
 
-/// The most a peer's card may weigh: a card is a few KB, and a peer that
-/// answers with more is not sending one.
+/// A card is a few KB: a peer that answers with more is not sending one.
 const MAX_PEER_CARD_BYTES: u64 = 1024 * 1024;
 
-/// The longest single string a peer's card may carry into this view.
 const PEER_FIELD_MAX_CHARS: usize = 200;
 
 /// Whether a machine has a live presence beat. Presence is a hint and a
@@ -142,8 +91,6 @@ pub enum UnreachableReason {
 }
 
 impl UnreachableReason {
-    /// The address fault this reason reports, when it is one: the reasons whose
-    /// remedy [`darkmux_fleet::TargetFault`] words.
     pub fn target_fault(self) -> Option<darkmux_fleet::TargetFault> {
         use darkmux_fleet::TargetFault;
         match self {
@@ -383,9 +330,7 @@ pub struct FleetView {
 }
 
 impl FleetView {
-    /// The view as a reader that holds no token may see it: without any
-    /// card's seat block (`/health` withholds the same fact from the same
-    /// readers).
+    /// `/health` withholds the same fact from the same readers.
     pub fn without_seats(mut self) -> Self {
         for m in &mut self.machines {
             if let CardOutcome::Available { card, .. } = &mut m.card {
@@ -397,9 +342,7 @@ impl FleetView {
 }
 
 impl FleetMachine {
-    /// The fleet position this machine's own card declares; `None` when no
-    /// card of it was read (a machine that did not answer states nothing), or
-    /// its card predates the field.
+    /// `None` when no card of it was read, or its card predates the field.
     pub fn declared_mode(&self) -> Option<DeclaredFleetMode> {
         match &self.card {
             CardOutcome::Available { card, .. } => card.fleet_mode,
@@ -408,21 +351,16 @@ impl FleetMachine {
     }
 }
 
-/// Which machines of a view declare `hub`. The one place that counts them:
-/// the viewer's HUB badge, `darkmux doctor` and the fleet-defaults
-/// resolution all read the hub from here, so they cannot disagree.
+/// The one place that counts them, so the HUB badge, doctor and fleet defaults cannot disagree. Why: #3022.
 #[derive(Debug)]
 pub enum DeclaredHubs<'a> {
-    /// No machine whose card was read declares `hub`.
     None,
     One(&'a FleetMachine),
-    /// More than one declares it: none of them is taken as the hub.
+    /// None of them is taken as the hub.
     Several(Vec<&'a FleetMachine>),
 }
 
 impl FleetView {
-    /// The name a row is listed under: its roster id, or this machine's own
-    /// name when the roster has no entry for it.
     pub fn row_name(&self, m: &FleetMachine) -> String {
         match &m.entry {
             Some(e) => e.id.clone(),
@@ -430,19 +368,16 @@ impl FleetView {
         }
     }
 
-    /// Every name a machine selector may name: each row's [`Self::row_name`],
-    /// this machine's own included. The ONE legal set, for the CLI's
-    /// `--machine` and for the panel's machine option alike.
+    /// The one legal set, for the CLI's `--machine` and the panel's machine option alike.
+    /// Why: #3916.
     pub fn selector_names(&self) -> Vec<String> {
         self.machines.iter().map(|m| self.row_name(m)).collect()
     }
 
-    /// The row a selector names, matched without regard to case.
     pub fn find_row(&self, name: &str) -> Option<&FleetMachine> {
         self.machines.iter().find(|m| self.row_name(m).eq_ignore_ascii_case(name))
     }
 
-    /// The machines whose cards declare `hub`.
     pub fn declared_hubs(&self) -> DeclaredHubs<'_> {
         let mut hubs: Vec<&FleetMachine> =
             self.machines.iter().filter(|m| m.declared_mode() == Some(DeclaredFleetMode::Hub)).collect();
@@ -454,49 +389,36 @@ impl FleetView {
     }
 }
 
-/// This machine as it knows itself, for recognizing its own row.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LocalIdentity {
     pub machine_id: Option<String>,
     pub machine_uid: Option<String>,
-    /// The node the identity provider names as this machine.
     pub node_id: Option<String>,
 }
 
-/// What asking a verified peer for its card produced.
 pub(crate) struct Fetched {
     pub outcome: CardOutcome,
     pub accepts: AcceptsState,
 }
 
-/// Everything a gather reads, so the gather itself is the same code in the
-/// daemon, in the CLI and under a test that scripts the peers.
+/// So the gather is the same code in the daemon, the CLI and a test that scripts the peers.
 pub(crate) trait FleetSources: Send + Sync {
-    /// Which process this gather runs in.
     fn gathered_by(&self) -> GatheredBy;
     fn local_identity(&self) -> LocalIdentity;
-    /// The roster (the one reader `/fleet/roster` shares), or the fixed
-    /// sentence for a roster file that exists and does not parse.
+    /// The one reader `/fleet/roster` shares.
     fn roster(&self) -> Result<crate::ResolvedRoster, &'static str>;
     fn presence(&self) -> (Vec<PresenceBeat>, SourceState);
-    /// The hub's own clock in Unix milliseconds, when it can be read: the
-    /// reference a beat's timestamp is measured against (#3017).
+    /// Why: #3017.
     fn hub_time_ms(&self) -> Option<u64>;
     fn local_card(&self) -> MachineCard;
-    /// Verify the node behind a roster entry's address and aim at its fleet
-    /// listener. Blocking (the identity lookup).
+    /// Blocking (the identity lookup).
     fn verify_peer(&self, entry: &MachineEntry) -> Result<SettledTarget, UnreachableReason>;
-    /// Ask a verified peer's listener for its card. Blocking.
-    /// `known_version` is the darkmux version its presence beat reported.
+    /// Blocking. `known_version` is the darkmux version its presence beat reported.
     fn fetch_card(&self, target: &SettledTarget, entry: &MachineEntry, known_version: Option<&str>) -> Fetched;
 }
 
-/// Whether a roster entry is THIS machine. Decided by the strongest evidence
-/// there is: the verified node behind the entry's address against this
-/// machine's own node; when no node was verified, the hardware uid when both
-/// sides have one; else the name (the roster id is the name flow records and
-/// allow-lists carry). Evidence that exists and disagrees decides "no": a
-/// different node is not this machine whatever the name says.
+/// The strongest evidence decides (node, then uid, then name); evidence that exists and disagrees is "no".
+/// Why: #3004.
 fn is_this_machine(local: &LocalIdentity, verified_node: Option<&str>, entry: &MachineEntry) -> bool {
     if let (Some(mine), Some(theirs)) = (local.node_id.as_deref(), verified_node) {
         return mine == theirs;
@@ -507,8 +429,6 @@ fn is_this_machine(local: &LocalIdentity, verified_node: Option<&str>, entry: &M
     local.machine_id.as_deref().is_some_and(|id| darkmux_fleet::same_machine(id, &entry.id))
 }
 
-/// The beat that belongs to a machine: by hardware identity when it has one,
-/// else by the name flow records carry.
 fn beat_for<'a>(uid: Option<&str>, name: &str, beats: &'a [PresenceBeat]) -> Option<&'a PresenceBeat> {
     beats.iter().find(|b| match uid {
         Some(uid) => b.machine_uid.eq_ignore_ascii_case(uid),
@@ -543,15 +463,13 @@ fn unfinished_row(entry: &MachineEntry) -> FleetMachine {
     }
 }
 
-/// What a gather knows while it builds rows.
 struct GatherCtx<'a> {
     src: &'a dyn FleetSources,
     local: LocalIdentity,
     beats: Vec<PresenceBeat>,
     presence: SourceState,
-    /// The hub's clock when `beats` were read (#3017).
+    /// Why: #3017.
     hub_now_ms: Option<u64>,
-    /// This machine's card, gathered once per view however many rows are it.
     local_card: std::sync::OnceLock<MachineCard>,
 }
 
@@ -560,7 +478,6 @@ impl GatherCtx<'_> {
         self.local_card.get_or_init(|| self.src.local_card()).clone()
     }
 
-    /// A resolved uid: the card's own when it read, else the entry's.
     fn uid_of(outcome: &CardOutcome, entry: Option<&MachineEntry>, from_history: bool) -> (Option<String>, Option<UidSource>) {
         if let CardOutcome::Available { card, .. } = outcome {
             if let Some(uid) = card.specs.machine_uid.clone() {
@@ -573,7 +490,6 @@ impl GatherCtx<'_> {
         }
     }
 
-    /// The liveness and beat timestamp of a machine, from presence.
     fn liveness(&self, uid: Option<&str>, name: &str, is_self: bool) -> (Liveness, Option<u64>, Option<i64>) {
         let beat = beat_for(uid, name, &self.beats);
         let liveness = if is_self { Liveness::Live } else { liveness_of(&self.presence, beat) };
@@ -581,7 +497,6 @@ impl GatherCtx<'_> {
         (liveness, beat.map(|b| b.beat_ts_ms), skew)
     }
 
-    /// This machine's row: its card, built here, with no HTTP.
     fn self_row(&self, entry: Option<&MachineEntry>, from_history: bool, started: std::time::Instant) -> FleetMachine {
         let outcome = CardOutcome::Available { card: Box::new(self.local_card()), source: CardSource::Local };
         let (machine_uid, uid_source) = Self::uid_of(&outcome, entry, from_history);
@@ -602,8 +517,6 @@ impl GatherCtx<'_> {
         }
     }
 
-    /// One roster peer's row: verify the node behind its address, recognize
-    /// this machine if that is who it is, else ask its listener.
     fn entry_row(&self, entry: &MachineEntry, from_history: bool) -> FleetMachine {
         let started = std::time::Instant::now();
         let route = self.src.verify_peer(entry);
@@ -641,8 +554,7 @@ impl GatherCtx<'_> {
     }
 }
 
-/// Gather the view: roster, presence, then every peer at once. `ttl` is the
-/// cache TTL this gather is served under (recorded, not enforced here).
+/// `ttl` is recorded, not enforced here.
 pub(crate) fn gather_view(src: &dyn FleetSources, ttl: Duration) -> FleetView {
     let started = std::time::Instant::now();
     let (roster, roster_error) = match src.roster() {
@@ -681,10 +593,7 @@ pub(crate) fn gather_view(src: &dyn FleetSources, ttl: Duration) -> FleetView {
 
 // ─── the cache ─────────────────────────────────────────────────────────────
 
-/// The gathered view, kept for [`FLEET_VIEW_CACHE_TTL`]. Single-flight: a
-/// burst of requests on a cold cache costs ONE gather (the same pattern as
-/// `/machine/resources`). Wall-clock time, not `Instant`, so a daemon that
-/// slept does not serve a pre-sleep view as fresh.
+/// Single-flight; wall-clock, not `Instant`, so a slept daemon never serves a pre-sleep view as fresh.
 #[derive(Default)]
 pub(crate) struct ViewCache {
     gate: tokio::sync::Mutex<()>,
@@ -708,9 +617,6 @@ impl ViewCache {
         }
     }
 
-    /// Like [`ViewCache::get`], but a view past the TTL and younger than
-    /// `stale_bound` is served at once while ONE gather refreshes it in the
-    /// background; only a view older than that (or none) waits for a gather.
     pub(crate) async fn get_behind(
         self: &Arc<Self>,
         gather: impl FnOnce() -> FleetView + Send + 'static,
@@ -724,7 +630,6 @@ impl ViewCache {
         };
         let me = self.clone();
         tokio::spawn(async move {
-            // A gather already running (here or in `get`) refreshes it.
             let Ok(_permit) = me.gate.try_lock() else { return };
             if me.fresh().is_some() {
                 return;
@@ -736,8 +641,6 @@ impl ViewCache {
         Ok(view)
     }
 
-    /// The cached view, or the result of `gather` (run once for every
-    /// request that arrived while it ran).
     pub(crate) async fn get(
         &self,
         gather: impl FnOnce() -> FleetView + Send + 'static,
@@ -757,14 +660,10 @@ impl ViewCache {
 
 // ─── what the daemon and the CLI read ──────────────────────────────────────
 
-/// The real inputs: this machine's roster, the shared Redis's presence, this
-/// machine's card, and each peer over the verified peer path.
 pub(crate) struct ProcessSources {
     provider: Arc<dyn IdentityProvider>,
     gathered_by: GatheredBy,
-    /// The daemon's card cache, so this machine's own row costs no gather of
-    /// its own while the listener's card is warm; `None` in a CLI process,
-    /// whose card is built for one reader.
+    /// `None` in a CLI process, whose card is built for one reader.
     card_cache: Option<Arc<crate::machine_card::CardCache>>,
 }
 
@@ -823,26 +722,18 @@ impl FleetSources for ProcessSources {
     }
 }
 
-/// This machine's view, gathered in THIS process: what `darkmux machine list`
-/// prints when no daemon answers. Not cached (`cache_ttl_ms` is `0`); the
-/// seat block and the governor readings of this machine's own card belong to
-/// a running daemon, so a card built here has none (the view says so in
-/// `gathered_by`).
+/// Not cached (`cache_ttl_ms` is `0`); seats and governor readings belong to a running daemon.
 pub fn gather_fleet_view_now() -> FleetView {
     let provider: Arc<dyn IdentityProvider> = Arc::from(darkmux_fleet::configured_provider_or_unavailable());
     gather_view(&ProcessSources::new(provider, GatheredBy::CliProcess, None), Duration::ZERO)
 }
 
-/// The view this machine's own daemon gathered, when one answers on
-/// `daemon_addr`: the view any reader of this daemon would get, with this
-/// machine's seats and governor readings. `None` when no daemon answers, or
-/// it answers with something that is not a view (an older darkmux).
+/// `None` when no daemon answers, or it answers with something that is not a view (an older darkmux).
 pub fn fetch_local_daemon_view(daemon_addr: &str) -> Option<FleetView> {
     fetch_local_daemon_view_within(daemon_addr, LOCAL_VIEW_TIMEOUT)
 }
 
-/// [`fetch_local_daemon_view`] with its own bound, for a caller that must not
-/// wait (`darkmux run list`): a daemon that is absent or slow reads `None`.
+/// For a caller that must not wait (`darkmux run list`): an absent or slow daemon reads `None`.
 pub fn fetch_local_daemon_view_within(daemon_addr: &str, timeout: Duration) -> Option<FleetView> {
     let provider = darkmux_fleet::configured_provider_or_unavailable();
     let target = darkmux_fleet::local_daemon_target(
@@ -859,11 +750,7 @@ pub fn fetch_local_daemon_view_within(daemon_addr: &str, timeout: Duration) -> O
     serde_json::from_value(v).ok()
 }
 
-/// The longest a CLI waits for its own daemon's view: the daemon gathers
-/// every peer in parallel behind its own per-request bounds.
-/// How long a caller that must not wait long (`darkmux run list`) gives its own
-/// daemon's view: one cold gather waits up to `PEER_CARD_TIMEOUT` on a peer that
-/// is off, so the bound is that plus a margin for the round trip.
+/// One cold gather waits up to `PEER_CARD_TIMEOUT` on a peer that is off, so the bound is that plus a margin.
 pub const LOCAL_VIEW_COLD_WAIT: Duration = Duration::from_millis(PEER_CARD_TIMEOUT.as_millis() as u64 + 500);
 
 const LOCAL_VIEW_TIMEOUT: Duration = Duration::from_secs(12);
@@ -879,20 +766,13 @@ fn unreachable_for(e: &TargetError) -> UnreachableReason {
         TargetFault::NotOnOverlay => UnreachableReason::NotOnOverlay,
         TargetFault::PinMismatch => UnreachableReason::PinMismatch,
         TargetFault::PinNotSaved => UnreachableReason::PinNotSaved,
-        // Only a caller that passes this machine's own daemon address can
-        // hit it; a roster entry never does.
+        // A roster entry never hits this; only a caller passing this daemon's own address can.
         TargetFault::OwnAddress => UnreachableReason::BadAddress,
     }
 }
 
-/// The verified node behind a roster entry, aimed at its fleet listener: plain
-/// `http` at the listener's port on the overlay address, whatever scheme the
-/// roster wrote (the address names the viewer daemon, which may sit behind
-/// `tailscale serve` on https). `peer_target` refuses an address that is not
-/// the pinned node, before any token is attached; the first-contact pin is
-/// [`pinned_listener_target`]'s. An address no node
-/// stands behind, loopback included, is refused: the token goes nowhere
-/// unverified.
+/// Plain `http` at the listener's port whatever the roster wrote (it names the viewer daemon, maybe behind
+/// `tailscale serve`). An address no node stands behind is refused: the token goes nowhere unverified. Why: #3004.
 fn listener_target(
     provider: &dyn IdentityProvider,
     entry: &MachineEntry,
@@ -904,11 +784,7 @@ fn listener_target(
         .map_err(|e| unreachable_for(&e))
 }
 
-/// [`listener_target`], with the peer's node pinned in the roster on first
-/// contact, exactly as a work submission pins it: the gap between "the address
-/// is a node" and "the address is the node this entry means" closes after the
-/// first gather. Fails closed: a roster that cannot be written means the
-/// token is not sent this gather ([`UnreachableReason::PinNotSaved`]).
+/// Fails closed: a roster that cannot be written means the token is not sent this gather. Why: #3004.
 fn pinned_listener_target(
     provider: &dyn IdentityProvider,
     entry: &MachineEntry,
@@ -925,7 +801,6 @@ fn unreachable(reason: UnreachableReason, detail: Option<String>) -> Fetched {
     Fetched { outcome: CardOutcome::Unreachable { reason, detail }, accepts: AcceptsState::Unknown }
 }
 
-/// Ask a verified peer's fleet listener for its card.
 fn fetch_listener_card(target: &SettledTarget, entry: &MachineEntry, known_version: Option<&str>) -> Fetched {
     match darkmux_fleet::fleet_get(target, darkmux_fleet::CARD_PATH, PEER_CARD_TIMEOUT, &[]) {
         Ok(resp) => parse_listener_card(resp, target, entry, known_version),
@@ -940,17 +815,13 @@ fn fetch_listener_card(target: &SettledTarget, entry: &MachineEntry, known_versi
     }
 }
 
-/// The peer's own sentence in a non-200 body, sanitized and bounded.
 fn peer_sentence(resp: ureq::Response) -> Option<String> {
     let mut v = read_json(resp)?;
     darkmux_fleet::sanitize_remote_json_lines(&mut v, PEER_REASON_MAX_CHARS);
     v.get("reason").and_then(serde_json::Value::as_str).map(str::to_string)
 }
 
-/// What a listener's non-200 answer says. 401 and 403 are the authentication
-/// gate (its own sentence rides the body); 404 is a listener with no card
-/// route; 429 and 503 are a listener that cannot serve now. None of these
-/// says anything about the allow-list: that is the grant of a 200.
+/// None of these says anything about the allow-list: that is the grant of a 200.
 fn refusal_outcome(code: u16, resp: ureq::Response, known_version: Option<&str>) -> Fetched {
     if code == 404 {
         let (peer_version, peer_version_source) = pick_version(None, known_version);
@@ -969,9 +840,7 @@ fn refusal_outcome(code: u16, resp: ureq::Response, known_version: Option<&str>)
     unreachable(reason, detail)
 }
 
-/// The peer's own reported version when it gave one, else the presence
-/// beat's, and which it was. Both are sanitized and bounded: a beat can carry
-/// any string a writer of the shared Redis put there.
+/// Both are sanitized and bounded: a beat can carry any string a writer of the shared Redis put there.
 fn pick_version(peer: Option<&str>, presence: Option<&str>) -> (Option<String>, Option<VersionSource>) {
     let clean = |s: &str| darkmux_fleet::truncate_chars(&darkmux_fleet::sanitize_remote_line(s), PEER_FIELD_MAX_CHARS);
     match (peer, presence) {
@@ -986,9 +855,6 @@ fn unavailable(why: UnavailableWhy, peer: Option<&str>, presence: Option<&str>) 
     Fetched { outcome: CardOutcome::Unavailable { why, peer_version, peer_version_source }, accepts: AcceptsState::Unknown }
 }
 
-/// A listener's 200 answer, sanitized and typed. A body that is not JSON is a
-/// bad answer; a card of another schema major, or of this major and not
-/// parseable, is "unavailable" with its own reason.
 fn parse_listener_card(
     resp: ureq::Response,
     target: &SettledTarget,
@@ -1007,7 +873,7 @@ fn parse_listener_card(
         Ok(ListenerCard { card, grant }) => {
             let ids = (card.specs.machine_uid.clone(), card.specs.machine_id.clone());
             let fetched = attribute(entry, card, CardSource::Listener, grant);
-            // Only a card that passed attribution teaches the roster.
+            // Only a card that passed attribution teaches the roster. Why: #3028.
             if matches!(fetched.outcome, CardOutcome::Available { .. }) {
                 learn_from_card(target, entry, ids);
             }
@@ -1023,16 +889,12 @@ fn read_json(resp: ureq::Response) -> Option<serde_json::Value> {
     serde_json::from_str(&body).ok()
 }
 
-/// Whether a peer's card schema version shares this build's major.
 fn same_schema_major(theirs: Option<&str>) -> bool {
     let major = |v: &str| v.split('.').next().map(str::to_string);
     theirs.and_then(major).is_some_and(|m| Some(m) == major(CARD_SCHEMA_VERSION))
 }
 
-/// Whether a card's own identity is the roster entry's. The hardware id
-/// decides when both sides declare one; else the machine name does (the
-/// roster id is the name flow records and allow-lists carry). A card that
-/// names neither is not confirmed to be the entry's.
+/// The hardware id decides when both sides declare one; a card that names neither is not confirmed.
 fn card_is_of(entry: &MachineEntry, card: &MachineCard) -> bool {
     match (entry.machine_uid.as_deref(), card.specs.machine_uid.as_deref()) {
         (Some(want), Some(got)) => want.eq_ignore_ascii_case(got),
@@ -1040,20 +902,14 @@ fn card_is_of(entry: &MachineEntry, card: &MachineCard) -> bool {
     }
 }
 
-/// (#3028) Record what the card of the verified, pinned node behind `target`
-/// said about itself (its uid and current name) on the roster entry, beside
-/// the pin. Called only for a card attribution accepted as the entry's; no
-/// further network call. A roster that cannot be written is reported and the
-/// card is still shown.
+/// A roster that cannot be written is reported and the card is still shown. Why: #3028.
 fn learn_from_card(target: &SettledTarget, entry: &MachineEntry, (uid, name): (Option<String>, Option<String>)) {
     if let Err(e) = darkmux_fleet::learn_identity(entry, target, uid.as_deref(), name.as_deref()) {
         eprintln!("darkmux serve: could not record {}'s identity in the roster: {e:#}", entry.id);
     }
 }
 
-/// A card as the row for `entry` shows it: attributed with the grant beside
-/// it, or flagged as another machine's and dropped (its grant is dropped too:
-/// it was said about a machine that is not the entry's).
+/// Its grant is dropped too: it was said about a machine that is not the entry's.
 fn attribute(entry: &MachineEntry, card: MachineCard, source: CardSource, grant: CardGrant) -> Fetched {
     if !card_is_of(entry, &card) {
         let answered_as = card.specs.machine_id.filter(|id| !id.is_empty());
@@ -1069,12 +925,10 @@ fn attribute(entry: &MachineEntry, card: MachineCard, source: CardSource, grant:
 
 // ─── the daemon's wiring ───────────────────────────────────────────────────
 
-/// What the daemon's fleet routes read: the gather's sources and the cache.
 #[derive(Clone)]
 pub(crate) struct FleetContext {
     pub sources: Arc<dyn FleetSources>,
     pub cache: Arc<ViewCache>,
-    /// The names a request's `Host` may give this machine (`host_gate`).
     pub hosts: Arc<crate::host_gate::HostNames>,
 }
 
@@ -1089,9 +943,7 @@ impl FleetContext {
         }
     }
 
-    /// A context that reads nothing outside the process: no roster and no
-    /// presence. For tests that are not about the fleet, so they never dial
-    /// the developer's real peers.
+    /// For tests that are not about the fleet, so they never dial the developer's real peers.
     #[cfg(test)]
     pub(crate) fn hermetic() -> Self {
         Self::with_sources(Arc::new(tests::Scripted::default()))
@@ -1104,9 +956,7 @@ impl FleetContext {
     }
 }
 
-/// The daemon's view for `/runs`: [`cached_view`], except that a view up to
-/// [`FLEET_VIEW_STALE_BOUND`] old is served at once and refreshed behind the
-/// poll ([`ViewCache::get_behind`]).
+/// Why: #3534.
 pub(crate) async fn cached_view_behind(state: &crate::AppState) -> Result<FleetView, (axum::http::StatusCode, &'static str)> {
     let sources = state.fleet.sources.clone();
     state
@@ -1117,8 +967,6 @@ pub(crate) async fn cached_view_behind(state: &crate::AppState) -> Result<FleetV
         .map_err(|_| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "darkmux serve: fleet view gather panicked\n"))
 }
 
-/// The daemon's view, from its cache or one gather (shared by every reader in
-/// the daemon: the route and the panel's machine option).
 pub(crate) async fn cached_view(state: &crate::AppState) -> Result<FleetView, (axum::http::StatusCode, &'static str)> {
     let sources = state.fleet.sources.clone();
     state
@@ -1129,11 +977,7 @@ pub(crate) async fn cached_view(state: &crate::AppState) -> Result<FleetView, (a
         .map_err(|_| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "darkmux serve: fleet view gather panicked\n"))
 }
 
-/// `GET /fleet/view`. Every card's seats go to a reader on this machine or one
-/// holding the fleet token: the audience that reads the execution surface in
-/// full ([`crate::caller_is_local_or_holds_token`]; any other reader gets the
-/// console panels redacted). What peers let THIS machine
-/// do goes to a reader on this machine alone ([`crate::is_local_request`]).
+/// Seats go to a local or token-holding reader; what peers let this machine do goes to a local reader alone.
 pub(crate) async fn fleet_view_handler(
     axum::extract::State(state): axum::extract::State<crate::AppState>,
     peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
@@ -1141,8 +985,7 @@ pub(crate) async fn fleet_view_handler(
 ) -> Result<axum::Json<FleetView>, (axum::http::StatusCode, &'static str)> {
     let view = cached_view(&state).await?;
     let peer = peer.map(|c| c.0);
-    // Grants go to every reader: reads stay tailnet-open, and a grant is a
-    // read (operator, 2026-10-01).
+    // Grants go to every reader: reads stay tailnet-open, and a grant is a read. Why: #3022.
     Ok(axum::Json(if crate::caller_is_local_or_holds_token(peer, &headers) { view } else { view.without_seats() }))
 }
 
@@ -1153,8 +996,6 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    /// Scripted inputs: a roster, presence, what verifying each peer says, and
-    /// what asking it returns (after an optional delay); counts the dials.
     #[derive(Default)]
     pub(crate) struct Scripted {
         pub local: LocalIdentity,
@@ -1164,8 +1005,7 @@ pub(crate) mod tests {
         pub presence_off: bool,
         pub hub_now_ms: Option<u64>,
         pub roster_error: Option<&'static str>,
-        /// Per peer id: the verified node, or why verification failed. A peer
-        /// with no script verifies as node `n-<id>`.
+        /// A peer with no script verifies as node `n-<id>`.
         pub verify: Mutex<std::collections::BTreeMap<String, Result<String, UnreachableReason>>>,
         pub fetches: Mutex<std::collections::BTreeMap<String, (u64, Fetched)>>,
         pub dials: Mutex<Vec<(String, Option<String>)>>,
@@ -1280,9 +1120,6 @@ pub(crate) mod tests {
 
     // ── every peer is dialed; presence is display ───────────────────────
 
-    /// The promise: presence never gates a dial. A peer with no beat is asked,
-    /// and its liveness reads `no_beat`, a fact about Redis and not a verdict on
-    /// the machine.
     #[test]
     fn every_peer_is_dialed_whatever_presence_says() {
         let s = Scripted {
@@ -1302,8 +1139,7 @@ pub(crate) mod tests {
         assert_eq!((mini.liveness, mini.last_beat_ms), (Liveness::Live, Some(1234)));
     }
 
-    /// (#3017) A row carries its machine's clock against the hub's, from its
-    /// newest beat read against the hub clock. No hub clock, no beat: no number.
+    /// Why: #3017.
     #[test]
     fn a_row_carries_its_clock_against_the_hub() {
         let beat_at = |uid: &str, name: &str, ts: u64| {
@@ -1333,8 +1169,6 @@ pub(crate) mod tests {
         assert_eq!(row(&gather_view(&blind, FLEET_VIEW_CACHE_TTL), "mini").clock_skew_ms, None, "an unreadable hub clock states nothing");
     }
 
-    /// Presence that is off or unreadable says nothing about a peer: it is
-    /// asked and its liveness is `unknown`.
     #[test]
     fn with_no_presence_to_read_every_peer_is_asked_and_liveness_is_unknown() {
         let s = scripted(identity("laptop", None, None), vec![entry("studio")]);
@@ -1352,7 +1186,6 @@ pub(crate) mod tests {
         let s = Scripted {
             local: identity("laptop", None, None),
             roster: vec![studio.clone()],
-            // Same NAME, different hardware: not this machine.
             beats: vec![beat("studio", "OTHER", None)],
             ..Default::default()
         };
@@ -1368,7 +1201,6 @@ pub(crate) mod tests {
         assert_eq!(gather_view(&s2, FLEET_VIEW_CACHE_TTL).machines[1].liveness, Liveness::Live, "uid match, case-insensitive");
     }
 
-    /// The promise: a slow peer does not hold the others up.
     #[test]
     fn peers_are_asked_in_parallel_not_one_after_another() {
         let s = scripted(identity("laptop", None, None), vec![entry("a"), entry("b"), entry("c")]);
@@ -1384,31 +1216,21 @@ pub(crate) mod tests {
 
     // ── this machine always has a row ───────────────────────────────────
 
-    /// Who is this machine: the verified node first, then uid, then name, and
-    /// evidence that exists and disagrees decides "no".
     #[test]
     fn this_machine_is_recognized_by_node_then_uid_then_name() {
         let with_uid = |uid: &str| MachineEntry { machine_uid: Some(uid.into()), ..entry("alias") };
         let me = identity("MacBook-Pro", Some("UID-1"), Some("nME"));
-        // The verified node decides, whatever the name or uid say.
         assert!(is_this_machine(&me, Some("nME"), &with_uid("OTHER")), "same node under another name and uid");
         assert!(!is_this_machine(&me, Some("nSTUDIO"), &MachineEntry { machine_uid: Some("UID-1".into()), ..entry("MacBook-Pro") }), "another node is not this machine, even under this machine's name and uid");
-        // No verified node: the uid decides when both have one, case-insensitive.
         assert!(is_this_machine(&me, None, &with_uid("uid-1")));
         assert!(!is_this_machine(&me, None, &MachineEntry { machine_uid: Some("OTHER".into()), ..entry("MacBook-Pro") }), "another uid under this machine's name is not this machine");
-        // Nothing but names: the name decides, like flow names do.
         assert!(is_this_machine(&me, None, &entry("macbook-pro")));
         assert!(!is_this_machine(&me, None, &entry("laptop")));
-        // A machine that does not know its own node does not guess from the entry's.
         let no_node = identity("MacBook-Pro", None, None);
         assert!(!is_this_machine(&no_node, Some("nME"), &entry("laptop")));
         assert!(is_this_machine(&no_node, Some("nME"), &entry("macbook-pro")), "falls to the name");
     }
 
-    /// The operator's real shape: the roster has an entry named `laptop` and
-    /// this machine is `MacBook-Pro`. The entry that verifies to this machine's
-    /// node is this machine's row; nothing reads `mismatch`, and the machine is
-    /// not dialed.
     #[test]
     fn a_roster_alias_that_verifies_to_this_node_is_this_machines_row_and_is_not_dialed() {
         let s = scripted(identity("MacBook-Pro", Some("UID-1"), Some("nME")), vec![entry("laptop")]);
@@ -1425,9 +1247,6 @@ pub(crate) mod tests {
         assert_eq!(m.liveness, Liveness::Live, "the machine answering is alive");
     }
 
-    /// The roster lacks this machine altogether, or names only an entry that is
-    /// not it: the view has this machine's row (entry `null`) AND the unmatched
-    /// entry, honestly.
     #[test]
     fn this_machine_has_a_row_even_when_the_roster_lacks_it_and_the_unmatched_entry_stays() {
         let s = scripted(identity("MacBook-Pro", Some("UID-1"), Some("nME")), vec![entry("laptop")]);
@@ -1443,7 +1262,6 @@ pub(crate) mod tests {
         assert!(matches!(laptop.card, CardOutcome::Unreachable { reason: UnreachableReason::NotOnOverlay, .. }));
     }
 
-    /// An empty roster, and an unreadable one, still have this machine's row.
     #[test]
     fn an_empty_or_unreadable_roster_still_shows_this_machine() {
         let empty = gather_view(&scripted(identity("laptop", None, None), vec![]), FLEET_VIEW_CACHE_TTL);
@@ -1456,9 +1274,6 @@ pub(crate) mod tests {
         assert!(view.machines[0].is_this_machine);
     }
 
-    /// With no verified node (the alias is loopback and no node stands behind
-    /// it), the uid recognizes this machine: the entry's uid derived from flow
-    /// history names this machine's own.
     #[test]
     fn an_alias_no_node_stands_behind_is_this_machine_by_uid_and_says_where_the_uid_came_from() {
         let mut laptop = entry("laptop");
@@ -1469,7 +1284,6 @@ pub(crate) mod tests {
         let view = gather_view(&s, FLEET_VIEW_CACHE_TTL);
         assert_eq!(view.machines.len(), 1);
         assert!(view.machines[0].is_this_machine);
-        // The local card's own uid wins over the derived one, and says so.
         assert_eq!(view.machines[0].uid_source, Some(UidSource::Card));
     }
 
@@ -1498,8 +1312,6 @@ pub(crate) mod tests {
         assert_eq!(uid("carded"), (Some("C-UID".into()), Some(UidSource::Card)));
     }
 
-    /// `received_at_ms` is this machine's clock at the answer, and only when
-    /// something answered; every row states what producing it cost.
     #[test]
     fn a_row_says_when_this_machine_got_its_answer_and_what_it_cost() {
         let s = scripted(identity("laptop", None, None), vec![entry("up"), entry("down")]);
@@ -1514,9 +1326,6 @@ pub(crate) mod tests {
         assert!(row(&view, "down").fetch_ms.is_some());
     }
 
-    /// The promise: `/fleet/roster` and the fleet view read ONE roster, with the
-    /// same flow-history uid for an entry that declares none, and the view's
-    /// source says which uids were derived.
     #[tokio::test]
     #[serial_test::serial]
     async fn the_roster_route_and_the_view_share_one_roster_reader() {
@@ -1561,9 +1370,6 @@ pub(crate) mod tests {
         CardOutcome::Available { card: Box::new(card), source: CardSource::Listener }
     }
 
-    /// The view names the hub from the cards alone: one declaring machine is
-    /// the hub; none, or several, is not, and a machine whose card was not
-    /// read declares nothing.
     #[test]
     fn the_view_names_a_hub_only_when_exactly_one_card_declares_it() {
         let view_of = |modes: &[(&str, Option<DeclaredFleetMode>)]| {
@@ -1576,7 +1382,6 @@ pub(crate) mod tests {
                 peer_says(&s, id, 0, outcome, AcceptsState::Unknown);
             }
             let mut view = gather_view(&s, FLEET_VIEW_CACHE_TTL);
-            // This machine's own row is not under test: make it a peer.
             if let CardOutcome::Available { card, .. } = &mut view.machines[0].card {
                 card.fleet_mode = Some(DeclaredFleetMode::Peer);
             }
@@ -1624,9 +1429,7 @@ pub(crate) mod tests {
         CardOutcome::Available { card: Box::new(card_of(id)), source: CardSource::Listener }
     }
 
-    /// A reader that is neither local nor a token holder is shown no seat
-    /// block, and is shown what peers let this machine do: reads stay
-    /// tailnet-open (operator, 2026-10-01), and a grant is a read.
+    /// Why: #3022.
     #[test]
     fn a_view_for_an_outside_reader_withholds_seats_and_shows_grants() {
         let s = scripted(identity("laptop", None, None), vec![entry("studio")]);
@@ -1652,9 +1455,6 @@ pub(crate) mod tests {
         attribute(entry, card, CardSource::Listener, CardGrant::Listed { accepts: grant() })
     }
 
-    /// The promise: a card is shown on a row only when it is that machine's.
-    /// Another machine answering at the address (a re-used address, a wrong
-    /// roster entry) is a mismatch, and its card and its grant are dropped.
     #[test]
     fn a_card_from_another_machine_is_a_mismatch_and_is_not_attributed() {
         let f = attributed(&entry("studio"), card_of("mini"));
@@ -1673,9 +1473,6 @@ pub(crate) mod tests {
         assert!(matches!(attributed(&entry("studio"), card).outcome, CardOutcome::Mismatch { answered_as: None }));
     }
 
-    /// Hardware identity decides when both sides declare one: a renamed
-    /// machine is still itself, and a different machine under the same name
-    /// is not.
     #[test]
     fn a_declared_hardware_id_decides_over_the_name() {
         let mut studio = entry("studio");
@@ -1700,15 +1497,12 @@ pub(crate) mod tests {
 
     use std::io::Write;
 
-    /// A loopback HTTP server with canned answers by path; any other path is a
-    /// 404. Records every request's path and `Authorization` header. Serves a
-    /// few requests, then stops.
+    /// Records every request's path and `Authorization` header; serves a few requests, then stops.
     struct FakePeer {
         port: u16,
         seen: Arc<Mutex<Vec<Seen>>>,
     }
 
-    /// One request a fake peer got: its path and `Authorization` header.
     type Seen = (String, Option<String>);
 
     impl FakePeer {
@@ -1752,14 +1546,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A port nothing listens on.
     fn closed_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
     const FLEET_TOKEN: &str = "fleet-view-test-token";
 
-    /// Run `f` with the fleet token in this process's environment.
     fn with_fleet_token<T>(f: impl FnOnce() -> T) -> T {
         let prev = std::env::var("DARKMUX_SERVE_TOKEN").ok();
         unsafe { std::env::set_var("DARKMUX_SERVE_TOKEN", FLEET_TOKEN) };
@@ -1773,8 +1565,6 @@ pub(crate) mod tests {
         out
     }
 
-    /// An identity provider that names `studio`'s node at 127.0.0.1, or, with
-    /// `known: false`, knows no peer at all.
     fn provider(known: bool) -> darkmux_fleet::StaticIdentityProvider {
         darkmux_fleet::StaticIdentityProvider {
             local: darkmux_fleet::test_node("nLAPTOP", "laptop", "100.64.0.7"),
@@ -1795,8 +1585,6 @@ pub(crate) mod tests {
         serde_json::json!({"status": "refused", "machine": "studio", "reason": reason}).to_string()
     }
 
-    /// Run `f` with a roster file holding only `entry`, and return what it
-    /// returned and the node the roster pins `entry` to afterward.
     fn with_roster_holding<T>(entry: &MachineEntry, f: impl FnOnce() -> T) -> (T, Option<String>) {
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var("DARKMUX_FLEET_FILE").ok();
@@ -1820,9 +1608,6 @@ pub(crate) mod tests {
         out
     }
 
-    /// Ask `studio`'s listener (the fake) for its card, through the same
-    /// verification and first-contact pin a gather runs; also returns the
-    /// node the roster pins `studio` to afterward.
     fn fetch_pinned(listener: &FakePeer, known_version: Option<&str>) -> (Fetched, Option<String>) {
         with_roster_holding(&studio(), || {
             with_fleet_token(|| {
@@ -1834,8 +1619,6 @@ pub(crate) mod tests {
         })
     }
 
-    /// [`fetch_pinned`] for a roster entry other than the bare `studio()`:
-    /// also returns that entry as the roster holds it afterward.
     fn fetch_with_entry(listener: &FakePeer, entry: &MachineEntry) -> (Fetched, MachineEntry) {
         let (out, _) = with_roster_holding(entry, || {
             with_fleet_token(|| {
@@ -1857,9 +1640,7 @@ pub(crate) mod tests {
         FakePeer::serve(vec![(darkmux_fleet::CARD_PATH, status, body)])
     }
 
-    /// (#3220) [`Scripted`], except that `dead` is asked for its card for
-    /// real, at an address that drops the TCP handshake (no answer, no RST):
-    /// a dual-booted laptop whose other OS is running, or a sleeping one.
+    /// Why: #3220.
     struct WithBlackholedPeer {
         scripted: Scripted,
         dead: &'static str,
@@ -1898,12 +1679,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// (#3220) The promise: a peer that cannot be reached costs the view at
-    /// most its own card bound, and every other card renders. Before the fix
-    /// the dead peer held the gather ~30 s (ureq's default connect timeout),
-    /// the daemon's whole request budget, so `/fleet/view` answered 408 and
-    /// every card read "checking...". The gather runs on a thread so a
-    /// regression fails within seconds, not after 30 s.
+    /// The gather runs on a thread so a regression fails within seconds, not after 30 s. Why: #3220.
     #[test]
     fn a_blackholed_peer_reads_unreachable_within_its_bound_and_the_rest_render() {
         let scripted = scripted(identity("laptop", None, None), vec![entry("darkbook"), entry("studio")]);
@@ -1937,8 +1713,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The promise: the listener is asked with the fleet token, and its answer
-    /// is the card with the grant.
     #[test]
     #[serial_test::serial]
     fn the_listener_is_asked_with_the_token_and_its_card_carries_the_grant() {
@@ -1953,8 +1727,6 @@ pub(crate) mod tests {
         assert_eq!(listener.authorization_of(darkmux_fleet::CARD_PATH), Some(format!("Bearer {FLEET_TOKEN}")));
     }
 
-    /// A node the roster pins to a different node is never sent the token,
-    /// and the roster is left as the operator wrote it.
     #[test]
     #[serial_test::serial]
     fn a_pin_mismatch_never_sends_the_token() {
@@ -1969,8 +1741,6 @@ pub(crate) mod tests {
         assert!(listener.paths().is_empty(), "no request, so no token, reached the listener");
     }
 
-    /// A roster that cannot be written cannot record the pin, so the token is
-    /// not sent that gather: the node is refused with its own reason.
     #[test]
     #[serial_test::serial]
     fn an_unwritable_roster_means_no_token_is_sent() {
@@ -1991,8 +1761,6 @@ pub(crate) mod tests {
         assert!(listener.paths().is_empty(), "no request, so no token, reached the peer");
     }
 
-    /// Symmetry: a peer that does not list this machine still gives its card,
-    /// and the row says "not listed".
     #[test]
     #[serial_test::serial]
     fn a_peer_that_does_not_list_this_machine_still_gives_its_card() {
@@ -2002,9 +1770,6 @@ pub(crate) mod tests {
         assert_eq!(f.accepts, AcceptsState::NotListed);
     }
 
-    /// The listener's own gate has typed reasons, each with the peer's own
-    /// (sanitized, bounded) sentence: 401 is the token, 403 is the caller not
-    /// placed on the network, 503 and 429 are a listener that cannot serve now.
     #[test]
     #[serial_test::serial]
     fn the_listeners_gate_answers_have_typed_reasons_with_the_peers_sentence() {
@@ -2024,8 +1789,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A refusal sentence from a listener is sanitized and cut like any other
-    /// peer string before it is shown.
     #[test]
     #[serial_test::serial]
     fn a_listeners_refusal_sentence_is_sanitized_and_bounded() {
@@ -2036,8 +1799,6 @@ pub(crate) mod tests {
         assert!(reason.chars().count() <= PEER_REASON_MAX_CHARS, "{}", reason.chars().count());
     }
 
-    /// With the listener off (nothing on its port) the row is unreachable
-    /// with a typed reason: there is no second channel to fall back to.
     #[test]
     #[serial_test::serial]
     fn a_peer_with_its_listener_off_is_unreachable_with_a_typed_reason() {
@@ -2058,8 +1819,6 @@ pub(crate) mod tests {
         assert!(daemon.paths().is_empty(), "a daemon is never asked for a card");
     }
 
-    /// A listener with no card route is an older darkmux: unavailable, not an
-    /// error, and the version is the presence beat's, said to be so.
     #[test]
     #[serial_test::serial]
     fn a_listener_with_no_card_route_is_an_older_darkmux_with_the_presence_version_marked() {
@@ -2074,9 +1833,6 @@ pub(crate) mod tests {
         assert!(matches!(fetch(&serve_card("404 Not Found", "{}".into()), None).outcome, CardOutcome::Unavailable { peer_version: None, peer_version_source: None, .. }));
     }
 
-    /// A card of another schema major, and a card of this major that does not
-    /// parse, are unavailable for different reasons; the peer's own version
-    /// wins over the presence beat's.
     #[test]
     #[serial_test::serial]
     fn a_card_this_darkmux_cannot_read_says_why_and_prefers_the_peers_own_version() {
@@ -2102,9 +1858,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The promise of forward compatibility: a card carrying enum values a
-    /// newer darkmux invented (an endpoint kind, a busy policy, a grant state)
-    /// still reads as a card, and every other field is shown.
     #[test]
     #[serial_test::serial]
     fn a_card_from_a_newer_darkmux_still_shows_the_rest_of_the_card() {
@@ -2119,8 +1872,6 @@ pub(crate) mod tests {
         assert_eq!(f.accepts, AcceptsState::Unknown, "an unknown grant is never read as listed or not listed");
     }
 
-    /// A card that came back from another machine's listener is not attributed
-    /// either, and its grant is not stated.
     #[test]
     #[serial_test::serial]
     fn a_listener_card_of_another_machine_is_a_mismatch() {
@@ -2131,8 +1882,7 @@ pub(crate) mod tests {
         assert_eq!(f.accepts, AcceptsState::Unknown);
     }
 
-    /// (#3028) A mismatch row teaches the roster nothing: the entry is
-    /// byte-for-byte what it was, not even the other machine's name.
+    /// Why: #3028.
     #[test]
     #[serial_test::serial]
     fn a_mismatch_row_teaches_the_roster_nothing() {
@@ -2143,9 +1893,7 @@ pub(crate) mod tests {
         assert_eq!(saved, MachineEntry { node_id: Some("nSTUDIO".into()), ..studio() }, "only the pin was written");
     }
 
-    /// (#3028) The probe: a first contact whose entry is pointed at another
-    /// machine (card says `darkbook`, entry `studio` knows no uid) stays a
-    /// mismatch and writes nothing, so `@studio` never runs on darkbook.
+    /// Why: #3028.
     #[test]
     #[serial_test::serial]
     fn a_mis_pointed_first_contact_stays_a_mismatch_and_writes_nothing() {
@@ -2157,8 +1905,7 @@ pub(crate) mod tests {
         assert_eq!((saved.machine_uid, saved.current_name), (None, None));
     }
 
-    /// (#3028) A card stating a different uid than the entry holds is a
-    /// mismatch, and neither its uid nor its name is written.
+    /// Why: #3028.
     #[test]
     #[serial_test::serial]
     fn a_card_with_another_uid_is_a_mismatch_and_never_overwrites() {
@@ -2171,10 +1918,7 @@ pub(crate) mod tests {
         assert_eq!((saved.machine_uid.as_deref(), saved.current_name), (Some("UID-STUDIO"), None));
     }
 
-    /// (#3028) The entry's machine renamed itself. The entry already holds
-    /// its uid and the pinned node's card states the same one, so it is that
-    /// machine under a new name: the name is written (the key the operator
-    /// wrote stays) and the card is attributed.
+    /// Why: #3028.
     #[test]
     #[serial_test::serial]
     fn a_renamed_pinned_peers_card_teaches_the_roster_and_is_attributed() {
@@ -2189,7 +1933,7 @@ pub(crate) mod tests {
         assert_eq!(saved.node_id.as_deref(), Some("nSTUDIO"));
     }
 
-    /// (#3028) First contact under the entry's own name teaches the uid.
+    /// Why: #3028.
     #[test]
     #[serial_test::serial]
     fn a_first_contact_under_the_entrys_name_teaches_the_uid() {
@@ -2200,16 +1944,12 @@ pub(crate) mod tests {
         assert_eq!(saved.machine_uid.as_deref(), Some("UID-STUDIO"));
     }
 
-    /// A body that is not JSON is a bad answer.
     #[test]
     #[serial_test::serial]
     fn a_body_that_is_not_json_is_a_bad_answer() {
         assert_eq!(reason_of(&fetch(&serve_card("200 OK", "this is not json".into()), None)), UnreachableReason::BadAnswer);
     }
 
-    /// A peer's strings are sanitized before anything prints or serializes
-    /// them: no escape sequence, bidi override or zero-width character
-    /// survives, and a long string is cut.
     #[test]
     #[serial_test::serial]
     fn every_string_in_a_peers_card_is_sanitized() {
@@ -2228,8 +1968,6 @@ pub(crate) mod tests {
         assert_eq!(card.specs.cpu_brand.as_deref().unwrap().chars().count(), PEER_FIELD_MAX_CHARS);
     }
 
-    /// A version out of presence is sanitized and cut before it is shown as a
-    /// peer's version: the shared Redis can carry any string.
     #[test]
     fn a_version_from_presence_is_sanitized_and_marked() {
         let (v, source) = pick_version(None, Some("5\u{1b}[31m.0\n! forged"));
@@ -2239,8 +1977,6 @@ pub(crate) mod tests {
         assert_eq!((v.as_deref(), source), (Some("5.1.0"), Some(VersionSource::Peer)));
     }
 
-    /// An address no node stands behind is refused, loopback included: the
-    /// token goes nowhere unverified, and there is no daemon to fall back to.
     #[test]
     fn an_address_no_node_stands_behind_is_not_dialed() {
         let e = studio();
@@ -2248,10 +1984,6 @@ pub(crate) mod tests {
         assert_eq!(reason, Some(UnreachableReason::NotOnOverlay));
     }
 
-    /// The roster address names the viewer daemon, which may sit behind
-    /// `tailscale serve` on https. The listener is plain http on the overlay
-    /// address whatever the address wrote, and the verified node rides with
-    /// the target.
     #[test]
     fn the_listener_is_dialed_over_plain_http_at_its_own_port_whatever_the_roster_wrote() {
         let mut e = entry("studio");
@@ -2262,8 +1994,6 @@ pub(crate) mod tests {
         assert_eq!(t.pinned_ip(), Some("127.0.0.1".parse().unwrap()));
     }
 
-    /// Each way an address can fail to verify has its own reason, so each can
-    /// name its own remedy.
     #[test]
     fn an_address_that_cannot_be_verified_says_why() {
         let reason = |provider: darkmux_fleet::StaticIdentityProvider, mut e: MachineEntry, address: &str| {
@@ -2284,10 +2014,6 @@ pub(crate) mod tests {
         assert_eq!(reason(down, entry("studio"), "192.0.2.5"), UnreachableReason::IdentityUnavailable);
     }
 
-    /// A listener that accepts the connection and drops it before answering
-    /// is not off: something is there, and it cannot serve now. `listener_off`
-    /// (with its "not accepting connections" sentence) is for a connection
-    /// that never opened.
     #[test]
     #[serial_test::serial]
     fn a_listener_that_drops_the_connection_is_unavailable_not_off() {
@@ -2309,9 +2035,6 @@ pub(crate) mod tests {
         assert!(!detail.as_deref().unwrap_or("").contains("not accepting connections"), "{detail:?}");
     }
 
-    /// The bound is on the whole request, not on each read: a peer that
-    /// trickles its answer byte by byte, each byte inside any per-read
-    /// timeout, is still cut off at `PEER_CARD_TIMEOUT`.
     #[test]
     #[serial_test::serial]
     fn a_peer_that_trickles_its_answer_is_cut_off_at_the_overall_bound() {
@@ -2342,9 +2065,6 @@ pub(crate) mod tests {
         assert!(took < PEER_CARD_TIMEOUT + Duration::from_millis(1500), "a trickling peer held the fetch for {took:?}");
     }
 
-    /// A CLI prints the view its own machine's daemon gathered when one
-    /// answers, and gathers one itself only when none does (an older darkmux
-    /// with no `/fleet/view` route is no answer either).
     #[test]
     fn a_cli_reads_its_own_daemons_view_and_falls_back_when_none_answers() {
         let s = scripted(identity("laptop", None, None), vec![]);
@@ -2361,9 +2081,6 @@ pub(crate) mod tests {
 
     // ── forward compatibility of the view itself ────────────────────────
 
-    /// The promise: a view from a newer darkmux, with a value of every enum a
-    /// row carries that this darkmux has never seen, still parses, and the row
-    /// keeps every field it can read.
     #[test]
     fn a_view_from_a_newer_darkmux_still_parses_with_unknown_arms() {
         let s = scripted(identity("laptop", None, None), vec![entry("studio")]);
@@ -2431,8 +2148,6 @@ pub(crate) mod tests {
         serde_json::from_slice(&body).unwrap()
     }
 
-    /// The daemon no longer serves a card of its own: the listener is the one
-    /// channel, and this machine's own card is its row of `/fleet/view`.
     #[tokio::test]
     #[serial_test::serial]
     async fn the_daemon_serves_no_machine_card_route() {
@@ -2441,8 +2156,6 @@ pub(crate) mod tests {
         assert_eq!(status, 404, "the viewer daemon has no card route");
     }
 
-    /// This machine's card is its own row of the view: the same card the
-    /// listener serves, with its seats.
     #[tokio::test]
     #[serial_test::serial]
     async fn this_machines_card_is_its_own_row_of_the_view() {
@@ -2458,10 +2171,8 @@ pub(crate) mod tests {
         assert_eq!(me["accepts"]["state"], "this_machine");
     }
 
-    /// Seats go to this machine or a holder of the fleet token; grants go to
-    /// every reader. (Live, 2026-10-01: the operator's bookmarked viewer reaches
-    /// the daemon through `tailscale serve`, so it is never "this machine", and
-    /// it showed no grant at all.)
+    /// The operator's bookmarked viewer reaches the daemon through `tailscale serve`, so it is never this machine.
+    /// Why: #3022.
     #[tokio::test]
     #[serial_test::serial]
     async fn the_fleet_view_route_shows_grants_to_every_reader_and_seats_to_local_or_token_readers() {
@@ -2478,8 +2189,6 @@ pub(crate) mod tests {
         assert!(studio(&outsider)["card"]["card"].get("seats").is_none(), "{outsider}");
     }
 
-    /// A token holder from another machine sees the card, seats included, and
-    /// the grants every reader sees.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_token_holding_reader_from_another_machine_sees_grants_and_seats() {
@@ -2501,7 +2210,6 @@ pub(crate) mod tests {
         assert!(studio["card"]["card"]["seats"].is_object(), "the token still opens the seats: {view}");
     }
 
-    /// What a CLI reads back from a daemon is the same view.
     #[test]
     fn a_view_survives_the_wire_the_cli_reads_it_over() {
         let s = scripted(identity("laptop", None, None), vec![entry("studio")]);
@@ -2534,9 +2242,7 @@ pub(crate) mod tests {
         }
         assert_eq!(gathers.load(Ordering::SeqCst), 1);
     }
-    /// `/runs` polls at the TTL, so a view it reads has usually just expired.
-    /// One past the TTL and inside the stale bound is served at once while a
-    /// single gather refreshes it behind the poll; one older waits.
+    /// Why: #3534.
     #[tokio::test]
     async fn a_view_past_its_ttl_is_served_at_once_and_refreshed_behind_the_poll() {
         let cache = Arc::new(ViewCache::default());
@@ -2570,9 +2276,6 @@ pub(crate) mod tests {
         assert_eq!(gathers.load(Ordering::SeqCst), 2);
     }
 
-    /// 5.0: the legal names for a machine selector are the view's own row
-    /// names: every roster id, and this machine's name for its own row when
-    /// the roster does not list it. One set for the CLI and the panel.
     #[test]
     fn selector_names_include_this_machines_own_name_and_resolve_without_regard_to_case() {
         let s = scripted(identity("laptop", None, Some("nLAPTOP")), vec![entry("studio")]);
