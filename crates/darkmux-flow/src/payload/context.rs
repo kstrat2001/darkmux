@@ -1,26 +1,10 @@
-//! The provenance a dispatch caller stamps on every record its dispatch writes
-//! (`payload.context`), typed (#3035).
-//!
-//! One producer writes it today: the crawl launcher, which names the workspace,
-//! source, sha, rule and unit a unit dispatch ran against, plus the seat that
-//! staffed it. A finding record carries the same block, and gains `site` when
-//! its emission falls inside a planned span.
-//!
-//! It reads leniently, so every record already in an archive still parses:
-//! every field is optional (a record written before `confirm`, `rules` or the
-//! seat fields lacks them), `rule` reads either spelling it has had, and a key
-//! this type does not name lands in `extras` and re-serializes flat. A field
-//! that is `None` is omitted, so a context re-serializes as the keys it was
-//! read with. Each field reads leniently ([`lenient`]): a key of the wrong type is `None`
-//! and the rest of the context, and of the record around it, still reads.
+//! The provenance a dispatch caller stamps on every record its dispatch writes: #3035.
+//! Read leniently per field, so every archived record still parses.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// A field that reads as `T` or, when it is not one, as `None`: leniency per FIELD, so one
-/// wrong-typed key costs that key and never the record around it (contract 7). The bad raw
-/// value is dropped, not kept: a typed field has nowhere to hold it, and a record this build
-/// rewrites would otherwise carry a value its own type cannot read back.
+/// Leniency per field: a wrong-typed key costs that key, never the record (contract 7).
 pub fn lenient<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
     Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
 }
@@ -116,10 +100,7 @@ pub struct RecordContext {
 mod tests {
     use super::*;
 
-    /// (flow 2.8.0, #3112) `root`: where the dispatch's sandbox saw the
-    /// workspace, when that is not the container's `/workspace`. It
-    /// round-trips, and a context without it reads and re-serializes
-    /// without it (a Docker run's records are unchanged).
+    /// Why: #3112.
     #[test]
     fn the_workspace_root_round_trips_and_is_absent_by_default() {
         let with: RecordContext = serde_json::from_value(serde_json::json!({"source": "app", "root": "/Users/op/tree"})).unwrap();

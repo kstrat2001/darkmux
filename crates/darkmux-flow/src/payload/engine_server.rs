@@ -1,8 +1,5 @@
-//! (#3578) An engine's own server that darkmux started because a dispatch
-//! needed it and the engine reported it off (LM Studio's local server):
-//! `machine.engine_server.start` once the engine reports it running, and
-//! `machine.engine_server.error` when it did not start and the dispatch was
-//! refused. A machine's state, not a role's work: no execution, no session.
+//! An engine's own server darkmux started for a dispatch: a machine's state, with no execution
+//! or session: #3578.
 
 use super::Attribution;
 use serde::{Deserialize, Serialize};
@@ -53,8 +50,6 @@ mod tests {
         }
     }
 
-    /// Two actions, one shape, each its own variant, under the `machine`
-    /// scope and no execution grain.
     #[test]
     fn an_engine_server_start_has_one_wire_spelling_per_event() {
         for (payload, action, wire) in [
@@ -69,7 +64,6 @@ mod tests {
         }
     }
 
-    /// The JSON: optional fields absent until set.
     #[test]
     fn an_engine_server_payload_reads_back_as_written() {
         let failed = EngineServerPayload { elapsed_ms: None, error: Some("no".into()), ..a_start() };

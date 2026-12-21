@@ -1,32 +1,5 @@
-//! The typed payload of a flow record: one named type per action.
-//!
-//! [`Payload`] has one variant per payload-bearing [`FlowAction`], declared
-//! in the one [`flow_payloads!`] list below. A variant fixes its action, so a
-//! record built from a payload ([`crate::FlowRecord::for_session_with`],
-//! [`crate::FlowRecord::for_execution_with`]) takes its action from it and a
-//! producer cannot pair an action with another action's payload. An action
-//! with no row here never carries a payload: the write check
-//! ([`crate::CheckedRecord`]) refuses one.
-//!
-//! Two actions may share a payload TYPE where they share a shape; each still
-//! has its own variant, so the type never decides the action.
-//!
-//! # Reading
-//!
-//! An archived record's payload is parsed into its action's type after the
-//! legacy upgrade ([`crate::reader`]); a field the type does not name is
-//! ignored. A payload that does not parse as its action's type (an old shape,
-//! a hand edit) is kept as [`UnreadPayload`]: its JSON is preserved and
-//! re-serializes byte-for-byte, and a typed reader treats it as absent. It is
-//! never written.
-//!
-//! # Open payloads
-//!
-//! [`OpenPayload`] is the explicit type for a payload whose keys are chosen by
-//! someone other than darkmux (a mission config's outcome document, a
-//! model's own `create_finding` arguments). Every action that carries one is
-//! named in the [`flow_payloads!`] list, so "which payloads are free-form" is
-//! one grep.
+//! The typed payload of a flow record, one variant per payload-bearing [`FlowAction`], so a
+//! producer cannot pair an action with another action's payload: #3035.
 
 mod audit;
 mod context;
@@ -106,7 +79,6 @@ pub struct UnreadPayload {
 }
 
 impl UnreadPayload {
-    /// The JSON as it was read.
     pub fn raw(&self) -> &Value {
         &self.raw
     }
@@ -116,8 +88,7 @@ impl UnreadPayload {
     }
 }
 
-/// A payload deserialized by serde alone knows no action, so it is unread
-/// until the record around it settles it ([`crate::FlowRecord::settled`]).
+/// Unread until the record around it settles it ([`crate::FlowRecord::settled`]).
 impl<'de> Deserialize<'de> for Payload {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let raw = Value::deserialize(d)?;
@@ -131,26 +102,18 @@ impl Serialize for UnreadPayload {
     }
 }
 
-/// The attribution a crew-built record lays over its payload, beyond the
-/// fields the payload's own type names: the graph step a step session names
-/// (`step_id`), the caller's provenance (`context`, a [`RecordContext`]), and, on a
-/// record whose existence or content is a host reading, the scripted source
-/// behind it (`simulated_host_source`). A type carries the field or leaves the
-/// slot `None`, so a payload without it is never attributed.
+/// What a crew-built record lays over its payload beyond its type's own fields; a type
+/// without the slot is never attributed.
 pub trait Attribution {
-    /// The payload's `step_id`, when its type has one.
     fn step_slot(&mut self) -> Option<&mut Option<String>> {
         None
     }
-    /// The payload's `step_id`, read, when its type has one and it is set.
     fn step(&self) -> Option<&str> {
         None
     }
-    /// The payload's `context`, when its type has one.
     fn context_slot(&mut self) -> Option<&mut Option<RecordContext>> {
         None
     }
-    /// The payload's `simulated_host_source`, when its type has one.
     fn host_source_slot(&mut self) -> Option<&mut Option<String>> {
         None
     }
@@ -164,9 +127,7 @@ macro_rules! flow_payloads {
         /// See the module doc.
         #[derive(Debug, Clone, PartialEq, Serialize)]
         #[serde(untagged)]
-        // A record is built, written and dropped; boxing the big variants would
-        // add an allocation per record and a `Box::new` at every producer to
-        // shrink a value that is never stored in bulk.
+        // Not boxed: a record is built, written and dropped, never stored in bulk.
         #[allow(clippy::large_enum_variant)]
         #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
         #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../ui/src/types/generated/"))]
@@ -177,7 +138,6 @@ macro_rules! flow_payloads {
         }
 
         impl Payload {
-            /// The action this payload belongs to.
             pub fn action(&self) -> FlowAction {
                 match self {
                     $( Payload::$variant(_) => FlowAction::$variant, )*
@@ -185,8 +145,6 @@ macro_rules! flow_payloads {
                 }
             }
 
-            /// Name the graph step this payload belongs to, unless it already
-            /// names one. A payload whose type has no `step_id` is unchanged.
             pub fn attribute_step(&mut self, step: &str) {
                 match self {
                     $( Payload::$variant(p) => {
@@ -198,8 +156,6 @@ macro_rules! flow_payloads {
                 }
             }
 
-            /// Set the caller's provenance object, when the payload's type
-            /// carries one.
             pub fn attribute_context(&mut self, context: &RecordContext) {
                 match self {
                     $( Payload::$variant(p) => {
@@ -211,7 +167,6 @@ macro_rules! flow_payloads {
                 }
             }
 
-            /// The step this payload belongs to, when its type names one.
             pub fn step_id(&self) -> Option<&str> {
                 match self {
                     $( Payload::$variant(p) => Attribution::step(p), )*
@@ -219,8 +174,6 @@ macro_rules! flow_payloads {
                 }
             }
 
-            /// Name the scripted host source behind this payload, when its
-            /// type carries the field.
             pub fn attribute_host_source(&mut self, path: &str) {
                 match self {
                     $( Payload::$variant(p) => {
@@ -232,7 +185,6 @@ macro_rules! flow_payloads {
                 }
             }
 
-            /// Whether `action` carries a payload at all.
             pub fn carried_by(action: &FlowAction) -> bool {
                 match action {
                     $( FlowAction::$variant => true, )*
@@ -240,8 +192,6 @@ macro_rules! flow_payloads {
                 }
             }
 
-            /// `raw` read as `action`'s payload type: typed when it parses,
-            /// [`Payload::Unread`] when it does not.
             pub fn settle(action: &FlowAction, raw: Value) -> Payload {
                 match action {
                     $(
@@ -255,9 +205,7 @@ macro_rules! flow_payloads {
             }
         }
 
-        /// Every payload-bearing action's wire spelling with the name of its
-        /// payload type, in declaration order: the source of the generated
-        /// TypeScript `FlowPayloads` map.
+        /// The source of the generated TypeScript `FlowPayloads` map.
         #[cfg(all(test, feature = "ts-export"))]
         pub(crate) fn payload_types() -> Vec<(String, &'static str)> {
             vec![ $( (FlowAction::$variant.as_str().to_string(), stringify!($ty)), )* ]
@@ -334,9 +282,6 @@ flow_payloads! {
     UtilityError => UtilityErrorPayload;
 }
 
-/// The generated TypeScript `FlowPayloads`: each payload-bearing action's wire
-/// spelling to its payload type, so a viewer reads a record's payload through
-/// the type of its own action.
 #[cfg(all(test, feature = "ts-export"))]
 mod ts_export {
     use super::payload_types;
