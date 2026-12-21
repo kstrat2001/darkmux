@@ -83,6 +83,22 @@ darkmux release.
 - **A runtime's install cleanup removes only its own unpinned builds (#3831).** With a second
   managed runtime, a Node install would have removed an unused Python install as unpinned.
 
+### Security
+
+- **A Seatbelt sandbox no longer reaches the user's session services or `/Library`'s data (#3845).**
+  It looks up only two Mach services, user and group lookups and the user's certificate trust
+  agent, where before it could look up any but four: Launch Services, Apple events, the window
+  server, the preferences agent and every other service of the user's session now refuse it. Of
+  `/Library` it reads only `/Library/Apple`, the Command Line Tools, `/Library/Frameworks` and the
+  Xcode license plist, never the system keychain, preferences, application support, logs or launch
+  daemons. POSIX named semaphores and shared memory open only under Python's `multiprocessing`
+  prefixes. Each allowance was measured against the toolchains (the shell's programs, git, `cc`,
+  `make`, Node, Python, Go, the runtime). A side effect: the `xcrun` shims (`/usr/bin/git`,
+  `python3`) keep their cache in the sandbox's own `TMPDIR`, so five `git` calls in a new sandbox
+  take about 2.5 s instead of 13.5 s. What Seatbelt still cannot hold: launchd answers what a
+  sandbox asks over the bootstrap port every process holds, so `launchctl print` still lists the
+  user's launchd domain (launchd refuses its `submit`).
+
 ## [5.13.2] - 2026-12-20
 
 **Fixes since 5.13.1: an eval that pins an image runs under Seatbelt instead of failing at once, and

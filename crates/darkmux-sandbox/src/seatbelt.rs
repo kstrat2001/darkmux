@@ -82,6 +82,17 @@
 //!   kill, still inside the sandbox: it keeps its file and network rules
 //!   (binds and inbound only on the named ports) and nothing ends it:
 //!   nothing marks it as the sandbox's, so nothing else is killed.
+//! - **Keep a sandbox from launchd (#3845).** A sandbox may look up only the
+//!   Mach services in [`ALLOWED_SERVICES`], so no user-session service
+//!   (Launch Services, Apple events, the window server, the clipboard, the
+//!   keychain, the user's preferences agent) answers it. launchd itself is
+//!   not looked up: every process holds its bootstrap port, and what is
+//!   asked over it no profile rule sees, so `launchctl print gui/<uid>`
+//!   still lists the user's launchd domain (its services, their programs,
+//!   its environment). launchd refuses a sandboxed process's `submit`.
+//!   Python's named semaphores and shared memory open under their own
+//!   prefixes only ([`IPC_SEMAPHORE_PREFIXES`]), but those names are the
+//!   user's, not the sandbox's.
 //!
 //! Each sandbox has a directory under [`state_root`] while it exists: its
 //! profile, its labels, its launcher's pid once started, its own `tmp`
@@ -114,7 +125,19 @@ const SYSTEM_READ: &[&str] = &[
     "/bin",
     "/sbin",
     "/System",
-    "/Library",
+    // (#3845) Of `/Library`, only what toolchains read (measured on macOS
+    // 26.7, unless said): never its keychains, preferences, application
+    // support, logs or launch daemons. `xcodebuild`, which the `xcrun` shims
+    // (`/usr/bin/git`, `python3`, `cc`, `make`) run while their cache is
+    // cold, loads frameworks from `/Library/Apple`.
+    "/Library/Apple",
+    // The shims when the developer directory is the Command Line Tools.
+    "/Library/Developer/CommandLineTools",
+    // Where an installer puts a runtime's code (Python.org's
+    // `Python.framework`); not measured, as none is installed here.
+    "/Library/Frameworks",
+    // The shims' check that the Xcode license was accepted.
+    "/Library/Preferences/com.apple.dt.Xcode.plist",
     "/private/etc",
     "/private/var/db/timezone",
     // Which developer directory `xcrun`'s shims (`/usr/bin/python3`, `git`) use.
@@ -132,6 +155,8 @@ const SYSTEM_READ: &[&str] = &[
     "/opt/homebrew/include",
     "/opt/homebrew/share",
     "/opt/homebrew/etc/openssl@3",
+    // Its OpenSSL 4 config, which Homebrew's Node reads at start (#3845).
+    "/opt/homebrew/etc/openssl@4",
     "/opt/homebrew/etc/ca-certificates",
     "/Applications/Xcode.app",
 ];
@@ -139,11 +164,36 @@ const SYSTEM_READ: &[&str] = &[
 /// Paths under [`SYSTEM_READ`] that hold data, not programs: never readable.
 const DENIED_READ: &[&str] = &["/usr/local/var", "/usr/local/etc"];
 
-/// Mach services a sandbox may not look up: the keychain's and the
-/// clipboard's (#3553 review). Everything else
-/// a program needs (name resolution, certificate trust) stays reachable.
-const DENIED_SERVICES: &[&str] =
-    &["com.apple.SecurityServer", "com.apple.securityd.xpc", "com.apple.secd", "com.apple.pasteboard.1"];
+/// (#3845) The Mach services a sandbox may look up, and no other: a lookup
+/// of any other name fails (`BOOTSTRAP_NOT_PRIVILEGED`) and the program goes
+/// on without it. Measured on macOS 26.7 by running the toolchains (the
+/// shell's programs, git, `cc` and `make` through the `xcrun` shims, Node,
+/// Python with its pools and venvs, Go, the darkmux runtime) under a profile
+/// that allows no lookup at all, then adding back only what one of them
+/// failed without. Name resolution needs none (it goes over the
+/// mDNSResponder socket the default network allows), nor TLS with its own
+/// certificates (Node, Python, `curl`, git). Without the per-user directory
+/// helper (`com.apple.bsd.dirhelper`), the shims keep their cache in the
+/// sandbox's `TMPDIR`, so only their first run is slow, not every run.
+pub(crate) const ALLOWED_SERVICES: &[&str] = &[
+    // User and group lookups (`getpwuid`): `id -un`, git's default
+    // identity, Python's `pwd`, Node's `os.userInfo()`.
+    "com.apple.system.opendirectoryd.libinfo",
+    // Certificate trust for a program that verifies TLS with the system's
+    // Security framework (Go's `crypto/x509`). The user's trust agent, not
+    // the system's `com.apple.trustd`: with that one reachable, trust
+    // evaluation fails instead of falling back to the agent (measured).
+    "com.apple.trustd.agent",
+];
+
+/// (#3845) The prefixes of the POSIX named semaphores and shared memory a
+/// sandbox may open: Python's `multiprocessing` names (`/mp-` for the
+/// semaphores of its locks, pools and queues, `/psm_` for `shared_memory`),
+/// the only toolchain measured to use either. These names are the user's,
+/// not the sandbox's: one under these prefixes that another of the user's
+/// Python processes holds opens too, if its random part is guessed.
+const IPC_SEMAPHORE_PREFIXES: &[&str] = &["/mp-"];
+const IPC_SHARED_MEMORY_PREFIXES: &[&str] = &["/psm_"];
 
 /// Writes the sandbox's directory: `$1` the directory, `$2` the profile,
 /// `$3` the labels. Fails (125, Docker's own "could not make it") when the
@@ -382,9 +432,8 @@ impl SeatbeltBackend {
         let mut p = String::from("(version 1)\n(deny default)\n");
         p.push_str("(allow process-fork)\n(allow process-exec)\n");
         p.push_str("(allow signal (target same-sandbox))\n(allow process-info* (target same-sandbox))\n");
-        p.push_str("(allow sysctl-read)\n(allow ipc-posix-shm)\n(allow ipc-posix-sem)\n(allow pseudo-tty)\n(allow file-ioctl)\n");
-        p.push_str("(allow mach-lookup)\n");
-        p.push_str(&format!("(deny mach-lookup {})\n", join(DENIED_SERVICES.iter().map(|s| format!("(global-name {})", quote(s))))));
+        p.push_str("(allow sysctl-read)\n(allow pseudo-tty)\n(allow file-ioctl)\n");
+        p.push_str(&Self::ipc_and_mach_rules());
         p.push_str(&format!("(allow file-read-metadata {})\n", join(Self::ancestors(policy, dir).iter().map(|a| format!("(literal {})", quote(&a.to_string_lossy()))))));
         let system = std::iter::once("(literal \"/\")".to_string()).chain(SYSTEM_READ.iter().map(|s| subpath(Path::new(s))));
         p.push_str(&format!("(allow file-read* {})\n", join(system)));
@@ -420,6 +469,15 @@ impl SeatbeltBackend {
             Network::None => {}
         }
         p
+    }
+
+    /// (#3845) The named POSIX semaphores and shared memory it may open
+    /// ([`IPC_SEMAPHORE_PREFIXES`], [`IPC_SHARED_MEMORY_PREFIXES`]) and the
+    /// Mach services it may look up ([`ALLOWED_SERVICES`]): nothing else.
+    fn ipc_and_mach_rules() -> String {
+        let named = |op: &str, prefixes: &[&str]| format!("(allow {op} {})\n", join(prefixes.iter().map(|p| format!("(ipc-posix-name-prefix {})", quote(p)))));
+        let services = join(ALLOWED_SERVICES.iter().map(|s| format!("(global-name {})", quote(s))));
+        format!("{}{}(allow mach-lookup {services})\n", named("ipc-posix-sem", IPC_SEMAPHORE_PREFIXES), named("ipc-posix-shm", IPC_SHARED_MEMORY_PREFIXES))
     }
 
     /// What the default network may bind and take in: with `ports` named,
@@ -1010,6 +1068,10 @@ pub(crate) fn parse_listing(kind: BackendKind, query: &Query, listing: &str) -> 
 mod limits_tests;
 
 #[cfg(test)]
+#[path = "seatbelt_reach_tests.rs"]
+mod reach_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -1055,8 +1117,7 @@ mod tests {
         assert!(rw < ro, "the read-only mount comes after the read-write one: {p}");
         assert!(p.starts_with("(version 1)\n(deny default)\n"), "{p}");
         assert!(p.contains("(deny network-bind)\n(allow network-bind (local ip \"localhost:*\"))"), "{p}");
-        assert!(p.contains("(deny mach-lookup (global-name \"com.apple.SecurityServer\")"), "{p}");
-        assert!(p.contains("(global-name \"com.apple.pasteboard.1\")"), "the clipboard is out of reach: {p}");
+        assert!(!p.contains("(allow mach-lookup)") && !p.contains("com.apple.pasteboard.1"), "the clipboard and the keychain are out of reach (#3845): {p}");
         assert!(p.contains("(deny file-read* file-write* (regex #\"^/dev/ttys\"))"), "no other terminal: {p}");
         assert!(!p.contains("(subpath \"/opt/homebrew\")"), "not all of Homebrew, its var included: {p}");
         assert!(!p.contains("/Users"), "no home is readable: {p}");
