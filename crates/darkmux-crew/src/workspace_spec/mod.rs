@@ -1,37 +1,5 @@
-//! Workspace spec (#1959) — a generic mission input: named sources (a git
-//! remote or a local path, at a ref) materialized into a read-only tree,
-//! filtered by `include`/`exclude` globs, with named edges between
-//! sources. ANY mission can take one — this type carries nothing
-//! crawl-specific. The crawl launcher consumes a materialized workspace
-//! whole (workspace + rules -> work units, see
-//! `darkmux_lab::crawl::plan`); the PR-review pipeline uses a workspace
-//! spec's `include`/`exclude` alone as an additive filter over a diff (see
-//! `SkipReason::ExcludedByWorkspaceSpec` in `darkmux_lab::lab::review`) —
-//! it never materializes a tree, since review bundles from a diff, not a
-//! checked-out tree.
-//!
-//! Promoted out of the crawl module's `CorpusManifest`
-//! (`darkmux_lab::crawl::manifest`, #1959 refactor). Schema + validation
-//! here follow that type's shape almost exactly (source-id charset,
-//! case-insensitive uniqueness, edge-reference checks, lenient-on-read
-//! `#[serde(flatten)] extras`); `materialize` in `materialize.rs` moves
-//! `crawl::sources`'s git mechanics and containment guards UNCHANGED; the
-//! glob matcher in `glob.rs` is `crawl::glob` moved verbatim — one filter
-//! language for both `include`/`exclude` here and every rule's own
-//! `applies_to`/`exclude`.
-//!
-//! **Descope, stated plainly:** this packet does NOT yet cut the crawl
-//! planner (`darkmux_lab::crawl::plan`) over to consume `Materialized`
-//! directly — `crawl::sources::resolve` (the pre-#1959-refactor mirror of
-//! `materialize` here) stays the crawl pipeline's own resolution path for
-//! now, unchanged, and continues to pass its own 36+ tests. Rewiring
-//! `plan.rs`'s ~700 lines of unit-collection logic to read a `Materialized`
-//! workspace instead of walking `ResolvedSource` trees itself is real
-//! surgery to an already deeply-tested pipeline; forcing it through in the
-//! same pass as this type's introduction would trade a correctness risk
-//! for a completeness checkbox. `workspace_spec::materialize` is a real,
-//! independently useful, fully-tested primitive as of this packet — the
-//! crawl-pipeline cutover is a follow-up, not a broken promise.
+//! (#1959) Workspace spec, a generic mission input: named sources at a ref materialized read-only, filtered by
+//! `include`/`exclude` globs, with named edges. The crawl planner does not consume `Materialized` yet.
 
 pub mod glob;
 mod materialize;
@@ -48,12 +16,7 @@ use std::path::{Path, PathBuf};
 
 pub use darkmux_types::data_version::WORKSPACE_SPEC_SCHEMA_VERSION;
 
-/// Noise directories excluded by default when a spec names no `exclude`
-/// of its own — the "defaults: everything, minus the well-known noise
-/// dirs" the spec calls for. A spec that sets its OWN `exclude` (even an
-/// empty array) replaces this wholesale, same as every other lenient-on-
-/// read array field in this codebase (`crew::rules`'s merge semantics,
-/// `CorpusManifest`'s fields) — there is no implicit union.
+/// Used only when a spec names no `exclude`; a spec's own `exclude` (even `[]`) replaces it, no union.
 pub const DEFAULT_EXCLUDE: &[&str] = &[
     "**/.git/**",
     "**/node_modules/**",
@@ -66,9 +29,7 @@ pub const DEFAULT_EXCLUDE: &[&str] = &[
     "**/vendor/**",
 ];
 
-/// A source is exactly one of a git clone URL or a local clone path, at a
-/// ref (defaulting to `main`). Identical shape to
-/// `crawl::manifest::SourceSpec` — moved here as the one definition.
+/// Exactly one of a git clone URL or a local clone path, at a ref (default `main`).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SourceSpec {
     pub id: String,
@@ -84,23 +45,17 @@ pub struct SourceSpec {
 }
 
 impl SourceSpec {
-    /// The ref to resolve — `main` when the spec doesn't name one.
     pub fn resolved_ref(&self) -> &str {
         self.git_ref.as_deref().unwrap_or("main")
     }
 
-    /// The clone origin — whichever of `git`/`path` is set. Validation
-    /// guarantees exactly one is present by the time this is called.
+    /// Validation guarantees exactly one of `git`/`path` is set by the time this is called.
     pub fn origin(&self) -> Option<&str> {
         self.git.as_deref().or(self.path.as_deref())
     }
 }
 
-/// True iff `s` carries a URL scheme (`scheme://...`) that marks it as a
-/// REMOTE address rather than a filesystem path. Deliberately permissive
-/// about which scheme — this only needs to distinguish "this is a URL"
-/// from "this is a path", not validate which schemes `git` itself accepts
-/// for a given transport.
+/// Permissive about which scheme: it only tells a URL from a path.
 fn has_url_scheme(s: &str) -> bool {
     match s.find("://") {
         Some(idx) if idx > 0 => {
@@ -110,14 +65,8 @@ fn has_url_scheme(s: &str) -> bool {
     }
 }
 
-/// True iff `s` is git's scp-like remote shorthand (`[user@]host:path`,
-/// the same syntax `git@github.com:org/repo.git` uses) rather than a
-/// local filesystem path that merely happens to contain a colon.
-/// Requires an `@` or a `.` before the first colon so an ordinary
-/// relative path never matches by accident — this crate's own path
-/// handling is POSIX-only throughout (see this module's `Path`/`PathBuf`
-/// usage), so a Windows drive-letter collision (`C:\...`) isn't a case
-/// this needs to guard against.
+/// git's scp-like shorthand (`[user@]host:path`): needs an `@` or `.` before the first colon, so a relative path
+/// never matches. POSIX only, so no drive-letter case.
 fn has_scp_like_host(s: &str) -> bool {
     let Some(colon) = s.find(':') else { return false };
     if s[colon..].starts_with("://") {
@@ -127,25 +76,8 @@ fn has_scp_like_host(s: &str) -> bool {
     !host.is_empty() && (host.contains('@') || host.contains('.'))
 }
 
-/// True iff `origin` (a source's `git` OR `path` field value) is a
-/// filesystem path that would resolve against darkmux's own AMBIENT
-/// working directory if handed to `git`/a shell verbatim — i.e. it names
-/// neither a URL nor git's scp-like remote shorthand, and is not already
-/// an absolute path.
-///
-/// (#2612 review MUST-FIX 1) The check this predicate backs used to live
-/// on the `path` FIELD alone — but the value actually handed to `git
-/// clone` is [`SourceSpec::origin`], which PREFERS `git` over `path`, and
-/// a `git:` value is only a remote URL by convention, never by type: the
-/// same field also accepts a bare local filesystem path (`git clone
-/// ../sibling-repo` works from the right directory, which is exactly how
-/// an operator ends up writing one). Refusing/absolutizing only `path`
-/// left a relative `git:` origin reaching the same unguarded `git clone`
-/// call with no directory set — the identical #2577 hazard, one field
-/// over. See `materialize::resolve_one`'s doc for the refusal and
-/// [`WorkspaceSpec::load`]'s doc for the absolutization, both of which
-/// now apply this predicate to EITHER field rather than special-casing
-/// `path`.
+/// A local path that would resolve against darkmux's ambient cwd. Applies to `git` and `path` alike, since
+/// [`SourceSpec::origin`] prefers `git` and it accepts a local path. Why: #2577, #2612.
 pub(crate) fn origin_is_relative_local(origin: &str) -> bool {
     !has_url_scheme(origin) && !has_scp_like_host(origin) && !Path::new(origin).is_absolute()
 }
@@ -162,14 +94,8 @@ pub struct EdgeSpec {
     pub extras: BTreeMap<String, serde_json::Value>,
 }
 
-/// A generic mission input: named sources + include/exclude filters +
-/// named edges. Deliberately carries an optional `rules` array (a list of
-/// rule ids) even though `WorkspaceSpec` itself never interprets it — the
-/// crawl launcher reads it as a default rule binding when its own
-/// `--param rules=` is absent (see `crawl.json`'s own `rules` input);
-/// any other mission is free to ignore the field entirely. This is the
-/// one deliberate crawl-shaped field on an otherwise fully generic type,
-/// and is documented here as exactly that, not hidden in `extras`.
+/// A generic mission input. `rules` is the one crawl-shaped field: a default rule binding the crawl launcher
+/// reads when `--param rules=` is absent.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkspaceSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,34 +104,12 @@ pub struct WorkspaceSpec {
     /// when absent — see [`WorkspaceSpec::load`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Root directory this workspace's mirrors/worktrees live under.
-    /// `~`-expanded; defaults to `<darkmux root>/workspaces/<name>` via
-    /// [`WorkspaceSpec::resolved_root`] when absent. **An explicit `root:`
-    /// here is an unvalidated operator override** — expanded verbatim,
-    /// with no containment check — while the DEFAULT arm's `<name>` is
-    /// guarded twice: by the character class in
-    /// [`WorkspaceSpec::validate`] at load time, and structurally at the
-    /// join itself in [`WorkspaceSpec::resolved_root`] (#2455). The
-    /// asymmetry is deliberate: `name` is a spec-internal identifier the
-    /// operator rarely thinks about as a path at all, so it gets the same
-    /// structural guard as a source `id`; `root:` is the operator
-    /// explicitly naming a filesystem location, and second-guessing an
-    /// explicit path an operator wrote on purpose is not this type's job.
-    ///
-    /// The bound on that override, stated so it is not mistaken for an
-    /// oversight: `root:` is only ever read from a spec FILE the operator
-    /// wrote (or from a caller in this repo that passes a path it chose
-    /// itself). It is not derived from any remote-controlled value — the
-    /// one production caller that builds a spec from external input,
-    /// `darkmux_lab::crawl::plan_sites_step::derive_workspace_spec`,
-    /// leaves it `None` and always takes the guarded default arm.
+    /// `~`-expanded; defaults to `<darkmux root>/workspaces/<name>`. An explicit `root:` is an unvalidated operator
+    /// override, never derived from remote input; only the default arm is contained. Why: #2455.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
     pub sources: Vec<SourceSpec>,
-    /// `None` when the spec names no `include` key at all — distinct from
-    /// `Some(vec![])`, which is a deliberate "match nothing" the spec
-    /// author wrote on purpose. Only `None` falls back to the default in
-    /// [`WorkspaceSpec::effective_include`].
+    /// `None` (no key) takes the default in [`WorkspaceSpec::effective_include`]; `Some(vec![])` matches nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include: Option<Vec<String>>,
     /// Same `None`-vs-`Some(vec![])` distinction as `include` — see
@@ -226,15 +130,11 @@ pub struct WorkspaceSpec {
 }
 
 impl WorkspaceSpec {
-    /// Load + validate a workspace spec from disk. `name` defaults to the
-    /// file's stem when the spec doesn't set one. Loud validation at load
-    /// time, same discipline as `CorpusManifest::load` — a malformed spec
-    /// fails here, not partway through a later `materialize` call.
+    /// Validated at load, so a malformed spec fails here rather than partway through `materialize`.
     pub fn load(path: &Path) -> Result<(Self, Vec<String>)> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("reading workspace spec {}", path.display()))?;
-        // A key the spec's schema does not know is refused here, where the
-        // launch consumes the spec (`darkmux_types::user_files`).
+        // An unknown key is refused here, where the launch consumes the spec (`darkmux_types::user_files`).
         if let Some(problem) = darkmux_types::user_files::check_text::<WorkspaceSpec>(
             darkmux_types::user_files::UserFileKind::WorkspaceSpec,
             path,
@@ -253,45 +153,8 @@ impl WorkspaceSpec {
                 .to_string();
             spec.name = Some(stem);
         }
-        // (#2577 review) A source's clone origin is used VERBATIM by
-        // `materialize` (`workspace_spec::materialize::resolve_one`,
-        // which now REFUSES a relative local one outright — see that
-        // function's own doc for why). Absolutize a relative local
-        // origin here, against the spec FILE's own directory — a named,
-        // stable base computed once, now, from where this file actually
-        // lives, never from the process's ambient working directory —
-        // so an operator writing `"path": "../sibling-repo"` in a spec
-        // gets "relative to this spec file" rather than a load-time
-        // refusal. `path.canonicalize()` resolves this file's own
-        // location (and any symlinks in it) before taking its parent, so
-        // the base is itself independent of whatever the process cwd
-        // happens to be when `load()` runs; only the fallback
-        // (canonicalize failing, e.g. the spec file vanished between the
-        // read above and here) leaves the source value exactly as its
-        // author wrote it, for `resolve_one`'s guard to refuse.
-        //
-        // (#2612 review MUST-FIX 1) Applied to BOTH `path` and `git` —
-        // `origin_is_relative_local` treats them identically, since a
-        // relative `git:` value is exactly as local-filesystem-shaped as
-        // a relative `path:` value (see that predicate's own doc); it
-        // just never used to be absolutized here, which left it reaching
-        // `resolve_one`'s clone call with no directory set.
-        //
-        // (#2612 review Also-fix 2) A leading `~` is deliberately
-        // EXCLUDED from this join even though `Path::new("~/foo").
-        // is_absolute()` is false: joining a spec directory onto a
-        // shell-only home-directory shorthand darkmux never expands
-        // would produce an absolute-LOOKING but nonsense path
-        // (`<spec_dir>/~/foo`) that silently PASSES `resolve_one`'s
-        // absoluteness check instead of being refused with the source
-        // named — trading a clear refusal for a confusing "not found"
-        // from `git` itself. This is a regression fix, not a feature:
-        // before this absolutization existed at all, a `~`-prefixed
-        // origin was never absolute either, so it always reached
-        // `resolve_one`'s refusal directly. Leaving it untouched here
-        // restores that path — it still satisfies
-        // `origin_is_relative_local` (no scheme, no scp-like host, not
-        // absolute) and reaches the same named refusal.
+        // Why: #2577, #2612. A relative local origin (`path` or `git`) is absolutized against the spec file's own
+        // directory; a leading `~` is left alone so it reaches `resolve_one`'s named refusal.
         let spec_dir = path.canonicalize().ok().and_then(|p| p.parent().map(Path::to_path_buf));
         if let Some(spec_dir) = spec_dir {
             for source in &mut spec.sources {
@@ -311,17 +174,12 @@ impl WorkspaceSpec {
         Ok((spec, warnings))
     }
 
-    /// The name to use — always populated after [`WorkspaceSpec::load`];
-    /// a spec built directly (a test, a synthesized one-shot spec) may
-    /// still have `None`, so this falls back to `"workspace"` rather than
-    /// panicking.
+    /// Always set after [`WorkspaceSpec::load`]; a spec built directly falls back to `"workspace"`.
     pub fn effective_name(&self) -> &str {
         self.name.as_deref().unwrap_or("workspace")
     }
 
-    /// `include` when the spec names the key at all, else `["**/*"]`
-    /// (everything). An explicit `"include": []` is honored as written
-    /// (matches nothing) — only the ABSENT key gets the default.
+    /// Only an absent key takes `["**/*"]`; an explicit `"include": []` matches nothing.
     pub fn effective_include(&self) -> Vec<String> {
         match &self.include {
             Some(v) => v.clone(),
@@ -329,9 +187,7 @@ impl WorkspaceSpec {
         }
     }
 
-    /// `exclude` when the spec names the key at all (even an explicit
-    /// `"exclude": []` is a deliberate override — see [`DEFAULT_EXCLUDE`]'s
-    /// doc), else the built-in noise-dir default.
+    /// Only an absent key takes [`DEFAULT_EXCLUDE`]; an explicit `"exclude": []` is an override.
     pub fn effective_exclude(&self) -> Vec<String> {
         match &self.exclude {
             Some(v) => v.clone(),
@@ -339,45 +195,15 @@ impl WorkspaceSpec {
         }
     }
 
-    /// Structural validation: source id shape + case-insensitive
-    /// uniqueness, a source naming neither (or both) of `git`/`path`, and
-    /// an edge naming an unknown source — the same checks
-    /// `CorpusManifest::validate` ran, moved here as the one definition.
-    /// Returns non-fatal warnings (an older `schema_version` major) on
-    /// success.
+    /// Returns non-fatal warnings (an older `schema_version` major) on success.
     pub fn validate(&self) -> Result<Vec<String>> {
         let mut warnings = Vec::new();
         let name = self.effective_name().to_string();
 
-        // (#2455) `resolved_root()` joins `effective_name()` onto
-        // `<darkmux root>/workspaces/` — the identical shape as a source
-        // `id` joined onto that source's own materialized root just below,
-        // and just as unsafe to leave unvalidated: `Path::join` REPLACES
-        // the accumulated path outright when the joined component is
-        // absolute, and never strips a `..` segment. Reuses
-        // `valid_source_id` rather than a second predicate (see that
-        // function's own doc) — checked here, at the one place an
-        // OPERATOR-AUTHORED spec is read, so an invalid name is refused
-        // with an error naming their config rather than a structural
-        // refusal from three layers down.
-        //
-        // This check is the ERGONOMIC half of the pair, not the load-
-        // bearing one. `validate()` runs only from `load()`, and a
-        // `WorkspaceSpec` built as a struct literal never reaches it
-        // (`darkmux_lab::crawl::plan_sites_step::derive_workspace_spec`
-        // does exactly that, then materializes). The containment that
-        // cannot be skipped lives at the join, in `resolved_root()` —
-        // see its doc for why the two guards use different classes.
-        // Neither covers `root:`: an explicit override takes a different,
-        // unvalidated arm of `resolved_root()` entirely.
+        // (#2455) The ergonomic half: refuses a bad name naming the operator's config. The load-bearing containment
+        // is in `resolved_root()`, since a spec built as a literal never reaches `validate()`.
         if !valid_source_id(&name) {
-            // The remedy names BOTH origins on purpose (#2455 review).
-            // `load()` substitutes the spec FILE's stem when the spec sets
-            // no `name` of its own, so the offending value is very often
-            // one the operator never typed into the file at all — a spec
-            // at `q1 corpus.json` produces exactly this error, and
-            // "rename it in the spec" alone would send them looking for a
-            // `name` key that isn't there.
+            // Why: #2455. `load()` substitutes the file stem for a missing `name`, so the remedy names both origins.
             bail!(
                 "workspace spec '{name}': the workspace name is invalid — it becomes a single \
                  path component under `<darkmux root>/workspaces/`, so it must match \
@@ -453,48 +279,8 @@ impl WorkspaceSpec {
         Ok(warnings)
     }
 
-    /// Resolve `root`, `~`-expanding an explicit value or defaulting to
-    /// `<darkmux root>/workspaces/<name>`.
-    ///
-    /// **The default arm CONTAINS `<name>` here, at the join itself
-    /// (#2455 review)** — not only in [`WorkspaceSpec::validate`]. The
-    /// two guards are deliberate defense in depth, and this is the one
-    /// that cannot be skipped:
-    ///
-    /// - `validate()`'s check is the operator-facing one. It runs inside
-    ///   [`WorkspaceSpec::load`], applies the full [`valid_source_id`]
-    ///   character class, and refuses a bad spec at the moment the
-    ///   operator's file is read, naming the config.
-    /// - This check is STRUCTURAL. `WorkspaceSpec` is a plain `pub` struct
-    ///   with `pub` fields, and real production code builds one as a
-    ///   literal without ever calling `load()` (see
-    ///   `darkmux_lab::crawl::plan_sites_step::derive_workspace_spec`,
-    ///   which hands its spec straight to
-    ///   [`materialize`](super::materialize)). A guard that only lives in
-    ///   `validate()` is therefore worth exactly as much as every caller
-    ///   remembering to call it — the arrangement `darkmux_types::paths`
-    ///   already rejected in writing when it made the lab-root bypass
-    ///   unrepresentable rather than merely discouraged (#1882). So the
-    ///   containment lives where the dangerous `join` lives, and every
-    ///   caller of this function gets it whether it went through `load()`
-    ///   or not.
-    ///
-    /// The two checks are deliberately DIFFERENT classes, and the
-    /// difference is load-bearing. This one asks only "is it a single,
-    /// non-escaping path component" — the exact question `Path::join`
-    /// makes dangerous, and the same predicate
-    /// `materialize`'s own `contained_child` already applies to a source
-    /// `id`. It does NOT apply the stricter charset, because a
-    /// STRUCTURALLY safe name that the charset would reject is genuinely
-    /// reachable: `derive_workspace_spec` names the workspace after the
-    /// GitHub repo, and `owner/.github` is a real and common repository —
-    /// `.github` is a perfectly safe single component that
-    /// [`valid_source_id`] rejects for its leading dot. Applying the
-    /// charset here would refuse to review that repo at all. The charset
-    /// stays where it belongs: on operator-authored specs, at load time.
-    ///
-    /// The explicit-`root:` arm is an unvalidated operator override and is
-    /// NOT contained — see that field's own doc for why.
+    /// (#2455) The default arm is contained here, at the join, since a literal spec skips `validate()`. Only the
+    /// single-component test, not the charset: `owner/.github` must still work. Explicit `root:` is not contained.
     pub fn resolved_root(&self) -> Result<PathBuf> {
         if let Some(r) = &self.root {
             if !r.trim().is_empty() {
@@ -518,24 +304,14 @@ impl WorkspaceSpec {
     }
 }
 
-/// Is `name` a single path component that cannot escape the root it is
-/// joined onto? The same predicate `materialize`'s `contained_child`
-/// applies to a source `id` (minus the `canonicalize`, which needs the
-/// root to already exist on disk — `<darkmux root>/workspaces/` may not).
-///
-/// Rejects, by construction rather than by blacklist: an absolute path
-/// (leading `Component::RootDir`), any `..` (`Component::ParentDir`), a
-/// bare or embedded `.` (`Component::CurDir`), an embedded or trailing
-/// separator (more than one component), and the empty string (no
-/// components at all).
+/// One component that cannot escape the root: no absolute, `..`, `.`, separator or empty name. No `canonicalize`,
+/// since `<darkmux root>/workspaces/` may not exist yet.
 fn single_path_component(name: &str) -> bool {
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
 }
 
-/// A source id is safe to join onto a filesystem root only if it can't
-/// smuggle a path-traversal or hidden-file component through — moved
-/// unchanged from `crawl::manifest::valid_source_id`.
+/// No path-traversal or hidden-file component, so it is safe to join onto a filesystem root.
 fn valid_source_id(id: &str) -> bool {
     if id == "." || id == ".." {
         return false;
@@ -548,13 +324,10 @@ fn valid_source_id(id: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// The major component of a `schema_version` string (`"1.0"` -> `"1"`).
 fn schema_major(v: &str) -> Option<&str> {
     v.split('.').next().filter(|s| !s.is_empty())
 }
 
-/// Expand a leading `~` to the user's home directory — moved unchanged
-/// from `crawl::manifest::expand_tilde`.
 fn expand_tilde(s: &str) -> PathBuf {
     if let Some(rest) = s.strip_prefix('~') {
         if rest.is_empty() {
@@ -643,14 +416,6 @@ mod tests {
         assert!(err.to_string().contains("names BOTH"), "{err}");
     }
 
-    /// (#2577 review) `load()` absolutizes a relative `path:` against the
-    /// spec FILE's own directory — proven independent of the process's
-    /// ambient working directory by loading the SAME spec from an
-    /// unrelated ambient cwd that does not itself contain the source
-    /// directory at all. Before this fix, `origin()`'s value would have
-    /// stayed the literal relative string, and `resolve_one` (now refusing
-    /// it outright — see that function's own doc) would have resolved it
-    /// against whatever the ambient directory happened to be.
     #[test]
     #[serial_test::serial]
     fn load_absolutizes_a_relative_path_source_against_the_spec_files_own_directory() {
@@ -660,9 +425,7 @@ mod tests {
         json["sources"][1]["path"] = serde_json::json!("sibling-repo");
         let spec_path = write(&spec_dir, "workspace.json", &json.to_string());
 
-        // An ambient cwd elsewhere entirely, which does NOT contain
-        // "sibling-repo" — if resolution ever fell back to ambient cwd,
-        // the join below would be wrong.
+        // An ambient cwd that does not contain `sibling-repo`, so a fallback to cwd would fail the join below.
         let elsewhere = TempDir::new().unwrap();
         let prev = std::env::current_dir().unwrap();
         std::env::set_current_dir(elsewhere.path()).unwrap();
@@ -751,9 +514,6 @@ mod tests {
         assert_eq!(root, tmp.path().join("workspaces").join("example"));
     }
 
-    /// A key the spec's schema does not know is refused where the launch
-    /// loads the spec, naming the file, the key and the closest valid key:
-    /// an unknown top-level key, an unknown nested key, and a near-miss.
     #[test]
     fn an_unknown_key_is_refused_naming_the_closest() {
         let probes: [(&str, &str, &str); 3] = [
@@ -789,9 +549,6 @@ mod tests {
         assert!(warnings[0].contains("0.9"), "{warnings:?}");
     }
 
-    /// (#3035) A spec a newer darkmux wrote is refused by the user-file gate
-    /// (the same refusal as every other user file), where it used to load
-    /// with a warning.
     #[test]
     fn a_newer_schema_is_refused_by_the_gate() {
         let mut json = minimal_spec_json();
@@ -802,9 +559,6 @@ mod tests {
         assert!(err.contains("written by a newer darkmux") && err.contains("Upgrade darkmux."), "{err}");
     }
 
-    /// (#1959) Moved from the retired `crawl::manifest`'s own test of the
-    /// same name — no twin existed here. The other half of the mismatch
-    /// test above: a MATCHING major produces no warning at all.
     #[test]
     fn schema_version_matching_major_is_silent() {
         let json = minimal_spec_json(); // schema_version: "1.0"
@@ -814,7 +568,6 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
-    // ── effective_include / effective_exclude defaults ──
 
     #[test]
     fn effective_include_defaults_to_everything_when_absent() {
@@ -838,18 +591,6 @@ mod tests {
         assert!(spec.effective_exclude().is_empty());
     }
 
-    // ── name validation (#2455) ──
-    //
-    // `effective_name()` used to be free-form: `validate()` never checked
-    // `name`, so `resolved_root()`'s `<darkmux root>/workspaces/<name>`
-    // join could be handed an absolute path (which REPLACES the
-    // accumulated path per `Path::join`'s documented behavior) or a `..`
-    // segment (which is never rejected by `join`). Confirmed end-to-end
-    // with a scratch probe before this fix landed: a spec named an
-    // absolute path under a second tempdir caused `materialize()` to
-    // `git clone --bare` and check out a worktree there, while the
-    // intended `<DARKMUX_HOME>/workspaces/` directory was never created
-    // at all. These tests pin the fix at its source, `validate()`.
 
     #[test]
     fn absolute_name_is_rejected() {
@@ -921,21 +662,8 @@ mod tests {
             tmp.path().join("workspaces").join("perfectly-ordinary_name.v2")
         );
     }
-    // ── #2455 review: the two guards, each pinned as its own class ──
-    //
-    // The load-time check (`validate`) and the join-time check
-    // (`resolved_root`) are DIFFERENT predicates on purpose, so each gets
-    // its own table. Pinning only the four cases the fix was written for
-    // would leave the class itself free to drift — the exact gap #2157's
-    // review found on this codebase's other copy of this guard (there,
-    // since closed: see `thermal_governor`'s own corpus).
 
-    /// The CHARSET class. Driven through `validate()` DIRECTLY rather
-    /// than through `load()`, because `load()` substitutes the spec
-    /// file's stem for an absent/blank `name` — so `""` and `"   "` can
-    /// never reach `validate` via that path, and testing the class
-    /// through `load` would silently drop them (see
-    /// `a_blank_name_becomes_the_file_stem_before_validate_sees_it`).
+    /// Through `validate()` directly: `load()` substitutes the file stem for a blank `name`, so `""` never reaches it.
     #[test]
     fn validate_refuses_the_whole_bad_name_charset() {
         let cases: &[(&str, &str)] = &[
@@ -974,12 +702,6 @@ mod tests {
         }
     }
 
-    /// The substitution the table above works around, pinned in its own
-    /// right: a spec with no usable `name` takes the FILE's stem, and
-    /// that stem is then subject to the same charset. A spec at
-    /// `q1 corpus.json` is refused even though its author never typed a
-    /// `name` — which is exactly why the error text names the file as one
-    /// of the three remedies.
     #[test]
     fn a_blank_name_becomes_the_file_stem_before_validate_sees_it() {
         let mut json = minimal_spec_json();
@@ -999,8 +721,6 @@ mod tests {
         );
     }
 
-    /// The direction an over-eager charset would break: names an operator
-    /// realistically writes must still load.
     #[test]
     fn validate_still_accepts_realistic_names() {
         for name in ["a", "9", "acme", "q1-corpus", "crawl_v2.1-final", "darkmux-self", "Repo.Name"] {
@@ -1012,10 +732,6 @@ mod tests {
         }
     }
 
-    /// The CONTAINMENT class, at the join — reached WITHOUT `load()`, the
-    /// way `crawl::plan_sites_step::derive_workspace_spec` reaches it.
-    /// Every value here must make `resolved_root()` refuse rather than
-    /// return a path outside `<darkmux root>/workspaces/`.
     #[test]
     fn resolved_root_refuses_every_name_that_could_escape_the_join() {
         for name in [
@@ -1053,12 +769,8 @@ mod tests {
         }
     }
 
-    /// The near-miss worth stating so nobody "fixes" it: a TRAILING
-    /// separator is not an escape. `Path::components()` normalizes it
-    /// away, so `"a/"` is still exactly one component and still lands
-    /// inside `workspaces/`. The load-time charset rejects it anyway (it
-    /// contains a `/`), which is the right place for a tidiness rule —
-    /// the join-time guard only owns containment.
+    /// A trailing separator is not an escape: `Path::components()` normalizes it away. The load-time charset still
+    /// rejects it.
     #[test]
     #[serial_test::serial]
     fn a_trailing_separator_is_normalized_away_not_an_escape() {
@@ -1089,14 +801,6 @@ mod tests {
         assert!(!valid_source_id("a/"), "the load-time charset still refuses it");
     }
 
-    /// The join-time guard is deliberately the CONTAINMENT class, not the
-    /// charset — and this is the case that proves the difference matters
-    /// rather than being an accident of implementation.
-    /// `derive_workspace_spec` names a workspace after the GitHub repo it
-    /// is reviewing, and `owner/.github` is a real, common repository. A
-    /// leading dot is structurally harmless (still one component, still
-    /// contained); tightening this guard to the charset would refuse to
-    /// review that repo at all.
     #[test]
     #[serial_test::serial]
     fn resolved_root_accepts_a_structurally_safe_name_the_charset_would_reject() {
@@ -1124,14 +828,10 @@ mod tests {
             }
         }
         assert_eq!(root.unwrap(), tmp.path().join("workspaces").join(".github"));
-        // ...and the charset guard genuinely WOULD have rejected it, so
-        // this test fails loudly if someone later "unifies" the two.
+        // Fails loudly if someone later "unifies" the two guards.
         assert!(!valid_source_id(".github"));
     }
 
-    /// An explicit `root:` stays the unvalidated operator override the
-    /// field's doc promises — the join-time guard must not silently start
-    /// policing a path the operator wrote on purpose.
     #[test]
     fn resolved_root_leaves_an_explicit_root_override_alone() {
         let spec = WorkspaceSpec {

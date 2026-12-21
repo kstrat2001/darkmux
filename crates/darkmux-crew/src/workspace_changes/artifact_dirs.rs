@@ -1,14 +1,7 @@
-//! Canonical run-artifact directory names. Single source of truth so the
-//! clone, the content hash, and the workspace-delta view can never drift
-//! (the drift across 4 hand-rolled copies was the recurring root cause of
-//! lab-run contamination).
+//! Run-artifact directory names shared by the clone, the content hash and the delta view, so they cannot drift.
+//! Why: #609.
 
-/// (a) Run/build droppings: excluded from BOTH the COW clone AND the
-/// content hash. The in-sandbox tests never need these.
-/// NOTE: `.darkmux-agent` is DEFENSIVE — no darkmux code writes it (verified
-/// by tree-wide grep); it's a leftover from the removed external-runtime
-/// shell-out path (#1405) or a pre-#487 dropping. Excluding a never-present
-/// name is a no-op, so it's safe to list.
+/// Excluded from both the clone and the content hash. `.darkmux-agent` is defensive: nothing writes it now (#1405).
 pub const RUN_ARTIFACT_DIRS: &[&str] = &[
     ".darkmux-runtime",
     ".darkmux-agent",
@@ -19,6 +12,5 @@ pub const RUN_ARTIFACT_DIRS: &[&str] = &[
     ".git",
 ];
 
-/// (b) Heavy-but-needed: the clone KEEPS it (in-sandbox tests need deps),
-/// the hash DROPS it (it must never perturb content-equality).
+/// Kept by the clone (in-sandbox tests need deps), dropped by the hash. Why: #609.
 pub const HASH_ONLY_EXCLUDES: &[&str] = &["node_modules"];

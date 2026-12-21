@@ -1,21 +1,5 @@
-//! What `darkmux dispatch --json` prints on stdout: one envelope.
-//!
-//! From this release the envelope is a semver contract, like every `--json`
-//! output. There are two shapes, by where the role execution ran:
-//!
-//! - [`DispatchEnvelope`]: a role execution that ran in the container. The
-//!   runtime prints [`RuntimeEnvelope`] (its result, its last message, where its
-//!   trajectory is) and the host adds what only the host sees: the counts folded
-//!   from the trajectory, the detector firings, the resolved bounds, host
-//!   pressure and the rest.
-//! - [`DirectDispatchEnvelope`]: a role execution staffed by a hosted endpoint.
-//!   It is one call with no container and no trajectory, so it has no host
-//!   blocks and its `metrics` name the endpoint.
-//!
-//! Three fields are the flow payload types themselves, one definition each:
-//! `detections` ([`TelemetryDetectorPayload`], the `dispatch.telemetry` record's
-//! payload), `bounds` ([`RuntimeBounds`], the `dispatch.start` record's) and
-//! `host_window` ([`HostWindow`], the `dispatch.complete` record's).
+//! The `darkmux dispatch --json` envelope, a semver contract: [`DispatchEnvelope`] for a container execution,
+//! [`DirectDispatchEnvelope`] for a hosted endpoint. Flow payload types are reused, one definition each.
 
 use darkmux_trajectory::{RuntimeEnvelope, TokenSum, TrajectoryFold, UsageCounts};
 use schemars::JsonSchema;
@@ -106,8 +90,7 @@ fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
 
 impl EnvelopeMetrics {
     pub fn of(fold: &TrajectoryFold, model: &str) -> Self {
-        // Cache writes are priced per call from the usage records (#3168);
-        // the envelope's run summary does not carry them.
+        // Cache writes are priced per call from the usage records (#3168); the run summary does not carry them.
         let TokenSum { prompt, completion, total, reasoning, cached, cache_write: _ } = fold.tokens;
         EnvelopeMetrics {
             model: model.to_string(),
@@ -149,7 +132,6 @@ pub struct EnvelopeHost {
 }
 
 impl EnvelopeHost {
-    /// `None` when the sampler never took a sample.
     pub fn of(stats: &HostStats, extras: &HostExtras) -> Option<Self> {
         if stats.samples == 0 {
             return None;
@@ -236,7 +218,6 @@ pub struct CheckpointSummary {
 }
 
 impl CheckpointSummary {
-    /// `None` when no checkpoint ran.
     pub fn of(fold: &TrajectoryFold) -> Option<Self> {
         if fold.checkpoints.is_empty() {
             return None;
@@ -334,10 +315,7 @@ pub struct DirectTokens {
     pub cached_tokens: Option<u64>,
 }
 
-/// (#3397) The `reasoning_effort` a request body carries, exactly as sent
-/// (never trimmed: the sender does not trim it); `None` when it carries none.
-/// Read from the body that went on the wire, so a dialect or path that drops
-/// the endpoint's declared effort never reports one.
+/// (#3397) Read from the body that went on the wire, untrimmed, so a path that drops the declared effort reports none.
 pub fn effort_sent_in(request_body: &serde_json::Value) -> Option<String> {
     request_body.get("reasoning_effort").and_then(serde_json::Value::as_str).map(str::to_string)
 }
@@ -365,8 +343,6 @@ impl DirectTokens {
 
 #[cfg(test)]
 mod effort_tests {
-    /// (#3397) The effort a call reports is the one its request body carried,
-    /// byte for byte, and none when the body carried none.
     #[test]
     fn the_effort_sent_is_read_from_the_request_body_as_sent() {
         let body = crate::single_shot::hosted_chat_body("m", "s", "u", 16, Some(" high "));
