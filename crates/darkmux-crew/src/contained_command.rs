@@ -1,13 +1,5 @@
-//! (#2973, #906) Running model-written code: a mod's test command, a lab
-//! run's verify command, a grader's test suite. Each one executes whatever
-//! the model wrote into the tree it runs in, so by default it runs in a
-//! container: the tree mounted at `/workspace` (plus any mount the caller
-//! names) and nothing else, `--network none`, `--cap-drop=ALL`, no new
-//! privileges, the coder container's memory and pid limits, `sh` as the
-//! entrypoint, removed when it exits and removed by name if the deadline or
-//! a signal kills its client. [`Placement::Host`] runs it on this machine
-//! as the darkmux user instead, which only an operator's explicit choice
-//! should ever select.
+//! (#2973, #906) Running model-written code (a mod's test, a lab verify, a grader suite): by default in a locked-down
+//! sandbox. [`Placement::Host`] runs it as the darkmux user, only by the operator's explicit choice.
 
 use crate::bounded_command::{run_bounded, Bounded};
 use darkmux_sandbox::{Access, DockerBackend, Limits, Mount, Network, Query, SandboxBackend, SandboxHandle, SandboxPolicy};
@@ -15,40 +7,26 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Where model-written code runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Placement {
-    /// In a sandbox of this backend (the caller's one read of
-    /// `runtime.sandbox`), on this image
-    /// (`host` for a sandbox on the host, which has none), with no network
-    /// and only the named mounts.
+    /// The caller's one read of `runtime.sandbox`; the image is `host` for a sandbox on the host, which has none.
     Container(String, darkmux_sandbox::BackendKind),
-    /// `sh -c` on this machine, as the darkmux user.
     Host,
 }
 
-/// `docker run`'s exit code for "the container could not be run".
 pub const DOCKER_RUN_FAILED: i32 = 125;
 
-/// (#2973 review) A file the container checks for before running anything:
-/// a Docker daemon that cannot see the host's paths (remote, or a VM
-/// without that share) mounts empty directories, where a permissive command
-/// would pass. (#3355 review) It lives in a directory of its own beside the
-/// tree, never in it: the tree is the model's, so a file written there
-/// could follow a link the model planted, and the command would see it.
+/// (#2973) A daemon that cannot see the host's paths mounts empty directories, where a permissive command would
+/// pass. Beside the tree, never in it: a link the model planted could redirect the write (#3355).
 pub const SENTINEL: &str = ".darkmux-gate";
 
-/// Where the sentinel's directory is mounted, read-only.
+/// Mounted read-only.
 const SENTINEL_AT: &str = "/darkmux-gate";
 
-/// (#3355 review) The line the container prints before the command runs.
-/// Its presence is what says the command ran: without it, any exit is
-/// Docker's or the mount check's, and with it, any exit (125 included) is
-/// the command's own. Removed from the output the caller sees.
+/// (#3355) Its presence says the command ran, so any exit after it (125 included) is the command's own.
 const STARTED_LINE: &str = "darkmux-contained: started";
 
-/// A run the container never started: Docker could not run it, or the tree
-/// was not mounted. Never the command's own result.
+/// Never the command's own result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotRun(pub String);
 
@@ -58,52 +36,32 @@ impl std::fmt::Display for NotRun {
     }
 }
 
-/// The label a container carries: the darkmux process that started it.
 pub const PID_LABEL: &str = "darkmux.gate.pid";
 
-/// One run's shape: the tree it runs in and what else the container sees.
 #[derive(Debug, Clone)]
 pub struct Run<'a> {
-    /// The command, as `sh -c` text. In a container, paths in it must be the
-    /// container's (`/workspace/...`, a mount's `at`).
+    /// In a container, paths in it must be the container's (`/workspace/...`, a mount's `at`).
     pub command: &'a str,
-    /// The tree the command runs in, mounted at `/workspace`.
     pub tree: &'a Path,
-    /// The working directory, relative to the tree (empty for its root).
+    /// Relative to the tree (empty for its root).
     pub workdir: &'a str,
-    /// Further host directories, each mounted read-write at its `at`.
+    /// Each mounted read-write at its `at`.
     pub mounts: &'a [(PathBuf, String)],
-    /// `--user` for the container (`None` keeps the image's user). A host
-    /// run ignores it.
+    /// `None` keeps the image's user. A host run ignores it.
     pub user: Option<String>,
-    /// The prefix of the container's name.
     pub name_prefix: &'a str,
-    /// (#3831) The runtimes the lab workload declares: on the host (a sandbox
-    /// there, or `runtime.tests_on_host`) each pinned build first on PATH, or
-    /// the run is refused; a container keeps its image's.
-    /// [`crate::managed_toolchain::NONE_DECLARED`] for every other run.
+    /// (#3831) On the host each pinned build is first on PATH, or the run is refused; a container keeps its image's.
     pub runtimes: &'a crate::managed_toolchain::Declarations,
-    /// (#3846 review) Variables the command is given, wherever it runs (the
-    /// host's shell, or the sandbox's environment): how a caller names a
-    /// path to the command (a lab verify's `${SANDBOX_DIR}`) without
-    /// putting its text into the script, where a host path's quote or
-    /// `$(` would be shell syntax. Never one darkmux sets itself
-    /// ([`darkmux_sets`]): such a run is refused.
+    /// (#3846) How a caller names a path to the command without putting its text into the script, where a quote or
+    /// `$(` would be shell syntax. A name darkmux sets itself is refused.
     pub env: &'a [(String, String)],
 }
 
-/// (#3112) What a run's container may see and do: the tree at `/workspace`,
-/// the mount check beside it read-only, the named mounts read-write, no
-/// network, the coder container's limits, the owner's pid as a label, and
-/// [`policy`] for `backend`: the working directory and the mount check are
-/// where it places the tree and the check's directory (#3112 step 2).
+/// (#3112) The working directory and the mount check are where `backend` places the tree and the check's directory.
 pub fn policy_for(image: &str, name: &str, run: &Run, backend: &dyn SandboxBackend) -> SandboxPolicy {
     policy_with(image, name, run, backend, &darkmux_sandbox::toolchain::Toolchain::default())
 }
 
-/// (#3561) [`policy_for`] with `toolchain` (a sandbox on the host's
-/// managed runtimes): its PATH, its environment additions, and its folders
-/// read-only where they are.
 pub fn policy_with(
     image: &str,
     name: &str,
@@ -124,8 +82,7 @@ pub fn policy_with(
     }
     mounts.extend(run.mounts.iter().map(|(host, at)| read_write(host, at)));
     mounts.extend(toolchain_mounts(toolchain));
-    // (#3846 review) The caller's own variables first, so darkmux's, set
-    // after, win (a run naming one of darkmux's is refused before this).
+    // (#3846) The caller's own variables first, so darkmux's, set after, win.
     let mut env: Vec<(String, String)> = run
         .env
         .iter()
@@ -143,8 +100,7 @@ pub fn policy_with(
         name: name.to_string(),
         image: image.to_string(),
         network: Network::None,
-        // (#2973 review) The coder container's own limits: model-written
-        // code here is no more trusted than the coder's.
+        // (#2973) Model-written code here is no more trusted than the coder's.
         limits: Limits { memory: Some(darkmux_types::config_access::sandbox_memory()), pids: Some(DOCKER_PIDS_LIMIT) },
         labels: vec![(PID_LABEL.to_string(), std::process::id().to_string())],
         mounts,
@@ -157,8 +113,7 @@ pub fn policy_with(
         // The image's home belongs to the image's own user.
         env,
         workdir: Some(workdir),
-        // The image's own entrypoint never wraps the command (the darkmux
-        // runtime image's would take `sh -c` as its arguments).
+        // The darkmux runtime image's own entrypoint would take `sh -c` as its arguments.
         entrypoint: Some("sh".to_string()),
         command: vec![
             "-c".to_string(),
@@ -176,16 +131,12 @@ pub fn policy_with(
     }
 }
 
-/// (#3561) A toolchain's folders, each read-only where it is on the host
-/// (only a sandbox on the host has one).
+/// (#3561) Only a sandbox on the host has one.
 pub fn toolchain_mounts(toolchain: &darkmux_sandbox::toolchain::Toolchain) -> impl Iterator<Item = Mount> + '_ {
     toolchain.read_only.iter().map(|p| Mount { host: p.clone(), at: p.display().to_string(), access: Access::ReadOnly })
 }
 
-/// (#3561) The toolchain a contained run in `backend` gets: on the host,
-/// darkmux's verified runtimes (Node) for the tree (its working directory's
-/// declaration, then the tree's), over the backend's own PATH, fetched on
-/// first use and said so on stderr; a container keeps its image's.
+/// (#3561) The tree's working directory's declaration, then the tree's; a container keeps its image's.
 fn toolchain_for(backend: &dyn SandboxBackend, run: &Run) -> Result<darkmux_sandbox::toolchain::Toolchain, NotRun> {
     if !backend.kind().on_host() {
         return Ok(darkmux_sandbox::toolchain::Toolchain::default());
@@ -201,10 +152,7 @@ fn toolchain_for(backend: &dyn SandboxBackend, run: &Run) -> Result<darkmux_sand
     Ok(darkmux_sandbox::toolchain::with_managed(&managed, backend.default_path().unwrap_or_default()))
 }
 
-/// (#3831) The PATH a run on the host gets when its workload declares
-/// runtimes: each declared build (installed now if it is not yet) first,
-/// then this process's own PATH. `None` when it declares none: the host's
-/// PATH as it is.
+/// (#3831) `None` when the workload declares none: the host's PATH as it is.
 fn host_path_with(declared: &crate::managed_toolchain::Declarations) -> Result<Option<String>, NotRun> {
     if declared.is_empty() {
         return Ok(None);
@@ -220,8 +168,7 @@ fn host_path_with(declared: &crate::managed_toolchain::Declarations) -> Result<O
     Ok(Some(darkmux_sandbox::toolchain::search_path(&bins, &host)))
 }
 
-/// (#3112) What a failed mount check says inside the sandbox: Docker's likely
-/// cause only under Docker.
+/// (#3112) Docker's likely cause only under Docker.
 fn mount_check_failure(kind: darkmux_sandbox::BackendKind) -> &'static str {
     match kind {
         darkmux_sandbox::BackendKind::Docker => "the tree was not mounted: the Docker daemon cannot see the host path",
@@ -229,17 +176,12 @@ fn mount_check_failure(kind: darkmux_sandbox::BackendKind) -> &'static str {
     }
 }
 
-/// `docker run` arguments for a run in a container.
 pub fn container_args(image: &str, name: &str, run: &Run) -> Vec<String> {
     DockerBackend::run_args(&policy_for(image, name, run, &DockerBackend))
 }
 
-/// The command to spawn, and the sandbox's handle when it runs in one: in
-/// the backend the placement names. The caller read the setting once for
-/// the whole unit of work (a run, a regrade, a gate) and placed this
-/// command with it, so everything that unit does agrees by construction
-/// rather than by every read in one process happening to return the same
-/// value.
+/// The caller read the setting once for the whole unit of work and placed this command with it, so everything that
+/// unit does agrees by construction.
 pub fn command(placement: &Placement, run: &Run) -> Result<(Command, Option<SandboxHandle>), NotRun> {
     refuse_darkmux_names(run.env)?;
     match placement {
@@ -264,18 +206,11 @@ pub fn command(placement: &Placement, run: &Run) -> Result<(Command, Option<Sand
     }
 }
 
-/// (#3846 review) Whether darkmux sets variable `name` itself for a
-/// contained command, in some placement: what a sandbox on the host
-/// defaults ([`darkmux_sandbox::DEFAULTED_ENV`]; `PATH` and `HOME` are also
-/// the container's, and `PATH` the host's with declared runtimes), what a
-/// managed runtime adds ([`crate::managed_toolchain::env_names`]), and any
-/// `DARKMUX_*`.
+/// (#3846) What a host sandbox defaults, what a managed runtime adds, and any `DARKMUX_*`.
 pub fn darkmux_sets(name: &str) -> bool {
     name.starts_with("DARKMUX_") || darkmux_sandbox::DEFAULTED_ENV.contains(&name) || crate::managed_toolchain::env_names().any(|n| n == name)
 }
 
-/// (#3846 review) A run's variables, refused when one is a name darkmux
-/// sets itself ([`darkmux_sets`]), so darkmux's value holds everywhere.
 fn refuse_darkmux_names(env: &[(String, String)]) -> Result<(), NotRun> {
     match env.iter().find(|(k, _)| darkmux_sets(k)) {
         Some((name, _)) => Err(NotRun(format!("the command's variable `{name}` is one darkmux sets itself; give it another name"))),
@@ -283,18 +218,12 @@ fn refuse_darkmux_names(env: &[(String, String)]) -> Result<(), NotRun> {
     }
 }
 
-/// The sentinel's directory for the container `name`: beside the tree, in
-/// its parent, which darkmux made (the run directory, a scratch dir), never
-/// inside the tree. `None` for a tree with no parent.
+/// In the tree's parent, which darkmux made, never inside the tree.
 fn sentinel_dir_for(name: &str, tree: &Path) -> Option<PathBuf> {
     Some(tree.parent()?.join(format!("{SENTINEL}-{name}")))
 }
 
-/// Run `run` where `placement` says, bounded by `timeout`. In a container,
-/// orphaned containers are reaped first, the sentinel is written beside the
-/// tree for the run and removed after it, and a container whose client was
-/// killed (deadline or signal) is removed by name. `Err` is a container that
-/// never ran the command; `Finished` is always the command's own exit.
+/// `Err` is a container that never ran the command; `Finished` is always the command's own exit.
 pub fn run(placement: &Placement, run: &Run, timeout: Duration) -> Result<Bounded, NotRun> {
     let (cmd, container) = command(placement, run)?;
     let Some(handle) = container else {
@@ -315,14 +244,12 @@ pub fn run(placement: &Placement, run: &Run, timeout: Duration) -> Result<Bounde
     started(ran, handle.backend)
 }
 
-/// A fresh directory holding the sentinel. `create_dir` and `create_new`
-/// refuse anything already there, a link included, so nothing is followed.
+/// `create_dir` and `create_new` refuse anything already there, a link included, so nothing is followed.
 fn write_sentinel(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir(dir)?;
     std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(SENTINEL)).map(drop)
 }
 
-/// A container's result, read by whether it printed [`STARTED_LINE`].
 fn started(ran: Bounded, made_in: darkmux_sandbox::BackendKind) -> Result<Bounded, NotRun> {
     match ran {
         Bounded::Finished { success, code, stdout, stderr } => match stdout.strip_prefix(format!("{STARTED_LINE}\n").as_bytes()) {
@@ -337,27 +264,20 @@ fn started(ran: Bounded, made_in: darkmux_sandbox::BackendKind) -> Result<Bounde
     }
 }
 
-/// (#2973 review) The containers to remove: those whose owning darkmux
-/// process is gone (a crash or SIGKILL kills the `docker run` client, never
-/// its container). A live owner's container is left alone.
+/// (#2973) A crash or SIGKILL kills the `docker run` client, never its container.
 pub fn orphaned_containers(listed: &[(String, Option<u32>)], alive: impl Fn(u32) -> bool) -> Vec<String> {
     listed.iter().filter(|(_, pid)| pid.is_some_and(|p| !alive(p))).map(|(name, _)| name.clone()).collect()
 }
 
-/// Remove sandboxes whose owner is gone, in every backend this host can run
-/// (#3112 review: one left from before `runtime.sandbox` changed is still
-/// found). Best effort and bounded: a backend that cannot list them is the
-/// next run's failure to name.
+/// (#3112) Every backend this host can run. Best effort and bounded: a backend that cannot list is the next run's
+/// failure to name.
 pub fn reap_orphaned_containers() {
     for backend in darkmux_sandbox::available_backends() {
         reap_orphaned_containers_in(backend);
     }
 }
 
-/// [`reap_orphaned_containers`] in `backend` alone. A contained run reaps
-/// only its own backend before it starts (#3112 review): under Seatbelt it
-/// makes no `docker` call, so a wedged Docker cannot add its timeout to
-/// every run; a leftover in another backend is the daemon reaper's.
+/// (#3112) Under Seatbelt it makes no `docker` call, so a wedged Docker cannot add its timeout to every run.
 pub fn reap_orphaned_containers_in(backend: &dyn SandboxBackend) {
     let query = Query::labeled(PID_LABEL);
     let Bounded::Finished { success: true, stdout, .. } = run_bounded(backend.list(&query), Duration::from_secs(30)) else {
@@ -373,34 +293,24 @@ pub fn reap_orphaned_containers_in(backend: &dyn SandboxBackend) {
     }
 }
 
-/// Stop and remove a sandbox whose client was killed, in the backend that
-/// made it. Best effort: a sandbox already gone is the goal, not an error.
+/// Best effort: a sandbox already gone is the goal, not an error.
 pub fn remove_container(handle: &SandboxHandle) {
     let mut rm = darkmux_sandbox::for_handle(handle).remove(handle);
     rm.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let _ = run_bounded(rm, Duration::from_secs(30));
 }
 
-/// (#906) The image a lab run's tests run in: the workload's declared image,
-/// else the darkmux runtime image the dispatch itself runs (resolved and
-/// version-checked the same way, pulled if absent). Refuses when Docker is
-/// not reachable, naming the opt-out. `sandbox` is the backend the run
-/// resolved: on the host there is no image. `read` is the run's own read of
-/// the setting, for why Docker was needed (`None`, a placement built without
-/// a read: no setting is named).
+/// (#906) `read` is the run's own read of the setting, for why Docker was needed (`None`: no setting is named).
 pub fn lab_test_image_in(
     sandbox: darkmux_sandbox::BackendKind,
     workload_image: Option<&str>,
     read: Option<darkmux_sandbox::Selection>,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
-    // (#3112 step 2) A Seatbelt sandbox runs this host's own toolchain: there
-    // is no image to name, resolve or pull.
+    // (#3112) A Seatbelt sandbox runs this host's own toolchain: there is no image to name, resolve or pull.
     if sandbox.on_host() {
-        // (#3112 review) A pinned image is a toolchain pin the sandbox cannot
-        // honor: the run says so here and records it in its manifest
-        // (`isolation.image_not_used`) rather than being refused, which would
-        // make Docker a requirement for every pinned workload on a Mac.
+        // (#3112) Noted and recorded (`isolation.image_not_used`), not refused, which would make Docker a requirement for
+        // every pinned workload on a Mac.
         if let Some(image) = workload_image {
             eprintln!("{}", image_not_used_note(image));
         }
@@ -414,9 +324,7 @@ pub fn lab_test_image_in(
         .with_context(|| tests_need_docker(read.and_then(|s| s.docker_needs())))
 }
 
-/// (#3112) Why a lab run's tests could not get the runtime image: Docker is
-/// asked for only under `runtime.sandbox docker`, so the message says so,
-/// and how to need no Docker where that can run.
+/// (#3112) Docker is asked for only under `runtime.sandbox docker`, so the message says so.
 fn tests_need_docker(needs: Option<String>) -> String {
     let remedy = needs.unwrap_or_else(|| "Docker must be installed and running".to_string());
     format!(
@@ -426,8 +334,6 @@ fn tests_need_docker(needs: Option<String>) -> String {
     )
 }
 
-/// (#3112 review) What a run says when its workload pins an image a
-/// Seatbelt sandbox does not use.
 pub fn image_not_used_note(image: &str) -> String {
     format!(
         "darkmux lab: the workload pins image `{image}`, but the seatbelt sandbox runs this machine's own \
@@ -436,12 +342,9 @@ pub fn image_not_used_note(image: &str) -> String {
     )
 }
 
-/// (#906) The user a lab run's test container runs as: the same answer the
-/// dispatch container gets (the operator's `runtime.container_user`, else
-/// the platform's), so files the tests write into a bind-mounted tree belong
-/// to whoever owns the tree. `sandbox` is the backend the run resolved.
+/// (#906) The dispatch container's answer, so files the tests write into a bind-mounted tree belong to its owner.
 pub fn lab_test_user_in(sandbox: darkmux_sandbox::BackendKind) -> anyhow::Result<Option<String>> {
-    // (#3112 step 2) A Seatbelt sandbox runs as the caller.
+    // (#3112) A Seatbelt sandbox runs as the caller.
     if sandbox.on_host() {
         return Ok(None);
     }
@@ -456,9 +359,6 @@ mod tests {
         Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "npm test", tree: Path::new("/tmp/s/tree"), workdir: "pkg", mounts, user, name_prefix: "darkmux-test", env: &[] }
     }
 
-    /// The container sees the tree and the named mounts only: no network,
-    /// no capabilities, no new privileges, the command last behind the
-    /// sentinel check.
     #[test]
     fn a_container_mounts_only_the_tree_and_the_named_mounts() {
         let mounts = [(PathBuf::from("/tmp/s/report"), "/report".to_string())];
@@ -477,9 +377,6 @@ mod tests {
         assert!(!container_args("node:22", "n", &a_run(&[], None)).join(" ").contains("--user"));
     }
 
-    /// (#3112 step 2) Under a backend that sees each mount at its host path,
-    /// the command runs in the tree's own directory and checks the mount
-    /// check where it is; Docker's paths are unchanged.
     #[test]
     fn a_backend_that_cannot_place_mounts_runs_in_the_trees_own_path() {
         let root = tempfile::TempDir::new().unwrap();
@@ -491,7 +388,6 @@ mod tests {
         assert_eq!(p.workdir, Some(real.join("tree/pkg").display().to_string()));
         let check = real.join(format!("{SENTINEL}-darkmux-test-1")).display().to_string();
         assert!(p.command[1].starts_with(&format!("test -f '{check}/{SENTINEL}' ||")), "{}", p.command[1]);
-        // (#3112) A Seatbelt sandbox's failed mount check names no Docker.
         assert!(!p.command[1].contains("Docker") && p.command[1].contains("the tree is not readable in the sandbox"), "{}", p.command[1]);
         let at_root = Run { workdir: "", ..run.clone() };
         let p = policy_for("unused", "darkmux-test-1", &at_root, &darkmux_sandbox::SeatbeltBackend);
@@ -501,8 +397,6 @@ mod tests {
         assert!(docker.command[1].starts_with(&format!("test -f '{SENTINEL_AT}/{SENTINEL}' ||")));
     }
 
-    /// (#3112) A contained command is held to `sandbox.memory`, the
-    /// default `4g` or what the operator set, under either backend.
     #[test]
     #[serial_test::serial]
     fn a_contained_command_is_held_to_the_sandbox_memory_setting() {
@@ -530,11 +424,8 @@ mod tests {
         args.iter().map(|s| s.to_string()).collect()
     }
 
-    /// (#3112) The whole `docker run` argv, pinned before isolation became a
-    /// seam: moving it behind the sandbox backend must not change one byte.
-    /// Two deliberate changes since: `--` fences the image from the options,
-    /// as dispatch's line always has (#907), and the mount check's path is
-    /// one quoted word (#3846).
+    /// (#3112) Since pinned: `--` fences the image from the options (#907), and the mount check's path is one quoted word
+    /// (#3846).
     #[test]
     fn the_container_argv_is_byte_for_byte_pinned() {
         let label = format!("darkmux.gate.pid={}", std::process::id());
@@ -567,8 +458,6 @@ mod tests {
         );
     }
 
-    /// (#3112) The spawned program is `docker`, its arguments the pinned
-    /// argv, and the container is named `<prefix>-<pid>-<seq>`.
     #[test]
     fn a_contained_command_spawns_docker_with_the_pinned_argv() {
         let (cmd, handle) = command(&Placement::Container("node:22".into(), darkmux_sandbox::BackendKind::Docker), &a_run(&[], None)).unwrap();
@@ -580,10 +469,7 @@ mod tests {
         assert_eq!(args, container_args("node:22", &name, &a_run(&[], None)));
     }
 
-    /// A fake `docker` first on `PATH` that records each invocation's
-    /// arguments NUL-separated (each invocation ended by `\x01`, since an
-    /// argument may hold a newline), lists `ps_output`
-    /// for `ps`, and for `run` prints the start line, or sleeps when `hang`.
+    /// Each invocation's arguments NUL-separated and ended by `\x01`, since an argument may hold a newline.
     fn fake_docker(dir: &Path, ps_output: &str, hang: bool) -> (PathBuf, Option<String>) {
         let record = dir.join("invocations");
         let listing = dir.join("ps.txt");
@@ -625,7 +511,6 @@ mod tests {
             .collect()
     }
 
-    /// A pid no process holds: a child that has exited and been reaped.
     fn a_dead_pid() -> u32 {
         let mut child = Command::new("true").spawn().unwrap();
         let pid = child.id();
@@ -633,9 +518,6 @@ mod tests {
         pid
     }
 
-    /// (#3112) A contained run's whole conversation with Docker, pinned: the
-    /// orphan listing, the orphan's removal (a live owner's is left), then
-    /// the run itself.
     #[test]
     #[serial_test::serial] // puts a fake docker first on PATH
     fn a_contained_run_speaks_the_pinned_docker_invocations_in_order() {
@@ -661,7 +543,6 @@ mod tests {
         assert_eq!(calls[2], container_args("img:1", name, &run_));
     }
 
-    /// (#3112) A run past its deadline removes its container by name.
     #[test]
     #[serial_test::serial] // puts a fake docker first on PATH
     fn a_contained_run_past_its_deadline_removes_its_container_by_name() {
@@ -681,11 +562,7 @@ mod tests {
         assert_eq!(calls[2], strings(&["rm", "-f", &name]));
     }
 
-    /// A contained run runs in the backend its placement names, whatever
-    /// `runtime.sandbox` says when it is built: the placement is the
-    /// caller's one read, and this code never reads the setting itself.
-    /// Here the placement says Seatbelt (image `host`) while the setting
-    /// says Docker, then the reverse.
+    /// The placement says Seatbelt while the setting says Docker, then the reverse.
     #[test]
     #[serial_test::serial]
     fn a_contained_run_runs_where_its_placement_says_not_where_the_setting_says_now() {
@@ -703,11 +580,6 @@ mod tests {
         assert_eq!(in_docker, "docker");
     }
 
-    /// (#3112 review) A contained run under Seatbelt reaps only Seatbelt
-    /// sandboxes before it starts: it makes no `docker` call at all, even
-    /// with `docker` on PATH (a wedged Docker Desktop would otherwise add
-    /// its timeout to every run). A Docker leftover from before the switch
-    /// is the daemon reaper's.
     #[test]
     #[serial_test::serial]
     fn a_seatbelt_contained_run_makes_no_docker_call() {
@@ -742,11 +614,6 @@ mod tests {
         assert!(!calls.exists(), "docker was called: {}", std::fs::read_to_string(&calls).unwrap_or_default());
     }
 
-    /// (#3561) A contained run in a sandbox on the host runs darkmux's
-    /// verified Node (here the test build's local fixture of it): the
-    /// version the tree's `.nvmrc` names, first on the sandbox's PATH, its
-    /// listen preload in `NODE_OPTIONS` and readable, and nothing else of
-    /// darkmux's state beside it.
     #[test]
     #[serial_test::serial]
     fn a_seatbelt_contained_run_runs_the_managed_node_the_tree_declares() {
@@ -756,8 +623,7 @@ mod tests {
         }
         let home = tempfile::TempDir::new().unwrap();
         let home_path = home.path().canonicalize().unwrap();
-        // A test build installs toolchains in its isolated folder
-        // (`toolchains_dir`): the secret sits beside them there.
+        // A test build installs toolchains in its isolated folder (`toolchains_dir`): the secret sits beside them there.
         let toolchains = darkmux_types::config_access::toolchains_dir();
         let beside = toolchains.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&beside).unwrap();
@@ -801,14 +667,11 @@ mod tests {
         assert_eq!(lines[1], format!("--require \"{}\"", preload.display()), "the fixture node prints its NODE_OPTIONS: {out}");
         assert_eq!(lines[2].split(':').next(), install.join("bin").to_str(), "{out}");
         assert!(lines.contains(&"PRELOAD READABLE"), "the sandbox cannot read the preload: {out}");
-        // (#3575 review) On the text itself: `cat`'s output has no newline
-        // of its own, so a line-equality check could never fire.
+        // `cat`'s output has no newline of its own, so a line-equality check could never fire.
         assert!(!out.contains("scratch-secret"), "the sandbox read darkmux state beside the toolchain: {out}");
         assert!(!out.contains("home-secret"), "the sandbox read the darkmux root: {out}");
     }
 
-    /// The environment a run under a sandbox on the host reads, set for one
-    /// call of `f` and put back after it.
     fn with_env<T>(pairs: &[(&str, &std::ffi::OsStr)], f: impl FnOnce() -> T) -> T {
         let saved: Vec<_> = pairs.iter().map(|(k, _)| (k.to_string(), std::env::var_os(k))).collect();
         unsafe {
@@ -825,13 +688,6 @@ mod tests {
         got
     }
 
-    /// (#3831, the central claim) A contained run under Seatbelt whose
-    /// workload declares `{"node": "24", "python": "3.13"}` runs Node 24 and
-    /// Python 3.13 from darkmux's toolchains (the test build's local fixtures
-    /// of them), never the host's and never the default Node 26: its own PATH
-    /// starts with each declared build's `bin`, and `node` and `python3`
-    /// resolve there, though the tree's `.nvmrc` asks for 22. A version with
-    /// no pin refuses the run before it starts.
     #[test]
     #[serial_test::serial]
     fn a_seatbelt_contained_run_runs_the_runtimes_its_workload_declares() {
@@ -870,8 +726,6 @@ mod tests {
         assert!(refused.contains("Node 25") && refused.contains("runtime.sandbox docker"), "{refused}");
     }
 
-    /// (#3834) A Seatbelt contained run declaring postgres 17 runs darkmux's build as a local
-    /// server: a short TMPDIR and a reachable Unix socket under no network.
     #[test]
     #[serial_test::serial]
     fn a_seatbelt_contained_run_that_declares_postgres_runs_it_as_a_local_server() {
@@ -906,9 +760,6 @@ mod tests {
         assert!(!out.contains("/tmp/dmx-") && out.contains("refused"), "no local server without PostgreSQL: {out}");
     }
 
-    /// (#3831) Tests run on the host (`runtime.tests_on_host`) get the
-    /// declared builds first on PATH too, never only the host's; a run that
-    /// declares nothing keeps the host's PATH as it is.
     #[test]
     #[serial_test::serial]
     fn a_host_run_puts_the_declared_runtimes_first_on_its_path() {
@@ -927,7 +778,6 @@ mod tests {
         assert!(cmd.get_envs().all(|(k, _)| k != "PATH"), "a run that declares nothing keeps the host's PATH");
     }
 
-    /// On the host the command runs in the tree's working directory.
     #[test]
     fn a_host_run_is_sh_in_the_workdir() {
         let (cmd, name) = command(&Placement::Host, &a_run(&[], None)).unwrap();
@@ -935,9 +785,6 @@ mod tests {
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/tmp/s/tree/pkg")));
     }
 
-    /// (#3355 review) A container that printed the start line ran the
-    /// command, so its exit is the command's own, 125 included; one that did
-    /// not never ran it, whatever its exit, and says why.
     #[test]
     fn only_a_started_container_reports_the_commands_exit() {
         let finished = |stdout: &str, stderr: &str| Bounded::Finished {
@@ -953,13 +800,11 @@ mod tests {
         assert_eq!(started(finished("", "Unable to find image"), darkmux_sandbox::BackendKind::Docker).unwrap_err(), NotRun("Unable to find image".into()));
         let silent = started(finished("", ""), darkmux_sandbox::BackendKind::Docker).unwrap_err().0;
         assert!(silent.contains("exit 125") && silent.contains("before the command started"), "{silent}");
-        // (#3112) It names the configured sandbox (a test build's is Docker).
+        // It names the configured sandbox (a test build's is Docker).
         assert!(silent.contains("a Docker container (`runtime.sandbox` is `docker`) ended"), "{silent}");
         assert!(started(Bounded::TimedOut { seconds: 3 }, darkmux_sandbox::BackendKind::Docker).is_ok());
     }
 
-    /// (#3355 review) The mount check is written beside the tree, never in it,
-    /// and refuses anything already at its path: a link there is not followed.
     #[test]
     fn the_mount_check_never_follows_a_link() {
         let root = tempfile::TempDir::new().unwrap();
@@ -977,8 +822,6 @@ mod tests {
         assert!(dir.join(SENTINEL).is_file());
     }
 
-    /// A container run whose mount check has nowhere to go never starts:
-    /// a tree with no parent, or a parent that is not a directory.
     #[test]
     fn a_container_run_without_room_for_the_mount_check_never_starts() {
         let contained = Placement::Container("darkmux-no-such-image:0".into(), darkmux_sandbox::BackendKind::Docker);
@@ -994,8 +837,7 @@ mod tests {
         assert!(err.contains("could not write the mount check"), "{err}");
     }
 
-    /// (#906) A run in a real container sees its tree and no network, and the
-    /// sentinel is gone afterwards. Needs Docker and `node:22-bookworm-slim`.
+    /// Needs Docker and `node:22-bookworm-slim`.
     #[test]
     #[ignore = "needs Docker and node:22-bookworm-slim"]
     fn a_real_container_sees_the_tree_and_no_network() {
@@ -1025,12 +867,10 @@ mod tests {
         let own = Run { command: "ls -A; exit 125", ..run_.clone() };
         let Ok(Bounded::Finished { code, stdout, .. }) = run(&contained, &own, Duration::from_secs(60)) else { panic!() };
         assert_eq!((code, String::from_utf8_lossy(&stdout).trim().to_string()), (Some(125), "a.txt".to_string()));
-        // A missing image never ran the command.
         let missing = run(&Placement::Container("darkmux-no-such-image:0".into(), darkmux_sandbox::BackendKind::Docker), &run_, Duration::from_secs(60));
         assert!(missing.is_err(), "{missing:?}");
     }
 
-    /// `f`'s result with `DARKMUX_SANDBOX` set to `value`, then restored.
     /// Every caller is `#[serial]`.
     fn under_sandbox<T>(value: &str, f: impl FnOnce() -> T) -> T {
         let prev = std::env::var_os("DARKMUX_SANDBOX");
@@ -1046,11 +886,6 @@ mod tests {
         out
     }
 
-    /// (#906, #3112) The image a lab run's tests run in, by sandbox: a
-    /// sandbox on the host runs them on the host whatever the workload pins;
-    /// Docker runs the workload's pinned image when it names one (a ref
-    /// Docker could read as a flag is refused), else the runtime image a
-    /// dispatch resolves.
     #[test]
     fn a_lab_runs_its_tests_in_the_image_its_sandbox_uses() {
         use darkmux_sandbox::BackendKind::{Docker, Landlock, Seatbelt};
@@ -1066,9 +901,6 @@ mod tests {
         assert_eq!(lab_test_image_in(Docker, None, None).unwrap(), runtime, "no pin: the dispatch's own runtime image");
     }
 
-    /// (#3112) Tests that cannot get the runtime image say why Docker was
-    /// needed and the way to run them on this machine instead, whether or not
-    /// the run's read of the sandbox names a remedy.
     #[test]
     #[serial_test::serial] // sets DARKMUX_SANDBOX
     fn tests_without_docker_say_why_docker_and_the_way_to_run_them_here() {
@@ -1082,11 +914,6 @@ mod tests {
         }
     }
 
-    /// (#3846 review) A run may not name a variable darkmux sets itself
-    /// (`PATH`, `HOME`, `TMPDIR`, a managed runtime's `NODE_OPTIONS`, any
-    /// `DARKMUX_*`): the run is refused on the host and in a container
-    /// alike, naming it, so darkmux's own value always holds. A caller's own
-    /// name passes.
     #[test]
     fn a_variable_darkmux_sets_is_refused_in_every_placement() {
         let tree = tempfile::TempDir::new().unwrap();
@@ -1104,9 +931,6 @@ mod tests {
         assert!(placements.iter().all(|p| command(p, &run).is_ok()), "a caller's own name passes");
     }
 
-    /// (#3846 review) Below the refusal too, a policy's own variables come
-    /// after the run's, so darkmux's `PATH` is the one a sandbox keeps and a
-    /// managed runtime's preload is still in `NODE_OPTIONS`.
     #[test]
     fn darkmuxs_variables_follow_the_runs_in_a_policy() {
         let tree = tempfile::TempDir::new().unwrap();
@@ -1119,9 +943,6 @@ mod tests {
         assert!(last("NODE_OPTIONS").is_some_and(|v| v.ends_with("--require \"/p.cjs\"")), "{:?}", p.env);
     }
 
-    /// (#3846 review) A run's own variables reach its command wherever it
-    /// runs: the host's shell, a container's environment, a sandbox's on
-    /// the host (carried to its program).
     #[test]
     fn a_runs_variables_reach_its_command_in_every_placement() {
         let tree = tempfile::TempDir::new().unwrap();
@@ -1135,10 +956,6 @@ mod tests {
         assert!(darkmux_sandbox::SeatbeltBackend::program_environment(&seatbelt).contains(&env[0]), "in a sandbox on the host");
     }
 
-    /// (#3846) Under a backend that sees the tree at its host path, a
-    /// space, an apostrophe and `$(...)` in that path are a path to the
-    /// mount check, never shell syntax: the check passes where the sentinel
-    /// is, fails where it is not, and nothing in the path runs.
     #[test]
     fn a_host_path_with_shell_syntax_is_one_path_to_the_mount_check() {
         let root = tempfile::TempDir::new().unwrap();

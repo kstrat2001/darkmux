@@ -1,44 +1,12 @@
-//! (#3561) Node.js, the managed runtime every sandbox on the host gets: its pins, which
-//! version a project asks for ([`super::node_version`]), and its extra, the
-//! listen preload (`listen-loopback.cjs`).
-//!
-//! **Where the hashes come from.** For each version, nodejs.org's
-//! `https://nodejs.org/dist/v<version>/SHASUMS256.txt`, whose detached
-//! signature (`SHASUMS256.txt.sig`) was checked with `gpgv` against the
-//! Node.js release keyring (`gpg-only-active-keys/pubring.kbx` in
-//! github.com/nodejs/release-keys) when the rows were written: all three
-//! were signed by release key `5BE8A3F6C8A5C01D106C0AD820B1A390B168D356`.
-//!
-//! **Updating the pins.** The newest release of each LTS line Node still
-//! supports (github.com/nodejs/Release's `schedule.json`), for the four
-//! platforms below, `.tar.gz` archives (GNU tar on Linux unpacks them with
-//! no `xz`). A version dropped from here is removed from
-//! `~/.darkmux/toolchains/` by a later install once nobody has used it for
-//! 7 days.
-//!
-//! **The listen preload.** Every sandbox on the host that has this Node
-//! gets `NODE_OPTIONS=--require "<install>/darkmux/listen-loopback.cjs"`,
-//! appended to any `NODE_OPTIONS` the sandbox already carries. It makes a
-//! listen that names no host (`listen(port)`, `listen(0)`, `listen(cb)`,
-//! options with no `host`, `path`, `fd` or `handle`) listen on 127.0.0.1,
-//! so a test suite's `app.listen(0)` is not stopped for listening beyond
-//! the loopback (#3559). An explicit host (`0.0.0.0` and `::` included), a
-//! unix socket, an fd or a handle is left alone, so darkmux's watch still
-//! stops a server that asks for every address. `--require` runs before an
-//! ES module project's own code too. A project that replaces
-//! `NODE_OPTIONS` itself (`NODE_OPTIONS=... node`) loses it, and then the
-//! watch is what applies. A Docker sandbox runs its image's Node and never
-//! gets it.
+//! (#3561) Node.js, the managed runtime every host sandbox gets. Hashes: nodejs.org `SHASUMS256.txt`, its signature
+//! checked with `gpgv` against release key `5BE8A3F6C8A5C01D106C0AD820B1A390B168D356`. Listen preload: #3559.
 
 use super::pins::{Pin, Version};
 use super::{Extra, Runtime};
 
-/// The LTS line a project gets when it declares no version: Node's Active
-/// LTS line when these pins were written (26, "Lithium", Active LTS from
-/// 2026-10-28).
+/// Node's Active LTS line when these pins were written (26, "Lithium", from 2026-10-28).
 pub const DEFAULT_LINE: u32 = 26;
 
-/// One row of [`PINS`].
 macro_rules! node_pin {
     ($v:literal, ($maj:literal, $min:literal, $pat:literal), $line:literal, $platform:literal, $sha:literal) => {
         Pin {
@@ -62,7 +30,6 @@ macro_rules! node_pin {
     };
 }
 
-/// Every pinned Node build.
 pub const PINS: &[Pin] = &[
     node_pin!(
         "26.13.1",
@@ -150,10 +117,8 @@ pub const PINS: &[Pin] = &[
     ),
 ];
 
-/// The listen preload, written into every Node install.
 pub const LISTEN_PRELOAD: &str = include_str!("listen-loopback.cjs");
 
-/// Node.js.
 pub const NODE: Runtime = Runtime {
     name: "node",
     display: "Node",
@@ -162,11 +127,8 @@ pub const NODE: Runtime = Runtime {
         let request = super::node_version::declared_in(dirs)?;
         super::node_version::choose(request.as_ref(), pins)
     },
-    // A version file darkmux cannot read (a link) or whose version it cannot
-    // use (`latest`), and an unusable `engines.node` in a readable
-    // `package.json`, still say the project asked for Node: refused, never
-    // skipped. A `package.json` darkmux cannot read at all declares nothing
-    // (`declared_in` passes over it; `unread_package_json` says why).
+    // An unreadable version file or unusable version still declares Node, so it is refused, never skipped; an
+    // unreadable `package.json` declares nothing. Why: #3561.
     declares: |dirs| !matches!(super::node_version::declared_in(dirs), Ok(None)),
     notice: super::node_version::unread_package_json,
     extras: &[Extra {

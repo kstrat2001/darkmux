@@ -1,13 +1,8 @@
-//! (#3561) One pinned build of a managed runtime: the row every runtime's
-//! table is made of, keyed by (runtime, version, platform), with the
-//! archive's URL, its SHA-256, where in the archive the release folder
-//! (the one holding `bin`) is and the program there that proves it. Only a pinned build is ever downloaded, and
-//! it is installed only when its archive hashes to the pinned value; no
-//! checksum is ever fetched at run time.
+//! (#3561) One pinned build of a managed runtime, keyed by (runtime, version, platform). Only a pinned build
+//! is downloaded, and it installs only when its archive hashes to the pinned SHA-256.
 
 use std::fmt;
 
-/// A release version, `major.minor.patch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
     pub major: u32,
@@ -31,39 +26,28 @@ impl fmt::Display for Version {
     }
 }
 
-/// One pinned build: a runtime's official archive of one version for one
-/// platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pin {
-    /// The runtime's name (`node`), [`super::Runtime::name`].
     pub runtime: &'static str,
     pub version: Version,
-    /// The release line's name, lowercase (Node's LTS codename, as
-    /// `.nvmrc`'s `lts/<codename>` names it).
+    /// Node's LTS codename, lowercase, as `.nvmrc`'s `lts/<codename>` names it.
     pub line: &'static str,
-    /// The platform (`darwin-arm64`), as
-    /// `darkmux_platform::Platform::node_release_platform` names this host.
+    /// As `darkmux_platform::Platform::node_release_platform` names this host.
     pub platform: &'static str,
-    /// The official archive (a `.tar.gz`).
     pub url: &'static str,
-    /// The archive's SHA-256, lowercase hex.
+    /// Lowercase hex.
     pub sha256: &'static str,
-    /// The folder in the archive that is the release (it holds `bin`).
+    /// The folder in the archive that holds `bin`.
     pub top: &'static str,
-    /// (#3831) The program in `bin` that proves the install: a regular
-    /// file, never a link (`node`; Python's `python3.13`, which its
-    /// `python3` links to).
+    /// (#3831) A regular file, never a link: Python's is `python3.13`, which `python3` links to.
     pub program: &'static str,
 }
 
 impl Pin {
-    /// Its install's folder under `~/.darkmux/toolchains/`:
-    /// `<runtime>-<version>-<platform>` (`node-26.13.1-darwin-arm64`).
     pub fn dir_name(&self) -> String {
         format!("{}-{}-{}", self.runtime, self.version, self.platform)
     }
 
-    /// The archive's file name, the last part of its URL.
     pub fn archive(&self) -> &'static str {
         self.url.rsplit('/').next().unwrap_or(self.url)
     }

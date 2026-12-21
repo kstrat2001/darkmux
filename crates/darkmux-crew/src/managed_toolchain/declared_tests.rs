@@ -1,14 +1,8 @@
-//! (#3831) Runtimes a lab workload declares: the Python pins, the version
-//! rule, what a sandbox start gets when a workload declares runtimes, and
-//! that a second runtime never loses its installs to the first one's
-//! cleanup. Every download is from a local `file://` fixture with its own
-//! pinned hashes; no test reaches the network.
 
 use super::*;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// A platform both runtimes pin, whatever this host is.
 const PLATFORM: &str = "darwin-arm64";
 
 fn a_dir() -> (tempfile::TempDir, PathBuf) {
@@ -17,8 +11,6 @@ fn a_dir() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
-/// Local download hosts for Node and Python under `root`, and the
-/// toolchains folder to install into.
 fn sources(root: &Path) -> (Source, Source, PathBuf) {
     (
         fixture::build(&NODE, &root.join("dist-node"), Some(PLATFORM)),
@@ -34,8 +26,6 @@ fn declared(pairs: &[(&str, &str)]) -> Declarations {
         .collect()
 }
 
-/// What a sandbox start for the project in `dirs` got with `declared`, the
-/// shape of each record it wrote, and the notes it said.
 fn supplied_with(
     declared: &Declarations,
     dirs: &[&Path],
@@ -71,11 +61,6 @@ fn versions(got: &[Installed]) -> Vec<String> {
         .collect()
 }
 
-/// (#3831) The Python table: python-build-standalone's stripped
-/// install-only builds of the newest 3.13 for Apple Silicon and glibc Linux
-/// on ARM and x86-64, from one release, each hash 64 lowercase hex digits,
-/// the release folder `python/` and its proof the real `python3.13` (its
-/// `python3` is a link). Python has no default; Node keeps one.
 #[test]
 fn the_python_pins_are_stripped_install_only_builds_of_the_newest_3_13() {
     let triples = [
@@ -113,8 +98,6 @@ fn the_python_pins_are_stripped_install_only_builds_of_the_newest_3_13() {
     assert_eq!(defaults, [("node", true), ("python", false), ("postgres", false)]);
 }
 
-/// (#3831) The version rule: a major, a major and minor, or an exact
-/// release names the newest pin starting with those numbers.
 #[test]
 fn a_declared_version_names_the_newest_pin_it_starts_with() {
     let pick =
@@ -137,9 +120,6 @@ fn a_declared_version_names_the_newest_pin_it_starts_with() {
     }
 }
 
-/// (#3831) A version no pin starts with is refused naming the pinned ones
-/// and the way to Docker; a spelling the rule does not read is refused
-/// naming the forms it reads. Neither ever falls back to another build.
 #[test]
 fn an_unpinned_or_unread_declared_version_is_refused_by_name() {
     let refused = |r: &Runtime, v: &str| declared::pick_declared(r, v, r.pins).unwrap_err();
@@ -169,9 +149,6 @@ fn an_unpinned_or_unread_declared_version_is_refused_by_name() {
     }
 }
 
-/// (#3831) A runtime darkmux does not manage is refused naming the ones it
-/// does, with the nearest; a supplied one with a pinned version is no
-/// problem; a machine with no build pinned is refused naming it.
 #[test]
 fn a_declaration_darkmux_cannot_supply_is_named() {
     let why = declared::declaration_problem("pyhton", "3.13").unwrap();
@@ -213,10 +190,6 @@ fn a_declaration_darkmux_cannot_supply_is_named() {
     );
 }
 
-/// (#3831) A workload's declaration wins over the project's own files for
-/// that runtime: `{"node": "24"}` in a tree whose `.nvmrc` says 22 gets
-/// Node 24, and `{"python": "3.13"}` gets Python 3.13, each installed and
-/// verified. With no declaration Python is never fetched.
 #[test]
 fn a_declared_runtime_is_the_pinned_build_it_names_over_the_projects_files() {
     let (_d, root) = a_dir();
@@ -258,11 +231,6 @@ fn a_declared_runtime_is_the_pinned_build_it_names_over_the_projects_files() {
     );
 }
 
-/// (#3831) A declared runtime that cannot be had refuses the sandbox: a
-/// failed download (its `toolchain.error` at error level), a machine with no
-/// build pinned (the same), and a version or runtime no machine has a build
-/// of, refused before anything is fetched. Each names the runtime and
-/// the way to a container.
 #[test]
 fn a_declared_runtime_that_cannot_be_had_refuses_the_sandbox() {
     let (_d, root) = a_dir();
@@ -345,9 +313,6 @@ fn a_declared_runtime_that_cannot_be_had_refuses_the_sandbox() {
     assert!(records.is_empty(), "nothing was fetched: {records:?}");
 }
 
-/// (#3831) Only what is declared: a workload that declares Python alone
-/// gets no Node from the host-only supply, and one that declares nothing
-/// gets nothing.
 #[test]
 fn the_declared_only_supply_fetches_only_what_is_declared() {
     let (_d, root) = a_dir();
@@ -406,9 +371,6 @@ fn the_declared_only_supply_fetches_only_what_is_declared() {
     );
 }
 
-/// (#3831) A new install removes only unpinned builds of its own runtime:
-/// a Node install, which passes Node's pins, never takes an unused Python
-/// install for unpinned (it is not Node's).
 #[test]
 fn a_runtimes_cleanup_never_removes_another_runtimes_install() {
     let (_d, root) = a_dir();
@@ -434,10 +396,6 @@ fn a_runtimes_cleanup_never_removes_another_runtimes_install() {
     );
 }
 
-/// (#3831) `darkmux doctor`'s status of a runtime with no default: the
-/// builds pinned here, each with its install once there is one; an empty
-/// list on a machine with no pinned build (never `Unsupported`, which
-/// doctor warns about: a sandbox that declares nothing never asks for it).
 #[test]
 fn a_runtime_with_no_default_is_supplied_when_declared() {
     let (_d, root) = a_dir();
@@ -463,10 +421,6 @@ fn a_runtime_with_no_default_is_supplied_when_declared() {
     );
 }
 
-/// (#3832) What an image's `--version` printed, read as an exact release,
-/// and whether a declaration names it: the rule a declared version follows
-/// against pins (it names what starts with its numbers), held against what
-/// the image has.
 #[test]
 fn a_declaration_names_an_exact_version_by_its_leading_numbers() {
     assert_eq!(declared::version_printed(&NODE, "v24.22.3\n").as_deref(), Some("24.22.3"));
@@ -483,8 +437,6 @@ fn a_declaration_names_an_exact_version_by_its_leading_numbers() {
     assert!(!declared::names_version("v24", "24.22.3"), "a declaration darkmux does not read names nothing");
 }
 
-/// (#3832) A runtime's series is how much of its version marks a line of
-/// releases: Node's major, Python's major and minor.
 #[test]
 fn a_runtimes_series_is_its_major_or_its_major_and_minor() {
     assert_eq!(declared::series_of("node", "24.22.3").as_deref(), Some("24"));

@@ -1,37 +1,19 @@
-//! (#3831) The runtimes a lab workload declares (`workload.runtimes`,
-//! `{"node": "24", "python": "3.13"}`), and the pinned build each one names.
-//!
-//! **The version rule.** A version is one to three dot-separated numbers:
-//! a major (`24`), a major and minor (`3.13`), or an exact release
-//! (`24.22.3`). It names the newest pinned build whose version starts with
-//! those numbers. Nothing else is read (no range, no `v` prefix, no `lts`,
-//! no `latest`), and a version no pin matches is refused naming the pinned
-//! ones: only a pinned build is ever fetched, and a declared runtime is
-//! never replaced by another version or by the host's.
-//!
-//! **Where it applies.** In a sandbox on the host (Seatbelt, Landlock) and
-//! for tests run on the host (`runtime.tests_on_host`): the declared build
-//! is installed and first on PATH, and a project's own files (`.nvmrc`) are
-//! not read for that runtime. In a container the workload's `image` supplies
-//! its runtimes and the declaration is not used.
+//! (#3831) A workload's declared runtimes: one to three numbers name the newest pin starting with them; anything
+//! else, or no matching pin, is refused, never replaced by another build or the host's.
 
 use super::pins::{Pin, Version};
 use super::{Runtime, RUNTIMES};
 use std::collections::BTreeMap;
 
-/// A workload's declared runtimes: each runtime's name (a [`Runtime::name`])
-/// and the version it asks for, as the workload wrote it.
 pub type Declarations = BTreeMap<String, String>;
 
-/// No declared runtimes: what every caller that is not a lab run passes.
+/// What every caller that is not a lab run passes.
 pub static NONE_DECLARED: Declarations = BTreeMap::new();
 
-/// The managed runtime named `name`.
 pub fn runtime_named(name: &str) -> Option<&'static Runtime> {
     RUNTIMES.iter().copied().find(|r| r.name == name)
 }
 
-/// `text`'s numbers, when it is one to three dot-separated runs of digits.
 fn parts(text: &str) -> Option<Vec<u32>> {
     let parts: Vec<&str> = text.split('.').collect();
     let digits = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
@@ -41,7 +23,6 @@ fn parts(text: &str) -> Option<Vec<u32>> {
     parts.iter().map(|p| p.parse().ok()).collect()
 }
 
-/// Whether `version` starts with `parts`.
 fn starts_with(version: Version, parts: &[u32]) -> bool {
     [version.major, version.minor, version.patch]
         .iter()
@@ -49,7 +30,6 @@ fn starts_with(version: Version, parts: &[u32]) -> bool {
         .all(|(v, p)| v == p)
 }
 
-/// The pinned versions in `pins`, newest first, without repeats.
 fn pinned(pins: &[Pin]) -> String {
     let mut versions: Vec<Version> = pins.iter().map(|p| p.version).collect();
     versions.sort_by(|a, b| b.cmp(a));
@@ -61,8 +41,6 @@ fn pinned(pins: &[Pin]) -> String {
         .join(", ")
 }
 
-/// The newest of `pins` that `version` of `runtime` names, or why none is:
-/// a version darkmux does not read, or one no pin matches.
 pub fn pick_declared<'p>(
     runtime: &Runtime,
     version: &str,
@@ -90,9 +68,7 @@ pub fn pick_declared<'p>(
     })
 }
 
-/// Why darkmux cannot supply `name` at `version` on any machine (a runtime
-/// it does not manage, a version it does not read or does not pin), or
-/// `None` when it can on some platform.
+/// `None` when darkmux can supply `name` at `version` on some platform.
 pub fn declaration_problem(name: &str, version: &str) -> Option<String> {
     let Some(runtime) = runtime_named(name) else {
         let names: Vec<&str> = RUNTIMES.iter().map(|r| r.name).collect();
@@ -108,8 +84,6 @@ pub fn declaration_problem(name: &str, version: &str) -> Option<String> {
     pick_declared(runtime, version, runtime.pins).err()
 }
 
-/// Every problem with `declared`, one line each, in name order (empty when
-/// darkmux can supply every one on some platform).
 pub fn problems(declared: &Declarations) -> Vec<String> {
     declared
         .iter()
@@ -117,16 +91,12 @@ pub fn problems(declared: &Declarations) -> Vec<String> {
         .collect()
 }
 
-/// (#3834) Why `kind` cannot hold a declared runtime that runs its own server, or `None`.
 pub fn local_server_problem(declared: &Declarations, kind: darkmux_sandbox::BackendKind) -> Option<String> {
     let runtime = declared.keys().filter_map(|n| runtime_named(n)).find(|r| r.local_server)?;
     darkmux_sandbox::local_server_refusal(kind)
         .map(|why| format!("the workload declares {}, which runs a server of its own, and {why}", runtime.display))
 }
 
-/// The build of each declared runtime for `platform` (this host's, as
-/// `darkmux_platform::Platform::node_release_platform` names it), or why one
-/// cannot be had there.
 pub fn resolve(
     declared: &Declarations,
     platform: Option<&str>,
@@ -137,7 +107,6 @@ pub fn resolve(
         .collect()
 }
 
-/// [`resolve`] for one declaration.
 fn resolve_one(
     name: &str,
     version: &str,
@@ -165,9 +134,7 @@ fn resolve_one(
     pick_declared(runtime, version, &pins).map(|p| (runtime, *p))
 }
 
-/// The exact version of each declared runtime on `platform`, by name: what a
-/// run's manifest records (`isolation.runtimes`). Empty when one cannot be
-/// had (the run is refused before it starts).
+/// What a run's manifest records (`isolation.runtimes`). Empty when one cannot be had: the run is refused first.
 pub fn exact_versions(declared: &Declarations, platform: Option<&str>) -> BTreeMap<String, String> {
     resolve(declared, platform)
         .map(|got| {
@@ -186,7 +153,6 @@ pub fn version_printed(runtime: &Runtime, output: &str) -> Option<String> {
     })
 }
 
-/// (#3832, #3834) Whether `declared` names `exact` (two or three numbers) by the pin rule.
 pub fn names_version(declared: &str, exact: &str) -> bool {
     match (parts(declared), parts(exact)) {
         (Some(d), Some(e)) if e.len() >= 2 => e.starts_with(&d),
@@ -194,10 +160,7 @@ pub fn names_version(declared: &str, exact: &str) -> bool {
     }
 }
 
-/// (#3832) The series of `exact` for the runtime `name` (its first
-/// [`Runtime::series_parts`] numbers): `24` for Node 24.22.3, `3.13` for
-/// Python 3.13.1. `None` for a runtime darkmux does not know or a version
-/// less precise than a series.
+/// (#3832) `24` for Node 24.22.3, `3.13` for Python 3.13.1.
 pub fn series_of(name: &str, exact: &str) -> Option<String> {
     let want = runtime_named(name)?.series_parts;
     let numbers = parts(exact)?;

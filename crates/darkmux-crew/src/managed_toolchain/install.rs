@@ -1,32 +1,5 @@
-//! (#3561) Installing a pinned runtime build under `~/.darkmux/toolchains/`,
-//! and removing the ones no longer pinned. Nothing here is Node's: a
-//! runtime is its pins and its extras ([`Runtime`]).
-//!
-//! **Atomic.** The archive is downloaded into a fresh hidden sibling
-//! (`.<runtime>-<version>-<platform>.<pid>-<nanos>-<n>.partial`), hashed against its
-//! pin, unpacked there with the system `tar`, given the runtime's extras
-//! (read-only) and marked verified ([`MARKER`], naming the build and its
-//! pinned hash) before one `rename` moves the release folder into place. A
-//! failed or partial install is never at the final path, and a folder
-//! there without the marker is never used (nor deleted: darkmux did not
-//! make it). Two first uses at once each stage their own copy; the second
-//! `rename` fails against the first one's folder, which it then uses.
-//!
-//! **Extras** (Node's listen preload) are darkmux's own files, checked by
-//! content on every use: one an older darkmux wrote is replaced in place
-//! (written beside it, then renamed over it), so an upgrade never needs a
-//! new download.
-//!
-//! **Cleanup is by disuse.** Every use stamps its install ([`USED`]'s
-//! modified time, renewed at most once a [`USE_STAMP_EVERY`]), and a new
-//! install removes a darkmux install no longer pinned only once nobody has
-//! used it for [`UNUSED_FOR`]. So a still-running older darkmux (a
-//! `client serve` daemon from before an upgrade) keeps the build its
-//! sandboxes run on, and two binaries with different pins never delete
-//! each other's builds in turn.
-//!
-//! **Downloads** go through `curl`, darkmux's HTTPS client, held to https
-//! (redirects included) within [`DOWNLOAD_BOUND`].
+//! (#3561) Installs a pinned build under `~/.darkmux/toolchains/` atomically (staged, hashed, marked, one `rename`),
+//! keeps darkmux's extras current, and removes unpinned installs only after [`UNUSED_FOR`] of disuse.
 
 use super::pins::Pin;
 use super::{Runtime, Source};
@@ -35,69 +8,49 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
-/// The file in an install that says darkmux verified it: one line naming
-/// the build and its pinned SHA-256.
+/// One line naming the build and its pinned SHA-256.
 pub const MARKER: &str = ".darkmux-verified";
 
-/// How long one download may take (about 50 MB).
+/// About 50 MB.
 pub const DOWNLOAD_BOUND: Duration = Duration::from_secs(900);
 
-/// (#3561 re-review) How long connecting (DNS, TCP, TLS) may take, tried
-/// twice: a dead or blackholed host costs a sandbox start about 21 s, where
-/// it cost 93 s (30 s, three times) before.
+/// (#3561) Tried twice: a dead or blackholed host costs a sandbox start about 21 s.
 pub const CONNECT_BOUND: Duration = Duration::from_secs(10);
 
-/// How long unpacking may take.
 const UNPACK_BOUND: Duration = Duration::from_secs(300);
 
-/// What the download's process gets past [`DOWNLOAD_BOUND`] to end on its
-/// own before it is killed.
 const DOWNLOAD_GRACE: Duration = Duration::from_secs(30);
 
-/// How long the download's process is waited for: [`DOWNLOAD_BOUND`] and
-/// its grace.
 pub(super) const DOWNLOAD_STEP: Duration = Duration::from_secs(DOWNLOAD_BOUND.as_secs() + DOWNLOAD_GRACE.as_secs());
 
-/// How long the unpack's process is waited for.
 pub(super) const UNPACK_STEP: Duration = UNPACK_BOUND;
 
-/// (#3429) The longest one runtime's first-use install may take: its
-/// download step, then its unpack step.
 pub const INSTALL_BOUND: Duration = Duration::from_secs(DOWNLOAD_STEP.as_secs() + UNPACK_STEP.as_secs());
 
-/// A staging folder older than this is a crashed install's, never a live
-/// one's (a live install ends within [`INSTALL_BOUND`]).
+/// A live install ends within [`INSTALL_BOUND`], so an older staging folder is a crashed install's.
 pub const STALE_PARTIAL: Duration = Duration::from_secs(24 * 3600);
 
-/// The file in an install whose modified time is its last use.
+/// Its modified time is the install's last use.
 pub const USED: &str = ".darkmux-used";
 
-/// How stale [`USED`] may be before a use renews it: a sandbox start
-/// writes it at most once a day.
+/// A sandbox start writes it at most once a day.
 pub const USE_STAMP_EVERY: Duration = Duration::from_secs(24 * 3600);
 
-/// How long an unpinned install must go unused before cleanup removes it.
 pub const UNUSED_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// A verified install.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     pub pin: Pin,
-    /// The release folder: `<toolchains>/<runtime>-<version>-<platform>`.
     pub dir: PathBuf,
-    /// What its extras add to a sandbox's environment, each value appended
-    /// to the variable's own (Node's `NODE_OPTIONS=--require "<preload>"`).
+    /// Each value appended to the variable's own (Node's `NODE_OPTIONS=--require "<preload>"`).
     pub env: Vec<(String, String)>,
 }
 
 impl Installed {
-    /// Its `bin` folder, which goes first on a sandbox's PATH.
     pub fn bin(&self) -> PathBuf {
         self.dir.join("bin")
     }
 
-    /// The install as the sandbox's toolchain seam takes it: its folder
-    /// granted read-only, its `bin` searched first, its extras' environment.
     pub fn managed(&self) -> darkmux_sandbox::toolchain::Managed {
         darkmux_sandbox::toolchain::Managed {
             root: self.dir.clone(),
@@ -108,31 +61,22 @@ impl Installed {
     }
 }
 
-/// What an install is doing, for a stage a preview shows and the flow
-/// records a run writes. Only a fetch reports: a verified install already
-/// there says nothing.
+/// Only a fetch reports: a verified install already there says nothing.
 #[derive(Debug, Clone, Copy)]
 pub enum Note<'a> {
-    /// The download began.
     Fetching { runtime: &'a Runtime, pin: &'a Pin },
-    /// The archive matched its pin and is installed.
     Ready {
         runtime: &'a Runtime,
         pin: &'a Pin,
         elapsed: Duration,
     },
-    /// Nothing was installed, for `reason`.
     Failed {
         runtime: &'a Runtime,
         pin: &'a Pin,
         elapsed: Duration,
         reason: &'a str,
     },
-    /// (#3561) `runtime` could not be had here (`reason`). `required`: the
-    /// project declares it, and the sandbox is refused; otherwise the
-    /// sandbox runs without it. `pin` is the build that was chosen, when
-    /// one was (none on a machine with no pinned build, or when the
-    /// project's declaration was refused).
+    /// (#3561) `required`: the project declares it and the sandbox is refused. `pin` is `None` when no build was chosen.
     Unavailable {
         runtime: &'a Runtime,
         pin: Option<&'a Pin>,
@@ -140,12 +84,10 @@ pub enum Note<'a> {
         reason: &'a str,
         required: bool,
     },
-    /// (#3561 re-review) Something about the project the caller should say
-    /// (a `package.json` darkmux could not read, which declares nothing).
+    /// (#3561) A `package.json` darkmux could not read, which declares nothing.
     Notice { runtime: &'a Runtime, text: &'a str },
 }
 
-/// The marker's line for `pin`.
 fn marker_text(pin: &Pin) -> String {
     format!(
         "{} {} {} sha256 {}\n",
@@ -153,16 +95,13 @@ fn marker_text(pin: &Pin) -> String {
     )
 }
 
-/// Whether `dir` is `pin`'s install, as darkmux verified it: a folder (not a
-/// link) holding the marker for exactly this build and `bin/<program>`.
+/// A folder (not a link) holding the marker for exactly this build and `bin/<program>`.
 pub(super) fn verified(dir: &Path, pin: &Pin) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
         && std::fs::read_to_string(dir.join(MARKER)).is_ok_and(|t| t == marker_text(pin))
         && dir.join("bin").join(pin.program).is_file()
 }
 
-/// What `runtime`'s extras add to a sandbox's environment for an install
-/// in `dir`: `<flag> "<path>"` appended to each named variable.
 pub(super) fn extras_env(runtime: &Runtime, dir: &Path) -> Vec<(String, String)> {
     runtime
         .extras
@@ -178,9 +117,7 @@ pub(super) fn extras_env(runtime: &Runtime, dir: &Path) -> Vec<(String, String)>
         .collect()
 }
 
-/// Write `runtime`'s extras into `dir` that are missing or not darkmux's
-/// current text: each written beside its path and renamed over it,
-/// read-only.
+/// Each written beside its path and renamed over it, read-only.
 fn write_extras(runtime: &Runtime, dir: &Path) -> Result<(), String> {
     for x in runtime.extras {
         let path = dir.join(x.path);
@@ -216,9 +153,7 @@ fn read_only(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `pin`'s verified install under `root`, its extras current, when there
-/// is one. A stat and a few small reads: the cost every sandbox start pays
-/// once the runtime is there.
+/// A stat and a few small reads: the cost every sandbox start pays once the runtime is there.
 pub fn installed(runtime: &Runtime, pin: &Pin, root: &Path) -> Result<Option<Installed>, String> {
     let dir = root.join(pin.dir_name());
     if !verified(&dir, pin) {
@@ -227,7 +162,6 @@ pub fn installed(runtime: &Runtime, pin: &Pin, root: &Path) -> Result<Option<Ins
     in_use(runtime, pin, dir).map(Some)
 }
 
-/// The verified install at `dir`, its extras current and its use stamped.
 fn in_use(runtime: &Runtime, pin: &Pin, dir: PathBuf) -> Result<Installed, String> {
     write_extras(runtime, &dir)?;
     stamp_use(&dir, SystemTime::now());
@@ -238,9 +172,7 @@ fn in_use(runtime: &Runtime, pin: &Pin, dir: PathBuf) -> Result<Installed, Strin
     })
 }
 
-/// Renew `dir`'s [`USED`] stamp when it is missing or older than
-/// [`USE_STAMP_EVERY`] at `now`. Best effort: a stamp that cannot be
-/// written leaves the install looking unused sooner, nothing worse.
+/// Best effort: a stamp that cannot be written leaves the install looking unused sooner, nothing worse.
 fn stamp_use(dir: &Path, now: SystemTime) {
     let path = dir.join(USED);
     let fresh = std::fs::metadata(&path)
@@ -258,8 +190,7 @@ fn stamp_use(dir: &Path, now: SystemTime) {
     }
 }
 
-/// When `dir` was last used: its [`USED`] stamp, else its [`MARKER`]'s
-/// time (an install no use has stamped yet).
+/// Falls back to the [`MARKER`]'s time for an install no use has stamped yet.
 fn last_use(dir: &Path) -> Option<SystemTime> {
     [USED, MARKER].iter().find_map(|f| {
         std::fs::metadata(dir.join(f))
@@ -268,10 +199,6 @@ fn last_use(dir: &Path) -> Option<SystemTime> {
     })
 }
 
-/// `pin`'s install under `root`: the verified one already there, else
-/// fetched, checked against the pin and installed atomically, reporting
-/// each step through `note`. A failure installs nothing and says why and
-/// what to do. A new install removes what `source` no longer pins.
 pub fn ensure(
     runtime: &Runtime,
     pin: &Pin,
@@ -280,9 +207,8 @@ pub fn ensure(
     note: &mut dyn FnMut(&Note),
 ) -> Result<Installed, String> {
     let dir = root.join(pin.dir_name());
-    // (#3561 review) Whether anything is there first, then whether it is
-    // verified: an install a concurrent first use renames into place
-    // between the two is seen whole, never refused as half made.
+    // (#3561) Whether anything is there first, then whether it is verified: an install a concurrent first use renames
+    // into place between the two is seen whole, never refused as half made.
     if std::fs::symlink_metadata(&dir).is_ok() {
         if verified(&dir, pin) {
             return in_use(runtime, pin, dir);
@@ -329,7 +255,6 @@ pub fn ensure(
     }
 }
 
-/// A fresh staging folder beside the install, made by this call alone.
 fn staging_dir(root: &Path, pin: &Pin) -> Result<PathBuf, String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -346,9 +271,6 @@ fn staging_dir(root: &Path, pin: &Pin) -> Result<PathBuf, String> {
     Ok(temp)
 }
 
-/// Download, check and unpack `pin` into `temp`, give the release folder
-/// the runtime's extras and mark it verified: that folder, ready to move
-/// into place.
 fn fetch_into(runtime: &Runtime, pin: &Pin, temp: &Path) -> Result<PathBuf, String> {
     let archive = temp.join(pin.archive());
     download(pin.url, &archive)?;
@@ -371,8 +293,7 @@ fn fetch_into(runtime: &Runtime, pin: &Pin, temp: &Path) -> Result<PathBuf, Stri
     Ok(inner)
 }
 
-/// Move the staged release folder to `dir`, its final path. A concurrent
-/// install that got there first leaves its verified folder, which counts.
+/// A concurrent install that got there first leaves its verified folder, which counts.
 pub(super) fn land(pin: &Pin, inner: &Path, dir: &Path) -> Result<(), String> {
     match std::fs::rename(inner, dir) {
         Ok(()) => Ok(()),
@@ -386,12 +307,8 @@ pub(super) fn land(pin: &Pin, inner: &Path, dir: &Path) -> Result<(), String> {
     }
 }
 
-/// `curl`'s fetch of `url` into `to`: no `~/.curlrc` (`-q`), failing on an
-/// HTTP error, only over https (redirects included), or `file:` for a test
-/// build's fixture; giving up on a host that does not connect within
-/// [`CONNECT_BOUND`] (one retry) or a transfer that stalls.
+/// No `~/.curlrc` (`-q`), https only (redirects included) or a test build's `file:` URL; one retry on connect.
 pub(super) fn download_command(url: &str, to: &Path) -> Command {
-    // https always; a test build's local fixture is a `file:` URL.
     let scheme = if url.starts_with("file:") {
         "file"
     } else {
@@ -412,8 +329,7 @@ pub(super) fn download_command(url: &str, to: &Path) -> Command {
             "--retry",
             "1",
         ])
-        // A transfer that stalls (under 1 KiB/s for 30 s) gives up rather
-        // than holding a sandbox start for the whole bound.
+        // A stall (under 1 KiB/s for 30 s) gives up rather than holding a sandbox start for the whole bound.
         .args(["--speed-limit", "1024", "--speed-time", "30"])
         .args(["--max-time", &DOWNLOAD_BOUND.as_secs().to_string(), "-o"])
         .arg(to)
@@ -421,7 +337,6 @@ pub(super) fn download_command(url: &str, to: &Path) -> Command {
     cmd
 }
 
-/// Fetch `url` into `to` ([`download_command`]).
 fn download(url: &str, to: &Path) -> Result<(), String> {
     let cmd = download_command(url, to);
     let fix = "Nothing was installed. Check that this machine reaches the download's host (behind a proxy, set \
@@ -444,7 +359,6 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
     }
 }
 
-/// Refuse an archive whose SHA-256 is not `pin`'s.
 fn check_hash(runtime: &Runtime, pin: &Pin, archive: &Path) -> Result<(), String> {
     let got = darkmux_types::sha256::file_hex(archive)
         .map_err(|e| format!("hashing {}: {e}", archive.display()))?;
@@ -465,8 +379,7 @@ fn check_hash(runtime: &Runtime, pin: &Pin, archive: &Path) -> Result<(), String
     ))
 }
 
-/// Unpack `archive` into `into` with the system `tar` (bsdtar on a Mac, GNU
-/// tar on Linux).
+/// bsdtar on a Mac, GNU tar on Linux.
 fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
     let mut cmd = Command::new("tar");
     cmd.arg("-xzf").arg(archive).arg("-C").arg(into);
@@ -484,13 +397,8 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
     }
 }
 
-/// Remove from `root` what darkmux installed of a runtime `pins` covers,
-/// `pins` no longer names and nobody used for [`UNUSED_FOR`] before `now`, and
-/// staging folders a crashed install left over [`STALE_PARTIAL`] before
-/// `now`; the paths removed. Only a real folder
-/// (never a link) directly in `root` is touched: an install only when it
-/// holds darkmux's [`MARKER`] for the runtime its name starts with, a
-/// staging folder only by its own name. Anything else there is left alone.
+/// Only a real folder (never a link) directly in `root` is touched: an install only when it holds darkmux's [`MARKER`]
+/// for the runtime its name starts with, a staging folder only by its own name.
 pub fn remove_unpinned(root: &Path, pins: &[Pin], now: SystemTime) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
@@ -511,8 +419,6 @@ pub fn remove_unpinned(root: &Path, pins: &[Pin], now: SystemTime) -> Vec<PathBu
     removed
 }
 
-/// A staging folder (`.<runtime>-...partial`) last written over
-/// [`STALE_PARTIAL`] before `now`.
 fn stale_partial(name: &str, meta: &std::fs::Metadata, now: SystemTime) -> bool {
     let named = super::RUNTIMES
         .iter()
@@ -526,9 +432,6 @@ fn stale_partial(name: &str, meta: &std::fs::Metadata, now: SystemTime) -> bool 
             .is_some_and(|age| age >= STALE_PARTIAL)
 }
 
-/// A darkmux install of a runtime `pins` covers (its name that runtime's
-/// and its [`MARKER`] too) that `pins` does not name and nobody used for
-/// [`UNUSED_FOR`] before `now`.
 fn unused_unpinned(path: &Path, name: &str, pins: &[Pin], now: SystemTime) -> bool {
     let ours = |runtime: &str| {
         name.starts_with(&format!("{runtime}-"))
@@ -538,9 +441,7 @@ fn unused_unpinned(path: &Path, name: &str, pins: &[Pin], now: SystemTime) -> bo
     let unused = last_use(path)
         .and_then(|at| now.duration_since(at).ok())
         .is_some_and(|idle| idle >= UNUSED_FOR);
-    // (#3831) Only an install of a runtime `pins` covers: a Node install
-    // passes only Node's pins, and must never take Python's builds for
-    // unpinned.
+    // (#3831) A Node install passes only Node's pins, and must never take Python's builds for unpinned.
     !pins.iter().any(|p| p.dir_name() == name)
         && pins.iter().any(|p| ours(p.runtime))
         && unused

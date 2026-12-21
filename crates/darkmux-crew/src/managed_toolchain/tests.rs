@@ -1,15 +1,9 @@
-//! (#3561) The managed runtimes (Node): which version a project gets, the
-//! verified atomic install, its refusals, the cleanup, its extras (the
-//! listen preload) and its flow records. Every download is from a local
-//! `file://` fixture with its own pinned hashes; no test reaches the
-//! network. The preload's behavior is checked against a real `node`.
 
 use super::*;
 use darkmux_types::session_id::{RunId, SessionId};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// A platform whose pins the fixture builds, whatever this host is.
 const PLATFORM: &str = "darwin-arm64";
 
 fn a_dir() -> (tempfile::TempDir, PathBuf) {
@@ -18,8 +12,6 @@ fn a_dir() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
-/// A local download host under `root/dist`, and the toolchains folder to
-/// install into.
 fn a_source(root: &Path) -> (Source, PathBuf) {
     (
         fixture::build(&NODE, &root.join("dist"), Some(PLATFORM)),
@@ -43,7 +35,6 @@ fn request(from: Declared, text: &str) -> Request {
     }
 }
 
-/// What `text` (in `from`) picks among the real pins for one platform.
 fn pick(from: Declared, text: &str) -> Result<String, String> {
     let pins = Source::official(&NODE).pins_for(PLATFORM);
     choose(Some(&request(from, text)), &pins).map(|p| p.version.to_string())
@@ -63,7 +54,6 @@ fn install(pin: &Pin, toolchains: &Path, source: &Source) -> Result<Installed, S
     ensure(&NODE, pin, toolchains, source, &mut |_| {})
 }
 
-/// The entries of `root` whose names start with `.` (staging folders).
 fn staging_left(root: &Path) -> Vec<String> {
     std::fs::read_dir(root)
         .map(|r| {
@@ -75,11 +65,6 @@ fn staging_left(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// (#3561) The pin table: every row keyed by (runtime, version,
-/// platform) with its official URL and the archive folder holding `bin`;
-/// each LTS line for each of the four platforms; each hash 64 lowercase
-/// hex digits. A project with no declaration gets the newest pin of the
-/// default line.
 #[test]
 fn the_pins_cover_every_line_and_platform_and_the_default_is_the_active_lts() {
     let pins = Source::official(&NODE).pins_for(PLATFORM);
@@ -124,7 +109,6 @@ fn the_pins_cover_every_line_and_platform_and_the_default_is_the_active_lts() {
     assert!(RUNTIMES.iter().any(|r| r.name == "node"));
 }
 
-/// (#3561) Every form darkmux reads resolves to the newest pin it allows.
 #[test]
 fn each_supported_form_resolves_to_the_newest_pin_it_allows() {
     let cases = [
@@ -162,8 +146,6 @@ fn each_supported_form_resolves_to_the_newest_pin_it_allows() {
     }
 }
 
-/// (#3561) A version no pin satisfies is refused, naming the nearest pin
-/// and every pinned version: only a pinned build is ever fetched.
 #[test]
 fn an_unpinned_version_is_refused_naming_the_nearest_pin() {
     let why = pick(Declared::Nvmrc, "22.5.0").unwrap_err();
@@ -186,8 +168,6 @@ fn an_unpinned_version_is_refused_naming_the_nearest_pin() {
         .contains("nearest is 22.23.5"));
 }
 
-/// (#3561) Every form darkmux does not read is refused by name, saying
-/// which forms it reads; `lts/<codename>` with no pin lists the ones it has.
 #[test]
 fn an_unreadable_form_is_refused_by_name() {
     for text in [
@@ -228,10 +208,6 @@ fn an_unreadable_form_is_refused_by_name() {
     );
 }
 
-/// (#3561) `^` keeps a version's first nonzero part, as npm reads it: below
-/// 1.0.0 that part is the minor (`^0.2` stays under 0.3.0) or, under 0.1.0,
-/// the patch (`^0.0.3` is 0.0.3 alone); `^*` allows every version. Read
-/// against pins below 1.0.0, which the real table has none of.
 #[test]
 fn a_caret_keeps_the_first_nonzero_part() {
     let pins: Vec<Pin> = [
@@ -277,9 +253,6 @@ fn a_caret_keeps_the_first_nonzero_part() {
     }
 }
 
-/// (#3561 review) A version part at the largest a part holds is refused as
-/// unreadable wherever its bound would step past it: never a panic, and
-/// never a wrap-around (`>4294967295` read as `>=0.0.0` picked 26).
 #[test]
 fn a_bound_past_the_largest_version_part_is_refused_not_wrapped() {
     for text in [
@@ -304,8 +277,6 @@ fn a_bound_past_the_largest_version_part_is_refused_not_wrapped() {
     );
 }
 
-/// (#3561 review) A leading UTF-8 byte order mark (npm strips it from
-/// `package.json`) is not part of a declaration, in any of the three files.
 #[test]
 fn a_byte_order_mark_is_not_part_of_a_declaration() {
     let (_d, root) = a_dir();
@@ -332,9 +303,6 @@ fn a_byte_order_mark_is_not_part_of_a_declaration() {
     }
 }
 
-/// (#3561) Where a project declares its version: `.nvmrc`, then
-/// `.node-version`, then `engines.node`, in the first folder that has any;
-/// a comment and blank lines skipped; nothing declared is `None`.
 #[test]
 fn the_first_declaration_wins_in_file_then_folder_order() {
     let (_d, root) = a_dir();
@@ -372,10 +340,6 @@ fn the_first_declaration_wins_in_file_then_folder_order() {
     );
 }
 
-/// (#3561) A declaration is read only from a regular file of the folder
-/// itself: a link is refused, never followed (the workspace is written by a
-/// run); a non-string `engines.node` is refused; a `package.json` that does
-/// not parse declares nothing.
 #[test]
 fn a_declaration_is_read_only_from_a_regular_file() {
     let (_d, root) = a_dir();
@@ -403,10 +367,6 @@ fn a_declaration_is_read_only_from_a_regular_file() {
     assert_eq!(declared_in(&[&ws]).unwrap(), None);
 }
 
-/// (#3561) The first use downloads, checks the pinned hash, installs
-/// atomically at `<runtime>-<version>-<platform>` with the listen preload
-/// read-only in it and says so; the install runs; a second use is the
-/// verified install with no fetch.
 #[test]
 fn the_first_use_installs_a_verified_node_and_later_uses_fetch_nothing() {
     let (_d, root) = a_dir();
@@ -475,8 +435,6 @@ fn the_first_use_installs_a_verified_node_and_later_uses_fetch_nothing() {
     assert_eq!(installed(&NODE, &pin, &toolchains), Ok(Some(got)));
 }
 
-/// (#3561) A preload an older darkmux wrote (or one removed) is put back as
-/// this darkmux's, in place and read-only, with no new download.
 #[test]
 fn a_stale_preload_is_replaced_without_a_download() {
     let (_d, root) = a_dir();
@@ -503,8 +461,6 @@ fn a_stale_preload_is_replaced_without_a_download() {
     }
 }
 
-/// (#3561) An archive that does not hash to its pin installs nothing and
-/// says why: never an unverified binary.
 #[test]
 fn a_hash_mismatch_installs_nothing() {
     let (_d, root) = a_dir();
@@ -528,7 +484,6 @@ fn a_hash_mismatch_installs_nothing() {
     assert_eq!(installed(&NODE, &pin, &toolchains), Ok(None));
 }
 
-/// (#3561) A download that fails installs nothing and names the fix.
 #[test]
 fn a_failed_download_installs_nothing_and_names_the_fix() {
     let (_d, root) = a_dir();
@@ -549,9 +504,6 @@ fn a_failed_download_installs_nothing_and_names_the_fix() {
     assert_eq!(staging_left(&toolchains), Vec::<String>::new());
 }
 
-/// (#3561) An archive that hashes to its pin but fails to unpack partway
-/// (cut short) never becomes usable: nothing is at the install's path, so
-/// no later sandbox finds a half-unpacked runtime.
 #[test]
 fn a_partial_unpack_never_becomes_an_install() {
     let (_d, root) = a_dir();
@@ -596,9 +548,6 @@ fn a_partial_unpack_never_becomes_an_install() {
     );
 }
 
-/// (#3561) An archive that hashes to its pin but holds no program where the
-/// release keeps it (`<top>/bin/node`) installs nothing and says what it
-/// lacked: a release folder without its runtime is never marked verified.
 #[test]
 fn an_archive_without_its_program_installs_nothing() {
     let (_d, root) = a_dir();
@@ -630,8 +579,6 @@ fn an_archive_without_its_program_installs_nothing() {
     assert_eq!(installed(&NODE, &hollow, &toolchains), Ok(None));
 }
 
-/// (#3561) A folder at the install's path that darkmux did not verify is
-/// neither used nor deleted: the start is refused, naming how to clear it.
 #[test]
 fn an_unverified_folder_at_the_install_path_is_refused_and_kept() {
     let (_d, root) = a_dir();
@@ -660,8 +607,6 @@ fn an_unverified_folder_at_the_install_path_is_refused_and_kept() {
     );
 }
 
-/// (#3561) Two first uses at once each stage their own copy; both get the
-/// one verified install and nothing is left half done.
 #[test]
 fn concurrent_first_uses_share_one_verified_install() {
     let (_d, root) = a_dir();
@@ -680,9 +625,6 @@ fn concurrent_first_uses_share_one_verified_install() {
     assert_eq!(staging_left(&toolchains), Vec::<String>::new());
 }
 
-/// (#3561) A staged install that loses the race to the final path uses the
-/// winner's verified folder; one that loses to an unverified folder is
-/// refused.
 #[test]
 fn a_lost_rename_uses_the_winners_install_only_when_verified() {
     let (_d, root) = a_dir();
@@ -701,12 +643,10 @@ fn a_lost_rename_uses_the_winners_install_only_when_verified() {
     assert!(why.contains("installing node 26.13.1"), "{why}");
 }
 
-/// The time `path` was last modified.
 fn mtime(path: &Path) -> std::time::SystemTime {
     std::fs::metadata(path).unwrap().modified().unwrap()
 }
 
-/// Set `path`'s modified time to `at`.
 fn set_mtime(path: &Path, at: std::time::SystemTime) {
     std::fs::File::options()
         .write(true)
@@ -716,12 +656,6 @@ fn set_mtime(path: &Path, at: std::time::SystemTime) {
         .unwrap();
 }
 
-/// (#3561) Cleanup removes only what darkmux installed, no longer pins
-/// and nobody used for [`UNUSED_FOR`], and staging folders a crashed
-/// install left a day ago; a pinned install, an unpinned one used within
-/// the week, a folder without darkmux's marker, another runtime's, a link,
-/// a file and a fresh staging folder stay. Ages are measured from each
-/// folder's own stamp, never a fixed time.
 #[test]
 fn cleanup_removes_only_unused_darkmux_installs_no_longer_pinned() {
     let (_d, root) = a_dir();
@@ -794,9 +728,6 @@ fn cleanup_removes_only_unused_darkmux_installs_no_longer_pinned() {
     );
 }
 
-/// (#3561 review) A new install removes an unpinned build unused for a
-/// week, and keeps one a still-running older darkmux used today (its
-/// sandboxes run on it).
 #[test]
 fn a_new_install_removes_only_unpinned_builds_unused_for_a_week() {
     let (_d, root) = a_dir();
@@ -824,9 +755,6 @@ fn a_new_install_removes_only_unpinned_builds_unused_for_a_week() {
     assert!(live.exists(), "an unpinned build in use today was removed");
 }
 
-/// (#3561 review) Using an install stamps it, at most once a day: a stamp
-/// older than [`USE_STAMP_EVERY`] is renewed, a fresher one is left as it
-/// is (no write on every sandbox start).
 #[test]
 fn using_an_install_stamps_it_at_most_daily() {
     let (_d, root) = a_dir();
@@ -855,9 +783,6 @@ fn using_an_install_stamps_it_at_most_daily() {
     assert!(stamp.exists(), "a missing stamp was not written");
 }
 
-/// (#3561) `provide`: the project's declaration picks the pin, which is
-/// installed; a platform with no pins is refused, as is a declaration
-/// darkmux will not read, before anything is fetched.
 #[test]
 fn provide_installs_what_the_project_declares() {
     let (_d, root) = a_dir();
@@ -900,9 +825,6 @@ fn provide_installs_what_the_project_declares() {
     assert!(!fetched, "an unreadable declaration fetched something");
 }
 
-/// (#3561) A fetch's flow records: `toolchain.fetch`, `.ready` and
-/// `.error` (at error level, with the reason), on the run's session when
-/// the sandbox has one and none otherwise; never an execution's record.
 #[test]
 fn a_fetch_writes_one_record_per_step() {
     let pin = NODE.pins[0];
@@ -981,8 +903,6 @@ fn a_fetch_writes_one_record_per_step() {
     );
 }
 
-/// (#3561) `darkmux doctor`'s reading: fetched on first use until it is
-/// installed, then the verified install; nothing for a machine with no pin.
 #[test]
 fn the_status_is_will_fetch_until_installed() {
     let (_d, root) = a_dir();
@@ -1003,8 +923,7 @@ fn the_status_is_will_fetch_until_installed() {
     );
 }
 
-/// A real `node` on this host's PATH (outside any sandbox), for the
-/// preload's behavior: its semantics are Node's, not darkmux's.
+/// A real `node` on this host's PATH, outside any sandbox: the preload's semantics are Node's, not darkmux's.
 fn a_real_node() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -1019,8 +938,6 @@ fn a_real_node() -> Option<PathBuf> {
         })
 }
 
-/// The preload's checks, as a CommonJS script: each listen shape, the
-/// address it got, and whether a client reached it.
 const LISTEN_CHECKS: &str = r#"
 const http = require('http');
 const fs = require('fs');
@@ -1069,16 +986,13 @@ function express() {
 })();
 "#;
 
-/// The ES module check: an `.mjs` project's own server.
 const LISTEN_CHECK_ESM: &str = r#"
 import http from 'node:http';
 const s = http.createServer((q, r) => r.end('ok'));
 s.listen(0, () => { console.log(JSON.stringify({ esm: s.address().address })); s.close(); });
 "#;
 
-/// Run `script` (`name` in `dir`) under `node` with the preload in
-/// `NODE_OPTIONS` (after `--max-old-space-size`, so it is appended) or with
-/// none; its JSON line.
+/// The preload goes after `--max-old-space-size` in `NODE_OPTIONS`, so it is appended.
 fn run_checks(
     node: &Path,
     dir: &Path,
@@ -1111,16 +1025,7 @@ fn run_checks(
     .unwrap()
 }
 
-/// (#3561) The listen preload against a real Node: every listen that names
-/// no host (a port, none, a callback, a backlog, an `undefined` host, an
-/// options object, Express's `app.listen`, supertest's `app.listen(0)`)
-/// listens on 127.0.0.1 and is reached there, `fetch('http://localhost')`
-/// reaches it too (Node resolves `localhost` to `::1` first and falls back
-/// to 127.0.0.1), an ES module project gets it through `NODE_OPTIONS`, and
-/// an explicit `0.0.0.0` or `::`, or a unix socket, is left as asked.
-/// Without the preload the same server listens on every address, which is
-/// what it changes. Skipped, saying so, on a host with no `node` on PATH;
-/// `managed_toolchain::live` runs it under each pinned build.
+/// Skipped, saying so, on a host with no `node` on PATH; `managed_toolchain::live` runs it under each pinned build.
 #[test]
 fn the_listen_preload_binds_a_hostless_listen_to_the_loopback() {
     let Some(node) = a_real_node() else {
@@ -1130,8 +1035,6 @@ fn the_listen_preload_binds_a_hostless_listen_to_the_loopback() {
     check_listen_preload(&node);
 }
 
-/// [`the_listen_preload_binds_a_hostless_listen_to_the_loopback`] under
-/// `node`.
 pub(super) fn check_listen_preload(node: &Path) {
     let (_d, root) = a_dir();
     let preload = root.join("listen-loopback.cjs");
@@ -1190,13 +1093,7 @@ pub(super) fn check_listen_preload(node: &Path) {
     );
 }
 
-/// (#3561) Opt-in, against nodejs.org (`--run-ignored only`): every pinned
-/// build for this host, downloaded, checked against its pin and installed
-/// under a scratch folder (never `~/.darkmux`); the listen preload checked
-/// under each; and the default build run in a real sandbox on the host
-/// with the toolchain a sandbox gets (its `bin` first on PATH, its folder
-/// read-only, the preload in `NODE_OPTIONS`), a server in it listening on
-/// 127.0.0.1 and reached through `localhost`.
+/// Opt-in against nodejs.org (`--run-ignored only`); installs under a scratch folder, never `~/.darkmux`.
 mod live {
     use super::*;
 
@@ -1239,8 +1136,6 @@ mod live {
         }
     }
 
-    /// `node` from `installed`, in a sandbox on this host built the way a
-    /// contained command's is.
     fn in_a_sandbox(installed: &Installed, root: &Path) {
         use darkmux_sandbox::{Access, Limits, Mount, Network, SandboxBackend, SandboxPolicy};
         let backend: &dyn SandboxBackend = if darkmux_sandbox::SeatbeltBackend::available() {
@@ -1313,8 +1208,6 @@ mod live {
     }
 }
 
-/// (#3561, Kain's decision) A runtime is required only when the project
-/// declares it. What a sandbox start got, and the records it wrote.
 fn supplied(
     dirs: &[&Path],
     platform: Option<&str>,
@@ -1345,7 +1238,6 @@ fn note_kind(n: &Note) -> String {
     note_word(n)
 }
 
-/// The action and level of each record, as words.
 fn shapes(records: &[darkmux_flow::FlowRecord]) -> Vec<String> {
     records
         .iter()
@@ -1353,7 +1245,6 @@ fn shapes(records: &[darkmux_flow::FlowRecord]) -> Vec<String> {
         .collect()
 }
 
-/// A source whose every archive is missing (a failed download).
 fn unreachable(source: &Source, root: &Path) -> Source {
     let nowhere = fixture::leak(format!(
         "file://{}",
@@ -1368,9 +1259,6 @@ fn unreachable(source: &Source, root: &Path) -> Source {
     }
 }
 
-/// (#3561) Declared and failed: a project that names its Node version gets
-/// that Node or the sandbox is refused, with `toolchain.error` at error
-/// level and the remedy.
 #[test]
 fn a_declared_node_that_cannot_be_had_refuses_the_sandbox() {
     let (_d, root) = a_dir();
@@ -1434,18 +1322,12 @@ fn a_declared_node_that_cannot_be_had_refuses_the_sandbox() {
         (Some("26.13.1"), Some(pin_of(&source, 26).url)),
         "a refusal after a pin was chosen names it"
     );
-    // A declaration darkmux will not read at all (a link) still says the
-    // project asked for Node: refused, never skipped.
     std::fs::remove_file(ws.join(".nvmrc")).unwrap();
     std::fs::write(root.join("elsewhere"), "22\n").unwrap();
     std::os::unix::fs::symlink(root.join("elsewhere"), ws.join(".nvmrc")).unwrap();
     refused_before_a_fetch(Some(PLATFORM), &toolchains, "never reads through a link");
 }
 
-/// (#3561) Undeclared and failed: a project that names no Node version runs
-/// without managed Node when the default build cannot be had, warning
-/// (`toolchain.error` at warn level, once) and saying so to its caller; no
-/// toolchain, so no `NODE_OPTIONS` preload either.
 #[test]
 fn an_undeclared_node_that_cannot_be_had_is_skipped_with_a_warning() {
     let (_d, root) = a_dir();
@@ -1476,7 +1358,6 @@ fn an_undeclared_node_that_cannot_be_had_is_skipped_with_a_warning() {
     assert_eq!(records[0].payload_json()["tool"], "node");
 }
 
-/// (#3561) Undeclared and available: the default pin, installed and used.
 #[test]
 fn an_undeclared_node_gets_the_default_pin() {
     let (_d, root) = a_dir();
@@ -1495,11 +1376,6 @@ fn an_undeclared_node_gets_the_default_pin() {
     );
 }
 
-/// (#3561 re-review) The download is held to https, redirects included,
-/// for every URL that is not a test build's `file:` fixture; it gives up on
-/// a host that does not connect within [`install::CONNECT_BOUND`] (tried
-/// twice) and on a transfer that stalls, so a failed best-effort fetch
-/// costs a sandbox start seconds, not minutes.
 #[test]
 fn the_download_is_https_only_and_gives_up_on_a_dead_host() {
     let args = |url: &str| -> Vec<String> {
@@ -1540,8 +1416,6 @@ fn the_download_is_https_only_and_gives_up_on_a_dead_host() {
     );
 }
 
-/// (#3561 re-review) A link at the install's path is never a verified
-/// install, even to a verified one elsewhere: it is refused, not followed.
 #[test]
 fn a_link_at_the_install_path_is_not_an_install() {
     let (_d, root) = a_dir();
@@ -1555,11 +1429,6 @@ fn a_link_at_the_install_path_is_not_an_install() {
     assert!(why.contains("not a Node install darkmux verified"), "{why}");
 }
 
-/// (#3561 re-review) A `package.json` declares Node only through a readable
-/// `engines.node`. One darkmux cannot read (a link, over 1 MiB, not JSON)
-/// declares nothing: the sandbox gets the default pin and the reason is
-/// said; a readable one whose `engines.node` is unusable (not a string)
-/// still declares it and is refused.
 #[test]
 fn an_unreadable_package_json_declares_nothing_and_says_why() {
     let (_d, root) = a_dir();
@@ -1625,11 +1494,6 @@ fn an_unreadable_package_json_declares_nothing_and_says_why() {
     assert_eq!(shapes(&records), ["toolchain.error error"]);
 }
 
-/// (#3561 re-review) The unreadable-`package.json` notice follows
-/// `declared_in` exactly: said only when the search reached that file. A
-/// version file that declares stops it before; an empty or comment-only
-/// one does not; a readable `package.json` that declares in an earlier
-/// folder stops it before a later unreadable one.
 #[test]
 fn the_package_json_notice_follows_the_declaration_search() {
     let (_d, root) = a_dir();
@@ -1666,8 +1530,6 @@ fn the_package_json_notice_follows_the_declaration_search() {
     );
 }
 
-/// (#3561 re-review) With two unreadable `package.json` files on the
-/// search, the notice names the nearer one, the first the search reached.
 #[test]
 fn the_package_json_notice_names_the_nearest_unreadable_one() {
     let (_d, root) = a_dir();
@@ -1686,17 +1548,12 @@ fn the_package_json_notice_names_the_nearest_unreadable_one() {
     );
 }
 
-/// (#3429) A runtime's install bound is the sum of the bounds its steps
-/// are waited for (the download's process, then the unpack's), and the
-/// first-use bound counts one install per runtime.
 #[test]
 fn the_first_use_bound_is_every_runtimes_install_steps() {
     use install::{DOWNLOAD_STEP, UNPACK_STEP};
     assert_eq!(INSTALL_BOUND, DOWNLOAD_STEP + UNPACK_STEP);
     assert!(DOWNLOAD_STEP > DOWNLOAD_BOUND, "the download's process gets a grace past curl's own bound");
     assert_eq!(first_use_bound(2), INSTALL_BOUND * 2);
-    // (#3831) Only the runtimes every sandbox gets: a fleet job declares no
-    // runtimes, so a runtime with no default (Python) is never fetched for it.
     assert_eq!(
         FIRST_USE_BOUND,
         first_use_bound(RUNTIMES.iter().filter(|r| r.by_default).count())
@@ -1704,9 +1561,6 @@ fn the_first_use_bound_is_every_runtimes_install_steps() {
     assert_eq!(FIRST_USE_BOUND, INSTALL_BOUND);
 }
 
-/// (#3429, #3831) The default count reads each runtime's own flag, called at
-/// run time here as well as in `FIRST_USE_BOUND`'s initializer, and the
-/// bound it gives stays one install: 930 s of download, 300 s of unpack.
 #[test]
 fn the_default_count_counts_only_runtimes_every_sandbox_gets() {
     let count = |runtimes: &[&Runtime]| by_default_count(std::hint::black_box(runtimes));

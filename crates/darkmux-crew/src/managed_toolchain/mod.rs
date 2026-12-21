@@ -1,58 +1,5 @@
-//! (#3561) The runtimes darkmux supplies to the sandboxes it starts on the
-//! host for a workspace (Seatbelt on macOS, Landlock on Linux): dispatch,
-//! contained commands and client previews. Required where the project
-//! or the lab workload declares one, best effort where it does not (see
-//! below). Node.js ([`node`]) goes to every such sandbox; Python ([`python`],
-//! #3831) and PostgreSQL ([`postgres`], #3834) only where a lab workload
-//! declares them ([`declared`]). A container keeps its image's own runtimes
-//! and never comes here.
-//!
-//! A Mux Bot project is a web app, so Node is a dependency of the project,
-//! and darkmux supplies it because darkmux runs the project's code. A fresh
-//! Mac has no `node`, and a toolchain under the home (nvm) is not readable
-//! in a sandbox on the host.
-//!
-//! **One mechanism, one entry per runtime.** A [`Runtime`] is data: its
-//! pins (rows keyed by runtime, version and platform, each with its
-//! archive's URL, SHA-256 and the folder in it that holds `bin`,
-//! [`pins::Pin`]), its reader of which version a project asks for
-//! ([`Runtime::pick`]: Node's reads `.nvmrc`, `.node-version`, then
-//! `engines.node`), and its extras (files darkmux writes into the install
-//! and what they add to a sandbox's environment: Node's listen preload).
-//! The install ([`install`]), the sandbox grant, the flow records, the
-//! preview stage and the doctor rows are the same for every entry in
-//! [`RUNTIMES`]. Another runtime is another entry, not another mechanism.
-//!
-//! - **Install:** on first need, the pinned archive, checked against its
-//!   SHA-256 and installed atomically under
-//!   `~/.darkmux/toolchains/<runtime>-<version>-<platform>/`.
-//! - **Sandbox:** each install's `bin` first on the PATH, its folder
-//!   granted read-only ([`Installed::managed`], through
-//!   `darkmux_sandbox::toolchain`). No other part of `~/.darkmux` is added to
-//!   what a sandbox reads.
-//! - **Required only when declared** (Kain's decision): a runtime the
-//!   project declares (for Node an `.nvmrc` or `.node-version` naming a
-//!   version, even one darkmux cannot read or use (a link, `latest`), but
-//!   not an empty or comment-only one; or a readable `package.json`'s
-//!   `engines.node`; a `package.json` darkmux cannot read declares
-//!   nothing) must be had, or the sandbox
-//!   is refused. One it does not declare is best effort: its default build,
-//!   or, when that cannot be had (a download or verify failure, no build
-//!   pinned for this machine), the sandbox runs without it, with a warning
-//!   ([`supply`]). Never a host or unverified binary in its place. With no
-//!   managed Node there is no listen preload either: a host-less listen then
-//!   binds every address, and darkmux's listener watch (#3559) stops it.
-//! - **Declared by a lab workload (#3831):** `workload.runtimes` names a
-//!   runtime and version (`{"node": "24"}`); that pinned build is required
-//!   ([`declared`]'s version rule), and the project's own files are not read
-//!   for that runtime. A runtime with no default ([`Runtime::by_default`]
-//!   off: Python, PostgreSQL) is supplied only so; undeclared, it is skipped
-//!   and nothing is fetched.
-//! - **A runtime that runs a server (#3834):** PostgreSQL's makes its sandbox a local server's.
-//! - **Reporting:** a fetch writes `toolchain.fetch`, then `toolchain.ready`
-//!   or `toolchain.error` (error level when it refuses the sandbox, warn
-//!   level when the sandbox goes on without the runtime); a preview also
-//!   shows the fetch as a stage, which ends however the fetch ends.
+//! (#3561) The runtimes darkmux supplies to the host sandboxes it starts: one mechanism, one [`Runtime`] entry each.
+//! Required where the project or a lab workload declares one (#3831), best effort otherwise; never a host binary.
 
 pub mod declared;
 mod install;
@@ -88,50 +35,32 @@ pub use pins::{Pin, Version};
 use darkmux_flow::payload::{ToolchainPayload, ToolchainUse};
 use std::path::Path;
 
-/// A file darkmux writes into a runtime's install, and what it adds to a
-/// sandbox's environment.
 #[derive(Debug)]
 pub struct Extra {
-    /// Where, relative to the release folder.
+    /// Relative to the release folder.
     pub path: &'static str,
     pub content: &'static str,
-    /// `(variable, flag)`: `<flag> "<path>"` is appended to the variable in
-    /// every sandbox that runs the install (`NODE_OPTIONS`, `--require`).
+    /// `(variable, flag)`: `<flag> "<path>"` is appended to the variable in every sandbox that runs the install.
     pub env: Option<(&'static str, &'static str)>,
 }
 
-/// One runtime darkmux manages.
 pub struct Runtime {
-    /// Its key (`node`): the pins' `runtime`, the install folder's prefix
-    /// and the program in its `bin`.
+    /// The pins' `runtime`, the install folder's prefix and the program in its `bin`.
     pub name: &'static str,
     /// How a message names it (`Node`).
     pub display: &'static str,
-    /// Every pinned build.
     pub pins: &'static [Pin],
-    /// The pin (of this platform's, never empty) a project in these
-    /// folders asks for, or why none answers it.
     pub pick: for<'p> fn(&[&Path], &'p [Pin]) -> Result<&'p Pin, String>,
-    /// Whether a project in these folders declares a version of it, by the
-    /// runtime's own rules (Node: an `.nvmrc` or `.node-version` naming a
-    /// version, even one darkmux cannot read or use, but not an empty or
-    /// comment-only one; or a readable `package.json`'s `engines.node`).
-    /// A declared runtime is required; an undeclared one is best effort.
+    /// Node: an `.nvmrc` or `.node-version` naming any version, or a readable `package.json`'s `engines.node`.
+    /// A declared runtime is required; an undeclared one is best effort. Why: #3561.
     pub declares: fn(&[&Path]) -> bool,
-    /// What the caller should say about the project's files before any
-    /// fetch (Node: a `package.json` darkmux could not read).
     pub notice: fn(&[&Path]) -> Option<String>,
     pub extras: &'static [Extra],
-    /// (#3831) Whether a sandbox gets it when nothing declares it (its
-    /// default build, best effort: Node). Off (Python): only a lab
-    /// workload's declaration supplies it, and nothing is fetched otherwise.
+    /// (#3831) Off: only a lab workload's declaration supplies it, and nothing is fetched otherwise.
     pub by_default: bool,
-    /// (#3832) The command that prints its version in an image
-    /// (`node --version`), which a Docker lab run probes.
+    /// (#3832) Probed by a Docker lab run (`node --version`).
     pub version_command: &'static str,
-    /// (#3832) How many leading numbers of a version mark its series: the
-    /// line of releases the evals site keeps apart (Node's major, 1;
-    /// Python's major and minor, 2).
+    /// (#3832) Leading numbers that mark a series the evals site keeps apart: Node's major (1), Python's major and minor (2).
     pub series_parts: usize,
     /// (#3834) How many numbers the version `version_command` prints has (PostgreSQL's server: 2).
     pub printed_parts: usize,
@@ -145,24 +74,16 @@ impl std::fmt::Debug for Runtime {
     }
 }
 
-/// Every runtime darkmux supplies to a sandbox on the host.
 pub const RUNTIMES: &[&Runtime] = &[&NODE, &PYTHON, &POSTGRES];
 
-/// (#3846 review) The variables a managed runtime adds to every sandbox that
-/// runs it ([`Extra::env`]: Node's `NODE_OPTIONS`, which carries its listen
-/// preload).
+/// Why: #3846.
 pub fn env_names() -> impl Iterator<Item = &'static str> {
     RUNTIMES.iter().flat_map(|r| r.extras.iter().filter_map(|x| x.env.map(|(var, _)| var)))
 }
 
-/// (#3429) The longest a sandbox on the host may wait, on first use, for
-/// every runtime it gets by default ([`Runtime::by_default`]) to be fetched
-/// and unpacked, one after another. A fleet sender's wait allows for it. A
-/// runtime with no default (Python) is fetched only for a lab workload that
-/// declares it, which no fleet job is (#3831 review).
+/// (#3429) Covers only the runtimes every sandbox gets by default: a fleet job never declares one (#3831).
 pub const FIRST_USE_BOUND: std::time::Duration = first_use_bound(by_default_count(RUNTIMES));
 
-/// How many of `runtimes` every sandbox gets by default.
 const fn by_default_count(runtimes: &[&Runtime]) -> usize {
     let (mut i, mut n) = (0, 0);
     while i < runtimes.len() {
@@ -174,27 +95,23 @@ const fn by_default_count(runtimes: &[&Runtime]) -> usize {
     n
 }
 
-/// The first-use bound for `runtimes` runtimes, installed one after another.
 const fn first_use_bound(runtimes: usize) -> std::time::Duration {
     std::time::Duration::from_secs(INSTALL_BOUND.as_secs() * runtimes as u64)
 }
 
-/// Which builds of a runtime may be installed.
 #[derive(Debug, Clone)]
 pub struct Source {
     pub pins: Vec<Pin>,
 }
 
 impl Source {
-    /// The pins compiled into this binary, at their official URLs.
     pub fn official(runtime: &Runtime) -> Source {
         Source {
             pins: runtime.pins.to_vec(),
         }
     }
 
-    /// The source a sandbox start uses: [`Source::official`]. A test build
-    /// uses [`fixture::source`] instead, so no test reaches the network.
+    /// A test build uses [`fixture::source`] instead, so no test reaches the network.
     #[cfg(not(any(test, feature = "test-support")))]
     pub fn configured(runtime: &Runtime) -> Source {
         Source::official(runtime)
@@ -205,7 +122,6 @@ impl Source {
         fixture::source(runtime)
     }
 
-    /// The builds pinned for `platform`.
     pub fn pins_for(&self, platform: &str) -> Vec<Pin> {
         self.pins
             .iter()
@@ -215,7 +131,6 @@ impl Source {
     }
 }
 
-/// The way back when a sandbox on the host cannot have its runtime.
 fn way_out() -> String {
     format!(
         "To run in a container instead (its image carries its own runtimes), `darkmux config set {} {}`",
@@ -224,9 +139,6 @@ fn way_out() -> String {
     )
 }
 
-/// `runtime`'s install for the project in `dirs`, on `platform` (the
-/// host's [`darkmux_platform::Platform::node_release_platform`]), from
-/// `source`, under `root`; each fetch step through `note`.
 pub fn provide(
     runtime: &Runtime,
     platform: Option<&str>,
@@ -239,9 +151,7 @@ pub fn provide(
     ensure(runtime, &pin, root, source, note)
 }
 
-/// The build of `runtime` the project in `dirs` gets on `platform`, from
-/// `source`'s pins, or why none is: the one a lab workload's `declared`
-/// version names when there is one (#3831), else the project's own pick.
+/// A lab workload's `declared` version wins over the project's own pick (#3831).
 fn chosen(
     runtime: &Runtime,
     platform: Option<&str>,
@@ -264,12 +174,7 @@ fn chosen(
     }
 }
 
-/// Where a sandbox start gets its runtimes from: this host's platform, the
-/// toolchains folder, each runtime's source, and for its records what
-/// needed them and the run's session.
 pub struct Supply<'a> {
-    /// (#3831) The runtimes the lab workload declares ([`NONE_DECLARED`]
-    /// for every other sandbox).
     pub declared: &'a Declarations,
     pub platform: Option<&'a str>,
     pub root: &'a Path,
@@ -278,13 +183,8 @@ pub struct Supply<'a> {
     pub session: Option<&'a darkmux_types::session_id::SessionId>,
 }
 
-/// Every runtime a sandbox for the project in `dirs` gets, as `ask` says.
-/// A runtime the project declares is required: one that cannot be had
-/// refuses the sandbox (its `toolchain.error` at error level). One it does
-/// not declare is best effort: its default build, or, when that cannot be
-/// had, nothing (its `toolchain.error` at warn level, once, and a
-/// [`Note::Unavailable`]), and the sandbox runs without it. Each step goes to
-/// `stage` and its record to `sink`.
+/// A declared runtime that cannot be had refuses the sandbox; an undeclared one is best effort and the sandbox
+/// runs without it, with a warn-level `toolchain.error`. Why: #3561.
 pub fn supply(
     ask: &Supply,
     dirs: &[&Path],
@@ -299,10 +199,7 @@ pub fn supply(
     Ok(got)
 }
 
-/// [`supply`] for one runtime: `Ok(None)` when it is skipped. Every
-/// failure is recorded once: by the fetch's own `toolchain.error` when a
-/// fetch failed, else by an [`Note::Unavailable`] record (error level when
-/// the project declared the runtime, warn level when it did not).
+/// Every failure is recorded once: by the fetch's own `toolchain.error`, else by a [`Note::Unavailable`] record.
 fn supply_one(
     ask: &Supply,
     runtime: &Runtime,
@@ -353,10 +250,6 @@ fn supply_one(
     Ok(None)
 }
 
-/// [`supply`] for a sandbox on this host: its platform,
-/// `~/.darkmux/toolchains`, the configured sources, records to the flow.
-/// `declared`: the lab workload's runtimes (#3831), [`NONE_DECLARED`] for
-/// every other sandbox.
 pub fn for_sandbox(
     dirs: &[&Path],
     declared: &Declarations,
@@ -379,11 +272,8 @@ pub fn for_sandbox(
     })
 }
 
-/// (#3831) Only the runtimes a lab workload declares, on this host: for
-/// what runs with no sandbox to start (`runtime.tests_on_host`) and for a lab
-/// run's preflight, which installs them before any model loads. Each is
-/// required: one that cannot be had is the refusal, naming it. Nothing
-/// undeclared is fetched.
+/// (#3831) For `runtime.tests_on_host` and a lab run's preflight: each declared runtime is required, nothing undeclared
+/// is fetched.
 pub fn declared_on_host(
     declared: &Declarations,
     needed_by: ToolchainUse,
@@ -404,8 +294,6 @@ pub fn declared_on_host(
     })
 }
 
-/// [`declared_on_host`] from `ask`: each runtime `ask` declares, in
-/// [`RUNTIMES`] order, records to `sink`.
 pub fn supply_declared(
     ask: &Supply,
     stage: &mut dyn FnMut(&Note),
@@ -419,9 +307,6 @@ pub fn supply_declared(
     Ok(got)
 }
 
-/// (#3831) The first declaration darkmux cannot supply on any machine (a
-/// runtime it does not manage, a version it does not read or pin), with the
-/// way to a container.
 fn refuse_undeliverable(declared: &Declarations) -> Result<(), String> {
     match declared::problems(declared).into_iter().next() {
         Some(problem) => Err(format!("{problem}\n{}", way_out())),
@@ -429,8 +314,6 @@ fn refuse_undeliverable(declared: &Declarations) -> Result<(), String> {
     }
 }
 
-/// What a sandbox's caller says of a step, on its log or stderr: a fetch
-/// beginning, and a runtime skipped (with the reason and how to require it).
 pub fn said(note: &Note) -> Option<String> {
     match note {
         Note::Fetching { runtime, pin } => {
@@ -446,15 +329,10 @@ pub fn said(note: &Note) -> Option<String> {
     }
 }
 
-/// The sandbox seam's view of `installed`: each `bin` first on PATH, each
-/// folder read-only, each extra's environment.
 pub fn managed(installed: &[Installed]) -> Vec<darkmux_sandbox::toolchain::Managed> {
     installed.iter().map(Installed::managed).collect()
 }
 
-/// A step's payload: the build (empty fields where none was chosen, as on
-/// a machine with no pinned build), and its time and reason when it ended;
-/// `None` for a step that is not a fetch's (a notice).
 fn toolchain_payload(note: &Note, needed_by: ToolchainUse) -> Option<ToolchainPayload> {
     let (runtime, pin, platform, elapsed, error) = match note {
         Note::Notice { .. } => return None,
@@ -501,10 +379,6 @@ fn toolchain_payload(note: &Note, needed_by: ToolchainUse) -> Option<ToolchainPa
     })
 }
 
-/// A step as its flow record, on `session` when there is one:
-/// `toolchain.fetch`, `.ready`, or `.error` (at error level when the
-/// runtime is `required` and the sandbox is refused, else at warn level);
-/// `None` for a notice, which is said, not recorded.
 pub fn record(
     note: &Note,
     needed_by: ToolchainUse,
@@ -513,9 +387,7 @@ pub fn record(
 ) -> Option<darkmux_flow::FlowRecord> {
     use darkmux_flow::{Level, Payload};
     let payload = toolchain_payload(note, needed_by)?;
-    // A failure is an error where it refuses the sandbox (the project
-    // declared the runtime) and a warning where the sandbox goes on without
-    // it, as `utility.error` is a warning: the work continues.
+    // A failure is an error where it refuses the sandbox and a warning where the sandbox goes on, as `utility.error` is.
     let failed = if required { Level::Error } else { Level::Warn };
     let (level, payload) = match note {
         Note::Fetching { .. } => (Level::Info, Payload::ToolchainFetch(payload)),
@@ -558,25 +430,16 @@ pub fn record(
     })
 }
 
-/// What `darkmux doctor` says of one managed runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
-    /// The default build (for a project that declares no version) is
-    /// installed and verified.
+    /// The default build (for a project that declares no version) is installed and verified.
     Installed(Installed),
-    /// It is fetched on first use.
     WillFetch(Pin),
-    /// (#3831) A runtime with no default: supplied only where a lab workload
-    /// declares it, from these builds pinned for this machine, each with
-    /// its install when there is one. Empty on a machine with no pinned
-    /// build: a workload that declares it is refused there.
+    /// (#3831) Empty on a machine with no pinned build: a workload that declares it is refused there.
     WhenDeclared(Vec<(Pin, Option<Installed>)>),
-    /// This machine has no pinned build.
     Unsupported,
 }
 
-/// Each runtime's default build on `platform` (this host's, or a test's
-/// fake one), as `darkmux doctor` shows it.
 pub fn statuses_on(platform: &dyn darkmux_platform::Platform) -> Vec<(&'static Runtime, Status)> {
     let root = darkmux_types::config_access::toolchains_dir();
     let build = platform.node_release_platform();
@@ -586,8 +449,6 @@ pub fn statuses_on(platform: &dyn darkmux_platform::Platform) -> Vec<(&'static R
         .collect()
 }
 
-/// [`statuses_on`]'s answer for `runtime` on `platform`, `root` and
-/// `source`.
 /// It reads; it writes nothing.
 pub fn status_in(
     runtime: &Runtime,
@@ -596,8 +457,7 @@ pub fn status_in(
     source: &Source,
 ) -> Status {
     let pins = platform.map(|p| source.pins_for(p)).unwrap_or_default();
-    // (#3831 review) Before the no-pin case: a runtime no sandbox gets by
-    // default is never missing for one, so no pin here is no warning.
+    // (#3831) Before the no-pin case: a runtime no sandbox gets by default is never missing for one.
     if !runtime.by_default {
         return Status::WhenDeclared(pins.iter().map(|p| (*p, verified_install(runtime, root, p))).collect());
     }
@@ -613,8 +473,7 @@ pub fn status_in(
     }
 }
 
-/// `pin`'s verified install under `root`, read only (no stamp, no extras
-/// written).
+/// Read only: no stamp, no extras written.
 fn verified_install(runtime: &Runtime, root: &Path, pin: &Pin) -> Option<Installed> {
     let dir = root.join(pin.dir_name());
     install::verified(&dir, pin).then(|| Installed {

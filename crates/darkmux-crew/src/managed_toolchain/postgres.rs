@@ -4,11 +4,8 @@
 use super::pins::{Pin, Version};
 use super::Runtime;
 
-/// The theseus-rs/postgresql-binaries release the pins come from.
 pub const RELEASE: &str = "17.12.0";
 
-/// One row of [`PINS`]: release [`RELEASE`] for `$platform` (darkmux's
-/// name) built for `$triple` (the release's).
 macro_rules! postgres_pin {
     ($platform:literal, $triple:literal, $sha:literal) => {
         Pin {
@@ -28,7 +25,6 @@ macro_rules! postgres_pin {
     };
 }
 
-/// Every pinned PostgreSQL build.
 pub const PINS: &[Pin] = &[
     postgres_pin!(
         "darwin-arm64",
@@ -47,13 +43,11 @@ pub const PINS: &[Pin] = &[
     ),
 ];
 
-/// PostgreSQL.
 pub const POSTGRES: Runtime = Runtime {
     name: "postgres",
     display: "PostgreSQL",
     pins: PINS,
-    // Asked only for a status row: the newest pin. A sandbox never picks
-    // PostgreSQL from a project's files, only from a workload's declaration.
+    // A sandbox gets PostgreSQL only from a workload's declaration; the newest pin is only for a status row.
     pick: |_, pins| {
         pins.iter()
             .max_by_key(|p| p.version)
