@@ -1,14 +1,5 @@
-//! The hub link against a fake hub on loopback: a sink that loses the hub,
-//! regains it, and what reaches the stream when it does.
-//!
-//! The hub is an in-process stand-in that speaks the slice of Redis the sink
-//! uses (the connection-setup `CLIENT SETINFO` pair, `PING`, `XADD`) and keeps
-//! what it is sent in memory. It is not a `redis-server`: these are unit tests,
-//! and the one CI job that installs a `redis-server` runs `tests/e2e_*` binaries
-//! only, so a unit test that needed the binary would not run in the build job.
-//! Going down closes the listener and every open connection, so the sink sees a
-//! refused connect, as against a dead host; coming back up starts EMPTY, as a
-//! restarted hub with no persistence does.
+//! The hub link against an in-process fake hub on loopback, not a redis-server (CI's build job has none).
+//! Down refuses connects like a dead host; back up starts empty like a restarted hub.
 
 use super::*;
 use crate::hub_link::Backfill;
@@ -22,8 +13,6 @@ use tempfile::TempDir;
 
 const STREAM: &str = "darkmux:flow";
 
-/// One `XADD` the hub accepted: the stream it went to, its `MAXLEN ~` cap if
-/// it carried one, its `record` field, and whether it carried `late`.
 struct Stored {
     stream: String,
     maxlen: Option<usize>,
@@ -36,8 +25,6 @@ struct Hub {
     stored: Arc<Mutex<Vec<Stored>>>,
     conns: Arc<Mutex<Vec<TcpStream>>>,
     stop: Arc<AtomicBool>,
-    /// While set, every `XADD` is answered with an error (a hub that accepts
-    /// the connection and refuses the write).
     reject_xadd: Arc<AtomicBool>,
     acceptor: Option<JoinHandle<()>>,
 }
@@ -62,8 +49,6 @@ impl Hub {
         format!("redis://127.0.0.1:{}", self.port)
     }
 
-    /// Bring the hub back on its port. It holds nothing: whatever it is sent
-    /// from here on is all it has.
     fn up(&mut self) {
         let listener = TcpListener::bind(("127.0.0.1", self.port)).expect("rebind the hub's port");
         self.serve(listener);
@@ -104,8 +89,7 @@ impl Hub {
         }));
     }
 
-    /// Go away: stop accepting, join the acceptor (so the port is released
-    /// before any `up`), and cut every open connection.
+    /// Joins the acceptor so the port is released before any `up`.
     fn down(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(acceptor) = self.acceptor.take() {
@@ -116,12 +100,10 @@ impl Hub {
         }
     }
 
-    /// Every entry on the work stream, oldest first: `(record json, late marker)`.
     fn entries(&self) -> Vec<(serde_json::Value, bool)> {
         self.entries_on(STREAM)
     }
 
-    /// Every entry on `stream`, oldest first.
     fn entries_on(&self, stream: &str) -> Vec<(serde_json::Value, bool)> {
         self.stored
             .lock()
@@ -132,7 +114,6 @@ impl Hub {
             .collect()
     }
 
-    /// The `MAXLEN ~` cap each `XADD` to `stream` carried.
     fn maxlens_on(&self, stream: &str) -> Vec<Option<usize>> {
         self.stored.lock().unwrap().iter().filter(|e| e.stream == stream).map(|e| e.maxlen).collect()
     }
@@ -144,7 +125,6 @@ impl Drop for Hub {
     }
 }
 
-/// One Redis command as RESP: `*N\r\n` then N bulk strings `$len\r\n<bytes>\r\n`.
 fn read_command(r: &mut impl BufRead) -> Option<Vec<String>> {
     let mut line = String::new();
     if r.read_line(&mut line).ok()? == 0 {
@@ -164,8 +144,7 @@ fn read_command(r: &mut impl BufRead) -> Option<Vec<String>> {
     Some(args)
 }
 
-/// `XADD key [MAXLEN ~ n] * field value ...`: keep the `record` field and
-/// whether `late` was set. The MAXLEN cap is recorded, not applied.
+/// The MAXLEN cap is recorded, not applied.
 fn xadd_fields(args: &[String]) -> Option<Stored> {
     let mut i = 2;
     let mut maxlen = None;
@@ -240,7 +219,6 @@ fn rec(handle: &str, secs_ago: i64) -> FlowRecord {
     }
 }
 
-/// What the default tee does for one record: the local day file first, then Redis.
 fn write(sink: &RedisSink, dir: &TempDir, r: &FlowRecord) {
     let path = dir
         .path()
@@ -263,8 +241,6 @@ fn handles(entries: &[(serde_json::Value, bool)]) -> Vec<String> {
         .collect()
 }
 
-/// An outage: `before` reaches the hub, the hub goes away, `during` are
-/// written (locally only) until the sink has disabled itself.
 fn outage(hub: &mut Hub, dir: &TempDir, s: &RedisSink, before: &FlowRecord, during: &[FlowRecord]) {
     write(s, dir, before);
     hub.down();
@@ -359,7 +335,6 @@ fn the_backfill_publishes_exactly_the_gap_in_order() {
     );
 }
 
-/// A record in the day file that no sink wrote (another process's, or a forwarded one).
 fn write_file_only(dir: &TempDir, r: &FlowRecord) {
     let path = dir
         .path()
@@ -476,8 +451,7 @@ fn the_backfill_reads_every_day_from_the_outage_start_and_keeps_only_the_newest_
     );
 }
 
-/// (#3073) Only the day files from the outage start's day through today are
-/// opened: a multi-day outage reaches back, an older file stays unread.
+/// Why: #3073.
 #[test]
 fn the_backfill_opens_day_files_from_the_outage_start_day_through_today() {
     let dir = TempDir::new().unwrap();
@@ -493,8 +467,7 @@ fn the_backfill_opens_day_files_from_the_outage_start_day_through_today() {
     assert_eq!(names, [days[2].clone(), days[1].clone(), days[0].clone()]);
 }
 
-/// (#3074, contract 3) A lab run's records are in the local day file but
-/// never re-sent to the hub.
+/// Why: #3074, contract 3.
 #[test]
 fn backfill_skips_lab_session_records() {
     use darkmux_types::session_id::{RunId, SessionId};
@@ -514,9 +487,7 @@ fn backfill_skips_lab_session_records() {
     assert_eq!(handles, ["solo"]);
 }
 
-/// (#2101) Backfill re-sends the local day file's records, but not the
-/// heartbeats (#3210: except a turn's prompt-phase ones; these carry no
-/// payload): they would flush the stream.
+/// Why: #2101, #3210.
 #[test]
 fn backfill_skips_heartbeats_and_still_sends_the_rest() {
     let dir = TempDir::new().unwrap();
@@ -535,10 +506,7 @@ fn backfill_skips_heartbeats_and_still_sends_the_rest() {
     assert_eq!(handles, ["tool", "turn"], "heartbeat skipped, the rest sent: {handles:?}");
 }
 
-/// (#3210) The backfill re-sends exactly the heartbeats the live write
-/// sends: a turn's opener and its prefill reports before anything is
-/// generated. A report after generation started, a plain beat, and a lab
-/// run's opener stay in the day file.
+/// Why: #3210.
 #[test]
 fn backfill_resends_prompt_phase_and_relayed_heartbeats_only() {
     use darkmux_types::session_id::{RunId, SessionId};
@@ -573,8 +541,7 @@ fn backfill_resends_prompt_phase_and_relayed_heartbeats_only() {
     assert_eq!(handles, ["opener", "early", "relay"]);
 }
 
-/// (#3035) A link state or health value a newer darkmux wrote reads as
-/// `Unknown`, so the status that carries it still parses.
+/// Why: #3035.
 #[test]
 fn a_state_from_a_newer_darkmux_reads_as_unknown() {
     let link: HubLink = serde_json::from_str(r#"{"state":"from_the_future","detail":1}"#).unwrap();
@@ -589,8 +556,6 @@ fn watermark_file(dir: &TempDir) -> std::path::PathBuf {
     dir.path().join("hub-outage.json")
 }
 
-/// A daemon that restarts mid-outage must still owe the hub what the previous
-/// process failed to send.
 #[test]
 fn a_restarted_sink_backfills_the_outage_its_predecessor_saw() {
     let dir = TempDir::new().unwrap();
@@ -606,8 +571,6 @@ fn a_restarted_sink_backfills_the_outage_its_predecessor_saw() {
     assert!(hub_link::OutageWatermark::new(watermark_file(&dir)).load().is_none(), "a landed backfill clears the watermark");
 }
 
-/// Records a one-shot CLI wrote during an outage predate the daemon's own
-/// first failure; the daemon must still re-send them.
 #[test]
 fn a_one_shot_writers_outage_records_are_backfilled_by_the_daemon() {
     let dir = TempDir::new().unwrap();
@@ -632,8 +595,6 @@ fn a_one_shot_writers_outage_records_are_backfilled_by_the_daemon() {
     );
 }
 
-/// A healthy daemon must pick up an outage a one-shot writer recorded, on its
-/// periodic tick, without waiting for a restart or an outage of its own.
 #[test]
 fn a_healthy_daemons_tick_backfills_a_one_shot_writers_watermark() {
     let dir = TempDir::new().unwrap();
@@ -653,9 +614,6 @@ fn a_healthy_daemons_tick_backfills_a_one_shot_writers_watermark() {
     assert_eq!(hub.entries().len(), 2, "a tick after the clear sends nothing");
 }
 
-/// The real call site: the catch-up thread the daemon spawns drives the tick,
-/// so a healthy daemon backfills a one-shot writer's watermark with no
-/// manual `tick()` and no write of its own.
 #[test]
 fn the_catch_up_thread_backfills_a_watermark_without_a_manual_tick() {
     let dir = TempDir::new().unwrap();
@@ -676,8 +634,7 @@ fn the_catch_up_thread_backfills_a_watermark_without_a_manual_tick() {
     assert_eq!(handles(&hub.entries()), ["b1", "cli1"]);
 }
 
-/// (#3075) The backfill rides a connection of its own: a writer stuck holding
-/// the live connection (a silent hub) does not hold the backfill up.
+/// Why: #3075.
 #[test]
 fn the_backfill_does_not_wait_for_the_live_connection() {
     let dir = TempDir::new().unwrap();
@@ -691,9 +648,7 @@ fn the_backfill_does_not_wait_for_the_live_connection() {
     assert_eq!(handles(&hub.entries()), ["cli1"], "the tick backfilled while the live connection was held");
 }
 
-/// (#3075) A writer that finds the shared connection busy on a HEALTHY hub
-/// still lands live, at once, on a connection of its own: no watermark, no
-/// reliance on a daemon's backfill.
+/// Why: #3075.
 #[test]
 fn a_writer_that_finds_the_connection_busy_lands_live_on_a_fresh_one() {
     let dir = TempDir::new().unwrap();
@@ -709,8 +664,7 @@ fn a_writer_that_finds_the_connection_busy_lands_live_on_a_fresh_one() {
     );
 }
 
-/// (#3075) Two concurrent writers on a healthy hub both land live, whichever
-/// one wins the shared connection.
+/// Why: #3075.
 #[test]
 fn two_concurrent_writers_on_a_healthy_hub_both_land_live() {
     let dir = TempDir::new().unwrap();
@@ -734,8 +688,7 @@ fn two_concurrent_writers_on_a_healthy_hub_both_land_live() {
     assert!(hub_link::OutageWatermark::new(watermark_file(&dir)).load().is_none());
 }
 
-/// (#3075) A writer that wins the connection after the sink disabled itself
-/// does not touch the hub.
+/// Why: #3075.
 #[test]
 fn a_disabled_sink_skips_the_hub_after_taking_the_connection() {
     let dir = TempDir::new().unwrap();
@@ -747,7 +700,6 @@ fn a_disabled_sink_skips_the_hub_after_taking_the_connection() {
     assert!(hub.entries().is_empty());
 }
 
-/// A backfill the hub refuses must leave the watermark for the next recovery.
 #[test]
 fn a_failed_backfill_keeps_the_persisted_watermark() {
     let dir = TempDir::new().unwrap();
@@ -769,7 +721,6 @@ fn a_failed_backfill_keeps_the_persisted_watermark() {
     assert!(hub_link::OutageWatermark::new(watermark_file(&dir)).load().is_none());
 }
 
-/// A failure recorded while a backfill runs is not cleared by it.
 #[test]
 fn clearing_a_stale_generation_keeps_a_newer_watermark() {
     let dir = TempDir::new().unwrap();
@@ -784,9 +735,6 @@ fn clearing_a_stale_generation_keeps_a_newer_watermark() {
     assert!(w.load().is_none());
 }
 
-/// The generation must survive a clear: a backfill that read an old
-/// generation, run after another backfill cleared and a CLI recorded a new
-/// outage, must not erase that newer outage.
 #[test]
 fn a_stale_clear_after_a_clear_and_a_new_record_keeps_the_newer_outage() {
     let dir = TempDir::new().unwrap();
@@ -809,9 +757,7 @@ fn telemetry_rec(handle: &str, secs_ago: i64) -> FlowRecord {
     r
 }
 
-/// (#2101) `machine.telemetry` is most of the hub's records by volume, so it
-/// rides its own stream with its own cap; every other record stays on the
-/// work stream under that stream's cap.
+/// Why: #2101.
 #[test]
 fn machine_telemetry_rides_its_own_stream_with_its_own_cap() {
     let dir = TempDir::new().unwrap();
@@ -825,8 +771,6 @@ fn machine_telemetry_rides_its_own_stream_with_its_own_cap() {
     assert_eq!(hub.maxlens_on(TELEMETRY_STREAM), [Some(500)]);
 }
 
-/// Telemetry is live state, so a backfill after an outage does not re-send it
-/// to either stream: the next sample supersedes the missed ones.
 #[test]
 fn the_backfill_never_resends_telemetry() {
     let dir = TempDir::new().unwrap();
@@ -840,9 +784,6 @@ fn the_backfill_never_resends_telemetry() {
     assert!(hub.entries_on(TELEMETRY_STREAM).is_empty(), "a missed sample is not backfilled");
 }
 
-/// The generation must not restart at 1 when the state file is gone or
-/// unreadable: a backfill that read generation N must never see a newer
-/// outage reuse N.
 #[test]
 fn a_lost_state_file_does_not_restart_the_generation() {
     let dir = TempDir::new().unwrap();

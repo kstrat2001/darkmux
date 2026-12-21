@@ -1,41 +1,19 @@
-//! The flow-record action vocabulary: one closed enum, one wire spelling per
-//! event.
-//!
-//! Every action darkmux writes is a [`FlowAction`] variant, and every wire
-//! string follows one grammar: `<scope>.<event>[.<detail>]`, lowercase ASCII
-//! segments (`[a-z0-9_]`), two or three of them, dot-separated. The first
-//! segment is the variant's [`FlowScope`], declared beside the variant rather
-//! than split out of the string, and the unit tests pin the two together.
-//!
-//! The one list lives in the `flow_actions!` invocation below. A liveness
-//! bookend declares its [`Grain`] and [`Edge`] on its row, and
-//! [`FlowAction::bookend`] reads them back, so "which actions open and close
-//! a run or an execution" has one answer. The typed payload per action is
-//! declared in the `flow_payloads!` list in `payload/mod.rs`, not here.
-//!
-//! [`FlowAction::Other`] exists only for READING: an archive may hold an
-//! action this binary does not know (a newer writer's record, or an action
-//! darkmux retired, spelled however it was then). Its field is private, so no
-//! code outside this crate can build one, and no writer can emit a string
-//! that is not in the list.
+//! The flow-record action vocabulary: one closed enum, one wire spelling per event (contract 8).
+//! `FlowAction::Other` is for reading only: no writer can emit a string not in the list.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 macro_rules! flow_scopes {
     ( $( $variant:ident => $wire:literal; )* ) => {
-        /// The subject an action is about: the first segment of its wire
-        /// string.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum FlowScope {
             $( $variant, )*
         }
 
         impl FlowScope {
-            /// Every scope's wire segment, in declaration order.
             pub const KNOWN_WIRE: &'static [&'static str] = &[ $( $wire, )* ];
 
-            /// The scope's wire segment.
             pub fn as_str(self) -> &'static str {
                 match self {
                     $( FlowScope::$variant => $wire, )*
@@ -68,8 +46,7 @@ flow_scopes! {
     Utility => "utility";
 }
 
-/// An action this binary does not know, kept verbatim so the record still
-/// reads. Built only by the deserializer; see the module doc.
+/// Built only by the deserializer, so no writer can emit an unknown action.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UnknownAction(String);
 
@@ -88,7 +65,6 @@ pub enum Grain {
     Execution,
 }
 
-/// Which edge of its unit a bookend is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Edge {
     Start,
@@ -97,7 +73,6 @@ pub enum Edge {
 }
 
 impl Edge {
-    /// Whether this edge ends its unit.
     pub fn is_terminal(self) -> bool {
         match self {
             Edge::Start => false,
@@ -114,13 +89,10 @@ pub struct Bookend {
 }
 
 impl Bookend {
-    /// Whether this is a unit's start at `grain`.
     pub fn starts(self, grain: Grain) -> bool {
         self.grain == grain && self.edge == Edge::Start
     }
 
-    /// The action that writes this bookend: the inverse of
-    /// [`FlowAction::bookend`].
     pub fn action(self) -> FlowAction {
         match (self.grain, self.edge) {
             (Grain::Run, Edge::Start) => FlowAction::RunStart,
@@ -133,18 +105,13 @@ impl Bookend {
     }
 }
 
-/// Which of the hub's two streams a record rides (#2101). The work stream
-/// carries what an engagement needs to keep (a run's usage, its steps, its
-/// lifecycle); the telemetry stream carries the machine samples, which are
-/// live state and most of the hub's records by volume, so a cap shared with
-/// the work stream flushed work records out of their window.
+/// Why two streams: #2101.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HubStream {
     Work,
     Telemetry,
 }
 
-/// A row's bookend, when the row declares one.
 macro_rules! flow_bookend {
     () => {
         None
@@ -168,25 +135,19 @@ macro_rules! flow_grain {
 
 macro_rules! flow_actions {
     ( $( $(#[$meta:meta])* $variant:ident => $scope:ident, $wire:literal $(, $grain:ident $($edge:ident)?)?; )* ) => {
-        /// A flow record's action. See the module doc for the grammar.
         #[derive(Debug, Clone, PartialEq, Eq, Hash)]
         pub enum FlowAction {
             $( $(#[$meta])* $variant, )*
-            /// An action read from a record this binary has no variant for.
             Other(UnknownAction),
         }
 
         impl FlowAction {
-            /// Every known wire string, in declaration order.
             pub const KNOWN_WIRE: &'static [&'static str] = &[ $( $wire, )* ];
 
-            /// Every variant's Rust name, aligned with [`Self::KNOWN_WIRE`]:
-            /// for a source scanner that meets `FlowAction::<Name>` and needs
-            /// the wire string it writes.
+            /// For a source scanner that meets `FlowAction::<Name>` and needs its wire string.
             #[doc(hidden)]
             pub const VARIANT_NAMES: &'static [&'static str] = &[ $( stringify!($variant), )* ];
 
-            /// The wire spelling.
             pub fn as_str(&self) -> &str {
                 match self {
                     $( FlowAction::$variant => $wire, )*
@@ -194,9 +155,7 @@ macro_rules! flow_actions {
                 }
             }
 
-            /// The liveness bookend this action is, when it is one: declared
-            /// on its row below, so which actions open and close a run or an
-            /// execution is said in exactly one place.
+            /// Declared on each row, so which actions bookend a unit has one answer.
             pub fn bookend(&self) -> Option<Bookend> {
                 match self {
                     $( FlowAction::$variant => flow_bookend!($($grain $($edge)?)?), )*
@@ -204,11 +163,7 @@ macro_rules! flow_actions {
                 }
             }
 
-            /// The unit this action is a record OF, when it names one: a
-            /// bookend's own grain, or the grain of a record written inside
-            /// that unit (a turn, a tool call, a usage record). Declared on
-            /// the row, so "which records carry an execution id" has one
-            /// answer.
+            /// The unit this action is a record of; declared on the row, so which records carry an execution id has one answer.
             pub fn grain(&self) -> Option<Grain> {
                 match self {
                     $( FlowAction::$variant => flow_grain!($($grain)?), )*
@@ -216,21 +171,7 @@ macro_rules! flow_actions {
                 }
             }
 
-            /// The hub stream this action rides, `None` when it stays off the hub.
-            /// `machine.telemetry` is the one high-rate sampling action, so it
-            /// gets its own stream. Every other action, a thermal or battery
-            /// transition included, is a rare edge and rides the work stream.
-            ///
-            /// `dispatch.turn.heartbeat` answers `None` here: by action alone
-            /// it stays local (#2101: a 2 s cadence, most of a long mission's
-            /// records). Which heartbeats do travel is decided by the payload,
-            /// and only by `hub_route::hub_stream_for` (#3210): a turn's opener
-            /// (`prompt_chars`) and an engine's prefill reports
-            /// (`prompt_processed`/`prompt_total`) written before the reply's
-            /// first chunk ride the work stream, and so does one generation
-            /// beat per execution every 20 s that its writer marked
-            /// `hub_relay`; every other beat stays local. Route a record through that function, never through
-            /// this one alone.
+            /// By action alone a heartbeat stays local (#2101); route a record through `hub_route::hub_stream_for` (#3210).
             pub fn hub_stream(&self) -> Option<HubStream> {
                 match self {
                     FlowAction::DispatchTurnHeartbeat => None,
@@ -239,7 +180,6 @@ macro_rules! flow_actions {
                 }
             }
 
-            /// The scope this action belongs to; `None` for an unknown one.
             pub fn scope(&self) -> Option<FlowScope> {
                 match self {
                     $( FlowAction::$variant => Some(FlowScope::$scope), )*
@@ -303,21 +243,15 @@ flow_actions! {
     DispatchDegeneracyWarning => Dispatch, "dispatch.degeneracy.warning", Execution;
     DispatchWorkdirGitUnavailable => Dispatch, "dispatch.workdir_git_unavailable", Execution;
     DispatchRoute => Dispatch, "dispatch.route";
-    /// (#3448) A dispatch is making its model resident: starting the
-    /// engine server darkmux runs for it, after evicting any of darkmux's
-    /// own residents it needs the memory of.
+    /// A dispatch is making its model resident (starting darkmux's engine server, evicting its own residents): #3448.
     DispatchModelStart => Dispatch, "dispatch.model.start", Execution;
     /// (#3448) Still starting: every 10 s while the model loads.
     DispatchModelLoading => Dispatch, "dispatch.model.loading", Execution;
     /// (#3448) The model answers; the dispatch's first turn follows.
     DispatchModelReady => Dispatch, "dispatch.model.ready", Execution;
-    /// (#3504) A dispatch whose model's endpoint or memory a running
-    /// dispatch holds is waiting for it (`fleet.busy_policy` `queue`): when
-    /// the wait starts, and every 20 s while it lasts.
+    /// A dispatch waits for a model's endpoint or memory a running dispatch holds, then every 20 s: #3504.
     DispatchQueueWait => Dispatch, "dispatch.queue.wait", Execution;
-    /// (#3504) The wait ended and the dispatch goes on making its model
-    /// resident. A wait that timed out or was stopped writes none: the
-    /// dispatch's `dispatch.error` closes it.
+    /// The wait ended; one that timed out or was stopped writes none (`dispatch.error` closes it): #3504.
     DispatchQueueResume => Dispatch, "dispatch.queue.resume", Execution;
     GhVerbExecuted => Gh, "gh.verb.executed";
     HookFired => Hook, "hook.fired";
@@ -329,10 +263,7 @@ flow_actions! {
     MachineThermal => Machine, "machine.thermal";
     MachineBattery => Machine, "machine.battery";
     MachineBatteryHealth => Machine, "machine.battery_health";
-    /// (#3578) darkmux started an engine's own server, one it does not run,
-    /// because a dispatch needed it and the engine reported it off (LM
-    /// Studio's local server): written once the engine reports it running.
-    /// A machine's state, not a role's work: no execution.
+    /// darkmux started an engine's own server, one it does not run (LM Studio's), for a dispatch; no execution: #3578.
     MachineEngineServerStart => Machine, "machine.engine_server.start";
     /// (#3578) That start failed, and the dispatch that needed it was
     /// refused, naming the command to run.
@@ -356,9 +287,7 @@ flow_actions! {
     PhaseReviewFailed => Phase, "phase.review.failed";
     PhaseReviewVerdict => Phase, "phase.review.verdict";
     RadioRoute => Radio, "radio.route";
-    /// A run began: the whole-run bookend of a mission launch or an ACP
-    /// panel run, on the run's own session. Contract 8's run grain; the
-    /// executions inside it bookend as `dispatch.*`.
+    /// A run began (a mission launch or an ACP panel run), on the run's own session: contract 8's run grain.
     RunStart => Run, "run.start", Run Start;
     /// A run finished and did what it was launched to do.
     RunComplete => Run, "run.complete", Run Complete;
@@ -367,15 +296,9 @@ flow_actions! {
     RunError => Run, "run.error", Run Error;
     SessionEnd => Session, "session.end";
     StepStart => Step, "step.start";
-    /// (#3195) An admitted step waits its turn: its endpoint's
-    /// `limits.concurrent_calls`, the dispatch-free cap, or, for every local
-    /// step, its wave's model (even one already resident, where the wait is
-    /// milliseconds). Written when the wait starts. The step's work starts
-    /// at its `step.queue.resume`; until then it reads waiting, not running.
+    /// An admitted step waits its turn (an endpoint limit, the dispatch-free cap, or its wave's model): #3195.
     StepQueueWait => Step, "step.queue.wait";
-    /// (#3195) The waiting step took its slot: its work starts now. Not
-    /// written for a step whose run is stopped before its work starts: its
-    /// terminal closes the wait.
+    /// The waiting step's work starts now; a step stopped before it starts writes none: #3195.
     StepQueueResume => Step, "step.queue.resume";
     StepComplete => Step, "step.complete";
     StepError => Step, "step.error";
@@ -399,11 +322,7 @@ flow_actions! {
     /// (#3561) The fetched archive matched its pinned SHA-256 and is
     /// installed; every later sandbox uses it with no fetch.
     ToolchainReady => Toolchain, "toolchain.ready";
-    /// (#3561) A runtime could not be had (a download, hash or unpack
-    /// failure, no pinned build, a declaration darkmux will not read):
-    /// nothing was installed. At error level the project declared it and
-    /// the sandbox was refused; at warn level it declared none and the
-    /// sandbox ran without it.
+    /// A runtime could not be had; at error level the sandbox was refused, at warn it ran without it: #3561.
     ToolchainError => Toolchain, "toolchain.error";
     UtilityStart => Utility, "utility.start";
     UtilityError => Utility, "utility.error";
@@ -423,9 +342,7 @@ impl Serialize for FlowAction {
 
 impl<'de> Deserialize<'de> for FlowAction {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        // Strict: a current spelling only. An unknown action (a retired one
-        // included) is REFUSED here, so no code outside this crate can mint
-        // one through serde; the lenient archive read is `crate::reader`'s.
+        // Strict: a current spelling only; the lenient archive read is `crate::reader`'s.
         let s = String::deserialize(d)?;
         match FlowAction::from_wire(&s) {
             FlowAction::Other(_) => Err(serde::de::Error::custom(format!("unknown flow action `{s}`"))),
@@ -434,8 +351,6 @@ impl<'de> Deserialize<'de> for FlowAction {
     }
 }
 
-/// The TypeScript bindings: each enum exports as the union of its wire
-/// strings, generated from the same list the Rust side matches on.
 #[cfg(feature = "ts-export")]
 mod ts {
     use super::{FlowAction, FlowScope};
@@ -483,13 +398,7 @@ mod ts {
         "/**\n * The first segment of a flow action: the subject the action is about.\n */\n"
     );
 
-    /// The actions that are records OF a role execution, exported so the
-    /// viewer's copy of `FlowAction::grain` is keyed by this union and a
-    /// drift is a type error.
-    ///
-    /// Only the export test below uses it, so it is built for tests only: another
-    /// crate's dev-dependency turning `ts-export` on must not compile it into the
-    /// library.
+    /// Built for tests only: another crate's dev-dependency turning `ts-export` on must not compile it in.
     #[cfg(test)]
     pub struct ExecutionGrainAction;
 
@@ -551,8 +460,6 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// The grammar: 2 or 3 dot-separated segments of `[a-z0-9_]`, each
-    /// starting with a letter.
     fn fits_grammar(wire: &str) -> bool {
         let segs: Vec<&str> = wire.split('.').collect();
         (2..=3).contains(&segs.len())
@@ -612,8 +519,6 @@ mod tests {
         assert_eq!(serde_json::to_string(&a).unwrap(), "\"future.thing\"");
     }
 
-    /// The public deserializer is strict: an unknown action, a retired
-    /// spelling included, is refused; a current one reads.
     #[test]
     fn serde_refuses_unknown_and_retired_actions() {
         assert!(serde_json::from_str::<FlowAction>("\"future.thing\"").is_err());
@@ -624,8 +529,6 @@ mod tests {
         assert_eq!(serde_json::from_str::<FlowAction>("\"dispatch.start\"").unwrap(), FlowAction::DispatchStart);
     }
 
-    /// Every bookend a row declares is the inverse of `Bookend::action`, and
-    /// each grain has exactly one start, complete and error.
     #[test]
     fn every_declared_bookend_round_trips_and_each_grain_has_all_three_edges() {
         let mut seen = HashSet::new();
@@ -646,8 +549,6 @@ mod tests {
         assert_eq!(FlowAction::StepStart.bookend(), None, "a step is covered by its scheduler records, not a bookend");
     }
 
-    /// A bookend is a record OF the unit it brackets: its declared grain is
-    /// its bookend's, and the run grain has no record inside it.
     #[test]
     fn a_bookends_grain_is_the_grain_it_brackets_and_the_run_grain_has_no_inner_record() {
         for wire in FlowAction::KNOWN_WIRE {

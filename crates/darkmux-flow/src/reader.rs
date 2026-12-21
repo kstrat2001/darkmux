@@ -1,42 +1,19 @@
-//! The one lenient flow-record reader.
-//!
-//! Every consumer that reads flow records back (day files, the Redis stream,
-//! a peer's records, the audit substrate's JSON bodies) goes through this
-//! module, so a record reads with exactly one spelling per event whichever
-//! archive it came from. The rule is enforced in CI: `scripts/flow-reader-guard.py`
-//! fails on production code that deserializes a `FlowRecord` itself (#3035).
-//!
-//! * [`parse_record`] for a typed [`FlowRecord`].
-//! * [`parse_value`] for a consumer that keeps the record as JSON (the
-//!   daemon, which serves records on to the viewer with every field intact).
-//!   [`action_of`], [`source_of`] and [`payload_of`] are the typed reads of
-//!   its fields.
-//!
-//! Lenient on read (contract 5), and nothing is rewritten or synthesized: an
-//! action this binary does not know is kept verbatim, as
-//! [`FlowAction::Other`], and [`UnknownActions`] counts it so `darkmux doctor`
-//! can name it. That covers a newer writer's action and one a release retired:
-//! a pre-5.0 archive reads, and its retired spellings read as unknown. A file
-//! is never rewritten.
+//! The one lenient flow-record reader (contract 5); production reads records only here: #3035.
+//! An unknown action is kept verbatim as `FlowAction::Other` and counted, never rewritten: #3036.
 
 use crate::{FlowAction, FlowRecord};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Parse one JSONL line to JSON. `None` for a line that is not a JSON object.
 pub fn parse_value(line: &str) -> Option<Value> {
     let v: Value = serde_json::from_str(line).ok()?;
     v.is_object().then_some(v)
 }
 
-/// Parse one JSONL line to a typed [`FlowRecord`]. `None` for a line that is not a flow record
-/// (a schema header, a torn write).
 pub fn parse_record(line: &str) -> Option<FlowRecord> {
     let mut v = parse_value(line)?;
-    // `FlowAction`'s public deserializer refuses an unknown action; this is
-    // the one lenient path, so the action is read here and
-    // put back after the rest of the record deserializes.
+    // Why the action is read apart and put back: #3035.
     let action = action_of(&v)?;
     v["action"] = Value::String(FlowAction::OperatorNote.as_str().to_string());
     let mut record: FlowRecord = serde_json::from_value(v).ok()?;
@@ -44,75 +21,54 @@ pub fn parse_record(line: &str) -> Option<FlowRecord> {
     Some(record.settled())
 }
 
-/// The typed `source` of a JSON record; a spelling this build does not know
-/// is [`crate::FlowSource::Unknown`], and `None` when the record names none.
 pub fn source_of(record: &Value) -> Option<crate::FlowSource> {
     let wire = record.get("source")?.as_str()?;
     Some(serde_json::from_value(Value::String(wire.to_string())).unwrap_or(crate::FlowSource::Unknown))
 }
 
-/// The typed action of a JSON record: a current action, else
-/// [`FlowAction::Other`]; `None` when the record has no string `action`.
 pub fn action_of(record: &Value) -> Option<FlowAction> {
     Some(FlowAction::from_wire(record.get("action")?.as_str()?))
 }
 
-/// The execution a JSON record names: its own `execution_id`. `None` for a
-/// record that names none (a record written before 4.0): none is invented.
 pub fn execution_id_of(record: &Value) -> Option<darkmux_types::execution_id::ExecutionId> {
     darkmux_types::execution_id::ExecutionId::parse(record.get("execution_id")?.as_str()?).ok()
 }
 
-/// The typed payload of a JSON record: read as its action's type,
-/// [`Payload::Unread`] when it is not that type, `None` when the record has no
-/// payload or no action. For a reader that holds records as JSON; one that
-/// parses lines into [`FlowRecord`]s gets the same through
-/// [`FlowRecord::payload`].
 pub fn payload_of(record: &Value) -> Option<crate::Payload> {
     let action = action_of(record)?;
     let raw = record.get("payload").filter(|p| !p.is_null())?;
     Some(crate::Payload::settle(&action, raw.clone()))
 }
 
-/// A tally of the unknown actions a read met, by name. Filled by
-/// [`UnknownActions::observe`]; `darkmux doctor` reports it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnknownActions(BTreeMap<String, u64>);
 
 impl UnknownActions {
-    /// Count `record`'s action if this binary does not know it.
     pub fn observe(&mut self, record: &Value) {
         if let Some(wire) = record.get("action").and_then(Value::as_str) {
             self.observe_wire(wire);
         }
     }
 
-    /// Count one action string if this binary does not know it.
     pub fn observe_wire(&mut self, wire: &str) {
         if let FlowAction::Other(unknown) = FlowAction::from_wire(wire) {
             *self.0.entry(unknown.as_str().to_string()).or_insert(0) += 1;
         }
     }
 
-    /// Unknown action names and how many records carried each.
     pub fn by_name(&self) -> &BTreeMap<String, u64> {
         &self.0
     }
 
-    /// Records with an unknown action, in total.
     pub fn total(&self) -> u64 {
         self.0.values().sum()
     }
 }
 
-/// The day files (`YYYY-MM-DD.jsonl`) in `dir`, newest first, at most
-/// `limit` of them. Empty when `dir` does not exist.
 pub fn recent_day_files(dir: &Path, limit: usize) -> Vec<PathBuf> {
     day_files(dir).into_iter().rev().take(limit).map(|(_, p)| p).collect()
 }
 
-/// The day files (`YYYY-MM-DD.jsonl`) in `dir` with their days, oldest first.
-/// Empty when `dir` does not exist.
 pub fn day_files(dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut days: Vec<(String, PathBuf)> = entries
@@ -135,22 +91,12 @@ fn is_day_stem(stem: &str) -> bool {
         && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
 }
 
-/// Every record in one day file, read through [`parse_value`]. A missing or
-/// unreadable file reads as empty.
 pub fn day_file_records(path: &Path) -> Vec<Value> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     text.lines().filter_map(parse_value).collect()
 }
 
-/// The session a role execution ran under: the `session_id` its
-/// `dispatch.start` record carries.
-///
-/// The id encodes the moment it was minted, and its `dispatch.start` follows
-/// within moments, so the record is in the day file of that UTC day, or in
-/// the neighboring days when the mint sat near midnight or clocks differ.
-/// Only those three files are read, however old the id is; a line that does
-/// not contain the id is skipped without being parsed. `None` when the id
-/// carries no mint time or no such record is there.
+/// Reads only the id's mint day and its neighbors, however old the id: #3895.
 pub fn session_of_execution(dir: &Path, execution: &darkmux_types::execution_id::ExecutionId) -> Option<String> {
     let minted = execution.minted_at_secs()?;
     [0, 1, -1].into_iter().find_map(|day_offset| {
@@ -165,9 +111,6 @@ pub fn session_of_execution(dir: &Path, execution: &darkmux_types::execution_id:
     })
 }
 
-/// Tally the unknown actions in the `days` newest day files under `dir`.
-/// Reads only each line's `action` field ([`action_field`]), not the whole
-/// record, so a week of busy day files costs a scan, not a parse.
 pub fn unknown_actions_in(dir: &Path, days: usize) -> UnknownActions {
     let mut tally = UnknownActions::default();
     for path in recent_day_files(dir, days) {
@@ -179,11 +122,7 @@ pub fn unknown_actions_in(dir: &Path, days: usize) -> UnknownActions {
     tally
 }
 
-/// A line's top-level `action` string without parsing the record. darkmux
-/// writes `action` before `payload`, so the first `"action"` key is the
-/// record's own. Whenever that quick read does not land cleanly (an earlier
-/// VALUE spelled `"action"`, an escape in the action, a non-string action),
-/// the line is parsed in full instead.
+/// Why a quick read with a full-parse fallback: #3895.
 pub fn action_field(line: &str) -> Option<std::borrow::Cow<'_, str>> {
     match quick_action_field(line) {
         Some(wire) => Some(std::borrow::Cow::Borrowed(wire)),
@@ -207,7 +146,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// An id minted at `secs`, in the grammar [`ExecutionId::mint`] writes.
     fn exec_at(secs: i64, tag: u32) -> darkmux_types::execution_id::ExecutionId {
         darkmux_types::execution_id::ExecutionId::parse_minted(&format!("exec-{:x}-1-{tag:x}", secs * 1_000_000)).unwrap()
     }
@@ -221,8 +159,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let now = 1_790_564_400; // 2026-09-28T03:00:00Z
         let (mine, other) = (exec_at(now, 1), exec_at(now, 2));
-        // The note names the execution too, under a session of its own: only
-        // the `dispatch.start` record says which session the execution ran in.
         let body = [
             start_line(&other, "dispatch.start", "run-a.adhoc.coder.other"),
             start_line(&mine, "operator.note", "not-the-session"),
@@ -250,8 +186,6 @@ mod tests {
 
     #[test]
     fn only_the_days_around_the_mint_are_read() {
-        // A record in a far-away day file is not reached: the mint time bounds
-        // the search, which is what keeps an unknown id off the whole archive.
         let dir = tempfile::tempdir().unwrap();
         let now = 1_790_564_400;
         let mine = exec_at(now, 1);
@@ -269,10 +203,7 @@ mod tests {
         assert_eq!(session_of_execution(dir.path(), &mine).as_deref(), Some("run-n.adhoc.coder.next"));
     }
 
-    /// (#3036) A record written before 5.0 with a retired spelling still
-    /// reads, without a panic: its action is an unknown one, kept verbatim and
-    /// counted as unknown, its retired `source` reads as `Unknown`, and the
-    /// reader rewrites and synthesizes nothing.
+    /// Why: #3036.
     #[test]
     fn a_pre_5_0_record_reads_as_an_unknown_action() {
         // flow-action-guard:allow-start — retired spellings are this test's input
@@ -298,8 +229,6 @@ mod tests {
         assert_eq!(tally.total(), retired.len() as u64, "every one counts as unknown");
     }
 
-    /// A record written before the queue fields were dropped still reads: the
-    /// typed record has no `work_id` / `attempt`, and parsing ignores them.
     #[test]
     fn an_archived_record_carrying_dropped_fields_still_parses() {
         let line = r#"{"ts":"2026-01-01T00:00:00Z","level":"info","category":"work","tier":"local","stage":"estimate","action":"operator.note","handle":"h","work_id":"1-0","attempt":2}"#;

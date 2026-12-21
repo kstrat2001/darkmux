@@ -1,28 +1,5 @@
-//! (#647) Presence edge-recording — durable bookends for playback.
-//!
-//! Heartbeats ([`crate::presence`], [`crate::session_presence`]) stay
-//! ephemeral and OUT of the durable flow stream (the deliberate no-noise
-//! decision). But **playback** can't replay running/present *intervals* from
-//! heartbeats that have since expired. So this records the two EDGES of each
-//! presence episode as durable flow records — ~2 per episode, no heartbeat
-//! noise:
-//!
-//! - **OPEN-edges are self-emitted** by the live entity, which is alive to
-//!   speak: a machine emits `machine.online` at daemon startup
-//!   ([`emit_machine_online_edge`]); a session's open-edge is its existing
-//!   `dispatch.start` record.
-//! - **CLOSE-edges are reconciler-emitted** — a daemon-side reconciler
-//!   ([`spawn_reconciler_thread`]) observes a presence key *disappearing*
-//!   (TTL expiry on crash, or DEL on clean stop) and records the close-edge.
-//!   The crash case is *why* a peer must observe: a dispatch process killed
-//!   mid-run (or a crashed daemon) can't emit its own close-edge — it's dead.
-//!
-//! **Dedup across a symmetric fleet** (#647): every live daemon observes the
-//! same disappearance, so the first to win an atomic `SET NX` claim
-//! ([`claim_edge`]) records the edge; the others skip. No leader/hub, correct
-//! for any fleet size. The claim also disambiguates clean-vs-crash later
-//! (a clean-stop path can pre-claim to suppress a redundant edge) — but this
-//! Slice 1 covers machine edges only; sessions follow.
+//! Presence edges: durable open and close records for playback, from ephemeral heartbeats (#647).
+//! The live entity emits its open edge; a peer's reconciler records the close, once fleet-wide (`SET NX`).
 
 use crate::presence::{read_live, PresenceBeat};
 use crate::session_presence::{read_live_sessions, SessionBeat};
@@ -31,46 +8,24 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
-/// Redis key namespace for edge-record claims — one short-lived key per
-/// (transition-kind, id), e.g. `darkmux:edge-claim:machine-offline:<uid>`.
 const EDGE_CLAIM_PREFIX: &str = "darkmux:edge-claim:";
 
-/// Claim TTL: long enough that all peers observing the same transition in the
-/// same reconcile window see the claim (so exactly one records the edge),
-/// short enough to self-clear well before a realistic re-transition of the
-/// same id (a machine going offline→online→offline).
-///
-/// Known Slice-1 tradeoff: a machine that flaps offline→online→offline *within*
-/// this window has its second (legitimate) offline edge suppressed by the still-
-/// held claim. Favors no-duplicate over completeness — acceptable here; the
-/// clean-vs-crash disambiguation slice can revisit (e.g. generation-stamped
-/// claim ids) if fast crash-restart-crash loops prove real.
+/// Why 60 s, and the known flap-within-window gap (a second offline edge is suppressed): #647.
 const EDGE_CLAIM_TTL_SECS: u64 = 60;
 
-/// Reconcile cadence: between the 5s presence beat and the 15s presence TTL,
-/// so a disappearance is detected within ~one TTL window of the last beat.
+/// Between the 5 s beat and the 15 s TTL, so a disappearance is seen within one TTL window.
 pub const RECONCILE_INTERVAL_SECS: u64 = 7;
 
-/// Try to claim the right to record one transition. Atomic `SET <key> 1 NX EX
-/// <ttl>` — returns `true` iff THIS caller set the key (won the claim), `false`
-/// if it already existed (a peer claimed it first). Best-effort: a Redis error
-/// returns `false` (don't emit on a failed claim — better a missed edge than a
-/// duplicate or a crash).
+/// A Redis error returns `false`: better a missed edge than a duplicate or a crash.
 pub fn claim_edge(client: &redis::Client, kind: &str, id: &str) -> bool {
     let key = format!("{EDGE_CLAIM_PREFIX}{kind}:{id}");
     let mut conn = match open_redis_connection_bounded(client, REDIS_CONNECT_TIMEOUT) {
         Ok(c) => c,
         Err(_) => return false,
     };
-    // (#2227) The connect above is bounded; this `SET NX` was not. Load-bearing
-    // on the DISPATCH TEARDOWN path, not just the reconciler's own loop:
-    // `SessionEmitter::stop` pre-claims `session-end:<sid>` here, immediately
-    // before `dispatch.complete` is emitted. The "a Redis error returns false"
-    // contract in the doc above requires the call to be able to ERROR — an
-    // unbounded read blocks instead, and the dispatch strands.
+    // Why bounded: the dispatch teardown pre-claims here (#2227).
     bound_redis_response(&conn);
-    // `SET key 1 NX EX ttl` replies `+OK` when set, `nil` when the key existed.
-    // Bind the reply to Option<String>: Some("OK") = won, None = lost.
+    // `+OK` when set, `nil` when the key existed.
     let res: redis::RedisResult<Option<String>> = redis::cmd("SET")
         .arg(&key)
         .arg("1")
@@ -81,26 +36,16 @@ pub fn claim_edge(client: &redis::Client, kind: &str, id: &str) -> bool {
     matches!(res, Ok(Some(_)))
 }
 
-/// Release a previously-won edge claim (DEL the key). (#902) Used when the
-/// claim won but the subsequent `record()` write FAILED — without this, the
-/// claim is held for its full TTL with no edge recorded, suppressing any peer
-/// that could still record it (a lost lifecycle bracket). Best-effort: a Redis
-/// error here just leaves the claim to TTL-expire (the prior behavior), so it
-/// never makes things worse.
+/// Why release a won claim whose record write failed: #902.
 pub fn release_edge_claim(client: &redis::Client, kind: &str, id: &str) {
     let key = format!("{EDGE_CLAIM_PREFIX}{kind}:{id}");
     if let Ok(mut conn) = open_redis_connection_bounded(client, REDIS_CONNECT_TIMEOUT) {
-        // (#2227) Bounded like every other flow-internal command. This runs on
-        // the failure path of a record write — the one moment the peer is most
-        // likely to be the thing that is broken.
+        // Why bounded: #2227.
         bound_redis_response(&conn);
         let _: redis::RedisResult<()> = redis::cmd("DEL").arg(&key).query(&mut conn);
     }
 }
 
-/// Pure: the beats present in `last` whose uid is absent from `now_uids` —
-/// i.e. the machines that disappeared since the previous reconcile tick.
-/// Extracted from the loop so the diff is unit-testable without Redis.
 fn disappeared_machines<'a>(
     last: &'a HashMap<String, PresenceBeat>,
     now_uids: &HashSet<String>,
@@ -111,23 +56,7 @@ fn disappeared_machines<'a>(
         .collect()
 }
 
-/// Pure: the beats present in `now` whose uid is absent from `last_uids` —
-/// i.e. the machines that reappeared since the previous reconcile tick
-/// (#1362). Symmetric with [`disappeared_machines`], extracted the same way
-/// for the same reason (unit-testable without Redis).
-///
-/// This closes a real gap: [`emit_machine_online_edge`] only self-emits
-/// `machine.online` once, at daemon startup — so a machine whose presence
-/// beat drops out TRANSIENTLY (a TTL expiry without the daemon process
-/// itself restarting — e.g. the presence-heartbeat thread briefly starved
-/// by concurrent local inference load) gets a reconciler-emitted
-/// `machine.offline` from [`disappeared_machines`] but NOTHING ever
-/// records it coming back, since the only online-edge emitter fires once
-/// per process lifetime. Without this, that machine reads as offline
-/// forever in the flow stream — both live (until a client's presence poll
-/// happens to win the race against the stale edge fallback) and,
-/// durably, in any later PLAYBACK of that stretch, which has no live poll
-/// to fall back on at all.
+/// Why: #1362 (a transient beat gap would otherwise read offline forever).
 fn reappeared_machines<'a>(
     last_uids: &HashSet<String>,
     now: &'a HashMap<String, PresenceBeat>,
@@ -138,12 +67,7 @@ fn reappeared_machines<'a>(
         .collect()
 }
 
-/// Build a machine lifecycle edge record (`machine.online` / `machine.offline`)
-/// for the given uid + display label. `machine_uid` and `machine_id` are set
-/// EXPLICITLY to the *subject* machine — for an offline edge that's the
-/// DISAPPEARED peer, not the local observer — which suppresses the write-time
-/// auto-stamp (`record_to` stamps only when the field is `None`). Category is
-/// `Machinery` (lifecycle, not work) and the event type rides in `action`.
+/// The subject machine is stamped explicitly, so the write-time auto-stamp never names the observer.
 fn build_machine_edge_record(action: crate::FlowAction, machine_uid: &str, display_name: &str) -> FlowRecord {
     FlowRecord {
         ts: crate::ts_utc_now(),
@@ -168,9 +92,6 @@ fn build_machine_edge_record(action: crate::FlowAction, machine_uid: &str, displ
     }
 }
 
-/// Pure: the session beats present in `last` whose id is absent from
-/// `now_sids` — the sessions that disappeared since the previous tick.
-/// Unit-testable without Redis (sibling of [`disappeared_machines`]).
 fn disappeared_sessions<'a>(
     last: &'a HashMap<String, SessionBeat>,
     now_sids: &HashSet<String>,
@@ -181,36 +102,12 @@ fn disappeared_sessions<'a>(
         .collect()
 }
 
-/// Pure: whether this reconcile tick should emit close-edges. Only a
-/// steady-state tick does — never the `first_tick` (no baseline yet) nor a
-/// recovery tick (#902: a stale baseline from a `read_live` outage would
-/// re-fire long-gone machines as fresh disappearances). Extracted so the
-/// gate is unit-testable without the Redis-coupled loop.
+/// Only a steady-state tick emits: never the first, nor a recovery tick (#902).
 fn should_emit_edges(first_tick: bool, recovered_this_tick: bool) -> bool {
     !first_tick && !recovered_this_tick
 }
 
-/// Build a `session.end` close-edge from a disappeared session's last beat.
-/// `session_id` is the subject; `machine_uid`/`machine_id` are set explicitly
-/// from the beat (the session's machine, not the local observer) to suppress
-/// the write-time auto-stamp. `handle` carries the role for the viewer.
-///
-/// A `session.end` is the close-edge for the **abandoned** case: the host
-/// process died before `SessionEmitter` could run its teardown at all
-/// (killed, OOM, `panic = "abort"`) — no clean terminal record and no
-/// pre-claim. A session whose emitter DID run its teardown — a clean
-/// `stop()`, or (#2344) `Drop` catching an early `?`-return or a caught
-/// panic the process survived — pre-claims `session-end:<sid>` (both paths
-/// share `SessionEmitter::remove_presence_key`) to SUPPRESS this edge,
-/// keeping its own `dispatch.complete`/`dispatch.error` as the sole close.
-/// So in practice `session.end` marks only the process-level-abandonment
-/// interval-close that playback would otherwise have no bracket for at all
-/// — not merely "this dispatch errored".
-///
-/// A 4.0 session is stamped through [`FlowRecord::for_session`], so the
-/// edge's `mission_id` is the run its session names. A beat whose session
-/// does not parse (an emitter from before 4.0, still beating across an
-/// upgrade) keeps its string and names no mission.
+/// The close for an abandoned session only; a teardown that ran pre-claims it (#647, #2344).
 fn build_session_end_record(beat: &SessionBeat) -> FlowRecord {
     let handle = beat.role.clone().unwrap_or_else(|| beat.session_id.clone());
     let base = match darkmux_types::session_id::SessionId::parse(&beat.session_id) {
@@ -253,10 +150,7 @@ fn build_session_end_record(beat: &SessionBeat) -> FlowRecord {
     }
 }
 
-/// Self-emit this machine's `machine.online` open-edge — call once at daemon
-/// startup, after the presence emitter is up. Gated on a stable hardware uid
-/// (no uid → the machine can't be identified, so it must not bookend under an
-/// unprovable name, #640). Best-effort: a write failure is non-fatal.
+/// Gated on a hardware uid: #640.
 pub fn emit_machine_online_edge() {
     let Some(uid) = darkmux_hardware::machine_uid() else {
         return;
@@ -265,25 +159,9 @@ pub fn emit_machine_online_edge() {
     let _ = crate::record(build_machine_edge_record(crate::FlowAction::MachineOnline, uid, &display_name));
 }
 
-/// Spawn the presence reconciler on a dedicated OS thread (sync redis client;
-/// same shape as the presence emitter). **Self-disables** (returns `None`)
-/// when `DARKMUX_REDIS_URL` is unset — no shared substrate to reconcile.
-///
-/// (#647): close-edges for both machines (`machine.offline`) and sessions
-/// (`session.end`). Each tick reads the live machine + session sets; the FIRST
-/// tick just establishes a baseline (entities already present when this daemon
-/// started are not "appearances" — machine `online` is self-emitted by the
-/// machine's own daemon, and a session's open-edge is its `dispatch.start`, so
-/// we never emit appearances here). From the next tick on, any id that vanished
-/// is a close-edge, recorded once across the fleet via [`claim_edge`]. Any
-/// session whose emitter reached its teardown (a clean `stop()`, or (#2344)
-/// `Drop` catching an early return / a caught panic) pre-claims its
-/// `session-end`, so only sessions where the whole host process died before
-/// teardown could run — the ones playback has no close bracket for
-/// otherwise — get a `session.end`.
+/// The first tick only baselines; later, each vanished id is a close edge, claimed once (#647).
 pub fn spawn_reconciler_thread() -> Option<std::thread::JoinHandle<()>> {
-    // env(DARKMUX_REDIS_URL) > config-assembled (#661 Slice 5). `RawRedisUrl`
-    // moves into the thread; `expose_for_probe()` at the client open below.
+    // Why: #661.
     let url = crate::redis_url()?;
 
     let spawned = std::thread::Builder::new()
@@ -305,31 +183,15 @@ pub fn spawn_reconciler_thread() -> Option<std::thread::JoinHandle<()>> {
                 "presence-reconciler: started — recording machine + session \
                  lifecycle edges (every {RECONCILE_INTERVAL_SECS}s)"
             );
-            // Last-seen live machines + sessions, id → beat (the beat carries
-            // the label/role needed to build a faithful close-edge once gone).
             let mut last_machines: HashMap<String, PresenceBeat> = HashMap::new();
             let mut last_sessions: HashMap<String, SessionBeat> = HashMap::new();
             let mut first_tick = true;
-            // Edge-triggered health latch — mirrors the presence emitter
-            // (presence.rs). If `read_live` starts failing, close-edges quietly
-            // stop being recorded; "loud beats quiet" (project doctrine) means
-            // the operator must SEE that, so log once on each fail↔recover
-            // transition (never per-tick — a persistently-down Redis must not
-            // spam the daemon log). Assume-healthy at start so a normal first
-            // tick stays quiet. The machine read drives the latch; the session
-            // read is a best-effort secondary (a session-read blip just keeps
-            // the last session baseline, never fires a false `session.end`).
+            // Logs once per fail and recover transition: a stalled edge recorder must be visible, never spam.
             let mut healthy = true;
             loop {
                 match read_live(&client) {
                     Ok(beats) => {
-                        // (#902) A recovery tick (first success after a
-                        // read_live outage) has a STALE baseline: machines that
-                        // went away during the outage would look like fresh
-                        // disappearances and re-fire close-edges (the prior
-                        // claims have TTL-expired). Treat it like first_tick —
-                        // rebaseline below and emit nothing this tick; edges
-                        // resume next tick off the refreshed baseline.
+                        // Why a recovery tick rebaselines and emits nothing: #902.
                         let recovered_this_tick = !healthy;
                         if recovered_this_tick {
                             eprintln!("{}", darkmux_types::style::success("presence-reconciler: read_live recovered — rebaselining, edges resume next tick"));
@@ -345,12 +207,8 @@ pub fn spawn_reconciler_thread() -> Option<std::thread::JoinHandle<()>> {
                             let now_uids: HashSet<String> =
                                 now_machines.keys().cloned().collect();
                             for gone in disappeared_machines(&last_machines, &now_uids) {
-                                // Dedup across the fleet: only the claim winner
-                                // records the edge.
                                 if claim_edge(&client, "machine-offline", &gone.machine_uid) {
-                                    // (#902) Release the claim if the record
-                                    // write fails, so it doesn't hold the 60s
-                                    // claim with no edge recorded (lost bracket).
+                                    // Why release on a failed write: #902.
                                     if crate::record(build_machine_edge_record(
                                         crate::FlowAction::MachineOffline,
                                         &gone.machine_uid,
@@ -366,18 +224,7 @@ pub fn spawn_reconciler_thread() -> Option<std::thread::JoinHandle<()>> {
                                     }
                                 }
                             }
-                            // (#1362) Machine online (reappeared) edges — the
-                            // symmetric close of the gap `disappeared_machines`
-                            // alone leaves open: a machine whose beat comes
-                            // back without its daemon actually restarting has
-                            // no self-emitter to record it, so the reconciler
-                            // is the only observer that can. Same dedup claim
-                            // scheme (a distinct "machine-online" namespace, so
-                            // it can never collide with an offline claim for
-                            // the same uid); a harmless duplicate is possible
-                            // if the daemon's own restart-time self-emit races
-                            // this tick, but `machPresent()`'s "last edge wins"
-                            // read makes that a no-op, never a wrong reading.
+                            // Why: #1362. A distinct claim namespace, so it never collides with an offline claim.
                             let last_uids: HashSet<String> =
                                 last_machines.keys().cloned().collect();
                             for back in reappeared_machines(&last_uids, &now_machines) {
@@ -398,28 +245,13 @@ pub fn spawn_reconciler_thread() -> Option<std::thread::JoinHandle<()>> {
                                 let now_sids: HashSet<String> =
                                     sbeats.iter().map(|b| b.session_id.clone()).collect();
                                 for gone in disappeared_sessions(&last_sessions, &now_sids) {
-                                    // (#640 honesty) Skip a session whose machine
-                                    // can't be proven (no hardware uid — e.g. off
-                                    // Mac): emitting here would let the write-time
-                                    // auto-stamp attribute the close-edge to THIS
-                                    // observer's machine, not the session's. Better
-                                    // no bracket (it shows "ended" in playback) than
-                                    // one under an unprovable machine.
+                                    // Why skip a session with no hardware uid: #640.
                                     if gone.machine_uid.is_none() {
                                         continue;
                                     }
-                                    // A session that reached its own teardown —
-                                    // clean `stop()`, or (#2344) `SessionEmitter::
-                                    // drop` catching an early return or a caught
-                                    // panic — pre-claimed this, so the claim loses
-                                    // here and no redundant edge is recorded; only
-                                    // a session whose whole host process died
-                                    // before Drop could run has no pre-claim, so
-                                    // this wins and records the close.
+                                    // A session whose teardown ran pre-claimed this, so only an abandoned one wins (#2344).
                                     if claim_edge(&client, "session-end", &gone.session_id) {
-                                        // (#902) Release the claim on a failed
-                                        // record write so it doesn't suppress a
-                                        // peer that could still record the close.
+                                        // Why release on a failed write: #902.
                                         if crate::record(build_session_end_record(gone)).is_err()
                                         {
                                             release_edge_claim(
@@ -444,9 +276,7 @@ pub fn spawn_reconciler_thread() -> Option<std::thread::JoinHandle<()>> {
                         first_tick = false;
                     }
                     Err(e) => {
-                        // Best-effort: keep the last baseline, retry next tick —
-                        // but surface the transition so a silent edge-recording
-                        // stall is operator-visible (it isn't otherwise).
+                        // Keeps the last baseline and retries, but surfaces the transition.
                         if healthy {
                             eprintln!(
                                 "{}",
@@ -476,17 +306,7 @@ pub fn spawn_reconciler_thread() -> Option<std::thread::JoinHandle<()>> {
 mod tests {
     use super::*;
 
-    /// (#2227) Per-site bounds for the edge-claim pair. `claim_edge` is on the
-    /// DISPATCH TEARDOWN path (`SessionEmitter::stop` pre-claims
-    /// `session-end:<sid>` there, microseconds before `dispatch.complete`), so
-    /// an unbounded `SET NX` here strands a dispatch with no terminal record.
-    /// Both are timed separately so removing either bound fails its own
-    /// assertion.
-    ///
-    /// Neither returns an error value, so the discriminator is wall-clock plus
-    /// the contract each doc comment states: a failure must produce `false`
-    /// (claim) / a no-op (release), which is only reachable if the command can
-    /// return at all.
+    /// Why: #2227.
     #[test]
     fn edge_claim_against_silent_peer_returns_within_bounded_time() {
         let port = crate::spawn_silent_redis_peer(4);
@@ -534,8 +354,7 @@ mod tests {
 
     #[test]
     fn should_emit_edges_truth_table() {
-        // (#902) Emit close-edges only on a steady-state tick — never the
-        // first tick (no baseline) nor a recovery tick (stale baseline).
+        // Why: #902.
         assert!(should_emit_edges(false, false), "steady state → emit");
         assert!(!should_emit_edges(true, false), "first tick → no emit");
         assert!(!should_emit_edges(false, true), "recovery tick → no emit");
@@ -577,11 +396,7 @@ mod tests {
 
     #[test]
     fn reappeared_is_now_minus_last() {
-        // (#1362) A wasn't present on the previous tick (`last_uids`) but is
-        // present now — a machine coming back (transient presence gap, not
-        // a daemon restart, so nothing else would ever record its fresh
-        // `machine.online`). B was present on the previous tick too — still
-        // there now is continuity, not a reappearance.
+        // Why: #1362.
         let last_uids: HashSet<String> = ["B".to_string()].into_iter().collect();
         let mut now = HashMap::new();
         now.insert("A".to_string(), beat("A", "studio"));
@@ -629,9 +444,7 @@ mod tests {
 
     #[test]
     fn session_end_edge_carries_subject_session_and_machine() {
-        // The close-edge must be attributed to the session's own machine
-        // (explicit machine_uid/machine_id suppress the observer auto-stamp),
-        // and carry the session id + role for the viewer to bracket it.
+        // Attributed to the session's own machine, with its id and role.
         let rec = build_session_end_record(&sbeat("crew-dispatch-coder-1-internal", "coder"));
         assert_eq!(rec.action, crate::FlowAction::SessionEnd);
         assert_eq!(rec.session_id.as_deref(), Some("crew-dispatch-coder-1-internal"));
@@ -641,10 +454,6 @@ mod tests {
         assert_eq!(rec.source, Some(crate::FlowSource::PresenceReconciler));
     }
 
-    /// A 4.0 session's close-edge is stamped from the one session value, so
-    /// its `mission_id` agrees with the run its wire names; a beat whose
-    /// session does not parse (a pre-4.0 emitter) keeps its string and no
-    /// mission.
     #[test]
     fn session_end_edge_names_the_mission_its_session_names() {
         let run = darkmux_types::session_id::RunId::mission("review-1").unwrap();
@@ -664,9 +473,7 @@ mod tests {
 
     #[test]
     fn offline_edge_subject_is_the_disappeared_machine() {
-        // The edge's machine_uid/machine_id must be the DISAPPEARED peer (so
-        // it's set explicitly and the write-time auto-stamp — which would put
-        // the local observer's uid — is suppressed).
+        // The disappeared peer's uid, never the observer's.
         let rec = build_machine_edge_record(crate::FlowAction::MachineOffline, "PEER-UID", "studio");
         assert_eq!(rec.machine_uid.as_deref(), Some("PEER-UID"));
         assert_eq!(rec.machine_id.as_deref(), Some("studio"));
@@ -675,10 +482,8 @@ mod tests {
         assert!(matches!(rec.category, crate::Category::Machinery));
     }
 
-    /// On-demand dedup check against a live Redis. `#[ignore]` so CI skips it;
-    /// run with `cargo test -p darkmux-flow claim_edge_is -- --ignored` while
-    /// `DARKMUX_REDIS_URL` points at a reachable Redis. The first claim wins,
-    /// the second loses; cleans up the claim key.
+    /// Needs a live Redis: `cargo test -p darkmux-flow claim_edge_is -- --ignored`
+    /// with `DARKMUX_REDIS_URL` set.
     #[test]
     #[ignore]
     fn claim_edge_is_exclusive_against_live_redis() {
