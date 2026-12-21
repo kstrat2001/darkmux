@@ -1,16 +1,5 @@
-//! The one execution identity (4.0).
-//!
-//! An execution is one role running until it stops (CLAUDE.md contract 8).
-//! Every record about it carries the same [`ExecutionId`]: its `dispatch.*`
-//! bookends, turns, tool calls, usage and budget records. A session says
-//! which run a record belongs to; the execution says which role execution
-//! inside that session it is about, so a task session that holds several
-//! (a `dispatch.map`'s items) still tells them apart.
-//!
-//! [`ExecutionId::mint`] is the only way to a new identity; the host entries
-//! mint exactly one per execution, and a resumed execution reads its id
-//! back rather than minting another. A record written before 4.0 names no
-//! execution, and none is invented for it (#3036).
+//! The one execution identity: every record about one role execution carries it.
+//! [`ExecutionId::mint`] is the only way to a new one; a resume reads its id back. Why: #3036.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -59,11 +48,7 @@ impl ExecutionId {
         Ok(ExecutionId(wire.to_string()))
     }
 
-    /// Read back an identity [`ExecutionId::mint`] could have produced:
-    /// `exec-<hex>-<hex>-<hex>` and nothing else. For a wire string an
-    /// untrusted writer may have planted (a model-writable file), where
-    /// [`ExecutionId::parse`]'s "any non-empty string" would let it carry control
-    /// characters or name another execution.
+    /// Only `exec-<hex>-<hex>-<hex>`, for a wire string an untrusted writer may have planted.
     pub fn parse_minted(wire: &str) -> Result<Self, IdError> {
         let is_hex = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         let minted = wire
@@ -80,9 +65,7 @@ impl ExecutionId {
         &self.0
     }
 
-    /// The wall-clock second this identity was minted, from the microseconds
-    /// [`ExecutionId::mint`] encodes. `None` for a foreign spelling,
-    /// which carries no time.
+    /// The second this identity was minted; `None` for a foreign spelling.
     pub fn minted_at_secs(&self) -> Option<i64> {
         let micros = u128::from_str_radix(self.0.strip_prefix("exec-")?.split('-').next()?, 16).ok()?;
         i64::try_from(micros / 1_000_000).ok()

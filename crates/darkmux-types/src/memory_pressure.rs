@@ -1,86 +1,18 @@
-//! Memory pressure as a memory decision reads it: refuse a start while the
-//! machine is already in trouble, and stop darkmux's own start if it gets
-//! there while the start commits its memory.
-//!
-//! The arithmetic of a memory decision ([`crate::residency_lock`]: a
-//! model's price against reclaimable memory) is only as good as the price.
-//! A price that was too low panicked a 128 GB machine: a server priced at
-//! 18.2 GB committed 58 GiB onto a machine already swapping, and the
-//! kernel's watchdog fired with the compressor at 97% of its segments
-//! limit, 45 swap files and swap space low. So the reading itself is a
-//! gate, whatever the arithmetic says: a wrong price then ends as a refused
-//! dispatch, not a panic.
-//!
-//! # What is read
-//!
-//! [`darkmux_platform::Platform::memory_pressure`]: the kernel's own
-//! pressure level, how full the compressor is against the kernel's limits,
-//! and the swap in use. Three of them decide:
-//!
-//! - **The kernel's level** (normal, warning, critical). It is the
-//!   kernel's own verdict, it is live, and it falls again when the pressure
-//!   passes. It can lag the danger: XNU raises warning only once the memory
-//!   not yet compressed falls below what the compressor itself holds, and
-//!   critical later still (or with the compressor past 98% of a limit), and
-//!   swap is not one of its inputs. The panic above may have read normal.
-//! - **The compressor's segments filling**, at
-//!   [`COMPRESSOR_SEGMENTS_FILLING_PCT`] of their limit or more, read as
-//!   warning whatever the level says: the early trip for a level that has
-//!   not caught up.
-//! - **The compressor near its limit**, at [`COMPRESSOR_NEAR_LIMIT_PCT`]
-//!   or more of either of its limits, read as critical whatever the level
-//!   says.
-//!
-//! Swap is named in every refusal and decides nothing. On macOS swap grows
-//! on demand, so the swap left in what is allocated is not headroom, and
-//! swap in use outlives the pressure that caused it: a threshold on either
-//! would refuse on a machine that has long recovered. The kernel's own
-//! "swap space low" verdict, the one a panic report prints, has no reader,
-//! and neither has its count of swap files (45 in the panic): no sysctl
-//! gives it, and `vm.swapusage`'s total is the same figure in bytes, with
-//! the same flaw. The compressor's segments, read live, are the early
-//! signal instead.
-//!
-//! A platform that reads no level and no compressor figure (Linux today)
-//! has no gate: an unknown pressure is never a refusal, since it would
-//! refuse every start there. The arithmetic still decides.
+//! Memory pressure as a gate: refuse a start while the machine is in trouble, stop darkmux's own start
+//! if it turns critical. The kernel's level and the compressor decide; swap is named only. Why: #3541.
 
 use crate::config::PressureGate;
 use darkmux_platform::{MemoryPressure, PressureLevel};
 
-/// The compressor's fullness, in percent of the kernel's limit for it, from
-/// which darkmux reads memory pressure as critical.
-///
-/// The kernel itself calls the compressor out of space at 98% of its limit
-/// (XNU `vm_compressor.c`: `c_segments_nearing_limit` and
-/// `c_segment_pages_compressed_nearing_limit` are both 98% of their
-/// limits), and the machine this gate was written for panicked at 97% of
-/// its segments limit. darkmux has to act before either: stopping a server
-/// takes a poll of the reading, a signal and the server's exit, while the
-/// start that panicked it committed about 10 GB a second (58 GiB resident
-/// within its 5 to 7 s start). 90% leaves that stop a margin below both
-/// marks. It is a chosen margin, not a measured point: the kernel's level
-/// is the first signal, and this is the backstop for a level that lags.
+/// The compressor's fullness (percent of its limit) read as critical: a chosen margin below the kernel's
+/// 98% and the panic's 97%. Why: #3541.
 pub const COMPRESSOR_NEAR_LIMIT_PCT: u8 = 90;
 
-/// The compressor's segments, in percent of the kernel's limit for them,
-/// from which darkmux reads memory pressure as at least warning.
-///
-/// The kernel's level can still read normal when the compressor is nearly
-/// out of segments (see the module doc): the panic's report printed "97% of
-/// segments limit (OK)". A warning reading refuses a start or load under
-/// the default gate, so this trips the gate well before
-/// [`COMPRESSOR_NEAR_LIMIT_PCT`] would stop one. 70% is a chosen margin
-/// below the 97% the panic showed, not a measured point: a machine that
-/// far into its segments refuses the next start while the kernel may still
-/// read normal, and a start that has begun is not stopped at it (only
-/// critical stops one).
+/// The compressor's segments (percent of their limit) read as at least warning, for a kernel level that
+/// lags. Why: #3541.
 pub const COMPRESSOR_SEGMENTS_FILLING_PCT: u8 = 70;
 
-/// The pressure a reading comes to: the worst of the kernel's level,
-/// warning when the compressor's segments are filling, and critical when
-/// the compressor is near its limit. `None` when the reading has none of
-/// those figures.
+/// The worst of the kernel's level and the two compressor readings; `None` when it has none of them.
 pub fn level(reading: &MemoryPressure) -> Option<PressureLevel> {
     let from = |pct: Option<u8>, at: u8, then: PressureLevel| pct.map(|pct| if pct >= at { then } else { PressureLevel::Normal });
     let compressor = from(reading.compressor_pct, COMPRESSOR_NEAR_LIMIT_PCT, PressureLevel::Critical);
@@ -117,9 +49,7 @@ fn word(level: PressureLevel) -> &'static str {
     }
 }
 
-/// Why a start or load is refused under `gate` at this reading, naming the
-/// reading; `None` when it may go ahead (the gate is off, the pressure is
-/// below the gate, or nothing could be read).
+/// Why a start or load is refused under `gate`; `None` when it may go ahead or nothing was read.
 pub fn refuses_start(gate: PressureGate, reading: Option<&MemoryPressure>) -> Option<String> {
     let at = match gate {
         PressureGate::Warning => PressureLevel::Warning,
@@ -138,9 +68,7 @@ pub fn refuses_start(gate: PressureGate, reading: Option<&MemoryPressure>) -> Op
     })
 }
 
-/// Why a start of darkmux's own that is under way is stopped at this
-/// reading: the pressure turned critical. `None` otherwise, and always
-/// under `off`.
+/// Why a start under way is stopped: the pressure turned critical. Never under `off`.
 pub fn stops_start(gate: PressureGate, reading: Option<&MemoryPressure>) -> Option<String> {
     if gate == PressureGate::Off {
         return None;
@@ -149,10 +77,7 @@ pub fn stops_start(gate: PressureGate, reading: Option<&MemoryPressure>) -> Opti
     (level(reading)? >= PressureLevel::Critical).then(|| describe(reading))
 }
 
-/// This machine's gate: `runtime.memory.pressure_gate`. A value the setting
-/// does not know never reaches a dispatch (every dispatching entry point
-/// refuses it at its preflight, contract 9); a config edited to one mid-run
-/// gates as the default does.
+/// An unknown value is refused at every dispatching preflight (contract 9).
 pub fn configured_gate() -> PressureGate {
     crate::config_access::memory_pressure_gate().unwrap_or(PressureGate::Warning)
 }
@@ -181,11 +106,7 @@ mod tests {
         assert_eq!(level(&at(None, None)), None, "swap alone decides nothing");
     }
 
-    /// The kernel's level can lag the danger: the panic's own report read
-    /// the compressor's segments at 97% of their limit, where the level may
-    /// still have been normal. Segments at 70% or more read as warning
-    /// whatever the level says, so the default gate refuses there, and a
-    /// start under way is not stopped for it.
+    /// The kernel's level can lag: segments at 70% read as warning, which refuses a start but stops none.
     #[test]
     fn compressor_segments_filling_read_as_warning_whatever_the_level_says() {
         let segments = |pct: u8| MemoryPressure {

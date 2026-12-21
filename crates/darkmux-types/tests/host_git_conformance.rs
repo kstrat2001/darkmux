@@ -1,50 +1,19 @@
-//! (#3457) Conformance: every production `git` spawn goes through
-//! `darkmux_types::host_git::HostGit`.
-//!
-//! A dispatch container mounts its workdir read-write, so a run can write the
-//! `.git` that host git reads there (or replace a worktree's `.git` pointer
-//! file with a directory of its own). A bare `Command::new("git")` discovers
-//! that `.git` and applies its config, and several settings run a command
-//! (`core.fsmonitor`, filters, textconv, hooks). `HostGit` is the one place
-//! the hardening is written: the `-c` overrides, `GIT_CONFIG_NOSYSTEM`, and
-//! the explicit `--git-dir` for a work tree a run wrote.
-//!
-//! **A lint, not an enumeration**, in the shape of
-//! `crates/darkmux-profiles/tests/pin_cwd_conformance.rs`: it walks every
-//! `.rs` file under the root crate's `src/` and each workspace crate's
-//! `src/`, skips test code (`*_tests.rs`, `tests.rs`, and any item under a
-//! `#[cfg(test)]` attribute), and fails on any line in a file not on
-//! [`ALLOWED`] that names git in one of the shapes [`is_git_spawn`] knows:
-//! any string literal (plain or raw) that is `git` or ends in `/git` and is
-//! not a key or a comparison (so a binding, a wrapper's argument, `xcrun` or
-//! `env` running it, a constant and a spawn split over lines are all seen
-//! where the name is written), `Command::new(X)` where any scanned file
-//! declares `const X: &str = "git"`, and a shell string running git (`"git
-//! status"`, `"…; git …"`, `"exec git …"`, `"env git …"`) near a `"-c"` or
-//! `"-lc"`. A spawn written some other way (the program read from config,
-//! or assembled from pieces) is not seen.
-//! `runtime/` is not scanned: it runs inside the container, where git reads
-//! only what the container can see.
-//!
-//! Each [`ALLOWED`] entry names its reason, and must still contain a spawn:
-//! a stale entry fails too, so the list only shrinks.
+//! Every production `git` spawn goes through `darkmux_types::host_git::HostGit`: a lint over every
+//! `src/` tree outside test code, with a reasoned [`ALLOWED`] list that only shrinks. Why: #3457.
 
 use std::path::{Path, PathBuf};
 
 /// Shell words that run the command after them (`exec git`, `env -i git`).
 const SHELL_PREFIXES: [&str; 6] = ["exec", "env", "xcrun", "command", "nohup", "time"];
 
-/// A string literal on a code line: its byte span (from its opening quote,
-/// or the `r` of a raw string, to just past its closing quote) and its text.
+/// A string literal on a code line: its byte span and its text.
 struct Lit {
     start: usize,
     end: usize,
     text: String,
 }
 
-/// The string literals on a code line (plain, with escapes kept as written,
-/// and raw), and where its code ends (a `//` comment outside a literal).
-/// Char literals and lifetimes are stepped over.
+/// The string literals on a code line, and where its code ends (a `//` outside a literal).
 fn literals(code: &str) -> (Vec<Lit>, usize) {
     let c: Vec<(usize, char)> = code.char_indices().collect();
     let at = |i: usize| c.get(i).map(|x| x.1);
@@ -122,9 +91,7 @@ fn is_key_or_comparison(code: &str, lit: &Lit) -> bool {
             .any(|p| before.ends_with(p))
 }
 
-/// Whether a shell string runs git: `git` (or a path ending `/git`) as a
-/// command word, at the start, after a separator, or after a word that runs
-/// what follows it ([`SHELL_PREFIXES`], with any flags or `VAR=value`).
+/// Whether a shell string runs git as a command word ([`SHELL_PREFIXES`] included).
 fn shell_runs_git(text: &str) -> bool {
     let text = text.replace("\\n", " ; ");
     let mut words: Vec<String> = Vec::new();
@@ -182,10 +149,7 @@ fn git_consts(src: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether `code` (one line, its comment cut) spawns git in a known shape.
-/// `consts`: the git constants of every scanned file. `near_dash_c`: a
-/// `"-c"` is on this line or one of the three before it in the same
-/// statement.
+/// Whether one comment-cut line spawns git; `near_dash_c`: a `"-c"` within the statement's last 4 lines.
 fn is_git_spawn(code: &str, lits: &[Lit], consts: &[String], near_dash_c: bool) -> bool {
     if lits.iter().any(|l| names_git(&l.text) && !is_key_or_comparison(code, l)) {
         return true;
@@ -201,9 +165,7 @@ fn is_git_spawn(code: &str, lits: &[Lit], consts: &[String], near_dash_c: bool) 
     near_dash_c && lits.iter().any(|l| shell_runs_git(&l.text))
 }
 
-/// Production files that may spawn git directly: the path, how many spawns
-/// it may hold (`None`: any number; `Some(n)`: exactly `n`, so a new spawn
-/// beside an allowed one still fails), and the reason.
+/// Files that may spawn git directly: path, allowed count (`None`: any; `Some(n)`: exactly `n`), reason.
 const ALLOWED: &[(&str, Option<usize>, &str)] = &[
     ("crates/darkmux-types/src/host_git.rs", None, "the helper itself"),
     (
@@ -364,10 +326,7 @@ fn is_test_attr(line: &str) -> bool {
     t.starts_with("#[cfg(test)]") || (t.starts_with("#[cfg(any(test") && !t.contains("not(test"))
 }
 
-/// `line` as code to scan, given the lexer state it starts in: a line that
-/// opens inside a string gets that string's opening quote back, so its text
-/// still reads as a literal; one that opens inside a block comment starts
-/// after the comment (`None`: the whole line is comment).
+/// `line` as code to scan given the lexer state it starts in (`None`: the whole line is comment).
 fn scannable(line: &str, lexer: &Lexer) -> Option<String> {
     if lexer.in_block_comment {
         return line.split_once("*/").map(|(_, rest)| rest.to_string());
@@ -541,9 +500,7 @@ fn a_git_constant_counts_in_every_file() {
     assert!(found.contains(&("b.rs".to_string(), vec![2])), "{found:?}");
 }
 
-/// Each shape a spawn can be written in, every one seen; and the shapes
-/// that only mention git, none seen. One case per shape, so a scanner change
-/// that loses one names it.
+/// Each spawn shape is seen and each mere mention is not, one case per shape.
 #[test]
 fn each_spawn_shape_is_seen_and_each_mention_is_not() {
     let other_file = "pub const GIT_BIN: &str = \"git\";";

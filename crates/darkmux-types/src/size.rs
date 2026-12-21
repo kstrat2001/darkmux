@@ -1,26 +1,9 @@
 //! Human-readable size-string parsing.
-//!
-//! Extracted from `darkmux-eureka` (its only original consumer) to
-//! `darkmux-types` (a dependency leaf) so `darkmux-doctor` and
-//! `darkmux-serve` — both of which need this to sum LMStudio's reported
-//! model sizes for a RAM-headroom estimate — don't each need a live
-//! dependency on the eureka rules-engine crate just for one parsing
-//! helper unrelated to rule evaluation.
 
-/// Parse an LMStudio-reported size string (`"18.45 GB"`, `"2.15 GB"`,
-/// `"18.45 GiB"`, or `"18.45GB"` with no space) into GB as `f64`.
-///
-/// (#904) Tolerates the binary (`GiB`/`MiB`/`TiB`) suffixes and a missing
-/// space — the old `split_once(' ')` + GB/MB/TB-only match dropped all of
-/// those to `None`, which the caller then summed as 0, undercounting the
-/// working set so the headroom warning under-fired. For a headroom
-/// *estimate* the binary-vs-decimal gap is within the noise, so the
-/// `i`-variants map to the same magnitude. Returns `None` on anything
-/// genuinely unparseable (a localized comma, no unit) — callers should
-/// surface that as a skip rather than silently treating it as 0.
+/// An LM Studio size string (`"18.45 GB"`, `"18.45GiB"`) in GB; binary suffixes read as decimal, close
+/// enough for a headroom estimate. `None` when unparseable, never 0. Why: #904.
 pub fn parse_size_gb(s: &str) -> Option<f64> {
     let s = s.trim();
-    // Split the leading number from the trailing unit, with or without a space.
     let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
     let (num_str, unit_raw) = s.split_at(split);
     let num: f64 = num_str.trim().parse().ok()?;
@@ -32,9 +15,7 @@ pub fn parse_size_gb(s: &str) -> Option<f64> {
     }
 }
 
-/// (#3112) The form a sandbox memory limit (`sandbox.memory`) takes, as an
-/// operator reads it: Docker's `--memory` syntax, the part both sandbox
-/// backends accept.
+/// The form a sandbox memory limit (`sandbox.memory`) takes: Docker's `--memory` syntax. Why: #3112.
 pub const SANDBOX_MEMORY_FORM: &str = "a whole number followed by k, m or g (binary units, either case, an optional trailing b), \
      from 6m to 262144g (256 TiB): `4g`, `16g`, `512m`";
 
@@ -42,19 +23,11 @@ pub const SANDBOX_MEMORY_FORM: &str = "a whole number followed by k, m or g (bin
 /// Docker reads as no limit) is refused.
 pub const SANDBOX_MEMORY_MIN_BYTES: u64 = 6 << 20;
 
-/// The largest sandbox memory limit: 2^48 bytes (256 TiB). A fixed number,
-/// not a multiple of this machine's memory, so a `config.json` valid on one
-/// fleet machine is valid on every other. It is above any machine's memory
-/// (a 48-bit address space is the most an arm64 or x86-64 process maps), so
-/// it refuses only typos and overflows, and it is a number both backends
-/// hold exactly: Docker parses `--memory` into a signed 64-bit count, and
-/// Seatbelt's watch compares in perl, whose numbers are exact to 2^53, where
-/// a larger value would read as no limit at all.
+/// 2^48 bytes: the same on every machine, above any machine's memory, and exact for both Docker's
+/// signed 64-bit count and Seatbelt's perl watch (exact to 2^53).
 pub const SANDBOX_MEMORY_MAX_BYTES: u64 = 1 << 48;
 
-/// A sandbox memory limit in bytes ([`SANDBOX_MEMORY_FORM`]), or why it is
-/// not one. The one grammar `sandbox.memory`'s preflight, Docker's
-/// `--memory` and Seatbelt's watch all read.
+/// The one grammar `sandbox.memory`'s preflight, Docker's `--memory` and Seatbelt's watch read.
 pub fn sandbox_memory_bytes(text: &str) -> Result<u64, String> {
     let bytes = size_bytes(text).ok_or_else(|| format!("`{text}` is not a size"))?;
     if bytes < u128::from(SANDBOX_MEMORY_MIN_BYTES) {
@@ -66,10 +39,7 @@ pub fn sandbox_memory_bytes(text: &str) -> Result<u64, String> {
     Ok(bytes as u64)
 }
 
-/// A whole number, then optionally `b`, `k`, `m` or `g` (binary units,
-/// either case), then optionally `b`, in bytes. A number too long for any
-/// integer reads as the largest, so it is refused as too large, not as no
-/// size.
+/// A number too long for any integer reads as the largest, so it is refused as too large.
 fn size_bytes(text: &str) -> Option<u128> {
     let lower = text.to_ascii_lowercase();
     let digits = lower.trim_end_matches(|c: char| c.is_ascii_alphabetic());
@@ -128,7 +98,7 @@ mod tests {
 
     #[test]
     fn parse_size_gb_tolerates_gib_binary_and_missing_space() {
-        // (#904) The old parser dropped all of these to None → summed as 0.
+        // Why: #904.
         assert_eq!(parse_size_gb("18.45 GB"), Some(18.45));
         assert_eq!(parse_size_gb("18.45GB"), Some(18.45)); // no space
         assert_eq!(parse_size_gb("18.45 GiB"), Some(18.45)); // binary suffix
@@ -136,7 +106,6 @@ mod tests {
         assert_eq!(parse_size_gb("512MiB"), Some(0.5));
         assert_eq!(parse_size_gb("2 TB"), Some(2048.0));
         assert_eq!(parse_size_gb("2TiB"), Some(2048.0));
-        // Genuinely unparseable → None (caller surfaces it as Skipped, not 0).
         assert_eq!(parse_size_gb("18,45 GB"), None); // localized comma
         assert_eq!(parse_size_gb("nonsense"), None);
         assert_eq!(parse_size_gb("18.45"), None); // no unit

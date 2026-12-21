@@ -1,20 +1,5 @@
-//! Whether informational stderr lines print (5.0).
-//!
-//! An operator who runs `darkmux radio "..."` in a terminal wants the answer,
-//! not the liveness markers and sink banners that precede it. Those lines are
-//! debugging data for logs, so they print when stderr is NOT an interactive
-//! terminal (CI logs, pipes, files, the daemon log, ACP stdio subprocesses),
-//! when `--verbose` is passed, or when `DARKMUX_VERBOSE` is truthy, or it is
-//! not set to a falsy value and `config.json`'s `runtime.verbose` is `true`
-//! (env over config, as for every setting).
-//!
-//! What goes through [`verbose`]: purely informational lines (liveness echo,
-//! sink-enabled banners, dispatch progress headers). What never does: warnings,
-//! errors, refusals, and anything the operator must act on. The liveness
-//! heartbeat FILE is written regardless, so debugging data is never lost.
-//!
-//! Dependency-free like `dispatch_liveness` (which calls it before config,
-//! Redis or flow exist): the config tier is a raw peek, not `config_access`.
+//! Whether informational stderr lines print: when stderr is not a terminal, with `--verbose`, or by
+//! `env > config.json`. Warnings and errors always print. A raw config peek, like `dispatch_liveness`.
 
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,10 +16,8 @@ pub fn verbose_flag() -> bool {
     VERBOSE_FLAG.load(Ordering::Relaxed)
 }
 
-/// The pure decision. Verbose when stderr is not a terminal or the flag is
-/// passed; otherwise `env > config.json > off`, so `DARKMUX_VERBOSE=0` turns
-/// off a `runtime.verbose: true` for one shell. An explicit "off" never
-/// suppresses a non-terminal stderr: log files keep their diagnostics.
+/// A falsy `DARKMUX_VERBOSE` turns off `runtime.verbose: true`; an explicit off never quiets a
+/// non-terminal stderr.
 pub fn decide(stderr_is_terminal: bool, flag: bool, env: Option<&str>, config: Option<bool>) -> bool {
     // One boolean vocabulary (`1`/`true`/`yes`/`on`, `0`/`false`/`no`/`off`,
     // any case); anything else says nothing. A pure parse: it reads no config.
@@ -93,9 +76,6 @@ mod tests {
         assert!(!decide(true, false, Some("nonsense"), None));
     }
 
-    /// `env > config.json`: a falsy `DARKMUX_VERBOSE` turns off a
-    /// `runtime.verbose: true` for one shell; a value that is neither
-    /// truthy nor falsy says nothing, so config decides.
     #[test]
     fn a_falsy_env_turns_off_config_verbose_on_a_terminal() {
         for v in ["0", "false", "NO", " off "] {

@@ -1,47 +1,5 @@
-//! Memory a start has taken in the machine's budget before the OS shows it
-//! as used: one record per start, apart from every residency lease.
-//!
-//! A start's memory pages in only after its server is spawned or its load
-//! begins, so a decision made meanwhile reads free memory the start is
-//! about to take ([`crate::residency_lock`]). A reservation is that start's
-//! claim on it: every memory decision subtracts [`reserved`] from the free
-//! figure it reads.
-//!
-//! A reservation is not a lease. A lease
-//! ([`crate::residency_lease::LeaseGuard`]) says a running dispatch holds a
-//! model, which pins it: it is never evicted, and its endpoint is `busy` for
-//! another command. A reservation only subtracts from free memory: it never
-//! pins a model, and never makes one read as held. The two end apart, too:
-//! the lease when its dispatch ends, the reservation when the start's memory
-//! has paged in.
-//!
-//! # One record per start
-//!
-//! `<darkmux-home>/run/reservations/<pid>-<start stamp>-<n>.json`, named for
-//! the darkmux process that made the start (its owner) and a counter, so no
-//! two starts ever share a record: several starts of one dispatch (a local
-//! track's waves) each have their own, and ending or shrinking one never
-//! touches another. Only the owner writes a record.
-//!
-//! # Whose memory, and when it ends
-//!
-//! - **An engine server's start** is bound to the server
-//!   ([`Reserved::bind_server`]) once it is spawned: the memory is the
-//!   server's, whichever darkmux process started it. The record's bytes are
-//!   the model's whole need, and what it reserves is read at decision time:
-//!   the need less the server's footprint now. It ends when the footprint
-//!   reaches the need, when the server is gone, or at the record's deadline
-//!   (a footprint that never reaches the need must not reserve forever). It
-//!   does not end when its owner does: a dispatch interrupted mid-start
-//!   leaves the server loading, and its memory stays counted.
-//! - **Any other start** (an LM Studio load: LM Studio names no process per
-//!   model) is bound to its owner: it ends when the owner drops it
-//!   ([`Reserved`]'s `Drop`: the load failed, or settled), when the owner
-//!   process is gone, or at its deadline. The owner shrinks it as the load
-//!   pages in ([`Reserved::shrink_to`]), and only ever downward.
-//!
-//! A reader removes a record that has ended and that nobody will write
-//! again: a server's, or one whose owner process is gone.
+//! Memory a start has taken before the OS shows it as used: one record per start, subtracted from
+//! free memory by every decision. Never a lease: it pins no model. Why: #3530.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -60,9 +18,7 @@ struct Record {
     need_bytes: u64,
     /// The darkmux process that made the start.
     owner_pid: u32,
-    /// Its start stamp ([`crate::residency_lease::process_start_stamp`]),
-    /// when it could be read: tells the owner from a later process under
-    /// its pid.
+    /// Its start stamp, when readable: tells the owner from a later process under its pid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_started: Option<u64>,
     /// The engine server whose memory this is, once it is spawned.
@@ -80,9 +36,7 @@ struct ServerRef {
     start_stamp: u64,
 }
 
-/// What a record comes to at one reading: the bytes it reserves now, and
-/// whether it has ended with nobody left to write it (it is then removed).
-/// One that reserves nothing and has not ended is its live owner's to end.
+/// The bytes a record reserves now, and whether it ended with nobody left to write it (then removed).
 #[derive(Debug, PartialEq, Eq)]
 struct Reading {
     bytes: u64,
@@ -128,10 +82,7 @@ pub fn now_ms() -> u64 {
 
 /// How a reader asks about the engine servers reservations are bound to.
 pub struct Servers<'a> {
-    /// Whether the process `pid` is still the server that started with
-    /// this start stamp, and has not exited. A caller that can tell an
-    /// exited server its parent has not reaped yet (it still has its pid and
-    /// stamp) says so here; [`same_process`] cannot.
+    /// Whether `pid` is still the server that started with this stamp and has not exited.
     pub alive: &'a dyn Fn(u32, u64) -> bool,
     /// A server's memory footprint now, bytes; `None` when unreadable.
     pub footprint: &'a dyn Fn(u32) -> Option<u64>,
@@ -148,16 +99,12 @@ pub fn reserved(servers: &Servers<'_>) -> u64 {
     reserved_except(None, servers)
 }
 
-/// [`reserved`], less what the engine server `except` (a pid) still
-/// reserves: for a decision that stops that server, whose memory not yet
-/// paged in never will be. Its record is left as it is.
+/// [`reserved`] less what the server `except` still reserves, for a decision that stops it.
 pub fn reserved_except(except: Option<u32>, servers: &Servers<'_>) -> u64 {
     sum(now_ms(), &crate::residency_lease::process_start_stamp, servers, except)
 }
 
-/// [`reserved`] at `now_ms`, with `stamp_of` reading an owner process's
-/// start stamp (`None`: no such process), so a test sets the clock and
-/// which owners are alive.
+/// [`reserved`] at `now_ms`, with the clock and owner stamps injected.
 pub fn reserved_at(now_ms: u64, stamp_of: &dyn Fn(u32) -> Option<u64>, servers: &Servers<'_>) -> u64 {
     sum(now_ms, stamp_of, servers, None)
 }
@@ -200,9 +147,7 @@ pub struct Reserved {
 }
 
 impl Reserved {
-    /// Reserve `need_bytes` for a start this process is about to make.
-    /// Written under the residency lock, before the start is spawned or the
-    /// load begins ([`crate::residency_lock`]'s protocol).
+    /// Written under the residency lock, before the start is spawned or the load begins.
     pub fn begin(need_bytes: u64) -> Result<Self> {
         let owner_pid = std::process::id();
         let owner_started = crate::residency_lease::process_start_stamp(owner_pid);
@@ -236,9 +181,7 @@ impl Reserved {
         self.write()
     }
 
-    /// Reserve `bytes` from now, when that is less than it reserves: a
-    /// reservation only shrinks, so a later, lower reading of what paged in
-    /// (the model was unloaded) never brings it back.
+    /// Only ever shrinks: a later, lower reading never brings it back.
     pub fn shrink_to(&mut self, bytes: u64) {
         if bytes < self.rec.need_bytes {
             self.rec.need_bytes = bytes;
@@ -387,11 +330,7 @@ mod tests {
         assert!(!reused.exists());
     }
 
-    /// A server's start reserves the need less the server's footprint, read
-    /// at decision time, for as long as the server lives: also after its
-    /// owner is gone (a dispatch interrupted mid-start leaves the server
-    /// loading). It ends when the footprint reaches the need, when the
-    /// server is gone, or at its deadline.
+    /// A server's start reserves the need less its footprint, even after its owner is gone. Why: #3530.
     #[test]
     #[serial_test::serial]
     fn a_servers_start_reserves_what_has_not_paged_in_whatever_becomes_of_its_owner() {

@@ -1,21 +1,10 @@
-//! (#3457) Test support: a linked worktree whose `.git` a "run" replaced.
-//!
-//! Plays the run's part for every host-git test in the workspace: a main
-//! repository with two commits and a linked worktree on branch `phase`, whose
-//! `.git` pointer file [`PlantedWorktree::plant`] swaps for a git directory
-//! of the run's own. That directory's config names three commands, each of
-//! which touches a marker file when it runs: `core.fsmonitor`, a clean filter
-//! and a `textconv`, which the planted `.gitattributes` gives every path.
-//! A test asserts the markers stay absent after host git ran; plain git in
-//! the tree touches them, so the fixture can fail.
+//! Test support: a linked worktree whose `.git` pointer a "run" replaced with a git dir whose commands
+//! touch marker files. Plain git in the tree touches them, so the fixture can fail. Why: #3457.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Fixture git, NOT [`super::HostGit`]: this is the run's side. Identity
-/// rides on the command line (a local shim refuses fixture commits that
-/// carry it in the environment); hooks and signing are off so the
-/// operator's own config cannot interfere.
+/// Fixture git, not [`super::HostGit`]: identity rides on the command line; hooks and signing are off.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
@@ -101,10 +90,7 @@ impl PlantedWorktree {
         }
     }
 
-    /// What the run does: replace `wt/.git` (a pointer file) with a clone's
-    /// git directory whose HEAD names `keep-me` and whose config runs the
-    /// three marker commands, give every path the filter and diff driver,
-    /// then leave `a.txt` as `change` says.
+    /// Replace `wt/.git` with a clone's git dir that runs the three marker commands, then change `a.txt`.
     pub fn plant(&self, change: TreeChange) {
         self.plant_with(change, AttrPlace::WorkTree);
     }

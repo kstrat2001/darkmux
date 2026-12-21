@@ -1,21 +1,5 @@
-//! Unicode property tables for the strict terminal escape
-//! (`user_files::escape_text_strict`), embedded as inclusive code point
-//! ranges so no Unicode crate is needed.
-//!
-//! Both are Unicode 16.0.0, generated once:
-//!
-//! - [`DEFAULT_IGNORABLE`] is the Default_Ignorable_Code_Point property, read
-//!   from regex-syntax 0.8.11's `unicode_tables/property_bool.rs` (its
-//!   `ucd-generate property-bool ucd-16.0.0` output of DerivedCoreProperties).
-//! - [`STRICT_RIGHT_TO_LEFT`] is every code point Python 3.14's `unicodedata`
-//!   (unidata 16.0.0) gives bidi class R, AL or AN. Ranges are merged across
-//!   gaps of at most 64 code points that are all unassigned (Cn), so an
-//!   unassigned slot inside a right-to-left block, which the bidi algorithm
-//!   gives a right-to-left default class, is in the table too.
-//!
-//! To regenerate for a new Unicode version, rerun the same two reads and
-//! update the version above; `user_files_tests.rs` walks every code point
-//! and pins the Default_Ignorable count.
+//! Unicode 16.0.0 property tables for `user_files::escape_text_strict`, as inclusive ranges. How they
+//! were generated and how to regenerate them: #3906.
 
 /// Default_Ignorable_Code_Point, Unicode 16.0.0 (4174 code points).
 pub(crate) const DEFAULT_IGNORABLE: &[(u32, u32)] = &[
