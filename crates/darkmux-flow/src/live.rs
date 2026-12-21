@@ -1,66 +1,28 @@
-//! (#2928) The LIVE channel: sub-second model state from a running
-//! execution to the local daemon's viewers, never written to the flow log.
-//!
-//! Two channels, like a trading chart's ticks and candles:
-//!
-//! - **Durable** (unchanged): `dispatch.turn.heartbeat` flow records,
-//!   coalesced to one per 2 s by the host tailer. They reach the day file,
-//!   Redis and the audit chain, and they are what history and playback read.
-//! - **Live** (this module): samples at `runtime.live_sample_ms` (250 ms by
-//!   default), sent from the dispatch process to the local `darkmux serve`
-//!   daemon over a unix datagram socket, fanned out to that daemon's SSE
-//!   viewers as `event: live`, and dropped. Nothing here writes a record,
-//!   a file (other than the socket itself) or a Redis entry.
-//!
-//! The transport is chosen for the dispatch's sake. A datagram send is one
-//! non-blocking syscall: a slow daemon fills its receive buffer and the send
-//! fails with "would block", which counts as a drop; an absent daemon fails
-//! with "not found"/"refused", which also drops and backs the sender off for
-//! [`ABSENT_BACKOFF`] so a dispatch with no daemon pays nothing per sample.
-//! The dispatch is never slowed and never waits.
-//!
-//! **Local only in 4.0.** The socket is a file under the darkmux home; only
-//! a process on this machine can reach it, and the daemon forwards samples
-//! only to its own SSE viewers (which may themselves be remote, e.g. the
-//! operator's phone over the tailnet). A viewer attached to machine A's
-//! daemon sees machine B's executions through B's durable heartbeats only.
-//! Carrying live samples across machines would need a fleet transport, and
-//! the only fleet transport today is the Redis stream, which is exactly what
-//! this channel exists to keep samples out of.
+//! The live channel: sub-second model state to the local daemon's viewers, never written to the flow log.
+//! Why a non-blocking unix datagram, and why local only: #2928.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Version of the live wire shape. A viewer ignores a sample whose `v` it
-/// does not know.
+/// A viewer ignores a sample whose `v` it does not know.
 pub const LIVE_WIRE_VERSION: u8 = 1;
 
-/// The largest datagram a sender will send and a daemon will accept. macOS
-/// caps a unix datagram at 2048 bytes by default (`net.local.dgram.maxdgram`);
-/// a model sample is ~300 bytes.
+/// macOS caps a unix datagram at 2048 bytes (`net.local.dgram.maxdgram`).
 pub const MAX_LIVE_DATAGRAM: usize = 2048;
 
-/// How long a sender stops trying after finding no daemon (no socket, or a
-/// stale socket nobody reads). Samples in that window are counted as drops
-/// without a syscall.
 pub const ABSENT_BACKOFF: Duration = Duration::from_secs(2);
 
-/// The most bytes a string field may carry: ids, model names, a tool name.
 const MAX_FIELD_CHARS: usize = 256;
 
-/// What a sample describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveKind {
-    /// One execution's model state, heartbeat-shaped (`fields` carries the
-    /// same keys a `dispatch.turn.heartbeat` payload does).
     Model,
     /// A utility job's start or end (`fields.event` is `start` | `end`).
     Utility,
 }
 
-/// One live sample, as it crosses the socket and the SSE stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveSample {
     pub v: u8,
@@ -76,7 +38,6 @@ pub struct LiveSample {
     /// Unix ms the sampled state was observed (the runtime's own event time
     /// for a model sample).
     pub at_ms: u64,
-    /// The cadence the producer sampled at, so a reader never assumes one.
     pub cadence_ms: u64,
     /// Kind-specific fields: numbers, short strings and booleans only.
     pub fields: serde_json::Map<String, serde_json::Value>,
@@ -96,11 +57,7 @@ impl LiveSample {
         }
     }
 
-    /// Parse and bound a datagram. `None` for anything that is not a
-    /// well-formed sample of a known version: oversize, not JSON, an unknown
-    /// kind, a nested value, or a string field over [`MAX_FIELD_CHARS`].
-    /// The daemon forwards only what this accepts, re-serialized, so a
-    /// local process cannot push arbitrary bytes into a viewer.
+    /// Why the daemon forwards only what this accepts, re-serialized: #2928.
     pub fn from_datagram(bytes: &[u8]) -> Option<LiveSample> {
         if bytes.len() > MAX_LIVE_DATAGRAM {
             return None;
@@ -135,19 +92,7 @@ impl LiveSample {
     }
 }
 
-/// Where the local daemon listens for live samples on port `port`:
-/// `<darkmux-home>/run/live-<port>.sock`. Keyed by the daemon's port so a
-/// second daemon (a preview on another port) never receives another's
-/// samples, and a dispatch sends to the daemon its own config names.
-///
-/// A unix socket path is limited to ~104 bytes. When the home-based path is
-/// longer (a deep test or scratch home), the socket lives in a private
-/// directory [`fallback_dir`] instead. Pure: nothing is created here (only
-/// the daemon's [`bind_ingest`] creates a directory, 0700). An EXISTING
-/// fallback directory is used only if it is a real directory (not a
-/// symlink), 0700, and owned by the home's owner; otherwise `None` (no
-/// channel), never a socket another user could plant or read. Both ends
-/// compute the same path.
+/// Why keyed by port, the ~104-byte fallback and the private-directory checks: #2928.
 pub fn socket_path_for(home: &Path, port: u16) -> Option<PathBuf> {
     let primary = home.join("run").join(format!("live-{port}.sock"));
     if primary.as_os_str().len() <= 100 {
@@ -160,9 +105,6 @@ pub fn socket_path_for(home: &Path, port: u16) -> Option<PathBuf> {
     Some(dir.join(format!("live-{port}.sock"))).filter(|p| p.as_os_str().len() <= 103)
 }
 
-/// The private directory a long home's socket lives in:
-/// `darkmux-live-<hash of home>/` under `$XDG_RUNTIME_DIR` when set, else the
-/// system temp dir (shared `/tmp` on Linux, hence the privacy checks).
 pub fn fallback_dir(home: &Path) -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -174,8 +116,6 @@ pub fn fallback_dir(home: &Path) -> PathBuf {
     ))
 }
 
-/// A real directory (not a symlink), 0700, owned by `home`'s owner (the
-/// user darkmux runs as).
 fn is_private_dir(dir: &Path, home: &Path) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let (Ok(meta), Ok(owner)) = (
@@ -187,11 +127,7 @@ fn is_private_dir(dir: &Path, home: &Path) -> bool {
     meta.file_type().is_dir() && meta.permissions().mode() & 0o777 == 0o700 && meta.uid() == owner
 }
 
-/// (#2928 review, MF-B) Every live socket a daemon on this machine could
-/// have bound for `home`, whatever port it was started on: `(port, path)`
-/// for each `live-<port>.sock` in the home's `run/` and in its fallback
-/// directory. `darkmux doctor` probes each, so a daemon started with a
-/// `--port` that differs from `serve.port` is found.
+/// Why every port's socket, not only the configured one: #2928 (review MF-B).
 pub fn sockets_for_home(home: &Path) -> Vec<(u16, PathBuf)> {
     let mut out = Vec::new();
     for dir in [home.join("run"), fallback_dir(home)] {
@@ -224,41 +160,28 @@ fn fnv64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// A short, stable fingerprint of a socket path, for `/health` to say WHICH
-/// socket a daemon bound without publishing a filesystem path (`/health` is
-/// open to the tailnet). `darkmux doctor` compares it with its own.
+/// Why a fingerprint, not the path: `/health` is open to the tailnet (#2928).
 pub fn socket_fingerprint(path: &Path) -> String {
     format!("{:016x}", fnv64(path.as_os_str().as_encoded_bytes()))
 }
 
-/// The darkmux home the socket path derives from: the liveness dir's parent,
-/// the same resolution the dispatch and the daemon both use.
 pub fn live_home() -> PathBuf {
     let liveness = darkmux_types::dispatch_liveness::liveness_dir();
     liveness.parent().map(Path::to_path_buf).unwrap_or(liveness)
 }
 
-/// The socket this machine's daemon uses, from the resolved home and the
-/// resolved serve port (`env > config.serve.port > 8765`, the same
-/// resolution `darkmux serve` binds with). `None` when no private path is
-/// available (see [`socket_path_for`]).
 pub fn local_socket_path() -> Option<PathBuf> {
     socket_path_for(&live_home(), crate::daemon_probe::daemon_port())
 }
 
-/// What is at a socket path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketState {
-    /// No file: no daemon has bound it.
     Absent,
-    /// A socket file nobody is reading: a daemon that died without
-    /// removing it (SIGKILL). Senders drop into it as "no receiver".
+    /// A socket a dead daemon (SIGKILL) left; senders drop into it as no receiver.
     Stale,
-    /// A daemon is bound and receiving.
     Listening,
 }
 
-/// Probe a socket path without sending anything (a datagram `connect`).
 pub fn probe_socket(path: &Path) -> SocketState {
     let Ok(s) = std::os::unix::net::UnixDatagram::unbound() else {
         return SocketState::Absent;
@@ -270,8 +193,7 @@ pub fn probe_socket(path: &Path) -> SocketState {
     }
 }
 
-/// A sender's own cost and outcome, stamped into the dispatch's summary so
-/// "the observer was negligible" is a number in the artifact.
+/// Why stamped into the summary: #2928.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct LiveSendStats {
     pub sent: u64,
@@ -281,7 +203,6 @@ pub struct LiveSendStats {
     pub dropped_no_receiver: u64,
     /// Of `dropped`: the daemon's receive buffer was full (a slow daemon).
     pub dropped_full: u64,
-    /// Total time spent in `send` (serialization and the syscall), in ns.
     pub send_ns: u64,
     pub bytes: u64,
 }
@@ -291,11 +212,9 @@ enum Sent {
     Ok,
     NoReceiver,
     Full,
-    /// Refused before any syscall (oversize).
     Refused,
 }
 
-/// The dispatch side of the channel. Never blocks, never errors.
 pub struct LiveSender {
     sock: Option<std::os::unix::net::UnixDatagram>,
     path: PathBuf,
@@ -304,8 +223,6 @@ pub struct LiveSender {
 }
 
 impl LiveSender {
-    /// A sender to the socket at `path`. The socket itself is unbound and
-    /// non-blocking; if it cannot be created every send counts as a drop.
     pub fn to_path(path: PathBuf) -> Self {
         let sock = std::os::unix::net::UnixDatagram::unbound()
             .ok()
@@ -318,8 +235,6 @@ impl LiveSender {
         }
     }
 
-    /// A sender to this machine's daemon, or `None` when the live channel is
-    /// off (`runtime.live_sample_ms: 0`).
     pub fn for_local_daemon() -> Option<Self> {
         if !darkmux_types::config_access::live_cadence().enabled() {
             return None;
@@ -327,9 +242,6 @@ impl LiveSender {
         local_socket_path().map(Self::to_path)
     }
 
-    /// Send one sample. Returns whether it was handed to the daemon's socket.
-    /// A full receive buffer, a missing daemon or an oversize sample is a
-    /// drop, counted; the caller carries on either way.
     pub fn send(&mut self, sample: &LiveSample) -> bool {
         let t0 = Instant::now();
         let outcome = self.send_inner(sample, t0);
@@ -389,10 +301,7 @@ impl LiveSender {
     }
 }
 
-/// The daemon side: bind the ingest socket at `path`, replacing a stale one.
-/// Call only after the daemon's TCP port is bound, so the socket being
-/// replaced can only be a dead daemon's (a live one would still hold the
-/// port). Owner-only permissions.
+/// Why only after the TCP port is bound: the socket replaced can only be a dead daemon's (#2928).
 pub fn bind_ingest(path: &Path) -> std::io::Result<std::os::unix::net::UnixDatagram> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if let Some(dir) = path.parent() {
@@ -575,7 +484,6 @@ mod tests {
         );
     }
 
-    /// A daemon that never reads: the sender drops rather than blocks.
     #[test]
     fn a_full_receiver_drops_samples_and_never_blocks() {
         let dir = tempfile::tempdir().unwrap();
@@ -603,7 +511,6 @@ mod tests {
         );
     }
 
-    /// No daemon: one failed syscall, then a backoff window of free drops.
     #[test]
     fn an_absent_daemon_backs_the_sender_off() {
         let dir = tempfile::tempdir().unwrap();

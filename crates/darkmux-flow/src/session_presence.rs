@@ -1,29 +1,5 @@
-//! (#638) Session liveness substrate — the session-level twin of machine
-//! presence ([`crate::presence`]).
-//!
-//! A *running dispatch* refreshes a short-TTL Redis key
-//! `darkmux:session-presence:<session_id>` every few seconds for as long as
-//! the dispatch process lives. The live set is *"which
-//! `darkmux:session-presence:*` keys currently exist"* — Redis TTL does the
-//! stale-removal for free, with no timeout logic and no cross-machine
-//! clock-skew problem (Redis's own clock governs expiry).
-//!
-//! This makes `"running"` a **positive liveness signal** instead of an
-//! inference from a *missing* `dispatch.complete` record. The old viewer
-//! marked any session without a complete record as "running" forever — so a
-//! crashed, killed, or watchdog-timed-out dispatch (which never emits a
-//! clean complete) lied as "running" indefinitely, and a *past date*
-//! (playback of a finished day) showed day-old sessions as "running". With
-//! a heartbeat, a dispatch that stops refreshing simply ages out of the
-//! live set; the viewer keys "running" on key existence.
-//!
-//! Emitted by the **dispatch process** (which is alive exactly as long as
-//! the session runs), NOT by the daemon — the daemon doesn't know about
-//! interactively-launched dispatches. Read by the daemon's
-//! `/fleet/dispatches/live` endpoint, which the live viewer polls.
-//!
-//! Like machine presence, session presence is **ephemeral** and separate
-//! from the durable flow stream: heartbeats are NOT flow records.
+//! Session liveness: a short-TTL Redis key per running dispatch, so running is a positive signal (#638).
+//! Written by the dispatch process, read by the daemon's `/fleet/dispatches/live`; not flow records.
 
 use crate::{bound_redis_response, open_redis_connection_bounded, REDIS_CONNECT_TIMEOUT};
 use anyhow::{Context, Result};
@@ -32,18 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use darkmux_types::session_id::SessionId;
 use std::sync::Arc;
 
-/// Redis key namespace for session-liveness beats — one key per running
-/// dispatch, `darkmux:session-presence:<session_id>`. Deliberately distinct
-/// from machine presence's `darkmux:presence:` prefix so the machine-level
-/// `SCAN darkmux:presence:*` never matches a session key (and vice versa).
+/// Distinct from machine presence's prefix, so neither `SCAN` matches the other's keys.
 const SESSION_KEY_PREFIX: &str = "darkmux:session-presence:";
 
-/// Heartbeat cadence default: refresh every 5s. A live dispatch survives a
-/// dropped beat or two before its key expires (see [`DEFAULT_TTL_SECS`]).
 pub const DEFAULT_BEAT_INTERVAL_SECS: u64 = 5;
 
-/// Session-key TTL default: 15s (≈ 3 missed beats at the 5s cadence). Redis
-/// `EX` governs expiry, so the reader never times anything out itself.
 pub const DEFAULT_TTL_SECS: u64 = 15;
 
 /// What a running dispatch publishes each heartbeat. The load-bearing field
@@ -85,24 +54,16 @@ pub struct SessionBeat {
     pub beat_ts_ms: u64,
 }
 
-/// The Redis key for a session's liveness beat (keyed on session id).
 pub fn session_key(session_id: &str) -> String {
     format!("{SESSION_KEY_PREFIX}{session_id}")
 }
 
-/// Publish/refresh a session's liveness beat with `ttl_secs` expiry
-/// (`SET darkmux:session-presence:<sid> <json> EX <ttl>`). Best-effort — a
-/// Redis blip must never crash the dispatch, so errors propagate for the
-/// emitter to swallow.
+/// Errors propagate for the emitter to swallow; a Redis blip never crashes the dispatch.
 pub fn write_session_beat(client: &redis::Client, beat: &SessionBeat, ttl_secs: u64) -> Result<()> {
     write_session_beat_within(client, beat, ttl_secs, crate::REDIS_RESPONSE_TIMEOUT)
 }
 
-/// [`write_session_beat`] with its `SET` bounded by `response_bound` rather
-/// than the usual [`crate::REDIS_RESPONSE_TIMEOUT`]. (#3125) The emitter's
-/// first beat runs before the caller writes its start record, so it waits no
-/// longer for a hub's answer than darkmux waits to connect at all
-/// ([`REDIS_CONNECT_TIMEOUT`]).
+/// Why the first beat waits only as long as a connect: #3125.
 fn write_session_beat_within(
     client: &redis::Client,
     beat: &SessionBeat,
@@ -112,11 +73,7 @@ fn write_session_beat_within(
     let payload = serde_json::to_string(beat).context("serializing session beat")?;
     let mut conn = open_redis_connection_bounded(client, REDIS_CONNECT_TIMEOUT)
         .context("getting Redis connection for session-beat write")?;
-    // (#2227) The connect above is bounded; this `SET` was not. This is the
-    // command the teardown path wedges on: the beat thread blocks here, so
-    // `SessionEmitter::stop`'s `h.join()` never returns and the dispatch
-    // strands without its terminal record. With the deadline the write fails,
-    // the beat lapses (the TTL covers that), and teardown proceeds.
+    // Why bounded: the teardown's join waits on this write (#2227).
     let _ = conn.set_read_timeout(Some(response_bound));
     let _ = conn.set_write_timeout(Some(response_bound));
     let _: redis::Value = redis::cmd("SET")
@@ -129,19 +86,11 @@ fn write_session_beat_within(
     Ok(())
 }
 
-/// Read the currently-live sessions — every unexpired
-/// `darkmux:session-presence:*` key, parsed back into [`SessionBeat`]. Order
-/// is unspecified; malformed payloads are skipped (best-effort). Uses
-/// cursor-based `SCAN` (non-blocking) rather than `KEYS`.
+/// Malformed payloads are skipped; a cursor `SCAN`, never `KEYS`.
 pub fn read_live_sessions(client: &redis::Client) -> Result<Vec<SessionBeat>> {
     let mut conn = open_redis_connection_bounded(client, REDIS_CONNECT_TIMEOUT)
         .context("getting Redis connection for session-presence read")?;
-    // (#2227) Bounds each `SCAN`/`MGET` below individually (the deadline is a
-    // per-socket-read one, not a budget for the whole loop) — which is the
-    // right shape here: `SCAN COUNT 200` is explicitly non-blocking, so no
-    // single reply legitimately takes a second. This read serves the daemon's
-    // `/fleet/dispatches/live` endpoint, so an unbounded stall here holds an
-    // HTTP worker as well as the caller.
+    // Why each `SCAN`/`MGET` is bounded: #2227.
     bound_redis_response(&conn);
     read_live_sessions_on(&mut conn)
 }
@@ -152,22 +101,13 @@ pub fn read_live_sessions_on(conn: &mut redis::Connection) -> Result<Vec<Session
     Ok(values.iter().flatten().filter_map(|json| serde_json::from_str::<SessionBeat>(json).ok()).collect())
 }
 
-/// A running session's heartbeat emitter. Owns the background refresh thread
-/// and DELetes the key on a clean [`stop`](Self::stop) — or, per (#2344), on
-/// [`Drop`] when `stop` was never reached (an early `?`-return or a caught
-/// panic unwinding through the dispatch) — so the session drops from the
-/// live set immediately; the TTL remains the backstop for the one exit this
-/// type structurally cannot observe: the whole host process dying (killed,
-/// OOM, `panic = "abort"`), which takes this Drop with it before it can run.
+/// DELetes its key on `stop` or on `Drop` (#2344); the TTL covers only the host process dying.
 pub struct SessionEmitter {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
     client: redis::Client,
     session_id: String,
-    /// Set once [`remove_presence_key`](Self::remove_presence_key) has run,
-    /// so an explicit [`stop`](Self::stop) — which consumes `self` and so
-    /// always runs `Drop` immediately afterward — never pays for the
-    /// teardown twice.
+    /// So a `stop` (always followed by `Drop`) never pays for the teardown twice.
     beat_removed: bool,
     /// (#3125) The first beat was written, synchronously, before this
     /// emitter was handed back: see [`SessionEmitter::beats`].
@@ -175,21 +115,12 @@ pub struct SessionEmitter {
 }
 
 impl SessionEmitter {
-    /// (#3125) Whether this session's beat is really published: its first
-    /// beat landed before the emitter was handed back. The session's start
-    /// record carries this as its `beats` promise, and a reader then counts a
-    /// missing beat as an ending. `false` when the write failed (Redis down,
-    /// refusing writes, or a process with no Keychain access whose password-less
-    /// connection is refused), so a beat that never existed is never read as
-    /// one that stopped.
+    /// Why: #3125. `false` when the first write failed, so a beat that never existed never reads as stopped.
     pub fn beats(&self) -> bool {
         self.first_beat_written
     }
 
-    /// Stop the heartbeat, join the refresh thread, and DELete the key so
-    /// the live view drops the session immediately (rather than waiting out
-    /// the TTL). Best-effort: a Redis blip on the final DEL just means the
-    /// key ages out via TTL instead.
+    /// A Redis blip on the final DEL leaves the key to its TTL.
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
@@ -198,74 +129,21 @@ impl SessionEmitter {
         self.remove_presence_key();
     }
 
-    /// Pre-claim the reconciler edge, then DEL the presence key — the
-    /// teardown shared by the CLEAN [`stop`](Self::stop) path and the
-    /// [`Drop`] backstop below (#2344). Idempotent via `beat_removed`, and
-    /// bounded the same way [`stop`](Self::stop) already was: every call
-    /// here goes through `bound_redis_response`'s deadline (#2227), which
-    /// caps each individual socket READ at ~1s. That is NOT the same thing
-    /// as "bounded against any peer" — `bound_redis_response` sets a
-    /// per-read deadline, not a per-command or per-call one, so a peer that
-    /// keeps emitting any byte more often than that deadline (never fully
-    /// silent, just slow) can hold the read open indefinitely; measured
-    /// against such a peer, this can run far longer than the ~3.1s figure
-    /// below (#2344 review CONSIDER 5). This class of hang is pre-existing
-    /// — [`stop`](Self::stop) already had it before this change — so
-    /// running it from `Drop` during a panic unwind is not a NEW hazard
-    /// this type introduced by no longer skipping the network round-trip;
-    /// it is the same hazard `stop()` already accepted, now also reachable
-    /// from the backstop.
-    ///
-    /// **Considered and deferred (#2344 review CONSIDER 5):** every
-    /// `spawn_session_emitter` call site declares the dispatch's bookend
-    /// guard BEFORE the `SessionEmitter`, so on scope exit Rust's reverse-
-    /// drop order runs the emitter's (now-slow-peer-hangable) `Drop`
-    /// FIRST — ahead of the bookend guard's own `Drop`, which is what
-    /// emits the dispatch's terminal record for an unclosed unit. A hung
-    /// emitter `Drop` there delays that terminal, which didn't used to
-    /// depend on this call at all. Swapping the declaration order (emitter
-    /// first, bookend second) would let the terminal win regardless — but
-    /// that touches five call sites across two crates (`dispatch_internal.
-    /// rs`'s hosted/container arms, `builtins.rs`'s single-shot/map arms),
-    /// each needing its OWN red-prove against a byte-dribbling peer (the
-    /// existing silent-peer fixtures don't exercise this — a silent peer
-    /// never reaches the ordering question at all, since IT the READ
-    /// itself bounds in ~1s either way). Left as-is for this fix pass; the
-    /// pre-existing class (`stop()` already has it) is not made materially
-    /// worse by this change, and the reorder is real follow-up work, not
-    /// a fold-in.
+    /// Shared by `stop` and `Drop` (#2344); each read is bounded (#2227). A byte-dribbling peer can still hold it,
+    /// ahead of the bookend guard's terminal: a known, deferred gap (#2344 review, CONSIDER 5).
     fn remove_presence_key(&mut self) {
         if self.beat_removed {
             return;
         }
         self.beat_removed = true;
-        // (#647) This is the CLEAN-stop path's framing: the dispatch is about
-        // to emit its `dispatch.complete`/`dispatch.error`, which is this
-        // session's authoritative close-edge. Pre-claim `session-end:<sid>`
-        // BEFORE removing the key so the presence reconciler, when it
-        // observes the key gone, LOSES the claim and skips its `session.end`
-        // edge (which would be redundant with the terminal record). Read
-        // from `Drop` too (#2344): a caught panic still reaches its
-        // `dispatch.error` via the dispatch's own bookend guard, so the same
-        // "a terminal record already covers this" reasoning applies there.
-        // Only a killed host process (no Drop at all) never pre-claims — and
-        // the reconciler then wins + records the close, which is exactly the
-        // interval bracket playback would otherwise lack.
-        // (Benign edge: a Redis outage spanning longer than the claim's TTL can
-        // let the pre-claim expire before the reconciler recovers, so a clean
-        // session may get a redundant session.end alongside its complete. The
-        // viewer's `closeTs=min(...)` + cleanClose still render it "complete".)
+        // Why pre-claim before the DEL: the terminal record is the close edge (#647, #2344).
         let _ = crate::presence_reconciler::claim_edge(
             &self.client,
             "session-end",
             &self.session_id,
         );
         if let Ok(mut conn) = open_redis_connection_bounded(&self.client, REDIS_CONNECT_TIMEOUT) {
-            // (#2227) The last of the three commands on the teardown path.
-            // Already best-effort (the TTL is the backstop if the DEL is lost)
-            // — but "best-effort" only holds if it can FAIL; unbounded, it
-            // blocks instead, and this runs microseconds before the terminal
-            // record is emitted.
+            // Why bounded: #2227.
             bound_redis_response(&conn);
             let _: std::result::Result<redis::Value, _> = redis::cmd("DEL")
                 .arg(session_key(&self.session_id))
@@ -276,15 +154,7 @@ impl SessionEmitter {
 
 impl Drop for SessionEmitter {
     fn drop(&mut self) {
-        // If `stop` wasn't called (early `?`-return / panic between spawn
-        // and the explicit stop), halt the refresh thread AND remove the
-        // presence key (#2344) — a caught panic already emits a
-        // `dispatch.error` terminal via the dispatch's own bookend guard
-        // (see `DispatchBookendGuard`), so leaving the beat to age out via
-        // its up-to-15s TTL made a just-failed session render as "running"
-        // for up to 15s past its own terminal record. `remove_presence_key`
-        // is bounded (see its doc) — this is the same already-bounded
-        // network call `stop()` always made, just also reached here.
+        // Why `Drop` removes the key too: #2344.
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -293,40 +163,23 @@ impl Drop for SessionEmitter {
     }
 }
 
-/// (#3125) The `beats` promise a start record carries for `emitter`: true
-/// only when an emitter exists and its first beat was written.
 pub fn beats(emitter: Option<&SessionEmitter>) -> bool {
     emitter.is_some_and(SessionEmitter::beats)
 }
 
-/// Spawn a session-liveness heartbeat for the duration of a dispatch.
-/// Refreshes `darkmux:session-presence:<session_id>` every
-/// [`DEFAULT_BEAT_INTERVAL_SECS`] with a [`DEFAULT_TTL_SECS`] TTL until the
-/// returned [`SessionEmitter`] is stopped or dropped.
-///
-/// **Self-disables** (returns `None`) when `DARKMUX_REDIS_URL` is unset —
-/// single-machine, file-only fleets have no shared substrate to be live in,
-/// and the viewer then shows terminal status only. The machine identity
-/// (`machine_uid` + `display_name`) is stamped from the same source as flow
-/// records, so the caller passes only the session-shaped fields.
+/// Self-disables with no Redis URL; the viewer then shows terminal status only.
 pub fn spawn_session_emitter(
     session: &SessionId,
     role: Option<String>,
     model: Option<String>,
 ) -> Option<SessionEmitter> {
-    // env(DARKMUX_REDIS_URL) > config-assembled (#661 Slice 5).
+    // Why: #661.
     let url = crate::redis_url()?;
     let client = redis::Client::open(url.expose_for_probe()).ok()?;
     spawn_with_client(client, session, role, model)
 }
 
-/// (#2227) The emitter body, taking an explicit client. Split out of
-/// [`spawn_session_emitter`] purely so the TEARDOWN path — a beat thread
-/// blocked inside `write_session_beat`, joined by [`SessionEmitter::stop`] —
-/// is reachable from a test pointed at a fake peer, without mutating
-/// `DARKMUX_REDIS_URL` process-wide (which `isolate_test_env_once` scrubs, and
-/// which would force every such test to be `#[serial]`). Production behavior
-/// is unchanged: `spawn_session_emitter` resolves the URL and delegates here.
+/// Why split out: #2227 (a test reaches the teardown through a fake peer, with no process-wide env).
 fn spawn_with_client(
     client: redis::Client,
     session: &SessionId,
@@ -342,12 +195,7 @@ fn spawn_with_client(
     let thread_stop = Arc::clone(&stop);
     let thread_client = client.clone();
     let beat_session_id = session_id.clone();
-    // (#3125) The first beat, written here before the caller writes its start
-    // record, so the record can say whether the beat is really published
-    // ([`SessionEmitter::beats`]). Its `SET` is bounded by
-    // `REDIS_CONNECT_TIMEOUT`, not the usual response bound: a start record
-    // never waits longer for a liveness promise than darkmux waits to connect.
-    // A first beat that misses it promises nothing; the thread keeps beating.
+    // Why written before the start record, bounded by the connect timeout: #3125.
     let first_beat = SessionBeat {
         session_id: session_id.clone(),
         machine_uid: machine_uid.clone(),
@@ -362,8 +210,7 @@ fn spawn_with_client(
     let handle = std::thread::Builder::new()
         .name("darkmux-session-presence".to_string())
         .spawn(move || {
-            // (#3125) The first beat was written before this thread started
-            // (see `first_beat` above), so each lap rests first, then beats.
+            // The first beat was written before this thread started (#3125).
             loop {
                 for _ in 0..(DEFAULT_BEAT_INTERVAL_SECS * 4) {
                     if thread_stop.load(Ordering::SeqCst) {
@@ -383,8 +230,7 @@ fn spawn_with_client(
                     mission_id: mission_id.clone(),
                     beat_ts_ms: crate::presence::now_ms(),
                 };
-                // Best-effort: a failed write just means the key may lapse;
-                // the next beat re-establishes it. Never crash the dispatch.
+                // Best-effort: the next beat re-establishes a lapsed key.
                 let _ = write_session_beat(&thread_client, &beat, DEFAULT_TTL_SECS);
             }
         })
@@ -404,39 +250,12 @@ fn spawn_with_client(
 mod tests {
     use super::*;
 
-    /// A session in a standalone test run, its nonce `nonce`.
     fn test_session(nonce: &str) -> SessionId {
         SessionId::adhoc(darkmux_types::session_id::RunId::standalone("presence-test").unwrap(), "coder", nonce)
     }
 
-    /// (#2344) A minimal, in-process, RESP-speaking fake Redis peer that
-    /// actually stores and answers `SET`/`GET`/`DEL` — unlike
-    /// [`crate::spawn_silent_redis_peer`] (#2227), which exists purely to
-    /// prove a bound and deliberately never answers a real command, so none
-    /// of the (#2227) tests in this file can tell "the key still exists"
-    /// from "the key never existed". That is exactly the question the
-    /// (#2344) tests below need answered.
-    ///
-    /// Deliberately has **no expiry clock**: a key set here lives until an
-    /// explicit `DEL`, which is what lets a test below prove Drop issues
-    /// the DEL itself rather than merely waiting out a TTL — against a real
-    /// Redis the same assertion would need to sleep past
-    /// [`DEFAULT_TTL_SECS`] to even distinguish the two, which is both slow
-    /// and, worse, passes for the wrong reason if the TTL alone did the
-    /// work. Lives here (a unit test, not `tests/e2e_*`) so it runs on
-    /// every `cargo test -p darkmux-flow` — the `fleet-e2e` CI job that
-    /// installs a real `redis-server` only runs `tests/e2e_*` binaries, so
-    /// a test needing this level of proof would otherwise never execute in
-    /// CI at all (the fate of this file's own `#[ignore]`d
-    /// `session_roundtrip_against_live_redis`).
-    ///
-    /// Protocol coverage is the minimum this module's production code
-    /// issues: the two `CLIENT SETINFO` calls redis-rs's connection setup
-    /// sends (answered `+OK`, same as `spawn_silent_redis_peer`), then RESP
-    /// arrays for `PING`/`SET`/`GET`/`DEL`. `NX` is honored (a second
-    /// `SET ... NX` against an existing key replies nil), matching
-    /// `claim_edge`'s real dependency on that semantics; `EX <ttl>` is
-    /// parsed (to stay a valid command) and otherwise ignored.
+    /// A RESP fake Redis that stores `SET`/`GET`/`DEL` (`NX` honored), with no expiry clock: #2344.
+    /// Why not a redis-server: CI's build job has none.
     mod fake_redis {
         use std::collections::HashMap;
         use std::io::{BufRead, BufReader, Write};
@@ -446,17 +265,7 @@ mod tests {
         pub struct FakeRedis {
             port: u16,
             store: Arc<Mutex<HashMap<String, String>>>,
-            /// (#2344 review, MUST FIX 3) Log of every `(cmd, key)` this peer
-            /// has answered, in arrival order. State alone (`contains`) can't
-            /// distinguish "`remove_presence_key` ran once" from "it ran
-            /// twice and both times were idempotent no-ops" — a `SET ... NX`
-            /// against an already-claimed key and a `DEL` of an
-            /// already-absent key both leave the store looking identical
-            /// either way. Counting calls is what actually proves the
-            /// `beat_removed` guard is doing something: without it,
-            /// `SessionEmitter::stop()` (which always triggers its own
-            /// subsequent `Drop`) issues the claim `SET` and the beat `DEL`
-            /// TWICE instead of once.
+            /// Why call counts, not state: #2344 (review, MUST FIX 3).
             calls: Arc<Mutex<Vec<(String, String)>>>,
         }
 
@@ -487,10 +296,6 @@ mod tests {
                 self.store.lock().unwrap().contains_key(key)
             }
 
-            /// How many times this peer has answered `cmd` (e.g. `"SET"` /
-            /// `"DEL"`) addressed at `key`. See the `calls` field doc for why
-            /// this — not `contains` — is the assertion that actually proves
-            /// teardown ran exactly once.
             pub fn call_count(&self, cmd: &str, key: &str) -> usize {
                 self.calls
                     .lock()
@@ -514,11 +319,7 @@ mod tests {
                     continue;
                 }
                 let cmd = args[0].to_ascii_uppercase();
-                // (#2344 review, MUST FIX 3) Log every SET/DEL call BY KEY,
-                // regardless of outcome (an NX-miss SET and a no-op DEL of an
-                // already-absent key still count as a call) — this is what
-                // lets a test tell "teardown ran once" from "it ran twice
-                // and both times happened to be idempotent no-ops".
+                // Why every SET and DEL is logged by key: #2344 (review, MUST FIX 3).
                 if cmd == "SET" || cmd == "DEL" {
                     if let Some(key) = args.get(1) {
                         calls.lock().unwrap().push((cmd.clone(), key.clone()));
@@ -564,9 +365,6 @@ mod tests {
             }
         }
 
-        /// Parse one RESP array-of-bulk-strings command off `reader`.
-        /// `None` on EOF or a malformed frame (the redis-rs client this
-        /// module's production code drives never sends anything else).
         fn read_command(reader: &mut impl BufRead) -> Option<Vec<String>> {
             let mut line = String::new();
             if reader.read_line(&mut line).ok()? == 0 {
@@ -587,11 +385,7 @@ mod tests {
         }
     }
 
-    /// Poll `cond` until it's true or 2s elapse (well past one beat interval
-    /// at test cadence — beats write immediately on thread start, not after
-    /// the first sleep). Panics naming `what` on timeout so a broken
-    /// assumption fails loudly instead of degenerating into "and then the
-    /// key was never there, so the negative assertion vacuously passed".
+    /// Panics naming `what`, so a negative assertion never passes vacuously.
     fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !cond() {
@@ -602,35 +396,12 @@ mod tests {
         }
     }
 
-    /// The reconciler's edge-claim key for a session's `session-end`
-    /// transition — mirrors `presence_reconciler::EDGE_CLAIM_PREFIX` +
-    /// `claim_edge`'s `"{kind}:{id}"` suffix, duplicated here (rather than
-    /// exposed cross-module) because it's private to that module and this
-    /// is test-only plumbing. (#2344 review, MUST FIX 2)
+    /// Mirrors `presence_reconciler`'s claim key, which is private to it (#2344 review, MUST FIX 2).
     fn edge_claim_key(sid: &str) -> String {
         format!("darkmux:edge-claim:session-end:{sid}")
     }
 
-    /// (#2344) THE clean-path proof: `stop()` must remove the presence key
-    /// immediately, not merely halt the beat thread and leave the key for
-    /// the fake peer's (nonexistent) TTL to never actually clean up.
-    ///
-    /// Also covers two review findings (MUST FIX 2 / MUST FIX 3) that a bare
-    /// `!fake.contains(&key)` can't distinguish: (a) the pre-claim actually
-    /// ran — deleting `remove_presence_key`'s `claim_edge` call would still
-    /// leave the beat key removed by the DEL alone, so the edge-claim key's
-    /// presence is the only thing that proves the pre-claim happened; (b)
-    /// teardown ran exactly ONCE — `stop(mut self)` always triggers its own
-    /// subsequent `Drop` when `self` goes out of scope at the end of the
-    /// function, so without the `beat_removed` guard `remove_presence_key`
-    /// runs twice. Both the SET NX and the DEL are idempotent, so the final
-    /// STATE (key gone, claim present) looks identical either way — only a
-    /// call count can tell them apart.
-    /// (#3125) An emitter promises a beat only when its first beat really
-    /// landed: a start record carrying `beats` lets every reader read the beat
-    /// gone as the run ended, so a refused write (a peer that refuses the
-    /// connection here; Redis refusing writes, or no Keychain password, in
-    /// production) must promise nothing.
+    /// Why: #3125.
     #[test]
     fn an_emitter_promises_a_beat_only_once_its_first_beat_landed() {
         let fake = fake_redis::FakeRedis::spawn();
@@ -649,11 +420,7 @@ mod tests {
         assert!(!beats(None), "no emitter, no promise");
     }
 
-    /// (#3125) Against a hub that accepts and never answers, the first beat
-    /// gives up within `REDIS_CONNECT_TIMEOUT` (plus the local connect), not
-    /// the 1 s response bound, so a dispatch's start waits no longer for its
-    /// liveness promise than darkmux waits to connect; and the start then
-    /// promises nothing.
+    /// Why: #3125.
     #[test]
     fn the_first_beat_against_a_silent_hub_gives_up_within_the_connect_bound() {
         // Budget: the phase guard, the first beat, and the teardown's SET NX and DEL.
@@ -708,9 +475,6 @@ mod tests {
         );
     }
 
-    /// The emitter beats under its session's wire string, which begins with
-    /// the session's run: two launches of one config (the same task `probe`)
-    /// beat under two keys, and `stop()` removes only its own.
     #[test]
     fn two_launches_of_one_task_beat_under_two_keys() {
         let fake = fake_redis::FakeRedis::spawn();
@@ -727,13 +491,7 @@ mod tests {
         eb.stop();
     }
 
-    /// (#2344) THE regression this issue is about, at the emitter level: an
-    /// early `?`-return between spawn and the explicit `stop()` simply lets
-    /// the emitter go out of scope. Before the fix, `Drop` only halted the
-    /// beat thread — no DEL — so against this TTL-less fake peer the key
-    /// would never be removed at all, which is exactly the bug: a session
-    /// that ended without reaching `stop()` kept reading "running" with
-    /// nothing left in the process that would ever say otherwise.
+    /// Why: #2344.
     #[test]
     fn drop_without_stop_removes_the_presence_key() {
         let fake = fake_redis::FakeRedis::spawn();
@@ -772,14 +530,7 @@ mod tests {
         );
     }
 
-    /// (#2344) The panic path, covered explicitly per the RAII precedent:
-    /// a panic unwinding through `SessionEmitter`'s scope must still remove
-    /// the presence key via `Drop`. This is the scenario #2567's own PR
-    /// description named as "known and not fixed" — a caught panic already
-    /// gets a terminal `dispatch.error` via the dispatch's bookend guard,
-    /// so leaving the beat behind made a just-failed dispatch read
-    /// "running" and "errored" at once for however long the (real) TTL
-    /// takes to lapse.
+    /// Why: #2344.
     #[test]
     fn drop_via_panic_removes_the_presence_key() {
         let fake = fake_redis::FakeRedis::spawn();
@@ -788,9 +539,7 @@ mod tests {
         let key = session_key(&sid.wire());
         let claim_key = edge_claim_key(&sid.wire());
 
-        // Silence the expected panic's backtrace so test output stays
-        // clean — same convention as `dispatch_internal_tests`'s
-        // `bookend_guard_fires_on_panic_unwind`.
+        // Silences the expected panic's backtrace.
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -902,12 +651,8 @@ mod tests {
         assert_eq!(beat.role, None);
     }
 
-    /// On-demand integration check against a live Redis. `#[ignore]` so CI
-    /// without Redis skips it; run with
-    /// `cargo test -p darkmux-flow session_roundtrip -- --ignored` while
-    /// `DARKMUX_REDIS_URL` points at a reachable Redis. Writes a uniquely-
-    /// named beat, confirms `read_live_sessions` surfaces it, then DELetes
-    /// it so it never lingers as a phantom live session.
+    /// Needs a live Redis: `cargo test -p darkmux-flow session_roundtrip -- --ignored`
+    /// with `DARKMUX_REDIS_URL` set.
     #[test]
     #[ignore]
     fn session_roundtrip_against_live_redis() {
@@ -946,45 +691,18 @@ mod tests {
         assert_eq!(found.unwrap(), beat, "round-tripped beat should match");
     }
 
-    /// (#2227) THE lifecycle regression: `SessionEmitter::stop()` against a
-    /// peer that completes the Redis handshake and then answers nothing must
-    /// return within a bounded time.
-    ///
-    /// Why this is the bug's headline symptom and not just lost observability:
-    /// `darkmux-crew`'s `dispatch_internal` calls `em.stop()` IMMEDIATELY
-    /// before emitting `dispatch.complete`. `stop()` joins the beat thread —
-    /// which is blocked inside `write_session_beat`'s unbounded `SET` and so
-    /// cannot reach its stop-flag check — and then issues two MORE unbounded
-    /// commands (`claim_edge`'s `SET NX`, then the `DEL`). Against a silent
-    /// peer a dispatch therefore strands with a `dispatch.start` record and no
-    /// terminal record at all. Measured before this fix: 89.42s against a
-    /// fake peer that eventually closed; unbounded against a genuinely silent
-    /// one. `spawn_session_emitter` gates on the same `crate::redis_url()` the
-    /// flow sink does, so any operator who can hit #2227's sink hang has this
-    /// heartbeat running in the same dispatch.
-    ///
-    /// Three separate `bound_redis_response` sites are load-bearing here, and
-    /// the ceiling is deliberately tight (measured ~3.1s: three 1s socket
-    /// deadlines plus connects) so that removing ANY ONE of them fails this
-    /// test — an unbounded command blocks until the fake peer closes the
-    /// socket, which puts the total at ~6.8s. A generous ceiling would let a
-    /// missing bound hide behind the other two's slack.
+    /// Why: #2227. The tight ceiling (~3.1 s measured) fails when any one of the three bounds is removed.
     #[test]
     fn session_emitter_stop_against_silent_peer_returns_within_bounded_time() {
         // Budget: the phase guard, the first beat's SET, claim_edge's SET NX,
         // stop's DEL, plus slack for a second beat if the thread laps.
         let port = crate::spawn_silent_redis_peer(8);
-        // `stop()` returns `()`, so wall-clock is the only thing this test can
-        // assert — and a wall-clock bound passes just as well when the CONNECT
-        // fails. Pin the phase first so this can't go vacuous the way round 1's
-        // test did.
+        // Pins the phase first: a wall-clock bound alone passes on a connect failure too.
         crate::assert_silent_peer_reaches_command_phase(port);
         let client = redis::Client::open(format!("redis://127.0.0.1:{port}").as_str())
             .expect("open client against the fake peer");
 
-        // (#3125) The first beat's SET runs inside the spawn now (the start
-        // record promises a beat only once it landed), so the window spans the
-        // spawn too: the dispatch waits on it before writing `dispatch.start`.
+        // The first beat's SET runs inside the spawn now (#3125).
         let start = std::time::Instant::now();
         let emitter = spawn_with_client(
             client,
@@ -1006,12 +724,7 @@ mod tests {
         );
     }
 
-    /// (#2344 review, MUST FIX 3) The Drop-path twin of the test above: the
-    /// (#2227) bounded-time proof existed for `stop()` only — but since
-    /// #2344 `Drop` runs the exact same `remove_presence_key` teardown
-    /// (pre-claim `SET NX` then `DEL`), reached from an early `?`-return or
-    /// a caught panic instead of an explicit call. An unbounded Drop there
-    /// would stall a panic unwind indefinitely; this proves it doesn't.
+    /// Why: #2344 (review, MUST FIX 3), #2227.
     #[test]
     fn drop_without_stop_against_silent_peer_returns_within_bounded_time() {
         let port = crate::spawn_silent_redis_peer(8);
@@ -1029,9 +742,7 @@ mod tests {
             )
             .expect("spawn emitter");
 
-            // Let the beat thread get INSIDE the SET before tearing down —
-            // same setup as the stop() sibling above, and the state an early
-            // `?`-return or a caught panic would actually unwind from.
+            // Let the beat thread get inside the SET before tearing down.
             std::thread::sleep(std::time::Duration::from_millis(250));
             // Scope ends here with NO explicit `.stop()` — Drop alone must
             // run the same bounded teardown `stop()` does.
@@ -1048,9 +759,7 @@ mod tests {
         );
     }
 
-    /// (#2227) Per-site bound: `write_session_beat`'s `SET`. The beat thread
-    /// blocks here, which is what makes `stop()`'s `h.join()` unbounded — so
-    /// this is the narrowest red-provable assertion for that site.
+    /// Why: #2227.
     #[test]
     fn write_session_beat_against_silent_peer_errs_within_bounded_time() {
         let port = crate::spawn_silent_redis_peer(2);
@@ -1084,8 +793,7 @@ mod tests {
         );
     }
 
-    /// (#2227) Per-site bound: `read_live_sessions`'s `SCAN`. Backs the
-    /// daemon's `/fleet/dispatches/live` endpoint.
+    /// Why: #2227.
     #[test]
     fn read_live_sessions_against_silent_peer_errs_within_bounded_time() {
         let port = crate::spawn_silent_redis_peer(2);

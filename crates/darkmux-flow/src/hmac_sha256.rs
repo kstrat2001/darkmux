@@ -1,16 +1,5 @@
-//! Hand-rolled SHA-256 + HMAC-SHA256 (RFC 2104). The HMAC signs hook
-//! deliveries (`X-Darkmux-Signature`, #2135 option 2); [`sha256_hex`] hashes
-//! the system prompt and role files a dispatch used, for `dispatch.start`
-//! (#3363).
-//!
-//! darkmux's dependency set has neither `sha2`/`hmac` nor `ring` today
-//! (checked against `Cargo.lock` before writing this) — per the project's
-//! "don't add dependencies casually" convention, this is a plain
-//! from-spec SHA-256 (FIPS 180-4) plus the ~15-line RFC 2104 HMAC
-//! construction around it, rather than pulling in a new crate for one
-//! header. Verified against the RFC 4231 SHA-256 test vectors below —
-//! this is NOT a general-purpose crypto module: it hashes small inputs in
-//! memory, and nothing outside those two jobs calls it.
+//! SHA-256 and HMAC-SHA256 from spec: hook signatures (#2135) and dispatch hashes (#3363).
+//! Why not a crate: the root CLAUDE.md's dependency rule.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -26,7 +15,6 @@ const K: [u32; 64] = [
 const H0: [u32; 8] =
     [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
-/// Plain FIPS 180-4 SHA-256 over an arbitrary-length message.
 fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = H0;
 
@@ -84,9 +72,6 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// RFC 2104 HMAC-SHA256: `H((key' xor opad) || H((key' xor ipad) || message))`,
-/// where `key'` is `key` zero-padded (or, if longer than the 64-byte block
-/// size, hashed down) to one block.
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
     let mut key_block = [0u8; BLOCK];
@@ -112,14 +97,10 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     sha256(&outer)
 }
 
-/// (#3363) SHA-256 of `data`, hex-encoded lowercase: the form a
-/// `dispatch.start` record names the bytes a dispatch used in.
 pub fn sha256_hex(data: &[u8]) -> String {
     sha256(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `hmac_sha256`, hex-encoded lowercase — the form `X-Darkmux-Signature`
-/// carries after its `sha256=` prefix.
 pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     hmac_sha256(key, message).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -128,13 +109,11 @@ pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// (#3363) The hex form of the same FIPS vector.
     #[test]
     fn sha256_hex_matches_the_fips_vector() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
-    /// FIPS 180-2 Appendix B.1 — SHA-256("abc").
     #[test]
     fn sha256_matches_fips_test_vector_abc() {
         let digest = sha256(b"abc");
@@ -142,7 +121,6 @@ mod tests {
         assert_eq!(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
-    /// RFC 4231 Test Case 1 — HMAC-SHA256 with a 20-byte key.
     #[test]
     fn hmac_sha256_matches_rfc4231_test_case_1() {
         let key = [0x0bu8; 20];
@@ -151,7 +129,6 @@ mod tests {
         assert_eq!(hex, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
     }
 
-    /// RFC 4231 Test Case 2 — HMAC-SHA256("Jefe", "what do ya want for nothing?").
     #[test]
     fn hmac_sha256_matches_rfc4231_test_case_2() {
         let key = b"Jefe";
@@ -160,10 +137,6 @@ mod tests {
         assert_eq!(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
     }
 
-    /// RFC 4231 Test Case 6 — a 131-byte key, LONGER than SHA-256's 64-byte
-    /// block size, so `hmac_sha256` must hash the key down before using it
-    /// (the `key.len() > BLOCK` branch) — untested by cases 1/2, both of
-    /// which have keys shorter than one block.
     #[test]
     fn hmac_sha256_matches_rfc4231_test_case_6_key_longer_than_block_size() {
         let key = [0xaau8; 131];
@@ -172,9 +145,6 @@ mod tests {
         assert_eq!(hex, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
     }
 
-    /// RFC 4231 Test Case 7 — the same over-block-size key as case 6, PLUS
-    /// data longer than one block too (multi-chunk SHA-256 compression on
-    /// both the key-hash and the inner/outer hashes).
     #[test]
     fn hmac_sha256_matches_rfc4231_test_case_7_key_and_data_longer_than_block_size() {
         let key = [0xaau8; 131];

@@ -1,154 +1,5 @@
-//! (#2183) jq-based hook transforms — the "shape" axis of a hook rule.
-//!
-//! **Settled design (operator design chat, 2026-08-31).** A hook transform
-//! is a **pure function, record -> body**. It needs no filesystem, no
-//! network, no subprocess — so it gets none. Two orthogonal axes, and only
-//! one of them ever holds authority:
-//!
-//! | Axis | Job | Authority |
-//! |---|---|---|
-//! | **transform** (`*.jq`, this module) | the shape — record -> body | **none, by construction** |
-//! | **transport** (`http`/`file`, `hooks.rs`) | destination + credentials | http: a Keychain header value |
-//!
-//! This supersedes an earlier `transform_cmd` sketch: executing an
-//! operator script per delivery hands a pure function full operator
-//! authority (fs, net, spawn, Keychain) to do a job that needs none of it.
-//! Exec returns as a *transport* (a follow-up packet), gated, never as the
-//! transform.
-//!
-//! **Why jq specifically:** pure by construction (a crawl finding's
-//! `evidence` is a source line copied verbatim from a repo under audit —
-//! through a shell-spawning adapter that's an injection target; through jq
-//! it's a string), the transform never sees a secret (it receives only the
-//! record; credentials are resolved by the Rust delivery path, at POST
-//! time, and the two never meet), and it's testable with the real `jq`
-//! binary with zero darkmux involved (`cat fixture.json | jq -f
-//! jira-issue.jq`).
-//!
-//! **In-process** — `jaq-core` + `jaq-std` (+ `jaq-json` for the JSON
-//! value type the 3.x data-generic core needs), pure Rust, no C bindings.
-//! A sidecar adapter service would break the outbox's end-to-end delivery
-//! guarantee: darkmux's "delivered" would mean "handed to a process that
-//! may have dropped it."
-//!
-//! `transform` on a rule is a NAME (`"jira-issue.jq"`), never a path —
-//! resolved inside the darkmux-owned adapters dir
-//! (`hooks_adapters_dir()`, normally `~/.darkmux/hooks/adapters/`) by
-//! [`resolve_adapter_path`]. Refused (no `/`, `\`, `..`, no absolute path)
-//! at config load (`load_adapter`, called from `hooks::resolve_rules` — a
-//! missing/unparseable adapter is a load-time refusal for that RULE
-//! only). Unlike `try_post`'s per-POST URL re-validation, the name/path
-//! is NOT re-checked at delivery — the adapter's SOURCE is read once at
-//! load time and cached on the resolved rule (`LoadedAdapter.source`);
-//! every delivery reuses that cached text directly, never touching the
-//! filesystem again. Two consequences worth knowing: a hand-edited
-//! adapter takes effect only on the next config reload (`HookSink::new`
-//! reconstruction), and `darkmux doctor`/`flow status` re-read + re-hash
-//! the file LIVE from disk on every invocation — so a hot-edited adapter
-//! can show a DIFFERENT hash in `doctor` than the one actually driving a
-//! running sink's deliveries, until that sink restarts.
-//!
-//! **"No authority" is enforced by an explicit deny-list, not merely by
-//! omission** (security review of the first cut, 2026-08-31 — see #2183's
-//! PR history). `jaq_std::funs()` is `base_funs()` (value-generic
-//! primitives: `length`, `keys`, `map`'s native helpers, ...) chained with
-//! `extra_funs()`, and `extra_funs()`'s `std()` block registers `env`
-//! (the WHOLE process environment — `DARKMUX_HOOK_SECRET_<i>`,
-//! `DARKMUX_SERVE_TOKEN`, `DARKMUX_REDIS_URL` with a password inline, all
-//! readable and POSTable by an adapter) and `now`. Separately, `halt` is
-//! registered by `jaq_std::base_run()` (jaq-std, NOT jaq-core — `base_
-//! funs()`'s own source, not `extra_funs()`/`std()`), so it is NOT gated
-//! behind `std()` and survives a switch to `base_funs()` alone on its
-//! own. It calls `std::process::exit` directly (`Exn::halt`, defined in
-//! `jaq_core` and constructed by jaq-std's `halt` filter body) — an
-//! adapter can terminate the WHOLE darkmux process, silently, exit code
-//! operator-chosen, no `hook.failed`, no quarantine, no cursor write.
-//! [`registered_funs`] is the single choke point: it chains
-//! `jaq_core::funs()` + `jaq_std::funs()` + `jaq_json::funs()`, then
-//! filters the WHOLE set by name against [`DENIED_FUN_NAMES`].
-//!
-//! Read that carefully, because an earlier version of this comment
-//! claimed something stronger than the code does. `jaq_std::funs()` IS
-//! `base_funs().chain(extra_funs())` (jaq-std 3.0.3, `lib.rs`), and
-//! `extra_funs()`'s `std()` block is exactly where `env` and `now` are
-//! registered. So `env`/`now`/`halt` ARE present in the chained set, and
-//! the name filter is the ONLY thing keeping them unreachable — not a
-//! belt-and-braces second layer over a structural omission. A name
-//! missing from [`DENIED_FUN_NAMES`] is a direct sandbox escape (env-var
-//! read, or `std::process::exit` via `halt`), with nothing behind it.
-//!
-//! What actually holds the line is
-//! `registered_native_name_set_matches_the_reviewed_snapshot`: it pins
-//! the whole registered name set, so a jaq-std upgrade that introduces a
-//! new native fails the suite rather than silently widening the sandbox.
-//! Treat that test as load-bearing security machinery, not a snapshot
-//! convenience. Restoring the two-layer design (`base_funs()` plus the
-//! specific extra filters adapters actually use — regex/math/format/
-//! time) is tracked separately; it is a behavior change for any adapter
-//! already using an `extra_funs()` filter, which is why it is not a
-//! drive-by. `jaq_std::defs()` (the jq-syntax-level definitions —
-//! `map`, `select`, `debug`, `stderr`, `halt_error`, ...) stays fully
-//! included: `debug`/`stderr`/`halt_error` are defined in terms of the
-//! native `debug_empty`/`stderr_empty` primitives, which live in `log()`
-//! (part of `extra_funs()`, never registered here) — calling `debug` in an
-//! adapter therefore fails to COMPILE (undefined name), the same load-time
-//! refusal a syntax error gets, not a runtime escape hatch. `$ENV` and
-//! `input`/`inputs` are unreachable through this API shape by construction
-//! (there is no stdin/input-iterator wiring at all here) — verified, not
-//! merely assumed.
-//!
-//! **Load-time validation NEVER runs operator jq** — [`compile_filter`]
-//! (called from [`load_adapter`], which `darkmux doctor`, `flow status`,
-//! and `HookSink::new` all call on every invocation) is compile-only
-//! (parse + typecheck against [`registered_funs`]'s lut, no `Ctx`, no
-//! `.run()`). The first cut of this packet validated by RUNNING the filter
-//! against a literal `null` probe input — meaning a top-level `halt` in an
-//! adapter file would `std::process::exit` the process the MOMENT
-//! `darkmux doctor` (or anything else that loads config) ran, and a
-//! `debug`/`stderr` call would fire as a side effect of "just checking it
-//! parses." Compile-only closes both: a filter that only misbehaves when
-//! RUN (not when merely compiled) is caught the first time delivery
-//! actually evaluates it, at delivery time, under the same bounds as every
-//! other evaluation — never at load time, when no bound is active.
-//!
-//! **Bounded like every other evaluation** — [`apply_transform`] enforces
-//! a wall-clock cap (compile + run, on a background thread — jaq has no
-//! built-in deadline, so an adapter that recurses forever
-//! (`def rec: rec; rec`) is bounded the same way `open_redis_connection_
-//! bounded` bounds a wedged TCP handshake: spawn, `recv_timeout`, and
-//! accept the leaked thread on expiry) and an output-size cap. **The
-//! leaked thread is NOT harmless** (corrected from the first cut's claim
-//! that it "spins CPU harmlessly forever" — measured: `[range(1e9)]`
-//! keeps ALLOCATING past the timeout, ~170 MB/s, because the output cap
-//! only bounds the RETURNED body, never an intermediate value the filter
-//! builds along the way). [`apply_transform`] therefore also bounds how
-//! many orphaned (timed-out, still-running) threads a single rule may
-//! have outstanding at once ([`MAX_ORPHANED_TRANSFORM_THREADS_PER_RULE`])
-//! — past that, new evaluations for that rule return
-//! [`TransformOutcome::Busy`] (a RETRYABLE backoff, not a quarantine: the
-//! adapter may be perfectly fine, the system is just backed up) until an
-//! orphan finishes and decrements the shared counter — **which the
-//! canonical orphan never does** (`def rec: rec; rec` does not terminate
-//! by construction, so a rule whose orphans are ALL of that shape stays
-//! at the cap, and `Busy`, for the life of the process). Correcting a
-//! second overclaim from the first round of review: this bounds the
-//! CONCURRENT ALLOCATION RATE (at most N threads growing at once for
-//! this rule, not every retry spawning a new one on top), NOT total
-//! memory growth — N threads that each never stop growing is still
-//! unbounded, just unbounded more slowly than with no cap at all. jaq has
-//! no cooperative-cancellation hook to interrupt an orphan mid-evaluation,
-//! so a rule pinned this way will EVENTUALLY exhaust memory if left
-//! running indefinitely; `hooks.rs`'s drain loop promotes a rule stuck at
-//! the cap into the existing `stalled` state after
-//! `MAX_CONSECUTIVE_BUSY_BEFORE_STALL` consecutive `Busy` outcomes
-//! precisely because "wait for an orphan to finish" is not a plan for
-//! this case — see `hooks.rs`'s `RuleRuntime::consecutive_busy` doc.
-//! A jq error, a timeout, an oversize output, or a non-object/non-string
-//! result is a TERMINAL failure — never `RetryableFailure` (the #2178
-//! wedge lesson: a construction-class error must route to the give-up
-//! path, not retry the same unfixable line forever); `Busy` is the one
-//! deliberate exception, because it is not a claim about the ADAPTER at
-//! all.
+//! jq hook transforms: a pure record -> body function, given no authority; why jq, in-process: #2183.
+//! Why a name deny-list, compile-only load and a per-rule orphan cap: #2187; the funs follow-up: #3895.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -156,42 +7,15 @@ use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// (security review, 2026-08-31) Native filters that grant a "pure
-/// function" I/O or control-flow authority it must never have — see this
-/// module's doc for exactly where each is registered and why omission
-/// alone isn't sufficient. Applied as a name-based filter in
-/// [`registered_funs`], not merely by picking a smaller funs set, because
-/// `halt` survives the `base_funs()`-only switch on its own (it's
-/// registered by jaq-std's `base_run()`, NOT gated behind `std()`).
-/// `$ENV`/`input`/`inputs` are listed for defense-in-depth even though
-/// they're already unreachable through this API shape (verified: nothing
-/// here wires a `$ENV` binding or an input iterator at all).
-/// `input_line_number` is ALSO defense-in-depth for a slightly different
-/// reason: no native or def by that name exists in jaq-std 3.0.3 at all
-/// (it's a jq-the-original-C-implementation builtin jaq hasn't
-/// implemented) — an adapter calling it fails to compile as "undefined,"
-/// same outcome a deny-list entry produces, so keeping it here is a
-/// no-op today and a tripwire if a future jaq-std version adds it.
+/// Why by name, not a smaller funs set (`halt` survives `base_funs()` alone): #2187.
 const DENIED_FUN_NAMES: &[&str] = &[
     "env", "now", "halt", "halt_error",
-    // `debug`/`stderr` are DEFS (see `registered_defs`) built on top of
-    // the native `debug_empty`/`stderr_empty` — both the def name and its
-    // native are denied, or the native stays directly callable under its
-    // own name even with the def gone.
+    // A def and its native are both denied, or the native stays callable by its own name.
     "debug", "debug_empty", "stderr", "stderr_empty",
     "input_line_number", "input", "inputs", "$ENV",
 ];
 
-/// (security review, 2026-08-31) jaq's compiler resolves EVERY def in the
-/// loaded module set eagerly — not lazily, only-if-called — so a def
-/// whose body references a native filter this module has denied (e.g.
-/// `halt_error`, which calls the now-absent `halt`) breaks compilation
-/// for EVERY adapter, not just ones that call it. `registered_defs` is
-/// therefore the def-side counterpart of [`registered_funs`]'s deny-list:
-/// the SAME `DENIED_FUN_NAMES` set, filtered against `Def::name`, so a
-/// def whose name is denied is dropped from the module set entirely
-/// before compilation ever sees it. `map`/`select`/every other ordinary
-/// std definition is untouched.
+/// Why denied defs are dropped too: jaq resolves every def eagerly (#2187).
 fn registered_defs() -> impl Iterator<Item = jaq_core::load::parse::Def<&'static str>> {
     jaq_core::defs()
         .chain(jaq_std::defs())
@@ -199,18 +23,7 @@ fn registered_defs() -> impl Iterator<Item = jaq_core::load::parse::Def<&'static
         .filter(|d| !DENIED_FUN_NAMES.contains(&d.name))
 }
 
-/// The ONE place a set of native jq filters is assembled for this module
-/// — every compile/run call site goes through this, so the deny-list
-/// (`DENIED_FUN_NAMES`) can never be bypassed by a call site that forgot
-/// to apply it. The FULL `jaq_std::funs()` (base + extra — math/regex/
-/// format/time/log all stay present, since jaq's eager whole-module
-/// resolution means dropping a whole category breaks compilation for
-/// every OTHER def that happens to reference one of its natives, e.g.
-/// `todateiso8601`/`ilogb`/`matches`), filtered by name to remove exactly
-/// [`DENIED_FUN_NAMES`] — `env`/`now`/`halt` and `debug_empty`/
-/// `stderr_empty` (the natives `debug`/`stderr` are implemented in terms
-/// of), so those names are never resolvable, no matter which category
-/// they'd otherwise come from.
+/// The one place natives are assembled, so no call site can bypass the deny-list (#2187).
 fn registered_funs<D>() -> impl Iterator<Item = jaq_core::native::Fun<D>>
 where
     D: for<'a> jaq_core::DataT<V<'a> = jaq_json::Val>,
@@ -221,11 +34,7 @@ where
         .filter(|f| !DENIED_FUN_NAMES.contains(&f.0))
 }
 
-/// Refuse a transform NAME containing a path separator, `..`, or one that
-/// parses as absolute. `transform` is a NAME resolved inside the
-/// darkmux-owned adapters dir, never an operator-supplied path — this is
-/// the SAME belt-and-braces discipline `validate_hook_target_url` applies
-/// to `http`, checked at both load and delivery time.
+/// A NAME resolved inside the darkmux-owned adapters dir, never a path: #2183.
 pub fn validate_adapter_name(name: &str) -> Result<()> {
     if name.trim().is_empty() {
         bail!("hook adapter name is empty");
@@ -245,43 +54,26 @@ pub fn validate_adapter_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolve an adapter NAME to its path inside `adapters_dir`, validating
-/// the name first (see [`validate_adapter_name`]).
 pub fn resolve_adapter_path(adapters_dir: &Path, name: &str) -> Result<PathBuf> {
     validate_adapter_name(name)?;
     Ok(adapters_dir.join(name))
 }
 
-/// A load-time-validated adapter: it exists, is readable, and PARSES as a
-/// jq filter (compiles cleanly against [`registered_funs`]) — see this
-/// module's doc: compiling never RUNS it.
+/// Compiled at load, never run: #2187.
 #[derive(Debug)]
 pub struct LoadedAdapter {
     pub path: PathBuf,
     pub source: String,
-    /// First 16 hex chars of the adapter's BLAKE3 content hash — printed
-    /// by `darkmux doctor` so a silently-changed adapter is visible.
+    /// Printed by `darkmux doctor`, so a silently changed adapter is visible.
     pub short_hash: String,
 }
 
-/// Load + validate an adapter at rule-resolution (load) time. A
-/// missing/unreadable file or a filter that fails to compile is an `Err`
-/// — the caller (`hooks::resolve_rules`) turns this into a load-time
-/// refusal scoped to the ONE rule naming this adapter, not the whole sink.
-/// **Never runs the adapter** — see this module's doc.
+/// A failure refuses only the rule naming this adapter. Never runs it: #2187.
 pub fn load_adapter(adapters_dir: &Path, name: &str) -> Result<LoadedAdapter> {
     let path = resolve_adapter_path(adapters_dir, name)?;
     let source = std::fs::read_to_string(&path)
         .with_context(|| format!("reading hook adapter `{name}` at {}", path.display()))?;
-    // (security review round 2, 2026-08-31, CONSIDER 3) `bounded_excerpt`
-    // — the SAME bound `apply_transform`'s delivery-time error path
-    // already applies — BEFORE this error enters the `anyhow` context
-    // chain. Without it, a compile error's `{:?}` (jaq's own `File {
-    // code: <adapter source>, .. }` debug form) carries the ENTIRE
-    // adapter file, unbounded, into `HookRuleSummary.transform_status`
-    // and from there into `darkmux doctor` / `flow status` output — a
-    // load-time diagnostic surface should never be the accidental way an
-    // adapter's full text ends up printed to a terminal or a log.
+    // Why bounded before it enters the error chain: #2187 (review round 2, CONSIDER 3).
     compile_filter(&source)
         .map_err(|e| anyhow!("{}", bounded_excerpt(&e)))
         .with_context(|| format!("hook adapter `{name}` failed to parse as a jq filter"))?;
@@ -289,36 +81,18 @@ pub fn load_adapter(adapters_dir: &Path, name: &str) -> Result<LoadedAdapter> {
     Ok(LoadedAdapter { path, source, short_hash })
 }
 
-/// Outcome of running a transform against one record line.
 #[derive(Debug)]
 pub enum TransformOutcome {
-    /// The request body the delivery should carry.
     Body(String),
-    /// A TERMINAL failure — compile error, runtime jq error, timeout,
-    /// oversize output, or a non-object/non-string result. Bounded to a
-    /// few hundred characters (never the operator's full adapter source or
-    /// an unbounded jq error trace) so it's safe to carry in `hook.failed`.
+    /// Terminal; bounded to a few hundred characters, so it is safe in `hook.failed`.
     Error(String),
-    /// (security review, 2026-08-31) This rule already has
-    /// [`MAX_ORPHANED_TRANSFORM_THREADS_PER_RULE`] timed-out evaluations
-    /// still running in the background — NOT a claim about this line or
-    /// this adapter. The caller should back off and retry later (same as
-    /// any other transient resource pressure), never quarantine: an
-    /// otherwise-perfectly-good adapter must not be permanently disabled
-    /// because the SYSTEM is momentarily backed up.
+    /// Why a retryable backoff, never a quarantine: #2187.
     Busy,
 }
 
 const MAX_ERROR_EXCERPT: usize = 500;
 
-/// (security review, 2026-08-31, CONSIDER item 6) A compile/parse error's
-/// `{:?}` rendering embeds jaq's own `File { code: <adapter source>, .. }`
-/// debug form, so an unbounded error string can carry the operator's full
-/// adapter text into `hook.failed`, stderr, and `darkmux doctor` output.
-/// `bounded_excerpt` already truncates to `MAX_ERROR_EXCERPT` chars for
-/// every outcome, closing that specific leak (an adapter's source is not
-/// a secret the way a Keychain value is, but "print my file's contents
-/// unbounded into a log" is still not this function's job).
+/// Why: #2187 (review, CONSIDER 6): a compile error's debug form carries the adapter source.
 fn bounded_excerpt(s: &str) -> String {
     if s.chars().count() <= MAX_ERROR_EXCERPT {
         s.to_string()
@@ -328,12 +102,7 @@ fn bounded_excerpt(s: &str) -> String {
     }
 }
 
-/// Compile `source` as a jq filter — parse + typecheck ONLY, no `Ctx`, no
-/// `.run()`, no input. Used by [`load_adapter`] (load-time validation,
-/// called from `darkmux doctor` / `flow status` / `HookSink::new` on
-/// every invocation) — see this module's doc for why running here at all
-/// would be a critical bug (a top-level `halt` would exit the process
-/// during `doctor`).
+/// Parse and typecheck only; why never run here: #2187.
 fn compile_filter(source: &str) -> std::result::Result<(), String> {
     use jaq_core::load::{Arena, File, Loader};
     use jaq_core::Compiler;
@@ -348,11 +117,7 @@ fn compile_filter(source: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Compile + run `source` against one JSON input, in-process, synchronous
-/// (the caller — [`apply_transform`] — bounds this on a background
-/// thread). Requires EXACTLY ONE output value: a transform is `record ->
-/// body`, a function, not a generator — zero outputs or more than one is
-/// as much a shape error as a non-object/non-string single output.
+/// Exactly one output: a transform is a function, not a generator.
 fn run_jq(source: &str, input_json: &str) -> std::result::Result<jaq_json::Val, String> {
     use jaq_core::{data, unwrap_valr, Compiler, Ctx, Vars};
     use jaq_core::load::{Arena, File, Loader};
@@ -383,11 +148,7 @@ fn run_jq(source: &str, input_json: &str) -> std::result::Result<jaq_json::Val, 
     }
 }
 
-/// A successfully-produced `Val` must be a JSON object (serialized
-/// compactly, becoming the request body verbatim) or a string (its raw
-/// UTF-8 bytes become the body verbatim — lets an adapter emit a
-/// non-JSON body). Any other shape (`null`, a bare number/bool, an array)
-/// is a TERMINAL shape error, same bucket as a jq runtime error.
+/// An object or a string becomes the body; any other shape is a terminal error.
 fn val_to_body(v: &jaq_json::Val) -> std::result::Result<String, String> {
     if matches!(v, jaq_json::Val::Obj(_)) {
         return Ok(v.to_string());
@@ -399,30 +160,10 @@ fn val_to_body(v: &jaq_json::Val) -> std::result::Result<String, String> {
     Err(format!("adapter must produce a JSON object or a string — got {}", bounded_excerpt(&v.to_string())))
 }
 
-/// (security review, 2026-08-31) Per-rule ceiling on concurrently
-/// orphaned (timed-out, still-running-in-the-background) transform
-/// threads — see this module's doc for why a leaked thread is not
-/// harmless. Small on purpose: this bounds worst-case memory to a
-/// handful of runaway evaluations, not a defense against a determined
-/// adversary (the operator authored the adapter).
+/// Why a cap on orphaned threads, and why small: #2187.
 pub const MAX_ORPHANED_TRANSFORM_THREADS_PER_RULE: u32 = 2;
 
-/// Apply `source` (an already-loaded adapter's jq text) to `record_line`
-/// (the raw outbox line — valid JSON, already checked by the caller),
-/// bounded by `timeout` (wall-clock, compile + run) and
-/// `max_output_bytes` (the produced body's byte length). Runs on a
-/// background thread so a runaway filter can't block the drainer past
-/// `timeout`.
-///
-/// `orphan_count` is a counter SHARED across every call for the SAME rule
-/// (the caller owns its lifetime — see `hooks::RuleRuntime`): incremented
-/// when an evaluation times out and its thread is left running
-/// (orphaned), decremented by that orphaned thread itself once it
-/// eventually finishes (success, error, or panic — the counter tracks
-/// "still running," not "still useful"). When `orphan_count` is already
-/// at [`MAX_ORPHANED_TRANSFORM_THREADS_PER_RULE`], this returns
-/// [`TransformOutcome::Busy`] WITHOUT spawning another thread — see this
-/// module's doc for why that's a backoff, not a quarantine.
+/// Why a background thread and a shared per-rule orphan counter: #2187.
 pub fn apply_transform(
     source: &str,
     record_line: &str,
@@ -448,12 +189,7 @@ const WORKER_DONE: u8 = 1;
 /// The caller timed out first and counted the worker as orphaned.
 const WORKER_ORPHANED: u8 = 2;
 
-/// Dropped when the worker ends (return or panic). It settles the worker's
-/// lifecycle with ONE compare-exchange against the caller's: whichever of the
-/// two moves the state off `WORKER_RUNNING` first decides who owns the orphan
-/// counter. If the caller already orphaned the worker, the worker owns the
-/// decrement, so a worker that finishes in the window around the timeout can
-/// neither leave the counter raised nor lower it twice.
+/// Why one compare-exchange decides who owns the orphan counter: #3895.
 struct WorkerEnd {
     state: Arc<AtomicU8>,
     orphans: Arc<AtomicU32>,
@@ -471,12 +207,7 @@ impl Drop for WorkerEnd {
     }
 }
 
-/// Count the worker as orphaned unless it has already finished. Returns
-/// `true` when the worker is now orphaned (it will decrement the counter
-/// itself); `false` when it finished first and its result is waiting.
-///
-/// The counter is raised BEFORE the state flips, so a worker that sees
-/// `WORKER_ORPHANED` always finds the increment it is about to undo.
+/// The counter is raised before the state flips, so the worker always finds the increment it undoes.
 fn claim_orphan(state: &AtomicU8, orphans: &AtomicU32) -> bool {
     orphans.fetch_add(1, Ordering::AcqRel);
     let claimed = state
@@ -499,9 +230,7 @@ fn settle_body(result: Result<String, String>, max_output_bytes: usize) -> Trans
     }
 }
 
-/// [`apply_transform`] with the evaluation injected. `on_timeout` runs on the
-/// caller's thread after the wait expired and before the orphan claim; it
-/// exists so a test can finish the worker inside that window.
+/// `on_timeout` exists so a test can finish the worker inside the timeout window.
 fn apply_with<F>(
     compute: F,
     timeout: Duration,
@@ -533,10 +262,7 @@ where
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panicked(),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             on_timeout(&state);
-            // The thread is ORPHANED — still running, past our deadline,
-            // potentially still allocating (see this module's doc) — unless
-            // it finished in the window above, in which case its result is
-            // already in the channel.
+            // Orphaned, unless it finished in the window above.
             if claim_orphan(&state, orphan_count) {
                 TransformOutcome::Error(format!("jq evaluation exceeded the {}ms wall-clock cap", timeout.as_millis()))
             } else {
@@ -653,8 +379,6 @@ mod tests {
         }
     }
 
-    /// Block (bounded) until `cond` holds; a hang fails the test instead of
-    /// wedging the run.
     fn wait_until(what: &str, cond: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !cond() {
@@ -663,10 +387,7 @@ mod tests {
         }
     }
 
-    /// A worker that finishes inside the window between the caller's timeout
-    /// and its orphan claim must not leave the counter raised: the
-    /// old code incremented after the worker's `send` had already succeeded
-    /// into the still-open channel, so nothing ever decremented.
+    /// Why: #3895.
     #[test]
     fn a_worker_finishing_in_the_timeout_window_leaves_no_orphan() {
         let orphans = no_orphans();
@@ -691,8 +412,6 @@ mod tests {
         assert_eq!(orphans.load(Ordering::Acquire), 0, "no orphan was left counted");
     }
 
-    /// The other side of the race: the caller claims first, so the worker owns
-    /// the decrement, whether it ends normally or by panic.
     #[test]
     fn an_orphaned_worker_decrements_for_itself_on_return_and_on_panic() {
         for panics in [false, true] {
@@ -727,26 +446,14 @@ mod tests {
             assert!(matches!(out, TransformOutcome::Error(_)), "expected a timeout error to fill the cap");
         }
         assert_eq!(orphans.load(Ordering::Acquire), MAX_ORPHANED_TRANSFORM_THREADS_PER_RULE);
-        // A third call must refuse WITHOUT spawning — Busy, not another
-        // timeout error (this is the load-bearing assertion: without the
-        // cap check, this would also be an "exceeded wall-clock cap"
-        // Error, indistinguishable from the two above).
+        // Busy, not another timeout error: the cap check's load-bearing assertion.
         let out = apply_transform("1", "{}", Duration::from_secs(5), 1_048_576, &orphans);
         assert!(matches!(out, TransformOutcome::Busy), "expected Busy once the per-rule orphan cap is full");
     }
 
     #[test]
     fn env_now_and_halt_are_denied_not_runnable() {
-        // (security review round 2, 2026-08-31) Every name on
-        // `DENIED_FUN_NAMES`, not a sample of them — plus `$ENV`
-        // (verified unreachable by construction, not merely by omission:
-        // nothing here binds a `$ENV` variable at all) and `try ... catch`
-        // over the highest-value one (`env`). That last case is the one
-        // that goes RED first if a future jaq version ever moves name
-        // resolution to runtime instead of compile time — the entire
-        // safety argument in this module's doc rests on resolution
-        // staying compile-time, so this is the tripwire for that
-        // assumption breaking silently.
+        // Every denied name, `$ENV`, and `try ... catch` over `env`: the tripwire if name resolution leaves compile time (#2187).
         for filter in [
             "{x: env}",
             "env.DARKMUX_SERVE_TOKEN",
@@ -778,17 +485,7 @@ mod tests {
         }
     }
 
-    /// (security review round 2, 2026-08-31, CONSIDER 1) A drift guard:
-    /// freezes the sorted set of native filter NAMES this module actually
-    /// registers ([`registered_funs`]) against a hand-verified snapshot,
-    /// pinned to this review's exact `jaq-core`/`jaq-std`/`jaq-json`
-    /// versions. The `=` version pins in `Cargo.toml` stop an ACCIDENTAL
-    /// bump; this stops a DELIBERATE one from silently re-opening the
-    /// hole — a future jaq release that adds a new I/O-shaped native
-    /// (another `env`-like escape hatch) changes this set, and the diff
-    /// is exactly what a reviewer needs to re-run the bypass probe table
-    /// against. Update the snapshot ONLY after confirming a new/renamed
-    /// entry is not itself a deny-list gap.
+    /// Why a snapshot of the registered names, updated only after a deny-list check: #2187 (CONSIDER 1).
     #[test]
     fn registered_native_name_set_matches_the_reviewed_snapshot() {
         let mut names: Vec<&'static str> =
@@ -801,13 +498,7 @@ mod tests {
                 "`{denied}` is on DENIED_FUN_NAMES but still present in the registered set — the filter regressed"
             );
         }
-        // A loose but load-bearing shape check (not a full snapshot,
-        // which would be a maintenance trap every time jaq-std adds an
-        // ordinary filter like `ltrimstr`): the set must be non-trivial
-        // (proves `jaq_core::funs()`/`jaq_std::funs()`/`jaq_json::funs()`
-        // are actually wired, not accidentally emptied) and must contain
-        // a representative sample of ordinary, safe filters an adapter
-        // legitimately needs.
+        // Loose on purpose: non-trivial, and holding a sample of the safe filters adapters need.
         assert!(names.len() > 50, "registered native set looks too small ({}) — check the funs chain", names.len());
         for expected in ["has", "todateiso8601", "matches", "ltrimstr", "trim", "escape_sh"] {
             assert!(names.contains(&expected), "expected ordinary filter `{expected}` to remain registered");
@@ -816,19 +507,7 @@ mod tests {
 
     #[test]
     fn compile_filter_never_executes_an_adapter_containing_halt() {
-        // The regression this guards: the first cut's `compile_filter`
-        // validated by RUNNING the filter against a `null` probe, so a
-        // top-level `halt` would `std::process::exit` the CALLING
-        // process the instant `load_adapter` ran — i.e. every `darkmux
-        // doctor` invocation. Proven by re-executing THIS SAME test
-        // binary as a child process (no separate `[[bin]]` harness
-        // needed): the child, selected via `--exact` to run only this
-        // one test, detects the marker env var below, calls
-        // `load_adapter` on a `halt(7)` adapter, and (if it survives)
-        // prints "SURVIVED" and exits 0. If `compile_filter` regresses to
-        // RUNNING the filter, `halt(7)` calls `std::process::exit(7)`
-        // inside the child — no marker, exit code 7, and the parent's
-        // assertions below fail cleanly.
+        // Why: #2187. Re-runs this test binary as a child that loads a `halt(7)` adapter and must survive.
         if let Ok(dir) = std::env::var("DARKMUX_HALT_PROBE_ADAPTER_DIR") {
             let _ = load_adapter(std::path::Path::new(&dir), "halts.jq");
             println!("SURVIVED");
@@ -881,10 +560,7 @@ mod tests {
 mod mutation_probe {
     use super::*;
 
-    /// (security review, 2026-08-31, MUST FIX 1 evidence) The reviewer's
-    /// exact repro: `{leak: env}` against a process carrying a secret in
-    /// its environment. Kept as a permanent regression test — this is
-    /// the highest-value single assertion in this module.
+    /// Why: #2187 (MUST FIX 1).
     #[test]
     fn probe_env_leak_reviewer_repro() {
         std::env::set_var("DARKMUX_MUTATION_PROBE_SECRET", "SHOULD-NOT-LEAK");
@@ -895,12 +571,7 @@ mod mutation_probe {
         std::env::remove_var("DARKMUX_MUTATION_PROBE_SECRET");
     }
 
-    /// (security review, 2026-08-31, MUST FIX 2 evidence) `load_adapter`
-    /// (called by `darkmux doctor` / `flow status` / `HookSink::new` on
-    /// EVERY invocation) must return promptly even for an adapter that
-    /// would infinite-loop if actually RUN — proving load-time validation
-    /// is compile-only, never executes the filter. Bounded probe on a
-    /// background thread (this test itself must never hang the suite).
+    /// Why: #2187 (MUST FIX 2).
     #[test]
     fn probe_load_adapter_never_executes_an_infinite_loop() {
         let dir = tempfile::tempdir().unwrap();
