@@ -557,7 +557,27 @@ impl SeatbeltBackend {
         for pinned in Self::pinned_ancestors(policy) {
             rules.push_str(&format!("(deny file-write-unlink (literal {}))\n", quote(&pinned.to_string_lossy())));
         }
+        rules.push_str(&Self::link_rule(policy));
         rules
+    }
+
+    /// (#3847 review) The links on the way to each mount as the policy
+    /// spells it (`~/.local/bin -> ~/dotfiles/bin`), each where it is: a
+    /// mount is granted where it resolves, and Seatbelt resolves a link
+    /// only when it may read the link's own metadata (measured with
+    /// `sandbox-exec`: `file-read-metadata` on the link alone suffices, and
+    /// lists nothing beside it). None, no rule.
+    fn link_rule(policy: &SandboxPolicy) -> String {
+        let mut links = Vec::new();
+        for mount in &policy.mounts {
+            links_on_the_way(&mount.host, LINK_HOPS, &mut links);
+        }
+        links.sort();
+        links.dedup();
+        if links.is_empty() {
+            return String::new();
+        }
+        format!("(allow file-read-metadata {})\n", join(links.iter().map(|l| format!("(literal {})", quote(&l.to_string_lossy())))))
     }
 
     /// The policy's mounts, canonical, in the order their rules are written:
@@ -804,6 +824,24 @@ pub(crate) fn canonical(path: &Path) -> PathBuf {
     }
 }
 
+/// How many links in a row [`links_on_the_way`] follows (a loop ends here).
+const LINK_HOPS: u8 = 8;
+
+/// (#3847 review) Every link resolving `path` meets, each where it is
+/// ([`located`]): one at any of its ancestors or itself, then those where
+/// each leads, `hops` links deep.
+fn links_on_the_way(path: &Path, hops: u8, out: &mut Vec<PathBuf>) {
+    for at in path.ancestors() {
+        let Ok(target) = std::fs::read_link(at) else { continue };
+        let link = located(at);
+        let next = link.parent().map_or_else(|| target.clone(), |dir| dir.join(&target));
+        out.push(link);
+        if hops > 0 {
+            links_on_the_way(&next, hops - 1, out);
+        }
+    }
+}
+
 /// (#3847) Whether a sandbox that reads what `readable` says reads `path`
 /// as given: where it is ([`located`]: Seatbelt reads a link only where the
 /// link itself is, so `~/.local/bin/tool -> /usr/bin/env` is not read
@@ -845,6 +883,19 @@ pub(crate) fn join(parts: impl Iterator<Item = String>) -> String {
 /// host path put into a script a sandbox runs goes through it (#3846).
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// (#3846 review) `s` as one POSIX `sh` word, as it is when every character
+/// is one no shell reads as syntax (letters, digits, `/._-+,:=@%`), else
+/// [`sh_quote`]d. A plain path then stays as it was where a command
+/// already quotes it (`cd "${SANDBOX_DIR}"`).
+pub fn sh_word(s: &str) -> String {
+    let plain = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:=@%".contains(c));
+    if plain {
+        s.to_string()
+    } else {
+        sh_quote(s)
+    }
 }
 
 /// The launcher's `$2` to `$4`: the processes the sandbox may add to its
@@ -921,15 +972,17 @@ impl SeatbeltBackend {
 pub(crate) const CREATED_ENV: &str = "DARKMUX_SANDBOX_CREATED_ENV";
 
 /// (#3848) Writes [`CREATED_ENV`] to `$d/env`, readable by its owner only,
-/// and `$4` (the start script) to `$d/start.sh`.
-pub(crate) const WRITE_CREATED: &str = r#"( umask 077 && printf '%s' "$DARKMUX_SANDBOX_CREATED_ENV" > "$d/env" ) && printf '%s' "$4" > "$d/start.sh" || exit 125
+/// and `$4` (the start script) to `$d/start.sh`; on a failure, no
+/// environment file is left behind.
+pub(crate) const WRITE_CREATED: &str = r#"( umask 077 && printf '%s' "$DARKMUX_SANDBOX_CREATED_ENV" > "$d/env" ) && printf '%s' "$4" > "$d/start.sh" || { rm -f "$d/env"; exit 125; }
 "#;
 
-/// (#3848) The start script's first line: `dir`'s environment file loaded
-/// into the shell, then removed, before anything runs.
+/// (#3848) The start script's first lines: `dir`'s environment file loaded
+/// into the shell, then removed, before anything runs; none there is
+/// refused (125, naming it), since a failed `.` alone ends `sh` with 1.
 fn load_created(dir: &Path) -> String {
     let file = sh_quote(&dir.join("env").to_string_lossy());
-    format!(". {file} && rm -f {file} || exit 125\n")
+    format!("[ -f {file} ] || {{ echo \"seatbelt: no environment file \"{file} >&2; exit 125; }}\n. {file} && rm -f {file} || exit 125\n")
 }
 
 impl SandboxBackend for SeatbeltBackend {

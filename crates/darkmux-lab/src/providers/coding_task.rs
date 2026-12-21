@@ -493,6 +493,14 @@ fn expand_placeholders_with(input: &str, view_path: &str) -> String {
         .replace("${SANDBOX}", view_path)
 }
 
+/// (#3846 review) [`expand_placeholders_with`] for a shell command (a
+/// verify command, which becomes a contained command's `sh -c` script): the
+/// path as one shell word ([`darkmux_sandbox::sh_word`]), since in a sandbox
+/// on the host it is a host path, which may hold a space, a quote or `$(`.
+fn expand_command_placeholders(command: &str, view_path: &str) -> String {
+    expand_placeholders_with(command, &darkmux_sandbox::sh_word(view_path))
+}
+
 fn manifest_seed_path(loaded: &LoadedWorkload) -> Option<String> {
     if let Some(s) = loaded.manifest.workload.sandbox_seed.as_ref() {
         return Some(s.clone());
@@ -1224,7 +1232,7 @@ pub(crate) fn verify_plan(
     let runner = runner(loaded)?;
     let view = runner.view(sandbox_dir);
     Ok(Some(VerifyPlan {
-        command: expand_placeholders_with(cmd_raw, &view),
+        command: expand_command_placeholders(cmd_raw, &view),
         workdir: verify_workdir(spec.cwd.as_deref(), &view)?,
         runner,
     }))
@@ -3195,6 +3203,29 @@ mod tests {
         let mut spec = basic_spec();
         spec.verify = Some(VerifySpec { command: Some(command.into()), ..Default::default() });
         spec
+    }
+
+    /// (#3846 review) A sandbox whose host path holds a space, an
+    /// apostrophe and `$(...)` (a `DARKMUX_HOME` like that, where a
+    /// sandbox on the host sees it as it is) is one word in the verify
+    /// command: the command finds the sandbox, and nothing in the path
+    /// runs. A plain path is substituted as it is, so a manifest that
+    /// double-quotes the placeholder keeps working.
+    #[test]
+    fn a_sandbox_path_with_shell_syntax_is_one_word_in_the_verify_command() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("Kain's home $(touch pwned) `touch pwned2`");
+        let sandbox = home.join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::write(sandbox.join("marker"), "").unwrap();
+        let loaded = make_loaded(verify_spec("test -f ${SANDBOX_DIR}/marker && cd ${SANDBOX} && test -f marker"), tmp.path().to_path_buf());
+        let outcome = verify_on_host(&loaded, tmp.path(), &sandbox).unwrap();
+        let out = fs::read_to_string(tmp.path().join("verify-output.txt")).unwrap_or_default();
+        assert!(outcome.passed, "the command did not find the sandbox: {out}");
+        for planted in ["pwned", "pwned2"] {
+            assert!(!sandbox.join(planted).exists() && !home.join(planted).exists() && !tmp.path().join(planted).exists(), "the path ran `touch {planted}`");
+        }
+        assert_eq!(expand_command_placeholders("cd \"${SANDBOX_DIR}\"", "/plain/sand-box_1.x"), "cd \"/plain/sand-box_1.x\"");
     }
 
     /// No verify command needs no runner at all: no Docker is asked for.

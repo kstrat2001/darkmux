@@ -144,9 +144,11 @@ mkdir -m 700 "$d/tmp" "$d/root" && printf '%s' "$2" > "$d/rules" && printf '%s' 
 /// Runs the sandbox attached: `$d` set, `$1` the helper, then the program
 /// and its arguments. Records its own pid (the group's) and start time,
 /// survives the group's SIGTERM long enough to see the sandbox out, and
-/// removes the directory when it exits.
+/// removes the directory when it exits. (#3848) When it cannot record its
+/// start, it removes a created sandbox's environment file, which the
+/// helper would otherwise take.
 const LAUNCH: &str = r#"helper=$1; shift
-echo $$ > "$d/pid" && sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > "$d/started" || exit 125
+echo $$ > "$d/pid" && sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > "$d/started" || { rm -f "$d/env"; exit 125; }
 trap : TERM INT HUP
 [ -n "$1" ] || { echo "landlock: no program to run (a policy needs an entrypoint)" >&2; rm -rf "$d"; exit 125; }
 "$helper" __darkmux-landlock "$d" "$@"
@@ -392,7 +394,8 @@ fn replace_environment(env: &[(String, String)]) {
 }
 
 /// (#3848) A created sandbox's environment file: one `key=value` per line,
-/// each `\` written `\\` and each newline `\n`, so a value is kept whole.
+/// each `\` written `\\` and each newline `\n`, so a value is kept whole, a
+/// trailing `\r` included ([`parse_env_file`] splits on `\n` alone).
 /// A name that is empty or holds `=` is not one a process can be given, and
 /// is dropped.
 fn env_file(env: &[(String, String)]) -> String {
@@ -400,9 +403,10 @@ fn env_file(env: &[(String, String)]) -> String {
     valid.map(|(k, v)| format!("{}\n", format!("{k}={v}").replace('\\', "\\\\").replace('\n', "\\n"))).collect()
 }
 
-/// (#3848) The variables [`env_file`] wrote, in order.
+/// (#3848) The variables [`env_file`] wrote, in order. Split on `\n`
+/// alone, never `str::lines`, which would also eat a value's last `\r`.
 fn parse_env_file(body: &str) -> Vec<(String, String)> {
-    body.lines().filter_map(|line| unescape_line(line).split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect()
+    body.split_terminator('\n').filter_map(|line| unescape_line(line).split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect()
 }
 
 /// One [`env_file`] line with its escapes undone.
@@ -737,7 +741,7 @@ mod tests {
         std::fs::write(dir.path().join("rules"), "net none\n").unwrap();
         let args = [dir.path().as_os_str().to_owned(), OsString::from("env")];
         assert_eq!(helper_plan(&args).expect("rules").2, None, "no file: the environment it was started with");
-        let env = vec![("K".to_string(), "a\\nb\nc".to_string()), ("PATH".to_string(), "/x".to_string())];
+        let env = vec![("K".to_string(), "a\\nb\nc".to_string()), ("CR".to_string(), "line\r".to_string()), ("PATH".to_string(), "/x".to_string())];
         std::fs::write(dir.path().join("env"), env_file(&env)).unwrap();
         assert_eq!(helper_plan(&args).expect("rules").2, Some(env));
         assert!(!dir.path().join("env").exists(), "the file outlived its reading");
@@ -755,6 +759,18 @@ mod tests {
         let after: Vec<(String, String)> = std::env::vars().collect();
         replace_environment(&before);
         assert_eq!(after, [("K".to_string(), "a\nb".to_string())]);
+    }
+
+    /// (#3848 review) A launcher that cannot record its start ends with no
+    /// environment file left (the helper, which would take it, never runs).
+    #[test]
+    fn a_launcher_that_cannot_start_leaves_no_environment_file() {
+        let d = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(d.path().join("pid")).unwrap();
+        std::fs::write(d.path().join("env"), "K=v\n").unwrap();
+        let out = Command::new(SH).arg("-c").arg(format!("d=$1; shift\n{LAUNCH}")).args(["sh", &d.path().to_string_lossy(), "/nonexistent-helper", "/bin/echo"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(125), "{out:?}");
+        assert!(!d.path().join("env").exists(), "the environment file outlived the launcher");
     }
 
     /// Arguments that do not ask for the helper return at once.

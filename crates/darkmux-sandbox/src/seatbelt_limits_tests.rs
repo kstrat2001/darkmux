@@ -224,7 +224,9 @@ fn a_start_script_carries_the_limits_between_the_workdir_and_the_program() {
     p.workdir = Some("/w d".into());
     let dir = Path::new("/s/darkmux-start-1");
     let script = SeatbeltBackend::start_script(&p, dir, ["8".into(), "67108864".into(), "64 MiB".into()]);
-    assert!(script.starts_with(". '/s/darkmux-start-1/env' && rm -f '/s/darkmux-start-1/env' || exit 125\nexec /bin/sh -c "), "{script}");
+    let load = "[ -f '/s/darkmux-start-1/env' ] || { echo \"seatbelt: no environment file \"'/s/darkmux-start-1/env' >&2; exit 125; }\n\
+                . '/s/darkmux-start-1/env' && rm -f '/s/darkmux-start-1/env' || exit 125\n";
+    assert!(script.starts_with(&format!("{load}exec /bin/sh -c ")), "{script}");
     assert!(script.ends_with(" sh '/s/darkmux-start-1' '/w d' '8' '67108864' '64 MiB' '/usr/bin/perl' '-e' 'print 1;'\n"), "{script}");
     let env = SeatbeltBackend::env_file(&p, dir);
     assert!(env.starts_with(&format!("export PATH='{DEFAULT_PATH}'\n")), "{env}");
@@ -280,9 +282,12 @@ fn a_started_sandboxs_program_sees_the_policys_environment() {
         return;
     }
     let _state = StateDir::new();
-    let secret = "sk-live 'q' $HOME `x`\nline two";
+    // Made here, so no command line on this host (a shell that ran this
+    // test included) can hold it by chance.
+    let token = format!("tok{}x{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let secret = format!("{token} 'q' $HOME `x`\nline two");
     let mut p = perl("darkmux-env-2", Limits::default(), "sleep 1; print $ENV{API_KEY};");
-    p.env = vec![("API_KEY".into(), secret.into())];
+    p.env = vec![("API_KEY".into(), secret.clone())];
     let (mut create, handle) = SeatbeltBackend.create(&p);
     assert!(create.status().unwrap().success());
     let dir = dir_of("darkmux-env-2").unwrap();
@@ -294,8 +299,86 @@ fn a_started_sandboxs_program_sees_the_policys_environment() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let left = dir.join("env").exists();
+    // Every process's argv on this host while the program runs: the value
+    // is on none of them (the launcher's, perl's, `sandbox-exec`'s).
+    std::thread::sleep(Duration::from_millis(300));
+    let ps = Command::new("/bin/ps").args(["-A", "-ww", "-o", "args="]).output().unwrap();
+    let listing = String::from_utf8_lossy(&ps.stdout).into_owned();
     let out = child.wait_with_output().unwrap();
+    assert!(listing.contains("sandbox-exec"), "the listing saw the running sandbox: {listing}");
+    let carrying: Vec<&str> = listing.lines().filter(|l| l.contains(&token)).collect();
+    assert!(carrying.is_empty(), "a process carries the value on its argv: {carrying:?}");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), secret, "{out:?}");
     assert!(!left, "the environment file outlived its loading");
+}
+
+/// (#3846 review) A plain word is itself; anything a shell could read as
+/// syntax, or nothing at all, is quoted.
+#[test]
+fn a_plain_word_stays_as_it_is_and_anything_else_is_quoted() {
+    assert_eq!(crate::sh_word("/Users/k/.darkmux/sandboxes/run-1_a.b"), "/Users/k/.darkmux/sandboxes/run-1_a.b");
+    assert_eq!(crate::sh_word("/a b"), "'/a b'");
+    assert_eq!(crate::sh_word("/it's"), r"'/it'\''s'");
+    assert_eq!(crate::sh_word("/$(x)"), "'/$(x)'");
+    assert_eq!(crate::sh_word(""), "''");
+}
+
+/// (#3848 review) A created sandbox whose environment file is gone is
+/// refused with Docker's "could not make it" (125), naming the file, before
+/// anything runs. (A failed `.` alone ends `sh` with 1.)
+#[test]
+#[serial_test::serial]
+fn a_created_sandbox_with_no_environment_file_is_refused() {
+    let _state = StateDir::new();
+    let p = perl("darkmux-env-3", Limits::default(), "print \"ran\\n\";");
+    let (mut create, handle) = SeatbeltBackend.create(&p);
+    assert!(create.status().unwrap().success());
+    std::fs::remove_file(dir_of("darkmux-env-3").unwrap().join("env")).unwrap();
+    let out = SeatbeltBackend.start(&handle).output().unwrap();
+    let _ = SeatbeltBackend.remove(&handle).status();
+    assert_eq!(out.status.code(), Some(125), "{out:?}");
+    assert!(out.stdout.is_empty(), "the program ran: {out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no environment file"), "{out:?}");
+}
+
+/// (#3848 review) A `create` that writes the environment file and then
+/// cannot write the start script leaves no environment file behind.
+#[test]
+fn a_create_that_fails_after_the_environment_file_removes_it() {
+    let d = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(d.path().join("start.sh")).unwrap();
+    let out = Command::new(SH)
+        .arg("-c")
+        .arg(format!("d=$1\n{WRITE_CREATED}"))
+        .args(["sh", &d.path().to_string_lossy(), "", "", "start"])
+        .env(CREATED_ENV, "export SECRET='x'\n")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125), "{out:?}");
+    assert!(!d.path().join("env").exists(), "the environment file outlived the failed create");
+}
+
+/// (#3847 review) A mount spelled through links is given each link on the
+/// way, where it is, following a link to a link (and stopping on a loop);
+/// a mount with no link on the way adds no rule.
+#[test]
+fn a_mount_through_links_is_given_each_link_and_nothing_else() {
+    let d = tempfile::TempDir::new().unwrap();
+    let root = canonical(d.path());
+    std::fs::create_dir_all(root.join("real/bin")).unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("dotfiles")).unwrap();
+    std::os::unix::fs::symlink("dotfiles/bin", root.join("local-bin")).unwrap();
+    std::os::unix::fs::symlink("loop-b", root.join("loop-a")).unwrap();
+    std::os::unix::fs::symlink("loop-a", root.join("loop-b")).unwrap();
+    let mut p = perl("darkmux-links-1", Limits::default(), "1;");
+    let mount = |host: PathBuf| Mount { host, at: String::new(), access: Access::ReadOnly };
+    p.mounts = vec![mount(root.join("real/bin"))];
+    assert_eq!(SeatbeltBackend::link_rule(&p), "", "no link on the way");
+    p.mounts = vec![mount(root.join("local-bin")), mount(root.join("loop-a"))];
+    let lit = |name: &str| format!("(literal {})", quote(&root.join(name).to_string_lossy()));
+    assert_eq!(
+        SeatbeltBackend::link_rule(&p),
+        format!("(allow file-read-metadata {} {} {} {})\n", lit("dotfiles"), lit("local-bin"), lit("loop-a"), lit("loop-b")),
+    );
 }
