@@ -1,18 +1,5 @@
-//! `darkmux machine list`: the fleet view, printed.
-//!
-//! The verb gathers the same view every daemon serves at `GET /fleet/view`
-//! (`darkmux_serve::fleet_view`): one row per machine, each with the card
-//! that machine states about itself, fetched in parallel from its fleet
-//! listener over the verified peer path, and this machine's own row always.
-//! Under `--json` it prints the `FleetView` itself.
-//!
-//! When this machine's own daemon answers, the verb prints the view THAT
-//! daemon gathered, so this machine's row has its seats and governor readings
-//! like on any other machine. When none answers, the view is gathered here and
-//! this machine's row has none: the text and `--json` (`gathered_by`) say they
-//! are not observed, not that they are absent.
-//!
-//! Every enum's `unknown` arm prints as "unknown", never as a known value.
+//! `darkmux machine list`: the view this machine's daemon gathered when it answers, else one gathered
+//! here, whose own-row readings are said not observed (`gathered_by`), never absent. Why: #3004.
 
 use darkmux_serve::fleet_view::{
     AcceptsState, CardOutcome, FleetMachine, FleetView, GatheredBy, Liveness, UnavailableWhy, UnreachableReason,
@@ -21,8 +8,7 @@ use darkmux_serve::fleet_view::{
 use darkmux_serve::machine_card::{CardBusyPolicy, CardEndpointKind, CardProfile, CardSeats, MachineCard};
 use darkmux_types::style;
 
-/// A peer's strings are cut to their column so padding cannot push text into
-/// the next one.
+/// Cut to the column so padding cannot push text into the next one. Why: #3004.
 const MODELS_COL_CHARS: usize = 60;
 
 fn human_gb(bytes: u64) -> String {
@@ -77,7 +63,6 @@ fn unreachable_phrase(reason: UnreachableReason, detail: Option<&str>) -> String
     }
 }
 
-/// "peer 5.0.0" or "peer 5.0.0, from presence", or "peer version unknown".
 fn peer_words(version: Option<&str>, source: Option<VersionSource>) -> String {
     match (version, source) {
         (Some(v), Some(VersionSource::Presence)) => format!("peer {v}, from presence"),
@@ -96,8 +81,6 @@ fn unavailable_phrase(why: UnavailableWhy, peer: &str) -> String {
     format!("card unavailable ({peer}; {what})")
 }
 
-/// The table cells of one machine: headroom, OS, version, and the last
-/// column (loaded models, or why there is no card).
 fn cells(m: &FleetMachine) -> [String; 4] {
     let dash = || "-".to_string();
     match &m.card {
@@ -125,9 +108,7 @@ fn cells(m: &FleetMachine) -> [String; 4] {
     }
 }
 
-/// Why no card could be read from a peer, in one clause; `None` for a card
-/// that was read. The one place these phrases are worded: the table's last
-/// column and `profile list --machine` both print it.
+/// The one place these phrases are worded: the table and `profile list --machine` both print it. Why: #3009.
 pub(crate) fn card_unreadable_reason(outcome: &CardOutcome) -> Option<String> {
     Some(match outcome {
         CardOutcome::Available { .. } => return None,
@@ -142,12 +123,8 @@ pub(crate) fn card_unreadable_reason(outcome: &CardOutcome) -> Option<String> {
     })
 }
 
-/// Who is reading a line. The CLI's reader is on the machine that ran the
-/// verb, so "this machine" is exact. Radio's grounding goes to a model that
-/// may run on ANOTHER machine, where "this machine" would name the wrong one:
-/// it says "the user's machine" (where the question was asked) instead, and
-/// says which model each profile runs, because a small model reads a profile
-/// name as a loaded model.
+/// Radio's answering model may run on another machine, so its voice says "the user's machine"
+/// and names each profile's models. Why: #3009.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Voice {
     Cli,
@@ -155,7 +132,6 @@ enum Voice {
 }
 
 impl Voice {
-    /// The machine the request comes from, in this reader's words.
     fn requester(self) -> &'static str {
         match self {
             Voice::Cli => "this machine",
@@ -164,7 +140,6 @@ impl Voice {
     }
 }
 
-/// What a peer lets the requesting machine do, in a line's words.
 fn accepts_phrase(accepts: &AcceptsState, voice: Voice) -> Option<String> {
     let who = voice.requester();
     Some(match accepts {
@@ -199,8 +174,6 @@ fn profiles_line(card: &MachineCard, voice: Voice) -> String {
     format!("profiles: {}", each.join(", "))
 }
 
-/// One profile: `name (kind)`, and in the grounding voice `name (kind: model,
-/// model)` so the model ids the profile runs sit beside its name.
 fn profile_phrase(p: &CardProfile, voice: Voice) -> String {
     let kind = kind_word(p.endpoint_kind);
     if voice == Voice::Cli || p.models.is_empty() {
@@ -210,9 +183,7 @@ fn profile_phrase(p: &CardProfile, voice: Voice) -> String {
     format!("{} ({kind}: {})", p.name, capped_list(&ids))
 }
 
-/// The seat line. It states what jobs from OTHER machines hold, and says so:
-/// the seat block never counts this machine's own work, so it never says
-/// "free".
+/// Never "free": the seat block never counts this machine's own work. Why: #3004.
 fn seats_line(seats: &CardSeats) -> String {
     let unmanaged = seats.unmanaged.held_by_peer_jobs;
     let held = seats.local.iter().filter(|s| s.held_by_peer_job).count();
@@ -224,8 +195,6 @@ fn seats_line(seats: &CardSeats) -> String {
     )
 }
 
-/// The dim lines under a machine whose card was read: profiles, seats,
-/// thermal, and what it lets this machine do.
 fn detail_lines(card: &MachineCard, accepts: &AcceptsState) -> Vec<String> {
     let mut lines = vec![detail_line(card)];
     if let Some(phrase) = accepts_phrase(accepts, Voice::Cli) {
@@ -234,7 +203,6 @@ fn detail_lines(card: &MachineCard, accepts: &AcceptsState) -> Vec<String> {
     lines
 }
 
-/// The first dim line: profiles, seats, thermal.
 fn detail_line(card: &MachineCard) -> String {
     let mut parts = vec![profiles_line(card, Voice::Cli)];
     if let Some(seats) = &card.seats {
@@ -246,7 +214,6 @@ fn detail_line(card: &MachineCard) -> String {
     format!("  {}", parts.join("; "))
 }
 
-/// The reasons a peer is not asked at all, in the order their remedies print.
 const UNVERIFIED_REASONS: [UnreachableReason; 6] = [
     UnreachableReason::PinMismatch,
     UnreachableReason::PinNotSaved,
@@ -305,16 +272,12 @@ fn remedies(view: &FleetView) -> Vec<String> {
     out
 }
 
-/// The view every fleet reader here uses: the one this machine's own daemon
-/// gathered when it answers, else one gathered in this process. The single
-/// place that choice is made.
+/// The single place the daemon-or-here choice is made. Why: #3009.
 pub(crate) fn local_fleet_view() -> FleetView {
     darkmux_serve::fleet_view::fetch_local_daemon_view(&darkmux_types::config_access::serve_client_addr())
         .unwrap_or_else(darkmux_serve::fleet_view::gather_fleet_view_now)
 }
 
-/// The most a machine's profiles, loaded models or granted lists show in the
-/// grounding block before "and N more".
 const GROUNDING_LIST_MAX: usize = 12;
 
 fn capped_list(items: &[String]) -> String {
@@ -333,7 +296,6 @@ fn liveness_words(l: Liveness) -> &'static str {
     }
 }
 
-/// What the card outcome says, in one clause a model can quote.
 fn card_words(outcome: &CardOutcome) -> String {
     match outcome {
         CardOutcome::Available { .. } => "card read".to_string(),
@@ -346,9 +308,7 @@ fn card_words(outcome: &CardOutcome) -> String {
     }
 }
 
-/// One machine's lines in the grounding block. Never a machine uid, a node
-/// name, an address or a token: only what the card states and what the user
-/// can act on.
+/// Never a uid, node name, address or token: only what the card states. Why: #3009.
 fn grounding_lines(view: &FleetView, m: &FleetMachine) -> Vec<String> {
     let name = view.row_name(m);
     let here = if m.is_this_machine { " (the user's machine, where the question was asked)" } else { "" };
@@ -368,23 +328,13 @@ fn grounding_lines(view: &FleetView, m: &FleetMachine) -> Vec<String> {
     lines
 }
 
-/// A machine with more profiles than this lists only the ones a question is
-/// likely to be about (loaded now, or accepted from the user's machine) plus a
-/// count of the rest. It is a readability bound, not a policy knob: at six
-/// entries a profiles line stays under about 400 characters, short enough that
-/// a small model reads the whole line instead of skimming it. (A 27-profile
-/// machine measured about 1,500 characters and crowded out the loaded models.)
+/// A readability bound, not a policy knob: past six, a small model skims the profiles line. Why: #3010.
 const GROUNDING_PROFILES_MAX: usize = 6;
 
-/// The namespace darkmux puts on a model it loaded, dropped for readability.
-/// The rest of the id is left exact.
 fn bare_model_id(identifier: &str) -> &str {
     identifier.strip_prefix("darkmux:").unwrap_or(identifier)
 }
 
-/// The profiles line in the grounding voice. Under [`GROUNDING_PROFILES_MAX`]
-/// it is the full list; above it, the profiles running a loaded model or named
-/// in the accepts block, then "and N more".
 fn grounding_profiles_line(card: &MachineCard, accepts: &AcceptsState) -> String {
     let full = profiles_line(card, Voice::Grounding);
     let profiles = &card.profiles;
@@ -411,9 +361,7 @@ fn grounding_profiles_line(card: &MachineCard, accepts: &AcceptsState) -> String
     format!("profiles (those running a loaded model or accepted from the user's machine): {}, and {rest} more", shown.join(", "))
 }
 
-/// The fleet-wide "loaded now" block: one line per model id, naming every
-/// machine that has it loaded. Read from the cards' loaded models only, never
-/// from profiles, so a small model answers "where is X loaded" from one line.
+/// From the cards' loaded models only, never from profiles. Why: #3010.
 fn loaded_now_lines(view: &FleetView) -> Vec<String> {
     let mut by_model: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
     for m in &view.machines {
@@ -427,8 +375,6 @@ fn loaded_now_lines(view: &FleetView) -> Vec<String> {
         }
     }
     let mut lines = vec!["loaded now (model → machines that have it loaded):".to_string()];
-    // (#316) A machine whose list is not known is named as such, so "none"
-    // is never said about it.
     let unknown: Vec<String> = view
         .machines
         .iter()
@@ -446,9 +392,7 @@ fn loaded_now_lines(view: &FleetView) -> Vec<String> {
     lines
 }
 
-/// The "fleet" section of radio's grounding: every machine the view lists,
-/// from the same [`FleetView`] the daemon serves. Each darkmux term is
-/// defined once, before its first use, for a model with no darkmux history.
+/// Each darkmux term is defined once, before its first use, for a model with no darkmux history. Why: #3009.
 pub(crate) fn render_grounding(view: &FleetView) -> String {
     let mut out = String::from(
         "A fleet is the user's own machines that run darkmux together. Each line below is one machine, \
@@ -474,7 +418,6 @@ pub(crate) fn render_grounding(view: &FleetView) -> String {
     out
 }
 
-/// The whole text view.
 pub(crate) fn render_text(view: &FleetView, roster_path: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!("{}\n", style::header("darkmux machine list")));
@@ -508,8 +451,7 @@ pub(crate) fn render_text(view: &FleetView, roster_path: &str) -> String {
         );
         let reachable = matches!(m.card, CardOutcome::Available { .. } | CardOutcome::Unavailable { .. });
         out.push_str(&format!("{}\n", if reachable { row } else { style::dim(&row) }));
-        // (#3017) A clock the hub disagrees with, said here and in `doctor`
-        // only, past `CLOCK_SKEW_THRESHOLD_MS`; never on a fleet card.
+        // Said here and in `doctor` only, never on a fleet card. Why: #3017.
         if let Some(words) = m.clock_skew_ms.and_then(darkmux_flow::presence::clock_skew_words) {
             out.push_str(&format!("{}\n", style::warn(&format!("  {}: {words}", view.row_name(m)))));
         }
@@ -631,10 +573,7 @@ pub(crate) mod tests {
         m
     }
 
-    /// The grounding block carries what a question about the fleet needs (who
-    /// is live, what is loaded, profiles with their endpoint kind, what this
-    /// machine may run there) and none of what must never reach a model:
-    /// uids, addresses, transport detail.
+    /// Why: #3009.
     #[test]
     fn the_grounding_block_answers_fleet_questions_and_leaks_no_identity() {
         let granted = AcceptsState::Granted {
@@ -663,16 +602,14 @@ pub(crate) mod tests {
         ] {
             assert!(out.contains(want), "{want} missing:\n{out}");
         }
-        // The answering model may run on another machine: "this machine" is
-        // ambiguous there, so the grounding never uses it.
+        // The answering model may run elsewhere, so "this machine" is ambiguous. Why: #3009.
         assert!(!out.contains("this machine"), "ambiguous wording in the grounding:\n{out}");
         for banned in ["ABCDEF000001", "example.invalid", "100.64.0.9", "8765", "token", "Bearer"] {
             assert!(!out.contains(banned), "{banned} leaked:\n{out}");
         }
     }
 
-    /// (#3017) `machine list` says a machine's clock differs from the hub's
-    /// only past the threshold, in `doctor`'s wording, and nothing under it.
+    /// Why: #3017.
     #[test]
     fn machine_list_states_a_clock_skew_only_past_the_threshold() {
         let skewed = |ms: i64| {
@@ -700,8 +637,6 @@ pub(crate) mod tests {
         assert!(out.contains("unmanaged 1,") && out.contains("busy policy queue") && out.contains("thermal: nominal"), "{out}");
     }
 
-    /// The seat line says whose jobs it counts, and never says "free": the
-    /// card does not know this machine's own work.
     #[test]
     fn the_seat_line_counts_peer_jobs_only_and_never_says_free() {
         let out = text(&view(vec![machine("studio", Liveness::Live, read(card("5.0.0")))]));
@@ -709,8 +644,6 @@ pub(crate) mod tests {
         assert!(!out.contains("free"), "{out}");
     }
 
-    /// This machine's own row is listed under its own name when the roster has
-    /// no entry for it.
     #[test]
     fn an_entryless_own_row_is_listed_under_the_local_machine_name() {
         let out = text(&view(vec![own_row()]));
@@ -718,8 +651,6 @@ pub(crate) mod tests {
         assert!(out.contains("single-machine fleet") && out.contains("darkmux machine add"), "{out}");
     }
 
-    /// The promise: an older peer is "card unavailable", not an error and not
-    /// a blank; each reason reads differently; a version from presence says so.
     #[test]
     fn a_peer_with_no_card_reads_card_unavailable_with_its_reason_and_whose_version() {
         let un = |why, v: Option<&str>, src| CardOutcome::Unavailable {
@@ -741,8 +672,6 @@ pub(crate) mod tests {
         assert!(out.contains("older darkmux"), "the no-route rows are followed by the remedy: {out}");
     }
 
-    /// No beat is a display column, not a verdict: the machine was asked and
-    /// its card is shown.
     #[test]
     fn a_machine_with_no_beat_is_shown_with_its_card_and_is_not_called_gone() {
         let out = text(&view(vec![machine("studio", Liveness::NoBeat, read(card("5.0.0")))]));
@@ -769,8 +698,6 @@ pub(crate) mod tests {
         assert!(out.contains("DARKMUX_SERVE_TOKEN") && out.contains("Set DARKMUX_SERVE_TOKEN"), "the fixes are named: {out}");
     }
 
-    /// Each reason a card could not be asked for has its own remedy: a DNS
-    /// failure is not a down identity tool is not an address that is not a node.
     #[test]
     fn every_unverified_reason_names_its_own_remedy() {
         let remedy = |r: UnreachableReason| r.target_fault().unwrap().remedy("<id>");
@@ -783,9 +710,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A 401 means the peer did not accept the token this machine sent: it
-    /// may be missing or wrong, so the row and its remedy say neither
-    /// "not sending" nor blame only one of the two.
     #[test]
     fn a_refused_token_is_not_described_as_a_missing_one() {
         let out = text(&view(vec![unreachable("m", UnreachableReason::AuthRequired, None)]));
@@ -794,8 +718,6 @@ pub(crate) mod tests {
         assert!(out.contains("the same value on every machine"), "{out}");
     }
 
-    /// The remedy for a reason that is a `TargetError` is the one
-    /// `darkmux-fleet` words for it: the CLI restates none of it.
     #[test]
     fn the_remedy_for_an_unverified_address_is_the_one_the_fleet_crate_words() {
         let cases = [
@@ -821,8 +743,6 @@ pub(crate) mod tests {
         assert!(!out.contains("profiles:"), "nothing of its card is shown: {out}");
     }
 
-    /// The three answers about `accepts` read differently, and none reads as
-    /// another.
     #[test]
     fn what_a_peer_accepts_reads_as_yes_no_or_not_known() {
         let grant = darkmux_serve::machine_card::CardAccepts {
@@ -843,7 +763,6 @@ pub(crate) mod tests {
         assert!(!unknown.contains("does not list"), "unknown is not 'not listed': {unknown}");
     }
 
-    /// A view a CLI gathered itself says what it did not observe.
     #[test]
     fn a_view_gathered_without_a_daemon_says_this_machines_readings_are_not_observed() {
         let mut v = view(vec![machine("studio", Liveness::Live, CardOutcome::Unavailable {
@@ -858,8 +777,6 @@ pub(crate) mod tests {
         assert!(out.contains("seats, thermal state and battery"), "{out}");
     }
 
-    /// A card with the given loaded model identifiers and (name, model id)
-    /// managed profiles.
     pub(crate) fn card_with(loaded: &[&str], profiles: &[(String, &str)]) -> Box<MachineCard> {
         let mut j = card_json("5.0.0");
         j["specs"]["loaded_models"] = loaded
@@ -892,8 +809,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The shape that misled two small models: the Studio has devstral loaded,
-    /// the MacBook has it only in a profile (among many).
+    /// The shape that misled two small models. Why: #3010.
     fn two_machine_view() -> FleetView {
         let mut own = own_row();
         let mut profiles = many_profiles(26);
@@ -913,8 +829,6 @@ pub(crate) mod tests {
         view(vec![own, studio])
     }
 
-    /// The loaded-now block: its header and the lines under it, up to the
-    /// first per-machine line.
     fn loaded_block(out: &str) -> String {
         let lines = out.lines().skip_while(|l| !l.starts_with("loaded now (")).take_while(|l| !l.contains(": liveness"));
         lines.collect::<Vec<_>>().join("\n")
@@ -941,28 +855,22 @@ pub(crate) mod tests {
     #[test]
     fn a_long_profile_list_is_shortened_but_never_drops_an_accepted_profile() {
         let out = render_grounding(&two_machine_view());
-        // Own row: 27 profiles and none runs a model loaded there.
         assert!(out.contains("  profiles: 27 (none runs a model loaded now; names omitted)"), "{out}");
         assert!(!out.contains("profile-00"), "{out}");
 
-        // One profile runs a loaded model: it is listed, the rest counted.
         let mut ps = many_profiles(12);
         ps.push(("live".into(), "qwen/loaded-one"));
         let m = machine("peer", Liveness::Live, read(card_with(&["darkmux:qwen/loaded-one"], &ps)));
         let out = render_grounding(&view(vec![m]));
         assert!(out.contains("live (managed: qwen/loaded-one), and 12 more"), "{out}");
 
-        // A profile named in accepts is listed even when it runs nothing loaded.
         let mut m = with_accepts(machine("peer", Liveness::Live, read(card_with(&[], &many_profiles(10)))), granted(&["profile-07"]));
         m.entry = None;
         let out = render_grounding(&view(vec![m]));
         assert!(out.contains("profile-07 (managed: qwen/other-model), and 9 more"), "{out}");
     }
 
-    /// (#316 stage 4.5 review) A machine whose engine does not report what it
-    /// holds, or whose LM Studio could not be asked, is never said to have
-    /// nothing loaded: radio's grounding says "not known" and why, and the
-    /// table's last cell is "unknown", not "-".
+    /// Why: #316.
     #[test]
     fn a_machine_whose_residents_are_not_known_is_never_said_to_have_none() {
         let mut c = card("5.0.0");
@@ -993,8 +901,6 @@ pub(crate) mod tests {
 
     #[test]
     fn the_loaded_now_block_survives_the_fleet_cap_ahead_of_per_machine_detail() {
-        // Twenty peers, each accepting ten profiles: per-machine detail alone
-        // is far past the cap.
         let names: Vec<String> = (0..10).map(|i| format!("profile-{i:02}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut machines = vec![own_row()];
@@ -1010,8 +916,7 @@ pub(crate) mod tests {
         assert!(out.contains("- qwen3-4b-instruct-2507 → laptop (the user's machine)"), "{out}");
     }
 
-    /// Writes the rendered section for the two-machine shape so it can be
-    /// replayed across models; a no-op unless the path variable is set.
+    /// A no-op unless the path variable is set.
     #[test]
     fn emit_two_machine_fleet_section() {
         if let Ok(path) = std::env::var("DARKMUX_TEST_FLEET_SECTION_OUT") {
@@ -1019,8 +924,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// (5.0) A phone has no tooltips: each row's status and its reason print
-    /// under it, with the card's utility model, in the fleet card's words.
+    /// A phone has no tooltips. Why: #3053.
     #[test]
     fn the_text_view_words_each_machines_status_and_reason_under_its_row() {
         let raw = include_str!("../tests/fixtures/card-status-rows.json");
@@ -1037,10 +941,7 @@ pub(crate) mod tests {
         assert!(text.contains("  status: dispatch in flight"), "{text}");
     }
 
-    /// (#3662) The reason comes from the view's own presence report, not from
-    /// the row's liveness: an unreadable presence read says this viewer cannot
-    /// read the hub; presence switched off (the same `unknown` liveness) keeps
-    /// the stream reason.
+    /// Why: #3662.
     #[test]
     fn a_read_peer_under_unreadable_presence_names_the_hub_not_its_stream() {
         use darkmux_serve::source_state::SourceState;

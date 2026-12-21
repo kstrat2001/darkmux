@@ -1,21 +1,5 @@
-//! `darkmux mission show <id>`: one mission's config, its phases, tasks and
-//! steps, its runs, tokens, and a viewer link. `mission status` stays the
-//! board; this is the one-mission read.
-//!
-//! **One derivation, two surfaces.** [`build`] assembles a [`MissionShow`]
-//! and [`render_text`] prints it. `darkmux mission show <id>`, the editor
-//! panel's `/mission show <id>` and `--json` all read that one value. It
-//! reuses what the daemon already derives instead of re-deriving it:
-//!
-//! - the phase/task/step graph, with each finished step's tokens, turns and
-//!   model, is `darkmux_serve::mission_graph::build_mission_graph`, the
-//!   function behind `GET /mission/:id/graph.json`;
-//! - the runs and their tokens are the `darkmux_serve::Run` rows
-//!   `darkmux run list` and `GET /runs` read, filtered to this mission's id;
-//! - the config is the registry entry the mission was launched from
-//!   (`Mission.spec.config_id`), through `mission_config::load`.
-//!
-//! READ-ONLY, like `mission status`.
+//! `darkmux mission show <id>`: one value for text, the editor panel and `--json`, built from the
+//! daemon's own derivations (`build_mission_graph`, the `Run` union), never re-derived. Why: #2999.
 
 use anyhow::{bail, Result};
 use darkmux_serve::mission_graph::{GraphNode, MissionGraph, NodeKind, StepRow};
@@ -26,9 +10,7 @@ use serde::Serialize;
 use crate::crew;
 use crate::crew::types::MissionStatus;
 
-/// The one wire spelling of a serde-lowercase enum (`active`, `running`,
-/// `phase`), for the text view. Derived from serde so the text and `--json`
-/// cannot drift onto two hand-kept lists.
+/// Derived from serde so the text and `--json` cannot drift. Why: #2999.
 fn wire_word<T: Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(word)) => word,
@@ -87,7 +69,6 @@ pub struct MissionShow {
     pub link: String,
 }
 
-/// The config a mission was launched from, when it names a loadable one.
 fn shown_config(mission: &crew::types::Mission) -> Option<ShownConfig> {
     let config_id = mission.spec.as_ref()?.config_id.as_str();
     let loaded = crew::mission_config::load(config_id).ok()?;
@@ -105,8 +86,6 @@ fn shown_config(mission: &crew::types::Mission) -> Option<ShownConfig> {
     })
 }
 
-/// The run rows for mission `id`, from the same union `darkmux run list`
-/// prints.
 fn runs_of(id: &str) -> Vec<Run> {
     let flows_dir = config_access::flows_dir();
     let lab_dir = config_access::lab_dir();
@@ -115,8 +94,6 @@ fn runs_of(id: &str) -> Vec<Run> {
     built.runs.into_iter().filter(|r| r.id == id).collect()
 }
 
-/// Assemble the show value for mission `id`. `Err` when neither this
-/// machine's mission records nor the run union know the id.
 pub fn build(id: &str) -> Result<MissionShow> {
     let mission = crew::loader::load_missions()?.into_iter().find(|m| m.id == id);
     let graph = darkmux_serve::mission_graph::build_mission_graph(id, &config_access::flows_dir())?;
@@ -138,7 +115,6 @@ pub fn build(id: &str) -> Result<MissionShow> {
     })
 }
 
-/// `darkmux mission show <id>`.
 pub fn run(id: &str, json: bool) -> Result<i32> {
     let show = build(id)?;
     if json {
@@ -206,8 +182,6 @@ fn run_line(run: &Run) -> String {
     format!("  {} {}{tokens}", crate::run_list::kind_label(run.kind), crate::run_list::status_label(run))
 }
 
-/// Render `show` as plain text, no color: the terminal and the editor panel
-/// print the same lines.
 pub fn render_text(show: &MissionShow) -> String {
     let status = show.status.map(|s| format!(" ({})", wire_word(&s))).unwrap_or_default();
     let mut lines = vec![format!("Mission {}{status}", show.id)];
@@ -226,10 +200,7 @@ pub fn render_text(show: &MissionShow) -> String {
         lines.push(format!("Tokens: {}", crate::run_list::grouped(tokens)));
     }
     lines.push(format!("Viewer: {}", show.link));
-    // A step's error, its model and a peer's run row are text another system
-    // wrote (an endpoint's error body, a model id, a peer's record), so the
-    // whole text goes through ONE escape step: an escape sequence in any of
-    // it is shown, never acted on, and every line still reads as a line.
+    // Text other systems wrote goes through ONE escape step: shown, never acted on. Why: #3641.
     darkmux_types::user_files::escape_text_keeping_lines(&lines.join("\n"))
 }
 
@@ -238,9 +209,7 @@ mod tests {
     use super::*;
     use crew::types::{Mission, MissionSpec, MissionStatus, Phase, PhaseStatus};
 
-    /// Points `DARKMUX_HOME` and the flow dir at a tempdir for one test and
-    /// restores both on drop, so a panic in an assertion cannot leave the
-    /// process reading a deleted directory. Callers are `#[serial_test::serial]`.
+    /// Restores both on drop, so a panic cannot leave the process on a deleted directory.
     struct Isolated {
         _dir: tempfile::TempDir,
         prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
@@ -308,8 +277,6 @@ mod tests {
         .unwrap();
     }
 
-    /// `build` reads one mission's record, graph, config and run row from
-    /// disk, and the text view prints the same facts.
     #[test]
     #[serial_test::serial]
     fn build_assembles_the_config_graph_and_run_of_one_mission() {
@@ -335,8 +302,6 @@ mod tests {
         }
     }
 
-    /// (F9) An errored step's cause shows under its row, in text; `--json`
-    /// carries it as the row's `error`. A step that did not error shows none.
     #[test]
     fn an_errored_step_shows_its_cause_in_text_and_json() {
         let row = |status, error: Option<&str>| StepRow {
@@ -367,9 +332,7 @@ mod tests {
         assert!(serde_json::to_value(&fine).unwrap().get("error").is_none());
     }
 
-    /// (#3195) A step admitted but not yet dispatching (`waiting` beside its
-    /// scheduler word `running`) reads waiting on its own line, as its task
-    /// does; `--json` keeps both fields.
+    /// Why: #3195.
     #[test]
     fn a_waiting_step_reads_waiting() {
         let row = StepRow {
@@ -394,8 +357,6 @@ mod tests {
         assert!(step_line(&running).contains("unit-step [dispatch.internal] running"), "{}", step_line(&running));
     }
 
-    /// A mission with no resolvable config still shows: `config` is absent,
-    /// never an error.
     #[test]
     #[serial_test::serial]
     fn a_mission_without_a_loadable_config_shows_without_one() {
@@ -406,8 +367,6 @@ mod tests {
         assert!(!render_text(&show).contains("Config:"));
     }
 
-    /// The inverse of the two above: an id nothing knows is refused, naming
-    /// the board that lists what exists.
     #[test]
     #[serial_test::serial]
     fn an_unknown_mission_is_refused_naming_the_board() {
@@ -416,8 +375,6 @@ mod tests {
         assert!(err.contains("no mission `no-such-mission`") && err.contains("mission status"), "{err}");
     }
 
-    /// `mission_id` is filled by the launcher, so `mission show` must not
-    /// call it required; the genuinely required inputs stay marked.
     #[test]
     #[serial_test::serial]
     fn a_launcher_supplied_input_is_not_listed_as_required() {
@@ -432,7 +389,6 @@ mod tests {
         assert!(!text.contains("mission_id (required)") && text.contains("workdir (required)"), "{text}");
     }
 
-    /// The `--json` contract: the named keys a consumer reads.
     #[test]
     #[serial_test::serial]
     fn the_json_shape_carries_the_contract_keys() {
@@ -447,8 +403,7 @@ mod tests {
         assert!(v["config"]["inputs"].is_array());
     }
 
-    /// An OSC 0 title, a screen clear and an OSC 52 clipboard write in a
-    /// mission's text print as text, and plain text prints unchanged.
+    /// Why: #3641.
     #[test]
     fn render_text_prints_hostile_text_inert_and_plain_text_unchanged() {
         let hostile = "\x1b]0;owned\x07\x1b[2J\x1b]52;c;aGk=\x07\u{9b}2J\u{202e}";
