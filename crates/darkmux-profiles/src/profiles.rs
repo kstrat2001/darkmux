@@ -10,13 +10,8 @@ pub struct LoadedRegistry {
     pub path: PathBuf,
 }
 
-/// Default search locations when neither `--profiles-file` nor
-/// `DARKMUX_PROFILES` is set: the darkmux root's `profiles.json`
-/// (`paths::resolve`: `DARKMUX_HOME`, else `~/.darkmux`), then the XDG-style
-/// `~/.config/darkmux/profiles.json`. Never the working directory: 4.0 dropped
-/// project-local discovery, and `darkmux doctor` names a leftover
-/// `./.darkmux/profiles.json` or `./.darkmux.json` as ignored.
-/// `DARKMUX_PROFILES`, if set, short-circuits this list (see `load_registry`).
+/// Never the working directory: 4.0 dropped project-local discovery (doctor names a leftover).
+/// `DARKMUX_PROFILES` short-circuits this list (see `load_registry`).
 pub fn default_locations() -> Vec<PathBuf> {
     let mut out = vec![darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser).profiles];
     if let Some(home) = dirs::home_dir() {
@@ -25,31 +20,20 @@ pub fn default_locations() -> Vec<PathBuf> {
     out
 }
 
-/// The registry file at `path` checked for keys its schema does not know
-/// (`darkmux_types::user_files`). `None` when it is clean or absent.
-///
-/// A wrong-type value or a missing required key is not reported here,
-/// unlike every other user file: the registry does not fall back to defaults
-/// over one. A broken profile or endpoint entry is quarantined by name,
-/// loudly, and the rest of the registry keeps working
-/// ([`parse_registry_lenient`], #1282); a broken registry shell fails the
-/// load outright. Neither is silent.
+/// Unknown keys only: wrong-type values and missing keys are quarantined by name instead: #1282.
 pub fn user_file_problem(path: &Path) -> Option<darkmux_types::user_files::FileProblem> {
     use darkmux_types::user_files::{check_path_and, UserFileKind};
     let found = check_path_and::<ProfileRegistry>(UserFileKind::Profiles, path, &|_| None, &registry_shape_issues)?;
     keys_only(found)
 }
 
-/// (#3569) [`user_file_problem`] of a registry's `text`, as if it were the
-/// file at `path`: the check a write runs on what it is about to write.
+/// What a write checks before it writes: #3569.
 pub fn user_file_problem_text(path: &Path, text: &str) -> Option<darkmux_types::user_files::FileProblem> {
     use darkmux_types::user_files::{check_text_and, UserFileKind};
     let found = check_text_and::<ProfileRegistry>(UserFileKind::Profiles, path, text, &|_| None, &registry_shape_issues)?;
     keys_only(found)
 }
 
-/// What the registry's schema cannot say: an inline endpoint, a bare
-/// utility binding.
 fn registry_shape_issues(doc: &serde_json::Value) -> Vec<darkmux_types::user_files::KeyIssue> {
     use darkmux_types::user_files::{Issue, KeyIssue};
     ProfileRegistry::inline_endpoint_rewrites(doc)
@@ -59,8 +43,6 @@ fn registry_shape_issues(doc: &serde_json::Value) -> Vec<darkmux_types::user_fil
         .collect()
 }
 
-/// A problem without the wrong-type and missing-key issues the registry
-/// quarantines instead; `None` when nothing else is left.
 fn keys_only(mut found: darkmux_types::user_files::FileProblem) -> Option<darkmux_types::user_files::FileProblem> {
     use darkmux_types::user_files::{Issue, Problem};
     if let Problem::Keys(keys) = &mut found.problem {
@@ -76,9 +58,7 @@ pub fn load_registry(explicit: Option<&str>) -> Result<LoadedRegistry> {
     load_registry_with(explicit, true)
 }
 
-/// (#2902 step 5) [`load_registry`] without the one-line quarantine warning,
-/// for a caller that only inspects the registry (the preflight's endpoint
-/// budget pass) ahead of the load that will print it.
+/// Why: #2902.
 pub fn load_registry_quiet(explicit: Option<&str>) -> Result<LoadedRegistry> {
     load_registry_with(explicit, false)
 }
@@ -101,18 +81,12 @@ fn load_registry_with(explicit: Option<&str>, announce: bool) -> Result<LoadedRe
     );
 }
 
-/// The file [`load_registry`] reads, and how it was chosen. Precedence:
-/// explicit `--profiles-file` > `DARKMUX_PROFILES` > the first existing
-/// default location. The two overrides are returned even when the file is
-/// absent, so that a typo'd path fails fast instead of silently picking up an
-/// unrelated registry. `None` only when nothing names a file.
+/// An override is returned even when its file is absent, so a typo fails fast.
 fn registry_source(explicit: Option<&str>) -> Option<(PathBuf, &'static str)> {
     if let Some(p) = explicit {
         return Some((PathBuf::from(p), "--profiles-file flag"));
     }
-    // (#2632 CONSIDER 3) The one instrumented chokepoint for
-    // `DARKMUX_PROFILES` — previously had no audited path at all, so crew's
-    // 15 test-side mutations of this key were invisible to the sweep.
+    // The one audited read of `DARKMUX_PROFILES`: #2632.
     #[cfg(any(test, feature = "test-support"))]
     darkmux_types::env_audit::audit_env_read("DARKMUX_PROFILES");
     if let Ok(p) = env::var("DARKMUX_PROFILES") {
@@ -123,8 +97,7 @@ fn registry_source(explicit: Option<&str>) -> Option<(PathBuf, &'static str)> {
     default_locations().into_iter().find(|p| p.exists()).map(|p| (p, "default search"))
 }
 
-/// The registry file a load would read (see [`registry_source`]), whether or
-/// not it parses: what a check needs to inspect a file the loader refuses.
+/// Whether or not it parses: a check inspects a file the loader refuses.
 pub fn registry_path(explicit: Option<&str>) -> Option<PathBuf> {
     registry_source(explicit).map(|(path, _)| path)
 }
@@ -143,18 +116,14 @@ fn load_from(path: PathBuf, source: &str, announce: bool) -> Result<LoadedRegist
     let mut registry = parse_registry_lenient(&raw)
         .with_context(|| format!("parsing JSON at {}", path.display()))?;
     validate_registry(&mut registry, &path)?;
-    // (#316) A model that names no endpoint is on this machine's default
-    // engine. A value naming no usable engine changes nothing here: every
-    // entry point's preflight refuses it.
+    // Why: #316. A value naming no usable engine is refused by every preflight.
     if let Ok(darkmux_types::default_engine::EngineChoice::Endpoint(id)) =
         darkmux_types::default_engine::current(&registry)
     {
         registry.apply_default_engine(&id);
     }
     if announce && !registry.quarantined.is_empty() {
-        // One warning line per load (matching the loud-but-brief style of
-        // this crate's other operator warnings); full per-entry detail lives
-        // in `darkmux doctor`.
+        // One warning line per load; the per-entry detail is `darkmux doctor`'s.
         let listed = registry
             .quarantined
             .iter()
@@ -173,23 +142,8 @@ fn load_from(path: PathBuf, source: &str, announce: bool) -> Result<LoadedRegist
     Ok(LoadedRegistry { registry, path })
 }
 
-/// (#1282) Two-stage registry parse — the per-entry quarantine that keeps one
-/// structurally-broken profile entry from blasting the whole file
-/// (config-leniency contract #1269, applied one layer down):
-///
-/// 1. **Whole-file JSON syntax** — a syntax error can't be scoped to one
-///    entry, so it still fails the file (with serde_json's line/column).
-/// 2. **Per-entry typed conversion** — each `profiles{}` entry is converted to
-///    its typed form individually; a failure quarantines THAT entry (name +
-///    serde's field-level message, e.g. ``missing field `id```) and is removed
-///    from the raw tree.
-/// 3. **Shell parse** — the remaining tree (registry shell + healthy entries)
-///    goes through the normal typed parse. A failure here is shell-level
-///    breakage (e.g. `profiles` isn't an object) and fails the file.
-///
-/// (#1426 ship-2) The `crews` map retired from the schema, so it is no longer
-/// quarantined per-entry — a `crews` key overflows into `ProfileRegistry.extras`
-/// and the load survives it; the unknown-key gate refuses it.
+/// Syntax fails the file; each broken entry is quarantined alone; a broken shell fails: #1282, #1269.
+/// A retired `crews` map lands in `extras` and the unknown-key gate refuses it: #1426.
 pub fn parse_registry_lenient(raw: &str) -> Result<ProfileRegistry> {
     let mut root: serde_json::Value = serde_json::from_str(raw)?;
 
@@ -209,18 +163,8 @@ pub fn parse_registry_lenient(raw: &str) -> Result<ProfileRegistry> {
             map.remove(&q.name);
         }
     }
-    // (#2902 review M1) The `endpoints` map, one entry at a time, the same
-    // way: a structurally broken entry is quarantined alone, so one typo
-    // never stops every dispatch. Like a quarantined profile, it is then
-    // absent from the loaded registry (`profile list --json` does not show
-    // it; nothing writes profiles.json back today). A model naming it reads as unresolved
-    // (refused at use; `validate` names the quarantine). Unknown VALUES in
-    // `managed`/`dialect`/`limits` never reach here: those fields read
-    // leniently and are refused at use.
-    // (#2902 re-review MF1) An `endpoints` value that is not an object at all
-    // is quarantined as a whole, never a failed load: before 4.0 the key was
-    // unknown and landed in `extras`, so a file carrying `"endpoints": null`
-    // (or `[]`, a string, a number) loaded, and still must.
+    // `endpoints` entries are quarantined one at a time, and a non-object `endpoints` as a whole,
+    // never a failed load: #2902.
     if let Some(obj) = root.as_object_mut() {
         if obj.get("endpoints").is_some_and(|v| !v.is_object()) {
             let raw = obj.remove("endpoints").unwrap_or_default();
@@ -254,9 +198,7 @@ pub fn parse_registry_lenient(raw: &str) -> Result<ProfileRegistry> {
 
     let mut registry: ProfileRegistry = serde_json::from_value(root)?;
     registry.quarantined = quarantined;
-    // (#2902 step 4) `"endpoint": "<id>"` references carry their definition
-    // from here on; an undefined id stays unresolved (refused at use, named
-    // by doctor), never a silent fall to the managed default.
+    // An undefined id stays unresolved (refused at use), never the managed default: #2902.
     registry.materialize_endpoints();
     Ok(registry)
 }
@@ -276,22 +218,15 @@ fn validate_registry(reg: &mut ProfileRegistry, path: &Path) -> Result<()> {
             error,
         });
     }
-    // (#1282) A registry whose only profiles are quarantined still LOADS
-    // (empty healthy set) — failing here would restore the whole-file blast
-    // the quarantine exists to prevent, and would hide the per-entry errors
-    // from `darkmux doctor`.
+    // All-quarantined still loads, so doctor can show each error: #1282.
     if reg.profiles.is_empty() && reg.quarantined.is_empty() {
         bail!("{}: registry has no profiles", path.display());
     }
-    // (#1426 ship-2) The `crews` map retired from the schema — review staffing
-    // is now DERIVED by the resourcing resolver (`darkmux_crew::resourcing`)
-    // from the active profile's models plus launch-param seat pins, never a
-    // declared crew. A legacy `crews` key is harmless residue in `extras`.
+    // Why: #1426.
     Ok(())
 }
 
-/// (#3083) A profile with no `models[]` quarantines that profile rather than
-/// failing the whole registry, the same shape as a bad `default_model`.
+/// Why: #3083.
 fn check_empty_models(name: &str, profile: &Profile, path: &Path) -> Option<String> {
     profile.models.is_empty().then(|| {
         format!("{}: profile \"{}\" must have at least one model", path.display(), name)
@@ -299,8 +234,7 @@ fn check_empty_models(name: &str, profile: &Profile, path: &Path) -> Option<Stri
 }
 
 fn check_bad_default_model(name: &str, profile: &Profile, path: &Path) -> Option<String> {
-    // (#3074) A bad `default_model` quarantines the profile rather than failing
-    // the whole registry.
+    // Why: #3074.
     if let Some(default_id) = profile.default_model.as_deref() {
         if !profile.models.iter().any(|m| m.id == default_id) {
             return Some(format!(
@@ -316,10 +250,7 @@ fn check_bad_default_model(name: &str, profile: &Profile, path: &Path) -> Option
 
 pub fn get_profile<'a>(reg: &'a ProfileRegistry, name: &str) -> Result<&'a Profile> {
     reg.profiles.get(name).ok_or_else(|| {
-        // (#1282) A quarantined name gets the entry's own parse error, not a
-        // misleading "not found" — the profile IS in the file, it's broken.
-        // Shared message shape: `ProfileRegistry::quarantine_error_for`, the
-        // same text the dispatch resolvers raise.
+        // The entry's own parse error, not "not found": #1282.
         if let Some(msg) = reg.quarantine_error_for(name) {
             return anyhow!(msg);
         }
@@ -358,7 +289,6 @@ pub enum RoleProfileSource {
 }
 
 impl RoleProfileSource {
-    /// The words `mission config show` prints for the tier.
     pub fn label(self) -> &'static str {
         match self {
             RoleProfileSource::Overridden => "named by the task or step",
@@ -368,28 +298,17 @@ impl RoleProfileSource {
     }
 }
 
-/// (#1475 packet 3) The origin of a role→profile binding, supplied to
-/// [`resolve_role_profile_with`] so it can stamp the right [`RoleProfileSource`]
-/// without collapsing a profile the run names into a plain map binding.
-/// Precedence (override > map > unmapped) is decided by the CALLER building this
-/// value; the resolver only reads which tier won. Owns its profile name so a
-/// caller can build it from `config_access`'s owned `Option<String>` return
-/// without lifetime gymnastics.
+/// Precedence is decided by the caller; the resolver only reads which tier won: #1475.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoleBinding {
-    /// A profile the run itself names (a task's or step's `profile_name`).
     /// Highest precedence.
     Overridden(String),
-    /// The machine-local `role_profiles` map binding in `config.json`.
     Mapped(String),
-    /// Unmapped — resolve through `default_profile` (the fresh-user floor).
+    /// Resolves through `default_profile`, the fresh-user floor.
     Unmapped,
 }
 
-/// (#1475 packet 1) The resolved binding for a role: `role -> profile -> model`.
-/// Carries the resolved profile name, a borrow of the profile, and which tier
-/// resolved it. The FOUNDATION type packets 2-5 build the review crew rollup on;
-/// this packet does not yet wire review to it.
+/// Why: #1475.
 #[derive(Debug)]
 pub struct ResolvedRoleProfile<'a> {
     pub role_id: String,
@@ -398,26 +317,12 @@ pub struct ResolvedRoleProfile<'a> {
     pub source: RoleProfileSource,
 }
 
-/// (#1475 packet 1) Resolve a role id to its bound profile via the machine-local
-/// `role_profiles` map in `config.json` (the production path): `role -> map ->
-/// profile -> model`. Reads the mapped name from
-/// [`darkmux_types::config_access::role_profile`], then delegates to the pure
-/// [`resolve_role_profile_with`] for the registry lookup + validation.
-///
-/// An UNMAPPED role falls back to `default_profile` SILENTLY (the fresh-user
-/// floor — a bare install gets a working single-model review). A role MAPPED to
-/// a profile name absent from the registry resolves to a **loud, clear error**
-/// (config-leniency contract 7: semantic validation at resolution, never a
-/// silent fallback); `darkmux doctor` surfaces the same dangling mapping.
+/// Unmapped falls back to `default_profile` silently; a dangling mapping is a loud error (contract 7): #1475.
 pub fn resolve_role_profile<'a>(
     role_id: &str,
     registry: &'a ProfileRegistry,
 ) -> Result<ResolvedRoleProfile<'a>> {
-    // The config-only production entry knows nothing of a profile the run
-    // names: it reads the `role_profiles` map (→ `Mapped`) or resolves
-    // unmapped (→ `Unmapped`). `Overridden` enters only via
-    // `resolve_role_profile_with`, from a caller holding a task's or step's
-    // `profile_name` (the mission launch staffing gate).
+    // `Overridden` enters only through `resolve_role_profile_with` (the mission launch staffing gate).
     let binding = match darkmux_types::config_access::role_profile(role_id) {
         Some(p) => RoleBinding::Mapped(p),
         None => RoleBinding::Unmapped,
@@ -425,12 +330,7 @@ pub fn resolve_role_profile<'a>(
     resolve_role_profile_with(role_id, &binding, registry)
 }
 
-/// (4.0) THE message for "no profile resolves": no `--profile` match, no
-/// `role_profiles.<role>` binding, and no `default_profile`. One builder so
-/// `darkmux dispatch`, mission placement, `lab run` and the role-binding
-/// resolver all name the same fix. `requested` is a `--profile` that was
-/// given but is not defined (it falls to `default_profile`, #1054).
-/// `registry_path` names the file to edit when the caller knows it.
+/// One message for "no profile resolves", so every entry point names the same fix. `requested` (#1054).
 pub fn no_profile_message(
     role_id: Option<&str>,
     requested: Option<&str>,
@@ -449,14 +349,7 @@ pub fn no_profile_message(
     format!("no profile resolves{for_role} ({cause}). Set `\"default_profile\": \"<name>\"` in {file}{bind}.")
 }
 
-/// (#1475 packet 1/3) Pure core of [`resolve_role_profile`] — the binding is
-/// supplied explicitly ([`RoleBinding::Overridden`]/[`Mapped`](RoleBinding::Mapped)
-/// name the bound profile, [`Unmapped`](RoleBinding::Unmapped) falls through to
-/// `default_profile`), so the resolution + validation is unit-testable without
-/// the process-wide `config()`. Same layering as `config_access`'s `pick_*`
-/// helpers taking explicit args. Override and map bindings resolve identically
-/// (both name a profile that must exist); only the recorded
-/// [`RoleProfileSource`] differs, so the envelope names the winning tier.
+/// The pure core, testable without the process-wide `config()`: #1475.
 pub fn resolve_role_profile_with<'a>(
     role_id: &str,
     binding: &RoleBinding,
@@ -468,18 +361,14 @@ pub fn resolve_role_profile_with<'a>(
         RoleBinding::Unmapped => (None, RoleProfileSource::DefaultFallback),
     };
     if let Some(profile_name) = bound_name {
-        // Loud semantic validation (contract 7): a binding to a profile the
-        // registry doesn't define is a clear error naming the role, the bad
-        // profile, and the fix — NEVER a silent fallback to default_profile.
-        // A quarantined target reuses the shared quarantine message.
+        // Contract 7: a dangling binding is a clear error, never a silent default.
         let profile = registry.profiles.get(profile_name).ok_or_else(|| {
             if let Some(msg) = registry.quarantine_error_for(profile_name) {
                 return anyhow!(msg);
             }
             let available: Vec<&str> = registry.profiles.keys().map(String::as_str).collect();
             let listed = if available.is_empty() { "(none)".to_string() } else { available.join(", ") };
-            // The fix suggestion tracks the binding tier: a profile the run
-            // names is fixed where it is named, a map binding via `config set`.
+            // The fix follows the tier: a run's profile where it is named, a map binding via `config set`.
             let (how, fix) = match source {
                 RoleProfileSource::Overridden => (
                     "is staffed by the run with",
@@ -506,13 +395,11 @@ pub fn resolve_role_profile_with<'a>(
         });
     }
 
-    // Unmapped role → default_profile, silently (the fresh-user floor).
     let default_name = registry
         .default_profile
         .as_deref()
         .ok_or_else(|| anyhow!("darkmux: {}", no_profile_message(Some(role_id), None, None)))?;
-    // Reuse get_profile so a dangling/quarantined default_profile fails with the
-    // standard message shape rather than a bespoke one.
+    // Through `get_profile`, so a dangling default fails with the standard message.
     let profile = get_profile(registry, default_name)?;
     Ok(ResolvedRoleProfile {
         role_id: role_id.to_string(),
@@ -528,9 +415,7 @@ mod tests {
     use std::io::Write;
     use tempfile::TempDir;
 
-    /// A `./.darkmux/profiles.json` or `./.darkmux.json` in the working
-    /// directory is NOT a registry: 4.0 dropped project-local discovery, and
-    /// the registry comes from `DARKMUX_HOME` (or `~/.darkmux`) only.
+    /// Why: 4.0 dropped project-local discovery.
     #[serial_test::serial]
     #[test]
     fn a_cwd_darkmux_registry_is_never_a_candidate_or_the_loaded_registry() {
@@ -561,10 +446,7 @@ mod tests {
         assert_eq!(loaded.unwrap().path, root.path().join("profiles.json"));
     }
 
-    /// (#2450) The registry LOADER must consult `DARKMUX_HOME`, because
-    /// `darkmux init` writes the registry there: `DARKMUX_HOME` relocates the
-    /// root entirely, so it is the FIRST candidate. Unset, the first is
-    /// `~/.darkmux/profiles.json`.
+    /// Why: #2450.
     #[serial_test::serial]
     #[test]
     fn default_locations_lead_with_the_darkmux_root() {
@@ -629,9 +511,7 @@ mod tests {
         assert!(msg.contains("--profiles-file flag"), "should attribute the source: {msg}");
     }
 
-    /// `DARKMUX_PROFILES` must take precedence over the default search chain
-    /// AND fail-fast when set to a non-existent path. Falling through to
-    /// `~/.darkmux/profiles.json` would silently mask a typo.
+    /// A typo must not fall through to the default chain.
     #[serial_test::serial]
     #[test]
     fn darkmux_config_env_var_fails_fast_on_missing() {
@@ -643,8 +523,6 @@ mod tests {
         assert!(msg.contains("DARKMUX_PROFILES"), "should attribute the source: {msg}");
     }
 
-    /// `DARKMUX_PROFILES` pointing at a real file should be honored — taking
-    /// precedence over default search locations.
     #[serial_test::serial]
     #[test]
     fn darkmux_config_env_var_honored_when_file_exists() {
@@ -658,9 +536,6 @@ mod tests {
         assert_eq!(loaded.path, p);
     }
 
-    /// An empty `DARKMUX_PROFILES` value (e.g. `DARKMUX_PROFILES=`) should be
-    /// treated as unset, falling through to the default search chain rather
-    /// than failing with an empty-path error.
     #[serial_test::serial]
     #[test]
     fn darkmux_config_empty_falls_through() {
@@ -705,9 +580,7 @@ mod tests {
 
     #[test]
     fn validates_multiple_models_no_role_constraint() {
-        // (#590) The old "exactly one primary" rule is gone with `ModelRole`.
-        // A profile may now declare any number of (unroled) models; the
-        // default model is the first one when `default_model` is unset.
+        // Why: #590.
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join("profiles.json");
         write(
@@ -720,14 +593,12 @@ mod tests {
         let reg = load_registry(Some(p.to_str().unwrap())).unwrap().registry;
         let prof = reg.profiles.get("ok").unwrap();
         assert_eq!(prof.models.len(), 2);
-        // First model is the implicit default model.
         assert_eq!(prof.default_model_id(), Some("a"));
     }
 
     #[test]
     fn validates_default_model_must_name_a_real_model() {
-        // (#3074) `default_model` naming an id that isn't in `models[]`
-        // quarantines that profile instead of failing the whole registry.
+        // Why: #3074.
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join("profiles.json");
         write(
@@ -760,18 +631,12 @@ mod tests {
         assert!(err.to_string().contains("parsing JSON") || err.to_string().contains("JSON"));
     }
 
-    // ── per-entry quarantine at parse (#1282) ──────────────────────
-    // One structurally-broken entry must never blast the whole registry:
-    // the entry is quarantined (name + serde's field-level error), siblings
-    // load and work, and lookups on the quarantined name surface the parse
-    // error + a doctor pointer instead of a misleading "not found".
+    // Per-entry quarantine at parse: #1282.
 
     #[test]
     fn quarantined_profile_keeps_siblings_healthy_and_names_the_field() {
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join("profiles.json");
-        // "broken" omits the required `id` on its model — an entry-level
-        // structural failure (the #1282 blast-radius class).
         write(
             &p,
             r#"{"profiles":{
@@ -782,11 +647,9 @@ mod tests {
         );
         let loaded = load_registry(Some(p.to_str().unwrap())).unwrap();
 
-        // Sibling fully usable.
         let fast = get_profile(&loaded.registry, "fast").unwrap();
         assert_eq!(fast.models.len(), 1);
 
-        // The broken entry is quarantined with name + serde's field error.
         assert_eq!(loaded.registry.quarantined.len(), 1);
         let q = &loaded.registry.quarantined[0];
         assert_eq!(q.kind, darkmux_types::QuarantinedEntryKind::Profile);
@@ -794,7 +657,6 @@ mod tests {
         assert!(q.error.contains("missing field `id`"), "got: {}", q.error);
         assert!(!loaded.registry.profiles.contains_key("broken"));
 
-        // Lookup on the quarantined name carries the reason + doctor pointer.
         let err = get_profile(&loaded.registry, "broken").unwrap_err().to_string();
         assert!(err.contains("quarantined"), "got: {err}");
         assert!(err.contains("missing field `id`"), "got: {err}");
@@ -803,8 +665,6 @@ mod tests {
 
     #[test]
     fn registry_whose_only_profile_is_quarantined_still_loads() {
-        // Failing the load here would restore the whole-file blast the
-        // quarantine exists to prevent (and hide the error from doctor).
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join("profiles.json");
         write(&p, r#"{"profiles":{"broken":{"models":[{"n_ctx":1}]}}}"#);
@@ -814,10 +674,7 @@ mod tests {
         assert_eq!(loaded.registry.quarantined[0].name, "broken");
     }
 
-    /// The #1282 issue's exact repro — an endpoint-bearing model with NO
-    /// `n_ctx` — is now simply VALID: it loads, it isn't quarantined, and
-    /// the absent `n_ctx` survives a full file round-trip (absent, not
-    /// null/0). The local-requires-n_ctx rule lives at resolution time.
+    /// Why: #1282.
     #[test]
     fn endpoint_profile_without_n_ctx_loads_and_round_trips() {
         let tmp = TempDir::new().unwrap();
@@ -835,7 +692,6 @@ mod tests {
         assert_eq!(prof.models[0].n_ctx, None);
         assert!(!prof.models[0].is_managed());
 
-        // Round-trip through real file I/O: the absent field stays absent.
         let round = tmp.path().join("profiles-round.json");
         write(&round, &serde_json::to_string(&loaded.registry).unwrap());
         let reloaded = load_registry(Some(round.to_str().unwrap())).unwrap();
@@ -844,8 +700,7 @@ mod tests {
         assert!(!fs::read_to_string(&round).unwrap().contains("n_ctx"));
     }
 
-    /// A bare-string `internal.utility` was removed in 4.0: the registry does
-    /// not load, and the error names the object to write.
+    /// Why: 4.0 removed the bare-string form.
     #[test]
     fn a_bare_string_utility_fails_the_load_naming_the_object_form() {
         let tmp = TempDir::new().unwrap();
@@ -857,10 +712,7 @@ mod tests {
         assert!(load_registry(Some(p.to_str().unwrap())).is_ok());
     }
 
-    /// (#2902 step 4) The loader materializes `"endpoint": "<id>"` from the
-    /// `endpoints` map, so every consumer downstream of `load_registry` sees
-    /// the definition's fields; an id the map does not define stays
-    /// unresolved and loads (lenient, contract 7), refused at use.
+    /// Why: #2902.
     #[test]
     fn loader_materializes_named_endpoints_and_keeps_a_dangling_id_unresolved() {
         let tmp = TempDir::new().unwrap();
@@ -884,11 +736,7 @@ mod tests {
         assert!(dangling.endpoint_kind().unwrap_err().to_string().contains("nope"));
     }
 
-    /// (#2902 review M1) One bad `endpoints` entry never stops the registry
-    /// loading (contract 7): it is quarantined alone, like a profile entry;
-    /// a model naming it reads as unresolved (refused at use) and
-    /// `validate` names the quarantine. An entry with an unknown value in a
-    /// new field loads (read leniently) and is refused at use instead.
+    /// Why: #2902.
     #[test]
     fn a_bad_endpoints_entry_is_quarantined_alone() {
         let tmp = TempDir::new().unwrap();
@@ -922,9 +770,7 @@ mod tests {
         );
     }
 
-    /// A quarantine reason reaches load warnings, `validate` and doctor, so
-    /// it never quotes the entry: an endpoint written as its URL carries the
-    /// URL's credentials, and serde's own message quotes a wrong value.
+    /// The reason reaches warnings and doctor, so it never quotes an entry (a URL's credentials).
     #[test]
     fn a_quarantine_reason_never_quotes_the_entry() {
         let secret = "https://user:hunter2@h.example/v1";
@@ -967,10 +813,7 @@ mod tests {
         assert!(get_profile(&loaded.registry, "bad-default").is_err());
     }
 
-    /// (#2902 re-review MF1) An `endpoints` value that is not an object at
-    /// all never stops the registry loading either: it is quarantined as a
-    /// whole (name `endpoints`), with the reason, and every other entry
-    /// works. Before 4.0 the unknown key landed in `extras` and loaded.
+    /// Why: #2902.
     #[test]
     fn a_non_object_endpoints_value_is_quarantined_not_fatal() {
         for bad in ["null", "[]", "\"todo\"", "5", "true"] {
@@ -988,7 +831,6 @@ mod tests {
             assert_eq!(q.kind, QuarantinedEntryKind::Endpoint, "{bad}");
             assert!(q.error.contains("object"), "{bad}: {}", q.error);
         }
-        // A model naming an endpoint then says why it is undefined.
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join("profiles.json");
         write(&p, r#"{"profiles":{"h":{"models":[{"id":"gpt","endpoint":"x"}]}},"endpoints":[]}"#);
@@ -997,10 +839,7 @@ mod tests {
         assert!(issues.iter().any(|m| m.contains("\"x\"") && m.contains("quarantined")), "{issues:?}");
     }
 
-    /// A LOCAL model without `n_ctx` is also legal AT PARSE (lenient-on-read
-    /// contract #1269) — the error belongs to resolution-time consumers
-    /// (swap, dispatch, crew resolution), each of which raises the uniform
-    /// `require_n_ctx` error, and to `darkmux doctor`.
+    /// Why: #1269.
     #[test]
     fn local_profile_without_n_ctx_loads_at_parse() {
         let tmp = TempDir::new().unwrap();
@@ -1019,8 +858,7 @@ mod tests {
         let reg: ProfileRegistry = serde_json::from_str(minimal_json()).unwrap();
         let p = get_profile(&reg, "fast").unwrap();
         assert_eq!(p.models.len(), 1);
-        // (#590) The default model is the first model when `default_model` is
-        // unset (replaces the old Primary-role designation).
+        // Why: #590.
         assert_eq!(p.default_model_id(), Some("model-a"));
     }
 
@@ -1040,14 +878,9 @@ mod tests {
         assert!(err.to_string().contains("(none)"));
     }
 
-    // ── role -> profile resolution (#1475 packet 1) ──────────────────
-    // Build a registry with two role-agnostic profiles + a default. The pure
-    // `resolve_role_profile_with` takes the mapped profile name explicitly, so
-    // every arm (mapped / unmapped / dangling map) is testable with no config().
+    // Role -> profile resolution: #1475.
 
     fn two_profile_reg() -> ProfileRegistry {
-        // `qwen35b` (judge/verify would bind here) and `qwen4b` (a probe), plus
-        // a `qwen4b` default so an unmapped role has a floor.
         serde_json::from_str(
             r#"{
                 "profiles": {
@@ -1072,9 +905,7 @@ mod tests {
 
     #[test]
     fn resolve_overridden_role_binds_and_records_overridden_source() {
-        // (#1475 packet 3) A profile the run names binds identically to a map
-        // binding, but the recorded source is `Overridden` (highest precedence)
-        // so the envelope names the winning tier.
+        // Why: #1475.
         let reg = two_profile_reg();
         let r = resolve_role_profile_with("judge", &RoleBinding::Overridden("qwen35b".into()), &reg).unwrap();
         assert_eq!(r.profile_name, "qwen35b");
@@ -1083,9 +914,6 @@ mod tests {
 
     #[test]
     fn resolve_overridden_to_nonexistent_profile_names_where_the_profile_was_named() {
-        // A bad profile named by the run (a task's or step's `profile_name`)
-        // is a loud error whose fix points at that name, not `config set`
-        // and not a `--param <role>=<profile>` no launch accepts.
         let reg = two_profile_reg();
         let err = resolve_role_profile_with("judge", &RoleBinding::Overridden("ghost35b".into()), &reg)
             .unwrap_err()
@@ -1104,8 +932,6 @@ mod tests {
     #[test]
     fn resolve_unmapped_role_falls_back_to_default_profile() {
         let reg = two_profile_reg();
-        // An unmapped role degrades to default_profile SILENTLY — the fresh-user
-        // single-model floor.
         let r = resolve_role_profile_with("probe-high", &RoleBinding::Unmapped, &reg).unwrap();
         assert_eq!(r.profile_name, "qwen4b", "unmapped → default_profile");
         assert_eq!(r.source, RoleProfileSource::DefaultFallback);
@@ -1114,9 +940,6 @@ mod tests {
     #[test]
     fn resolve_mapped_to_nonexistent_profile_is_a_loud_error() {
         let reg = two_profile_reg();
-        // Contract 7: a mapping to a profile the registry doesn't define is a
-        // clear typed error naming the role + the bad profile + the fix, NEVER a
-        // silent fallback to default_profile.
         let err = resolve_role_profile_with("judge", &RoleBinding::Mapped("ghost35b".into()), &reg)
             .unwrap_err()
             .to_string();
@@ -1128,8 +951,6 @@ mod tests {
 
     #[test]
     fn resolve_unmapped_with_no_default_profile_errors() {
-        // No default_profile → an unmapped role has no floor; a clear error, not
-        // a panic or silent empty resolution.
         let reg: ProfileRegistry = serde_json::from_str(
             r#"{"profiles": {"qwen35b": {"models": [{"id": "m", "n_ctx": 40000}]}}}"#,
         )
@@ -1142,9 +963,7 @@ mod tests {
 
     #[test]
     fn resolve_mapped_to_quarantined_profile_surfaces_quarantine_reason() {
-        // A role mapped to a profile that FAILED per-entry parse (quarantined,
-        // #1282) surfaces the quarantine reason + doctor pointer, not a generic
-        // "not in the registry".
+        // Why: #1282.
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join("profiles.json");
         write(
@@ -1165,9 +984,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    /// `default_locations()` is the *fallback* chain only — DARKMUX_PROFILES
-    /// short-circuits in `load_registry`, not here. The default chain itself
-    /// should not include the env var path.
     #[serial_test::serial]
     fn default_locations_does_not_include_env() {
         unsafe {

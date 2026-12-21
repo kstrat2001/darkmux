@@ -1,20 +1,5 @@
-//! darkmux-profiles — profile registry + LMStudio state helpers.
-//!
-//! Extracted from the binary in #463 (PR2). Holds the profile loader/lookup
-//! (`profiles`), the `darkmux:` ownership contract (`ownership`: the
-//! namespace helpers and the managed-resident eject), and the `lms` CLI
-//! wrapper. `gestalt_host` (#1274 packet 2b) adds the gestalt port adapters
-//! (`LmsHost`/`MacProbe`/`ArchFactsReader`), which pull in `darkmux-gestalt`
-//! for the port traits — no cycle (gestalt depends only on darkmux-types).
-//! `model_ledger` (#1286) composes those adapters into the potential-vs-
-//! current memory ledger — ONE implementation consumed by both the
-//! `darkmux machine resources` CLI verb and the serve daemon's `/machine/resources`.
-//!
-//! `engine` (#316 stage 3) is the facade the rest of darkmux asks about a
-//! model server; its LM Studio backend delegates to `lms` and `LmsHost`.
-//!
-//! (2.0, #1405: the `runtime` module — the legacy `openclaw` shell-out
-//! runtime's config-file patcher — was removed along with that runtime.)
+//! darkmux-profiles: the profile registry, the `darkmux:` ownership contract, the `lms` wrapper,
+//! the gestalt host adapters, the memory ledger (#1286) and the engine facade (#316).
 
 pub mod engine;
 pub mod envelope;
@@ -26,47 +11,15 @@ pub mod process;
 pub mod profiles;
 pub mod registry_write;
 
-/// (#2902 step 5) THE preflight for an entry point that starts work: every
-/// registered `config.json` enum setting its scope consumes and `config.json`'s
-/// unknown keys (`darkmux_types::config_enum::preflight`), plus, for a scope
-/// that dispatches, the profile registry: every endpoint budget (an
-/// unregistered `policy`, `config_enum::bad_endpoint_budget_policies`, and
-/// `limits` that cannot be used as written,
-/// `config_enum::invalid_endpoint_limits`), every unregistered endpoint
-/// `hardware` (`config_enum::bad_endpoint_hardware`, #3397), every unregistered
-/// `assistant_prefill` (`config_enum::bad_endpoint_assistant_prefill`, #3833), every `hardware`
-/// darkmux already knows the answer to (`config_enum::misplaced_endpoint_hardware`),
-/// every unmanaged endpoint whose host it cannot read unambiguously
-/// (`config_enum::invalid_endpoint_hosts`), every profile model's `engine_args`
-/// that cannot be used as written (`config_enum::invalid_engine_args`, #3448),
-/// every LM Studio model's `identifier` equal to the model key LM Studio names
-/// a load made without one (`config_enum::colliding_identifiers`),
-/// two models with different ids under one `darkmux:` identifier
-/// (`config_enum::shared_darkmux_identifiers`),
-/// a utility binding on a server darkmux starts (Tensorfold, Flint), whose jobs
-/// do not start servers (`config_enum::utility_on_engine_server`), a second
-/// Flint endpoint (`config_enum::extra_flint_endpoints`, #3453: rec runs one
-/// server per machine), an engine endpoint's `port` another engine endpoint,
-/// LM Studio or darkmux's daemon already uses
-/// (`config_enum::engine_port_collisions`), and every key its schema does not
-/// know (`darkmux_types::user_files`), and `default_engine`, whose values
-/// are endpoint ids (`darkmux_types::default_engine`). `profiles.json` is a file
-/// `darkmux-types` cannot locate on its own, so this crate (the registry's
-/// loader) adds that pass. Every endpoint is checked, not only the ones this
-/// run would call: bad config is bad config (#2947). A registry that cannot
-/// be loaded adds nothing here but the `default_engine` check: only
-/// `lmstudio` passes, and any other value is refused naming the load error;
-/// the entry point reports the load failure itself when it resolves a profile.
+/// The preflight for an entry point that starts work: the `config.json` enum and key checks, and
+/// for a dispatching scope every registry check `config_enum` and `user_files` make. Why: #2902, #2947.
 pub fn preflight(
     scope: darkmux_types::config_enum::Scope,
 ) -> Result<(), darkmux_types::config_enum::PreflightRefusal> {
     preflight_with(scope, None)
 }
 
-/// [`preflight`] against the registry the command itself uses:
-/// `profiles_file` is its `--profiles-file` (or equivalent), `None` for the
-/// default search (`DARKMUX_PROFILES`, then the default locations). A
-/// registry that cannot be loaded adds nothing here.
+/// `None` for the default search. A registry that cannot be loaded adds nothing here.
 pub fn preflight_with(
     scope: darkmux_types::config_enum::Scope,
     profiles_file: Option<&str>,
@@ -94,8 +47,6 @@ pub fn preflight_with(
                 refusal.invalid.extend(darkmux_types::default_engine::invalid(&loaded.registry));
                 refusal.files.extend(profiles::user_file_problem(&loaded.path));
             }
-            // With no registry no endpoint id can be checked, so only
-            // `lmstudio` passes, and the refusal names the load error.
             Err(e) => refusal
                 .invalid
                 .extend(darkmux_types::default_engine::invalid_without_registry(&format!("{e:#}"))),
@@ -125,7 +76,6 @@ mod user_file_tests {
         doc.to_string()
     }
 
-    /// `(document, the unknown key's path, the key the refusal must suggest)`.
     fn probes() -> Vec<(String, &'static str, &'static str)> {
         vec![
             (with_key("", "profile"), "profile", "profiles"),
@@ -148,7 +98,6 @@ mod user_file_tests {
     fn an_unknown_key_is_refused_by_every_dispatching_preflight_naming_the_closest() {
         for (doc, key, closest) in probes() {
             let (_d, path) = write(&doc);
-            // Loading never crashes: the registry still loads.
             crate::profiles::load_registry_quiet(Some(&path)).unwrap();
             for scope in [Scope::Dispatch, Scope::MissionLaunch, Scope::LabRun] {
                 let refusal = crate::preflight_with(scope, Some(&path)).expect_err(&doc);
@@ -160,9 +109,7 @@ mod user_file_tests {
         }
     }
 
-    /// A profile model's inline `endpoint` object is refused by every
-    /// dispatching preflight, naming the exact rewrite (the `endpoints` id to
-    /// move it to). The same document with the endpoint named by id passes.
+    /// Refused by every dispatching preflight, naming the `endpoints` id to move it to.
     #[test]
     #[serial_test::serial] // the preflight reads DARKMUX_DEFAULT_ENGINE, which a sibling test sets
     fn an_inline_endpoint_object_is_refused_naming_the_rewrite() {
@@ -184,9 +131,7 @@ mod user_file_tests {
         assert_eq!(crate::preflight_with(Scope::Dispatch, Some(&path)), Ok(()));
     }
 
-    /// (#316) `default_engine` names an endpoint in this registry or
-    /// `lmstudio`; anything else is refused by every dispatching preflight,
-    /// never read as LM Studio.
+    /// Why: #316.
     #[test]
     #[serial_test::serial]
     fn a_default_engine_naming_no_usable_engine_is_refused() {
@@ -209,10 +154,7 @@ mod user_file_tests {
         assert!(msg.contains("`azur` names an endpoint, but the profile registry"), "{msg}");
     }
 
-    /// (#3397, contract 9) An endpoint `hardware` this darkmux does not
-    /// register is refused by every dispatching preflight, naming the value,
-    /// where it is and both valid values; it is never read as either
-    /// machine. A registered value passes.
+    /// Why: #3397, contract 9.
     #[test]
     #[serial_test::serial] // the preflight reads DARKMUX_DEFAULT_ENGINE, which a sibling test sets
     fn an_unregistered_endpoint_hardware_is_refused_by_every_dispatching_preflight() {
@@ -233,9 +175,7 @@ mod user_file_tests {
         }
     }
 
-    /// (#3833, contract 9) An endpoint `assistant_prefill` this darkmux does
-    /// not register is refused by every dispatching preflight, naming the
-    /// value, where it is and both valid values; it is never read as either.
+    /// Why: #3833, contract 9.
     #[test]
     #[serial_test::serial] // the preflight reads DARKMUX_DEFAULT_ENGINE, which a sibling test sets
     fn an_unregistered_endpoint_assistant_prefill_is_refused_by_every_dispatching_preflight() {
@@ -255,11 +195,7 @@ mod user_file_tests {
         }
     }
 
-    /// (#3397, #3399 review) `hardware` where darkmux already knows the
-    /// answer (a managed endpoint, a listed host) is refused by every
-    /// dispatching preflight, naming the key and why; so is an endpoint whose
-    /// host darkmux cannot read unambiguously, named by its `url` key and
-    /// never by the URL, which may carry a credential.
+    /// Why: #3397, #3399. The host is named by its `url` key, never the URL (a credential).
     #[test]
     #[serial_test::serial] // the preflight reads DARKMUX_DEFAULT_ENGINE, which a sibling test sets
     fn misplaced_hardware_and_an_unreadable_host_are_refused_by_every_dispatching_preflight() {
@@ -285,10 +221,7 @@ mod user_file_tests {
         assert_eq!(crate::preflight_with(Scope::LabRun, Some(&clean)), Ok(()));
     }
 
-    /// An LM Studio model's `identifier` equal to its model key is the name LM
-    /// Studio gives the operator's own load of it, and any explicit one on a
-    /// variant id cannot tell quantizations apart: every dispatching
-    /// preflight refuses both, naming the key path and the fix.
+    /// Why: the operator's own load of a model is named by its key; a variant id cannot tell quants apart.
     #[test]
     #[serial_test::serial] // the preflight reads DARKMUX_DEFAULT_ENGINE, which a sibling test sets
     fn an_identifier_equal_to_the_model_key_is_refused_by_every_dispatching_preflight() {
@@ -300,7 +233,6 @@ mod user_file_tests {
             let msg = crate::preflight_with(scope, Some(&path)).expect_err("refused").to_string();
             assert!(msg.contains("profiles.json key `profiles.p.models[0].identifier`"), "{msg}");
             assert!(msg.contains("`qwen/q`") && msg.contains("darkmux:qwen/q"), "{msg}");
-            // An explicit identifier on a variant id: drop it for the default.
             assert!(msg.contains("profiles.json key `profiles.p.models[1].identifier`"), "{msg}");
             assert!(msg.contains("Drop the identifier") && msg.contains("`darkmux:qwen/q@4bit`"), "{msg}");
         }
@@ -308,8 +240,6 @@ mod user_file_tests {
         assert_eq!(crate::preflight_with(Scope::Dispatch, Some(&clean)), Ok(()));
     }
 
-    /// Two models with different ids under one `darkmux:` identifier are
-    /// refused by every dispatching preflight, naming both.
     #[test]
     #[serial_test::serial] // the preflight reads DARKMUX_DEFAULT_ENGINE, which a sibling test sets
     fn a_darkmux_identifier_shared_by_two_models_is_refused_by_every_dispatching_preflight() {
@@ -340,9 +270,7 @@ mod user_file_tests {
 
 #[cfg(test)]
 mod wrong_type_tests {
-    /// A mistyped profile entry is quarantined (#1282), loudly, and the
-    /// rest of the registry keeps working: the gate leaves it to that and
-    /// refuses nothing over it.
+    /// Why: #1282.
     #[test]
     fn a_mistyped_profile_is_quarantined_not_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -356,7 +284,6 @@ mod wrong_type_tests {
         assert_eq!(loaded.registry.quarantined.len(), 1, "the bad entry is quarantined by name");
         assert!(loaded.registry.profiles.contains_key("good"));
         assert_eq!(crate::profiles::user_file_problem(&path), None);
-        // A missing required key is quarantined the same way.
         std::fs::write(&path, r#"{"profiles": {"good": {"models": [{"id": "m", "n_ctx": 1}]}, "bad": {}}}"#).unwrap();
         assert_eq!(crate::profiles::load_registry_quiet(Some(path.to_str().unwrap())).unwrap().registry.quarantined.len(), 1);
         assert_eq!(crate::profiles::user_file_problem(&path), None);
@@ -369,10 +296,7 @@ mod wrong_type_tests {
 
 #[cfg(test)]
 mod duplicate_key_tests {
-    /// A key written twice in the registry, top level or inside a profile's
-    /// model, is refused naming its path. The registry loader reads a
-    /// `serde_json::Value`, which silently keeps the last copy: the
-    /// operator's first value is dropped with no word, so the gate says it.
+    /// The loader keeps the last copy of a duplicate key silently, so the gate says it.
     #[test]
     fn a_duplicate_registry_key_is_refused_naming_its_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -395,9 +319,6 @@ mod duplicate_key_tests {
 mod unloadable_registry_tests {
     use darkmux_types::user_files::Problem;
 
-    /// A registry whose typed load fails on a bare-string `internal.utility`
-    /// still has that shape named by the file check, with the object to
-    /// write, beside every other refused shape in the same file.
     #[test]
     fn the_file_check_names_every_refusal_in_a_file_that_does_not_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -427,8 +348,6 @@ mod unloadable_registry_tests {
         }
     }
 
-    /// `registry_path` is the file `load_registry` would read: an explicit
-    /// path even when absent, `None` only when nothing names a file.
     #[test]
     fn registry_path_is_the_file_the_loader_would_read() {
         assert_eq!(
@@ -442,9 +361,7 @@ mod unloadable_registry_tests {
 mod tensorfold_preflight_tests {
     use darkmux_types::config_enum::Scope;
 
-    /// (#3448) Every dispatching preflight accepts a Tensorfold profile (the
-    /// dispatch starts its server) and refuses its unusable `engine_args`
-    /// and a utility binding on a Tensorfold endpoint, naming each path.
+    /// Why: #3448.
     #[test]
     fn every_dispatching_preflight_checks_tensorfold_args_and_the_utility_binding() {
         let dir = tempfile::tempdir().unwrap();
@@ -478,10 +395,7 @@ mod tensorfold_preflight_tests {
 mod flint_preflight_tests {
     use darkmux_types::config_enum::Scope;
 
-    /// (#3453) Every dispatching preflight accepts a Flint profile (the
-    /// dispatch starts rec's server), and refuses a second Flint endpoint
-    /// (rec runs one server per machine), unusable `engine_args` and a
-    /// utility binding on a Flint endpoint, naming each path and the file.
+    /// Why: #3453 (rec runs one server per machine).
     #[test]
     #[serial_test::serial] // the preflight reads DARKMUX_DEFAULT_ENGINE, which a sibling test sets
     fn every_dispatching_preflight_checks_flint_endpoints_args_and_the_utility_binding() {
@@ -504,7 +418,6 @@ mod flint_preflight_tests {
                 "internal":{"utility":{"id":"u","n_ctx":8192,"endpoint":"fl"}}}"#,
         )
         .unwrap();
-        // Loading never crashes on it.
         crate::profiles::load_registry_quiet(Some(file)).unwrap();
         for scope in [Scope::Dispatch, Scope::MissionLaunch, Scope::LabRun] {
             let refusal = super::preflight_with(scope, Some(file)).expect_err("refused");
@@ -522,10 +435,7 @@ mod flint_preflight_tests {
 mod port_collision_tests {
     use darkmux_types::config_enum::Scope;
 
-    /// Two servers cannot listen on one port: an engine endpoint whose
-    /// `port` another engine endpoint, LM Studio (`lmstudio_url` on this
-    /// machine) or darkmux's daemon (`serve.port`) already uses is refused
-    /// by every dispatching preflight, naming both owners.
+    /// Two servers cannot listen on one port.
     #[test]
     #[serial_test::serial] // it sets DARKMUX_LMSTUDIO_URL and DARKMUX_SERVE_PORT
     fn an_engine_port_another_server_uses_is_refused_naming_both() {

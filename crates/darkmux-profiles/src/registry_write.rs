@@ -1,28 +1,12 @@
-//! (#3569) The one way darkmux writes `profiles.json`: under a lock every
-//! writer shares, only when the file still holds what the writer read, and
-//! atomically.
-//!
-//! - **One lock.** `<file>.lock` beside the file, an exclusive `flock(2)`
-//!   (`darkmux_types::flock`), held from the re-read to the rename, so two
-//!   writers never interleave and a reader never sees half a file.
-//! - **Compare, then write.** The file is re-read under the lock; when it no
-//!   longer holds what the writer planned from, nothing is written
-//!   ([`WriteError::Changed`]) and the writer reads it again.
-//! - **Atomic.** The new text goes to a file of its own beside the target
-//!   (a name no other writer uses), takes the target's permissions, and is
-//!   renamed over it.
-//! - **Through a link.** A `profiles.json` that is a symlink stays one: the
-//!   file it names is the one written, as a plain write would do.
+//! The one way darkmux writes `profiles.json`: under one shared lock, only when the file still
+//! holds what the writer read, atomically, and through a symlink: #3569.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Why a write did not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteError {
-    /// The file no longer holds what the writer read; nothing was written.
     Changed,
-    /// The lock, the read, the write or the rename failed.
     Failed(String),
 }
 
@@ -37,9 +21,7 @@ impl std::fmt::Display for WriteError {
     }
 }
 
-/// The file `path` names: the file a symlink points to, else `path` (which
-/// may not exist yet). A link whose target does not exist is refused,
-/// naming both: replacing it would put a plain file where the link was.
+/// A dangling link is refused: replacing it would put a plain file where the link was.
 pub fn target(path: &Path) -> Result<PathBuf, WriteError> {
     let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     match std::fs::canonicalize(path) {
@@ -57,8 +39,6 @@ pub fn target(path: &Path) -> Result<PathBuf, WriteError> {
     }
 }
 
-/// The lock every `profiles.json` writer takes: `<file>.lock` beside the
-/// file `path` names. Held until the guard drops.
 pub fn lock(path: &Path) -> Result<darkmux_types::flock::FlockGuard, WriteError> {
     let target = target(path)?;
     let name = target
@@ -69,7 +49,6 @@ pub fn lock(path: &Path) -> Result<darkmux_types::flock::FlockGuard, WriteError>
         .map_err(|e| WriteError::Failed(format!("{e:#}")))
 }
 
-/// What the file `path` names holds now: `None` when there is no file.
 pub fn read_now(path: &Path) -> Result<Option<String>, WriteError> {
     match std::fs::read_to_string(target(path)?) {
         Ok(text) => Ok(Some(text)),
@@ -81,15 +60,11 @@ pub fn read_now(path: &Path) -> Result<Option<String>, WriteError> {
     }
 }
 
-/// Write `text` to `path` when it still holds `expected` (`None`: no file
-/// yet), taking the lock for the whole check and write.
 pub fn replace(path: &Path, expected: Option<&str>, text: &str) -> Result<(), WriteError> {
     let _held = lock(path)?;
     replace_locked(path, expected, text)
 }
 
-/// Remove the file `path` names when it still holds `expected` (what the
-/// remover wrote), under the lock: a file another writer changed is kept.
 pub fn remove(path: &Path, expected: &str) -> Result<(), WriteError> {
     let _held = lock(path)?;
     if read_now(path)?.as_deref() != Some(expected) {
@@ -100,7 +75,6 @@ pub fn remove(path: &Path, expected: &str) -> Result<(), WriteError> {
         .map_err(|e| WriteError::Failed(format!("removing {}: {e}", target.display())))
 }
 
-/// [`replace`] for a caller that already holds [`lock`].
 pub fn replace_locked(path: &Path, expected: Option<&str>, text: &str) -> Result<(), WriteError> {
     if read_now(path)?.as_deref() != expected {
         return Err(WriteError::Changed);
@@ -108,8 +82,7 @@ pub fn replace_locked(path: &Path, expected: Option<&str>, text: &str) -> Result
     write_atomic(&target(path)?, text)
 }
 
-/// A name for a file beside the target that no other writer, in this
-/// process or another, uses.
+/// Unique across processes, so a file a crashed writer left never blocks the next (`create_new`).
 fn temp_beside(target: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = target
@@ -123,9 +96,7 @@ fn temp_beside(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{name}.{}.{nanos}.{n}.tmp", std::process::id()))
 }
 
-/// `text` into a new file beside `target` (with its permissions, when it
-/// exists), renamed over it. A target the operator made read-only is
-/// refused, as a plain write to it is: replacing it would get round that.
+/// A read-only target is refused, as a plain write to it is.
 fn write_atomic(target: &Path, text: &str) -> Result<(), WriteError> {
     use std::io::Write;
     let next = temp_beside(target);
@@ -163,8 +134,6 @@ fn write_atomic(target: &Path, text: &str) -> Result<(), WriteError> {
 mod tests {
     use super::*;
 
-    /// Only a file that still holds what the writer read is replaced; one
-    /// that changed, or appeared, is left as it is.
     #[test]
     fn a_file_is_replaced_only_while_it_holds_what_was_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -198,8 +167,6 @@ mod tests {
         );
     }
 
-    /// A symlinked `profiles.json` stays a link; the file it names is the
-    /// one written, with its permissions kept.
     #[test]
     fn a_symlinked_registry_stays_a_link_and_its_target_is_written() {
         use std::os::unix::fs::PermissionsExt;
@@ -225,9 +192,6 @@ mod tests {
         );
     }
 
-    /// Writers racing on one file: every write that reports success holds
-    /// what it read, the file is always one whole write, and every other
-    /// writer is told it changed.
     #[test]
     fn racing_writers_never_interleave_and_each_loser_is_told() {
         let dir = tempfile::tempdir().unwrap();
@@ -269,8 +233,6 @@ mod tests {
         }
     }
 
-    /// A registry the operator made read-only is not replaced, and nothing
-    /// is left beside it.
     #[test]
     fn a_read_only_registry_is_refused_as_a_plain_write_is() {
         use std::os::unix::fs::PermissionsExt;
@@ -295,9 +257,6 @@ mod tests {
         assert_eq!(n, 0);
     }
 
-    /// Each write's file beside the target has a name of its own, in the
-    /// target's directory: a file a crashed writer left can never block the
-    /// next write (`create_new`), and no two writers share one.
     #[test]
     fn each_write_gets_a_file_of_its_own_beside_the_target() {
         let target = Path::new("/some/dir/profiles.json");
@@ -313,8 +272,6 @@ mod tests {
         }
     }
 
-    /// A `profiles.json` that is a link to a file that does not exist is
-    /// refused naming both, never replaced by a plain file.
     #[test]
     fn a_dangling_link_is_refused_naming_it_and_its_missing_target() {
         let dir = tempfile::tempdir().unwrap();
@@ -336,8 +293,7 @@ mod tests {
         assert!(remove(&link, "{}").is_err());
     }
 
-    /// A read that fails for any reason but a missing file is an error
-    /// naming the path, never "no file": a writer must not plan from it.
+    /// A failed read is never "no file": a writer must not plan from it.
     #[test]
     fn a_read_that_fails_is_an_error_not_a_missing_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -351,8 +307,6 @@ mod tests {
         );
     }
 
-    /// Reading through a dangling link is refused the way writing through
-    /// one is, naming the link.
     #[test]
     fn reading_through_a_dangling_link_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -365,8 +319,6 @@ mod tests {
         );
     }
 
-    /// A removal takes the lock and removes only the file that still holds
-    /// what the remover wrote; one another writer changed is kept.
     #[test]
     fn a_removal_removes_only_what_the_remover_wrote() {
         let dir = tempfile::tempdir().unwrap();

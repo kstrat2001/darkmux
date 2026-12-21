@@ -1,17 +1,5 @@
-//! The plain OpenAI-compatible backend of the [`Engine`] facade (#316 stage 4,
-//! `docs/architecture/ENGINES.md` section 9): a server darkmux reaches only
-//! through its HTTP API (`mlx_lm.server`, vLLM, Splash, lithos).
-//!
-//! Such a server answers one question darkmux can rely on, `GET /v1/models`,
-//! and that list means different things on different servers: `mlx_lm.server`
-//! lists every MLX model in the Hugging Face cache plus the one it was started
-//! with (`handle_models_request`, mlx-lm 0.32.1), and loads whichever model a
-//! request names, one at a time. So the list is the [`Engine::catalog`], what
-//! the server would answer to, and never what it holds: [`Engine::loaded`] and
-//! [`Engine::resident_ids`] are [`NotReported`], never an empty list, and the
-//! ledger keeps its residents unknown. The engine has no load lifecycle darkmux
-//! drives ([`Engine::host`] is `None`) and nothing darkmux may unload (ENGINES.md
-//! open questions 1 and 3).
+//! The plain OpenAI-compatible backend: `GET /v1/models` is its catalog, never what it holds, so
+//! residency is [`NotReported`] and there is no lifecycle: #316, ENGINES.md section 9.
 
 use super::{Capabilities, CatalogFacts, Engine, Loading, ModelMeta, NotReported, Residency};
 use crate::model_ledger::ModelLedger;
@@ -20,14 +8,10 @@ use darkmux_gestalt::ModelHost;
 use darkmux_types::LoadedModel;
 use std::time::Duration;
 
-/// Bound on one `GET /v1/models`, connect through the last byte. The same
-/// bound the ledger gives each `lms` metadata call (`LMS_PROBE_BOUND`), for
-/// the same reason: a wedged server is reported rather than hanging `doctor`,
-/// `init` or the ledger. Not measured against a slow server yet.
+/// The ledger's `lms` probe bound, for the same reason; not measured against a slow server yet.
 pub const MODELS_PROBE_BOUND: Duration = Duration::from_secs(5);
 
-/// A server reached at `base_url`, the endpoint's `/v1` root (the `url` of a
-/// `profiles.json` endpoint), named `name` in every message.
+/// `base_url` is the endpoint's `/v1` root; `name` is used in every message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiCompatible {
     name: String,
@@ -50,7 +34,6 @@ impl OpenAiCompatible {
         .into()
     }
 
-    /// The `id` of each model `GET {base_url}/models` lists, in its order.
     fn served_ids(&self) -> Result<Vec<String>> {
         let url = format!("{}/models", self.base_url);
         let agent = ureq::AgentBuilder::new()
@@ -70,9 +53,7 @@ impl OpenAiCompatible {
     }
 }
 
-/// The ids in an OpenAI `{"object":"list","data":[{"id":…}]}` body. A body
-/// without a `data` array, or an entry without a string `id`, is an error, not
-/// a shorter list.
+/// A missing `data` array or a non-string `id` is an error, not a shorter list.
 fn parse_model_ids(body: &serde_json::Value) -> Result<Vec<String>> {
     let data = body
         .get("data")
@@ -89,7 +70,6 @@ fn parse_model_ids(body: &serde_json::Value) -> Result<Vec<String>> {
 }
 
 impl Engine for OpenAiCompatible {
-    /// The most conservative declaration: a list of ids and nothing else.
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             residency: Residency::NotReported,
@@ -108,10 +88,7 @@ impl Engine for OpenAiCompatible {
         Err(self.not_reported("which models it has loaded"))
     }
 
-    /// One row per listed model. The list carries only an id, so the row's
-    /// size is 0 (unknown), its context limit `None`, its tool training
-    /// unknown (`false`), and its publisher the id's `owner/` prefix when it
-    /// has one.
+    /// The list carries only an id: size 0 (unknown), no context limit, publisher from an `owner/` prefix.
     fn catalog(&self) -> Result<Vec<ModelMeta>> {
         Ok(self
             .served_ids()?
@@ -169,9 +146,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    /// Serve `response` (status line onward) to each of `requests`
-    /// connections on a loopback port, returning the `/v1` base URL and the
-    /// request lines received.
     fn serve(
         response: &'static str,
         requests: usize,
@@ -203,8 +177,7 @@ mod tests {
         )
     }
 
-    /// The shape `mlx_lm.server` 0.32.1 answers: cached repos plus the
-    /// started model's resolved path.
+    /// The shape `mlx_lm.server` 0.32.1 answers: cached repos plus the started model's path.
     const MLX_MODELS: &str = r#"{"object":"list","data":[{"id":"mlx-community/Qwen3-30B-A3B-4bit","object":"model","created":1},{"id":"/models/glimmer","object":"model","created":1}]}"#;
 
     #[test]
@@ -236,8 +209,6 @@ mod tests {
         );
     }
 
-    /// The list is what the server would answer to, never what it holds: the
-    /// residency questions are typed as not reported, not answered empty.
     #[test]
     fn residency_and_unload_are_not_reported_never_empty() {
         let engine = OpenAiCompatible::new("mlx", "http://127.0.0.1:9/v1");
@@ -287,14 +258,12 @@ mod tests {
         );
     }
 
-    /// The ledger keeps residents unknown and says which engine could not
-    /// answer, so its memory never reads as an empty machine (#3074).
+    /// Why: #3074.
     #[test]
     fn ledger_says_residents_are_unknown_and_why() {
         let ledger = OpenAiCompatible::new("mlx", "http://127.0.0.1:9/v1").ledger();
         assert!(ledger.models.is_empty());
-        // (#316 stage 4.5) Said as information: nothing is wrong, so the
-        // machine page shows no WARN for it.
+        // Said as information, so the machine page shows no WARN: #316.
         assert!(
             ledger.messages.iter().any(|m| m
                 .text

@@ -1,5 +1,4 @@
-//! The LM Studio backend of the [`Engine`] facade: each method is one call
-//! to today's `crate::lms` function or [`LmsHost`], unchanged.
+//! The LM Studio backend of the [`Engine`] facade: each method one call to `crate::lms` or [`LmsHost`]: #316.
 
 use super::{Capabilities, CatalogFacts, Engine, Loading, ModelMeta, Residency};
 use crate::model_ledger::ModelLedger;
@@ -10,7 +9,6 @@ use darkmux_gestalt::ModelHost;
 use darkmux_types::LoadedModel;
 use std::process::Command;
 
-/// LM Studio, reached through the `lms` CLI.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LmStudio;
 
@@ -46,20 +44,7 @@ impl Engine for LmStudio {
     }
 
     fn resident_ids(&self) -> Result<Vec<String>> {
-        // (#1863, named+tested #2534) This spawn bypasses this crate's
-        // `run_bounded` chokepoint entirely (moved verbatim from dispatch's
-        // `probe_loaded_model_list`, #316 stage 3.6), so it needs its own cwd
-        // pin. A daemon/dispatch process started from a git worktree that
-        // later gets deleted (routine in this project's own workflow)
-        // otherwise inherits a cwd that no longer exists, and spawning any
-        // child from it fails outright.
-        // `crate::process::pin_cwd` is the one place this rule is written; see
-        // its doc comment for why `/`.
-        //
-        // (#1939 sibling) Resolved through `darkmux_types::config_access::lms_bin()`
-        // — the one `env(DARKMUX_LMS_BIN) > config.lms_bin > "lms"` precedence
-        // home — rather than a literal, so an operator's override is honored on
-        // this dispatch-path probe the same as everywhere else.
+        // Bypasses `run_bounded`, so it pins its own cwd (#1863, #2534) and resolves `lms_bin()`: #1939.
         let mut cmd = Command::new(darkmux_types::config_access::lms_bin());
         crate::process::pin_cwd(&mut cmd);
         let output = cmd
@@ -94,12 +79,7 @@ impl Engine for LmStudio {
     }
 
     fn version(&self) -> Option<String> {
-        // (#1939) Resolved through the one `env > config.lms_bin > "lms"`
-        // precedence home, not a literal: an operator who set `lms_bin` to a
-        // non-default path otherwise gets a version that describes a
-        // DIFFERENT binary than the one that served the run. `--version`
-        // emits one plain line (`CLI commit: efce996`); bare `lms version`
-        // emits a multi-line ANSI-art banner.
+        // Through `lms_bin()`, so the version describes the binary that ran: #1939. `--version` is one line.
         let mut cmd = Command::new(darkmux_types::config_access::lms_bin());
         crate::process::pin_cwd(&mut cmd);
         cmd.arg("--version")
@@ -120,10 +100,6 @@ impl Engine for LmStudio {
 
 #[cfg(test)]
 mod tests {
-    /// A fake `lms` answering each verb the backend delegates: `ps --json`
-    /// with one resident, `ls --json` with one catalog entry, `unload x`
-    /// succeeding and `unload` of anything else failing as not resident, and
-    /// `--version` printing one line.
     const FAKE_LMS: &str = r#"#!/bin/sh
 case "$1" in
   ps) echo '[{"identifier":"darkmux:m","modelKey":"m","status":"idle","sizeBytes":1000000000,"contextLength":4096}]' ;;
@@ -134,8 +110,6 @@ case "$1" in
 esac
 "#;
 
-    /// Each facade method reaches the `lms` verb it names and returns that
-    /// verb's answer, and LM Studio declares a lifecycle.
     #[test]
     #[serial_test::serial]
     fn each_method_delegates_to_its_lms_verb() {
@@ -187,9 +161,7 @@ esac
         );
     }
 
-    /// With no env and no config, the binary is the built-in `lms`, and the
-    /// facade says so: doctor's row must not blame an env var or a config
-    /// key nobody set (review of #3250).
+    /// Why: #3250 (doctor must not blame an env var or config key nobody set).
     #[test]
     #[serial_test::serial]
     fn binary_reports_the_built_in_lms_when_nothing_names_one() {

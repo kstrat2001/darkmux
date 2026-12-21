@@ -1,5 +1,4 @@
-//! (#3466) Availability: each engine's answer, judged per model, and the
-//! listing that asks each engine once within its bound.
+//! Why: #3466.
 
 use super::*;
 use crate::engine::tensorfold::{parse_capabilities, parse_version, Version};
@@ -10,15 +9,12 @@ use std::sync::Arc;
 
 const TF_MODEL: &str = "TensorFold/Qwen3.8-27B-MLX-4bit";
 
-/// The profile models of a registry, endpoints materialized as the loader
-/// does, in profile-name order.
 fn models(json: &str) -> Vec<ProfileModel> {
     let mut r: darkmux_types::ProfileRegistry = serde_json::from_str(json).unwrap();
     r.materialize_endpoints();
     r.profiles.into_values().flat_map(|p| p.models).collect()
 }
 
-/// One Tensorfold model on endpoint `tf` at `port`.
 fn tf_model(port: u16, engine_args: &str) -> ProfileModel {
     models(&format!(
         r#"{{"profiles":{{"q":{{"models":[{{"id":"{TF_MODEL}","n_ctx":8192,"endpoint":"tf","engine_args":{engine_args}}}]}}}},
@@ -27,7 +23,7 @@ fn tf_model(port: u16, engine_args: &str) -> ProfileModel {
     .remove(0)
 }
 
-// A port nothing listens on, held for this test alone (#3488).
+// Why: #3488.
 use darkmux_types::test_ports::fixture_port as free_port;
 
 fn facts(version: &str, models: &[&str]) -> TensorfoldProbe {
@@ -55,9 +51,6 @@ fn state(a: &Availability) -> AvailabilityState {
     a.state
 }
 
-/// A stopped Tensorfold server reads `startable` (the engine is verified,
-/// has the model, takes the args, the port is free), so an app keeps it
-/// among its choices.
 #[test]
 fn a_stopped_tensorfold_server_is_startable() {
     let dir = tempfile::tempdir().unwrap();
@@ -66,7 +59,6 @@ fn a_stopped_tensorfold_server_is_startable() {
     assert_eq!(a, Availability::startable());
 }
 
-/// An unverified engine version is `unavailable`, naming both versions.
 #[test]
 fn an_unverified_tensorfold_is_unavailable_with_its_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -80,8 +72,6 @@ fn an_unverified_tensorfold_is_unavailable_with_its_version() {
     );
 }
 
-/// A missing binary is `unavailable`; a probe that failed after the binary
-/// answered is `unknown`, never `unavailable`.
 #[test]
 fn a_missing_binary_is_unavailable_and_a_failed_listing_is_unknown() {
     let dir = tempfile::tempdir().unwrap();
@@ -111,8 +101,6 @@ fn a_missing_binary_is_unavailable_and_a_failed_listing_is_unknown() {
     );
 }
 
-/// A model the engine does not have, args it does not take, or a port held
-/// by a server darkmux did not start: `unavailable`, each saying which.
 #[test]
 fn a_missing_model_bad_args_or_a_foreign_port_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
@@ -134,11 +122,7 @@ fn a_missing_model_bad_args_or_a_foreign_port_is_unavailable() {
     assert!(a.reason.unwrap().contains(&format!("127.0.0.1:{port}")));
 }
 
-/// darkmux's server up and serving this model's command is not `resident`
-/// when a dispatch would refuse it anyway, `engine_unavailable`: the binary
-/// is now a release darkmux was not verified against (after an upgrade), is
-/// missing, or no longer takes the model's `engine_args`. A listing reads
-/// what a dispatch would do.
+/// A listing reads what a dispatch would do: #3466.
 #[test]
 fn darkmuxs_server_up_is_not_resident_when_a_dispatch_would_refuse_the_engine() {
     let dir = tempfile::tempdir().unwrap();
@@ -160,10 +144,7 @@ fn darkmuxs_server_up_is_not_resident_when_a_dispatch_would_refuse_the_engine() 
     }
 }
 
-/// darkmux's own Tensorfold server whose leader exited while a worker in
-/// its group still serves the port is darkmux's, not "something darkmux did
-/// not start": a dispatch clears or reuses it, so the model is not
-/// `unavailable` for its port.
+/// Why: #3497.
 #[test]
 fn darkmuxs_server_with_a_gone_leader_is_not_read_as_someone_elses() {
     let dir = tempfile::tempdir().unwrap();
@@ -213,7 +194,6 @@ fn darkmuxs_server_with_a_gone_leader_is_not_read_as_someone_elses() {
     assert!(!a.reason.as_deref().unwrap_or_default().contains("did not start"), "{a:?}");
 }
 
-/// A server that answers `GET /v1/models` with `name`, forever.
 fn serving(name: &str) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -230,15 +210,12 @@ fn serving(name: &str) -> u16 {
     port
 }
 
-/// darkmux's record for a server on `port`, naming this test process (so it
-/// is alive and matches its start stamp).
+/// Names this test process, so it is alive and matches its start stamp.
 fn record(dirs: &Dirs, port: u16, argv: Vec<String>) {
     record_for(dirs, "tf", "tensorfold", port, argv);
 }
 
-/// darkmux's record for an `engine` server on `endpoint` at `port`, naming
-/// this test process (so it is alive, matches its start stamp, and is what
-/// listens on a port the test itself bound).
+/// Names this test process, so it is alive and is what listens on a port the test bound.
 fn record_for(dirs: &Dirs, endpoint: &str, engine: &str, port: u16, argv: Vec<String>) {
     let pid = std::process::id();
     let rec = EngineRecord {
@@ -261,10 +238,6 @@ fn record_for(dirs: &Dirs, endpoint: &str, engine: &str, port: u16, argv: Vec<St
     engine_record::write_in(&dirs.records, &rec).unwrap();
 }
 
-/// darkmux's server running this model's exact command and answering is
-/// `resident`, even when the engine no longer lists the model; one running
-/// another command holds the port as darkmux's own, so the model is
-/// `startable`.
 #[test]
 fn darkmuxs_running_server_is_resident_and_its_port_is_no_obstacle() {
     let dir = tempfile::tempdir().unwrap();
@@ -304,7 +277,6 @@ fn lm(identifier: &str, model: &str, context: u64) -> LoadedModel {
     }
 }
 
-/// A catalog row LM Studio knows only by its key.
 fn meta(key: &str) -> crate::engine::ModelMeta {
     crate::engine::ModelMeta {
         model_key: key.into(),
@@ -324,9 +296,7 @@ fn lms_model() -> ProfileModel {
     models(r#"{"profiles":{"p":{"models":[{"id":"qwen","n_ctx":32768}]}}}"#).remove(0)
 }
 
-/// LM Studio: darkmux's own instance at the profile's context is
-/// `resident`; an undersized one, or a copy someone else loaded, leaves the
-/// model `startable` when it is downloaded and `unavailable` when not.
+/// Contract 4: only darkmux's own instance at the profile's context.
 #[test]
 fn lm_studio_judges_by_darkmuxs_own_instance_and_its_catalog() {
     let answer = |loaded: Vec<LoadedModel>, catalog: &[&str]| LmStudioAnswer {
@@ -353,10 +323,7 @@ fn lm_studio_judges_by_darkmuxs_own_instance_and_its_catalog() {
     assert!(none.reason.unwrap().contains("`qwen`"));
 }
 
-/// (#3578) LM Studio holding darkmux's instance while it reports its local
-/// server off (a dispatch would be refused at connect): the model reads
-/// `startable`, since a dispatch starts the server first, never `resident`.
-/// A server it reports running, or no report, leaves it `resident`.
+/// Why: #3578.
 #[test]
 fn lm_studio_with_its_server_off_is_startable_not_resident() {
     let held = |server| LmStudioAnswer {
@@ -369,10 +336,7 @@ fn lm_studio_with_its_server_off_is_startable_not_resident() {
     assert_eq!(held(LmStudioServer::Unknown).judge(&lms_model()), Availability::resident());
 }
 
-/// (#3578) A listing asks LM Studio whether its server runs
-/// (`lms server status --json`) when `lmstudio_url` is this machine's, and
-/// not at all when it names another machine, which this `lms` knows nothing
-/// of.
+/// Why: #3578.
 #[test]
 #[serial_test::serial]
 fn a_listing_takes_the_server_state_from_lm_studio_on_this_machine_only() {
@@ -401,12 +365,7 @@ fn a_listing_takes_the_server_state_from_lm_studio_on_this_machine_only() {
     assert!(!asked.contains("server"), "another machine's server is not asked about: {asked}");
 }
 
-/// (#3578) A stand-in for LM Studio (a test's fake engine on `lmstudio_url`,
-/// a fake `lms` that says nothing about its server) is never connected to
-/// and never started: a listing and the dispatch preflight's server check
-/// take the server's state from LM Studio's own report, and do nothing when
-/// it gives none. A connection to the stand-in is one more request it
-/// counts; a start against a stand-in that never comes up stalls a dispatch.
+/// Why: #3578. A connection is one more request a stand-in counts; a start against one stalls.
 #[test]
 #[serial_test::serial]
 fn a_stand_in_lm_studio_is_never_connected_to_or_started() {
@@ -423,7 +382,6 @@ fn a_stand_in_lm_studio_is_never_connected_to_or_started() {
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&lms, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // A stand-in that listens, and a loopback port nothing listens on.
     let stand_in = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     stand_in.set_nonblocking(true).unwrap();
     let listening = format!("http://127.0.0.1:{}", stand_in.local_addr().unwrap().port());
@@ -445,12 +403,7 @@ fn a_stand_in_lm_studio_is_never_connected_to_or_started() {
     assert!(!argv.contains("server start"), "a server start ran against a stand-in:\n{argv}");
 }
 
-/// (#3578 review) A server LM Studio still reports off once `lms server
-/// start` has returned did not start: that is said at once, naming the
-/// command to run, after one more status check (the start command returns
-/// only when it is done, so there is nothing to wait for). A later check in
-/// the same process, while LM Studio still reports it off, fails the same
-/// way without running the start again.
+/// Why: #3578.
 #[test]
 #[serial_test::serial]
 fn a_server_that_does_not_come_up_fails_at_once_and_is_not_started_again() {
@@ -485,7 +438,6 @@ fn a_server_that_does_not_come_up_fails_at_once_and_is_not_started_again() {
     assert_eq!(count("server status"), 3, "before and after the start, then once for the second check:\n{argv}");
 }
 
-/// LM Studio not answering is `unknown`, never `unavailable`.
 #[test]
 fn lm_studio_down_is_unknown() {
     let down = LmStudioAnswer {
@@ -507,7 +459,6 @@ fn lm_studio_down_is_unknown() {
     );
 }
 
-/// An engine that answers each model the same way, counting its asks.
 #[derive(Clone)]
 struct Fixed(Availability);
 impl EngineAnswer for Fixed {
@@ -516,9 +467,6 @@ impl EngineAnswer for Fixed {
     }
 }
 
-/// Each engine is asked once however many models it holds, an unmanaged
-/// endpoint is `external` (asked nothing), an unresolvable one
-/// `unavailable`, and the answers come back in the models' order.
 #[test]
 fn a_listing_asks_each_engine_once_and_keeps_the_order() {
     let ms = models(
@@ -557,8 +505,6 @@ fn a_listing_asks_each_engine_once_and_keeps_the_order() {
     assert!(listing.each[4].reason.as_deref().unwrap().contains("nope"));
 }
 
-/// An engine that does not answer within the bound is `unknown`, naming it,
-/// and the listing does not wait for it; the others still answer.
 #[test]
 fn an_engine_that_does_not_answer_in_time_is_unknown() {
     let ms = models(
@@ -596,9 +542,7 @@ fn an_engine_that_does_not_answer_in_time_is_unknown() {
     );
 }
 
-/// An engine one of whose probes ran to the bound (killed there, so its
-/// answer arrives just past it) keeps what its other probes got: a slow
-/// `lms ls` must not turn a model LM Studio lists as loaded `unknown`.
+/// Why: #3466.
 #[test]
 fn an_answer_whose_probe_was_cut_at_the_bound_keeps_what_it_got() {
     let ms = models(r#"{"profiles":{"a":{"models":[{"id":"l1","n_ctx":8}]}}}"#);
@@ -615,8 +559,6 @@ fn an_answer_whose_probe_was_cut_at_the_bound_keeps_what_it_got() {
     assert_eq!(listing.each[0], Availability::resident());
 }
 
-/// The production Tensorfold answer asks the binary only its read-only
-/// questions, once each, and starts nothing.
 #[test]
 fn asking_tensorfold_runs_only_its_read_only_commands() {
     let dir = tempfile::tempdir().unwrap();
@@ -634,8 +576,7 @@ fn asking_tensorfold_runs_only_its_read_only_commands() {
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // A freshly written script's first exec can take seconds on a loaded
-    // Mac; run it once so the bounded probes measure the probe, not that.
+    // A fresh script's first exec can take seconds on a loaded Mac; run it once first: #2976.
     let _ = std::process::Command::new(&fake).arg("--version").output();
     let _ = std::fs::remove_file(&log);
     let dirs = Dirs {
@@ -671,8 +612,6 @@ fn asking_tensorfold_runs_only_its_read_only_commands() {
     );
 }
 
-/// A model darkmux could not start as declared (no `n_ctx`, or a Tensorfold
-/// endpoint with no `port`) is `unavailable`, saying which, on either engine.
 #[test]
 fn a_model_with_no_context_or_port_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
@@ -701,7 +640,6 @@ fn a_model_with_no_context_or_port_is_unavailable() {
     assert!(a.reason.unwrap().contains("declares no `port`"));
 }
 
-/// Sets env vars for one closure, restoring them after (serial tests only).
 fn with_env<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
     let saved: Vec<_> = vars
         .iter()
@@ -720,9 +658,7 @@ fn with_env<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// (#3466 review) A refusal from the dispatch preflight (the caller runs
-/// it: `darkmux_crew::user_files::dispatch_refusal`) refuses every dispatch,
-/// so every model reads `unavailable` with it, and no engine is asked.
+/// Why: #3466.
 #[test]
 fn a_dispatch_refusal_makes_every_model_unavailable_and_asks_nothing() {
     let ms = models(
@@ -743,9 +679,7 @@ fn a_dispatch_refusal_makes_every_model_unavailable_and_asks_nothing() {
     }
 }
 
-/// (#3466 review) LM Studio is given longer than a binary darkmux runs: a
-/// cold `lms` takes seconds, and a timeout reads `unknown`, which an app
-/// treats as not reachable.
+/// Why: #3466.
 #[test]
 fn lm_studio_gets_a_longer_bound_than_a_server_binary() {
     assert_eq!(
@@ -758,10 +692,7 @@ fn lm_studio_gets_a_longer_bound_than_a_server_binary() {
     );
 }
 
-/// (#3466 review) A profile model id LM Studio resolves is judged by the
-/// names LM Studio's catalog gives each model (its key, its path, its
-/// variants), as `lms load` resolves them; a name it does not give is not
-/// downloaded.
+/// Why: #3466.
 #[test]
 #[serial_test::serial]
 fn lm_studio_resolves_a_variant_and_a_path() {
@@ -808,9 +739,7 @@ esac
     );
 }
 
-/// (#3466 review) A probe still running when the listing's bound passes is
-/// killed then, not left to run out its own longer bound: the listing
-/// leaves no child behind.
+/// Why: #3466.
 #[test]
 #[serial_test::serial]
 fn a_probe_running_past_the_bound_is_killed() {
@@ -848,14 +777,13 @@ fn a_probe_running_past_the_bound_is_killed() {
             ("DARKMUX_LMS_BIN", lms.to_str().unwrap()),
             ("DARKMUX_TENSORFOLD_BIN", tf.to_str().unwrap()),
         ],
-        // 3 s: a freshly written script's first exec can take seconds on a
-        // loaded Mac, and the fakes must have started to be killed.
+        // 3 s: a fresh script's first exec can take seconds, and the fakes must start to be killed.
         || list_with(&ms, None, ask, |_| Duration::from_secs(3)),
     );
     for a in &listing.each {
         assert_eq!(a.state, AvailabilityState::Unknown, "{a:?}");
     }
-    // No wait here: the listing must not return with a probe still alive.
+    // No wait: the listing must not return with a probe still alive.
     let started: Vec<i32> = std::fs::read_to_string(&pids)
         .unwrap_or_default()
         .lines()
@@ -870,11 +798,7 @@ fn a_probe_running_past_the_bound_is_killed() {
     }
 }
 
-/// Whether `pid` is gone, or a zombie, within a second. The listing kills
-/// the probe's whole group before it returns, but the child the fake forked
-/// is not the listing's to reap: orphaned by the kill, it waits for init to
-/// reap it, and until then `kill(pid, 0)` still finds it. A probe left
-/// running is a `sleep 30`, so a second tells the two apart.
+/// A forked child orphaned by the kill waits for init to reap it; a leftover probe is a `sleep 30`.
 fn gone_soon(pid: i32) -> bool {
     let until = std::time::Instant::now() + Duration::from_secs(1);
     loop {
@@ -898,10 +822,8 @@ unsafe extern "C" {
     fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
-// ─── Flint (#3453) ───────────────────────────────────────────────────────
+// Flint: #3453.
 
-/// A rec 0.1.0 install under `data`: `runtimes` runtimes and, for each of
-/// `models`, a model directory holding `<revision>.json`.
 fn rec_install(data: &std::path::Path, runtimes: usize, models: &[&str]) {
     for i in 0..runtimes {
         let dir = data.join("runtimes").join(format!("sha{i}"));
@@ -940,8 +862,7 @@ fn flint_answer(
     }
 }
 
-/// rec's own server at `address`, ready, as `rec status` says when it names
-/// no revision or context: it serves nothing a profile could reuse.
+/// Names no revision or context: nothing a profile could reuse.
 fn serving_nothing(address: &str) -> crate::engine::flint::OwnServer {
     crate::engine::flint::OwnServer {
         address: address.to_string(),
@@ -952,10 +873,7 @@ fn serving_nothing(address: &str) -> crate::engine::flint::OwnServer {
     }
 }
 
-/// (#3574, contract 4) rec's own server serving the profile's revision at
-/// its `n_ctx` or more reads `external`, as a dispatch reuses it: usable,
-/// and not darkmux's to manage. Another revision, or a smaller context,
-/// stays `unavailable` with `engine_in_use`, naming what does not match.
+/// Why: #3574, contract 4.
 #[test]
 fn recs_own_server_serving_the_model_is_external_and_otherwise_engine_in_use() {
     let dir = tempfile::tempdir().unwrap();
@@ -971,7 +889,6 @@ fn recs_own_server_serving_the_model_is_external_and_otherwise_engine_in_use() {
     };
     assert_eq!(rec_serving("flint-int4", 8192), Availability::external());
     assert_eq!(rec_serving("flint-int4", 262_144), Availability::external());
-    // A key `rec auth token` will not give refuses what a dispatch refuses.
     let mut keyless = flint_answer(&dir, Ok("0.1.0"), Ok(None));
     keyless.own_server = Ok(Some(crate::engine::flint::OwnServer {
         revision: Some("flint-int4".into()),
@@ -990,8 +907,7 @@ fn recs_own_server_serving_the_model_is_external_and_otherwise_engine_in_use() {
     }
 }
 
-/// (#3574) A listing asks `rec auth token` only while rec's own server is
-/// up, and keeps whether it gave a key, never the key.
+/// Why: #3574.
 #[test]
 fn a_listing_asks_recs_key_only_while_its_own_server_is_up() {
     use std::os::unix::fs::PermissionsExt;
@@ -1018,8 +934,6 @@ fn a_listing_asks_recs_key_only_while_its_own_server_is_up() {
     assert_eq!(down.key, None, "not asked while rec's own server is down");
 }
 
-/// A stopped Flint server is `startable`: rec 0.1.0, one runtime, one model
-/// directory for the revision, the port free, rec's own server not running.
 #[test]
 fn a_stopped_flint_server_is_startable() {
     let dir = tempfile::tempdir().unwrap();
@@ -1028,9 +942,7 @@ fn a_stopped_flint_server_is_startable() {
     assert_eq!(a, Availability::startable());
 }
 
-/// rec's own server running is `unavailable` (dispatch's `engine_in_use`),
-/// saying to run `rec stop`: darkmux never stops or takes over a server it
-/// did not start.
+/// darkmux never stops or takes over a server it did not start: #3453.
 #[test]
 fn recs_own_server_running_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
@@ -1041,9 +953,6 @@ fn recs_own_server_running_is_unavailable() {
     assert!(a.reason.unwrap().contains("rec stop"));
 }
 
-/// An unverified rec, no runtime or several, no model directory or several,
-/// a port held by a server darkmux did not start: `unavailable`, each
-/// naming why. `rec status` that could not run is `unknown`.
 #[test]
 fn flint_is_unavailable_naming_why_or_unknown_when_rec_cannot_say() {
     let case = |runtimes: usize,
@@ -1095,9 +1004,7 @@ fn flint_is_unavailable_naming_why_or_unknown_when_rec_cannot_say() {
     assert_eq!(silent.state, AvailabilityState::Unknown, "{silent:?}");
 }
 
-/// darkmux's own Flint server running this model's command, answering
-/// `flint` and listening on the port is `resident`, even though `rec status`
-/// reports a server there: it is darkmux's, not rec's own.
+/// It is darkmux's, not rec's own: #3453.
 #[test]
 fn darkmuxs_running_flint_server_is_resident() {
     let dir = tempfile::tempdir().unwrap();
@@ -1115,10 +1022,7 @@ fn darkmuxs_running_flint_server_is_resident() {
     assert_eq!(answer.judge(&model), Availability::resident());
 }
 
-/// darkmux's own Flint server resident on its endpoint, while `rec status`
-/// names rec's own server on another port: a dispatch refuses
-/// `engine_in_use` (rec runs one server per machine), so the listing reads
-/// `unavailable` with that refusal, never `resident`.
+/// Why: rec runs one server per machine (#3574).
 #[test]
 fn darkmuxs_flint_server_beside_recs_own_is_unavailable_not_resident() {
     let dir = tempfile::tempdir().unwrap();
@@ -1133,10 +1037,7 @@ fn darkmuxs_flint_server_beside_recs_own_is_unavailable_not_resident() {
     assert!(a.reason.unwrap().contains("rec stop"));
 }
 
-/// darkmux's own Flint server on the endpoint running another command (a
-/// context change, say) is what `rec status` reports, and it is darkmux's,
-/// not rec's: the model is `startable` (darkmux replaces its own server),
-/// never `engine_in_use`.
+/// Why: #3453.
 #[test]
 fn darkmuxs_own_flint_server_is_not_recs() {
     let dir = tempfile::tempdir().unwrap();
@@ -1155,9 +1056,6 @@ fn darkmuxs_own_flint_server_is_not_recs() {
     assert_eq!(answer.judge(&model), Availability::startable());
 }
 
-/// The production Flint answer ([`ask`]) asks the installed `rec` its
-/// version and status and reads its install from the XDG data home, as
-/// dispatch's adapter does.
 #[test]
 #[serial_test::serial]
 fn asking_flint_reads_recs_version_status_and_install() {
@@ -1185,29 +1083,20 @@ fn asking_flint_reads_recs_version_status_and_install() {
     assert_eq!(state, Availability::startable());
 }
 
-// ─── The code (#3574) ────────────────────────────────────────────────────
+// The code: #3574.
 
-/// The code an `unavailable` carries, by the engine's own case.
 fn code(a: &Availability) -> Option<&str> {
     a.code.as_deref()
 }
 
-/// (#3574) Every `unavailable` an engine gives carries the code a dispatch
-/// refusing for the same reason carries (`engine_dispatch`'s `refuse`, and
-/// the wave planner's `block_code` for LM Studio), so an app branches on it
-/// and never on the wording: one vocabulary.
+/// Why: #3574 (one vocabulary with dispatch's refusals).
 #[test]
 fn each_engines_unavailable_carries_the_code_its_dispatch_refusal_carries() {
     let dir = tempfile::tempdir().unwrap();
-    // LM Studio: a model it has not downloaded is the planner's
-    // `UnknownModelKey`, `engine_unavailable`.
+    // The planner's `UnknownModelKey`.
     let lms = LmStudioAnswer { server: LmStudioServer::Unknown, loaded: Ok(vec![]), catalog: Ok(vec![meta("other")]) }.judge(&lms_model());
     assert_eq!((state(&lms), code(&lms)), (AvailabilityState::Unavailable, Some("engine_unavailable")), "{lms:?}");
 
-    // Tensorfold: `plan`'s `verified_version` is `engine_unavailable`, its
-    // `engine_args` check `model_start_failed`, a model it does not list
-    // fails the start (`model_start_failed`), and a port someone else holds
-    // is the server lifecycle's `port_in_use`.
     let tf = |facts: TensorfoldProbe, port: u16, args: &str| tf_answer(facts, &dir).judge(&tf_model(port, args));
     let mut gone = facts("tensorfold-native 1.2.4", &[TF_MODEL]);
     gone.version = Err("`tensorfold-native --version` failed: `tensorfold-native` was not found".into());
@@ -1223,9 +1112,6 @@ fn each_engines_unavailable_carries_the_code_its_dispatch_refusal_carries() {
         assert_eq!((state(&a), code(&a)), (AvailabilityState::Unavailable, Some(want)), "{a:?}");
     }
 
-    // Flint: `Rec::plan` refuses an unverified rec and an install it cannot
-    // read `engine_unavailable`; rec's own server up is `engine_in_use`; a
-    // port someone else holds is `port_in_use`.
     let flint = |runtimes: usize, revs: &[&str], version: Result<&str, &str>, own: Option<&str>, port: u16| {
         let dir = tempfile::tempdir().unwrap();
         rec_install(&dir.path().join("rec"), runtimes, revs);
@@ -1242,8 +1128,7 @@ fn each_engines_unavailable_carries_the_code_its_dispatch_refusal_carries() {
     }
 }
 
-/// (#3574) darkmux's own Flint server resident beside rec's own server is
-/// refused `engine_in_use` by a dispatch, so the listing carries that code.
+/// Why: #3574.
 #[test]
 fn darkmuxs_flint_server_beside_recs_own_carries_engine_in_use() {
     let dir = tempfile::tempdir().unwrap();
@@ -1256,10 +1141,7 @@ fn darkmuxs_flint_server_beside_recs_own_carries_engine_in_use() {
     assert_eq!(code(&answer.judge(&model)), Some("engine_in_use"));
 }
 
-/// (#3574) No code where no dispatch refusal fits: a registry problem a
-/// dispatch refuses before any engine is asked (no `n_ctx`, no `port`, an
-/// endpoint that does not resolve, a refused user file), and every state
-/// that is not `unavailable`.
+/// Why: #3574.
 #[test]
 fn no_code_where_no_dispatch_refusal_fits() {
     let dir = tempfile::tempdir().unwrap();
@@ -1289,10 +1171,7 @@ fn no_code_where_no_dispatch_refusal_fits() {
     }
 }
 
-/// (#3574) The code is additive on the wire: absent when there is none (a
-/// reader of card schema 1.4 sees the shape it knew), carried as its text
-/// when there is, and a code a newer darkmux sends that this one does not
-/// know reads back as that text, never failing the availability.
+/// Why: #3574. Additive on the wire: absent when none, an unknown code kept as text.
 #[test]
 fn the_code_is_absent_when_none_and_kept_as_text_when_unknown() {
     let plain = serde_json::to_value(Availability::unavailable("why")).unwrap();

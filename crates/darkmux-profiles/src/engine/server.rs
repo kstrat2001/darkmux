@@ -1,33 +1,5 @@
-//! (#3448) The lifecycle of an engine server darkmux starts (DESIGN.md,
-//! "Engine servers darkmux starts"): an engine that holds one model per
-//! server process, so loading a model is starting a server and unloading it
-//! is stopping one.
-//!
-//! - **Start** ([`ensure`]): under a per-endpoint lock, reuse the endpoint's
-//!   server when darkmux's record says it is running the same command and it
-//!   answers; otherwise stop darkmux's old server there, refuse a port
-//!   something else holds, spawn the command in its own process group with
-//!   its output in a log file, record it, and wait until it lists the name
-//!   darkmux started it under. A server a running dispatch holds (the
-//!   caller's `held`, asked under the same lock) is never stopped: the same
-//!   command still listening is reused however slowly it answers, and any
-//!   other is refused `busy`. That holds for workers an exited leader left
-//!   on the port too. A name proves nothing on its own (every Flint
-//!   server answers `flint`, #3453 review): a server is reused, and a start
-//!   is ready, only when darkmux's own server is what listens on the port
-//!   ([`listens`]); a start answered by anything else fails `port_in_use`.
-//!   While a server it spawned is starting, the machine's memory pressure
-//!   is read at every poll ([`ensure_watched`]): a start commits its memory
-//!   in seconds, so one that turns the pressure critical is stopped at once
-//!   and fails `memory_in_use`.
-//! - **Stop** ([`stop`]): only a server whose record still matches the live
-//!   process (pid and start stamp), `SIGTERM`, then `SIGKILL` after a grace,
-//!   then wait for its port to close.
-//!
-//! The server outlives the darkmux process that started it and is never
-//! registered for the shutdown sweep (`child_registry`), which would take a
-//! warm model down with every CLI exit. Any darkmux process can find it again
-//! through its record ([`running`]).
+//! The engine servers darkmux starts: loading a model starts a server, unloading stops one: #3448.
+//! A name proves nothing; a server is darkmux's only when its own process listens: #3453.
 
 use darkmux_types::engine_record::{self, EngineRecord, ServerState, ENGINE_RECORD_SCHEMA};
 use std::net::{SocketAddr, TcpStream};
@@ -36,34 +8,24 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// How long a start may take before darkmux gives up and stops it. Not
-/// measured yet for a large model at a long context (#3448 open question):
-/// a 62 GB model reads from disk for minutes, so this is generous.
+/// Why 15 minutes, not yet measured: #3448.
 pub const START_BOUND: Duration = Duration::from_secs(15 * 60);
 
-/// How long a stop waits after `SIGTERM` before `SIGKILL`, and again for
-/// the port to close.
 pub const STOP_GRACE: Duration = Duration::from_secs(15);
 
-/// One server to run: the command darkmux builds for the engine, and what
-/// the record says about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerSpec {
     pub endpoint: String,
-    /// The `managed` token (`tensorfold`).
     pub engine: String,
     pub model: String,
     pub n_ctx: u32,
     pub port: u16,
     /// The model name the server answers to (`darkmux:<id>`, contract 4).
     pub served_name: String,
-    /// The whole command; `argv[0]` is the binary.
     pub argv: Vec<String>,
     pub engine_version: String,
 }
 
-/// Where records and logs live: `<darkmux-home>/run/engines` and
-/// `<darkmux-home>/logs/engines` by default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dirs {
     pub records: PathBuf,
@@ -76,13 +38,11 @@ impl Dirs {
         Dirs { records: engine_record::dir(), logs: home.join("logs").join("engines") }
     }
 
-    /// The log file of `endpoint`'s server.
     pub fn log_for(&self, endpoint: &str) -> PathBuf {
         engine_record::path_in(&self.logs, endpoint).with_extension("log")
     }
 }
 
-/// The waits a start and a stop are bounded by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
     pub start: Duration,
@@ -96,35 +56,22 @@ impl Default for Bounds {
     }
 }
 
-/// What a start reports while it runs, for the dispatch's live records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
-    /// darkmux is stopping its own server on the endpoint, which runs another
-    /// model or context.
     Replacing { model: String },
     Starting,
-    /// (#3509) The server process is spawned and recorded; its start goes on.
-    /// A caller holding the machine-wide residency lock across the spawn
-    /// releases it here.
+    /// A caller holding the residency lock across the spawn releases it here: #3509.
     Spawned,
-    /// Still waiting; how long so far.
     Waiting { elapsed: Duration },
     Ready { elapsed: Duration },
 }
 
-/// Which check found the endpoint's port held by something darkmux did not
-/// start, so a refusal says why it was read that way.
+/// Which check found the port held, so a refusal says why: #3453.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortHolder {
-    /// The port accepted a connection before darkmux started its server.
     BeforeStart,
-    /// The port answered, and these processes listen there: none is
-    /// darkmux's server or in the group it leads.
     Foreign(Vec<u32>),
-    /// The port answered, and no process listened on it when darkmux asked.
     NoListener,
-    /// The port answered, and this machine could not say who listens on it,
-    /// asked twice.
     Unreadable,
 }
 
@@ -143,32 +90,19 @@ impl std::fmt::Display for PortHolder {
     }
 }
 
-/// Why a server could not be started or stopped. Each has the stable
-/// `code` an app branches on (DESIGN.md, "What an app reads").
+/// Each has the stable `code` an app branches on (DESIGN.md, "What an app reads").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerError {
-    /// Something darkmux did not start answers on the endpoint's port;
-    /// `holder` says which check found it.
     PortInUse { endpoint: String, port: u16, holder: PortHolder },
-    /// darkmux's server on the endpoint runs another command, and a running
-    /// dispatch is using it.
     Busy { endpoint: String, model: String },
-    /// The server exited, did not answer in time, or could not be spawned
-    /// or recorded. `log` holds its output.
     StartFailed { endpoint: String, log: PathBuf, detail: String },
-    /// darkmux's server would not stop.
     StopFailed { endpoint: String, pid: u32, detail: String },
-    /// Memory pressure turned critical while the server was starting, and
-    /// darkmux stopped it ([`ensure_watched`]). `reading` is the pressure
-    /// read; `left_running` says why when the server could not be stopped.
+    /// `left_running` says why when the server could not be stopped: #3541.
     MemoryPressure { endpoint: String, model: String, reading: String, left_running: Option<String> },
 }
 
 impl ServerError {
-    /// The code an app branches on, as [`ClientCode`] (#3574: one
-    /// vocabulary with a listing's `availability`).
-    ///
-    /// [`ClientCode`]: darkmux_types::client_code::ClientCode
+    /// One vocabulary with a listing's `availability`: #3574.
     pub fn client_code(&self) -> darkmux_types::client_code::ClientCode {
         use darkmux_types::client_code::ClientCode;
         match self {
@@ -180,7 +114,6 @@ impl ServerError {
         }
     }
 
-    /// [`Self::client_code`]'s wire spelling.
     pub fn code(&self) -> &'static str {
         self.client_code().as_str()
     }
@@ -221,10 +154,8 @@ impl std::fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
-/// What [`ensure`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ensured {
-    /// darkmux's server was already running this command and answering.
     Reused(EngineRecord),
     Started(EngineRecord),
 }
@@ -237,14 +168,10 @@ impl Ensured {
     }
 }
 
-/// The servers this process spawned and has not reaped. A server that exits
-/// while its starter is still alive (the daemon) stays a zombie, still
-/// holding its pid and start stamp, until reaped here.
+/// Reaped here: a server that exits while the daemon lives stays a zombie with its pid and stamp: #3458.
 static SPAWNED: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 
-/// Whether `pid` is a zombie: exited, but its parent (another process than
-/// this one, which reaps its own) has not reaped it yet. It still holds its
-/// pid and start stamp, so the record alone would read it as running.
+/// A zombie still holds its pid and start stamp, so the record alone reads it as running: #3458.
 fn is_zombie(pid: u32) -> bool {
     let mut cmd = Command::new("ps");
     cmd.args(["-o", "stat=", "-p", &pid.to_string()]);
@@ -252,15 +179,11 @@ fn is_zombie(pid: u32) -> bool {
     cmd.output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim_start().starts_with('Z'))
 }
 
-/// darkmux's server `rec` is alive: its record matches the live process,
-/// and that process has not exited.
 pub fn alive(rec: &EngineRecord) -> bool {
     reap_exited();
     rec.state_now() == ServerState::Running && !is_zombie(rec.pid)
 }
 
-/// [`alive`] for a server known by its pid and start stamp alone (a memory
-/// reservation names its server so).
 pub fn process_alive(pid: u32, start_stamp: u64) -> bool {
     reap_exited();
     darkmux_platform::current().process_start_stamp(pid) == Some(start_stamp) && !is_zombie(pid)
@@ -272,12 +195,7 @@ fn reap_exited() {
     }
 }
 
-/// darkmux's running server on `endpoint`, if it has one: its record matches
-/// the live process. A stale record (the process exited, or its pid now
-/// belongs to someone else) is removed and reads as none, unless workers its
-/// exited server left still hold the port ([`left_workers`]): [`ensure`]
-/// clears those under the endpoint's lock. An unreadable record claims
-/// nothing.
+/// A stale record is removed, unless workers its exited leader left hold the port: #3497.
 pub fn running(dirs: &Dirs, endpoint: &str) -> Option<EngineRecord> {
     let rec = engine_record::read_in(&dirs.records, endpoint).ok().flatten()?;
     if alive(&rec) {
@@ -289,25 +207,18 @@ pub fn running(dirs: &Dirs, endpoint: &str) -> Option<EngineRecord> {
     None
 }
 
-/// darkmux's server on `endpoint` whose leader exited while workers in its
-/// group still serve the port ([`left_workers`]), read only: a dispatch
-/// clears it, or reuses it when a running dispatch holds it.
+/// Read only: a dispatch clears it, or reuses it when one holds it: #3497.
 pub fn left_behind(dirs: &Dirs, endpoint: &str) -> Option<EngineRecord> {
     engine_record::read_in(&dirs.records, endpoint).ok().flatten().filter(|r| !alive(r) && left_workers(r))
 }
 
-/// Whether darkmux's exited server `rec` left workers in the group it led
-/// still listening on its port. Never when its pid now names another
-/// process: that pid's group could be the new process's. A group outlives
-/// its leader, and its id is not reused as a pid while any member is left.
+/// Never when its pid names another process: that pid's group could be the new process's: #3497.
 fn left_workers(rec: &EngineRecord) -> bool {
-    // A closed port answers at once; only a taken one is worth asking the
-    // host who listens (a socket listing is the slow part).
+    // A closed port answers at once; only a taken one is worth the slow socket listing.
     rec.state_now() != ServerState::PidReused && port_taken(rec.port) && listener(rec) == Listener::Darkmuxs
 }
 
-/// darkmux's live server on `endpoint`, read only: a stale record is left
-/// for [`running`] (a dispatch) to clear, so a listing changes nothing.
+/// Read only: a listing changes nothing: #3497.
 pub fn running_now(dirs: &Dirs, endpoint: &str) -> Option<EngineRecord> {
     engine_record::read_in(&dirs.records, endpoint).ok().flatten().filter(alive)
 }
@@ -341,12 +252,7 @@ pub struct EngineServer {
 }
 
 impl EngineServer {
-    /// What a server that does not answer is doing, in the words every
-    /// surface uses: "starting the model" while its start is inside
-    /// [`START_BOUND`] (darkmux stops a start that runs longer), "not
-    /// answering" after (a resident too busy to answer the listing, or one
-    /// that stopped answering). The viewer words it the same
-    /// (`ui/src/lib/engineServers.ts`).
+    /// The viewer words it the same (`ui/src/lib/engineServers.ts`): #3450.
     pub fn silent_word(&self, now_ms: u64) -> &'static str {
         if u128::from(now_ms.saturating_sub(self.started_at_ms)) < START_BOUND.as_millis() {
             "starting the model"
@@ -356,14 +262,10 @@ impl EngineServer {
     }
 }
 
-/// How long a listing waits for a server to answer `GET /v1/models`. Every
-/// server is asked at the same time, so a listing waits about this long
-/// however many servers run: well inside the 2 s a peer gives a machine card,
-/// whose specs come from the same read.
+/// Every server is asked at once, well inside the 2 s a peer gives a machine card: #3450.
 const LISTING_ANSWER_BOUND: Duration = Duration::from_millis(400);
 
-/// The model name darkmux's server `rec` answers to: `flint` for rec's (it
-/// has no `--name`, #3453), else the `--name` it was started under.
+/// rec's Flint has no `--name`: #3453.
 pub fn served_name(rec: &EngineRecord) -> String {
     if rec.engine == super::flint::ENGINE {
         return super::flint::SERVED_NAME.to_string();
@@ -371,10 +273,7 @@ pub fn served_name(rec: &EngineRecord) -> String {
     rec.argv.iter().skip_while(|a| *a != "--name").nth(1).cloned().unwrap_or_default()
 }
 
-/// (#3450) darkmux's servers running now, by endpoint id. Read only, like
-/// [`running_now`]: a stale record is left for a dispatch to clear, and an
-/// unreadable one claims nothing. Whether each answers is asked of all of
-/// them at once, within [`LISTING_ANSWER_BOUND`].
+/// Read only, every server asked at once: #3450.
 pub fn listed(dirs: &Dirs) -> Vec<EngineServer> {
     let live: Vec<EngineRecord> = engine_record::list_in(&dirs.records).0.into_iter().filter(alive).collect();
     let mut out: Vec<EngineServer> = std::thread::scope(|scope| {
@@ -408,22 +307,13 @@ pub fn listed(dirs: &Dirs) -> Vec<EngineServer> {
     out
 }
 
-/// (#3450) The memory darkmux's server `pid` holds: the one figure every
-/// surface uses (a ledger row, a dispatch's room decision, a start's
-/// reservation). It is the physical footprint of the process the server
-/// leads and of every process in the group it leads (it is spawned leading
-/// one; Tensorfold may fork workers), never RSS: both engines run on MLX,
-/// whose weights sit in Metal memory that only the footprint counts (a
-/// Flint server read live: 0.1 GiB RSS, a 24 GB footprint). `None` when the
-/// leader's footprint cannot be read (it exited, or the platform reads
-/// none).
+/// The group's physical footprint, never RSS: MLX weights sit in Metal memory (Flint: 0.1 GiB RSS,
+/// a 24 GB footprint). The one figure every surface uses: #3450.
 pub fn memory(pid: u32) -> Option<u64> {
     let host = darkmux_platform::current();
     memory_in(pid, group_listing().as_deref(), &|p| host.process_footprint(p))
 }
 
-/// [`memory`] over a `ps -axo pid=,pgid=` listing (`None` when it could not
-/// be read: the leader alone then) and a footprint reader.
 pub fn memory_in(pid: u32, ps_rows: Option<&str>, footprint: &dyn Fn(u32) -> Option<u64>) -> Option<u64> {
     let leader = footprint(pid)?;
     let workers: u64 = ps_rows
@@ -441,8 +331,6 @@ pub fn memory_in(pid: u32, ps_rows: Option<&str>, footprint: &dyn Fn(u32) -> Opt
     Some(leader + workers)
 }
 
-/// Every process and its group, as `ps -axo pid=,pgid=` lists them;
-/// `None` when the listing could not be read.
 pub fn group_listing() -> Option<String> {
     let mut cmd = Command::new("ps");
     cmd.args(["-axo", "pid=,pgid="]);
@@ -450,28 +338,21 @@ pub fn group_listing() -> Option<String> {
     cmd.output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// (#3450) darkmux's live server serving `model` (a profile model on an
-/// endpoint darkmux starts servers for): the one on its endpoint, started
-/// with its id. The context is the caller's to compare. Read only.
+/// The one on its endpoint, started with its id; the context is the caller's to compare: #3450.
 pub fn serving(dirs: &Dirs, model: &darkmux_types::ProfileModel) -> Option<EngineRecord> {
     let endpoint = model.endpoint.as_ref().and_then(|e| e.named_id())?;
     running_now(dirs, endpoint).filter(|r| r.model == model.id)
 }
 
-/// The reuse rule [`ensure`] applies, and a listing's `resident`: darkmux's
-/// server `rec` runs exactly `argv`, answers under `served_name` on `port`,
-/// and is what listens there (never a server darkmux did not start).
+/// Never a server darkmux did not start: #3453.
 pub fn serves(rec: &EngineRecord, argv: &[String], port: u16, served_name: &str) -> bool {
     rec.argv == argv && answers(port, served_name) && listens(rec)
 }
 
-/// Whether a running dispatch is using darkmux's server `rec`: asked under
-/// the endpoint's lock, right before a stop it would forbid.
+/// Asked under the endpoint's lock, right before a stop it would forbid: #3497.
 pub type Held<'a> = &'a dyn Fn(&EngineRecord) -> bool;
 
-/// Make `spec`'s server the one running on its endpoint, and wait until it
-/// answers. See the module doc for the steps; `held` is asked under the
-/// endpoint's lock before darkmux's server there is stopped.
+/// `held` is asked under the endpoint's lock before darkmux's server there is stopped: #3497.
 pub fn ensure(
     spec: &ServerSpec,
     dirs: &Dirs,
@@ -483,21 +364,12 @@ pub fn ensure(
     ensure_locked(spec, dirs, bounds, held, progress, &lock)
 }
 
-/// The endpoint's own lock, `<stem>.server.lock` (never a name the record's
-/// own `<stem>.json.lock` can take for another endpoint: holding both in one
-/// process would otherwise block on itself, since flock locks per open
-/// file). Waits for whoever holds it, with no bound and deaf to a stop, and a
-/// start in flight holds it until its server answers (minutes, for a large
-/// model): a dispatch never takes it this way. It asks with
-/// [`try_endpoint_lock`] and waits on its own terms.
+/// Why `<stem>.server.lock` (flock locks per open file): #3458. Why a dispatch never waits on it: #3509.
 pub fn endpoint_lock(dirs: &Dirs, endpoint: &str) -> Result<darkmux_types::flock::FlockGuard, ServerError> {
     darkmux_types::flock::lock_exclusive(&endpoint_lock_path(dirs, endpoint)).map_err(|e| lock_failed(dirs, endpoint, e))
 }
 
-/// (#3509) [`endpoint_lock`] without waiting: `None` while another holder
-/// has it (a start in flight there holds it until its server answers). A
-/// caller holding the machine-wide residency lock takes the endpoint's this
-/// way, and lets the residency lock go before it waits.
+/// A caller holding the residency lock takes the endpoint's this way, then lets go to wait: #3509.
 pub fn try_endpoint_lock(dirs: &Dirs, endpoint: &str) -> Result<Option<darkmux_types::flock::FlockGuard>, ServerError> {
     darkmux_types::flock::try_lock_exclusive(&endpoint_lock_path(dirs, endpoint)).map_err(|e| lock_failed(dirs, endpoint, e))
 }
@@ -510,8 +382,6 @@ fn lock_failed(dirs: &Dirs, endpoint: &str, e: anyhow::Error) -> ServerError {
     ServerError::StartFailed { endpoint: endpoint.to_string(), log: dirs.log_for(endpoint), detail: format!("{e:#}") }
 }
 
-/// [`ensure`] with the endpoint's lock already held (`_lock`, from
-/// [`endpoint_lock`] or [`try_endpoint_lock`]).
 pub fn ensure_locked(
     spec: &ServerSpec,
     dirs: &Dirs,
@@ -523,26 +393,12 @@ pub fn ensure_locked(
     ensure_watched(spec, dirs, bounds, held, progress, lock, &|| None)
 }
 
-/// Asked every [`Bounds::poll`] while a server darkmux spawned is starting:
-/// the memory pressure reading, when it has turned critical.
 pub type Watch<'a> = &'a dyn Fn() -> Option<String>;
 
-/// How long a server stopped for memory pressure gets after `SIGTERM`
-/// before `SIGKILL`. It has served nothing, so nothing is lost by killing
-/// it, and every second it lives it holds (and may still be committing)
-/// the memory the machine is short of: two seconds lets an engine that
-/// exits on `SIGTERM` release its memory in order, against the 15 s
-/// ([`STOP_GRACE`]) a server that may be mid-request gets.
+/// Why 2 s, against the 15 s a server that may be mid-request gets: #3541.
 pub const PRESSURE_STOP_GRACE: Duration = Duration::from_secs(2);
 
-/// [`ensure_locked`], watching the machine while the server it spawns
-/// starts: a start commits its memory in seconds, and a price that was too
-/// low can take a machine from fine to out of memory inside one start.
-/// `watch` is asked at every poll from the spawn until the server answers;
-/// when it names a reading, the server is stopped at once (it is darkmux's
-/// own start, under the endpoint's lock, and nothing holds it yet: only a
-/// process its record still matches is signaled) and the start fails
-/// [`ServerError::MemoryPressure`]. A server that is reused is not watched.
+/// A start commits its memory in seconds; one that turns pressure critical is stopped: #3541.
 pub fn ensure_watched(
     spec: &ServerSpec,
     dirs: &Dirs,
@@ -580,20 +436,12 @@ pub fn ensure_watched(
     Ok(Ensured::Started(rec))
 }
 
-/// Stop the server `rec` darkmux was starting, within
-/// [`PRESSURE_STOP_GRACE`], and say so; a stop that fails is named too.
 fn stopped_for_pressure(spec: &ServerSpec, dirs: &Dirs, rec: &EngineRecord, bounds: Bounds, reading: String) -> ServerError {
     let left_running = stop_locked(dirs, rec, Bounds { stop_grace: PRESSURE_STOP_GRACE, ..bounds }).err().map(|e| e.to_string());
     ServerError::MemoryPressure { endpoint: spec.endpoint.clone(), model: spec.model.clone(), reading, left_running }
 }
 
-/// (#3511) [`ensure`]'s reuse, never a start, with the endpoint's lock
-/// already held: darkmux's server on `spec`'s endpoint when it still runs
-/// this exact command (decided as `ensure` decides it), else `None` with any
-/// other server of darkmux's there stopped as `ensure` would stop it. A
-/// caller that judged the server reusable and then lost it (an evictor
-/// stopped it in between) gets `None`, and starts it through its memory
-/// decision rather than through `ensure` blind.
+/// Reuse only; a caller that lost the server since judging it starts through its memory decision: #3511.
 pub fn reuse_locked(
     spec: &ServerSpec,
     dirs: &Dirs,
@@ -605,12 +453,7 @@ pub fn reuse_locked(
     reuse_or_stop(spec, dirs, bounds, held, progress)
 }
 
-/// darkmux's running server on `spec`'s endpoint when it runs this exact
-/// command, answers under its name and is what listens on the port; any other
-/// server of darkmux's there is stopped, and `None` returned. One a running
-/// dispatch holds is never stopped: the same command still listening is
-/// reused however slowly it answers (it is busy), and another command is
-/// refused `busy`. A stale record is cleared with any workers it left.
+/// A held server is never stopped: the same command is reused, another refused `busy`: #3497.
 fn reuse_or_stop(
     spec: &ServerSpec,
     dirs: &Dirs,
@@ -637,10 +480,6 @@ fn reuse_or_stop(
     Ok(None)
 }
 
-/// [`reuse_or_stop`] for a record whose leader exited: the workers it left
-/// on the port are a dispatch's when it holds them, kept as it would keep
-/// the leader (reused for the same command, else `busy`); otherwise they are
-/// cleared with the record.
 fn keep_or_clear_left(
     spec: &ServerSpec,
     dirs: &Dirs,
@@ -659,8 +498,6 @@ fn keep_or_clear_left(
     Ok(None)
 }
 
-/// Spawn `spec.argv` detached in its own process group, its output appended
-/// to the endpoint's log, and write its record.
 fn spawn_and_record(spec: &ServerSpec, dirs: &Dirs) -> Result<EngineRecord, String> {
     let (bin, args) = spec.argv.split_first().ok_or("the command is empty")?;
     let log_path = dirs.log_for(&spec.endpoint);
@@ -677,8 +514,7 @@ fn spawn_and_record(spec: &ServerSpec, dirs: &Dirs) -> Result<EngineRecord, Stri
     let mut cmd = Command::new(bin);
     cmd.args(args).stdin(Stdio::null()).stdout(log).stderr(err);
     crate::process::pin_cwd(&mut cmd);
-    // Its own group: a terminal's Ctrl-C to the dispatch that started it
-    // must not take the server down with it.
+    // Its own group, so a terminal's Ctrl-C to the dispatch does not take the server down: #3458.
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd.spawn().map_err(|e| format!("could not run `{bin}`: {e}"))?;
     let pid = child.id();
@@ -715,7 +551,7 @@ fn spawn_and_record(spec: &ServerSpec, dirs: &Dirs) -> Result<EngineRecord, Stri
     Ok(rec)
 }
 
-/// A freshly spawned process may not show a start time for a moment.
+/// A freshly spawned process may not show a start time for a moment: #3458.
 fn start_stamp_of(pid: u32) -> Option<u64> {
     (0..20).find_map(|_| {
         let s = darkmux_platform::current().process_start_stamp(pid);
@@ -726,12 +562,10 @@ fn start_stamp_of(pid: u32) -> Option<u64> {
     })
 }
 
-/// Why a started server is not ready.
 enum NotReady {
-    /// Something darkmux did not start answers on the port (#3453 review).
+    /// Why: #3453.
     Foreign(PortHolder),
     Failed(String),
-    /// Memory pressure turned critical; the reading.
     Pressure(String),
 }
 
@@ -749,22 +583,17 @@ fn wait_ready(
         if !alive(rec) {
             return Err(NotReady::Failed(format!("it exited during its start{}", log_tail(&dirs.log_for(&spec.endpoint)))));
         }
-        // Before the answer is read: a server that answers on a machine
-        // out of memory is stopped like one still loading.
+        // A server that answers on a machine out of memory is stopped like one still loading: #3541.
         if let Some(reading) = watch() {
             return Err(NotReady::Pressure(reading));
         }
         if answers(spec.port, &spec.served_name) {
-            // The answer is darkmux's only when its own server is the listener.
+            // Why: #3453.
             if let Some(holder) = listener(rec).holder() {
                 return Err(NotReady::Foreign(holder));
             }
-            // The watch ends at the first answer. For Tensorfold that is
-            // the whole commitment: its footprint read at ready, before any
-            // request, was 25 GB at an 8k context, 32 GB at 64k and 62 GB
-            // at 262k, so its KV cache is committed before `/v1/models`
-            // answers. Flint's cache grows after ready, as its context
-            // fills; watching that growth is #3539's.
+            // The watch ends at the first answer: Tensorfold commits its KV cache before it answers (25 GB
+            // at 8k, 62 GB at 262k); watching Flint's growth after ready is #3539.
             progress(Progress::Ready { elapsed: began.elapsed() });
             return Ok(());
         }
@@ -783,7 +612,6 @@ fn wait_ready(
     }
 }
 
-/// The last lines of the server's log, for a failed start's message.
 fn log_tail(log: &Path) -> String {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with("--- darkmux started")).collect();
@@ -795,49 +623,27 @@ fn log_tail(log: &Path) -> String {
     }
 }
 
-/// Stop darkmux's server `rec`, taking the endpoint's lock.
 pub fn stop(dirs: &Dirs, rec: &EngineRecord, bounds: Bounds) -> Result<(), ServerError> {
     let _lock = lock_for_stop(dirs, rec)?;
     stop_locked(dirs, rec, bounds).map(|_| ())
 }
 
-/// Stop darkmux's server `rec` to make room, unless `held` says a running
-/// dispatch uses it, asked under the endpoint's lock so a dispatch that took
-/// it up since the caller looked is seen. `Ok(false)`: held, left running.
+/// Asked under the endpoint's lock, so a dispatch that took it up since is seen: #3497.
 pub fn stop_unless_held(dirs: &Dirs, rec: &EngineRecord, bounds: Bounds, held: Held<'_>) -> Result<bool, ServerError> {
     stop_if_idle(dirs, rec, bounds, held).map(|o| o != StopOutcome::Held)
 }
 
-/// (#3450) What [`stop_if_idle`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopOutcome {
-    /// darkmux's server was signaled and is gone.
     Stopped,
-    /// A running dispatch holds it: left running.
     Held,
-    /// (#3450) The thermal stop signaled it without the endpoint's lock,
-    /// which a start in flight held past [`THERMAL_LOCK_WAIT`].
+    /// Why: #3450.
     StoppedWithoutLock,
-    /// Nothing was signaled: the record no longer matched a live process of
-    /// darkmux's (it exited, or another process holds its pid or port). The
-    /// stale record is removed.
     NotRunning,
 }
 
-/// (#3450, operator "Stop all") The thermal tier-5 stop: like
-/// [`stop_if_idle`] under the endpoint's lock, but asking no lease, so a
-/// server a running dispatch holds is stopped too. Still only a process its
-/// record matches is signaled (`NotRunning` otherwise). Never for `machine
-/// eject`, which keeps held servers.
-///
-/// A start holds the endpoint's lock until its model answers (up to
-/// [`START_BOUND`]), and a server still loading is the likeliest heat
-/// source, so the stop does not wait that out: it tries the lock for
-/// [`THERMAL_LOCK_WAIT`], then stops the server without it
-/// ([`StopOutcome::StoppedWithoutLock`]). The record and identity check
-/// (pid and start stamp) still decide what is signaled; the start in flight
-/// then fails with its own `dispatch.error`, the operator's chosen tradeoff
-/// at `critical`.
+/// Asks no lease, so a held server stops too; never for `machine eject`: #3450.
+/// Tries the lock for [`THERMAL_LOCK_WAIT`], then stops without it: a start holds it up to [`START_BOUND`].
 pub fn stop_for_thermal(dirs: &Dirs, rec: &EngineRecord, bounds: Bounds) -> Result<StopOutcome, ServerError> {
     let lock_path = engine_record::path_in(&dirs.records, &rec.endpoint).with_extension("server.lock");
     let lock = lock_within(&lock_path, THERMAL_LOCK_WAIT)
@@ -850,8 +656,6 @@ pub fn stop_for_thermal(dirs: &Dirs, rec: &EngineRecord, bounds: Bounds) -> Resu
     })
 }
 
-/// The lock at `path`, tried until `wait` passes; `None` when another
-/// holder kept it that long.
 fn lock_within(path: &Path, wait: Duration) -> anyhow::Result<Option<darkmux_types::flock::FlockGuard>> {
     let until = Instant::now() + wait;
     loop {
@@ -863,12 +667,9 @@ fn lock_within(path: &Path, wait: Duration) -> anyhow::Result<Option<darkmux_typ
     }
 }
 
-/// How long the thermal stop tries for an endpoint's lock before it stops
-/// the server without it.
 pub const THERMAL_LOCK_WAIT: Duration = Duration::from_secs(2);
 const THERMAL_LOCK_POLL: Duration = Duration::from_millis(100);
 
-/// [`stop_unless_held`], saying which of the three it was.
 pub fn stop_if_idle(dirs: &Dirs, rec: &EngineRecord, bounds: Bounds, held: Held<'_>) -> Result<StopOutcome, ServerError> {
     let _lock = lock_for_stop(dirs, rec)?;
     if held(rec) {
@@ -877,11 +678,7 @@ pub fn stop_if_idle(dirs: &Dirs, rec: &EngineRecord, bounds: Bounds, held: Held<
     Ok(if stop_locked(dirs, rec, bounds)? { StopOutcome::Stopped } else { StopOutcome::NotRunning })
 }
 
-/// (#3509) [`stop_unless_held`] without waiting for the endpoint's lock:
-/// `Ok(false)`, left running, while another holder has it (a start in flight
-/// there, or a reuse being decided). An evictor holding the machine-wide
-/// residency lock stops servers this way, so it never waits on an
-/// endpoint's lock while holding the machine's.
+/// An evictor holding the residency lock stops servers this way, never waiting on an endpoint's: #3509.
 pub fn try_stop_unless_held(dirs: &Dirs, rec: &EngineRecord, bounds: Bounds, held: Held<'_>) -> Result<bool, ServerError> {
     let taken = darkmux_types::flock::try_lock_exclusive(&endpoint_lock_path(dirs, &rec.endpoint))
         .map_err(|e| ServerError::StopFailed { endpoint: rec.endpoint.clone(), pid: rec.pid, detail: format!("{e:#}") })?;
@@ -899,33 +696,24 @@ fn lock_for_stop(dirs: &Dirs, rec: &EngineRecord) -> Result<darkmux_types::flock
         .map_err(|e| ServerError::StopFailed { endpoint: rec.endpoint.clone(), pid: rec.pid, detail: format!("{e:#}") })
 }
 
-/// [`stop`] with the lock already held. Signals only a process the record
-/// still matches, or the workers its exited server left on the port
-/// ([`left_workers`]); a stale record is then removed. `true` when anything
-/// was signaled.
+/// Signals only a process the record matches, or the workers its exited leader left: #3497.
 fn stop_locked(dirs: &Dirs, rec: &EngineRecord, bounds: Bounds) -> Result<bool, ServerError> {
     use darkmux_types::child_registry::{SIGKILL, SIGTERM};
     let failed = |detail: String| ServerError::StopFailed { endpoint: rec.endpoint.clone(), pid: rec.pid, detail };
     let mut signaled = false;
-    // Only a server the record still matches is ever signaled; a stale
-    // record names a pid (and so a group) that may be someone else's now.
+    // A stale record names a pid, and so a group, that may be someone else's now.
     if alive(rec) {
         signaled = true;
         signal_server(rec.pid, SIGTERM).map_err(|e| failed(format!("SIGTERM: {e}")))?;
         let exited = gone_within(rec, bounds);
-        // Whether or not the server exited on SIGTERM, a worker in its group
-        // may have ignored it: SIGKILL the group. Its id cannot be reused
-        // while any member is left, and with none left this is a no-op.
+        // A worker may have ignored SIGTERM; the group's id cannot be reused while a member is left: #3458.
         let _ = darkmux_types::child_registry::kill_group(rec.pid, SIGKILL);
-        // That SIGKILL may already have ended the server; signal it only if
-        // it is still alive.
         if !exited && alive(rec) {
             signal_server(rec.pid, SIGKILL).map_err(|e| failed(format!("SIGKILL: {e}")))?;
             gone_within(rec, bounds);
         }
     } else if left_workers(rec) {
-        // Its server exited first (a crash, or a server that daemonized):
-        // the group it led still holds the port, and is darkmux's.
+        // Its server exited first; the group it led still holds the port, and is darkmux's: #3497.
         signaled = true;
         let _ = darkmux_types::child_registry::kill_group(rec.pid, SIGTERM);
         port_closed_within(rec.port, bounds);
@@ -941,7 +729,6 @@ fn stop_locked(dirs: &Dirs, rec: &EngineRecord, bounds: Bounds) -> Result<bool, 
     Ok(signaled)
 }
 
-/// Wait up to the stop grace for nothing to accept connections on `port`.
 fn port_closed_within(port: u16, bounds: Bounds) {
     let until = Instant::now() + bounds.stop_grace;
     while port_taken(port) && Instant::now() < until {
@@ -949,20 +736,13 @@ fn port_closed_within(port: u16, bounds: Bounds) {
     }
 }
 
-/// Signal the server's process group (it leads one: `spawn_and_record`, so
-/// the group is the server and every worker it forked) and the server
-/// itself, which may have left that group. Called only right after
-/// `alive(rec)`, so the pid is darkmux's; "no such process" for either is
-/// not an error (it already exited, or it leads no group).
+/// The group and the server itself, which may have left it; only right after `alive(rec)`: #3458.
 fn signal_server(pid: u32, sig: i32) -> std::io::Result<()> {
     use darkmux_types::child_registry::{kill_group, kill_pid};
     ok_if_gone(kill_group(pid, sig), || is_zombie(pid)).and_then(|()| ok_if_gone(kill_pid(pid, sig), || is_zombie(pid)))
 }
 
-/// A signal's result, with "the process is gone" read as success: ESRCH,
-/// and EPERM when `zombie` says the target is a zombie (macOS answers EPERM,
-/// not ESRCH, for a group whose only member is a zombie: exited, not yet
-/// reaped). `zombie` is asked only for an EPERM.
+/// macOS answers EPERM, not ESRCH, for a group whose only member is a zombie: #3458.
 fn ok_if_gone(result: std::io::Result<()>, zombie: impl FnOnce() -> bool) -> std::io::Result<()> {
     use darkmux_types::child_registry::{EPERM, ESRCH};
     match result {
@@ -983,28 +763,20 @@ fn gone_within(rec: &EngineRecord, bounds: Bounds) -> bool {
     false
 }
 
-/// Whether anything accepts a connection on loopback `port`.
 pub fn port_taken(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
-/// Who listens on the port of darkmux's server `rec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Listener {
-    /// Every listener is the recorded server or a process in the group it
-    /// leads.
     Darkmuxs,
     Nobody,
-    /// These listeners are neither.
     Foreign(Vec<u32>),
-    /// The host could not say, asked twice.
     Unknown,
 }
 
 impl Listener {
-    /// The [`PortHolder`] a start reports when the answer on the port is not
-    /// darkmux's server's; `None` when it is.
     fn holder(self) -> Option<PortHolder> {
         match self {
             Listener::Darkmuxs => None,
@@ -1015,17 +787,13 @@ impl Listener {
     }
 }
 
-/// How long darkmux waits before asking the host again who listens, when
-/// it could not say: a listing of sockets can fail for a moment.
+/// A listing of sockets can fail for a moment: #3497.
 const LISTENERS_RETRY: Duration = Duration::from_millis(100);
 
-/// [`Listener`] on `rec`'s port, asked of this machine.
 pub fn listener(rec: &EngineRecord) -> Listener {
     listener_by(rec, darkmux_platform::current())
 }
 
-/// [`listener`], asked of `host`. A read that cannot say is asked again
-/// once before it reads as [`Listener::Unknown`].
 pub fn listener_by(rec: &EngineRecord, host: &dyn darkmux_platform::Platform) -> Listener {
     let read = || host.tcp_listeners(rec.port);
     let pids = read().or_else(|| {
@@ -1044,27 +812,19 @@ pub fn listener_by(rec: &EngineRecord, host: &dyn darkmux_platform::Platform) ->
     }
 }
 
-/// (#3453 review) Whether darkmux's server `rec` is what listens on its
-/// port: every listener there is the recorded server or a process in the
-/// group it leads (it is spawned leading its own; Tensorfold may serve from
-/// a worker). A name proves nothing (every Flint server answers `flint`), so
-/// this is what makes an answer on the port darkmux's. Nothing listening,
-/// or a platform that cannot say (asked twice), is not darkmux's.
+/// Why: #3453 (a name proves nothing; every Flint server answers `flint`).
 pub fn listens(rec: &EngineRecord) -> bool {
     listens_by(rec, darkmux_platform::current())
 }
 
-/// [`listens`], asked of `host`.
 pub fn listens_by(rec: &EngineRecord, host: &dyn darkmux_platform::Platform) -> bool {
     listener_by(rec, host) == Listener::Darkmuxs
 }
 
-/// Whether the server on `port` lists `served_name` at `GET /v1/models`.
 fn answers(port: u16, served_name: &str) -> bool {
     answers_within(port, served_name, Duration::from_secs(2))
 }
 
-/// [`answers`], waiting at most `bound`.
 fn answers_within(port: u16, served_name: &str, bound: Duration) -> bool {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(bound).build();
     let Ok(resp) = agent.get(&format!("http://127.0.0.1:{port}/v1/models")).call() else { return false };
@@ -1083,8 +843,7 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
-    /// A stand-in engine: `serve MODEL --port P --name N [--fail|--slow S|--ignore-term]`.
-    /// It answers `GET /v1/models` with `N`, the shape Tensorfold answers.
+    /// A stand-in engine answering `GET /v1/models` with `N`, the shape Tensorfold answers.
     const FAKE: &str = r#"
 import json, signal, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1144,9 +903,7 @@ S(("127.0.0.1", port), H).serve_forever()
         script: PathBuf,
     }
 
-    /// A failed assertion must not leave a stand-in server running: every
-    /// server the fixture's records still name as running is killed when the
-    /// test ends, pass or fail.
+    /// A failed assertion must not leave a stand-in server running.
     impl Drop for Fixture {
         fn drop(&mut self) {
             for rec in engine_record::list_in(&self.dirs.records).0 {
@@ -1167,7 +924,7 @@ S(("127.0.0.1", port), H).serve_forever()
         Fixture { _dir: dir, dirs, script }
     }
 
-    // A port held for this test alone (#3488).
+    // Why: #3488.
     use darkmux_types::test_ports::fixture_port as free_port;
 
     fn spec(f: &Fixture, endpoint: &str, model: &str, port: u16, extra: &[&str]) -> ServerSpec {
@@ -1202,8 +959,6 @@ S(("127.0.0.1", port), H).serve_forever()
         false
     }
 
-    /// Start, reuse, stop: a second ensure of the same command reuses the
-    /// server; a stop takes it down, frees the port and removes the record.
     #[test]
     fn a_server_starts_is_reused_and_stops() {
         let f = fixture();
@@ -1223,7 +978,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(engine_record::read_in(&f.dirs.records, "tf").unwrap(), None, "the record is gone");
     }
 
-    /// Another model on the endpoint replaces darkmux's server there.
     #[test]
     fn another_model_on_the_endpoint_replaces_darkmuxs_server() {
         let f = fixture();
@@ -1237,9 +991,7 @@ S(("127.0.0.1", port), H).serve_forever()
         stop(&f.dirs, b.record(), quick()).unwrap();
     }
 
-    /// The same model under a changed command (other `engine_args`) is
-    /// restarted, never reused: what the server runs must be what the
-    /// profile says.
+    /// The command must be what the profile says.
     #[test]
     fn a_changed_command_for_the_same_model_restarts_the_server() {
         let f = fixture();
@@ -1251,8 +1003,6 @@ S(("127.0.0.1", port), H).serve_forever()
         stop(&f.dirs, b.record(), quick()).unwrap();
     }
 
-    /// A port something else holds is refused, never reused or taken over,
-    /// and nothing is spawned or recorded.
     #[test]
     fn a_port_something_else_holds_is_refused() {
         let f = fixture();
@@ -1265,8 +1015,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(engine_record::read_in(&f.dirs.records, "tf").unwrap(), None);
     }
 
-    /// A server that exits during its start fails the start naming its log
-    /// and its last output, and leaves no record.
     #[test]
     fn a_server_that_exits_during_its_start_fails_naming_its_log() {
         let f = fixture();
@@ -1277,7 +1025,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(engine_record::read_in(&f.dirs.records, "tf").unwrap(), None);
     }
 
-    /// A server that does not answer in time is stopped, and the start fails.
     #[test]
     fn a_server_that_does_not_answer_in_time_is_stopped() {
         let f = fixture();
@@ -1288,7 +1035,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(engine_record::read_in(&f.dirs.records, "tf").unwrap(), None, "no record survives a failed start");
     }
 
-    /// A server that ignores SIGTERM is SIGKILLed after the grace.
     #[test]
     fn a_server_that_ignores_sigterm_is_killed_after_the_grace() {
         let f = fixture();
@@ -1299,9 +1045,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(rec.state_now(), ServerState::Exited);
     }
 
-    /// A record whose pid now belongs to another process is stale: it is
-    /// removed, and that process is never signaled. The "other process" is
-    /// this test itself, so a wrong signal would end the test run.
+    /// The "other process" is this test itself, so a wrong signal would end the test run.
     #[test]
     fn a_record_whose_pid_was_reused_is_never_signaled() {
         let f = fixture();
@@ -1336,8 +1080,7 @@ S(("127.0.0.1", port), H).serve_forever()
         darkmux_types::residency_lease::process_alive(pid) && !is_zombie(pid)
     }
 
-    /// (#3458 review) A stop takes down the server's whole process group, so a
-    /// worker it forked never outlives it.
+    /// Why: #3458.
     #[test]
     fn a_stop_takes_down_the_servers_forked_workers() {
         let f = fixture();
@@ -1354,10 +1097,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!pid_alive(child), "the forked worker died with its server");
     }
 
-    /// (#3458 review) A server that is alive and runs the same command but
-    /// does not answer under the `darkmux:` name is never reused: darkmux
-    /// replaces it (and here the replacement never answers either, so the
-    /// start fails rather than returning the silent server as ready).
+    /// Why: #3458.
     #[test]
     fn a_server_that_does_not_answer_under_its_name_is_not_reused() {
         let f = fixture();
@@ -1372,14 +1112,13 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!matches!(result, Ok(Ensured::Reused(_))), "never reused: {result:?}");
     }
 
-    /// (#3458 review) A record that cannot be written leaves no server
-    /// running: the spawned process is killed, never orphaned.
+    /// Why: #3458.
     #[test]
     fn a_record_that_cannot_be_written_leaves_no_server() {
         let f = fixture();
         std::fs::create_dir_all(&f.dirs.records).unwrap();
         std::fs::create_dir_all(&f.dirs.logs).unwrap();
-        // Make the record file's own name a directory, so the rename fails.
+        // The record file's own name is a directory, so the rename fails.
         std::fs::create_dir_all(engine_record::path_in(&f.dirs.records, "tf")).unwrap();
         let port = free_port();
         let err = ensure(&spec(&f, "tf", "m/a", port, &[]), &f.dirs, quick(), &not_held, &mut no_progress()).unwrap_err();
@@ -1388,14 +1127,11 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!port_taken(port), "no server survives a failed record write");
     }
 
-    /// (#3458 review) A dead server whose parent is another process (a
-    /// zombie it has not reaped) is not darkmux's running server, and a stop
-    /// of it ends at once instead of timing out.
+    /// Why: #3458.
     #[test]
     fn a_dead_server_another_process_has_not_reaped_is_not_running() {
         let f = fixture();
-        // A parent that spawns a child and never reaps it: the child exits
-        // at once and stays a zombie of that parent.
+        // A parent that never reaps its child: the child stays its zombie.
         let mut parent = Command::new("python3")
             .args(["-c", "import os,time,sys\npid=os.fork()\nif pid==0: os._exit(0)\nprint(pid,flush=True)\ntime.sleep(30)"])
             .stdout(Stdio::piped())
@@ -1430,8 +1166,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let _ = parent.wait();
     }
 
-    /// (#3458 re-review) A worker that ignores SIGTERM is SIGKILLed with its
-    /// group even when the server itself exits on SIGTERM.
+    /// Why: #3458.
     #[test]
     fn a_worker_that_ignores_sigterm_dies_with_the_stop() {
         let f = fixture();
@@ -1451,8 +1186,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!survived, "the SIGTERM-ignoring worker died with the stop");
     }
 
-    /// (#3458 re-review) A server that moved itself out of its own process
-    /// group is still stopped, by its pid.
+    /// Why: #3458.
     #[test]
     fn a_server_that_left_its_group_is_still_stopped() {
         let f = fixture();
@@ -1462,8 +1196,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(rec.state_now(), ServerState::Exited);
     }
 
-    /// A process darkmux did not start, serving the stand-in's answer for
-    /// `name` on `port` after `delay` seconds; killed when dropped.
     struct Foreign(Child);
 
     impl Drop for Foreign {
@@ -1483,11 +1215,7 @@ S(("127.0.0.1", port), H).serve_forever()
         Foreign(child)
     }
 
-    /// (#3453 review, probe 1) A foreign server that binds the port while
-    /// darkmux's own server is still starting, answering under the very name
-    /// darkmux waits for (every Flint server answers `flint`), is not
-    /// darkmux's: the start fails `port_in_use`, darkmux's server is
-    /// stopped and unrecorded, and the foreign one is untouched.
+    /// Why: #3453.
     #[test]
     fn a_foreign_server_that_binds_during_the_start_is_never_taken_as_ready() {
         let f = fixture();
@@ -1502,10 +1230,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(answers(port, &s.served_name), "and still serving");
     }
 
-    /// (#3453 review, probe 2) darkmux's recorded server is alive and runs the
-    /// same command but is not what listens on the port; a foreign server
-    /// answering the same name is. It is never reused: darkmux stops its own
-    /// and refuses the port.
+    /// Why: #3453.
     #[test]
     fn a_live_record_behind_a_foreign_listener_is_never_reused() {
         let f = fixture();
@@ -1524,8 +1249,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!alive(&ours), "darkmux's own non-listening server was stopped");
     }
 
-    /// (#3453 review) `listens` is darkmux's server or a process in the group
-    /// it leads, never another process on the port.
+    /// Why: #3453.
     #[test]
     fn listens_is_the_recorded_servers_group_and_nothing_else() {
         let f = fixture();
@@ -1543,9 +1267,7 @@ S(("127.0.0.1", port), H).serve_forever()
         stop(&f.dirs, &rec, quick()).unwrap();
     }
 
-    /// (#3453 re-review) `listens_by` against a fake host: the recorded pid or
-    /// a process in its group is darkmux's; a foreign listener, nothing
-    /// listening, or a host that cannot say (`None`) is not.
+    /// Why: #3453.
     #[test]
     fn listens_is_false_when_the_host_cannot_say() {
         use darkmux_platform::FakePlatform;
@@ -1578,8 +1300,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!listens_by(&rec, &cannot_say), "a host that cannot say is not darkmux's");
     }
 
-    /// (#3458 re-review) A server that left its group while a worker stayed
-    /// in it is stopped too: the group and the server are each signaled.
+    /// Why: #3458.
     #[test]
     fn a_server_that_left_its_group_behind_a_worker_is_still_stopped() {
         let f = fixture();
@@ -1589,8 +1310,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(rec.state_now(), ServerState::Exited);
     }
 
-    /// SIGKILLs the process group `0` leads when dropped, so a worker a
-    /// failed assertion left behind does not outlive the test.
+    /// Kills the group when dropped, so a worker a failed assertion left does not outlive the test.
     struct KillGroup(u32);
 
     impl Drop for KillGroup {
@@ -1599,9 +1319,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// A server whose leader exited while a worker it forked still serves
-    /// its port: spawned and recorded, then waited on until the leader is
-    /// gone and the worker answers.
     fn leader_gone_worker_serving(f: &Fixture, endpoint: &str, port: u16) -> (EngineRecord, KillGroup) {
         let rec = spawn_and_record(&spec(f, endpoint, "m/a", port, &["--daemonize"]), &f.dirs).unwrap();
         let guard = KillGroup(rec.pid);
@@ -1613,8 +1330,7 @@ S(("127.0.0.1", port), H).serve_forever()
         (rec, guard)
     }
 
-    /// A stop of a server whose leader already exited still takes down the
-    /// workers left in its group: none outlives the stop holding the port.
+    /// Why: #3497.
     #[test]
     fn a_stop_takes_down_the_workers_a_gone_leader_left() {
         let f = fixture();
@@ -1624,9 +1340,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!port_taken(port), "the worker its leader left is gone with the stop");
     }
 
-    /// darkmux's own server whose leader exited, its worker still on the
-    /// port, is darkmux's to clear: a start on the endpoint stops that
-    /// worker and starts, rather than refusing the port as someone else's.
+    /// Why: #3497.
     #[test]
     fn a_gone_leaders_worker_is_cleared_not_read_as_someone_elses() {
         let f = fixture();
@@ -1640,9 +1354,7 @@ S(("127.0.0.1", port), H).serve_forever()
         stop(&f.dirs, started.record(), quick()).unwrap();
     }
 
-    /// One read that cannot say who listens is asked again once: a host
-    /// that answers on the second read finds darkmux's server; two
-    /// unreadable reads in a row are still not darkmux's.
+    /// Why: #3497.
     #[test]
     fn listens_asks_the_host_again_once_when_it_cannot_say() {
         use darkmux_platform::FakePlatform;
@@ -1671,9 +1383,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!listens_by(&rec, &host(2)), "two reads that cannot say are not darkmux's");
     }
 
-    /// A server a running dispatch holds is never stopped for another
-    /// command on its endpoint: the start is refused `busy`, naming the
-    /// model it serves, and the server is untouched.
+    /// Why: #3497.
     #[test]
     fn a_held_server_is_never_replaced_by_another_command() {
         let f = fixture();
@@ -1688,9 +1398,7 @@ S(("127.0.0.1", port), H).serve_forever()
         stop(&f.dirs, a.record(), quick()).unwrap();
     }
 
-    /// A held server running the same command that does not answer under
-    /// its name in time (busy) is reused, never stopped under the dispatch
-    /// using it.
+    /// Why: #3497.
     #[test]
     fn a_held_server_that_does_not_answer_in_time_is_reused() {
         let f = fixture();
@@ -1706,8 +1414,7 @@ S(("127.0.0.1", port), H).serve_forever()
         stop(&f.dirs, &up, quick()).unwrap();
     }
 
-    /// An idle server is stopped to make room; one held by the time the
-    /// endpoint's lock is taken is left running.
+    /// Why: #3497.
     #[test]
     fn a_stop_to_make_room_leaves_a_held_server_running() {
         let f = fixture();
@@ -1718,10 +1425,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(a.record().state_now(), ServerState::Exited);
     }
 
-    /// A record whose pid now names another process is never read as
-    /// having left workers, even when that process leads a group listening
-    /// on the recorded port: its group is the new process's, and a stop
-    /// signals nothing.
+    /// Why: #3497.
     #[test]
     fn a_reused_pids_group_on_the_port_is_never_signaled() {
         let f = fixture();
@@ -1761,10 +1465,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(port_taken(port), "the other process's server still answers: never signaled");
     }
 
-    /// A held server whose leader exited while its worker still serves the
-    /// port is the dispatch's server all the same: another command on the
-    /// endpoint is refused `busy` (asked under the lock), never started in
-    /// its place; the same command is reused.
+    /// Why: #3497.
     #[test]
     fn a_held_server_whose_leader_is_gone_is_never_replaced() {
         let f = fixture();
@@ -1784,9 +1485,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(same, Ok(Ensured::Reused(rec)));
     }
 
-    /// A signal to a process that is gone succeeds: ESRCH always, EPERM only
-    /// for a zombie (asked only then); any other error, and EPERM for a live
-    /// process, stays an error.
+    /// Why: #3458.
     #[test]
     fn a_signal_to_a_gone_process_is_success_and_nothing_else_is() {
         use darkmux_types::child_registry::{EPERM, ESRCH};
@@ -1796,11 +1495,10 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(ok_if_gone(err(ESRCH), never).is_ok(), "no such process: already gone");
         assert!(ok_if_gone(err(EPERM), || true).is_ok(), "EPERM for a zombie: gone");
         assert_eq!(ok_if_gone(err(EPERM), || false).unwrap_err().raw_os_error(), Some(EPERM), "EPERM for a live process");
-        // EINVAL (an invalid signal number): 22 on macOS and Linux alike.
+        // EINVAL: 22 on macOS and Linux alike.
         assert_eq!(ok_if_gone(err(22), never).unwrap_err().raw_os_error(), Some(22));
     }
 
-    /// A child leading its own group, killed with it and reaped when dropped.
     struct Reaped(Child);
 
     impl Drop for Reaped {
@@ -1810,7 +1508,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// A record for `pid` on `endpoint`, as darkmux writes one, read now.
     fn record_of(f: &Fixture, endpoint: &str, engine: &str, pid: u32, port: u16, argv: &[&str]) -> EngineRecord {
         let stamp = (0..50).find_map(|_| {
             std::thread::sleep(Duration::from_millis(10));
@@ -1833,22 +1530,18 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#3450) A listing names darkmux's live servers, answering or still
-    /// starting, and never a stale record, which it leaves on disk for a
-    /// dispatch to clear.
+    /// Why: #3450.
     #[test]
     fn a_listing_names_darkmuxs_live_servers_and_changes_nothing() {
         let f = fixture();
         let s = spec(&f, "tf", "m/a", free_port(), &[]);
         let up = ensure(&s, &f.dirs, quick(), &not_held, &mut no_progress()).unwrap();
-        // A server whose model is still starting: alive, not yet bound.
         let mut starting = Command::new("sleep");
         starting.arg("30");
         std::os::unix::process::CommandExt::process_group(&mut starting, 0);
         let starting = Reaped(starting.spawn().unwrap());
         let starting_rec = record_of(&f, "zz", "tensorfold", starting.0.id(), free_port(), &["tf", "--name", "darkmux:m/a"]);
         engine_record::write_in(&f.dirs.records, &starting_rec).unwrap();
-        // A stale record: its process exited.
         let mut gone = Command::new("true").spawn().unwrap();
         let gone_pid = gone.id();
         gone.wait().unwrap();
@@ -1866,8 +1559,7 @@ S(("127.0.0.1", port), H).serve_forever()
         stop(&f.dirs, up.record(), quick()).unwrap();
     }
 
-    /// (#3450) rec's Flint takes no name, so its server answers `flint`;
-    /// every other engine answers the `--name` darkmux started it under.
+    /// Why: #3453.
     #[test]
     fn a_servers_wire_name_is_flint_for_rec_and_its_name_flag_otherwise() {
         let f = fixture();
@@ -1878,8 +1570,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(served_name(&record_of(&f, "tf", "tensorfold", 2, 1, &["tf"])), "", "no name flag, no name");
     }
 
-    /// (#3450) The server serving a profile model is the live one on its
-    /// endpoint started with its id, never another endpoint's or model's.
+    /// Why: #3450.
     #[test]
     fn the_server_serving_a_model_is_its_endpoints_with_its_id() {
         let f = fixture();
@@ -1898,9 +1589,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(serving(&f.dirs, &model("m/a", "other")), None, "another endpoint");
     }
 
-    /// (#3450 review) A stop says whether it stopped anything: a server it
-    /// stopped, one a running dispatch holds, and a record whose process is
-    /// gone (nothing signaled) are three answers, never all "stopped".
+    /// Why: #3450.
     #[test]
     fn a_stop_says_whether_it_stopped_held_or_found_nothing() {
         let f = fixture();
@@ -1917,9 +1606,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(stop_if_idle(&f.dirs, &rec, quick(), &not_held), Ok(StopOutcome::NotRunning), "nothing left to signal");
     }
 
-    /// (#3450, operator 2026-11-10 "Stop all") The thermal stop asks no
-    /// lease, so it stops a server a running dispatch holds; it still takes
-    /// the endpoint lock and signals only a process its record matches.
+    /// Why: #3450.
     #[test]
     fn a_thermal_stop_ignores_leases_never_a_process_its_record_does_not_match() {
         let f = fixture();
@@ -1941,17 +1628,11 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(darkmux_platform::current().process_start_stamp(stranger.0.id()).is_some(), "a reused pid is never signaled");
     }
 
-    /// (#3450) A server's memory is one figure everywhere (the ledger, a
-    /// dispatch's room decision, a start's reservation): the physical
-    /// footprint of the process it leads and of every process in its group,
-    /// never RSS. Read live: a Flint server is one process with 0.1 GiB RSS
-    /// and a 24 GB footprint (its model in Metal memory), and a server's
-    /// leader can be tiny while a forked worker holds the weights.
+    /// Why: #3450.
     #[test]
     fn a_servers_memory_is_its_groups_footprint_never_rss() {
         let flint = |pid: u32| (pid == 43963).then_some(24_000_000_000u64);
         assert_eq!(memory_in(43963, Some("  43963  43963\n"), &flint), Some(24_000_000_000));
-        // A tiny leader, a worker holding the weights, a stranger's process.
         let rows = "  100  100\n  101  100\n  300  300\n";
         let fp = |pid: u32| match pid {
             100 => Some(10 << 20),
@@ -1962,7 +1643,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(memory_in(100, Some(rows), &fp), Some((10 << 20) + 20_000_000_000));
         assert_eq!(memory_in(100, None, &fp), Some(10 << 20), "no process listing: the leader alone");
         assert_eq!(memory_in(100, Some(rows), &|p| (p != 100).then_some(1)), None, "no footprint for the leader: not measured");
-        // On this machine: a leader that forked a child holds both.
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "sleep 30 & sleep 30"]);
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
@@ -1975,11 +1655,7 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#3450 review) The thermal stop does not wait out a start holding
-    /// the endpoint's lock (a start holds it through `wait_ready`, up to
-    /// START_BOUND): it tries for [`THERMAL_LOCK_WAIT`], then stops the
-    /// server without the lock, the record and identity check still
-    /// deciding what is signaled, and says it did.
+    /// Why: #3450.
     #[test]
     fn a_thermal_stop_does_not_wait_out_a_held_endpoint_lock() {
         let f = fixture();

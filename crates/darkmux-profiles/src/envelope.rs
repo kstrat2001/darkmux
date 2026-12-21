@@ -1,18 +1,8 @@
-//! Shared declared-vs-loaded context comparison (#544).
-//!
-//! Whether a resident instance is one a dispatch would use is not decided
-//! here: the dispatch residency preflight owns that rule
-//! (`darkmux_crew::dispatch_internal::decide_preflight`, contract 4: only
-//! darkmux's own instance at the profile's window or more), and the lab's
-//! pre-run warning and `darkmux doctor`'s residency rows read it.
+//! Declared-vs-loaded context comparison (#544). Whether a resident is usable is the dispatch
+//! preflight's rule (`darkmux_crew::dispatch_internal::decide_preflight`, contract 4).
 
-/// Declared vs loaded context windows differ enough to flag?
-///
-/// A 5% tolerance absorbs benign rounding (a profile declaring `262000`
-/// against a `262144` power-of-two load) while still catching a real
-/// envelope swap (e.g. `262000` declared vs `101000` loaded). A loaded
-/// context of `0` means `lms ps` didn't report one — we can't tell, so we
-/// don't flag.
+/// 5% absorbs rounding (262000 vs a 262144 load) and still catches a swapped envelope. `0` is
+/// unreported: not flagged.
 pub fn ctx_diverges(declared: u64, loaded: u64) -> bool {
     if loaded == 0 {
         return false;

@@ -1,5 +1,4 @@
-//! (#3569) Tests for [`super`]: planning an add from what detection found,
-//! the text edit and its checks, and the one write.
+//! Why: #3569.
 
 use super::*;
 use crate::engine::detect::{
@@ -8,8 +7,7 @@ use crate::engine::detect::{
 use crate::engine::flint::Pulled;
 use crate::engine::tensorfold::Version;
 
-/// A registry laid out the way `profiles.example.json` is, with a field
-/// order and spacing an edit must keep.
+/// Laid out as `profiles.example.json` is, with a field order and spacing an edit must keep.
 const REGISTRY: &str = r#"{
   "default_profile": "worker",
   "profiles": {
@@ -67,10 +65,6 @@ fn all_free(_: u16) -> bool {
     true
 }
 
-/// Flint's only revision is added at the context its manifest states: an
-/// endpoint `flint` on the first free port and a profile `flint` running
-/// it, the rest of the file kept byte for byte, and the result loads with
-/// the endpoint read as Flint and the profile on it.
 #[test]
 fn flints_only_revision_is_added_at_the_context_rec_states() {
     let planned = plan(
@@ -128,8 +122,6 @@ fn flints_only_revision_is_added_at_the_context_rec_states() {
     );
 }
 
-/// A named model and context are used as named; a context over what the
-/// engine states, or 0, is refused.
 #[test]
 fn a_named_model_and_context_are_used_and_one_over_the_engines_is_refused() {
     let found = [flint(
@@ -177,9 +169,6 @@ fn a_named_model_and_context_are_used_and_one_over_the_engines_is_refused() {
     assert!(matches!(zero, Refusal::BadRequest(_)));
 }
 
-/// darkmux chooses no model and no context: several models with none named,
-/// a model the engine does not hold, or an engine that states no context
-/// with none named, is refused naming what to send.
 #[test]
 fn darkmux_chooses_no_model_and_no_context() {
     let two = [flint(
@@ -247,8 +236,6 @@ fn planned_pair(p: &Planned) -> (&str, &str) {
     (p.endpoint.as_str(), p.model.as_str())
 }
 
-/// Only an installed, usable, unconfigured engine darkmux starts servers
-/// for is added; LM Studio and the default engine need nothing added.
 #[test]
 fn only_an_installed_usable_unconfigured_server_engine_is_added() {
     let req = ask(DetectedKind::Flint, None, None);
@@ -269,8 +256,6 @@ fn only_an_installed_usable_unconfigured_server_engine_is_added() {
         matches!(&empty, Refusal::Unavailable(m) if m.contains("rec pull")),
         "{empty:?}"
     );
-    // Configured is what the registry being edited declares, whatever
-    // detection read before.
     let declares = REGISTRY.replace(
         r#""api": {"#,
         r#""fl": { "managed": "flint", "port": 8092 }, "api": {"#,
@@ -296,9 +281,6 @@ fn only_an_installed_usable_unconfigured_server_engine_is_added() {
     }
 }
 
-/// The ids and port avoid what is taken: an endpoint or profile named after
-/// the engine gets `-2`, and a port an endpoint declares or something
-/// listens on is skipped.
 #[test]
 fn the_ids_and_port_avoid_what_is_taken() {
     let taken = REGISTRY
@@ -342,8 +324,7 @@ fn the_ids_and_port_avoid_what_is_taken() {
     );
 }
 
-/// A registry the unknown-key check refuses (contract 7) is never edited,
-/// and the refusal names the key.
+/// Why: contract 7.
 #[test]
 fn a_registry_with_an_unknown_key_is_never_edited() {
     let typo = REGISTRY.replace("\"default_profile\"", "\"default_profle\"");
@@ -361,9 +342,7 @@ fn a_registry_with_an_unknown_key_is_never_edited() {
     );
 }
 
-/// The text edit: a member added first in an existing map, into an empty
-/// map, or as a new map; the rest kept byte for byte; a key that only looks
-/// like the map's (inside a string, or nested) is not it.
+/// A key that only looks like the map's (inside a string, or nested) is not it.
 #[test]
 fn a_member_is_added_to_the_top_level_map_and_nothing_else_moves() {
     let v = serde_json::json!({"managed": "flint", "port": 8091});
@@ -405,8 +384,6 @@ fn a_member_is_added_to_the_top_level_map_and_nothing_else_moves() {
     assert!(insert_member("[]", "endpoints", "fl", &v).is_err());
 }
 
-/// The write lands only on the file the plan was made from; a file changed
-/// since is left as it is, and nothing is left beside it.
 #[test]
 fn the_write_lands_only_on_the_file_the_plan_was_read_from() {
     let dir = tempfile::tempdir().unwrap();
@@ -449,8 +426,6 @@ fn the_write_lands_only_on_the_file_the_plan_was_read_from() {
     assert!(loaded.registry.profiles.contains_key("flint"));
 }
 
-/// The detected models carry what the engine states, so an app can show
-/// the context an add would use before it asks.
 #[test]
 fn the_context_an_add_would_use_is_the_one_detection_shows() {
     let found = flint(vec![int4()], Vec::new());
@@ -472,9 +447,6 @@ fn the_context_an_add_would_use_is_the_one_detection_shows() {
     assert_eq!(Some(planned.n_ctx), found.models[0].max_context);
 }
 
-/// The checks an edit passes before it is written: a text that does not
-/// read back as the registry plus exactly the two entries, or whose
-/// endpoint does not classify as the engine, is refused.
 #[test]
 fn an_edit_that_is_not_exactly_the_two_entries_is_refused() {
     let engine = flint(vec![int4()], Vec::new());
@@ -520,9 +492,7 @@ fn an_edit_that_is_not_exactly_the_two_entries_is_refused() {
         .contains("would not read as `flint`"));
 }
 
-/// (#3569 review) Two adds racing on one file: exactly one lands, the
-/// file is always whole JSON holding one add, and the other is told the
-/// file changed (an app reads that as `conflict`).
+/// Why: #3569 (the loser reads `conflict`).
 #[test]
 fn racing_adds_never_corrupt_the_registry_and_the_loser_is_told() {
     let dir = tempfile::tempdir().unwrap();
@@ -563,9 +533,7 @@ fn racing_adds_never_corrupt_the_registry_and_the_loser_is_told() {
     }
 }
 
-/// (#3569 review) `apply` plans and writes under one hold of the lock: of
-/// two adds racing from scratch, one lands and the other is refused as
-/// configured, which an app reads as `conflict`.
+/// Why: #3569 (the loser reads `conflict`).
 #[test]
 fn of_two_racing_applies_the_loser_is_told_it_is_configured() {
     let dir = tempfile::tempdir().unwrap();
@@ -620,8 +588,7 @@ fn of_two_racing_applies_the_loser_is_told_it_is_configured() {
     );
 }
 
-/// (#3569 review) A port a `url` endpoint on this machine's loopback uses
-/// is skipped like a declared `port`; a remote one is not.
+/// Why: #3569.
 #[test]
 fn a_loopback_url_endpoints_port_is_not_offered() {
     let with_url = REGISTRY.replace(
@@ -639,8 +606,7 @@ fn a_loopback_url_endpoints_port_is_not_offered() {
     assert_eq!(planned.port, FIRST_PORT + 1);
 }
 
-/// (#3569 review) A manifest that states a context of 0 is refused like a
-/// requested 0, never written as `n_ctx: 0`.
+/// Why: #3569.
 #[test]
 fn a_stated_context_of_zero_is_refused() {
     let zero = flint(
@@ -664,8 +630,7 @@ fn a_stated_context_of_zero_is_refused() {
     );
 }
 
-/// (#3569 review) The edit is refused when its profile would not run on
-/// the endpoint it adds, though it reads back as written.
+/// Why: #3569.
 #[test]
 fn an_edit_whose_profile_runs_elsewhere_is_refused() {
     let engine = flint(vec![int4()], Vec::new());
