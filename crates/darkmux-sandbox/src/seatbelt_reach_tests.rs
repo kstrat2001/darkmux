@@ -138,17 +138,14 @@ fn found(out: &Output) -> Vec<(String, bool)> {
     text(&out.stdout).lines().filter_map(|l| l.rsplit_once(' ')).map(|(name, kr)| (name.to_string(), kr == "0")).collect()
 }
 
-/// The profile allows a Mach lookup only by name, and only the names in
-/// [`ALLOWED_SERVICES`]: never every service.
+/// The profile allows a Mach lookup only by name, and only these two (the
+/// names are spelled here, not read from [`ALLOWED_SERVICES`], so adding one
+/// there fails this test until it is measured and written here too).
 #[test]
 fn mach_lookup_is_allowed_only_for_the_named_services() {
     let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/echo", &[], &[]), Path::new("/nonexistent-state/s"));
     let lookups: Vec<&str> = p.lines().filter(|l| l.contains("mach-lookup")).collect();
-    let names = join(ALLOWED_SERVICES.iter().map(|s| format!("(global-name {})", quote(s))));
-    assert_eq!(lookups, [format!("(allow mach-lookup {names})")], "{p}");
-    for refused in REFUSED_SERVICES {
-        assert!(!ALLOWED_SERVICES.contains(refused), "{refused} is allowed");
-    }
+    assert_eq!(lookups, ["(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.trustd.agent\"))"], "{p}");
 }
 
 /// Of `/Library`, a sandbox reads only what toolchains read: never its
@@ -157,10 +154,13 @@ fn mach_lookup_is_allowed_only_for_the_named_services() {
 fn of_library_only_the_toolchains_paths_are_read() {
     let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/echo", &[], &[]), Path::new("/nonexistent-state/s"));
     assert!(!p.contains("(subpath \"/Library\")"), "the whole of /Library is readable: {p}");
-    for yes in ["/Library/Apple/System/Library/PrivateFrameworks", "/Library/Developer/CommandLineTools/usr/bin/git", "/Library/Frameworks/Python.framework", "/Library/Preferences/com.apple.dt.Xcode.plist"] {
+    // Spelled here, so a new `/Library` entry fails until it is measured.
+    let library: Vec<&str> = SYSTEM_READ.iter().copied().filter(|s| *s == "/Library" || s.starts_with("/Library/")).collect();
+    assert_eq!(library, ["/Library/Apple", "/Library/Developer/CommandLineTools", "/Library/Frameworks", "/Library/Java/JavaVirtualMachines", "/Library/Preferences/com.apple.dt.Xcode.plist"]);
+    for yes in ["/Library/Apple/System/Library/PrivateFrameworks", "/Library/Developer/CommandLineTools/usr/bin/git", "/Library/Frameworks/Python.framework", "/Library/Java/JavaVirtualMachines/jdk-21.jdk", "/Library/Preferences/com.apple.dt.Xcode.plist"] {
         assert!(SeatbeltBackend.host_reads(Path::new(yes)), "{yes}");
     }
-    for no in ["/Library", "/Library/Keychains/System.keychain", "/Library/Preferences", "/Library/Preferences/com.apple.loginwindow.plist", "/Library/Application Support", "/Library/Logs", "/Library/LaunchDaemons", "/Library/Developer/CoreSimulator"] {
+    for no in ["/Library", "/Library/Keychains/System.keychain", "/Library/Preferences", "/Library/Preferences/com.apple.loginwindow.plist", "/Library/Application Support", "/Library/Logs", "/Library/LaunchDaemons", "/Library/Caches", "/Library/Java/Extensions", "/Library/Developer/CoreSimulator"] {
         assert!(!SeatbeltBackend.host_reads(Path::new(no)), "{no}");
     }
 }
@@ -316,19 +316,47 @@ fn a_sandbox_verifies_a_certificate_with_the_systems_trust() {
     assert_eq!(text(&out.stdout), "trusted\n", "{}", text(&out.stderr));
 }
 
-/// (#3845) What Seatbelt cannot hold: launchd answers a sandbox that asks
-/// it directly over the bootstrap port every process inherits (no Mach
-/// lookup is made, so no profile rule applies), so `launchctl print` still
-/// lists the user's launchd domain. Recorded so a macOS that starts holding
-/// it is noticed (the module doc then changes). launchd itself refuses a
-/// sandboxed process's `submit`, under this profile and the one before it.
+/// The profile denies information about any process outside the sandbox,
+/// by an explicit rule (launchd reads it, where the default deny does not
+/// hold it back), and allows it within: the deny first, so the allow wins.
+#[test]
+fn process_information_is_denied_but_within_the_sandbox() {
+    let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/echo", &[], &[]), Path::new("/nonexistent-state/s"));
+    let info: Vec<&str> = p.lines().filter(|l| l.contains("process-info")).collect();
+    assert_eq!(info, ["(deny process-info*)", "(allow process-info* (target same-sandbox))"], "{p}");
+}
+
+/// A label loaded in the user's launchd domain, read from the domain's
+/// listing outside the sandbox (a read, nothing started or changed).
+fn a_loaded_label(domain: &str) -> Option<String> {
+    let listing = text(&control("/bin/launchctl", &["print", domain]).stdout);
+    let services = listing.split("\tservices = {").nth(1)?;
+    services.lines().skip(1).take_while(|l| !l.trim_start().starts_with('}')).filter_map(|l| l.split_whitespace().nth(2)).next().map(str::to_string)
+}
+
+/// (#3845) launchd answers what is asked over the bootstrap port every
+/// process holds, which no Mach lookup rule sees, but it asks the sandbox
+/// whether the caller may have process information: so a sandbox cannot
+/// list the user's launchd domain, the system's, or one agent (whose
+/// `print` shows its environment variables, values included), which the
+/// control can. Nothing an agent holds is printed here: only exit codes.
 #[test]
 #[serial_test::serial]
-fn launchd_still_answers_a_sandbox_that_asks_it_directly() {
+fn a_sandbox_cannot_read_launchds_domains_or_an_agents_environment() {
     if !SeatbeltBackend::available() {
         return;
     }
-    let script = "/bin/launchctl print gui/$(/usr/bin/id -u) >/dev/null 2>&1 && echo listed";
-    let out = sandboxed(SH, &["-c", script], &[]);
-    assert_eq!(text(&out.stdout), text(&control(SH, &["-c", script]).stdout), "{}", text(&out.stderr));
+    let uid = text(&control("/usr/bin/id", &["-u"]).stdout).trim().to_string();
+    let domain = format!("gui/{uid}");
+    let Some(label) = a_loaded_label(&domain) else {
+        return;
+    };
+    let script = format!(
+        "for t in {domain} {domain}/{label} user/{uid} system pid/1; do /bin/launchctl print \"$t\" >/dev/null 2>&1 && echo \"printed $t\"; done; /bin/launchctl blame {domain}/{label} >/dev/null 2>&1 && echo blamed; true"
+    );
+    let outside = text(&control(SH, &["-c", &script]).stdout);
+    assert!(outside.contains(&format!("printed {domain}/{label}\n")) && outside.contains("printed system\n"), "the control prints them: {outside}");
+    let out = sandboxed(SH, &["-c", &script], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "", "a sandbox read launchd");
 }

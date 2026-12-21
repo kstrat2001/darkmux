@@ -85,19 +85,25 @@ darkmux release.
 
 ### Security
 
-- **A Seatbelt sandbox no longer reaches the user's session services or `/Library`'s data (#3845).**
-  It looks up only two Mach services, user and group lookups and the user's certificate trust
-  agent, where before it could look up any but four: Launch Services, Apple events, the window
-  server, the preferences agent and every other service of the user's session now refuse it. Of
-  `/Library` it reads only `/Library/Apple`, the Command Line Tools, `/Library/Frameworks` and the
-  Xcode license plist, never the system keychain, preferences, application support, logs or launch
-  daemons. POSIX named semaphores and shared memory open only under Python's `multiprocessing`
-  prefixes. Each allowance was measured against the toolchains (the shell's programs, git, `cc`,
-  `make`, Node, Python, Go, the runtime). A side effect: the `xcrun` shims (`/usr/bin/git`,
+- **A Seatbelt sandbox no longer reaches the user's session services, launchd's listings or
+  `/Library`'s data (#3845).** It looks up only two Mach services, user and group lookups and the
+  user's certificate trust agent, where before it could look up any but four: Launch Services,
+  Apple events, the window server, the preferences agent and every other service of the user's
+  session now refuse it. It has no information about processes outside it, which launchd checks
+  before it answers: `launchctl print`, `blame` and `dumpstate` are refused, so a sandbox can no
+  longer list the user's launchd domain or read an agent's environment variables. Of `/Library`
+  it reads only `/Library/Apple`, the Command Line Tools, `/Library/Frameworks`,
+  `/Library/Java/JavaVirtualMachines` and the Xcode license plist, never the system keychain,
+  preferences, application support, caches, logs or launch daemons. POSIX named semaphores and
+  shared memory open only under Python's `multiprocessing` prefixes. Each allowance was measured
+  against the toolchains (the shell's programs, git, `cc`, `make`, Node, Python, Go, the runtime),
+  except `/Library/Frameworks` (Python.org's Python) and `/Library/Java/JavaVirtualMachines`
+  (installed JDKs), kept as runtime code with none installed to measure; a JDK elsewhere under
+  `/Library/Java` is no longer readable. A side effect: the `xcrun` shims (`/usr/bin/git`,
   `python3`) keep their cache in the sandbox's own `TMPDIR`, so five `git` calls in a new sandbox
-  take about 2.5 s instead of 13.5 s. What Seatbelt still cannot hold: launchd answers what a
-  sandbox asks over the bootstrap port every process holds, so `launchctl print` still lists the
-  user's launchd domain (launchd refuses its `submit`).
+  take about 2.5 s instead of 13.5 s. What Seatbelt still cannot hold: `launchctl kickstart`
+  starts any loaded agent of the user's outside the sandbox (running what its plist says), and
+  the Python IPC names are the user's (a `/psm_` name's random part is 8 hex digits).
 
 ## [5.13.2] - 2026-12-20
 

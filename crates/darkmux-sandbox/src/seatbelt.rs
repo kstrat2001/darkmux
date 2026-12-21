@@ -86,13 +86,24 @@
 //!   Mach services in [`ALLOWED_SERVICES`], so no user-session service
 //!   (Launch Services, Apple events, the window server, the clipboard, the
 //!   keychain, the user's preferences agent) answers it. launchd itself is
-//!   not looked up: every process holds its bootstrap port, and what is
-//!   asked over it no profile rule sees, so `launchctl print gui/<uid>`
-//!   still lists the user's launchd domain (its services, their programs,
-//!   its environment). launchd refuses a sandboxed process's `submit`.
-//!   Python's named semaphores and shared memory open under their own
-//!   prefixes only ([`IPC_SEMAPHORE_PREFIXES`]), but those names are the
-//!   user's, not the sandbox's.
+//!   not looked up: every process holds its bootstrap port, and no Mach
+//!   rule sees what is asked over it. launchd asks the sandbox whether the
+//!   caller may have process information before it answers a `print`,
+//!   `blame` or `dumpstate`, so those are refused (`(deny process-info*)`):
+//!   a sandbox cannot list the user's domain or read an agent's environment.
+//!   But `launchctl kickstart gui/<uid>/<label>` starts any loaded agent of
+//!   the user's, outside the sandbox and as the user, and no profile rule
+//!   found stops it (each of the 118 operations Apple's own profiles name,
+//!   denied alone, was tried); the agent runs what its own plist says, not
+//!   what the sandbox asks. launchd refuses a sandboxed
+//!   process's `submit` (a new job of its choosing).
+//! - **Own its POSIX names.** Python's named semaphores and shared memory
+//!   open under their own prefixes only ([`IPC_SEMAPHORE_PREFIXES`]), but
+//!   those names are the user's, not the sandbox's: one another of the
+//!   user's Python processes holds opens too when its random part is found.
+//!   A `/psm_` name's is 8 hex digits (about 4.3 billion), which a loop
+//!   tries in under 2 hours (a review measured about 737,000 `shm_open`s a
+//!   second); a `/mp-` name's is 8 characters of 37.
 //!
 //! Each sandbox has a directory under [`state_root`] while it exists: its
 //! profile, its labels, its launcher's pid once started, its own `tmp`
@@ -136,6 +147,9 @@ const SYSTEM_READ: &[&str] = &[
     // Where an installer puts a runtime's code (Python.org's
     // `Python.framework`); not measured, as none is installed here.
     "/Library/Frameworks",
+    // Installed JDKs, which `/usr/bin/java`'s shim looks for here; not
+    // measured, as none is installed here.
+    "/Library/Java/JavaVirtualMachines",
     // The shims' check that the Xcode license was accepted.
     "/Library/Preferences/com.apple.dt.Xcode.plist",
     "/private/etc",
@@ -191,7 +205,8 @@ pub(crate) const ALLOWED_SERVICES: &[&str] = &[
 /// semaphores of its locks, pools and queues, `/psm_` for `shared_memory`),
 /// the only toolchain measured to use either. These names are the user's,
 /// not the sandbox's: one under these prefixes that another of the user's
-/// Python processes holds opens too, if its random part is guessed.
+/// Python processes holds opens too, once its random part is found (for
+/// `/psm_`, 8 hex digits: the whole space in under 2 hours of trying).
 const IPC_SEMAPHORE_PREFIXES: &[&str] = &["/mp-"];
 const IPC_SHARED_MEMORY_PREFIXES: &[&str] = &["/psm_"];
 
@@ -431,7 +446,12 @@ impl SeatbeltBackend {
     fn profile_with(policy: &SandboxPolicy, dir: &Path, listening: impl FnOnce() -> Option<Vec<u16>>) -> String {
         let mut p = String::from("(version 1)\n(deny default)\n");
         p.push_str("(allow process-fork)\n(allow process-exec)\n");
-        p.push_str("(allow signal (target same-sandbox))\n(allow process-info* (target same-sandbox))\n");
+        // (#3845) No information about a process outside the sandbox. The
+        // explicit deny is what launchd asks before it answers a `launchctl
+        // print`, `blame` or `dumpstate` (an agent's environment, values
+        // included); the default deny does not hold it. First, so the allow
+        // within the sandbox wins.
+        p.push_str("(allow signal (target same-sandbox))\n(deny process-info*)\n(allow process-info* (target same-sandbox))\n");
         p.push_str("(allow sysctl-read)\n(allow pseudo-tty)\n(allow file-ioctl)\n");
         p.push_str(&Self::ipc_and_mach_rules());
         p.push_str(&format!("(allow file-read-metadata {})\n", join(Self::ancestors(policy, dir).iter().map(|a| format!("(literal {})", quote(&a.to_string_lossy()))))));
