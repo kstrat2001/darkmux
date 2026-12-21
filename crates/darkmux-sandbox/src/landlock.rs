@@ -311,7 +311,7 @@ pub fn helper_if_asked(args: Vec<OsString>) {
 
 /// Leaves alone a directory this backend did not write ([`OURS`]) and one that may still run (#3853).
 fn remove_script() -> String {
-    format!("{OURS} || exit 0\n{SETTLE}\nif {ALIVE}; then kill -KILL -- \"-$pid\" 2>/dev/null\nelif {UNDECIDED}; then exit 0\nfi\nrm -rf \"$d\"; exit 0")
+    format!("{OURS} || exit 0\n{SETTLE}\nif {ALIVE}; then kill -s KILL -- \"-$pid\" 2>/dev/null\nelif {UNDECIDED}; then exit 0\nfi\nrm -rf \"$d\"; exit 0")
 }
 
 /// One that may still run but cannot be shown to is `undecided`: neither running nor exited (#3853).
@@ -416,9 +416,9 @@ exec /bin/sh "$d/start.sh""#, &[]);
             r#"{OURS} && [ -f "$d/pid" ] || exit 0
 {SETTLE}
 if {ALIVE}; then
-  kill -TERM -- "-$pid" 2>/dev/null
+  kill -s TERM -- "-$pid" 2>/dev/null
   i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$(($2 * 10))" ]; do sleep 0.1; i=$((i + 1)); done
-  kill -KILL -- "-$pid" 2>/dev/null
+  kill -s KILL -- "-$pid" 2>/dev/null
 elif {UNDECIDED}; then exit 0
 fi
 rm -rf "$d"; exit 0"#
@@ -427,7 +427,7 @@ rm -rf "$d"; exit 0"#
     }
 
     fn kill(&self, handle: &SandboxHandle) -> Command {
-        Self::on_dir(handle, &format!("{OURS} || exit 1\n{SETTLE}\n{ALIVE} || exit 1\nkill -KILL -- \"-$pid\" && rm -rf \"$d\""), &[])
+        Self::on_dir(handle, &format!("{OURS} || exit 1\n{SETTLE}\n{ALIVE} || exit 1\nkill -s KILL -- \"-$pid\" && rm -rf \"$d\""), &[])
     }
 
     fn remove(&self, handle: &SandboxHandle) -> Command {
@@ -785,17 +785,6 @@ mod tests {
         assert!(listing.contains("N\tdarkmux-early-stop\tundecided\n"), "{listing}");
     }
 
-    fn ends_within(child: &mut std::process::Child, limit: std::time::Duration) -> bool {
-        let until = std::time::Instant::now() + limit;
-        while child.try_wait().unwrap().is_none() {
-            if std::time::Instant::now() > until {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        true
-    }
-
     /// Why: #3853, #3946. The start is read from `/proc`, so a host without one has nothing to check.
     #[test]
     #[serial_test::serial]
@@ -808,15 +797,12 @@ mod tests {
         for (n, shell) in crate::shells::present().into_iter().enumerate() {
             let (d, handle) = state.sandbox(&format!("darkmux-early-start-{n}"));
             let launch = "d=$1; echo $$ > \"$d/pid\"; sleep 0.5; sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > \"$d/started\"; exec sleep 30";
-            let mut launcher = Command::new(SH).arg("-c").arg(launch).arg("sh").arg(&d).process_group(0).spawn().unwrap();
+            let mut launcher = crate::shells::Reaped::new(Command::new(SH).arg("-c").arg(launch).arg("sh").arg(&d).process_group(0).spawn().unwrap());
             while !std::fs::read_to_string(d.join("pid")).is_ok_and(|p| !p.trim().is_empty()) {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let _ = crate::shells::under(&shell, &LandlockBackend.stop(&handle, std::time::Duration::ZERO)).status().unwrap();
-            let ended = ends_within(&mut launcher, std::time::Duration::from_secs(5));
-            let _ = launcher.kill();
-            let _ = launcher.wait();
-            assert!(ended, "the sandbox was left running under {}", shell.display());
+            assert!(launcher.ends_within(std::time::Duration::from_secs(5)), "the sandbox was left running under {}", shell.display());
             assert!(!d.exists(), "its directory outlived the stop under {}", shell.display());
         }
     }
@@ -831,26 +817,27 @@ mod tests {
         }
         let state = StateDir::new();
         type Plan = fn(&SandboxHandle) -> Command;
-        let verbs: [(&str, Plan); 3] = [
-            ("stop", |h| LandlockBackend.stop(h, std::time::Duration::ZERO)),
-            ("kill", |h| LandlockBackend.kill(h)),
-            ("remove", |h| LandlockBackend.remove(h)),
+        let verbs: [(&str, Plan, &str); 4] = [
+            ("graceful-stop", |h| LandlockBackend.stop(h, std::time::Duration::from_secs(8)), ""),
+            ("stop", |h| LandlockBackend.stop(h, std::time::Duration::ZERO), "trap '' TERM; "),
+            ("kill", |h| LandlockBackend.kill(h), "trap '' TERM; "),
+            ("remove", |h| LandlockBackend.remove(h), "trap '' TERM; "),
         ];
         let mut left = Vec::new();
         for (n, shell) in crate::shells::present().into_iter().enumerate() {
-            for (verb, plan) in verbs {
+            for (verb, plan, ignore) in verbs {
                 let (d, handle) = state.sandbox(&format!("darkmux-ending-{verb}-{n}"));
-                let launch = "d=$1; echo $$ > \"$d/pid\"; sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > \"$d/started\"; exec sleep 30";
-                let mut launcher = Command::new(SH).arg("-c").arg(launch).arg("sh").arg(&d).process_group(0).spawn().unwrap();
+                let launch = format!("d=$1; echo $$ > \"$d/pid\"; sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > \"$d/started\"; {ignore}exec sleep 30");
+                let mut launcher = crate::shells::Reaped::new(Command::new(SH).arg("-c").arg(launch).arg("sh").arg(&d).process_group(0).spawn().unwrap());
                 while !std::fs::read_to_string(d.join("started")).is_ok_and(|s| !s.trim().is_empty()) {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
+                let began = std::time::Instant::now();
                 let status = crate::shells::under(&shell, &plan(&handle)).status().unwrap();
-                if !(ends_within(&mut launcher, std::time::Duration::from_secs(5)) && status.success() && !d.exists()) {
+                let prompt = began.elapsed() < std::time::Duration::from_secs(5);
+                if !(prompt && launcher.ends_within(std::time::Duration::from_secs(5)) && status.success() && !d.exists()) {
                     left.push(format!("{verb} under {}", shell.display()));
                 }
-                let _ = launcher.kill();
-                let _ = launcher.wait();
             }
         }
         assert!(left.is_empty(), "left a running sandbox: {left:?}");

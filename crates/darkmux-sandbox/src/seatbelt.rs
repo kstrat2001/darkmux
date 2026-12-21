@@ -118,8 +118,8 @@ macro_rules! sweep {
 /// Why: #3563, #3565.
 const DRAIN: &str = concat!(
     r#"n=0
-while [ "$n" -lt 1000 ] && kill -0 -- "-$g" 2>/dev/null; do
-  kill -KILL -- "-$g" 2>/dev/null
+while [ "$n" -lt 1000 ] && kill -s 0 -- "-$g" 2>/dev/null; do
+  kill -s KILL -- "-$g" 2>/dev/null
   n=$((n + 1))
 done
 /usr/bin/perl -e '"#,
@@ -510,7 +510,7 @@ fn last_of_each(env: impl IntoIterator<Item = (String, String)>) -> Vec<(String,
 
 /// Leaves alone a directory this backend did not write ([`OURS`]) and one that may still run ([`UNDECIDED`]).
 fn remove_script() -> String {
-    format!("{OURS} || exit 0\n{SETTLE}\nif {ALIVE}; then kill -KILL -- \"-$pid\" 2>/dev/null; g=$pid\n{DRAIN}elif {UNDECIDED}; then exit 0\nfi\n{RM_DIR}; exit 0")
+    format!("{OURS} || exit 0\n{SETTLE}\nif {ALIVE}; then kill -s KILL -- \"-$pid\" 2>/dev/null; g=$pid\n{DRAIN}elif {UNDECIDED}; then exit 0\nfi\n{RM_DIR}; exit 0")
 }
 
 /// A sandbox that may still run but cannot be shown to is `undecided`: neither running nor exited (#3645).
@@ -809,9 +809,9 @@ exec /bin/sh "$d/start.sh""#, &[], Self::launcher_script);
             r#"{OURS} && [ -f "$d/pid" ] || exit 0
 {SETTLE}
 if {ALIVE}; then
-  kill -TERM -- "-$pid" 2>/dev/null
+  kill -s TERM -- "-$pid" 2>/dev/null
   i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$(($2 * 10))" ]; do sleep 0.1; i=$((i + 1)); done
-  kill -KILL -- "-$pid" 2>/dev/null
+  kill -s KILL -- "-$pid" 2>/dev/null
   g=$pid
 {DRAIN}elif {UNDECIDED}; then exit 0
 fi
@@ -821,7 +821,7 @@ fi
     }
 
     fn kill(&self, handle: &SandboxHandle) -> Command {
-        Self::on_dir(handle, &format!("{OURS} || exit 1\n{SETTLE}\n{ALIVE} || exit 1\nkill -KILL -- \"-$pid\" || exit 1\ng=$pid\n{DRAIN}{RM_DIR}"), &[])
+        Self::on_dir(handle, &format!("{OURS} || exit 1\n{SETTLE}\n{ALIVE} || exit 1\nkill -s KILL -- \"-$pid\" || exit 1\ng=$pid\n{DRAIN}{RM_DIR}"), &[])
     }
 
     fn remove(&self, handle: &SandboxHandle) -> Command {
@@ -1057,7 +1057,7 @@ mod tests {
         let mut other = Command::new("/bin/sleep").arg("30").spawn().unwrap();
         std::fs::write(d.join("pid"), other.id().to_string()).unwrap();
         std::fs::write(d.join("started"), "Thu Jan  1 00:00:00 1970\n").unwrap();
-        let kill = Command::new(SH).arg("-c").arg(format!("d=$1\n{OURS} && {ALIVE} || exit 1\nkill -KILL -- \"$pid\"")).arg("sh").arg(&d).status().unwrap();
+        let kill = Command::new(SH).arg("-c").arg(format!("d=$1\n{OURS} && {ALIVE} || exit 1\nkill -s KILL -- \"$pid\"")).arg("sh").arg(&d).status().unwrap();
         let survived = other.try_wait().unwrap().is_none();
         let _ = other.kill();
         let _ = other.wait();
@@ -1295,37 +1295,34 @@ mod tests {
         }
         let root = StateRoot::new();
         type Plan = fn(&SandboxHandle) -> Command;
-        let verbs: [(&str, Plan); 3] = [
-            ("stop", |h| SeatbeltBackend.stop(h, Duration::ZERO)),
-            ("kill", |h| SeatbeltBackend.kill(h)),
-            ("remove", |h| SeatbeltBackend.remove(h)),
+        let verbs: [(&str, Plan, &str); 4] = [
+            ("graceful-stop", |h| SeatbeltBackend.stop(h, Duration::from_secs(8)), ""),
+            ("stop", |h| SeatbeltBackend.stop(h, Duration::ZERO), "trap '' TERM; "),
+            ("kill", |h| SeatbeltBackend.kill(h), "trap '' TERM; "),
+            ("remove", |h| SeatbeltBackend.remove(h), "trap '' TERM; "),
         ];
         let mut left = Vec::new();
         for (n, shell) in crate::shells::present().into_iter().enumerate() {
-            for (verb, plan) in verbs {
+            for (verb, plan, ignore) in verbs {
                 let name = format!("darkmux-ending-{verb}-{n}");
                 let d = canonical(root.0.path()).join(&name);
                 std::fs::create_dir_all(&d).unwrap();
                 std::fs::write(d.join("profile.sb"), "(version 1)").unwrap();
-                let mut launcher = Command::new("/bin/sleep");
-                launcher.arg("30");
+                let mut launcher = Command::new(SH);
+                launcher.arg("-c").arg(format!("{ignore}exec /bin/sleep 30"));
                 std::os::unix::process::CommandExt::process_group(&mut launcher, 0);
-                let mut launcher = launcher.spawn().unwrap();
-                let pid = launcher.id().to_string();
+                let mut launcher = crate::shells::Reaped::new(launcher.spawn().unwrap());
+                let pid = launcher.pid.to_string();
                 std::fs::write(d.join("pid"), format!("{pid}\n")).unwrap();
                 let record = Command::new(STARTED_READER[0]).args(&STARTED_READER[1..]).args(["-p", &pid]).output().unwrap();
                 std::fs::write(d.join("started"), format!("{STARTED_PREFIX}{}\n", String::from_utf8_lossy(&record.stdout).trim_end_matches('\n'))).unwrap();
                 let handle = SandboxHandle { backend: BackendKind::Seatbelt, id: name };
+                let began = std::time::Instant::now();
                 let status = crate::shells::under(&shell, &plan(&handle)).status().unwrap();
-                let until = std::time::Instant::now() + Duration::from_secs(5);
-                while launcher.try_wait().unwrap().is_none() && std::time::Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                if launcher.try_wait().unwrap().is_none() || !status.success() || d.exists() {
+                let prompt = began.elapsed() < Duration::from_secs(5);
+                if !(prompt && launcher.ends_within(Duration::from_secs(5)) && status.success() && !d.exists()) {
                     left.push(format!("{verb} under {}", shell.display()));
                 }
-                let _ = launcher.kill();
-                let _ = launcher.wait();
             }
         }
         assert!(left.is_empty(), "left a running sandbox: {left:?}");

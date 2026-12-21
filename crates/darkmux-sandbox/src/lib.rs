@@ -445,6 +445,38 @@ pub(crate) mod shells {
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         cmd
     }
+
+    /// A launcher reaped as it exits, so a signaled one is never a zombie that `kill -0` still finds.
+    pub(crate) struct Reaped {
+        pub(crate) pid: u32,
+        exited: std::sync::mpsc::Receiver<()>,
+        ended: bool,
+    }
+
+    impl Reaped {
+        pub(crate) fn new(mut child: std::process::Child) -> Self {
+            let (tx, exited) = std::sync::mpsc::channel();
+            let pid = child.id();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                let _ = tx.send(());
+            });
+            Reaped { pid, exited, ended: false }
+        }
+
+        pub(crate) fn ends_within(&mut self, limit: std::time::Duration) -> bool {
+            self.ended = self.ended || self.exited.recv_timeout(limit).is_ok();
+            self.ended
+        }
+    }
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            if !self.ends_within(std::time::Duration::ZERO) {
+                let _ = Command::new("/bin/kill").args(["-KILL", &self.pid.to_string()]).status();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
