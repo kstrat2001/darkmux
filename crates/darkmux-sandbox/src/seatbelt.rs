@@ -392,7 +392,7 @@ const ALIVE: &str = r#"pid=$(cat "$d/pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/
 /// yet its start (it writes them one after the other), so a stop, kill or
 /// remove landing between the two decides on both, never on the pid alone
 /// ([`UNDECIDED`], which would leave the sandbox to start and run).
-const SETTLE: &str = r#"i=0; while [ -f "$d/pid" ] && [ ! -s "$d/started" ] && [ "$i" -lt 50 ]; do sleep 0.05; i=$((i + 1)); done"#;
+pub(crate) const SETTLE: &str = r#"i=0; while [ -f "$d/pid" ] && [ ! -s "$d/started" ] && [ "$i" -lt 50 ]; do sleep 0.05; i=$((i + 1)); done"#;
 
 /// Whether `$d`'s sandbox, which [`ALIVE`] did not find running, may still
 /// run: its pid lives and no record in the [`STARTED_PREFIX`] form says it
@@ -634,7 +634,7 @@ impl SeatbeltBackend {
     /// them).
     fn mount_rules(policy: &SandboxPolicy) -> String {
         let mut rules = String::new();
-        for (host, access) in Self::layered(policy) {
+        for (host, access) in crate::layered(policy) {
             let at = subpath(&host);
             match access {
                 Access::ReadWrite => rules.push_str(&format!("(allow file-read* file-write* {at})\n")),
@@ -667,20 +667,12 @@ impl SeatbeltBackend {
         format!("(allow file-read-metadata {})\n", join(links.iter().map(|l| format!("(literal {})", quote(&l.to_string_lossy())))))
     }
 
-    /// The policy's mounts, canonical, in the order their rules are written:
-    /// by depth, a read-only mount after a read-write one at the same depth.
-    fn layered(policy: &SandboxPolicy) -> Vec<(PathBuf, Access)> {
-        let mut mounts: Vec<(PathBuf, Access)> = policy.mounts.iter().map(|m| (canonical(&m.host), m.access)).collect();
-        mounts.sort_by_key(|(host, access)| (host.components().count(), *access == Access::ReadOnly));
-        mounts
-    }
-
     /// The directories a sandbox must not move: above each read-only mount,
     /// up to and including the root of each read-write mount it is nested
     /// in (#3738: the root too, or the whole read-write mount moves), and
     /// each read-write mount nested in a read-only one.
     fn pinned_ancestors(policy: &SandboxPolicy) -> Vec<PathBuf> {
-        let mounts = Self::layered(policy);
+        let mounts = crate::layered(policy);
         let of = |wanted: Access| mounts.iter().filter(move |(_, access)| *access == wanted).map(|(host, _)| host);
         let mut pinned = Vec::new();
         for ro in of(Access::ReadOnly) {

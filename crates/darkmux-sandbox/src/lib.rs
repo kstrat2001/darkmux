@@ -144,6 +144,18 @@ pub fn memory_bytes(text: &str) -> Result<u64, String> {
         .map_err(|why| format!("sandbox: memory limit refused: {why}; the form is {}", darkmux_types::size::SANDBOX_MEMORY_FORM))
 }
 
+/// (#3852) `policy`'s mounts, canonical, in the order a backend on the
+/// host grants them: by depth, a read-only mount after a read-write one at
+/// the same depth, whatever order the caller listed them in. A nested
+/// read-only mount (a checkout's `.git` in its writable tree) and a path
+/// listed both ways are then read-only under Seatbelt (its later rule
+/// wins) and Landlock (its later bind covers the earlier one).
+pub(crate) fn layered(policy: &SandboxPolicy) -> Vec<(PathBuf, Access)> {
+    let mut mounts: Vec<(PathBuf, Access)> = policy.mounts.iter().map(|m| (seatbelt::canonical(&m.host), m.access)).collect();
+    mounts.sort_by_key(|(host, access)| (host.components().count(), *access == Access::ReadOnly));
+    mounts
+}
+
 /// A command that fails (125, Docker's "could not make it"), saying
 /// `message`: what a backend hands back for a policy it refuses.
 pub(crate) fn failing(message: &str) -> Command {

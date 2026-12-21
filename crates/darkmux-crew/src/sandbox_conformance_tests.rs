@@ -253,24 +253,27 @@ fn sees_the_mounted_tree_and_nothing_else(backend: &dyn SandboxBackend, host: &H
 
 /// A read-only mount refuses a write, alone or layered over a read-write
 /// one (a checkout's `.git` over its tree), and the read-write tree beneath
-/// still takes one.
+/// still takes one. (#3852) Whatever order the policy lists them in: a
+/// `.git` listed before the tree it sits in is read-only too.
 fn read_only_mounts_refuse_writes(backend: &dyn SandboxBackend, host: &Host) {
     let image = host.image;
-    let root = tempfile::TempDir::new().unwrap();
-    let tree = root.path().join("tree");
-    let ro = root.path().join("ro");
-    std::fs::create_dir_all(tree.join(".git")).unwrap();
-    std::fs::create_dir(&ro).unwrap();
-    let git = Mount { host: tree.join(".git"), at: "/workspace/.git".to_string(), access: Access::ReadOnly };
-    let ro_mount = Mount { host: ro.clone(), at: "/ro".to_string(), access: Access::ReadOnly };
-    let (at_git, at_ro) = (backend.place(&git), backend.place(&ro_mount));
-    let script = format!("touch written && ! touch '{at_git}/x' 2>/dev/null && ! touch '{at_ro}/x' 2>/dev/null && echo refused");
-    let mut p = policy(backend, image, &tree, &script);
-    p.mounts.push(git);
-    p.mounts.push(ro_mount);
-    assert_eq!(run_ok(backend, &p).trim(), "refused");
-    assert!(tree.join("written").is_file(), "the read-write tree took the write");
-    assert!(!tree.join(".git/x").exists() && !ro.join("x").exists(), "a read-only mount took a write");
+    for git_first in [false, true] {
+        let root = tempfile::TempDir::new().unwrap();
+        let tree = root.path().join("tree");
+        let ro = root.path().join("ro");
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        std::fs::create_dir(&ro).unwrap();
+        let git = Mount { host: tree.join(".git"), at: "/workspace/.git".to_string(), access: Access::ReadOnly };
+        let ro_mount = Mount { host: ro.clone(), at: "/ro".to_string(), access: Access::ReadOnly };
+        let (at_git, at_ro) = (backend.place(&git), backend.place(&ro_mount));
+        let script = format!("touch written && ! touch '{at_git}/x' 2>/dev/null && ! touch '{at_ro}/x' 2>/dev/null && echo refused");
+        let mut p = policy(backend, image, &tree, &script);
+        p.mounts.insert(if git_first { 0 } else { p.mounts.len() }, git);
+        p.mounts.push(ro_mount);
+        assert_eq!(run_ok(backend, &p).trim(), "refused", "git listed first: {git_first}");
+        assert!(tree.join("written").is_file(), "the read-write tree took the write (git listed first: {git_first})");
+        assert!(!tree.join(".git/x").exists() && !ro.join("x").exists(), "a read-only mount took a write (git listed first: {git_first})");
+    }
 }
 
 /// No network means no route anywhere: the routing table is empty (the

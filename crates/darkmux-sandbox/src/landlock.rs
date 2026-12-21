@@ -29,7 +29,8 @@
 //!   a call under another architecture's numbers (arm32 on aarch64, i386 on
 //!   x86_64); Docker's default profile allows them.
 //! - **Limit memory or processes, or switch user.** `limits` and `user` are
-//!   unused; the process runs as the caller's user.
+//!   unused; the process runs as the caller's user. A memory limit that is
+//!   not one is still refused, as Docker and Seatbelt refuse it (#3852).
 //! - **Bind a port on the loopback only (#3559).** The default network is
 //!   the host's, and Landlock grants a bind by port, never by address. A
 //!   policy naming `ports` binds only those, at any address, so a published
@@ -85,7 +86,10 @@ use crate::{Access, BackendKind, Listed, Mount, Network, Query, SandboxBackend, 
 use darkmux_platform::confine::{Bind, Confinement};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use crate::seatbelt::{canonical, join, sh_quote};
+// (#3853) `SETTLE`: Seatbelt's own wait, at most 2.5 s, while a launcher
+// has recorded its pid but not yet its start (each launcher writes them one
+// after the other), so a stop, kill or remove decides on both.
+use crate::seatbelt::{canonical, join, sh_quote, SETTLE};
 use std::process::{Command, Stdio};
 
 /// The first argument that makes this executable the sandbox's helper.
@@ -167,6 +171,14 @@ const OURS: &str = r#"[ -f "$d/rules" ]"#;
 /// time is the kernel's, in clock ticks since boot.
 const ALIVE: &str = r#"pid=$(cat "$d/pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null && started=$(cat "$d/started" 2>/dev/null) && [ -n "$started" ] && [ "$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20)" = "$started" ]"#;
 
+/// (#3853) Whether `$d`'s sandbox, which [`ALIVE`] did not find running,
+/// may still run: its pid lives and no start is recorded, even after
+/// `SETTLE` waited for one. Nothing shows the pid is its launcher (it may
+/// be one that never wrote its start, or a pid since reused), so such a
+/// sandbox is neither signaled nor removed, and is listed `undecided`, as
+/// under Seatbelt. A recorded start that differs is another process: gone.
+const UNDECIDED: &str = r#"pid=$(cat "$d/pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null && [ ! -s "$d/started" ]"#;
+
 /// The directory sandboxes live under: [`STATE_DIR_ENV`], else
 /// `~/.darkmux/landlock`.
 pub fn state_root() -> PathBuf {
@@ -196,8 +208,11 @@ impl LandlockBackend {
     /// The rules for `policy`, whose sandbox directory is `dir`, one per
     /// line, in the order the root is built: links, then binds (the
     /// system's, `/etc`'s entries, the sandbox's `tmp`, the entrypoint, the
-    /// mounts in order), then devices, the network and the working
-    /// directory. `None` when a path cannot be written as one line.
+    /// mounts layered by depth ([`crate::layered`], #3852: a later bind
+    /// covers an earlier one nested in it, so a read-only mount is bound
+    /// after the writable one it sits in, whatever the caller's order)),
+    /// then devices, the network and the working directory. `None` when a
+    /// path cannot be written as one line.
     pub fn rules(policy: &SandboxPolicy, dir: &Path) -> Option<String> {
         Self::rules_with(policy, dir, Path::new("/etc"))
     }
@@ -209,9 +224,9 @@ impl LandlockBackend {
         if let Some(program) = policy.entrypoint.as_deref().filter(|e| Path::new(e).is_absolute()) {
             lines.push(format!("ro {}", canonical(Path::new(program)).display()));
         }
-        for mount in &policy.mounts {
-            let access = if mount.access == Access::ReadWrite { "rw" } else { "ro" };
-            lines.push(format!("{access} {}", canonical(&mount.host).display()));
+        for (host, access) in crate::layered(policy) {
+            let access = if access == Access::ReadWrite { "rw" } else { "ro" };
+            lines.push(format!("{access} {}", host.display()));
         }
         lines.extend(DEVICES.iter().filter(|d| Path::new(d).exists()).map(|d| format!("dev {d}")));
         match policy.network {
@@ -225,6 +240,20 @@ impl LandlockBackend {
             lines.push(format!("workdir {workdir}"));
         }
         lines.iter().all(|l| !l.contains('\n')).then(|| lines.iter().map(|l| format!("{l}\n")).collect())
+    }
+
+    /// What `run` and `create` need before they plan anything: the
+    /// sandbox's directory and its rules, or the command that refuses the
+    /// policy (a name that could leave the state root; #3852: a memory
+    /// limit that is not one, refused as Docker and Seatbelt refuse it
+    /// though Landlock holds none; a path that would split a rule in two).
+    fn planned(policy: &SandboxPolicy) -> Result<(PathBuf, String), Box<Command>> {
+        let dir = dir_of(&policy.name).ok_or_else(|| Box::new(refused(&policy.name)))?;
+        if let Some(Err(why)) = policy.limits.memory.as_deref().map(crate::memory_bytes) {
+            return Err(Box::new(crate::failing(&why)));
+        }
+        let rules = Self::rules(policy, &dir).ok_or_else(|| Box::new(refused_because("a path holds a newline")))?;
+        Ok((dir, rules))
     }
 
     /// The system's own trees, read-only; a symlink among them (`/bin` to
@@ -435,19 +464,22 @@ pub fn helper_if_asked(args: Vec<OsString>) {
 }
 
 /// Removes `$d`'s sandbox, killing it first if it runs; leaves alone a
-/// directory this backend did not write ([`OURS`]).
+/// directory this backend did not write ([`OURS`]), and (#3853) one whose
+/// sandbox may still run ([`UNDECIDED`]).
 fn remove_script() -> String {
-    format!("{OURS} || exit 0\nif {ALIVE}; then kill -KILL -- \"-$pid\" 2>/dev/null; fi\nrm -rf \"$d\"; exit 0")
+    format!("{OURS} || exit 0\n{SETTLE}\nif {ALIVE}; then kill -KILL -- \"-$pid\" 2>/dev/null\nelif {UNDECIDED}; then exit 0\nfi\nrm -rf \"$d\"; exit 0")
 }
 
 /// Lists the sandboxes under `$1`, skipping any directory this backend did
-/// not write ([`OURS`]).
+/// not write ([`OURS`]). (#3853) One that may still run but cannot be shown
+/// to ([`UNDECIDED`]) is `undecided`: neither running (nothing may stop or
+/// kill it) nor exited (nothing may remove it).
 fn list_script() -> String {
     format!(
         r#"r=$1; [ -d "$r" ] || exit 0
 for d in "$r"/*; do
   {OURS} || continue
-  if {ALIVE}; then s=running; elif [ -f "$d/pid" ]; then s=exited; else s=created; fi
+  if {ALIVE}; then s=running; elif {UNDECIDED}; then s=undecided; elif [ -f "$d/pid" ]; then s=exited; else s=created; fi
   printf 'N\t%s\t%s\n' "${{d##*/}}" "$s"
   sed 's/^/L	/' "$d/labels" 2>/dev/null
 done
@@ -502,8 +534,10 @@ impl SandboxBackend for LandlockBackend {
 
     fn run(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Landlock, id: policy.name.clone() };
-        let Some(dir) = dir_of(&policy.name) else { return (refused(&policy.name), handle) };
-        let Some(rules) = Self::rules(policy, &dir) else { return (refused_because("a path holds a newline"), handle) };
+        let (dir, rules) = match Self::planned(policy) {
+            Ok(planned) => planned,
+            Err(refusal) => return (*refusal, handle),
+        };
         let _ = std::fs::create_dir_all(state_root());
         let mut args = vec![dir.to_string_lossy().into_owned(), rules, Self::labels(policy)];
         args.extend(Self::program(policy));
@@ -516,8 +550,10 @@ impl SandboxBackend for LandlockBackend {
 
     fn create(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Landlock, id: policy.name.clone() };
-        let Some(dir) = dir_of(&policy.name) else { return (refused(&policy.name), handle) };
-        let Some(rules) = Self::rules(policy, &dir) else { return (refused_because("a path holds a newline"), handle) };
+        let (dir, rules) = match Self::planned(policy) {
+            Ok(planned) => planned,
+            Err(refusal) => return (*refusal, handle),
+        };
         let _ = std::fs::create_dir_all(state_root());
         // (#3848) The environment rides in this command's own environment
         // into the sandbox's environment file, which the helper gives the
@@ -542,10 +578,12 @@ exec /bin/sh "$d/start.sh""#, &[]);
     fn stop(&self, handle: &SandboxHandle, grace: std::time::Duration) -> Command {
         let script = format!(
             r#"{OURS} && [ -f "$d/pid" ] || exit 0
+{SETTLE}
 if {ALIVE}; then
   kill -TERM -- "-$pid" 2>/dev/null
   i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$(($2 * 10))" ]; do sleep 0.1; i=$((i + 1)); done
   kill -KILL -- "-$pid" 2>/dev/null
+elif {UNDECIDED}; then exit 0
 fi
 rm -rf "$d"; exit 0"#
         );
@@ -553,7 +591,7 @@ rm -rf "$d"; exit 0"#
     }
 
     fn kill(&self, handle: &SandboxHandle) -> Command {
-        Self::on_dir(handle, &format!("{OURS} && {ALIVE} || exit 1\nkill -KILL -- \"-$pid\" && rm -rf \"$d\""), &[])
+        Self::on_dir(handle, &format!("{OURS} || exit 1\n{SETTLE}\n{ALIVE} || exit 1\nkill -KILL -- \"-$pid\" && rm -rf \"$d\""), &[])
     }
 
     fn remove(&self, handle: &SandboxHandle) -> Command {
@@ -602,8 +640,8 @@ mod tests {
         Mount { host: host.into(), at: "/workspace".into(), access }
     }
 
-    /// The rules grant the mounts in order (a read-only `.git` after the
-    /// read-write tree it is layered over), the sandbox's own `tmp`, and
+    /// The rules grant the mounts layered (a read-only `.git` after the
+    /// read-write tree it is nested in), the sandbox's own `tmp`, and
     /// `/etc` without its secrets; never a home.
     #[test]
     fn the_rules_layer_mounts_in_order_and_skip_etcs_secrets() {
@@ -625,6 +663,63 @@ mod tests {
         assert!(rules.contains("net host\nport 8080\n"), "{rules}");
         assert!(rules.ends_with("workdir /nx/ws\n"), "{rules}");
         assert!(!rules.contains("/home"), "no home is granted: {rules}");
+    }
+
+    /// (#3852) Mounts are bound shallowest first, a read-only one after a
+    /// read-write one at the same depth, whatever order the caller lists
+    /// them in: a read-only `.git` listed before the writable tree it is
+    /// nested in, or a path listed read-only then read-write, is bound last
+    /// and stays read-only (the mount holds it; Landlock's rules add up).
+    #[test]
+    fn mounts_are_layered_by_depth_whatever_the_callers_order() {
+        let order = |mounts: Vec<Mount>| {
+            let rules = LandlockBackend::rules(&policy(mounts, Network::None), Path::new("/nx/s")).unwrap();
+            let binds = confinement(Path::new("/nx/s"), &rules).unwrap().binds;
+            binds.into_iter().filter(|b| b.path.starts_with("/nx/ws")).map(|b| (b.path.display().to_string(), b.writable)).collect::<Vec<_>>()
+        };
+        let nested = order(vec![mount("/nx/ws/.git", Access::ReadOnly), mount("/nx/ws", Access::ReadWrite)]);
+        assert_eq!(nested, [("/nx/ws".to_string(), true), ("/nx/ws/.git".to_string(), false)]);
+        let same = order(vec![mount("/nx/ws", Access::ReadOnly), mount("/nx/ws", Access::ReadWrite)]);
+        assert_eq!(same, [("/nx/ws".to_string(), true), ("/nx/ws".to_string(), false)]);
+        let writable_inside = order(vec![mount("/nx/ws/out", Access::ReadWrite), mount("/nx/ws", Access::ReadOnly)]);
+        assert_eq!(writable_inside, [("/nx/ws".to_string(), false), ("/nx/ws/out".to_string(), true)]);
+    }
+
+    /// (#3852) What `run` and `create` decide before planning anything: a
+    /// name that could leave the state root and a memory limit that is not
+    /// one are refused, as Docker and Seatbelt refuse them
+    /// ([`crate::memory_bytes`]); a good one, or none, is planned.
+    #[test]
+    fn a_plan_refuses_a_bad_name_or_memory_limit() {
+        let last_arg = |cmd: Box<Command>| cmd.get_args().last().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut p = policy(Vec::new(), Network::None);
+        for good in [None, Some("4g")] {
+            p.limits.memory = good.map(str::to_string);
+            let (dir, rules) = LandlockBackend::planned(&p).unwrap_or_else(|_| panic!("{good:?} was refused"));
+            assert!(dir.ends_with("darkmux-dispatch-1") && rules.contains("net none\n"), "{dir:?} {rules}");
+        }
+        for (bad, why) in [("0", "`0` is below the 6m"), ("lots", "`lots` is not a size")] {
+            p.limits.memory = Some(bad.into());
+            let refusal = LandlockBackend::planned(&p).expect_err(bad);
+            assert!(last_arg(refusal).contains(why), "{bad}");
+        }
+        p.name = "../escape".into();
+        assert!(last_arg(LandlockBackend::planned(&p).expect_err("an escaping name")).contains("../escape"));
+    }
+
+    /// (#3852) `run` and `create` hand back the refusal for a memory limit
+    /// that is not one, naming it, and nothing that would start a sandbox.
+    #[test]
+    #[serial_test::serial]
+    fn run_and_create_refuse_a_memory_limit_that_is_not_one() {
+        let _state = StateDir::new();
+        let mut p = policy(Vec::new(), Network::None);
+        p.limits.memory = Some("lots".into());
+        for (verb, (cmd, handle)) in [("run", LandlockBackend.run(&p)), ("create", LandlockBackend.create(&p))] {
+            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(args.last().is_some_and(|a| a.contains("`lots` is not a size")), "{verb}: {args:?}");
+            assert_eq!(handle.id, "darkmux-dispatch-1", "{verb}");
+        }
     }
 
     /// No network grants no port, and a path that would split a rule in
@@ -783,7 +878,10 @@ mod tests {
     /// A kill, a stop and a remove each find a sandbox only by its
     /// launcher's own pid and start time: a recorded pid now held by another
     /// live process (reused, or another sandbox's launcher), a group leader
-    /// like a launcher, is never signaled.
+    /// like a launcher, is never signaled. (#3853) A start record that
+    /// differs says the sandbox is gone, so a stop and a remove still
+    /// remove its directory (only a pid with no start recorded is
+    /// undecided).
     #[test]
     #[serial_test::serial]
     fn kill_stop_and_remove_never_signal_a_process_that_reused_the_pid() {
@@ -798,7 +896,7 @@ mod tests {
             ("stop", |b, h| b.stop(h, std::time::Duration::ZERO)),
             ("remove", |b, h| b.remove(h)),
         ];
-        let mut signaled = Vec::new();
+        let (mut signaled, mut kept) = (Vec::new(), Vec::new());
         for (verb, command) in lifecycle {
             let name = format!("darkmux-reused-{verb}");
             let d = root.path().join(&name);
@@ -809,6 +907,9 @@ mod tests {
             std::fs::write(d.join("started"), "1\n").unwrap();
             let handle = SandboxHandle { backend: BackendKind::Landlock, id: name };
             let _ = command(&backend, &handle).status().unwrap();
+            if verb != "kill" && d.exists() {
+                kept.push(verb);
+            }
             std::thread::sleep(std::time::Duration::from_millis(100));
             if other.try_wait().unwrap().is_some() {
                 signaled.push(verb);
@@ -823,6 +924,103 @@ mod tests {
             }
         }
         assert!(signaled.is_empty(), "signaled a process that reused the pid: {signaled:?}");
+        assert!(kept.is_empty(), "kept a gone sandbox's directory: {kept:?}");
+    }
+
+    /// Points [`STATE_DIR_ENV`] at a fresh directory for the test's life.
+    struct StateDir {
+        root: tempfile::TempDir,
+        prev: Option<OsString>,
+    }
+
+    impl StateDir {
+        fn new() -> Self {
+            let root = tempfile::TempDir::new().unwrap();
+            let prev = std::env::var_os(STATE_DIR_ENV);
+            unsafe { std::env::set_var(STATE_DIR_ENV, root.path()) };
+            StateDir { root, prev }
+        }
+
+        /// A sandbox directory named `name` this backend would have written.
+        fn sandbox(&self, name: &str) -> (PathBuf, SandboxHandle) {
+            let d = self.root.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("rules"), "net none\n").unwrap();
+            (d, SandboxHandle { backend: BackendKind::Landlock, id: name.to_string() })
+        }
+    }
+
+    impl Drop for StateDir {
+        fn drop(&mut self) {
+            unsafe {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var(STATE_DIR_ENV, v),
+                    None => std::env::remove_var(STATE_DIR_ENV),
+                }
+            }
+        }
+    }
+
+    /// (#3853) A stop, a kill or a remove that lands after the launcher
+    /// recorded its pid but before its start never deletes the directory of
+    /// a sandbox whose pid lives: it waits for the start, and when none
+    /// comes it leaves the sandbox alone (undecided, as Seatbelt does),
+    /// never signaling a pid it cannot show is its launcher.
+    #[test]
+    #[serial_test::serial]
+    fn a_live_pid_with_no_start_recorded_is_never_removed_unkilled() {
+        use std::os::unix::process::CommandExt;
+        let state = StateDir::new();
+        type Plan = fn(&SandboxHandle) -> Command;
+        let lifecycle: [(&str, Plan); 3] = [
+            ("stop", |h| LandlockBackend.stop(h, std::time::Duration::ZERO)),
+            ("kill", |h| LandlockBackend.kill(h)),
+            ("remove", |h| LandlockBackend.remove(h)),
+        ];
+        let mut launcher = Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap();
+        let mut deleted = Vec::new();
+        for (verb, command) in lifecycle {
+            let (d, handle) = state.sandbox(&format!("darkmux-early-{verb}"));
+            std::fs::write(d.join("pid"), launcher.id().to_string()).unwrap();
+            let _ = command(&handle).status().unwrap();
+            if !d.exists() {
+                deleted.push(verb);
+            }
+        }
+        let listing = String::from_utf8_lossy(&LandlockBackend.list(&Query::labeled("x")).output().unwrap().stdout).into_owned();
+        let survived = launcher.try_wait().unwrap().is_none();
+        let _ = launcher.kill();
+        let _ = launcher.wait();
+        assert!(deleted.is_empty(), "deleted a live sandbox's directory: {deleted:?}");
+        assert!(survived, "signaled a pid with no start recorded");
+        assert!(listing.contains("N\tdarkmux-early-stop\tundecided\n"), "{listing}");
+    }
+
+    /// (#3853) A stop that lands between the launcher's pid and its start
+    /// waits for the start, then stops the sandbox and removes its
+    /// directory. The start is read from `/proc`, so a host without one
+    /// has nothing to check.
+    #[test]
+    #[serial_test::serial]
+    fn an_early_stop_waits_for_the_start_then_stops_the_sandbox() {
+        use std::os::unix::process::CommandExt;
+        if !Path::new("/proc/self/stat").exists() {
+            return;
+        }
+        let state = StateDir::new();
+        let (d, handle) = state.sandbox("darkmux-early-start");
+        let launch = "d=$1; echo $$ > \"$d/pid\"; sleep 0.5; sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > \"$d/started\"; exec sleep 30";
+        let mut launcher = Command::new(SH).arg("-c").arg(launch).arg("sh").arg(&d).process_group(0).spawn().unwrap();
+        while !std::fs::read_to_string(d.join("pid")).is_ok_and(|p| !p.trim().is_empty()) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = LandlockBackend.stop(&handle, std::time::Duration::ZERO).status().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let ended = launcher.try_wait().unwrap().is_some();
+        let _ = launcher.kill();
+        let _ = launcher.wait();
+        assert!(ended, "the sandbox was left running");
+        assert!(!d.exists(), "its directory outlived the stop");
     }
 
     /// A process's recorded start time matches itself: the check above
