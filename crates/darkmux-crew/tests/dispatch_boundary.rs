@@ -1,70 +1,5 @@
-//! (#316 stage 2, #3136) Boundary pins for `dispatch_internal::dispatch` and
-//! its telemetry sampler (`run_telemetry_sampler`), before either is split by
-//! responsibility.
-//!
-//! Every test drives the REAL `darkmux_crew::dispatch::dispatch` in-process
-//! and asserts only what an observer outside the function sees:
-//!
-//! - the `DispatchResult` it returns, or the error text;
-//! - the flow records it writes (contract 2: `dispatch.start` and one
-//!   terminal `dispatch.complete`/`dispatch.error` on every exit path after
-//!   the start), read back from the isolated flows dir;
-//! - every `docker` call it makes, argv byte for byte, and what it piped to
-//!   the container's stdin;
-//! - every `lms` call it makes (load, unload, ps);
-//! - the files it leaves in the out-dir and the workspace.
-//!
-//! Nothing here names an internal a split would move. These pin behavior AS
-//! IT IS, oddities included (each marked "ODDITY"): a test that fails after a
-//! refactor means the refactor changed what an observer sees, not that the old
-//! behavior was right.
-//!
-//! # The doubles
-//!
-//! No real Docker, no real LM Studio, no real `~/.darkmux`, and no production
-//! change: every seam below already exists.
-//!
-//! - `docker` and `lms` are shell fakes in one stable directory (written once,
-//!   atomically; a re-created file is a new file to XProtect, the reason
-//!   `tests/cli.rs::stable_cli_fakes` does the same). `docker` is found on
-//!   `PATH`, `lms` through `DARKMUX_LMS_BIN`. The fake `docker run` plays the
-//!   container: it reads the secret off stdin (or, scripted, exits without
-//!   reading it), copies a scripted trajectory into the mounted out-dir,
-//!   sources an optional run script (to sleep, or to change what `lms ps`
-//!   reports mid-run), prints scripted stdout/stderr and exits with a
-//!   scripted code. Every call's argv is logged NUL-separated, one file per
-//!   call.
-//! - State (`DARKMUX_HOME`, flows, mods, ...) is pinned by
-//!   `darkmux_types::test_isolation::IsolatedState`; `TMPDIR` is pinned under
-//!   the same root, so the auto workspace and out-dir never land in the shared
-//!   temp root (#2707). The daemon probe dials a closed loopback port.
-//! - Host readings for the sampler's governors come from a scripted scenario
-//!   through `DARKMUX_HOST_SOURCE_SCRIPT` (#2779).
-//! - Hosted endpoints are `httpmock` (the single-shot path) or an address
-//!   nothing answers (the container path, where only the fake container would
-//!   call it).
-//! - The host's own stderr is read from fd 2 for the length of the call.
-//!
-//! # What this file cannot see
-//!
-//! - The sampler's clock and cadence: it ticks every 2s of real time on its
-//!   own thread, so the sampler tests hold the fake container open (a few
-//!   seconds for one tick, until the asserted records land for more) and
-//!   assert what happened, never how many ticks.
-//! - The session-presence heartbeat (Redis is unset by the isolation guard).
-//! - Whether a kill reached a container: the fake `docker kill` always
-//!   succeeds, so only that a kill was ISSUED, by name, is pinned.
-//! - The `?` arms that need an I/O fault or a race to fire: a workspace-name
-//!   collision, the origin stamp, the checkpoint staging and prompt writes,
-//!   the container spawn, `wait_with_output` itself failing. (The secret
-//!   write to a container that closed its stdin IS reached: a secret larger
-//!   than a pipe holds makes it fail every time, not only when the race
-//!   goes that way.)
-//! - A sampler heartbeat lost to another process's steal of the sampler lock.
-//!
-//! Every test runs in a process of its own (`own_process!`) and `#[serial]`:
-//! they mutate process env (`PATH`, `TMPDIR`, the state vars), and
-//! `dispatch()` resolves some of it once per process.
+//! (#316, #3136) Boundary pins for `dispatch_internal::dispatch` and its telemetry sampler, through doubles only.
+//! They pin behavior as it is, each oddity marked ODDITY; the oddities and what this cannot see are in #3237.
 
 use std::ffi::OsString;
 use std::fs;
@@ -77,15 +12,9 @@ use darkmux_types::test_isolation::IsolatedState;
 use serde_json::{json, Value};
 use serial_test::serial;
 
-// ─── harness ────────────────────────────────────────────────────────────
 
-/// Every test here runs in a process of its own: `dispatch()` reads
-/// process-global state that is resolved once (the host source, the budget
-/// ledger's flows dir) and some tests raise the sticky interrupt flag.
-/// nextest already runs one test per process; under plain `cargo test` this
-/// re-runs the test alone, the way `darkmux_types::run_in_own_process!` does,
-/// but with `--nocapture`: these tests read the host's stderr from fd 2,
-/// which libtest's capture would otherwise swallow.
+/// Each test in a process of its own, with `--nocapture`: `dispatch()` resolves some state once per process,
+/// and these tests read the host's stderr from fd 2.
 macro_rules! own_process {
     () => {{
         fn own_process_marker() {}
@@ -170,9 +99,7 @@ if [ "$1" = ls ]; then echo '[]'; fi
 exit 0
 "#;
 
-/// The fakes' directory, written once per target dir (atomic publish: nextest
-/// runs each test in its own process, and a half-written fake is an exec
-/// failure, not a fake).
+/// Written once per target dir and published atomically: a half-written fake is an exec failure.
 fn fake_bin() -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("crew-dispatch-boundary-fakes");
     fs::create_dir_all(&dir).unwrap();
@@ -190,7 +117,6 @@ fn fake_bin() -> PathBuf {
     dir
 }
 
-/// Sets env vars for the life of the value and restores each on drop.
 #[derive(Default)]
 struct Env(Vec<(String, Option<OsString>)>);
 
@@ -222,12 +148,10 @@ impl Drop for Env {
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// One isolated world for one dispatch.
 struct Rig {
     // Declared first so it drops (restoring env) before the state root goes.
     _env: Env,
     state: IsolatedState,
-    /// Where the fakes keep their logs and scripts.
     fakes: PathBuf,
     pub profiles: PathBuf,
 }
@@ -291,7 +215,6 @@ impl Rig {
         fs::write(self.fakes.join(name), body).unwrap();
     }
 
-    /// Every `docker` call, in order, as its argv.
     fn docker_calls(&self) -> Vec<Vec<String>> {
         let dir = self.fakes.join("docker-calls");
         let mut names: Vec<PathBuf> = fs::read_dir(&dir)
@@ -334,17 +257,12 @@ impl Rig {
         fs::read_to_string(self.fakes.join("docker.stdin")).ok()
     }
 
-    /// Every flow record written under the isolated flows dir.
     fn flows(&self) -> Vec<Value> {
         flows_under(&self.state.join("flows"))
     }
 
-    /// Holds the fake container open (its run script is [`HELD_OPEN`]) until
-    /// `done` reads true over the dispatch's flow records, then lets it exit.
-    /// `done` sees every new read, so it may also act on the way (change what
-    /// `lms ps` reports once a first tick is recorded). A sampler test waits
-    /// on what it asserts, never on a fixed sleep the sampler's tick could
-    /// outrun on a slow host (#3621). Join the watcher after the dispatch.
+    /// Waits on what a test asserts, never a fixed sleep the sampler's tick could outrun (#3621). Join the watcher
+    /// after the dispatch.
     fn hold_open_until(&self, mut done: impl FnMut(&[Value]) -> bool + Send + 'static) -> std::thread::JoinHandle<()> {
         let (root, release) = (self.state.join("flows"), self.fakes.join("release"));
         let _ = fs::remove_file(&release);
@@ -373,7 +291,6 @@ impl Rig {
             .unwrap_or_else(|| panic!("no `{action}` record; got {:?}", self.actions()))
     }
 
-    /// The scripted container: trajectory, stdout, stderr, exit code.
     fn container(&self, trajectory: &str, stdout: &str, stderr: &str, exit: i32) {
         self.fake("trajectory.jsonl", trajectory);
         self.fake("run-stdout", stdout);
@@ -381,7 +298,6 @@ impl Rig {
         self.fake("run-exit", exit.to_string());
     }
 
-    /// Forget the docker calls and the scripted run, for a second dispatch.
     fn reset_calls(&self) {
         let _ = fs::remove_dir_all(self.fakes.join("docker-calls"));
         let _ = fs::remove_file(self.fakes.join("run-script"));
@@ -402,7 +318,6 @@ const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 const HELD_OPEN: &str =
     "i=0\nwhile [ ! -f \"$FAKE_DOCKER_STATE_DIR/release\" ] && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done\n";
 
-/// Every flow record written under `root`.
 fn flows_under(root: &Path) -> Vec<Value> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -425,7 +340,6 @@ fn flows_under(root: &Path) -> Vec<Value> {
     out
 }
 
-/// A loopback port with no listener: bind, read it, drop it.
 fn closed_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
@@ -485,7 +399,6 @@ fn opts_with(profiles: &Path) -> DispatchOpts {
     }
 }
 
-/// A one-turn trajectory: one model call with usage, one tool call.
 const ONE_TURN: &str = concat!(
     r#"{"model":"darkmux:model-a","prompt_chars":5,"system_chars":10,"ts":1,"type":"dispatch.start"}"#,
     "\n",
@@ -500,9 +413,7 @@ const ONE_TURN: &str = concat!(
 const ENVELOPE: &str =
     r#"{"result":"stop","final_assistant":"done","trajectory_path":"/darkmux-out/.darkmux-runtime/trajectory.jsonl"}"#;
 
-/// Runs `dispatch(opts)` with this process's fd 2 pointed at a file, so the
-/// operator-facing lines it prints are observable; returns the result and
-/// that stderr. (The container's own stderr is piped, never fd 2.)
+/// fd 2 points at a file for the call, so the operator-facing lines are observable; the container's stderr is piped.
 fn run(rig: &Rig, opts: DispatchOpts) -> (anyhow::Result<DispatchResult>, String) {
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -535,14 +446,10 @@ fn payload(r: &Value) -> &Value {
     r.get("payload").unwrap_or(&Value::Null)
 }
 
-/// The liveness bookends of contract 2, in order.
 fn bookends(rig: &Rig) -> Vec<String> {
     rig.actions().into_iter().filter(|a| a.starts_with("dispatch.start") || a == "dispatch.complete" || a == "dispatch.error").collect()
 }
 
-// ─── 1. refusals before anything runs ───────────────────────────────────
-//
-// Each of these returns before `dispatch.start`: no record, no container.
 
 #[test]
 #[serial]
@@ -587,8 +494,7 @@ fn a_resume_with_no_checkpoint_is_refused_before_model_selection_or_a_record() {
     let (res, _) = run(&rig, o);
     let err = format!("{:#}", res.expect_err("no checkpoint refuses"));
     assert!(err.starts_with("darkmux dispatch --resume-from: darkmux dispatch: RESUME CHECKPOINT NOT FOUND"), "{err}");
-    // ODDITY: an out-dir with no origin record is not refused by the origin
-    // check; the image is checked first, and the checkpoint check refuses.
+    // ODDITY (#3237): the image is checked first, so the checkpoint check refuses a missing origin record.
     assert_eq!(rig.docker_verbs(), vec!["image inspect"]);
     assert!(rig.lms_log().is_empty(), "refused before model selection: {:?}", rig.lms_log());
     assert!(bookends(&rig).is_empty(), "records: {:?}", rig.actions());
@@ -642,8 +548,7 @@ fn an_unknown_role_is_refused_after_the_image_check() {
     let (res, _) = run(&rig, o);
     let err = format!("{:#}", res.expect_err("unknown role"));
     assert_eq!(err, "role not found: no-such-role");
-    // ODDITY: the image is inspected (and could be pulled) before the role
-    // is even looked up.
+    // ODDITY (#3237): the image is inspected, and could be pulled, before the role is looked up.
     assert_eq!(rig.docker_verbs(), vec!["image inspect".to_string()]);
     assert!(rig.docker_run().is_none());
     assert!(bookends(&rig).is_empty(), "records: {:?}", rig.actions());
@@ -699,8 +604,7 @@ fn a_placeholder_model_fails_model_selection_before_a_record() {
     assert!(bookends(&rig).is_empty(), "records: {:?}", rig.actions());
 }
 
-/// ODDITY: a `--profile` this machine does not define is not an error: the
-/// dispatch runs on `default_profile`, with one stderr line saying so.
+/// ODDITY (#3237): an undefined `--profile` falls back to `default_profile` with one stderr line.
 #[test]
 #[serial]
 fn an_unknown_profile_falls_back_to_the_default_with_a_warning() {
@@ -728,10 +632,6 @@ fn a_model_that_will_not_load_fails_before_a_record() {
     let (res, _) = run(&rig, rig.opts());
     let err = format!("{:#}", res.expect_err("load failure"));
     assert!(err.starts_with("model selection failed: darkmux: model `model-a` could not load at n_ctx=32000"), "{err}");
-    // The model's maximum context is read off the catalog before anything
-    // is unloaded or loaded (#1135 class). The load is priced off the
-    // catalog for its reservation (#3514), its memory decided as a wave's
-    // on LM Studio's residents read again under the residency lock.
     assert_eq!(
         rig.lms_log(),
         vec!["ps --json", "ls --json", "ps --json", "ls --json", "load model-a --context-length 32000 --identifier darkmux:model-a -y"]
@@ -740,7 +640,6 @@ fn a_model_that_will_not_load_fails_before_a_record() {
     assert!(bookends(&rig).is_empty(), "records: {:?}", rig.actions());
 }
 
-// ─── 2. the local container path, clean exit ────────────────────────────
 
 #[test]
 #[serial]
@@ -759,8 +658,6 @@ fn a_clean_local_dispatch_returns_the_runtime_result_and_brackets_it_with_start_
     assert_eq!((fold.turns(), fold.model_calls, fold.tokens.total), (2, 2, 43));
     assert_eq!(fs::read_to_string(out.join(".prompt.txt")).unwrap(), "smoke", "the message rides a prompt file");
 
-    // The envelope: the runtime's own fields kept, the container path
-    // rewritten to the host path, and the host's summary merged in.
     let env: Value = serde_json::from_str(&res.stdout).expect("--json stdout stays one JSON object");
     assert_eq!(env["result"], "stop");
     assert_eq!(env["final_assistant"], "done");
@@ -772,12 +669,8 @@ fn a_clean_local_dispatch_returns_the_runtime_result_and_brackets_it_with_start_
     assert_eq!((env["metrics"]["turns"].as_u64(), env["metrics"]["total_tokens"].as_u64()), (Some(2), Some(43)));
     assert_eq!(env["bounds"]["inactivity_timeout_seconds"], json!({"value": 600, "source": "built-in"}));
     assert!(env.get("detections").is_some(), "{env}");
-    // ODDITY: `host` and `host_window` appear only if the sampler ticked
-    // before the container exited; a container this fast can beat it, so
-    // they are pinned by the sampler tests, which hold the container open.
+    // ODDITY (#3237): `host` and `host_window` appear only if the sampler ticked first; the sampler tests pin them.
 
-    // Contract 2: one start, then exactly one terminal, and the runtime
-    // telemetry sibling after it. Every record names this execution.
     let actions = rig.actions();
     let start = actions.iter().position(|a| a == "dispatch.start").unwrap();
     let complete = actions.iter().position(|a| a == "dispatch.complete").unwrap();
@@ -808,14 +701,11 @@ fn a_clean_local_dispatch_returns_the_runtime_result_and_brackets_it_with_start_
     assert_eq!(cp["live"]["enabled"], false);
     assert_eq!(payload(&rig.record("telemetry.runtime"))["turns"], 2);
 
-    // A clean exit kills nothing: the docker calls are the image check and the run.
     assert_eq!(rig.docker_verbs(), vec!["image inspect", "run --rm"]);
 
-    // The auto workspace is kept for inspection; the shared cache exists.
     let ws = sp["workspace"].as_str().unwrap();
     assert!(Path::new(ws).is_dir(), "{ws}");
     assert!(rig.state.join("cache").is_dir());
-    // Each turn's usage names the LM Studio endpoint it went through.
     let tokens: Vec<Value> = rig.flows().into_iter().filter(|r| r["action"] == "telemetry.tokens").collect();
     assert_eq!(tokens.len(), 2);
     assert!(tokens.iter().all(|t| payload(t)["endpoint"] == "http://localhost:1234/v1"), "{tokens:?}");
@@ -847,7 +737,6 @@ fn phase_and_step_ids_ride_the_records() {
     for action in ["dispatch.start", "dispatch.turn", "telemetry.tokens", "dispatch.complete", "telemetry.runtime"] {
         assert_eq!(rig.record(action)["phase_id"], "phase-7", "{action}");
     }
-    // The step id rides the tailer's per-event payloads only.
     assert_eq!(payload(&rig.record("dispatch.turn"))["step_id"], "step-9");
     assert!(payload(&rig.record("dispatch.start")).get("step_id").is_none());
 }
@@ -1052,17 +941,13 @@ fn a_base_url_override_skips_residency_and_addresses_the_bare_model() {
     let (res, _) = run(&rig, o);
     res.expect("no LM Studio residency on the mock path");
     let argv = rig.docker_run().unwrap();
-    // ODDITY: a loopback override reaches the container unchanged, where
-    // 127.0.0.1 is the container itself, not this host.
+    // ODDITY (#3237): a loopback override reaches the container unchanged, where 127.0.0.1 is the container.
     assert_eq!(arg_after(&argv, "--base-url"), Some("http://127.0.0.1:9/v1"));
     assert!(has_pair(&argv, "--model", "model-a"), "the bare id on the wire: {argv:?}");
     assert!(rig.lms_log().iter().all(|l| !l.starts_with("load")), "{:?}", rig.lms_log());
     assert_eq!(payload(&rig.record("telemetry.tokens"))["endpoint"], "http://127.0.0.1:9/v1", "usage names the override");
 }
 
-/// (#1135 class) A model resident at its context is reused, and the model's
-/// maximum context is read only for a load: a reuse asks LM Studio's
-/// catalog nothing (no `lms ls`) and loads nothing.
 #[test]
 #[serial]
 fn a_reuse_reads_no_catalog_and_loads_nothing() {
@@ -1076,11 +961,6 @@ fn a_reuse_reads_no_catalog_and_loads_nothing() {
     assert!(lms.iter().all(|l| !l.starts_with("ls") && !l.starts_with("load")), "{lms:?}");
 }
 
-/// (#3578) LM Studio holds the model but reports its local server off (a
-/// request would be refused at connect): the preflight starts the server on
-/// the port `lmstudio_url` is dialed on, once, says so, and the dispatch
-/// runs. A server LM Studio reports running starts nothing, and neither
-/// does no report at all (every other test here: the fake says nothing).
 #[test]
 #[serial]
 fn a_server_lm_studio_reports_off_is_started_before_the_dispatch() {
@@ -1098,7 +978,6 @@ fn a_server_lm_studio_reports_off_is_started_before_the_dispatch() {
         if starts == 1 {
             assert_eq!(started[0], "server start --port 1234");
             assert!(stderr.contains("started LM Studio's local server"), "{stderr}");
-            // (#3578) The start is recorded: a machine's state, no execution.
             let r = rig.record("machine.engine_server.start");
             assert_eq!((r["session_id"].is_null(), r["execution_id"].is_null()), (true, true), "{r}");
             let p = payload(&r);
@@ -1111,11 +990,6 @@ fn a_server_lm_studio_reports_off_is_started_before_the_dispatch() {
     }
 }
 
-/// (#3578, operator decision) A start that does not bring the server up
-/// (LM Studio still reports it off once `lms server start` returned) fails
-/// the dispatch before anything runs, `engine_unavailable`, naming the exact
-/// command to run, and is recorded at error level. It never goes on to a
-/// refused connection.
 #[test]
 #[serial]
 fn a_server_that_does_not_start_fails_the_dispatch_naming_the_command() {
@@ -1149,10 +1023,6 @@ fn a_model_that_is_not_resident_is_loaded_namespaced_at_its_context() {
     assert!(lms.contains(&"load model-a --context-length 32000 --identifier darkmux:model-a -y".to_string()), "{lms:?}");
 }
 
-/// (#1135 class) LM Studio finishes the load but holds the model at 4096,
-/// not the 32000 the profile declares: the dispatch fails before a record,
-/// naming the instance, what was asked and what it got, and no container
-/// runs truncated.
 #[test]
 #[serial]
 fn a_load_lm_studio_holds_below_the_profiles_context_fails_before_a_record() {
@@ -1172,9 +1042,6 @@ fn a_load_lm_studio_holds_below_the_profiles_context_fails_before_a_record() {
     assert!(bookends(&rig).is_empty(), "records: {:?}", rig.actions());
 }
 
-/// (#3514) The same reload while another dispatch holds that instance (its
-/// lease names it): it is serving that dispatch at its own context, so it
-/// is never unloaded under it, and the dispatch is refused `busy`.
 #[test]
 #[serial]
 fn a_model_another_dispatch_holds_at_the_wrong_context_is_never_unloaded() {
@@ -1256,7 +1123,6 @@ fn a_workdir_whose_git_lives_outside_the_mount_warns_records_and_tells_the_model
     let (res, stderr) = run(&rig, o);
     res.unwrap();
     assert!(stderr.contains("is a git WORKTREE, not an ordinary checkout"), "{stderr}");
-    // The record lands before `dispatch.start`, and is not a bookend.
     let actions = rig.actions();
     let warn = actions.iter().position(|a| a == "dispatch.workdir_git_unavailable").expect("the git record");
     assert!(warn < actions.iter().position(|a| a == "dispatch.start").unwrap(), "{actions:?}");
@@ -1359,7 +1225,6 @@ fn a_live_channel_dispatch_says_so_on_its_terminal_record() {
     assert_eq!(payload(&rig.record("dispatch.complete"))["live"]["enabled"], true);
 }
 
-// ─── 3. every exit after `dispatch.start` closes it (contract 2) ────────
 
 #[test]
 #[serial]
@@ -1379,7 +1244,6 @@ fn a_failing_container_still_returns_its_result_closes_with_an_error_and_is_kill
     assert_eq!(p["stderr_excerpt"], "boom");
     assert_eq!(p["total_turns"], 2, "the turns it finished are reported");
     assert_eq!(payload(&rig.record("telemetry.runtime"))["turns"], 2);
-    // A non-success exit leaves the kill guard armed: one kill by name.
     assert_eq!(rig.docker_verbs(), vec!["image inspect", "run --rm", "kill darkmux-dispatch-boundary.solo.adhoc.coder.pin"]);
     assert!(res.out_dir.unwrap().join(".prompt.txt").is_file(), "the out-dir is kept");
 }
@@ -1398,14 +1262,12 @@ fn an_error_after_start_closes_with_dispatch_error_and_reclaims_the_auto_workspa
     assert_eq!(bookends(&rig), vec!["dispatch.start", "dispatch.error"]);
     assert!(rig.docker_run().is_none());
     let term = rig.record("dispatch.error");
-    // ODDITY: the record carries the bookend guard's generic text, not the
-    // error the caller receives.
+    // ODDITY (#3237): the record carries the bookend guard's generic text, not the caller's error.
     assert_eq!(
         payload(&term),
         &json!({"result_class": "error", "error": "dispatch terminated before completion (early return or panic)", "total_turns": 0})
     );
-    // ODDITY: the darkmux image's binary is extracted before the operator's
-    // image ref is validated.
+    // ODDITY (#3237): the darkmux image's binary is extracted before the operator's image ref is validated.
     assert_eq!(
         rig.docker_verbs(),
         vec!["image inspect", "image inspect", "create --", "cp fakecid:/usr/local/bin/darkmux-runtime", "rm -f"]
@@ -1421,13 +1283,6 @@ fn an_error_after_start_closes_with_dispatch_error_and_reclaims_the_auto_workspa
     assert!(left.iter().any(|n| n.ends_with(".execution.lock")) && left.iter().any(|n| n.ends_with(".resume_origin.json")), "{left:?}");
 }
 
-/// A dispatch that reaches `dispatch()` after the run was stopped starts
-/// nothing: no `docker` call (no container spawn, no model call) and no
-/// record, since an execution that never started opens no `dispatch.start`
-/// (a `dispatch.map` item the stop kept from starting opens none either). A
-/// crawl unit's next draw after a clean draw, a lab repeat, a mission step
-/// already past the wave check: each would otherwise start one more container
-/// the tailer then kills at its first poll.
 #[test]
 #[serial]
 fn a_dispatch_after_a_stop_spawns_nothing_and_writes_no_record() {
@@ -1465,8 +1320,6 @@ fn an_interrupt_mid_run_kills_the_container_and_closes_with_an_error() {
         "darkmux-runtime container dispatch interrupted by an operator signal (SIGINT/SIGTERM/SIGHUP): \
          the container `darkmux-dispatch-boundary.solo.adhoc.coder.pin` was killed mid-run"
     );
-    // Closed with the error that ended it and the turns it finished; no
-    // `telemetry.runtime` on this exit.
     assert_eq!(bookends(&rig), vec!["dispatch.start", "dispatch.error"]);
     let p = payload(&rig.record("dispatch.error")).clone();
     assert_eq!(p["error"].as_str(), Some(err.as_str()));
@@ -1514,7 +1367,6 @@ fn an_inactivity_timeout_marks_stderr_and_kills_by_name() {
     );
 }
 
-// ─── 4. routing: hosted endpoints ───────────────────────────────────────
 
 fn hosted_profiles(rig: &Rig, url: &str) {
     fs::write(
@@ -1557,9 +1409,7 @@ fn a_tool_less_role_on_a_hosted_endpoint_runs_one_http_call_and_no_container() {
     let label = format!("openai:127.0.0.1:{}/gpt-remote", server.port());
     assert_eq!(env["final_assistant"], "hosted ok");
     assert_eq!(env["metrics"]["endpoint"], label.as_str());
-    // (#3211) The turn's live evidence: its opener, and its record. This mock
-    // answers unstreamed (a server that ignores `stream`), so no chunk
-    // heartbeat comes between them, and the reply is read as before.
+    // (#3211) This mock answers unstreamed, so no chunk heartbeat comes between the turn's opener and its record.
     assert_eq!(
         rig.actions()[1..],
         ["dispatch.start", "dispatch.turn.heartbeat", "dispatch.turn", "telemetry.tokens", "dispatch.complete"]
@@ -1571,10 +1421,6 @@ fn a_tool_less_role_on_a_hosted_endpoint_runs_one_http_call_and_no_container() {
     assert_eq!((c["exit_code"].as_i64(), c["total_tokens"].as_u64()), (Some(0), Some(5)));
 }
 
-/// (#316, operator 2026-10-17) A tool-less role on the default engine reached
-/// on loopback sends one HTTP call whose system prompt carries the operator's
-/// identity, as LM Studio's would: the conversation stays on this machine.
-/// The same server named as a non-default endpoint gets none.
 #[test]
 #[serial]
 fn a_tool_less_role_on_the_loopback_default_engine_carries_identity() {
@@ -1632,10 +1478,6 @@ fn a_resume_on_a_tool_less_hosted_role_is_refused_before_the_http_call() {
     assert!(bookends(&rig).is_empty(), "records: {:?}", rig.actions());
 }
 
-/// (#316 stage 4.3) A profile that names no endpoint, on a machine whose
-/// `default_engine` is an `mlx_lm.server` endpoint: the dispatch goes to that
-/// server with the bare model id, LM Studio is never asked to load, and the
-/// operator is told the server may switch models.
 #[test]
 #[serial]
 fn an_endpointless_profile_runs_on_the_default_engine_and_says_it_may_switch() {
@@ -1669,8 +1511,6 @@ fn an_endpointless_profile_runs_on_the_default_engine_and_says_it_may_switch() {
         1,
         "said once: {stderr}"
     );
-    // (#316, operator 2026-10-17) The default engine on loopback is local
-    // like LM Studio: the operator's identity goes with the prompt.
     assert!(arg_after(&argv, "--system").unwrap().contains("PIN-IDENTITY-MARKER"), "identity stays on this machine");
     let sp = payload(&rig.record("dispatch.start")).clone();
     assert_eq!(sp["endpoint"], "openai:127.0.0.1:9/mlx-community/Qwen3-30B-A3B-4bit", "recorded host-side");
@@ -1696,7 +1536,7 @@ fn a_tool_granting_role_on_a_hosted_endpoint_runs_in_the_container_with_the_secr
         // reaches the host; the recorded endpoint below keeps 127.0.0.1.
         ("--chat-url", "http://host.docker.internal:9/v1/chat/completions"),
         ("--context-window", "100000"),
-        // ODDITY: the LM Studio base still rides along on a hosted brain.
+        // ODDITY (#3237): the LM Studio base still rides along on a hosted brain.
         ("--base-url", "http://host.docker.internal:1234/v1"),
     ] {
         assert!(has_pair(&argv, flag, value), "`{flag} {value}` missing: {argv:?}");
@@ -1711,19 +1551,8 @@ fn a_tool_granting_role_on_a_hosted_endpoint_runs_in_the_container_with_the_secr
     assert!(!arg_after(&argv, "--system").unwrap().contains("PIN-IDENTITY-MARKER"), "identity never leaves the machine");
 }
 
-/// (#2233, #2247) The secret write is the one `?` between the spawn and the
-/// threads that watch the container, so when it fails the kill guard is all
-/// that stops a container that may still be up. Arming the guard late, or
-/// disarming it early, leaves no kill here while every other test stays
-/// green. The secret is larger than a pipe holds (64 KiB on Linux and macOS)
-/// and under Linux's 128 KiB limit on one environment string, so the write
-/// blocks until the container's end of the pipe closes and then fails, every
-/// time, instead of landing in the pipe's buffer.
-/// That holds where a pipe holds 64 KiB: macOS, and Linux with 4 KiB pages
-/// (CI's runners). On Linux with 16 or 64 KiB pages (Asahi, some aarch64
-/// distributions) a pipe holds 256 KiB to 1 MiB, the secret fits, and this
-/// test fails without a defect; the environment-string limit rules out a
-/// larger secret.
+/// (#2233, #2247) The secret is larger than a 64 KiB pipe holds, so the write fails every time. On Linux with
+/// 16 or 64 KiB pages a pipe holds more, and this test fails without a defect.
 #[test]
 #[serial]
 fn a_secret_write_the_container_refuses_kills_the_container_by_name() {
@@ -1760,7 +1589,6 @@ fn force_container_puts_a_tool_less_hosted_role_in_the_container() {
     assert!(rig.docker_run().is_some());
 }
 
-// ─── 5. compaction staffing ─────────────────────────────────────────────
 
 #[test]
 #[serial]
@@ -1834,7 +1662,6 @@ fn a_utility_model_on_an_unmanaged_endpoint_compacts_there_and_is_never_loaded()
     assert!(rig.lms_log().iter().all(|l| !l.contains("mlx-util")), "{:?}", rig.lms_log());
 }
 
-// ─── 6. resume ──────────────────────────────────────────────────────────
 
 const CHECKPOINT: &str = r#"{"schema_version":3,"role_id":"coder","messages":[]}"#;
 
@@ -1879,14 +1706,12 @@ fn a_resume_stages_the_origin_checkpoint_and_a_clean_finish_closes_the_origin() 
     );
     let argv = rig.docker_run().unwrap();
     assert!(has_pair(&argv, "--resume", "/darkmux-out/checkpoint.json"), "{argv:?}");
-    // A resume continues its origin's execution: the same id on both.
     let starts: Vec<Value> = rig.flows().into_iter().filter(|r| r["action"] == "dispatch.start").collect();
     assert_eq!(starts.len(), 2);
     assert_eq!(starts[0]["execution_id"], starts[1]["execution_id"]);
     assert_eq!(second.execution.as_ref().unwrap().to_string(), starts[0]["execution_id"].as_str().unwrap());
     assert!(payload(&starts[0]).get("resumed_from").is_none());
     assert_eq!(payload(&starts[1])["resumed_from"], origin.display().to_string());
-    // The resume's container is recorded on its origin as well.
     assert_eq!(origin_meta(&origin)["containers"], json!(["darkmux-dispatch-boundary.solo.adhoc.coder.pin"]));
 
     // 3. The resume finished cleanly, so its origin is complete: a second
@@ -1901,15 +1726,8 @@ fn a_resume_stages_the_origin_checkpoint_and_a_clean_finish_closes_the_origin() 
     assert!(rig.docker_calls().is_empty(), "refused before the image check: {:?}", rig.docker_verbs());
 }
 
-// ─── 7. the telemetry sampler, seen through the dispatch ────────────────
-//
-// The sampler ticks every 2s of real time on its own thread, plus whatever
-// one tick costs on this host. A test needing a single tick holds the fake
-// container open a few seconds: the tick that starts before the container
-// exits finishes. A test needing a later tick holds it open until the
-// records it asserts on have landed (`Rig::hold_open_until`), because a
-// fixed sleep is outrun by a slow tick (#3621). Each asserts what was
-// recorded, never how many ticks ran.
+// The sampler ticks every 2s of real time: these tests hold the container open and assert records, never
+// how many ticks ran (#3621).
 
 fn telemetry_lms(rig: &Rig) -> Vec<Value> {
     lms_events(&rig.flows())
@@ -1919,7 +1737,6 @@ fn lms_events(flows: &[Value]) -> Vec<Value> {
     flows.iter().filter(|r| r["action"] == "telemetry.lms").map(|r| payload(r).clone()).collect()
 }
 
-/// Writes `body` to `path` whole: a reader sees the old file or the new one.
 fn replace_file(path: &Path, body: &str) {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, body).unwrap();
@@ -1995,8 +1812,6 @@ fn scenario(rig: &mut Rig, lines: &str) -> PathBuf {
     path
 }
 
-/// (#3450) A process standing in for an engine server darkmux started,
-/// recorded under the isolated home's `run/engines/`; killed when dropped.
 struct ServerStandIn(std::process::Child);
 
 impl ServerStandIn {
@@ -2056,7 +1871,6 @@ fn rests_in(flows: &[Value]) -> Vec<Value> {
     flows.iter().filter(|r| r["action"] == "dispatch.rest").cloned().collect()
 }
 
-/// Whether a `dispatch.rest` record's payload has `key` == `value`.
 fn rested_with(flows: &[Value], key: &str, value: &str) -> bool {
     rests_in(flows).iter().any(|r| payload(r)[key] == value)
 }
@@ -2101,9 +1915,7 @@ fn a_critical_machine_trips_the_breaker_writes_the_pace_file_and_ejects_darkmux_
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) || darkmux_platform::current().memory_snapshot().is_some() {
         assert_eq!((hw["thermal_worst_state"].as_str(), hw["simulated_host_source"].as_str()), (Some("critical"), Some(sim.as_str())));
     } else {
-        // ODDITY: the host window exists only when the CPU/RAM/GPU probe read
-        // something (mach on Apple Silicon macOS, else the platform), so on a
-        // host with no such probe even a scripted `critical` never reaches it.
+        // ODDITY (#3237): the host window exists only when the CPU/RAM/GPU probe read something.
         assert!(hw.is_null(), "{hw}");
     }
 }
@@ -2221,7 +2033,6 @@ fn a_dispatch_emits_the_machine_curve_only_when_no_one_else_holds_the_sampler_lo
     assert!(payload(&curve).get("sampled_at_ms").is_some(), "{curve}");
 }
 
-// ─── 8. further early returns, each side of `dispatch.start` ────────────
 
 #[test]
 #[serial]
@@ -2238,9 +2049,7 @@ fn a_malformed_user_role_file_fails_role_loading() {
     let (res, _) = run(&rig, rig.opts());
     let err = format!("{:#}", res.expect_err("a broken role file"));
     assert!(err.starts_with("loading crew roles for internal dispatch: role `broken` has `role_family: \"bogus\"`"), "{err}");
-    // The routing step loads the roles first, so this refuses before the
-    // image check (and the role-load `?` inside the container path is never
-    // the one that fires: ODDITY, the roles are loaded twice).
+    // ODDITY (#3237): roles load twice; routing loads them first, so this refuses before the image check.
     assert!(rig.docker_calls().is_empty(), "{:?}", rig.docker_verbs());
     assert!(rig.docker_run().is_none());
     assert!(bookends(&rig).is_empty(), "records: {:?}", rig.actions());
@@ -2301,7 +2110,6 @@ fn an_unmanaged_compactor_whose_key_is_unset_fails_after_start_and_closes_it() {
     assert!(err.contains("PIN_UTIL_KEY"), "{err}");
     assert!(rig.docker_run().is_none());
     assert_eq!(bookends(&rig), vec!["dispatch.start", "dispatch.error"]);
-    // The guard's terminal carries the caller's provenance too.
     assert_eq!(payload(&rig.record("dispatch.error"))["context"], json!({"unit": "unit-1", "workspace": "pin-crawl"}));
 }
 
@@ -2333,7 +2141,6 @@ fn a_panic_after_the_threads_start_still_closes_the_start_and_kills_by_name() {
     );
 }
 
-// ─── 9. more of the sampler ─────────────────────────────────────────────
 
 fn crawl_unit(workspace: Option<&str>) -> darkmux_flow::payload::RecordContext {
     darkmux_flow::payload::RecordContext {
@@ -2366,8 +2173,6 @@ fn a_breaker_on_a_crawl_unit_drops_the_crawls_stop_file_and_carries_its_context(
     assert!(!rig.actions().iter().any(|a| a == FlowAction::ThermalStopUnresolved.as_str()), "{:?}", rig.actions());
 }
 
-/// A mission's crawl unit signs the STOP it drops, so the next mission on the
-/// same workspace can tell it is not its own (#2454).
 #[test]
 #[serial]
 fn a_breaker_in_a_mission_signs_the_stop_file_with_the_mission() {
@@ -2532,7 +2337,6 @@ fn a_sampler_lock_released_mid_run_is_taken_over() {
     assert!(rig.actions().contains(&"machine.telemetry".to_string()), "{:?}", rig.actions());
 }
 
-/// A named out-dir must be fresh: an existing one is never reused.
 #[test]
 #[serial]
 fn an_existing_out_dir_is_refused_before_start() {
@@ -2559,8 +2363,7 @@ fn a_session_id_with_characters_docker_refuses_reaches_the_container_name_escape
     o.session = SessionId::adhoc(RunId::standalone("boundary").unwrap(), "coder", "a+b/c d");
     let (res, _) = run(&rig, o);
     res.unwrap();
-    // ODDITY: the wire form already escapes them, so the name's own
-    // `-` substitution never fires for a session id.
+    // ODDITY (#3237): the wire form already escapes, so the name's `-` substitution never fires for a session id.
     assert_eq!(arg_after(&rig.docker_run().unwrap(), "--name"), Some("darkmux-dispatch-boundary.solo.adhoc.coder.a_2Bb_2Fc_20d"));
 }
 
@@ -2585,8 +2388,6 @@ fn a_role_with_an_empty_feedback_template_map_forwards_none() {
     assert!(!rig.docker_run().unwrap().contains(&"--feedback-templates-json".to_string()));
 }
 
-/// The compaction trigger drawn on each `telemetry.context`: the earlier of
-/// the absolute threshold and ratio x window, else half the window.
 #[test]
 #[serial]
 fn the_context_telemetry_carries_the_earliest_compaction_trigger() {
@@ -2608,7 +2409,6 @@ fn the_context_telemetry_carries_the_earliest_compaction_trigger() {
     }
 }
 
-// ─── 10. endpoint window budgets (the start gate and the in-run pacer) ──
 
 fn windowed_profiles(rig: &Rig, policy: &str) {
     fs::write(

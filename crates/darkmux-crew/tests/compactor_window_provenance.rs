@@ -1,23 +1,5 @@
-//! (#2808) Conformance: the compactor window reaches the dispatch through the
-//! resolver, not by some other route.
-//!
-//! **What this guards, narrowly.** `apply_compactor_window` is the one place
-//! that resolves the compactor's window and records it for the runtime, and it
-//! is unit-tested behaviorally (`apply_compactor_window_records_the_compactors_
-//! own_window_not_the_primarys`). What a unit test on that function cannot see
-//! is somebody ceasing to CALL it — inlining the assignment back into
-//! `dispatch_via_internal`'s residency block, which needs a live LMStudio and a
-//! real profile to reach, so no test observes it. That is the gap this file
-//! covers, and the only one.
-//!
-//! **What an earlier version of this file claimed, and why it was wrong.** It
-//! swept for the spelling of the assignment's right-hand side and said it
-//! "proves the assignment's right-hand side is the resolver's output".
-//! Literally true, and it invited a reader to believe far more. A realistic
-//! regression walks past it: rewriting what FEEDS the resolver, one line up,
-//! while leaving `= load_window` byte-identical, reverts #2808 and #1616
-//! together and left that sweep plus all 1,929 crate tests green. The
-//! behavioral test now catches that; this file covers only the wiring.
+//! (#2808) The compactor window reaches the dispatch through `apply_compactor_window`. This guards that wiring
+//! only; the resolver's behavior is the unit test's.
 
 use std::fs;
 
@@ -44,8 +26,7 @@ fn the_dispatch_path_still_routes_through_the_compactor_window_seam() {
          each refusal is a non-fatal skip record (#2808)."
     );
 
-    // And nothing else may write the field: a second writer would race the
-    // seam and make the unit test's guarantee local rather than total.
+    // A second writer of the field would make the unit test's guarantee local rather than total.
     let writers: Vec<&str> = src
         .lines()
         .map(str::trim)

@@ -1,89 +1,5 @@
-//! (#2577 review) Conformance: every PRODUCTION `impl StepKind for` block
-//! in the workspace declares its OWN `cwd_policy()`.
-//!
-//! `step_kinds::registry`'s `with_builtins_has_exactly_one_kind_with_
-//! ambient_cwd_fallback` test pins `CwdPolicy` for the five Tier 1
-//! builtins by walking the REAL `StepKindRegistry` — but it can only see
-//! what that registry holds. Ten Tier 2/3 kinds (`mods.gate`, the two
-//! crawl planners, the two crawl unit kinds, the three `mission.*` kinds,
-//! `deliver.github_review`, `records.gather`) register themselves through
-//! their own missions in other crates, with no shared registry a walk can
-//! reach. Before this module, those ten were covered only by a HAND-
-//! MAINTAINED roster living in a doc comment — and an audit on review
-//! (#2577) found that roster was already wrong: three of the ten kinds it
-//! claimed carried explicit declarations carried none at all (silently
-//! inheriting the trait default), and two more production kinds were
-//! missing from the roster entirely (both benign, but unmentioned).
-//!
-//! **This repository already has the right shape for this class of
-//! hazard**, and it is deliberately NOT a hand-maintained roster:
-//! `darkmux-profiles::tests::pin_cwd_conformance` walks every `.rs` file
-//! under three crates' `src/` trees for a literal spawn shape and asserts
-//! the enclosing scope satisfies the pin — "a fifth spawn simply wouldn't
-//! be added to" a roster, so the guard reads source instead. This module
-//! follows the identical shape for the identical hazard class: it does
-//! NOT enumerate step-kind ids anywhere. It walks every source tree in
-//! this workspace whose crate depends on `darkmux-crew` (`StepKind`'s
-//! defining, publicly-re-exported crate — see `sweep_roots()` for the
-//! current list) for every `impl StepKind for <Type>` block OUTSIDE a
-//! `#[cfg(test)]` module, and fails BY NAME on any such block with no
-//! `fn cwd_policy(` inside it — so an eleventh Tier 2/3 kind arriving
-//! tomorrow, in any swept tree, is caught here without anyone
-//! remembering to add a row.
-//!
-//! **What this is: a lint, not a type check.** Like its sibling, it reads
-//! text. It does not know whether a matched `fn cwd_policy(` line is a
-//! real trait-method override or a red herring (a differently-scoped
-//! function that merely shares the name inside the same braces) — no
-//! production file does that today, and a reviewer reading a failure here
-//! would notice the mismatch immediately, so that risk is asymmetric:
-//! this can produce a false PASS in an adversarial rewrite of an
-//! ALREADY-KNOWN kind, never a false silence about one. It is NOT
-//! asymmetric the same way for a genuinely NEW kind, though: a renamed
-//! trait import (`use darkmux_crew::step_kinds::StepKind as SK; impl SK
-//! for Foo`) or a generic impl (`impl<T> StepKind for Wrapper<T>`) never
-//! contains the literal substring `"impl StepKind for "` this scan
-//! matches on, so either shape evades it entirely — a genuine false
-//! silence about an unexamined kind, not merely an adversarial rewrite of
-//! a known one. (#2612 review Also-fix 1 — corrects the claim two
-//! sentences up, which is only true against a kind this scan has already
-//! seen once.)
-//!
-//! **Scope, stated honestly.** This sweep does NOT see:
-//!   - A `StepKind` impl added in a workspace crate that does not
-//!     currently depend on `darkmux-crew` in its `Cargo.toml` — such a
-//!     crate could not `impl` a trait it cannot name, so this is not a
-//!     live gap today, only the boundary condition that would reopen one:
-//!     if a currently-independent crate later adds that dependency,
-//!     `sweep_roots()` below needs the same addition BEFORE that crate
-//!     starts implementing `StepKind`, not after. (#2612 review MUST-FIX
-//!     2 — this bullet previously called the omitted trees "a new crate
-//!     this repo doesn't have yet", which was false: `darkmux-fleet`,
-//!     `darkmux-serve`, and `darkmux-doctor` all depend on `darkmux-crew`
-//!     today and were simply missing from the swept list, so a planted
-//!     implementation in any of them was invisible to this sweep despite
-//!     the crate already existing.)
-//!   - The five Tier 1 builtins in `step_kinds/builtins.rs` (excluded by
-//!     file path, see `is_tier1_builtins_file`) — covered by the
-//!     registry-walk test instead, a STRONGER check (pins each by VALUE
-//!     over the real registry, not merely "an override exists") where a
-//!     real registry already exists. Two of those five correctly rely on
-//!     the trait default; this scan would flag both as "missing" with no
-//!     way to know that's fine, which is exactly why the stronger check
-//!     owns that file instead.
-//!   - A `#[cfg(test)]`-gated `impl StepKind for` (test-only stub kinds in
-//!     `scheduler.rs`'s and `registry.rs`'s own test modules) — deliberate:
-//!     those are synthetic kinds that never register into a mission and
-//!     never spawn a real subprocess, so requiring them to carry a
-//!     declaration would be pure ceremony. The exclusion is detected
-//!     structurally (a `#[cfg(test)]` line immediately above a `mod ... {`
-//!     line, tracked by brace depth), not by a file-name allowlist, so it
-//!     also excludes a future `#[cfg(test)] mod` anywhere else in these
-//!     trees.
-//!
-//! Red-proved: deleting `RecordsGatherStepKind`'s `cwd_policy()` override
-//! (added by this same review) makes this fail naming that exact kind and
-//! file; restoring it makes the suite green again.
+//! (#2577, #2612) Every production `impl StepKind for` block declares its own `cwd_policy()`, found by
+//! reading source. A lint with blind spots (#3914); the Tier 1 builtins are the registry walk's.
 
 use std::path::{Path, PathBuf};
 
@@ -91,24 +7,8 @@ fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Every source tree in this workspace whose crate depends on
-/// `darkmux-crew` — `StepKind`'s defining, publicly re-exported crate
-/// (`step_kinds::StepKind`, re-exported from `darkmux_crew::step_kinds`)
-/// — and could therefore `impl StepKind for` a type of its own.
-///
-/// (#2612 review MUST-FIX 2) This used to name only THREE of these six
-/// trees (`darkmux-crew/src`, `darkmux-lab/src`, the top-level `src/`)
-/// and its own doc claimed a `StepKind` impl outside them lived in "a new
-/// crate this repo doesn't have yet" — false: `darkmux-fleet`,
-/// `darkmux-serve`, and `darkmux-doctor` all depend on `darkmux-crew`
-/// TODAY (see each one's own `Cargo.toml`), so a planted implementation
-/// in any of their `src/` trees was invisible to this sweep despite the
-/// crate already existing and the trait already being reachable from it.
-/// Extend here — nowhere else — the moment a workspace member's
-/// `Cargo.toml` grows a `darkmux-crew` dependency it didn't have before;
-/// see this test module's own "Scope, stated honestly" section for the
-/// boundary this still doesn't cover (a FUTURE such crate, before this
-/// list is updated for it).
+/// (#2612) Every workspace tree whose crate depends on darkmux-crew. Extend it before a newly dependent crate
+/// implements `StepKind`.
 fn sweep_roots() -> Vec<PathBuf> {
     vec![
         manifest_dir().join("src"),
@@ -120,9 +20,7 @@ fn sweep_roots() -> Vec<PathBuf> {
     ]
 }
 
-/// Every `.rs` file under `root`, recursively. Panics on a missing root —
-/// a typo'd sibling path must not silently sweep zero files and pass
-/// vacuously (same discipline as `pin_cwd_conformance::rust_files`).
+/// Panics on a missing root, so a typo never sweeps zero files and passes.
 fn rust_files(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -141,13 +39,7 @@ fn rust_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The code half of a line — everything before its first `//`. A doc
-/// comment mentioning `impl StepKind for` or `fn cwd_policy(` in prose
-/// (this module's own doc above does both) must not count as either; a
-/// `//` line comment is blinded the same way `pin_cwd_conformance` blinds
-/// one. Known limit, same as that sibling: a `//` inside a string literal
-/// earlier on the line blinds the rest, which can only cause a MISSED
-/// match (a loud failure), never a false pass.
+/// Blinds comments as `pin_cwd_conformance` does; a `//` inside a string only causes a missed match, a loud failure.
 fn code_only(line: &str) -> &str {
     match line.find("//") {
         Some(i) => &line[..i],
@@ -155,31 +47,19 @@ fn code_only(line: &str) -> &str {
     }
 }
 
-/// One `impl StepKind for <Type>` block found outside a `#[cfg(test)]`
-/// module, with whether `fn cwd_policy(` appears anywhere inside it.
 struct ImplBlock {
     file: PathBuf,
     type_name: String,
     has_cwd_policy: bool,
 }
 
-/// Scans one file for every production `impl StepKind for` block,
-/// tracking brace depth to (a) know where each impl block ends and (b)
-/// skip anything inside a `#[cfg(test)]`-gated `mod`. Line-oriented and
-/// deliberately simple: every file in these trees writes `impl StepKind
-/// for <Type> {` and `#[cfg(test)]` / `mod tests {` as their own
-/// consecutive lines (verified true of every file this sweep reaches as
-/// of #2577) — a more general parser is `pin_cwd_conformance`'s job to
-/// pioneer if a future shape needs it, not this module's to duplicate
-/// speculatively.
+/// Line-oriented by design: every swept file writes the impl header and `#[cfg(test)]`/`mod` on lines of their own.
 fn scan_file(path: &Path) -> Vec<ImplBlock> {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
     let mut out = Vec::new();
     let mut depth: i64 = 0;
     let mut test_mod_depths: Vec<i64> = Vec::new();
     let mut pending_cfg_test = false;
-    // (start_depth, type_name, has_cwd_policy) for the impl block we're
-    // currently inside, if any.
     let mut current_impl: Option<(i64, String, bool)> = None;
 
     for raw_line in text.lines() {
@@ -205,10 +85,7 @@ fn scan_file(path: &Path) -> Vec<ImplBlock> {
             test_mod_depths.push(depth);
             pending_cfg_test = false;
         } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            // A real line of code between `#[cfg(test)]` and the `mod`
-            // it gates would be unusual, but don't let a stale flag leak
-            // forward past one — only a chain of attribute lines (`#`)
-            // and blanks is allowed to sit between them.
+            // Only attribute lines and blanks may sit between `#[cfg(test)]` and its `mod`.
             pending_cfg_test = false;
         }
 
@@ -240,18 +117,7 @@ fn scan_file(path: &Path) -> Vec<ImplBlock> {
     out
 }
 
-/// `step_kinds::builtins` holds the five Tier 1 builtins, already pinned
-/// BY VALUE (not merely "has an override") by `step_kinds::registry`'s
-/// `with_builtins_has_exactly_one_kind_with_ambient_cwd_fallback` — a
-/// strictly stronger check than this module's "declares one at all", over
-/// the real registry rather than a text scan. Two of those five
-/// (`dispatch.internal`'s and `dispatch.map`'s kinds, for instance) rely
-/// on the trait default deliberately and correctly; requiring THIS scan
-/// to also see an override on every one of them would just be a second,
-/// weaker copy of a check the registry walk already owns. Excluded here
-/// by file path, not by type name, so a genuinely NEW Tier 1 kind added
-/// to this same file is still caught — by the registry test, which is the
-/// stronger one.
+/// The Tier 1 builtins are pinned by value by the registry walk, a stronger check; two rely on the trait default.
 fn is_tier1_builtins_file(path: &Path) -> bool {
     path.ends_with("step_kinds/builtins.rs")
 }

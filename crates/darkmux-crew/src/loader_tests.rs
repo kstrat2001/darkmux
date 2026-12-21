@@ -1,19 +1,7 @@
     use super::*;
     use tempfile::TempDir;
 
-    // (#1475 packet 3 / #1550 cluster item 4 — #2418) The review-probe byte-
-    // equality lock and the review-role ChatCall-path disclosure check were
-    // removed here along with the review-probe/-high/-mid/-low, review-judge,
-    // and review-verify role manifests — the review funnel that staffed them
-    // (`build_review_graph`) was deleted in #2310 P4d.
 
-    /// (#1053) The pr-reviewer prompt must carry the intent-assessment
-    /// directive — the cross-tier-validated lever against "restate-the-fix"
-    /// false positives (a reviewer flagging the very bug a PR fixes). The
-    /// self-review workflow supplies the PR title + description; this directive
-    /// is what tells the model to judge the diff against that stated intent. A
-    /// future edit that dropped it would silently regress the behavior the
-    /// bench A/B (8B and 122B, with-intent → clean pass) proved.
     #[test]
     fn pr_reviewer_prompt_carries_intent_directive() {
         let prompt = BUILTIN_ROLE_PROMPTS
@@ -31,26 +19,8 @@
         );
     }
 
-    /// (#1196) The tool-bench harness role's contract, pinned:
-    /// - An EXPLICIT non-empty tool allow-list. An empty palette makes the
-    ///   dispatch path expose the runtime's FULL catalog silently
-    ///   (`compute_runtime_allowed_tools` returns `None`) — a bench role must
-    ///   never rely on that, per the #1197 bench-role rule. The list must
-    ///   cover the whole belt the bench measures (read brings search; exec
-    ///   brings bash).
-    /// - NO `output_schema` — schema+tools makes the model skip tool-calling
-    ///   and fabricate; the ANSWER:/BLOCKED: line contract replaces it, and
-    ///   fabrication under it is exactly what the bench scores.
-    /// - SPECIALIST family — the autonomous-dispatch preamble carries the
-    ///   `BLOCKED:` escalation convention the termination axis scores
-    ///   against; a utility role would skip the preamble.
-    /// - The prompt must carry the ANSWER/BLOCKED contract, the provenance
-    ///   rule (only report tokens observed in tool results), and the
-    ///   DMX- token definition the provider's scoring parses against.
     #[test]
     fn tool_bench_role_contract() {
-        // (#2632, #2268) Embedded-only load via `builtin_role` — same
-        // reasoning: a property of the BUILTIN manifest, never a user override.
         let role = builtin_role("tool-bench")
             .expect("tool-bench builtin role parses")
             .expect("tool-bench must be embedded");
@@ -90,13 +60,6 @@
         }
     }
 
-    /// (#1053 quote-resolve) The pr-reviewer prompt must instruct the model to
-    /// quote the line (`anchor`) rather than emit a line number — the workflow
-    /// resolves the quote to a coordinate deterministically. The n=5 A/B showed
-    /// model-emitted line numbers mis-localize (the construct it names is right,
-    /// the integer is ~20 lines off); a regression back to line-numbers would
-    /// silently bring that back. The output schema (`pr-reviewer.json`) must
-    /// agree — it carries `anchor`, not `line`.
     #[test]
     fn pr_reviewer_prompt_and_schema_use_quote_anchor() {
         let prompt = BUILTIN_ROLE_PROMPTS
@@ -124,32 +87,18 @@
         assert!(props.get("line").is_none(), "finding schema must NOT carry `line` (replaced by anchor, #1053)");
     }
 
-    /// (#1038) Every builtin role's `output_schema`, if present, must be
-    /// LMStudio-grammar-safe — the runtime sends it with `strict: true`, and a
-    /// non-conforming schema makes LMStudio reject the request on the FIRST real
-    /// dispatch (a backend error that no unit test catches because nothing else
-    /// loads these manifests AND calls LMStudio — only a live dogfood does).
-    /// Two rules, learned the hard way. First, the OpenAI strict contract: every
-    /// object schema sets `additionalProperties: false` and lists EVERY declared
-    /// property in `required`. Second, `type` is ALWAYS a single string, never an
-    /// array — LMStudio's grammar compiler rejects the union form
-    /// `"type": ["string","null"]` with `ValueError: 'type' must be a string`
-    /// (the regression that shipped in #1039 and broke every dispatch; nullable
-    /// goes through `anyOf: [{type:string},{type:null}]` instead). Walks nested
-    /// objects, array items, and anyOf/oneOf/allOf branches so a future schema
-    /// edit can't silently drop either invariant.
+    /// (#1038, #1039) LM Studio's strict grammar refuses a schema missing `additionalProperties: false` or with a
+    /// `type` array, on the first real dispatch.
     #[test]
     fn builtin_role_output_schemas_are_strict_safe() {
         fn assert_strict_safe(schema: &serde_json::Value, role: &str, path: &str) {
             let Some(obj) = schema.as_object() else { return };
-            // Rule 2: `type` must be a single string, never an array (LMStudio).
             if let Some(ty) = obj.get("type") {
                 assert!(
                     ty.is_string(),
                     "role `{role}` schema at `{path}`: `type` must be a single string, not {ty} — LMStudio rejects the union form (use anyOf for nullable)",
                 );
             }
-            // Recurse into array items + schema-composition branches.
             if let Some(items) = obj.get("items") {
                 assert_strict_safe(items, role, &format!("{path}[]"));
             }
@@ -160,7 +109,6 @@
                     }
                 }
             }
-            // Only object-typed schemas carry the properties/required contract.
             let Some(props) = obj.get("properties").and_then(|p| p.as_object()) else {
                 return;
             };
@@ -192,11 +140,7 @@
         }
     }
 
-    /// RAII guard that points `DARKMUX_HOME` at a TempDir for the test's
-    /// duration, then restores the previous value (or unsets it) on drop.
-    /// Uses the existing env-var hook in `load_roles` rather than mutating
-    /// the process cwd — cwd mutation crashes follow-up tests when the
-    /// guarded TempDir is dropped while the cwd still points inside it.
+    /// Points `DARKMUX_HOME` at a TempDir and restores it on drop; mutating the cwd instead crashes later tests.
     struct CrewDirGuard {
         prev: Option<String>,
         _tmp: TempDir,
@@ -300,7 +244,6 @@
     #[test]
     fn loader_falls_through_to_builtin() {
         let _guard = CrewDirGuard::new(TempDir::new().unwrap());
-        // No user files written — loader should fall through to builtin coder.
         let roles = load_roles().unwrap();
         let coder = roles.iter().find(|r| r.id == "coder").expect("builtin coder should load");
         assert_eq!(coder.description, "Implements features described by the user. Reads existing code first; follows patterns; runs tests before reporting done.");
@@ -309,12 +252,7 @@
     #[serial_test::serial]
     #[test]
     fn coder_role_can_create_new_files() {
-        // Regression guard for #124. Implementing features routinely requires
-        // creating new files (new modules, new templates, new fixtures).
-        // `edit` only modifies existing files; `write` is what the coder uses
-        // to create them. A dispatch with the previous palette
-        // (`read`/`edit`/`exec`/`process` — no `write`) dead-ends mid-task on
-        // any new-file step. Verified empirically on Phase 2 of #113 (PR #123).
+        // Why: #124. The coder needs `write` to create new files.
         let _guard = CrewDirGuard::new(TempDir::new().unwrap());
         let roles = load_roles().unwrap();
         let coder = roles.iter().find(|r| r.id == "coder").expect("builtin coder should load");
@@ -360,26 +298,12 @@
         );
     }
 
-    /// (#1550 cluster item 3) RED case this fix closes: a role manifest
-    /// declaring `prompt_path` pointing OUTSIDE the conventional
-    /// `<crew_root>/roles/<id>.md` location. Before `load_role_prompt_for`,
-    /// `role show` displayed this exact path (via `load_roles`'s
-    /// keep-as-is-when-no-sibling-.md branch — see `prompt_path_none_when_
-    /// md_absent` for the sibling-absent case this is layered on top of),
-    /// but `load_role_prompt`/`dispatch` never consulted it — only the
-    /// conventional sibling-file/embedded search — so dispatch failed with
-    /// "role has no .md system prompt" despite `role show` naming a real
-    /// file. Plain `load_role_prompt(&role.id)` must NOT find this content
-    /// (proving the gap this test guards); `load_role_prompt_for(&role)`
-    /// must.
     #[serial_test::serial]
     #[test]
     fn load_role_prompt_for_honors_an_explicit_prompt_path_outside_the_conventional_location() {
         let guard = CrewDirGuard::new(TempDir::new().unwrap());
         let roles_dir = guard.path().join("roles");
         fs::create_dir_all(&roles_dir).unwrap();
-        // The prompt file lives SOMEWHERE ELSE — a sibling dir, not
-        // `roles_dir()/external-prompt.md`.
         let external_dir = guard.path().join("external-prompts");
         fs::create_dir_all(&external_dir).unwrap();
         let external_path = external_dir.join("my-role.md");
@@ -389,8 +313,6 @@
             serde_json::to_string(external_path.to_str().unwrap()).unwrap()
         );
         fs::write(roles_dir.join("external-prompt.json"), role_json).unwrap();
-        // Deliberately NO sibling `external-prompt.md` under roles_dir — the
-        // conventional search must find nothing.
 
         let roles = load_roles().unwrap();
         let role = roles.iter().find(|r| r.id == "external-prompt").expect("role should load");
@@ -400,21 +322,14 @@
             "load_roles must preserve the manifest's explicit prompt_path when no sibling .md exists"
         );
 
-        // The RED half: the conventional-search-only primitive finds nothing.
         assert!(
             load_role_prompt(&role.id).is_none(),
             "load_role_prompt (conventional search only) must NOT find a prompt outside roles_dir"
         );
-        // The fix: load_role_prompt_for honors prompt_path first.
         let content = load_role_prompt_for(role).expect("load_role_prompt_for must read the explicit prompt_path");
         assert!(content.contains("External Prompt"), "got: {content}");
     }
 
-    /// An explicit `prompt_path` that's unreadable (moved/deleted since
-    /// `load_roles` ran) falls through to the conventional search rather
-    /// than erroring inside the resolver — the call sites' own error
-    /// messages name `prompt_path` when it's set, so the operator isn't
-    /// left silently misled either way.
     #[serial_test::serial]
     #[test]
     fn load_role_prompt_for_falls_through_when_explicit_path_is_unreadable() {
@@ -432,20 +347,11 @@
         let role = roles.iter().find(|r| r.id == "coder").expect("coder should load");
         assert_eq!(role.prompt_path.as_deref(), Some(ghost_path.as_path()));
 
-        // ghost_path doesn't exist -> falls through to the embedded builtin
-        // coder prompt rather than returning None outright.
         let content = load_role_prompt_for(role).expect("must fall through to the embedded/conventional search");
         assert!(!content.is_empty());
     }
 
 
-/// (#3654, contract 6) A shipped role whose frozen prompt says the working
-/// directory is mounted at `/workspace` (`tool-bench`) reaches a host
-/// sandbox's model naming it as the current directory, never its host path
-/// (which is under the user's home): the host names it
-/// (`system_prompt_as_sent`) before it hashes and passes the prompt, so the
-/// frozen text never changes and the recorded hash is of the bytes sent.
-/// Byte-identical in a container.
 #[test]
 fn the_tool_bench_role_names_the_workspace_as_the_current_directory_under_a_host_sandbox() {
     use darkmux_sandbox::BackendKind;

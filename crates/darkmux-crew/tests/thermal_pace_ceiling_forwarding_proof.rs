@@ -1,49 +1,5 @@
-//! (#2774 round-8) Pins the ONE ASSIGNMENT that decides which reading of
-//! `runtime.thermal.max_pause_ms` reaches the container.
-//!
-//! `dispatch_internal.rs` sets
-//! `max_pause_ms_env: Some(config_access::thermal_pace_staleness_ceiling_ms())`.
-//! That accessor resolves `0` — an UNBOUNDED pause EPISODE — to the built-in
-//! default, because the container uses this number for a different job:
-//! `runtime/src/pace.rs::is_expired` computes `now - written_at > n`, so a
-//! literal `0` there means "honor a pause for 0 ms" — every pause ignored,
-//! the runtime racing at full speed on a machine the host believes it has
-//! stopped.
-//!
-//! **The assignment had no test.** Reverting it to `thermal_max_pause_ms()`
-//! (the raw episode-cap reading) left all 1853 darkmux-crew tests green. The
-//! only thing that reddened was `darkmux-types`'
-//! `every_config_value_is_read_by_something_outside_this_file`, which its own
-//! doc calls "a substring scan over TEXT, not a call-graph" — so one future
-//! test that merely NAMES the accessor satisfies it forever, after which this
-//! line can silently revert. `dispatch_internal_tests.rs`'s
-//! `build_docker_run_argv_forwards_max_pause_ms_when_set` pins the BUILDER
-//! given an explicit value; nothing pinned the value it is GIVEN.
-//!
-//! ## Why this is a `dispatch()`-level test and not a unit test
-//!
-//! The assignment lives inside `dispatch()`, in a `DockerRunConfig` literal
-//! built from ~30 resolved locals well past the point where a real `docker
-//! run` would normally be required. There is no seam between "resolve the
-//! knob" and "hand it to the builder" to assert on — that IS the defect this
-//! pins. So the only honest proof reads the argv `dispatch()` actually
-//! constructs.
-//!
-//! ## No Docker daemon, no LMStudio, no model — and NOT `#[ignore]`d
-//!
-//! Its siblings in this directory (`mock_dispatch_proof.rs`,
-//! `dispatch_panic_thread_leak_proof.rs`) are `#[ignore]`d because they need
-//! a real Docker daemon, or drive three real OS threads to a panic. This one
-//! needs neither: `PATH` is pointed at a fake `docker` that is a shell script
-//! recording its own argv and exiting — the shim IS docker, so no daemon
-//! exists to require — and at a fake `lms` answering `ps --json` with an
-//! empty resident set, so the always-on telemetry sampler never reaches a
-//! backend. `skip_preflight` plus `model_base_url_override` keep the
-//! host-side residency blocks from calling `lms` at all.
-//!
-//! It runs in the default `cargo nextest run` tier deliberately: a pin that
-//! CI does not execute does not pin anything, and the whole point of this
-//! file is that the production line can otherwise revert in silence.
+//! (#2774) Pins the one assignment that hands the container the staleness ceiling, not the raw `max_pause_ms`:
+//! a literal `0` there ignores every pause. Not `#[ignore]`d, since a pin CI does not run pins nothing.
 
 use serde_json::json;
 use std::fs;
@@ -51,11 +7,7 @@ use std::path::Path;
 
 use darkmux_crew::dispatch::{dispatch, CompactionDispatchArgs, DispatchOpts};
 
-/// Restores a process-wide env var to its prior value on drop. Duplicated
-/// from `dispatch_panic_thread_leak_proof.rs` / `mock_dispatch_proof.rs`
-/// rather than shared — each `tests/*.rs` file compiles as its own binary
-/// and there is no `tests/common/` module yet (see those files' own note on
-/// the same tradeoff).
+/// Restores an env var on drop; duplicated per test binary, since there is no shared `tests/common/`.
 struct EnvVarGuard {
     key: &'static str,
     prev: Option<String>,
@@ -83,8 +35,6 @@ impl Drop for EnvVarGuard {
     }
 }
 
-/// One LOCAL model, no compactor bound — same shape as
-/// `mock_dispatch_proof.rs`'s `write_mock_profiles_registry`.
 fn write_profiles_registry(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("profiles.json");
     let body = json!({
@@ -99,27 +49,12 @@ fn write_profiles_registry(dir: &Path) -> std::path::PathBuf {
     path
 }
 
-/// Env vars the stable fakes read their per-call parameters from. The
-/// fakes inherit them from this process (set with [`EnvVarGuard`]).
+/// Env vars the stable fakes read their per-call parameters from.
 const RECORD_VAR: &str = "THERMAL_PROOF_DOCKER_RECORD";
 const LMS_PS_VAR: &str = "THERMAL_PROOF_LMS_PS_JSON";
 
-/// A fake `docker` that appends its own argv to `$THERMAL_PROOF_DOCKER_RECORD`
-/// and exits (answering `image inspect` with a runtime image built for this
-/// darkmux, so the dispatch's image gate passes and the `docker run` argv
-/// under test is reached), and a fake `lms` that answers `ps --json` with
-/// `$THERMAL_PROOF_LMS_PS_JSON`.
-///
-/// (#2923) The scripts are written ONCE per build, at a stable path, and
-/// parameterized through the environment, never rewritten per test. macOS
-/// runs an XProtect assessment on the first exec of every newly written
-/// executable, and those assessments serialize: measured on this machine,
-/// 48 concurrent first-execs of fresh scripts took up to 10.4s and 200 took
-/// up to 21.2s, while re-execs of an already-assessed script took 0.02s and
-/// `sh <fresh file>` (no exec of the new file) 0.05s. A per-test fresh fake
-/// therefore turned a loaded run into a 15s `docker image inspect` timeout
-/// (`runtime_image::INSPECT_TIMEOUT`) with an empty record. The bound is
-/// right for a real, long-installed `docker`; the fake was what was slow.
+/// (#2923) Written once per build at a stable path and parameterized by env: macOS XProtect serializes the first
+/// exec of each new executable, which turned a loaded run into a 15s inspect timeout (#2930).
 fn stable_fake_bin() -> std::path::PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("thermal-proof-fake-bin");
     fs::create_dir_all(&dir).expect("creating the fake bin dir");
@@ -137,16 +72,8 @@ fn stable_fake_bin() -> std::path::PathBuf {
     dir
 }
 
-/// Write `body` to `path` as an executable ONLY when the file is absent or
-/// differs, via a same-directory temp file and an atomic rename, so parallel
-/// test processes never exec a half-written file and an unchanged fake is
-/// never re-created (a re-created file is a new file to XProtect).
-///
-/// The temp name is unique per CALL (pid plus a process-wide counter, the
-/// shape `darkmux_crew::lifecycle`'s `unique_tmp_path` uses). A pid alone is
-/// shared by every test thread in one `cargo test` process, so two tests
-/// finding the fakes absent wrote the same temp file and the loser's
-/// `set_permissions` or `rename` hit NotFound after the winner renamed it.
+/// Written only when absent or different, via a temp file and a rename, so no process execs a half-written fake.
+/// The temp name is unique per call: test threads share a pid.
 fn write_executable_once(path: &Path, body: &str) {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if fs::read_to_string(path).ok().as_deref() == Some(body) {
@@ -163,9 +90,6 @@ fn write_executable_once(path: &Path, body: &str) {
     fs::rename(&tmp, path).expect("publishing a fake");
 }
 
-/// Threads of one process share a pid, so a temp name built from the pid
-/// alone is one file for all of them. Several first writes of the same fake
-/// at once must all succeed.
 #[test]
 fn concurrent_first_writes_of_one_fake_all_succeed() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -185,13 +109,7 @@ fn concurrent_first_writes_of_one_fake_all_succeed() {
     assert_eq!(fs::read_to_string(&target).unwrap(), "#!/bin/sh\nexit 0\n");
 }
 
-/// Pins the #2923 fix: a second request for the fakes must not re-create
-/// them (a re-created file is re-assessed by XProtect on its next exec).
-///
-/// Serial: it asserts on the fakes' mtime, which every other test in this
-/// binary can change by writing the fakes when it finds them absent.
-/// Unserialized, a concurrent first write landing between `before` and the
-/// second read failed it under plain `cargo test`.
+/// Serial: it asserts on the fakes' mtime, which any other test here can change by writing them.
 #[test]
 #[serial_test::serial]
 fn the_fakes_are_written_once_not_per_test() {
@@ -204,18 +122,12 @@ fn the_fakes_are_written_once_not_per_test() {
     assert_eq!(before, modified(&second), "an unchanged fake must not be rewritten");
 }
 
-/// Drive one `dispatch()` through the PATH-shimmed `docker` with
-/// `DARKMUX_THERMAL_MAX_PAUSE_MS` set to `max_pause_ms`, and return every
-/// argv line the shim recorded.
 fn captured_docker_argv(max_pause_ms: &str) -> String {
     captured_docker_argv_with(max_pause_ms, Some("http://127.0.0.1:1/v1"), None, "[]", None)
 }
 
-/// The general form: `base_url_override` is `DispatchOpts::
-/// model_base_url_override`; `lmstudio_url` (when `Some`) is exported as
-/// `DARKMUX_LMSTUDIO_URL`; `lms_ps_json` is what the fake `lms ps --json`
-/// prints (a resident set lets the host-side residency path, which runs
-/// whenever there is no override, find the model already loaded).
+/// A resident set in `lms_ps_json` lets the host-side residency path, which runs without an override, find
+/// the model loaded.
 fn captured_docker_argv_with(
     max_pause_ms: &str,
     base_url_override: Option<&str>,
@@ -238,7 +150,6 @@ fn captured_docker_argv_with(
 
     let real_path = std::env::var("PATH").unwrap_or_default();
 
-    // DARKMUX_HOME: `user_state_root()` resolves against it.
     let _home = EnvVarGuard::set("DARKMUX_HOME", &home_dir);
     let _flows = EnvVarGuard::set("DARKMUX_FLOWS_DIR", &flows_dir);
     let _lms = EnvVarGuard::set("DARKMUX_LMS_BIN", &fake_lms);
@@ -281,27 +192,20 @@ fn captured_docker_argv_with(
         max_completion_tokens: None,
         image: None,
         sandbox: None,
-        // Routes past the host-side compactor-residency block entirely, so
-        // the only `lms` call possible is the sampler's own `ps --json`.
-        // The URL is never dialed: the fake `docker` never runs the real
-        // runtime binary that would try.
+        // Skips the host-side compactor-residency block, so only the sampler calls `lms`; the URL is never dialed.
         model_base_url_override: base_url_override.map(str::to_string),
         step_id: None,
         system_prompt_override: None,
         lab_inputs: None,
     };
 
-    // The dispatch itself FAILS (the shim produces no result envelope) and
-    // that is fine — the artifact under test is the argv, which is built
-    // and handed to `docker` before any of that matters.
+    // The dispatch fails, since the shim writes no result envelope; the argv under test is built before that.
     let _ = dispatch(opts);
 
     fs::read_to_string(&record).unwrap_or_default()
 }
 
-/// The line the shim recorded for the `docker run` invocation — the only
-/// one carrying the env block. Other invocations (`docker kill` from the
-/// container-kill guard) also land in the record file.
+/// The `docker run` line, the only one carrying the env block; the kill guard's `docker kill` lands here too.
 fn docker_run_line(recorded: &str) -> &str {
     recorded
         .lines()
@@ -314,10 +218,6 @@ fn docker_run_line(recorded: &str) -> &str {
         })
 }
 
-/// THE assertion. `DARKMUX_THERMAL_MAX_PAUSE_MS=0` means an unbounded pause
-/// EPISODE on the host; what the container must be handed is the STALENESS
-/// CEILING, which substitutes the built-in default rather than forwarding a
-/// literal `0`.
 #[test]
 #[serial_test::serial] // mutates PATH, DARKMUX_HOME, DARKMUX_LMS_BIN and the thermal knob
 fn an_unbounded_max_pause_forwards_the_default_staleness_ceiling_not_a_literal_zero() {
@@ -342,8 +242,6 @@ fn an_unbounded_max_pause_forwards_the_default_staleness_ceiling_not_a_literal_z
     );
 }
 
-/// The non-degenerate direction, pinned so the assignment above cannot be
-/// "fixed" by hardcoding the default and ignoring the operator's value.
 #[test]
 #[serial_test::serial]
 fn a_finite_max_pause_forwards_the_operators_own_value() {
@@ -356,26 +254,13 @@ fn a_finite_max_pause_forwards_the_operators_own_value() {
     );
 }
 
-/// (#2904) `dispatch()` hands the container the configured LMStudio URL,
-/// translated for Docker, when no mock override is set. Pins the ONE
-/// assignment in `dispatch()` (`base_url_override:
-/// container_lmstudio_base_url(...)`) that the unit tests in
-/// `dispatch_internal_tests.rs` cannot reach: reverting it to
-/// `opts.model_base_url_override.clone()` drops `--base-url` from the argv
-/// and the container falls back to the runtime's `:1234` default.
-///
-/// No override means the host-side residency path runs, so the fake `lms`
-/// reports the profile's model as already resident under darkmux's
-/// namespace at the profile's `n_ctx` — nothing is loaded, and the URL is
-/// never dialed (the fake `docker` never starts the runtime).
+/// No override, so the host-side residency path runs: the fake `lms` reports the model already resident.
 #[test]
 #[serial_test::serial]
 fn a_configured_lmstudio_url_reaches_the_container_translated_for_docker() {
     let resident = r#"[{"identifier":"darkmux:mock-model","modelKey":"mock-model","contextLength":8192,"status":"idle"}]"#;
     let recorded = captured_docker_argv_with("120000", None, Some("http://localhost:4321"), resident, None);
-    // Proves a `docker run` reached the shim. The runtime args follow the
-    // multi-line `--system` prompt, so they land on later record lines:
-    // assert against the whole record, not just the env-block line.
+    // The runtime args follow the multi-line `--system` prompt, so assert against the whole record.
     let _ = docker_run_line(&recorded);
     assert!(
         recorded.contains("--base-url http://host.docker.internal:4321/v1"),
@@ -383,11 +268,7 @@ fn a_configured_lmstudio_url_reaches_the_container_translated_for_docker() {
     );
 }
 
-/// (#2923 review C6) The container runs by the content id the image gate
-/// checked, never by a tag that could be re-pointed between the check and
-/// `docker run`. The shim's `image inspect` answers `sha256:fake` for a
-/// matching `darkmux-runtime:latest`, so that id, and not the tag, must be
-/// the image `docker run` is handed.
+/// The shim's `image inspect` answers `sha256:fake` for a matching `darkmux-runtime:latest`.
 #[test]
 #[serial_test::serial] // mutates PATH, DARKMUX_HOME, DARKMUX_LMS_BIN and the thermal knob
 fn the_container_runs_by_the_checked_image_id_not_by_tag() {
@@ -400,9 +281,6 @@ fn the_container_runs_by_the_checked_image_id_not_by_tag() {
     );
 }
 
-/// (#2916 re-review C2) Pins the CALL SITE, not just the helper: the argv
-/// `dispatch()` really builds for a job another machine submitted mounts no
-/// shared toolchain cache, while a local dispatch still does.
 #[test]
 #[serial_test::serial]
 fn a_remote_origin_dispatch_really_mounts_no_shared_cache() {

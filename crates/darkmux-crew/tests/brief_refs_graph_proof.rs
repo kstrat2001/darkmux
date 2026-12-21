@@ -1,20 +1,5 @@
-//! (#2295 review, CRITICAL 1) The GRAPH path's own proof: a `dispatch.internal`
-//! step whose `config.brief_refs` was written by hand — no CLI anywhere — must
-//! reach the model with the blocks in its brief.
-//!
-//! This is the case the first cut of #2295 got wrong and no test caught: the
-//! CLI appended the blocks and the step config only carried the keys, so a
-//! MISSION graph that set `brief_refs` (the thing the issue exists for) got a
-//! read-only attachment mount and a provenance stamp on the flow record, with
-//! no block in the brief and no refusal for a key addressing nothing. Every
-//! test at the time went through the CLI, which appended before the graph ever
-//! ran, so all of them stayed green.
-//!
-//! Runs against a REAL in-process HTTP mock (`httpmock`, a real local TCP port
-//! reached over the same hardened `curl` path every hosted single-shot call
-//! uses) via a tool-less role on an ENDPOINT profile — the light single-shot
-//! path. Zero LMStudio, zero Docker, zero GPU, zero real AI. Same shape and
-//! same reasoning as `mock_single_shot_proof.rs`; see that file's module doc.
+//! (#2295) A step's hand-written `config.brief_refs` reaches the model's brief on the graph path, with no CLI.
+//! Runs against an in-process HTTP mock on an endpoint profile: no LM Studio, Docker or model.
 
 use httpmock::prelude::*;
 use serde_json::Value;
@@ -24,8 +9,6 @@ use std::path::Path;
 use darkmux_crew::step_kinds::{DispatchInternalStepKind, StepKind};
 use darkmux_crew::types::{NodeStatus, Step, Task};
 
-/// One endpoint profile pointing at the mock server, so a tool-less role takes
-/// the container-free hosted single-shot path.
 fn write_endpoint_profiles(dir: &Path, base_url: &str) -> std::path::PathBuf {
     let path = dir.join("profiles.json");
     let body = serde_json::json!({
@@ -150,15 +133,12 @@ impl Drop for EnvGuard {
     }
 }
 
-/// The whole point: config-set refs, no CLI, and the blocks are IN the brief
-/// the model was actually sent — read back off the `dispatch start` record.
 #[test]
 #[serial_test::serial]
 fn a_step_config_that_names_records_gets_their_blocks_in_the_brief() {
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
-        // Any chat-completions path: the hosted dialect composes its own
-        // suffix onto the profile's base URL.
+        // Any chat-completions path: the hosted dialect adds its own suffix to the base URL.
         when.method(POST);
         then.status(200).header("content-type", "application/json").json_body(serde_json::json!({
             "id": "mock-1", "object": "chat.completion", "created": 0, "model": "stub-model",
@@ -199,8 +179,6 @@ fn a_step_config_that_names_records_gets_their_blocks_in_the_brief() {
         "json": false,
         "profile_name": "stub",
         "config_path": profiles.to_string_lossy(),
-        // Set BY HAND, the way a mission config's step would — this is the
-        // producer the CLI-driven tests never exercised.
         "brief_refs": [
             {"kind": "finding", "key": "sess-graph/1"},
             {"kind": "mod", "key": "mod-graph-1"},
@@ -251,8 +229,6 @@ fn a_step_config_that_names_records_gets_their_blocks_in_the_brief() {
     );
 }
 
-/// The refusal reaches the graph path too, and it lands before anything is
-/// spawned: the step fails, and the message names the kind and the key.
 #[test]
 #[serial_test::serial]
 fn a_step_config_naming_a_missing_record_fails_the_step_before_any_container_work() {
@@ -265,9 +241,7 @@ fn a_step_config_naming_a_missing_record_fails_the_step_before_any_container_wor
         ("DARKMUX_MODS_DIR", mods.path()),
     ]);
 
-    // No profiles file and no endpoint: if resolution did NOT refuse first,
-    // the failure would be about a model or a container, not about a mod. The
-    // DISTINCT error text is the proof nothing downstream was reached.
+    // No profiles file and no endpoint, so only a refusal before resolution yields this distinct error.
     let step = step_with(serde_json::json!({
         "role_id": "pr-reviewer",
         "message": "hi",
@@ -293,7 +267,6 @@ fn a_step_config_naming_a_missing_record_fails_the_step_before_any_container_wor
         "nothing downstream of resolution was reached: {text}"
     );
 
-    // And nothing was dispatched: no start record for this session at all.
     for entry in std::fs::read_dir(flows.path()).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -307,11 +280,6 @@ fn a_step_config_naming_a_missing_record_fails_the_step_before_any_container_wor
     }
 }
 
-/// A step minted from a mission config carries its phase on the TASK, not in
-/// its own config. The generic dispatch kind must stamp that phase on the
-/// dispatch it issues, or the run's records never join the mission: no drill
-/// link from the mission view, "Events · 0" in the sheet, no token
-/// attribution (operator screenshot 2026-09-04, the grown create-mod steps).
 #[test]
 #[serial_test::serial] // env-scoped flows dir, like its neighbors
 fn a_step_whose_task_names_the_phase_stamps_it_on_the_dispatch_record() {
@@ -343,7 +311,6 @@ fn a_step_whose_task_names_the_phase_stamps_it_on_the_dispatch_record() {
         "profile_name": "stub",
         "config_path": profiles.to_string_lossy(),
     }));
-    // No `phase_id` in the step config: the task is the only source.
     DispatchInternalStepKind.run(&step, &empty_task(), &BTreeMap::new(), &darkmux_crew::step_kinds::StepRunCtx::solo(darkmux_types::session_id::RunId::mission("m-test").unwrap())).expect("runs against the mock");
     mock.assert();
     let mut start: Option<Value> = None;
