@@ -352,7 +352,7 @@ impl ThermalGovernor {
         self.bands.disarm_notes()
     }
 
-    /// (#2774 round 9) A floor above 100 or `speed_limit_hold_samples = 0` changes what the breaker does, so each is
+    /// (#2774) A floor above 100 or `speed_limit_hold_samples = 0` changes what the breaker does, so each is
     /// disclosed; `ratchet_factor = 0` only holds the delay steady, so only doctor names it.
     pub fn dispatch_start_warnings(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
