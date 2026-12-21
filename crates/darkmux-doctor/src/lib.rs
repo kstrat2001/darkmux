@@ -7814,10 +7814,12 @@ fn check_ram_headroom_load_projection(platform: &dyn darkmux_platform::Platform)
     let mut total_unloaded_gb = 0.0_f64;
     let mut freed_gb = 0.0_f64;
     let mut pending: Vec<String> = Vec::new();
+    let mut unsized_count = 0;
     for pm in &unloaded {
         let (size_gb, freed, entry) = pending_load(pm, &catalog, &loaded);
         total_unloaded_gb += size_gb;
         freed_gb += freed;
+        unsized_count += usize::from(size_gb <= 0.0);
         pending.push(entry);
     }
 
@@ -7828,7 +7830,39 @@ fn check_ram_headroom_load_projection(platform: &dyn darkmux_platform::Platform)
 
     // A reload unloads darkmux's undersized instance before it loads the new
     // one, so what that instance holds is reclaimable for the load.
-    classify_load_projection(reclaimable_gb + freed_gb, total_unloaded_gb, &pending, profile_name)
+    load_projection_verdict(reclaimable_gb + freed_gb, total_unloaded_gb, &pending, profile_name, unsized_count)
+}
+
+/// [`classify_load_projection`], knowing how many pending models the catalog
+/// could not size (#3780). Each counts as 0 GB, so a total with one is only a
+/// lower bound: a Pass on it is not earned and becomes a Warn naming why. A
+/// Fail or Warn on the sized part alone stands.
+fn load_projection_verdict(
+    reclaimable_gb: f64,
+    total_unloaded_gb: f64,
+    pending: &[String],
+    profile_name: &str,
+    unsized_count: usize,
+) -> Check {
+    let check = classify_load_projection(reclaimable_gb, total_unloaded_gb, pending, profile_name);
+    if unsized_count == 0 || check.status != Status::Pass {
+        return check;
+    }
+    let models = if unsized_count == 1 { "model" } else { "models" };
+    Check {
+        status: Status::Warn,
+        message: format!(
+            "{} — could not size {unsized_count} {models}, so the projection is a lower bound",
+            check.message
+        ),
+        hint: Some(
+            "LM Studio's model list did not give a size for every model this profile \
+             loads (it could not be read, or a profile id is not its model key); \
+             the load may need more memory than shown"
+                .into(),
+        ),
+        ..check
+    }
 }
 
 /// One model the projection still has to load: its catalog size (0 when
@@ -12814,6 +12848,23 @@ mod tests {
 
     fn pending(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// (#3780) A model the catalog could not size counts as 0 GB, so a
+    /// projection with one would pass on a figure that is only a lower bound.
+    /// It warns instead, naming why; a sized projection is unchanged, and one
+    /// that already fails on its sized part still fails.
+    #[test]
+    fn load_projection_warns_when_a_model_could_not_be_sized() {
+        let unsized_one = pending(&["some-model (size unknown)"]);
+        let c = load_projection_verdict(5.0, 0.0, &unsized_one, "deep", 1);
+        assert_eq!(c.status, Status::Warn, "{}", c.message);
+        assert!(c.message.contains("could not size 1 model"), "{}", c.message);
+        assert!(c.hint.is_some());
+        let sized = pending(&["google/gemma-3-4b ~3.0 GB"]);
+        assert_eq!(load_projection_verdict(8.0, 3.0, &sized, "balanced", 0).status, Status::Pass);
+        let over = pending(&["compactor ~8.0 GB", "other (size unknown)"]);
+        assert_eq!(load_projection_verdict(4.0, 8.0, &over, "balanced", 1).status, Status::Fail);
     }
 
     #[test]
