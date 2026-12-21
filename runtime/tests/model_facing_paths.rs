@@ -416,3 +416,80 @@ fn a_host_sandboxs_first_request_is_the_golden_bytes() {
         String::from_utf8_lossy(&bodies[0])
     );
 }
+
+/// The request after a cut-off turn: the first reply stops at the output
+/// limit mid-thought, so the second request carries that turn back.
+fn cut_off_then_answer() -> Mock {
+    let mut cut = chat(json!({ "role": "assistant", "content": "<think>\nThe file holds a greeting, so I" }), "length");
+    // At the runtime's default per-call cap, so the cut is the cap's.
+    cut["usage"] = json!({ "prompt_tokens": 50, "completion_tokens": 4000, "total_tokens": 4050 });
+    Mock::start(vec![cut, answer()])
+}
+
+/// `body` is the golden `name` under `testdata/request-bytes/`, byte for
+/// byte. Bless it with `DARKMUX_BLESS_REQUEST_BYTES=1`, as the others.
+fn assert_request_golden(name: &str, body: &[u8]) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/request-bytes").join(name);
+    if std::env::var_os("DARKMUX_BLESS_REQUEST_BYTES").is_some() {
+        std::fs::write(&path, body).unwrap();
+    }
+    let golden = std::fs::read(&path).expect("the golden; bless it with DARKMUX_BLESS_REQUEST_BYTES=1");
+    assert!(body == golden, "the request is not the golden {name}:\n{}", String::from_utf8_lossy(body));
+}
+
+/// (#3833, contract 6) On an endpoint that continues a trailing assistant
+/// message (LM Studio, the runtime's default), a cut-off turn goes back as
+/// that message, last in the request. Pinned byte for byte: this golden was
+/// blessed before #3833 changed anything, so it proves the LM Studio request
+/// is unchanged.
+#[test]
+fn a_cut_off_turn_goes_back_as_a_trailing_assistant_message_by_default() {
+    let mock = cut_off_then_answer();
+    let said = run(&mock, &[]);
+    let bodies = mock.bodies();
+    assert_eq!(bodies.len(), 2, "{said}");
+    let sent: Value = serde_json::from_slice(&bodies[1]).unwrap();
+    let last = sent["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["role"], "assistant", "{said}");
+    assert_request_golden("cut_turn_prefill.json", &bodies[1]);
+}
+
+/// (#3833, contract 6) On an endpoint that restarts a trailing assistant
+/// message (`--assistant-prefill restarts`), no request ends on one: the
+/// cut-off turn goes on the wire as a `[darkmux-runtime]` note carrying its
+/// text, and the request is otherwise the LM Studio one. Pinned byte for
+/// byte, which freezes the note's text.
+#[test]
+fn a_cut_off_turn_goes_forward_as_a_note_where_the_endpoint_restarts() {
+    let mock = cut_off_then_answer();
+    let said = run_with(&mock, &[], &["--assistant-prefill", "restarts"]);
+    let bodies = mock.bodies();
+    assert_eq!(bodies.len(), 2, "{said}");
+    let sent: Value = serde_json::from_slice(&bodies[1]).unwrap();
+    let messages = sent["messages"].as_array().unwrap();
+    for body in &bodies {
+        let roles: Vec<Value> = serde_json::from_slice::<Value>(body).unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].clone())
+            .collect();
+        assert_ne!(roles.last(), Some(&json!("assistant")), "{said}");
+    }
+    // The note is a user message, merged into the task before it
+    // (`adjacent_user_messages_as_one`): the task, a blank line, the note.
+    let note = messages.last().unwrap();
+    assert_eq!(note["role"], "user");
+    let text = note["content"].as_str().unwrap();
+    assert!(text.starts_with(&format!("{PROMPT}\n\n[darkmux-runtime] ")), "{text}");
+    assert!(text.contains("<previous_turn>\n<think>\nThe file holds a greeting, so I\n</previous_turn>"), "{text}");
+    // Everything ahead of it is the LM Studio request's.
+    let lms: Value = serde_json::from_slice(&std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/request-bytes/cut_turn_prefill.json"),
+    )
+    .unwrap())
+    .unwrap();
+    let lms_messages = lms["messages"].as_array().unwrap();
+    assert_eq!(messages[..messages.len() - 1], lms_messages[..lms_messages.len() - 2]);
+    assert_request_golden("cut_turn_note.json", &bodies[1]);
+}

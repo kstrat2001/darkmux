@@ -79,6 +79,44 @@ darkmux release.
   bucket the same call takes on LM Studio); a refused turn's reasoning is recorded as any
   call's is, and the trajectory fold counts the turn and its call (`tool_calls_invalid_name` /
   `tool_calls_ungranted` for an unoffered name, a new `tool_calls_unparsed` otherwise).
+- **A cut-off turn continues only where the endpoint continues it (#3833).** A turn cut off at the
+  output limit went back as a trailing assistant message, which LM Studio continues mid-sentence.
+  Servers that apply the chat template as written (Genie, `mlx_lm.server`, vLLM) close that message
+  and open a new turn, so the model started the turn over. An endpoint now declares
+  `assistant_prefill`: `continues` (the LM Studio default) or `restarts` (the default for every
+  other kind). Where it restarts, a request carries the cut-off turn as a `[darkmux-runtime]` note
+  with its text instead of as an assistant message, telling the model to continue it, or, once the
+  turn's reasoning is closed, to give its final answer now. The reply opens a new turn, so it is
+  stitched onto the banked one: a think block it opens is kept out of the answer, and text it
+  repeats from the end of the banked turn is dropped (at least 16 characters holding three
+  distinct words, starting and ending on word boundaries, so runs of digits, punctuation,
+  separators or indentation are never trimmed). A cut-off reply that is only such a repeat spends
+  the stall budget as an empty one does, so a model re-emitting its last output escalates
+  (`escalation_intra_turn_stall_exhausted`) instead of spinning. The
+  request LM Studio is sent for a cut-off turn is unchanged (pinned by a golden taken before this
+  change). What is proven: every request and stitch above against scripted endpoints in the test
+  suite; no run against a server that restarts has been made yet. An unregistered value is
+  refused at preflight and failed in `darkmux doctor`, and so is one on an endpoint written inline
+  in a mission step's `config.endpoint` (with an unregistered `hardware` there, which nothing
+  checked before). `profile list --json`'s `ModelEndpoint` gains an optional `assistant_prefill`
+  (`tests/cli-json.golden` regenerated, additive).
+- **An LM Studio reached by `url` now gets the note, not the prefill (#3833).** Only a managed LM
+  Studio defaults to `continues`; an endpoint darkmux reaches by `url` defaults to `restarts`,
+  whatever serves it, so an LM Studio on another machine declared that way gets the note. That
+  works, but loses the mid-sentence continuation. Declare it in `profiles.json`:
+  `"endpoints": { "<id>": { "url": "http://<host>:1234/v1", "assistant_prefill": "continues" } }`.
+- **Runtime notes go in ahead of a live cut-off turn (#3833).** A note added between a cut and its
+  continuation was appended after the handed-back turn, which ended it, so the model restarted
+  even on LM Studio: a drained feedback note (the soft inactivity warning, a reasoning-loop
+  nudge), the stall nudge after an empty call, and the note quoting an endpoint that refused a
+  tool call (#3839). Each now goes in ahead of it.
+- **Adjacent user messages go out as one (#3833).** Strict-alternation chat templates (Gemma,
+  older Mistral and Llama 2) raise on two user messages in a row, and a runtime note goes out as a
+  user message (#3824) right after the task or another note. On the chat-completions wire a run
+  of them is now one message, the texts joined by a blank line, as the leading system messages
+  are. This is a change on LM Studio too: a request with a note after the task, or two notes in a
+  row, sends one user message where it sent two or three. The conversation darkmux holds is
+  unchanged.
 
 - **A runtime's install cleanup removes only its own unpinned builds (#3831).** With a second
   managed runtime, a Node install would have removed an unused Python install as unpinned.

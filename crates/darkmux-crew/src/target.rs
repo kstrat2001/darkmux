@@ -32,6 +32,9 @@ pub struct Target {
     pub endpoint: ModelEndpoint,
     pub kind: EndpointKind,
     pub dialect: Dialect,
+    /// (#3833) What the endpoint does with a trailing assistant message
+    /// (`ModelEndpoint::resolved_assistant_prefill`), resolved once.
+    pub assistant_prefill: darkmux_types::AssistantPrefill,
     /// The chat-completions URL (`ModelEndpoint::chat_url`), resolved once.
     pub chat_url: String,
 }
@@ -320,8 +323,9 @@ pub fn target_for(profile_name: String, profile: Profile, model: ProfileModel) -
     let endpoint = model.endpoint.clone().unwrap_or_else(ModelEndpoint::managed_lmstudio);
     let kind = endpoint.kind()?;
     let dialect = endpoint.resolved_dialect()?;
+    let assistant_prefill = endpoint.resolved_assistant_prefill()?;
     let chat_url = endpoint.chat_url()?;
-    Ok(Target { profile_name, profile, model, endpoint, kind, dialect, chat_url })
+    Ok(Target { profile_name, profile, model, endpoint, kind, dialect, assistant_prefill, chat_url })
 }
 
 /// A step's `config.endpoint`, resolved, with its kind (#2902 step 3, #3035).

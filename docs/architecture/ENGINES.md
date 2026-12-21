@@ -59,6 +59,7 @@ Engines differ by design, and that is the point of the facade, not a problem to 
 | **Catalog facts** | per field: size, context limit, tool training | `init`'s sizing against the RAM budget; a missing fact is unknown, never 0 or "fits" |
 | **Stream extras** | prompt-processing progress (#3210), cached-token counts, a queue position | the scope's PROMPT percentage, cache reporting; read by a recognizer per engine, normalized into one neutral fact |
 | **Request extras** | prompt caching (Messages), a progress opt-in (llama.cpp) | sent only where the engine declares them |
+| **Trailing assistant message** | continued (LM Studio) · closed, with a new turn opened (servers that apply the chat template as written: Genie, `mlx_lm.server`, vLLM without `continue_final_message`) | (#3833) a turn cut off at the output limit goes back as a trailing assistant message only where the engine continues one; elsewhere a request carries it as a `[darkmux-runtime]` note (`TurnAccum::as_sent`) and the reply, a new turn, is stitched onto it. Declared per endpoint kind beside the default dialect (`EndpointKind::default_assistant_prefill`, overridable by `endpoints.<id>.assistant_prefill`), because it shapes the request, which the runtime builds from the endpoint's flags (`--assistant-prefill`), not from the facade |
 
 What each engine declares, and how sure it is:
 

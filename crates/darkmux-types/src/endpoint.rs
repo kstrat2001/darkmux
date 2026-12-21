@@ -66,6 +66,20 @@ impl EndpointKind {
             EndpointKind::Unmanaged => Dialect::ChatCompletions,
         }
     }
+
+    /// (#3833) What this kind does with a trailing assistant message when
+    /// the endpoint declares nothing. LM Studio continues it (verified,
+    /// `Message::assistant_prefill` in the runtime). No other kind is assumed
+    /// to: a prefill sent to a server that restarts it silently starts the
+    /// cut-off turn over, while the note that replaces it works everywhere.
+    pub fn default_assistant_prefill(self) -> AssistantPrefill {
+        match self {
+            EndpointKind::Managed(ManagedBackend::Lmstudio) => AssistantPrefill::Continues,
+            EndpointKind::Managed(ManagedBackend::Tensorfold | ManagedBackend::Flint) | EndpointKind::Unmanaged => {
+                AssistantPrefill::Restarts
+            }
+        }
+    }
 }
 
 /// The backend darkmux manages at a managed endpoint. Named only as a VALUE
@@ -210,6 +224,37 @@ crate::config_enum!(Hardware, "endpoint hardware", [
 
 impl Hardware {
     /// The `serde` spelling, for a bundle and a message.
+    pub fn as_str(self) -> &'static str {
+        crate::config_enum::ConfigEnum::token(self)
+    }
+}
+
+/// (#3833) What an endpoint does with a conversation that ends on an
+/// assistant message, which is how the runtime hands back a turn cut off at
+/// the output limit. Declared per endpoint (`"assistant_prefill"`) where it
+/// differs from the kind's default ([`EndpointKind::default_assistant_prefill`]).
+/// Read leniently: an unknown value is kept and refused by name at use and
+/// at preflight (contract 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AssistantPrefill {
+    /// It continues that message, so the cut-off turn resumes mid-sentence.
+    Continues,
+    /// It closes that message and opens a new turn, so darkmux sends the
+    /// cut-off turn as a note instead.
+    Restarts,
+}
+
+crate::config_enum!(AssistantPrefill, "endpoint assistant prefill", [
+    Continues = "continues" =>
+        "the endpoint continues a trailing assistant message, so a cut-off turn is handed back as one (LM Studio default)",
+    Restarts = "restarts" =>
+        "the endpoint opens a new turn after one, so a cut-off turn is sent as a `[darkmux-runtime]` note (default elsewhere)",
+]);
+
+impl AssistantPrefill {
+    /// The `serde` spelling, for a message and the runtime's
+    /// `--assistant-prefill` flag.
     pub fn as_str(self) -> &'static str {
         crate::config_enum::ConfigEnum::token(self)
     }
@@ -663,6 +708,12 @@ pub struct ModelEndpoint {
     /// unknown value is kept and refused by name at preflight (contract 9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<Lenient<Hardware>>,
+    /// (#3833) What the endpoint does with a trailing assistant message, when
+    /// it differs from the kind's default
+    /// ([`EndpointKind::default_assistant_prefill`]). Read leniently: an
+    /// unknown value is kept and refused by name at use (contract 9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_prefill: Option<Lenient<AssistantPrefill>>,
     /// (#3448, #3453) The loopback port darkmux serves a Tensorfold or Flint endpoint on.
     /// Required there and refused on every other endpoint: an LM Studio
     /// endpoint's address is `lmstudio_url`, an unmanaged one's its `url`.
@@ -866,6 +917,53 @@ impl ModelEndpoint {
         }
     }
 
+    /// (#3833) What the endpoint does with a trailing assistant message:
+    /// declared, else the kind's default. A declaration on a `messages`
+    /// endpoint is refused: that dialect never sends a trailing assistant
+    /// message (Claude refuses one), so it carries a cut-off turn forward
+    /// itself and the key would do nothing.
+    pub fn resolved_assistant_prefill(&self) -> Result<AssistantPrefill, EndpointError> {
+        let kind = self.kind()?;
+        let declared = match &self.assistant_prefill {
+            None => return Ok(kind.default_assistant_prefill()),
+            Some(Lenient::Known(p)) => *p,
+            Some(Lenient::Unrecognized(raw)) => {
+                return Err(EndpointError(format!(
+                    "darkmux: endpoint `assistant_prefill` is {raw}, which this darkmux does not know (it knows \
+                     {}). (#3833)",
+                    quoted_tokens::<AssistantPrefill>()
+                )))
+            }
+        };
+        if self.resolved_dialect()? == Dialect::Messages {
+            return Err(EndpointError(
+                "darkmux: `assistant_prefill` does nothing on a `messages` endpoint: that dialect never sends a \
+                 trailing assistant message and carries a cut-off turn forward itself. Drop `assistant_prefill`. \
+                 (#3833)"
+                    .to_string(),
+            ));
+        }
+        Ok(declared)
+    }
+
+    /// (#3833, contract 9) The first per-endpoint enum this endpoint
+    /// declares with a value this darkmux does not know, among those read
+    /// only where they are used (`hardware`, `assistant_prefill`), as
+    /// `(key, why)`. A registry entry's are refused at preflight by
+    /// `config_enum::bad_endpoint_*`; this is the same rule for an endpoint
+    /// written inline, where no registry pass sees it (a mission step's
+    /// `config.endpoint`).
+    pub fn unregistered_declaration(&self) -> Option<(&'static str, String)> {
+        fn unknown<T: crate::config_enum::ConfigEnum>(v: &Option<Lenient<T>>) -> Option<String> {
+            let Some(Lenient::Unrecognized(raw)) = v else { return None };
+            let raw = raw.as_str().map(str::to_string).unwrap_or_else(|| raw.to_string());
+            Some(format!("is `{raw}`, which this darkmux does not know (it knows {})", quoted_tokens::<T>()))
+        }
+        unknown(&self.hardware)
+            .map(|why| ("hardware", why))
+            .or_else(|| unknown(&self.assistant_prefill).map(|why| ("assistant_prefill", why)))
+    }
+
     /// (#3173) An unmanaged endpoint that declares no dialect, on a host
     /// whose provider defaults one (Anthropic's: the OpenAI-compatible layer
     /// there neither caches nor reports caching, so every agent-loop turn
@@ -1025,7 +1123,15 @@ impl ModelEndpoint {
                     .to_string());
             }
         }
-        self.hardware_applies().and_then(|()| self.validate_limits())
+        self.declarations_apply()
+    }
+
+    /// The endpoint's own declarations as written: `assistant_prefill`
+    /// (#3833), `hardware` (#3397) and `limits`.
+    fn declarations_apply(&self) -> Result<(), String> {
+        self.resolved_assistant_prefill().map_err(|e| e.0)?;
+        self.hardware_applies()?;
+        self.validate_limits()
     }
 
     /// (#3397) `hardware` is declared only where darkmux cannot tell on its
@@ -1410,6 +1516,7 @@ mod tests {
         check::<ManagedBackend>();
         check::<Dialect>();
         check::<Hardware>();
+        check::<AssistantPrefill>();
     }
 
     use super::*;
@@ -2000,6 +2107,52 @@ mod tests {
         let typo = ep(r#"{"url":"http://h:8080/v1","hardware":"this-machine"}"#);
         assert_eq!(typo.hardware_basis(), HardwareBasis::Undeclared, "an unknown value is never guessed");
         assert_eq!(ModelEndpoint::reference("gone").hardware_basis(), HardwareBasis::Unusable);
+    }
+
+    /// (#3833) Whether an endpoint continues a trailing assistant message:
+    /// LM Studio does; every other kind is assumed to restart it (a prefill
+    /// sent to one silently starts the turn over, while the note works
+    /// everywhere). A declaration wins, in either direction.
+    #[test]
+    fn assistant_prefill_defaults_by_kind_and_can_be_declared() {
+        let ep = |json: &str| -> ModelEndpoint { serde_json::from_str(json).unwrap() };
+        let resolved = |json: &str| ep(json).resolved_assistant_prefill().unwrap();
+        assert_eq!(ModelEndpoint::managed_lmstudio().resolved_assistant_prefill().unwrap(), AssistantPrefill::Continues);
+        assert_eq!(resolved(r#"{"url":"http://127.0.0.1:8080/v1"}"#), AssistantPrefill::Restarts);
+        assert_eq!(resolved(r#"{"managed":"tensorfold","port":8091}"#), AssistantPrefill::Restarts);
+        assert_eq!(resolved(r#"{"managed":"flint","port":8092}"#), AssistantPrefill::Restarts);
+        assert_eq!(resolved(r#"{"url":"http://lan:1234/v1","assistant_prefill":"continues"}"#), AssistantPrefill::Continues);
+        assert_eq!(resolved(r#"{"managed":"lmstudio","assistant_prefill":"restarts"}"#), AssistantPrefill::Restarts);
+        assert_eq!(serde_json::to_value(AssistantPrefill::Restarts).unwrap(), "restarts");
+        assert_eq!(AssistantPrefill::Continues.as_str(), "continues");
+    }
+
+    /// (#3833, contract 9) An unknown value reads leniently, is written back
+    /// as read, and is refused at use naming the valid values, never read as
+    /// either one. On a `messages` endpoint a declaration is refused: that
+    /// dialect never sends a trailing assistant message (Claude refuses one),
+    /// so it carries a cut-off turn forward itself and the key does nothing.
+    #[test]
+    fn assistant_prefill_refuses_an_unknown_value_and_a_messages_endpoint() {
+        let ep = |json: &str| -> ModelEndpoint { serde_json::from_str(json).unwrap() };
+        let typo = ep(r#"{"url":"http://h:8080/v1","assistant_prefill":"resumes"}"#);
+        let err = typo.resolved_assistant_prefill().unwrap_err().to_string();
+        assert!(err.contains("resumes") && err.contains(r#""continues" and "restarts""#), "{err}");
+        assert!(typo.validate().unwrap_err().contains("resumes"));
+        assert_eq!(serde_json::to_value(&typo).unwrap()["assistant_prefill"], "resumes", "written back as read");
+        for json in [
+            r#"{"url":"https://api.anthropic.com/v1","assistant_prefill":"continues"}"#,
+            r#"{"url":"https://h/v1","dialect":"messages","assistant_prefill":"restarts"}"#,
+        ] {
+            let err = ep(json).resolved_assistant_prefill().unwrap_err().to_string();
+            assert!(err.contains("messages") && err.contains("assistant_prefill"), "{err}");
+            assert!(ep(json).validate().is_err(), "{json}");
+        }
+        assert_eq!(
+            ep(r#"{"url":"https://api.anthropic.com/v1"}"#).resolved_assistant_prefill().unwrap(),
+            AssistantPrefill::Restarts,
+            "undeclared, a messages endpoint reads as what it does"
+        );
     }
 
     /// (#3397) `hardware` where darkmux already knows the answer is refused

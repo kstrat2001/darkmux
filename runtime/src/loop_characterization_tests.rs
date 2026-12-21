@@ -59,6 +59,8 @@ struct Scenario {
     turn_delay_ms: Option<&'static str>,
     inactivity_secs: Option<&'static str>,
     pace: Option<&'static str>,
+    /// (#3833) What the endpoint does with a trailing assistant message.
+    assistant_prefill: crate::cut_turn::AssistantPrefill,
 }
 
 impl Scenario {
@@ -80,6 +82,7 @@ impl Scenario {
             turn_delay_ms: None,
             inactivity_secs: None,
             pace: None,
+            assistant_prefill: Default::default(),
         }
     }
 }
@@ -263,7 +266,7 @@ fn run_scenario(s: Scenario) -> Ran {
         std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", secs);
     }
     let (base, requests) = crate::test_support::json_server_sequenced(s.replies);
-    let client = LmStudioClient::with_base_url(base);
+    let client = LmStudioClient::with_base_url(base).with_assistant_prefill(s.assistant_prefill);
     let tmp = tempfile::Builder::new().prefix("loop-char").tempdir().unwrap();
     if let Some(body) = s.pace {
         std::fs::write(pace::pace_file_path(tmp.path()), body).unwrap();
@@ -740,6 +743,409 @@ fn an_empty_completion_at_the_cap_recovers_then_escalates() {
     );
     s.max_tokens_per_call = Some(500);
     assert_golden(s);
+}
+
+/// The texts of the last `n` messages of a request body, in order.
+fn last_texts(body: &str, n: usize) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    let all = v["messages"].as_array().unwrap();
+    all[all.len().saturating_sub(n)..].iter().map(|m| m["content"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+/// A scenario on an endpoint that restarts a trailing assistant message.
+fn restarting(name: &'static str, replies: Vec<Reply>) -> Scenario {
+    let mut s = Scenario::new(name, replies);
+    s.max_tokens_per_call = Some(500);
+    s.assistant_prefill = crate::cut_turn::AssistantPrefill::Restarts;
+    s
+}
+
+/// The deliverable a run handed over: its last message, an assistant one.
+fn delivered(ran: Ran) -> String {
+    let o = ran.result.unwrap();
+    let last = o.messages.last().unwrap();
+    assert_eq!(last.role, "assistant");
+    last.content.clone().unwrap_or_default()
+}
+
+/// (#3833) On an endpoint that restarts, the reply to the note opens a new
+/// turn and often repeats the clause it was cut in. The repeat is dropped
+/// (`cut_turn::trim_overlap`), so the deliverable reads as one answer.
+#[test]
+#[serial_test::serial]
+fn a_restarted_reply_that_repeats_the_banked_tail_is_stitched_without_the_repeat() {
+    let ran = run_scenario(restarting(
+        "restart_repeats_tail",
+        vec![
+            reply(Some("the first part of a long answer that "), None, "length", 100, 500),
+            reply(Some("a long answer that ends here."), None, "stop", 120, 5),
+        ],
+    ));
+    assert_eq!(delivered(ran), "the first part of a long answer that ends here.");
+    // A repeat in a reply that is itself cut again is dropped the same way.
+    let ran = run_scenario(restarting(
+        "restart_repeats_tail_at_a_checkpoint",
+        vec![
+            reply(Some("the first part of a long answer that "), None, "length", 100, 500),
+            reply(Some("a long answer that keeps going "), None, "length", 110, 500),
+            reply(Some("and ends here."), None, "stop", 120, 5),
+        ],
+    ));
+    assert_eq!(delivered(ran), "the first part of a long answer that keeps going and ends here.");
+}
+
+/// (#3833) A turn whose reasoning is closed is carried forward with the
+/// conclude-now note, and a reply that opens a new think block before its
+/// answer has that block routed as reasoning, never glued into the answer.
+#[test]
+#[serial_test::serial]
+fn a_restarted_reply_that_opens_a_new_think_block_keeps_it_out_of_the_answer() {
+    let mut s = restarting(
+        "restart_reopens_think",
+        vec![
+            sse_deltas(
+                &[serde_json::json!({"reasoning_content": "I reason."}), serde_json::json!({"content": "The answer begins "})],
+                "length",
+                500,
+            ),
+            sse("content", &["<think>\nmore reasoning\n</think>\n\n", "and then it ends."], "stop", 5),
+        ],
+    );
+    s.streaming = true;
+    let ran = run_scenario(s);
+    let banked = "<think>\nI reason.\n</think>\nThe answer begins ";
+    assert_eq!(last_texts(&ran.requests[1], 1)[0], format!("do the task\n\n{}", crate::cut_turn::note(banked, true)));
+    assert_eq!(delivered(ran), "The answer begins and then it ends.");
+}
+
+/// (#3833) An empty call after a checkpoint is a stall: its nudge goes in
+/// AHEAD of the live prefill, so on LM Studio the prefill is still the last
+/// message and the turn continues. Appended after it, the nudge (a user
+/// message on the wire since #3824) ended the assistant turn.
+#[test]
+#[serial_test::serial]
+fn a_stall_after_a_checkpoint_nudges_ahead_of_the_prefill() {
+    let replies = || {
+        vec![
+            reply(Some("the first part of a long answer that "), None, "length", 100, 500),
+            reply(None, None, "length", 110, 500),
+            reply(Some("ends here."), None, "stop", 120, 5),
+        ]
+    };
+    let mut s = Scenario::new("stall_after_checkpoint", replies());
+    s.max_tokens_per_call = Some(500);
+    let ran = run_scenario(s);
+    assert_eq!(ran.requests.len(), 3);
+    assert_eq!(roles_of(&ran.requests[2]), ["system", "user", "assistant"]);
+    assert!(last_texts(&ran.requests[2], 2)[0].ends_with(STALL_NUDGE_MESSAGE), "{}", ran.requests[2]);
+    assert_eq!(delivered(ran), "the first part of a long answer that ends here.");
+    // On an endpoint that restarts, the note carrying the turn is the last
+    // thing sent, after the nudge.
+    let ran = run_scenario(restarting("stall_after_checkpoint_restarts", replies()));
+    let last = &last_texts(&ran.requests[2], 1)[0];
+    assert!(last.ends_with(&crate::cut_turn::note("the first part of a long answer that ", false)), "{last}");
+    assert!(last.contains(STALL_NUDGE_MESSAGE), "{last}");
+    assert_eq!(delivered(ran), "the first part of a long answer that ends here.");
+}
+
+/// (#3833) A note drained while a cut-off turn is live, on an endpoint that
+/// restarts: the drained note, then the note carrying the turn, last.
+#[test]
+#[serial_test::serial]
+fn a_note_drained_under_restarts_goes_ahead_of_the_note_carrying_the_turn() {
+    let mut slow = reply(Some("the first part of a long answer that "), None, "length", 100, 500);
+    slow.0 = std::time::Duration::from_millis(1_100);
+    let mut s = restarting("note_ahead_of_note", vec![slow, reply(Some("ends here."), None, "stop", 120, 5)]);
+    s.inactivity_secs = Some("1");
+    let ran = run_scenario(s);
+    assert_eq!(roles_of(&ran.requests[1]), ["system", "user"]);
+    let sent = &last_texts(&ran.requests[1], 1)[0];
+    let warning = sent.find("[darkmux-runtime] ").unwrap();
+    let carried = sent.find(&crate::cut_turn::note("the first part of a long answer that ", false)).unwrap();
+    assert!(warning < carried && sent.ends_with(&crate::cut_turn::note("the first part of a long answer that ", false)), "{sent}");
+    assert_eq!(delivered(ran), "the first part of a long answer that ends here.");
+}
+
+/// (#3833) The stitching rules one at a time, on the turn itself: reasoning
+/// that repeats the thought's tail, and content that continues an open
+/// thought, are trimmed against the region they go into; an endpoint that
+/// continues gets every slice as it arrived.
+#[test]
+fn a_restarted_reply_is_trimmed_against_the_region_it_continues() {
+    let banked_turn = |continues_by_note: bool| {
+        let mut turn = TurnAccum { continues_by_note, ..TurnAccum::default() };
+        let mut messages = vec![Message::user("u")];
+        turn.absorb("", "<think>\nwe should read the config file first ");
+        turn.hand_back(&mut messages);
+        (turn, messages)
+    };
+    let (mut turn, _) = banked_turn(true);
+    turn.absorb_reply("read the config file first and then", "");
+    assert_eq!(turn.thought, "<think>\nwe should read the config file first and then");
+    let (mut turn, _) = banked_turn(true);
+    turn.absorb_reply("", "read the config file first and then");
+    assert_eq!(turn.thought, "<think>\nwe should read the config file first and then");
+    let (mut turn, _) = banked_turn(false);
+    turn.absorb_reply("", "read the config file first and then");
+    assert_eq!(turn.thought, "<think>\nwe should read the config file first read the config file first and then");
+}
+
+/// (#3833) What a request carries for the live prefill: the note where the
+/// endpoint restarts (the conclude-now one once the thought is closed),
+/// nothing when it has no text, and the conversation as it is where the
+/// endpoint continues or no prefill is live.
+#[test]
+fn a_request_carries_the_live_prefill_as_a_note_only_where_the_endpoint_restarts() {
+    let thread = vec![Message::system("s"), Message::user("u"), Message::assistant_prefill("so I"), Message::system("n")];
+    let turn = |continues_by_note: bool, think_closed: bool, prefill_at: Option<usize>| TurnAccum {
+        continues_by_note,
+        think_closed,
+        prefill_at,
+        ..TurnAccum::default()
+    };
+    let texts = |sent: Vec<Message>| sent.into_iter().map(|m| (m.role, m.content.unwrap_or_default())).collect::<Vec<_>>();
+    let as_is = texts(thread.clone());
+    assert_eq!(texts(turn(false, false, Some(2)).as_sent(&thread)), as_is);
+    assert_eq!(texts(turn(true, false, None).as_sent(&thread)), as_is);
+    let noted = texts(turn(true, false, Some(2)).as_sent(&thread));
+    assert_eq!(noted[2], ("system".to_string(), crate::cut_turn::note("so I", false)));
+    assert_eq!(noted[3], as_is[3], "only the prefill is replaced, in place");
+    let concluded = texts(turn(true, true, Some(2)).as_sent(&thread));
+    assert_eq!(concluded[2].1, crate::cut_turn::note("so I", true));
+    // (#3833 re-review) An index that does not point at an assistant message
+    // is not a prefill, and nothing is replaced.
+    assert_eq!(texts(turn(true, false, Some(3)).as_sent(&thread)), as_is);
+    assert_eq!(texts(turn(true, false, Some(9)).as_sent(&thread)), as_is);
+    let mut empty = thread.clone();
+    empty[2] = Message::assistant_prefill("  ");
+    assert_eq!(texts(turn(true, false, Some(2)).as_sent(&empty)).len(), 3, "an empty prefill carries nothing");
+}
+
+/// (#3833 re-review) A restarted reply that repeats the banked tail and adds
+/// only a few characters makes no real progress: each one spends the stall
+/// budget, so the run escalates instead of creeping on.
+#[test]
+#[serial_test::serial]
+fn a_restarted_reply_that_repeats_and_adds_almost_nothing_spends_the_stall_budget() {
+    let mut replies = vec![reply(Some("the first part of a long answer that "), None, "length", 100, 500)];
+    let mut tail = "a long answer that ".to_string();
+    for k in 0..12 {
+        let piece = format!("x{k} ");
+        replies.push(reply(Some(&format!("{tail}{piece}")), None, "length", 110, 500));
+        tail = format!("{}{piece}", tail.split_once(' ').unwrap().1);
+    }
+    let ran = run_scenario(restarting("restart_creeps", replies));
+    let o = ran.result.expect("escalates, never runs the script out");
+    assert!(
+        matches!(o.terminal_reason, TerminalReason::EscalationTriggered(EscalationReason::IntraTurnStallExhausted)),
+        "got {:?}",
+        o.terminal_reason
+    );
+}
+
+/// (#3833 re-review) A short cut-off slice that repeats nothing is progress,
+/// not a stall: it is handed back, on LM Studio and after a note alike. Only
+/// a repeat with little left over counts as nothing.
+#[test]
+#[serial_test::serial]
+fn a_short_cut_off_slice_that_repeats_nothing_is_handed_back() {
+    let mut s = Scenario::new(
+        "short_slice",
+        vec![reply(Some("tiny bit "), None, "length", 100, 500), reply(Some("and the rest."), None, "stop", 120, 5)],
+    );
+    s.max_tokens_per_call = Some(500);
+    let ran = run_scenario(s);
+    assert_eq!(last_texts(&ran.requests[1], 1)[0], "tiny bit ");
+    let ran = run_scenario(restarting(
+        "short_slice_restarts",
+        vec![
+            reply(Some("the first part of a long answer that "), None, "length", 100, 500),
+            reply(Some("goes on "), None, "length", 110, 500),
+            reply(Some("to end."), None, "stop", 120, 5),
+        ],
+    ));
+    let sent = &last_texts(&ran.requests[2], 1)[0];
+    assert!(sent.ends_with(&crate::cut_turn::note("the first part of a long answer that goes on ", false)), "{sent}");
+    assert_eq!(delivered(ran), "the first part of a long answer that goes on to end.");
+}
+
+/// (#3833 re-review) A checkpoint written before notes went ahead of the
+/// prefill can end `[.., prefill, note]`. A resume finds the prefill as the
+/// trailing assistant message, not the last message, and moves the notes
+/// ahead of it: on LM Studio the request ends on the prefill, and on an
+/// endpoint that restarts the note that replaces it is the prefill's, never
+/// the old note's.
+#[test]
+#[serial_test::serial]
+fn a_resume_from_a_checkpoint_with_a_note_after_the_prefill_finds_the_prefill() {
+    let banked = "the first part of a long answer that ";
+    let checkpoint = || checkpoint::RunCheckpoint {
+        schema_version: checkpoint::CHECKPOINT_SCHEMA_VERSION,
+        role_id: "test-role".into(),
+        messages: vec![
+            Message::system("test system"),
+            Message::user("do the task"),
+            Message::assistant_prefill(banked),
+            Message::system("[darkmux-runtime] an older note"),
+        ],
+        turns: 1,
+        total_completion_tokens: 500,
+        compactions: 0,
+        pending_hand_back: Some(checkpoint::PendingHandBack {
+            thought: String::new(),
+            answer: banked.into(),
+            think_closed: false,
+            is_reasoning: false,
+            carries_own_opener: false,
+        }),
+        pending_tool_calls: None,
+        pending_tool_calls_seq_base: 0,
+        pending_head_started: false,
+        written_at_unix_ms: 0,
+    };
+    let replies = || vec![reply(Some("ends here."), None, "stop", 120, 5)];
+    let mut s = Scenario::new("resume_note_after_prefill", replies());
+    s.max_tokens_per_call = Some(500);
+    s.resume_from = Some(checkpoint());
+    let ran = run_scenario(s);
+    assert_eq!(roles_of(&ran.requests[0]), ["system", "user", "assistant"]);
+    assert!(last_texts(&ran.requests[0], 2)[0].ends_with("[darkmux-runtime] an older note"));
+    assert_eq!(delivered(ran), "the first part of a long answer that ends here.");
+    let mut s = restarting("resume_note_after_prefill_restarts", replies());
+    s.resume_from = Some(checkpoint());
+    let ran = run_scenario(s);
+    let sent = &last_texts(&ran.requests[0], 1)[0];
+    assert!(sent.ends_with(&crate::cut_turn::note(banked, false)), "{sent}");
+    assert!(sent.contains("[darkmux-runtime] an older note"), "{sent}");
+}
+
+/// (#3833 third review) A hand-back checkpoint whose last assistant message
+/// is an earlier plain answer with a user message after it has no prefill to
+/// seat: only `system` notes may follow the prefill. The earlier answer stays
+/// where it is, and the first request is the checkpoint's conversation.
+#[test]
+#[serial_test::serial]
+fn a_resume_seats_no_prefill_when_a_user_message_follows_the_last_answer() {
+    let messages = vec![
+        Message::system("test system"),
+        Message::user("do the task"),
+        Message::assistant("an earlier plain answer"),
+        Message::user("now the next task"),
+    ];
+    let mut s = Scenario::new("resume_no_prefill_to_seat", vec![reply(Some("done"), None, "stop", 120, 5)]);
+    s.resume_from = Some(checkpoint::RunCheckpoint {
+        schema_version: checkpoint::CHECKPOINT_SCHEMA_VERSION,
+        role_id: "test-role".into(),
+        messages,
+        turns: 1,
+        total_completion_tokens: 500,
+        compactions: 0,
+        pending_hand_back: Some(checkpoint::PendingHandBack {
+            thought: String::new(),
+            answer: "banked".into(),
+            think_closed: false,
+            is_reasoning: false,
+            carries_own_opener: false,
+        }),
+        pending_tool_calls: None,
+        pending_tool_calls_seq_base: 0,
+        pending_head_started: false,
+        written_at_unix_ms: 0,
+    });
+    let ran = run_scenario(s);
+    assert_eq!(roles_of(&ran.requests[0]), ["system", "user", "assistant", "user"]);
+    assert_eq!(last_texts(&ran.requests[0], 2), ["an earlier plain answer", "now the next task"]);
+}
+
+/// (#3833 third review) Only `system` notes may follow a seated prefill.
+#[test]
+fn a_prefill_is_seated_only_when_nothing_but_notes_follows_it() {
+    let roles = |m: &[Message]| m.iter().map(|m| m.role.clone()).collect::<Vec<_>>();
+    let mut notes_after = vec![Message::user("u"), Message::assistant_prefill("p"), Message::system("n")];
+    assert_eq!(seat_resumed_prefill(&mut notes_after), Some(2));
+    assert_eq!(roles(&notes_after), ["user", "system", "assistant"]);
+    let mut last = vec![Message::user("u"), Message::assistant_prefill("p")];
+    assert_eq!(seat_resumed_prefill(&mut last), Some(1));
+    let mut user_after = vec![Message::user("u"), Message::assistant("a"), Message::user("v")];
+    assert_eq!(seat_resumed_prefill(&mut user_after), None);
+    assert_eq!(roles(&user_after), ["user", "assistant", "user"], "nothing moves");
+    let mut tool_after = vec![Message::user("u"), Message::assistant("a"), Message::tool_result("c", "read", "r")];
+    assert_eq!(seat_resumed_prefill(&mut tool_after), None);
+    assert_eq!(seat_resumed_prefill(&mut [Message::user("u")]), None);
+}
+
+/// The roles of a request body as the endpoint received it.
+fn roles_of(body: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    v["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap_or("?").to_string()).collect()
+}
+
+/// (#3833) A runtime note queued while a cut-off turn is live goes in AHEAD
+/// of the turn's prefill, so the prefill stays the last message and the
+/// endpoint continues the turn. Here the cut-off call is slow enough to queue
+/// the soft inactivity warning, which the next iteration drains before the
+/// continuation is sent; appended after the prefill, it ended the assistant
+/// turn and the model restarted.
+#[test]
+#[serial_test::serial]
+fn a_note_queued_while_a_cut_off_turn_is_live_goes_ahead_of_its_prefill() {
+    let mut slow = reply(Some("the first part of a long answer that "), None, "length", 100, 500);
+    slow.0 = std::time::Duration::from_millis(1_100);
+    let mut s = Scenario::new("note_ahead_of_prefill", vec![slow, reply(Some("ends here."), None, "stop", 120, 5)]);
+    s.max_tokens_per_call = Some(500);
+    s.inactivity_secs = Some("1");
+    let ran = run_scenario(s);
+    assert_eq!(ran.requests.len(), 2);
+    // The warning goes in ahead of the prefill; on the wire it is a user
+    // message, merged into the task before it (`adjacent_user_messages_as_one`).
+    assert_eq!(roles_of(&ran.requests[1]), ["system", "user", "assistant"]);
+    assert!(last_texts(&ran.requests[1], 2)[0].contains("[darkmux-runtime]"), "{}", ran.requests[1]);
+    let o = ran.result.unwrap();
+    // The note stays in the thread and the prefill is the one the turn's
+    // fold replaced: no stale copy of the cut-off turn is left behind.
+    let roles: Vec<&str> = o.messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["system", "user", "system", "assistant"]);
+    let last = o.messages.last().unwrap();
+    assert_eq!((last.role.as_str(), last.content.as_deref()), ("assistant", Some("the first part of a long answer that ends here.")));
+}
+
+/// (#3833) On an endpoint that restarts a trailing assistant message, a turn
+/// cut off twice, streamed, never sends one: each continuation request ends
+/// on the note carrying everything the turn has written so far, and the
+/// deliverable is assembled as on an endpoint that continues.
+#[test]
+#[serial_test::serial]
+fn a_cut_off_turn_is_carried_forward_as_a_note_where_the_endpoint_restarts() {
+    let mut s = Scenario::new(
+        "note_not_prefill",
+        vec![
+            sse("content", &["the first part ", "of a long answer "], "length", 500),
+            sse("content", &["that keeps going "], "length", 500),
+            sse("content", &["and ends here."], "stop", 5),
+        ],
+    );
+    s.streaming = true;
+    s.max_tokens_per_call = Some(500);
+    s.assistant_prefill = crate::cut_turn::AssistantPrefill::Restarts;
+    let ran = run_scenario(s);
+    assert_eq!(ran.requests.len(), 3);
+    for (i, body) in ran.requests.iter().enumerate() {
+        assert_ne!(roles_of(body).last().map(String::as_str), Some("assistant"), "request {}", i + 1);
+    }
+    let last_content = |body: &str| {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        v["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string()
+    };
+    // On the wire the note is a user message, merged into the task before it.
+    assert!(last_content(&ran.requests[1]).ends_with(&crate::cut_turn::note("the first part of a long answer ", false)));
+    assert!(last_content(&ran.requests[2])
+        .ends_with(&crate::cut_turn::note("the first part of a long answer that keeps going ", false)));
+    let o = ran.result.unwrap();
+    let last = o.messages.last().unwrap();
+    assert_eq!(
+        (last.role.as_str(), last.content.as_deref()),
+        ("assistant", Some("the first part of a long answer that keeps going and ends here."))
+    );
 }
 
 #[test]

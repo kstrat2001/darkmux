@@ -2594,6 +2594,11 @@ pub struct DockerRunConfig {
     /// otherwise), so an existing config's argv is unchanged. It decides the
     /// completion-cap field the runtime sends.
     pub dialect: Option<darkmux_types::Dialect>,
+    /// (#3833) `restarts` when the brain's endpoint does not continue a
+    /// trailing assistant message, passed as `--assistant-prefill` so the
+    /// runtime carries a cut-off turn forward as a note. `None` (the runtime
+    /// continues, as it always did) leaves argv unchanged.
+    pub assistant_prefill: Option<darkmux_types::AssistantPrefill>,
     /// The container's `--base-url` (the LMStudio-compatible
     /// chat-completions host it dials for a LOCAL-brain dispatch — see
     /// `runtime/src/lmstudio.rs::DEFAULT_BASE_URL`). `dispatch()` always
@@ -3161,6 +3166,10 @@ fn runtime_endpoint_and_shape_args(config: &DockerRunConfig) -> Vec<String> {
         args.push("--dialect".to_string());
         args.push(dialect.as_str().to_string());
     }
+    if let Some(prefill) = config.assistant_prefill {
+        args.push("--assistant-prefill".to_string());
+        args.push(prefill.as_str().to_string());
+    }
 
     // Compaction flags (#368) — delegated to `apply_compaction_flags`, the
     // single source of truth. Each must stay byte-for-byte identical to the
@@ -3227,6 +3236,19 @@ pub(crate) fn container_lmstudio_base_url(
 /// argv is byte-identical.
 pub(crate) fn container_dialect_flag(t: &crate::target::Target) -> Option<darkmux_types::Dialect> {
     (t.dialect != t.kind.default_dialect()).then_some(t.dialect)
+}
+
+/// (#3833) The `--assistant-prefill` the container gets for the target that
+/// staffs it: only `restarts`, the one value that differs from what the
+/// runtime does without the flag, so a dispatch on LM Studio (or with no
+/// target) has byte-identical argv. Never for a `messages` endpoint, whose
+/// dialect carries a cut-off turn forward itself.
+pub(crate) fn container_assistant_prefill_flag(
+    t: Option<&crate::target::Target>,
+) -> Option<darkmux_types::AssistantPrefill> {
+    let t = t?;
+    let restarts = t.assistant_prefill == darkmux_types::AssistantPrefill::Restarts;
+    (restarts && t.dialect != darkmux_types::Dialect::Messages).then_some(t.assistant_prefill)
 }
 
 /// (#2902 review C3) What an agentic-hosted target puts on the container's
@@ -9346,6 +9368,9 @@ fn container_run_config(
         // already assumes for this kind reaches argv, so every existing
         // config's argv is byte-identical.
         dialect: agentic_brain.1,
+        // (#3833) The endpoint whose model this container runs: the hosted or
+        // engine one, else the managed one.
+        assistant_prefill: container_assistant_prefill_flag(run.brain.limits_pm()),
         remote_needs_auth,
         compactor_needs_auth,
         base_url_override: Some(container_lmstudio_base_url(opts.model_base_url_override.as_deref(), run.image.kind)?),

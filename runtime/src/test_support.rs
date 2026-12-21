@@ -343,6 +343,27 @@ pub(crate) fn sse_server_scripted(script: Vec<(std::time::Duration, String)>) ->
     format!("http://{addr}/v1")
 }
 
+/// (#3833) Run `f` on a thread of its own and fail when it has not returned
+/// within `limit`, so a loop that never ends reports red instead of hanging
+/// the suite until nextest's five-minute terminate. A panic inside `f` is
+/// re-raised here, so its assertion message is the test's.
+pub(crate) fn within<T: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let out = f();
+        let _ = tx.send(());
+        out
+    });
+    match rx.recv_timeout(limit) {
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("did not finish within {limit:?}: the loop under test never ended")
+        }
+    }
+}
+
 /// (#3136) A server that answers each request with the NEXT reply of a fixed
 /// script, in order, and records every request body it was sent. Built for
 /// the loop's characterization tests, whose scenarios are a SEQUENCE of

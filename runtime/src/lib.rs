@@ -31,6 +31,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 mod compaction;
+mod cut_turn;
 mod compaction_repeat;
 mod cycle_detector;
 mod detection;
@@ -620,6 +621,9 @@ struct EndpointArgs {
     // (#2902) The endpoint's declared request dialect, when it differs from
     // what `--chat-url` presence implies.
     dialect: Option<lmstudio::Dialect>,
+    // (#3833) What the brain's endpoint does with a trailing assistant
+    // message, when it does not continue it (`--assistant-prefill`).
+    assistant_prefill: Option<cut_turn::AssistantPrefill>,
     // (#1187) When true, read the remote endpoint's auth header as JSON
     // (`{"header": "...", "value": "..."}`) from stdin ONCE at startup — the
     // host pipes it in immediately after spawning this container (with `-i`)
@@ -775,6 +779,7 @@ impl RunArgs {
         match flag {
             "--prompt-file" => self.apply_prompt_file(flag, value),
             "--dialect" => self.apply_dialect(flag, value),
+            "--assistant-prefill" => self.apply_assistant_prefill(flag, value),
             "--allowed-tools" => self.apply_allowed_tools(flag, value),
             "--compact-threshold-ratio" => self.apply_ratio(flag, value),
             "--compact-strategy" => self.apply_compact_strategy(flag, value),
@@ -802,6 +807,15 @@ impl RunArgs {
             )
         })?;
         self.endpoints.dialect = Some(dialect);
+        Ok(2)
+    }
+
+    fn apply_assistant_prefill(&mut self, flag: &str, value: Option<&String>) -> Result<usize, Refusal> {
+        let v = required(flag, value)?;
+        let prefill = cut_turn::AssistantPrefill::parse(v).ok_or_else(|| {
+            Refusal::refuse(flag, format!("--assistant-prefill must be `continues` or `restarts` (got {v:?})"))
+        })?;
+        self.endpoints.assistant_prefill = Some(prefill);
         Ok(2)
     }
 
@@ -1231,7 +1245,7 @@ fn build_client(
 /// The brain's client and the compactor's, in that order, after reading the
 /// stdin auth blob (a read or parse failure is refused).
 fn build_clients(endpoints: EndpointArgs) -> Result<(LmStudioClient, LmStudioClient), Refusal> {
-    let EndpointArgs { base_url, chat_url, dialect, auth_header_stdin, compactor } = endpoints;
+    let EndpointArgs { base_url, chat_url, dialect, assistant_prefill, auth_header_stdin, compactor } = endpoints;
     let stdin_auth =
         read_stdin_auth(auth_header_stdin, compactor.auth_stdin).map_err(Refusal::new)?;
     let compactor_client = build_client(
@@ -1240,7 +1254,10 @@ fn build_clients(endpoints: EndpointArgs) -> Result<(LmStudioClient, LmStudioCli
         compactor.dialect,
         stdin_auth.compactor,
     );
-    let client = build_client(base_url.as_deref(), chat_url, dialect, stdin_auth.brain);
+    // (#3833) The brain's only: a compaction request never ends on an
+    // assistant message.
+    let client = build_client(base_url.as_deref(), chat_url, dialect, stdin_auth.brain)
+        .with_assistant_prefill(assistant_prefill.unwrap_or_default());
     Ok((client, compactor_client))
 }
 
@@ -1835,6 +1852,26 @@ mod tests {
         );
         let a = parse(&["--allowed-tools", " read, ,bash ,"]).unwrap();
         assert_eq!(a.allowed_tools, Some(vec!["read".to_string(), "bash".to_string()]));
+    }
+
+    /// (#3833) `--assistant-prefill` takes the host's two spellings, and
+    /// absent it is unset (the client then continues, as it always did).
+    #[test]
+    fn the_assistant_prefill_flag_takes_the_hosts_spellings() {
+        assert_eq!(parse(&[]).unwrap().endpoints.assistant_prefill, None);
+        assert_eq!(
+            parse(&["--assistant-prefill", "restarts"]).unwrap().endpoints.assistant_prefill,
+            Some(cut_turn::AssistantPrefill::Restarts)
+        );
+        assert_eq!(
+            parse(&["--assistant-prefill", "continues"]).unwrap().endpoints.assistant_prefill,
+            Some(cut_turn::AssistantPrefill::Continues)
+        );
+        assert_eq!(refusal(&["--assistant-prefill"]).message, "--assistant-prefill requires a value");
+        assert_eq!(
+            refusal(&["--assistant-prefill", "maybe"]).message,
+            "--assistant-prefill must be `continues` or `restarts` (got \"maybe\")"
+        );
     }
 
     #[test]
