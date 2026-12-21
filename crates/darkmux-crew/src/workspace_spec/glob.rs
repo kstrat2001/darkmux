@@ -1,23 +1,8 @@
-//! Minimal inline glob matcher for `applies_to`/`exclude` patterns
-//! (`**`, `*`, `?`) against `/`-separated relative paths.
-//!
-//! No `glob`/`globset` crate exists anywhere in this workspace (checked:
-//! neither is in `Cargo.lock`, even transitively) — this ~40-line matcher is
-//! the "small one-off need beats a crate" convention's call, not a
-//! `regex`-style promotion (see `crate::crawl::plan`'s module docs for why
-//! `regex` WAS promoted instead: the built-in rules' `prefilter` patterns use
-//! real regex syntax this matcher cannot express).
+//! Inline glob matcher (`**`, `*`, `?`) for `applies_to`/`exclude`; no glob crate is in the workspace. Why: #1959.
 
-/// True if `path` (a `/`-separated relative path, no leading `/`) matches
-/// `pattern`. `**` matches zero or more whole path segments; `*` matches
-/// zero or more characters within one segment; `?` matches exactly one
-/// character within one segment.
+/// `**` matches whole segments, `*` and `?` stay within one segment.
 pub fn matches(pattern: &str, path: &str) -> bool {
-    // #1959 finding 7: a trailing-slash pattern (`node_modules/`) reads as
-    // "this directory and everything under it" to a human author, but
-    // segment-matching it literally requires an exact empty final segment,
-    // which never matches a nested path. Normalize `<stem>/` to
-    // `<stem>/**` before matching so the natural spelling works.
+    // Why: #1959 (finding 7): `<stem>/` means the whole directory, so it matches as `<stem>/**`.
     let normalized;
     let pattern = match pattern.strip_suffix('/') {
         Some(stem) => {
@@ -93,8 +78,6 @@ mod tests {
     fn node_modules_exclude_pattern() {
         assert!(matches("**/node_modules/**", "node_modules/x/y.js"));
         assert!(matches("**/node_modules/**", "a/b/node_modules/c.js"));
-        // Segment matching is exact, not substring — "node_modulesish"
-        // must not match the "node_modules" segment.
         assert!(!matches("**/node_modules/**", "src/node_modulesish/c.js"));
     }
 
@@ -107,12 +90,6 @@ mod tests {
         assert!(!applies(&applies_to, &exclude, "src/a.js"));
     }
 
-    /// #1959 finding 7: a trailing-slash pattern like `node_modules/` reads
-    /// as "this whole directory" to a human author, but before this fix
-    /// `match_segments` required an EXACT empty final segment to match —
-    /// `node_modules/` (segments `["node_modules", ""]`) never matched a
-    /// path under it (`node_modules/pkg/a.ts`), so an exclude written the
-    /// natural way silently excluded nothing.
     #[test]
     fn trailing_slash_pattern_excludes_the_whole_directory() {
         assert!(matches("node_modules/", "node_modules/pkg/a.ts"));

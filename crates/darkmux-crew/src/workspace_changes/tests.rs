@@ -24,8 +24,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
             "commit.gpgsign=false",
             "-c",
             "core.hooksPath=/dev/null",
-            // A fixture's own commits must not leave a detached auto
-            // maintenance running while the test reads `.git`.
+            // A fixture's commits must not leave a detached auto maintenance running while the test reads `.git`.
             "-c",
             "gc.auto=0",
             "-c",
@@ -45,8 +44,6 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
-/// A checkout with `calc.py` (three lines), `notes.md` and a gitignored
-/// `build.log`, all committed but the log.
 fn repo() -> TempDir {
     let dir = TempDir::new().unwrap();
     git(dir.path(), &["init", "-q"]);
@@ -133,8 +130,6 @@ fn an_unreadable_workspace_after_the_run_is_null_with_the_reason() {
     let ws = parent.path().join("ws");
     fs::create_dir(&ws).unwrap();
     let baseline = WorkspaceBaseline::take(&ws, None);
-    // The run replaced its workspace's root with a file: the post walk
-    // cannot list it.
     fs::remove_dir(&ws).unwrap();
     fs::write(&ws, b"not a directory").unwrap();
     let m = baseline.measure();
@@ -405,10 +400,6 @@ fn a_repository_the_run_made_inside_the_checkout_is_named_by_a_marker_never_a_pa
     );
 }
 
-/// (#3236, CI) The git path keeps every object in its own scratch store and
-/// never touches the repository's: every file under `.git`, mtime included,
-/// is as it was. (Through an alternate, git "freshened" each object it found
-/// there, rewriting its file's mtime.)
 #[test]
 fn the_git_path_never_touches_the_repositorys_own_objects() {
     let dir = repo();
@@ -425,9 +416,7 @@ fn the_git_path_never_touches_the_repositorys_own_objects() {
     assert_unchanged(&before, &git_dir_state(&git_dir));
 }
 
-/// A checkout with a submodule `sub` whose `.git` the run replaced with a
-/// writable copy whose config defines a filter driver, assigned to every
-/// file there: `filter` is its `clean` command. The reviewer's setup.
+/// A submodule whose `.git` the run replaced with a writable copy defining a filter driver for every file there.
 fn repo_with_a_planted_submodule(filter: &str) -> (TempDir, TempDir) {
     let upstream = TempDir::new().unwrap();
     git(upstream.path(), &["init", "-q"]);
@@ -484,10 +473,6 @@ fn repo_with_a_planted_submodule(filter: &str) -> (TempDir, TempDir) {
     (dir, upstream)
 }
 
-/// (#3236 review, PROVEN host code execution) The git path never runs git
-/// inside a submodule, whose `.git` a run can write: its index is fresh and
-/// empty, so it holds no gitlink to check (`host_git.rs`'s rule). A seeded
-/// index ran the planted filter on the host.
 #[test]
 fn a_planted_submodule_filter_never_runs_on_the_host() {
     let marker_dir = TempDir::new().unwrap();
@@ -514,8 +499,6 @@ fn a_planted_submodule_filter_never_runs_on_the_host() {
     );
 }
 
-/// (#3236 review, PROVEN unbounded hang) A planted filter that never returns
-/// cannot hold the measure: it is never run.
 #[test]
 fn a_planted_submodule_filter_that_hangs_cannot_hang_the_measure() {
     let (dir, _upstream) = repo_with_a_planted_submodule("sleep 60");
@@ -533,10 +516,6 @@ fn a_planted_submodule_filter_that_hangs_cannot_hang_the_measure() {
     assert_eq!(m.summary.files_changed, Some(0));
 }
 
-/// (#3236 review) Every git call is bounded: a command that does not return
-/// (here a filter from the operator's own global config, which darkmux runs
-/// by design, assigned by a `.gitattributes` the run wrote) ends at the
-/// bound, and the record says the changes were not measured, never `0`.
 #[test]
 #[serial_test::serial] // sets GIT_CONFIG_GLOBAL for the git it starts
 fn a_git_call_that_never_returns_ends_at_the_bound_as_not_measured() {
@@ -565,8 +544,6 @@ fn a_git_call_that_never_returns_ends_at_the_bound_as_not_measured() {
     assert!(why.contains("git add did not finish within"), "{why}");
 }
 
-/// (#3236 review, PROVEN) `not_measured` rides the flow stream, so it is a
-/// fixed reason: git's own error names the file it failed on.
 #[cfg(unix)]
 #[test]
 fn a_failed_read_names_no_path() {
@@ -596,9 +573,6 @@ fn a_failed_read_names_no_path() {
     );
 }
 
-/// (#3236 review) A file the checkout's index marks `--assume-unchanged` or
-/// `--skip-worktree` is still counted when the run edits it: the measure's
-/// index is its own.
 #[test]
 fn an_assume_unchanged_or_skip_worktree_file_is_still_counted() {
     let dir = repo();
@@ -616,8 +590,6 @@ fn an_assume_unchanged_or_skip_worktree_file_is_still_counted() {
     assert_eq!(m.summary.files_changed, Some(2), "{:?}", m.files);
 }
 
-/// (#3236 review) A symlink is counted by its target, added or retargeted,
-/// and never followed.
 #[cfg(unix)]
 #[test]
 fn a_symlink_added_or_retargeted_is_counted_by_its_target() {
@@ -650,7 +622,6 @@ fn a_symlink_added_or_retargeted_is_counted_by_its_target() {
     );
 }
 
-/// (#3236 review) A permission change is a change.
 #[cfg(unix)]
 #[test]
 fn a_mode_change_is_counted() {
@@ -664,10 +635,6 @@ fn a_mode_change_is_counted() {
     assert_eq!(m.files[0].change, WorkspaceChangeKind::Modified);
 }
 
-/// (#3236 review) A file over the hashing cap is compared by size and mtime:
-/// a same-size edit that moved its mtime is counted, one that kept both is
-/// not seen, and the record names that it compared such files that way.
-/// Lines of an added file over the cap are `null`, never read whole.
 #[test]
 fn a_file_over_the_hashing_cap_is_compared_by_size_and_mtime_and_named() {
     let ws = TempDir::new().unwrap();
@@ -723,8 +690,6 @@ fn a_file_over_the_hashing_cap_is_compared_by_size_and_mtime_and_named() {
     );
 }
 
-/// (#3236 review) A name that is not UTF-8 (possible on Linux, refused by
-/// APFS) is walked with its whole subtree, not skipped.
 #[cfg(unix)]
 #[test]
 fn a_name_that_is_not_utf8_is_counted() {
@@ -740,8 +705,6 @@ fn a_name_that_is_not_utf8_is_counted() {
     assert_eq!(m.summary.files_changed, Some(1), "{:?}", m.files);
 }
 
-/// (#3236 review) A step's output forwarded to the next step's model keeps
-/// the workspace counts and loses the file list; anything else is unchanged.
 #[test]
 fn a_forwarded_envelope_keeps_the_counts_and_drops_the_file_list() {
     let ws = TempDir::new().unwrap();
@@ -767,8 +730,6 @@ fn a_forwarded_envelope_keeps_the_counts_and_drops_the_file_list() {
     }
 }
 
-/// A checkout whose config `include.path`s a file in its work tree, which a
-/// run can rewrite: the reviewer's setup.
 fn repo_with_an_included_config() -> TempDir {
     let dir = repo();
     write(dir.path(), "shared.gitconfig", b"");
@@ -785,9 +746,6 @@ fn mkfifo(path: &Path) {
     assert!(made.success());
 }
 
-/// (#3236 round 2, PROVEN hang) The filter-driver read every git call makes
-/// is bounded too: a run that replaced an included config with a FIFO ends
-/// the measure at the bound as not measured, never holding the close.
 #[cfg(unix)]
 #[test]
 fn an_included_config_replaced_by_a_fifo_cannot_hang_the_measure() {
@@ -817,9 +775,6 @@ fn an_included_config_replaced_by_a_fifo_cannot_hang_the_measure() {
     );
 }
 
-/// The same FIFO already there when the dispatch starts: the git path cannot
-/// read its config in time, so the workspace is measured by snapshot, whose
-/// walk never opens a FIFO.
 #[cfg(unix)]
 #[test]
 fn a_fifo_include_before_the_run_falls_back_to_the_snapshot() {
@@ -841,9 +796,6 @@ fn a_fifo_include_before_the_run_falls_back_to_the_snapshot() {
     assert_eq!(m.summary.files_changed, Some(1));
 }
 
-/// A filter driver the run defined through the included config is passed
-/// empty on every measuring call: the drivers are read per call, never once
-/// before the run.
 #[test]
 fn a_filter_the_run_defines_through_an_include_never_runs() {
     let marker_dir = TempDir::new().unwrap();
@@ -872,9 +824,6 @@ fn a_filter_the_run_defines_through_an_include_never_runs() {
     );
 }
 
-/// (#3236 round 2, PROVEN) A checkout too big for a captured listing (about
-/// 60 bytes an entry against the 1 MiB output cap) is still measured, and a
-/// submodule listed after every other entry is still found.
 #[test]
 fn a_repository_whose_listing_passes_the_output_cap_is_measured() {
     let dir = repo();
@@ -916,8 +865,6 @@ fn a_repository_whose_listing_passes_the_output_cap_is_measured() {
     );
 }
 
-/// The streamed scan finds a gitlink whatever the chunking, and only at a
-/// record's start.
 #[test]
 fn the_gitlink_scan_reads_record_modes_across_any_chunking() {
     let listing =
@@ -931,7 +878,6 @@ fn the_gitlink_scan_reads_record_modes_across_any_chunking() {
     assert!(!none.feed(b"100644 blob aaaa\t160000 in a path\x00100755 blob bbbb\tx\x00"));
 }
 
-/// Every file under `.git`, with its size and mtime.
 fn git_dir_state(git_dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
     fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
         for e in fs::read_dir(dir).unwrap().flatten() {
@@ -950,7 +896,6 @@ fn git_dir_state(git_dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
     out
 }
 
-/// Every entry that appeared, vanished or changed between two states.
 fn assert_unchanged(
     before: &[(PathBuf, u64, std::time::SystemTime)],
     after: &[(PathBuf, u64, std::time::SystemTime)],
@@ -966,9 +911,6 @@ fn assert_unchanged(
     );
 }
 
-/// (#3236, CI on git 2.56) Measuring never runs git's auto maintenance or
-/// auto gc against the operator's repository, even one configured to want
-/// it at once and in the foreground: every file under `.git` is as it was.
 #[test]
 fn measuring_never_runs_auto_maintenance_on_the_checkout() {
     let dir = repo();
@@ -998,14 +940,8 @@ fn measuring_never_runs_auto_maintenance_on_the_checkout() {
     assert_unchanged(&before, &git_dir_state(&git_dir));
 }
 
-/// (#3704 review 4) A checkout with a split index (`core.splitIndex`) keeps
-/// its shared index in `.git`. A scratch index written under that setting
-/// puts its own `sharedindex.*` there and expires old ones, which can delete
-/// the file the operator's index needs. Measuring adds, removes and
-/// rewrites nothing there, even with the shortest expiry, across two reads.
-/// The one exception is git's own: reading a split index freshens its
-/// shared index's mtime (so it never expires while in use), exactly as the
-/// operator's own `git status` does; its name, size and content stay.
+/// (#3704) The one write allowed: reading a split index freshens its shared index's mtime, as the operator's own
+/// `git status` does.
 #[test]
 fn a_split_index_checkout_is_only_read() {
     let dir = repo();
@@ -1037,8 +973,6 @@ fn a_split_index_checkout_is_only_read() {
     git(dir.path(), &["status", "--porcelain"]);
 }
 
-/// Every measuring call carries the settings that turn auto maintenance
-/// and auto gc off, whatever the repository or the operator configured.
 #[test]
 fn every_measuring_call_turns_auto_maintenance_off() {
     let dir = repo();
@@ -1078,9 +1012,7 @@ fn every_measuring_call_turns_auto_maintenance_off() {
     );
 }
 
-/// The cost of both walks on a generated 10,000-file tree (4 KiB each, in 100
-/// directories), on the snapshot path and the git path. A probe, not an
-/// assertion:
+/// A probe, not an assertion:
 /// `cargo nextest run -p darkmux-crew --lib workspace_changes_cost_probe --run-ignored only --no-capture`.
 #[test]
 #[ignore = "cost probe: prints timings for a 10k-file workspace"]
