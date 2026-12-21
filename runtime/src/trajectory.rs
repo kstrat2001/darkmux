@@ -1,18 +1,5 @@
-//! Trajectory recording.
-//!
-//! Writes a line-per-event JSONL trace to
-//! `<RUNTIME_OUT_BASE>/.darkmux-runtime/trajectory.jsonl` (i.e.
-//! `/darkmux-out/.darkmux-runtime/`, the out-dir, SEPARATE from the agent's
-//! `/workspace`) as events happen. It is the execution's only record of its
-//! turns, rests and per-call usage: the host tails it live and the lab reads
-//! it after the container is gone, both through `darkmux_trajectory`'s one
-//! fold. Every event is a [`darkmux_trajectory::TrajectoryEvent`], the one
-//! definition the writer here and those readers share.
-//!
-//! Failure mode: if the trajectory directory can't be created or the
-//! file can't be opened, the recorder degrades to a silent no-op so
-//! the dispatch itself isn't blocked by an instrumentation problem.
-//! Operator-visible stderr line announces success/failure.
+//! Trajectory recording: one JSONL event per line under `<out-dir>/.darkmux-runtime/`.
+//! An open failure degrades to a no-op so instrumentation never blocks a dispatch: #198.
 
 use darkmux_trajectory as dt;
 use std::fs::{self, File, OpenOptions};
@@ -25,30 +12,20 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::lmstudio::ToolCall;
 use darkmux_trajectory::UsageCounts;
 
-/// What one model call's tokens are known as: the endpoint's own count, and
-/// the runtime's estimate for a call it cut (which never receives a count).
-/// The two are never merged: an estimate is not a reported figure.
+/// The endpoint's count, and the runtime's estimate for a call it cut; never merged: #3013.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CallTokens<'a> {
     pub reported: Option<&'a UsageCounts>,
     pub estimate: Option<u64>,
 }
 
-/// Container mount point for darkmux's OWN bookkeeping — SEPARATE from
-/// /workspace so the runtime never writes its logs into the tree it's
-/// operating on. dispatch_internal mounts a host tempdir here. An
-/// unmounted manual `docker run` writes to the container-ephemeral path
-/// (lost on --rm) but /workspace stays clean either way.
-/// MUST match the mount point in darkmux-crew's dispatch_internal.rs.
+/// Why separate from /workspace: #611. Must match the mount in darkmux-crew's
+/// dispatch_internal.rs.
 pub const RUNTIME_OUT_BASE: &str = "/darkmux-out";
 
-/// (#316) Env override of [`RUNTIME_OUT_BASE`]: set by a test driving the
-/// real binary on a host that cannot create `/darkmux-out`, and (#3112 step
-/// 2) by the host when its sandbox sees the out-dir at its own host path.
+/// Why an override: #316, #3112.
 pub const OUT_DIR_ENV: &str = "DARKMUX_RUNTIME_OUT_DIR";
 
-/// The out-dir this run writes its bookkeeping to: [`OUT_DIR_ENV`] when set
-/// and non-empty, otherwise [`RUNTIME_OUT_BASE`].
 pub fn out_base() -> std::path::PathBuf {
     match std::env::var_os(OUT_DIR_ENV) {
         Some(dir) if !dir.is_empty() => dir.into(),
@@ -56,21 +33,13 @@ pub fn out_base() -> std::path::PathBuf {
     }
 }
 
-/// Cap on the recorded tool-argument string. A search pattern, file path, or
-/// shell command is far under this; only a `write`/`edit` file-content arg
-/// exceeds it, and a truncated head is enough to recall what was attempted.
+/// Why 512: #1219.
 const MAX_TOOL_ARGS_CHARS: usize = 512;
 
-/// (#2963) Bound on a `tool_calls[]` entry's `path`, in bytes: the host's
-/// `MAX_TRAJ_FIELD_BYTES` for a short flow field. A longer path is left out
-/// rather than clipped, since a clipped path names a different file.
+/// The host's `MAX_TRAJ_FIELD_BYTES`; a longer path is left out, never clipped: #2963.
 const MAX_TOOL_PATH_BYTES: usize = 4 * 1024;
 
-/// (#2963) The `path` argument of one tool call, for a tool that takes one
-/// (`Tool::takes_path`). `None` for any other tool or an unknown name, when
-/// the arguments are not a JSON object, when `path` is missing, empty, or
-/// not a string, and when it is longer than `MAX_TOOL_PATH_BYTES`. Reads
-/// that one key; no other argument leaves this function.
+/// Only the `path` argument ever leaves this function: #2963.
 fn tool_call_path(name: &str, arguments: &str) -> Option<String> {
     let tool = crate::tools::Tool::from_name(name)?;
     if !tool.takes_path() {
@@ -84,8 +53,6 @@ fn tool_call_path(name: &str, arguments: &str) -> Option<String> {
     Some(path.to_string())
 }
 
-/// Truncate to at most `max` chars on a char boundary, appending an ellipsis
-/// marker when truncation happened. Never splits a multi-byte char.
 fn cap_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -95,37 +62,25 @@ fn cap_chars(s: &str, max: usize) -> String {
     out
 }
 
-/// The runtime's bookkeeping directory: `<RUNTIME_OUT_BASE>/.darkmux-runtime`.
-/// Every runtime write site (the trajectory in `lib.rs`, structured
-/// compaction output in `loop_runner.rs`, findings and mods in `tools`)
-/// consumes this so they can't drift to different paths.
 pub fn runtime_dir() -> std::path::PathBuf {
     out_base().join(dt::TRAJECTORY_SUBDIR)
 }
 
-/// What a compaction installed: the summary's length, and whether the
-/// compactor's reply had to be lexically repaired first (#3074).
+/// Why `lexically_repaired`: #3074.
 #[derive(Debug, Clone, Copy)]
 pub struct InstalledSummary {
     pub summary_chars: usize,
     pub lexically_repaired: bool,
 }
 
-/// Trajectory recorder. Open at dispatch start; methods append events as
-/// they occur.
 pub struct Trajectory {
-    /// `None` when recording is disabled (open() failed; degraded
-    /// silently). All append methods become no-ops in that case.
     file: Option<File>,
     started: Instant,
-    /// Set by whichever of the normal exit and the interrupt path writes the
-    /// terminal `dispatch.complete` first, so a run never carries two.
+    /// Set by whichever exit writes `dispatch.complete` first: #3014.
     terminal_written: Arc<AtomicBool>,
 }
 
-/// A second handle on the trajectory file for the signal path (#3014): it can
-/// write the terminal `interrupted` record while the main thread is stopped
-/// mid-turn, and it never writes a terminal record the run already has.
+/// The signal path's handle on the file: #3014.
 pub struct InterruptWriter {
     file: File,
     started: Instant,
@@ -133,8 +88,6 @@ pub struct InterruptWriter {
 }
 
 impl InterruptWriter {
-    /// Write `dispatch.complete` with `result: "interrupted"`. `false` when
-    /// the run had already written its terminal record (nothing is written).
     pub fn write_interrupted(&mut self) -> bool {
         if self.terminal_written.swap(true, Ordering::SeqCst) {
             return false;
@@ -151,43 +104,19 @@ impl InterruptWriter {
     }
 }
 
-/// (#2836) What a checkpoint verdict was, and what it was computed OVER.
-///
-/// Grouped because the emitter's argument list reached eight positional
-/// values and four of them describe one thing.
-///
-/// `judged_chars` exists because the record could not distinguish a judge
-/// that looked and found nothing wrong from a judge that had nothing to look
-/// at. Live: a call emitting 32,001 characters of separate-field reasoning
-/// produced `tail_ratio: null, verdict: continue` here, while the in-stream
-/// gate judging the same turn called it degenerate. Both readings fit that
-/// record — either the two slices differ, or one judge is being handed an
-/// empty string — and nothing written down could tell them apart.
-///
-/// A `continue` over a near-empty slice is not evidence of health. It is a
-/// vacuous pass, and this is the field that makes the difference visible.
+/// Why `judged_chars`: a `continue` over a near-empty slice is a vacuous pass: #2836.
 pub struct CheckpointVerdict<'a> {
     pub slice_tokens: Option<u32>,
     pub tail_ratio: Option<f32>,
     pub verdict: dt::Verdict,
     pub judged_chars: usize,
-    /// (#2846) Which detection policy this checkpoint ran under. Stamped so
-    /// a run is self-describing: an artifact that does not say whether its
-    /// gate was armed cannot be compared against one that does.
+    /// Why stamped: #2846.
     pub policy: &'a str,
-    /// (#2846) What the detector FOUND, independent of whether it was
-    /// allowed to act. Under `conclude` this equals `verdict == Conclude`.
-    /// Under `record` (and `warn`) it is the counterfactual the policy exists to
-    /// provide. Under `off` nothing was measured, so it is `None`.
+    /// What the detector found, whether or not the policy let it act: #2846.
     pub would_conclude: Option<bool>,
 }
 
 impl Trajectory {
-    /// Open a trajectory file at `<base_dir>/.darkmux-runtime/`. In
-    /// production `base_dir` is `RUNTIME_OUT_BASE` (`/darkmux-out`, the
-    /// out-dir — SEPARATE from the agent's `/workspace`); tests pass a
-    /// tempdir. If the directory can't be created (permission, missing
-    /// path, etc.) returns a degraded no-op recorder rather than failing.
     pub fn open(base_dir: &Path) -> Self {
         let dir = base_dir.join(dt::TRAJECTORY_SUBDIR);
         let trajectory_path = dir.join(dt::TRAJECTORY_FILE);
@@ -203,7 +132,7 @@ impl Trajectory {
                     started: Instant::now(),
                     terminal_written: Arc::new(AtomicBool::new(false)),
                 };
-                // (#3035) The file opens with its data-shape version.
+                // The data-shape version comes first: #3035.
                 recorder.write_event(dt::TrajectoryEvent::Header(dt::Header {
                     schema_version: dt::TRAJECTORY_SCHEMA_VERSION.to_string(),
                 }));
@@ -223,9 +152,7 @@ impl Trajectory {
         }
     }
 
-    /// (#3014) A second handle on the open file for the signal path; `None`
-    /// when recording is degraded to a no-op or the descriptor cannot be
-    /// duplicated.
+    /// Why: #3014.
     pub fn interrupt_writer(&self) -> Option<InterruptWriter> {
         Some(InterruptWriter {
             file: self.file.as_ref()?.try_clone().ok()?,
@@ -234,9 +161,7 @@ impl Trajectory {
         })
     }
 
-    /// dispatch.start — first event in the trajectory.
-    /// (#2268) `tools` is the ADVERTISED tool-name list — what the model was
-    /// actually offered, after the allow-list — not what the host requested.
+    /// Why `tools` is the advertised list, not the requested one: #2268.
     pub fn append_dispatch_start(
         &mut self,
         model: &str,
@@ -253,19 +178,13 @@ impl Trajectory {
         }));
     }
 
-    /// model.completed — one per chat-completion response. Mirrors
-    /// openclaw's `model.completed` event shape (seq + finish_reason +
-    /// usage) so trajectories can be diffed cross-runtime.
     pub fn append_model_completed(
         &mut self,
         seq: u32,
         finish_reason: &str,
         tokens: CallTokens<'_>,
         tool_calls: Option<&[ToolCall]>,
-        // (#2963) Aligned with `tool_calls`: whether each call will run
-        // (`loop_runner::plan_tool_calls`). A call that will not is marked
-        // `runs: false`; one that will carries no key. `None`: unknown, no
-        // marks (a caller with no plan).
+        // Why: #2963.
         runs: Option<&[bool]>,
         reported_model: Option<&str>,
     ) {
@@ -277,7 +196,7 @@ impl Trajectory {
                     id: c.id.clone(),
                     name: c.function.name.clone(),
                     arguments_chars: c.function.arguments.len() as u64,
-                    // (#2963) The path argument only, never the content.
+                    // The path argument only, never the content: #2963.
                     path: tool_call_path(&c.function.name, &c.function.arguments),
                     runs: (runs.and_then(|r| r.get(i)) == Some(&false)).then_some(false),
                 })
@@ -289,26 +208,14 @@ impl Trajectory {
             finish_reason: finish_reason.to_string(),
             usage: tokens.reported.map(dt::Usage::from),
             tool_calls,
-            // (#2902 step 1b) The model the server says answered this turn,
-            // so the host's per-turn usage record can carry
-            // `reported_model`. Never copied from the request.
+            // Never copied from the request: #2902.
             reported_model: reported_model.map(str::to_string),
-            // (#2963) The calls carry their `runs` marks: the host lists them.
             calls_planned: runs.is_some(),
             completion_estimate: tokens.estimate,
         }));
     }
 
-    /// (#2915) `compaction.start` — written BEFORE a compaction calls its
-    /// compactor, once per attempt. Every other compaction event
-    /// (`compaction.call`, `compaction`, `compaction.skipped`) is written
-    /// after the calls return, so without this the host had nothing to show
-    /// while a compaction ran and the viewer kept reading "processing
-    /// prompt". The host maps it to a `utility.start` flow record (job
-    /// `compaction`); the compactor calls' usage records mark the end.
-    ///
-    /// `requested_model` is the compactor model id the host resolved, ABSENT
-    /// (never null) when the runtime was given none.
+    /// Written before the compactor call so a running compaction is visible: #2915.
     pub fn append_compaction_start(&mut self, generation: u32, requested_model: Option<&str>) {
         self.write_event(dt::TrajectoryEvent::CompactionStart(dt::CompactionStart {
             generation: u64::from(generation),
@@ -317,20 +224,7 @@ impl Trajectory {
         }));
     }
 
-    /// (#2902 step 1b) `compaction.call` — one per compactor model call that
-    /// got a reply, whether or not the compaction it served was installed.
-    ///
-    /// Its own event type, NOT a `model.completed`: every consumer of
-    /// `model.completed` (the host's turn counter, `dispatch.turn`, the
-    /// checkpoint fold) counts PRIMARY turns, and a compactor call is a
-    /// sub-execution of a utility role, not a turn of the specialist
-    /// (CLAUDE.md contract 8). The host maps each one to a `telemetry.tokens`
-    /// record with `call_kind: "compaction"`, attributed to the compactor.
-    ///
-    /// `requested_model` is the model id sent on the wire, `reported_model`
-    /// the reply's own `model` (absent when it had none), and `usage` the
-    /// same object shape `model.completed` writes (`null` when the reply
-    /// carried no usage block).
+    /// Why its own event, not a `model.completed`: #2902.
     pub fn append_compaction_call(&mut self, call: &crate::compaction::CompactorCall) {
         self.write_event(dt::TrajectoryEvent::CompactionCall(dt::CompactionCall {
             generation: u64::from(call.generation),
@@ -341,22 +235,7 @@ impl Trajectory {
         }));
     }
 
-    /// model.reasoning — one per turn where the model emitted reasoning
-    /// content (parsed from inline `<think>...</think>` blocks in the
-    /// assistant message content, OR from a separate `reasoning_content`
-    /// field when the model uses that pattern). Schema 1.6 addition for
-    /// flow stream richer events (#204).
-    ///
-    /// Carries the FULL reasoning text — flow viewer renders as a
-    /// collapse/expand block per operator-discretion design. Reasoning
-    /// can be 5-10× the size of the actual response on hard problems;
-    /// expect trajectory.jsonl sizes to grow proportionally when
-    /// thinking-mode models are used.
-    ///
-    /// `format` is one of `"inline-think-tags"` (parsed from content)
-    /// or `"separate-field"` (extracted from a `reasoning_content`
-    /// field). Lets downstream consumers know how to interpret the
-    /// reasoning's relationship to the rest of the assistant message.
+    /// Carries the full reasoning text: #204.
     pub fn append_model_reasoning(
         &mut self,
         seq: u32,
@@ -372,21 +251,12 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.tool.repeated_failure — fires (edge-triggered) when
-    /// one tool+args signature's failure counter crosses the threshold
-    /// (#419). Sibling to dispatch.cycle.suspected: that catches
-    /// repeated SUCCESS patterns; this catches repeated FAILURE
-    /// patterns. Observability-only in the MVP — no behavioral
-    /// change. Pattern observed empirically Beat 45: agent kept
-    /// retrying gcc inside dispatch sandbox where it doesn't exist;
-    /// burned ~20 turns before MAX_TURNS bailed.
+    /// Why: #419.
     pub fn append_tool_repeated_failure(
         &mut self,
         seq: u32,
         tool_name: &str,
-        // (#1001) The failing tool's args (so the host can derive the file the
-        // cascade is on) + the file's firing-time content hash for staleness.
-        // `code_hash` is omitted when the tool has no file target.
+        // Why the args and the file's hash: #1001.
         canonical_args: &str,
         code_hash: Option<&str>,
         failure_count: u32,
@@ -401,44 +271,7 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.cycle.suspected — fires (edge-triggered) when the
-    /// cycle detector observes the same tool_name+canonical_args
-    /// hash appearing K times within the recent window of N tool
-    /// calls (#418). Observability-only in the MVP — no behavioral
-    /// change. The "model keeps reading the same file" pattern that
-    /// MAX_TURNS catches LATE; this catches it EARLY for operator
-    /// visibility. Hash collisions across compactions: yes, expected
-    /// (the same file may legitimately be re-read after compaction
-    /// evicts it from history); the warn is informational, not
-    /// accusatory.
-    /// (#414 PR A) dispatch.intra_turn_stall.recovered — recovery event
-    /// when the loop caught a `finish_reason=length` response that had
-    /// no content and no tool_calls (the runaway-reasoning shape from
-    /// Beat 47 / N=5-post-#439 Run 1) and salvaged the dispatch by
-    /// dropping the useless turn, injecting a nudge system message,
-    /// and retrying. Records the per-turn completion-token count so
-    /// trajectory replay can confirm the stall was per-call-cap-shaped
-    /// (count ≈ MAX_TOKENS_PER_CALL) vs context-overflow-shaped (count
-    /// well below cap), and the recovery budget consumption so
-    /// repeated stalls in one dispatch are visible at a glance.
-    /// (#1221) The harness checked in on a turn that hit the checkpoint
-    /// interval, and either let it keep thinking or asked it to conclude.
-    ///
-    /// Its own event type on purpose. A checkpoint continuation is the SAME
-    /// logical turn resuming, not a new one — but it IS a new API call, so
-    /// without this the only trace was another `model.completed` and the
-    /// stream read as N turns for what the operator watched as one unbroken
-    /// thought. Twelve continuations of one turn produced twelve "turn"
-    /// records and exactly one `model.reasoning`, because after a prefill the
-    /// provider returns the continued thinking as ordinary `content` and no
-    /// longer tags it as reasoning.
-    ///
-    /// This record says what the HARNESS did, which is a different fact from
-    /// what the model did, and belongs in a different event.
-    /// (#2165) `bound` names WHICH bound this checkpoint continuation
-    /// judged against + its provenance — a checkpoint only ever fires on
-    /// the reasoning check-in interval, so callers pass
-    /// `BoundKind::ReasoningCheckpointInterval`.
+    /// Why its own event type, not another `model.completed`: #1221. Why `bound`: #2165.
     pub fn append_checkpoint(
         &mut self,
         seq: u32,
@@ -452,8 +285,7 @@ impl Trajectory {
             ts: unix_ms(),
             checkpoint: u64::from(checkpoint),
             slice_tokens: slice_tokens.map(u64::from),
-            // `null` rather than a number when the slice was too short to
-            // judge: a 0.0 would read as "maximally repetitive".
+            // `null`, not 0.0, for a slice too short to judge: #1221.
             tail_ratio: tail_ratio.map(f64::from),
             verdict,
             judged_chars: Some(judged_chars as u64),
@@ -463,9 +295,7 @@ impl Trajectory {
         }));
     }
 
-    /// (#2165) `bound` names WHICH bound governed the request that stalled
-    /// (the reasoning check-in interval or the per-call cap, whichever
-    /// region was in force) + its provenance.
+    /// Why `bound`: #2165.
     pub fn append_intra_turn_stall_recovered(
         &mut self,
         seq: u32,
@@ -474,12 +304,7 @@ impl Trajectory {
         recoveries_budget: u32,
         bound: crate::bounds::BoundRef,
     ) {
-        // The event's analytic purpose is to discriminate per-call-cap
-        // stalls (completion_tokens ≈ MAX_TOKENS_PER_CALL) from
-        // context-overflow stalls (count well below cap). When the
-        // upstream response omits `usage` (rare but possible), the field
-        // is null so consumers see "unknown" rather than a misleading 0
-        // that reads identical to a real small count.
+        // `null`, not 0, when the response carried no usage: #414.
         self.write_event(dt::TrajectoryEvent::IntraTurnStallRecovered(stall_recovered(
             seq,
             completion_tokens,
@@ -489,16 +314,7 @@ impl Trajectory {
         )));
     }
 
-    /// (#2190) dispatch.empty_tool_calls.recovered — sibling of
-    /// `append_intra_turn_stall_recovered` above, for the shape that is NOT
-    /// runaway reasoning: a turn returned `finish_reason=tool_calls` with an
-    /// EMPTY `tool_calls` array. This is a protocol-shaped failure (the
-    /// model claimed a tool call and produced none), so it gets its own
-    /// event type rather than sharing the runaway-reasoning one — conflating
-    /// the two sent a live diagnosis down the wrong path twice (measured:
-    /// the dropped turns were 286-648 completion tokens, nowhere near any
-    /// configured bound, so "runaway-reasoning turn dropped" was factually
-    /// wrong for this shape).
+    /// Why its own event type, not the runaway-reasoning one: #2190.
     pub fn append_empty_tool_calls_recovered(
         &mut self,
         seq: u32,
@@ -516,13 +332,7 @@ impl Trajectory {
         )));
     }
 
-    /// (#3839) dispatch.endpoint.tool_call_refused: the endpoint ended
-    /// turn `seq`'s stream with an error event refusing the model's tool
-    /// call. `message` is the server's own, already capped; the counter is
-    /// the malformed-turn one after this turn, and `limit` the bound it
-    /// escalates at. `reason` classifies a name the request did not offer as
-    /// the runtime classifies a name it refuses itself; `None` for a call the
-    /// endpoint could not parse.
+    /// Why: #3839.
     pub fn append_endpoint_tool_call_refused(
         &mut self,
         seq: u32,
@@ -541,19 +351,8 @@ impl Trajectory {
         }));
     }
 
-    /// (#2190) dispatch.escalation.triggered — fires once, at the exact
-    /// moment a dispatch terminates via `TerminalReason::EscalationTriggered`,
-    /// for ANY escalation reason. Stamps `model` and the prompt-token count
-    /// AT THAT MOMENT directly onto the record, so "which model, at what
-    /// context, stopped producing calls" is answerable from this one line
-    /// instead of joining `telemetry.lms` (model) and `telemetry.context`
-    /// (token count) by hand — same shape as #2188's model/locality stamp.
-    /// `reason` is the exact same snake_case string `lib.rs` emits as the
-    /// JSON envelope's `result` field for this escalation (e.g.
-    /// `"escalation_empty_tool_calls"`) — see [`escalation_reason_str`],
-    /// the single source of truth both call sites read from, so the
-    /// trajectory event and the envelope can never name the same
-    /// termination two different ways.
+    /// Stamps the model and prompt tokens at the moment of escalation: #2190. `reason` is
+    /// [`escalation_reason_str`], shared with the envelope.
     pub fn append_escalation_triggered(
         &mut self,
         seq: u32,
@@ -570,21 +369,8 @@ impl Trajectory {
         }));
     }
 
-    /// (#2094) One event per turn-delay rest the loop took — harness-owned
-    /// idle time between inference turns, never a stall. `ms` is the actual
-    /// sleep duration AFTER clamping (see `loop_runner.rs`'s clamp logic);
-    /// the sum of `ms` over every `runtime.rest` event is the execution's
-    /// rest total (`TrajectoryFold::rest_ms`).
-    ///
-    /// (2026-08-30 fleet-observability finding) `reason` is always
-    /// `"turn_delay"` — every OTHER cause of a `runtime.rest` event routes
-    /// through [`Self::append_paced_rest`] instead, which carries its own
-    /// operator/governor-supplied reason. Before this, a plain turn-delay
-    /// rest and a manual pace pause were indistinguishable on the fleet
-    /// flow stream except by cadence (this one polls once per rest, at the
-    /// configured `turn_delay_ms`; a paced rest polls every 2000ms while
-    /// held) — a fragile, undocumented signal for a remote reader to have
-    /// to reverse-engineer.
+    /// One event per turn-delay rest, after clamping: #2094. Every other rest goes through
+    /// [`Self::append_paced_rest`]: #2165.
     pub fn append_rest(&mut self, seq: u32, ms: u64) {
         self.write_event(dt::TrajectoryEvent::Rest(dt::Rest {
             seq: u64::from(seq),
@@ -595,25 +381,7 @@ impl Trajectory {
         }));
     }
 
-    /// (#2114) Same `runtime.rest` event `append_rest` writes, but with the
-    /// operator/governor-supplied `reason` (`.darkmux/pace.json`'s own
-    /// `reason` field, or `PaceFile::reason_or_default`'s `"paused"`
-    /// fallback) instead of the fixed `"turn_delay"` — one event per bounded
-    /// sleep increment the loop takes while the pace file holds `pause:
-    /// true`. Kept as a distinct method (not an `Option<&str>` param bolted
-    /// onto `append_rest`) so the #2094 turn-delay call site's signature
-    /// never has to change for a feature it doesn't use.
-    ///
-    /// (2026-08-30 fleet-observability finding) `state` is the pace file's
-    /// own `state` field (`PaceFile::state`, e.g. an OS thermal-state name
-    /// when the thermal governor wrote the pause) — forwarded alongside
-    /// `reason` so a remote reader can distinguish "the operator paused
-    /// this by hand" from "the thermal governor paused this, and here is
-    /// which state tripped it" without cross-referencing pace.json, which
-    /// the flow stream has no access to. `None` (a hand-written pace file,
-    /// or a writer that never set `state`) serializes to JSON `null` rather
-    /// than omitting the key — the reader should never have to distinguish
-    /// "not asked" from "genuinely unknown."
+    /// Why a separate method: #2114. Why `state` is forwarded, `null` when unset: #2165.
     pub fn append_paced_rest(&mut self, seq: u32, ms: u64, reason: &str, state: Option<&str>) {
         self.write_event(dt::TrajectoryEvent::Rest(dt::Rest {
             seq: u64::from(seq),
@@ -629,8 +397,7 @@ impl Trajectory {
         seq: u32,
         tool_name: &str,
         canonical_args: &str,
-        // (#1001) Firing-time content hash of the tool's target file, for
-        // staleness ranking. Omitted when the tool has no file target.
+        // Why: #1001.
         code_hash: Option<&str>,
         count: usize,
         window_size: usize,
@@ -646,28 +413,8 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.per_turn_cap.salvaged — fires when the runtime
-    /// salvages tool call(s) on a `finish_reason=length` turn where
-    /// `completion_tokens` hit `MAX_TOKENS_PER_CALL` but the tool
-    /// call args were well-formed JSON. The truncated content is
-    /// discarded; the tool call is dispatched as if `finish_reason`
-    /// had been `tool_calls`. Companion to the feedback nudge so the
-    /// model knows what happened. (#479)
-    /// (#2165) `bound` names WHICH bound the cap that got salvaged was —
-    /// the reasoning check-in interval or `max_tokens_per_call`, whichever
-    /// region the salvaged turn was writing in — + its provenance. `cap`
-    /// stays the numeric value already carried above; `bound.value` mirrors
-    /// it so a consumer reading only `bound` still has the number.
-    ///
-    /// (#2169 merge-gate CONSIDER 6) `salvaged_tool_calls` counts JSON
-    /// well-formedness ONLY (#479's own filter) — it does NOT mean that
-    /// many calls actually reached `tools::dispatch`. A salvaged batch
-    /// also passes through the SAME name-allowlist partition every other
-    /// turn's calls do; a call counted here can still turn out to be
-    /// invalid-name or ungranted. Reconcile against the same turn's
-    /// `dispatch.tool.malformed_names` event(s) (matching `seq`):
-    /// `salvaged_tool_calls` minus the sum of that turn's malformed
-    /// `count` fields is what was actually dispatched.
+    /// Why: #479; `bound`: #2165. `salvaged_tool_calls` counts well-formed JSON, not calls
+    /// dispatched: #2169.
     pub fn append_per_turn_cap_salvaged(
         &mut self,
         seq: u32,
@@ -686,43 +433,8 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.tool_call.discarded — fires once per tool call that the
-    /// runtime threw away without dispatching it (#2836).
-    ///
-    /// **Why this event exists.** A cut that lands inside a tool call's
-    /// `arguments` leaves JSON that does not parse. #479's salvage declines
-    /// to dispatch it, which is correct — malformed arguments sent back are
-    /// what 400s the next request — and the turn then continues from a
-    /// prefill, with the whole assistant message popped off the thread. Up
-    /// to this event, NOTHING recorded that. A run that lost eighteen tool
-    /// calls this way read, from its own trajectory, like a run that simply
-    /// had not used tools: a `dispatch.checkpoint` saying "handing back the
-    /// answer so far" and no trace of the work that went with it.
-    ///
-    /// `model.completed` does carry the turn's `tool_calls`, so the loss is
-    /// *inferable* — by noticing that a reported call is never followed by
-    /// a `tool.started`. That is a reconstruction, and nobody performed it
-    /// for four months. This states it.
-    ///
-    /// `cut` is [`crate::stream_gate::CutSource::wire_label`] — who ended
-    /// the call. Today that is always `server_length` (the check-in rides
-    /// out as `max_tokens`); Stage 1 moves the check-in client-side and the
-    /// same field starts reading `runtime_abort:*`, which is how a reader
-    /// tells the two eras apart without guessing from a version number.
-    ///
-    /// `arguments_chars` is how much of the call had been written when the
-    /// cut landed — 1 char in the run that proved this, i.e. the model had
-    /// emitted `{` and nothing else.
-    ///
-    /// One event per discarded call, not coalesced like
-    /// `dispatch.tool.malformed_names`. The count is bounded by the shape:
-    /// this path is only reached when NO call in the turn was well-formed
-    /// (one that was would have engaged the salvage instead), so in
-    /// practice it is the single call that was in flight.
-    ///
-    /// `name` arrives pre-sanitized by
-    /// `loop_runner::sanitize_sample_name_prefix` — the event rides into
-    /// flow records and eventually an HTTP-header-bearing hook delivery.
+    /// Why this event exists: #2836. `name` arrives sanitized by
+    /// `loop_runner::sanitize_sample_name_prefix`.
     pub fn append_tool_call_discarded(
         &mut self,
         seq: u32,
@@ -739,44 +451,7 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.gate.observation — one look at the stream, and what it
-    /// measured (#2844).
-    ///
-    /// **Why every look and not just the cuts.** A detector threshold is
-    /// only defensible against the distribution it was set on, and darkmux
-    /// could not see its own. `tail_ratio` reached the trajectory only when
-    /// a checkpoint FIRED, so an engine the gate never cuts contributed
-    /// nothing: four clean runs on one engine produced zero samples while a
-    /// second engine produced 58 — the exact inverse of what is needed to
-    /// ask whether one threshold suits both.
-    ///
-    /// The concrete question this exists to answer: `DEGENERATE_TAIL_RATIO`
-    /// is documented as sitting with "enormous margin" between real
-    /// reasoning at 1.000 and synthetic loops at 0.013-0.015. That margin
-    /// was measured on ONE engine's output. If another engine produces a
-    /// continuous distribution across the threshold rather than two
-    /// clusters around it, the margin does not exist for that engine and
-    /// the threshold is cutting a population nobody characterized. This
-    /// record is how that is checked with data instead of asserted.
-    ///
-    /// `ratio` is `None` when the slice was too short for the token metric;
-    /// the char fallback may still have produced `degenerate`.
-    ///
-    /// (#2887 F3/F4) `policy` and `acted` are the regime this observation
-    /// was judged under, stamped HERE rather than left for a downstream
-    /// forwarder to reconstruct. The host previously re-resolved the
-    /// degeneracy policy from its OWN environment at forward time — wrong
-    /// whenever the record is read later than the env reflects (a fleet
-    /// reader, a replay, an operator who flipped the config after the run),
-    /// and it silently invented a value for any record the runtime never
-    /// stamped at all. `policy` is the same string `degeneracy_policy()`
-    /// resolved for THIS call — the runtime already computes it to build
-    /// the gate itself, so this is the one true source, not a second
-    /// resolution that can disagree with the first. `acted` says whether
-    /// THIS observation's verdict is what ended the call: `false` for the
-    /// `Observed` branch (which by construction never aborts, degenerate or
-    /// not), `true` for the `Degenerate` branch's own observation (the one
-    /// immediately followed by `append_gate_abort` for the same moment).
+    /// Why every look, not just the cuts: #2844. Why `policy` and `acted` are stamped here: #2887.
     #[allow(clippy::too_many_arguments)]
     pub fn append_gate_observation(
         &mut self,
@@ -802,23 +477,7 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.gate.abort — the in-stream observer ended a call itself
-    /// (#2836).
-    ///
-    /// **Why its own record.** A runtime abort is the one cut in the system
-    /// whose reason cannot otherwise be read back. It never receives a final
-    /// chunk, so `usage` never arrives and the `dispatch.checkpoint` record
-    /// that follows carries `slice_tokens: null`; and that record's
-    /// `tail_ratio` belongs to the POST-HOC judge, which looks at a
-    /// different slice than the gate did. Attributing that ratio to the gate
-    /// is a mistake the data actively invites.
-    ///
-    /// `slice_chars` is everything the verdict saw — the turn's carried
-    /// accumulation plus this call. `generated_chars` is how much of it this
-    /// call produced. The pair separates a turn that has been repeating
-    /// across four continuations from one that started looping inside this
-    /// call, which is the difference between the gate working and the gate
-    /// over-firing.
+    /// Why its own record: #2836.
     #[allow(clippy::too_many_arguments)]
     pub fn append_gate_abort(
         &mut self,
@@ -827,24 +486,9 @@ impl Trajectory {
         slice_chars: usize,
         generated_chars: usize,
         interval_tokens: u32,
-        // (#2836) Was a tool call mid-`arguments` when this abort landed?
-        //
-        // It must always be false for a degeneracy abort — the gate
-        // suspends judging for the rest of any call that starts emitting
-        // one, which is the whole point of #2836 — so a `true` here is a
-        // bug announcing itself rather than a statistic. It is the
-        // load-bearing field for the SILENT abort, where a stream dying
-        // mid-tool-call is exactly what the operator needs to know.
+        // Always false for a degeneracy abort; `true` is a bug announcing itself: #2836.
         tool_call_in_flight: bool,
-        // (#2887 F3/F4) Same reasoning as `append_gate_observation`'s own
-        // doc: the policy this call ran under, stamped by the runtime that
-        // resolved it, not reconstructed by a downstream forwarder. `acted`
-        // is not a parameter here — an abort's mere existence IS the acted
-        // outcome (see `StreamGate::ingest`'s `Degenerate` variant, only
-        // reachable when the policy's `acts()` allowed it) — but the field
-        // is still written, literally `true`, so a consumer reading either
-        // record type can check the SAME key rather than inferring it from
-        // which event type arrived.
+        // Why stamped here, and always `true`: #2887.
         policy: &str,
     ) {
         self.write_event(dt::TrajectoryEvent::GateAbort(dt::GateAbort {
@@ -860,36 +504,7 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.tool.malformed_names — fires ONCE per turn where the
-    /// model's structured `tool_calls` carried one or more names that
-    /// are not in the runtime's allowlist (#2169). Observed live:
-    /// Devstral 2 quoting its own generated code around LM Studio's
-    /// Mistral `[TOOL_CALLS]` marker, which the parser slices such
-    /// that the preceding text becomes the call's `name` — 48 in one
-    /// turn, each of which pre-#2169 was dispatched, failed with
-    /// "tool doesn't exist", and burned a tool message. Post-#2169
-    /// none of them are dispatched; this event is the ONLY trace of
-    /// the whole turn's malformed batch, so `count` names how many
-    /// were coalesced.
-    ///
-    /// `model` is the dispatch's model id, forwarded so the run record
-    /// names the MODEL (not the tool layer) as the source of the
-    /// pattern — the whole point of #2169 is that this reads as a
-    /// model finding, not a broken-tools finding.
-    ///
-    /// `sample_name_prefix` is one representative offending name,
-    /// already sanitized by `loop_runner::sanitize_sample_name_prefix`
-    /// (≤ 40 chars, header-safe printable ASCII, no newlines) — this
-    /// event rides into flow records and eventually an HTTP-header-
-    /// bearing hook delivery (#2178's sanitizer covers that transport;
-    /// this event carries an already-clean value into it).
-    ///
-    /// (merge-gate MUST FIX 1) `reason` discriminates the TWO distinct
-    /// causes a bucket of these can have — `"not_a_tool"` (no darkmux tool
-    /// is named this) or `"real_tool_not_granted"` (a real darkmux tool
-    /// this dispatch's role wasn't granted). One event fires per
-    /// reason-bucket per turn, never merged — see
-    /// `loop_runner::handle_invalid_tool_calls`'s doc for why.
+    /// One event per turn and reason bucket: #2169. `sample_name_prefix` arrives sanitized: #2178.
     pub fn append_malformed_tool_names(
         &mut self,
         seq: u32,
@@ -908,13 +523,7 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.reasoning_loop.suspected — fires when the runtime's
-    /// reasoning-loop detector (#461) flags that the same normalized
-    /// reasoning content has appeared `count` times in a sliding window
-    /// of `window_size` recent turns. Sibling of
-    /// `dispatch.cycle.suspected` — same shape applied to reasoning
-    /// instead of tools. Observability + feedback-injection (no bail
-    /// in the MVP).
+    /// Why: #461.
     pub fn append_reasoning_loop_suspected(
         &mut self,
         seq: u32,
@@ -929,19 +538,7 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.reasoning_bound.not_applied — fires ONCE per dispatch, the
-    /// first time a call that carried real dispatchable output (an answer
-    /// or tool calls) produces no reasoning region at all, cumulative over
-    /// every turn so far. (#2164) A fresh turn's first call carries the
-    /// `REASONING_CHECKPOINT_INTERVAL` bound only once the dispatch has
-    /// proven, on some earlier call, that the model reasons — this event
-    /// is the run record's explanation for why that stopped happening (or
-    /// never started): the model this dispatch is talking to does not
-    /// appear to emit a thinking region, so the reasoning check-in interval
-    /// is not being applied to fresh turns' first calls; only the answer
-    /// bound (`max_tokens_per_call`) is. Observability-only — nothing
-    /// about the dispatch's behavior changes when this fires; it explains a
-    /// decision the runtime already made.
+    /// Why: #2164.
     pub fn append_reasoning_bound_not_applied(&mut self, seq: u32) {
         self.write_event(dt::TrajectoryEvent::ReasoningBoundNotApplied(dt::ReasoningBoundNotApplied {
             seq: u64::from(seq),
@@ -949,15 +546,7 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.feedback.injected — fires when the runtime injects one
-    /// or more synthetic system messages into the next-turn prompt as
-    /// model-facing telemetry (cycle warnings, tool-failure cascades,
-    /// future signal kinds). Companion to the existing per-signal
-    /// trajectory events (`dispatch.cycle.suspected`,
-    /// `dispatch.tool.repeated_failure`) which record that the SIGNAL
-    /// fired; this event records that the message was DELIVERED to
-    /// the model's prompt. Step-1 scaffold of the feedback-injection
-    /// primitive — see `feedback.rs`.
+    /// Records that the feedback message was delivered, beside the signal's own event: #454.
     pub fn append_feedback_injected(
         &mut self,
         seq: u32,
@@ -972,15 +561,7 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.context.stale_tokens — fires when the runtime detects the
-    /// endpoint's reported `usage.prompt_tokens` has been frozen at
-    /// `frozen_value` for `frozen_turns` consecutive turns while the message
-    /// thread kept growing (#854). A healthy conversation strictly increases
-    /// prompt_tokens turn-over-turn, so a frozen count is an endpoint misreport
-    /// that can't gate compaction — the runtime substitutes the local size
-    /// `estimate` for the compaction decision. Pure observability: surfaces WHY
-    /// a compaction can fire (or occupancy be read) without the reported count
-    /// crossing the threshold. eureka-detection.
+    /// Why: #854.
     pub fn append_stale_context_tokens(
         &mut self,
         seq: u32,
@@ -999,30 +580,7 @@ impl Trajectory {
         }));
     }
 
-    /// tool_call.promoted — recovery event when the runtime promoted
-    /// plain-text tool-call markup back into structured tool_calls
-    /// (#406). `source` is either `"content"` or `"reasoning"`
-    /// indicating which message channel the markup was found in;
-    /// `format` is one of `"bracket"`, `"harmony"`, or `"xml"`.
-    /// Observability matters: every promotion is a model wire-format
-    /// failure the runtime caught — operators monitoring bail rates
-    /// want this rate visible alongside `dispatch.complete`.
-    ///
-    /// (#2230) `xml_openers_skipped_as_fenced` counts the `<tool_call>`
-    /// openers the XML scan declined because they sat inside a markdown fence
-    /// (quoted markup, not an emission). It counts OPENERS, not regions — one
-    /// quoted block holding ten examples reports 10 — so the number bounds how
-    /// much a wrong fence verdict cost.
-    ///
-    /// Non-zero HERE means PARTIAL suppression: this turn promoted some calls
-    /// and dropped others. Two shapes produce it — a fence left unbalanced
-    /// inside an earlier call's parameter value, which swallows every later
-    /// call in the same emission; and the hull rule (three or more fence lines
-    /// make the nesting ambiguous, so the span between the first and the last
-    /// is read as quoted), which additionally declines a real call sandwiched
-    /// between two separate quoted blocks. Either way a `promoted_call_count`
-    /// of 1 beside a skip count of 1 is a turn that emitted two calls and ran
-    /// one. Without the field that asymmetry is invisible.
+    /// Why: #406. Why `xml_openers_skipped_as_fenced`, and what a non-zero count means: #2230.
     pub fn append_tool_call_promoted(
         &mut self,
         seq: u32,
@@ -1041,21 +599,7 @@ impl Trajectory {
         }));
     }
 
-    /// tool_call.promotion_suppressed — (#2230) the turn promoted NOTHING and
-    /// the reason was the fence rule: every `<tool_call>` opener the XML scan
-    /// found sat inside a markdown fence and was read as quoted markup.
-    ///
-    /// This is the event that exists purely so a wrong suppression is
-    /// DIAGNOSABLE. `tool_call.promoted` cannot carry it — there is no
-    /// promotion to hang it on — and without it a genuine call dropped as a
-    /// false quotation is byte-for-byte indistinguishable in the trajectory
-    /// from a model that simply emitted no call at all. Measured against this
-    /// repo's own corpus (2,840 real `model.reasoning` emissions) the joint
-    /// event is rare: 8.8% contain a fence, 0.035% have odd fence parity, and
-    /// none would have had a call suppressed. Rare is not never, and the
-    /// corpus contains ZERO emissions carrying both a fence and a tool call,
-    /// so that measurement bounds the FREQUENCY of the failure and says
-    /// nothing about its cost when it happens. Hence a record, not a silence.
+    /// Why: #2230.
     pub fn append_tool_call_promotion_suppressed(
         &mut self,
         seq: u32,
@@ -1068,28 +612,8 @@ impl Trajectory {
         }));
     }
 
-    /// tool.completed — one per executed tool call. Records the tool name, the
-    /// ARGUMENTS (capped by `MAX_TOOL_ARGS_CHARS`), and the RESULT.
-    ///
-    /// (#2007) The result used to be a size only, on the rationale that "a
-    /// file read is large and re-derivable". That holds for `read` and not for
-    /// `bash`: a test run's output cannot be re-derived later because the state
-    /// it observed has moved on. The cost of that asymmetry was that a failed
-    /// dispatch could not be diagnosed after the fact — the tool-failure
-    /// cascade detector fired on three `bash` failures in the 3.0.0 release
-    /// dogfood and the evidence for WHY was already discarded. Meanwhile
-    /// `model.reasoning` persisted the model's thinking verbatim, so the
-    /// trajectory kept one side of a two-sided conversation.
-    ///
-    /// Stored in FULL, deliberately (operator call): measured across 455 real
-    /// tool calls the median result is 951 chars and the whole day's output is
-    /// 1.2 MB, which is the "record exhaustively, display selectively" trade —
-    /// a consumer can always truncate, and a consumer cannot un-discard.
-    /// `result_chars` remains the TRUE length so that if a cap is ever
-    /// introduced its truncation is visible rather than silent.
-    // (#2272) Two more than the lint likes: `emitted` and `emit_seq` are one
-    // event's worth of fields and folding them into a struct would only move
-    // the count, not the shape. Same call as the 40-odd siblings in this crate.
+    /// Why the result is stored in full: #2007.
+    // Why `too_many_arguments`: #2272.
     #[allow(clippy::too_many_arguments)]
     pub fn append_tool_completed(
         &mut self,
@@ -1102,43 +626,22 @@ impl Trajectory {
         emitted: Option<&serde_json::Value>,
         emit_seq: Option<usize>,
     ) {
-        // `ok` discriminates success from failure (#469). Additive,
-        // backward-compatible field: consumers predating it treat a
-        // missing `ok` as success. The host-side watchdog reads it so a
-        // model fast-failing with varying tool calls can't keep the
-        // inactivity deadline alive with a stream of failed calls.
         let args_chars = args.chars().count();
-        // The TRUE length, computed from the result itself — never passed in.
-        // A caller-supplied length can drift from the text beside it, and this
-        // field's whole job (#2007) is to make a future cap's truncation
-        // visible rather than silent.
+        // The true length, from the result itself: #2007.
         let result_chars = result.chars().count();
         self.write_event(dt::TrajectoryEvent::ToolCompleted(dt::ToolCompleted {
             seq: u64::from(seq),
             ts: unix_ms(),
             tool_seq: u64::from(tool_seq),
             tool_name: tool_name.to_string(),
-            // The actual arguments, char-boundary-safe truncation to keep a
-            // pathological write/edit payload from bloating the trajectory
-            // (search/read/exec args are tiny; only file-content args hit this).
-            // A viewer PREVIEW, and only that: cut at MAX_TOOL_ARGS_CHARS.
             args: cap_chars(args, MAX_TOOL_ARGS_CHARS),
             args_chars: args_chars as u64,
-            // (#2272) An accepted `create_finding`'s emission — the model's
-            // arguments verbatim, an opaque value darkmux never interprets —
-            // and its 1-based ordinal in this dispatch. `null` for every
-            // other tool and every rejected report. The crawl's product
-            // never rides the preview above.
-            // (#3112) The standalone build's key order, in every build.
+            // Why: #2272. Key order: #3112.
             emitted: emitted.cloned().map(crate::key_order::sorted),
             emit_seq: emit_seq.map(|n| n as u64),
             result_chars: result_chars as u64,
             result: result.to_string(),
-            // (#2008) The three-way outcome beside the boolean. `ok` answers
-            // "did the tool work" (true for a red test); `outcome`
-            // distinguishes a clean run from one that reported non-zero from
-            // one that never ran. `exit_code` is what lets a viewer render
-            // "exit 1" instead of a bare cross.
+            // Why: #2008.
             outcome: Some(outcome.kind()),
             exit_code: match outcome {
                 crate::failure_rate::ToolOutcome::Reported { exit_code } => Some(i64::from(*exit_code)),
@@ -1152,32 +655,17 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.context — per-turn context-window occupancy. `used` is the EXACT
-    /// prompt-token count from the LMStudio API response (usage.prompt_tokens);
-    /// `max` is the configured context window (n_ctx), None when unconfigured.
-    /// The #557 Slice-3 sawtooth: occupancy climbs each turn, drops at compaction.
+    /// `used` is the endpoint's exact prompt tokens, `max` the configured window: #557.
     pub fn append_context_window(&mut self, seq: u32, used: u32, max: Option<u32>) {
         self.write_event(dt::TrajectoryEvent::Context(dt::Context {
             seq: u64::from(seq),
             ts: unix_ms(),
             used: u64::from(used),
-            // `None` renders as null; the viewer reads it as "unknown window".
             max: max.map(u64::from),
         }));
     }
 
-    /// compaction — fires when middle-replace compaction runs. Records
-    /// the size delta so the operator can verify compaction is actually
-    /// shrinking the conversation.
-    ///
-    /// `tokens_before` / `tokens_after` (#557 Slice-3) carry the token
-    /// occupancy across the compaction drop so the sawtooth's fall is
-    /// quantified in tokens (not just message counts). `tokens_before`
-    /// is the EXACT prompt-token count that triggered the compaction
-    /// (`usage.prompt_tokens` from the prior turn); `tokens_after` is a
-    /// chars/4 ESTIMATE of the compacted buffer (the runtime has no
-    /// tokenizer) — the EXACT post-compaction count lands on the next
-    /// turn's `dispatch.context` `used`.
+    /// `tokens_after` is a chars/4 estimate; the exact count is the next `dispatch.context`: #557.
     pub fn append_compaction(
         &mut self,
         generation: u32,
@@ -1200,17 +688,7 @@ impl Trajectory {
         }));
     }
 
-    /// (#2792) `compaction.skipped` — a compaction was TRIGGERED and then
-    /// REFUSED by the compactor's own guards, so nothing was installed and
-    /// the conversation is byte-identical to before the attempt.
-    ///
-    /// Recorded as its own event type rather than as a `compaction` with a
-    /// zero delta, because the two are different facts and a consumer
-    /// summing `compaction` events must not count this one: no summary
-    /// exists, no messages were replaced, and the generation number was not
-    /// consumed. It is emitted so the attempt is not invisible — a run that
-    /// silently declines to compact while occupancy stays high would
-    /// otherwise look identical to one that never needed to.
+    /// Why its own event, not a zero-delta `compaction`: #2792.
     pub fn append_compaction_skipped(
         &mut self,
         turn: u32,
@@ -1227,16 +705,7 @@ impl Trajectory {
         }));
     }
 
-    /// (#2793) `compaction.unproductive` — compaction ran, installed, and
-    /// still left the thread ABOVE the occupancy that triggers compaction.
-    ///
-    /// Emitted once per episode after several consecutive turns of it, not
-    /// per turn: the condition persists by construction, so a per-turn event
-    /// would bury the run. It is the difference between "compaction is
-    /// working" and "compaction is running" — in this state every turn pays a
-    /// compactor dispatch and none of them buys a turn without one, which is
-    /// invisible from the compaction records alone because each individual
-    /// compaction looks successful.
+    /// Once per episode, not per turn: #2793.
     pub fn append_compaction_unproductive(
         &mut self,
         turn: u32,
@@ -1253,16 +722,7 @@ impl Trajectory {
         }));
     }
 
-    /// (#2792) `dispatch.pre_send_bound` — the assembled prompt exceeded the
-    /// profile's DECLARED context window, and what darkmux did about it at the
-    /// last point where it still could.
-    ///
-    /// `trimmed == 0` with `after > window` is the honest failure case: the
-    /// weight was not in tool results, so nothing here could reduce it and the
-    /// request goes out knowing it may be refused. Recorded either way, because
-    /// "darkmux sent a request it had already computed was too big" is exactly
-    /// the fact an operator needs and could not previously get from any
-    /// surface.
+    /// Recorded even when nothing could be trimmed: #2792.
     pub fn append_pre_send_bound(
         &mut self,
         turn: u32,
@@ -1282,17 +742,14 @@ impl Trajectory {
         }));
     }
 
-    /// dispatch.complete — last event in the trajectory. Records the
-    /// terminal outcome, wall time, and (#2094 finding 8) the POST-CLAMP
-    /// turn delay the loop applied, which only the runtime knows (`None`
-    /// when the loop returned an error).
+    /// The post-clamp turn delay: #2094.
     pub fn append_dispatch_complete(
         &mut self,
         result: &str,
         wall_ms: u128,
         turn_delay_effective_ms: Option<u64>,
     ) {
-        // The interrupt path may have written the terminal record already.
+        // The interrupt path may have written it first: #3014.
         if self.terminal_written.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1304,17 +761,7 @@ impl Trajectory {
         }));
     }
 
-    /// model.streaming.start — fires when an SSE-streamed turn begins,
-    /// before any partial chunks arrive. (#205, #361)
-    ///
-    /// `system_chars` is the total character length of system-role
-    /// messages in the request; `prompt_chars` is the total length of
-    /// all non-system messages (the accumulated conversation context).
-    /// Together they give per-turn context-size telemetry from the
-    /// trajectory alone, independent of whether LMStudio's `usage`
-    /// field came through on the SSE close. Surfaced as a Phase B
-    /// dogfood finding (#361) — pre-fix the fields existed in the
-    /// schema but the producer never populated them.
+    /// Why the char counts: #361.
     pub fn append_model_streaming_start(
         &mut self,
         seq: u32,
@@ -1329,12 +776,7 @@ impl Trajectory {
         }));
     }
 
-    /// model.partial — fires per SSE chunk during a streamed turn.
-    /// Carries STATS ONLY, never the chunk content itself: a streaming
-    /// 10K-token response would otherwise blow up `trajectory.jsonl` by
-    /// orders of magnitude. Operators tailing the file get a steady
-    /// line cadence (= dispatch is alive) plus a running byte count
-    /// (= roughly how much has been produced so far). (#205)
+    /// Stats only, never chunk content: #205.
     #[allow(clippy::too_many_arguments)]
     pub fn append_model_partial(
         &mut self,
@@ -1343,20 +785,9 @@ impl Trajectory {
         delta_chars: usize,
         cumulative_chars: usize,
         tool_calls_present: bool,
-        // (#2877) Generated chars INCLUDING separate-field reasoning text —
-        // `cumulative_chars` above stays answer-text-only for back-compat
-        // (existing readers key on it), this is the additive field the
-        // viewer's live token-rate scope derives Δchars/Δms from, so the
-        // rate doesn't read as 0 tok/s while a model reasons before
-        // answering. `ts` (already ms precision, unlike flow's whole-second
-        // timestamps) rides this same event through to the flow layer as
-        // `sampled_at_ms`.
+        // Includes separate-field reasoning, unlike `cumulative_chars`: #2877.
         generated_chars: usize,
-        // (#2889) The tool call the model is writing, once its name has
-        // arrived. Stamps `phase: "writing_tool_call"` + `tool_name` so the
-        // viewer switches at the chunk that named the call. Absent (not
-        // null) while no call is named — the keys mean "writing", so their
-        // absence is the "not writing" reading.
+        // Absent, not null, while no call is named: #2889.
         writing_tool: Option<&str>,
     ) {
         self.write_event(dt::TrajectoryEvent::Partial(dt::Partial {
@@ -1372,16 +803,7 @@ impl Trajectory {
         }));
     }
 
-    /// model.tool_call.writing — (#2889) fires once per stream tick while the
-    /// endpoint is SILENT and a tool call has been named. LM Studio sends a
-    /// call's name at once and its arguments only when complete (measured: a
-    /// 7s gap, then 3,455 chars in one chunk), so without this nothing is
-    /// written while the model works and the viewer reads a stall.
-    ///
-    /// Its own type rather than a `model.partial`: no chunk arrived, and
-    /// every `model.partial` reader (the lab's stats, the host's
-    /// proof-of-work reset) treats one as a chunk. The counts are the last
-    /// chunk's, unchanged — nothing new was generated that the runtime saw.
+    /// Why, and why its own type rather than a `model.partial`: #2889.
     pub fn append_tool_call_writing(
         &mut self,
         seq: u32,
@@ -1401,11 +823,7 @@ impl Trajectory {
         }));
     }
 
-    /// model.prompt.progress — (#3210) the engine reported how much of the
-    /// prompt it has processed, in tokens, before its first output
-    /// (`mlx_lm.server` writes one report per prefill step). One event per
-    /// report, as the engine paces them (seconds apart); the host coalesces
-    /// them into the turn's heartbeats.
+    /// Why: #3210.
     pub fn append_prompt_progress(&mut self, seq: u32, processed: u64, total: u64) {
         self.write_event(dt::TrajectoryEvent::PromptProgress(dt::PromptProgress {
             seq: u64::from(seq),
@@ -1415,11 +833,6 @@ impl Trajectory {
         }));
     }
 
-    /// model.streaming.end — fires when the SSE stream terminates
-    /// (either via `data: [DONE]` or EOF), before the `model.completed`
-    /// summary event for the same turn. Records totals collected during
-    /// the stream so the operator sees a one-line summary in
-    /// `trajectory.jsonl` even without parsing all the partials. (#205)
     pub fn append_model_streaming_end(
         &mut self,
         seq: u32,
@@ -1429,23 +842,7 @@ impl Trajectory {
         observations: u32,
         chars_per_token: Option<f32>,
     ) {
-        // (#2836) `observations` is how many times the runtime looked at
-        // this call's output WITHOUT touching it. Folded into the existing
-        // per-call record rather than emitted per boundary on purpose: a
-        // 2-second host sampler once grew to 66% of a day's flow records and
-        // pushed every `dispatch.start` outside the 10k read window, so the
-        // activity chart drew nothing while nine dispatches ran. An
-        // observability record that evicts the work record is the observer
-        // joining the observed. One field on a record that already fires
-        // once per call costs nothing and answers the same question.
-        //
-        // `chars_per_token` is this call's MEASURED ratio (generated chars
-        // over the endpoint's own `completion_tokens`). The observation
-        // cadence is converted from the operator's token-denominated
-        // interval using a constant; this is what makes that constant
-        // checkable against reality instead of assumed. `None` when the
-        // endpoint reported no usage, or on a runtime abort, where no final
-        // usage chunk ever arrives.
+        // Why `observations` rides this record, not its own: #2836.
         self.write_event(dt::TrajectoryEvent::StreamingEnd(dt::StreamingEnd {
             seq: u64::from(seq),
             ts: unix_ms(),
@@ -1457,17 +854,10 @@ impl Trajectory {
         }));
     }
 
-    /// Wall time since the trajectory was opened. Useful for the
-    /// dispatch.complete event.
     pub fn elapsed_ms(&self) -> u128 {
         self.started.elapsed().as_millis()
     }
 
-    /// Internal: append one event to the JSONL file. Silently drops
-    /// the write if the file isn't open (recorder degraded to no-op).
-    /// Append errors are emitted to stderr but don't propagate up —
-    /// the dispatch shouldn't fail because of an instrumentation
-    /// problem.
     fn write_event(&mut self, event: dt::TrajectoryEvent) {
         let Some(file) = self.file.as_mut() else {
             return;
@@ -1496,13 +886,11 @@ pub(crate) fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// The bound a record names, as the opaque value the host forwards.
 fn bound_value(bound: crate::bounds::BoundRef) -> serde_json::Value {
     // (#3112) A struct turned into a `Value`: the standalone build's key order.
     crate::key_order::sorted(serde_json::to_value(bound).unwrap_or_default())
 }
 
-/// The two stall-recovery events share one shape.
 fn stall_recovered(
     seq: u32,
     completion_tokens: Option<u32>,
@@ -1520,8 +908,7 @@ fn stall_recovered(
     }
 }
 
-/// What a test's trajectory recorded, through the one fold every reader
-/// uses: the counts a loop test asserts are the counts the host reports.
+/// Through the one fold every reader uses, so a loop test asserts what the host reports.
 #[cfg(test)]
 pub(crate) fn recorded(base_dir: &Path) -> dt::TrajectoryFold {
     dt::TrajectoryFold::from_path(&dt::trajectory_path(base_dir))
@@ -1529,8 +916,7 @@ pub(crate) fn recorded(base_dir: &Path) -> dt::TrajectoryFold {
 
 #[cfg(test)]
 mod tests {
-    /// (#3112 step 2) Findings, mods and compaction output land under the
-    /// out-dir the run was told, not always `/darkmux-out`.
+    /// Output lands under the out-dir the run was told: #3112.
     #[test]
     #[serial_test::serial(runtime_out_dir_env)]
     fn the_runtime_dir_follows_the_out_dir_override() {
@@ -1544,12 +930,11 @@ mod tests {
     use crate::failure_rate::ToolOutcome;
     use darkmux_trajectory::{TRAJECTORY_FILE, TRAJECTORY_SUBDIR};
 
-    /// A trajectory's lines past its `trajectory.header` (#3035): the events.
     fn events(body: &str) -> impl Iterator<Item = &str> {
         body.lines().filter(|l| !l.contains("\"trajectory.header\""))
     }
 
-    /// (#3035) The file opens with its data-shape version, once, first.
+    /// The data-shape version comes once, first: #3035.
     #[test]
     fn open_writes_the_schema_version_header_first() {
         let ws = tempfile::Builder::new().prefix("traj-test-header").tempdir().unwrap();
@@ -1577,8 +962,7 @@ mod tests {
         assert!(traj_file.exists(), "trajectory file should be created");
     }
 
-    // (#2268) `dispatch.start` records the ADVERTISED tool names, so the
-    // "the model never saw create_finding" class is a grep of the artifact.
+    // Why: #2268.
     #[test]
     fn dispatch_start_records_the_advertised_tools() {
         let ws = tempfile::Builder::new().prefix("traj-test-tools").tempdir().unwrap();
@@ -1607,7 +991,6 @@ mod tests {
         let body = fs::read_to_string(&traj_file).unwrap();
         let lines: Vec<&str> = events(&body).collect();
         assert_eq!(lines.len(), 2);
-        // Each line should parse as JSON
         for line in &lines {
             let parsed: serde_json::Value =
                 serde_json::from_str(line).expect("each line is valid JSON");
@@ -1616,12 +999,7 @@ mod tests {
         }
     }
 
-    /// (#2963) Each `tool_calls[]` entry of `model.completed` carries the
-    /// call's `path` argument, and only that: for a tool that takes a path,
-    /// when the arguments parse and name one within the bound. The host
-    /// forwards the list as `dispatch.turn`'s `tool_paths`, so the viewer can
-    /// name the file of the call running NOW. Never any other argument (the
-    /// write's content must not appear anywhere in the event).
+    /// Only the `path` argument, within the bound: #2963.
     #[test]
     fn model_completed_tool_calls_carry_the_path_argument_only() {
         use crate::lmstudio::FunctionCall;
@@ -1651,7 +1029,6 @@ mod tests {
         let body = fs::read_to_string(ws.path().join(TRAJECTORY_SUBDIR).join(TRAJECTORY_FILE)).unwrap();
         assert!(!body.contains("SECRET-CONTENT"), "no argument but the path is recorded: {body}");
         let ev: serde_json::Value = serde_json::from_str(events(&body).next().unwrap()).unwrap();
-        // (#2963) The host forwards each entry's `name` as `tool_names`.
         let names: Vec<&str> = ev["tool_calls"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
         assert_eq!(names, vec!["read", "bash", "write", "edit", "search", "write", "edit", "read", "not_a_tool"]);
         let paths: Vec<Option<&str>> = ev["tool_calls"]
@@ -1668,10 +1045,7 @@ mod tests {
         );
     }
 
-    /// (#2963 review) A record whose calls were planned says so at the turn
-    /// level, and the host lists a turn's calls only when it does: a runtime
-    /// older than the `runs` marks would otherwise read as "every call runs",
-    /// the bug the marks exist to fix.
+    /// Why `calls_planned`: #2963.
     #[test]
     fn model_completed_says_its_calls_were_planned() {
         use crate::lmstudio::FunctionCall;
@@ -1693,13 +1067,7 @@ mod tests {
         assert!(lines[1].get("calls_planned").is_none(), "no plan, no marker: {}", lines[1]);
     }
 
-    /// (#1444 review) Pins `append_model_completed`'s reasoning/cached
-    /// emission. This writer is the ONLY producer of the two keys the host's
-    /// `turn_tokens_payload` reads back, and the host-side test feeds a
-    /// hand-written fixture — so without this assertion, deleting both keys
-    /// here leaves the whole runtime suite green while every `telemetry.tokens`
-    /// record silently loses the field. Red-proven by nulling both keys at
-    /// the emission site.
+    /// The only producer of the reasoning/cached keys the host reads back: #1444.
     #[test]
     fn model_completed_usage_carries_reasoning_and_cached_tokens() {
         let ws = tempfile::Builder::new().prefix("traj-reasoning").tempdir().unwrap();
@@ -1714,8 +1082,7 @@ mod tests {
         };
         t.append_model_completed(1, "stop", CallTokens { reported: Some(&usage), estimate: None }, None, None, None);
 
-        // A second turn whose provider reported NO details object at all —
-        // both keys must be JSON `null`, never a fabricated `0`.
+        // No details object: both keys `null`, never a fabricated 0.
         let bare = UsageCounts { prompt: Some(10), completion: Some(2), total: Some(12), ..Default::default() };
         t.append_model_completed(2, "stop", CallTokens { reported: Some(&bare), estimate: None }, None, None, None);
         drop(t);
@@ -1739,14 +1106,12 @@ mod tests {
         );
         assert!(second["usage"]["cached_tokens"].is_null());
         assert!(second["usage"].get("cache_write_tokens").is_none(), "an unreported write is omitted, so non-caching events read as before");
-        // The provider's own total must survive verbatim alongside them.
         assert_eq!(first["usage"]["total_tokens"], 700);
     }
 
     #[test]
     fn append_rest_writes_runtime_rest_event_with_ms() {
-        // (#2094) One event per turn-delay rest; `ms` is the actual
-        // (post-clamp) sleep duration.
+        // Why: #2094.
         let ws = tempfile::Builder::new().prefix("traj-rest").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
         t.append_rest(1, 500);
@@ -1761,18 +1126,12 @@ mod tests {
             let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["type"], "runtime.rest");
             assert_eq!(parsed["ms"], 500);
-            // (2026-08-30 fleet-observability finding) A plain turn-delay
-            // rest must name itself as such — before this, it carried no
-            // `reason` at all, indistinguishable on the flow stream from a
-            // paced rest except by cadence.
+            // Why: #2165.
             assert_eq!(parsed["reason"], "turn_delay");
         }
     }
 
-    /// (2026-08-30 fleet-observability finding) `append_paced_rest` forwards
-    /// BOTH `reason` and `state` — the pace file's own governor-supplied
-    /// fields — verbatim onto the event, and `state` serializes to JSON
-    /// `null` (not an absent key) when the pace file never set one.
+    /// Why: #2165.
     #[test]
     fn append_paced_rest_forwards_reason_and_state() {
         let ws = tempfile::Builder::new().prefix("traj-paced-rest").tempdir().unwrap();
@@ -1794,14 +1153,7 @@ mod tests {
 
     #[test]
     fn tool_completed_persists_the_result_not_just_its_length() {
-        // (#2007) The result used to be recorded as a SIZE only. That made a
-        // failed dispatch undiagnosable after the fact: the tool-failure
-        // cascade detector would fire on three `bash` failures and the
-        // evidence for WHY was already gone.
-        //
-        // The original rationale — "a file read is large and re-derivable" —
-        // holds for `read` and not for `bash`: a test run's output cannot be
-        // re-derived later, because the state it observed has moved on.
+        // Why: #2007.
         let ws = tempfile::Builder::new().prefix("traj-test-result").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
         let failure = "exit: 1\n--- stdout ---\nTests: 2 failed, 86 passed\n--- stderr ---\n";
@@ -1831,12 +1183,7 @@ mod tests {
 
     #[test]
     fn tool_completed_carries_the_emission_whole_while_args_stays_a_preview() {
-        // (#2272) `args` is a 512-char VIEWER PREVIEW and always was. A
-        // `create_finding` call's arguments ARE the crawl's product, and
-        // nine of nine findings on 2026-09-02 were lost because the only
-        // wire copy was that preview, cut mid-JSON. The accepted emission
-        // now rides the event verbatim as `emitted`, complete, beside the
-        // preview it never should have depended on.
+        // Why: #2272.
         let ws = tempfile::Builder::new().prefix("traj-test-finding").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
         let why = "w".repeat(2_000);
@@ -1881,9 +1228,7 @@ mod tests {
 
     #[test]
     fn tool_completed_emits_ok_discriminator() {
-        // (#469) tool.completed carries `ok` so the host watchdog can
-        // distinguish a successful tool call (proof-of-work, resets the
-        // deadline) from a failed one (does not).
+        // Why: #469.
         let ws = tempfile::Builder::new().prefix("traj-test-ok").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
         t.append_tool_completed(1, 0, "bash", "{\"command\":\"ls\"}", "a.txt\nb.txt\n", &ToolOutcome::Ok, None, None);
@@ -1901,17 +1246,12 @@ mod tests {
         assert_eq!(lines[0]["type"], "tool.completed");
         assert_eq!(lines[0]["ok"], serde_json::json!(true));
         assert_eq!(lines[1]["ok"], serde_json::json!(false));
-        // (args capture) the actual arguments are recorded so the operator can
-        // recall WHAT the tool did, plus the char count.
         assert_eq!(lines[0]["args"], "{\"command\":\"ls\"}");
         assert_eq!(lines[0]["args_chars"], 16);
     }
 
     #[test]
     fn tool_completed_caps_oversized_args() {
-        // A pathological write/edit file-content arg is truncated to the cap +
-        // an ellipsis marker; search/read/exec args are far under the cap and
-        // pass through whole.
         let ws = tempfile::Builder::new().prefix("traj-test-cap").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
         let big = "x".repeat(MAX_TOOL_ARGS_CHARS + 200);
@@ -1922,14 +1262,12 @@ mod tests {
         let recorded = line["args"].as_str().unwrap();
         assert_eq!(recorded.chars().count(), MAX_TOOL_ARGS_CHARS + 1); // cap + '…'
         assert!(recorded.ends_with('…'));
-        // args_chars reflects the TRUE length, not the truncated one.
         assert_eq!(line["args_chars"], (MAX_TOOL_ARGS_CHARS + 200) as u64);
     }
 
     #[test]
     fn append_context_window_writes_used_and_max() {
-        // (#557 Slice-3) The per-turn sawtooth event carries the EXACT
-        // prompt-token count (`used`) + the configured n_ctx (`max`).
+        // Why: #557.
         let ws = tempfile::Builder::new().prefix("traj-test-ctx").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
         t.append_context_window(3, 42000, Some(101000));
@@ -1950,9 +1288,7 @@ mod tests {
 
     #[test]
     fn append_context_window_renders_none_max_as_json_null() {
-        // (#557 Slice-3) An unconfigured context window (None) must
-        // render as JSON null — the viewer treats null max as "unknown
-        // window", distinct from a real numeric cap.
+        // Why: #557.
         let ws = tempfile::Builder::new().prefix("traj-test-ctx-null").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
         t.append_context_window(1, 5000, None);
@@ -1968,15 +1304,12 @@ mod tests {
         assert!(line["max"].is_null(), "None max must serialize as JSON null");
     }
 
-    /// (#2094 finding 8) The post-clamp turn delay rides the trajectory's
-    /// closing event, the only record the host reads it from; `None` (an
-    /// errored loop) is null, not a fabricated 0.
+    /// Why: #2094.
     #[test]
     fn dispatch_complete_carries_the_effective_turn_delay() {
         let ws = tempfile::Builder::new().prefix("traj-tdem").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
         t.append_dispatch_complete("stop", 3000, Some(500));
-        // A run has ONE terminal record: a second one is dropped.
         t.append_dispatch_complete("error", 10, None);
         drop(t);
         let body = fs::read_to_string(ws.path().join(TRAJECTORY_SUBDIR).join(TRAJECTORY_FILE)).unwrap();
@@ -1996,17 +1329,14 @@ mod tests {
 
     #[test]
     fn open_no_op_when_dir_unwritable() {
-        // Point at a path under root that we can't create (assuming
-        // tests don't run as root). Recorder should degrade silently.
+        // Assumes tests do not run as root.
         let bad = Path::new("/proc/cannot-create-this/please");
         let mut t = Trajectory::open(bad);
-        // This shouldn't panic or fail:
         t.append_dispatch_start("model", 0, 0, &[]);
         t.append_dispatch_complete("stop", 0, None);
     }
 
-    /// (#2902 step 1b) A turn names the model that answered it, when the
-    /// server said so; the key is ABSENT (not null) when it did not.
+    /// Why: #2902.
     #[test]
     fn model_completed_carries_the_reported_model_only_when_known() {
         let ws = tempfile::Builder::new().prefix("traj-reported").tempdir().unwrap();
@@ -2022,10 +1352,7 @@ mod tests {
         assert!(lines[1].get("reported_model").is_none(), "{}", lines[1]);
     }
 
-    /// (#2915) `compaction.start`: written BEFORE the compactor is called,
-    /// carrying the generation it serves and the compactor model. It is the
-    /// only compaction event written before the call; the host maps it to a
-    /// `utility.start` flow record.
+    /// Why: #2915.
     #[test]
     fn compaction_start_event_names_generation_and_model() {
         let ws = tempfile::Builder::new().prefix("traj-compaction-start").tempdir().unwrap();
@@ -2045,10 +1372,7 @@ mod tests {
         assert!(lines[1].get("requested_model").is_none(), "absent, never null: {}", lines[1]);
     }
 
-    /// (#2902 step 1b) One `compaction.call` event per compactor model call:
-    /// its own type (a consumer counting `model.completed` as turns must not
-    /// see it), the model sent on the wire, the served model when known, and
-    /// the usage block in the same shape `model.completed` writes.
+    /// Why its own type: #2902.
     #[test]
     fn compaction_call_event_records_one_compactor_call() {
         let ws = tempfile::Builder::new().prefix("traj-compaction-call").tempdir().unwrap();
