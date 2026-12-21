@@ -1,20 +1,5 @@
-//! Post-compaction re-read detection (#3013).
-//!
-//! Failure shape: every compaction SUCCEEDS (the thread comes back under the
-//! trigger, so the unproductive-compaction counter never grows), the
-//! compactor's summary and the post-compaction nudge both say not to re-read,
-//! and the model re-reads the same files on its very next turn anyway. Each
-//! turn re-fills the context, the next compaction empties it again, and the
-//! run is unbounded: the cycle detector is warn-only over a short window, and
-//! `bail_after_compactions` is off by default.
-//!
-//! What is counted: a compaction is a REPEAT when the first turn after it
-//! inspects exactly the same (tool, target) set as the last turn before it.
-//! Consecutive repeats are counted; any post-compaction turn that inspects
-//! something else, or does anything but inspect (an edit, a command), ends
-//! the run of repeats. Only inspection tools count ([`Tool::inspects_only`]):
-//! re-editing or re-running is progress, re-reading after being told the
-//! result is not.
+//! Counts compactions whose next turn inspects exactly what the turn before
+//! them inspected: #3013.
 
 use std::collections::BTreeSet;
 
@@ -22,14 +7,10 @@ use crate::lmstudio::ToolCall;
 use crate::tools::Tool;
 use crate::cycle_detector::canonical_args;
 
-/// One inspected thing: the tool and its canonical arguments (the cycle
-/// detector's own reading: a read is its path and range, a search its
-/// pattern and path), so two reads of different ranges of one file differ.
+/// The cycle detector's canonical arguments, so two ranges of one file differ: #3013.
 pub type Inspected = (&'static str, String);
 
-/// The (tool, target) set a turn inspected, or EMPTY when the turn did anything
-/// other than inspect. An empty set is never a repeat: a turn that edits or
-/// runs a command moved the work forward, so it cannot be a re-read.
+/// Empty when the turn did anything but inspect; an empty set is never a repeat: #3013.
 pub fn inspected_set(calls: &[ToolCall]) -> BTreeSet<Inspected> {
     let mut set = BTreeSet::new();
     for call in calls {
@@ -41,7 +22,6 @@ pub fn inspected_set(calls: &[ToolCall]) -> BTreeSet<Inspected> {
     set
 }
 
-/// Counts consecutive compactions whose next turn repeated the turn before.
 #[derive(Debug, Default)]
 pub struct CompactionRepeat {
     last: BTreeSet<Inspected>,
@@ -54,9 +34,7 @@ impl CompactionRepeat {
         Self::default()
     }
 
-    /// A compaction just installed: the turn before it is the reference the
-    /// next turn is compared against. A compaction after a turn that was not
-    /// a pure inspection has nothing to repeat and ends the run.
+    /// A compaction after a turn that was not a pure inspection ends the run: #3013.
     pub fn compacted(&mut self) {
         if self.last.is_empty() {
             self.consecutive = 0;
@@ -66,9 +44,7 @@ impl CompactionRepeat {
         }
     }
 
-    /// One turn's inspected set (see [`inspected_set`]). Compared against the
-    /// pre-compaction reference only when a compaction sits directly before
-    /// this turn; a turn with no compaction before it leaves the count alone.
+    /// Compared only when a compaction sits directly before this turn: #3013.
     pub fn record_turn(&mut self, set: BTreeSet<Inspected>) {
         if let Some(reference) = self.reference.take() {
             if !set.is_empty() && set == reference {
@@ -80,7 +56,6 @@ impl CompactionRepeat {
         self.last = set;
     }
 
-    /// Consecutive compactions followed by a repeat of the turn before them.
     pub fn consecutive(&self) -> u32 {
         self.consecutive
     }

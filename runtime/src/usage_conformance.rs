@@ -1,31 +1,10 @@
-//! (#2902 step 1b) Usage-record conformance for the runtime's model calls.
-//!
-//! The rule (the same one `darkmux-crew`'s `step_kinds/usage_conformance.rs`
-//! holds for the host): every call darkmux makes to a model endpoint emits
-//! EXACTLY ONE usage record when its reply returns. The runtime cannot write
-//! flow records itself; it writes a trajectory event per call, and the host
-//! tailer turns each into one `telemetry.tokens` record through the one
-//! writer (`darkmux_crew::usage`):
-//!
-//! - an agent-loop turn: `model.completed` (`call_kind: "turn"`)
-//! - a compactor call: `compaction.call` (`call_kind: "compaction"`)
-//!
-//! [`every_model_call_site_is_on_the_roster`] walks EVERY production source
-//! file of this crate and counts each call of the HTTP transport and of the
-//! client's chat methods, plus the loop's compaction entry points. A new call
-//! site changes a count and fails here, so a model call cannot ship without
-//! deciding its usage event. [`every_roster_path_reaches_its_event`] checks
-//! that the function named as each path's recorder actually contains the
-//! call that produces its event.
+//! Every model call emits exactly one usage event; a new call site changes a count
+//! here and fails until it is rostered: #2902.
 
-/// What a call site owes.
 enum Duty {
     /// The HTTP transport itself; its callers owe the event.
     Transport,
-    /// The reply produces one usage event per call. `records_in` is the
-    /// function whose body must contain `marker` (the writer of the event,
-    /// or the line that captures the call for it); `test` names the
-    /// behavioral test that drives the path.
+    /// `records_in`'s body must contain `marker`; `test` drives the path.
     Emits {
         records_in: (&'static str, &'static str),
         marker: &'static str,
@@ -36,9 +15,7 @@ enum Duty {
 struct CallSite {
     /// Path relative to this crate's manifest dir.
     file: &'static str,
-    /// The function containing the call.
     caller: &'static str,
-    /// The call token.
     token: &'static str,
     duty: Duty,
 }
@@ -56,8 +33,7 @@ const ROSTER: &[CallSite] = &[
         token: "post",
         duty: Duty::Transport,
     },
-    // The turn loop, non-streaming and streaming. Both replies reach
-    // `AgentLoop::plan_calls`, which writes one `model.completed` per call.
+    // Both replies reach `AgentLoop::plan_calls`, which writes one `model.completed` per call.
     CallSite {
         file: "src/loop_phases.rs",
         caller: "send",
@@ -78,9 +54,8 @@ const ROSTER: &[CallSite] = &[
             test: "lmstudio::tests::accumulated_stream_carries_the_served_model_from_its_chunks",
         },
     },
-    // The two compactor call sites. Each captures its reply as a
-    // `CompactorCall` the moment it returns (before any parsing that can
-    // fail), so a refused compaction still accounts for every call.
+    // Each captures its reply before any parsing that can fail, so a refused compaction
+    // still accounts for every call.
     CallSite {
         file: "src/compaction.rs",
         caller: "compact",
@@ -101,10 +76,7 @@ const ROSTER: &[CallSite] = &[
             test: "compaction::tests::structured_compaction_reports_its_one_compactor_call",
         },
     },
-    // The loop's one compaction site, `AgentLoop::attempt_compaction`, shared
-    // by the resume catch-up and the main loop (#3136), for both strategies.
-    // It drains the captured calls into one `compaction.call` trajectory
-    // event each.
+    // The loop's one compaction site, shared by the resume catch-up and the main loop: #3136.
     CallSite {
         file: "src/loop_phases.rs",
         caller: "attempt_compaction",
@@ -127,12 +99,8 @@ const ROSTER: &[CallSite] = &[
     },
 ];
 
-/// Every name counted, as an IDENTIFIER (see [`call_sites`]): a method or
-/// path call (`.chat(`, `ureq::post(`, `compaction::compact(`), a bare call
-/// after a `use` (`compact(`), and a path reference that could be called
-/// later (`LmStudioClient::chat` bound to a variable). `chat_streaming`
-/// (test-only since #2889) and the raw `ureq` verbs are counted too, so a
-/// production use of any of them has to be rostered.
+/// Counted as identifiers: a call, a bare call after `use`, and a path reference that
+/// could be bound and called later. Test-only and raw `ureq` names count too.
 const NAMES: &[&str] = &[
     "post",
     "request",
@@ -143,15 +111,11 @@ const NAMES: &[&str] = &[
     "structured_compact",
 ];
 
-/// Source files that are test-only as a whole.
 fn is_test_only_file(rel: &str) -> bool {
     rel.ends_with("_tests.rs") || rel == "src/test_support.rs" || rel == "src/usage_conformance.rs"
 }
 
-/// The `{ … }` block starting at the first `{` at or after `from`, as a
-/// byte range. Braces inside string, raw-string and char literals are
-/// skipped (production code formats `{name}` placeholders and JSON bodies);
-/// a mismatch fails loudly.
+/// Braces inside string, raw-string and char literals are skipped; a mismatch fails loudly.
 fn block_range(src: &str, from: usize) -> std::ops::Range<usize> {
     let b = src.as_bytes();
     let open = from + src[from..].find('{').expect("a block opens");
@@ -215,18 +179,14 @@ fn block_range(src: &str, from: usize) -> std::ops::Range<usize> {
     panic!("unbalanced braces after byte {from}");
 }
 
-/// The production part of a source file: every `#[cfg(test)]` item cut out
-/// (a `mod tests { … }` block, a test-only fn, a `mod x;` line), with
-/// comment lines dropped and string-literal contents blanked first (a doc
-/// comment or a message may mention the attribute or a call name).
+/// Every `#[cfg(test)]` item cut, comment lines dropped and literal contents blanked.
 fn production_source(src: &str) -> String {
     let mut prod = src
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    // String contents are not code: `"compact() called with no …"` in an
-    // error message is not a call. Blank them (quotes and newlines kept).
+    // A string's contents are not code: an error message naming a call is not a call.
     prod = blank_literals(&prod);
     while let Some(at) = prod.find("#[cfg(test)]") {
         let after = at + "#[cfg(test)]".len();
@@ -243,7 +203,6 @@ fn production_source(src: &str) -> String {
     prod
 }
 
-/// The name of the fn declared on `line`, if any.
 fn declared_fn(line: &str) -> Option<&str> {
     let at = line.find("fn ")?;
     if at > 0 && !line[..at].ends_with(' ') {
@@ -254,8 +213,7 @@ fn declared_fn(line: &str) -> Option<&str> {
     (end > 0 && rest[end..].starts_with(['(', '<'])).then(|| &rest[..end])
 }
 
-/// `src` with the contents of every string and raw-string literal replaced
-/// by spaces (newlines kept, so line structure survives).
+/// Newlines are kept, so line structure survives.
 fn blank_literals(src: &str) -> String {
     let chars: Vec<char> = src.chars().collect();
     let is_ident = |c: char| c.is_alphanumeric() || c == '_';
@@ -321,11 +279,8 @@ fn blank_literals(src: &str) -> String {
     out
 }
 
-/// Every production use of `name` in `prod` as a callable, by enclosing fn:
-/// an occurrence at identifier boundaries that is either CALLED (`name(`)
-/// or a PATH reference (`…::name`, which can be bound and called later).
-/// A declaration (`fn name(`) is neither. `use` lines are skipped here;
-/// [`aliases_of`] polices them.
+/// A called name or a path reference counts; a declaration does not, and `use` lines
+/// are [`aliases_of`]'s.
 fn call_sites(prod: &str, name: &str) -> Vec<String> {
     let is_ident = |c: char| c.is_alphanumeric() || c == '_';
     let mut current = String::from("<no fn>");
@@ -392,7 +347,6 @@ fn read(rel: &str) -> String {
         .unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
-/// The body of production fn `name` in `file`.
 fn fn_body(file: &str, name: &str) -> String {
     let prod = production_source(&read(file));
     let mut offset = 0;
@@ -457,9 +411,7 @@ fn every_roster_path_reaches_its_event() {
     }
 }
 
-/// The walk's own parser, red-proven on a fixture: a `#[cfg(test)]` fn and
-/// test module are cut, production code after them still counts, and a
-/// declaration is not a call.
+/// The walk's own parser, red-proven on a fixture.
 #[test]
 fn production_source_cuts_test_items_but_keeps_what_follows() {
     let src = "fn a() { x.chat(r); }\n#[cfg(test)]\nfn t() { y.chat(r); }\n#[cfg(test)]\nmod tests {\n fn u() { z.chat(r); }\n}\nfn b() { w.chat(r); }\npub fn chat(&self) {}\n";
@@ -467,12 +419,7 @@ fn production_source_cuts_test_items_but_keeps_what_follows() {
     assert_eq!(call_sites(&prod, "chat"), vec!["a".to_string(), "b".to_string()]);
 }
 
-/// The loop compacts at ONE site, `attempt_compaction`, which both the resume
-/// catch-up and the main loop call (#3136; there used to be two inline copies,
-/// each with its own drain). Its drain must stay there: "the roster's
-/// recorder reaches `append_compaction_call`" alone would pass with the drain
-/// moved to a caller that only one of the two paths runs. The drain must also
-/// FOLLOW both strategies' calls, which is why it sits after the `match`.
+/// The drain must stay in `attempt_compaction`, after both strategies' calls: #3136.
 #[test]
 fn each_loop_compaction_site_drains_its_own_calls() {
     let body = fn_body("src/loop_phases.rs", "attempt_compaction");
@@ -498,11 +445,7 @@ fn each_loop_compaction_site_drains_its_own_calls() {
     }
 }
 
-/// (#2915) Each compaction site marks its START before it calls the
-/// compactor: the host maps `compaction.start` to the `utility.start` flow
-/// record the viewer reads as "compacting". One start per site, placed
-/// before that site's compactor call (`compaction::compact(`), so a site
-/// that drops or moves its marker below the call fails here.
+/// Each compaction site marks its start before its compactor call: #2915.
 #[test]
 fn each_loop_compaction_site_marks_its_start_before_the_call() {
     let body = fn_body("src/loop_phases.rs", "attempt_compaction");

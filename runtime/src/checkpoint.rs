@@ -1,187 +1,66 @@
-//! Turn-boundary checkpoint (#2114).
-//!
-//! After each completed turn boundary (a full turn, or a #1221 reasoning-
-//! checkpoint hand-back — see `loop_runner`'s `resuming_after_checkpoint`),
-//! AND after each individual tool result within a turn (#2114 finding 2),
-//! the loop writes `<out_dir>/checkpoint.json` atomically (temp file +
-//! rename onto the same filesystem) so a killed container always leaves a
-//! checkpoint from its last completed step, never a torn write. `out_dir`
-//! is the container's `/darkmux-out` mount (`trajectory::RUNTIME_OUT_BASE`)
-//! — the same always-writable, never-`:ro` bookkeeping dir trajectory and
-//! findings already use, NOT `<workspace>/.darkmux`: `/workspace` is
-//! read-only for crawl-kind dispatches (#1959) and, when writable, is the
-//! operator's own repo tree. `--resume <path>` (or
-//! `DARKMUX_RESUME_CHECKPOINT`) reloads one of these instead of starting
-//! from the system prompt.
-//!
-//! **Resume's real guarantee:** a tool call that can change the workspace is
-//! never replayed silently (#3074). Just before dispatching one, the loop
-//! writes a checkpoint with `pending_head_started` set; a resume that finds it
-//! hands the model a tool result saying the call was interrupted and may have
-//! taken effect, instead of running it again. A read-only call carries no
-//! marker and may be re-executed, as may a mutating call killed before its
-//! marker landed (the marker write itself is best-effort).
+//! Turn-boundary checkpoint, written atomically to the out dir: #2114. A call that
+//! can change the workspace is never replayed silently on resume: #3074.
 
 use crate::lmstudio::{Message, ToolCall};
 use crate::tools::Tool;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Schema version for `RunCheckpoint`. Bump on a breaking field change so
-/// an older runtime resuming a newer checkpoint (or vice versa) fails
-/// loud at load time instead of silently misreading fields.
-///
-/// v2 (#2114 finding 2) adds `pending_tool_calls` — v1 checkpoints have no
-/// way to represent an in-progress tool-call batch, so a v1 checkpoint
-/// resumed by a v2+ runtime would silently look like a clean turn
-/// boundary. Bumped rather than defaulted so that ambiguity fails loud
-/// instead of re-running (or losing) mid-turn tool calls.
-///
-/// v3 (security audit, #2114 resume follow-up) adds `role_id` — a required
-/// field, deliberately with NO `#[serde(default)]`, so a checkpoint that
-/// predates this field fails to PARSE at all rather than silently
-/// defaulting to an empty role a forger could trivially match. The host
-/// (`dispatch_internal::stage_resume_checkpoint`) reads this field back to
-/// refuse a resume whose recorded role differs from the resuming role,
-/// BEFORE the container ever spawns — see that function's own doc. This is
-/// the third, host-side leg of a three-part defense; `validate_for_resume`
-/// below is the other two (tool-allowlist + system-message match),
-/// enforced runtime-side.
+/// Why v2 bumped rather than defaulted, and why v3's `role_id` has no default:
+/// #3894.
 pub const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
 
-/// (#1221) The reasoning-checkpoint hand-back pending on the turn in
-/// flight, if the checkpoint was written mid-continuation rather than at
-/// a clean turn boundary — captured so a resumed dispatch reconstructs
-/// the SAME prefill continuation instead of restarting the turn (and
-/// re-running any tool calls it already made) from scratch. Mirrors
-/// `loop_runner::TurnAccum`'s fields; kept as a separate public type
-/// since `TurnAccum` itself is private to `loop_runner` and carries
-/// loop-internal invariants that don't belong in a serialized artifact.
+/// The hand-back pending mid-continuation, so a resume rebuilds the same prefill:
+/// #1221. A separate type because `TurnAccum` is private to `loop_runner`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PendingHandBack {
     pub thought: String,
     pub answer: String,
     pub think_closed: bool,
     pub is_reasoning: bool,
-    /// The accumulated thought already begins with the model's own
-    /// `<think>` opener — see `TurnAccum::carries_own_opener`'s own doc.
-    /// Must round-trip or a resumed prefill can double-wrap the opener.
+    /// Must round-trip, or a resumed prefill can double-wrap the opener: #1221.
     #[serde(default)]
     pub carries_own_opener: bool,
 }
 
-/// Everything a resumed dispatch needs to continue from this checkpoint's
-/// turn boundary instead of starting over.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunCheckpoint {
     pub schema_version: u32,
-    /// (v3, security audit) The role id THIS run was dispatched as
-    /// (`--role-id`, host-supplied — the runtime has no other concept of
-    /// "role"). Stamped on every write so a LATER `--resume-from` can
-    /// refuse, host-side, to resume a checkpoint recorded under a
-    /// different role than the one it's about to run as — before the
-    /// container even spawns. Never validated by the runtime itself
-    /// (`validate_for_resume` below checks tool-allowlist + system-message
-    /// instead); this field is read-and-compared entirely on the host.
+    /// Compared only by the host, which refuses a resume under another role: #3894.
     pub role_id: String,
-    /// Full conversation so far, in order. On a CLEAN turn boundary
-    /// (`pending_tool_calls: None`, `pending_hand_back: None`) the
-    /// tool-call cursor IS this vector's length/contents — there's no
-    /// separate index to drift from it. Mid-turn (`pending_tool_calls:
-    /// Some`), the tail of this vector is the in-flight assistant message
-    /// followed by whichever of ITS tool results had completed as of this
-    /// write; `pending_tool_calls` names what's left.
+    /// Mid-turn, the tail is the in-flight assistant message and its completed
+    /// results; `pending_tool_calls` names what is left: #2114.
     pub messages: Vec<Message>,
-    /// Completed turns (model calls that advanced the loop's `turns`
-    /// counter; a #1221 hand-back continuation does NOT advance it). A
-    /// mid-turn checkpoint (`pending_tool_calls: Some`) still reports the
-    /// turn IN PROGRESS here — its model call already happened and
-    /// advanced this counter before any of that turn's tool calls ran.
+    /// A hand-back continuation does not advance it; a mid-turn checkpoint counts the
+    /// turn in progress.
     pub turns: u32,
-    /// Completion tokens spent across every resume: the resumed loop's
-    /// cumulative completion cap (`max_cumulative_completion_tokens`) reads
-    /// it. (An older checkpoint also carries prompt-token and rest totals
-    /// that nothing read; they are ignored on load and no longer written.)
+    /// Read by the resumed loop's cumulative completion cap.
     pub total_completion_tokens: u32,
-    /// darkmux compaction rewrites `messages` itself (the middle is
-    /// replaced with a summary message), so the compacted history IS
-    /// `messages` above — this counter is the only side state
-    /// compaction carries across a resume.
+    /// The only compaction state a resume carries; the compacted history is `messages`.
     pub compactions: u32,
-    /// Pending #1221 hand-back, if the loop was mid-checkpoint-
-    /// continuation when this was written. `None` on a clean turn
-    /// boundary (the common case).
+    /// `None` on a clean turn boundary.
     pub pending_hand_back: Option<PendingHandBack>,
-    /// (#2114 finding 2) Tool calls from the CURRENT turn's assistant
-    /// message that had not yet been dispatched as of this write —
-    /// `messages` already carries the assistant message plus every
-    /// result recorded before the write; this names what's left. `None`
-    /// on a clean turn boundary or a #1221 hand-back boundary (neither
-    /// has a tool-call batch in flight). A resume with this `Some` finishes
-    /// dispatching exactly these calls before requesting the next turn.
-    ///
-    /// **The real guarantee (#2114 finding N2, #3074): a resume never
-    /// silently replays a call that had begun.** Every COMPLETED call's
-    /// result is recorded (in `messages`) and stamped out of
-    /// `pending_tool_calls` before the next call starts, so a kill between
-    /// tool N and tool N+1 never re-runs tool N. A kill WHILE tool N is
-    /// still executing leaves it at the head of `pending_tool_calls`, and
-    /// for a tool that can change the workspace `pending_head_started` says
-    /// it had begun: the resume surfaces that to the model rather than
-    /// running it again. A read-only head is simply dispatched again, which
-    /// is safe.
-    ///
-    /// NOT covered by this pass: detector state (cycle/failure-rate/
-    /// reasoning-loop windows), `checkpoints_used`/`stall_recoveries_used`,
-    /// and queued-but-undrained feedback-injection signals are all reset
-    /// to fresh/empty on resume rather than restored — a resumed dispatch
-    /// gets a clean detector slate instead of the exact pre-kill state.
-    /// This is a scope cut, not an oversight; residue tracked on #2114.
+    /// A resume finishes exactly these before the next turn: #2114. Detector state
+    /// starts fresh on resume, a scope cut tracked on #2114.
     #[serde(default)]
     pub pending_tool_calls: Option<Vec<ToolCall>>,
-    /// (#2114 finding N6) The `tool_seq` the FIRST entry of
-    /// `pending_tool_calls` will get when it's dispatched — i.e. how many
-    /// of this turn's tool calls were already completed as of this write.
-    /// Without this, a resume's catch-up pass would renumber its calls
-    /// from 0, so the SAME call could show two different `tool_seq`
-    /// values across a kill-and-resume (once from the original run, once
-    /// from the catch-up) in `trajectory.jsonl`. Meaningless (left at 0)
-    /// when `pending_tool_calls` is `None`.
+    /// So a call keeps one `tool_seq` across a kill and resume: #3894.
     #[serde(default)]
     pub pending_tool_calls_seq_base: u32,
-    /// (#3074) `pending_tool_calls[0]` had BEGUN executing when this was
-    /// written: a snapshot taken just before dispatching a tool that can
-    /// change the workspace (`Tool::may_change_workspace`). The next
-    /// post-result snapshot clears it. A resume that finds it set does not
-    /// run that call again: it hands the model a tool result saying the
-    /// call was interrupted and may have taken effect (see
-    /// `interrupted_call_notice`). A checkpoint without the field reads as
-    /// `false` and resumes exactly as before, so the schema version does not
-    /// move. Meaningless (left `false`) when `pending_tool_calls` is `None`.
+    /// The head had begun, so a resume reports it interrupted instead of re-running
+    /// it: #3074.
     #[serde(default)]
     pub pending_head_started: bool,
     pub written_at_unix_ms: u64,
 }
 
-/// `<out_dir>/checkpoint.json` — `out_dir` is the container's
-/// `/darkmux-out` mount in production (`trajectory::RUNTIME_OUT_BASE`), a
-/// tempdir in tests. See the module doc for why this moved off
-/// `<workspace>/.darkmux`.
+/// Why the out dir and not `<workspace>/.darkmux`: #2114.
 pub fn checkpoint_file_path(out_dir: &Path) -> PathBuf {
     out_dir.join("checkpoint.json")
 }
 
-/// Write atomically: serialize to a sibling temp file (named with this
-/// process's pid AND a nanosecond timestamp — pid alone repeats across a
-/// container restart on the same mount, which is exactly the moment two
-/// writes are most likely to race), fsync the temp file's contents, then
-/// `rename` over the real path and fsync the containing directory so the
-/// rename itself survives a crash (a rename can be atomic yet still be
-/// lost from a directory entry that was never flushed). Rename is atomic
-/// on POSIX when both paths share a filesystem, which they do here (both
-/// under the same mounted out-dir) — a reader never observes a
-/// partially-written checkpoint, and a container killed mid-write leaves
-/// the PREVIOUS complete checkpoint in place, never a torn one.
+/// Temp file, fsync, rename, fsync the directory: a reader never sees a torn
+/// checkpoint. Why the temp name carries a nanosecond timestamp: #3894.
 pub fn write_checkpoint(out_dir: &Path, checkpoint: &RunCheckpoint) -> std::io::Result<()> {
     std::fs::create_dir_all(out_dir)?;
     let final_path = checkpoint_file_path(out_dir);
@@ -200,19 +79,13 @@ pub fn write_checkpoint(out_dir: &Path, checkpoint: &RunCheckpoint) -> std::io::
     }
     std::fs::rename(&tmp_path, &final_path)?;
     if let Ok(dir_handle) = std::fs::File::open(out_dir) {
-        // Best-effort: fsyncing a directory handle isn't supported on
-        // every platform (notably Windows), so a failure here doesn't
-        // fail the write — the rename itself already landed.
+        // Best-effort: not every platform can fsync a directory, and the rename landed.
         let _ = dir_handle.sync_all();
     }
     Ok(())
 }
 
-/// Read + parse a checkpoint written by `write_checkpoint`. Errors
-/// propagate (not swallowed): resuming is an explicit operator/host
-/// action (`--resume <path>`), so a missing or corrupt checkpoint should
-/// fail the dispatch loudly rather than silently starting fresh under a
-/// name that looked like a resume.
+/// Errors propagate: a resume is explicit, so a bad checkpoint fails the dispatch.
 pub fn read_checkpoint(path: &Path) -> anyhow::Result<RunCheckpoint> {
     let contents = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("reading checkpoint {}: {e}", path.display()))?;
@@ -229,59 +102,8 @@ pub fn read_checkpoint(path: &Path) -> anyhow::Result<RunCheckpoint> {
     Ok(checkpoint)
 }
 
-/// **What this closes, and what it does NOT (security audit, #2114 resume
-/// follow-up — read this before trusting a resume):** this refuses a
-/// CROSS-ROLE or CROSS-PROMPT resume — a checkpoint written under a
-/// different role, or a different system prompt than the one THIS run was
-/// launched with. It does **NOT** defend against a SAME-ROLE forgery: a
-/// resume replays `pending_tool_calls` verbatim (the NAME is checked
-/// against this run's own tool allowlist below, but the ARGUMENTS are
-/// never validated), and every prior assistant/tool message not in
-/// `pending_tool_calls` is restored from the file with zero validation at
-/// all. `/darkmux-out` stays read-write even when `/workspace` is `:ro`
-/// (crawl-kind dispatches), so a prompt-injected model can still shape —
-/// or, with a file-write tool reaching that mount, outright forge — a
-/// same-role checkpoint's tool arguments or its non-pending history, and a
-/// later `--resume-from` under the SAME role replays it unchanged.
-/// Checkpoint integrity (making the file itself untamperable by the model
-/// it's checkpointing) is a follow-up: the real fix is uid separation
-/// between the runtime process and the tool-executing processes inside
-/// the container, so a tool call can never write the runtime's own
-/// checkpoint file. Until that lands, `--resume-from` is an
-/// operator-explicit action on a same-role run the operator trusts, not a
-/// boundary against a compromised one — see `--resume-from`'s own CLI
-/// help (host side, `src/cli.rs`).
-///
-/// `read_checkpoint` above only validates the SHAPE (parses, schema
-/// version matches); this validates the cross-role/cross-prompt SAFETY
-/// this function actually can, against context this run has, never the
-/// file's own claims. Called from `lib.rs` once `tools`/`initial_messages`
-/// are resolved — `read_checkpoint` alone stays callable standalone
-/// (tests, the "missing/corrupt" early-fail path) without needing that
-/// context. The host closes a THIRD leg (workspace mount-mode/path) that
-/// this runtime-side function has no visibility into at all — see
-/// `dispatch_internal::stage_resume_checkpoint`'s own doc.
-///
-/// Two independent checks, BOTH must hold — never "fixes up" a failing
-/// checkpoint, only refuses outright:
-///
-/// 1. Every `pending_tool_calls[].function.name` must be a tool THIS run
-///    actually granted (`allowed_tool_names`, this run's OWN resolved
-///    tool-allowlist, never the checkpoint's). Catches a checkpoint naming
-///    a tool call this run never granted — most acutely a checkpoint
-///    written under a MORE permissive role/tool set and resumed under a
-///    less permissive one. Does NOT validate the call's ARGUMENTS — see
-///    this fn's own top-level doc.
-/// 2. The checkpoint's own system message (`messages[0]`, `role ==
-///    "system"`) must be BYTE-IDENTICAL to `fresh_system_message` — the
-///    system prompt THIS run was launched with. Compaction never rewrites
-///    index 0 (`compaction::PRESERVE_HEAD >= 1` keeps it in place across
-///    every compaction generation), so this holds on every LEGITIMATE
-///    resume of the SAME role. A mismatch is often BENIGN (the role's
-///    `.md` prompt was edited, `~/.darkmux/identity.md` changed, or this
-///    darkmux build differs from the one that wrote the checkpoint — see
-///    the refusal message below, which names both readings rather than
-///    asserting forgery).
+/// Refuses a cross-role or cross-prompt resume only; it does not defend against a
+/// same-role forgery. What it checks and what it cannot: #3894.
 pub fn validate_for_resume(
     checkpoint: &RunCheckpoint,
     allowed_tool_names: &[&str],
@@ -319,17 +141,8 @@ pub fn validate_for_resume(
     Ok(())
 }
 
-/// (#3074) The state to record just BEFORE a tool call is dispatched, so a kill
-/// while that call runs leaves a checkpoint saying it had started.
-///
-/// Without it the only checkpoint on disk is the one from before the call, and a
-/// resume dispatches the call again: a `bash` that appended to a file appends
-/// twice. With it, the resume knows the head of `pending` began executing and
-/// hands the model `interrupted_call_notice` instead of replaying it.
-///
-/// Only a call that `Tool::may_change_workspace` is marked. Replaying a read is
-/// harmless, and a marker is a full checkpoint write (the whole transcript plus
-/// an fsync), so it is not paid for calls that do not need it.
+/// Recorded just before a call that may change the workspace is dispatched, so a
+/// kill mid-call leaves a checkpoint saying it began: #3074.
 pub struct ToolStart<'a> {
     pub out_dir: &'a Path,
     pub role_id: &'a str,
@@ -337,15 +150,14 @@ pub struct ToolStart<'a> {
     pub turns: u32,
     pub total_completion_tokens: u32,
     pub compactions: u32,
-    /// The calls of this turn not yet recorded, the one about to run first.
+    /// This turn's calls not yet recorded, the one about to run first.
     pub pending: &'a [ToolCall],
     /// The `tool_seq` of `pending[0]`.
     pub seq_base: u32,
 }
 
 impl ToolStart<'_> {
-    /// Best-effort, like every other checkpoint write: a failure is logged and
-    /// the dispatch continues without the marker.
+    /// Best-effort: a failure is logged and the dispatch continues without the marker.
     pub fn write(&self) {
         let Some(head) = self.pending.first() else { return };
         let changes_workspace = Tool::from_name(&head.function.name).is_some_and(Tool::may_change_workspace);
@@ -371,17 +183,13 @@ impl ToolStart<'_> {
     }
 }
 
-/// (#3074) What a resume tells the model in place of re-running `call`, the
-/// `idx`-th of the checkpoint's pending calls, when that call had already
-/// started. `None` for every call a resume should simply dispatch.
+/// `None` for every call a resume should simply dispatch: #3074.
 pub fn interrupted_call_notice(checkpoint: &RunCheckpoint, idx: usize, call: &ToolCall) -> Option<String> {
     if idx != 0 || !checkpoint.pending_head_started {
         return None;
     }
     let name = &call.function.name;
-    // `create_finding` / `create_mod` write to the output dir, not the
-    // workspace, so "inspect the workspace" would send the model nowhere. Their
-    // risk is a duplicate record.
+    // These two write to the output dir, so their risk is a duplicate record.
     let advice = match Tool::from_name(name) {
         Some(Tool::CreateFinding | Tool::CreateMod) => "the report may already have been recorded \
              and its result was lost. It was NOT re-run. Re-issue it only if you still need \
@@ -435,12 +243,6 @@ mod tests {
         assert_eq!(loaded.messages.len(), 2);
     }
 
-    /// A checkpoint carries only what a resume reads. The prompt-token,
-    /// rest-time and rest-count running totals had no reader on either side
-    /// (the host folds the trajectory, the loop rests per turn), so they are
-    /// not written; an older checkpoint that still carries them resumes.
-    /// `total_completion_tokens` stays: the resumed loop's cumulative
-    /// completion cap (`max_cumulative_completion_tokens`) reads it.
     #[test]
     fn a_checkpoint_carries_only_what_a_resume_reads() {
         let v = serde_json::to_value(sample()).unwrap();
@@ -525,7 +327,6 @@ mod tests {
         );
     }
 
-    // ─── security audit, #2114 resume follow-up: validate_for_resume ──────
 
     use crate::lmstudio::FunctionCall;
 
@@ -542,9 +343,7 @@ mod tests {
     fn validate_for_resume_refuses_a_pending_tool_call_outside_the_allowlist() {
         let mut checkpoint = sample();
         checkpoint.pending_tool_calls = Some(vec![tool_call("bash")]);
-        // "sys" (sample()'s system message) is byte-identical to what we
-        // pass as fresh_system_message below, so ONLY the tool-allowlist
-        // guard is under test here — "read" is granted, "bash" is not.
+        // Same system message, so only the tool allowlist is under test.
         let err = validate_for_resume(&checkpoint, &["read", "edit"], "sys").unwrap_err();
         assert!(
             format!("{err:#}").contains("RESUME CHECKPOINT REFUSED"),
@@ -565,8 +364,7 @@ mod tests {
 
     #[test]
     fn validate_for_resume_refuses_when_system_message_matches_but_tool_call_does_not() {
-        // Proves the two checks are independent — a matching system prompt
-        // alone is not enough to pass.
+        // A matching system prompt alone is not enough.
         let mut checkpoint = sample();
         checkpoint.pending_tool_calls = Some(vec![tool_call("exec")]);
         let err = validate_for_resume(&checkpoint, &["read"], "sys").unwrap_err();
@@ -577,24 +375,18 @@ mod tests {
     fn validate_for_resume_allows_the_happy_path_same_role_same_prompt_allowed_tools() {
         let mut checkpoint = sample();
         checkpoint.pending_tool_calls = Some(vec![tool_call("read")]);
-        // Byte-identical system message, and "read" is in the allowlist —
-        // both checks must pass; this is the resume the whole feature
-        // exists to allow.
         validate_for_resume(&checkpoint, &["read", "edit", "bash"], "sys")
             .expect("a same-role, same-prompt, allowed-tool checkpoint must resume cleanly");
     }
 
     #[test]
     fn validate_for_resume_allows_a_clean_turn_boundary_with_no_pending_tool_calls() {
-        // pending_tool_calls: None (the common case, no mid-turn kill) —
-        // the tool-allowlist check has nothing to check and must not
-        // spuriously refuse.
+        // No pending calls: the allowlist check has nothing to refuse.
         let checkpoint = sample();
         validate_for_resume(&checkpoint, &[], "sys")
             .expect("no pending tool calls means the allowlist check is a no-op");
     }
 
-    // ─── #3074: started-marker ────────────────────────────────────────────
 
     fn tool_start<'a>(out_dir: &'a Path, messages: &'a [Message], pending: &'a [ToolCall]) -> ToolStart<'a> {
         ToolStart {
@@ -636,9 +428,6 @@ mod tests {
         assert!(!checkpoint_file_path(out_dir.path()).exists(), "a replayed read is harmless");
     }
 
-    /// (#3074 review) The notice is worded per tool kind: `create_finding` and
-    /// `create_mod` write to the output dir, not the workspace, so telling the
-    /// model to inspect the workspace for their effect sends it nowhere.
     #[test]
     fn interrupted_call_notice_is_worded_per_tool_kind() {
         let mut checkpoint = sample();

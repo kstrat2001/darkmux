@@ -1,16 +1,5 @@
-//! SIGTERM/SIGINT handling (#3014): an execution a signal ends still closes
-//! its trajectory with a terminal `interrupted` record.
-//!
-//! The runtime is PID 1 in its container, and a process running as PID 1
-//! ignores SIGTERM unless it installs a handler, so without this `docker
-//! stop` waits out its grace period and kills the container with no record
-//! of why. SIGKILL cannot be caught and writes nothing; the host closes that
-//! gap (see the lab provider's trajectory preservation).
-//!
-//! The handler only does what is async-signal-safe: it writes the signal
-//! number to a pipe. A watcher thread reads the pipe, writes the terminal
-//! record through [`InterruptWriter`], and ends the process with the
-//! conventional 128 + signal exit code.
+//! SIGTERM/SIGINT close the trajectory with an `interrupted` record; the runtime
+//! is PID 1, which ignores SIGTERM without a handler: #3014.
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -30,13 +19,10 @@ extern "C" fn on_signal(sig: libc::c_int) {
     }
 }
 
-/// The signals that end an execution deliberately.
 const HANDLED: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGINT];
 
-/// Install the handlers and the watcher. `on_done` receives the exit code
-/// (128 + signal) after the terminal record is written; production passes
-/// `std::process::exit`. Returns `false` when the pipe could not be made, in
-/// which case the default dispositions stay in place.
+/// `on_done` gets 128 + signal after the record is written. `false` when the
+/// pipe could not be made, leaving the default dispositions.
 pub fn install(mut writer: InterruptWriter, on_done: fn(i32)) -> bool {
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: `fds` is a valid two-element array for pipe(2) to fill.
@@ -67,8 +53,6 @@ pub fn install(mut writer: InterruptWriter, on_done: fn(i32)) -> bool {
     true
 }
 
-/// Production wiring: install the handlers for `traj`, exiting the process
-/// with 128 + signal once the terminal record is written.
 pub fn install_for(traj: &crate::trajectory::Trajectory) {
     if let Some(writer) = traj.interrupt_writer() {
         install(writer, |code| std::process::exit(code));
@@ -109,8 +93,6 @@ mod tests {
             .collect()
     }
 
-    /// (#3014) Promise: an execution a SIGTERM ends has its events on disk
-    /// and a terminal `dispatch.complete` saying it was interrupted.
     #[test]
     #[serial_test::serial]
     fn a_sigterm_mid_run_writes_a_terminal_interrupted_record() {
@@ -134,8 +116,6 @@ mod tests {
         assert_eq!(last["result"], "interrupted");
     }
 
-    /// A run that already closed its trajectory does not get a second
-    /// terminal record from a late signal.
     #[test]
     #[serial_test::serial]
     fn a_signal_after_a_normal_finish_writes_nothing() {
@@ -149,8 +129,6 @@ mod tests {
         assert_eq!(completes, 1);
     }
 
-    /// The other order: the interrupt wins the race, so the run's own exit
-    /// writes nothing more.
     #[test]
     fn the_normal_exit_after_an_interrupt_writes_no_second_terminal_record() {
         let tmp = tempfile::tempdir().unwrap();
