@@ -1,16 +1,5 @@
-//! (#3569) `darkmux init`'s engine detection and `--add-engine`.
-//!
-//! Every run reports the engines darkmux starts servers for (Tensorfold,
-//! rec's Flint) that are installed here (`darkmux_profiles::engine::detect`),
-//! each usable or not and why, and says plainly when none is usable; LM
-//! Studio and a server are what the default-engine step reports. darkmux
-//! recommends none of them.
-//!
-//! `--add-engine <tensorfold|flint>` adds a detected engine to
-//! `profiles.json` (`darkmux_profiles::engine::add`): an endpoint and a
-//! profile running its model. It writes only after the operator confirms
-//! on the terminal; with no terminal, or on a dry run, it shows what it
-//! would add and writes nothing.
+//! `darkmux init`'s engine detection and `--add-engine`. darkmux recommends no engine.
+//! An add writes only after the operator confirms on a terminal. Why: #3569.
 
 use anyhow::{anyhow, Result};
 use darkmux_profiles::engine::add::{self, AddRequest, Planned};
@@ -18,9 +7,7 @@ use darkmux_profiles::engine::detect::{Detected, DetectedEngine, DetectedKind, D
 use std::io::IsTerminal;
 use std::path::Path;
 
-/// `--add-engine`'s value as the engine it names. Every engine detection
-/// knows parses (LM Studio is then refused by the add, naming why); any
-/// other word is refused naming the engines darkmux adds.
+/// LM Studio parses here and is then refused by the add, naming why.
 pub fn parse_engine(word: &str) -> Result<DetectedKind> {
     serde_json::from_value(serde_json::Value::from(word.trim().to_ascii_lowercase()))
         .ok()
@@ -28,13 +15,9 @@ pub fn parse_engine(word: &str) -> Result<DetectedKind> {
         .ok_or_else(|| anyhow!("--add-engine: `{word}` is not an engine darkmux adds; it adds `tensorfold` or `flint`"))
 }
 
-/// What `--add-engine` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddOutcome {
-    /// Written to profiles.json.
     Added(Planned),
-    /// Planned and shown; nothing was written (a dry run, no terminal, or
-    /// the operator said no). `why` says which.
     NotWritten {
         planned: Planned,
         why: &'static str,
@@ -42,7 +25,6 @@ pub enum AddOutcome {
     Refused(String),
 }
 
-/// The report lines for the engines found.
 pub fn detected_lines(d: &Detected) -> Vec<String> {
     if d.detected.is_empty() {
         return vec!["engines darkmux starts servers for: none installed (it looks for Tensorfold and rec's Flint).".to_string()];
@@ -100,22 +82,16 @@ fn configured_as(e: &DetectedEngine) -> String {
     }
 }
 
-/// The report line for an add.
 pub fn add_line(outcome: &AddOutcome, path: &Path) -> String {
     shown(&add_line_text(outcome, path))
 }
 
-/// Text an engine supplied (a model id, a reason), safe on a terminal: a
-/// control or invisible character is written as an escape, never acted on.
+/// A control or invisible character an engine supplied is escaped, never acted on.
 fn shown(text: &str) -> String {
     darkmux_types::user_files::escape_text(text)
 }
 
-/// The question `init --add-engine` asks before it writes: what it adds, as
-/// [`escape_text_strict`](darkmux_types::user_files::escape_text_strict)
-/// shows it. The summary names a model an engine listed, and a direction
-/// mark or joiner in it would make what is approved read differently from
-/// what is written.
+/// A direction mark or joiner in a model name would make what is approved differ from what is written. Why: #3569.
 fn add_question(summary: &str, path: &Path) -> String {
     darkmux_types::user_files::escape_text_strict(&format!("darkmux init: add {summary} to {}?", path.display()))
 }
@@ -140,7 +116,6 @@ pub trait Confirm {
     fn confirm(&mut self, question: &str) -> Option<bool>;
 }
 
-/// Asks on the terminal; with none, asks nobody.
 pub struct TerminalConfirm;
 
 impl Confirm for TerminalConfirm {
@@ -155,8 +130,6 @@ impl Confirm for TerminalConfirm {
     }
 }
 
-/// `question` and `[y/N]` on `out`, one line from `input`: `y` or `yes`
-/// confirms, anything else declines. Nobody to ask is `None`.
 pub fn ask_yes_no(
     interactive: bool,
     question: &str,
@@ -176,8 +149,6 @@ pub fn ask_yes_no(
     ))
 }
 
-/// Plan the add from what was found, ask, and write when confirmed.
-/// `text` is the registry at `path` as read; a dry run asks nobody.
 pub fn add_engine(
     req: &AddRequest,
     found: &Detected,
@@ -246,7 +217,6 @@ mod tests {
 
     const REGISTRY: &str = "{\n  \"profiles\": {\n    \"worker\": { \"models\": [ { \"id\": \"qwen\", \"n_ctx\": 8192 } ] }\n  }\n}\n";
 
-    /// Only the engines darkmux adds parse, and a wrong word names them.
     #[test]
     fn add_engine_takes_the_engine_words() {
         assert_eq!(parse_engine("flint").unwrap(), DetectedKind::Flint);
@@ -270,8 +240,6 @@ mod tests {
         }
     }
 
-    /// The report says when nothing is installed, when nothing found is
-    /// usable, and names the command for an engine that can be added.
     #[test]
     fn the_report_says_when_nothing_is_usable_and_how_to_add_one() {
         assert!(detected_lines(&Detected::of(Vec::new()))[0].contains("none installed"));
@@ -302,8 +270,6 @@ mod tests {
         );
     }
 
-    /// The add writes only after a yes: no terminal, a no, or a dry run
-    /// leaves the file as it was, and a yes writes the planned registry.
     #[test]
     fn the_add_writes_only_after_a_yes() {
         let dir = tempfile::tempdir().unwrap();
@@ -347,7 +313,6 @@ mod tests {
             .starts_with("add engine: added endpoint `flint`"));
     }
 
-    /// A refused add says why and writes nothing.
     #[test]
     fn a_refused_add_says_why_and_writes_nothing() {
         let found = Detected::of(vec![flint(vec!["fl".into()])]);
@@ -377,8 +342,6 @@ mod tests {
         assert!(says.1.is_empty(), "nothing to confirm");
     }
 
-    /// The y/N prompt: `y` or `yes` confirms, anything else declines, and
-    /// nobody to ask is no answer.
     #[test]
     fn the_prompt_confirms_only_on_yes() {
         let ask = |interactive: bool, line: &str| {
@@ -392,8 +355,7 @@ mod tests {
         assert_eq!(ask(false, "y\n"), None);
     }
 
-    /// (#3569 review) What an engine supplied is shown escaped on the
-    /// terminal: a control character in a model id never reaches it as is.
+    /// Why: #3569.
     #[test]
     fn an_engines_control_characters_are_shown_escaped() {
         use darkmux_profiles::engine::detect::{judge_tensorfold, TensorfoldFacts};
@@ -418,8 +380,6 @@ mod tests {
             .any(char::is_control));
     }
 
-    /// The add question shows a direction mark or joiner in a model name as
-    /// text, so the model approved is the model written.
     #[test]
     fn the_add_question_shows_direction_marks_as_text() {
         let q = add_question("endpoint `flint` running qwen\u{200f}-7b\u{200f}", Path::new("/p/profiles.json"));

@@ -1,71 +1,36 @@
-//! darkmux — a lab and multiplexer for local LLM configurations.
-//!
-//! v0.2 in Rust. Ports the v0.1 TS prototype + the v0.2 lab foundation.
+//! darkmux: a lab and multiplexer for local LLM configurations.
 
 use anyhow::{Context, Result};
 use darkmux_profiles::engine;
 use clap::Parser;
 
-// The clap command tree (Cli/Cmd + every subcommand's arg struct) — split
-// out of main.rs (mechanical extraction, zero behavior change) alongside
-// fleet_cli/lab_cli. Glob-imported so every `FooCmd` variant type main.rs's
-// handlers already reference by bare name keeps resolving unchanged.
+// Glob-imported so handlers keep naming each `FooCmd` by its bare name.
 mod cli;
 mod cli_json;
 use cli::*;
 
-// SPIKE (#1388) — `darkmux acp`. See src/acp.rs module docs.
 mod acp;
-// The editor panel's generic `/mission list|launch|show` verbs (launch
-// planning over the merged mission-config registry) and the in-process
-// ephemeral graph runner `acp.rs`'s session/new and session/prompt
-// handlers call into. Split out of acp.rs
-// itself so the ACP wire-protocol plumbing and the registry/scheduler
-// wiring stay independently readable.
 mod acp_panel;
 
-// #463 workspace split — crew extracted to its own crate (the velocity-debt
-// target: touching dispatch_internal.rs now rebuilds only darkmux-crew + the
-// binary stub). Re-export keeps crate::crew::* resolving for the binary +
-// fleet.
 pub use darkmux_crew as crew;
-// #515 — doctor extracted (all deps now crates; resolves the plan's open
-// sub-decision). Re-export keeps crate::doctor::* resolving for serve.
 pub use darkmux_doctor as doctor;
-// #515 Tier B — eureka rules engine extracted. Re-export keeps crate::eureka::*
-// resolving for doctor/serve/lab.
 pub use darkmux_eureka as eureka;
-// #515 — fleet extracted (deps crew/flow/types all crates now). Re-export
-// keeps crate::fleet::* resolving for serve/phase_review.
 pub use darkmux_fleet as fleet;
-// (#2265) `darkmux finding` — the write-once finding store's read verbs plus
-// `sync`, the store's second producer after the live dispatch tailer.
 mod finding_cli;
-// (#2265) `darkmux mod` — the mod store's CLI producer plus its read verbs.
-// A mod is a KIT: instructions plus data, opaque to darkmux.
+// A mod is a kit: instructions plus data, opaque to darkmux. Why: #2265.
 mod mod_cli;
-// `darkmux machine` roster-facing handlers — split out of main.rs alongside cli/lab_cli.
 mod fleet_cli;
 mod machine_list;
 mod profile_remote;
 mod fleet_defaults;
-// #463 workspace split — flow extracted to the darkmux-flow crate. The
-// re-export keeps all existing `crate::flow::*` paths resolving unchanged.
 pub use darkmux_flow as flow;
 mod flow_cli;
-// #515 — zero-edge leaf extracted to darkmux-hardware. Re-export keeps
-// crate::hardware::* resolving for heuristics/eureka/recommendations/doctor/etc.
 pub use darkmux_hardware as hardware;
-// #515 Tier B — per-tier heuristics extracted. Re-export keeps
-// crate::heuristics::* resolving for recommendations/doctor.
 pub use darkmux_heuristics as heuristics;
 mod init;
 mod init_engine;
 mod init_detect;
-// #515 — lab harness extracted (lab + workloads + providers). Re-exports keep
-// crate::{lab,workloads,providers}::* resolving for main.
 pub use darkmux_lab::lab;
-// `darkmux lab` command handlers — split out of main.rs alongside cli/fleet_cli.
 mod lab_cli;
 mod config_cmd;
 mod conventions;
@@ -75,62 +40,27 @@ mod run_list;
 mod run_records;
 mod mission_config_cli;
 mod coder_phase;
-// (#2112) Power-posture pre-flight — battery/Low-Power-Mode warnings + the
-// serious/critical-thermal refusal, called once from each long-mission
-// entry point (`mission_launch::launch`).
 mod preflight;
-// `darkmux mission launch crawl` (#1959 packet 2) — the crawl launcher,
-// a dedicated launcher: it needs execution shape the generic
-// mission_config::interpret + scheduler path has no seam for. See its own
-// module doc.
 mod mission_launch;
-// (#2131) The shared SIGINT/SIGTERM/SIGHUP-aware finalize guard + child
-// reaping used by the `mission launch` launchers (crawl,
-// generic/coder-phase) — extracted from #2124/#2130's review-only
-// `review_finalize_guard.rs`, which this replaces.
 mod launch_guard;
 pub use darkmux_lab::providers;
-// (#1698 Packet A) The radio interpreter core (catalog compiler, closed-set
-// router, frozen prompt assembly) — surface-neutral engine capability. See
-// its own module doc for the surface-neutrality + two-seat receiver design.
 mod radio;
-// (#1698 Packet A) The `darkmux radio` CLI verb — thin execution wiring
-// over `radio.rs`, reusing `acp_panel`'s ephemeral runner + routing plan.
 mod radio_cli;
-// (#1698 Packet B2) The radio interpreter's ANSWERING seat — grounding
-// assembler + artifact shelf + the answering dispatch. See its own module
-// doc.
 mod radio_answer;
-// (#2917) Is the instance radio would send to busy? Facts from `lms ps` and
-// the residency-lease registry, checked BEFORE a request is sent.
 mod radio_busy;
 mod radio_index;
 mod card_status;
 mod machine_servers;
 mod role_cli;
-// `darkmux client` (local prototype): pairing an app and its scoped work.
 mod client_cli;
-// #515 — serve daemon extracted (final crate; deps doctor/eureka/fleet/crew/
-// flow/profiles all crates). Re-export keeps crate::serve::* resolving for
-// main + phase_review.
 pub use darkmux_serve as serve;
 mod skills;
 mod phase_review;
-// (#3112) Hidden helper subcommands (`darkmux runtime …`), routed first.
+// Hidden helper subcommands, routed first. Why: #3112.
 mod multicall;
-// #463 workspace split (PR2) — profiles/ownership extracted to the
-// darkmux-profiles crate. These re-exports keep crate::{profiles,
-// ownership}::* paths resolving. (2.0, #1405: the `runtime` module — the
-// legacy openclaw config-file patcher — was removed. #316 stage 3.7: `lms`
-// is private to the engine facade's LM Studio backend.)
 pub use darkmux_profiles::profiles;
 pub use darkmux_profiles::ownership;
-// #463 workspace split — types extracted to the darkmux-types crate. The
-// re-export keeps all existing `crate::types::*` paths resolving unchanged.
 pub use darkmux_types as types;
-// #463 — workdir lifted into darkmux-types (leaf util shared by crew + fleet,
-// so crew can use it without a binary-resident edge). Re-export keeps
-// crate::workdir::* resolving for fleet + other binary modules.
 pub use darkmux_types::workdir;
 pub use darkmux_lab::workloads;
 
@@ -140,27 +70,23 @@ pub(crate) fn test_session(nonce: &str) -> darkmux_types::session_id::SessionId 
     darkmux_types::session_id::SessionId::adhoc(test_run(), "coder", nonce)
 }
 
-/// A test's mission run.
 #[cfg(test)]
 pub(crate) fn test_run() -> darkmux_types::session_id::RunId {
     darkmux_types::session_id::RunId::mission("m-test").expect("a literal run id is never empty")
 }
 
 fn main() -> multicall::Exit {
-    // (#3112) A hidden helper (`darkmux runtime …`) is handed over before
-    // anything else runs (`multicall`'s module doc says why).
+    // Handed over before anything else runs. Why: #3112.
     match multicall::hand_over() {
         Some(code) => multicall::Exit::Helper(code),
         None => {
-            // (#3112 review) Which file this process started from, before
-            // anything can replace it: a Seatbelt dispatch runs only that.
+            // Before anything can replace it: a Seatbelt dispatch runs only that file. Why: #3112.
             darkmux_crew::dispatch_internal::note_executable_at_start();
             multicall::Exit::Darkmux(darkmux_main())
         }
     }
 }
 
-/// Every darkmux command but the runtime.
 fn darkmux_main() -> Result<()> {
     providers::register_builtins()?;
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -171,15 +97,9 @@ fn darkmux_main() -> Result<()> {
     std::process::exit(code);
 }
 
-/// The ONE check of a retired or renamed setting's env var. Every command but
-/// `doctor` (which reports it) and `config` (which fixes it) refuses to start
-/// while one whose loss would change behavior is set, and warns once about
-/// one that nothing reads (and about a leftover `config.json` key at its old
-/// default); `--help` / `--version` never reach `run`.
+/// The one check of a retired setting's env var; `doctor` reports it and `config` fixes it, so both start.
 fn refuse_retired_env(cmd: &Cmd) -> Result<()> {
-    // (#2664) A relative `DARKMUX_HOME` would put every read and write,
-    // `config set` included, under a root that depends on the directory the
-    // command runs in. Only `doctor`, which reports it, starts.
+    // A relative `DARKMUX_HOME` puts every read and write under the working directory. Why: #2664.
     if !matches!(cmd, Cmd::Doctor { .. }) {
         if let Some(problem) = darkmux_types::paths::relative_home_problem() {
             anyhow::bail!(problem);
@@ -191,12 +111,7 @@ fn refuse_retired_env(cmd: &Cmd) -> Result<()> {
     for leftover in darkmux_types::config_access::check_retired_env()? {
         eprintln!("warning: {}", leftover.line);
     }
-    // A retired `config.json` key at its old default warns the same way and
-    // starts everything (#3057); a value ignoring which would change
-    // something is refused by the preflight of every command that starts work
-    // (dispatch, mission launch, lab run, fleet submission, serve). A command
-    // with no preflight (a read such as `run list`) is never refused over the
-    // file, so it prints the problem as a warning instead of staying silent.
+    // A command with no preflight is never refused over the file, so it warns instead. Why: #3057.
     for leftover in darkmux_types::user_files::config_json_warnings() {
         eprintln!("warning: {leftover}");
     }
@@ -213,9 +128,6 @@ fn refuse_retired_env(cmd: &Cmd) -> Result<()> {
 fn run(cmd: Cmd) -> Result<i32> {
     match cmd {
         Cmd::Lab { sub } => lab_cli::cmd_lab(sub),
-        // (#1426) `dispatch` promoted to a top-level verb — the task-grain
-        // execution entry. Relocated out of the `crew` family (`dispatch`
-        // retired) with the message reshaped to a positional + stdin source.
         Cmd::Dispatch {
             role,
             message,
@@ -255,10 +167,7 @@ fn run(cmd: Cmd) -> Result<i32> {
         }),
         Cmd::Doctor { probe } => cmd_doctor(darkmux_types::diagnostics::verbose_flag(), probe),
         Cmd::Profile { sub } => cmd_profile(sub),
-        // (#1426) Bare `machine` routes to `machine status` (no id) — one
-        // code path, no separate overview render.
         Cmd::Machine { sub } => cmd_machine(sub),
-        // (#1426, decision 17) One verb per KIND of thing darkmux knows.
         Cmd::Memory { sub } => match sub {
             cli::MemoryCmd::Lesson { sub } => cmd_lessons(sub),
             cli::MemoryCmd::Correction { sub } => cmd_correction(sub),
@@ -300,42 +209,23 @@ fn run(cmd: Cmd) -> Result<i32> {
             flows_dir,
             lab_dir,
         } => cmd_serve(port, bind, flows_dir, lab_dir),
-        // SPIKE (#1388) — see src/acp.rs module docs.
         Cmd::Acp => acp::run(),
-        // (#1698 Packet A) — see src/radio.rs / src/radio_cli.rs module docs.
         Cmd::Radio { text, dry_run } => radio_cli::run(&text, dry_run),
         Cmd::Client { sub } => client_cli::run(sub),
     }
 }
 
-/// `darkmux serve`: resolves the listen address and the run sources, then
-/// runs the daemon.
 fn cmd_serve(
     port: Option<u16>,
     bind: Option<String>,
     flows_dir: Option<std::path::PathBuf>,
     lab_dir: Option<std::path::PathBuf>,
 ) -> Result<i32> {
-    // (#2765) `--port`/`--bind` still win outright; unset now falls
-    // through to `env(DARKMUX_SERVE_*) > config.serve.* > built-in`
-    // — the SAME resolution every client-side daemon probe reads, so
-    // the two halves cannot land on different ports the way they
-    // could when the port lived only in this command line.
+    // The same resolution every client-side daemon probe reads, so the two halves agree. Why: #2765.
     let (port, bind) = serve::resolve_listen_addr(port, bind);
     let flows_dir = flows_dir.unwrap_or_else(crate::flow::flows_dir);
-    // (#1585) `--lab-dir` > `DARKMUX_LAB_DIR` > `config.dirs.lab` >
-    // `~/.darkmux/lab`. The flag still wins; the tiers beneath it are
-    // new, and `Some(...)` is now unconditional.
-    //
-    // This REPLACES #1247's opt-in ("no config tier and no built-in
-    // default — the lab lens only ever reads a directory the operator
-    // explicitly named"). That was right while lab was a separate
-    // side-lens: unset meant "not using it." #1508 made lab one of the
-    // three sources feeding `/runs`, at which point unset stopped
-    // meaning that and started meaning "a source of your primary run
-    // view is silently missing" — measured: 247 lab runs on disk, zero
-    // visible anywhere. Optionality is part of a subsystem's contract,
-    // and promoting it into a shared read-model changes that contract.
+    // Unset would silently drop a source of the primary run view, so lab always has a dir.
+    // Why: #1585, #1508.
     let lab_dir = Some(lab_dir.unwrap_or_else(darkmux_types::config_access::lab_dir));
     serve::run(port, bind, flows_dir, lab_dir)?;
     Ok(0)
@@ -483,10 +373,7 @@ fn lessons_remove(id: i64, global: bool) -> Result<i32> {
 fn lessons_export(global: bool) -> Result<i32> {
     use darkmux_crew::lessons;
         let (path, _) = lessons_tier(global);
-        // export reads the store; if absent, emit an empty envelope rather
-        // than creating the db (a read must not write). Build the envelope
-        // through `LessonsExport` so the wire shape is single-sourced with
-        // `import_json` — the two can't drift.
+        // A read must not create the db; built through `LessonsExport` so the shape matches `import_json`.
         let env = lessons::LessonsExport {
             schema_version: lessons::LESSONS_SCHEMA_VERSION,
             lessons: lessons::load_entries(&path)?,
@@ -551,8 +438,6 @@ fn lessons_recall(term: Option<&str>, file: Option<&str>, json: bool) -> Result<
         Ok(0)
 }
 
-/// Resolve the `(db path, label)` for a lessons tier — repo (this engagement)
-/// by default, user-global when `--global`. Shared by the mutating verbs.
 fn lessons_tier(global: bool) -> (std::path::PathBuf, &'static str) {
     use darkmux_crew::lessons;
     if global {
@@ -562,8 +447,6 @@ fn lessons_tier(global: bool) -> (std::path::PathBuf, &'static str) {
     }
 }
 
-/// The phase sessions `memory correction list --mission <mid>` scans: the
-/// coder runs of the mission's own phases.
 fn correction_phase_sessions(mid: &str) -> Result<crew::corrections::PhaseSessions> {
     fleet::validate_identifier("mission", mid)?;
     let missions = crew::loader::load_missions()?;
@@ -574,13 +457,7 @@ fn correction_phase_sessions(mid: &str) -> Result<crew::corrections::PhaseSessio
     Ok(crew::corrections::PhaseSessions::new(mid, m.phase_ids.iter().cloned()))
 }
 
-/// (#1426, decision 17) `memory correction list` — the first verb #849's
-/// persisted adjudication corrections have ever had. Read-only: corrections are
-/// recorded by the review path as flow notes, never authored here.
-///
-/// Reads through `crew::corrections::scan`, the SAME definition the coder-brief
-/// injection reads, so `--mission` shows precisely the set that mission's next
-/// brief would carry — the verb can't drift from the behavior it reports on.
+/// Reads through `crew::corrections::scan`, the same definition the coder brief reads. Why: #1426.
 fn cmd_correction(sub: CorrectionCmd) -> Result<i32> {
     match sub {
         CorrectionCmd::List {
@@ -589,10 +466,7 @@ fn cmd_correction(sub: CorrectionCmd) -> Result<i32> {
             days,
             json: cli::JsonFlagPlain { json },
         } => {
-            // Resolve the scope. A mission resolves to its phases' coder
-            // runs (the same scope the brief uses — an exact phase match,
-            // never a prefix, which would bleed a sibling mission whose id
-            // is a hyphen-extension, #849).
+            // An exact phase match, never a prefix, which would bleed a hyphen-extended sibling mission. Why: #849.
             let phases = mission.as_deref().map(correction_phase_sessions).transpose()?;
             let scope = match (&phases, &execution) {
                 (Some(p), _) => crew::corrections::Scope::Phases(p),
@@ -673,12 +547,8 @@ fn print_lessons_tier(label: &str, entries: &[darkmux_crew::lessons::Lesson]) {
 fn cmd_doctor(verbose: bool, probe: bool) -> Result<i32> {
     let mut report = doctor::run();
 
-    // (#1426) Installed darkmux-* skills freshness. The check lives in the
-    // doctor crate as a pure evaluator; the embedded reference set and install
-    // targets are supplied here from the root crate that owns the `include_str!`
-    // skill embed (the doctor crate can't depend on this binary crate). Appended
-    // after `run()` — the same shape as the endpoint probes below, but taking an
-    // input rather than reading it for itself.
+    // The doctor crate cannot depend on this binary's `include_str!` skill embed, so it is supplied here.
+    // Why: #1426.
     let embedded_skills: Vec<doctor::EmbeddedSkill> = skills::embedded_skills()
         .iter()
         .map(|(name, content)| doctor::EmbeddedSkill {
@@ -689,9 +559,7 @@ fn cmd_doctor(verbose: bool, probe: bool) -> Result<i32> {
     let skill_targets = skills::install_target_dirs().unwrap_or_default();
     report.checks.push(doctor::check_installed_skills_freshness(&skill_targets, &embedded_skills));
 
-    // (#2312, #2430) The mission-config check needs the kinds' declared ports,
-    // which only the root crate can assemble: the coder-phase kinds live here.
-    // The catalog is the one `mission launch` validates against.
+    // Only the root crate can assemble the kinds' declared ports. Why: #2312, #2430.
     match mission_launch::kind_catalog() {
         Ok(catalog) => report.checks.push(doctor::check_mission_config_registry(&catalog)),
         Err(e) => report.checks.push(doctor::Check {
@@ -702,32 +570,20 @@ fn cmd_doctor(verbose: bool, probe: bool) -> Result<i32> {
         }),
     }
 
-    // (#2924) Fleet-roster rows: a loopback address no peer can use, and an
-    // entry not named by its machine's machine_id. Appended here because they
-    // read the roster (darkmux-fleet), which the doctor crate does not depend
-    // on — it evaluates, this layer gathers.
+    // Gathered here: the doctor crate does not depend on darkmux-fleet. Why: #2924.
     report.checks.extend(fleet_cli::roster_doctor_checks());
-    // (#2916) Fleet work submission: token, identity provider, listener,
-    // allow-list, and the retired Redis queue if it is still there.
     report.checks.extend(fleet_cli::fleet_submission_doctor_checks());
-    // (#3022) The fleet hub and the defaults it hands out, read from the same
-    // fleet view `machine list` prints.
     report.checks.extend(fleet_defaults::doctor_checks());
-    // Client workspaces no paired app owns, and how to give one to a client.
     report.checks.extend(client_cli::doctor_checks());
 
-    // (#1177) Opt-in live endpoint probes append to the same report so they
-    // share the verdict/exit-code path — a failed probe exits 1 like any
-    // failed check.
+    // Same verdict and exit-code path as every check. Why: #1177.
     let probe_checks = if probe {
         doctor::probe_unmanaged_endpoints()
     } else {
         Vec::new()
     };
     report.checks.extend(probe_checks);
-    // (5.0) Rendering into the console for a viewer that is not this machine:
-    // every check above ran; only what is printed is shaped (the exit code
-    // below still reads the full report).
+    // Only what is printed is shaped for a remote viewer; the exit code reads the full report.
     let mut shown = report.clone();
     if darkmux_types::panel_audience::remote() {
         doctor::shape_for_remote(&mut shown, &darkmux_serve::panel_withheld());
@@ -741,11 +597,7 @@ fn cmd_doctor(verbose: bool, probe: bool) -> Result<i32> {
     })
 }
 
-/// Every check's text as `doctor` prints it, escaped: a row can quote what
-/// another system said (an endpoint probe's reply, a peer's card through the
-/// hub, a model id), so an escape sequence in it is shown as text and never
-/// acted on. Lines are kept in a message or hint; a name is one line.
-/// Already-escaped text is unchanged (`escape_text` leaves `\` alone).
+/// A row can quote what another system said, so an escape sequence is shown as text, never acted on.
 fn escape_doctor_text(report: &mut doctor::DoctorReport) {
     use darkmux_types::user_files::{escape_text, escape_text_keeping_lines};
     for c in &mut report.checks {
@@ -755,20 +607,12 @@ fn escape_doctor_text(report: &mut doctor::DoctorReport) {
     }
 }
 
-/// Surface LMStudio models not yet covered by any profile, with task-class
-/// hints and a one-liner reason per model. Helps a user discover that a
-/// freshly-downloaded model could be added to the registry.
 fn cmd_scan(config: Option<&str>) -> Result<i32> {
-    // Distinguish "no registry yet" (silent empty — fresh user) from
-    // "registry exists but failed to parse / validate" (warn loudly so the
-    // user knows their registry is broken — silent fallthrough would
-    // misleadingly flag every loaded model as uncovered).
+    // No registry is a silent fresh start; a broken one warns, or every model would read as uncovered.
     let registry_loaded = match profiles::load_registry(config) {
         Ok(r) => Some(r),
         Err(e) => {
             let msg = e.to_string();
-            // Heuristic: "not found" / "no profile registry" → first-run case;
-            // anything else is a real load failure worth surfacing.
             if msg.contains("no profile registry") {
                 None
             } else {
@@ -813,10 +657,7 @@ fn cmd_scan(config: Option<&str>) -> Result<i32> {
         return Ok(0);
     }
 
-    // Pre-pass: detect derived-name collisions between uncovered models.
-    // Two models with different publishers but the same base name (e.g.
-    // unsloth/Qwen-7B and lmstudio-community/Qwen-7B) would each draft into
-    // the same profile name and silently clobber each other in the registry.
+    // Two publishers' same base name would draft one profile name and clobber each other.
     let mut name_collisions: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for m in &uncovered {
@@ -902,11 +743,6 @@ fn cmd_scan(config: Option<&str>) -> Result<i32> {
     Ok(0)
 }
 
-/// Compose a sensible default profile name from a model id + task class.
-/// Strips publisher prefixes (e.g. `mlx-community/`), lowercases, replaces
-/// underscores/spaces with dashes, drops anything that isn't alphanumeric +
-/// dash + dot. Trims leading/trailing dashes; if the result starts with a
-/// non-alphanumeric, prepends "model".
 fn derive_profile_name(model_id: &str, task: heuristics::TaskClass) -> String {
     let last_segment = model_id.rsplit('/').next().unwrap_or(model_id);
     let cleaned: String = last_segment
@@ -947,9 +783,7 @@ fn cmd_role(sub: RoleCmd) -> Result<i32> {
     }
 }
 
-/// (#2265) The mod family — record how something could change, and read what
-/// was recorded. The kit is stored and printed verbatim; darkmux never opens
-/// one.
+/// The kit is stored and printed verbatim; darkmux never opens one. Why: #2265.
 fn cmd_mod(sub: cli::ModCmd) -> Result<i32> {
     match sub {
         cli::ModCmd::Create {
@@ -976,9 +810,7 @@ fn cmd_mod(sub: cli::ModCmd) -> Result<i32> {
     }
 }
 
-/// (#2265) The finding family — read the store, and replay the flow stream
-/// into it. Read-only over operator state; `sync` writes only records that are
-/// missing, and never overwrites one that exists.
+/// `sync` writes only missing records and never overwrites one. Why: #2265.
 fn cmd_finding(sub: cli::FindingCmd) -> Result<i32> {
     match sub {
         cli::FindingCmd::List { mission, execution, rule, json: cli::JsonFlag { json } } => {
@@ -1002,12 +834,7 @@ fn cmd_mission(sub: MissionCmd) -> Result<i32> {
             coder_phase::finalize(&id, reasoning.as_deref())
         }
         MissionCmd::Launch { config_id, input, params, timeout, dry_run, force } => {
-            // (#1959) `--dry-run` reaches every launch path (crawl,
-            // review, generic step-graph) the SAME way any other input
-            // does — a synthetic `--param dry_run=true` appended here,
-            // never a separate function parameter threaded through three
-            // different launcher signatures. (#2112) `--force` rides the
-            // same mechanism for the power-posture pre-flight refusal.
+            // `--dry-run` and `--force` reach every launch path as a synthetic `--param`. Why: #1959, #2112.
             let mut params = params;
             if dry_run {
                 params.push("dry_run=true".to_string());
@@ -1025,9 +852,7 @@ fn cmd_mission(sub: MissionCmd) -> Result<i32> {
     }
 }
 
-/// (#1426) Owned fields of the top-level `dispatch` verb — a plain carrier so
-/// the handler takes ONE argument (clippy `too_many_arguments`) rather than
-/// the fifteen the clap variant unpacks into.
+/// One argument for the handler (clippy `too_many_arguments`).
 struct DispatchInvocation {
     role: String,
     message: Option<String>,
@@ -1048,42 +873,25 @@ struct DispatchInvocation {
     resume_from: Option<std::path::PathBuf>,
 }
 
-/// (F6) The placeholder a `--resume-from` dispatch carries when no message is
-/// given. The runtime replaces its `messages` with the checkpoint history on
-/// resume, so no message ever reaches the model, explicit or default; this text
-/// only fills the host's required prompt file and keeps the dispatch from
-/// reading stdin.
+/// The runtime replaces `messages` with the checkpoint history, so this only fills the prompt file and
+/// keeps the dispatch from reading stdin. Why: #3923.
 const RESUME_DEFAULT_MESSAGE: &str = "Continue the interrupted dispatch from its checkpoint.";
 
-/// The stderr note for a message given alongside `--resume-from`: a resume
-/// continues from the checkpoint, so the message is dropped, not delivered.
 fn resume_message_note(resuming: bool, message_given: bool) -> Option<&'static str> {
     (resuming && message_given).then_some(
         "darkmux dispatch: the message is ignored on --resume-from; the dispatch continues from the checkpoint.",
     )
 }
 
-/// The dispatch message in precedence order. `message` and `message_from_file`
-/// arrive as clap parsed them (mutually exclusive), so `role` is only for the
-/// usage guidance. A `resuming` dispatch with no message of its own takes
-/// [`RESUME_DEFAULT_MESSAGE`] instead of reading stdin.
+/// clap makes `message` and `message_from_file` mutually exclusive; `role` is only for usage guidance.
 fn resolve_dispatch_message(
     role: &str,
     message: Option<String>,
     message_from_file: Option<std::path::PathBuf>,
     resuming: bool,
 ) -> Result<String> {
-    // (#1426) Resolve the message in precedence order: positional MESSAGE >
-    // `--message-from-file` > stdin. clap makes the positional and the file
-    // flag mutually exclusive, so at most one of the first two is present.
-    // When neither is given, read stdin to EOF byte-faithfully (no trim on the
-    // delivered message) so pipe composition works:
-    // `git diff | darkmux dispatch pr-reviewer`. A terminal stdin with no
-    // piped input would block forever waiting for EOF, so refuse loudly with
-    // usage guidance instead of hanging. An empty or whitespace-only source
-    // (empty `git diff`, a stray `echo |`, a blank brief file) likewise bails
-    // loudly rather than burning a container run on a blank brief — the trim
-    // is only the emptiness CHECK; real content is passed through unmodified.
+    // stdin is read byte-faithfully for pipes; a terminal stdin is refused rather than hung on, and a blank
+    // source refused rather than dispatched. Why: #1426.
     Ok(match (message, message_from_file) {
         (Some(m), _) => m,
         (None, Some(path)) => {
@@ -1127,48 +935,24 @@ fn resolve_dispatch_message(
     })
 }
 
-/// The `--finding` / `--mod` refs of a dispatch, each checked against its
-/// store, refused when the dispatch routes to another machine (#2295).
 fn checked_brief_refs(
     finding: &[String],
     mod_key: &[String],
     machine: Option<&str>,
 ) -> Result<Vec<darkmux_crew::brief_refs::BriefRef>> {
-    // (#2295) `--finding <key>` and `--mod <key>` (both repeatable): each
-    // named record's stored content is appended to the brief VERBATIM, after
-    // the operator's own message. A key that addresses no stored record is
-    // refused BEFORE any dispatch setup — dispatching with a silently missing
-    // block would send the role to work on a record it never saw.
-    //
-    // Findings first, then mods, each in the order given: clap collects the
-    // two flags into two lists, so their interleaving is not recoverable, and
-    // an order that is stated is better than one that looks meaningful and
-    // is not. A caller that needs a different order sets `brief_refs` on the
-    // step config directly — that, not the flags, is the list's home.
+    // A key naming no stored record is refused before any setup. Findings then mods: clap loses the
+    // interleaving. Why: #2295.
     let brief_refs: Vec<darkmux_crew::brief_refs::BriefRef> = finding
         .iter()
         .map(darkmux_crew::brief_refs::BriefRef::finding)
         .chain(mod_key.iter().map(darkmux_crew::brief_refs::BriefRef::mod_))
         .collect();
-    //
-    // (#2295 review, CRITICAL 1) The CLI CHECKS but does not append. The block
-    // is rendered once, in `DispatchInternalStepKind` — the point every
-    // producer of a `brief_refs` step config goes through, so a mission graph
-    // that sets the field gets the same brief this verb does. Checking here
-    // anyway is what keeps a typo cheap: it refuses before the ack gate and
-    // before any routing or container work, which the step kind (one layer
-    // down) could not do as early.
+    // Checked here, rendered once in `DispatchInternalStepKind`: a typo is refused before routing. Why: #2295.
     let brief_refs = darkmux_crew::brief_refs::check_all(
         &brief_refs,
         &darkmux_crew::brief_refs::StoreDirs::resolved(),
     )?;
-    // (#2295 review, CRITICAL 1) A cross-machine dispatch is published as a
-    // `WorkJob`, which has no field for these refs, and the peer's store is
-    // its own — so the remote step kind would resolve nothing and dispatch a
-    // brief with no block. Refuse instead: before this change the CLI appended
-    // the text into `message`, which made the gap invisible. Adding the field
-    // to `WorkJob` is a coordinated wire break (see the FLOW 1.36.0 entry) and
-    // is the real fix.
+    // A `WorkJob` has no field for these refs, so a cross-machine dispatch refuses them. Why: #2295.
     if !brief_refs.is_empty() {
         if let Some(target) = machine {
             let local = darkmux_flow::resolve_machine_id();
@@ -1188,17 +972,8 @@ fn checked_brief_refs(
     Ok(brief_refs)
 }
 
-/// (#1426) `darkmux dispatch <role> [MESSAGE]` — the task-grain execution
-/// entry, promoted from the retired `dispatch`. The plumbing is unchanged
-/// (`fleet::dispatch_routed`); only the message source is reshaped: the message
-/// is a positional argument, falls back to stdin when omitted, and can still be
-/// read from a file via `--message-from-file`.
 fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
-    // (#2947) Bad enum config refuses first: before the message is read
-    // from stdin, before brief refs resolve, and before the crew-of-one
-    // mission is minted. `--skip-preflight` does not waive it: that flag
-    // skips the Docker/daemon probe, and a bad config value is not a probe
-    // result that could be stale or wrong.
+    // Refused before anything else; `--skip-preflight` skips only the probe. Why: #2947.
     darkmux_crew::user_files::preflight(darkmux_types::config_enum::Scope::Dispatch)?;
     let DispatchInvocation {
         role,
@@ -1219,9 +994,7 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
         max_completion_tokens,
         resume_from,
     } = inv;
-    // (#2916 stage 2) The machine comes from the profile address: parsed
-    // here, before the message is read, so a malformed address is refused
-    // first. `dispatch_routed_via` splits it for the dispatch itself.
+    // Parsed before the message is read, so a malformed address is refused first. Why: #2916.
     let machine = profile
         .as_deref()
         .map(darkmux_types::profile_address::ProfileAddress::parse)
@@ -1235,33 +1008,21 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
     let brief_refs = checked_brief_refs(&finding, &mod_key, machine.as_deref())?;
     let opts = crew::dispatch::DispatchOpts {
         declared_runtimes: Default::default(),
-        // (#3461) `--workdir-git-writable`: a `--workdir` checkout's own
-        // `.git` is read-only unless asked.
         workdir_git_writable,
         finding_sites: None,
-        // (#2914) Work never runs on the utility model.
+        // Work never runs on the utility model. Why: #2914.
         allow_utility_model: false,
         remote_origin: None,
         live_channel: true,
-        // (#2774 review F2) Operator-settable now, so a checkpoint written
-        // under a read-only mount (every crawl unit) can actually be
-        // resumed — the resume gate refuses an origin-read-only checkpoint
-        // resumed read-write, and tier 4's own resume hint emits this flag.
+        // Settable so a checkpoint written under a read-only mount can be resumed. Why: #2774.
         workspace_read_only,
         record_context: None,
-        // The crew-of-one run this dispatch is, minted here so the route
-        // record, a fleet submission and the local run all carry it;
-        // `--name` names the dispatch within it.
+        // Minted here so the route record, a fleet submission and the local run all carry it; `--name` names the dispatch.
         session: crew::dispatch_as_crew_of_one::dispatch_session(&role, name),
         role_id: role,
         message,
         brief_refs,
-        // (#2480) `timeout_seconds` bounds ONLY the tool-less single-call
-        // paths (remote/hosted dispatch, the RADIO single-shot path) —
-        // unchanged behavior, same default as before the CLI flag became
-        // `Option`. `timeout_override_seconds` (below) is the NEW knob:
-        // the container-agentic path's per-invocation inactivity-budget
-        // override, which is what #2480 was actually filed against.
+        // Bounds only the tool-less single-call paths; `timeout_override_seconds` is the agentic one. Why: #2480.
         timeout_seconds: timeout.unwrap_or(600),
         skip_preflight,
         json,
@@ -1269,129 +1030,53 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
         // A CLI dispatch is its own crew-of-one run: it names no phase of
         // another mission.
         phase_id: None,
-        // (#2916 stage 2) Set from the `profile@machine` address by
-        // `dispatch_routed_via`, never from a flag.
+        // Set from the `profile@machine` address, never from a flag. Why: #2916.
         machine: None,
         wait: !no_wait,
-        // A bare `dispatch` carries no profile-derived compaction config here;
-        // the internal dispatch fills the runtime-required context window from
-        // the resolved `default_profile` (#632 — the runtime has no built-in
-        // context-window default), so a `default()` is safe. Lab + phase paths
-        // derive the full compaction config from the profile up front.
+        // Safe: the internal dispatch fills the context window from `default_profile`. Why: #632.
         compaction: crew::dispatch::CompactionDispatchArgs::default(),
-        // (#1054) `--profile <name>` selects a named profile from the machine's
-        // registry; when omitted (None) or undefined on this machine, model +
-        // context-window resolution fall back to the registry's
-        // `default_profile`. The lab path passes its own resolved name.
+        // Falls back to the registry's `default_profile` when omitted or undefined here. Why: #1054.
         profile_name: profile,
-        // (#984) No --profiles-file here; dispatch resolves env > default.
+        // No --profiles-file: dispatch resolves env > default. Why: #984.
         config_path: None,
-        // (#1199) force_container stays programmatic (bench-only); the
-        // completion cap is operator-facing for long single-shot outputs
-        // (e.g. many-finding hosted reviews).
+        // `force_container` stays programmatic (bench-only). Why: #1199.
         force_container: false,
         max_completion_tokens,
-        // (#703) operator-selected dispatch image; darkmux injects its runtime
-        // binary into it when it's not the default.
+        // darkmux injects its runtime binary into a non-default image. Why: #703.
         image,
         sandbox: None,
-        // Mock-model harness (v1): no CLI surface yet (deliberately — see
-        // darkmux's CLAUDE.md doctrine on shipping the underlying mechanism
-        // before the CLI verb). `None` on every operator-facing dispatch.
+        // Mock-model harness: no CLI surface yet, on purpose; `None` on every operator-facing dispatch. Why: #1337.
         model_base_url_override: None,
         step_id: None, // (#1483) set on the graph-step path only
         system_prompt_override: None,
         lab_inputs: None,
-        // (#2114 follow-up) `--resume-from <dir>` — the trigger for a
-        // checkpoint resume. `dispatch_internal::dispatch` verifies +
-        // stages the checkpoint; `None` (the default) preserves the
-        // fresh-start behavior.
         resume_from,
-        // (#2153) No CLI surface for naming an exact out dir — a bare
-        // `dispatch` always gets a fresh tempdir. Only the crawl launcher
-        // sets this today.
+        // No CLI surface: a bare `dispatch` always gets a fresh tempdir. Why: #2153.
         host_out: None,
         max_turns_override: None,
-        // (#2480) The CLI's only wiring site for this field — every other
-        // `DispatchOpts` construction in the workspace passes `None`.
         timeout_override_seconds: timeout,
     };
-    // (#2262) A bare `dispatch` installed no signal handling at all — the
-    // same gap #2131 closed for every `mission launch` launcher, never
-    // closed here. Without `arm()`, a caught SIGTERM/SIGINT/SIGHUP kills
-    // this process via the OS default disposition: no unwind, no `Drop`,
-    // the docker container (or curl child, for a tool-less hosted role)
-    // orphaned. `dispatch_as_crew_of_one` below already mints a real
-    // (cardinality-one) mission and reconciles it to a terminal status on
-    // ANY `Err`/`NodeStatus::Error` outcome (see its own `finalize`/
-    // `reconcile_on_error`) — the SAME `finalize_mission` a `mission
-    // launch` run reaches — and `dispatch_internal.rs`'s own
-    // `DispatchBookendGuard` already guarantees a `dispatch.error`
-    // liveness bookend on every exit from the dispatch call itself. So
-    // the only two things actually missing here are: (1) install the
-    // handlers so a signal becomes a flag instead of an outright kill,
-    // and (2) something to notice that flag and kill the blocked child —
-    // the docker path already self-kills via its own trajectory-tailer
-    // poll of `interrupt::is_set()` once the flag is live, but the
-    // tool-less remote/hosted `curl` path has no poll seam of its own
-    // (see `spawn_reap_watchdog`'s own doc). No new finalize/envelope
-    // guard is added here — one would be redundant with the crew-of-one
-    // machinery this call already goes through.
+    // Signals become a flag instead of a kill; the crew-of-one machinery already finalizes, so no new guard.
+    // Why: #2262.
     crate::launch_guard::arm();
     let _reap_watchdog = crate::launch_guard::spawn_reap_watchdog();
 
-    // (#1509) Route the LOCAL half of `dispatch_routed`'s routing decision
-    // through the engine as a crew of one (a full Mission -> Phase ->
-    // Task(role) -> Step graph at cardinality one, run through the SAME
-    // `run_step_graph` scheduler missions use) instead of the raw
-    // `crew::dispatch::dispatch` primitive — see
-    // `darkmux_crew::dispatch_as_crew_of_one`'s module doc for the full
-    // rationale (closes the #1487 residency-lease bypass a raw `dispatch`
-    // fell through). `profile@machine` routing (and every other caller of
-    // `fleet::dispatch_routed`) is untouched.
+    // The local half runs as a crew of one through the mission scheduler, closing a residency-lease bypass.
+    // Why: #1509, #1487.
     let result = match fleet::dispatch_routed_via(opts, crew::dispatch_as_crew_of_one::dispatch_as_crew_of_one) {
         Ok(r) => r,
         Err(e) => {
             print_refusal_envelope(json, &e);
-            // (#2462) `dispatch_as_crew_of_one::dispatch` already finalizes
-            // the crew-of-one mission (`finalize`/`reconcile_on_error`) to a
-            // terminal status BEFORE returning this `Err` — the terminal
-            // record is durable. Matching `mission launch`'s own shape
-            // (`reap_and_exit_on_signal`'s doc), a dispatch a signal
-            // actually ended now exits 130 instead of the default-error 1,
-            // so a wrapper script can tell "the operator stopped this" from
-            // the exit code alone, the same way it already can for `mission
-            // launch`. A no-op (falls through to the ordinary `Err` return
-            // below) when no signal was ever observed.
-            //
-            // (#2462 review) `report_*`, NOT the bare
-            // `reap_and_exit_on_signal`: the force-exit runs before `main`'s
-            // own error printing, so a bare call exits 130 having discarded
-            // the very interrupt message this change exists to produce. See
-            // that function's doc for the measurement, and for why this site
-            // keeps the hard exit where `radio_cli.rs` dropped it.
+            // A signal-ended dispatch exits 130, as `mission launch` does; `report_*` so the message prints first.
+            // Why: #2462.
             crate::launch_guard::report_reap_and_exit_on_signal(&e);
             return Err(e);
         }
     };
-    // (#1955) A `--json` caller receives stdout AND stderr as one payload and
-    // pays context for both. On a run that SUCCEEDED the prose is now pure
-    // overhead: the envelope carries the checkpoint tally, the detections and
-    // the host peaks, so twelve repetitions of `per-call budget reached` cost
-    // tokens to receive and say strictly less than `checkpoints.total`.
-    //
-    // Only on success. A failing dispatch's stderr is the diagnosis — the
-    // docker error, the model load failure, the escalation reason — and
-    // suppressing it to save context would trade a few hundred tokens for the
-    // ability to tell what went wrong. Quiet is for the boring case.
-    //
-    // stderr stays exactly as it is for a human at a terminal, which is the
-    // consumer it was written for and serves well.
+    // Quiet stderr under `--json` only on success: a failing dispatch's stderr is the diagnosis. Why: #1955.
     let quiet = json && result.exit_code == 0;
     if !quiet {
-        // Announce the resolved execution id on stderr so operators can
-        // correlate this dispatch with the flow stream — without polluting the
-        // --json envelope on stdout that orchestrators parse.
+        // On stderr, so the `--json` envelope on stdout stays parseable.
         if let Some(line) = execution_id_line(&result) {
             eprintln!("{line}");
         }
@@ -1403,18 +1088,12 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
     Ok(result.exit_code)
 }
 
-/// What `dispatch` prints of the run's stderr, in either mode: the runtime's
-/// and the engine's diagnostics, which can quote what the model or an
-/// endpoint said, escaped with their lines kept.
+/// Escaped with lines kept: it can quote what the model or an endpoint said.
 fn dispatch_stderr_shown(stderr: &str) -> String {
     darkmux_types::user_files::escape_text_keeping_lines(stderr)
 }
 
-/// What `dispatch` prints of the run's stdout. Without `--json` that is the
-/// runtime's summary around the model's reply, which the model wrote, so
-/// every escape sequence in it is shown as text (lines and tabs kept); a
-/// `--json` envelope is printed byte for byte, since JSON already escapes
-/// every control character and a parser reads it.
+/// Without `--json` the model wrote it, so escapes print as text; a `--json` envelope prints byte for byte.
 fn dispatch_stdout_shown(json: bool, stdout: &str) -> String {
     if json {
         stdout.to_string()
@@ -1423,10 +1102,7 @@ fn dispatch_stdout_shown(json: bool, stdout: &str) -> String {
     }
 }
 
-/// (#3505) A refused dispatch's `--json` caller reads its code on stdout;
-/// the error itself still goes to stderr and the exit code. Nothing for any
-/// other failure, or without `--json`. The dispatch's own error is what the
-/// caller returns, so a failure to print the envelope is said, not raised.
+/// A failure to print the envelope is said, not raised: the dispatch's own error is what returns. Why: #3505.
 fn print_refusal_envelope(json: bool, e: &anyhow::Error) {
     let Some(code) = refused_dispatch_code(e).filter(|_| json) else { return };
     if let Err(printing) = cli_json::emit(&crew::dispatch_envelope::DispatchRefusedEnvelope::new(code, format!("{e:#}"))) {
@@ -1434,11 +1110,7 @@ fn print_refusal_envelope(json: bool, e: &anyhow::Error) {
     }
 }
 
-/// (#3505) The stable code of a dispatch refused before its role ran, from
-/// the one reading `dispatch.error` takes (`engine_dispatch::refusal_code`):
-/// this machine's refusal, or, for a `profile@machine` job, the code the
-/// receiver's `error` reply carried, or `busy` for a seat the receiver
-/// refused as busy (its queue full, or `fleet.busy_policy` `refuse`).
+/// From the one reading `dispatch.error` takes (`engine_dispatch::refusal_code`). Why: #3505.
 fn refused_dispatch_code(e: &anyhow::Error) -> Option<String> {
     if let Some(code) = crew::engine_dispatch::refusal_code(e) {
         return Some(code.to_string());
@@ -1451,19 +1123,14 @@ fn refused_dispatch_code(e: &anyhow::Error) -> Option<String> {
     })
 }
 
-/// The line `dispatch` prints naming the role execution it ran: its
-/// `exec-...` id, the one `--execution` takes. A result no local execution
-/// produced (a job routed to another machine) names none.
+/// A job routed to another machine names none.
 fn execution_id_line(result: &crew::dispatch::DispatchResult) -> Option<String> {
     result.execution.as_ref().map(|execution| format!("darkmux dispatch: execution id `{execution}`"))
 }
 
-/// (#1426) The `machine` family — this host's AI state. Bare `machine` (and
-/// `machine status`) route here; reads may target a roster peer over its
-/// serve daemon, but mutations (`machine eject`) stay local by construction.
+/// Reads may target a roster peer; mutations (`machine eject`) stay local by construction. Why: #1426.
 fn cmd_machine(sub: Option<MachineCmd>) -> Result<i32> {
     match sub {
-        // Bare `darkmux machine` — the at-a-glance health view IS status.
         None => cmd_machine_status(None, None, false),
         Some(MachineCmd::Status {
             id,
@@ -1487,14 +1154,9 @@ fn cmd_machine(sub: Option<MachineCmd>) -> Result<i32> {
     }
 }
 
-/// `darkmux machine resources` (#1286, renamed from `model ledger` in #1426)
-/// — the no-viewer twin of the machine lens: one bounded gather (lms metadata
-/// and kernel counters, zero model dispatches), rendered as a table or emitted
-/// as JSON. With a roster `id`, reads that peer's resources over its serve
-/// daemon and prints the daemon's own `/machine/resources` response.
+/// One bounded gather, zero model dispatches; with a roster `id`, the peer daemon's own response. Why: #1286.
 fn cmd_machine_resources(id: Option<&str>, json: bool) -> Result<i32> {
     if let Some(id) = id {
-        // Remote read — fetch the peer's live /machine/resources payload.
         let value = fleet_cli::fetch_peer_json(id, "/machine/resources")?;
         print!("{}", fleet_cli::peer_resources_view(id, value, json)?);
         return Ok(0);
@@ -1508,17 +1170,8 @@ fn cmd_machine_resources(id: Option<&str>, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// `darkmux machine status [id]` (#1426) — residents grouped by ownership
-/// PLUS which registered profile(s) the loaded set matches (absorbs the
-/// retired top-level `status` verb's unique dimension). With a roster `id`,
-/// fetches THAT peer's residents over its serve daemon; the profile-match
-/// column is local-only (it reads this host's registry), so it is omitted for
-/// a remote read.
-/// A peer's resident list, rendered like a local one.
+/// A peer's resident list, rendered like a local one; no profile match, which reads this host's registry.
 fn machine_status_remote(id: &str, json: bool) -> Result<i32> {
-    // Remote read: the peer's /machine/status returns a flat resident list;
-    // partition by ownership here so a remote read renders like a local
-    // one. No profile-match — that reads this host's registry.
     let value = fleet_cli::fetch_peer_json(id, "/machine/status")?;
     let (lms_unreachable, models) = peer_resident_list(id, &value)?;
     let engine = peer_engine(id, &value)?;
@@ -1532,15 +1185,11 @@ fn machine_status_remote(id: &str, json: bool) -> Result<i32> {
     render_peer_residents(id, &models, &servers, engine.as_ref(), json)
 }
 
-/// (#3450) The servers a peer's darkmux started, from its `/machine/status`;
-/// none from a peer before 5.10, which did not list them, or one whose list
-/// this darkmux does not read.
+/// None from a peer before 5.10, which did not list them. Why: #3450.
 fn peer_engine_servers(value: &serde_json::Value) -> Vec<darkmux_serve::wire::EngineServer> {
     value.get("engine_servers").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
 
-/// A reachable peer's residents, rendered like a local read, then (in human
-/// output) the peer's utility model line.
 fn render_peer_residents(
     id: &str,
     models: &[types::LoadedModel],
@@ -1556,20 +1205,13 @@ fn render_peer_residents(
     Ok(code)
 }
 
-/// A peer's `/machine/status` body read as whether its daemon could reach
-/// LM Studio and the residents it listed.
 fn peer_resident_list(id: &str, value: &serde_json::Value) -> Result<(bool, Vec<types::LoadedModel>)> {
-    // (#1426 gate fix) A degraded peer must NOT render as healthy-empty:
-    // `lms_unreachable: true` means the peer's daemon could not query
-    // LMStudio — its residents are UNKNOWN, not zero. Surface it loudly
-    // and exit 2 instead of printing an all-clear empty view.
+    // `lms_unreachable` means the residents are unknown, not zero: exit 2, never an all-clear. Why: #1426.
     let lms_unreachable = value
         .get("lms_unreachable")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    // Shape mismatch (an older/newer daemon whose payload doesn't parse):
-    // refuse, naming the cause (the same refusal `cmd_machine_resources`
-    // makes), never a fabricated-empty render.
+    // A payload that does not parse is refused, never rendered as empty.
     let models: Vec<types::LoadedModel> = match value
         .get("models")
         .map(|m| serde_json::from_value(m.clone()))
@@ -1583,23 +1225,16 @@ fn peer_resident_list(id: &str, value: &serde_json::Value) -> Result<(bool, Vec<
     Ok((lms_unreachable, models))
 }
 
-/// The utility model line for a peer, from the `/machine/specs` it serves (the
-/// same `utility_model` its card carries). A peer whose specs cannot be read,
-/// or an older one that does not state the field, is "not reported", never
-/// "none bound" and never "resident".
+/// Unreadable or unstated is "not reported", never "none bound" and never "resident".
 fn peer_utility_line(id: &str) -> String {
     let stated = fleet_cli::fetch_peer_json(id, "/machine/specs").ok().and_then(|specs| specs.get("utility_model").cloned());
-    // Printed only after the peer's `/machine/status` answered with a known
-    // resident list (the unknown cases return before it), so the residency
-    // here is a reading.
+    // Printed only after a known resident list, so the residency here is a reading.
     match stated {
         Some(v) => card_status::utility_line(serde_json::from_value::<darkmux_serve::wire::UtilityModel>(v).ok().as_ref(), true),
         None => format!("utility model: not reported by `{id}`; job: not shown here"),
     }
 }
 
-/// A peer whose resident list is not known: the unknown shape (`--json`) or
-/// the line naming why, exit 2.
 fn peer_residents_unknown(
     id: &str,
     engine: Option<darkmux_serve::wire::MachineEngine>,
@@ -1615,9 +1250,7 @@ fn peer_residents_unknown(
     Ok(2)
 }
 
-/// (#316) The peer's engine from its `/machine/status`; `None` from a peer
-/// older than 4.5 (LM Studio). Present but unreadable is refused like the
-/// resident list, never read as LM Studio.
+/// `None` from a peer older than 4.5; present but unreadable is refused, never read as LM Studio. Why: #316.
 fn peer_engine(id: &str, value: &serde_json::Value) -> Result<Option<darkmux_serve::wire::MachineEngine>> {
     let Some(e) = value.get("engine").filter(|e| !e.is_null()) else {
         return Ok(None);
@@ -1627,8 +1260,6 @@ fn peer_engine(id: &str, value: &serde_json::Value) -> Result<Option<darkmux_ser
         .map_err(|err| anyhow::anyhow!("machine `{id}` answered with an engine this darkmux does not read ({err})"))
 }
 
-/// A peer whose engine could not be asked: LM Studio's `lms`, or (#316) a
-/// default engine whose setting cannot be used there.
 fn peer_unreachable_line(id: &str, engine: Option<&darkmux_serve::wire::MachineEngine>) -> String {
     match engine.filter(|e| !e.usable) {
         Some(e) => format!(
@@ -1644,8 +1275,6 @@ fn peer_unreachable_line(id: &str, engine: Option<&darkmux_serve::wire::MachineE
     }
 }
 
-/// `machine status`'s line when this machine's engine could not be asked;
-/// `why` is the engine's own error.
 fn residents_unknown_line(engine: &darkmux_serve::wire::MachineEngine, why: &str) -> String {
     if engine.usable {
         return format!(
@@ -1656,8 +1285,6 @@ fn residents_unknown_line(engine: &darkmux_serve::wire::MachineEngine, why: &str
     format!("this machine: {why}; residents UNKNOWN, not empty.")
 }
 
-/// `machine status` when this machine's resident list is not known: the
-/// unknown shape (`--json`) or the line naming why, exit 2.
 fn local_residents_unknown(
     engine: darkmux_serve::wire::MachineEngine,
     why: &str,
@@ -1677,9 +1304,7 @@ fn local_residents_unknown(
     Ok(2)
 }
 
-/// (#316) `machine status` on an engine that does not report what it holds:
-/// said plainly, exit 0 (it is not a failure). The JSON is the unknown shape
-/// (`lms_unreachable: true`, empty lists) with the engine saying why.
+/// Not a failure: exit 0, said plainly. Why: #316.
 fn residents_not_reported(
     engine: &darkmux_serve::wire::MachineEngine,
     servers: &[darkmux_serve::wire::EngineServer],
@@ -1705,16 +1330,7 @@ fn cmd_machine_status(id: Option<&str>, config: Option<&str>, json: bool) -> Res
     if let Some(id) = id {
         return machine_status_remote(id, json);
     }
-    // (#2774 round-9 review C1) The LOCAL twin of the remote branch's
-    // `lms_unreachable` handling just above.
-    //
-    // `list_loaded` distinguishes "nothing is loaded" from "I could not
-    // tell" (#2774 round-9 MF3), and a bare `?` here turned the second
-    // into an anyhow chain on stderr with rc 1 and — measured, in `--json`
-    // mode — ZERO bytes on stdout, where a script reading the IDENTICAL
-    // condition from a PEER gets a parseable object and rc 2. One host's
-    // answer to "can you see LMStudio" should not depend on which side of
-    // the fleet is asking. Same shape, same exit code, both branches.
+    // Same shape and exit code as the peer branch: the answer must not depend on who asks. Why: #2774.
     let darkmux_serve::EngineResidents { engine: engine_view, models: loaded, unknown, servers } =
         darkmux_serve::local_engine_residents();
     if engine_view.usable && !engine_view.reports_residency {
@@ -1723,8 +1339,6 @@ fn cmd_machine_status(id: Option<&str>, config: Option<&str>, json: bool) -> Res
     if let Some(why) = unknown {
         return local_residents_unknown(engine_view, &why, &servers, json);
     }
-    // Which registered profile(s) does the loaded set match? (The retired
-    // top-level `status` verb's one unique dimension.)
     let (matches, registry_path): (Option<Vec<String>>, Option<String>) =
         match profiles::load_registry(config) {
             Ok(loaded_reg) => (
@@ -1739,11 +1353,7 @@ fn cmd_machine_status(id: Option<&str>, config: Option<&str>, json: bool) -> Res
                 ),
                 Some(loaded_reg.path.display().to_string()),
             ),
-            // (#1426 gate fix) An EXPLICIT --profiles-file that doesn't load
-            // errors loudly (the retired `status` verb's behavior) — an
-            // operator-named path is never silently swallowed. Only the
-            // no-arg default degrades gracefully (fresh machine, no registry
-            // yet: still show residents, without the profile-match line).
+            // An explicit --profiles-file that does not load errors; only the default degrades. Why: #1426.
             Err(e) if config.is_some() => {
                 return Err(e.context("reading --profiles-file for the profile-match column"))
             }
@@ -1758,17 +1368,12 @@ fn cmd_machine_status(id: Option<&str>, config: Option<&str>, json: bool) -> Res
     Ok(code)
 }
 
-/// What `machine status` lists: the engine's residents, and (#3450) the
-/// servers darkmux started.
 #[derive(Clone, Copy)]
 struct Residents<'a> {
     loaded: &'a [types::LoadedModel],
     servers: &'a [darkmux_serve::wire::EngineServer],
 }
 
-/// Shared renderer for `machine status` (local + remote): residents grouped
-/// by ownership, and — for a local read — the registry provenance +
-/// matching-profile lines. (#1426)
 fn render_residents(
     residents: Residents<'_>,
     matches: Option<&[String]>,
@@ -1782,7 +1387,6 @@ fn render_residents(
         .iter()
         .partition(|m| ownership::is_darkmux_owned(&m.identifier));
     if json {
-        // (#907) machine-readable parity, grouped by ownership.
         cli_json::emit(&cli_json::MachineStatusOutput {
             machine_id: remote_id.map(str::to_string).or_else(darkmux_types::config_access::machine_id),
             lms_unreachable: false,
@@ -1799,8 +1403,7 @@ fn render_residents(
         println!("{}", darkmux_types::style::header(&format!("machine `{id}` (remote):")));
         println!();
     }
-    // Registry provenance (absorbed from the retired `status` verb) — the
-    // operator never has to wonder which registry the match line read.
+    // The operator never has to wonder which registry the match line read.
     if let Some(p) = registry_path {
         println!("registry: {p}");
         println!();
@@ -1838,9 +1441,7 @@ fn render_residents(
         println!("note: darkmux will never unload entries under `user state` — they're");
         println!("      yours. Use `lms unload <identifier>` to remove them manually.");
     }
-    // The matching-profile line (absorbed from the retired `status` verb).
-    // Local reads only — a remote peer's residents can't be matched against
-    // this host's registry.
+    // Local reads only: a peer's residents cannot be matched against this host's registry.
     if let Some(matches) = matches {
         println!();
         if matches.is_empty() {
@@ -1854,21 +1455,13 @@ fn render_residents(
 }
 
 fn cmd_model_eject(dry_run: bool) -> Result<i32> {
-    // (#2774 tier 5) `ownership::eject_all_managed` is the one unloader now —
-    // the thermal breaker's tier-5 hard-stop calls the SAME function
-    // rather than a second copy of this filter+unload loop. One
-    // `lms::list_loaded()` call total: `summary.user_loaded_count` already
-    // carries what the old "nothing to eject" message needed, so there is
-    // no separate peek to keep in sync with it.
-    // (#3450) darkmux's engine servers first, so a machine whose LM Studio
-    // cannot be asked still has them stopped.
+    // The one unloader, shared with the thermal tier-5 stop; servers first, so they stop even when
+    // LM Studio cannot be asked. Why: #2774, #3450.
     let (out, err, servers_failed) = machine_servers::eject_lines(&ownership::eject_servers(dry_run), dry_run);
     print!("{out}");
     eprint!("{err}");
     let summary = ownership::eject_all_managed(dry_run)?;
-    // (#2774 review C1) A stuck resident no longer aborts the sweep, so
-    // report what did NOT come out alongside what did — and exit non-zero,
-    // since "eject" did not fully happen.
+    // A stuck resident does not abort the sweep: report what stayed and exit non-zero. Why: #2774.
     let had_failures = !summary.failed.is_empty();
     for f in &summary.failed {
         eprintln!("darkmux: ⚠ could not eject {} — {}", f.identifier, f.error);
@@ -1903,8 +1496,6 @@ fn cmd_model_eject(dry_run: bool) -> Result<i32> {
 
 fn cmd_profile(sub: ProfileCmd) -> Result<i32> {
     match sub {
-        // (#1426) `profile list` / `profile scan` — the retired top-level
-        // `profiles` / `scan` verbs folded into the profile family.
         ProfileCmd::List {
             profiles: cli::ProfilesFileArg { profiles },
             json: cli::JsonFlag { json },
@@ -1932,10 +1523,7 @@ fn cmd_profile(sub: ProfileCmd) -> Result<i32> {
             let task = heuristics::TaskClass::parse(&task_class).ok_or_else(|| {
                 anyhow::anyhow!("unknown task-class '{task_class}'. Try: fast | mid | long")
             })?;
-            // Try to find the model in `lms ls`. If not found, the user MUST
-            // supply --params (otherwise we'd silently bucket the unknown
-            // model as Tiny, producing a 32K no-compactor profile regardless
-            // of its real size — a documented footgun).
+            // An unknown model needs --params, or it would silently bucket as Tiny.
             let available = engine::local().catalog().unwrap_or_default();
             let meta = match available.iter().find(|m| m.model_key == model).cloned() {
                 Some(found) => {
@@ -1985,8 +1573,6 @@ fn cmd_profile(sub: ProfileCmd) -> Result<i32> {
     }
 }
 
-/// `cmd_init`'s utility-model lines: the id init chose, why it left the
-/// binding as written or removed it, and the window it sized (#2053, #3020).
 fn print_init_utility_model(report: &init::InitReport, p: &std::path::Path) {
     if let Some(id) = report.utility_model_filled.as_deref() {
         let (engine, kind) = report.models_engine.as_deref().map_or(("LM Studio".to_string(), "downloaded "), |n| (format!("`{n}`"), "listed "));
@@ -1996,14 +1582,12 @@ fn print_init_utility_model(report: &init::InitReport, p: &std::path::Path) {
     } else if let Some(reason) = report.utility_model_unregistered_reason.as_deref() {
         println!("utility model: not registered. {reason}");
     }
-    // (#3020) The shipped window, resized to what this machine can hold.
     if let Some(n) = report.utility_model_n_ctx {
         println!("utility model window: {n} tokens (sized from this machine's AI headroom; edit {} to change)", p.display());
     }
 }
 
-/// (#316) `cmd_init`'s engine lines, printed first: the models below were
-/// planned from that engine.
+/// Printed first: the models below were planned from that engine. Why: #316.
 fn print_init_engine(report: &init::InitReport, dry_run: bool) {
     if let Some(engine) = report.engine.as_ref() {
         for line in engine.lines(!dry_run && report.engine_unrecorded.is_none()) {
@@ -2015,8 +1599,7 @@ fn print_init_engine(report: &init::InitReport, dry_run: bool) {
     }
 }
 
-/// (#3569) `cmd_init`'s lines for the engines darkmux starts servers for,
-/// and what `--add-engine` did. `true` when an add was refused.
+/// `true` when an add was refused. Why: #3569.
 fn print_init_detected(report: &init::InitReport) -> bool {
     if let Some(found) = report.detected.as_ref() {
         init_detect::detected_lines(found).iter().for_each(|l| println!("{l}"));
@@ -2026,7 +1609,6 @@ fn print_init_detected(report: &init::InitReport) -> bool {
     matches!(outcome, init_detect::AddOutcome::Refused(_))
 }
 
-/// `init`'s `config:` line: completed, already present, or created.
 fn print_init_config(report: &init::InitReport, dry_run: bool) {
     let Some(p) = report.config_path.as_ref() else { return };
     if !report.config_completed.is_empty() {
@@ -2038,7 +1620,6 @@ fn print_init_config(report: &init::InitReport, dry_run: bool) {
     }
 }
 
-/// `init`'s skills lines: where they went and what happened to each.
 fn print_init_skills(report: &init::InitReport) {
     println!(
         "skills targets: {}",
@@ -2071,7 +1652,7 @@ fn print_init_skills(report: &init::InitReport) {
         );
     }
     if !report.skills_ignored.is_empty() {
-        // (#3795) Only darkmux-* names are ever installed, from any source.
+        // Only darkmux-* names are ever installed. Why: #3795.
         println!(
             "  not installed, outside the darkmux-* namespace ({}): {}",
             report.skills_ignored.len(),
@@ -2079,18 +1660,8 @@ fn print_init_skills(report: &init::InitReport) {
         );
     }
     if !report.skills_protected.is_empty() {
-        // (#1927) These darkmux-* skills differ from the bundled copy and
-        // have no recorded provenance (or a broken one) — could be an older
-        // bundled version, could be an operator edit; refresh alone can't
-        // tell, so it declines rather than guess. --force overwrites anyway.
-        //
-        // `init` is where the decision is made, so `init` is where the whole
-        // decision has to be legible: WHAT was kept, WHY it was kept, and the
-        // exact command that takes the new version. Naming the "installed by
-        // an older darkmux, so it has no stamp at all" case explicitly is the
-        // load-bearing part — on the first run after upgrading, that case is
-        // every skill on the machine, and an operator who does not know it is
-        // expected reads this list as darkmux refusing to work.
+        // Refresh cannot tell an older bundled copy from an edit, so it declines; on the first run after an
+        // upgrade that is every skill, so the line says so. Why: #1927.
         println!(
             "  kept as-is, not refreshed ({}): {}",
             report.skills_protected.len(),
@@ -2116,15 +1687,8 @@ fn print_init_skills(report: &init::InitReport) {
         }
     }
     if !report.skills_force_overwrote_modified.is_empty() {
-        // (#1927) --force is the explicit "yes, discard it" escape hatch —
-        // say plainly which of the "overwritten" names above it applied to.
-        //
-        // Wording matters here (#1839, describe don't adjudicate). darkmux
-        // does NOT know these carried an operator edit; it knows only that it
-        // could not prove otherwise, which is also true of every skill an
-        // older darkmux installed. Claiming "discarded your changes" for a
-        // set that is usually "16 skills you never touched" is a verdict the
-        // evidence does not support — and an alarming one.
+        // darkmux cannot prove an edit, only fail to prove none: the wording describes, never adjudicates.
+        // Why: #1927, #1839.
         println!(
             "  --force overwrote without proof they were unmodified ({}): {}",
             report.skills_force_overwrote_modified.len(),
@@ -2150,7 +1714,6 @@ fn cmd_init(opts: init::InitOptions) -> Result<i32> {
         } else if report.profile_registry_created {
             println!("profile registry: created at {}", p.display());
         }
-        // (#2038) The worker model: filled from the engine, or say why not.
         let has_it = report.models_engine.as_deref().map_or("LM Studio has it".to_string(), |n| format!("`{n}` lists it"));
         if let Some(id) = report.worker_model_filled.as_deref() {
             println!("worker model: `{id}` ({has_it}; every worker profile now names it, edit {} to change)", p.display());
@@ -2187,16 +1750,13 @@ fn cmd_init(opts: init::InitOptions) -> Result<i32> {
     } else {
         println!();
         println!("Next steps:");
-        // (#2053) The runtime image is pulled from GHCR on the first dispatch;
-        // telling a new user to `docker build` it was the guide's own
-        // prerequisites table contradicted by init's last lines.
+        // The runtime image is pulled on the first dispatch; no `docker build` step. Why: #2053.
         let mut n = 0;
         let mut step = |text: &str| {
             n += 1;
             println!("  {n}. {text}");
         };
-        // (#3143) Whenever the placeholder is still there, fresh registry or
-        // re-run, and naming the registry this run used (DARKMUX_HOME moves it).
+        // Names the registry this run used: DARKMUX_HOME moves it. Why: #3143.
         if report.worker_model_unfilled_reason.is_some() {
             let path = report
                 .profile_registry_path
@@ -2215,11 +1775,8 @@ fn cmd_init(opts: init::InitOptions) -> Result<i32> {
     Ok(i32::from(add_refused))
 }
 
-/// (#3112) `init`'s last three next steps. The first dispatch runs in the
-/// configured sandbox (`sandbox`, `None` when the setting does not parse):
-/// Docker is named only when that is Docker. A sandbox that cannot run here
-/// (`runs_here` false: Seatbelt off a Mac, Landlock on a kernel without what
-/// it needs) is offered no dispatch; the step names the way to Docker.
+/// Docker is named only when the sandbox is Docker; a sandbox that cannot run here gets no dispatch.
+/// Why: #3112.
 fn first_steps(sandbox: Option<darkmux_types::config::SandboxKind>, runs_here: bool) -> [&'static str; 3] {
     match sandbox.filter(|_| runs_here) {
         Some(darkmux_types::config::SandboxKind::Seatbelt) => [
@@ -2257,20 +1814,8 @@ fn profile_matches(
     loaded: &[types::LoadedModel],
     servers: &[darkmux_serve::wire::EngineServer],
 ) -> bool {
-    // (#1282) Endpoint-bearing (remote) models are served by their provider —
-    // they never appear in `lms ps` — so the comparison covers LOCAL models
-    // only. A hybrid profile (local + endpoint) therefore matches on its
-    // local half.
-    //
-    // Pure-endpoint semantics: zero local models required ⇒ the profile
-    // matches exactly when NOTHING is loaded locally, so `darkmux machine
-    // status` reports that state as the profile it is rather than "matches
-    // no registered profile". Any local load means the state isn't this
-    // profile's.
-    //
-    // (#3450) A model on an endpoint darkmux starts servers for is loaded
-    // when darkmux's server there runs it at its context; every running
-    // server is part of what is loaded, as every LM Studio load is.
+    // Endpoint models never appear in `lms ps`: local models only, and a pure-endpoint profile matches
+    // when nothing is loaded. Servers darkmux started count as loaded. Why: #1282, #3450.
     let (on_servers, on_lms): (Vec<&types::ProfileModel>, Vec<&types::ProfileModel>) =
         profile.models.iter().filter(|m| m.is_managed()).partition(|m| machine_servers::on_a_server(m));
     if on_lms.len() != loaded.len() || on_servers.len() != servers.len() {
@@ -2280,8 +1825,7 @@ fn profile_matches(
         return false;
     }
     for m in on_lms {
-        // (#1274) The identifier darkmux loads and dispatches to; a bare copy
-        // of the same model is user state.
+        // A bare copy of the same model is user state. Why: #1274.
         let ident = ownership::namespaced_identifier(m);
         let Some(cur) = loaded.iter().find(|x| x.identifier == ident) else {
             return false;
@@ -2298,8 +1842,6 @@ fn profile_matches(
 fn cmd_profiles(config: Option<&str>, json: bool) -> Result<i32> {
     let loaded = profiles::load_registry(config)?;
     if json {
-        // (#907) Serialize the registry directly — `default_profile` + the
-        // full profile map, the lowest-surprise machine-readable shape.
         cli_json::emit(&cli_json::ProfileList {
             registry_path: loaded.path.display().to_string(),
             registry: &loaded.registry,
@@ -2318,8 +1860,7 @@ fn cmd_profiles(config: Option<&str>, json: bool) -> Result<i32> {
         if let Some(desc) = profile.description.as_deref() {
             println!("  {}", darkmux_types::style::dim(desc));
         }
-        // (#590) Models no longer carry a role; mark the default model
-        // (default_model, or first model) instead.
+        // Models carry no role; mark the default model. Why: #590.
         let default_id = profile.default_model_id();
         for m in &profile.models {
             let marker = if Some(m.id.as_str()) == default_id {
@@ -2327,14 +1868,12 @@ fn cmd_profiles(config: Option<&str>, json: bool) -> Result<i32> {
             } else {
                 ""
             };
-            // (#1282) `n_ctx` is optional (endpoint-bearing models have no
-            // local context to declare) — show what the entry actually says.
+            // Endpoint models have no local context to declare. Why: #1282.
             let ctx = model_ctx_label(m, &loaded.registry);
             println!("  - {} {} @ {}", darkmux_types::style::dim(&format!("{:<10}", marker)), m.id, ctx);
         }
     }
-    // (#2902 step 4) The endpoints profiles name by id: what darkmux does
-    // there and where requests go (host only, never the path or a credential).
+    // Host only, never the path or a credential. Why: #2902.
     if !loaded.registry.endpoints.is_empty() {
         println!("\n{}", darkmux_types::style::accent("endpoints"));
         for (id, ep) in &loaded.registry.endpoints {
@@ -2344,16 +1883,13 @@ fn cmd_profiles(config: Option<&str>, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// `profile list`'s line for one endpoint: what kind it is and where it is.
 fn endpoint_label(ep: &darkmux_types::ModelEndpoint) -> String {
     match ep.kind() {
-        // (#3448) Named by the backend's own token, so a Tensorfold endpoint
-        // never reads as LM Studio.
+        // The backend's own token, so a Tensorfold endpoint never reads as LM Studio. Why: #3448.
         Ok(darkmux_types::EndpointKind::Managed(backend)) => {
             format!("managed ({})", darkmux_types::config_enum::ConfigEnum::token(backend))
         }
-        // (5.0) A remote console viewer is not shown where requests
-        // go: the host is an address whatever it is spelled like.
+        // A remote console viewer is not shown where requests go: the host is an address.
         Ok(darkmux_types::EndpointKind::Unmanaged) if darkmux_types::panel_audience::remote() => {
             format!("unmanaged @ {}", darkmux_types::panel_audience::WITHHELD)
         }
@@ -2364,10 +1900,7 @@ fn endpoint_label(ep: &darkmux_types::ModelEndpoint) -> String {
     }
 }
 
-/// `profile list`'s `@ …` for one model: its window, or (#2902) its
-/// endpoint by id, saying WHY an id cannot be used: its entry (or the whole
-/// `endpoints` value) is quarantined, it is defined but unusable, or it is
-/// not defined at all.
+/// Says why an id cannot be used: quarantined, defined but unusable, or not defined. Why: #2902.
 fn model_ctx_label(m: &types::ProfileModel, registry: &darkmux_types::ProfileRegistry) -> String {
     use darkmux_types::QuarantinedEntryKind;
     if let Some(n) = m.n_ctx {
@@ -2399,13 +1932,7 @@ fn model_ctx_label(m: &types::ProfileModel, registry: &darkmux_types::ProfileReg
 mod tests {
     use super::*;
 
-    /// (#3112) `init`'s last three steps for every sandbox setting, whether
-    /// or not it can run here: a sandbox on the host that runs here gets its
-    /// own first dispatch and no Docker; one that cannot run here gets no
-    /// dispatch and the way to Docker; Docker, or a setting that does not
-    /// parse, gets the Docker dispatch. The first answer (`radio`) says it
-    /// needs no Docker only where the first dispatch is not in the host's
-    /// own sandbox.
+    /// Why: #3112.
     #[test]
     fn inits_first_steps_follow_the_sandbox_and_whether_it_runs_here() {
         use darkmux_types::config::SandboxKind::{Docker, Landlock, Seatbelt};
@@ -2431,10 +1958,7 @@ mod tests {
         }
     }
 
-    /// (#3505) A refused dispatch's code is read off its error wherever it
-    /// came from: this machine's refusal (through context, and through a
-    /// crew-of-one run's error), a receiver's `error` reply, or a seat the
-    /// receiver refused as busy; any other failure has none.
+    /// Why: #3505.
     #[test]
     fn a_refused_dispatchs_code_is_read_off_its_error() {
         let local = anyhow::Error::from(crew::engine_dispatch::EngineRefusal {
@@ -2458,9 +1982,7 @@ mod tests {
         assert_eq!(v, serde_json::json!({"result": "refused", "code": "busy", "error": "darkmux dispatch: no"}));
     }
 
-    /// (#3287) A peer's status body: `lms_unreachable` defaults to false, the
-    /// residents parse, and a body with no list, or one this darkmux does not
-    /// read, is refused naming the peer.
+    /// Why: #3287.
     #[test]
     fn a_peer_status_body_reads_as_reachability_and_residents_or_is_refused() {
         let ok = serde_json::json!({
@@ -2486,8 +2008,6 @@ mod tests {
         assert_eq!(correction_origin(&correction(None)), "no execution recorded");
     }
 
-    /// (F6) A resume with no message continues the checkpoint instead of
-    /// reading an empty stdin; an explicit message still wins.
     #[test]
     fn a_message_given_with_a_resume_is_reported_as_ignored() {
         assert!(resume_message_note(true, true).is_some_and(|n| n.contains("ignored")));
@@ -2503,8 +2023,6 @@ mod tests {
         assert_eq!(given, "do x");
     }
 
-    /// The id `dispatch` prints is the execution's, not its session's, and
-    /// is one every `--execution` flag takes.
     #[test]
     fn dispatch_prints_the_execution_id_that_every_execution_flag_takes() {
         let execution = darkmux_types::execution_id::ExecutionId::mint();
@@ -2527,8 +2045,7 @@ mod tests {
         assert_eq!(execution_id_line(&result), None, "a routed job has no local execution to name");
     }
 
-    /// (#2902 re-review C2) `profile list` tells a quarantined endpoint
-    /// entry from an undefined id and from a defined-but-unusable one.
+    /// Why: #2902.
     #[test]
     fn profile_list_says_why_an_endpoint_id_cannot_be_used() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2591,9 +2108,7 @@ mod tests {
 
     #[test]
     fn profile_matches_skips_endpoint_models_in_hybrid_profile() {
-        // (#1282) A hybrid profile (one local + one endpoint model) that swap
-        // just loaded: only the local half appears in `lms ps`, and that must
-        // count as a match — pre-fix the length check demanded BOTH.
+        // Only the local half of a hybrid profile appears in `lms ps`. Why: #1282.
         let profile = profile_of(vec![
             local_model("worker", 32000),
             remote_model("gpt-remote", None),
@@ -2611,9 +2126,6 @@ mod tests {
 
     #[test]
     fn profile_matches_pure_endpoint_profile_matches_empty_loaded_state() {
-        // (#1282) Zero local models required ⇒ match exactly when nothing is
-        // loaded locally (what a swap to this profile produces); any local
-        // load means the state isn't this profile's.
         let profile = profile_of(vec![remote_model("gpt-remote", None)]);
         assert!(profile_matches(&profile, &[], &[]));
         assert!(!profile_matches(&profile, &[loaded_model("darkmux:worker", 32000)], &[]));
@@ -2625,9 +2137,7 @@ mod tests {
             local_model("worker", 32000),
             remote_model("gpt-remote", None),
         ]);
-        // Local model absent → no match.
         assert!(!profile_matches(&profile, &[], &[]));
-        // Local model loaded at the wrong context → no match.
         assert!(!profile_matches(&profile, &[loaded_model("darkmux:worker", 4096)], &[]));
     }
 
@@ -2659,9 +2169,7 @@ mod tests {
         }
     }
 
-    /// (#1274) darkmux loads and dispatches to `darkmux:<id>`, so that is
-    /// the load a profile matches; a bare copy of the same model is user
-    /// state and matches nothing.
+    /// Why: #1274.
     #[test]
     fn profile_matches_darkmuxs_namespaced_load_not_a_user_copy() {
         let profile = profile_of(vec![local_model("worker", 32000)]);
@@ -2669,8 +2177,7 @@ mod tests {
         assert!(!profile_matches(&profile, &[loaded_model("worker", 32000)], &[]), "a user-loaded copy");
     }
 
-    /// (#3450) A profile on a server darkmux started is loaded when that
-    /// server runs its model at its context, beside its LM Studio models.
+    /// Why: #3450.
     #[test]
     fn profile_matches_counts_a_model_on_darkmuxs_engine_server() {
         let tf = tensorfold_model("tf", "TensorFold/q38", 262_144);
@@ -2705,8 +2212,6 @@ mod tests {
 
     #[test]
     fn derive_profile_name_collision_when_publishers_differ() {
-        // Two different publishers, same base — derived names match (the
-        // documented collision case warned about in cmd_scan).
         let a = derive_profile_name("unsloth/Qwen-7B", heuristics::TaskClass::Fast);
         let b = derive_profile_name("lmstudio-community/Qwen-7B", heuristics::TaskClass::Fast);
         assert_eq!(a, b);
@@ -2731,9 +2236,6 @@ mod tests {
         assert_eq!(n, "someweirdname-mid");
     }
 
-    /// A dispatch's human output carries the model's reply: an OSC 0 title,
-    /// a screen clear and an OSC 52 clipboard write in it print as text,
-    /// lines kept; a `--json` envelope prints byte for byte.
     #[test]
     fn dispatch_human_output_prints_a_hostile_reply_inert_and_json_unchanged() {
         let stdout = "--- final assistant message ---\nok\x1b]0;owned\x07\x1b[2J\x1b]52;c;aGk=\x07\u{9b}2J\u{202e}\n\tdone\n";
@@ -2746,8 +2248,6 @@ mod tests {
         assert_eq!(dispatch_stdout_shown(true, envelope), envelope);
     }
 
-    /// The dispatch's stderr, which can quote an endpoint's error, prints
-    /// an OSC 0 title, a screen clear and an OSC 52 clipboard write as text.
     #[test]
     fn dispatch_stderr_prints_hostile_text_inert_and_plain_text_unchanged() {
         let inert = |t: &str| !t.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || c == '\u{202e}');
@@ -2757,9 +2257,6 @@ mod tests {
         assert_eq!(dispatch_stderr_shown("warn: café\n\tdetail\n"), "warn: café\n\tdetail\n");
     }
 
-    /// A doctor row quoting an endpoint's reply that holds an OSC 0 title, a
-    /// screen clear and an OSC 52 clipboard write prints as text; a plain
-    /// row, lines and all, prints unchanged.
     #[test]
     fn doctor_rows_print_hostile_text_inert_and_plain_text_unchanged() {
         let hostile = "\x1b]0;owned\x07\x1b[2J\x1b]52;c;aGk=\x07\u{9b}2J\u{202e}";
