@@ -1,8 +1,5 @@
-//! `darkmux run inspect|stats|compare`: the recorded-run verbs that read a
-//! run's on-disk record. Only lab runs leave one (manifest, trajectory,
-//! verify outcome under the lab dir), so each verb refuses, naming where to
-//! look instead, when handed the id of a mission or dispatch run.
-//! `run list` is the cross-kind union and lives in `run_list.rs`.
+//! `darkmux run inspect|stats|compare`: only lab runs leave an on-disk record, so each verb refuses
+//! a mission or dispatch run id, naming where to look instead. Why: #2998.
 
 use anyhow::{bail, Result};
 use darkmux_serve::RunKind;
@@ -11,8 +8,6 @@ use crate::cli::RunFamilyCmd;
 use crate::lab;
 use crate::workloads;
 
-/// `darkmux run <verb>`: `list` is the cross-kind union, the rest read a lab
-/// run's record.
 pub(crate) fn cmd_run(sub: RunFamilyCmd) -> Result<i32> {
     match sub {
         RunFamilyCmd::List { kind, limit, all, usage, since, json } => {
@@ -24,20 +19,17 @@ pub(crate) fn cmd_run(sub: RunFamilyCmd) -> Result<i32> {
     }
 }
 
-/// `run inspect <run>`.
 fn cmd_inspect(run: &str) -> Result<i32> {
     lab_records_only("inspect", &[run])?;
     inspect_run(run)
 }
 
-/// `run stats <run>... [--baseline <run>...]`.
 fn cmd_stats(runs: &[String], baseline: &[String], json: bool) -> Result<i32> {
     let ids: Vec<&str> = runs.iter().chain(baseline).map(String::as_str).collect();
     lab_records_only("stats", &ids)?;
     stats_runs(runs, baseline, json)
 }
 
-/// `run compare <a> <b>`.
 fn cmd_compare(run_a: &str, run_b: &str) -> Result<i32> {
     lab_records_only("compare", &[run_a, run_b])?;
     let result = lab::compare::lab_compare(run_a, run_b)?;
@@ -47,8 +39,6 @@ fn cmd_compare(run_a: &str, run_b: &str) -> Result<i32> {
     Ok(0)
 }
 
-/// The gate every verb here passes first: no id names a mission or dispatch
-/// run.
 fn lab_records_only(verb: &str, ids: &[&str]) -> Result<()> {
     let missing: Vec<&str> = ids.iter().copied().filter(|id| !is_lab_record(id)).collect();
     if missing.is_empty() {
@@ -67,13 +57,11 @@ fn lab_records_only(verb: &str, ids: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// A lab run's record is a directory: a path the caller gave, or an id under
-/// the lab dir (the same resolution `inspect` reads through).
+/// The same resolution `inspect` reads through.
 fn is_lab_record(id: &str) -> bool {
     lab::inspect::resolve_run_path(id).exists()
 }
 
-/// The refusal for a run of `kind`, or `None` for a lab run.
 fn refusal_for(verb: &str, id: &str, kind: RunKind) -> Option<String> {
     let (noun, instead) = match kind {
         RunKind::Lab => return None,
@@ -98,10 +86,7 @@ fn print_inspection(report: &workloads::types::InspectionReport) {
     }
 }
 
-/// What `run show` prints for a lab run. A note or a verify detail can quote
-/// what the run's own commands printed, which the model's code wrote, so
-/// every text field is escaped (`escape_text`): an escape sequence in it is
-/// shown, never acted on.
+/// Every text field is escaped: a note or verify detail can quote what the model's code printed. Why: #3641.
 fn inspection_lines(report: &workloads::types::InspectionReport) -> Vec<String> {
     use darkmux_types::user_files::escape_text as shown;
     let mut lines = vec![
@@ -109,10 +94,8 @@ fn inspection_lines(report: &workloads::types::InspectionReport) -> Vec<String> 
         format!("workload:    {}", shown(&report.workload_id)),
         format!("wall:        {}s", report.walltime_ms / 1000),
     ];
-    // (#2094 finding 7) Shown next to wall so a rested run's wall clock is
-    // never misread as a slow model. Milliseconds, because a seconds display
-    // can round a real rest down to "0s". `0` means the run predates the
-    // field or took no rests.
+    // Next to wall so a rested run is never misread as slow; in ms, since seconds round a real
+    // rest to "0s". Why: #2094.
     if report.rest_ms > 0 {
         lines.push(format!("rest:        {}ms", report.rest_ms));
     }
@@ -131,8 +114,7 @@ fn inspection_lines(report: &workloads::types::InspectionReport) -> Vec<String> 
     lines
 }
 
-/// (#2494) The workload's OWN result, distinct from the dispatch path's `ok`.
-/// "not checked" is said in words: an omitted line would read as a pass.
+/// "not checked" is said in words: an omitted line would read as a pass. Why: #2494.
 fn verify_line(verify: Option<&workloads::types::VerifyReport>) -> String {
     match verify {
         Some(v) if v.passed => "ok".to_string(),
@@ -142,8 +124,7 @@ fn verify_line(verify: Option<&workloads::types::VerifyReport>) -> String {
     }
 }
 
-/// (#2855) `run stats`: one run alone prints the single-run view; a set,
-/// or one run with a baseline, prints the set view.
+/// Why: #2855.
 fn stats_runs(runs: &[String], baseline: &[String], json: bool) -> Result<i32> {
     use lab::stats_render as render;
     if runs.len() == 1 && baseline.is_empty() {
@@ -169,8 +150,7 @@ fn stats_runs(runs: &[String], baseline: &[String], json: bool) -> Result<i32> {
 mod tests {
     use super::*;
 
-    /// A verify detail and a note quoting command output that holds an OSC 0
-    /// title, a screen clear and an OSC 52 clipboard write print as text.
+    /// Why: #3641.
     #[test]
     fn run_show_prints_a_hostile_verify_detail_and_note_inert() {
         let hostile = "\x1b]0;owned\x07\x1b[2J\x1b]52;c;aGk=\x07\u{9b}2J\u{202e}";
@@ -200,8 +180,6 @@ mod tests {
         assert_eq!(verify_line(Some(&v(false, "missing ack"))), "FAILED: missing ack");
     }
 
-    /// A bare run id names a run under the lab dir; a directory of that name
-    /// in the cwd is not a lab record. An explicit path (absolute) still is.
     #[serial_test::serial]
     #[test]
     fn a_bare_id_is_resolved_against_the_lab_dir_not_the_cwd() {

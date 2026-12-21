@@ -1,46 +1,22 @@
-//! A machine's status as its fleet card words it, for `darkmux machine list`.
-//!
-//! The fleet lens words each machine card's status in
-//! `ui/src/lenses/fleet/cardStatus.ts` (`STATUS_WORD`, `secondLineOf`,
-//! `statusReason`): idle, dispatch in flight, online (with "not streaming" on
-//! the count line), not streaming, offline. A phone has no tooltips, so the
-//! console reaches the same words and reasons through `machine list`. This is
-//! the Rust twin of that derivation, over the inputs the fleet view itself
-//! carries: the row's liveness, its card outcome and whether this row is this
-//! machine. `tests/fixtures/card-status-rows.json` holds rows with the visible
-//! words both sides must give; this module's test and `cards.test.ts` read the
-//! same file, so the two cannot drift apart unnoticed.
-//!
-//! What the view cannot supply is the flow window, which the lens uses to say
-//! whether records from a machine reach the hub. A live presence beat (or this
-//! machine itself) stands in for "records reach this hub". "Checking" is the
-//! lens's word for sources that have not answered yet; one gather has always
-//! answered, so it is never said here. A model working on a card the view read
-//! stands in for the lens's `/runs` row: a loaded model in a busy state means
-//! running.
+//! The Rust twin of the fleet card's status words (`ui/src/lenses/fleet/cardStatus.ts`), pinned by
+//! `tests/fixtures/card-status-rows.json`, which both suites read. Why: #3053.
 
 use darkmux_serve::fleet_view::{CardOutcome, FleetMachine, Liveness, UnavailableWhy, UnreachableReason};
 use darkmux_serve::source_state::SourceState;
 use darkmux_serve::wire::UtilityModel;
 
-/// The status, as the card's status line has it. The page-only states
-/// (`checking…`, `disconnected`) have no twin here: one gather has always
-/// answered, and a CLI has no daemon connection to lose.
+/// No page-only states: one gather has always answered. Why: #3053.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CardStatus {
     Idle,
     Running,
-    /// The card was read, so the machine is up, but its flow stream does not
-    /// reach this hub.
     OnlineNotStreaming,
-    /// Nothing reaches this hub and the card could not be read either.
     NotStreaming,
     Offline,
 }
 
 impl CardStatus {
-    /// The status line's word.
     pub(crate) fn word(self) -> &'static str {
         match self {
             CardStatus::Idle => "idle",
@@ -51,21 +27,18 @@ impl CardStatus {
         }
     }
 
-    /// What the count line says in place of a count.
     pub(crate) fn second_line(self) -> Option<&'static str> {
         (self == CardStatus::OnlineNotStreaming).then_some("not streaming")
     }
 }
 
-/// The status and, when the word needs one, why it says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StatusReading {
     pub status: CardStatus,
     pub reason: Option<String>,
 }
 
-/// The card's fixed phrase for a card the view could not read, `None` for one
-/// it read. The twin of `outcomeLine` in `viewRows.ts`.
+/// The twin of `outcomeLine` in `viewRows.ts`. Why: #3053.
 fn outcome_line(outcome: &CardOutcome) -> Option<&'static str> {
     Some(match outcome {
         CardOutcome::Available { .. } => return None,
@@ -102,7 +75,6 @@ fn unreachable_line(reason: UnreachableReason) -> &'static str {
     }
 }
 
-/// Whether a loaded model of the card is working right now.
 fn a_model_is_working(m: &FleetMachine) -> bool {
     let CardOutcome::Available { card, .. } = &m.card else { return false };
     card.specs.loaded_models.iter().any(|x| crate::radio_busy::is_busy_status(&x.status))
@@ -110,30 +82,20 @@ fn a_model_is_working(m: &FleetMachine) -> bool {
 
 const NOT_STREAMING_READ: &str = "online · not streaming: its flow stream doesn't reach this hub, so its activity can't be shown here.";
 
-/// (#3662) The same status when the view's presence read was stale or
-/// unreadable: the peer is not streaming here because this viewer cannot read
-/// the fleet hub, not because its stream is off. `onlineNotStreamingReason`
-/// in `cardStatus.ts` gives the same words.
+/// The same words as `onlineNotStreamingReason` in `cardStatus.ts`. Why: #3662.
 const NOT_STREAMING_HUB_UNREAD: &str =
     "online · not streaming: this viewer can't read the fleet hub right now, so its live state is unknown; its recorded activity still shows.";
 
-/// Why a read card's machine is not streaming here (`presence_unread`: the
-/// view's own presence read was stale or unreadable).
 fn not_streaming_read_reason(presence_unread: bool) -> &'static str {
     if presence_unread { NOT_STREAMING_HUB_UNREAD } else { NOT_STREAMING_READ }
 }
 
-/// The status of one machine row. Same precedence as `statusOf` in
-/// `cards.ts`: offline, then work, then the not-streaming forms, then idle.
-/// `presence_unread`: the view's presence read was stale or unreadable
-/// ([`presence_unread`]), which only changes the read card's reason.
+/// Same precedence as `statusOf` in `cards.ts`. Why: #3053.
 pub(crate) fn card_status(m: &FleetMachine, presence_unread: bool) -> StatusReading {
     let card_read = matches!(m.card, CardOutcome::Available { .. });
-    // `rowStanding`: a card the view read proves the machine is up.
     let online = m.is_this_machine || card_read || m.liveness == Liveness::Live;
     let offline = !online && m.liveness == Liveness::NoBeat;
     let seen = m.is_this_machine || m.liveness == Liveness::Live;
-    // `machineAvailability`: a machine that is down is not a stream problem.
     let streams_here = m.is_this_machine || (!offline && seen);
     let note = outcome_line(&m.card);
     if offline {
@@ -147,19 +109,13 @@ pub(crate) fn card_status(m: &FleetMachine, presence_unread: bool) -> StatusRead
         return if card_read {
             StatusReading { status: CardStatus::OnlineNotStreaming, reason: Some(not_streaming_read_reason(presence_unread).to_string()) }
         } else {
-            // A card that was not read always has its reason (`outcome_line`).
             StatusReading { status: CardStatus::NotStreaming, reason: Some(format!("not streaming: {}", note.unwrap_or("its card couldn't be read"))) }
         };
     }
     StatusReading { status: CardStatus::Idle, reason: None }
 }
 
-/// The utility model line: its name, whether it is resident, and its job.
-/// A utility job is a flow record, which neither the machine card nor a
-/// one-shot CLI read carries, so the job is said to be unshown, never guessed.
-/// `residents_known`: (#316) the machine's resident list is the engine's
-/// answer (`!specs.lms_unreachable`); when it is not, `loaded: false` is not
-/// a reading.
+/// The job is a flow record no card carries, so it is said unshown, never guessed. Why: #3053, #316.
 pub(crate) fn utility_line(utility: Option<&UtilityModel>, residents_known: bool) -> String {
     match utility {
         Some(u) => format!(
@@ -175,9 +131,7 @@ pub(crate) fn utility_line(utility: Option<&UtilityModel>, residents_known: bool
     }
 }
 
-/// (#316) Why a card's loaded-model list is not known, or `None` when the
-/// list is its engine's answer. `lms_unreachable` is the fact; `engine`
-/// names the reason (a card older than 4.5 states none: LM Studio).
+/// `None` when the list is its engine's answer. Why: #316.
 pub(crate) fn residents_unknown(specs: &darkmux_serve::wire::MachineSpecsResponse) -> Option<String> {
     if !specs.lms_unreachable {
         return None;
@@ -190,17 +144,11 @@ pub(crate) fn residents_unknown(specs: &darkmux_serve::wire::MachineSpecsRespons
     })
 }
 
-/// (#3662) Whether the view's presence read was stale or unreadable: the
-/// view's own report, never inferred from a row's liveness (`unknown` is also
-/// what presence switched off gives).
+/// The view's own report, never inferred from a row's liveness. Why: #3662.
 pub(crate) fn presence_unread(presence: &SourceState) -> bool {
     matches!(presence, SourceState::Stale { .. } | SourceState::Unavailable { .. })
 }
 
-/// The lines `machine list` prints under a machine's row: its status word, the
-/// count line's second line and the tooltip's reason when it has them, and, for
-/// a card that was read, its utility model. `presence_unread`: see
-/// [`presence_unread`].
 pub(crate) fn status_lines(m: &FleetMachine, presence_unread: bool) -> Vec<String> {
     let reading = card_status(m, presence_unread);
     let mut lines = vec![format!("  status: {}", reading.status.word())];
@@ -227,14 +175,12 @@ mod tests {
     struct Case {
         name: String,
         row: FleetMachine,
-        /// (#3662) The view's presence read was stale or unreadable.
         #[serde(default)]
         presence_unread: bool,
         expect: Expect,
     }
 
-    /// The rows `cards.test.ts` reads too: both derivations give the same
-    /// VISIBLE words (status word, count line's second line, tooltip).
+    /// `cards.test.ts` reads the same rows.
     #[test]
     fn the_rust_status_gives_the_words_the_fleet_card_gives_for_the_shared_rows() {
         let raw = include_str!("../tests/fixtures/card-status-rows.json");
@@ -255,7 +201,6 @@ mod tests {
         assert_eq!(utility_line(Some(&u(true)), true), "utility model: qwen3-4b, resident; job: not shown here");
         assert_eq!(utility_line(Some(&u(false)), true), "utility model: qwen3-4b, not resident; job: not shown here");
         assert_eq!(utility_line(None, true), "utility model: none bound; job: not shown here");
-        // (#316) Residents not known: `loaded: false` is not a reading.
         assert_eq!(utility_line(Some(&u(false)), false), "utility model: qwen3-4b, residency not reported; job: not shown here");
     }
 
@@ -273,8 +218,7 @@ mod tests {
         assert_eq!(idle[1], "  utility model: qwen3-4b, resident; job: not shown here");
     }
 
-    /// (#316 stage 4.5) A card whose resident list is not known: the utility
-    /// line never says "not resident", and the reason names the engine's case.
+    /// Why: #316.
     #[test]
     fn a_card_whose_residents_are_not_known_says_so_and_why() {
         use darkmux_serve::wire::MachineEngine;
