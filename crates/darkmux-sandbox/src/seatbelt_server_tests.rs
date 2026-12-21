@@ -262,8 +262,13 @@ fn only_a_local_server_profile_grants_system_v_ipc_and_unix_sockets_in_its_tmp()
             SeatbeltBackend::short_tmp(dir).trim_start_matches("/tmp/")
         );
         let grant = format!(
-            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow ipc-posix-shm (ipc-posix-name-prefix \"/PostgreSQL.\"))\n(allow file-read-metadata (literal \"/tmp\") (literal \"/private/tmp\") (literal \"{link}\"))\n\
+            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata (literal \"/tmp\") (literal \"/private/tmp\") (literal \"{link}\"))\n\
              (allow network-bind (local unix-socket {tmp}))\n(allow network-outbound (remote unix-socket {tmp}))\n"
+        );
+        // Why: #3865 (PostgreSQL runs with mmap dynamic shared memory instead).
+        assert!(
+            !granted.contains("\"/PostgreSQL.\""),
+            "a local server got PostgreSQL's POSIX names"
         );
         assert!(granted.ends_with(&grant), "{granted}");
         p.local_server = false;
@@ -342,11 +347,11 @@ fn a_real_postgres_runs_in_a_local_server_sandbox() {
     let _state = StateDir::new();
     let script = format!(
         "export PATH={bin}:/usr/bin:/bin LC_ALL=C; R=\"$TMPDIR/pg\"; mkdir -p \"$R/s\" && \
-         initdb -D \"$R/data\" -U postgres --auth=trust --encoding=UTF8 --locale=C >/dev/null && \
+         initdb -D \"$R/data\" -U postgres --auth=trust --encoding=UTF8 --locale=C {DSM} >/dev/null && \
          pg_ctl -D \"$R/data\" -l \"$R/log\" -w -o \"-c listen_addresses='' -c unix_socket_directories='$R/s' -c fsync=off\" start >/dev/null && \
-         psql -X -h \"$R/s\" -U postgres -d postgres -Atc 'select 40 + 2'; cat \"$R/log\" 2>/dev/null | tail -3; \
-         grep '^dynamic_shared_memory_type' \"$R/data/postgresql.conf\"; \
-         echo fixture $(/usr/bin/stat -f %i \"$R/data\") $(head -1 \"$R/data/postmaster.pid\"); kill -9 $(head -1 \"$R/data/postmaster.pid\"); true"
+         psql -X -h \"$R/s\" -U postgres -d postgres -Atc 'select 40 + 2' -c 'show dynamic_shared_memory_type'; cat \"$R/log\" 2>/dev/null | tail -3; \
+         pm=$(head -1 \"$R/data/postmaster.pid\"); echo server-pids $pm $(pgrep -P $pm); \
+         echo fixture $(/usr/bin/stat -f %i \"$R/data\") $pm; kill -9 $pm; true"
     );
     let mut p = server(
         "darkmux-server-real-postgres-with-a-long-name-like-a-dispatch-has",
@@ -356,15 +361,52 @@ fn a_real_postgres_runs_in_a_local_server_sandbox() {
     p.command = vec!["-c".into(), script];
     let said = ran(&p);
     assert!(said.lines().any(|l| l == "42"), "{said}");
-    // Why: #3834 (System V shared memory would leak per killed server).
-    assert!(
-        said.contains("dynamic_shared_memory_type = posix"),
-        "{said}"
-    );
     assert!(
         fixture_in(&said).is_some_and(|f| freed(&[f])),
         "a SIGKILLed PostgreSQL's System V objects outlived its sandbox: {said}"
     );
+    let pids: Vec<String> = said
+        .lines()
+        .find_map(|l| l.strip_prefix("server-pids "))
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let leaked = segments_of(&pids, true);
+    assert!(
+        leaked.is_empty(),
+        "a SIGKILLed PostgreSQL left segments beyond its postmaster.pid's: {leaked:?}"
+    );
+    assert!(said.lines().any(|l| l == "mmap"), "{said}");
+}
+
+/// (#3865) PostgreSQL's dynamic shared memory in files under its data folder, not System V.
+const DSM: &str = "-c dynamic_shared_memory_type=mmap";
+
+/// (#3865) The segments `pids` created or last attached (`ipcs -m -p`), freed when `free`.
+fn segments_of(pids: &[String], free: bool) -> Vec<String> {
+    let out = Command::new("/usr/bin/ipcs")
+        .args(["-m", "-p"])
+        .output()
+        .unwrap();
+    let found: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let c: Vec<&str> = l.split_whitespace().collect();
+            (c.len() >= 8 && c[0] == "m" && (pids.iter().any(|p| p == c[6] || p == c[7])))
+                .then(|| c[1].to_string())
+        })
+        .collect();
+    for id in found.iter().filter(|_| free) {
+        let _ = Command::new("/usr/bin/perl")
+            .args([
+                "-e",
+                "use IPC::SysV qw(IPC_RMID); shmctl($ARGV[0], IPC_RMID, 0)",
+                id,
+            ])
+            .status();
+    }
+    found
 }
 
 /// (#3834) A policy `TMPDIR` too long for a socket is refused; only Landlock refuses outright.

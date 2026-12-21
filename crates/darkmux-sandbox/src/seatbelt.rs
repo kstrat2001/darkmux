@@ -551,8 +551,8 @@ impl SeatbeltBackend {
         format!("{}{}(allow mach-lookup {services})\n", named("ipc-posix-sem", IPC_SEMAPHORE_PREFIXES), named("ipc-posix-shm", IPC_SHARED_MEMORY_PREFIXES))
     }
 
-    /// (#3834) A local server's grants: System V IPC, PostgreSQL's POSIX shared
-    /// memory, Unix sockets in its own `tmp`, and metadata on the way there.
+    /// (#3834) A local server's grants: System V IPC, Unix sockets in its own
+    /// `tmp`, and metadata on the way there from its short `TMPDIR`.
     fn local_server_rules(dir: &Path) -> String {
         let tmp = subpath(&canonical(&dir.join("tmp")));
         let shared = canonical(Path::new("/tmp"));
@@ -560,7 +560,7 @@ impl SeatbeltBackend {
         let link = shared.join(Path::new(&short).file_name().unwrap_or_default());
         let way = ["/tmp".into(), shared, link].map(|p: PathBuf| format!("(literal {})", quote(&p.to_string_lossy())));
         format!(
-            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow ipc-posix-shm (ipc-posix-name-prefix \"/PostgreSQL.\"))\n(allow file-read-metadata {})\n\
+            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata {})\n\
              (allow network-bind (local unix-socket {tmp}))\n(allow network-outbound (remote unix-socket {tmp}))\n",
             way.join(" ")
         )
