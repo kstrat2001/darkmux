@@ -157,13 +157,9 @@ fn cut(text: &str) -> String {
 /// network, an empty tree, bounded), through the sandbox seam like every
 /// command darkmux runs in a container.
 pub(crate) fn in_image(image: &str, command: &str) -> std::result::Result<String, String> {
-    use darkmux_crew::bounded_command::Bounded;
     use darkmux_crew::contained_command::{self, Placement};
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let scratch = std::env::temp_dir().join(format!("darkmux-probe-{}-{n}", std::process::id()));
+    let scratch = probe_scratch(&std::env::temp_dir())?;
     let tree = scratch.join("tree");
-    std::fs::create_dir_all(&tree).map_err(|e| format!("creating {}: {e}", tree.display()))?;
     let run = contained_command::Run {
         command,
         tree: &tree,
@@ -176,6 +172,26 @@ pub(crate) fn in_image(image: &str, command: &str) -> std::result::Result<String
     let placement = Placement::Container(image.to_string(), darkmux_sandbox::BackendKind::Docker);
     let ran = contained_command::run(&placement, &run, std::time::Duration::from_secs(PROBE_SECONDS));
     let _ = std::fs::remove_dir_all(&scratch);
+    probe_outcome(ran)
+}
+
+/// A fresh scratch dir for one probe under `base`, holding the empty `tree`
+/// its command runs in; else why it could not be made.
+fn probe_scratch(base: &std::path::Path) -> std::result::Result<std::path::PathBuf, String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch = base.join(format!("darkmux-probe-{}-{n}", std::process::id()));
+    let tree = scratch.join("tree");
+    std::fs::create_dir_all(&tree).map_err(|e| format!("creating {}: {e}", tree.display()))?;
+    Ok(scratch)
+}
+
+/// What one probe's contained run read: its stdout when it succeeded, else
+/// why not.
+fn probe_outcome(
+    ran: std::result::Result<darkmux_crew::bounded_command::Bounded, darkmux_crew::contained_command::NotRun>,
+) -> std::result::Result<String, String> {
+    use darkmux_crew::bounded_command::Bounded;
     match ran.map_err(|e| e.to_string())? {
         Bounded::Finished { success: true, stdout, .. } => Ok(String::from_utf8_lossy(&stdout).into_owned()),
         Bounded::Finished { code, stderr, .. } => Err(format!(

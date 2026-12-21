@@ -1701,3 +1701,17 @@ fn the_first_use_bound_is_every_runtimes_install_steps() {
     );
     assert_eq!(FIRST_USE_BOUND, INSTALL_BOUND);
 }
+
+/// (#3429, #3831) The default count reads each runtime's own flag, called at
+/// run time here as well as in `FIRST_USE_BOUND`'s initializer, and the
+/// bound it gives stays one install: 930 s of download, 300 s of unpack.
+#[test]
+fn the_default_count_counts_only_runtimes_every_sandbox_gets() {
+    let count = |runtimes: &[&Runtime]| by_default_count(std::hint::black_box(runtimes));
+    assert_eq!(count(&[]), 0);
+    assert_eq!(count(&[&PYTHON]), 0, "Python has no default");
+    assert_eq!(count(&[&NODE]), 1);
+    assert_eq!(count(&[&PYTHON, &NODE, &PYTHON, &NODE]), 2, "a mixed slice counts each default runtime");
+    assert_eq!(count(RUNTIMES), 1);
+    assert_eq!(FIRST_USE_BOUND, Duration::from_secs(1230));
+}
