@@ -1,16 +1,5 @@
-//! The daemon's response bodies: one Rust type per JSON route.
-//!
-//! From this release the daemon's routes and response shapes are semver
-//! contracts. Every JSON body a handler returns is one of the types below (or a
-//! type that lives beside the thing it describes and is named in
-//! `routes::TABLE`), and the TypeScript the viewer imports is generated from
-//! them (`bun run types:regen`). A handler builds no `json!` object by hand: a
-//! field added here changes the generated twin, and a route's response type is
-//! pinned by the route-table golden.
-//!
-//! Fields the producer could not read are `null` on the wire, never a zero or an
-//! empty string; `Option` fields marked `skip_serializing_if` are absent
-//! instead, and the generated field is optional.
+//! The daemon's response bodies, one type per JSON route; the viewer's TypeScript is generated from them.
+//! A semver contract (DESIGN.md, "Public surfaces"); an unread field is `null`, never a zero.
 
 use darkmux_crew::types::{Mission, Phase};
 use darkmux_flow::presence::PresenceBeat;
