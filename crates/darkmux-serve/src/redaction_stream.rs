@@ -1,34 +1,5 @@
-//! The streaming half of [`crate::redaction::redact_reads`] (#3073): a remote
-//! caller's response is redacted token by token as it passes.
-//!
-//! [`Redaction`] stays the ONE owner of what is redacted ([`redact_text`], one
-//! rewrite per string). This module only changes the traversal: a JSON string
-//! token, a value or an object key, is unescaped, rewritten and re-escaped; every
-//! other byte (structure, whitespace, numbers, literals) passes through as it
-//! came. A string that itself holds JSON (a tool call's arguments) is redacted
-//! as JSON in turn ([`redact_string`], #3750); one that is not JSON is
-//! redacted as text, whose rules match with its escapes decoded. There is
-//! no size cap and no depth cap: container nesting does not recurse, it is
-//! tracked by a bit stack (one bit per level), so valid JSON of any depth stays
-//! in JSON mode; only a string holding JSON opens a redactor of its own, and
-//! that depth is bounded by the logarithm of the string's length.
-//!
-//! What is bounded: the buffer is the largest single string or bare token,
-//! times the levels of JSON stringified inside it (each level redacts a copy
-//! of its string, and text redaction keeps decoded copies of one string up to
-//! four times its length plus 64 KiB, twice when `\0` and digits make it
-//! ambiguous), and the nesting state is one bit per level plus, per open object, a small record
-//! and 8 bytes per distinct key it has emitted (so two keys that redact alike
-//! both survive). The response itself is never held, so no body is too big.
-//!
-//! Fail closed. A JSON body whose bytes are not JSON (a bare word that is no
-//! number or literal, an unterminated or badly escaped string, a mismatched
-//! bracket, a string serde_json rejects such as a lone surrogate, or a body that
-//! ends mid-value) ends the stream with [`Malformed`], a truncated body, rather
-//! than being read as text: a body that claimed to be JSON and is not is not
-//! guessed at. Everything sent before the error was already rewritten token by token.
-//! Text redaction ([`StreamRedactor::text`], line by line) is only for routes
-//! declared non-JSON.
+//! Streaming remote-read redaction: string tokens are rewritten by [`redact_text`], all other bytes pass; no size or depth cap. Why: #3073.
+//! Fail closed: a JSON body that is not JSON ends the stream with [`Malformed`], never read as text.
 
 use crate::redaction::{redact_text, Redaction};
 use std::borrow::Cow;
@@ -84,9 +55,7 @@ impl KindStack {
     }
 }
 
-/// An open object. It remembers a hash of each key it has emitted, and whether
-/// that key was rewritten, so two keys that redact alike both survive, the later
-/// one suffixed (`name #2`).
+/// Two keys that redact alike both survive, the later one suffixed (`name #2`).
 struct Object {
     keys: HashMap<u64, bool>,
     expect_key: bool,
@@ -114,19 +83,15 @@ pub(crate) struct StreamRedactor {
 }
 
 impl StreamRedactor {
-    /// For a body that claims to be JSON.
     pub(crate) fn json(r: Arc<Redaction>) -> Self {
         Self { r, scan: Scan::Between, kinds: KindStack::default(), objects: Vec::new(), pending: Vec::new(), escaped: false, #[cfg(test)] high_water: 0 }
     }
 
-    /// For a route declared non-JSON: redacted a line at a time.
     pub(crate) fn text(r: Arc<Redaction>) -> Self {
         Self { scan: Scan::Text, ..Self::json(r) }
     }
 
-    /// Redact the next chunk of the body into `out`. A JSON body that turns out
-    /// not to be JSON is an error; `out` then holds only what was already
-    /// redacted.
+    /// A JSON body that is not JSON is an error; `out` then holds only what was already redacted.
     pub(crate) fn feed(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), Malformed> {
         let mut i = 0;
         while i < chunk.len() {
@@ -144,8 +109,7 @@ impl StreamRedactor {
         Ok(())
     }
 
-    /// The body ended: flush what is still pending. A JSON body must end
-    /// between values with every container closed.
+    /// A JSON body must end between values with every container closed.
     pub(crate) fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), Malformed> {
         match self.scan {
             Scan::Text => {
@@ -278,12 +242,7 @@ impl StreamRedactor {
     }
 }
 
-/// One JSON string, a value or a key, for a remote reader: the ONE per-string
-/// rule of a JSON body. A string that itself holds JSON (a tool call's
-/// arguments, a JSON tool result) is redacted as JSON, so each of its own
-/// strings is unescaped before the matchers see it; read as text, its
-/// `\n/Users/x` would read as `n/Users/x` and pass (#3750). Anything else is
-/// redacted as text.
+/// A string holding JSON is redacted as JSON: as text, its `\n/Users/x` reads `n/Users/x` and passes. Why: #3750.
 fn redact_string<'a>(text: &'a str, r: &Arc<Redaction>) -> Cow<'a, str> {
     match redact_embedded_json(text, r) {
         Some(redacted) => redacted,
@@ -291,11 +250,7 @@ fn redact_string<'a>(text: &'a str, r: &Arc<Redaction>) -> Cow<'a, str> {
     }
 }
 
-/// `text` redacted as JSON when it starts like JSON (`{`, `[` or `"`) and is
-/// JSON throughout, by a redactor of its own; `None` when it is not JSON. A
-/// string inside it that holds JSON again gets the same treatment. Each level
-/// of stringifying doubles the escapes the next one needs, so the depth is
-/// bounded by the logarithm of the string's length.
+/// Each level of stringifying doubles the escapes, so the depth is bounded by the log of the length.
 fn redact_embedded_json<'a>(text: &'a str, r: &Arc<Redaction>) -> Option<Cow<'a, str>> {
     if !matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'[' | b'"')) {
         return None;
@@ -304,9 +259,7 @@ fn redact_embedded_json<'a>(text: &'a str, r: &Arc<Redaction>) -> Option<Cow<'a,
     Some(if out == text { Cow::Borrowed(text) } else { Cow::Owned(out) })
 }
 
-/// Text that holds JSON (a string value above, or an SSE event's payload)
-/// redacted as a JSON body is: the result is JSON, and a fact after an escape
-/// is seen unescaped (#3748, #3749). `None` when the text is not JSON.
+/// A fact after an escape is seen unescaped. Why: #3748, #3749.
 pub(crate) fn redact_json_text(text: &str, r: &Arc<Redaction>) -> Option<String> {
     let mut s = StreamRedactor::json(Arc::clone(r));
     let mut out = Vec::with_capacity(text.len());
@@ -321,11 +274,7 @@ fn key_hash(key: &str) -> u64 {
     h.finish()
 }
 
-/// The key to emit: `name`, or `name #2`, `name #3` ... when an earlier key of
-/// this object already took it and either one was rewritten. A duplicate the
-/// caller sent (neither rewritten) passes as sent. `keys` maps the hash of an
-/// emitted key to whether it was rewritten; a 64-bit collision at worst adds a
-/// spurious suffix.
+/// A duplicate the caller sent (neither rewritten) passes as sent; a 64-bit hash collision only adds a suffix.
 fn unique_key(keys: &mut HashMap<u64, bool>, name: String, changed: bool) -> String {
     let mut key = name.clone();
     let mut n = 2;
@@ -341,8 +290,7 @@ fn is_delimiter(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'{' | b'}' | b'[' | b']' | b',' | b':')
 }
 
-/// A bare JSON token: a number, `true`, `false` or `null`. The grammar is
-/// serde_json's, so there is no second one to keep in step.
+/// The grammar is serde_json's, so there is no second one to keep in step.
 fn is_json_scalar(tok: &[u8]) -> bool {
     !tok.is_empty() && serde_json::from_slice::<serde_json::Value>(tok).is_ok()
 }
@@ -393,7 +341,6 @@ mod tests {
         }
     }
 
-    /// Run a body through the streaming redactor in chunks of `size` bytes.
     fn try_stream(body: &[u8], size: usize, json_mode: bool) -> (Vec<u8>, Result<(), Malformed>) {
         let mut s = if json_mode { StreamRedactor::json(rules()) } else { StreamRedactor::text(rules()) };
         let mut out = Vec::new();
@@ -406,8 +353,7 @@ mod tests {
         (out, end)
     }
 
-    /// A body that must be well formed: leaving JSON mode is an error, which is what makes an
-    /// escape-tracking mutant visible (it used to fall back to text and still parse equal).
+    /// Leaving JSON mode is an error: that makes an escape-tracking mutant visible.
     fn stream(body: &[u8], size: usize, json_mode: bool) -> Vec<u8> {
         let (out, end) = try_stream(body, size, json_mode);
         end.unwrap_or_else(|e| panic!("{e}: left JSON mode on {}", String::from_utf8_lossy(body)));
@@ -460,9 +406,6 @@ mod tests {
         assert_eq!(again, json!({"a": 2}), "a duplicate the caller sent stays a duplicate");
     }
 
-    /// Only a KEY is suffixed when it redacts like an earlier one: a value
-    /// that redacts to an emitted key's name is a value, and reads exactly as
-    /// redacted, in every object and at every chunking.
     #[test]
     fn a_value_that_redacts_like_a_key_is_never_suffixed() {
         let body = json!({"100.64.7.7": "10.0.0.1", "n": {"10.0.0.1": 1, "b": ["x"], "c": "100.64.7.7"}}).to_string();
@@ -519,7 +462,6 @@ mod tests {
         }
     }
 
-    /// 100 MB of flow-shaped records stream through with no buffer past the largest record.
     #[test]
     fn a_hundred_megabyte_body_streams_with_buffers_bounded_by_one_record() {
         let record = json!({"ts": "2026-10-06T00:00:00Z", "cwd": "/Users/someone/work", "peer": IP, "note": "x".repeat(1400)}).to_string();
@@ -550,8 +492,7 @@ mod tests {
         assert!(s.high_water <= record.len(), "peak buffer {} over one record {}", s.high_water, record.len());
     }
 
-    /// The facts first on a line or after a tab, so that in serialized JSON
-    /// each one follows an escape (`\n`, `\t`) (#3750).
+    /// In serialized JSON each fact follows an escape (`\n`, `\t`). Why: #3750.
     fn multiline() -> String {
         format!("x\n/Users/someone/b.txt\n{IP}\tfd7a:115c:a1e0::53\n{}", concat!("box.example", ".ts", ".net"))
     }
@@ -562,9 +503,7 @@ mod tests {
         }
     }
 
-    /// A string value that holds JSON (a tool call's arguments) is redacted as
-    /// JSON, its own strings unescaped first, at any depth of stringifying and
-    /// at every chunking; it still reads as the same JSON, redacted.
+    /// Why: #3750.
     #[test]
     fn a_string_that_holds_json_is_redacted_as_json() {
         let inner = json!({"path": "b.txt", "content": multiline(), "n": [1, 2]}).to_string();
@@ -588,7 +527,6 @@ mod tests {
         }
     }
 
-    /// A string that only starts like JSON is text, and redacted as text.
     #[test]
     fn a_string_that_only_looks_like_json_is_redacted_as_text() {
         for text in [format!("[warn] at {IP} in /Users/someone/x"), format!("{{ not json {IP}"), format!("\"quoted\" {IP}")] {
@@ -599,8 +537,6 @@ mod tests {
         }
     }
 
-    /// A string holding JSON that is unchanged by redaction passes byte for
-    /// byte, its own formatting kept.
     #[test]
     fn a_string_holding_json_with_no_fact_passes_as_sent() {
         let body = json!({"args": "{ \"a\" : [1, 2],\n \"b\": \"plain\" }"}).to_string();

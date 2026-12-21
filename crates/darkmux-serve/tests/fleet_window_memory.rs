@@ -1,21 +1,5 @@
-//! (#3217) What a `/runs`-shaped read of a 10,000-entry fleet stream costs in
-//! memory and time: the bytes the daemon keeps between requests, the peak a
-//! request allocates, and the request's latency, cold, warm, after the cache
-//! window, and after new entries arrive.
-//!
-//! In-process, against a `redis-server` this test spawns on a free port (never
-//! the fleet hub), through the public entry points every caller uses
-//! (`fleet_records_for_runs`, `build_runs_with_usage`). Memory is measured by a
-//! counting global allocator: live bytes and the high-water mark, in this
-//! binary only. Skips when `redis-server` is not on PATH.
-//!
-//! `the_fleet_window_stays_inside_its_memory_budget` is the budget check the
-//! issue asks for. `fleet_window_cost_report` prints the full table (it sleeps
-//! past the 2 s cache window twice, so it is `#[ignore]`d):
-//!
-//! ```text
-//! cargo nextest run -p darkmux-serve --test fleet_window_memory --run-ignored all --no-capture
-//! ```
+//! What a `/runs` read of a 10,000-entry fleet stream costs in memory and time. Why: #3217.
+//! Full table: `cargo nextest run -p darkmux-serve --test fleet_window_memory --run-ignored all --no-capture`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -137,9 +121,7 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-/// One `/runs`-shaped request, as `runs_handler` makes it: the fleet read,
-/// then the union over it. Returns (latency, peak bytes above the bytes live
-/// before it, bytes still live after it, rows).
+/// Returns (latency, peak bytes above those live before it, bytes still live after it, rows).
 fn request(flows: &std::path::Path) -> (Duration, usize, usize, usize) {
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
@@ -161,7 +143,7 @@ fn request(flows: &std::path::Path) -> (Duration, usize, usize, usize) {
     (elapsed, peak, after.saturating_sub(before), rows)
 }
 
-/// Sets up the fixture: `(redis, isolation guard, flows dir, record text bytes)`.
+/// `(redis, isolation guard, flows dir, record text bytes)`.
 fn fixture(
     n: usize,
 ) -> Option<(
@@ -180,11 +162,7 @@ fn fixture(
     Some((redis, isolated, tempfile::tempdir().unwrap(), text))
 }
 
-/// The budget, measured against the form the window had before #3217 (the
-/// same records parsed whole into `serde_json::Value`, in this process): a
-/// cold `/runs` request keeps at most three quarters of that, and a repeated
-/// request inside the cache window allocates at most a tenth of it at its
-/// peak (before, each request cloned the whole window out of the cache).
+/// Against the pre-#3217 form: a cold request keeps at most 3/4 of it, a cached one peaks at 1/10. Why: #3217.
 #[test]
 fn the_fleet_window_stays_inside_its_memory_budget() {
     let Some((_redis, _isolated, flows, text)) = fixture(10_000) else {

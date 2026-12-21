@@ -1,18 +1,5 @@
-//! The response bodies of `darkmux client serve`: one named type per JSON
-//! reply, the way `wire.rs` names the viewer daemon's.
-//!
-//! The client listener's routes and these shapes are a contract (DESIGN.md,
-//! "Public surfaces"): `routes::client_table()` names each route's response
-//! type through its `client_json!` macro (which fails to compile if the type
-//! does not exist), and `route-table.golden` pins every route and every
-//! field below, read from the type's JSON schema. A handler builds no `json!`
-//! object by hand. The viewer imports none of these, so no TypeScript twin is
-//! generated for them; the goldens are their record: `route-table.golden`,
-//! and (#3494) `client-openapi.golden.json`, the OpenAPI document an app
-//! reads at `GET /client/openapi.json`.
-//!
-//! Fields the producer could not read are `null`; an optional field marked
-//! `skip_serializing_if` is absent instead.
+//! The response bodies of `darkmux client serve`, one type per JSON reply; no TypeScript twin.
+//! Pinned by `route-table.golden` and `client-openapi.golden.json`; DESIGN.md, "Public surfaces". Why: #3447, #3494.
 
 use schemars::JsonSchema;
 use serde::Serialize;

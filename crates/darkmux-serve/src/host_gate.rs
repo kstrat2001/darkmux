@@ -1,26 +1,5 @@
-//! The viewer daemon answers only a `Host` that names this machine.
-//!
-//! A page on an attacker's domain can have its name re-resolved to
-//! 127.0.0.1 (DNS rebinding): the browser then sends that page's requests to
-//! this daemon as same-origin, carrying the attacker's name in `Host`. With
-//! read auth off (the default), such a request is served like a tailnet
-//! peer's, so the page could read flow records and panels. The fix every
-//! local server uses: refuse a `Host` this machine does not answer to.
-//!
-//! A `Host` is accepted when it is an IP literal (any address: the tailnet,
-//! the LAN, loopback), `localhost`, one of this machine's own names (its OS
-//! host name, with and without `.local`, and its overlay node's short and
-//! full DNS names), or the host of a roster address. A request with no
-//! `Host` passes: a browser always sends one, so the attack cannot omit it.
-//! Everything else is refused with `421 Misdirected Request`, before any
-//! route or the read-auth gate runs.
-//!
-//! The names are read once and kept. A name not in the kept set re-reads
-//! them, at most once per [`REFRESH_AFTER`], so a rename or a roster edit is
-//! picked up without letting a stream of foreign names spawn a provider
-//! call each. While the last read had no answer from the overlay network
-//! (still starting after a boot), the bound is [`RETRY_INCOMPLETE_AFTER`],
-//! so the tailnet name is not refused for a whole interval.
+//! The viewer daemon answers only a `Host` that names this machine, so a DNS-rebinding page cannot read it. Why: #3534.
+//! No `Host` passes: a browser always sends one, so the attack cannot omit it.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -31,34 +10,25 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-/// How long the kept names stand before a `Host` they lack re-reads them.
 const REFRESH_AFTER: Duration = Duration::from_secs(30);
 
-/// How soon a miss re-reads the names when the last read had no answer from
-/// the overlay network (it is still starting after a boot).
+/// The overlay network may still be starting after a boot.
 const RETRY_INCOMPLETE_AFTER: Duration = Duration::from_secs(2);
 
-/// Where the names come from, and whether the read was complete (the
-/// overlay network answered). Blocking: the production source asks the
-/// overlay network's tool and reads the roster.
+/// Blocking: the production source asks the overlay network's tool and reads the roster.
 type NameSource = dyn Fn() -> (HashSet<String>, bool) + Send + Sync;
 
-/// The name a test router's `Host` uses for this machine's tailnet name.
 #[cfg(test)]
 pub(crate) const TEST_MACHINE_NAME: &str = "hub.tailnet-test.example";
 
-/// This machine's names, read lazily and kept.
 pub(crate) struct HostNames {
     source: Box<NameSource>,
-    /// The kept names and when they were read; `None` until first needed.
     known: Mutex<Option<Kept>>,
     /// Held across a re-read, so concurrent misses read once.
     reading: tokio::sync::Mutex<()>,
 }
 
 impl HostNames {
-    /// The daemon's: this machine's OS host name, its overlay node and the
-    /// roster's hosts.
     pub(crate) fn production() -> Self {
         Self::from_source(Box::new(|| {
             let node = darkmux_fleet::configured_provider_or_unavailable().local_node().ok();
@@ -70,7 +40,6 @@ impl HostNames {
         }))
     }
 
-    /// A fixed set, for tests.
     #[cfg(test)]
     pub(crate) fn fixed(names: &[&str]) -> Self {
         let set: HashSet<String> = names.iter().map(|n| normalize(n)).collect();
@@ -81,8 +50,7 @@ impl HostNames {
         Self { source, known: Mutex::new(None), reading: tokio::sync::Mutex::new(()) }
     }
 
-    /// The kept names; with `current`, only while they are too young to
-    /// re-read.
+    /// With `current`, only while they are too young to re-read.
     fn kept(&self, current: bool) -> Option<Arc<HashSet<String>>> {
         let guard = self.known.lock().unwrap_or_else(|p| p.into_inner());
         let kept = guard.as_ref()?;
@@ -90,7 +58,6 @@ impl HostNames {
         (!current || kept.at.elapsed() < interval).then(|| kept.names.clone())
     }
 
-    /// Whether `name` (already normalized) is one of this machine's.
     async fn answers_to(self: &Arc<Self>, name: &str) -> bool {
         if self.kept(false).is_some_and(|n| n.contains(name)) {
             return true;
@@ -110,24 +77,18 @@ impl HostNames {
     }
 }
 
-/// One read of the names.
 struct Kept {
     at: Instant,
     names: Arc<HashSet<String>>,
-    /// The overlay network answered this read. While it has not, a miss
-    /// re-reads after [`RETRY_INCOMPLETE_AFTER`] instead of [`REFRESH_AFTER`].
+    /// While it has not, a miss re-reads after [`RETRY_INCOMPLETE_AFTER`].
     complete: bool,
 }
 
-/// A host name as compared: lowercase, no trailing dot.
 fn normalize(name: &str) -> String {
     name.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// The names `os_host`, `node` and the roster `addresses` give this machine:
-/// the OS host name, its first label and that label with `.local`; the
-/// node's short and full DNS names; each roster address's host. IP literals
-/// are left out (every one is accepted anyway).
+/// IP literals are left out: every one is accepted anyway.
 pub(crate) fn names_of(
     os_host: Option<&str>,
     node: Option<&darkmux_fleet::NodeIdentity>,
@@ -149,7 +110,6 @@ pub(crate) fn names_of(
     out
 }
 
-/// The kernel's host name.
 #[cfg(unix)]
 fn os_hostname() -> Option<String> {
     let mut buf = [0u8; 256];
@@ -168,16 +128,12 @@ fn os_hostname() -> Option<String> {
     None
 }
 
-/// What a request's `Host` says, as far as the gate cares.
 #[derive(Debug, PartialEq, Eq)]
 enum HostClaim {
-    /// No `Host` at all: not something a browser sends.
+    /// Not something a browser sends.
     Absent,
-    /// An IP literal or `localhost`.
     Address,
-    /// A name, normalized, to look up.
     Name(String),
-    /// More than one `Host`, or one that does not parse.
     Malformed,
 }
 
@@ -211,7 +167,6 @@ fn claim_of_value(raw: &str) -> HostClaim {
     HostClaim::Name(name)
 }
 
-/// Whether `rest` (after the `[`) is `v6]` or `v6]:port`.
 fn bracketed_v6(rest: &str) -> bool {
     rest.split_once(']').is_some_and(|(ip, port)| {
         ip.parse::<std::net::Ipv6Addr>().is_ok()
@@ -219,8 +174,6 @@ fn bracketed_v6(rest: &str) -> bool {
     })
 }
 
-/// The gate itself: every request but one whose `Host` names this machine
-/// is refused.
 pub(crate) async fn host_gate_mw(State(names): State<Arc<HostNames>>, req: Request, next: Next) -> Response {
     let allowed = match claim_of(req.headers()) {
         HostClaim::Absent | HostClaim::Address => true,
@@ -304,10 +257,7 @@ mod tests {
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1, "foreign names inside the interval read nothing");
     }
 
-    /// After a boot the overlay network may not answer the first read, and a
-    /// phone on the tailnet name would then be refused for a whole interval.
-    /// While the last read had no overlay answer, a miss re-reads after a
-    /// short bound; once a read is complete the normal interval applies.
+    /// Why: #3534.
     #[tokio::test]
     async fn an_incomplete_read_is_retried_soon_until_the_overlay_answers() {
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));

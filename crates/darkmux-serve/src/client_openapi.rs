@@ -1,13 +1,5 @@
-//! (#3494) The client API's OpenAPI 3.1 document, served at `GET
-//! /client/openapi.json`.
-//!
-//! Built from `routes::client_table()`, never by hand: each route's path,
-//! method, reply type, request body and query come from its table entry, and
-//! every schema from the type's derived JSON schema, so a route, reply or
-//! body that changes changes the document. `client-openapi.golden.json`
-//! pins it (`client_openapi_matches_the_golden`), regenerated on purpose
-//! with `DARKMUX_REGENERATE_FIXTURES=1 cargo test -p darkmux-serve
-//! client_openapi`.
+//! Built from `routes::client_table()` and derived schemas, never by hand. Why: #3494.
+//! Regenerate the golden on purpose: `DARKMUX_REGENERATE_FIXTURES=1 cargo test -p darkmux-serve client_openapi`.
 
 use schemars::generate::SchemaSettings;
 use schemars::SchemaGenerator;
@@ -16,21 +8,15 @@ use serde_json::{json, Map, Value};
 use crate::client_wire::{ClientError, ClientOpenApi};
 use crate::routes::{client_table, ClientAuth, ClientRoute};
 
-/// (#3560) `docs/CLIENTS.md`: the order of calls and what to do on each
-/// outcome, which no schema expresses. The document's `info.description`,
-/// so it is written once and served with the spec; its drift test holds it
-/// to the route table and the names the document carries.
+/// The call order and outcomes no schema expresses, served as `info.description`. Why: #3560.
 pub(crate) const CLIENTS_GUIDE: &str = include_str!("../../../docs/CLIENTS.md");
 
-/// The document this build serves, built once.
 pub(crate) fn served() -> &'static ClientOpenApi {
     static DOC: std::sync::OnceLock<ClientOpenApi> = std::sync::OnceLock::new();
     DOC.get_or_init(|| ClientOpenApi(document(env!("CARGO_PKG_VERSION"))))
 }
 
-/// The document for this build (`info.version` is `version`). Schemas are
-/// the deserialize reading of each type, as the route-table golden reads
-/// them: a field is required only when it is always present.
+/// The deserialize reading of each type: a field is required only when it is always present.
 pub(crate) fn document(version: &str) -> Value {
     let mut generator = SchemaSettings::draft2020_12()
         .with(|s| {
@@ -69,8 +55,7 @@ pub(crate) fn document(version: &str) -> Value {
     })
 }
 
-/// An axum path as an OpenAPI template (`:name` → `{name}`), with one
-/// required string parameter per `:name`.
+/// `:name` becomes `{name}`, one required string parameter each.
 fn path_template(path: &str) -> (String, Vec<Value>) {
     let mut parameters = Vec::new();
     let segments: Vec<String> = path
@@ -86,8 +71,6 @@ fn path_template(path: &str) -> (String, Vec<Value>) {
     (segments.join("/"), parameters)
 }
 
-/// One route's operation: its parameters, its body, its success reply, and
-/// the shared refusal.
 fn operation(
     route: &ClientRoute,
     mut parameters: Vec<Value>,
@@ -120,8 +103,7 @@ fn operation(
     op
 }
 
-/// (#3560) The answer to opening a preview link: on to the entry's root,
-/// with the preview session set in the browser.
+/// Why: #3560.
 fn see_other() -> Value {
     json!({
         "description": "The preview session is set in this browser: on to the root, where the preview is.",
@@ -135,7 +117,6 @@ fn see_other() -> Value {
     })
 }
 
-/// A query type's properties as `in: query` parameters.
 fn query_parameters(schema: &Value) -> Vec<Value> {
     let required = |name: &str| {
         schema["required"]
@@ -152,9 +133,7 @@ fn query_parameters(schema: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// Whether a route takes no token (the document's global `security` then
-/// does not apply to it); one that takes the pairing secret gets its
-/// header parameter.
+/// When true, the global `security` does not apply; the pairing secret gets its header parameter.
 fn takes_no_token(auth: ClientAuth, parameters: &mut Vec<Value>) -> bool {
     if auth == ClientAuth::PairSecret {
         parameters.push(json!({
@@ -166,8 +145,6 @@ fn takes_no_token(auth: ClientAuth, parameters: &mut Vec<Value>) -> bool {
     auth != ClientAuth::Bearer
 }
 
-/// Rewrites every `description` under `v` as plain text: a rustdoc link
-/// (`` [`x`] ``) becomes its code span ([`unlink`]).
 fn plain_descriptions(v: &mut Value) {
     match v {
         Value::Object(m) => {
@@ -181,9 +158,7 @@ fn plain_descriptions(v: &mut Value) {
     }
 }
 
-/// `text` with each rustdoc link (`` [`x`] ``: brackets holding exactly
-/// one non-empty code span, not followed by `(` or `[`, so not a Markdown
-/// link) written as its code span; everything else as written.
+/// Not followed by `(` or `[`, so not a Markdown link.
 fn unlink(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -206,8 +181,6 @@ fn unlink(text: &str) -> String {
     out
 }
 
-/// What follows a `` [` ``: the code span's text and what comes after its
-/// `` `] ``, when the bracket is a rustdoc link.
 fn rustdoc_link(after: &str) -> Option<(&str, &str)> {
     let end = after.find('`')?;
     let tail = after[end..].strip_prefix("`]")?;
@@ -229,7 +202,6 @@ mod tests {
         document("0.0.0-test")
     }
 
-    /// Every operation in the document, with its path and method.
     fn operations(doc: &Value) -> Vec<(String, String, Value)> {
         let mut out = Vec::new();
         for (path, item) in doc["paths"].as_object().expect("paths") {
@@ -248,8 +220,6 @@ mod tests {
         assert!(d["info"]["title"].is_string());
     }
 
-    /// One operation per client-table route, at the route's path with each
-    /// `:param` written `{param}`.
     #[test]
     fn every_client_route_is_one_operation() {
         let d = doc();
@@ -278,7 +248,6 @@ mod tests {
         );
     }
 
-    /// A path parameter is a required string parameter `in: path`.
     #[test]
     fn path_parameters_are_declared() {
         let d = doc();
@@ -298,8 +267,6 @@ mod tests {
         );
     }
 
-    /// A query's properties are its parameters, `in: query`, required as the
-    /// type requires them.
     #[test]
     fn query_parameters_come_from_the_query_type() {
         let d = doc();
@@ -318,7 +285,6 @@ mod tests {
         );
     }
 
-    /// Every error is the one `ClientError` response, listed once.
     #[test]
     fn every_error_is_the_shared_client_error() {
         let d = doc();
@@ -339,7 +305,6 @@ mod tests {
         );
     }
 
-    /// A success answers with the route's reply type.
     #[test]
     fn a_success_names_the_reply_type() {
         let d = doc();
@@ -362,8 +327,7 @@ mod tests {
         assert!(whoami["properties"]["capabilities"].is_object(), "{whoami}");
     }
 
-    /// (#3560) Opening a preview link answers a 303 to the root that sets
-    /// the session cookie, and no JSON success; it takes no token.
+    /// Why: #3560.
     #[test]
     fn opening_a_preview_link_is_a_303_with_the_session_cookie() {
         let d = doc();
@@ -378,8 +342,6 @@ mod tests {
         assert!(d["components"]["schemas"].get("()").is_none(), "no schema for a body it never sends");
     }
 
-    /// A route that reads a body names its type, required unless the route
-    /// reads one only when sent; a route that reads none has none.
     #[test]
     fn a_body_is_declared_where_a_route_reads_one() {
         let d = doc();
@@ -413,8 +375,7 @@ mod tests {
         );
     }
 
-    /// (#3494 review) The token is one bearer scheme, required everywhere
-    /// but on the routes the table declares take none.
+    /// Why: #3494.
     #[test]
     fn the_token_is_a_bearer_scheme_every_route_but_the_pairing_ones_needs() {
         use crate::routes::ClientAuth;
@@ -441,8 +402,7 @@ mod tests {
         assert_eq!(d["paths"]["/client/pair"]["post"]["security"], json!([]));
     }
 
-    /// (#3494 review) The pairing poll takes its secret as a required
-    /// `X-Pair-Secret` header.
+    /// Why: #3494.
     #[test]
     fn the_pairing_poll_declares_its_secret_header() {
         let d = doc();
@@ -462,8 +422,7 @@ mod tests {
         assert_eq!(headers, 1, "only the poll takes it");
     }
 
-    /// (#3494 review) A description reads as text: no rustdoc link brackets
-    /// and no Rust module paths reach the public document.
+    /// Why: #3494.
     #[test]
     fn descriptions_carry_no_rustdoc_links_or_module_paths() {
         let mut v = json!({"a": {"description": "see [`x`] and [`crate::m::f`]"}, "b": [{"description": "[`Y`]."}]});
@@ -481,10 +440,7 @@ mod tests {
         assert_eq!(again, doc(), "no rustdoc link is left to strip");
     }
 
-    /// (#3494 re-review) Only a rustdoc link, a bracket holding exactly one
-    /// code span with no link target after it, loses its brackets: a code
-    /// span holding a bracket, a list ending in a code span and a Markdown
-    /// link are left as written.
+    /// Why: #3494.
     #[test]
     fn only_a_rustdoc_link_loses_its_brackets() {
         for (text, plain) in [
@@ -501,7 +457,6 @@ mod tests {
         }
     }
 
-    /// Every `$ref` in the document names a component it holds.
     #[test]
     fn every_reference_resolves() {
         fn refs(v: &Value, out: &mut Vec<String>) {
@@ -532,8 +487,6 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("client-openapi.golden.json")
     }
 
-    /// The document as served, its version aside: a route, reply or body
-    /// that changes fails here until the golden is regenerated on purpose.
     #[test]
     fn client_openapi_matches_the_golden() {
         let rendered = format!(
@@ -554,18 +507,13 @@ mod tests {
         );
     }
 
-    // ─── docs/CLIENTS.md (#3560) ─────────────────────────────────────────
 
-    /// The call sequence the document opens with is `docs/CLIENTS.md`,
-    /// word for word: written once, served with the spec.
     #[test]
     fn the_description_is_the_clients_guide() {
         assert_eq!(doc()["info"]["description"], CLIENTS_GUIDE);
         assert!(CLIENTS_GUIDE.starts_with("# Using the darkmux client API"), "{CLIENTS_GUIDE}");
     }
 
-    /// Every name the document carries: each property, each constant and
-    /// enum value (codes, capabilities, statuses), and each parameter.
     fn spec_names(v: &Value, out: &mut std::collections::BTreeSet<String>) {
         match v {
             Value::Object(m) => {
@@ -589,11 +537,7 @@ mod tests {
         }
     }
 
-    /// Why `span` (a backticked span of the guide) names nothing this API
-    /// has, or `None`: a route (`METHOD /client/...`, or a bare path) must
-    /// be in the route table with that method; any other span must be one
-    /// name (`names`); a `darkmux ...` command is checked by the CLI's own
-    /// tests (`the_clients_guide_names_only_commands_that_exist`).
+    /// What in `span` names nothing this API has; a `darkmux ...` command is the CLI tests' to check.
     fn unknown(span: &str, names: &std::collections::BTreeSet<String>) -> Option<String> {
         let routes: Vec<(String, String)> = client_table()
             .into_iter()
@@ -613,9 +557,7 @@ mod tests {
         (!names.contains(span)).then(|| format!("`{span}` is no route, code, capability or name of this API"))
     }
 
-    /// `docs/CLIENTS.md` names only routes, codes, capabilities and names
-    /// the API has: a route renamed or a code retired fails here, naming the
-    /// span. The checker itself is shown to refuse what does not exist.
+    /// Why: #3560.
     #[test]
     fn the_clients_guide_names_only_what_the_api_has() {
         let mut names = std::collections::BTreeSet::new();

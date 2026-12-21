@@ -1,18 +1,5 @@
-//! What a paired app may run on, as `darkmux client serve` decides it: which
-//! profiles keep a role's work on this machine, and what each one is.
-//!
-//! Both answers come from the resolved dispatch target, never from a reading
-//! of the profile's own fields: the role's selected model is resolved the way
-//! `darkmux dispatch <role> --profile <p>` resolves it
-//! (`darkmux_crew::target::resolve_in`), and whether its work leaves this
-//! machine is the one data-boundary predicate dispatch routes on
-//! (`darkmux_types::endpoint::brain_leaves_this_machine`): a managed engine
-//! (LM Studio, or a Tensorfold or Flint server darkmux starts) stays, an
-//! unmanaged endpoint stays only when it is this machine's
-//! `default_engine` reached on loopback, and anything that cannot be read
-//! fails closed. So a URL whose userinfo says `localhost`
-//! (`https://localhost:x@api.example.com/v1`) is hosted, and an endpoint id
-//! the registry does not define refuses.
+//! What a paired app may run on, from the resolved dispatch target and dispatch's own data-boundary predicate, never the profile's fields.
+//! Anything that cannot be read fails closed, so `https://localhost:x@api.example.com/v1` is hosted. Why: #3447.
 
 use darkmux_profiles::engine::availability::{self, Availability, AvailabilityState};
 use darkmux_types::config_enum::ConfigEnum;
@@ -51,7 +38,6 @@ pub struct ClientProfileInfo {
 }
 
 impl ClientProfileInfo {
-    /// The entry for a profile that could not be described.
     pub fn unknown(name: &str, error: String) -> Self {
         ClientProfileInfo {
             name: name.to_string(),
@@ -66,7 +52,6 @@ impl ClientProfileInfo {
     }
 }
 
-/// The role, by id, from this machine's role library.
 fn role_named(role_id: &str) -> Result<darkmux_crew::types::Role, String> {
     darkmux_crew::loader::load_roles()
         .map_err(|e| format!("{e:#}"))?
@@ -75,9 +60,7 @@ fn role_named(role_id: &str) -> Result<darkmux_crew::types::Role, String> {
         .ok_or_else(|| format!("no role {role_id} on this machine"))
 }
 
-/// The target `role`'s work on profile `name` resolves to, exactly as
-/// dispatch resolves it. A name the registry does not define is refused here
-/// (the resolver would fall to `default_profile` for it, #1054).
+/// A name the registry does not define is refused here: the resolver would fall to `default_profile` (#1054).
 fn target_of(
     loaded: &darkmux_profiles::profiles::LoadedRegistry,
     role: &darkmux_crew::types::Role,
@@ -94,8 +77,7 @@ fn target_of(
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Whether `target`'s work stays on this machine: the data-boundary
-/// predicate dispatch itself uses, against the live `default_engine`.
+/// The data-boundary predicate dispatch itself uses, against the live `default_engine`.
 fn target_stays_here(target: &darkmux_crew::target::Target) -> bool {
     !darkmux_types::endpoint::brain_leaves_this_machine(
         target.kind,
@@ -104,10 +86,7 @@ fn target_stays_here(target: &darkmux_crew::target::Target) -> bool {
     )
 }
 
-/// The production `ClientServerState::profile_is_local`: whether `role`'s
-/// work on profile `name` stays on this machine. `Err` (so the work is
-/// refused) when the role, the registry, the profile or its endpoint cannot
-/// be resolved.
+/// `Err` (so the work is refused) when the role, registry, profile or endpoint cannot be resolved.
 pub fn work_stays_here(role_id: &str, name: &str) -> Result<bool, String> {
     let role = role_named(role_id)?;
     let loaded =
@@ -115,16 +94,12 @@ pub fn work_stays_here(role_id: &str, name: &str) -> Result<bool, String> {
     target_of(&loaded, &role, name).map(|t| target_stays_here(&t))
 }
 
-/// A listed profile before its server is looked at.
 struct Selected {
     name: String,
     description: Option<String>,
     model: String,
-    /// The model as the profile declares it, endpoint and all.
     declared: darkmux_types::ProfileModel,
-    /// The managed backend, or `None` for an unmanaged endpoint.
     managed: Option<ManagedBackend>,
-    /// The unmanaged endpoint's URL.
     url: Option<String>,
 }
 
@@ -143,7 +118,6 @@ fn selected(target: darkmux_crew::target::Target) -> Selected {
     }
 }
 
-/// Each distinct server probed once, all at the same time.
 fn probe_servers(entries: &[Result<Selected, String>]) -> HashMap<String, bool> {
     let mut urls: Vec<&String> = entries
         .iter()
@@ -163,26 +137,20 @@ fn probe_servers(entries: &[Result<Selected, String>]) -> HashMap<String, bool> 
     })
 }
 
-/// What one selected profile reports, given the probes and its availability.
 fn describe(
     s: Selected,
     up: &HashMap<String, bool>,
     lmstudio_loaded: Option<&Vec<darkmux_types::LoadedModel>>,
     availability: Availability,
 ) -> ClientProfileInfo {
-    // A managed model is reachable only when a dispatch can run on it now,
-    // one rule for every engine: an app that picks the first profile that
-    // answers must not pick one a dispatch would refuse (an engine that
-    // answered but lacks the model, an unverified engine). (#3574) A managed
-    // model reads `external` only when rec's own server serves it, where a
-    // dispatch goes.
+    // Reachable only when a dispatch can run on it now: an app picking the first that answers must not pick a refused one.
+    // A managed model reads `external` only when rec's own server serves it. Why: #3574.
     let can_run = matches!(
         availability.state,
         AvailabilityState::Resident | AvailabilityState::Startable | AvailabilityState::External
     );
     let (endpoint, reachable, loaded) = match (s.managed, &s.url) {
-        // An engine server darkmux starts: `loaded` is its availability,
-        // served now by darkmux's server or (#3574) rec's own.
+        // An engine server darkmux starts: `loaded` is its availability, from darkmux's server or rec's own (#3574).
         (Some(backend), _) if EndpointKind::Managed(backend).starts_servers() => {
             let state = availability.state;
             let here = (state != AvailabilityState::Unknown).then_some(matches!(
@@ -191,8 +159,7 @@ fn describe(
             ));
             (backend.token(), can_run, here)
         }
-        // The managed backend that reports its residents (LM Studio): its
-        // `loaded` keeps its older reading of them.
+        // LM Studio reports its residents: its `loaded` keeps its older reading of them.
         (Some(backend), _) => {
             let here = lmstudio_loaded.map(|models| {
                 models
@@ -222,13 +189,7 @@ fn describe(
     }
 }
 
-/// The production `ClientServerState::profile_info`: the registry read once,
-/// each profile resolved for `role` as dispatch would (the model it reports
-/// is the one the work would run on), each distinct server probed once and
-/// all at the same time (about 1 s at most), and each managed engine asked
-/// its availability once, at the same time as the servers, within
-/// `availability::listing_bound`. Looked at per profile, 30-odd local
-/// profiles took longer than an app waits.
+/// Each distinct server probed once, all at the same time: per profile, 30-odd local profiles took longer than an app waits. Why: #3447.
 pub fn describe_profiles(
     role_id: &str,
     names: &[String],
@@ -277,14 +238,12 @@ pub fn describe_profiles(
         .collect()
 }
 
-/// One profile's entry ([`describe_profiles`] for a single name).
 #[cfg(test)]
 pub(crate) fn describe_profile(role_id: &str, name: &str) -> Result<ClientProfileInfo, String> {
     describe_profiles(role_id, &[name.to_string()]).remove(0)
 }
 
-/// Whether a model server answers within about a second. Any HTTP answer
-/// (401 included: it wants its key) means it's up.
+/// Any HTTP answer (401 included: it wants its key) means it is up.
 fn server_answers(url: &str) -> bool {
     let probe = format!("{}/models", url.trim_end_matches('/'));
     matches!(

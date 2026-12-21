@@ -1,52 +1,5 @@
-//! (#3560, part 2 of 4) Requests that reach `client serve` through its
-//! tailnet entry ([`crate::client_remote`] publishes it).
-//!
-//! `tailscale serve` terminates TLS and proxies each request to
-//! `127.0.0.1:<port>`, so it arrives from loopback, and in Tailscale
-//! 1.102.4 (`ipn/ipnlocal/serve.go`) it carries:
-//!
-//! - `Host`: the `Host` the device sent, passed through as it came
-//!   (`r.Out.Host = r.In.Host`). Tailscale picks the handler by the TLS SNI,
-//!   not by `Host`, so this is the device's choice and proves nothing; it is
-//!   required to name the entry only as one more sign of the shape;
-//! - `X-Forwarded-Host` (the same), `X-Forwarded-Proto: https` (set when the
-//!   request came over TLS, which an `--https` entry always does) and
-//!   `X-Forwarded-For` (the device's tailnet address, one address);
-//!   `addProxyForwardedHeaders`. Go's `ReverseProxy` drops any of these the
-//!   device sent before Tailscale sets them;
-//! - for a device logged in as a user (not a tagged one, and not through
-//!   Funnel, which this rule refuses before identity is read),
-//!   `Tailscale-User-Login` (`""` for a login that is not valid UTF-8), `Tailscale-User-Name`,
-//!   `Tailscale-User-Profile-Pic` and `Tailscale-Headers-Info`, each deleted
-//!   first so a device cannot squat on them (`addTailscaleIdentityHeaders`).
-//!   A Funnel request gets `Tailscale-Funnel-Request` and no user. No header
-//!   names the device itself (its node), only its user.
-//!
-//! **The device comes from `whois`.** `X-Forwarded-For` is the address of
-//! the connection Tailscale accepted, the same one it names the user from,
-//! so `tailscale whois` of it (read-only; [`device_at`]) names the device:
-//! its stable node id, which a pairing records and every later request
-//! through the entry must match ([`device_refusal`]), and its user, which
-//! must be the header's ([`device_named`]): a local process can forge the
-//! header and the address, not Tailscale's record of that address. Behind a
-//! subnet router that rewrites source addresses, that address is the
-//! router's, so every device behind it is the router; the user check still
-//! applies. A `whois` that fails or names nothing refuses the request
-//! (`remote_device_unknown`): never guessed. It runs only for a request this
-//! process's entry forwarded, once the store or the token says there is
-//! something to ask about, one call at a time, and an answer that named a
-//! device is kept briefly per address (`fleet_listener::IdentityCache`).
-//!
-//! **Any process on this machine can send all of that to loopback.** So the
-//! headers decide only which checks apply, never what is allowed: a request
-//! through the entry needs a paired device's bearer token, the same as one
-//! from this machine, and then also the tailnet user and device recorded for
-//! that token ([`identity_checked`], [`device_refusal`]). A local process that
-//! forges the headers gains nothing on a route that takes a token. A
-//! pairing through the entry takes no token, and a forger can name any
-//! device, so it is never approved on its own: only this Mac's own tailnet
-//! user may ask ([`owner_refusal`]), and the operator approves only if the
-//! named device shows the request's code.
+//! Requests through `client serve`'s tailnet entry: the headers decide only which checks apply; a paired token plus the
+//! recorded user and the device `whois` names decide what is allowed. Why: #3560.
 
 use axum::http::{HeaderMap, StatusCode};
 use darkmux_fleet::overlay::ServeEntry;
@@ -83,31 +36,20 @@ pub struct TailnetDevice {
     pub host_name: Option<String>,
 }
 
-/// Which tailnet device is at an address (`tailscale whois`): `Ok(None)`
-/// when none is, `Err` when Tailscale could not answer.
+/// `Ok(None)` when none is, `Err` when Tailscale could not answer.
 pub type DeviceLookup = std::sync::Arc<dyn Fn(IpAddr) -> Result<Option<NodeIdentity>, String> + Send + Sync>;
 
-/// How a request reached the listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Arrival {
-    /// From an app on this machine ([`crate::is_local_at`]).
     Local,
-    /// Forwarded by this process's tailnet entry ([`forwarded_by`]), with
-    /// the tailnet user Tailscale named (`None`: it named none, or more
-    /// than one) and the device address it forwarded for
-    /// (`X-Forwarded-For`).
+    /// `login` is `None` when Tailscale named none, or more than one.
     Tailnet { login: Option<String>, from: IpAddr },
-    /// Neither.
     Foreign,
 }
 
-/// The identity header Tailscale sets for a user's device.
 const LOGIN: &str = "tailscale-user-login";
 
-/// Headers `tailscale serve` never sets on a request through an `--https`
-/// entry darkmux published: another proxy's (`Forwarded`, `Via`, ...), and
-/// Funnel's marker (darkmux's entry has no Funnel). One of them means the
-/// request came some other way.
+/// Another proxy's (`Forwarded`, `Via`, ...) and Funnel's marker: the request came some other way.
 const NOT_TAILSCALE: &[&str] = &[
     "forwarded",
     "via",
@@ -119,9 +61,7 @@ const NOT_TAILSCALE: &[&str] = &[
     "tailscale-funnel-request",
 ];
 
-/// How `headers` from `peer` reached a listener bound at `bound`, serving
-/// paired devices through `entry` (`None`: no entry, so nothing arrives
-/// through one).
+/// `entry` `None`: nothing arrives through one.
 pub(crate) fn arrival(
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
@@ -141,16 +81,11 @@ pub(crate) fn arrival(
     }
 }
 
-/// The one `X-Forwarded-For` address, when there is exactly one.
 fn forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
     one(headers, "x-forwarded-for").and_then(|v| v.parse::<IpAddr>().ok())
 }
 
-/// Whether `headers` are what `tailscale serve` sets forwarding to
-/// `entry`: a `Host` and an `X-Forwarded-Host` that each name it,
-/// `X-Forwarded-Proto: https`, one `X-Forwarded-For` that is a tailnet
-/// address, and no header Tailscale does not set ([`NOT_TAILSCALE`]). A
-/// header that must be there is there exactly once.
+/// A header that must be there is there exactly once.
 pub(crate) fn forwarded_by(headers: &HeaderMap, entry: &ServeEntry) -> bool {
     let names_it = |h: &str| one(headers, h).is_some_and(|v| names_entry(v, entry));
     names_it(axum::http::header::HOST.as_str())
@@ -160,7 +95,6 @@ pub(crate) fn forwarded_by(headers: &HeaderMap, entry: &ServeEntry) -> bool {
         && !NOT_TAILSCALE.iter().any(|h| headers.contains_key(*h))
 }
 
-/// The value of `name` when `headers` carry it exactly once, as text.
 fn one<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut values = headers.get_all(name).iter();
     match (values.next(), values.next()) {
@@ -169,17 +103,13 @@ fn one<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     }
 }
 
-/// Whether a `Host` value names `entry`: its name and port, in any case,
-/// with the port left out only for 443 (HTTPS's default, which a device
-/// does not send).
+/// The port may be left out only for 443, which a device does not send.
 pub(crate) fn names_entry(value: &str, entry: &ServeEntry) -> bool {
     let full = format!("{}:{}", entry.host, entry.port);
     value.eq_ignore_ascii_case(&full)
         || (entry.port == 443 && value.eq_ignore_ascii_case(&entry.host))
 }
 
-/// Whether `ip` is in a tailnet's address ranges: `100.64.0.0/10` (IPv4)
-/// or `fd7a:115c:a1e0::/48` (IPv6), as Tailscale assigns them.
 pub(crate) fn is_tailnet_address(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
@@ -190,11 +120,7 @@ pub(crate) fn is_tailnet_address(ip: IpAddr) -> bool {
     }
 }
 
-/// The identity a request through the entry must then match, once its
-/// token named a paired client; refused when that client recorded no
-/// tailnet identity (`recorded` `None`), Tailscale named no user (`login`
-/// `None`), or another user than the recorded one. `url` is the entry's,
-/// for the remedy.
+/// `url` is the entry's, for the remedy.
 pub(crate) fn identity_checked<'a>(
     recorded: Option<&'a TailnetIdentity>,
     login: Option<&str>,
@@ -224,8 +150,6 @@ pub(crate) fn identity_checked<'a>(
     Ok(recorded)
 }
 
-/// The refusal of a request from tailnet user `login`, another than the
-/// one its device paired as.
 fn identity_mismatch(login: &str) -> (ClientCode, String) {
     (
         ClientCode::RemoteIdentityMismatch,
@@ -236,8 +160,6 @@ fn identity_mismatch(login: &str) -> (ClientCode, String) {
     )
 }
 
-/// The user a pairing through the entry records: the one Tailscale named,
-/// or the refusal when it named none.
 pub(crate) fn pairing_login(login: Option<&str>) -> Result<String, (ClientCode, String)> {
     login.map(str::to_string).ok_or_else(|| {
         (
@@ -250,16 +172,14 @@ pub(crate) fn pairing_login(login: Option<&str>) -> Result<String, (ClientCode, 
     })
 }
 
-/// The device `whois` named at a forwarded address, or (fail closed) the
-/// refusal when it named none or could not answer.
+/// Fail closed: no device named, or no answer, is a refusal.
 pub(crate) fn device_named(found: Result<Option<NodeIdentity>, String>, login: &str) -> Result<TailnetDevice, (ClientCode, String)> {
     match found {
         Ok(Some(node)) if node.login.as_deref() == Some(login) => {
             Ok(TailnetDevice { id: node.node_id, name: node.name, host_name: node.host_name })
         }
         Ok(Some(node)) => Err(unconfirmed(&node, login)),
-        // Why `whois` failed names this Mac's tool and state, so it is not
-        // sent to the device.
+        // Why `whois` failed names this Mac's tool and state, so it is not sent to the device.
         Ok(None) | Err(_) => Err((
             ClientCode::RemoteDeviceUnknown,
             "Tailscale on this Mac could not say which tailnet device this request came from, so it cannot be \
@@ -269,10 +189,7 @@ pub(crate) fn device_named(found: Result<Option<NodeIdentity>, String>, login: &
     }
 }
 
-/// The refusal of a request whose header names tailnet user `login` while
-/// Tailscale's record of the device at its address names another, or none:
-/// it did not come through Tailscale from that user. Any process on this Mac
-/// can send the header, and any address; only `whois` is Tailscale's word.
+/// Any process on this Mac can send the header and any address; only `whois` is Tailscale's word.
 fn unconfirmed(node: &NodeIdentity, login: &str) -> (ClientCode, String) {
     let who = node.login.as_deref().unwrap_or("no user (a tagged device)");
     (
@@ -286,8 +203,6 @@ fn unconfirmed(node: &NodeIdentity, login: &str) -> (ClientCode, String) {
     )
 }
 
-/// Why a request whose token paired from `recorded` is refused, given what
-/// `whois` found at its forwarded address; `None` when it is that device.
 pub(crate) fn device_refusal(recorded: &TailnetDevice, found: Result<Option<NodeIdentity>, String>, login: &str) -> Option<(ClientCode, String)> {
     match device_named(found, login) {
         Err(refused) => Some(refused),
@@ -296,8 +211,6 @@ pub(crate) fn device_refusal(recorded: &TailnetDevice, found: Result<Option<Node
     }
 }
 
-/// The refusal of a request from `device`, another than the one its token,
-/// or its pairing, came from.
 fn device_mismatch(device: &TailnetDevice) -> (ClientCode, String) {
     (
         ClientCode::RemoteDeviceMismatch,
@@ -309,9 +222,6 @@ fn device_mismatch(device: &TailnetDevice) -> (ClientCode, String) {
     )
 }
 
-/// Why a pairing through the entry from tailnet user `login` is refused,
-/// given the user this Mac is logged in to Tailscale as (`own`); `None`
-/// when it is that user.
 pub(crate) fn owner_refusal(login: &str, own: &Result<Option<String>, String>) -> Option<(StatusCode, ClientCode, String)> {
     match own {
         Ok(Some(own)) if own == login => None,
@@ -334,27 +244,21 @@ pub(crate) fn owner_refusal(login: &str, own: &Result<Option<String>, String>) -
     }
 }
 
-/// (#3560) What `tailscale status --json` says about this Mac's tailnet:
-/// the user this Mac is logged in as, and every address a device on the
-/// tailnet holds (this Mac's own among them).
+/// Why: #3560.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TailnetStatus {
     pub own_login: Option<String>,
     pub peers: Vec<IpAddr>,
 }
 
-/// [`TailnetStatus`] as Tailscale says it now; `Err` when it cannot.
 pub type StatusLookup = std::sync::Arc<dyn Fn() -> Result<TailnetStatus, String> + Send + Sync>;
 
-/// The last [`TailnetStatus`] Tailscale gave, kept for `ttl`.
 pub struct StatusCache {
     ttl: std::time::Duration,
     slot: std::sync::Mutex<Option<(std::time::Instant, TailnetStatus)>>,
 }
 
 impl StatusCache {
-    /// Kept for `ttl` ([`crate::fleet_listener::IdentityCache::TTL`] in
-    /// production).
     pub fn new(ttl: std::time::Duration) -> Self {
         Self { ttl, slot: std::sync::Mutex::new(None) }
     }
@@ -367,9 +271,7 @@ impl StatusCache {
     }
 }
 
-/// This Mac's [`TailnetStatus`], from `cache` or from `lookup` (one
-/// Tailscale call at a time, `calls`; off the async workers). Only an
-/// answer is kept, never a failure.
+/// One Tailscale call at a time, off the async workers; only an answer is kept, never a failure.
 pub(crate) async fn tailnet_status(
     lookup: &StatusLookup,
     cache: &StatusCache,
@@ -387,11 +289,7 @@ pub(crate) async fn tailnet_status(
     answer
 }
 
-/// A `Tailscale-User-Login` value as the login it names. Tailscale 1.102.4
-/// sends a login that is not ASCII as `mime.QEncoding.Encode` writes it
-/// (RFC 2047 encoded-words, `=?utf-8?q?...?=`, split by single spaces);
-/// `whois` and `status` give the login itself. `None` for a malformed one:
-/// no identity.
+/// Non-ASCII arrives as `mime.QEncoding.Encode` writes it (RFC 2047); `None` for a malformed one: no identity.
 pub(crate) fn decoded_login(header: &str) -> Option<String> {
     if !header.starts_with("=?") {
         return Some(header.to_string());
@@ -403,8 +301,7 @@ pub(crate) fn decoded_login(header: &str) -> Option<String> {
     String::from_utf8(bytes).ok().filter(|login| !login.is_empty())
 }
 
-/// One `=?utf-8?q?<text>?=` encoded-word's bytes, onto `out`; `None` for
-/// any other shape (another charset, `b` encoding, no text).
+/// `None` for any other shape (another charset, `b` encoding, no text).
 fn q_word(word: &str, out: &mut Vec<u8>) -> Option<()> {
     let body = word.strip_prefix("=?")?.strip_suffix("?=")?;
     let (charset, rest) = body.split_once('?')?;
@@ -414,8 +311,6 @@ fn q_word(word: &str, out: &mut Vec<u8>) -> Option<()> {
     q_text(text.as_bytes(), out)
 }
 
-/// Q-encoded `text` decoded onto `out`: `_` is a space, `=XX` (two hex
-/// digits) the byte XX, anything else itself.
 fn q_text(text: &[u8], out: &mut Vec<u8>) -> Option<()> {
     let mut i = 0;
     while i < text.len() {
@@ -430,23 +325,19 @@ fn q_text(text: &[u8], out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-/// The byte two hex digits name.
 fn hex_byte(digits: &[u8]) -> Option<u8> {
     let hex = |d: u8| (d as char).to_digit(16);
     Some((hex(digits[0])? * 16 + hex(digits[1])?) as u8)
 }
 
-/// Why a poll is refused, when it does not come the way its pairing did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PollRefusal {
-    /// As if the request did not exist: a poll from this Mac for a pairing
-    /// asked for through the entry.
+    /// As if the request did not exist.
     NotFound,
     Coded(ClientCode, String),
 }
 
-/// Whether a poll from `polling` (`None`: this Mac) may collect a pairing
-/// asked for from `asked` (`None`: this Mac).
+/// `None`: this Mac.
 pub(crate) fn poll_refusal(asked: Option<&TailnetIdentity>, polling: Option<&TailnetIdentity>) -> Option<PollRefusal> {
     match (asked, polling) {
         (None, None) => None,
@@ -459,8 +350,6 @@ pub(crate) fn poll_refusal(asked: Option<&TailnetIdentity>, polling: Option<&Tai
     }
 }
 
-/// [`poll_refusal`] through the entry: the user, then the device, must be
-/// the ones that asked.
 fn same_identity(asked: &TailnetIdentity, polling: &TailnetIdentity) -> Option<PollRefusal> {
     if polling.login != asked.login {
         let (code, why) = identity_mismatch(&polling.login);
@@ -472,33 +361,21 @@ fn same_identity(asked: &TailnetIdentity, polling: &TailnetIdentity) -> Option<P
     })
 }
 
-/// (#3626) The most display columns one tailnet name takes where darkmux
-/// shows it: room for an ordinary login or MagicDNS name whole, while a
-/// device that names itself at length cannot push the rest of a line off
-/// screen.
+/// A device that names itself at length cannot push the rest of a line off screen. Why: #3626.
 pub const NAME_COLUMNS: usize = 40;
 
-/// (#3626) One name a device chose for itself (its tailnet user, device
-/// or host name, or the device name its app sent with a pairing request) as
-/// darkmux shows it: display-safe, on one line, and at most
-/// [`NAME_COLUMNS`] display columns, cut in the middle at a `…` so its
-/// start and end both show (see `darkmux_flow::hooks::bounded_for_display`
-/// for the cut).
+/// Display-safe, one line, cut in the middle at a `…` so start and end both show. Why: #3626.
 pub fn shown_name(name: &str) -> String {
     darkmux_flow::hooks::bounded_for_display(&darkmux_platform::display_safe(name), NAME_COLUMNS)
 }
 
-/// A remote identity as the operator is shown it: Tailscale's user and
-/// device, each a [`shown_name`].
 pub fn described(identity: &TailnetIdentity) -> String {
     let device = &identity.device;
     let host = device.host_name.as_deref().map(|h| format!(" ({})", shown_name(h))).unwrap_or_default();
     format!("tailnet user {}, device {}{host}", shown_name(&identity.login), shown_name(&device.name))
 }
 
-/// The device at `ip`, from a recent answer in `cache` or from `lookup`
-/// (one Tailscale call at a time, `calls`; off the async workers). Only an
-/// answer that named a device is kept.
+/// One Tailscale call at a time, off the async workers; only an answer that named a device is kept.
 pub(crate) async fn device_at(
     lookup: &DeviceLookup,
     cache: &crate::fleet_listener::IdentityCache,
@@ -521,9 +398,6 @@ pub(crate) async fn device_at(
     answer
 }
 
-/// The refusal of a request that is not from this machine and not
-/// forwarded by `entry` either: `not_local` with no entry (as before
-/// #3560), `not_forwarded` naming the entry's URL with one.
 pub(crate) fn not_from_here(entry: Option<&ServeEntry>) -> (StatusCode, ClientCode, String) {
     match entry {
         None => (

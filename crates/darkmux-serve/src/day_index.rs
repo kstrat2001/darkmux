@@ -1,27 +1,5 @@
-//! A summary of every flow day file, read once and kept.
-//!
-//! Three daemon routes answered a question about the whole flow history by
-//! walking all of it on every request: `/flow-days` (the day catalog),
-//! `/flow-mission/:id` and `/flow-dispatch/:id` (which days hold an id), and
-//! the roster's uid backfill (which uid each machine name carried). The
-//! viewer polls the replay routes every 5 s, so an open replay tab parsed the
-//! whole history every 5 s: about 0.6 s and 740k records a request on a
-//! 100-day history.
-//!
-//! A [`DayIndex`] keeps, per day file, the few facts those routes need (the
-//! record count, the mission and session ids it holds, the dispatches that
-//! started in it, and the machine uids it names) and how far the file has
-//! been read. A later read stats each file and reads only bytes appended
-//! since, so after the first read a request costs a stat per day file plus
-//! today's new lines. A replay then parses only the day files that hold its
-//! id.
-//!
-//! What a read reports is what a walk of the same bytes would find, the same
-//! way `flow_window` keeps lines: blank, torn and schema-header lines are
-//! skipped; a non-UTF-8 line ends that file; the bytes after the last
-//! newline are read as one more line every time and never kept; a file whose
-//! identity changed, that got shorter, or whose last read bytes differ is
-//! read again from its start; a file that is gone is forgotten.
+//! A summary of every flow day file, read once and kept, so the replay routes stop walking the whole history per request. Why: #3534.
+//! A read reports what a walk of the same bytes would find, by `flow_window`'s rules for lines.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -30,18 +8,13 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-/// What the daemon's routes need to know about one day file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DaySummary {
-    /// Flow records (the schema header not counted).
+    /// The schema header not counted.
     pub records: u64,
-    /// Every `mission_id` a record carries.
     pub missions: BTreeSet<String>,
-    /// Every `session_id` a record carries.
     pub sessions: HashSet<String>,
-    /// The execution ids of the dispatches that started here.
     pub dispatches: BTreeSet<String>,
-    /// Each `machine_id` paired with the first `machine_uid` it carried here.
     pub uids: BTreeMap<String, String>,
 }
 
@@ -69,8 +42,7 @@ impl DaySummary {
         }
     }
 
-    /// Whether a record here carries `id` in `field` (`mission_id` or
-    /// `session_id`); `None` for a field this summary does not index.
+    /// `None` for a field this summary does not index.
     pub(crate) fn holds(&self, field: &str, id: &str) -> Option<bool> {
         match field {
             "mission_id" => Some(self.missions.contains(id)),
@@ -80,33 +52,28 @@ impl DaySummary {
     }
 }
 
-/// One day file in the index.
 pub(crate) struct IndexedDay {
     pub date: String,
     pub path: PathBuf,
     pub summary: Arc<DaySummary>,
 }
 
-/// The kept summaries of one flows directory. One slot, keyed by directory:
-/// a read of another directory starts over. The lock is held across a read,
-/// so concurrent callers read new bytes once.
+/// One slot, keyed by directory; the lock is held across a read, so concurrent callers read new bytes once.
 pub(crate) struct DayIndex {
     slot: Mutex<Option<DirIndex>>,
 }
 
-/// The daemon's index of its flows directory.
 pub(crate) static DAY_INDEX: DayIndex = DayIndex::new();
 
 struct DirIndex {
     dir: PathBuf,
     days: BTreeMap<String, DayFile>,
-    /// Lines parsed off disk over this index's life: how a test proves a
-    /// repeat read read nothing.
+    /// How a test proves a repeat read read nothing.
     #[cfg(test)]
     lines_parsed: u64,
 }
 
-/// What a stat says about a file: when it is unchanged, nothing is opened.
+/// When it is unchanged, nothing is opened.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Stamp {
     id: Option<crate::flow_window::FileId>,
@@ -117,12 +84,11 @@ struct Stamp {
 #[derive(Default)]
 struct DayFile {
     stamp: Option<Stamp>,
-    /// Bytes read and summarized: always the end of a newline.
+    /// Always the end of a newline.
     committed: u64,
     last: Vec<u8>,
     /// A non-UTF-8 line ended this file's walk; nothing after it is read.
     stopped: bool,
-    /// The whole lines read so far.
     kept: Arc<DaySummary>,
     /// `kept` plus the unterminated tail as of the last read.
     current: Arc<DaySummary>,
@@ -133,8 +99,6 @@ impl DayIndex {
         Self { slot: Mutex::new(None) }
     }
 
-    /// Every `YYYY-MM-DD.jsonl` day file in `flows_dir`, oldest first, each
-    /// with its summary as of now.
     pub(crate) fn days(&self, flows_dir: &Path) -> Vec<IndexedDay> {
         let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
         if slot.as_ref().map(|s| s.dir.as_path()) != Some(flows_dir) {
@@ -148,7 +112,6 @@ impl DayIndex {
         slot.as_mut().expect("the slot was just filled").read()
     }
 
-    /// Lines parsed off disk so far for the directory last read.
     #[cfg(test)]
     pub(crate) fn lines_parsed(&self) -> u64 {
         self.slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map_or(0, |s| s.lines_parsed)
@@ -178,8 +141,7 @@ impl DirIndex {
 }
 
 impl DayFile {
-    /// Bring this file's summary up to date with the bytes on disk. `false`
-    /// when the file cannot be read (a walk skips it).
+    /// `false` when the file cannot be read (a walk skips it).
     fn refresh(&mut self, path: &Path, parsed: &mut u64) -> bool {
         let Ok(meta) = std::fs::metadata(path) else { return false };
         let stamp = Stamp { id: crate::flow_window::file_id(&meta), len: meta.len(), modified: meta.modified().ok() };
@@ -208,9 +170,7 @@ impl DayFile {
         true
     }
 
-    /// Start this file over unless it is the one read last time, only
-    /// longer: another identity (a rotation), shorter than what was read (a
-    /// truncation), or different last bytes (a rewrite in place).
+    /// Another identity (a rotation), shorter (a truncation), or different last bytes (a rewrite in place).
     fn restart_unless_appended(&mut self, file: &mut std::fs::File, stamp: Stamp) {
         let same_file = self.stamp.is_some_and(|s| s.id == stamp.id);
         if !same_file || stamp.len < self.committed || crate::flow_window::last_bytes(file, self.committed) != self.last {
@@ -218,8 +178,6 @@ impl DayFile {
         }
     }
 
-    /// Summarize `whole` (newline-terminated lines), stopping the file at a
-    /// non-UTF-8 one.
     fn keep_lines(&mut self, whole: &[u8], parsed: &mut u64) {
         let Some((_, lines)) = whole.split_last() else { return };
         let kept = Arc::make_mut(&mut self.kept);
@@ -235,8 +193,7 @@ impl DayFile {
         }
     }
 
-    /// The kept summary plus the unterminated `tail` read as one more line,
-    /// which is never kept.
+    /// The unterminated `tail` is read as one more line and never kept.
     fn with_tail(&self, tail: &[u8], parsed: &mut u64) -> Arc<DaySummary> {
         match (self.stopped, parse_line(tail, parsed)) {
             (false, Line::Record(v)) => {
@@ -278,8 +235,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// The summary a from-scratch walk of `path` gives: the oracle every
-    /// incremental read must equal.
+    /// The oracle every incremental read must equal.
     fn walked(path: &Path) -> DaySummary {
         let mut s = DaySummary::default();
         crate::for_each_record_in_day_file(path, |v| s.add(v));
