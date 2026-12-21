@@ -294,16 +294,30 @@ pub fn run_bounded_capped(cmd: Command, timeout: Duration, cap: usize) -> (Bound
 /// [`run_bounded`]'s spawn, drain and poll loop, keeping at most `cap`
 /// bytes of each stream.
 fn spawn_and_poll(mut cmd: Command, timeout: Duration, cap: usize) -> (Bounded, OutputCut) {
+    pipe_into_own_group(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (Bounded::SpawnFailed(e), OutputCut::default()),
+    };
+    let pid = child.id();
+    darkmux_types::child_registry::register(pid);
+    // Signaled, never joined: a process the command forks inherits the pipe's write end, so a join can wait forever.
+    // Why: #3914.
+    let (out, err, eof) = spawn_drains(&mut child, cap);
+    let outcome = poll_child(&mut child, pid, timeout, &Drains { out, err, eof });
+    darkmux_types::child_registry::deregister(pid);
+    outcome
+}
+
+fn pipe_into_own_group(cmd: &mut Command) {
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        // SAFETY: `setpgid` is async-signal-safe and touches only the
-        // freshly-forked child, which is the one thing `pre_exec` is
-        // allowed to do. It moves the CHILD into its own group; darkmux's
-        // own group is never touched (see the module doc).
+        // SAFETY: `setpgid` is async-signal-safe and touches only the freshly forked child, moving it into its
+        // own group; darkmux's own group is never touched.
         unsafe {
             cmd.pre_exec(|| {
                 libc::setpgid(0, 0);
@@ -311,98 +325,60 @@ fn spawn_and_poll(mut cmd: Command, timeout: Duration, cap: usize) -> (Bounded, 
             });
         }
     }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return (Bounded::SpawnFailed(e), OutputCut::default()),
-    };
-    let pid = child.id();
-    darkmux_types::child_registry::register(pid);
-    // The drains write into shared buffers and SIGNAL when they hit EOF,
-    // rather than being `join`ed for their return value. A `join` here is
-    // an unbounded wait in disguise: the pipe's write end is inherited by
-    // every process the command forks, so a `test_command` that leaves
-    // anything running (a `&`-backgrounded step, a daemon it starts) holds
-    // stdout open AFTER the command itself has exited, and `read_to_end`
-    // then never returns — reintroducing exactly the unbounded wait this
-    // module exists to remove. Proven by this module's own tests: the
-    // first cut joined, and the grandchild test hung the whole suite.
-    let (out_buf, err_buf, eof_rx) = spawn_drains(&mut child, cap);
-    // (#2479 audit) `Instant`, deliberately: `started` bounds THIS spawned
-    // child (an operator's `test_command`), not wall-clock time. Same
-    // reasoning as its sibling in `gestalt_host::lms_host` — if the host
-    // sleeps mid-command, the child is suspended right along with it, so
-    // no progress was possible and none should count against the budget.
-    // See the audit at `dispatch_internal.rs`'s inactivity deadline for
-    // the full two-bucket classification this follows.
+}
+
+struct Drains {
+    out: DrainBuf,
+    err: DrainBuf,
+    eof: std::sync::mpsc::Receiver<()>,
+}
+
+fn poll_child(child: &mut std::process::Child, pid: u32, timeout: Duration, drains: &Drains) -> (Bounded, OutputCut) {
+    // (#2479) `Instant`, deliberately: a host asleep suspends the child too, so no progress counts against the budget.
     let started = Instant::now();
-    let outcome = loop {
+    loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                // Wait for BOTH drains to reach EOF, but only for a grace
-                // period — see the drain comment above for why this is
-                // never an unconditional join.
-                let grace_until = Instant::now() + DRAIN_GRACE;
-                let mut eofs = 0;
-                for _ in 0..2 {
-                    let left = grace_until.saturating_duration_since(Instant::now());
-                    if eof_rx.recv_timeout(left).is_err() {
-                        break;
-                    }
-                    eofs += 1;
-                }
-                if eofs < 2 {
-                    // (#2310 fix-loop E2, from the loop-D review) The
-                    // command exited but SOMETHING it spawned still holds
-                    // the pipe. Walking away here leaked that process — one
-                    // per gated mod for a `test_command` that starts a
-                    // daemon — and paid the full grace every time. The
-                    // group is ours (the child was `setpgid`-ed into its
-                    // own), so killing it reaches exactly what the command
-                    // left behind and nothing else. Output already drained
-                    // is kept: the snapshot below reads what the buffers
-                    // hold, which is everything written before the kill.
-                    //
-                    // (F2) Signaling `-pid` is still safe even though
-                    // `try_wait` just REAPED that pid: a process-group id
-                    // stays reserved for as long as any process remains in
-                    // the group, so the kernel cannot recycle this pgid onto
-                    // an unrelated process while the very holder that is
-                    // keeping the pipe open sits in it. The reaped leader is
-                    // what makes the group's id available to us; the live
-                    // holder is what keeps it from meaning anything else. If
-                    // the group had in fact emptied between the two, the
-                    // signal fails with ESRCH and reaches nothing — so the
-                    // window is a no-op, not a mis-target.
-                    kill_group(pid);
-                    sweep_group(pid);
-                }
-                let ((stdout, out_cut), (stderr, err_cut)) = (snapshot(&out_buf, "stdout"), snapshot(&err_buf, "stderr"));
-                let finished = Bounded::Finished { success: status.success(), code: status.code(), stdout, stderr };
-                break (finished, OutputCut { stdout: out_cut, stderr: err_cut });
-            }
+            Ok(Some(status)) => return finish(status, pid, drains),
             Ok(None) => {}
-            // The child is unwaitable (already reaped by something else) —
-            // treat it as finished-unknown rather than spinning forever.
-            Err(e) => {
-                break (Bounded::SpawnFailed(e), OutputCut::default());
-            }
+            // Unwaitable (already reaped by something else): treat it as finished rather than spinning forever.
+            Err(e) => return (Bounded::SpawnFailed(e), OutputCut::default()),
         }
-        if darkmux_types::interrupt::is_set() {
+        if let Some(stopped) = stop_reason(darkmux_types::interrupt::is_set(), started.elapsed(), timeout) {
             kill_group(pid);
             let _ = child.wait();
             sweep_group(pid);
-            break (Bounded::Interrupted, OutputCut::default());
-        }
-        if started.elapsed() >= timeout {
-            kill_group(pid);
-            let _ = child.wait();
-            sweep_group(pid);
-            break (Bounded::TimedOut { seconds: timeout.as_secs() }, OutputCut::default());
+            return (stopped, OutputCut::default());
         }
         std::thread::sleep(POLL);
-    };
-    darkmux_types::child_registry::deregister(pid);
-    outcome
+    }
+}
+
+/// A caught signal is read before the bound.
+fn stop_reason(interrupted: bool, elapsed: Duration, timeout: Duration) -> Option<Bounded> {
+    if interrupted {
+        Some(Bounded::Interrupted)
+    } else if elapsed >= timeout {
+        Some(Bounded::TimedOut { seconds: timeout.as_secs() })
+    } else {
+        None
+    }
+}
+
+fn finish(status: std::process::ExitStatus, pid: u32, drains: &Drains) -> (Bounded, OutputCut) {
+    if !drains_reached_eof(&drains.eof, DRAIN_GRACE) {
+        // (#2310) The command exited but something it spawned holds the pipe: kill the group. Signaling the reaped
+        // leader's `-pid` is safe while a member keeps the pgid reserved; empty, it is ESRCH. Why: #3914.
+        kill_group(pid);
+        sweep_group(pid);
+    }
+    let ((stdout, out_cut), (stderr, err_cut)) = (snapshot(&drains.out, "stdout"), snapshot(&drains.err, "stderr"));
+    let finished = Bounded::Finished { success: status.success(), code: status.code(), stdout, stderr };
+    (finished, OutputCut { stdout: out_cut, stderr: err_cut })
+}
+
+fn drains_reached_eof(eof: &std::sync::mpsc::Receiver<()>, grace: Duration) -> bool {
+    let grace_until = Instant::now() + grace;
+    (0..2).all(|_| eof.recv_timeout(grace_until.saturating_duration_since(Instant::now())).is_ok())
 }
 
 /// SIGKILL the child's whole process group, then the pid itself as a
@@ -1016,5 +992,34 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(matches!(out, Bounded::SpawnFailed(_)), "got {out:?}");
+    }
+
+    #[test]
+    fn a_caught_signal_stops_the_command_before_its_bound_is_read() {
+        let stop = stop_reason(true, Duration::from_secs(9), Duration::from_secs(5));
+        assert!(matches!(stop, Some(Bounded::Interrupted)), "got {stop:?}");
+        let stop = stop_reason(true, Duration::ZERO, UNBOUNDED);
+        assert!(matches!(stop, Some(Bounded::Interrupted)), "got {stop:?}");
+    }
+
+    #[test]
+    fn the_bound_stops_the_command_once_it_is_reached_and_names_itself() {
+        let stop = stop_reason(false, Duration::from_secs(5), Duration::from_secs(5));
+        assert!(matches!(stop, Some(Bounded::TimedOut { seconds: 5 })), "got {stop:?}");
+        assert!(stop_reason(false, Duration::from_millis(4999), Duration::from_secs(5)).is_none());
+        assert!(stop_reason(false, Duration::from_secs(u32::MAX as u64), UNBOUNDED).is_none());
+    }
+
+    #[test]
+    fn the_drains_reached_eof_only_when_both_signal_within_the_grace() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        assert!(drains_reached_eof(&rx, Duration::from_millis(50)));
+        tx.send(()).unwrap();
+        assert!(!drains_reached_eof(&rx, Duration::from_millis(50)), "one EOF of two is not both");
+        assert!(!drains_reached_eof(&rx, Duration::from_millis(50)), "no EOF at all");
+        drop(tx);
+        assert!(!drains_reached_eof(&rx, Duration::from_millis(50)), "a closed channel is no EOF");
     }
 }
