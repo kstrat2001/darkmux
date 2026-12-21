@@ -83,39 +83,21 @@ impl WorkloadProvider for PromptProvider {
         if one_call {
             write_one_call_trajectory(&dispatched.stdout, route.system_chars, prompt.chars().count(), run_dir, now_ms());
         }
-        // (#3397) Only the one-call path can send a `reasoning_effort` (a
-        // container's runtime never does), and only what it sent is recorded.
-        let effort = effort_of(&dispatched.stdout).filter(|_| one_call);
-        let kind = sandbox.map(|s| s.kind);
-        let on_host = !one_call && kind.as_ref().is_ok_and(|k| k.on_host());
-        let isolation = crate::lab::manifest::RunIsolation {
-            runtimes: crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, on_host),
-            image_runtimes: crate::lab::runtimes::measured(loaded, ran_in_an_image(one_call, &kind)),
-            ..prompt_isolation(loaded.manifest.workload.image.as_deref(), one_call, kind)
+        let rec = recorded(loaded, one_call, sandbox.map(|s| s.kind), &dispatched.stdout, &route);
+        let inputs = FinishInputs {
+            loaded,
+            run_dir,
+            profile,
+            profile_name,
+            session_id: &session_id,
+            duration_ms: started.elapsed().as_millis(),
+            reply_cap: rec.reply_cap,
+            n_ctx: rec.n_ctx,
+            prompt_tokens_counted: rec.prompt_tokens_counted,
+            refused: &refused,
+            isolation: Some(rec.isolation),
         };
-        if let Some(note) = image_note(&isolation, one_call) {
-            eprintln!("{note}");
-        }
-        let result = finish_run(
-            &FinishInputs {
-                loaded,
-                run_dir,
-                profile,
-                profile_name,
-                session_id: &session_id,
-                duration_ms: started.elapsed().as_millis(),
-                // Only the one-call path sends the cap; the container path's
-                // runtime continues a reply in chunks and caps nothing.
-                reply_cap: route.reply_cap.filter(|_| one_call),
-                n_ctx: route.n_ctx.filter(|_| one_call),
-                prompt_tokens_counted: route.prompt_tokens_counted.filter(|_| one_call),
-                refused: &refused,
-                isolation: Some(isolation),
-            },
-            &dispatched,
-        )?;
-        record_effort(run_dir, effort)?;
-        Ok(result)
+        finish_recorded(&inputs, &dispatched, rec.image_note.as_deref(), rec.effort)
     }
 
     fn inspect(&self, loaded: &LoadedWorkload, run_dir: &Path) -> Result<InspectionReport> {
@@ -357,6 +339,60 @@ fn image_note(isolation: &crate::lab::manifest::RunIsolation, one_call: bool) ->
         return None;
     }
     isolation.image_not_used.as_deref().map(darkmux_crew::contained_command::image_not_used_note)
+}
+
+/// What a prompt run records of its finished dispatch, decided by how it ran.
+struct Recorded {
+    /// Where it ran ([`prompt_isolation`]), with darkmux's runtimes where it
+    /// ran in a sandbox on the host and the image's where it ran in Docker.
+    isolation: crate::lab::manifest::RunIsolation,
+    /// What it says on stderr about its pinned image ([`image_note`]).
+    image_note: Option<String>,
+    /// (#3397) Only the one-call path can send a `reasoning_effort` (a
+    /// container's runtime never does), and only what it sent is recorded.
+    effort: Option<String>,
+    /// Only the one-call path sends the cap; the container path's runtime
+    /// continues a reply in chunks and caps nothing. The window facts go
+    /// with it.
+    reply_cap: Option<u32>,
+    n_ctx: Option<u32>,
+    prompt_tokens_counted: Option<u32>,
+}
+
+/// [`Recorded`] for a dispatch that was `one_call` (else it ran in the
+/// sandbox `kind`), printed `stdout`, and was routed by `route`.
+fn recorded(
+    loaded: &LoadedWorkload,
+    one_call: bool,
+    kind: std::result::Result<darkmux_sandbox::BackendKind, String>,
+    stdout: &str,
+    route: &OneCallFacts,
+) -> Recorded {
+    let on_host = !one_call && kind.as_ref().is_ok_and(|k| k.on_host());
+    let isolation = crate::lab::manifest::RunIsolation {
+        runtimes: crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, on_host),
+        image_runtimes: crate::lab::runtimes::measured(loaded, ran_in_an_image(one_call, &kind)),
+        ..prompt_isolation(loaded.manifest.workload.image.as_deref(), one_call, kind)
+    };
+    Recorded {
+        image_note: image_note(&isolation, one_call),
+        isolation,
+        effort: effort_of(stdout).filter(|_| one_call),
+        reply_cap: route.reply_cap.filter(|_| one_call),
+        n_ctx: route.n_ctx.filter(|_| one_call),
+        prompt_tokens_counted: route.prompt_tokens_counted.filter(|_| one_call),
+    }
+}
+
+/// The end of a prompt run: say its image note, then finish it
+/// ([`finish_run`]) and record the effort its call sent.
+fn finish_recorded(f: &FinishInputs<'_>, d: &Dispatched, image_note: Option<&str>, effort: Option<String>) -> Result<RunResult> {
+    if let Some(note) = image_note {
+        eprintln!("{note}");
+    }
+    let result = finish_run(f, d)?;
+    record_effort(f.run_dir, effort)?;
+    Ok(result)
 }
 
 /// The window and the counted prompt of the route this dispatch will take.
@@ -1658,6 +1694,69 @@ mod tests {
         assert_eq!(image_note(&one_call, true), None, "one call: no sandbox to speak of");
         let docker = prompt_isolation(Some("node:22"), false, Ok(BackendKind::Docker));
         assert_eq!(image_note(&docker, false), None, "Docker used the image");
+    }
+
+    /// (#3397, #3825, #3832) What a prompt run records of its dispatch is
+    /// decided by how it ran: a one-call dispatch keeps its effort and its
+    /// window facts and records no sandbox, runtimes or note; one in a sandbox
+    /// on the host records darkmux's runtimes and announces an unused image;
+    /// one in Docker records what the preflight measured in the image.
+    #[test]
+    fn a_prompt_run_records_what_its_dispatch_actually_did() {
+        use darkmux_sandbox::BackendKind;
+        let tmp = TempDir::new().unwrap();
+        let mut spec = spec_with_prompt("x");
+        spec.image = Some("node:22".into());
+        spec.runtimes = [("node".to_string(), "24".to_string())].into();
+        let mut loaded = make_loaded(spec, tmp.path().to_path_buf());
+        loaded.image_runtimes = [("node".to_string(), "24.1.0".to_string())].into();
+        let route = OneCallFacts { reply_cap: Some(700), system_chars: 9, n_ctx: Some(4096), prompt_tokens_counted: Some(600) };
+        let stdout = serde_json::json!({"result": "stop", "metrics": {"reasoning_effort": "high"}}).to_string();
+        let here = crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, true);
+        let platform = darkmux_platform::current().node_release_platform();
+        assert_eq!(here.is_empty(), platform.is_none(), "darkmux supplies Node 24 on {platform:?}");
+
+        let one = recorded(&loaded, true, Ok(BackendKind::Seatbelt), &stdout, &route);
+        assert_eq!(one.effort.as_deref(), Some("high"));
+        assert_eq!((one.reply_cap, one.n_ctx, one.prompt_tokens_counted), (Some(700), Some(4096), Some(600)));
+        assert_eq!(one.isolation, prompt_isolation(Some("node:22"), true, Ok(BackendKind::Seatbelt)), "no runtimes either");
+        assert_eq!(one.image_note, None);
+
+        let seatbelt = recorded(&loaded, false, Ok(BackendKind::Seatbelt), &stdout, &route);
+        assert_eq!(seatbelt.effort, None, "a container's runtime sends no effort");
+        assert_eq!((seatbelt.reply_cap, seatbelt.n_ctx, seatbelt.prompt_tokens_counted), (None, None, None));
+        assert_eq!(seatbelt.isolation.runtimes, here, "darkmux supplied them on the host");
+        assert!(seatbelt.isolation.image_runtimes.is_empty(), "no image ran");
+        assert_eq!(seatbelt.isolation.sandbox.as_deref(), Some("seatbelt"));
+        assert_eq!(seatbelt.image_note, Some(darkmux_crew::contained_command::image_not_used_note("node:22")));
+
+        let docker = recorded(&loaded, false, Ok(BackendKind::Docker), &stdout, &route);
+        assert!(docker.isolation.runtimes.is_empty(), "the image supplied them");
+        assert_eq!(docker.isolation.image_runtimes, loaded.image_runtimes);
+        assert_eq!(docker.image_note, None);
+
+        let refused = recorded(&loaded, false, Err("refused".into()), &stdout, &route);
+        assert!(refused.isolation.runtimes.is_empty() && refused.isolation.image_runtimes.is_empty());
+    }
+
+    /// The run's end: its manifest is written and the effort its call sent is
+    /// recorded in it, the note said on the way.
+    #[test]
+    fn finishing_a_prompt_run_records_its_effort() {
+        let tmp = TempDir::new().unwrap();
+        let run_dir = tmp.path().join("run1");
+        fs::create_dir_all(&run_dir).unwrap();
+        let loaded = make_loaded(spec_with_prompt("x"), tmp.path().to_path_buf());
+        let profile = darkmux_types::Profile::default();
+        let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
+        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new() };
+        let inputs = FinishInputs {
+            loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1,
+            reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None,
+        };
+        let r = finish_recorded(&inputs, &d, Some("a note"), Some("low".into())).unwrap();
+        assert!(r.ok);
+        assert_eq!(RunManifest::read(&run_dir).unwrap().effort.as_deref(), Some("low"));
     }
 
     #[test]

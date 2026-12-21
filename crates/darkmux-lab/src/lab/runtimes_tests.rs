@@ -290,3 +290,52 @@ fn the_prompt_provider_reads_the_preflights_placement() {
         "a prompt run takes the preflight's read"
     );
 }
+
+/// (#3832) What a probe of an image reads from each way its one contained
+/// run can end: the stdout of a run that succeeded, else why not, in the
+/// words a refusal carries.
+#[test]
+fn a_probes_outcome_is_its_stdout_or_why_not() {
+    use darkmux_crew::bounded_command::Bounded;
+    use darkmux_crew::contained_command::NotRun;
+    let finished = |success, code, stdout: &str, stderr: &str| {
+        Ok(Bounded::Finished { success, code, stdout: stdout.into(), stderr: stderr.into() })
+    };
+    assert_eq!(probe_outcome(finished(true, Some(0), "v24.22.3\n", "noise")), Ok("v24.22.3\n".to_string()));
+    assert_eq!(
+        probe_outcome(finished(false, Some(127), "", "  sh: node: not found\n")),
+        Err("exit 127: sh: node: not found".to_string())
+    );
+    assert_eq!(probe_outcome(finished(false, None, "", "killed")), Err("exit by a signal: killed".to_string()));
+    assert_eq!(
+        probe_outcome(Ok(Bounded::TimedOut { seconds: 120 })),
+        Err("it did not finish in 120s".to_string())
+    );
+    assert_eq!(probe_outcome(Ok(Bounded::Interrupted)), Err("interrupted".to_string()));
+    let spawn = std::io::Error::new(std::io::ErrorKind::NotFound, "no docker");
+    assert_eq!(probe_outcome(Ok(Bounded::SpawnFailed(spawn))), Err("no docker".to_string()));
+    assert_eq!(
+        probe_outcome(Err(NotRun("the mount check was not seen".into()))),
+        Err("the mount check was not seen".to_string())
+    );
+}
+
+/// (#3832) A probe's scratch dir is a fresh one per probe, under `base`,
+/// holding the empty tree the command runs in; one that cannot be made is
+/// refused naming the tree.
+#[test]
+fn a_probes_scratch_holds_an_empty_tree_and_a_failure_names_it() {
+    let base = tempfile::TempDir::new().unwrap();
+    let first = probe_scratch(base.path()).unwrap();
+    let second = probe_scratch(base.path()).unwrap();
+    assert_ne!(first, second, "each probe gets its own scratch");
+    assert!(first.starts_with(base.path()));
+    let name = first.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with(&format!("darkmux-probe-{}-", std::process::id())), "{name}");
+    assert_eq!(std::fs::read_dir(first.join("tree")).unwrap().count(), 0, "an empty tree");
+    let file = base.path().join("a-file");
+    std::fs::write(&file, "").unwrap();
+    let err = probe_scratch(&file).unwrap_err();
+    assert!(err.starts_with(&format!("creating {}", file.display())), "{err}");
+    assert!(err.contains("/tree: "), "{err}");
+}
