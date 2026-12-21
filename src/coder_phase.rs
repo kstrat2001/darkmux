@@ -1652,7 +1652,7 @@ fn tear_down_open_phases(
     let mut cleaned = 0usize;
     for phase in phases {
         if matches!(phase.status, PhaseStatus::Complete | PhaseStatus::Abandoned) {
-            continue; // already terminal — its recorded outcome stays honest
+            continue; // already terminal: its recorded outcome stays honest
         }
         teardown_and_terminate_phase(root, mission, phase, conv, kind);
         cleaned += 1;
