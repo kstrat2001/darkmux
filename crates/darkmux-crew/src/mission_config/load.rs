@@ -1,28 +1,5 @@
-//! Load mission configs by id from any of several known locations.
-//! Search order: user dir → on-disk built-in template dirs → binary-embedded
-//! built-ins. Closely mirrors `darkmux_lab::workloads::load`'s resolution
-//! (#1284 Packet 1) — same three-tier shape, same
-//! `templates_override_dirs()` override accessor, same home/system candidate
-//! tree — with one deliberate omission: workloads also resolve a
-//! nested `<dir>/<id>/workload.json` form (for manifests that ship sibling
-//! on-disk resources like sandbox seeds); mission configs are pure data
-//! with no sibling files, so only the flat `<dir>/<id>.json` form exists
-//! here.
-//!
-//! **(#2432) The on-disk tier is NOT cwd-sensitive.** It used to
-//! unconditionally search `<shell's cwd>/templates/builtin/mission-configs/`
-//! ahead of the embedded tier, unscoped by anything the operator declared —
-//! so `darkmux mission launch <id>` picked a different document depending
-//! on which of an operator's several worktrees the shell happened to be
-//! standing in, with no signal that the choice was an accident of `pwd`
-//! rather than a decision. `CONTRIBUTING.md`'s documented dev loop is
-//! rebuild-to-embed (`include_str!` resolves at compile time), so that cwd
-//! search was never the sanctioned "edit and rerun" path anyway — the
-//! sanctioned explicit path is `DARKMUX_TEMPLATES_DIR` (or
-//! `config.dirs.templates`), which already sits at the TOP of
-//! [`builtin_dirs`] via [`darkmux_types::config_access::templates_override_dirs`].
-//! An operator who wants "run the templates in this checkout" sets that
-//! var explicitly for the session; darkmux no longer infers it from `pwd`.
+//! Load mission configs by id: user dir, then on-disk built-in template dirs, then binary-embedded, like
+//! `darkmux_lab::workloads::load` (#1284). The on-disk tier is never cwd-sensitive (#2432).
 
 use super::MissionConfig;
 use anyhow::{bail, Context, Result};
@@ -30,13 +7,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Mission configs compiled into the binary at build time. Each entry is
-/// `(id, json)` where `json` is the verbatim document — mirrors
-/// `workloads::load::EMBEDDED_WORKLOADS`. Unlike workloads (which reject
-/// embedding a manifest that references `promptFile`/`sandboxSeed`, since
-/// those need a resolvable on-disk `base_dir`), mission configs carry no
-/// filesystem-only fields at all — every built-in embeds cleanly, no
-/// restriction.
+/// Unlike workloads, a mission config has no filesystem-only fields, so every built-in embeds cleanly.
 pub(crate) const EMBEDDED_MISSION_CONFIGS: &[(&str, &str)] = &[
     (
         "coder-phase",
@@ -45,11 +16,8 @@ pub(crate) const EMBEDDED_MISSION_CONFIGS: &[(&str, &str)] = &[
             "/../../templates/builtin/mission-configs/coder-phase.json"
         )),
     ),
-    // (#1959) Documentation-only — `crawl` is routed by literal config id
-    // in `mission_launch::launch`, BEFORE this (or any) document loads;
-    // its Task/Step graph is computed at run time, never declared here.
-    // Embedded purely so `mission config list`/`show` can enumerate its
-    // inputs — see the document's own `description` field.
+    // (#1959) `crawl` is routed by config id before any document loads; embedded only so `mission config`
+    // can list its inputs.
     (
         "crawl",
         include_str!(concat!(
@@ -57,10 +25,6 @@ pub(crate) const EMBEDDED_MISSION_CONFIGS: &[(&str, &str)] = &[
             "/../../templates/builtin/mission-configs/crawl.json"
         )),
     ),
-    // (#2310 P4d) `review` — the code review, built on the crawl's shared
-    // building blocks. The bespoke funnel launcher it replaced is deleted;
-    // this document runs through the generic launcher exactly like `crawl`
-    // (no bespoke launcher, no literal routing).
     (
         "review",
         include_str!(concat!(
@@ -68,11 +32,7 @@ pub(crate) const EMBEDDED_MISSION_CONFIGS: &[(&str, &str)] = &[
             "/../../templates/builtin/mission-configs/review.json"
         )),
     ),
-    // (#2918) `machine-status` — the read-only `darkmux machine status`
-    // verb as a launchable config, so radio's router and the editor panel
-    // can route "which models are loaded?" to it. It is in the catalog like
-    // any other config; there is no special case for it anywhere in the
-    // router.
+    // (#2918) `machine-status`, so radio's router can route "which models are loaded?"; no special case anywhere.
     (
         "machine-status",
         include_str!(concat!(
@@ -82,24 +42,8 @@ pub(crate) const EMBEDDED_MISSION_CONFIGS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The raw embedded JSON for a built-in id. `pub(crate)` (#1284 review
-/// round 1) so `mission_config`'s golden tests can parse the EMBEDDED
-/// documents directly — they are goldens for the embedded constants, and
-/// loading them through the full user → on-disk → embedded chain both
-/// tested the wrong thing and was unisolated (it raced this module's own
-/// `#[serial]` tests that write user-tier stubs, and would read a real
-/// operator override at `~/.darkmux/mission-configs/<id>.json` on a dev
-/// machine). The chain's embedded-tier resolution keeps its own
-/// `#[serial]`-guarded test below
-/// (`embedded_resolves_with_no_user_or_on_disk_copy`).
-/// Every embedded built-in as `(id, raw JSON)` — test-only, for the same
-/// reason [`find_embedded`] is `pub(crate)`: `mission_config`'s golden
-/// tests assert document-wide invariants over the WHOLE embedded set, and
-/// a test that enumerates the set itself is the only kind a newly-added
-/// fifth config cannot silently escape. Production code always resolves
-/// one config by id through the user → on-disk → embedded chain, never the
-/// whole table, so this is `#[cfg(test)]` rather than dead weight in the
-/// shipped binary.
+/// Test-only: golden tests enumerate the whole embedded set, so a newly added config cannot escape them.
+/// Why: #1284.
 #[cfg(test)]
 pub(crate) fn embedded_all() -> &'static [(&'static str, &'static str)] {
     EMBEDDED_MISSION_CONFIGS
@@ -112,20 +56,15 @@ pub(crate) fn find_embedded(id: &str) -> Option<&'static str> {
         .map(|(_, json)| *json)
 }
 
-/// Which tier a loaded mission config actually resolved from — the WINNING
-/// tier of the user → on-disk → embedded search order. Three DISTINCT
-/// variants (unlike `workloads::WorkloadSource`'s two, which folds on-disk
-/// and embedded together under `Builtin`) because `darkmux doctor`'s
-/// mission-config check surfaces the tier explicitly, per the packet spec.
+/// Which tier won the search. Three variants (workloads have two) because `darkmux doctor` names the tier.
+/// Why: #1284.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum MissionConfigSource {
     /// `<mission_configs_dir()>/<id>.json` — operator override.
     User,
-    /// A `templates/builtin/mission-configs/<id>.json` found on disk — the
-    /// explicit `DARKMUX_TEMPLATES_DIR`/`config.dirs.templates` override, or
-    /// the `~/.darkmux/templates/...` / `/usr/local/share/...` candidates.
-    /// (#2432) NOT the shell's cwd — see [`builtin_dirs`].
+    /// (#2432) The explicit `DARKMUX_TEMPLATES_DIR`/`config.dirs.templates` override or the home/system candidates;
+    /// never the shell's cwd.
     OnDisk,
     /// Compiled into the binary (`EMBEDDED_MISSION_CONFIGS`) — always
     /// resolvable even from a bare `cargo install`, no source tree needed.
@@ -148,7 +87,6 @@ impl std::fmt::Display for MissionConfigSource {
     }
 }
 
-/// A loaded mission config document, plus where it came from.
 #[derive(Debug, Clone)]
 pub struct LoadedMissionConfig {
     pub config: MissionConfig,
@@ -156,21 +94,8 @@ pub struct LoadedMissionConfig {
     pub source: MissionConfigSource,
 }
 
-/// On-disk built-in template dirs, in priority order. Override candidates
-/// come from `env(DARKMUX_TEMPLATES_DIR)` then `config.dirs.templates`
-/// (#661 Slice 3, via the SAME accessor `workloads::load::builtin_dirs`
-/// uses), prepended ahead of home/system.
-///
-/// **(#2432) Deliberately NOT cwd-sensitive.** An earlier version of this
-/// function also pushed `<cwd>/templates/builtin/mission-configs`, so the
-/// document that won depended on which directory the shell happened to be
-/// in when `darkmux` ran — invisible to an operator who didn't already know
-/// to suspect it, and dangerous specifically when the cwd's document shares
-/// the binary's `schema_version` but has DIFFERENT content (a stale or
-/// half-edited worktree), because that case parses and validates cleanly
-/// with no error to catch it. The explicit `templates_override_dirs()` tier
-/// above already gives an operator who wants "this checkout's templates"
-/// exactly that, on purpose: `DARKMUX_TEMPLATES_DIR=$PWD/templates/builtin`.
+/// (#2432) Never cwd-sensitive: a stale worktree's document with the same `schema_version` would win silently.
+/// `DARKMUX_TEMPLATES_DIR=$PWD/templates/builtin` is the explicit way to run a checkout's templates.
 fn builtin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for base in darkmux_types::config_access::templates_override_dirs() {
@@ -190,9 +115,6 @@ fn builtin_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Every directory a mission config is read from on disk: the user tier,
-/// then the on-disk built-in template dirs (the embedded tier is compiled
-/// in, not a file).
 pub(crate) fn on_disk_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![crate::loader::mission_configs_dir()];
     dirs.extend(builtin_dirs());
@@ -222,9 +144,6 @@ fn parse(path: &Path, source: MissionConfigSource) -> Result<LoadedMissionConfig
     })
 }
 
-/// Parse a mission config from an in-memory JSON string (the embedded
-/// path). Unlike `workloads::load::parse_str`, there's no filesystem-only
-/// field to reject — a mission config document is pure data end to end.
 fn parse_str(raw: &str, id: &str) -> Result<LoadedMissionConfig> {
     let config: MissionConfig = serde_json::from_str(raw)
         .with_context(|| format!("parsing embedded mission config \"{id}\""))?;
@@ -235,12 +154,7 @@ fn parse_str(raw: &str, id: &str) -> Result<LoadedMissionConfig> {
     })
 }
 
-/// Load a mission config by id. Search order: user dir
-/// (`crate::loader::mission_configs_dir()`) → on-disk built-in template
-/// dirs (`builtin_dirs()`) → binary-embedded built-ins
-/// (`EMBEDDED_MISSION_CONFIGS`) — mirrors `workloads::load::load`'s
-/// resolution exactly. Never calls `MissionConfig::validate` — parsing
-/// (lenient-on-read) and semantic validation stay separate (contract 7).
+/// Never calls `MissionConfig::validate`: parsing and semantic validation stay separate (contract 7).
 pub fn load(id: &str) -> Result<LoadedMissionConfig> {
     let user_dir = crate::loader::mission_configs_dir();
     if let Some(p) = find_in_dir(&user_dir, id) {
@@ -266,11 +180,7 @@ pub fn load(id: &str) -> Result<LoadedMissionConfig> {
     bail!("mission config \"{id}\" not found{hint}. Available: {listed}")
 }
 
-/// Every discoverable mission-config id, unioned across all three tiers,
-/// sorted + deduplicated. Mirrors `workloads::load::list_available`. Does
-/// NOT report which tier resolves each id — a caller that needs that
-/// (`darkmux doctor`) calls [`load`] per id, which is the actual
-/// resolution `list_ids` can't duplicate without re-implementing it.
+/// Does not report which tier resolves each id: a caller that needs it calls [`load`] per id.
 pub fn list_ids() -> Vec<String> {
     let mut set: BTreeSet<String> = BTreeSet::new();
     for dir in on_disk_dirs() {
@@ -296,16 +206,8 @@ pub fn list_ids() -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// Whether `id` has a NON-user tier to fall back to — an on-disk built-in
-/// template ([`builtin_dirs`]) or a binary-embedded built-in
-/// ([`EMBEDDED_MISSION_CONFIGS`]) — distinct from merely having a user-tier
-/// copy. [`load`] never reports this on its own: it returns whichever tier
-/// WON the search, so a caller that needs "would deleting the user-tier copy
-/// still resolve to something" has to ask separately rather than infer it
-/// from a successful `load`. Built for `darkmux doctor`'s mission-config
-/// drift check (#1917), which was advising "delete it to fall back to the
-/// embedded tier" for documents that have no embedded or on-disk tier at
-/// all — this is the query that check needed and didn't have.
+/// (#1917) [`load`] reports only the winning tier, so `darkmux doctor` asks separately whether deleting the
+/// user copy still resolves to something.
 pub fn has_non_user_fallback(id: &str) -> bool {
     for d in builtin_dirs() {
         if find_in_dir(&d, id).is_some() {
@@ -329,11 +231,7 @@ mod tests {
         format!(r#"{{"id":"{id}","name":"Test {id}"}}"#)
     }
 
-    /// RAII guard pinning `DARKMUX_HOME` (which `mission_configs_dir()`
-    /// resolves under) at a TempDir for the test's duration, restoring the
-    /// previous value on drop. Mirrors `loader::tests::CrewDirGuard`
-    /// exactly (that guard is private to `loader`'s own test module, so
-    /// this one is a sibling copy, not a reuse).
+    /// A sibling copy of `loader::tests::CrewDirGuard`, which is private to that module.
     struct CrewDirGuard {
         prev: Option<String>,
         _tmp: TempDir,
@@ -364,10 +262,6 @@ mod tests {
         }
     }
 
-    /// RAII guard forcing the on-disk builtin tier's `templates` candidate
-    /// away from anywhere real, so a test can assert embedded-only
-    /// resolution deterministically. Mirrors
-    /// `workloads::load::tests::embedded_workload_resolves_with_no_on_disk_templates`.
     struct NoBuiltinTemplatesGuard {
         prev: Option<String>,
     }
@@ -416,7 +310,6 @@ mod tests {
     fn user_dir_takes_priority_over_on_disk_and_embedded() {
         let tmp = TempDir::new().unwrap();
         let guard = CrewDirGuard::new(tmp);
-        // "review" is also embedded — a user-dir copy must win.
         write(&guard.path().join("mission-configs/review.json"), &doc_json("review"));
         let loaded = load("review").unwrap();
         assert_eq!(loaded.source, MissionConfigSource::User);
@@ -470,7 +363,6 @@ mod tests {
         assert!(msg.contains("review"), "embedded ids should be listed: {msg}");
     }
 
-    /// (#3634) A misspelled id names the closest launchable one.
     #[test]
     #[serial_test::serial]
     fn a_misspelled_mission_config_id_names_the_closest() {
@@ -531,10 +423,7 @@ mod tests {
         }
     }
 
-    /// (#3074) A `{{placeholder}}` spliced into a `command` is shell text:
-    /// a value holding a quote runs as code before any check in the script
-    /// sees it. Every shipped command takes its values from environment
-    /// variables (the step's `env`) instead, so none may carry a placeholder.
+    /// (#3074) A spliced placeholder is shell text that runs before any check sees it: values come from `env`.
     #[test]
     fn no_embedded_shell_command_splices_a_placeholder() {
         fn walk(value: &serde_json::Value, path: &str, found: &mut Vec<String>) {
@@ -564,10 +453,6 @@ mod tests {
         assert!(found.is_empty(), "a placeholder is spliced into a shell command at: {found:?}");
     }
 
-    /// #1917 — the function `darkmux doctor`'s mission-config drift remedy
-    /// needed and didn't have. "review" resolves to the embedded built-in
-    /// (with no user or on-disk copy present), so a fallback genuinely
-    /// exists.
     #[test]
     #[serial_test::serial]
     fn has_non_user_fallback_true_for_an_embedded_builtin() {
@@ -578,11 +463,7 @@ mod tests {
         assert!(has_non_user_fallback("review"), "review is embedded — a fallback exists");
     }
 
-    /// #1917 — an id with no on-disk or embedded counterpart (the shape of
-    /// every `pr-*` GitHub-verb config on the reporting operator's machine)
-    /// reports no fallback. A synthetic id, not a real verb name, so this
-    /// can't collide with a real `~/.darkmux/templates/...` tree on whatever
-    /// machine runs the test.
+    /// A synthetic id, so this cannot collide with a real `~/.darkmux/templates/...` tree.
     #[test]
     #[serial_test::serial]
     fn has_non_user_fallback_false_for_a_user_only_id() {
@@ -594,11 +475,7 @@ mod tests {
         );
     }
 
-    /// RAII guard that changes the process cwd for the test's duration and
-    /// restores it on drop. Every caller MUST be `#[serial_test::serial]` —
-    /// cwd is a process-global resource, and `serial_test` only coordinates
-    /// among ANNOTATED tests, not any unannotated test elsewhere in this
-    /// crate that happens to read/write cwd too.
+    /// Every caller must be `#[serial_test::serial]`: cwd is process-global.
     struct CwdGuard {
         prev: PathBuf,
     }
@@ -617,15 +494,6 @@ mod tests {
         }
     }
 
-    /// #2432 — the on-disk tier must NOT be cwd-sensitive. A valid "review"
-    /// document with DIFFERENT content sits at `<cwd>/templates/builtin/
-    /// mission-configs/review.json` (the exact shape of a stale worktree's
-    /// checked-out templates), with no user-tier copy and no
-    /// `DARKMUX_TEMPLATES_DIR` override. `load("review")` must resolve the
-    /// EMBEDDED built-in, not the cwd document — this is the precedence
-    /// claim itself, not just "something loaded": before the #2432 fix this
-    /// test fails, resolving `MissionConfigSource::OnDisk` with the cwd
-    /// document's name instead of the embedded one's.
     #[test]
     #[serial_test::serial]
     fn on_disk_tier_ignores_cwd_templates() {
@@ -653,11 +521,6 @@ mod tests {
         );
     }
 
-    /// A synthetic id with NO user, embedded, or `DARKMUX_TEMPLATES_DIR`
-    /// counterpart, present ONLY under `<cwd>/templates/builtin/
-    /// mission-configs/` — the shape of a document that resolves purely
-    /// because the shell happens to be standing inside some worktree.
-    /// `load()` must report it not found, not silently resolve it from cwd.
     #[test]
     #[serial_test::serial]
     fn on_disk_tier_does_not_resolve_a_cwd_only_id() {
@@ -679,19 +542,7 @@ mod tests {
         assert!(err.to_string().contains("not found"), "{err}");
     }
 
-    /// #2432 — the removal's own justification ("the explicit override
-    /// already sits at the top of `builtin_dirs`") has no coverage without
-    /// this test. `DARKMUX_TEMPLATES_DIR` holds a "review" document with
-    /// DIFFERENT content than the embedded built-in, no user-tier copy
-    /// exists, and no cwd document is involved at all — the override must
-    /// still beat the embedded tier. Red-proved by hoisting the
-    /// `find_embedded` check above the `builtin_dirs()` loop in [`load`]:
-    /// that mutation disables the override outright (the embedded document
-    /// wins over any `DARKMUX_TEMPLATES_DIR` the operator sets) and this is
-    /// the only test in the module that goes red for it —
-    /// `resolves_on_disk_when_present_and_no_user_override` can't catch it
-    /// because its synthetic id has no embedded counterpart to be
-    /// shadowed by.
+    /// (#2432) The only test that goes red if the embedded check is hoisted above the `builtin_dirs()` loop.
     #[test]
     #[serial_test::serial]
     fn on_disk_override_beats_embedded_for_a_known_id() {

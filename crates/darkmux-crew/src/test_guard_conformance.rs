@@ -1,55 +1,18 @@
-//! (#2718) The conformance assertion the module-local state guards in this
-//! crate have to pass, in ONE place.
-//!
-//! # Why an assertion rather than a comment
-//!
-//! `step_kinds::records_gather` and `absence_backstop` both hold
-//! [`darkmux_types::test_isolation::IsolatedState`], which pins every state
-//! destination under one throwaway root. The assertion below is what stops
-//! that being narrowed back to a single variable: a guard that pins only
-//! `DARKMUX_HOME` leaves `findings/`, `mods/`, `flows/` and the audit chain
-//! reachable through their own env tiers, and a `-p darkmux-crew --lib` run
-//! can be EXIT=0 while writing into the operator's real tree.
+//! (#2718) The conformance assertion the module-local state guards in this crate have to pass.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// The RECORD-destination conformance claim. Everything that resolves through
-/// `loader::user_state_root()` is covered by the root pin alone; this covers
-/// the destinations that do not:
-/// `config_access::findings_dir()`, `config_access::mods_dir()` and
-/// `darkmux_flow::record()` never call it. So a `-p darkmux-crew --lib`
-/// run could be — and was — EXIT=0 with the crew dir at zero files while
-/// writing a findings record, 29 flow records across 12 distinct
-/// (action, source, session) groups, 214 hash-chained audit records and a
-/// liveness heartbeat into the operator's real tree.
-///
-/// The lesson was about probe PLACEMENT, so this assertion is placed at
-/// the other boundary rather than widening the first one.
+/// `findings_dir()`, `mods_dir()` and `darkmux_flow::record()` never call `user_state_root()`, so the root
+/// pin alone does not cover them (#2718).
 pub(crate) struct RecordDestinationProbe {
-    /// The root the guard under test claims to isolate under.
     pub root: PathBuf,
-    /// Every path the probe wrote through a production resolver, with
-    /// whether it existed **while the guard was still held**. The guard's
-    /// root is a `TempDir`, deleted the moment the probe returns, so this
-    /// cannot be re-checked afterwards — and without it the path
-    /// assertions would both pass for a write that never happened.
+    /// Whether each path existed while the guard was held: its `TempDir` root is gone once the probe returns.
     pub written: Vec<(PathBuf, bool)>,
 }
 
-/// The operator's `findings/`, `mods/`, `flows/` and audit destinations,
-/// standing in for a real machine's.
-///
-/// `DARKMUX_AUDIT_DIR` is included and PINNED rather than merely named:
-/// its presence is what switches the hash-chained sink on, so pinning it
-/// is what makes the audit destination reachable at all. That is the
-/// destination that matters most, because an append-only chained record
-/// cannot be removed without breaking the chain (#2697).
-///
-/// RAII, because a panicking assertion
-/// unwinds past straight-line restore code, and the guard under test would
-/// then hand the process a set of directories that are about to be
-/// deleted.
+/// `DARKMUX_AUDIT_DIR` is pinned, not just named: its presence switches the chained sink on (#2697).
+/// RAII, so a panicking assertion still restores the environment.
 struct SentinelRecordDirs {
     tmp: tempfile::TempDir,
     prev: Vec<(&'static str, Option<OsString>)>,
@@ -78,9 +41,7 @@ impl SentinelRecordDirs {
         self.tmp.path()
     }
 
-    /// Every regular file under the sentinel, recursively — the assertion
-    /// the issue asks for, made on FILES rather than on whether the run
-    /// was green. A `-p darkmux-crew --lib` run was EXIT=0 throughout.
+    /// Asserts on files, never on the run's status: a leaking run was EXIT=0.
     fn files(&self) -> Vec<PathBuf> {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -114,15 +75,8 @@ impl Drop for SentinelRecordDirs {
     }
 }
 
-/// Assert that the guard this crate's tests bring isolates the RECORD
-/// destinations even when an operator has all four pinned.
-///
-/// `probe` must construct the guard, write through the PRODUCTION
-/// resolvers (`darkmux_flow::record()`, `findings::findings_dir()`), and
-/// report where those writes landed — dropping the guard before it
-/// returns. Handing it hand-built paths would make this vacuous.
-///
-/// The caller must hold `#[serial_test::serial]`.
+/// `probe` must write through the production resolvers and drop the guard before returning; hand-built
+/// paths would make this vacuous. The caller holds `#[serial_test::serial]`.
 pub(crate) fn assert_guard_isolates_the_record_destinations(
     probe: impl FnOnce() -> RecordDestinationProbe,
 ) {
@@ -173,17 +127,6 @@ pub(crate) fn assert_guard_isolates_the_record_destinations(
 mod tests {
     use super::*;
 
-    /// The sentinel's restore has to survive a FAILING conformance
-    /// assertion, which is the only time it matters.
-    ///
-    /// Restoring by straight-line code at the end of the assertion would be
-    /// unwound past by a panicking probe, leaving every later test in the
-    /// process pointed at a sentinel directory that is about to be deleted.
-    ///
-    /// Red-proved by moving the restore out of `SentinelRecordDirs::drop`
-    /// into straight-line code at the end of
-    /// [`assert_guard_isolates_the_record_destinations`]: this then observes
-    /// the sentinel path (now deleted) instead of the ambient value.
     #[test]
     #[serial_test::serial] // mutates DARKMUX_FINDINGS_DIR, a process-global
     fn the_sentinel_restores_the_ambient_findings_dir_even_when_the_assertion_panics() {
@@ -216,32 +159,7 @@ mod tests {
         }
     }
 
-    /// (#2718) The record-destination conformance claim, driven through
-    /// the PRODUCTION resolvers and the guard this crate's tests actually
-    /// bring.
-    ///
-    /// The whole-run property behind it, measured on this branch with all
-    /// twelve state variables exported to a fresh root and `$HOME`
-    /// redirected:
-    ///
-    /// | | before | after |
-    /// |---|---|---|
-    /// | `findings/` | 1 file (`sess-emit/1/finding.json`) | 0 |
-    /// | `flows/` | 29 records, 12 distinct (action, source, session) groups | 0 |
-    /// | audit chain | 214 records | 0 |
-    /// | `liveness/` | 1 file | 0 |
-    ///
-    /// EXIT=0 and 1707 passed on BOTH sides, which is why the assertion is
-    /// on files and never on the status.
-    ///
-    /// What this test holds is narrower than that table, and stated so it
-    /// is not over-trusted: it proves the GUARD covers findings, mods,
-    /// flows and the audit chain, so the twenty-four call sites that now
-    /// hold one are closed by something that has been measured rather than
-    /// assumed. It cannot prove a twenty-fifth writer has not been added
-    /// since — that is the execution-side check's job
-    /// (`tests/state_leak_execution_guard.rs`, #2717), which runs this
-    /// package under a sentinel tree and counts.
+    /// Proves the guard covers these four destinations; a new writer is the execution-side check's job (#2717).
     #[test]
     #[serial_test::serial]
     fn the_guard_isolates_findings_mods_flows_and_the_audit_chain() {
@@ -249,8 +167,6 @@ mod tests {
             let isolated = darkmux_types::test_isolation::IsolatedState::new();
             let root = isolated.path().to_path_buf();
 
-            // A flow record through the process-wide default sink — the
-            // same call every emitter in this crate makes.
             darkmux_flow::record(darkmux_flow::FlowRecord {
                 ts: darkmux_flow::ts_utc_now(),
                 level: darkmux_flow::Level::Info,
@@ -274,7 +190,6 @@ mod tests {
             })
             .expect("the flow write must succeed, or this probe proves nothing");
 
-            // A finding through the production store resolver.
             let record = crate::findings::build_record(
                 "sess-conformance",
                 1,
@@ -296,9 +211,7 @@ mod tests {
                 crate::findings::record_path_at(&findings_root, "sess-conformance", 1);
             let finding_exists = finding_path.is_file();
             let mut written = vec![(finding_path, finding_exists)];
-            // The day-file's name is today's date; read it back rather
-            // than recomputing it, so a clock-boundary run still reports
-            // the file that was actually created.
+            // Read the day-file's name back, so a clock-boundary run reports the file that was created.
             let flows = darkmux_types::config_access::flows_dir();
             if let Ok(entries) = std::fs::read_dir(&flows) {
                 let mut day_files: Vec<PathBuf> =

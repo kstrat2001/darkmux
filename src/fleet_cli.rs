@@ -1,9 +1,3 @@
-//! `darkmux machine` roster-facing command handlers (#1426 — the retired
-//! `fleet add`/`remove`/`status` folded into the machine family: `machine
-//! add`/`machine remove`/`machine list`). The `MachineCmd` arg surface lives
-//! in `cli.rs`; `cmd_machine` in `main.rs` routes the roster sub-verbs here.
-//! The "fleet" concept survives (roster, `fleet.mode`, flow records) — only
-//! the CLI family moved under `machine`.
 
 use anyhow::Result;
 
@@ -11,25 +5,7 @@ use crate::cli_json;
 use crate::fleet;
 use crate::flow;
 
-/// `darkmux machine add` — register (or update) a roster entry.
-///
-/// (#2924) **The entry's id is the machine's `machine_id`.** That one name is
-/// what flow records carry, what presence beats carry as `display_name`, and
-/// what #2916's `profile@machine` addresses will resolve. So an entry is
-/// THIS machine's own entry exactly when `id` equals this machine's resolved
-/// machine_id, and only then is this host's hardware uid (#2768) stored on
-/// it. That used to be decided by the address instead (a loopback address
-/// meant "self"), which is what put `127.0.0.1:8765` in the Studio's roster.
-///
-/// (#2924) **A loopback address is refused** unless `allow_loopback`. A
-/// roster entry is read by other machines — the daemon serves the roster to
-/// every viewer on the tailnet, and fleet routing dials it — and a loopback
-/// address reaches whichever machine reads it, never the one the entry
-/// describes. `--allow-loopback` exists for several daemons on one host (a
-/// same-host test fleet), where loopback really does reach the peer.
-/// Why `machine add` refuses before touching anything, or `None`. The id must
-/// be a machine name first (5.0 console review: it reaches argv from the
-/// console panel), then the loopback rule.
+/// The id must be a machine name first (it reaches argv from the console panel), then the loopback rule. Why: #2924.
 fn add_refusal(id: &str, address: &str, allow_loopback: bool) -> Option<String> {
     if let Some(problem) = darkmux_types::profile_address::machine_name_problem(id) {
         return Some(format!("machine: `{id}` is not a legal machine id: {problem}"));
@@ -47,20 +23,14 @@ pub(crate) fn cmd_machine_add(
         eprintln!("{msg}");
         return Ok(2);
     }
-    // (#2947 review C1) `machine add` pins the new entry through the
-    // identity provider; a bad `fleet.identity.provider` refuses before the
-    // roster is written, not after.
+    // A bad `fleet.identity.provider` refuses before the roster is written. Why: #2947.
     darkmux_types::config_enum::preflight(darkmux_types::config_enum::Scope::FleetSubmission)?;
-    // (#2916 re-review C7) Machine names are case-insensitive: an entry that
-    // differs only in case is the SAME machine, updated under its existing
-    // spelling rather than added twice.
+    // Machine names are case-insensitive: one differing only in case is updated under its existing spelling. Why: #2916.
     let id_owned = existing_spelling(id)?;
     let id = id_owned.as_str();
     let local_id = flow::resolve_machine_id();
     let is_self_entry = local_id.as_deref().is_some_and(|l| fleet::same_machine(l, id));
-    // A peer's hardware cannot be probed from here — `machine add` performs no
-    // network call — so a non-self entry passes `None`, which `add_machine`
-    // treats as "keep whatever the entry already had" (see its own doc).
+    // A peer's hardware cannot be probed from here, so a non-self entry keeps the uid it already had.
     let uid = if is_self_entry {
         darkmux_hardware::machine_uid()
     } else {
@@ -77,9 +47,7 @@ pub(crate) fn cmd_machine_add(
     })?;
     let verb = if was_present { "updated" } else { "added" };
     println!("machine: {verb} {id} (address={address})");
-    // (#2916 review C1) Pin the node at the address, so work submission can
-    // check it before sending the fleet token; warn when the address is not
-    // a node on the overlay at all.
+    // Pinned so work submission can check the node before sending the fleet token. Why: #2916.
     if !loopback_intended {
         pin_entry(id, address)?;
     }
@@ -94,9 +62,6 @@ pub(crate) fn cmd_machine_add(
     Ok(0)
 }
 
-/// (#2916 re-review C7) The roster entry `requested` names: machine names are
-/// case-insensitive, so an entry that differs only in case is the SAME
-/// machine, updated under its existing spelling (and said so).
 fn existing_spelling(requested: &str) -> Result<String> {
     let existing_key = fleet::find_machine_key(&fleet::load_roster()?, requested)?;
     let id = existing_key.unwrap_or_else(|| requested.to_string());
@@ -106,8 +71,6 @@ fn existing_spelling(requested: &str) -> Result<String> {
     Ok(id)
 }
 
-/// (#2916 review C1) Ask the identity provider which node answers at
-/// `address`, and record the answer on the entry `id`.
 fn pin_entry(id: &str, address: &str) -> Result<()> {
     let pin = match fleet::configured_provider() {
         Ok(p) => pin_address(p.as_ref(), address),
@@ -116,9 +79,6 @@ fn pin_entry(id: &str, address: &str) -> Result<()> {
     record_pin(id, address, pin)
 }
 
-/// What `machine add` does with a [`PinOutcome`]: a node is pinned on the
-/// entry, an address that is no node is warned about, and an unverified one
-/// waits for the first work sent there.
 fn record_pin(id: &str, address: &str, pin: PinOutcome) -> Result<()> {
     match pin {
         PinOutcome::Pinned { node_id, shown } => {
@@ -144,8 +104,6 @@ fn record_pin(id: &str, address: &str, pin: PinOutcome) -> Result<()> {
     Ok(())
 }
 
-/// (#2916 review C1) What `machine add` learned about the node at an
-/// address.
 #[derive(Debug, PartialEq, Eq)]
 enum PinOutcome {
     Pinned { node_id: String, shown: String },
@@ -164,9 +122,8 @@ fn pin_address(provider: &dyn fleet::IdentityProvider, address: &str) -> PinOutc
     }
 }
 
-/// (#2924) The refusal `machine add` prints for a loopback address, or `None`
-/// when the address is acceptable. Pure so the rule is testable apart from
-/// the verb; the verb's own test proves the call site honors it.
+/// A loopback address reaches whichever machine reads the entry, never the one it describes;
+/// `--allow-loopback` is for several daemons on one host. Why: #2924.
 fn loopback_refusal(id: &str, address: &str, allow_loopback: bool) -> Option<String> {
     if allow_loopback || !fleet::address_host_is_loopback(address) {
         return None;
@@ -181,16 +138,7 @@ fn loopback_refusal(id: &str, address: &str, allow_loopback: bool) -> Option<Str
     ))
 }
 
-/// (#2924) The fleet-roster rows `darkmux doctor` appends: `roster
-/// addresses` (a loopback address no peer can use) and `roster identity`
-/// (an entry not named by its machine's machine_id). Nothing when there is
-/// no roster — a single machine has no fleet to check.
-///
-/// Gathers what this machine knows about fleet identity from three sources,
-/// in rising precedence for "what does uid X go by now": local flow history
-/// (latest name wins), live presence beats, and this machine's own
-/// resolution. Presence is read only when Redis is configured, with the
-/// same bounded connect every presence read uses.
+/// Identity knowledge in rising precedence: local flow history, live presence beats, this machine's own resolution. Why: #2924.
 pub(crate) fn roster_doctor_checks() -> Vec<crate::doctor::Check> {
     let roster = match fleet::load_roster() {
         Ok(r) => r,
@@ -227,9 +175,7 @@ pub(crate) fn roster_doctor_checks() -> Vec<crate::doctor::Check> {
         local_name: resolved.map(|(id, _)| id),
         presence,
     };
-    // Flow history is read only when this machine and the live beats cannot
-    // settle every entry on their own — the normal, healthy fleet never pays
-    // for the scan.
+    // Flow history is read only when this machine and the live beats cannot settle every entry.
     let live_only = gather_identity_knowledge(None, &live);
     let known = if roster_needs_history(&roster, &live_only) {
         gather_identity_knowledge(Some(&darkmux_types::config_access::flows_dir()), &live)
@@ -239,14 +185,10 @@ pub(crate) fn roster_doctor_checks() -> Vec<crate::doctor::Check> {
     roster_checks(&roster, &known)
 }
 
-// (#2916 stage 2) `LiveIdentity`, `record_identity`, `gather_identity_knowledge`,
-// `roster_needs_history` and `ROSTER_HISTORY_FILES` moved to
-// `darkmux_fleet::identity_knowledge`, re-exported at the crate root.
 use fleet::{gather_identity_knowledge, roster_needs_history, LiveIdentity};
 #[cfg(test)]
 use fleet::{record_identity, ROSTER_HISTORY_FILES};
 
-/// The pure half of [`roster_doctor_checks`]: roster + knowledge in, rows out.
 fn roster_checks(
     roster: &fleet::FleetRoster,
     known: &crate::doctor::FleetIdentityKnowledge,
@@ -287,10 +229,7 @@ pub(crate) fn cmd_machine_remove(id: &str) -> Result<i32> {
     }
 }
 
-/// What a peer's body says about its own versions: the `schema_version` and
-/// `darkmux_version` strings it carries, when it carries them. Read from the
-/// raw body, so it works when the body does not parse into a type this darkmux
-/// knows.
+/// Read from the raw body, so it works when the body does not parse into a known type.
 fn peer_versions(body: &serde_json::Value) -> Option<String> {
     let named: Vec<String> = ["schema_version", "darkmux_version"]
         .into_iter()
@@ -299,16 +238,12 @@ fn peer_versions(body: &serde_json::Value) -> Option<String> {
     (!named.is_empty()).then(|| named.join(", "))
 }
 
-/// The peer's versions as a sentence fragment, for a message that names them.
 pub(crate) fn peer_reports(body: &serde_json::Value) -> String {
     peer_versions(body)
         .map_or_else(|| "the peer reports no schema_version or darkmux_version".to_string(), |v| format!("the peer reports {v}"))
 }
 
-/// Why a peer's `/machine/resources` body did not read: what the peer says it
-/// is, what this darkmux reads, and the parse error. It claims no version
-/// mismatch it did not observe: a body that names the schema this darkmux
-/// reads and still fails is reported as malformed, not as another version.
+/// Claims no version mismatch it did not observe: a body naming the schema read here that fails is malformed.
 fn unreadable_resources_reason(body: &serde_json::Value, err: &serde_json::Error) -> String {
     let local = darkmux_profiles::model_ledger::LEDGER_SCHEMA_VERSION;
     let peer = peer_reports(body);
@@ -321,12 +256,7 @@ fn unreadable_resources_reason(body: &serde_json::Value, err: &serde_json::Error
     format!("{peer}; {verdict}")
 }
 
-/// What `machine resources <peer>` prints for the peer's `/machine/resources`
-/// body. It is read as the daemon's own `MachineResourcesResponse`, so the
-/// recorded cadence (`cache_ttl_ms`) and the sampler's `load` reach the
-/// output. A body this darkmux cannot read is a refusal under `--json` (a
-/// script needs the failure) and a note in text mode (an operator needs to
-/// know which peer and which version, not a bare error).
+/// An unreadable body is a refusal under `--json` and a note in text mode.
 pub(crate) fn peer_resources_view(id: &str, body: serde_json::Value, json: bool) -> Result<String> {
     match serde_json::from_value::<darkmux_serve::wire::MachineResourcesResponse>(body.clone()) {
         Ok(resp) if json => cli_json::render(&resp),
@@ -341,14 +271,8 @@ pub(crate) fn peer_resources_view(id: &str, body: serde_json::Value, json: bool)
     }
 }
 
-/// Resolve a roster `id` and GET `path` from its daemon with the shared
-/// fleet token (#1426, #881). Used by `machine status [id]` / `machine
-/// resources [id]`. (#2916 re-review MUST 3) The request goes through
-/// `darkmux_fleet::peer_target` + `fleet_get`, the one place the token is
-/// attached: a peer's address must resolve to its pinned tailnet node
-/// (this machine's own entry and loopback entries excepted), and it is
-/// dialed at that verified address. Every string in the answer is
-/// sanitized before anything prints it (MUST 4). Reads only.
+/// The token is attached only through `peer_target` and `fleet_get`: the address must resolve to the pinned
+/// tailnet node, and every string in the answer is sanitized before it prints. Why: #2916.
 pub(crate) fn fetch_peer_json(id: &str, path: &str) -> Result<serde_json::Value> {
     let roster = fleet::load_roster()?;
     let entry = fleet::find_machine(&roster, id)?.cloned().ok_or_else(|| {
@@ -370,8 +294,7 @@ pub(crate) fn fetch_peer_json(id: &str, path: &str) -> Result<serde_json::Value>
                 .map_err(|e| anyhow::anyhow!("reading response from `{id}` ({url}): {e}"))?;
             let mut v: serde_json::Value = serde_json::from_str(&body)
                 .map_err(|e| anyhow::anyhow!("parsing JSON from `{id}` ({url}): {e}"))?;
-            // (#2916 round 3 MUST) Its fields are rendered as table cells and
-            // one-line fields: single-line and bounded.
+            // Rendered as table cells: single-line and bounded. Why: #2916.
             fleet::sanitize_remote_json_lines(&mut v, PEER_FIELD_MAX_CHARS);
             Ok(v)
         }
@@ -379,8 +302,7 @@ pub(crate) fn fetch_peer_json(id: &str, path: &str) -> Result<serde_json::Value>
             "peer `{id}` requires a bearer token this machine isn't sending. Set DARKMUX_SERVE_TOKEN \
              (or the darkmux-serve-token Keychain item) to the shared fleet token."
         ),
-        // A 404 means the peer IS reachable — its daemon just doesn't serve
-        // this route. "Could not reach" would be the wrong vocabulary.
+        // A 404 means the peer is reachable but does not serve this route.
         Err(ureq::Error::Status(404, _)) => {
             anyhow::bail!(route_missing_message(id, path, &dialed))
         }
@@ -388,19 +310,13 @@ pub(crate) fn fetch_peer_json(id: &str, path: &str) -> Result<serde_json::Value>
     }
 }
 
-/// The longest single field a peer's payload may carry into a render.
 const PEER_FIELD_MAX_CHARS: usize = 80;
 
-/// (#2916 re-review MUST 3) Where a token-bearing read of roster entry
-/// `entry` may go: this machine's own daemon (loopback) for its own entry,
-/// a loopback entry as written, else the verified, pinned tailnet node.
-/// A first-contact pin is persisted.
 fn peer_target_for(entry: &fleet::MachineEntry, local_id: Option<&str>) -> Result<fleet::SettledTarget> {
     let provider = fleet::configured_provider_or_unavailable();
     peer_target_with(entry, local_id, provider.as_ref())
 }
 
-/// [`peer_target_for`] with the identity provider supplied by the caller.
 fn peer_target_with(
     entry: &fleet::MachineEntry,
     local_id: Option<&str>,
@@ -419,22 +335,8 @@ fn peer_target_with(
     fleet::pin_on_first_contact(target, entry, provider)
 }
 
-/// (#2924 MF-3) The address to dial for a roster entry. This machine's own
-/// entry (its id is this machine's machine_id) dials the local daemon at
-/// `local_addr` (`serve_client_addr()`); every other entry dials its roster
-/// address.
-///
-/// The roster address is the PEER-facing name: in the hub guide's default
-/// topology the daemon binds `127.0.0.1:8765` and reaches the tailnet only
-/// through `tailscale serve` on :443, so the hub's own tailnet DNS name
-/// normalizes to `:8765`, where nothing listens on the tailnet. Dialing it
-/// from the hub itself would show the hub unreachable from the one machine
-/// that can always reach it.
-///
-/// An explicit loopback roster address (a same-host `--allow-loopback`
-/// fleet) is kept as written: it already names this host, with the port
-/// that node's daemon listens on, which the CLI's own serve config need not
-/// know.
+/// Behind `tailscale serve`, the hub's tailnet name normalizes to a port nothing listens on, so this
+/// machine's own entry dials the local daemon; an explicit loopback address is kept as written. Why: #2924.
 fn dial_address(entry: &fleet::MachineEntry, local_id: Option<&str>, local_addr: &str) -> String {
     if local_id.is_some_and(|l| fleet::same_machine(l, &entry.id)) && !fleet::address_host_is_loopback(&entry.address) {
         local_addr.to_string()
@@ -443,20 +345,8 @@ fn dial_address(entry: &fleet::MachineEntry, local_id: Option<&str>, local_addr:
     }
 }
 
-/// Build the message for a peer that answered but has no `path` route
-/// (#1849). Two mutually exclusive possible causes, so the sentence picks
-/// one remedy rather than naming both and leaving the operator to guess:
-///
-/// - The request went to a bare, non-loopback IP: a peer behind
-///   `tailscale serve` routes by Host header and answers a bare IP with
-///   Tailscale's own 404, not the daemon's — the remedy is re-adding the
-///   peer by its DNS name, not upgrading darkmux.
-/// - Otherwise, the 404 is darkmux's own (an older binary without this
-///   route) — the remedy is upgrading darkmux on the peer.
-///
-/// This is a statement about the request darkmux just made and the
-/// response it got back, never a claim about how the operator's peer is
-/// actually set up (darkmux describes, never adjudicates).
+/// A bare IP behind `tailscale serve` gets Tailscale's own 404 (re-add by DNS name); otherwise the peer
+/// needs an upgrade. Describes the request, never the peer's setup. Why: #1849.
 fn route_missing_message(id: &str, path: &str, address: &str) -> String {
     if fleet::address_host_is_bare_ip(address) {
         format!(
@@ -474,15 +364,9 @@ fn route_missing_message(id: &str, path: &str, address: &str) -> String {
     }
 }
 
-/// `darkmux machine list`: print the fleet view. This machine's own daemon
-/// serves it at `GET /fleet/view` with this machine's seats and governor
-/// readings; with no daemon running, the view is gathered here and says so
-/// (`gathered_by`).
 pub(crate) fn cmd_machine_list(emit_json: bool) -> Result<i32> {
     let view = crate::machine_list::local_fleet_view();
     if emit_json {
-        // (#776) Machine-readable output stays byte-clean: force color off so
-        // any accidental downstream style call can't leak ANSI into the JSON.
         darkmux_types::style::set_colorize_override(Some(false));
         cli_json::emit(&view)?;
         return Ok(0);
@@ -491,12 +375,8 @@ pub(crate) fn cmd_machine_list(emit_json: bool) -> Result<i32> {
     Ok(0)
 }
 
-// ─── Fleet work submission: the receiver's allow-list (#2916) ──────────
 
-/// Whether `profile` may be granted to a peer: it must exist in this
-/// machine's registry and resolve to a WORK model (a profile whose only model
-/// is the machine's utility model is utility work, never addressable from
-/// another machine, #2914). `Err` says why not.
+/// A profile whose only model is the utility model is never addressable from another machine. Why: #2914.
 fn grantable_profile(registry: &darkmux_types::ProfileRegistry, profile: &str) -> std::result::Result<(), String> {
     let Some(p) = registry.profiles.get(profile) else {
         return Err(format!("profile `{profile}` is not defined in this machine's registry"));
@@ -511,8 +391,6 @@ fn grantable_profile(registry: &darkmux_types::ProfileRegistry, profile: &str) -
     Ok(())
 }
 
-/// Find the one node `name` refers to. The lookup names, in order: `--node`
-/// (only that), else the host of `name`'s roster address, then `name`.
 fn resolve_trust_node(
     provider: &dyn fleet::IdentityProvider,
     name: &str,
@@ -553,7 +431,6 @@ fn resolve_trust_node(
     )
 }
 
-/// What `machine trust` was asked to grant.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TrustRequest<'a> {
     pub name: &'a str,
@@ -564,8 +441,6 @@ pub(crate) struct TrustRequest<'a> {
     pub workspace: Option<bool>,
 }
 
-/// The allow-list key already naming `name` (machine names are ASCII
-/// case-insensitive), else `name` itself.
 fn existing_key(root: &serde_json::Value, name: &str) -> String {
     root.get("fleet")
         .and_then(|f| f.get("accept_work"))
@@ -588,10 +463,6 @@ fn clean_list(v: &[String]) -> Vec<String> {
     out
 }
 
-/// The pure-ish core of `machine trust`: resolve the node, check the scope,
-/// write `fleet.accept_work.<name>` into the config.json at `config_path`.
-/// Returns the confirmation text. Touches nothing but that one key.
-/// `known_roles` is this machine's role library as (id, is_utility).
 pub(crate) fn trust_at(
     config_path: &std::path::Path,
     req: &TrustRequest<'_>,
@@ -645,8 +516,7 @@ pub(crate) fn trust_at(
         anyhow::bail!("not trusting `{name}`: {}", problems.join("; "));
     }
     let node = resolve_trust_node(provider, name, req.node_hint, roster_host)?;
-    // A machine never trusts its own node: it would let a local process
-    // pass as a peer (#2916 review C4).
+    // Never trusts its own node: a local process could pass as a peer. Why: #2916.
     if let Ok(me) = provider.local_node() {
         if me.node_id == node.node_id {
             anyhow::bail!(
@@ -711,8 +581,6 @@ pub(crate) fn trust_at(
     ))
 }
 
-/// The core of `machine untrust`: remove `fleet.accept_work.<name>` and
-/// nothing else. `Ok(false)` when there was no such entry.
 pub(crate) fn untrust_at(config_path: &std::path::Path, name: &str) -> Result<bool> {
     let mut root = crate::config_cmd::load_object_for_write(config_path)?;
     let key = existing_key(&root, name);
@@ -733,16 +601,12 @@ fn user_config_path() -> std::path::PathBuf {
     darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser).config
 }
 
-/// (#2916) The fleet work-submission rows `darkmux doctor` appends: fleet
-/// token, identity provider, listener, allow-list, and the retired Redis
-/// queue if it is still there. Gathers the facts; `darkmux-doctor`
-/// evaluates them. No row prints a node id or a token.
+/// No row prints a node id or a token. Why: #2916.
 pub(crate) fn fleet_submission_doctor_checks() -> Vec<crate::doctor::Check> {
     use crate::doctor::{FleetSubmissionFacts, ProviderReport, TrustView};
     let listener_enabled = darkmux_types::config_access::fleet_listener_enabled();
     let port = darkmux_types::config_access::fleet_listener_port();
-    // (#2947) The raw value on a bad one, so the Unknown row names what was
-    // written; the generic enum-settings row carries the valid values.
+    // The raw value, so the Unknown row names what was written. Why: #2947.
     let value = match darkmux_types::config_access::fleet_identity_provider() {
         Ok(p) => p.as_str().to_string(),
         Err(bad) => bad.raw,
@@ -853,9 +717,7 @@ pub(crate) fn fleet_submission_doctor_checks() -> Vec<crate::doctor::Check> {
     crate::doctor::fleet_submission_checks(&facts)
 }
 
-/// (#3017) Each machine's clock against the hub's, from presence beats and the
-/// hub's own clock alone: one Redis read, no dialing of peers. Empty when no
-/// hub is configured or it cannot be read.
+/// From presence beats and the hub's clock: one Redis read, no dialing of peers. Why: #3017.
 fn fleet_clock_skews() -> Vec<(String, i64)> {
     let Some(url) = darkmux_flow::redis_url() else { return Vec::new() };
     let Ok(client) = redis::Client::open(url.expose_for_probe()) else { return Vec::new() };
@@ -868,25 +730,18 @@ fn fleet_clock_skews() -> Vec<(String, i64)> {
     darkmux_flow::presence::skews_of(&beats, hub_now)
 }
 
-/// (#2916 review C8) What the local daemon says about its fleet listener
-/// (`/health`'s `fleet_listener`), when it answers within 500 ms.
 fn daemon_listener_state() -> Option<String> {
     daemon_health()?.get("fleet_listener").and_then(|s| s.as_str()).map(str::to_string)
 }
 
-/// Whether the local daemon reports a fleet token in its own environment
-/// (`/health`'s `fleet_token_set`), when it answers within 500 ms.
 fn daemon_token_set() -> Option<bool> {
     daemon_health()?.get("fleet_token_set")?.as_bool()
 }
 
-/// The local daemon's link to the fleet hub (`/health`'s `hub_link`), when it
-/// answers within 500 ms and a hub is configured.
 fn daemon_hub_link() -> Option<darkmux_flow::HubLink> {
     serde_json::from_value(daemon_health()?.get("hub_link")?.clone()).ok()
 }
 
-/// The local daemon's `/health`, when it answers within 500 ms.
 fn daemon_health() -> Option<serde_json::Value> {
     let addr = darkmux_types::config_access::serve_client_addr();
     ureq::AgentBuilder::new()
@@ -900,8 +755,6 @@ fn daemon_health() -> Option<serde_json::Value> {
         .and_then(|t| serde_json::from_str(&t).ok())
 }
 
-/// (#2916 stage 2 review C5) The busy settings the running listener
-/// reports in `/health`'s `fleet_busy` (parsed here, at the boundary).
 fn running_busy_settings(health: &serde_json::Value) -> Option<crate::doctor::BusySettings> {
     use darkmux_types::config_enum::ConfigEnum;
     let busy = health.get("fleet_busy")?;
@@ -910,11 +763,7 @@ fn running_busy_settings(health: &serde_json::Value) -> Option<crate::doctor::Bu
     })
 }
 
-/// The retired work-queue streams (`darkmux:work`, `darkmux:work:<tier>`)
-/// still in Redis, and the consumers still registered on them (name, idle
-/// ms), when Redis is configured and answers within the usual bounded
-/// connect. Empty otherwise: these rows only ever add a cleanup hint or
-/// name a 3.x daemon still claiming queue work (#2916 review C6).
+/// These rows only add a cleanup hint or name a 3.x daemon still claiming queue work. Why: #2916.
 fn retired_queue_streams() -> (Vec<String>, Vec<(String, u64)>) {
     let Some(url) = darkmux_flow::redis_url() else { return (Vec::new(), Vec::new()) };
     let Ok(client) = redis::Client::open(url.expose_for_probe()) else { return (Vec::new(), Vec::new()) };
@@ -969,7 +818,6 @@ fn retired_queue_streams() -> (Vec<String>, Vec<(String, u64)>) {
     (found, consumers)
 }
 
-/// `darkmux machine trust <name>` (#2916).
 pub(crate) fn cmd_machine_trust(
     name: &str,
     node: Option<&str>,
@@ -1009,7 +857,6 @@ pub(crate) fn cmd_machine_trust(
     Ok(0)
 }
 
-/// `darkmux machine untrust <name>` (#2916).
 pub(crate) fn cmd_machine_untrust(name: &str) -> Result<i32> {
     let path = user_config_path();
     if untrust_at(&path, name)? {
@@ -1027,8 +874,6 @@ pub(crate) fn cmd_machine_untrust(name: &str) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
-    /// (5.0 console review) A flag-shaped id is refused before any state is
-    /// read or written: it reaches argv from the console panel.
     #[serial_test::serial]
     #[test]
     fn machine_add_refuses_a_flag_shaped_id() {
@@ -1058,13 +903,9 @@ mod tests {
 
     use super::*;
 
-    // ── machine add: loopback refusal + self by machine_id (#2924) ──────
-    //
-    // `cmd_machine_add` is the one writer of operator roster entries, so the
-    // guards are exercised through it, not only through the pure helper.
+    // `cmd_machine_add` is the one writer of roster entries, so the guards are tested through it. Why: #2924.
 
-    /// Pin the roster file and the machine_id for one test; returns the
-    /// TempDir guard. Env-mutating, so every caller is `#[serial]`.
+    /// Env-mutating, so every caller is serial.
     fn isolated_add_env(machine_id: &str) -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         unsafe {
@@ -1094,8 +935,7 @@ mod tests {
         assert_eq!(loopback_refusal("studio", "100.64.0.2:8765", false), None);
     }
 
-    /// The Studio's defect, through the real verb: the documented
-    /// self-registration command no longer writes a loopback entry.
+    /// Why: #2924.
     #[serial_test::serial]
     #[test]
     fn cmd_machine_add_refuses_a_loopback_address_and_writes_nothing() {
@@ -1118,8 +958,7 @@ mod tests {
         let entry = roster.machines.get("peer-a").unwrap();
         assert_eq!(entry.address, "127.0.0.1:18765");
         assert!(entry.loopback_intended, "the entry records that loopback was asked for (#2924 C-6)");
-        // Loopback no longer means "self": a same-host peer under another
-        // name must not be stamped with this host's identity.
+        // A same-host peer under another name must not be stamped with this host's identity. Why: #2924.
         assert_eq!(entry.machine_uid, None);
     }
 
@@ -1134,11 +973,7 @@ mod tests {
         assert_eq!(roster.machines.get("peer1").unwrap().machine_uid, None);
     }
 
-    /// (#2924) Self is recognized by NAME — the entry's id equals this
-    /// machine's machine_id — at a peer-usable address. Asserted against
-    /// `darkmux_hardware::machine_uid()`'s own live answer (None where the
-    /// platform has none is correct there too); on macOS it must actually resolve, so the equality
-    /// cannot pass vacuously on None == None.
+    /// Why: #2924. On macOS the uid must resolve, so the equality cannot pass vacuously on `None`.
     #[serial_test::serial]
     #[test]
     fn cmd_machine_add_self_entry_is_recognized_by_machine_id_and_records_the_uid() {
@@ -1165,7 +1000,6 @@ mod tests {
         assert_eq!(entry.description.as_deref(), Some("updated"));
     }
 
-    // ── doctor roster rows (#2924) ──────────────────────────────────────
 
     fn write_flow(dir: &std::path::Path, file: &str, lines: &[&str]) {
         std::fs::write(dir.join(file), lines.join("\n") + "\n").unwrap();
@@ -1181,9 +1015,7 @@ mod tests {
         }
     }
 
-    /// (#3287) What `machine add` does with each pin answer: a node is
-    /// recorded on the entry (only that entry), and an address that is no
-    /// node, or one not verified yet, leaves the roster as it was.
+    /// Why: #3287.
     #[serial_test::serial]
     #[test]
     fn record_pin_writes_a_pinned_node_on_its_entry_and_nothing_otherwise() {
@@ -1206,8 +1038,7 @@ mod tests {
         assert_eq!(after_rest.machines.len(), 2);
     }
 
-    /// (#3287) An id differing only in case updates the existing entry under
-    /// its own spelling instead of adding a second one.
+    /// Why: #3287.
     #[serial_test::serial]
     #[test]
     fn an_add_differing_only_in_case_updates_the_existing_entry() {
@@ -1256,7 +1087,6 @@ mod tests {
         assert!(!k.current_name_by_uid.contains_key("UID-Z"), "only .jsonl flow files are read");
     }
 
-    /// C-5: only the most recent `ROSTER_HISTORY_FILES` day files are read.
     #[test]
     fn gather_identity_knowledge_reads_a_bounded_window_of_day_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1275,8 +1105,6 @@ mod tests {
         assert_eq!(k.history_truncated_to, None, "nothing was skipped");
     }
 
-    /// Presence outranks history, and this machine's own resolution outranks
-    /// presence; this machine's name counts even with no readable uid (C-3).
     #[test]
     fn gather_identity_knowledge_lets_presence_and_self_override_history() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1292,7 +1120,6 @@ mod tests {
         assert_eq!(no_uid.local_name.as_deref(), Some("studio"), "C-3: the name without a uid");
     }
 
-    /// Which uids have a LIVE current name, and this machine's uid.
     #[test]
     fn gather_identity_knowledge_marks_live_uids_and_the_local_uid() {
         let k = gather_identity_knowledge(None, &live(&[("UID-A", "MacBook-Pro")], Some("UID-B"), Some("studio")));
@@ -1301,9 +1128,6 @@ mod tests {
         assert!(!k.local_name_from_env);
     }
 
-    /// C-b: a `DARKMUX_MACHINE_ID` session override is not this machine's
-    /// current name: it is not overlaid onto the local uid, and the knowledge
-    /// says where the local name came from.
     #[test]
     fn gather_identity_knowledge_does_not_overlay_a_session_override() {
         let mut l = live(&[], Some("UID-B"), Some("review-scratch"));
@@ -1316,8 +1140,6 @@ mod tests {
         assert!(!k.live_uids.contains("UID-B"));
     }
 
-    /// C-d: pin the Unreadable classification at its call site: Redis is
-    /// configured but nothing answers.
     #[serial_test::serial]
     #[test]
     fn roster_doctor_checks_say_when_redis_is_unreachable() {
@@ -1342,8 +1164,6 @@ mod tests {
         assert!(ident.message.contains("Redis unreachable"), "{}", ident.message);
     }
 
-    /// C-b at the call site: an env-tier machine_id reaches the knowledge as
-    /// a session override.
     #[serial_test::serial]
     #[test]
     fn roster_doctor_checks_name_an_env_tier_machine_id() {
@@ -1365,8 +1185,7 @@ mod tests {
         assert!(ident.message.contains("comes from DARKMUX_MACHINE_ID"), "{}", ident.message);
     }
 
-    /// The live fleet from #2924 through the row builder: the Studio's self
-    /// entry at loopback, the laptop rostered under a name it no longer uses.
+    /// Why: #2924.
     #[test]
     fn roster_checks_report_the_studio_loopback_and_the_laptop_rename() {
         let mut roster = fleet::FleetRoster::default();
@@ -1386,7 +1205,6 @@ mod tests {
         assert!(ident.message.contains("now called `MacBook-Pro`"), "{}", ident.message);
     }
 
-    /// An entry added with --allow-loopback reaches the row as intentional.
     #[test]
     fn roster_checks_carry_the_loopback_intent() {
         let mut roster = fleet::FleetRoster::default();
@@ -1406,8 +1224,7 @@ mod tests {
             Some(("studio".into(), Some("U1".into())))
         );
         assert_eq!(id(r#"{"ts":"t","machine_id":"studio"}"#), Some(("studio".into(), None)));
-        // A machine_id inside a nested object is not the record's own: the
-        // fast path must not take it, and the real parse finds the top-level one.
+        // A nested machine_id is not the record's own: the fast path must not take it.
         assert_eq!(
             id(r#"{"data":{"machine_id":"nested","machine_uid":"UN"},"machine_id":"top","machine_uid":"UT"}"#),
             Some(("top".into(), Some("UT".into())))
@@ -1421,7 +1238,6 @@ mod tests {
         assert_eq!(id("not json"), None);
     }
 
-    /// The scan is skipped only when live knowledge settles every entry.
 
     #[test]
     fn roster_needs_history_only_for_entries_live_knowledge_cannot_settle() {
@@ -1440,8 +1256,7 @@ mod tests {
         assert!(roster_needs_history(&offline, &live), "a uid nobody live answers to needs history");
     }
 
-    /// (#2916 stage 2 review C5) `/health`'s `fleet_busy` is read into typed
-    /// settings; anything malformed is "no report", never a guess.
+    /// Why: #2916.
     #[test]
     fn the_running_busy_settings_are_read_from_health() {
         let got = running_busy_settings(&serde_json::json!({"fleet_busy": {"policy": "queue"}}));
@@ -1456,7 +1271,6 @@ mod tests {
         }
     }
 
-    /// A config whose `fleet.identity.provider` is an unregistered value.
     fn bad_provider_config() -> darkmux_types::config::DarkmuxConfig {
         darkmux_types::config::DarkmuxConfig {
             fleet: Some(darkmux_types::config::FleetConfig {
@@ -1470,8 +1284,7 @@ mod tests {
         }
     }
 
-    /// (#2947 review C1) `machine add` refuses a bad identity provider
-    /// before it writes the roster.
+    /// Why: #2947.
     #[serial_test::serial]
     #[test]
     fn machine_add_refuses_a_bad_identity_provider_before_writing_the_roster() {
@@ -1488,9 +1301,6 @@ mod tests {
         assert!(!fleet_file.exists(), "the roster was written before the refusal");
     }
 
-    /// C-2: pin the history gate at its real call site. The laptop shape (a
-    /// uid-less entry known only from history) must read as renamed through
-    /// `roster_doctor_checks` itself, with no Redis configured.
     #[serial_test::serial]
     #[test]
     fn roster_doctor_checks_read_history_for_the_laptop_shape() {
@@ -1529,7 +1339,6 @@ mod tests {
         assert!(checks.is_empty(), "{:?}", checks.iter().map(|c| &c.name).collect::<Vec<_>>());
     }
 
-    // ── this machine's own entry dials the local daemon (#2924 MF-3) ────
 
     #[test]
     fn dial_address_uses_the_local_daemon_for_this_machines_entry_only() {
@@ -1543,10 +1352,7 @@ mod tests {
         assert_eq!(dial_address(studio, None, "127.0.0.1:8799"), "studio.tailnet.example");
     }
 
-    /// (#2924 re-review MUST 1) A same-host `--allow-loopback` fleet: the
-    /// entry names an explicit loopback address with its own port, which is
-    /// exactly where that node's daemon is. Substituting the CLI's
-    /// `serve_client_addr()` (8765 with no serve config) broke it.
+    /// Why: #2924.
     #[test]
     fn dial_address_keeps_an_explicit_loopback_self_entry() {
         let mut roster = fleet::FleetRoster::default();
@@ -1555,10 +1361,6 @@ mod tests {
         assert_eq!(dial_address(node_a, Some("node-a"), "127.0.0.1:8765"), "127.0.0.1:18881");
     }
 
-    /// Through the real `machine status <id>` path: this machine's entry
-    /// names an address nothing answers on (the hub guide's default topology,
-    /// where the tailnet name only serves :443), yet the read reaches the
-    /// local daemon.
     #[serial_test::serial]
     #[test]
     fn fetch_peer_json_for_this_machines_entry_reaches_the_local_daemon() {
@@ -1580,15 +1382,8 @@ mod tests {
         assert_eq!(got.unwrap()["ok"], true);
     }
 
-    // ── fetch_peer_json error shapes (#1426) ────────────────────────────
-    //
-    // Each test isolates the roster via DARKMUX_FLEET_FILE (read live per
-    // access by config_access) and, where a peer is needed, serves canned
-    // HTTP from a one-shot std TcpListener on a loopback ephemeral port.
-    // Env-mutating, so #[serial_test::serial].
+    // Each test isolates the roster through its env var and serves peers from one-shot loopback listeners.
 
-    /// Point the roster at a fresh tempfile and register `entries`.
-    /// Returns the TempDir guard (dropping it removes the roster).
     fn isolated_roster(entries: &[(&str, &str)]) -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("fleet.json");
@@ -1603,9 +1398,6 @@ mod tests {
         tmp
     }
 
-    /// One-shot HTTP responder: accepts a single connection on an ephemeral
-    /// loopback port and answers with `status_line` + `body`. Returns the
-    /// bound address.
     fn one_shot_http(status_line: &'static str, body: &'static str) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -1654,7 +1446,6 @@ mod tests {
         let _tmp = isolated_roster(&[("peer1", addr.as_str())]);
         let err = fetch_peer_json("peer1", "/machine/resources").unwrap_err();
         let msg = err.to_string();
-        // The peer answered — "could not reach" is the wrong vocabulary.
         assert!(msg.contains("older"), "names the likely cause: {msg}");
         assert!(msg.contains("route not found"), "{msg}");
         assert!(!msg.contains("could not reach"), "{msg}");
@@ -1664,15 +1455,7 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn fetch_peer_json_404_from_loopback_ip_gets_no_tailscale_serve_hint() {
-        // (#1849 MUST FIX 1, red-prove: loopback direction) `one_shot_http`
-        // binds loopback, so the roster address IS a bare IP
-        // (`127.0.0.1:<port>`) by shape — but loopback traffic never
-        // traverses `tailscale serve` (a same-host `--allow-loopback` entry
-        // is exactly this shape), so the hint must NOT fire here. This is the
-        // opposite of what this test asserted before #1849's loopback
-        // exclusion — it used to assert the hint DID fire, which was only
-        // true because the guard didn't yet know loopback isn't the
-        // tailscale-serve shape.
+        // Loopback traffic never traverses `tailscale serve`, so the bare-IP hint must not fire. Why: #1849.
         let addr = one_shot_http("404 Not Found", "{}");
         let _tmp = isolated_roster(&[("peer1", addr.as_str())]);
         let err = fetch_peer_json("peer1", "/machine/resources").unwrap_err();
@@ -1686,11 +1469,7 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn fetch_peer_json_404_from_dns_name_gets_no_tailscale_serve_hint() {
-        // Inverted case (#1849 red-prove requirement): the same 404, but
-        // reached via a DNS name (`localhost`, which resolves to the same
-        // loopback listener) rather than a bare IP. The hint must NOT
-        // appear — a DNS-addressed peer's 404 is not the bare-IP failure
-        // mode this hint exists to name.
+        // Why: #1849.
         let addr = one_shot_http("404 Not Found", "{}");
         let port = addr.rsplit_once(':').expect("host:port").1;
         let dns_addr = format!("localhost:{port}");
@@ -1725,21 +1504,11 @@ mod tests {
         unsafe { std::env::remove_var("DARKMUX_FLEET_FILE") };
     }
 
-    // ── route_missing_message (#1849) — pure, no network ────────────────
-    //
-    // `address_host_is_bare_ip` is pure string parsing, so the
-    // hint-selection logic is testable directly without a TCP round trip.
-    // The live-network tests above (loopback, DNS name) already prove
-    // `fetch_peer_json` threads `entry.address` into this function; these
-    // tests prove the function's own branching, including the direction a
-    // network fixture can't cheaply cover: a real (non-loopback) bare IP.
+    // `address_host_is_bare_ip` is pure, so these cover the non-loopback bare IP a network fixture cannot. Why: #1849.
 
     #[test]
     fn route_missing_message_hints_tailscale_serve_for_a_non_loopback_bare_ip() {
-        // (#1849 MUST FIX 1, red-prove: non-loopback direction) A
-        // tailnet-shaped address — the documented CGNAT example range,
-        // never a real tailnet IP — still gets the hint after the
-        // loopback exclusion below.
+        // The documented CGNAT example range, never a real tailnet IP.
         let msg = route_missing_message("peer1", "/machine/resources", "100.64.0.2:8765");
         assert!(msg.contains("tailscale serve"), "{msg}");
         assert!(msg.contains("DNS name, not its IP"), "{msg}");
@@ -1747,7 +1516,6 @@ mod tests {
 
     #[test]
     fn route_missing_message_no_hint_for_a_loopback_bare_ip() {
-        // (#1849 MUST FIX 1, red-prove: loopback direction)
         let msg = route_missing_message("peer1", "/machine/resources", "127.0.0.1:8765");
         assert!(msg.contains("older"), "{msg}");
         assert!(!msg.contains("tailscale serve"), "{msg}");
@@ -1782,8 +1550,6 @@ mod tests {
         }
     }
 
-    /// The promise: `machine status <id>` / `resources <id>` send the token
-    /// only after the peer's first-contact pin is in the roster.
     #[test]
     #[serial_test::serial]
     fn a_first_contact_read_pins_the_peer_in_the_roster() {
@@ -1801,8 +1567,6 @@ mod tests {
         assert_eq!(pinned.as_deref(), Some("nSTUDIO"), "the pin was written before the target was handed out");
     }
 
-    /// Fail closed: a roster that cannot be written yields no target, so no
-    /// token can be attached.
     #[test]
     #[serial_test::serial]
     fn an_unwritable_roster_yields_no_token_bearing_target() {
@@ -1815,9 +1579,6 @@ mod tests {
         assert!(out.is_err(), "an unpinnable peer must not become a target");
     }
 
-    /// Recovery and inverse: a peer the saved roster already pins needs no
-    /// write and is confirmed from the saved entry; one the saved roster no
-    /// longer holds is refused, whatever the caller's snapshot said.
     #[test]
     #[serial_test::serial]
     fn an_already_pinned_peer_is_confirmed_from_the_saved_roster() {
@@ -1878,7 +1639,6 @@ mod trust_tests {
         assert!(matches!(pin_address(&down, "100.64.0.7"), PinOutcome::Unverified(_)));
     }
 
-    /// `trust_at` with the common test scope: role `radio-host`, no images.
     fn ta(
         p: &std::path::Path,
         name: &str,
@@ -1909,8 +1669,6 @@ mod trust_tests {
         let d = tempfile::TempDir::new().unwrap();
         let p = cfg(&d, r#"{"machine_id":"studio","fleet":{"mode":"hub","accept_work":{"mini":{"node_id":"nMINI","profiles":["host"]}}},"redis":{"enabled":true}}"#);
         let before: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        // The roster names the laptop `laptop` at its tailnet DNS name; the
-        // node is found by that host, never typed.
         let out = ta(&p, "workbook", None, &["host".into()], None, &provider(), Some("laptop.tailnet-example.ts.net")).unwrap();
         assert!(out.contains("accepts work from `workbook`"), "{out}");
         assert!(!out.contains("nLAPTOP"), "the node id is never printed: {out}");
@@ -1924,10 +1682,6 @@ mod trust_tests {
         assert_eq!(after_minus, before, "nothing but fleet.accept_work.workbook changed");
     }
 
-    /// The receiver's refusal remedy, fed back to the real `machine trust`
-    /// parser and core, admits the sender under the entry the allow-list and
-    /// roster already key it by. Following it must not add a second key for
-    /// the same node.
     #[test]
     fn the_refusal_remedy_targets_the_existing_allow_list_key() {
         use clap::Parser;
@@ -1973,10 +1727,7 @@ mod trust_tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{}", "a refused trust writes nothing");
     }
 
-    /// (#2916 review C4/C5/M2) Self is refused; the OS host name never
-    /// resolves a node; utility and unknown roles are refused; the
-    /// confirmation shows online state and owner; names are
-    /// case-insensitive; images are validated and listed.
+    /// Why: #2916.
     #[test]
     fn trust_refuses_self_utility_roles_and_host_names_and_shows_owner() {
         let d = tempfile::TempDir::new().unwrap();
@@ -2008,7 +1759,6 @@ mod trust_tests {
         assert!(out.contains("(online; owner: operator)"), "{out}");
         assert!(out.contains("roles: coder") && out.contains("images: rust:slim"), "{out}");
         assert_eq!(entry(&p, "laptop")["images"], serde_json::json!(["rust:slim"]));
-        // Re-trust by another spelling updates the same entry.
         ta(&p, "LAPTOP", Some("laptop"), &["coder-studio".into()], None, &provider(), None).unwrap();
         assert_eq!(entry(&p, "laptop")["profiles"], serde_json::json!(["coder-studio"]));
         assert!(entry(&p, "LAPTOP").is_null());
@@ -2022,7 +1772,6 @@ mod trust_tests {
         let err = ta(&p, "ghost", None, &["host".into()], None, &provider(), None).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("no node") && msg.contains("laptop") && msg.contains("peer"), "{msg}");
-        // --node overrides the name.
         ta(&p, "ghost", Some("peer"), &["host".into()], None, &provider(), None).unwrap();
         assert_eq!(entry(&p, "ghost")["node_id"], "nPHONE");
     }
@@ -2053,9 +1802,6 @@ mod trust_tests {
         assert!(!untrust_at(&p, "laptop").unwrap(), "a second untrust changes nothing");
     }
 
-    /// The doctor gatherer end to end, with a fake provider tool first on
-    /// PATH and an isolated home: the rows name who is trusted, flag a
-    /// profile that cannot run here, and print no node id.
     #[serial_test::serial]
     #[test]
     fn doctor_rows_report_the_allow_list_through_the_provider() {
@@ -2115,10 +1861,7 @@ mod trust_tests {
         }
     }
 
-    // ── machine resources <peer>: the daemon's whole response, or an honest note ──
 
-    /// A peer's `/machine/resources` body: a real ledger plus the two fields
-    /// the daemon adds to it.
     fn peer_resources_body() -> serde_json::Value {
         let ledger = darkmux_profiles::model_ledger::gather_with_bin("/nonexistent-lms");
         let mut body = serde_json::to_value(ledger).unwrap();

@@ -1,9 +1,5 @@
-//! Files inside a folder a run can write, reached one name at a time from a
-//! descriptor of that folder: every step is `openat` with `O_NOFOLLOW`, so a
-//! symlink anywhere on the way is refused at the moment it is crossed, not
-//! at an earlier check a writer could race (swap a folder for a link between
-//! the check and the act). What is deleted or created is therefore always
-//! inside the folder the walk started from.
+//! Files inside a folder a run can write, reached one name at a time by `openat` with `O_NOFOLLOW`: a symlink is refused
+//! when crossed, not at an earlier check a writer could race. Why: #3496.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
@@ -17,9 +13,7 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.to_string())
 }
 
-/// The last OS error, with a symlink met on the way said plainly: `ELOOP`
-/// from `O_NOFOLLOW`, or `ENOTDIR` where a folder was asked for (macOS
-/// answers a link that way with `O_DIRECTORY`; so does a plain file).
+/// `ENOTDIR` too: macOS answers a link that way with `O_DIRECTORY` (so does a plain file).
 fn os_error() -> io::Error {
     let e = io::Error::last_os_error();
     match e.raw_os_error() {
@@ -33,7 +27,6 @@ fn cstr(name: &OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| invalid("a NUL in a path"))
 }
 
-/// `openat(dir, name)` with `O_NOFOLLOW | O_CLOEXEC` added.
 fn open_at(dir: RawFd, name: &OsStr, flags: libc::c_int, mode: libc::c_uint) -> io::Result<OwnedFd> {
     let c = cstr(name)?;
     // SAFETY: a valid NUL-terminated name; the fd is checked before use.
@@ -45,7 +38,7 @@ fn open_at(dir: RawFd, name: &OsStr, flags: libc::c_int, mode: libc::c_uint) -> 
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// `name` in `dir` as it is, never followed: `None` when absent.
+/// Never followed; `None` when absent.
 fn lstat_at(dir: RawFd, name: &OsStr) -> io::Result<Option<libc::stat>> {
     let c = cstr(name)?;
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -75,7 +68,6 @@ fn unlink_at(dir: RawFd, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
     }
 }
 
-/// The names in the folder `dir` (not `.` or `..`).
 fn names_in(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
     // SAFETY: duplicating an fd we own; the copy is handed to `fdopendir`,
     // which owns it from then on and closes it in `closedir`.
@@ -109,14 +101,9 @@ fn names_in(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
     Ok(names)
 }
 
-/// The deepest tree [`remove`] deletes, in folders. The walk holds one
-/// descriptor per level, and `client serve` runs under launchd's 256-file
-/// limit; no dependency tree comes near this, so a deeper one (a run built
-/// it) is refused with a reason rather than run out of descriptors.
+/// One descriptor per level under launchd's 256-file limit: a deeper tree (a run built it) is refused with a reason. Why: #3496.
 pub(crate) const MAX_DELETE_DEPTH: usize = 128;
 
-/// One open folder in [`remove_tree_at`]'s walk: its descriptor, its name
-/// in the folder below it on the stack, and the entries left to visit.
 struct Frame {
     fd: OwnedFd,
     name: OsString,
@@ -131,12 +118,8 @@ impl Frame {
     }
 }
 
-/// Removes `name` in `dir`: a folder with everything in it, each entry
-/// reached from its own folder's descriptor; a file or a symlink unlinked
-/// (a link is never followed). Iterative, with the open folders on an
-/// explicit stack: a run can build a tree deeper than any thread's stack.
-/// Gives up (`Interrupted`) before an entry once `go_on` says no, leaving
-/// the rest.
+/// Iterative, with an explicit stack: a run can build a tree deeper than any thread's stack.
+/// Gives up (`Interrupted`) before an entry once `go_on` says no.
 fn remove_tree_at(dir: RawFd, name: &OsStr, go_on: &dyn Fn() -> bool) -> io::Result<()> {
     let Some(first) = remove_or_open(dir, name)? else {
         return Ok(());
@@ -162,8 +145,6 @@ fn remove_tree_at(dir: RawFd, name: &OsStr, go_on: &dyn Fn() -> bool) -> io::Res
     Ok(())
 }
 
-/// Descends into `sub`, unless that would make the walk deeper than
-/// [`MAX_DELETE_DEPTH`].
 fn push_within_depth(stack: &mut Vec<Frame>, sub: Frame) -> io::Result<()> {
     if stack.len() >= MAX_DELETE_DEPTH {
         return Err(io::Error::other(format!(
@@ -174,8 +155,7 @@ fn push_within_depth(stack: &mut Vec<Frame>, sub: Frame) -> io::Result<()> {
     Ok(())
 }
 
-/// `entry` in `at`: a folder is opened for the walk to descend into;
-/// anything else is unlinked now (absent is done).
+/// A folder is opened to descend into; anything else is unlinked now (absent is done).
 fn remove_or_open(at: RawFd, entry: &OsStr) -> io::Result<Option<Frame>> {
     match lstat_at(at, entry)? {
         Some(st) if is_dir(&st) => Frame::open(at, entry).map(Some),
@@ -184,9 +164,7 @@ fn remove_or_open(at: RawFd, entry: &OsStr) -> io::Result<Option<Frame>> {
     }
 }
 
-/// The folder holding `rel` under `root`, opened one folder at a time with
-/// `O_NOFOLLOW | O_DIRECTORY`, and `rel`'s last name. `rel` must be plain
-/// names only.
+/// `rel` must be plain names only.
 fn parent_of(root: &Path, rel: &str) -> io::Result<(OwnedFd, OsString)> {
     let parts = Path::new(rel)
         .components()
@@ -210,23 +188,17 @@ fn parent_of(root: &Path, rel: &str) -> io::Result<(OwnedFd, OsString)> {
     Ok((at, last.to_os_string()))
 }
 
-/// Deletes `rel` inside `root`; absent is done.
+/// Absent is done.
 pub(crate) fn remove(root: &Path, rel: &str) -> io::Result<()> {
     remove_while(root, rel, &|| true)
 }
 
-/// [`remove`], giving up (`Interrupted`) between entries once `go_on`
-/// says no.
 pub(crate) fn remove_while(root: &Path, rel: &str, go_on: &dyn Fn() -> bool) -> io::Result<()> {
     let (dir, name) = parent_of(root, rel)?;
     remove_tree_at(dir.as_raw_fd(), &name, go_on)
 }
 
-/// Moves `rel` inside `root` (a symlink there as the link itself, never
-/// followed) to the new name `to_name` in the folder `to_dir` of `to`, in
-/// one rename: it is wholly at one place or the other, never half moved.
-/// `to_dir` is opened from `to`'s descriptor, so a link there is refused.
-/// Only within one filesystem. `false` when nothing is at `rel`.
+/// One rename: wholly at one place or the other; a link at `to_dir` is refused. Only within one filesystem.
 pub(crate) fn move_out(root: &Path, rel: &str, to: &Path, to_dir: &str, to_name: &str) -> io::Result<bool> {
     let (dir, name) = parent_of(root, rel)?;
     if lstat_at(dir.as_raw_fd(), &name)?.is_none() {
@@ -237,27 +209,21 @@ pub(crate) fn move_out(root: &Path, rel: &str, to: &Path, to_dir: &str, to_name:
     Ok(true)
 }
 
-/// Creates the new file `rel` inside `root` with permission bits `mode`;
-/// refused when anything is already there.
+/// Refused when anything is already there.
 pub(crate) fn create_new(root: &Path, rel: &str, mode: u32) -> io::Result<File> {
     let (dir, name) = parent_of(root, rel)?;
     let fd = open_at(dir.as_raw_fd(), &name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, mode as libc::c_uint)?;
     Ok(File::from(fd))
 }
 
-/// Writes `bytes` as the new file `rel` inside `root` with permission bits
-/// `mode`, making each missing folder on the way (`0o755`). No link is
-/// followed at any name; refused when anything is already at `rel`. Returns
-/// the folders it made, outermost first, so a later failure can take them
-/// out again ([`remove_empty_folder`]). A write that fails part way leaves
-/// nothing behind: the file is unlinked and the folders it made removed.
+/// No link followed at any name; a write that fails part way leaves nothing behind.
+/// Returns the folders it made, outermost first, so a later failure can take them out again.
 pub(crate) fn write_new_making_folders(root: &Path, rel: &str, bytes: &[u8], mode: u32) -> io::Result<Vec<String>> {
     use io::Write;
     write_new_making_folders_with(root, rel, mode, |out| out.write_all(bytes))
 }
 
-/// [`write_new_making_folders`], the file's bytes written by `write` (a test
-/// fails it part way).
+/// `write` lets a test fail it part way.
 fn write_new_making_folders_with(
     root: &Path,
     rel: &str,
@@ -281,9 +247,7 @@ fn write_new_making_folders_with(
     Ok(first_made.map_or_else(Vec::new, |first| made_paths(folders, first)))
 }
 
-/// Makes and opens each of `folders` in turn under the last of `chain`
-/// (the root), pushing each onto `chain`: the index of the first one it
-/// made (every one after it is new too). A failure removes those it made.
+/// Returns the index of the first folder it made; a failure removes those it made.
 fn make_folders(chain: &mut Vec<OwnedFd>, folders: &[&OsStr]) -> io::Result<Option<usize>> {
     let mut first_made = None;
     for (i, folder) in folders.iter().enumerate() {
@@ -300,17 +264,14 @@ fn make_folders(chain: &mut Vec<OwnedFd>, folders: &[&OsStr]) -> io::Result<Opti
     Ok(first_made)
 }
 
-/// Writes the new file `out` with `write`, sets its bits to `mode` (the
-/// umask may have narrowed what `O_CREAT` set), and syncs it.
+/// The umask may have narrowed what `O_CREAT` set.
 fn fill(mut out: File, mode: u32, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     write(&mut out)?;
     out.set_permissions(std::fs::Permissions::from_mode(mode))?;
     out.sync_all()
 }
 
-/// Removes the folders a failed [`write_new_making_folders`] made (from
-/// `first_made` down, each through its parent's descriptor in `chain`),
-/// innermost first, and hands back `e`.
+/// Innermost first, each through its parent's descriptor in `chain`.
 fn unmade(chain: &[OwnedFd], folders: &[&OsStr], first_made: Option<usize>, e: io::Error) -> io::Error {
     if let Some(first) = first_made {
         for i in (first..chain.len() - 1).rev() {
@@ -320,21 +281,18 @@ fn unmade(chain: &[OwnedFd], folders: &[&OsStr], first_made: Option<usize>, e: i
     e
 }
 
-/// The folders `folders[first..]` as paths from the root, outermost first.
 fn made_paths(folders: &[&OsStr], first: usize) -> Vec<String> {
     (first..folders.len())
         .map(|i| folders[..=i].iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>().join("/"))
         .collect()
 }
 
-/// Removes the empty folder `rel` inside `root`; one that holds anything,
-/// or is absent, is left (an error says which).
+/// One that holds anything, or is absent, is left (an error says which).
 pub(crate) fn remove_empty_folder(root: &Path, rel: &str) -> io::Result<()> {
     let (dir, name) = parent_of(root, rel)?;
     unlink_at(dir.as_raw_fd(), &name, libc::AT_REMOVEDIR)
 }
 
-/// `rel`'s names, refused unless every one is a plain name.
 fn plain_parts(rel: &str) -> io::Result<Vec<&OsStr>> {
     Path::new(rel)
         .components()
@@ -345,7 +303,6 @@ fn plain_parts(rel: &str) -> io::Result<Vec<&OsStr>> {
         .collect()
 }
 
-/// The folder `root`, opened.
 fn open_root(root: &Path) -> io::Result<OwnedFd> {
     let root = cstr(root.as_os_str())?;
     // SAFETY: a valid NUL-terminated path; the fd is checked before use.
@@ -357,9 +314,7 @@ fn open_root(root: &Path) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// The folder `name` in `dir`, made when missing, opened without following
-/// a link; and whether this call made it. One it made but could not open is
-/// removed again.
+/// One it made but could not open is removed again.
 fn make_and_open(dir: &OwnedFd, name: &OsStr) -> io::Result<(OwnedFd, bool)> {
     let c = cstr(name)?;
     // SAFETY: a valid NUL-terminated name and an fd we own.
@@ -381,10 +336,7 @@ fn make_and_open(dir: &OwnedFd, name: &OsStr) -> io::Result<(OwnedFd, bool)> {
     }
 }
 
-/// Opens the regular file `rel` inside `root` for reading, with its
-/// permission bits. Opened `O_NONBLOCK`, so a FIFO (or a device) there
-/// never waits for a writer before it is refused; blocking reads again once
-/// it is known to be a regular file.
+/// `O_NONBLOCK`, so a FIFO (or a device) never waits for a writer before it is refused.
 pub(crate) fn open_regular(root: &Path, rel: &str) -> io::Result<(File, u32)> {
     let (dir, name) = parent_of(root, rel)?;
     let file = regular_at(&dir, &name)?;
@@ -392,12 +344,8 @@ pub(crate) fn open_regular(root: &Path, rel: &str) -> io::Result<(File, u32)> {
     Ok((file, mode))
 }
 
-/// Replaces the regular file `rel` inside `root` with `new`, only while it
-/// still holds `expected`. The file is opened once, with no link followed
-/// at any name on the way, and read through that descriptor; `new` goes to
-/// a fresh file beside it, renamed over it in the folder the walk opened,
-/// so a link put there meanwhile is replaced, never written through. Its
-/// permission bits are kept.
+/// Only while it still holds `expected`; `new` is renamed over it in the opened folder, so a link put there
+/// meanwhile is replaced, never written through. Its permission bits are kept.
 pub(crate) fn replace_regular(root: &Path, rel: &str, expected: &[u8], new: &[u8]) -> io::Result<()> {
     use io::Read;
     let (dir, name) = parent_of(root, rel)?;
@@ -418,9 +366,7 @@ pub(crate) fn replace_regular(root: &Path, rel: &str, expected: &[u8], new: &[u8
     renamed
 }
 
-/// Writes `bytes` to a new file `name` in `dir` with permission bits
-/// `mode`, synced; one left there by an edit that never finished is
-/// unlinked first, never followed.
+/// One left there by an edit that never finished is unlinked first, never followed.
 fn write_new_at(dir: &OwnedFd, name: &OsStr, bytes: &[u8], mode: u32) -> io::Result<()> {
     use io::Write;
     if let Err(e) = unlink_at(dir.as_raw_fd(), name, 0) {
@@ -435,8 +381,7 @@ fn write_new_at(dir: &OwnedFd, name: &OsStr, bytes: &[u8], mode: u32) -> io::Res
     out.sync_all()
 }
 
-/// The regular file `name` in `dir`, opened read-only without following a
-/// link and without waiting on a FIFO.
+/// Read-only, no link followed, never waiting on a FIFO.
 fn regular_at(dir: &OwnedFd, name: &OsStr) -> io::Result<File> {
     let file = File::from(open_at(dir.as_raw_fd(), name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?);
     if !file.metadata()?.is_file() {
@@ -450,13 +395,10 @@ fn regular_at(dir: &OwnedFd, name: &OsStr) -> io::Result<File> {
     Ok(file)
 }
 
-/// `renameat(dir, from, dir, to)`: names in one folder, neither followed.
 fn rename_in(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
     rename_between(dir, from, dir, to)
 }
 
-/// `renameat(from_dir, from, to_dir, to)`: each name in a folder we hold
-/// open, neither followed.
 fn rename_between(from_dir: &OwnedFd, from: &OsStr, to_dir: &OwnedFd, to: &OsStr) -> io::Result<()> {
     let (from, to) = (cstr(from)?, cstr(to)?);
     // SAFETY: valid NUL-terminated names and fds we own.
@@ -470,8 +412,7 @@ fn rename_between(from_dir: &OwnedFd, from: &OsStr, to_dir: &OwnedFd, to: &OsStr
 mod tests {
     use super::*;
 
-    /// `root` with `a/b/c` (a file) and `outside/a/b/c`, and a link to
-    /// `outside`'s copy of the folder at depth `at` (0: `a`, 1: `a/b`).
+    /// A link to `outside`'s copy of the folder at depth `at` (0: `a`, 1: `a/b`).
     fn tree_with_link_at(at: usize) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let (root, outside) = (dir.path().join("root"), dir.path().join("outside"));
@@ -501,9 +442,7 @@ mod tests {
         }
     }
 
-    /// (review) A write that fails part way (a full disk, an I/O error)
-    /// leaves no truncated file and no folder it made, so the same write
-    /// can be tried again; a folder that was there stays.
+    /// Why: #3496.
     #[test]
     fn a_write_that_fails_part_way_leaves_no_file_and_no_folder_it_made() {
         use std::io::Write;
@@ -573,8 +512,7 @@ mod tests {
         assert!(outside.join("deps/keep").exists(), "followed the link");
     }
 
-    /// Folders nested `depth` deep under `root/deep`, built one level at a
-    /// time from descriptors (the whole path is far past `PATH_MAX`).
+    /// Built from descriptors: the whole path is far past `PATH_MAX`.
     fn nest(root: &Path, depth: usize) {
         std::fs::create_dir_all(root).unwrap();
         let mut at = File::open(root).unwrap();
@@ -590,15 +528,11 @@ mod tests {
         }
     }
 
-    /// The open descriptors in this process, counted from `/dev/fd`.
     fn open_fds() -> usize {
         std::fs::read_dir("/dev/fd").unwrap().count()
     }
 
-    /// Removes `root/deep`, `depth` folders deep, in a temporary folder
-    /// that is cleaned up when the result is dropped (a tree left behind is
-    /// one a recursive walker elsewhere, like the leak check's census, has
-    /// to descend).
+    /// Cleaned up on drop: a tree left behind is one a recursive walker elsewhere has to descend.
     fn remove_nested(depth: usize) -> (tempfile::TempDir, io::Result<()>) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
@@ -607,10 +541,7 @@ mod tests {
         (dir, removed)
     }
 
-    /// A tree as deep as darkmux deletes is removed.
-    ///
-    /// Serial with the refusal test below: this walk holds a descriptor per
-    /// level, which that test's process-wide count would read as its own.
+    /// Serial with the refusal test: this walk's descriptors would read as that test's own.
     #[test]
     #[serial_test::serial(deep_tree_descriptors)]
     fn a_tree_as_deep_as_the_walk_takes_is_removed() {
@@ -619,16 +550,8 @@ mod tests {
         assert!(std::fs::symlink_metadata(dir.path().join("root/deep")).is_err(), "the tree is gone");
     }
 
-    /// A run can build a tree far deeper than [`MAX_DELETE_DEPTH`] (a
-    /// recursive walk's stack ran out near 2,000 levels on 2 MiB; a
-    /// descriptor per level runs past a 256-file limit sooner). One deeper
-    /// is refused with a reason, without holding a descriptor per level.
-    ///
-    /// `/dev/fd` counts the whole process, and under `cargo test` other
-    /// tests run on other threads of it, opening files of their own (the
-    /// release-mode gate failed here on a +2 bound). A walk that kept its
-    /// frames would leave [`MAX_DELETE_DEPTH`] open, so half that is the
-    /// bound: far above what a neighbor holds, far below a leak.
+    /// `/dev/fd` counts the whole process, and other tests open files meanwhile: half of [`MAX_DELETE_DEPTH`] is the bound.
+    /// Why: #3496.
     #[test]
     #[serial_test::serial(deep_tree_descriptors)]
     fn a_tree_deeper_than_the_walk_takes_is_refused() {
@@ -640,9 +563,6 @@ mod tests {
         assert!(after < before + MAX_DELETE_DEPTH / 2, "descriptors left open: {before} before, {after} after");
     }
 
-    /// A path that is not plain names, a root that is not there, a NUL in a
-    /// name and a missing folder on the way are each refused, touching
-    /// nothing.
     #[test]
     fn paths_the_walk_cannot_take_are_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -657,8 +577,6 @@ mod tests {
         assert!(dir.path().join("keep").exists());
     }
 
-    /// A folder whose entries cannot be unlinked (no write permission)
-    /// fails the delete with the OS's reason, rather than reporting it done.
     #[test]
     fn a_folder_that_cannot_be_emptied_fails_the_delete() {
         use std::os::unix::fs::PermissionsExt;
@@ -673,8 +591,6 @@ mod tests {
         assert!(locked.join("f").exists());
     }
 
-    /// A FIFO where the file should be is refused at once, never opened in a
-    /// way that waits for a writer.
     #[test]
     fn a_fifo_at_the_source_is_refused_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
@@ -711,8 +627,7 @@ mod tests {
         assert!(create_new(&root, "dst", 0o600).is_err(), "never overwrites");
     }
 
-    /// (#3585) A delete gives up between entries once `go_on` says no,
-    /// with `Interrupted`, leaving what it had not reached.
+    /// Why: #3585.
     #[test]
     fn remove_while_gives_up_once_told_to() {
         let dir = tempfile::tempdir().unwrap();
@@ -729,9 +644,7 @@ mod tests {
         assert!(!dir.path().join("t").exists());
     }
 
-    /// (#3585) `move_out` moves a folder whole, moves a symlink as the link
-    /// (what it points at stays where it is), says `false` for an absent
-    /// name, and never moves through a symlinked folder on the way.
+    /// Why: #3585.
     #[test]
     fn move_out_moves_the_entry_itself_and_never_crosses_a_link() {
         let dir = tempfile::tempdir().unwrap();
@@ -753,8 +666,7 @@ mod tests {
         assert!(outside.join("nm").exists());
     }
 
-    /// (#3585 review) `move_out` never moves into a destination folder that
-    /// is a link: the entry stays where it was.
+    /// Why: #3585.
     #[test]
     fn move_out_never_moves_through_a_linked_destination() {
         let dir = tempfile::tempdir().unwrap();
@@ -767,9 +679,6 @@ mod tests {
         assert!(root.join("nm").exists() && !outside.join("one").exists());
     }
 
-    /// `move_out` fails, leaving the entry where it was, when the
-    /// destination base is missing (refused before any rename) or when the
-    /// rename itself is refused because the new name is a folder with files.
     #[test]
     fn move_out_fails_in_place_when_the_destination_cannot_take_it() {
         let dir = tempfile::tempdir().unwrap();

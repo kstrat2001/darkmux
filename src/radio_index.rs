@@ -1,43 +1,16 @@
-//! (#1784, #1862) The verb index: darkmux's own command tree, walked from
-//! clap at call time and rendered one line per verb, as the grounding a
-//! help-shaped question is answered FROM rather than guessed AT.
-//!
-//! Why this exists: the answering seat was handed top-level `--help` only,
-//! truncated to 1,600 characters. Every subverb and option was invisible to
-//! it, so "how do I see what's loaded?" produced an invented `/machine`
-//! (#1861) while `darkmux machine status` sat in the tree the whole time.
-//! #1784's measurement: questions answered from data in the bundle were
-//! right; questions about darkmux's own capability were wrong or lucky.
-//! This makes capability a lookup.
-//!
-//! Compact on purpose. Subverb help in `cli.rs` is paragraphs with issue
-//! archaeology (`machine status` alone is ~350 characters); the index keeps
-//! the first sentence and drops parentheticals, so the whole tree fits the
-//! bundle beside the catalog, config, and board. #1862 is the source-side
-//! cleanup; this renderer does not wait for it.
+//! The command tree walked from clap, one compact line per verb: the grounding a help-shaped question is
+//! answered from rather than guessed at. Why: #1784, #2043.
 
-/// One runnable invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerbEntry {
-    /// Space-joined path under `darkmux`, e.g. `machine status`.
     pub path: String,
-    /// First sentence of the verb's help, archaeology stripped.
     pub summary: String,
-    /// Long option names (`--json`), positional names in angle brackets.
+    /// `--long` option names; positionals as `<name>`.
     pub options: Vec<String>,
 }
 
-/// Walk the tree. Runnable INVOCATIONS only: a verb that exists just to
-/// hold subverbs is not something the user runs. Hidden commands and
-/// clap's own `help` are skipped.
-///
-/// "Leaves only" was the rule until #2050's review sweep, and it was wrong
-/// for one real shape: a node that has subcommands AND its own positional
-/// argument. `darkmux lab run <workload>` is the exemplar — `lab run` also
-/// holds `list`/`inspect`/`compare`, so leaf-walking emitted those three
-/// and dropped the workload-dispatch form, which is **this repo's own
-/// documented smoke command**. The seat therefore could not read it out of
-/// the grounding, and `radio_answer`'s backstop called it invented.
+/// Runnable invocations only, including a group node that takes its own positional (`lab run <workload>`).
+/// Hidden commands and clap's `help` are skipped. Why: #2050.
 pub fn build_verb_index(root: &clap::Command) -> Vec<VerbEntry> {
     let mut out = Vec::new();
     walk(root, &[], &mut out);
@@ -53,10 +26,7 @@ fn walk(cmd: &clap::Command, prefix: &[&str], out: &mut Vec<VerbEntry>) {
         out.push(VerbEntry { path: prefix.join(" "), summary: summarize(cmd), options: option_names(cmd) });
         return;
     }
-    // (#2050 sweep) A group node that ALSO takes a positional of its own is
-    // a real invocation, not just a namespace — emit it BESIDE its
-    // children. Asked of clap rather than listed by hand, so a verb that
-    // grows or loses a positional later needs no edit here.
+    // A group with its own positional is an invocation too. Why: #2050.
     if !prefix.is_empty() && cmd.get_positionals().any(|a| !a.is_hide_set()) {
         out.push(VerbEntry { path: prefix.join(" "), summary: summarize(cmd), options: option_names(cmd) });
     }
@@ -67,9 +37,7 @@ fn walk(cmd: &clap::Command, prefix: &[&str], out: &mut Vec<VerbEntry>) {
     }
 }
 
-/// A summary never runs past this, cut at a word boundary. Help text with
-/// no sentence break (an em dash, a colon, a list) would otherwise carry
-/// its whole paragraph into the index.
+/// Help with no sentence break would otherwise carry its whole paragraph into the index. Why: #2043.
 const MAX_SUMMARY_CHARS: usize = 160;
 
 fn summarize(cmd: &clap::Command) -> String {
@@ -99,9 +67,7 @@ fn clip_words(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// The first sentence, with `(...)` groups removed and whitespace
-/// collapsed. A sentence ends at the first `.` followed by whitespace or the
-/// end of the text, so `v1.2` and `e.g.` mid-sentence do not cut it short.
+/// A sentence ends at a `.` followed by whitespace or the end, so `v1.2` and `e.g.` do not cut it short.
 pub fn first_sentence(text: &str) -> String {
     let mut depth = 0usize;
     let mut cleaned = String::with_capacity(text.len());
@@ -132,9 +98,7 @@ pub fn first_sentence(text: &str) -> String {
     chars[..end].iter().collect::<String>().trim().to_string()
 }
 
-/// How many options a line lists before an ellipsis. A verb with fifteen
-/// flags is not helped by fifteen flags in the index; the seat needs the
-/// shape of the invocation, and `darkmux <verb> --help` has the rest.
+/// The seat needs the invocation's shape; `darkmux <verb> --help` has the rest. Why: #2043.
 const MAX_OPTIONS_SHOWN: usize = 6;
 
 fn option_names(cmd: &clap::Command) -> Vec<String> {
@@ -215,8 +179,6 @@ mod tests {
         assert!(entries.iter().all(|e| !e.path.split(' ').any(|w| w == "help")), "clap's help verb is not a darkmux verb");
     }
 
-    /// The top-level `doctor` line is what the answering seat reads to describe
-    /// doctor, so it must say what doctor checks, not just that it checks.
     #[test]
     fn the_doctor_line_says_what_doctor_checks() {
         let entries = build_verb_index(&crate::cli::Cli::command());
@@ -228,10 +190,7 @@ mod tests {
         assert!(!doctor.summary.ends_with("..."), "not clipped: {}", doctor.summary);
     }
 
-    /// The index has to fit the grounding bundle beside catalog + config +
-    /// board with room to spare under the 40K hard cap. The cap in
-    /// `radio_answer` is set from this measurement; if the tree grows past
-    /// it, this test says so before a user sees a truncated index.
+    /// `radio_answer`'s cap is set from this measurement.
     #[test]
     fn rendered_index_fits_its_cap() {
         let rendered = render_verb_index(&build_verb_index(&crate::cli::Cli::command()));

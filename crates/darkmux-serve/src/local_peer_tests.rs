@@ -3,8 +3,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 
-/// The viewer daemon's router serving on a real loopback listener, through
-/// the entry point `run` serves it with (`serve_viewer`); its address.
+/// Through the entry point `run` serves it with (`serve_viewer`).
 async fn viewer(flows: &Path) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -18,9 +17,7 @@ async fn viewer(flows: &Path) -> SocketAddr {
     addr
 }
 
-/// A probe app served through the client listener's entry point
-/// (`client_pairing::serve_client_listener`): `/health` answers whether
-/// the request's peer was judged the operator's. Its address.
+/// `/health` answers whether the request's peer was judged the operator's.
 async fn client_listener_probe() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -38,7 +35,6 @@ async fn client_listener_probe() -> SocketAddr {
     addr
 }
 
-/// The JSON body of an HTTP response, or `Null` when there is none.
 fn body_of(raw: &str) -> serde_json::Value {
     raw.split_once("\r\n\r\n")
         .map_or(raw, |(_, b)| b)
@@ -47,8 +43,7 @@ fn body_of(raw: &str) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
-/// `/health` asked by this test process itself, connecting to `host` (a
-/// loopback literal, bracketed for IPv6) with a `Host` naming the daemon.
+/// `host` is a loopback literal, bracketed for IPv6.
 async fn health_from_here(host: &str, port: u16) -> serde_json::Value {
     let target = format!("{host}:{port}");
     let raw = tokio::task::spawn_blocking(move || {
@@ -67,10 +62,7 @@ async fn health_from_here(host: &str, port: u16) -> serde_json::Value {
     body_of(&raw)
 }
 
-/// `/health` asked by `curl`, a child of this test process connecting to
-/// `host`. With `sandbox`, the child is started the way a Seatbelt launcher
-/// is: leading a session of its own, its pid recorded in that sandbox's
-/// directory before its program runs, and the program its child.
+/// With `sandbox`, the child starts as a Seatbelt launcher does: its own session, its pid recorded first.
 async fn health_from_child(host: &str, port: u16, sandbox: Option<&Path>) -> serde_json::Value {
     let url = format!("http://{host}:{port}/health");
     let dir = sandbox
@@ -96,8 +88,6 @@ async fn health_from_child(host: &str, port: u16, sandbox: Option<&Path>) -> ser
     body
 }
 
-/// A host sandbox's state directory under `root`, as Seatbelt writes one
-/// (its profile there), with no pid yet.
 fn sandbox_dir(root: &Path) -> std::path::PathBuf {
     let d = root.join("dispatch-1");
     std::fs::create_dir_all(&d).unwrap();
@@ -105,7 +95,6 @@ fn sandbox_dir(root: &Path) -> std::path::PathBuf {
     d
 }
 
-/// Sandbox state read from `root`, restored afterwards.
 struct StateDir(Option<std::ffi::OsString>);
 
 impl StateDir {
@@ -125,9 +114,7 @@ impl Drop for StateDir {
     }
 }
 
-/// The operator's own processes keep the no-token path: this test process,
-/// and a process it starts outside any sandbox (the CLI from a shell), over
-/// 127.0.0.1 and over the IPv4-mapped address alike.
+/// Why: #3645.
 #[tokio::test]
 #[serial_test::serial]
 async fn this_machines_own_processes_are_local() {
@@ -153,9 +140,7 @@ async fn this_machines_own_processes_are_local() {
     );
 }
 
-/// A process in a host sandbox's session is not this machine: it gets the
-/// answer a remote reader gets, whatever `Host` it sends, over 127.0.0.1
-/// and over the IPv4-mapped address alike.
+/// Why: #3645.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_process_in_a_host_sandbox_is_not_local() {
@@ -176,9 +161,7 @@ async fn a_process_in_a_host_sandbox_is_not_local() {
     );
 }
 
-/// The client listener judges a loopback peer as the viewer does: this
-/// process and a process outside any sandbox are the operator's, a process
-/// in a host sandbox's session is not.
+/// Why: #3645.
 #[tokio::test]
 #[serial_test::serial]
 async fn the_client_listener_judges_a_loopback_peer_as_the_viewer_does() {
@@ -200,8 +183,7 @@ async fn the_client_listener_judges_a_loopback_peer_as_the_viewer_does() {
     );
 }
 
-/// A fake machine: the operator's CLI (pid 51), a host sandbox led by 100
-/// with its program (101), and Docker Desktop's forwarder (68948).
+/// The operator's CLI (pid 51), a host sandbox led by 100 with its program (101), Docker Desktop's forwarder (68948).
 fn machine() -> darkmux_platform::FakePlatform {
     darkmux_platform::FakePlatform {
         process_table: Some(vec![
@@ -221,9 +203,7 @@ fn machine() -> darkmux_platform::FakePlatform {
     }
 }
 
-/// A connection held by a container engine's forwarder is a container's,
-/// whether or not a host sandbox runs: the engine forwards every
-/// container's `host.docker.internal` to this machine's loopback.
+/// The engine forwards every container's `host.docker.internal` to this machine's loopback. Why: #3645.
 #[test]
 fn a_container_engines_forwarder_is_never_the_operator() {
     let m = machine();
@@ -246,8 +226,6 @@ fn a_container_engines_forwarder_is_never_the_operator() {
     );
 }
 
-/// The operator's process is the operator's with or without a sandbox
-/// running; a sandbox's processes are sandboxed work.
 #[test]
 fn a_host_sandboxs_processes_are_sandboxed_work_and_the_operators_are_not() {
     let m = machine();
@@ -266,9 +244,7 @@ fn a_host_sandboxs_processes_are_sandboxed_work_and_the_operators_are_not() {
     );
 }
 
-/// What cannot be read is never the operator: no holder this user can see
-/// (another user's process), a holder with no name, unreadable sandbox
-/// state, an unreadable process table while a sandbox runs.
+/// Why: #3645.
 #[test]
 fn what_cannot_be_read_is_unknown_never_the_operator() {
     let m = machine();
@@ -291,7 +267,6 @@ fn what_cannot_be_read_is_unknown_never_the_operator() {
     );
 }
 
-/// A round's holders of a peer are found however the address is spelled.
 #[test]
 fn a_peers_holders_are_found_by_its_canonical_address() {
     let v4: SocketAddr = "127.0.0.1:50000".parse().unwrap();
@@ -306,8 +281,6 @@ fn a_peers_holders_are_found_by_its_canonical_address() {
     );
 }
 
-/// A peer is the operator's only while a connection judged so is open,
-/// under either spelling of its address.
 #[test]
 fn a_peer_is_the_operators_only_while_its_connection_lasts() {
     let peer: SocketAddr = "127.0.0.1:61234".parse().unwrap();
@@ -328,9 +301,7 @@ fn a_peer_is_the_operators_only_while_its_connection_lasts() {
     assert!(!is_operator(peer));
 }
 
-/// `is_local_at` asks the verdict: a loopback peer with every header this
-/// machine sends is not local until its connection is judged the
-/// operator's.
+/// Why: #3645.
 #[test]
 #[serial_test::serial]
 fn a_loopback_peer_is_local_only_once_judged_the_operators() {
@@ -343,8 +314,6 @@ fn a_loopback_peer_is_local_only_once_judged_the_operators() {
     release(peer);
 }
 
-/// A request a proxy forwarded is never this machine's, so its connection
-/// costs no lookup of this machine's connections.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_proxied_request_costs_no_lookup() {
@@ -390,9 +359,7 @@ fn reader(
     })
 }
 
-/// A read that hangs is no answer once the bound passes, for the connection
-/// that started it and for one waiting on it alike, and it holds up no other
-/// listener's round meanwhile.
+/// Why: #3645.
 #[tokio::test]
 async fn a_hung_read_is_no_answer_within_the_bound_and_holds_up_no_other_listener() {
     let (stuck, free): (SocketAddr, SocketAddr) = (
@@ -429,7 +396,6 @@ async fn a_hung_read_is_no_answer_within_the_bound_and_holds_up_no_other_listene
     );
 }
 
-/// Connections accepted before a round began share its one read.
 #[tokio::test]
 async fn connections_waiting_together_share_one_read() {
     let local: SocketAddr = "127.0.0.1:3".parse().unwrap();
@@ -465,9 +431,7 @@ async fn connections_waiting_together_share_one_read() {
     );
 }
 
-/// The host's sandbox launchers are read once per round, so connections
-/// waiting together share that look too, and a look that hangs is no
-/// answer within the bound: the caller is remote, never left waiting.
+/// Why: #3645.
 #[tokio::test]
 async fn a_round_reads_the_sandbox_launchers_once_and_a_hung_read_is_no_answer() {
     let local: SocketAddr = "127.0.0.1:4".parse().unwrap();
@@ -518,9 +482,7 @@ async fn a_round_reads_the_sandbox_launchers_once_and_a_hung_read_is_no_answer()
     );
 }
 
-/// Only work darkmux contains is kept out of the judged slots: what could
-/// not be told is not contained, so a failed lookup never shuts the
-/// operator, or a peer this user cannot see, out.
+/// A failed lookup never shuts the operator out. Why: #3666.
 #[test]
 fn only_contained_work_is_kept_out_of_the_judged_slots() {
     assert!(PeerProcess::SandboxedWork.is_contained());
@@ -529,10 +491,7 @@ fn only_contained_work_is_kept_out_of_the_judged_slots() {
     assert!(!PeerProcess::Unknown("no process this user can see").is_contained());
 }
 
-/// A remembered forwarder's connections are known from one read of its
-/// descriptors: the connections it held then are answered from that read
-/// with no other, each end once (a later connection reusing its port is
-/// another connection), the operator's is not its, and a miss reads again.
+/// A later connection reusing a port is another connection. Why: #3666.
 #[tokio::test]
 async fn one_read_of_a_known_forwarder_answers_every_connection_it_holds() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -580,9 +539,7 @@ async fn one_read_of_a_known_forwarder_answers_every_connection_it_holds() {
     assert_eq!(m.tcp_ends_reads.load(SeqCst), 2, "a miss reads again");
 }
 
-/// A cached end answers only while its pid still runs the forwarder it was
-/// read for: one whose pid now runs something else is forgotten, with every
-/// end cached for it, so it never refuses another process's connection.
+/// Why: #3666.
 #[tokio::test]
 async fn a_cached_end_answers_only_while_its_forwarder_runs() {
     let at = |s: &str| -> SocketAddr { s.parse().unwrap() };
@@ -620,9 +577,7 @@ async fn a_cached_end_answers_only_while_its_forwarder_runs() {
     );
 }
 
-/// A read of the forwarders for a listener may begin only once the last
-/// one has been over for as long as it took, and at least
-/// [`MIN_READ_GAP`]: reading takes at most half of the accept loop's time.
+/// Reading takes at most half of the accept loop's time. Why: #3666.
 #[test]
 fn reads_take_turns_with_the_accept_loop() {
     let t = Instant::now();
@@ -632,8 +587,6 @@ fn reads_take_turns_with_the_accept_loop() {
     assert_eq!(next_read_at(Some((t, ms(50)))), Some(t + ms(50)));
 }
 
-/// The rounds remember at most a handful of forwarders, newest kept, each
-/// once.
 #[test]
 fn the_known_forwarders_are_bounded() {
     let rounds = Rounds::new_for_test(Arc::new(|_| None), std::time::Duration::from_secs(1));
@@ -645,8 +598,6 @@ fn the_known_forwarders_are_bounded() {
     assert_eq!(known.iter().filter(|(p, _)| *p == 19).count(), 1);
 }
 
-/// A round names the forwarders among every process in its table, each
-/// process looked at once.
 #[test]
 fn a_round_looks_at_each_process_once() {
     let at = |s: &str| -> SocketAddr { s.parse().unwrap() };
@@ -658,9 +609,7 @@ fn a_round_looks_at_each_process_once() {
     assert_eq!(pids_in(&peers), vec![3, 9]);
 }
 
-/// While the listener holds a connection, no read caches its end; once the
-/// connection is closed, a forwarder's later connection from that end is
-/// read again.
+/// Why: #3666.
 #[tokio::test]
 async fn a_held_end_is_left_out_of_reads_until_its_connection_closes() {
     let at = |s: &str| -> SocketAddr { s.parse().unwrap() };

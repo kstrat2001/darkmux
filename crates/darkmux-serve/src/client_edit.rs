@@ -1,15 +1,6 @@
-//! A hand edit's text match (#3533): where the words a person selected in a
-//! rendered page sit in a source file.
-//!
-//! Rendered text is not source text. A page shows one space where the source
-//! wraps a line and indents the next, and shows `&` where the source holds
-//! `&amp;`. So both sides are compared with every whitespace run read as one
-//! space and the common HTML entities decoded on the source side; the match is
-//! the source span those words came from, so a replacement keeps the rest of
-//! the file exactly as it was. Text split by inline markup (`**bold**`, a
-//! `<strong>`) is not found, and the app falls back to a Coder run for it.
+//! Where a hand edit's selected rendered words sit in a source file; whitespace runs and HTML entities fold. Why: #3533.
+//! Text split by inline markup is not found, and the app falls back to a Coder run.
 
-/// The entities a page decodes that a source file commonly holds.
 const ENTITIES: &[(&str, char)] = &[
     ("&amp;", '&'),
     ("&lt;", '<'),
@@ -22,16 +13,10 @@ const ENTITIES: &[(&str, char)] = &[
     ("&#125;", '}'),
 ];
 
-/// The file types whose source a page shows decoded, where `&`, `<`, `>`,
-/// `{` or `}` typed as text would read as markup or code: HTML, the
-/// templates and JSX built on it, and Markdown, which passes HTML through.
+/// Types whose source a page shows decoded, where `&`, `<`, `>`, `{` or `}` typed as text would read as markup.
 const MARKUP: &[&str] = &["html", "htm", "vue", "svelte", "astro", "jsx", "tsx", "mdx", "md", "markdown"];
 
-/// `new`, the text a page is to show, as source for `file`. In a markup
-/// file ([`MARKUP`]) the characters that would read as markup or code are
-/// written as entities every one of those types decodes (and [`find`]
-/// reads back); quotes stay as typed, since in text they are only text.
-/// In any other file it is written as sent.
+/// In a markup file, markup characters become entities every [`MARKUP`] type decodes; quotes stay as typed.
 pub fn as_source(file: &str, new: &str) -> String {
     let ext = file.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     if !MARKUP.contains(&ext.as_str()) {
@@ -51,8 +36,7 @@ pub fn as_source(file: &str, new: &str) -> String {
     out
 }
 
-/// The text as the page reads it: whitespace runs (no-break spaces
-/// included) as one space, trimmed. Empty when it holds no words.
+/// Whitespace runs (no-break spaces included) as one space, trimmed.
 pub fn normalize(text: &str) -> String {
     text.split(|c: char| c.is_whitespace() || c == '\u{a0}')
         .filter(|w| !w.is_empty())
@@ -60,9 +44,7 @@ pub fn normalize(text: &str) -> String {
         .join(" ")
 }
 
-/// `source` read the way a page shows it, each char with the byte span of
-/// the source it came from. One pass over the source's chars, so it always
-/// ends: an entity's own chars are skipped, never read again.
+/// One pass over the source's chars, so it always ends: an entity's chars are never read again.
 fn rendered(source: &str) -> Vec<(char, usize, usize)> {
     let mut out = Vec::new();
     let mut skip_to = 0;
@@ -81,9 +63,7 @@ fn rendered(source: &str) -> Vec<(char, usize, usize)> {
     out
 }
 
-/// Adds one char the page shows, from source bytes `start..end`.
-/// Whitespace (a no-break space too, as a char or an entity) joins the run
-/// directly before it, so the run reads as one space.
+/// Whitespace (a no-break space too) joins the run directly before it.
 fn push_shown(out: &mut Vec<(char, usize, usize)>, c: char, start: usize, end: usize) {
     if !(c.is_whitespace() || c == '\u{a0}') {
         out.push((c, start, end));
@@ -95,31 +75,21 @@ fn push_shown(out: &mut Vec<(char, usize, usize)>, c: char, start: usize, end: u
     }
 }
 
-/// The byte spans in `source` whose rendered text is `wanted` (already
-/// [`normalize`]d), without overlap, at most `limit` of them, as whole
-/// words: "more" is not found inside "furthermore". Each place is looked at
-/// once, so it always ends.
+/// Whole words only ("more" is not in "furthermore"), without overlap; each place is looked at once.
 pub fn find(source: &str, wanted: &str, limit: usize) -> Vec<(usize, usize)> {
     find_where(source, wanted, limit, &whole_words)
 }
 
-/// The spans in `source` whose rendered text is `wanted` (already
-/// [`normalize`]d) and that `used` accepts, given each match's source span:
-/// [`crate::client_image_ref::find_reference`] asks whether a site uses a
-/// URL there.
+/// `used` vetoes a match by its source span: [`crate::client_image_ref::find_reference`] asks if a site uses a URL there.
 pub(crate) fn spans_of(source: &str, wanted: &str, limit: usize, used: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize)> {
     find_where(source, wanted, limit, &|page: &[Shown], _: &[char], at: usize, end: usize| used(page[at].1, page[end - 1].2))
 }
 
-/// One rendered char of a page, with the source bytes it came from.
 type Shown = (char, usize, usize);
 
-/// Whether a match, at `at..end` of the page, of the wanted chars stands on
-/// its own.
+/// Whether a match at `at..end` of the page stands on its own.
 type Whole<'a> = dyn Fn(&[Shown], &[char], usize, usize) -> bool + 'a;
 
-/// The spans where `wanted` is the rendered text and `whole` says the match
-/// at `at..end` stands on its own.
 fn find_where(
     source: &str,
     wanted: &str,
@@ -147,8 +117,7 @@ fn find_where(
     found
 }
 
-/// Whether `want`, found at `at..end`, is whole words: a letter or digit
-/// on either side of one it starts or ends with cuts it.
+/// A letter or digit on either side cuts it.
 fn whole_words(page: &[Shown], want: &[char], at: usize, end: usize) -> bool {
     let alnum = |i: Option<usize>| i.and_then(|i| page.get(i)).is_some_and(|(c, _, _)| c.is_alphanumeric());
     let cut_word = (want[0].is_alphanumeric() && alnum(at.checked_sub(1)))
@@ -165,7 +134,6 @@ mod tests {
         (hits.len() == 1).then(|| source[hits[0].0..hits[0].1].to_string())
     }
 
-    /// A hand edit's words still end at a slash or a dot, as prose does.
     #[test]
     fn a_hand_edits_words_end_at_a_slash_or_a_dot() {
         assert_eq!(one("<p>tea/coffee</p>", "coffee").as_deref(), Some("coffee"));

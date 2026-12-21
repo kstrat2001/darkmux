@@ -1,16 +1,4 @@
-//! Dispatch a crew member (role) for a single turn.
-//!
-//! This is the operator-facing entry point that ties the crew schema
-//! (`templates/builtin/roles/<id>.{json,md}`) to the in-house container-
-//! bounded runtime (`dispatch_internal`). This module owns the pieces that
-//! are runtime-neutral: session
-//! id generation, cross-phase message/output threading, flow-record
-//! builders, and fleet routing decisions. The actual dispatch execution
-//! (Docker container spawn, agent loop, trajectory) lives in
-//! `dispatch_internal.rs`.
-//!
-//! (2.0: the `openclaw` shell-out runtime and `darkmux crew sync` were
-//! removed — see #1405. The in-house runtime is the only dispatch path.)
+//! Dispatch a crew member (role) for one turn: the runtime-neutral pieces. Execution lives in `dispatch_internal.rs`.
 
 use anyhow::Result;
 use std::fs;
@@ -24,403 +12,95 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct DispatchOpts {
     pub role_id: String,
     pub message: String,
-    /// (#2295) The darkmux records whose stored content was appended to
-    /// `message` by `dispatch --finding <key>` / `dispatch --mod <key>`.
-    /// Recorded on the `dispatch start` flow record so a reader can tell WHICH
-    /// records a dispatch was briefed on — the brief itself is capped in the
-    /// record, and a key is the address its store answers to. A `mod` ref also
-    /// decides which attachment directories the container gets mounted.
-    /// Empty on every other path.
+    /// (#2295) The records `--finding`/`--mod` appended to `message`, recorded on `dispatch start`; a `mod` ref also
+    /// decides which attachment directories are mounted.
     pub brief_refs: Vec<crate::brief_refs::BriefRef>,
-    /// The session this dispatch's records land under. Required: it names
-    /// the run, which the caller owns (a mission step's run, the crew-of-one
-    /// run a top-level `dispatch` minted, a lab run, a fleet relay), so
-    /// every record the dispatch emits carries that run without a lookup.
+    /// Required: it names the caller's run, so every record carries that run without a lookup.
     pub session: SessionId,
-    /// (#2480) Despite the name, this bounds ONLY the tool-less single-call
-    /// paths: `dispatch_unmanaged`'s `curl -m <n>` on a hosted-endpoint call,
-    /// and `dispatch_local_single_shot`'s equivalent (the RADIO answering
-    /// seat). The container-agentic path (`dispatch_internal::dispatch`,
-    /// what `darkmux dispatch <role>` runs by default) never reads this
-    /// field — that path has no single blocking call to bound; it has a
-    /// multi-turn agent loop, bounded instead by the inactivity budget
-    /// (`config.runtime.inactivity_timeout_seconds` /
-    /// `DARKMUX_INACTIVITY_TIMEOUT_SECONDS`). See `timeout_override_seconds`
-    /// below for the container path's per-invocation knob.
+    /// (#2480) Bounds only the tool-less single-call paths; the container path is bounded by the inactivity budget
+    /// (see `timeout_override_seconds`).
     pub timeout_seconds: u32,
     /// Skip the pre-flight checks. Use only when explicitly debugging.
     pub skip_preflight: bool,
-    /// When `true`, request the runtime emit a machine-parseable JSON
-    /// envelope on stdout instead of the human-readable format —
-    /// plumbed through to `--json` on the container's CLI.
+    /// Plumbed through to `--json` on the container's CLI.
     pub json: bool,
-    /// Explicit working-directory override for the dispatch (#143).
-    /// When `Some(path)`, the internal runtime mounts the given path
-    /// into the container as the workspace. When `None`, a fresh
-    /// tempdir is allocated. Per the operator-sovereignty contract,
-    /// darkmux never auto-creates or auto-removes an operator-named
-    /// `--workdir` — see `dispatch_internal`'s workspace setup.
+    /// (#143) `None` allocates a fresh tempdir; an operator-named `--workdir` is never created or removed by darkmux.
     pub workdir: Option<PathBuf>,
-    /// Optional phase id binding this dispatch to a phase of its run. When
-    /// set, the dispatch's flow records are stamped with `phase_id`.
-    /// Provenance stamping ONLY — no message rewriting, no output
-    /// persistence. The mission a record carries comes from `session`,
-    /// never from this.
+    /// Provenance stamping only: the mission a record carries comes from `session`, never from this.
     pub phase_id: Option<String>,
-    /// Target machine for the dispatch (#246 PR-C.3, #2916). When
-    /// `Some(<id>)` and `<id>` differs from the local machine_id, the
-    /// dispatch is SUBMITTED to that machine's fleet listener
-    /// (`darkmux_fleet::submit_work`), which runs it only if its allow-list
-    /// trusts this machine; the named machine runs it or refuses it, never
-    /// another one. When `None`, the dispatch runs locally.
-    ///
-    /// (#2916 stage 2) No flag sets this any more: the machine comes from a
-    /// `profile@machine` address in `profile_name`, which
-    /// `darkmux_fleet::apply_profile_address` splits into the two fields.
+    /// (#2916) A different machine submits the dispatch to its fleet listener, which runs or refuses it. Set from a
+    /// `profile@machine` address by `darkmux_fleet::apply_profile_address`, never a flag.
     pub machine: Option<String>,
-    /// Whether to block on completion when the dispatch routes to a
-    /// remote machine (#246 PR-C.3). `true` — the default for
-    /// `dispatch` — tails the local flow stream for the matching
-    /// `session_id`'s `dispatch.complete` record and returns the
-    /// outcome (preserves today's "spawn, block, see result" CLI
-    /// ergonomics). `false` returns immediately with a synthetic
-    /// success result; the operator polls via `darkmux flow tail`.
-    ///
-    /// Ignored when the dispatch runs locally — local dispatches are
-    /// always synchronous.
+    /// (#246) For a remote dispatch: block on its `dispatch.complete`, or return at once. Ignored locally.
     pub wait: bool,
-    /// Compaction config to pass to the internal runtime (#368). Each
-    /// field is operator-derived from the active
-    /// `profile.runtime.compaction.*` and translated to a runtime CLI
-    /// flag. When `None`, the runtime falls back to its default. Env
-    /// vars are NOT consulted by the runtime — the operator's tuning
-    /// surface is the profile JSON, with these struct fields as the
-    /// in-process plumbing layer between profile-read and CLI-emit.
+    /// (#368) From `profile.runtime.compaction.*`; the runtime reads no env vars for it.
     pub compaction: CompactionDispatchArgs,
-    /// (#549) The resolved profile name the dispatch should use for
-    /// model selection — the CLI `--profile` override when set, else
-    /// `None` to fall back to the registry's `default_profile`. Set by
-    /// the lab provider (which knows the resolved profile); `None`
-    /// everywhere else preserves the default-profile behavior.
+    /// (#549) The `--profile` override when set, else `None` for the registry's `default_profile`.
     pub profile_name: Option<String>,
-    /// (#984) The profiles-registry path (`lab run --profiles-file`) the
-    /// dispatch's model + context-window + utility-model resolution must load
-    /// from. Without this, those resolvers call `load_registry(None)` —
-    /// `env(DARKMUX_PROFILES) > default` — so a `--profiles-file` reached lab
-    /// run's own lookup but NOT the dispatch, silently selecting the default
-    /// registry's model. Set by the lab providers; `None` everywhere else
-    /// preserves today's behavior (`env > default`).
+    /// (#984) The `--profiles-file` the dispatch's model and window resolution loads from, so lab and dispatch agree.
     pub config_path: Option<String>,
-    /// (#1199) Force the container/agentic path even for a tool-less role
-    /// whose profile model is remote. The single-shot hosted path is a
-    /// host-side curl — no container, no trajectory, no per-turn telemetry —
-    /// so a bench comparing a local CONTAINERIZED run against a remote curl
-    /// compares different substrates. Benches set this for the consistency
-    /// guarantee; `false` everywhere else preserves the cheap path.
+    /// (#1199) Force the container path for a tool-less remote role, so a bench compares the same substrate.
     pub force_container: bool,
-    /// (#1199) Cap on the single-shot hosted path's completion tokens.
-    /// `None` → the historical 4096 default. Length-axis bench tasks would
-    /// silently truncate on remote but not local without this knob — a
-    /// fairness bug masquerading as a capability gap.
+    /// (#1199) `None` is 4096. Without it, length-axis bench tasks truncate on remote but not local.
     pub max_completion_tokens: Option<u32>,
-    /// (#703) Override the Docker image the internal runtime dispatches
-    /// into. `None` → the darkmux runtime image built for this version (slim
-    /// base, the binary baked in): a local `darkmux-runtime:latest` whose
-    /// version label matches, else the version-pinned GHCR image (#2923,
-    /// `runtime_image`). A `darkmux-runtime:<tag>` or GHCR ref runs that
-    /// image after the same check. Set to any OTHER Linux image (e.g.
-    /// `rust:slim`, the operator's own CI image) and darkmux **injects** its static runtime
-    /// binary into it (bind-mount + entrypoint override) so the coder runs
-    /// in that environment and can compile/test in-sandbox — the inner
-    /// verify loop. No per-language darkmux images. The image needs `bash`
-    /// and coreutils `timeout` (debian/ubuntu-family ship them; bare-alpine
-    /// images need them added — Slice 2).
+    /// (#703) `None` is this version's runtime image (#2923). Any other Linux image gets the static runtime binary
+    /// injected, so the coder can build in-sandbox; it needs `bash` and coreutils `timeout`.
     pub image: Option<String>,
-    /// The one read of `runtime.sandbox` a caller already made, when it
-    /// rendered sandbox-specific text into `message` (where the sandbox sees
-    /// the workspace, a mod's attachment mount): the backend, or the
-    /// refusal. The dispatch then runs in that backend (or is refused with
-    /// that refusal) and reads the setting no more. `None`: the dispatch
-    /// reads the setting once itself.
+    /// The caller's one read of `runtime.sandbox`, when it rendered sandbox-specific text into `message`. `None`: the
+    /// dispatch reads it once itself.
     pub sandbox: Option<Result<darkmux_sandbox::Selection, String>>,
-    /// Mock-model harness: override the container's `--base-url` — the
-    /// LMStudio-compatible chat-completions host the runtime dials for a
-    /// LOCAL-brain dispatch. `None` (the default) uses the configured
-    /// `lmstudio_url`, translated for the container (#2904,
-    /// `dispatch_internal::container_lmstudio_base_url`). Point this at a mock chat-completions
-    /// server (e.g. `http://host.docker.internal:<port>/v1`) to run the
-    /// real container-based dispatch machinery — real `docker run`, real
-    /// agent loop, real flow records — against a scripted/deterministic
-    /// fake response instead of a real model, with zero LMStudio/GPU
-    /// involvement. The mock server itself is the standalone
-    /// `tools/darkmux-mock-model` binary — a genuinely separate process
-    /// reached over a real socket, not a function-call fake — see its
-    /// crate doc and `crates/darkmux-crew/tests/mock_dispatch_proof.rs`.
+    /// Mock-model harness: replaces the container's `--base-url` with a scripted chat-completions server
+    /// (`tools/darkmux-mock-model`); `None` uses `lmstudio_url` (#2904).
     pub model_base_url_override: Option<String>,
-    /// (#1483) The mission-graph STEP id this dispatch runs as, when it is
-    /// one step of a Task/Step graph. When set, the live trajectory tailer
-    /// stamps `step_id` into every per-turn / per-tool / per-token flow
-    /// record's `payload`, so the mission-graph viewer can attribute the
-    /// live turn+tool+token climb to the seat card even when the dispatch's
-    /// session is not the step's own. The coder-phase `mission.coder` seat
-    /// dispatches under its phase's session ([`SessionId::phase`]), so
-    /// without this its live records were unattributable to the seat.
-    /// `None` for a one-off `dispatch` that isn't a graph step.
+    /// (#1483) Stamped into every live per-turn/tool/token record so the graph viewer attributes them to the seat even
+    /// when the session is the phase's.
     pub step_id: Option<String>,
-    /// (#1698 Packet B2) Use this text as the system prompt VERBATIM instead
-    /// of resolving one via the role's manifest/loader —
-    /// [`dispatch_local_single_shot`]'s only caller today (the RADIO
-    /// answering seat, `src/radio_answer.rs`) needs its persona text
-    /// assembled per-call (a `{{humor}}` placeholder in the role's own
-    /// `.md` template, substituted from `radio.humor` config at assembly
-    /// time) — something the role-manifest loader has no hook for. `Some`
-    /// also SKIPS the specialist preamble
-    /// (`load_autonomous_dispatch_preamble`) `dispatch_local_single_shot`
-    /// would otherwise prepend for a `role_family: specialist` role: an
-    /// override caller is handing over the exact, complete system prompt it
-    /// wants sent, and the preamble's turn-cap/agent-loop guidance is noise
-    /// (or actively misleading) for a tool-less single-exchange dispatch.
-    /// `None` (every existing caller) preserves today's loader-resolved
-    /// behavior exactly.
+    /// (#1698) Used verbatim as the system prompt, skipping the role loader and the specialist preamble. The RADIO
+    /// answering seat needs it.
     pub system_prompt_override: Option<String>,
-    /// (#2914) Let model selection resolve to the machine's utility model
-    /// (`internal.utility`). `false` everywhere work is dispatched: the
-    /// utility model is set aside by every selection path
-    /// (`select::select_model`), so a profile that still lists it never
-    /// puts a task on it. `true` ONLY on the lab's providers, which is how
-    /// a candidate utility model gets benchmarked through a profile that
-    /// lists it before it is registered as the binding. Not a general
-    /// override: no CLI flag or config key sets it.
+    /// (#2914) Lets selection pick the utility model; `true` only on the lab's providers, to benchmark a candidate.
     pub allow_utility_model: bool,
-    /// (#2916) The machine that submitted this dispatch over the fleet
-    /// listener, when it came from another machine; `None` for work
-    /// started here. A remote-origin dispatch never mounts this machine's
-    /// shared toolchain cache (`/darkmux-cache`): that cache is writable
-    /// and every later LOCAL dispatch runs what it holds, so a peer that
-    /// may not touch this machine's workspaces could otherwise plant code
-    /// in it. The job's own container keeps its default (ephemeral) caches.
+    /// (#2916) A remote-origin dispatch never mounts the shared toolchain cache: it is writable and every later local
+    /// dispatch runs what it holds.
     pub remote_origin: Option<String>,
-    /// (#1959 packet 2) Mount `/workspace` read-only (`-v <ws>:/workspace:ro`)
-    /// instead of the default read-write bind. The crawler role reads a
-    /// workspace tree it must never modify — a role holding only `read`/`exec`/
-    /// `create_finding` (no `edit`/`write`) is already tool-gated against
-    /// writing, but the mount itself is the second, filesystem-level layer:
-    /// a `write`/`edit` grant added to the role later, or a shell escape via
-    /// `exec`, still can't touch the tree when the mount itself refuses
-    /// writes. `false` (the default) preserves every existing caller's
-    /// read-write workspace exactly.
-    ///
-    /// (#3074) A `dispatch.internal` step reads this from its config key
-    /// `workspace_read_only`; the crew-of-one graph writes it from
-    /// `darkmux dispatch --workspace-read-only`. A resume's checkpoint gate
-    /// (`dispatch_internal::dispatch`) checks the value against the
-    /// checkpoint's origin in exactly one place.
+    /// (#1959) The filesystem-level layer behind the tool gate. (#3074) A resume's checkpoint gate checks this value
+    /// in one place.
     pub workspace_read_only: bool,
-    /// (#3461) Mount a `--workdir` checkout's own `.git` directory
-    /// read-write. By default it is mounted read-only over the writable
-    /// workspace, so a run can change the work tree but not the repository's
-    /// config and hooks, which git run on the host afterwards would honor.
-    /// That also stops `git checkout -- <file>` / `git restore` inside the
-    /// run, so it cannot undo its own edit that way. A role meant to commit
-    /// in a plain checkout needs this. A worktree's
-    /// `.git` pointer file (the coder phase's shape) is unaffected, as is a
-    /// read-only workspace. `darkmux dispatch --workdir-git-writable`, or a
-    /// `dispatch.internal` step's `workdir_git_writable`. Recorded in
-    /// `dispatch.start` (`workdir_git`), and a resume may not grant it when
-    /// the run that wrote the checkpoint lacked it.
+    /// (#3461) By default `.git` is mounted read-only, so a run cannot change config and hooks the host's git honors.
+    /// Recorded in `dispatch.start`; a resume may not grant it when the checkpoint's run lacked it.
     pub workdir_git_writable: bool,
-    /// (#1959 flow-record vocabulary retirement) Provenance the runtime
-    /// itself has no concept of — merged under `payload.context` on EVERY
-    /// record this dispatch's flow-record surface emits: the `dispatch
-    /// start`/`dispatch complete`/`dispatch error` bookends and every
-    /// live per-event record the host tailer produces (`dispatch.tool`,
-    /// `dispatch.turn`, `telemetry.*`, …). Deliberately NOT scoped to one
-    /// action — the hook layer stays event-agnostic; an external tracker
-    /// that wants "an accepted `create_finding` call" subscribes via a
-    /// `HookMatch` payload predicate (`"payload.tool_name":
-    /// "create_finding", "payload.ok": true`) against the ordinary
-    /// `dispatch.tool` record instead of a bespoke finding action. The
-    /// crawl launcher is the one caller that sets this today (`workspace,
-    /// source, sha, rule, unit`, per unit); every other caller passes
-    /// `None`, which is a complete no-op — no `context` key appears at
-    /// all.
+    /// (#1959) Merged under `payload.context` on every record the dispatch emits, not one action, so hooks stay
+    /// event-agnostic. `None` is a no-op.
     pub record_context: Option<darkmux_flow::payload::RecordContext>,
-    /// (#2265, 5.0) The spans a planned unit covers, `[{file, start, end}]`,
-    /// for the host tailer to stamp onto the FINDINGS this dispatch records
-    /// (the one span holding each finding becomes its `context.site`). Kept
-    /// out of `record_context` on purpose: that merges into every flow record
-    /// of the dispatch, and a unit's whole span list on every heartbeat and
-    /// tool record is cost on the stream and the audit chain for a fact only
-    /// a finding needs. `None` for every caller but the crawl launcher.
+    /// (#2265) Kept out of `record_context`: a span list on every record costs the stream and audit chain for a fact
+    /// only a finding needs.
     pub finding_sites: Option<serde_json::Value>,
-    /// (#2928) Whether this execution feeds the LIVE channel (sub-second
-    /// model state to the local daemon's viewers; never a flow record).
-    /// `false` turns off both the sampler and the sender for this dispatch,
-    /// so none of the channel's cost lands on it. The lab's benchmark
-    /// providers set `false`: a lab run is a measurement and stays per-run
-    /// local (the lab/fleet boundary, contract 3). Every other caller sets
-    /// `true`; `runtime.live_sample_ms: 0` still turns the channel off for
-    /// everyone.
+    /// (#2928) `false` turns the live sampler and sender off; lab providers set it (contract 3).
     pub live_channel: bool,
-    /// (#2114 follow-up) A PRIOR dispatch's host out dir (the
-    /// `/darkmux-out` mount, `$TMPDIR/darkmux-out-<role>-<unix_micros>`)
-    /// to resume from. `Some(dir)` is the trigger `resume_checkpoint`
-    /// itself never was: `dispatch_internal::dispatch` verifies
-    /// `<dir>/checkpoint.json` exists and parses — since #2162 that check
-    /// runs before model selection and before the workspace/host-out dirs
-    /// exist, so a refused resume costs no model load, no eviction, no
-    /// directory materialization and no `dispatch.start` flow record
-    /// (NOT "before anything else": the remote-endpoint early return and
-    /// the Docker preflight still run ahead of it) — then, once this dispatch's own fresh host out dir
-    /// exists, WRITES the already-validated checkpoint bytes into it — the
-    /// old dir is left untouched as evidence, this dispatch gets its own
-    /// trajectory/run record — then sets
-    /// `DockerRunConfig::resume_checkpoint = true` so `--resume` reaches
-    /// the container. `None` (every existing caller) preserves the
-    /// fresh-start behavior exactly. A remote-endpoint dispatch never
-    /// reaches THIS gate at all — it forks to `dispatch_unmanaged` before
-    /// this check runs — so it carries its OWN refusal instead (#2561,
-    /// closed by #2580): both `dispatch()`'s remote fork and the
-    /// `dispatch_local_single_shot` primitive refuse `resume_from` before
-    /// the HTTP call, rather than silently starting fresh. A `darkmux
-    /// dispatch --profile <p>@<peer>` invocation is submitted to that
-    /// machine's fleet listener even earlier than that — before
-    /// `dispatch()` (and so this gate) is ever called — and carries the
-    /// analogous refusal in `darkmux-fleet`'s `dispatch_routed_via` (#2584):
-    /// a `WorkJob` has no checkpoint field, so a submitted dispatch has no
-    /// way to honor one on the peer either. A FOURTH route bypassed this gate
-    /// the same way, and worse, at MULTIPLE entry points: every caller of
-    /// `dispatch.internal` — `darkmux dispatch`'s own crew-of-one path
-    /// (`dispatch_as_crew_of_one`), a `mission launch <config>` staffing a
-    /// `dispatch.internal` step with a `resume_from` in its config, and the
-    /// panel — reaches this `dispatch()` call only from INSIDE that step's
-    /// own `run()`, which `scheduler::run_step_graph`'s
-    /// `ensure_wave_loaded` calls only AFTER already loading the wave's
-    /// model. A bad `--resume-from` on ANY of those paths paid the FULL
-    /// residency cost first and then surfaced an error naming a model
-    /// load, not the checkpoint that actually caused it (#2585 fixed only
-    /// the crew-of-one path with a wrapper-local hoist; #2614's review
-    /// found the other two still exposed and generalized the fix).
-    /// `StepKind::resume_precheck` is the general form: `scheduler::
-    /// run_step_graph` consults it for every ready step, on the main
-    /// thread, strictly before `plan_waves`/`ensure_wave_loaded` — the
-    /// hoist point — and it covers all three callers with one
-    /// change, so the crew-of-one wrapper's own pre-mint hoist was deleted
-    /// rather than kept alongside it. It calls `dispatch_internal::
-    /// validate_resume_checkpoint_content` — the workdir-INDEPENDENT half
-    /// of the gate (existence, schema, role match) — deliberately never
-    /// the workdir-dependent workspace/mount-mode half, which stays here,
-    /// inside `dispatch()`'s own later call, because a mission graph's
-    /// working directory can legitimately be a path a still-earlier step
-    /// in the same run materializes and a scheduler-side existence check
-    /// would refuse work that is only valid once the wave actually runs.
-    /// See `dispatch_internal`'s `validate_resume_checkpoint` (the full
-    /// gate, called here) and `write_staged_resume_checkpoint` (the later
-    /// write) for the validate-then-stage mechanics and the `resumed_from`
-    /// provenance this stamps into the dispatch's flow records.
+    /// (#2114) A prior dispatch's host out dir to resume from; its checkpoint is validated before model selection,
+    /// copied into a fresh out dir, and the old dir kept. Every other route refuses it (#2580, #2584, #2614).
     pub resume_from: Option<PathBuf>,
-    /// (#2153) Caller-named host out dir (the `/darkmux-out` mount) to use
-    /// for THIS dispatch, instead of letting `dispatch_internal::dispatch`
-    /// mint its own fresh tempdir. `Some(dir)` is for a caller that needs
-    /// to know the out dir BEFORE the dispatch returns — the crawl
-    /// launcher is the one caller that sets this today: it mints
-    /// `<mission run dir>/units/<rule>/<unit-id>/out` (#2360 — rule-
-    /// namespaced, since a per-rule plan numbers its own units from
-    /// `u-0001` and two rules routinely grow the same unit id into one
-    /// mission) and records it into a
-    /// PROVISIONAL per-unit row before dispatching, so an interrupted or
-    /// hard-crashed dispatch (which returns an `Err` with no
-    /// `DispatchResult::out_dir` to read back) still leaves a resumable
-    /// `out_dir` on record — a fresh tempdir's path is otherwise only ever
-    /// learned from a SUCCESSFUL `DispatchResult`, which an interrupted
-    /// dispatch never produces. `dispatch_internal::dispatch` creates the
-    /// named dir with `create_dir` (never `create_dir_all` — a
-    /// caller-named path's parent must already exist) and `0o700`
-    /// permissions, and REFUSES with a named error if the dir already
-    /// exists rather than reusing it (closes the symlink/TOCTOU race a
-    /// pre-named, pre-existing path would otherwise open — #2158). `None`
-    /// (every existing caller) preserves the fresh-tempdir behavior
-    /// exactly.
+    /// (#2153) A caller-named out dir, so an interrupted dispatch still leaves a resumable path on record. Created
+    /// with `create_dir` and 0o700; an existing one is refused (#2158).
     pub host_out: Option<PathBuf>,
-    /// (#2193) A per-dispatch `max_turns` ceiling the CALLER derived on its
-    /// own (e.g. the crawl launcher's per-unit ceiling, derived from the
-    /// unit's own plan estimate) — NOT the same thing as an operator's
-    /// explicit `runtime.max_turns` config/env setting, which always wins
-    /// over this. `dispatch_internal::dispatch` applies this ONLY when
-    /// `darkmux_types::config_access::max_turns_with_source()` resolves to
-    /// `Source::BuiltIn` (the operator hasn't set one); when the operator
-    /// HAS set one (config or env), this field is ignored and the resolved
-    /// bounds block's `source` stays `"config"`/`"env"` — see
-    /// `resolved_max_turns_block` in `dispatch_internal.rs`. `None` (every
-    /// caller but the crawl launcher) preserves today's behavior exactly:
-    /// uncapped unless the operator opted in globally.
-    ///
-    /// (#2480 review) **Read this together with
-    /// `timeout_override_seconds` below: the two are adjacent
-    /// `Option<u32>` "override" fields that resolve in OPPOSITE
-    /// directions, and the difference is not visible from either name.**
-    /// THIS one is a caller-derived FALLBACK — it loses to an operator's
-    /// `env`/`config` setting. That one is direct operator input at the
-    /// point of dispatch — it BEATS `env`/`config`. The split is
-    /// deliberate (who typed the number decides who wins), but a reader
-    /// who assumes one from the other will be wrong half the time.
+    /// (#2193) A caller-derived fallback: an operator's `runtime.max_turns` always wins. Opposite precedence from
+    /// `timeout_override_seconds` (#2480).
     pub max_turns_override: Option<u32>,
-    /// (#2480) `darkmux dispatch --timeout <n>`'s per-invocation override of
-    /// the CONTAINER path's inactivity budget — the piece that was missing
-    /// entirely before this field existed: `--timeout` was documented as
-    /// "Timeout in seconds (default: 600)" but the container-agentic
-    /// dispatch (`dispatch_internal::dispatch`, the default path for
-    /// `darkmux dispatch <role>`) never read it at all, silently.
-    ///
-    /// (#2480 review) **Deliberately the OPPOSITE precedence from its
-    /// neighbor `max_turns_override` above — two adjacent `Option<u32>`
-    /// "override" fields that resolve in opposite directions.** That field
-    /// is a caller-DERIVED fallback (the crawl launcher's
-    /// own estimate) that only fills a gap the operator left open, so an
-    /// explicit `env`/`config` setting always beats it. This field is
-    /// direct operator input typed at the point of dispatch — more
-    /// specific than a standing env var or config file, the same way a CLI
-    /// flag outranks a config default everywhere else in darkmux
-    /// (`--profile` over `default_profile`, etc.) — so when `Some`, it wins
-    /// outright over `env(DARKMUX_INACTIVITY_TIMEOUT_SECONDS)` and
-    /// `config.runtime.inactivity_timeout_seconds` for THIS dispatch only;
-    /// it never mutates the standing config. See
-    /// `dispatch_internal::effective_inactivity_timeout_seconds`. `None`
-    /// (every caller but the CLI's `dispatch` verb) preserves the existing
-    /// `env > config > 600` resolution exactly.
+    /// (#2480) `--timeout` for the container path's inactivity budget: beats env and config for this dispatch only.
+    /// Opposite precedence from `max_turns_override`.
     pub timeout_override_seconds: Option<u32>,
-    /// (#3363) Set by every lab dispatch, `None` on every other: where the
-    /// role comes from when a lab run is the caller. A lab run's system
-    /// prompt is built only from pinned inputs: the eval's own role files
-    /// where its fixture schema puts them ([`RoleLayout`]), or darkmux's
-    /// compiled-in role, and darkmux's compiled-in preamble. It never reads
-    /// the home folder's `roles/`, its preamble override, `identity.md` or
-    /// workspace notes. See [`LabInputs`] and `role_inputs`.
+    /// (#3363) Set on every lab dispatch: the role and preamble come only from pinned inputs, never the home folder.
     pub lab_inputs: Option<LabInputs>,
-    /// (#3831) The runtimes the lab workload declares (`workload.runtimes`),
-    /// read once by `lab run` before the run starts; empty on every other
-    /// dispatch. In a sandbox on the host each is that pinned build, first
-    /// on PATH, or the dispatch is refused
-    /// (`crate::managed_toolchain::declared`); in a container the image
-    /// supplies the runtimes.
+    /// (#3831) The workload's declared runtimes: pinned builds first on PATH in a host sandbox, or refused.
     pub declared_runtimes: crate::managed_toolchain::Declarations,
 }
 
-/// (#3363) Where a lab dispatch takes its role from. An eval owns its roles:
-/// a workload bound to a fixture runs on the role files that fixture carries
-/// where its schema puts them ([`RoleLayout`]); a workload bound to none, or
-/// to a legacy eval that carries none, runs on darkmux's compiled-in role.
+/// (#3363) An eval owns its roles: a fixture's role files, else darkmux's compiled-in role.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LabInputs {
-    /// The workload binds a fixture that carries its role: read ONCE from
-    /// the eval ([`LabInputs::for_fixture`]) before the run starts and carried here as
-    /// bytes. The dispatch, and every lab check of the role, uses these
-    /// bytes; nothing reads `roles/` again, so a write into the run's
-    /// sandbox (a workload's `setupContent`, a seed, a link) cannot change it.
+    /// Read once before the run and carried as bytes, so a write into the sandbox cannot change it.
     Eval(Box<EvalRole>),
-    /// darkmux's compiled-in role and prompt: the workload binds no
-    /// fixture, or a legacy eval (fixture schema below 1.2, or none) that carries
-    /// no `roles/<id>.*` at its root.
+    /// A workload with no fixture, or a legacy eval (fixture schema below 1.2) with no `roles/<id>.*`.
     Builtin,
 }
 
@@ -429,14 +109,10 @@ pub use crate::role_inputs::EvalRole;
 pub use crate::role_inputs::RoleLayout;
 
 impl LabInputs {
-    /// THE role a workload bound to a fixture runs, read once from the
-    /// fixture checkout at `fixture_dir`, where `layout` (the eval's fixture
-    /// schema) says it lives. See [`RoleLayout`].
     pub fn for_fixture(fixture_dir: &std::path::Path, layout: &RoleLayout, role_id: &str) -> Result<Self> {
         crate::role_inputs::read_fixture_role(fixture_dir, layout, role_id)
     }
 
-    /// Where these inputs' role comes from, as `dispatch.start` records it.
     pub fn source(&self) -> darkmux_flow::payload::RoleInputSource {
         match self {
             LabInputs::Eval(eval) => eval.source(),
@@ -445,115 +121,41 @@ impl LabInputs {
     }
 }
 
-/// (#3363) Refuse a lab run whose role cannot be loaded from `inputs`: a
-/// role the inputs were not read for, or (bound to no fixture) a role
-/// darkmux does not compile in. The same refusal the dispatch would give,
-/// for the lab's preflight to give before any model loads.
+/// (#3363) The dispatch's own refusal, given by the lab's preflight before any model loads.
 pub fn check_lab_role(inputs: &LabInputs, role_id: &str) -> Result<()> {
     crate::role_inputs::check_lab_role(inputs, role_id)
 }
 
-/// (#3363) The role manifest a lab dispatch with `inputs` runs, loaded and
-/// refused exactly as its dispatch would: for a lab check that must judge the
-/// same role the dispatch uses rather than the home folder's.
+/// (#3363) Loaded exactly as the dispatch would, so a lab check judges the same role.
 pub fn lab_role(inputs: &LabInputs, role_id: &str) -> Result<crate::types::Role> {
     crate::role_inputs::lab_role(inputs, role_id)
 }
 
-/// Host-side compaction config passthrough to the internal runtime
-/// (#368). Each field maps 1:1 to a runtime CLI flag. The host
-/// constructs from a `Profile`; `crew::dispatch_internal::dispatch`
-/// translates to `--compact-threshold-tokens N`, `--compactor-model
-/// id`, `--compact-threshold-ratio f`, `--context-window N`,
-/// `--compact-strategy <kebab>`, `--bail-after-compactions N`, and
-/// `--compactor-custom-instructions <text>` flags. Flag names must match
-/// the runtime's parser verbatim — an unknown flag exits the container 2.
-///
-/// All optional: `None` ⇒ don't pass the flag ⇒ runtime uses its
-/// hardcoded default for that knob — EXCEPT `compactor_model` (#2571):
-/// omitting `--compactor-model` no longer falls back to a runtime default.
-/// It disables compaction outright for this dispatch. See that field's own
-/// doc.
-///
-/// (Third review round) Not every constructor reads the profile. The bare
-/// `darkmux dispatch` CLI path (`src/main.rs`) and a few other callers
-/// (`lab`'s `prompt` provider, `crawl/unit_step.rs`)
-/// build a `default()` — every field `None`, including `threshold_tokens` —
-/// and `dispatch()` patches in only `context_window`: the SELECTED model's
-/// `n_ctx` (`dispatch_internal::ensure_context_window`; #2902 — every
-/// constructor, [`Self::from_profile`] included, leaves it unset). Only
-/// [`Self::from_profile`] reads `threshold_tokens`, so a claim that the
-/// threshold-only trigger is "reachable whenever the primary is
-/// endpoint-bearing" is true on the `from_profile` paths (the lab providers
-/// that call it directly, e.g. `coding_task`/`tool_bench`, and the loop
-/// override in `lab/loop_report.rs`) and false on the `default()` paths,
-/// where `threshold_tokens` never becomes `Some` regardless of what the
-/// profile declares.
+/// (#368) Maps 1:1 to runtime CLI flags, whose names must match its parser (an unknown flag exits 2). `None`
+/// omits the flag; a `default()` caller gets only `context_window` patched in (#2902).
 #[derive(Debug, Clone, Default)]
 pub struct CompactionDispatchArgs {
-    /// Absolute trigger. Set from `profile.runtime.compaction.threshold_tokens`
-    /// (typed v0.1 field, #357).
     pub threshold_tokens: Option<u32>,
-    /// Compactor model override. `None` by default, overlaid from the
-    /// machine's bound `internal.utility` model via `apply_utility_model`
-    /// below. **Still `None` after that overlay ⇒ no compactor at all for
-    /// this dispatch (#2571)** — the runtime no longer has a hardcoded
-    /// fallback to fall back to; omitting `--compactor-model` disables
-    /// compaction outright rather than addressing an identifier nothing
-    /// loaded. See [`Self::unset_compactor_warning`].
+    /// (#2571) Overlaid from `internal.utility`; still `None` means no compactor for this dispatch.
     pub compactor_model: Option<String>,
-    /// (#2808) The window the COMPACTOR itself loads at — its own declared
-    /// `n_ctx` from the active profile, or the primary's as a named fallback,
-    /// whichever `resolve_compactor_load_window` picked. Distinct from
-    /// `context_window`, which is the PRIMARY's.
-    ///
-    /// Without it the runtime builds a compaction excerpt against the
-    /// primary's budget and posts it to a model that may be a quarter the
-    /// size, which LMStudio answers with HTTP 400 every time. Measured on the
-    /// dogfood profile (32,000 primary, 16,000 compactor): 69 consecutive
-    /// refusals, zero successful compactions, thread running away to 49,000.
+    /// (#2808) The compactor's own load window: an excerpt sized for the primary got HTTP 400 from a smaller compactor.
     pub compactor_context_window: Option<u32>,
-    /// Adaptive-trigger fraction (0.1-0.9). Set from typed
-    /// `profile.runtime.compaction.threshold_ratio` (#368 T2-A).
     pub threshold_ratio: Option<f32>,
-    /// Primary model's loaded context window. Set from
-    /// `profile.models[primary].n_ctx`. Required for the formula
-    /// trigger to compute; absent ⇒ formula trigger is disabled
-    /// even when `threshold_ratio` is set.
+    /// Required for the formula trigger; absent disables it even with `threshold_ratio` set.
     pub context_window: Option<u32>,
-    /// Compaction strategy. Set from typed
-    /// `profile.runtime.compaction.strategy` (#372 T2-A). When
-    /// `None`, runtime uses default Narrative. Setting
-    /// `Some(StructuredSlot)` opts the dispatch into tier-2.
+    /// (#372) `None` is Narrative; `Some(StructuredSlot)` opts into tier-2.
     pub strategy: Option<darkmux_types::CompactionStrategy>,
-    /// (#377) Escalation bound — after this many compactions, the
-    /// runtime emits `TerminalReason::EscalationTriggered` and exits
-    /// instead of continuing the agent loop. Set from
-    /// `profile.runtime.compaction.reserve.bail_after_compactions`
-    /// (typed field that landed in #357). The KISS-doubled answer
-    /// from Beat 44 closure: *bound the cost and escalate past the
-    /// bound*. `None` disables (back-compat / unbounded).
+    /// (#377) After this many compactions the runtime exits with `EscalationTriggered`. `None` is unbounded.
     pub bail_after_compactions: Option<u32>,
-    /// (#383) Operator-tunable text appended to the compactor's
-    /// system prompt at compaction time. Set from typed
-    /// `profile.runtime.compaction.custom_instructions`. Schema
-    /// isolation: reads ONLY the typed field.
+    /// (#383) Appended to the compactor's system prompt; read only from the typed field.
     pub custom_instructions: Option<String>,
-    /// (#3207) The compactor's chat-completions URL when the utility model is
-    /// on an UNMANAGED endpoint (`--compactor-chat-url`), as the container
-    /// reaches it. `None`: the compactor talks to the LM Studio at
-    /// `--base-url`, as before. Set only by the dispatch path
-    /// (`dispatch_internal::apply_unmanaged_compactor`).
+    /// (#3207) The compactor's URL on an unmanaged endpoint; `None` uses LM Studio at `--base-url`.
     pub compactor_chat_url: Option<String>,
-    /// (#3207) That endpoint's request dialect (`--compactor-dialect`), set
-    /// with `compactor_chat_url` and only then.
+    /// (#3207) Set with `compactor_chat_url` and only then.
     pub compactor_dialect: Option<darkmux_types::Dialect>,
 }
 
-/// (#590/#1282) A profile's DEFAULT model's declared `n_ctx`: the window a
-/// caller with no role (so no selection) sizes against. `None` when the
-/// default model declares none. A dispatch never uses this for its own
-/// compaction; it uses the selected model's window (#2902).
+/// (#590, #1282) For a role-less caller; a dispatch uses the selected model's window instead (#2902).
 pub fn profile_default_window(profile: &darkmux_types::Profile) -> Option<u32> {
     profile
         .default_model_id()
@@ -562,62 +164,27 @@ pub fn profile_default_window(profile: &darkmux_types::Profile) -> Option<u32> {
 }
 
 impl CompactionDispatchArgs {
-    /// Derive from a profile (operator's tuning source-of-truth).
-    /// Reads the typed fields under `profile.runtime.compaction.*`.
-    /// Leaves `context_window` unset (#2902): `dispatch()` fills it with the
-    /// SELECTED model's window.
+    /// Leaves `context_window` unset (#2902): `dispatch()` fills it with the selected model's window.
     pub fn from_profile(profile: &darkmux_types::Profile) -> Self {
         let comp = profile.runtime.as_ref().and_then(|r| r.compaction.as_ref());
         let threshold_tokens = comp
             .and_then(|c| c.threshold_tokens)
             .and_then(|v| u32::try_from(v).ok());
-        // (#368 clean break) Compactor model is a typed field only —
-        // no legacy-shape `extras["model"]` fallback. There is no
-        // `compaction.compactor_model` field on the profile schema, so
-        // this always starts `None` here; `apply_utility_model` (called
-        // by dispatchers that have the machine registry) overlays the
-        // bound `internal.utility` model afterward. If THAT is also
-        // unset, `compactor_model` stays `None` all the way through —
-        // and since #2571 that means no compactor for this dispatch,
-        // not a silent fallback to the runtime's old hardcoded default.
+        // (#2571) Always `None` here; `apply_utility_model` overlays `internal.utility`.
         let compactor_model: Option<String> = None;
-        // (#368 clean break) Read from the typed schema field.
-        // Operators wanting the adaptive trigger set
-        // `profile.runtime.compaction.threshold_ratio` directly.
         let threshold_ratio = comp.and_then(|c| c.threshold_ratio).map(|f| f as f32);
-        // (#2902 review M2) The window is NOT taken from the profile here.
-        // It belongs to the model the dispatch SELECTS, which a profile alone
-        // cannot name (selection needs the role): `dispatch()` fills it from
-        // the one resolver (`resolve_dispatch_compaction`). Prefilling the
-        // DEFAULT model's `n_ctx` here made every caller that builds args
-        // from a profile (the lab providers) compact a non-default selection
-        // at the wrong window, because a set window is never overwritten. An
-        // explicit window (the loop lab's override) is still set by its caller
-        // and still wins. The profile's default-model window, for the one
-        // role-less caller that needs it, is [`profile_default_window`].
+        // (#2902) Not prefilled: the window belongs to the selected model, and a set window is never overwritten.
         let context_window = None;
-        // (#372 T2-A/T2-C) Strategy is a typed field on the schema;
-        // read directly. When operator hasn't set it, runtime falls
-        // back to Narrative default.
         let strategy = comp.and_then(|c| c.strategy);
-        // (#377) Escalation bound — read from typed
-        // `compaction.reserve.bail_after_compactions` field that
-        // landed in #357. The profile-level value here is the
-        // FALLBACK; `apply_role_override` (called by dispatchers
-        // that know the role) overlays the per-role pin from the
-        // role manifest's `bail_after_compactions` field.
+        // (#377) The profile's value is the fallback; `apply_role_override` overlays the role's pin.
         let bail_after_compactions = comp
             .and_then(|c| c.reserve.as_ref())
             .and_then(|r| r.bail_after_compactions);
-        // (#383) Custom instructions — read from typed field only.
         let custom_instructions = comp.and_then(|c| c.custom_instructions.clone());
         Self {
             threshold_tokens,
             compactor_model,
-            // (#2808) Resolved at dispatch time, not from the profile blob:
-            // it depends on which model `internal.utility` actually bound,
-            // which `from_profile` does not know. `apply_compactor_residency`
-            // fills it in beside the identifier it loads.
+            // (#2808) Depends on which model `internal.utility` bound; `apply_compactor_residency` fills it.
             compactor_context_window: None,
             threshold_ratio,
             context_window,
@@ -629,61 +196,22 @@ impl CompactionDispatchArgs {
         }
     }
 
-    /// (#377) Apply per-role overrides on top of profile defaults.
-    /// Lookup chain: role override > profile default > None
-    /// (runtime default ⇒ unbounded). Call after `from_profile` from
-    /// any dispatcher that knows which role is about to run; sites
-    /// that don't have a role (phase_review adhoc) can skip the call
-    /// and the profile-level fallback applies.
+    /// (#377) Role override > profile default > unbounded.
     pub fn apply_role_override(&mut self, role: &crate::types::Role) {
         if let Some(role_bail) = role.bail_after_compactions {
             self.bail_after_compactions = Some(role_bail);
         }
     }
 
-    /// (#590) Overlay the machine-level utility model (`internal.utility`) as
-    /// the compactor, UNLESS the caller already pinned one. Call after
-    /// `from_profile` / `apply_role_override` from any dispatcher that has the
-    /// registry. The utility model is the machine's standing support model —
-    /// one global model for compaction (and future estimation / mission-
-    /// compile), decoupled from the profile. `None` (no binding) ⇒ left
-    /// untouched, which since #2571 means `compactor_model` stays `None` —
-    /// no compactor for this dispatch, not a fallback to a runtime default
-    /// (the runtime no longer has one). See [`Self::unset_compactor_warning`]
-    /// for the operator-facing disclosure this leaves for the caller to
-    /// surface.
+    /// (#590) Overlays `internal.utility` unless the caller pinned one; no binding means no compactor (#2571).
     pub fn apply_utility_model(&mut self, utility_model_id: Option<&str>) {
         if self.compactor_model.is_none() {
             self.compactor_model = utility_model_id.map(str::to_string);
         }
     }
 
-    /// (MUST FIX 1, #2571 follow-up) The host-side twin of the runtime's
-    /// own `compactor_disclosure_message`: fires under the identical
-    /// condition (`compactor_model` still `None` after every overlay, but a
-    /// real compaction trigger IS configured, so compaction would otherwise
-    /// have fired) at the point the host is about to apply — or, in this
-    /// case, skip applying — the compaction flags to the dispatch.
-    ///
-    /// (Second review round) The original version gated on `context_window`
-    /// alone, which left the absolute-threshold-only mode silent — the
-    /// compaction trigger also fires on `threshold_tokens` with no window
-    /// at all, and `CompactionDispatchArgs::from_profile` reads that field
-    /// independently of `context_window`. (Third review round: NOT
-    /// reachable on the bare `darkmux dispatch` path — that path builds a
-    /// `default()` args struct, never `from_profile`, so `threshold_tokens`
-    /// stays `None` there regardless of the profile; only `context_window`
-    /// gets a profile-derived fallback, via `ensure_context_window`. The
-    /// threshold-only arm is reachable through the paths that DO call
-    /// `from_profile` — the lab providers that derive compaction from a
-    /// profile up front, e.g. `coding_task`/`tool_bench`, and the loop
-    /// override in `lab/loop_report.rs`, which applies its overrides on top
-    /// of an already-`from_profile`-derived config.) A dispatch configured
-    /// threshold-only with no compactor, on any of those paths, is exactly
-    /// the long dispatch that would have compacted and now silently
-    /// doesn't. Fires on EITHER trigger now;
-    /// `None` only when a compactor is configured, or when neither trigger
-    /// is set (nothing was ever going to compact either way).
+    /// (#2571) The host-side twin of the runtime's disclosure: fires when no compactor is set but either trigger
+    /// (`context_window` or `threshold_tokens`) is, so a dispatch that would have compacted says it will not.
     pub fn unset_compactor_warning(&self) -> Option<String> {
         if self.compactor_model.is_some() {
             return None;
@@ -714,38 +242,20 @@ pub struct DispatchResult {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
-    /// The session this dispatch ran under (`opts.session`).
     pub session_id: SessionId,
-    /// The role execution this dispatch was: the id every one of its
-    /// records names, and the address of the findings it recorded. `None`
-    /// only for a result no local execution produced (a dispatch routed to
-    /// a peer machine, whose records carry the peer's own ids).
+    /// The id every record of this execution names. `None` only for a result routed to a peer.
     pub execution: Option<ExecutionId>,
-    /// Host path where the internal runtime's `.darkmux-runtime/`
-    /// bookkeeping landed (the dir mounted into the container at
-    /// `/darkmux-out`). `None` when the dispatch path doesn't produce
-    /// out-of-band bookkeeping (e.g. the unmanaged-endpoint single-shot path).
+    /// The host dir mounted at `/darkmux-out`; `None` for paths with no bookkeeping (the single-shot path).
     pub out_dir: Option<PathBuf>,
-    /// This dispatch's trajectory, as the live tailer folded it while the
-    /// container ran: the dispatch's one reading of its trajectory. Callers
-    /// take their counts from here and never re-read the trajectory from
-    /// `out_dir`, which the model can write to. `None` when the dispatch path
-    /// produces no trajectory (the single-shot and remote paths), or when the
-    /// result was rebuilt from a crew-of-one step's packed output, which
-    /// carries the envelope and not the fold.
+    /// The live tailer's fold, the one reading of the trajectory: never re-read from `out_dir`, which the model can
+    /// write to.
     pub trajectory: Option<darkmux_trajectory::TrajectoryFold>,
 }
 
-/// Process-local monotonic counter — guarantees uniqueness for rapid
-/// successive [`fresh_nonce`] calls in the same process even when the
-/// wall-clock micros component collides (loops faster than the system clock).
+/// The counter keeps rapid calls unique when the micros collide.
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh nonce for an ad-hoc dispatch's session
-/// ([`SessionId::adhoc`]): `<unix_micros>-<process_counter>`. The micros
-/// distinguish calls across processes, the counter calls within one, so no
-/// two calls return the same string (#88: a reused session pollutes one
-/// task with another's context).
+/// (#88) Micros distinguish processes, the counter calls within one: a reused session pollutes another task.
 pub fn fresh_nonce() -> String {
     let micros = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -755,29 +265,10 @@ pub fn fresh_nonce() -> String {
     format!("{micros}-{counter}")
 }
 
-/// Resolve the path to the optional operator-identity file (#147).
-/// Defaults to `<darkmux root>/identity.md`. The `DARKMUX_IDENTITY_PATH`
-/// env var overrides — used by tests, also available for operators
-/// with multi-user / multi-identity setups.
-///
-/// (#2450) The fallback routes through `paths::resolve` rather than straight
-/// at `dirs::home_dir()`. This one is a READ, not a write, which makes it the
-/// most privacy-bearing member of the class rather than the least: the file's
-/// CONTENT is injected into the dispatch's system prompt, so before this fix a
-/// `DARKMUX_HOME`-scoped install (a sandbox, a CI run, a second persona) read
-/// the operator's REAL `~/.darkmux/identity.md` and sent it to the model.
-/// Probed and confirmed broken before this fix.
-///
-/// `ForceUser`, deliberately — the operator's identity is user-global, and
-/// `Auto` would silently switch personas based on which directory the process
-/// happened to be standing in. `ForceUser` still honors `DARKMUX_HOME` (that
-/// branch short-circuits ahead of the scope match), which is the bug fixed.
+/// (#2450) `ForceUser` through `paths::resolve`: honors `DARKMUX_HOME`, so a scoped install never sends the
+/// operator's real identity to the model.
 fn identity_path() -> Option<PathBuf> {
-    // env(DARKMUX_IDENTITY_PATH) > config.dirs.identity > <darkmux root>/identity.md
-    // (#661 Slice 3). Always `Some` since #2450 — `paths::resolve` has its own
-    // no-HOME fallback, so the old "no HOME and no override" None arm is gone.
-    // The Option is kept because callers already treat a missing path and a
-    // missing FILE identically (the identity file is optional by design).
+    // env(DARKMUX_IDENTITY_PATH) > config.dirs.identity > <darkmux root>/identity.md (#661). Always `Some` since #2450.
     darkmux_types::config_access::identity_path_override().or_else(|| {
         Some(
             darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser)
@@ -787,19 +278,7 @@ fn identity_path() -> Option<PathBuf> {
     })
 }
 
-/// Load the operator-identity content from `~/.darkmux/identity.md` if
-/// present. Returns `Some(content)` when the file exists and is
-/// non-empty, `None` otherwise. The file is optional — when absent, the
-/// bootstrap-chatter pain class observed in the experiment surfaces
-/// naturally and the operator can decide whether to author the file.
-///
-/// **Bounded scope** (#147): the identity file is intended for stable
-/// operator-identity primitives — name, pronouns, timezone, work-mode
-/// preference, language preference. Explicit non-goals: engagement
-/// context (lives in dispatch messages per the engagement-not-CLI
-/// doctrine), project-specific knowledge (lives in CLAUDE.md per
-/// project), vision-bearing content (lives in the frontier orchestrator,
-/// not in static files).
+/// (#147) Optional; meant only for stable identity primitives, never engagement or project context.
 fn load_operator_identity() -> Option<String> {
     let path = identity_path()?;
     let content = fs::read_to_string(&path).ok()?;
@@ -811,17 +290,7 @@ fn load_operator_identity() -> Option<String> {
     }
 }
 
-/// Compute the "effective" system prompt for a role — the role's
-/// authored .md prompt, optionally augmented with operator-identity
-/// content from `~/.darkmux/identity.md` (#147).
-///
-/// When the identity file is absent or empty: returns the role prompt
-/// unchanged. The bootstrap chatter the operator sees is the agent's
-/// honest surfacing of the missing context.
-///
-/// When the identity file is present: appends an `## About the operator`
-/// section to the role prompt. Called from `dispatch_internal::dispatch`
-/// before the system prompt is sent to the runtime.
+/// (#147) Appends an `## About the operator` section when the identity file is present.
 pub(crate) fn augment_prompt_with_identity(role_prompt: &str) -> String {
     match load_operator_identity() {
         Some(identity) => format!(
@@ -832,15 +301,10 @@ pub(crate) fn augment_prompt_with_identity(role_prompt: &str) -> String {
     }
 }
 
-/// Max chars of stderr carried in the dispatch-error flow record (#1042).
-/// `pub(crate)` so the internal-runtime path reuses the same bound.
+/// Bound on stderr carried in the dispatch-error record (#1042).
 pub(crate) const STDERR_EXCERPT_MAX: usize = 4000;
 
-/// TAIL excerpt of `content` to `max` chars (char-safe, never mid-UTF-8), with a
-/// leading marker when truncated. Unlike [`cap_parent_output`] (a head), this
-/// keeps the END — a failing process's actual error almost always lands at the
-/// tail of stderr. `max == 0` means "no cap". Pure, for testability. (#1042)
-/// `pub(crate)` so the internal-runtime path emits the same bounded excerpt.
+/// A tail, unlike [`cap_parent_output`]: a failing process's error lands at the end. `max == 0` is no cap (#1042).
 pub(crate) fn tail_excerpt(content: &str, max: usize) -> String {
     let trimmed = content.trim_end();
     let n = trimmed.chars().count();
@@ -851,60 +315,32 @@ pub(crate) fn tail_excerpt(content: &str, max: usize) -> String {
     format!("[… stderr truncated, showing last {max} of {n} chars]\n{tail}")
 }
 
-/// Run a single dispatch end-to-end.
-///
-/// Local dispatch entry point. Runs the role through the in-house
-/// container-bounded runtime on THIS machine. Never routes across the
-/// fleet — the local-vs-remote routing decision lives in
-/// `fleet::dispatch_routed` (#463 cycle-break: moved up so `crew` doesn't
-/// depend on `fleet`). User-facing callers go through
-/// `fleet::dispatch_routed`; the fleet runner (already on the chosen
-/// machine) calls this directly.
+/// Local only: routing lives in `fleet::dispatch_routed` (#463), which user-facing callers go through.
 pub fn dispatch(opts: DispatchOpts) -> Result<DispatchResult> {
     crate::dispatch_internal::dispatch(opts)
 }
 
-/// (#1698 Packet B) Container-free single-shot dispatch entry point — see
-/// `dispatch_internal::dispatch_local_single_shot`'s own doc for the full
-/// contract. A caller-injectable `local_dispatch` primitive for
-/// `fleet::dispatch_routed_via` (the same substitution seam #1509 built
-/// for `dispatch_as_crew_of_one`), never routed across the fleet itself.
+/// (#1698) A caller-injectable `local_dispatch` primitive for `fleet::dispatch_routed_via`.
 pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> {
     crate::dispatch_internal::dispatch_local_single_shot(opts)
 }
 
-/// What a one-call dispatch with these options would send around the
-/// message: the resolved model's declared context window and the system
-/// prompt's length in UTF-8 bytes. `None` when the dispatch would not be one
-/// call (the container path, a role that grants tools, a forced container),
-/// where no completion cap is sent. See
+/// `None` when the dispatch is not one call (container path, tool grants, forced container). See
 /// `dispatch_internal::one_call_context`.
 pub fn one_call_context(opts: &DispatchOpts) -> Result<Option<OneCallContext>> {
     crate::dispatch_internal::one_call_context(opts)
 }
 
-/// The window and prompt size of a one-call dispatch ([`one_call_context`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OneCallContext {
-    /// The selected model's id.
     pub model: String,
-    /// The window the profile declares for that model, when it declares one.
     pub n_ctx: Option<u32>,
-    /// The most output tokens the profile says that model may return in one
-    /// reply, when it says.
     pub max_output_tokens: Option<u32>,
-    /// The system prompt the call would send, in UTF-8 bytes.
     pub system_prompt_bytes: usize,
-    /// The same system prompt, in characters.
     pub system_prompt_chars: usize,
 }
 
-/// (#1698 Packet B2 gate) True when a dispatch with this (role, profile)
-/// would send the conversation off this machine (an unmanaged endpoint, other
-/// than the default engine on loopback, #316) — the data-boundary question a caller
-/// that COMPOSES its own payload must answer before assembling it. Fails
-/// closed (unresolvable ⇒ `true`). See
-/// `dispatch_internal::dispatch_leaves_this_machine`'s own doc.
+/// (#1698, #316) The data-boundary question a caller composing its own payload must answer first. Fails closed.
 pub fn dispatch_leaves_this_machine(
     role_id: &str,
     profile_name: Option<&str>,
@@ -913,13 +349,9 @@ pub fn dispatch_leaves_this_machine(
     crate::dispatch_internal::dispatch_leaves_this_machine(role_id, profile_name, config_path)
 }
 
-/// (#2917) The local LM Studio instance a dispatch would send to — see
-/// `dispatch_internal::LocalTarget`.
 pub use crate::dispatch_internal::LocalTarget;
 
-/// (#2917) The local instance a dispatch with this (role, profile) would
-/// send to, `None` when it targets no local instance (remote endpoint,
-/// unresolvable). See `dispatch_internal::dispatch_local_target`'s own doc.
+/// (#2917) `None` when it targets no local instance (remote endpoint, unresolvable).
 pub fn dispatch_local_target(
     role_id: &str,
     profile_name: Option<&str>,
@@ -928,40 +360,24 @@ pub fn dispatch_local_target(
     crate::dispatch_internal::dispatch_local_target(role_id, profile_name, config_path)
 }
 
-/// (#2917) The machine utility model's instance, as a utility job addresses
-/// it. See `dispatch_internal::utility_local_target`'s own doc.
 pub fn utility_local_target(config_path: Option<&str>) -> Option<LocalTarget> {
     crate::dispatch_internal::utility_local_target(config_path)
 }
 
-/// (#3207) The machine utility binding with its endpoint. See
-/// `dispatch_internal::resolve_utility_target_internal`'s own doc.
 pub fn utility_target(config_path: Option<&str>) -> anyhow::Result<Option<crate::target::UtilityTarget>> {
     crate::dispatch_internal::resolve_utility_target_internal(config_path)
 }
 
-/// Outcome of the `dispatch()` routing-decision branch. Extracted as a
-/// pure shape so the (Some(machine), local_machine_id) matrix is
-/// unit-testable without filesystem / env-var setup. (Wave-E.7 #255)
+/// A pure shape so the (machine, local id) matrix is unit-testable (#255).
 #[derive(Debug, PartialEq)]
 pub enum RoutingDecision {
-    /// Run locally. `matches_was_explicit=true` when the operator
-    /// passed `--machine` matching the local id (vs. the no-`--machine`
-    /// case where local is the implicit default).
+    /// `matches_was_explicit`: `--machine` named the local id, rather than local being the default.
     Local { matches_was_explicit: bool },
-    /// Route via the work queue to `target`. `local_unknown=true`
-    /// signals the publisher couldn't resolve its own machine_id —
-    /// caller should emit an operator-visible warning before routing.
+    /// `local_unknown`: the local machine_id could not be resolved; warn before routing.
     Remote { target: String, local_unknown: bool },
 }
 
-/// Emit a `dispatch route` flow record at the moment the routing decision
-/// is made, under the dispatch's own session, so the topology UI pairs it with
-/// the dispatch's later records.
-///
-/// After #590 the only routed path is explicit `--machine`
-/// (`target_machine: Some(id)`, `decision: pinned`); the tier
-/// auto-route arm was retired, so `decision: auto` no longer occurs.
+/// Emitted under the dispatch's own session, so the topology UI pairs it with the dispatch's later records.
 pub fn emit_route_record(opts: &DispatchOpts, target_machine: Option<&str>) {
     let payload = build_route_payload(target_machine, opts.profile_name.as_deref());
     let _ = darkmux_flow::record(build_session_record(
@@ -973,21 +389,8 @@ pub fn emit_route_record(opts: &DispatchOpts, target_machine: Option<&str>) {
     ));
 }
 
-/// Construct the payload for a `dispatch route` flow record (#247
-/// PR-C). Pure; testable in isolation. After #590 the payload carries
-/// the advisory `target_machine` hint + the `decision` verdict only —
-/// the former `role_tier` / `local_tier` fields are gone with tier
-/// routing. `target_machine: Some(id)` signals an operator-pinned
-/// explicit-machine dispatch; `None` is the local-fallthrough case (so
-/// `decision` reduces to {`pinned`, `local`}). The #556 topology UI
-/// previously colored edges by `role_tier`/`local_tier`; keeping
-/// `target_machine` + `decision` is the agreed minimum the route record
-/// must still carry.
-///
-/// (#2916 stage 2) A routed dispatch also carries `profile_address`, the
-/// `profile@machine` it was sent as, so the sender's own record says what
-/// it asked for. Token counts are never on the sender's records: the
-/// machine that runs the model counts them (decision 6).
+/// (#247, #590) `target_machine` and `decision` (`pinned` or `local`), the minimum the topology UI needs. (#2916)
+/// A routed dispatch adds `profile_address`; token counts stay with the machine that runs the model.
 fn build_route_payload(target_machine: Option<&str>, profile: Option<&str>) -> darkmux_flow::payload::DispatchRoutePayload {
     darkmux_flow::payload::DispatchRoutePayload {
         target_machine: target_machine.map(str::to_string),
@@ -1004,23 +407,13 @@ fn build_route_payload(target_machine: Option<&str>, profile: Option<&str>) -> d
     }
 }
 
-/// Pure-function routing decision. `machine` is the operator's
-/// `--machine` flag (None when omitted); `local_machine_id` is what
-/// `flow::resolve_machine_id()` returned for the current process.
-///
-/// Decision matrix:
-/// - `(None, _)` → Local (no override; existing local-path behavior)
-/// - `(Some(t), Some(l))` where `t == l` → Local (matches_was_explicit=true)
-/// - `(Some(t), Some(l))` where `t != l` → Remote (normal cross-machine)
-/// - `(Some(t), None)` → Remote with `local_unknown=true` (operator-
-///   visible warning; PR-C.3 review MEDIUM)
+/// An unknown local id with a target routes remotely with `local_unknown` set, for a visible warning.
 pub fn routing_decision(machine: Option<&str>, local_machine_id: Option<&str>) -> RoutingDecision {
     match (machine, local_machine_id) {
         (None, _) => RoutingDecision::Local {
             matches_was_explicit: false,
         },
-        // (#2916) Machine names are ASCII case-insensitive: `--machine
-        // MacBook-Pro` on the machine named `macbook-pro` runs here.
+        // (#2916) Machine names are ASCII case-insensitive.
         (Some(t), Some(l)) if t.eq_ignore_ascii_case(l) => RoutingDecision::Local {
             matches_was_explicit: true,
         },
@@ -1035,25 +428,15 @@ pub fn routing_decision(machine: Option<&str>, local_machine_id: Option<&str>) -
     }
 }
 
-/// (#1127) Max prompt-text length stamped on a `dispatch.start` record. The
-/// full prompt is operator-useful run context (the viewer renders it as a
-/// collapsed block), but an unbounded paste would bloat the per-day JSONL +
-/// the Redis stream — so cap the EMITTED text. The cost is one capped string
-/// per dispatch (start is one record per dispatch, not per turn). `prompt_chars`
-/// always carries the FULL length, so the viewer detects truncation by
-/// comparing it against the stored text's length.
+/// (#1127) Caps the emitted prompt so a paste cannot bloat the day files and stream; `prompt_chars` carries the
+/// full length, so the viewer detects truncation.
 pub(crate) const MAX_PROMPT_PAYLOAD_CHARS: usize = 16_000;
 
-/// Char-safe truncation of a prompt for the `dispatch.start` payload.
 pub(crate) fn capped_prompt(s: &str) -> String {
     s.chars().take(MAX_PROMPT_PAYLOAD_CHARS).collect()
 }
 
-/// The fields every crew-built record shares, laid over a record already
-/// built for its session (or execution): the phase, the model, and the
-/// payload with its step attributed. A payload that already names its step
-/// keeps it, and one whose type has no `step_id` (or a session that is not a
-/// step's) is unchanged.
+/// A payload that already names its step keeps it; one with no `step_id`, or a non-step session, is unchanged.
 fn crew_fields(
     base: darkmux_flow::FlowRecord,
     session: &SessionId,
@@ -1073,10 +456,7 @@ fn crew_fields(
     record
 }
 
-/// Build a dispatch-stage flow record OF `execution` carrying `payload`, whose
-/// action is the payload's (#204). The one builder of an execution's own
-/// records: it stamps the execution the way
-/// [`darkmux_flow::FlowRecord::for_execution`] does.
+/// (#204) The one builder of an execution's own records, stamped as `FlowRecord::for_execution` does.
 pub fn build_dispatch_record(
     level: darkmux_flow::Level,
     role_id: &str,
@@ -1098,9 +478,7 @@ pub fn build_dispatch_record(
     crew_fields(base, session, darkmux_flow::FlowSource::CrewDispatch, model, phase_id)
 }
 
-/// Build a dispatch-stage flow record that is NOT of an execution: a route
-/// decision, a radio route, a coder-phase lifecycle or step result. Its
-/// action is not execution-grain, so it carries no execution id.
+/// Not execution-grain, so it carries no execution id.
 pub fn build_session_record(
     level: darkmux_flow::Level,
     handle: &str,
@@ -1119,11 +497,7 @@ pub fn build_session_record(
     crew_fields(base, session, darkmux_flow::FlowSource::CrewDispatch, None, phase_id)
 }
 
-/// Build a telemetry flow record OF `execution` (#557 slice 2). Same shape
-/// as `build_dispatch_record` but `category = Telemetry` and
-/// the `source` is caller-supplied (`Detector`, `Runtime`, …) so the
-/// observability viewer can discriminate telemetry sub-streams. The
-/// payload carries the instrument-specific fields.
+/// (#557) `source` is caller-supplied so the viewer can tell telemetry sub-streams apart.
 #[allow(clippy::too_many_arguments)]
 pub fn build_telemetry_record(
     level: darkmux_flow::Level,
@@ -1155,18 +529,15 @@ mod tests {
         TelemetryRuntimePayload,
     };
 
-    /// A cycle finding carrying `detail`, with nothing else set.
     fn cycle_finding(detail: &str) -> TelemetryDetectorPayload {
         TelemetryDetectorPayload::new(DetectorKind::Cycle, DetectorSeverity::Warn, detail.to_string())
     }
 
-    /// An empty `dispatch.start` payload.
     fn start() -> darkmux_flow::Payload {
         darkmux_flow::Payload::DispatchStart(DispatchStartPayload::default())
     }
     use tempfile::TempDir;
 
-    // ─── #1042 stderr tail excerpt for the dispatch-error record ───────
     #[test]
     fn tail_excerpt_keeps_the_tail_with_marker_when_truncated() {
         let s: String = ('a'..='z').cycle().take(100).collect(); // 100 ASCII chars
@@ -1180,7 +551,6 @@ mod tests {
 
     #[test]
     fn tail_excerpt_returns_full_trimmed_when_under_cap() {
-        // trailing whitespace trimmed; no marker when within the cap.
         assert_eq!(tail_excerpt("boom: exit 2\n\n", 4000), "boom: exit 2");
     }
 
@@ -1191,8 +561,7 @@ mod tests {
 
     #[test]
     fn tail_excerpt_is_char_safe_on_multibyte() {
-        // The tail must fall on a char boundary — never panic / split a UTF-8
-        // scalar. "héllo wörld 日本語" is 15 chars; last 3 = 日本語.
+        // "héllo wörld 日本語" is 15 chars; last 3 = 日本語.
         let out = tail_excerpt("héllo wörld 日本語", 3);
         assert!(out.starts_with("[… stderr truncated, showing last 3 of 15 chars]\n"));
         assert!(out.ends_with("日本語"));
@@ -1203,7 +572,6 @@ mod tests {
         assert_eq!(tail_excerpt("abcde", 5), "abcde"); // n == max → no truncation
     }
 
-    // ─── #590 apply_utility_model overlay ─────────────────────────────
 
     #[test]
     fn apply_utility_model_sets_compactor_when_unset() {
@@ -1230,7 +598,6 @@ mod tests {
         assert!(c.compactor_model.is_none());
     }
 
-    // ─── MUST FIX 1 (#2571 follow-up): host-side unset-compactor warning ──
 
     #[test]
     fn unset_compactor_warning_fires_when_no_compactor_and_a_window_is_set() {
@@ -1264,17 +631,6 @@ mod tests {
         assert_eq!(c.unset_compactor_warning(), None);
     }
 
-    /// (Second review round) The threshold-only reachable case: on a
-    /// `from_profile`-derived config, an endpoint-bearing primary (or any
-    /// profile with no declared `n_ctx`) leaves `context_window` `None`,
-    /// but `threshold_tokens` is read independently from
-    /// `profile.runtime.compaction.threshold_tokens` — a real, reachable
-    /// compaction trigger on the paths that call `from_profile` (the lab
-    /// providers that derive compaction from a profile up front, and the
-    /// loop override in `lab/loop_report.rs`; the bare `darkmux dispatch`
-    /// path never reads `threshold_tokens` from the profile at all — see
-    /// this struct's doc) — one the pre-fix version of this function stayed
-    /// silent about.
     #[test]
     fn unset_compactor_warning_fires_when_no_compactor_and_only_a_threshold_is_set() {
         let c = CompactionDispatchArgs {
@@ -1291,14 +647,7 @@ mod tests {
         );
     }
 
-    // ─── #557 slice 2 build_telemetry_record ──────────────────────────
 
-    /// `build_telemetry_record` differs from the work-category dispatch
-    /// builder in exactly two fields: `category = Telemetry` and a
-    /// caller-supplied `source`. Everything else (tier=Local,
-    /// stage=Dispatch, handle=role_id, session_id, model, payload) is
-    /// copied verbatim. This asserts the discriminating fields plus the
-    /// payload round-trip.
     #[test]
     fn build_telemetry_record_has_telemetry_category_and_caller_source() {
         let payload = cycle_finding("`read` called 3× in the last 10 tool calls");
@@ -1322,11 +671,6 @@ mod tests {
         assert_eq!(rec.payload_json(), serde_json::to_value(&payload).unwrap());
     }
 
-    /// The observability viewer discriminates telemetry sub-streams on
-    /// the *serialized* `category` + `source` strings. Confirm a
-    /// telemetry record serializes to `"category":"telemetry"` and
-    /// `"source":"detector"` (the wire-level contract the demo viewer
-    /// keys on; it then aliases `payload` → `fields` client-side).
     #[test]
     fn telemetry_record_serializes_with_telemetry_category_and_detector_source() {
         let rec = build_telemetry_record(
@@ -1341,16 +685,10 @@ mod tests {
         let v = serde_json::to_value(&rec).unwrap();
         assert_eq!(v["category"], "telemetry");
         assert_eq!(v["source"], "detector");
-        // payload (aliased to `fields` viewer-side) round-trips on the wire.
         assert_eq!(v["payload"]["kind"], "cycle");
     }
 
-    // ─── #247 PR-C build_route_payload (post-#590 single-stream shape) ─
 
-    /// Local-fallthrough payload — no target_machine; decision="local".
-    /// After #590 the tier auto-route arm is gone, so the no-target case
-    /// is the local-dispatch verdict (not "auto-route"). The payload no
-    /// longer carries role_tier / local_tier.
     #[test]
     fn build_route_payload_no_target_has_local_decision() {
         let p = serde_json::to_value(build_route_payload(None, None)).unwrap();
@@ -1366,11 +704,6 @@ mod tests {
         );
     }
 
-    /// Pinned payload — operator-supplied advisory target_machine;
-    /// decision="pinned". The explicit-machine path still emits a
-    /// dispatch route record so the audit trail (and the #556 topology
-    /// UI) capture that the operator made the decision (not the
-    /// substrate).
     #[test]
     fn build_route_payload_pinned_has_target_and_pinned_decision() {
         let p = serde_json::to_value(build_route_payload(Some("laptop"), None)).unwrap();
@@ -1378,8 +711,6 @@ mod tests {
         assert_eq!(p["decision"], "pinned");
     }
 
-    /// Minimum #556-coordination shape: every route record carries
-    /// exactly `target_machine` + `decision` and nothing tier-shaped.
     #[test]
     fn build_route_payload_minimum_shape_is_target_and_decision() {
         let p = serde_json::to_value(build_route_payload(Some("studio"), None)).unwrap();
@@ -1389,9 +720,6 @@ mod tests {
         assert_eq!(keys, vec!["decision", "target_machine"]);
     }
 
-    /// (#2916 stage 2) A dispatch sent as `profile@machine` records the
-    /// address it asked for (additive; a local dispatch carries none), and
-    /// never a token count: the machine that runs the model counts tokens.
     #[test]
     fn build_route_payload_records_the_profile_address_of_a_routed_dispatch() {
         let p = serde_json::to_value(build_route_payload(Some("studio"), Some("host"))).unwrap();
@@ -1402,7 +730,6 @@ mod tests {
         assert!(build_route_payload(None, Some("host")).profile_address.is_none(), "a local dispatch has no address");
     }
 
-    // ─── routing_decision (Wave-E.7 #255) ─────────────────────────────
 
     #[test]
     fn routing_decision_compares_machine_names_case_insensitively() {
@@ -1451,9 +778,6 @@ mod tests {
 
     #[test]
     fn routing_decision_machine_set_but_local_unknown_warns() {
-        // The case PR-C.3 review M flagged: DARKMUX_MACHINE_ID unset +
-        // hostname failure means we can't tell if --machine matches
-        // local. Route via queue + signal the warning condition.
         assert_eq!(
             routing_decision(Some("studio"), None),
             RoutingDecision::Remote {
@@ -1468,7 +792,6 @@ mod tests {
     fn augment_prompt_with_identity_passes_through_when_file_absent() {
         let tmp = TempDir::new().unwrap();
         let prev = std::env::var("DARKMUX_IDENTITY_PATH").ok();
-        // Point at a non-existent file so the lookup misses cleanly.
         unsafe {
             std::env::set_var(
                 "DARKMUX_IDENTITY_PATH",
@@ -1503,20 +826,16 @@ mod tests {
         }
 
         let augmented = augment_prompt_with_identity("# Role\n\nyou are X");
-        // Role prompt preserved verbatim at the start.
         assert!(
             augmented.starts_with("# Role\n\nyou are X"),
             "got: {augmented}"
         );
-        // About-the-operator section appended.
         assert!(
             augmented.contains("## About the operator"),
             "got: {augmented}"
         );
-        // Identity content present.
         assert!(augmented.contains("Name: Kain"), "got: {augmented}");
         assert!(augmented.contains("Asia/Kuala_Lumpur"), "got: {augmented}");
-        // Separator between role prompt and identity.
         assert!(augmented.contains("\n\n---\n\n"), "got: {augmented}");
 
         unsafe {
@@ -1539,8 +858,6 @@ mod tests {
         }
 
         let augmented = augment_prompt_with_identity("# Role\n\nyou are X");
-        // Empty/whitespace identity file = no augmentation. Operator
-        // hasn't actually authored content, so we don't fabricate a section.
         assert_eq!(augmented, "# Role\n\nyou are X");
 
         unsafe {
@@ -1551,13 +868,6 @@ mod tests {
         }
     }
 
-    /// (#2450) `identity_path()`'s built-in default must scope under
-    /// `DARKMUX_HOME`. Probed before the fix and confirmed broken: with
-    /// `DARKMUX_HOME` pointed at a throwaway root and no
-    /// `DARKMUX_IDENTITY_PATH` override, it still resolved to the operator's
-    /// REAL `~/.darkmux/identity.md` — whose CONTENT this module injects into
-    /// the dispatch system prompt, so the leak was of the operator's own
-    /// identity text into a scoped install's model calls.
     #[test]
     #[serial_test::serial]
     fn identity_path_honors_darkmux_home() {
@@ -1586,9 +896,6 @@ mod tests {
         );
     }
 
-    /// A record under a step session names its step as `payload.step_id`,
-    /// so a reader never parses the session to find it; any other session
-    /// adds nothing, and a payload that already names a step keeps it.
     #[test]
     fn a_step_sessions_records_name_their_step() {
         let step = SessionId::step(crate::test_run(), "s1");
@@ -1625,7 +932,6 @@ mod tests {
         assert!(task.payload_json().get("step_id").is_none(), "a task session names no step");
     }
 
-    // ─── #88: a fresh nonce per ad-hoc dispatch ────────────────────────────
 
     #[test]
     fn fresh_nonce_is_micros_and_counter() {
@@ -1634,19 +940,16 @@ mod tests {
         assert_eq!(parts.len(), 2, "expected <micros>-<counter>, got {nonce:?}");
         let micros: u128 = parts[0].parse().expect("micros should parse as u128");
         let _counter: u64 = parts[1].parse().expect("counter should parse as u64");
-        // Plausibly-recent timestamp (post-2020-01-01 in micros).
         assert!(micros > 1_577_836_800_000_000, "after 2020-01-01 (micros), got {micros}");
     }
 
     #[test]
     fn fresh_nonce_never_repeats_under_rapid_calls() {
-        // Microsecond resolution alone collides in a tight loop; the
-        // counter is what keeps 50 back-to-back calls distinct (#88).
+        // Micros alone collide in a tight loop; the counter keeps 50 back-to-back calls distinct (#88).
         let nonces: std::collections::HashSet<String> = (0..50).map(|_| fresh_nonce()).collect();
         assert_eq!(nonces.len(), 50, "50 rapid calls must produce 50 distinct nonces");
     }
 
-    // ─── build_dispatch_record (Phase 2 of #104) ──────────────────────────
 
     #[test]
     fn dispatch_record_carries_role_id_session_and_local_tier() {
@@ -1669,16 +972,11 @@ mod tests {
         assert!(matches!(rec.tier, darkmux_flow::Tier::Darkmux));
         assert!(matches!(rec.stage, darkmux_flow::Stage::Dispatch));
         assert!(matches!(rec.category, darkmux_flow::Category::Work));
-        // No phase passed, none stamped. A real phase-bound dispatch passes
-        // the resolved mission/phase (#714).
         assert!(rec.phase_id.is_none());
-        // ts is set to a non-empty UTC datetime string.
         assert!(!rec.ts.is_empty());
         assert!(rec.ts.ends_with('Z'), "ts should be UTC: {}", rec.ts);
     }
 
-    /// The one builder of an execution's records stamps the execution; the
-    /// builder of a record that is not of one stamps none.
     #[test]
     fn the_execution_builders_stamp_the_execution_and_the_session_builder_stamps_none() {
         let session = crate::test_session("s-exec");
@@ -1716,10 +1014,6 @@ mod tests {
 
     #[test]
     fn dispatch_record_omits_model_when_none() {
-        // None model => field is absent from serialized JSON entirely
-        // (per `skip_serializing_if = "Option::is_none"`). Old viewers
-        // tolerate the absent field; new viewers render "model: unknown"
-        // or similar.
         let rec = build_dispatch_record(
             darkmux_flow::Level::Info,
             "coder",
@@ -1738,10 +1032,6 @@ mod tests {
 
     #[test]
     fn dispatch_record_with_payload_stamps_mission_and_phase() {
-        // (#714) A phase-bound dispatch threads its mission/phase onto
-        // every flow record so the observability view groups the dispatch
-        // under its mission. The viewer keys the mission crumb/panel on
-        // `mission_id`; without this the records were ungrouped.
         let rec = build_dispatch_record(
             darkmux_flow::Level::Info,
             "coder",
@@ -1756,9 +1046,6 @@ mod tests {
 
     #[test]
     fn dispatch_record_with_payload_omits_mission_when_not_phase_bound() {
-        // A one-off dispatch (no phase) carries neither field — they
-        // serialize away (skip_serializing_if), so old viewers and the
-        // ungrouped-session rendering are untouched.
         let rec = build_dispatch_record(
             darkmux_flow::Level::Info,
             "coder",
@@ -1778,8 +1065,6 @@ mod tests {
 
     #[test]
     fn telemetry_record_with_payload_stamps_mission_and_phase() {
-        // Telemetry siblings (runtime turns, CPU samples, detector events)
-        // group under the mission too — same wire as the work records.
         let rec = build_telemetry_record(
             darkmux_flow::Level::Info,
             darkmux_flow::FlowSource::Runtime,
@@ -1795,9 +1080,6 @@ mod tests {
 
     #[test]
     fn dispatch_record_error_level_serializes_distinctly() {
-        // Error-level records render differently in the viewer (red tag,
-        // not green). Lock the error level on dispatch_error so the
-        // failure path is visually distinct from completion.
         let ok = build_dispatch_record(
             darkmux_flow::Level::Info,
             "coder",
@@ -1816,17 +1098,14 @@ mod tests {
         );
         assert!(matches!(ok.level, darkmux_flow::Level::Info));
         assert!(matches!(err.level, darkmux_flow::Level::Error));
-        // Same session_id so the viewer pairs them — this is the contract
-        // that makes computeDispatchDurations() work for the failure path
-        // too (an erroring dispatch still has a wall-clock arc).
+        // Same session_id so the viewer pairs them, which `computeDispatchDurations()` relies on for failures too.
         assert_eq!(ok.session_id, err.session_id);
     }
 }
 
 #[cfg(test)]
 mod action_vocabulary_conformance {
-    //! (#1852) The dispatch bookends a record this crate emits carry the ONE
-    //! wire spelling, read back through the same reader every consumer uses.
+    //! (#1852) The dispatch bookends this crate emits carry the one wire spelling, read back through the shared reader.
     use super::*;
 
     #[test]

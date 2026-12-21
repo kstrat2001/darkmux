@@ -1,36 +1,5 @@
-//! (#2299) `enabled: false` pruning — applied to a [`MissionConfig`] BEFORE a
-//! run is minted, so a disabled item never exists in the run at all.
-//!
-//! The operator's decision (2026-09-04): **no gray state.** A run's graph is
-//! exactly what will execute. Ten rules in a crawl config are ten plan tasks,
-//! and a nightly that wants six of them disables four; the run shows six.
-//! Provenance is the resolved-config snapshot every run keeps (it carries the
-//! flags verbatim) plus the [`PruneReport`] written beside it as
-//! `graph-report.json`, so `mission status` can say "12 steps in the config,
-//! 4 minted" without drawing anything dead. There is deliberately no CLI
-//! override: edit the JSON and run.
-//!
-//! Four rules, applied in this order:
-//!
-//! 0. **`not_selected`** (#2301) — a task the LAUNCHER deselected for this
-//!    run. `enabled: false` is the document's standing decision; this is
-//!    the operator's per-launch one (`--param rules=` on a crawl picks
-//!    which rules are planned at all). Both mean the same thing to
-//!    everything downstream — the task never exists in the run — so they
-//!    share one mechanism and differ only in the `reason` the report
-//!    records, which is what tells an operator whether to edit the JSON or
-//!    change the invocation.
-//! 1. **`disabled`** — a phase, task or step with `enabled: false` is pruned,
-//!    and everything under it is pruned with it (`parent_pruned`).
-//! 2. **`all_steps_pruned` / `all_tasks_pruned`** — a task whose steps were
-//!    all pruned is pruned; a phase whose tasks were all pruned is pruned. A
-//!    phase or task that never HAD children (a freeform phase) is untouched:
-//!    it was never going to run a step, so nothing was taken from it.
-//! 3. **`all_dependencies_pruned`** — a task whose `depends_on` names only
-//!    pruned tasks is pruned too, to a fixpoint. A task with at least one
-//!    live dependency stays and simply sees fewer inputs; pruned ids are
-//!    dropped from the survivors' `depends_on` and `reads` so the interpreter
-//!    never meets a dangling reference.
+//! (#2299, #2301) `enabled: false` and launch deselection prune a config before a run is minted: no gray state.
+//! Rules, in order: `not_selected`, `disabled`, `all_steps_pruned`/`all_tasks_pruned`, `all_dependencies_pruned`.
 
 use super::{MissionConfig, PhaseConfig, TaskConfig};
 use serde::{Deserialize, Serialize};
@@ -57,23 +26,14 @@ pub struct PruneReport {
     pub steps_minted: usize,
     #[serde(default)]
     pub pruned: Vec<Pruned>,
-    /// (#2300) One entry per growth event, appended AFTER the mint — a
-    /// `grow` template's copies are minted at a phase boundary, long after
-    /// this report is first written, so the launcher loads, appends and
-    /// saves. Empty on every run whose config declares no `grow`, and on
-    /// every pre-#2300 report (serde default), which is why it never
-    /// changes the pruning numbers above: growth ADDS tasks the config
-    /// never counted, pruning REMOVES ones it did.
+    /// (#2300) One entry per growth event, appended after the mint. Growth adds tasks the config never counted,
+    /// so it never changes the pruning numbers above.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grown: Vec<super::grow::Grown>,
 }
 
 impl PruneReport {
-    /// (#2300) The one-line human summary of what a run GREW, or `None`
-    /// when nothing did. Separate from [`summary_line`](Self::summary_line)
-    /// on purpose: that one counts what the CONFIG declared against what
-    /// was minted from it, and a grown task was never in the config's
-    /// count at all.
+    /// (#2300) Separate from [`summary_line`](Self::summary_line): a grown task was never in the config's count.
     pub fn grown_line(&self) -> Option<String> {
         if self.grown.is_empty() {
             return None;
@@ -87,14 +47,11 @@ impl PruneReport {
         )
     }
 
-    /// True when the config asked for something to be left out.
     pub fn pruned_anything(&self) -> bool {
         !self.pruned.is_empty()
     }
 
-    /// The one-line human summary every surface prints the same way. Every
-    /// number is a STEP count, so the units never mix: the parenthetical is
-    /// the steps the config left out, whatever rule removed each one.
+    /// Every number is a step count, so the units never mix.
     pub fn summary_line(&self) -> String {
         format!(
             "{} of {} steps minted ({} left out by config)",
@@ -105,18 +62,11 @@ impl PruneReport {
     }
 }
 
-/// Apply the rules with nothing deselected — `enabled: false` only.
 pub fn prune_disabled(config: &MissionConfig) -> (MissionConfig, PruneReport) {
     prune_with_selection(config, &|_| true)
 }
 
-/// (#2301) Apply the rules, with `selected` deciding which tasks this
-/// LAUNCH wants. A task `selected` returns `false` for is pruned with
-/// reason `not_selected`, exactly as if the document had disabled it.
-///
-/// Returns the pruned config (the one to mint from) and the report. A
-/// config with nothing disabled and nothing deselected comes back equal to
-/// its input with an empty `pruned` list.
+/// (#2301) A task `selected` returns `false` for is pruned as `not_selected`, as if the document disabled it.
 pub fn prune_with_selection(
     config: &MissionConfig,
     selected: &dyn Fn(&TaskConfig) -> bool,
@@ -130,7 +80,6 @@ pub fn prune_with_selection(
     let mut pruned_tasks: BTreeSet<String> = BTreeSet::new();
     let mut out_phases: Vec<PhaseConfig> = Vec::new();
 
-    // Rules 1 and 2.
     for phase in &config.phases {
         if !phase.is_enabled() {
             report.pruned.push(Pruned { id: phase.id.clone(), kind: "phase".into(), reason: "disabled".into() });
@@ -168,14 +117,12 @@ pub fn prune_with_selection(
             }
             kept_tasks.push(kept);
         }
-        // A phase emptied here is pruned by the SAME retain that handles a
-        // phase emptied by rule 3 below — one place, one reason string.
+        // A phase emptied here is pruned by the same retain as one emptied by rule 3: one place, one reason string.
         let mut kept_phase = phase.clone();
         kept_phase.tasks = kept_tasks;
         out_phases.push(kept_phase);
     }
 
-    // Rule 3, to a fixpoint: a task whose every dependency is gone goes too.
     loop {
         let mut newly: Vec<String> = Vec::new();
         for phase in &out_phases {
@@ -189,7 +136,6 @@ pub fn prune_with_selection(
             break;
         }
         for id in newly {
-            // The task's steps go with it, reported like every other child.
             let task = out_phases.iter().flat_map(|p| p.tasks.iter()).find(|t| t.id == id).cloned();
             if let Some(task) = task {
                 prune_task_with_children(&task, "all_dependencies_pruned", &mut report, &mut pruned_tasks);
@@ -199,8 +145,6 @@ pub fn prune_with_selection(
             phase.tasks.retain(|t| !pruned_tasks.contains(&t.id));
         }
     }
-    // Rule 2 for phases: a phase that HAD tasks and has none left is pruned,
-    // whether rule 1/2 or rule 3 emptied it.
     out_phases.retain(|phase| {
         let had_tasks = config.phases.iter().any(|p| p.id == phase.id && !p.tasks.is_empty());
         if had_tasks && phase.tasks.is_empty() {
@@ -213,7 +157,6 @@ pub fn prune_with_selection(
         }
         true
     });
-    // Survivors never reference a pruned task.
     for phase in &mut out_phases {
         for task in &mut phase.tasks {
             task.depends_on.retain(|d| !pruned_tasks.contains(d));
@@ -311,7 +254,6 @@ mod tests {
 
     #[test]
     fn a_disabled_step_is_pruned_and_the_report_names_it() {
-        // 4 steps, 1 disabled → 3 minted.
         let cfg = doc(vec![phase(
             "p",
             None,
@@ -375,7 +317,6 @@ mod tests {
         assert_eq!(pruned_steps, report.steps_in_config - report.steps_minted, "every pruned step is listed");
         let a_or_b = &pruned.phases[0].tasks[1];
         assert_eq!(a_or_b.depends_on, vec!["b".to_string()], "the pruned id is dropped from the survivor's list");
-        // The interpreter must accept the pruned document as-is.
         interpret::interpret(&pruned, &interpret::LaunchParams::default())
             .expect("no dangling depends_on survives pruning");
     }
@@ -418,9 +359,6 @@ mod tests {
         assert!(back["phases"][0]["tasks"][0]["steps"][1].get("enabled").is_none(), "absent stays absent");
     }
 
-    /// (#2301) A per-launch deselection is the same mechanism as
-    /// `enabled: false`, with its own reason — and it cascades to the
-    /// dependents exactly the same way.
     #[test]
     fn a_deselected_task_is_pruned_as_not_selected_and_takes_its_dependents() {
         let mut ruled = step("plan-a-step", None);
@@ -464,7 +402,6 @@ mod tests {
         assert_eq!(report.tasks_minted, 2);
     }
 
-    /// Nothing deselected is byte-identical to `prune_disabled`.
     #[test]
     fn selecting_everything_prunes_exactly_what_enabled_false_alone_would() {
         let d = doc(vec![phase(

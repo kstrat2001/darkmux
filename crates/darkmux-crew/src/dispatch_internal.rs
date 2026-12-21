@@ -5617,12 +5617,8 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
     supervise_container(opts, execution, &mut run, &mut bookend, launched, &mut session_emitter, dispatch_start_instant)
 }
 
-/// The launched container's run, from its observers to its terminal record:
-/// watch it, wait for it, then close the bookend `run_container` opened
-/// (contract 2) with what ended it. A failed wait and a killed run close it
-/// explicitly; a `?` leaves it to the guard's Drop in `run_container`.
-/// `session_emitter` is taken where the run stops it, so an early return
-/// leaves it to `run_container`, dropped after the bookend as before.
+/// Closes the bookend `run_container` opened (contract 2): a failed wait and a killed run close it here;
+/// a `?` leaves it to the guard's Drop in `run_container`.
 fn supervise_container(
     opts: &DispatchOpts,
     execution: &ExecutionId,
@@ -5685,7 +5681,6 @@ fn supervise_container(
         ));
     };
 
-    // (#2925) This dispatch's own stop: see `DispatchStop`.
     let local_stop = DispatchStop::new(launched.sandbox.clone());
     let (_observer_guards, threads) = match spawn_observers(opts, execution, run, &launched, &local_stop) {
         Ok(observers) => observers,
@@ -5702,50 +5697,17 @@ fn supervise_container(
 
     let output = match launched.child.wait_with_output() {
         Ok(o) => {
-            // (#2131 review round 2, F1) Deregister HERE — right after
-            // the child has been reaped — rather than letting
-            // `container_child_registration` live to the natural end of
-            // this function's scope. The post-processing
-            // below (the interrupt check, envelope enrichment, the
-            // tailer/sampler joins) has no more use for this
-            // registration: the pid is dead the moment `wait_with_output`
-            // returns, and holding the registration open regardless just
-            // widens the window where the OS could recycle the pid
-            // number and a later `kill_all` would signal an unrelated
-            // process. The `Err` arm below doesn't need this — it
-            // returns immediately, and `container_child_registration`'s
-            // own `Drop` (RAII, from the spawn site) covers that exit
-            // path exactly the same way it covers every earlier `?`.
+            // (#2131) Deregistered as soon as the child is reaped, so `kill_all` never signals a recycled pid.
             drop(launched.container_child_registration);
             o
         }
         Err(e) => {
-            // (#889) The wait itself failed — the container may still be
-            // running (orphaned). The bare `?` here used to return before
-            // signaling the watchdog or killing the container: the watchdog
-            // thread would linger to its inactivity deadline and fire a
-            // spurious kill, and a genuinely-orphaned container would run
-            // until that deadline (or forever, if hung). Do the same
-            // teardown the success path does — stop the watchdog + sampler
-            // threads — plus a best-effort `docker kill` by the
-            // deterministic container name, then surface the wait error.
-            //
-            // (#2131 review round 2, F5) The tailer gets the same teardown
-            // the success path gives it: signal it to stop and join it.
-            // Without this, a `wait_with_output` failure left the tailer
-            // thread leaked: its own loop only exits on `stop_flag` or a
-            // caught signal, neither of which this branch used to touch, so
-            // it polled `trajectory.jsonl` forever in the background.
+            // (#889, #2131) A failed wait may leave the container running: tear down the watchdog, sampler and tailer,
+            // and kill it by name, before surfacing the error.
             let trajectory_summary = threads.teardown(&launched.sandbox);
             let err = anyhow::Error::from(e).context("waiting for darkmux-runtime container");
             close_ended_mid_run(bookend, &err, &trajectory_summary);
-            // (#2131 review round 2, NEW-2) No explicit deregister here —
-            // `container_child_registration` (declared at the spawn
-            // site) deregisters on Drop, which fires when this early
-            // `return` unwinds the scope. See that guard's own doc for
-            // why an explicit call at every exit path was the wrong
-            // shape (a leaked registration on a future `?` return this
-            // function grows).
+            // (#2131) No explicit deregister: the registration's Drop covers this return.
             return Err(err);
         }
     };
@@ -5753,76 +5715,17 @@ fn supervise_container(
     // (#3559) The sandbox is gone: a look now would read a reaped leader.
     drop(listener_watch);
 
-    // (#2233) Disarm ONLY on a proven-clean exit — and note this is the
-    // opposite of where the first version of this fix put it.
-    //
-    // `wait_with_output()` returning `Ok` does NOT mean the container
-    // exited; it means the docker CLI process did. A SIGKILL on the CLI's
-    // pid — which is the only signal `child_registry::kill_all` ever sends,
-    // at all four of its call sites — closes the pipes, returns `Ok` with a
-    // signal-killed status, and leaves the container `Up` under dockerd with
-    // its model still loaded. That is not speculation: the NEW-1 comment a
-    // few dozen lines below records it measured live (`docker ps` showed the
-    // container `Up` after `kill -9` on the CLI pid; `--rm` never fired).
-    //
-    // So a success status is the ONLY evidence the container actually
-    // finished, and it is the only case that disarms. Every non-success path
-    // leaves the guard armed, and its Drop is fire-and-forget
-    // (`kill_dispatch_sandbox` discards both stdout and stderr, emits no flow
-    // record) — so on the paths that already kill (the `Err` arm above, the
-    // interrupt teardown below, the watchdog) it is a silent redundant kill
-    // of a container that is dead or dying. There is no path on which the
-    // status is non-success and the container should stay alive.
-    //
-    // The cost, stated plainly: a healthy dispatch still adds zero
-    // subprocesses; a failing one adds one `docker kill`. That buys the
-    // whole spawn-to-wait span being uniformly armed, with no line whose
-    // POSITION is load-bearing — which is what the previous placement got
-    // wrong, since it rested on the premise this comment just disproved.
+    // (#2233) Disarm only on a success status: `Ok` from the wait means the docker CLI exited, not the container.
     if output.status.success() {
         launched.container_kill_guard.disarm();
     }
 
-    // (#2131 review round 2, NEW-1 / NEW-4) The trajectory tailer polls
-    // this SAME flag every poll tick and, on catching a signal, kills
-    // this dispatch's registered child pid (see the tailer loop's own
-    // comment) — which is the DOCKER CLI PROCESS, not the container.
-    // `docker run` in attached/foreground mode does not forward a
-    // SIGKILL to the container it's running (SIGKILL can't be caught or
-    // proxied at all, unlike SIGTERM); killing just the CLI unblocks
-    // THIS wait (its stdout/stderr pipes close when the process dies)
-    // but otherwise leaves the container running, orphaned under
-    // dockerd. Measured live: `docker ps` still showed the container
-    // `Up` after `kill -9` on the CLI's own pid; `--rm` never fired.
-    // (NEW-1) So: explicitly `docker kill` the container by its
-    // deterministic name here too — the SAME call the inactivity
-    // watchdog and the wait-error branch just above already make — so
-    // the error text below ("the container ... was killed") is actually
-    // true, not just a claim about the CLI wrapper.
-    //
-    // (NEW-4) Gated on `!output.status.success()` — `interrupt::is_set()`
-    // is STICKY (that module's own doc: "one flag, set once, never
-    // cleared"), so a signal that arrived at ANY point during this
-    // dispatch — including one this run had nothing to do with, or one
-    // that arrived in the race window right as the container was
-    // finishing cleanly on its own — would otherwise turn a genuinely
-    // CLEAN exit-0 result into a discarded "interrupted" error. Prefer
-    // the real result on a clean exit: fall through to normal envelope
-    // parsing below instead, and let the LAUNCHER decide what a
-    // signal-observed-but-clean-exit run means — its own guard already
-    // reads this same global flag independently.
+    // (#2131) Killing the CLI leaves the container running, so it is killed by name too. Gated on a failed status
+    // because the interrupt flag is sticky: a clean exit keeps its real result.
     if run_was_killed(&local_stop, output.status.success()) {
         let trajectory_summary = threads.teardown(&launched.sandbox);
         stop_session_emitter(session_emitter.take());
-        // (#2131 review round 2, F1) `container_child_registration` is
-        // already deregistered by this point — this branch only runs
-        // after a SUCCESSFUL `wait_with_output`, which dropped it
-        // explicitly in the `Ok` arm above (the child is dead either
-        // way; there is nothing left to deregister here).
-        //
-        // (#2925) A stop scoped to this dispatch is reported as itself,
-        // not as a signal: the launcher reads the signal wording as "the
-        // whole run was interrupted", which a phase stop is not.
+        // (#2925) A stop scoped to this dispatch is reported as itself, not as a run-wide signal.
         let err = killed_mid_run_error(&launched.sandbox, &local_stop);
         close_ended_mid_run(bookend, &err, &trajectory_summary);
         return Err(err);
@@ -5841,18 +5744,12 @@ fn supervise_container(
     close_container_run(opts, execution, run, bookend, outcome, workspace)
 }
 
-/// (#3236) The workspace's own git directory, when its changes may be read
-/// with git: a checkout whose `.git` is a real directory the run
-/// could not write (mounted read-only, the default since #3461, or inside a
-/// read-only workspace). A writable `.git`, a symlink, or a pointer file (a
-/// linked worktree, a submodule: its git dir is whatever the run left in the
-/// tree) is measured by snapshot instead, as is a workspace with no `.git`.
+/// (#3236) The workspace's `.git` when it is a real directory the run could not write; anything else is
+/// measured by snapshot.
 pub(crate) fn git_dir_to_measure(opts: &DispatchOpts, workspace: &Path) -> Option<PathBuf> {
     held_git_dir(workspace, opts.workspace_read_only, opts.workdir_git_writable)
 }
 
-/// [`git_dir_to_measure`] by value: `workspace`'s `.git`, when that is a
-/// real directory the run could not write. (A fresh tempdir has none.)
 pub(crate) fn held_git_dir(workspace: &Path, workspace_read_only: bool, git_writable: bool) -> Option<PathBuf> {
     let git = workspace.join(".git");
     let own_dir = std::fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir());
@@ -5860,8 +5757,6 @@ pub(crate) fn held_git_dir(workspace: &Path, workspace_read_only: bool, git_writ
     (own_dir && run_cannot_write).then_some(git)
 }
 
-/// The `dispatch.start` payload of a container run: the runtime metadata
-/// (#204), then the container-path fields.
 fn container_dispatch_start_payload(
     opts: &DispatchOpts,
     run: &ContainerRun,
@@ -5890,18 +5785,11 @@ fn container_dispatch_start_payload(
     ))
 }
 
-/// (#2640) The `docker run` CLI child, reaped on every exit path. Rust's
-/// `Child` never waits on drop, so a panic or an early `?` between the spawn
-/// and `wait_with_output` left a zombie under a process that survives it (the
-/// fleet runner catches panics). Dropped un-waited, the child goes to a
-/// detached thread that reaps it within [`CLI_REAP_GRACE`] and kills it
-/// after: never a blocking wait inside an unwind. Declared after the kill
-/// guard wherever both live, so the container is killed first and the CLI
-/// then exits on its own.
+/// (#2640) The `docker run` CLI child, reaped on every exit path: dropped un-waited, a detached thread reaps it
+/// within [`CLI_REAP_GRACE`]. Declared after the kill guard, so the container is killed first.
 struct ReapedChild(Option<std::process::Child>);
 
-/// How long a dropped docker CLI gets to exit on its own (the kill guard
-/// has just killed its container) before it is killed and reaped.
+/// (#2640) The kill guard has just killed the container, so the CLI gets this long to exit before it is killed.
 const CLI_REAP_GRACE: Duration = Duration::from_secs(10);
 const CLI_REAP_POLL: Duration = Duration::from_millis(100);
 
@@ -5914,7 +5802,6 @@ impl ReapedChild {
         self.0.as_mut()
     }
 
-    /// Waits for the child and collects its output: the normal reap.
     fn wait_with_output(&mut self) -> std::io::Result<std::process::Output> {
         match self.0.take() {
             Some(child) => child.wait_with_output(),
@@ -5933,7 +5820,6 @@ impl Drop for ReapedChild {
     }
 }
 
-/// How [`reap_bounded`] ended.
 #[derive(Debug, PartialEq, Eq)]
 enum ReapOutcome {
     Exited,
@@ -5941,9 +5827,6 @@ enum ReapOutcome {
     Unwaitable,
 }
 
-/// Reaps `child`: polls for it to exit for up to `grace`, then kills it and
-/// waits (a killed process exits at once). Never waits unbounded on a child
-/// that will not exit by itself.
 fn reap_bounded(child: &mut std::process::Child, grace: Duration, poll: Duration) -> ReapOutcome {
     let deadline = Instant::now() + grace;
     loop {
@@ -5959,17 +5842,14 @@ fn reap_bounded(child: &mut std::process::Child, grace: Duration, poll: Duration
     }
 }
 
-/// The spawned container, and what the run resolved on the way to it.
 struct LaunchedContainer {
-    // Field order is drop order: the kill guard, then the pid registration,
-    // then the child, as when all three were `dispatch()`'s own locals.
+    // (#2640) Field order is drop order: the kill guard, then the pid registration, then the child.
     /// (#2233) Armed from spawn; disarmed only on a success exit status.
     container_kill_guard: ContainerKillGuard,
-    /// (#2131 review round 2) The child's pid, registered for `kill_all`.
+    /// (#2131) The child's pid, registered for `kill_all`.
     container_child_registration: PidRegistration,
     child: ReapedChild,
-    /// (#3112 review, round 3) The handle the backend returned at spawn,
-    /// which every stop, probe and watchdog kill of this dispatch uses.
+    /// (#3112) The handle every stop, probe and watchdog kill of this dispatch uses.
     sandbox: darkmux_sandbox::SandboxHandle,
     compaction: crate::dispatch::CompactionDispatchArgs,
     utility_model: Option<String>,
@@ -5978,15 +5858,7 @@ struct LaunchedContainer {
     inactivity_timeout_seconds_source: InactivityBudgetSource,
 }
 
-/// 6. Spawn the docker container. Async via `spawn()` (vs the older
-///    `output()`) so the live trajectory tailer (step 7) can run in
-///    parallel and emit flow records mid-dispatch — without that,
-///    topology edges go stale during long streaming turns (#231).
-///    `--rm` cleans up the container on exit.
-///
-/// Before the spawn: the container's name, the compactor, the shared cache
-/// and the inactivity budget. Right after it: the pid registration, the
-/// kill guard, and the secrets piped over stdin.
+/// Spawned async so the trajectory tailer runs alongside and emits records mid-dispatch (#231).
 fn launch_container(
     opts: &DispatchOpts,
     execution: &ExecutionId,
@@ -5996,9 +5868,7 @@ fn launch_container(
     let container_name = container_name_for(&opts.session);
     record_origin_container(&run.host_out, &container_name, opts.resume_from.as_deref());
 
-    // Resolve compaction (role override + utility model + context window).
-    // (#2905) One call over the dispatch's own inputs, so the role-aware
-    // window resolution is exercised by tests exactly as it runs here.
+    // (#2905) One call over the dispatch's own inputs, so tests exercise the window resolution as it runs here.
     let DispatchCompaction { compaction, compactor_n_ctx, utility_model, unmanaged_compactor } =
         resolve_dispatch_compaction(&run.role, opts)?;
     let (compaction, mut compactor_auth, compactor_hold) =
@@ -6008,35 +5878,14 @@ fn launch_container(
     crate::lms_room::hold_dispatch_models(&run.lease, run.leased_job.as_deref(), local_compactor)?;
     drop(compactor_hold);
 
-    // Shared toolchain cache: resolve the host dir + best-effort create so
-    // the bind-mount target exists (#703 Slice 3). If create fails the mount
-    // still works (docker creates the source) — just uncached.
+    // (#703) Best effort: if create fails, docker creates the mount source and the run is uncached.
     let cache_dir = shared_cache_dir_for(opts.remote_origin.as_deref());
     if let Some(c) = &cache_dir {
         let _ = fs::create_dir_all(c);
     }
 
-    // (#2480) Resolved ONCE here, and reused by all three consumers — the
-    // container-forwarded `DARKMUX_INACTIVITY_TIMEOUT_SECONDS*` env vars,
-    // the host watchdog deadline, and the timeout stderr
-    // the watchdog prepends — so no two of them can disagree about the
-    // budget or about where it came from. See
-    // `effective_inactivity_timeout_seconds`'s own doc for the precedence.
-    //
-    // (#2480 review, blocker 2 — DISCLOSED, not fixed) This one line is NOT
-    // covered by any fast test: mutating it to `effective_inactivity_
-    // timeout_seconds(None)` compiles and leaves the whole crate suite
-    // green. It sits inside `dispatch()`, past the point where a real
-    // `docker run` is required, and the two consumers take ~30
-    // resolved locals between them, so pinning it means either a container
-    // run or an `argv_config_for(...)` extraction with a worse signature
-    // than the literal it replaces. What IS pinned is the segment that was
-    // actually broken — `DispatchOpts` -> crew-of-one step config ->
-    // `DispatchOpts` (`build_graph_step_config_carries_the_cli_flags`,
-    // mutation-proven on both halves) — plus
-    // `effective_inactivity_timeout_seconds` itself and
-    // `DockerRunConfig.inactivity_timeout_seconds` -> argv (the golden).
-    // The gap is the single assignment joining them.
+    // (#2480) Resolved once for the forwarded env, the watchdog deadline and its stderr, so they cannot disagree.
+    // Known gap (#2480): no fast test pins this assignment.
     let (inactivity_timeout_seconds, inactivity_timeout_seconds_source) =
         effective_inactivity_timeout_seconds(opts.timeout_override_seconds);
 
@@ -6053,49 +5902,17 @@ fn launch_container(
     let (spawned, sandbox) = spawn_container(&argv_config, run_backend(&run.image), opts.max_turns_override)?;
     let mut child = ReapedChild(Some(spawned));
 
-    // (#2131 review round 2, MUST-FIX 2 / NEW-2) Registered the moment
-    // the child exists — mirrors the hosted-curl path's own
-    // register/deregister bracket. Before this, the
-    // docker/coder/crawl dispatch path registered NOTHING, so
-    // `darkmux_types::child_registry::kill_all` (armed launchers'
-    // watchdogs, and the trajectory tailer's own interrupt check)
-    // had no pid to signal — a caught SIGTERM/SIGINT/SIGHUP on a
-    // coder-phase or crawl run was silently swallowed until the
-    // dispatch's own inactivity timeout. Held as a `PidRegistration`
-    // guard (its own doc explains why) rather than paired explicit
-    // register/deregister calls — several `?` returns follow before the
-    // run's normal exit, and a leaked registration is a live hazard,
-    // not just untidy bookkeeping.
+    // (#2131) Registered the moment the child exists, as a guard: several `?` returns follow, and a leaked
+    // registration is a hazard.
     let container_child_pid = child.id();
     let container_child_registration = PidRegistration::new(container_child_pid);
 
-    // (#2233) Armed the moment the container exists, and disarmed only on a
-    // SUCCESS exit status after the wait (see that site for why a bare
-    // `Ok` is not evidence the container is gone). `PidRegistration` above does NOT
-    // cover this — it deregisters a pid on Drop and never kills anything —
-    // and the inactivity watchdog that would eventually `docker kill` this
-    // container is not running yet. Without this guard, the two `?`
-    // returns in the remote-auth stdin block immediately below returned an
-    // error while the container ran on, orphaned, holding its LMStudio model
-    // load. Declared after the registration, so reverse-declaration Drop order
-    // stops the container before dropping its pid registration — note that is
-    // a tidy ordering rather than a load-bearing one: the kill is by container
-    // NAME and never consults the registry, and deregistering never touches
-    // docker, so neither order is observable. Do not build on it. See the
-    // guard's own doc.
+    // (#2233) Armed the moment the container exists, so an early `?` below never orphans it; disarmed only on
+    // a success status.
     let container_kill_guard = ContainerKillGuard::new(sandbox.clone());
 
-    // (#1187) Pipe the remote auth secret over stdin IMMEDIATELY after spawn —
-    // before the trajectory tailer starts, before anything else runs. The
-    // container's startup code blocks reading stdin until this write (and
-    // the subsequent drop, which closes the pipe / sends EOF) completes, so
-    // this must happen promptly; it never touches a file or env var, so
-    // there's no FILESYSTEM artifact left anywhere for a `bash`-capable
-    // model to find — the whole file-based exposure the earlier design
-    // (superseded within this same change) had. This does not eliminate
-    // every exposure vector: the secret still lives in the runtime
-    // process's memory for the dispatch's duration (see the residual-risk
-    // note on `auth_header_stdin` in `runtime/src/main.rs`).
+    // (#1187) The secret goes over stdin at once: the runtime blocks reading it, and it never touches a file or
+    // env var. It still lives in the runtime's memory (`auth_header_stdin`).
     if let Some(c) = child.get_mut() {
         pipe_auth_headers(c, remote_auth.take(), compactor_auth.take())?;
     }
@@ -6112,12 +5929,7 @@ fn launch_container(
     })
 }
 
-/// (#363) The container's name, unique per dispatch, so the watchdog
-/// thread can `docker kill` it after the wall-clock deadline.
-/// Without --name, we'd have no stable handle to kill. session_id
-/// is already unique-per-dispatch and reads well in `docker ps`
-/// when debugging. Sanitize since docker container names allow only
-/// [a-zA-Z0-9][a-zA-Z0-9_.-]*.
+/// (#363) Unique per dispatch, so the watchdog can `docker kill` it by name; sanitized to docker's name charset.
 fn container_name_for(session: &SessionId) -> String {
     format!(
         "darkmux-dispatch-{}",
@@ -6133,8 +5945,6 @@ fn container_name_for(session: &SessionId) -> String {
     )
 }
 
-/// The role's feedback templates as the runtime takes them: `null` when the
-/// role declares none, or an empty list.
 fn feedback_templates_json(role: &crate::types::Role) -> serde_json::Value {
     if let Some(templates) = role.feedback_templates.as_ref() {
         if !templates.is_empty() {
@@ -6147,46 +5957,10 @@ fn feedback_templates_json(role: &crate::types::Role) -> serde_json::Value {
     }
 }
 
-/// [`prepare_compactor`]'s result: the compaction args, the compactor's
-/// credential, and the lease on a compactor it just loaded.
 type PreparedCompactor = (crate::dispatch::CompactionDispatchArgs, Option<(String, String)>, PreflightHold);
 
-/// (#1280) Ensure the utility/compactor model is RESIDENT AT ITS DECLARED
-/// CONTEXT — namespaced — before the container starts, exactly as the
-/// dispatch model already is (#1135). Pre-#1280 this path only eprintln'd a
-/// warning, and its claim that compaction "will fail if it isn't resident"
-/// was wrong: LMStudio JIT-loads a downloaded-but-unloaded model on the chat
-/// call, UNNAMESPACED and at the model default (~4096) — so a compaction
-/// payload overflows 4096 into truncated/garbage summaries mid-long-dispatch
-/// (the #1135 silent-truncation mechanism on the path that exists to SAVE
-/// long dispatches), and the bare load fails `is_darkmux_owned` so `model
-/// eject` can't reclaim it (a RAM leak on the always-on hub). Loading it
-/// here — at ITS OWN declared context, under `darkmux:`, closes both.
-///
-/// (#1616) `compaction.context_window` is the PRIMARY model's declared
-/// `n_ctx` (see `CompactionDispatchArgs::from_profile` — it reads
-/// `profile.default_model_id()`'s window, needed for the compaction
-/// TRIGGER formula). Passing that same number as the LOAD ctx for a
-/// DIFFERENT model — the compactor — was the bug: a `deep` profile's 4B
-/// compactor silently loaded at the primary's 262144-token window instead
-/// of its own declared 120000. (#2914) The compactor's own window is
-/// `internal.utility.n_ctx` (`resolve_utility_target_internal`), declared
-/// once for the machine; the primary's window is used ONLY when the
-/// binding declares none, and that fallback is named in the load message
-/// (operator sovereignty, #44) — never silently substituted.
-///
-/// Warns rather than aborting; skipped for the mock-model harness (no real
-/// LMStudio to load into, same gate as the dispatch model's residency).
-///
-/// (#2536) "Warn, don't abort" no longer means "degrade gracefully". A
-/// compaction-LESS dispatch still runs, but a dispatch that DOES compact now
-/// dies at its first compaction when this load failed — the wire carries the
-/// namespaced identifier, and there is no instance behind it. See
-/// `ensure_utility_resident`'s doc.
-///
-/// Returns the compaction args as the container gets them, and (#3207) the
-/// compactor's credential when the binding's endpoint declares one, piped
-/// over stdin beside the brain's (never argv, env or a file).
+/// (#1280, #1616) Loads the compactor namespaced at its own declared window before the container starts: an
+/// unloaded one JIT-loads unnamespaced at ~4096. Warns, never aborts (#2536).
 fn prepare_compactor(
     opts: &DispatchOpts,
     mut compaction: crate::dispatch::CompactionDispatchArgs,
@@ -6198,82 +5972,32 @@ fn prepare_compactor(
     let hold = std::cell::RefCell::new(None);
     if opts.model_base_url_override.is_none() {
         if let Some(utility) = unmanaged_compactor.filter(|_| compaction.compactor_model.is_some()) {
-            // (#3207) An unmanaged utility endpoint: nothing is loaded, the
-            // bare id goes on the wire, and the runtime's compactor client
-            // dials that endpoint (as the container sees it).
+            // (#3207) An unmanaged utility endpoint: nothing loads; the runtime's compactor dials it.
             compactor_auth = prepare_unmanaged_compactor(&mut compaction, utility, kind)?;
         } else if let Some(compactor_id) = compaction.compactor_model.clone() {
             let (load_window, used_fallback) =
                 apply_compactor_window(&mut compaction, compactor_n_ctx);
-            // (#2536) Still NOT covered, stated plainly: deleting this whole
-            // call compiles and stays green. Everything past it crosses the
-            // docker-spawn boundary, so covering it needs a dispatch()-level
-            // integration test this crate does not have; the mock-model
-            // harness cannot supply one, since the enclosing
-            // `model_base_url_override.is_none()` gate skips this block.
+            // (#2536) Known gap: deleting this call stays green; covering it needs a dispatch()-level integration test.
             apply_compactor_setup(&mut compaction, &compactor_id, load_window, used_fallback, |pm, source| {
                 *hold.borrow_mut() = ensure_model_loaded_at_ctx_from(pm, source)?;
                 Ok(())
             })?;
         } else if let Some(warning) = compaction.unset_compactor_warning() {
-            // (MUST FIX 1, #2571 follow-up) `compactor_model` stayed `None`
-            // all the way through `from_profile` + `apply_utility_model` —
-            // no compactor is going to be loaded, and `apply_compaction_flags`
-            // (at the docker-spawn site) will therefore omit
-            // `--compactor-model` entirely. Before this, that silence was
-            // the ONLY signal: no message, no trajectory event, no flow
-            // record, no envelope field distinguished "never needed one"
-            // from "was never bound." Say so here, at the same point the
-            // bound case warns on a load failure — same class of disclosure,
-            // opposite trigger. `unset_compactor_warning` is pure and
-            // covered directly by `dispatch.rs`'s own unit tests; the WIRING
-            // of this call site is pinned by
-            // `tests/cli.rs::dispatch_host_side_unset_compactor_disclosure_
-            // fires_on_the_local_path` (a fully hermetic real-binary spawn —
-            // fake `lms`/`docker` on `PATH`, no real LMStudio or Docker
-            // touched).
-            //
-            // (Second review round, "also consider") On the direct
-            // `darkmux dispatch` CLI path the runtime ALSO prints its own
-            // twin (`compaction::compactor_disclosure_message`,
-            // `runtime/src/main.rs`) under the identical condition — the
-            // host forwards `compactor_model`/`context_window`/
-            // `threshold_tokens` to the runtime unchanged as CLI flags, so
-            // whenever this branch fires the runtime's copy will too, once
-            // its (buffered, `wait_with_output`-captured) stderr is dumped
-            // by `main.rs`'s `if !quiet && !result.stderr.is_empty()`. Kept
-            // BOTH deliberately rather than suppressing either: the runtime
-            // copy is the single canonical source reachable from every
-            // invocation path (`lab run`, a bare `docker run` against the
-            // image, any non-darkmux harness) and prints only once the whole
-            // dispatch is DONE (`wait_with_output` buffers, it doesn't
-            // stream); this host copy is the operator's only ADVANCE
-            // warning — it prints immediately, at dispatch START, which
-            // matters on a long-running dispatch where the runtime's copy
-            // might not surface for hours. Suppressing this one would trade
-            // a real property (early warning) for solving a mild
-            // duplication (two similarly-worded paragraphs, not two
-            // contradictory ones) — the actual fix for the duplication is
-            // streaming the container's stderr live instead of buffering it
-            // for the final dump, which is a separate, larger change.
+            // (#2571) The only disclosure that no compactor is bound. The runtime prints a twin at the end; this one
+            // warns at dispatch start.
             eprintln!("{warning}");
         }
     }
     Ok((compaction, compactor_auth, hold.into_inner()))
 }
 
-/// What the container mounts and is named, for [`container_run_config`].
 struct ContainerMounts<'a> {
     container_name: &'a str,
     compaction: &'a crate::dispatch::CompactionDispatchArgs,
     cache_dir: Option<PathBuf>,
 }
 
-/// Build the complete docker-run argv's inputs (#842). All inputs are
-/// resolved by now; this is a single deterministic assembly, in the field
-/// order that decides which config reads (and which `docker` calls) come
-/// first. `auth` is whether the brain and the compactor each need a
-/// credential on stdin; `inactivity` the resolved budget and its source.
+/// (#842) The docker-run argv's inputs, in the field order that decides which config reads come first.
 fn container_run_config(
     opts: &DispatchOpts,
     execution: &ExecutionId,
@@ -6287,12 +6011,8 @@ fn container_run_config(
     let (inactivity_timeout_seconds, inactivity_timeout_seconds_source) = inactivity;
     let agentic_pm = run.brain.agentic_pm.as_ref();
     let feedback_json = feedback_templates_json(&run.role);
-    // (#2902) The container's hosted-brain flags, from the resolved target.
     let agentic_brain = agentic_brain_flags(agentic_pm, run.image.kind);
-    // (#2295) The attachment directories the briefed mods want readable
-    // inside the container. Resolved off the SAME ref list the brief was
-    // rendered from, so the paths the block names are the paths mounted.
-    // Resolved before the runtime program, as it always was.
+    // (#2295) Off the same ref list the brief was rendered from, so the paths it names are the paths mounted.
     let mod_attachment_mounts = crate::brief_refs::mod_attachment_mounts(&opts.brief_refs, &crate::mods::mods_dir())?;
     let (runtime_binary, runtime_leading_args) = runtime_program(&run.image)?;
     Ok(DockerRunConfig {
@@ -6318,16 +6038,7 @@ fn container_run_config(
         feedback_templates: feedback_json,
         cache_dir,
         feedback_injection: darkmux_types::config_access::feedback_injection(),
-        // (#2094 finding 4) Never rest an agentic-REMOTE dispatch
-        // (`agentic_pm.is_some()`, i.e. this container's brain is a hosted
-        // endpoint, not local LMStudio). The rest exists for GPU thermal /
-        // power relief between LOCAL inference bursts; an endpoint has no
-        // GPU on this host to rest, and a hosted brain's spend (metered by
-        // its endpoint budget, `endpoints.<id>.limits`) should not pay
-        // latency for a knob that does nothing for it. Forced to `0`
-        // regardless of the operator's configured `turn_delay_ms` — see
-        // the matching `dispatch_start_payload["turn_delay_ms"]` stamp,
-        // which mirrors this same override via `effective_turn_delay_ms`.
+        // (#2094) Never rest an agentic-remote dispatch: an endpoint has no local GPU to rest.
         turn_delay_ms: effective_turn_delay_ms(
             darkmux_types::config_access::turn_delay_ms(),
             agentic_pm.is_some(),
@@ -6335,24 +6046,9 @@ fn container_run_config(
         detection_policy: darkmux_types::config_access::detection_degeneracy_policy()?,
         inactivity_timeout_seconds,
         inactivity_timeout_seconds_source,
-        // (#2110/#2109) Resolved through config_access now that
-        // runtime.thermal.max_pause_ms exists — see max_pause_ms_env's own
-        // doc.
-        //
-        // (#2774 round-6 MF2) The STALENESS-CEILING reading of that knob,
-        // not the raw one: what the container does with this number is
-        // `now - written_at > n` (`runtime/src/pace.rs::is_expired`), and
-        // an unbounded episode (`max_pause_ms = 0`) forwarded literally
-        // would make every pause expire on the next poll — the runtime
-        // racing on a machine the host believes it stopped. See that
-        // accessor's own doc for why the substitute is the default rather
-        // than infinity.
+        // (#2774) The staleness-ceiling reading, not the raw knob: an unbounded `0` would expire every pause at once.
         max_pause_ms_env: Some(darkmux_types::config_access::thermal_pace_staleness_ceiling_ms()),
-        // (#2114 follow-up / #2162) The trigger: `validate_resume_checkpoint`
-        // (before model selection) and `write_staged_resume_checkpoint`
-        // (once `host_out` exists) already verified + staged the
-        // checkpoint into `host_out` when `opts.resume_from` is `Some` —
-        // this just tells the container to reload it.
+        // (#2162) The checkpoint is already validated and staged into `host_out`; this tells the container to reload it.
         resume_checkpoint: opts.resume_from.is_some(),
         container_host_access: darkmux_platform::current().container_host_access(),
         toolchain: run.toolchain.clone(),
@@ -6366,9 +6062,8 @@ fn container_run_config(
             )?
         },
         remote_chat_url: agentic_brain.0,
-        // (#2902) Only a declared dialect that differs from what the runtime
-        // already assumes for this kind reaches argv, so every existing
-        // config's argv is byte-identical.
+        // (#2902) Only a dialect that differs from the kind's assumed one reaches argv, so existing argv stays
+        // byte-identical.
         dialect: agentic_brain.1,
         // (#3833) The endpoint whose model this container runs: the hosted or
         // engine one, else the managed one.
@@ -6388,13 +6083,8 @@ fn container_run_config(
     })
 }
 
-/// (#3112 step 2) The backend's own `Command` for the dispatch, as it
-/// planned it: its environment, process group and stdin are part of the
-/// sandbox (a Seatbelt or Landlock sandbox clears the host's environment), so it is
-/// never flattened to an argv and rebuilt, which would drop them.
-///
-/// (#3112 review, round 3) The handle `run` returns is kept, not dropped:
-/// it is how this dispatch is stopped and probed later, in this backend.
+/// (#3112) The backend's own `Command`, never flattened to argv: its env, process group and stdin are part of
+/// the sandbox. The returned handle is how this dispatch is stopped and probed.
 fn container_command(
     config: &DockerRunConfig,
     backend: &dyn darkmux_sandbox::SandboxBackend,
@@ -6402,30 +6092,18 @@ fn container_command(
     backend.run(&dispatch_policy_for(config, backend))
 }
 
-/// Check the run config, build the `docker run` command from it, and spawn
-/// it with its output piped (and its stdin, when a secret rides it).
 fn spawn_container(
     argv_config: &DockerRunConfig,
     backend: &dyn darkmux_sandbox::SandboxBackend,
     max_turns_override: Option<u32>,
 ) -> Result<(std::process::Child, darkmux_sandbox::SandboxHandle)> {
-    // (#907) Validate the image ref before it reaches docker as a positional
-    // arg. The `--` fence in build_docker_run_argv already prevents flag
-    // interpretation; this rejects malformed refs (leading `-`, whitespace,
-    // control chars) so the contract is explicit, not just fence-dependent.
+    // (#907) Rejects malformed image refs; the `--` fence alone already stops flag interpretation.
     preflight_docker_config(argv_config)?;
     let (mut cmd, sandbox) = container_command(argv_config, backend);
 
-    // TODO (#839): Network hardening — the runtime must reach host LMStudio
-    // via `host.docker.internal`. Constraining networking (e.g. `--network none`
-    // with a proxy, or `--network host` explicitly) is a separate, riskier
-    // change. This phase scopes to caps/limits/user only.
+    // TODO (#839): network hardening; the runtime must still reach host LMStudio via `host.docker.internal`.
 
-    // (#457 Changes 2+3) Operator-opt-in per-dispatch caps on turn
-    // count + cumulative completion tokens. Read from env vars on
-    // host side; pass via --max-turns / --max-tokens CLI flags to
-    // the runtime container. Both default unlimited (omitted flag
-    // → runtime's `Option<u32>` stays None → no cap applied).
+    // (#457) Opt-in per-dispatch turn and token caps; omitted flags leave the runtime uncapped.
     apply_runtime_limit_flags(&mut cmd, max_turns_override);
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -6436,13 +6114,8 @@ fn spawn_container(
     cmd.spawn().map(|child| (child, sandbox)).context("spawning darkmux-runtime container")
 }
 
-/// (#threshold) Effective compaction threshold the runtime triggers at:
-/// absolute `threshold_tokens` > `threshold_ratio × window` > the 0.5×window
-/// default (matching the runtime's DEFAULT_THRESHOLD_RATIO). Forwarded on
-/// context telemetry so the viewer draws the trigger line.
-/// Both triggers can be set; the runtime's needs_compaction fires at whichever
-/// trips FIRST (min), so draw the effective earliest trigger — not just the
-/// absolute one. Fall back to ratio×window, then the 0.5×window default.
+/// Where the viewer draws the compaction trigger: the earlier of `threshold_tokens` and ratio x window,
+/// else the runtime's 0.5 x window default. Why: #3914.
 fn effective_compaction_threshold(compaction: &crate::dispatch::CompactionDispatchArgs) -> Option<u32> {
     let abs_threshold = compaction.threshold_tokens;
     let formula_threshold = compaction
@@ -6457,17 +6130,12 @@ fn effective_compaction_threshold(compaction: &crate::dispatch::CompactionDispat
     }
 }
 
-/// The three panic-safe `StopFlagGuard`s of the threads that watch the
-/// container, held to the natural end of the run.
 struct ObserverGuards {
-    // Field order is drop order: the reverse of the order they were armed in,
-    // as when all three were `dispatch()`'s own locals.
     _sampler_stop_guard: StopFlagGuard,
     _watchdog_abandon_guard: StopFlagGuard,
     _tailer_stop_guard: StopFlagGuard,
 }
 
-/// The threads that watch the container, and the flags that end them.
 struct ContainerThreads {
     stop_flag: Arc<AtomicBool>,
     tailer_handle: thread::JoinHandle<TrajectorySummary>,
@@ -6480,8 +6148,6 @@ struct ContainerThreads {
 }
 
 impl ContainerThreads {
-    /// The teardown both early exits share; see
-    /// [`teardown_container_threads`].
     fn teardown(self, sandbox: &darkmux_sandbox::SandboxHandle) -> TrajectorySummary {
         teardown_container_threads(
             sandbox,
@@ -6498,14 +6164,8 @@ impl ContainerThreads {
     }
 }
 
-/// Start the three threads that watch the container: the live trajectory
-/// tailer, the inactivity watchdog and the telemetry sampler, in that order.
-/// (#3112 review) The context the tailer stamps and maps by: the launcher's,
-/// plus where the sandbox saw the workspace (`seen`) when it is not the
-/// container's `/workspace` and the launcher named no root (a
-/// `dispatch.internal` create-mod step, a CLI dispatch). A kit or finding
-/// is then stored in one form whichever sandbox proposed it. A container's
-/// context is returned exactly as it came.
+/// (#3112) The launcher's context, plus where the sandbox saw the workspace when it is not `/workspace` and the
+/// launcher named no root, so a kit or finding is stored in one form whichever sandbox proposed it.
 fn tailer_record_context(
     launcher: Option<darkmux_flow::payload::RecordContext>,
     seen: &str,
@@ -6526,9 +6186,7 @@ fn spawn_observers(
     local_stop: &DispatchStop,
 ) -> Result<(ObserverGuards, ContainerThreads)> {
     let ContainerRun { brain, model, resolved_profile, host_out, unmanaged_endpoint_raw_label, workspace, image, .. } = run;
-    // (#3112 review) Where this run's sandbox sees its workspace.
     let workspace_seen = match image.host_runtime {
-        // The sandbox this dispatch was spawned in, as its kills use.
         Some(_) => darkmux_sandbox::seen_at(Some(launched.sandbox.backend), workspace, "/workspace"),
         None => "/workspace".to_string(),
     };
@@ -6536,155 +6194,60 @@ fn spawn_observers(
     let limits_pm = brain.limits_pm();
     let session = &opts.session;
     let phase_id = &opts.phase_id;
-    // (#1483) The mission-graph step this dispatch runs as (when it's a
-    // graph step). Stamped onto every live per-event flow record's payload
-    // so the viewer attributes the turn/tool/token climb to the seat card
-    // even when `session_id` isn't the `step-<id>` default (coder-phase's
-    // shared `mission-run-<…>` session). `None` for a non-graph dispatch.
+    // (#1483) Stamped on every live record so the viewer attributes the climb to the seat card when the session is
+    // not `step-<id>`.
     let step_id = &opts.step_id;
 
-    // 7. Live trajectory tailer (#231). Background thread polls
-    //    `<host_out>/.darkmux-runtime/trajectory.jsonl` every 250ms while
-    //    the container runs; emits flow records in real time:
-    //
-    //      - `model.completed`  → `dispatch.turn`
-    //      - `tool.completed`   → `dispatch.tool`
-    //      - `compaction`       → `dispatch.compaction`
-    //      - `model.reasoning`  → `dispatch.reasoning` (with S6 size cap)
-    //      - `model.partial`    → `dispatch.turn.heartbeat` (rate-limited)
-    //
-    //    Best-effort: read failures are non-fatal (flow records are
-    //    observability, not correctness). After the container exits, the
-    //    main thread signals stop; the tailer does one final flush pass
-    //    so straggler lines written between the last poll and exit are
-    //    not lost.
-    // (#457) Inactivity deadline shared between the trajectory tailer
-    // (writes — resets on compaction events) and the watchdog (reads —
-    // fires when now > deadline). `Mutex<Instant>` is the simplest
-    // primitive for this 2-thread / low-contention case (compaction
-    // fires every few minutes; watchdog polls every 500ms).
-    //
-    // Initialized to `now + inactivity_secs`; first compaction event
-    // resets it forward. A dispatch that never compacts hits the
-    // initial deadline. A dispatch making compactions every ~5-10 min
-    // stays alive indefinitely (bounded by the other runtime caps).
-    // (#2480) Host-side watchdog deadline — reuses the SAME resolved value
-    // forwarded into the container (`DockerRunConfig.
-    // inactivity_timeout_seconds`) rather than re-resolving, so both sides
-    // can't disagree about the budget when `--timeout` overrides it.
-    // (#2479 audit) `Instant`, deliberately, not a bug: this deadline
-    // meters the DISPATCH'S OWN PROOF-OF-WORK, not wall-clock elapsed
-    // time. If the host machine sleeps mid-dispatch, the container's
-    // Docker Desktop VM suspends with it — nothing runs, so nothing SHOULD
-    // count against the budget, exactly the "process activity" bucket
-    // from the #2479 audit (same shape as the acp idle-exit fix, #1781: a
-    // process that was not running is not idle either). Converting this
-    // to wall clock would fire the watchdog on a healthy dispatch the
-    // instant the operator's laptop woke up from an afternoon nap.
+    // (#457, #2479) The inactivity deadline resets on each compaction. `Instant`, not wall clock, so a host sleep
+    // does not count against it; the same value is forwarded to the container (#2480).
     let inactivity_secs = launched.inactivity_timeout_seconds;
     let inactivity_deadline = Arc::new(Mutex::new(inactivity_deadline_after(inactivity_secs, Duration::ZERO)));
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let compaction_threshold = effective_compaction_threshold(compaction);
-    // (#2234) `_tailer_stop_guard` is armed the moment `spawn_guarded_tailer`
-    // is called — see that function's own doc, and `StopFlagGuard`'s. Held
-    // to the natural end of the run (never explicitly dropped
-    // early), so it backstops every panic between here and the run's
-    // return, including every line after the tailer thread itself is
-    // spawned.
+    // (#2234) Armed at the spawn and held to the run's end, so it backstops every panic after it.
     let (_tailer_stop_guard, tailer_handle) = spawn_guarded_tailer(
         &stop_flag,
-        // (#out-of-band) The trajectory now lands in the out-dir, not the
-        // workspace. The tailer reads from there.
         host_out.clone(),
         session.clone(),
         execution.clone(),
         opts.role_id.clone(),
         model.clone(),
-        // (#2265) The profile this dispatch resolved to, so a mod it proposes
-        // names it in `proposer`.
         Some(resolved_profile.clone()),
-        // (#2265, 5.0) The unit's planned spans, for findings only.
         opts.finding_sites.clone(),
         phase_id.clone(),
         step_id.clone(),
         Arc::clone(&inactivity_deadline),
         inactivity_secs,
         compaction_threshold,
-        // (#2794) The utility model that performs compaction, so its records
-        // name it rather than the specialist this dispatch is for.
+        // (#2794) So compaction records name the utility model, not this dispatch's specialist.
         compaction.compactor_model.clone(),
         tailer_record_context(opts.record_context.clone(), &workspace_seen),
-        // (#2902 step 1a) The endpoint fact on every per-turn usage record:
-        // the hosted label when the brain is endpoint-staffed, else the
-        // resolved LMStudio base (host-side form; see `usage::lmstudio_endpoint`).
+        // (#2902) The endpoint fact on every per-turn usage record.
         Some(unmanaged_endpoint_raw_label.clone().unwrap_or_else(|| {
             crate::usage::lmstudio_endpoint(opts.model_base_url_override.as_deref())
         })),
-        // (#2902 step 5) The `endpoints` id a hosted brain's turns go
-        // through, stamped on each turn's usage record so the endpoint's
-        // window budget sums them.
+        // (#2902) Stamped on each turn's usage record so the endpoint's window budget sums them.
         tailer_endpoint_id(limits_pm),
         dispatch_cap_for(limits_pm)?,
-        // (#2902 step 1b) The compactor's endpoint: the LMStudio base, hosted
-        // brain or not (the runtime never routes the compactor through the
-        // hosted BRAIN's URL; `runtime/src/main.rs`, #1187), or (#3207) the
+        // (#2902, #3207) The compactor never routes through a hosted brain's URL (#1187): the LMStudio base, or the
         // utility binding's own unmanaged endpoint.
         Some(compactor_endpoint_for(compaction, unmanaged_compactor.as_ref(), opts.model_base_url_override.as_deref())),
-        // (#2928) The live channel, unless this dispatch opted out (the lab).
         live_sender_for(opts.live_channel),
         local_stop.clone(),
     );
 
-    // (#363, then #457) Inactivity watchdog. Phase B dogfood (Beat 39,
-    // 2026-05-25) surfaced: thinking-mode models can hang intra-turn
-    // for arbitrary wall-clock with the agent loop's MAX_TURNS cap
-    // never firing. Beat 53b (2026-05-28) surfaced: an absolute
-    // wall-clock deadline kills dispatches making observable progress
-    // (88 passing tests written by the model, killed mid-iteration at
-    // 600s). #457 reframed: trust progress signals — the deadline
-    // resets each time a compaction event fires (compactor model
-    // ran, primary accepted new state, dispatch is alive).
-    //
-    // The watchdog runs `docker kill <name>` when the *current*
-    // inactivity deadline passes; the container dies with SIGKILL
-    // (exit 137); the main thread's `wait_with_output()` returns;
-    // the harness detects the timeout via the watchdog's atomic flag
-    // + the 137 exit code and surfaces a structured
-    // `dispatch.timeout` failure rather than letting the dispatch
-    // hang forever.
+    // (#363, #457) Kills the container when the inactivity deadline passes; the harness reports `dispatch.timeout`
+    // from the watchdog's flag and exit 137.
     let timeout_fired = Arc::new(AtomicBool::new(false));
     let watchdog_done = Arc::new(AtomicBool::new(false));
-    // (#2641 follow-up review, MUST FIX 2) Deliberately a SEPARATE flag from
-    // `watchdog_done` — see `run_watchdog`'s own doc for the full trade this
-    // resolves. In one sentence: `watchdog_done` means "the main thread
-    // proved the wait is over, skip the kill", which a panic never proves,
-    // so guarding it (the #2234-follow-up shape this replaces) silently
-    // traded away the only persistent, retrying, probe-confirmed kill on
-    // the unwind path for `ContainerKillGuard`'s single fire-and-forget
-    // `docker kill`. `watchdog_abandoned` means "the main thread is GONE
-    // (panicked) — stop waiting on the deadline and kill now"; it can only
-    // ever ADD urgency, never suppress a kill.
+    // (#2641) Separate from `watchdog_done`: a panicked main thread may only add urgency to the kill, never
+    // suppress it. See `run_watchdog`.
     let watchdog_abandoned = local_stop.watchdog_handoff();
-    // (#2232) What the persistent kill established, as a `KillDisposition`
-    // code. Read once, after the wait, to decide what the timeout marker may
-    // claim — only `Confirmed` licenses "was killed by the watchdog".
-    //
-    // Initialized to `Unconfirmed`, not `Confirmed`: the read is gated
-    // on `timeout_fired`, so today the watchdog has always stored a real
-    // disposition before anything looks — but a watchdog that panicked
-    // between setting that flag and reaching its store would leave the
-    // initial value standing, and the initial value must not be the one that
-    // claims a kill. Fails closed for free. (#2232, round 3)
+    // (#2232) Only `Confirmed` licenses "was killed by the watchdog"; starts `Unconfirmed` so a watchdog that
+    // panicked before its store fails closed.
     let kill_disposition = Arc::new(AtomicU8::new(KillDisposition::Unconfirmed.code()));
-    // (#2641 follow-up review, MUST FIX 1) Construct the watchdog's
-    // panic-safe `StopFlagGuard` AND spawn the real `run_watchdog` thread
-    // together, as ONE function — same shape as `spawn_guarded_tailer`
-    // (see that function's own doc for why: a test calling THIS exact
-    // function proves `dispatch()`'s own wiring, not just Drop semantics on
-    // a hand-rolled guard). See
-    // `spawn_guarded_watchdog_wiring_survives_a_real_thread_spawn` for the
-    // red-prove.
+    // (#2641) Guard and spawn in one function, so a test of it proves `dispatch()`'s own wiring.
     let (_watchdog_abandon_guard, watchdog_handle) = spawn_guarded_watchdog(
         &watchdog_abandoned,
         sandbox.clone(),
@@ -6695,59 +6258,23 @@ fn spawn_observers(
         inactivity_secs,
     );
 
-    // (#557 slice 4 · #1064) Always-on lms + host-load telemetry sampler.
-    // Mirrors the tailer/watchdog lifecycle: a background thread that
-    // loops until `sampler_stop` is set (after `wait_with_output()`
-    // returns) + a best-effort `.join()`. Per `TELEMETRY_SAMPLE_INTERVAL`
-    // it samples two surfaces and forwards each into the one flow stream
-    // as a `category=telemetry` record:
-    //   - `source=lms`     → load/unload deltas of the LMStudio loaded set
-    //   - `source=process` → HOST system load: CPU% (top), RAM used%
-    //                        (vm_stat + hw.memsize), GPU util% (ioreg). The
-    //                        container is NOT sampled — inference runs in
-    //                        LMStudio, off-container, so container CPU read ~0
-    //                        and answered the wrong question (#814/#1064).
-    // ALWAYS-ON (not `--instrument`-gated). Best-effort throughout: a failed
-    // `list_loaded` / host read / record never panics or aborts the dispatch —
-    // it's additive observability, so starting/stopping it is non-load-bearing.
+    // (#557, #1064) Always-on host telemetry sampler; best effort, never fails the dispatch. It samples the host,
+    // not the container: inference runs in LMStudio.
     let sampler_stop = Arc::new(AtomicBool::new(false));
-    // (#2641 follow-up review, MUST FIX 1) Construct the sampler's
-    // panic-safe `StopFlagGuard` AND spawn the real `run_telemetry_sampler`
-    // thread together, as ONE function — same shape as `spawn_guarded_tailer`
-    // (see that function's own doc for why: a test calling THIS exact
-    // function proves `dispatch()`'s own wiring, not just Drop semantics on
-    // a hand-rolled guard). This one is strictly worse than the tailer's
-    // original gap: left unguarded on a panic, the sampler keeps shelling
-    // out to enumerate loaded models + running the host probe, emitting
-    // `category=telemetry` flow records stamped with the DEAD dispatch's
-    // session/role/mission, and running the thermal governor (which can
-    // write `pace.json` or a crawl mission's STOP file) every
-    // `TELEMETRY_SAMPLE_INTERVAL` (2s) forever, in any process that
-    // survives the panic — polluting the flow stream for a session the
-    // viewer already shows as errored, and able to halt an unrelated live
-    // crawl. See `spawn_guarded_sampler_wiring_survives_a_real_thread_spawn`
-    // for the red-prove.
+    // (#2641) Guard and spawn in one function: an unguarded sampler outlives a panic, emitting records for a dead
+    // dispatch and running the thermal governor.
     let (_sampler_stop_guard, sampler_handle) = spawn_guarded_sampler(
         &sampler_stop,
         opts.role_id.clone(),
         session.clone(),
         execution.clone(),
         model.clone(),
-        // (#1934) This dispatch's own declared compactor/utility model ids,
-        // resolved earlier in this same run — threaded through so the
-        // sampler can tag each `telemetry.lms` load with the SEAT it
-        // belongs to (`role_for_load`), rather than leaving the viewer to
-        // guess from a bare model id which load was the primary and which
-        // was staffing the compactor/utility exactly as declared.
+        // (#1934) So each `telemetry.lms` load is tagged with the seat it belongs to.
         compaction.compactor_model.clone(),
         utility_model.clone(),
         phase_id.clone(),
-        // (#2110/#2109) The thermal governor/breaker rides this same
-        // sampler thread — it already reads `probe.sample().thermal` every
-        // tick, so no separate poller is needed. `host_out` is where the
-        // pace file lives (`<host_out>/pace.json`, mounted at
-        // `/darkmux-out`); `record_context` is how the breaker finds a
-        // crawl mission's `STOP` file, when this dispatch is a crawl unit.
+        // (#2110) The thermal governor rides this sampler; the pace file lives in `host_out`, and `record_context`
+        // finds a crawl mission's `STOP` file.
         host_out.clone(),
         opts.record_context.clone(),
         crate::thermal_governor::ThermalGovernorConfig::from_env()?,
@@ -6772,28 +6299,8 @@ fn spawn_observers(
     ))
 }
 
-/// (#2642) External, whole-`dispatch()`-level panic-injection hook for
-/// the process-survives thread-leak proof in
-/// `tests/dispatch_panic_thread_leak_proof.rs`. Gated on an env var so
-/// it is cold on every real operator dispatch — nobody sets this var
-/// by accident, the name says exactly what it does — but it is REAL,
-/// unconditional production code, not `#[cfg(test)]`: that integration
-/// test links this crate as an ordinary library dependency, which
-/// Cargo builds WITHOUT `cfg(test)` set, so a `#[cfg(test)]`-gated
-/// branch here would simply not exist in the binary the test actually
-/// calls into and would prove nothing.
-///
-/// Called at one point deliberately, not earlier and not later: every one of
-/// the three panic-safe `StopFlagGuard`s (`_tailer_stop_guard`,
-/// `_watchdog_abandon_guard`, `_sampler_stop_guard`) is armed and its
-/// real spawned thread is genuinely running by then — panicking
-/// before any of them exist would prove nothing about guard behavior
-/// (no guard exists yet to catch it) — and NONE of `dispatch()`'s own
-/// explicit stop-and-join calls (after the `wait_with_output()`)
-/// have run yet — panicking after one of those would only
-/// re-prove what the per-guard wiring tests in
-/// `dispatch_internal_tests.rs` already prove one function-call deep,
-/// not the whole-process property #2642 actually asks for.
+/// (#2642) Panic-injection hook for `tests/dispatch_panic_thread_leak_proof.rs`: real code, not `cfg(test)`, since
+/// that test links the crate as a library. Called once all three stop guards are armed.
 fn panic_after_guard_spawn_if_asked() {
     if std::env::var_os("DARKMUX_TEST_PANIC_AFTER_GUARD_SPAWN").is_some() {
         panic!(
@@ -6803,19 +6310,13 @@ fn panic_after_guard_spawn_if_asked() {
     }
 }
 
-/// (#638) The container has exited — the session is no longer running.
-/// Stop the liveness heartbeat and DELete its key so the live view drops
-/// the session immediately, before the terminal record (which then renders
-/// it terminal). A crash that bypassed this path leaves the key to age out
-/// via TTL instead.
+/// (#638) Deletes the session's liveness key before the terminal record, so the live view drops it at once.
 fn stop_session_emitter(session_emitter: Option<darkmux_flow::session_presence::SessionEmitter>) {
     if let Some(em) = session_emitter {
         em.stop();
     }
 }
 
-/// What a container that exited on its own left behind, once every thread
-/// watching it is stopped and joined.
 struct ContainerOutcome {
     wall_ms: u64,
     exit_code: i32,
@@ -6827,9 +6328,6 @@ struct ContainerOutcome {
     thermal_ladder_summary: Option<crate::thermal_governor::ThermalLadderSummary>,
 }
 
-/// After a natural exit: stop and join the watchdog, then the sampler, stop
-/// the heartbeat, read the container's output, then stop and join the
-/// tailer for its final flush.
 fn collect_container_outcome(
     threads: ContainerThreads,
     session_emitter: Option<darkmux_flow::session_presence::SessionEmitter>,
@@ -6850,25 +6348,11 @@ fn collect_container_outcome(
         sampler_stop,
         sampler_handle,
     } = threads;
-    // Tell the watchdog we're done so it doesn't fire spuriously after
-    // a natural exit. Best-effort join (it's a kill-only thread —
-    // panic-resilience isn't load-bearing).
     watchdog_done.store(true, Ordering::SeqCst);
     let _ = watchdog_handle.join();
 
-    // (#557 slice 4) Stop the telemetry sampler now the container has
-    // exited — the container's gone, so `docker stats` would just churn
-    // and the loaded-model set is whatever it settled on. Mirrors the
-    // tailer's stop-then-join; best-effort (observability path, so a
-    // panicked sampler thread degrades to "no more samples", not a
-    // failed dispatch).
     sampler_stop.store(true, Ordering::SeqCst);
-    // (#2774 review C3) A PANICKED sampler yields `None` for the ladder,
-    // not a zeroed summary. `0 episodes / 0 ms` is not a possible live
-    // reading (the delay is never below the configured base), so writing
-    // zeros here would be indistinguishable from "this run was never
-    // throttled" — the same reason every sibling field in `host_window`
-    // is already `Option`.
+    // (#2774) A panicked sampler yields `None`, not zeros: `0 episodes` is indistinguishable from "never throttled".
     let (host_stats, host_extras, thermal_ladder_summary) = join_sampler(sampler_handle, sampler_join_bound());
 
     stop_session_emitter(session_emitter);
@@ -6876,50 +6360,23 @@ fn collect_container_outcome(
     let wall_ms = dispatch_start_instant.elapsed().as_millis() as u64;
     let exit_code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    // (#1955) Translate container paths to host paths at the seam.
-    //
-    // The runtime reports `trajectory_path` as it sees it —
-    // `/darkmux-out/.darkmux-runtime/trajectory.jsonl` — which is CORRECT
-    // inside the container and meaningless to the caller that receives this
-    // envelope. Nothing translated it, so the envelope's only drill-down
-    // affordance pointed at a path that does not exist on the host. A caller
-    // wanting the trajectory had to scrape the host out-dir out of a prose
-    // stderr line instead, which is exactly what darkmux's own orchestrator
-    // was doing — silently, without reporting the defect.
-    //
-    // Both sides were individually right, which is why unit tests on either
-    // side pass: the runtime's own test asserts the container path and is
-    // correct to. Translation belongs to whoever owns the boundary, and the
-    // host is the only party that knows both views.
+    // (#1955) The runtime reports container paths; only the host knows both views, so it translates them here.
     let stdout = rewrite_container_paths_for_host(stdout, host_out);
     let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    // (#363) If the watchdog fired, prepend a structured timeout
-    // marker to stderr so the lab harness can detect + surface the
-    // timeout. The container died via SIGKILL (exit ~137); without
-    // this marker the harness would just see "non-zero exit" with no
-    // diagnostic detail about why.
+    // (#363) A structured timeout marker, so the harness can tell a watchdog kill from any non-zero exit.
     if timeout_fired.load(Ordering::SeqCst) {
-        // (#2232) The watchdog thread is already joined by this point (the
-        // paths that reach here all `watchdog_done.store` + `join()` above),
-        // so `kill_disposition` is final — and it decides whether this text
-        // may claim the container was killed.
+        // (#2232) The watchdog is joined, so `kill_disposition` is final and decides whether this may claim a kill.
         stderr = inactivity_timeout_stderr(
             sandbox,
             inactivity_secs,
-            // (#2480 review, finding 5) The SAME resolved pair the container
-            // and the watchdog ran on — so the remedy sentence names the knob
-            // that actually produced `inactivity_secs`.
+            // (#2480) The same resolved pair the watchdog ran on, so the remedy names the knob that set it.
             inactivity_timeout_seconds_source,
             KillDisposition::from_code(kill_disposition.load(Ordering::SeqCst)),
             &stderr,
         );
     }
 
-    // Signal the tailer to do its final flush + return. join() can
-    // theoretically panic if the tailer thread panicked; degrade to a
-    // default summary rather than failing the dispatch over a
-    // best-effort observability path.
     stop_flag.store(true, Ordering::SeqCst);
     let trajectory_summary = tailer_handle
         .join()
@@ -6936,9 +6393,6 @@ fn collect_container_outcome(
     }
 }
 
-/// The clean end of a container run: enrich the envelope, write the
-/// terminal record through the bookend guard, keep the workspace, complete
-/// the execution, and emit the runtime-turns telemetry.
 fn close_container_run(
     opts: &DispatchOpts,
     execution: &ExecutionId,
@@ -6961,9 +6415,7 @@ fn close_container_run(
     let phase_id = &opts.phase_id;
     let model = &run.model;
     let host_out = &run.host_out;
-    // (#1955) The envelope is the orchestrator's only surface, so the
-    // reduction lands here — after the tailer has finished and its
-    // observations are final.
+    // (#1955) The envelope is the orchestrator's only surface; reduced after the tailer's observations are final.
     let bounds = resolved_runtime_bounds(run.brain.agentic_pm.is_some(), opts.max_turns_override, opts.timeout_override_seconds)?;
     warn_on_channel_markup(&container_reply(opts.json, &stdout), model);
     let stdout = runtime_stdout_for_caller(opts.json, stdout, |stdout| {
@@ -6980,15 +6432,7 @@ fn close_container_run(
         )
     });
 
-    // 8. Emit dispatch.complete flow record with summary metadata.
-    // (#2111 review finding) Built by a standalone, pure function —
-    // `build_dispatch_complete_payload` — rather than inline here, so
-    // `host_window` (and every other field) is independently testable
-    // without spinning a real container. Deleting the call to it, or
-    // deleting `host_window` from inside it, now turns a UNIT test red;
-    // before this extraction the insert lived inline in `dispatch()` and
-    // only the ENVELOPE path (`enrich_envelope_with_summary`) had test
-    // coverage — a deleted flow-record insert left the suite green.
+    // (#2111) A pure builder, so a deleted `host_window` insert turns a unit test red.
     let dispatch_complete_payload = build_dispatch_complete_payload(
         wall_ms,
         &stdout,
@@ -7003,13 +6447,8 @@ fn close_container_run(
         workspace.map(|w| w.summary),
     );
     let (mut dispatch_complete_payload, level) = terminal_payload(exit_code, dispatch_complete_payload);
-    // (#1959) Same provenance merge as `dispatch_start_payload`.
     merge_record_context(&mut dispatch_complete_payload, &opts.record_context);
-    // (#717, #1230 Packet 0) Emit the terminal record through the bookend
-    // guard's `close()` — this both writes the record and disarms the
-    // guard, so it never emits a second terminal on the function's normal
-    // return (clean complete, or the container-ran-but-failed
-    // `dispatch.error` are both covered the same way).
+    // (#717, #1230) `close()` writes the terminal record and disarms the guard, so the normal return emits no second.
     bookend.close(crate::dispatch::build_dispatch_record(
         level,
         &opts.role_id,
@@ -7019,19 +6458,12 @@ fn close_container_run(
         phase_id.as_deref(),
         dispatch_complete_payload,
     ));
-    // (#888) The container ran to its terminal record — retain the auto
-    // workspace for inspection (status quo). Only error/panic exits BEFORE
-    // this point reclaim it.
+    // (#888) A run that reached its terminal record keeps its auto workspace; only earlier exits reclaim it.
     run.workspace_cleanup.disarm();
-    // A clean exit completes the execution: a resume of this out-dir, or of
-    // the one this resumed, is refused from here on.
+    // A clean exit completes the execution: a resume of it, or of the one it resumed, is refused. Why: #3914.
     complete_execution_on_success(exit_code, host_out, opts.resume_from.as_deref());
 
-    // (#557 slice 2) Per-dispatch runtime-turns telemetry. A telemetry
-    // sibling of the dispatch.complete record above carrying just the
-    // turn count under `category=telemetry, source=runtime` so the
-    // observability viewer can render runtime-turns without parsing the
-    // Work-category complete payload.
+    // (#557) The runtime-turns telemetry sibling, so the viewer need not parse the work-category payload.
     let _ = darkmux_flow::record(crate::dispatch::build_telemetry_record(
         darkmux_flow::Level::Info,
         darkmux_flow::FlowSource::Runtime,
@@ -7047,13 +6479,7 @@ fn close_container_run(
         }),
     ));
 
-    // (#795) NO at-complete `telemetry.tokens` aggregate here. The tailer
-    // emits one `telemetry.tokens` record PER TURN as `model.completed`
-    // events land (see `handle_event`), and the savings view SUMS records
-    // — re-emitting the dispatch totals at exit would double-count every
-    // token. The per-dispatch totals still live on the dispatch.complete
-    // payload above for drill-down (the viewer deliberately does not sum
-    // that family). #782 originally emitted the aggregate here.
+    // (#795) No at-complete `telemetry.tokens` aggregate: the tailer emits one per turn, and the view sums them.
 
     Ok(DispatchResult {
         exit_code,
@@ -7061,23 +6487,12 @@ fn close_container_run(
         stderr,
         session_id: session.clone(),
         execution: Some(execution.clone()),
-        // Host path where the runtime's `.darkmux-runtime/` bookkeeping
-        // landed (mounted at `/darkmux-out` in the container). Callers
-        // that keep the run's artifacts (coding_task) copy them out of it
-        // with the contained copier; counts come from `trajectory` below.
         out_dir: Some(host_out.clone()),
         trajectory: Some(trajectory_summary.fold),
     })
 }
 
-/// (#1955) Rewrite the runtime's container-view paths in a JSON envelope to
-/// the host paths the caller can actually open.
-///
-/// Deliberately narrow: it only touches a `trajectory_path` that begins with
-/// the container mount point, and only when stdout parses as a JSON object.
-/// Non-JSON stdout (the non-`--json` text path) is returned untouched, and a
-/// path that is already host-shaped is left alone — so this is a no-op on
-/// every shape except the one that is broken.
+/// (#1955) Only a `trajectory_path` under the container mount, in a JSON object; anything else is returned as is.
 fn rewrite_container_paths_for_host(stdout: String, host_out: &std::path::Path) -> String {
     const CONTAINER_OUT: &str = "/darkmux-out";
     let trimmed = stdout.trim();
@@ -7104,21 +6519,9 @@ fn rewrite_container_paths_for_host(stdout: String, host_out: &std::path::Path) 
     serde_json::to_string(&v).unwrap_or(stdout)
 }
 
-/// (#204/#1126/#1127/#2094/#2165, MUST FIX 3) The core of `dispatch_start_
-/// payload` — extracted from `dispatch()`'s inline `json!` literal into a
-/// pure function so its shape (in particular the `"bounds"` key #2165
-/// added) can be pinned by a fast unit test instead of relying solely on
-/// the Docker-gated `mock_dispatch_proof.rs` E2E harness, which is
-/// `#[ignore]`d by default and was the ONLY thing that would have caught a
-/// dropped or misspelled `"bounds"` key here.
-///
-/// `dispatch()` layers `endpoint` (#1187 follow-up) and the #1959
-/// `record_context` merge on AFTER calling this — both need data (the
-/// agentic-remote endpoint label, the crawl launcher's provenance) this fn
-/// deliberately doesn't take, keeping the seam narrow and cheap to
-/// construct in a test.
-// One record's worth of fields, each one a distinct thing the record must
-// carry; grouping them into a struct would only move the same list one line up.
+/// (#2165) A pure function so its shape, `"bounds"` included, is pinned by a fast test; `dispatch()` layers
+/// `endpoint` and `record_context` on after.
+// One record's distinct fields; a struct would only move the same list one line up. Why: #3914.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_start_payload(
     image: &str,
@@ -7133,61 +6536,25 @@ fn dispatch_start_payload(
     provenance: &crate::role_inputs::PromptProvenance,
 ) -> Result<DispatchStartPayload, darkmux_types::config_enum::BadEnumValue> {
     let mut payload = DispatchStartPayload {
-        // (#1126) The resolved runtime image (operator `--image` or the default
-        // darkmux image) — the environment the coder ran in. The viewer's run
-        // brief + recent-runs rail read `payload.image`; it was a dead
-        // reference until now (no path emitted it).
+        // (#1126) The runtime image the coder ran in; the viewer reads `payload.image`.
         image: Some(image.to_string()),
-        // (#2268) The tool names this dispatch REQUESTED of the runtime
-        // (`--allowed-tools`, from the role's palette); absent when the role
-        // declares no palette and the runtime's full catalog applies. The
-        // runtime records what it ADVERTISED on its trajectory `dispatch.start`;
-        // a gap between the two is the class that hid `create_finding`.
+        // (#2268) The tool names requested of the runtime; a gap against what it advertised is the class that hid
+        // `create_finding`.
         tools_requested: tools_requested.map(<[String]>::to_vec),
-        // (#2295) The darkmux records `dispatch --finding <key>` / `--mod
-        // <key>` appended to the brief, as `{kind, key}` pairs. Always
-        // present, EMPTY on every other dispatch — an absent key would be
-        // indistinguishable from a record written before the field existed.
-        // `prompt` below is capped; a key is the address its store answers to,
-        // so it is its own field.
+        // (#2295) Always present, empty when none: an absent key would read as a record from before the field.
         brief_refs: Some(brief_refs.to_vec()),
         prompt_chars: Some(message.chars().count() as u64),
-        // (#1127) The dispatch prompt text (capped) — run context the viewer
-        // renders collapsed. prompt_chars carries the full length.
         prompt: Some(crate::dispatch::capped_prompt(message)),
         system_chars: Some(system_prompt.chars().count() as u64),
         workspace: Some(workspace.display().to_string()),
-        // (#2094) The resolved inter-turn rest this dispatch forwards into
-        // the container — recorded up front so a rested run's wall clock
-        // is never misread as a slow model without the knob that caused it.
-        // (#2094 finding 4) Stamped `0` for an agentic-REMOTE dispatch via
-        // `effective_turn_delay_ms` — mirrors the same forced override on
-        // `DockerRunConfig.turn_delay_ms`, so the flow record never claims
-        // a rest a remote endpoint never actually takes.
+        // (#2094) Recorded up front so a rested run is never misread as a slow model; `0` for an agentic-remote dispatch.
         turn_delay_ms: Some(effective_turn_delay_ms(
             darkmux_types::config_access::turn_delay_ms(),
             is_agentic_remote,
         )),
-        // (#2165) The resolved runtime knobs WITH provenance — "the operator
-        // never has to wonder where a decision came from" applied to the
-        // runtime's own bounds. Same block rides on the envelope (see
-        // `enrich_envelope_with_summary`) — one producer, so a remote
-        // reader watching the flow stream and an operator reading the
-        // finished envelope can't disagree about what governed this run.
+        // (#2165) The same block rides the envelope: one producer, so the stream and the envelope cannot disagree.
         bounds: Some(resolved_runtime_bounds(is_agentic_remote, max_turns_override, timeout_override_seconds)?),
-        // (#2887 N2) The flow schema this run's own records were written
-        // against, from the ONE constant every writer shares
-        // (`darkmux_flow::FLOW_SCHEMA_VERSION`). Additive — see that
-        // constant's own version-history comment for the full rationale —
-        // stamped so a CONSUMER can tell "this run's records genuinely
-        // predate a forwarder fix" from "this run has no findings" without
-        // guessing. The concrete case: the degeneracy gate's own findings
-        // (#2887) only started reaching the flow stream at 1.56.0 — a run
-        // recorded before that has real trajectory evidence the OLD
-        // forwarder simply dropped, and its `dispatch.start` record is the
-        // one place that can say so, since the gap is everywhere ELSE by
-        // definition (no `telemetry.detector` record for it exists to
-        // carry a schema stamp of its own).
+        // (#2887) Stamped so a consumer can tell "records predate a forwarder fix" from "no findings".
         flow_schema: Some(darkmux_flow::FLOW_SCHEMA_VERSION.to_string()),
         ..Default::default()
     };
@@ -7197,35 +6564,8 @@ fn dispatch_start_payload(
     Ok(payload)
 }
 
-/// (#2165) The dispatch's resolved runtime bounds, WITH provenance, exactly
-/// as `darkmux_types::config_access` resolved them for THIS dispatch. Shared
-/// by `dispatch_start_payload["bounds"]` (emitted before the container
-/// spawns) and the envelope's own `bounds` block (`enrich_envelope_with_
-/// summary`, emitted after it exits) — one producer, so the two can't
-/// independently drift on what "the resolved knobs" means.
-///
-/// Absent optional knobs (`max_turns`/`max_tokens`, uncapped by default)
-/// stamp `value: null, source: "built-in"` rather than being omitted — an
-/// operator scanning the block for what bounded a run should never have to
-/// distinguish "not measured" from "not configured".
-///
-/// `is_agentic_remote` decides `turn_delay_ms`'s own shape: the rest exists
-/// for GPU thermal/power relief between LOCAL inference bursts, so an
-/// agentic-REMOTE dispatch (`agentic_pm.is_some()` at the call site) forces
-/// it to `0` regardless of what the operator configured — the SAME override
-/// `effective_turn_delay_ms` applies to `DockerRunConfig.turn_delay_ms` and
-/// the top-level `dispatch_start_payload["turn_delay_ms"]` stamp. Pairing
-/// the FORCED `0` with the CONFIGURED value's source tier was decorative
-/// (MUST FIX 2, merge-gate review of #2165): an agentic-remote dispatch with
-/// `config.runtime.turn_delay_ms: 5000` rendered `{"value": 0, "source":
-/// "config"}` — a source that resolved a DIFFERENT number than the one
-/// shown. When forced, `source` becomes the literal `"forced-agentic-
-/// remote"` tier (not one of the three tiers `config_access::Source`
-/// otherwise resolves — this row's actual provenance is "the override",
-/// not "wherever `turn_delay_ms` itself resolved from"), and `configured_
-/// value` carries what the operator's own knob resolved to (with ITS real
-/// source, nested) so the row stays self-explaining instead of just going
-/// silent about the configured value.
+/// (#2165) One producer for the start record's and the envelope's `bounds`. An absent knob stamps `null`; a forced
+/// `turn_delay_ms` names the `forced-agentic-remote` tier and carries the configured value beside it.
 fn resolved_runtime_bounds(
     is_agentic_remote: bool,
     max_turns_override: Option<u32>,
@@ -7252,11 +6592,7 @@ fn resolved_runtime_bounds(
     } else {
         vs(Some(configured_turn_delay_ms.into()), s_delay)
     };
-    // (#2193) Same operator-wins precedence as `effective_max_turns` — kept
-    // as a SEPARATE computation (not calling that fn) because this one also
-    // has to report the WINNING source, including the `launcher` tier
-    // `config_access::Source` itself doesn't know about (the crawl
-    // launcher's per-unit derived ceiling, not env/config/built-in).
+    // (#2193) Separate from `effective_max_turns` because it also reports the winning source, `launcher` included.
     let max_turns_block = if s_turns != darkmux_types::config_access::Source::BuiltIn {
         vs(max_turns.map(Into::into), s_turns)
     } else if let Some(n) = max_turns_override {
@@ -7264,26 +6600,12 @@ fn resolved_runtime_bounds(
     } else {
         vs(max_turns.map(Into::into), s_turns)
     };
-    // (#2480) Opposite precedence from `max_turns_block` above, on purpose
-    // — see `effective_inactivity_timeout_seconds`'s doc for why an
-    // explicit `--timeout` wins outright rather than only filling a gap.
-    // Named with its own `cli` tier (not `Source::Env`) for the SAME reason
-    // `max_turns_block` names `launcher`: this block is operator-facing, so
-    // it names the real provenance rather than borrowing the nearest enum
-    // variant.
-    // (#2947) Fallible, never a fallback: a bad policy is refused at the
-    // dispatch preflight before this runs, and if it somehow is not, the
-    // stamp errors rather than claiming a regime nobody wrote.
+    // (#2480) An explicit `--timeout` wins outright, under its own `cli` tier. (#2947) Fallible, never a fallback:
+    // the stamp errors rather than claim a regime nobody wrote.
     let (dg_policy, dg_source) =
         darkmux_types::config_access::detection_degeneracy_policy_with_source()?;
-    // (run-page rest-reason cards) Thermal/battery pacing enablement, so a
-    // SYSTEM-section card can tell "armed and never fired" (0 rests, still
-    // shown) from "not configured for this dispatch" (no card at all).
-    // Neither knob is gated by `is_agentic_remote` — unlike `turn_delay_ms`
-    // above, the thermal/battery governors ride the always-on host sampler
-    // for every container-backed dispatch (`spawn_guarded_sampler`), local
-    // brain or remote-endpoint brain alike, so there is no local/endpoint
-    // override to mirror here.
+    // Tells "armed and never fired" from "not configured"; not gated on `is_agentic_remote`, since the governors
+    // ride the host sampler for every container dispatch. Why: #3914.
     let (thermal_pacing_enabled, s_thermal) = darkmux_types::config_access::thermal_enabled_with_source();
     let (battery_pause_enabled, s_batt_en) =
         darkmux_types::config_access::power_pause_running_below_min_with_source();
@@ -7301,10 +6623,7 @@ fn resolved_runtime_bounds(
         max_tokens: vs(max_tokens.map(Into::into), s_tokens),
         turn_delay_ms: Some(turn_delay_block),
         feedback_injection: Some(vs(Some(feedback_injection.into()), s_fi)),
-        // (#2846) The detection regime the run executed under. Stamped here
-        // because a run that cannot say whether its gate was armed is not
-        // comparable against one that can — which is exactly what made an
-        // earlier engine comparison unreadable.
+        // (#2846) A run that cannot say whether its gate was armed is not comparable against one that can.
         detection_degeneracy_policy: Some(Knob::new(Some(dg_policy.as_str().into()), dg_source.into())),
         thermal_pacing_enabled: Some(vs(Some(thermal_pacing_enabled.into()), s_thermal)),
         battery_pause_enabled: Some(vs(Some(battery_pause_enabled.into()), s_batt_en)),
@@ -7318,12 +6637,9 @@ fn resolved_runtime_bounds(
 pub(crate) struct DegeneracyWarning {
     pub line: String,
     pub payload: DispatchDegeneracyWarningPayload,
-    /// The turn the finding is in (the event's `seq`), the dedupe key.
     pub turn_seq: Option<u64>,
 }
 
-/// (#2947 review C-a) The production warning sink: one line on this
-/// process's stderr, styled as a warning.
 fn stderr_warning_sink(line: &str) {
     eprintln!("{}", darkmux_types::style::warn(line));
 }
@@ -7336,12 +6652,9 @@ fn warn_on_channel_markup(reply: &str, model: &str) {
     }
 }
 
-/// The header the runtime's text-mode summary puts above the reply.
 const FINAL_ASSISTANT_HEADER: &str = "--- final assistant message ---\n";
 
-/// (#3264) The model's reply in a container run's stdout: the envelope's
-/// `final_assistant` for a `--json` dispatch; in text mode, what follows the
-/// summary's reply header (empty when the run failed and printed none).
+/// (#3264) The envelope's `final_assistant` under `--json`; in text mode, what follows the reply header.
 fn container_reply(json: bool, stdout: &str) -> String {
     if !json {
         return stdout
@@ -7367,11 +6680,8 @@ pub(crate) fn gate_degeneracy_warning(g: &darkmux_trajectory::GateObservation) -
     degeneracy_warning(g.policy.as_deref(), g.degenerate, "stream_gate", g.seq, g.tail_ratio)
 }
 
-/// (#2947) Pure: the warning a finding calls for, or `None`. Only under the
-/// `warn` policy (the one the RUNTIME stamped on the event, never the host's
-/// current env), and only for a finding. `record` and `conclude` produce
-/// none here: `record` is silent by design, and `conclude` already surfaces
-/// the conclusion itself.
+/// (#2947) Only under the `warn` policy the runtime stamped on the event, never the host's env. `record` is silent
+/// by design, and `conclude` surfaces itself.
 fn degeneracy_warning(
     policy: Option<&str>,
     found: bool,
@@ -7401,8 +6711,6 @@ fn degeneracy_warning(
     })
 }
 
-/// The runtime's stdout as its [`darkmux_trajectory::RuntimeEnvelope`], or
-/// `None` after one line to `warn` saying it did not parse and why.
 fn parse_runtime_envelope(stdout: &str, warn: &dyn Fn(&str)) -> Option<darkmux_trajectory::RuntimeEnvelope> {
     match serde_json::from_str(stdout.trim()) {
         Ok(envelope) => Some(envelope),
@@ -7416,12 +6724,7 @@ fn parse_runtime_envelope(stdout: &str, warn: &dyn Fn(&str)) -> Option<darkmux_t
     }
 }
 
-/// (#3164) What the caller gets from the runtime's stdout. Only a `--json`
-/// dispatch asked the runtime for an envelope, so only its stdout is enriched
-/// (and warned about when it does not parse); a text-mode dispatch asked for
-/// the runtime's human summary and gets it unchanged. Before this, every
-/// text-mode dispatch printed "the runtime's stdout is not an envelope" over
-/// a summary that was exactly what it asked for.
+/// (#3164) Only a `--json` dispatch asked for an envelope, so only its stdout is enriched or warned about.
 fn runtime_stdout_for_caller(json: bool, stdout: String, enrich: impl FnOnce(String) -> String) -> String {
     if json {
         enrich(stdout)
@@ -7430,25 +6733,8 @@ fn runtime_stdout_for_caller(json: bool, stdout: String, enrich: impl FnOnce(Str
     }
 }
 
-/// (#1955) Add the observed summary to a JSON envelope.
-///
-/// The orchestrator's ONLY surface is this envelope, and it carried none of
-/// what darkmux detects — the four detectors write nothing to stdout or
-/// stderr, only to a trajectory file in a temp dir. A dispatch that tripped a
-/// cycle detector returned an envelope indistinguishable from a clean one.
-///
-/// Reduced, never streamed: `checkpoints: {total, concluded, min_tail_ratio,
-/// mean_tail_ratio}`
-/// replaces 65 individual records, because the caller's next action turns on
-/// "did it converge", not on each ruling. Same test governs every field here —
-/// **would this change what the caller does next?** A field that would not
-/// belongs in the trajectory, which `trajectory_path` still points at.
-///
-/// The `metrics` block is written here too, from the same fold of the
-/// trajectory the `dispatch complete` record reads
-/// ([`crate::dispatch_envelope::EnvelopeMetrics::of`]):
-/// the runtime prints no counts of its own, so there is no second tally to
-/// disagree with.
+/// (#1955) The envelope is the orchestrator's only surface; detections are reduced, never streamed, to what
+/// would change the caller's next action.
 #[allow(clippy::too_many_arguments)]
 fn enrich_envelope_with_summary(
     stdout: String,
@@ -7457,29 +6743,16 @@ fn enrich_envelope_with_summary(
     stats: &HostStats,
     extras: &HostExtras,
     out_dir: &std::path::Path,
-    // (#2165) The SAME `bounds` block `dispatch_start_payload` carries —
-    // built once at the call site (`resolved_runtime_bounds`) so the
-    // start record and the finished envelope can't independently drift on
-    // what "the resolved knobs" means.
+    // (#2165) The same `bounds` block the start record carries, built once.
     bounds: RuntimeBounds,
-    // (#2774) See `host_window`'s own doc.
     thermal_ladder: Option<crate::thermal_governor::ThermalLadderSummary>,
-    // (#3236) What the workspace changed, files listed; `None` when there
-    // was no workspace to read.
     workspace_changes: Option<crate::workspace_changes::EnvelopeWorkspaceChanges>,
 ) -> String {
-    // Anything that is not a runtime envelope (plain text, a list, a truncated
-    // object) is handed back untouched: the enrichment never invents an
-    // envelope around text, and never fails a dispatch over one. It says so on
-    // stderr, because the caller is then reading a document with no metrics,
-    // detections or bounds.
+    // (#1955) Anything not a runtime envelope is returned untouched and never fails the dispatch; stderr says so.
     let Some(runtime) = parse_runtime_envelope(&stdout, &stderr_warning_sink) else {
         return stdout;
     };
-    // The host block is only present when the sampler actually ran: an absent
-    // block says "not measured", where a zeroed one would read as "measured,
-    // and idle". `host_window` is the flatter summary the `dispatch.complete`
-    // flow record carries; see `host_window`'s own doc for why both exist.
+    // (#2107) The host block is absent when the sampler never ran: a zeroed one would read as "measured, and idle".
     let envelope = crate::dispatch_envelope::DispatchEnvelope {
         runtime,
         metrics: crate::dispatch_envelope::EnvelopeMetrics::of(&summary.fold, model),
@@ -7495,19 +6768,13 @@ fn enrich_envelope_with_summary(
     serde_json::to_string(&envelope).unwrap_or(stdout)
 }
 
-/// (#2869) Read `<out_dir>/<rel>` as text with the no-follow,
-/// regular-file-only reader. The out-dir is mounted read-write into the
-/// container, so the model's tools can plant a symlink (or a FIFO, or swap
-/// `.darkmux-runtime` for a link to a host directory) at any file the host
-/// later reads from it. A refusal is warned on stderr and then treated as
-/// absent, which every caller already degrades on; absence stays silent.
+/// (#2869) The out-dir is model-writable, so reads refuse symlinks, FIFOs and swapped directories; a refusal warns
+/// and is treated as absent.
 pub fn read_out_dir_text(out_dir: &Path, rel: &str) -> Option<String> {
     read_out_dir_text_with(out_dir, rel, &stderr_warning_sink)
 }
 
-/// The flow payload for a checkpoint event, `None` when its verdict is one
-/// this build does not know (#3035): the payload's verdict is `continue` or
-/// `conclude`, and neither may be claimed for a verdict nobody read.
+/// (#3035) `None` for a verdict this build does not know: neither `continue` nor `conclude` may be claimed for it.
 fn checkpoint_payload(c: &darkmux_trajectory::Checkpoint) -> Option<DispatchCheckpointPayload> {
     let verdict = match c.verdict {
         darkmux_trajectory::Verdict::Continue => CheckpointVerdict::Continue,
@@ -7528,10 +6795,7 @@ fn checkpoint_payload(c: &darkmux_trajectory::Checkpoint) -> Option<DispatchChec
     })
 }
 
-/// (#3035) A trajectory header naming a newer data shape than this binary
-/// reads: the run keeps going (its events are read leniently, and an
-/// unknown one is skipped), but the operator is told the counts may be
-/// partial. `lab inspect` refuses such a file outright.
+/// (#3035) A newer trajectory shape: the run continues leniently, but the counts may be partial.
 fn warn_on_newer_trajectory(file_version: &str) {
     let version = serde_json::Value::String(file_version.to_string());
     let known = darkmux_trajectory::TRAJECTORY_SCHEMA_VERSION;
@@ -7543,12 +6807,8 @@ fn warn_on_newer_trajectory(file_version: &str) {
     }
 }
 
-/// A trajectory still in a model-writable out-dir, folded, through
-/// [`read_out_dir_text`] so a planted symlink or FIFO is refused, not
-/// followed. A missing or refused file folds empty. A live dispatch never
-/// needs this: its caller reads `DispatchResult::trajectory`, the tailer's
-/// fold. The one reader is `lab inspect`'s fallback for a run recorded
-/// before the run directory kept its own trajectory copy.
+/// (#2869) Folded through [`read_out_dir_text`], so a planted symlink is refused. The one reader is
+/// `lab inspect`'s fallback for an older run.
 pub fn out_dir_trajectory(out_dir: &Path) -> darkmux_trajectory::TrajectoryFold {
     let rel = Path::new(darkmux_trajectory::TRAJECTORY_SUBDIR).join(darkmux_trajectory::TRAJECTORY_FILE);
     read_out_dir_text(out_dir, &rel.to_string_lossy())
@@ -7556,7 +6816,6 @@ pub fn out_dir_trajectory(out_dir: &Path) -> darkmux_trajectory::TrajectoryFold 
         .unwrap_or_default()
 }
 
-/// [`read_out_dir_text`] with the warning sink injected (tests capture it).
 pub(crate) fn read_out_dir_text_with(out_dir: &Path, rel: &str, sink: &dyn Fn(&str)) -> Option<String> {
     use crate::contained_file::read_contained_to_string;
     match read_contained_to_string(out_dir, Path::new(rel), crate::contained_file::DEFAULT_MAX_BYTES) {
@@ -7570,71 +6829,34 @@ pub(crate) fn read_out_dir_text_with(out_dir: &Path, rel: &str, sink: &dyn Fn(&s
     }
 }
 
-/// (#1959) Count what the crawler recorded, and say where it is.
-///
-/// Deliberately a COUNT plus a PATH rather than the findings themselves: the
-/// envelope is a decision surface, and forty findings inlined into it would
-/// push the thing the caller reads past the point of being read. The path is
-/// host-shaped for the same reason `trajectory_path` is (#1955) — a container
-/// path in an envelope is a path the caller cannot open.
+/// (#1959) A count and a host path, not the findings: the envelope is a decision surface.
 fn read_findings_summary(out_dir: &std::path::Path) -> Option<crate::dispatch_envelope::FindingsSummary> {
     let path = out_dir.join(".darkmux-runtime").join("findings.jsonl");
     let body = read_out_dir_text(out_dir, ".darkmux-runtime/findings.jsonl")?;
-    // Count RECORDS, not lines: a trailing newline is not a finding, and a
-    // count that says 4 when the file holds 3 is worse than no count.
     let count = body.lines().filter(|l| !l.trim().is_empty()).count();
     Some(crate::dispatch_envelope::FindingsSummary { count, path: path.display().to_string() })
 }
 
-// (#2107) `HostSampleAt`/`MetricStats`/`HostStats`/`reduce_metric`/
-// `reduce_host_stats` moved to `crate::telemetry_sampler` (and made `pub`)
-// so the daemon-side continuous host sampler (`darkmux-serve`'s
-// `host_sampler` module, driving the machine stats drawer's `/machine/
-// resources` `load` block) can share the EXACT same reduction this
-// dispatch-scoped sampler uses — one peak/mean/p95/duty algorithm, not two
-// that could silently drift apart. See that module for the full docs; the
-// names/behavior are unchanged, only the home moved.
 use crate::host_probe::{reduce_host_extras, HostExtraAt, HostExtras};
 use crate::telemetry_sampler::{reduce_host_stats, HostSampleAt, HostStats};
-// `reduce_metric` itself isn't called directly in this file (only via
-// `reduce_host_stats` above) — the direct-call tests in
-// `dispatch_internal_tests.rs` (`super::reduce_metric(...)`) are the only
-// test-cfg consumer, so the import is test-only to avoid an unused-import
-// warning in the release build.
+// Test-only: only `dispatch_internal_tests.rs` calls it directly.
 #[cfg(test)]
 use crate::telemetry_sampler::reduce_metric;
 
-/// What the trajectory tailer observed over one execution: the fold of
-/// every event (`darkmux_trajectory::TrajectoryFold`, the one reading of the
-/// trajectory, so the live counts, the `dispatch complete` payload and the
-/// envelope are one computation), plus what only the host sees.
+/// The tailer's fold of every event: the live counts, the `dispatch complete` payload and the envelope are one
+/// computation. Why: #3914.
 #[derive(Default, Debug, Clone)]
 struct TrajectorySummary {
     fold: darkmux_trajectory::TrajectoryFold,
     heartbeats: u32,
-    /// (#2947) Findings the degeneracy detector surfaced as warnings under
-    /// the `warn` policy (it measured, found repetition, and did not conclude).
     degeneracy_warnings: u32,
-    /// (#1955) `{kind, severity, detail}` per detector firing, from the same
-    /// pure `detector_telemetry_payload` the flow stream uses — one producer,
-    /// so the orchestrator's envelope and the viewer cannot drift. Firings
-    /// were already forwarded to the flow stream and never reached the
-    /// caller, whose only surface is the envelope.
+    /// (#1955) From the same `detector_telemetry_payload` the flow stream uses, so the envelope and the viewer cannot
+    /// drift.
     detections: Vec<TelemetryDetectorPayload>,
-    /// (#2928) The live channel's own cost; see [`LiveSummary`].
     live: LiveSummary,
 }
 
-/// (#2094 finding 4) Whether the operator's configured `turn_delay_ms`
-/// should reach this dispatch's container. Never for an agentic-REMOTE
-/// dispatch (`is_agentic_remote` = `agentic_pm.is_some()` at the call
-/// site) — that dispatch's "brain" is a hosted endpoint, not local
-/// LMStudio, so there is no local GPU on THIS host to rest, and honoring
-/// the configured rest there would only add real latency the
-/// per-execution remote token allowance pays for nothing. Pure so the
-/// call site's two consumers (`DockerRunConfig.turn_delay_ms` and the
-/// `dispatch.start` payload's `turn_delay_ms` field) can't drift from
-/// each other or be tested only through a live container spawn.
+/// (#2094) Never for an agentic-remote dispatch: no local GPU to rest. Pure, so its two consumers cannot drift.
 pub(crate) fn effective_turn_delay_ms(configured_ms: u64, is_agentic_remote: bool) -> u64 {
     if is_agentic_remote {
         0
@@ -7643,43 +6865,14 @@ pub(crate) fn effective_turn_delay_ms(configured_ms: u64, is_agentic_remote: boo
     }
 }
 
-/// How often the live tailer polls `trajectory.jsonl` while the container
-/// is alive. 250ms matches the daemon's `tail_lines` poll cadence in
-/// `serve.rs` — short enough for sub-second responsiveness, long enough
-/// to keep CPU+IO cost negligible for an idle dispatch.
 const TAILER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// (#557 slice 4) Cadence for the always-on lms + container-CPU
-/// telemetry sampler. 2000ms is coarser than the 250ms trajectory tailer
-/// on purpose: lms load/unload + container CPU are slow-moving fleet
-/// signals (the demo viewer renders CPU as a sparse bar chart, not a live
-/// trace), and each tick shells out to `docker stats --no-stream` (a
-/// ~1s blocking call) — a tighter cadence would just stack docker calls
-/// without adding resolution.
+/// (#557) Coarser than the tailer on purpose: the sampled signals are slow-moving, and each tick shells out.
 const TELEMETRY_SAMPLE_INTERVAL: Duration = Duration::from_millis(TELEMETRY_SAMPLE_INTERVAL_MS);
-/// Same cadence as [`TELEMETRY_SAMPLE_INTERVAL`], as a plain `u64` — feeds
-/// `reduce_host_extras`'s sleep-gap cap (#2108 review finding), which wants
-/// milliseconds, not a `Duration`, and the sampler-loop tests in
-/// `dispatch_internal_tests.rs` (that file is `include!`'d as this
-/// module's own `mod tests` via `super::*`, so it reads this constant
-/// without `pub` at all). (#2413 C7, corrected round 3 MF2) The doctor
-/// check this constant's `pub` visibility used to serve, `check_
-/// telemetry_record_every_samples`, is retired along with the config knob
-/// it surfaced, and — checked directly — nothing outside this file reads
-/// this constant either. `pub` was never actually load-bearing for
-/// anything beyond this module; dropped.
 const TELEMETRY_SAMPLE_INTERVAL_MS: u64 = 2000;
 
-/// (#2413 M2, review round 2) Whether a machine-scoped `machine.telemetry`
-/// emission is due on this tick. The dispatch-owned sampler's outer loop
-/// ticks every `TELEMETRY_SAMPLE_INTERVAL_MS` (2s) for the things that
-/// stay on that cadence (lms diffs, the thermal governor); the
-/// `machine.telemetry` curve itself must honor the operator's configured
-/// `host_sampler_interval_ms()` knob instead of piggybacking on the 2s
-/// tick, or it silently emits ~2.5x more records than the `interval_ms`
-/// it stamps into each one claims. Pure — testable without a real
-/// sampler thread. `last_emit_at_ms` is `None` before the first
-/// emission (always due).
+/// (#2413) The `machine.telemetry` curve honors `host_sampler_interval_ms()`, not the 2s tick, or it over-emits
+/// against the `interval_ms` it stamps.
 pub(crate) fn telemetry_emission_due(last_emit_at_ms: Option<u64>, now_at_ms: u64, interval_ms: u64) -> bool {
     match last_emit_at_ms {
         None => true,
@@ -7687,23 +6880,8 @@ pub(crate) fn telemetry_emission_due(last_emit_at_ms: Option<u64>, now_at_ms: u6
     }
 }
 
-/// (#2413 round 3 MF2) Decide whether THIS tick emits a `machine.telemetry`
-/// record, and if so, build it — extracted out of the sampler loop's
-/// `if telemetry_emission_due(...) { ... }` block so that CALL SITE is
-/// directly testable with a fake clock, not just its dependency
-/// (`telemetry_emission_due`) in isolation. A prior review round's
-/// mutation of the real loop's `if` (swapped for `if true`) stayed green
-/// against the existing suite — nothing exercised the wiring, only the
-/// pure gate function. This function's own test drives it across a
-/// sequence of `at_ms` ticks and counts emissions; swapping ITS internal
-/// `if telemetry_emission_due(...)` for `if true` must turn that count
-/// wrong.
-///
-/// Stamps the MEASURED gap since the last emission as `interval_ms`
-/// (`at_ms - last_emit_at_ms`), not the configured knob verbatim — a tick
-/// that runs late (a slow probe, a paused thread) reports what actually
-/// happened. The very first emission (`last_emit_at_ms: None`) has no
-/// prior gap to measure, so it stamps the knob itself.
+/// (#2413) The sampler loop's emission branch, testable with a fake clock. Stamps the measured gap as
+/// `interval_ms`; the first emission stamps the knob.
 fn maybe_build_machine_telemetry_record(
     last_emit_at_ms: Option<u64>,
     at_ms: u64,
@@ -7722,73 +6900,26 @@ fn maybe_build_machine_telemetry_record(
     Some((rec, at_ms))
 }
 
-/// Granularity at which the sampler re-checks its stop flag while waiting
-/// out a `TELEMETRY_SAMPLE_INTERVAL`. Mirrors the watchdog's 500ms poll:
-/// after `wait_with_output()` sets `sampler_stop`, the thread exits within
-/// one poll (≤500ms) instead of blocking for a full 2s sample interval, so
-/// the dispatch's `.join()` teardown stays snappy.
 const SAMPLER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Minimum interval between consecutive `dispatch.turn.heartbeat` flow
-/// records. The runtime emits one `model.partial` trajectory event per
-/// SSE chunk (potentially hundreds per second on a streaming turn);
-/// the tailer coalesces them into a coarser heartbeat so the topology
-/// viewer's edge-animation 5s decay window stays alive without
-/// flooding the flow stream + audit chain. (#231)
+/// (#231) Coalesces per-chunk `model.partial` events into a heartbeat that keeps the topology viewer's edge alive.
 const HEARTBEAT_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Hard cap on `reasoning_text` carried in a `dispatch.reasoning` flow
-/// record payload. Thinking-mode models can emit 10MB+ of reasoning on
-/// hard problems; without this cap the full text flows through audit +
-/// Redis + browser. Truncated payloads carry a marker indicating the
-/// original size so the operator knows it was capped. (#231 / S6)
+/// (#231) Thinking-mode reasoning can reach 10MB+; truncated payloads carry the original size.
 const MAX_REASONING_TEXT_BYTES: usize = 256 * 1024;
 
-/// Hard cap on the OTHER container-written trajectory string fields that flow
-/// into a payload — `tool_name`, `finish_reason`, and the assembled detector
-/// `detail`. These are short by nature (a tool name, a finish reason, a
-/// one-line detector message), so a tight 4 KiB bound is generous for the real
-/// thing while stopping an adversarial or buggy container from injecting a
-/// pathologically large string into the flow stream / audit chain / Redis /
-/// viewer. Defense-in-depth under the viewer's output encoding (#237).
+/// (#237) Bounds container-written short fields, so a buggy or adversarial container cannot flood the stream.
 const MAX_TRAJ_FIELD_BYTES: usize = 4 * 1024;
 
-/// (#2007) Hard cap on the tool RESULT specifically, which is a different
-/// animal from the fields `MAX_TRAJ_FIELD_BYTES` bounds. Those are short by
-/// nature (a tool name, a finish reason, a one-line detector message); a tool
-/// result is a test run's output or a file's contents, and its whole value is
-/// that it is complete enough to diagnose a failure from.
-///
-/// Sized from measurement, not taste: across 455 real tool calls the median
-/// result is 951 chars, p90 is 5,983 and the LARGEST observed is 52,936 — so
-/// 64 KiB truncates nothing real while still refusing a buggy or adversarial
-/// container that wants to write megabytes into the flow stream, the Redis
-/// stream and the tamper-evident audit chain. The security rationale behind
-/// `MAX_TRAJ_FIELD_BYTES` is unchanged and still applies here; only the
-/// number moves, because the field it guards has a different natural size.
-///
-/// The TRAJECTORY keeps the result in full and uncapped — it is written
-/// inside the container and stays per-run-local, so it never crosses this
-/// trust boundary. `result_chars` is the TRUE length on both surfaces, so a
-/// truncation here is always visible rather than silent.
+/// (#2007) Sized from measurement: the largest of 455 real tool results was 52,936 chars. The trajectory keeps the
+/// result whole, and `result_chars` is the true length.
 const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
 
-/// (#2272) Bound on the serialized size of an accepted `create_finding`
-/// emission forwarded onto the `dispatch.tool` record. The emission is the
-/// crawl's PRODUCT and must arrive whole — nine of nine findings on
-/// 2026-09-02 were lost because the only wire copy was the 512-char `args`
-/// preview — so this is a runaway guard, not a working limit: a real
-/// emission is a few KiB. Same order as `MAX_TOOL_RESULT_BYTES`.
+/// (#2272) A runaway guard, not a working limit: the emission is the crawl's product and must arrive whole.
 const MAX_EMITTED_BYTES: usize = 64 * 1024;
 
-/// (#2272) Forward an emission whole, or cut it LOUDLY. darkmux does not know
-/// what is inside the value — a hook's transform composes the destination
-/// payload from the record's metadata plus this blob — so the bound applies
-/// to the serialized whole, never to fields darkmux would have to understand.
-/// Over the bound, the value becomes `{ "truncated": "<prefix>",
-/// "emitted_truncated": true }` so a reader can tell a whole emission from a
-/// clipped one instead of parsing and hoping. `None` forwards as `null`, so a
-/// non-emitting tool call never reads as a pre-#2272 record.
+/// (#2272) Bounds the serialized whole, since darkmux does not know what is inside; over the bound it is marked
+/// `emitted_truncated`, and `None` forwards as `null`.
 fn bound_emitted(v: Option<&serde_json::Value>) -> Option<serde_json::Value> {
     let v = v?;
     let serialized = v.to_string();
@@ -7805,39 +6936,13 @@ fn bound_emitted(v: Option<&serde_json::Value>) -> Option<serde_json::Value> {
     }))
 }
 
-/// Acquire the shared inactivity-deadline lock, recovering from a
-/// poisoned mutex instead of panicking. (#890) This deadline is read by
-/// the hard-kill watchdog thread every tick and written by the tailer on
-/// each proof-of-work event, so its consumers — the watchdog above all —
-/// must be the MOST panic-resilient, not the least. A bare
-/// `lock().unwrap()` meant that a panic in the tailer (which holds this
-/// lock) would poison the mutex, panic the watchdog on its next tick, and
-/// silently disable the hard-kill safety net. The guarded value is a
-/// plain `Instant`, always valid regardless of which thread panicked, so
-/// recovering the poison via `into_inner()` is sound.
+/// (#890) Recovers a poisoned lock: a tailer panic must not disable the watchdog. The `Instant` is always valid.
 fn lock_deadline(deadline: &Mutex<Instant>) -> MutexGuard<'_, Instant> {
     deadline.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// (#2234 follow-up review, MUST FIX 3) Construct the tailer's panic-safe
-/// `StopFlagGuard` AND spawn the real `run_tailer` thread together, as ONE
-/// function — so a test that calls this exact function (not a hand-rolled
-/// `StopFlagGuard` stand-in built directly, the way the sibling Drop-
-/// semantics tests do) proves `dispatch()`'s own wiring: that the guard
-/// returned here really wraps the SAME flag the really-spawned thread
-/// reads. `dispatch()` calls this one function to get both; there is no
-/// second, guard-less way in this file to obtain a tailer thread. See
-/// `spawn_guarded_tailer_wiring_survives_a_real_thread_spawn` in the test
-/// module for the red-prove: it calls this function, panics immediately
-/// after (mirroring the ~250 lines of `dispatch()` between the tailer's
-/// spawn and its own explicit `stop_flag.store(true, …)` calls), then
-/// joins the REAL returned `JoinHandle` with a bounded wait — deleting the
-/// guard construction inside this function leaves that real thread polling
-/// forever and the test times out failing, the specific gap a standalone
-/// `StopFlagGuard` unit test cannot see (that test proves Drop semantics
-/// on a guard it builds by hand, not that `dispatch()`'s real call site
-/// still constructs one). No Docker involved — `run_tailer` only reads a
-/// local `out_dir`, so this is fully unit-testable.
+/// (#2234) Guard and spawn in one function, the only way to get a tailer thread, so a test of it proves
+/// `dispatch()`'s own wiring.
 #[allow(clippy::too_many_arguments)]
 fn spawn_guarded_tailer(
     stop_flag: &Arc<AtomicBool>,
@@ -7862,13 +6967,9 @@ fn spawn_guarded_tailer(
     live: Option<darkmux_flow::live::LiveSender>,
     local_stop: DispatchStop,
 ) -> (StopFlagGuard, thread::JoinHandle<TrajectorySummary>) {
-    // Armed the moment this function is called — see `StopFlagGuard`'s own
-    // doc. The caller holds the returned guard to the natural end of its
-    // own scope (never dropped early), so it backstops every panic between
-    // this point and the caller's return.
+    // (#2234) Armed here; the caller holds it to the end of its scope, so it backstops every later panic.
     let guard = StopFlagGuard(Arc::clone(stop_flag));
     let stop = Arc::clone(stop_flag);
-    // (#2643) Named via `spawn_detached_named` — see its doc comment.
     let handle = crate::concurrent_dispatch::spawn_detached_named(move || {
         run_tailer(
             out_dir,
@@ -7897,10 +6998,7 @@ fn spawn_guarded_tailer(
     (guard, handle)
 }
 
-/// (#2928) This execution's sender to the local daemon: `None` when the
-/// dispatch opted out (`DispatchOpts::live_channel: false`, the lab) or the
-/// channel is off (`runtime.live_sample_ms: 0`). `None` also means no
-/// sampling at all: the tailer's live path returns before any work.
+/// (#2928) `None` when the dispatch opted out or the channel is off; `None` also skips all sampling.
 fn live_sender_for(live_channel: bool) -> Option<darkmux_flow::live::LiveSender> {
     if !live_channel {
         return None;
@@ -7908,19 +7006,13 @@ fn live_sender_for(live_channel: bool) -> Option<darkmux_flow::live::LiveSender>
     darkmux_flow::live::LiveSender::for_local_daemon()
 }
 
-/// (#3207) Where a dispatch's compactor calls go, for their usage records:
-/// the endpoint label and, on an unmanaged utility endpoint, its
-/// `endpoints` id.
 #[derive(Debug, Clone, PartialEq)]
 struct CompactorEndpoint {
     label: String,
     id: Option<String>,
 }
 
-/// (#3207) The compactor endpoint a dispatch's tailer records: the
-/// unmanaged utility endpoint when the compactor was pointed at one
-/// (`apply_unmanaged_compactor` set its chat URL), else the LM Studio base,
-/// as before.
+/// (#3207) The unmanaged utility endpoint when the compactor was pointed at one, else the LM Studio base.
 fn compactor_endpoint_for(
     compaction: &crate::dispatch::CompactionDispatchArgs,
     unmanaged: Option<&crate::target::UtilityTarget>,
@@ -7935,21 +7027,11 @@ fn compactor_endpoint_for(
     }
 }
 
-/// Run the live trajectory tailer to completion. Polls until `stop_flag`
-/// is set, then does one final flush pass to drain any straggler lines
-/// the container wrote between the last poll tick and exit. Returns the
-/// accumulated event-count summary; never errors (observability path).
-///
-/// (#457) `inactivity_deadline` is shared with the watchdog thread;
-/// the tailer writes a new deadline to it each time a `compaction`
-/// trajectory event lands. `inactivity_secs` is the timeout window
-/// used to compute the new deadline (`now + inactivity_secs`).
+/// Polls until `stop_flag`, then drains stragglers; never errors. (#457) Each compaction event pushes the shared
+/// inactivity deadline forward.
 #[allow(clippy::too_many_arguments)]
 fn run_tailer(
-    // Host path mounted into the container at `/darkmux-out` — where the
-    // runtime writes its `.darkmux-runtime/trajectory.jsonl`. SEPARATE
-    // from the workspace so the tailer reads the runtime's own
-    // bookkeeping, not the tree the agent is editing.
+    // Separate from the workspace, so the tailer reads the runtime's bookkeeping, not the agent's tree. Why: #3914.
     out_dir: PathBuf,
     session: SessionId,
     execution: ExecutionId,
@@ -7996,52 +7078,26 @@ fn run_tailer(
     .with_compactor_endpoint(compactor_endpoint.as_ref().map(|c| c.label.clone()))
     .with_compactor_endpoint_id(compactor_endpoint.and_then(|c| c.id))
     .with_record_context(record_context)
-    // (#2928) The live channel, off when `runtime.live_sample_ms` is 0.
     .with_live(live, darkmux_types::config_access::live_sample_ms());
 
     loop {
         state.poll_and_emit();
         state.live_flush(crate::usage::unix_ms_now());
         if stop_flag.load(Ordering::SeqCst) {
-            // Final flush — pick up anything written between the last
-            // sleep tick and the container's exit signal. (#2869) One poll
-            // reads at most `max_poll_bytes`, so drain until a poll makes
-            // no progress (bounded), or a large backlog loses its tail.
+            // (#2869) One poll reads at most `max_poll_bytes`, so drain until no progress or a large backlog loses its tail.
             state.drain_to_end();
             state.live_flush_final();
             break;
         }
-        // (#2131 review round 2, MUST-FIX 2) This is the ONE poll point
-        // the docker/coder/crawl dispatch path has between spawning the
-        // container and the main thread's blocking `wait_with_output()`
-        // returning — `run_step_graph` gives it none of its own (unlike
-        // crawl's plain sequential loop). A caught SIGINT/SIGTERM/SIGHUP
-        // (`launch_guard::arm()` — every launcher installs it before
-        // dispatching) sets this flag; kill the container's registered
-        // child pid right here (the spawn site above registered it —
-        // the SAME `kill_all` an armed launcher's own watchdog would
-        // otherwise have nothing to signal) so the main thread's blocking
-        // wait unblocks within one poll tick instead of running out its
-        // own inactivity deadline (the ACTUAL container is stopped by the
-        // main thread's own `docker kill` once the wait unblocks — see
-        // that branch's doc for why killing just this pid can't do that
-        // itself).
+        // (#2131) The one poll point before the main thread's wait returns: on a caught signal, kill the registered CLI
+        // pid so the wait unblocks; the main thread then kills the container.
         if darkmux_types::interrupt::is_set() {
-            // (#2131 review round 2, NEW-3) Flush BEFORE breaking — the
-            // clean-stop path above does the same, and there is no reason
-            // this path shouldn't: whatever the runtime already wrote to
-            // `trajectory.jsonl` up to this exact instant is real,
-            // already-happened work, and skipping this read would throw
-            // it away for free. The container is about to be killed
-            // either way; that doesn't make the last poll tick's data
-            // stale.
+            // (#2131) Flush before breaking: what was already written is real work.
             state.drain_to_end();
             darkmux_types::child_registry::kill_all(darkmux_types::child_registry::SIGKILL);
             break;
         }
-        // (#2925) A stop scoped to THIS dispatch (its phase abandoned, its
-        // mission aborted): same flush-then-kill as an interrupt, but only
-        // this container is touched, never another dispatch's child.
+        // (#2925) A stop scoped to this dispatch: flush, then kill only this container.
         if local_stop.is_requested() {
             state.drain_to_end();
             local_stop.kill_container();
@@ -8054,29 +7110,9 @@ fn run_tailer(
     state.summary
 }
 
-// (#2413) `should_record_machine_telemetry` and the dispatch-scoped
-// `build_machine_telemetry_record` (the #2111 per-dispatch periodic
-// `machine.telemetry` curve) are retired along with the per-dispatch
-// emitter itself. The machine-scoped replacement lives in
-// `host_probe::build_machine_scoped_telemetry_record`, shared by this
-// sampler (when it holds the singleton lock — see the loop below) and
-// `darkmux-serve`'s daemon sampler.
 
-/// (#2111) A compact host-pressure summary for `dispatch complete`/
-/// `dispatch error`'s FLOW RECORD payload (and the `--json` envelope,
-/// alongside the existing nested `host` block — see
-/// `enrich_envelope_with_summary`) — so a fleet reader watching the FLOW
-/// STREAM, not just the CLI's own stdout capture, can see "was this
-/// dispatch thermally comfortable" without parsing `host`'s per-metric
-/// breakdown. Reuses the SAME `HostStats`/`HostExtras` reduction `host` is
-/// built from — no duplicated math, only a flatter key set for a
-/// different consumer. `span_ms` is derived from `stats.samples` and
-/// `stats.sample_interval_ms` (both already the product of
-/// `reduce_host_stats`) rather than re-walking the raw sample series —
-/// the same arithmetic `reduce_host_stats` itself uses to derive
-/// `sample_interval_ms` from a span, run in reverse. `None` when the
-/// sampler never took a sample (`stats.samples == 0`) — an absent block
-/// says "not measured", never "measured, and idle".
+/// (#2111) A flat host-pressure summary for the terminal record and the envelope, from the same reduction as
+/// `host`. `None` when the sampler took no sample.
 fn host_window(
     stats: &HostStats,
     extras: &HostExtras,
@@ -8093,21 +7129,10 @@ fn host_window(
         thermal_worst_state: extras.thermal.as_ref().map(|t| t.worst_state.clone()),
         above_nominal_ms: extras.thermal.as_ref().map(|t| t.above_nominal_ms),
         min_cpu_speed_limit_pct: extras.thermal.as_ref().map(|t| t.min_cpu_speed_limit_pct),
-        // (#2774) "Was this run throttled, and how hard" — the escalation
-        // ladder's own two numbers, recorded alongside `above_nominal_ms`
-        // per #1247's own principle (cited by the operator in #2774):
-        // answerable from the artifact, not from logs nobody reads.
-        // (#2774 review C3) `Option`, like every sibling above: `None`
-        // means the sampler thread panicked and the ladder was never
-        // recovered, which `0`/`0` would have silently read as "no
-        // throttling at all".
+        // (#2774) The escalation ladder's two numbers; `None` means the sampler panicked, never "no throttling".
         thermal_serious_episodes: thermal_ladder.map(|l| u64::from(l.serious_episodes)),
         thermal_duty_delay_ms: thermal_ladder.map(|l| l.current_duty_delay_ms),
-        // (#2779) The scenario file that produced every thermal/battery
-        // number in this block, when one did. Serialized UNCONDITIONALLY
-        // (`null` on a real run), unlike the flow-record stamp which omits
-        // the key: an artifact is read by eye long after the run, and an
-        // explicitly-null field is a stronger statement than an absent one.
+        // (#2779) Serialized even when `null`: an artifact is read by eye long after the run.
         simulated_host_source: crate::host_source::provenance().simulated_path().map(str::to_string),
         power_mw_total: extras.power.as_ref().map(|p| MetricWindow {
             mean: p.total.mean_mw,
@@ -8120,21 +7145,8 @@ fn host_window(
     })
 }
 
-/// (#2111 review finding) The `dispatch complete`/`dispatch error` FLOW
-/// RECORD payload, pulled out of `dispatch()`'s body into its own pure
-/// function — given the pieces `dispatch()` already computed, build the
-/// payload once. Mirrors `enrich_envelope_with_summary`'s extraction for
-/// the same reason: before this, the payload (including the `host_window`
-/// insert) was built inline in `dispatch()`, which is not independently
-/// unit-testable without spinning a real container — a deleted
-/// `host_window` insert left the whole test suite green because nothing
-/// exercised this exact code path; only the SEPARATE envelope path
-/// (`enrich_envelope_with_summary`) had coverage. `host_stats`/
-/// `host_extras` feed the SAME `host_window` the envelope's `host`
-/// block is built from, so the flow record and the envelope can never
-/// independently drift on what "was this dispatch thermally comfortable"
-/// means. `record_context` merges last, matching every other
-/// tailer/bookend-emitted record's convention.
+/// (#2111) A pure builder, so a deleted `host_window` insert turns a unit test red; it shares `host_window` with
+/// the envelope, so the two cannot drift.
 #[allow(clippy::too_many_arguments)]
 fn build_dispatch_complete_payload(
     wall_ms: u64,
@@ -8146,42 +7158,32 @@ fn build_dispatch_complete_payload(
     host_stats: &HostStats,
     host_extras: &HostExtras,
     resume_from: Option<&std::path::Path>,
-    // (#2774) See `host_window`'s own doc.
     thermal_ladder: Option<crate::thermal_governor::ThermalLadderSummary>,
-    // (#3236) The workspace's changes as counts (never the file list, which
-    // stays in the envelope); `None` when there was no workspace to read.
+    // (#3236) Counts only; the file list stays in the envelope.
     workspace_changes: Option<darkmux_flow::payload::WorkspaceChanges>,
 ) -> DispatchEndPayload {
-    // Every count below is the fold of this execution's trajectory: the one
-    // reading of the one log, the same one the live records and the envelope
-    // quote. Its tokens are the sum of the very counts this execution's usage
-    // records carry, one per call.
+    // Every count is the fold of this execution's trajectory, as the live records and envelope quote. Why: #3914.
     let fold = &summary.fold;
     DispatchEndPayload {
         wall_ms: Some(wall_ms),
-        // (#2094) Surfaced NEXT TO wall_ms: a rested run's wall clock must
-        // never be misread as a slow model.
+        // (#2094) Next to `wall_ms`: a rested run must never be misread as a slow model.
         rest_ms: Some(fold.rest_ms()),
         rests: Some(u64::from(fold.rest_count())),
-        // Of `rest_ms`, the PACED rests (a manual pause or the thermal
-        // governor), so a reader need not subtract the routine cool-down.
+        // (#2094) Of `rest_ms`, the paced rests (a manual pause or the thermal governor), so a reader need not
+        // subtract the routine cool-down.
         paced_rest_ms: Some(fold.paced_rest_ms()),
         // (#2094 finding 8) The post-clamp cadence the runtime applied; absent
         // when it did not say (an errored loop, or a killed container).
         turn_delay_effective_ms: fold.complete.as_ref().and_then(|c| c.turn_delay_effective_ms),
         stdout_chars: Some(stdout.chars().count() as u64),
         stderr_chars: Some(stderr.chars().count() as u64),
-        // (#1042) On the error path, a bounded stderr TAIL so a failed
-        // dispatch is diagnosable from the flow stream alone; absent on success.
+        // (#1042) A bounded stderr tail on the error path, so a failure is diagnosable from the stream alone.
         stderr_excerpt: (exit_code != 0)
             .then(|| crate::dispatch::tail_excerpt(stderr, crate::dispatch::STDERR_EXCERPT_MAX)),
         exit_code: Some(i64::from(exit_code)),
         result_class: Some(ResultClass::of_exit(exit_code)),
         total_tools: Some(fold.tool_calls() as u64),
-        // (#2169) What `total_tools` alone conflated: a dispatched call that
-        // came back `ok: false`, versus structured calls that never ran,
-        // split by why (a name that is no tool, or a real tool the role was
-        // not granted).
+        // (#2169) Split from `total_tools`: calls that failed, versus calls that never ran and why.
         tool_calls_failed: Some(fold.tool_calls_failed() as u64),
         tool_calls_invalid_name: Some(fold.tool_calls_invalid_name as u64),
         tool_calls_ungranted: Some(fold.tool_calls_ungranted as u64),
@@ -8189,90 +7191,34 @@ fn build_dispatch_complete_payload(
         // (#2928, FLOW_SCHEMA_VERSION 1.62.0) The live channel's own cost for
         // this execution. The live samples themselves are never records.
         live: Some(summary.live.to_payload()),
-        // (#2263) THIS execution's own tokens, never a prior resume's.
         prompt_tokens: Some(fold.tokens.prompt),
         completion_tokens: Some(fold.tokens.completion),
-        // (#2903) Each call's own total (the provider's, else its split),
-        // summed: never recomputed as prompt + completion over the run.
+        // (#2903) Summed per call, never recomputed as prompt + completion.
         total_tokens: Some(fold.tokens.total),
-        // (#1444) Absent when no call reported the field, never a fabricated
-        // 0. Whether reasoning sits inside `completion_tokens` is
-        // provider-scoped; consumers must not derive one from the other.
+        // (#1444) Absent when no call reported it. Whether reasoning sits inside `completion_tokens` is provider-scoped.
         reasoning_tokens: fold.tokens.reasoning,
         cached_tokens: fold.tokens.cached,
-        // (#1187 follow-up) Same field, same reason as `dispatch_start_payload` —
-        // parity with `dispatch_unmanaged`'s completion record, and needed by any
-        // future by-endpoint consumer (#1186) that reads the terminal record
-        // rather than the start record.
+        // (#1187) Parity with `dispatch_unmanaged`'s completion record, for by-endpoint consumers (#1186).
         endpoint: unmanaged_endpoint_raw_label.map(str::to_string),
-        // (#2111) Same compact host-pressure summary as the envelope's
-        // `host_window` (`enrich_envelope_with_summary`) — reaching the FLOW
-        // RECORD too, not just the CLI's own `--json` stdout.
         host_window: host_window(host_stats, host_extras, thermal_ladder),
-        // (#2114 follow-up) Same field, same reason as `dispatch_start_payload`.
         resumed_from: resume_from.map(|rf| rf.display().to_string()),
         workspace_changes,
         ..DispatchEndPayload::new(fold.turns() as u64)
     }
 }
 
-/// (N6 of the #2110/#2109 review) Best-effort removal of a leftover
-/// `pace.json` in this dispatch's out-dir, called BEFORE
-/// `run_telemetry_sampler`'s loop starts. `host_out` is ALWAYS a fresh
-/// per-dispatch tempdir — including for a resumed dispatch (`--resume-from`,
-/// #2114 follow-up): the only thing a resume lands in this dispatch's own
-/// fresh out-dir is `checkpoint.json`, which `write_staged_resume_checkpoint`
-/// WRITES from the bytes `validate_resume_checkpoint` already read (it never
-/// touches the prior dir at all — that read happened earlier, from
-/// `resume_from`). Nothing reuses the prior dir itself and nothing carries
-/// `pace.json` forward. So this is a no-op on every path today, resumed or
-/// not —
-/// kept as a defensive guard in case a future change ever lets a dispatch
-/// attach to an existing `host_out` directly (which #2114's actual
-/// `--resume-from` design deliberately does NOT do — see
-/// `validate_resume_checkpoint`'s own doc for why: a resumed dispatch is a
-/// NEW run record with its own trajectory, and the prior dir stays
-/// untouched as forensic evidence). An absent file (the common, and today
-/// the ONLY, case) is not an error.
+/// (#2110) Defensive: `host_out` is always a fresh tempdir today, resumed or not (#2114), so this is a no-op.
 fn clear_stale_pace_file(host_out: &Path) {
     let _ = std::fs::remove_file(crate::thermal_governor::pace_file_path(host_out));
 }
 
-/// (#2774 tier 5) Pure decision: has the runtime reached a fresh
-/// turn-boundary checkpoint SINCE the breaker tripped? Extracted so the
-/// boundary condition itself is unit-testable without real timing — the
-/// polling loop that calls this (`tier5_eject_on_critical`, below) is not:
-/// it lives on the sampler thread inside a live dispatch, same as the
-/// STOP-file derivation elsewhere in this file. `None` (no checkpoint on
-/// disk, or its mtime couldn't be read) is "not yet" rather than an error —
-/// a dispatch that never wrote a checkpoint (killed before its first turn
-/// boundary) has nothing fresher to wait for.
+/// (#2774) Pure, so the boundary is unit-testable; `None` (no checkpoint) means "not yet", not an error.
 fn checkpoint_is_fresh_since(checkpoint_modified: Option<SystemTime>, trip_wall: SystemTime) -> bool {
     checkpoint_modified.map(|m| m >= trip_wall).unwrap_or(false)
 }
 
-/// (#2779) Attach `simulated_host_source` to a payload whose CONTENT
-/// carries a host reading, or whose very EXISTENCE was decided by one.
-///
-/// `emit_rest` and `emit_rest_with_extra` stamp inline because they are
-/// closures over one record shape; this is the same rule for the record
-/// builders that are not, so the sampler thread has exactly one spelling of
-/// it. Which actions owe the stamp is classified in
-/// [`crate::host_source::HOST_READING_ACTIONS`] and enforced by that
-/// module's registry test.
-///
-/// The `provenance` is a PARAMETER rather than a `host_source::provenance()`
-/// read, for the reason `host_source::stamp_with` is split from `stamp`:
-/// the process-wide resolution is a `OnceLock` env read that comes back
-/// `Real` in every test process, so the branch that matters would be
-/// reachable from no test.
-///
-/// **Existence, not just content, is the trigger** — and that is the
-/// non-obvious half. `thermal.tier5_eject` carries no reading at all; it
-/// reports which `darkmux:`-namespaced models were unloaded. But it fires
-/// only on a literal `critical` state, so a scenario file makes it eject
-/// real residents on this machine and file a record saying so, with nothing
-/// in the record marking the cause as fabricated.
+/// (#2779) Stamps a payload whose content, or whose existence, a host reading decided: `thermal.tier5_eject`
+/// carries no reading but fires only on `critical`. `provenance` is a parameter so tests reach both branches.
 fn host_derived_payload(
     mut payload: darkmux_flow::Payload,
     provenance: &crate::host_source::Provenance,
@@ -8281,15 +7227,7 @@ fn host_derived_payload(
     payload
 }
 
-/// (#2779) The `thermal.stop_unresolved` payload — the breaker could not
-/// write (or could not resolve) the crawl STOP file, reported with the
-/// thermal `state` that tripped it.
-///
-/// Extracted the way `runtime_rest_payload` was, and for the same reason:
-/// the two emission sites live on the sampler thread of a live dispatch,
-/// which no in-process test reaches, so an inline `json!` was pinned by
-/// nothing. `state` IS the host reading, which is what puts this record in
-/// [`crate::host_source::HOST_READING_ACTIONS`] as `Stamped`.
+/// (#2779) Extracted so the sampler-thread emission sites are pinned; `state` is the host reading.
 fn thermal_stop_unresolved_payload(
     cause: &str,
     reason: &str,
@@ -8310,13 +7248,7 @@ fn thermal_stop_unresolved_payload(
     )
 }
 
-/// (#2779) The `battery.pause_unsupported` payload — the operator asked for
-/// a battery-floor pause and this run type cannot take one, so it continues
-/// and says so loudly.
-///
-/// Extracted for the same reason as [`thermal_stop_unresolved_payload`].
-/// `charge_pct` is the host reading; the record is `Level::Warn`, so a
-/// fabricated low battery must not read as a real one here.
+/// (#2779) Extracted for the same reason as [`thermal_stop_unresolved_payload`]; `charge_pct` is the host reading.
 fn battery_pause_unsupported_payload(
     charge_pct: u8,
     floor_pct: u8,
@@ -8340,13 +7272,7 @@ fn battery_pause_unsupported_payload(
     )
 }
 
-/// (#2779) Wrap an emitter so every record it carries is stamped.
-///
-/// Extracted from [`tier5_eject_on_critical`]'s body so the stamping is
-/// pinned by BEHAVIOR rather than by the presence of a call: a test drives
-/// this with a collecting closure and reads the payloads back. The eject
-/// path itself cannot be driven in-process — it shells out to `lms` to
-/// unload real residents — so wrapping is the seam that is testable.
+/// (#2779) Extracted so the stamping is pinned by behavior: the eject path itself shells out to `lms`.
 fn stamping_emitter<'a>(
     emit: &'a dyn Fn(darkmux_flow::Payload),
     provenance: &'a crate::host_source::Provenance,
@@ -8356,39 +7282,12 @@ fn stamping_emitter<'a>(
     }
 }
 
-/// (#2774 tier 5) The breaker tripped on a literal `critical` OS thermal
-/// state — the operator's own escalation ladder closes the gap #2109's own
-/// doc names: the breaker pauses the DISPATCH but "never kills the
-/// container," so the resident model that produced the heat keeps holding
-/// the GPU. This unloads every `darkmux:`-namespaced resident on this host
-/// (via [`darkmux_profiles::ownership::eject_all_managed`] — the SAME mechanism
-/// `darkmux machine eject` uses, not a second unloader), then (#3450,
-/// operator "Stop all") stops every engine server darkmux started, held by a
-/// running dispatch or not (`ownership::stop_all_servers`; only a server
-/// whose record matches the live process), so the machine can actually cool.
-///
-/// **Ordering, per the operator's own spec:** checkpoint first, eject
-/// second, where there is time for both — waits up to `bound` for the
-/// runtime's next turn-boundary checkpoint write (`checkpoint.json`'s
-/// mtime advancing past `trip_wall`) before ejecting. But `critical` is
-/// the one tier where waiting is itself the risk: if the bound elapses
-/// with no fresh checkpoint, ejects anyway and accepts losing the in-flight
-/// turn — hardware protection outranks one unit's partial turn, and every
-/// completed unit before it is already durable (#1248's per-event
-/// streaming). `reached_checkpoint_boundary` in the emitted record says
-/// which case this was, so an operator reading the artifact later can tell
-/// "the turn finished cleanly first" from "we cut it off."
-///
-/// Best-effort like every other sampler-thread side effect in this file: an
-/// eject failure is recorded, never panicked on.
+/// (#2774, #3450) On a `critical` state, unload every `darkmux:` resident and stop every engine server darkmux
+/// started. Waits up to `bound` for a fresh checkpoint, then ejects anyway; the record says which.
 fn tier5_eject_on_critical(host_out: &Path, trip_wall: SystemTime, emit: &dyn Fn(darkmux_flow::Payload)) {
     const CHECKPOINT_WAIT_BOUND: Duration = Duration::from_secs(5);
     const POLL_INTERVAL: Duration = Duration::from_millis(250);
-    // (#2779) Every record this function emits exists ONLY because a
-    // literal `critical` reading arrived, so the scripted source is named
-    // on all of them. Shadowed once here rather than stamped at each of the
-    // three `emit` call sites, so a fourth record added later inherits the
-    // rule instead of having to remember it.
+    // (#2779) Shadowed once, so a record added later inherits the stamp.
     let emit = stamping_emitter(emit, crate::host_source::provenance());
     let checkpoint_path = host_out.join("checkpoint.json");
     let deadline = Instant::now() + CHECKPOINT_WAIT_BOUND;
@@ -8402,10 +7301,7 @@ fn tier5_eject_on_critical(host_out: &Path, trip_wall: SystemTime, emit: &dyn Fn
         }
         thread::sleep(POLL_INTERVAL);
     };
-    // (#3450, operator "Stop all") LM Studio first, then every engine server
-    // darkmux started, held ones included: at `critical` the heat source is
-    // whatever darkmux holds, and the turn boundary was already given its
-    // chance above.
+    // (#3450) LM Studio first, then every engine server darkmux started, held ones included.
     let lms = darkmux_profiles::ownership::eject_all_managed(false);
     let servers = darkmux_profiles::ownership::stop_all_servers();
     for record in tier5_records(lms, &servers, reached_checkpoint_boundary) {
@@ -8413,10 +7309,8 @@ fn tier5_eject_on_critical(host_out: &Path, trip_wall: SystemTime, emit: &dyn Fn
     }
 }
 
-/// The tier-5 records for one trip: `thermal.tier5_eject` naming what came
-/// out (LM Studio residents and, #3450, the engine servers stopped), and
-/// `thermal.tier5_eject_failed` naming what did not, or the failure to list
-/// LM Studio's residents at all.
+/// (#3450) `thermal.tier5_eject` names what came out, engine servers included; `thermal.tier5_eject_failed` what
+/// did not, or the failure to list LM Studio residents.
 fn tier5_records(
     lms: anyhow::Result<darkmux_profiles::ownership::EjectSummary>,
     servers: &darkmux_profiles::ownership::ServerEjectSummary,
@@ -8448,8 +7342,6 @@ fn tier5_records(
     };
     let summary = match lms {
         Ok(summary) => summary,
-        // Could not even LIST the residents: there is no per-model detail to
-        // report, only the enumeration failure, and the servers it stopped.
         Err(e) => return vec![failed_record(None, None, Some(e.to_string()), stopped, skipped)],
     };
     let ejected: Vec<EjectedModel> = summary
@@ -8467,12 +7359,7 @@ fn tier5_records(
         step_id: None,
         context: None,
     })];
-    // (#2774 review C1) A model that refused to unload no longer aborts the
-    // sweep, so BOTH outcomes can be real on one trip: some residents
-    // released, some still holding the GPU. The failure record is emitted
-    // alongside the success one and names every model (and, #3450, every
-    // engine server) still resident: on the safety path the operator needs
-    // to know exactly which ones darkmux could not release.
+    // (#2774) A refused unload does not abort the sweep, so the failure record names every model still resident.
     if !summary.failed.is_empty() || failed_servers.is_some() {
         let failed: Vec<EjectFailure> = summary
             .failed
@@ -8484,85 +7371,15 @@ fn tier5_records(
     out
 }
 
-/// (#557 slice 4 · #1064) Run the always-on lms + host-load telemetry
-/// sampler to completion. Loops until `stop_flag` is set (the main thread
-/// sets it after `wait_with_output()` returns), sampling the loaded-model
-/// set and the host system load each `TELEMETRY_SAMPLE_INTERVAL` and
-/// forwarding each observation into the one flow stream as a
-/// `category=telemetry` record.
-///
-/// **lms (`source=lms`)**: `darkmux_profiles::engine::lmstudio().loaded()` is the
-/// lms-ps source. Each tick diffs the current loaded set against the
-/// previous tick's via `telemetry_sampler::lms_diff`; only CHANGES emit
-/// (`{event:"load"|"unload", model, gb?}`).
-///
-/// **`prev` seeding choice**: the first successful sample emits a BASELINE
-/// "load" for every resident model (diffs `cur` against an empty `prev`),
-/// then seeds `prev = cur`; subsequent ticks diff normally. The dispatch's
-/// model is loaded/selected just BEFORE this sampler thread starts, so the
-/// earlier "seed silently, emit nothing" choice meant the run's own model
-/// never surfaced and the viewer's model section read "no telemetry yet".
-/// Showing the resident set that's serving the dispatch (which is what the
-/// `model (lms)` panel is for) beats emitting nothing; any unrelated user
-/// models that happen to be resident are minor, informative noise.
-/// Implemented via the `seeded` flag.
-///
-/// **process (`source=process`)**: host **system** load — CPU% (`top`),
-/// RAM used% (`vm_stat` + `sysctl -n hw.memsize`), GPU util% (`ioreg`
-/// IOAccelerator `"Device Utilization %"`) → `{cpu, mem, gpu}`, all host
-/// integer %, each best-effort (a field is omitted for the tick it fails).
-/// The container is deliberately NOT sampled: inference runs in LMStudio
-/// off-container, so container CPU reads ~0 and answers the wrong question
-/// (#814/#1064). Unprivileged — the deeper powermetrics path (sudo) is #2.
-///
-/// Best-effort throughout — a failed `list_loaded`, a failed `docker
-/// stats`, or a failed record never panics or aborts; the worst case is
-/// a missing sample. A failed `list_loaded` probe is SKIPPED (the diff
-/// runs only against a SUCCESSFUL probe), leaving `prev` untouched for
-/// the next tick — so a transient lms hiccup can't emit a flurry of
-/// spurious "unload" events.
-///
-/// (#2111) Every `darkmux_flow::record()` call this function makes —
-/// including the periodic `machine.telemetry` write — runs SYNCHRONOUSLY
-/// on this thread, the same one that drives the thermal governor's
-/// pause/resume timing. A slow sink write (a stalled Redis XADD, a
-/// contended local file) blocks the next governor tick, the same class of
-/// bounded-but-real latency the `list_loaded()` lms-ps stall already
-/// tolerates on this same loop. Bounded by whatever the active
-/// `FlowSink` bounds its own writes to — this function adds no timeout of
-/// its own.
-///
-/// (#1934) Stamp a `telemetry.lms` `load`/`unload` payload with the SEAT
-/// (`role_for_load`) the model belongs to relative to this dispatch's own
-/// declared staffing — `"primary"` / `"compactor"` / `"utility"` /
-/// `"resident"`. Applied to every payload `lms_diff` emits, load or unload
-/// alike, so an unload's role reads the same as its matching load did.
-///
-/// Payload-additive AND a `FLOW_SCHEMA_VERSION` MINOR bump (1.45.0). An
-/// earlier revision reasoned "payload-additive means no bump" and left the
-/// constant alone; that is not this repo's rule, and it matters concretely:
-/// fleet skew is computed off that constant, so a fleet with one tagged
-/// emitter and one untagged reported NO skew while the viewer was reading
-/// two different shapes. See `schema.rs`'s 1.45.0 entry.
-///
-/// `baseline` marks a `load` from the sampler's FIRST tick — whatever was
-/// already resident before this attempt did anything, diffed against an
-/// empty `prev` (see `run_telemetry_sampler`'s own doc on the seed choice).
-/// Never itself a swap: it is the starting lineup, not an event this
-/// attempt caused. Only set (`true`) when the caller says so; omitted
-/// (never `false`) on every other payload, so its mere PRESENCE already
-/// answers "was this the seed" without a reader having to also check `true`
-/// vs `false` vs absent as three different meanings.
+/// (#1934) Stamps a `telemetry.lms` payload with the seat the model holds in this dispatch's staffing.
+/// `baseline` marks a first-tick load, and is omitted, never `false`, elsewhere.
 fn tag_lms_role(
     mut payload: TelemetryLmsPayload,
     primary: &str,
     utility: &[String],
     baseline: bool,
 ) -> TelemetryLmsPayload {
-    // (#2914 review, C7) The utility SEAT can be declared under two ids
-    // at one dispatch (a pinned compactor and the binding itself); a
-    // load matching either is the seat. First non-resident answer wins;
-    // `role_for_load`'s primary-first order holds for each.
+    // (#2914) The utility seat can be declared under two ids at one dispatch; a load matching either is the seat.
     let model_id = payload.model.as_str();
     payload.role = Some(
         utility
@@ -8577,44 +7394,14 @@ fn tag_lms_role(
     payload
 }
 
-/// (#1934, review round 2) The `telemetry.lms` half of the sampler loop,
-/// with its two effects INJECTED — the effect seam
-/// [`resolve_dispatch_model_with_hosts`] already established in this module,
-/// applied to the producer this time.
-///
-/// The reason is the same one that seam's own doc gives. Pinning only the
-/// pure helpers ([`tag_lms_role`], `role_for_load`, `lms_diff`) left the
-/// CALL SITE untested, and the call site is where the contract actually
-/// lives. Two mutations proved it: stamping `baseline: true` on EVERY tick
-/// (which silences the detector permanently — no specialist load can ever
-/// fire again) and deleting both `tag_lms_role` calls outright (which
-/// reverts the producer half of #1934 wholesale) each left the entire crate
-/// green. Nothing asserted that the sampler calls the stamper, that
-/// `baseline` is confined to the seed tick, or that the seed branch is
-/// one-shot.
-///
-/// So the per-tick state machine — `prev`, `seeded`, and the tagging — lives
-/// HERE, behind `list_loaded` (which would otherwise shell out to `lms ps`)
-/// and `emit` (which would otherwise write to the live flow sink). The loop
-/// body in [`run_telemetry_sampler`] is left as one delegating call with no
-/// logic of its own, and a unit test can drive a seed tick and a later tick
-/// and assert the emitted payload SEQUENCE without touching the operator's
-/// LMStudio.
+/// (#1934) The `telemetry.lms` half of the sampler loop, with `list_loaded` and `emit` injected so a test drives
+/// the seed and later ticks: pinning only the pure helpers left the call site untested.
 struct LmsTelemetryTracker {
-    /// This dispatch's own wire model id (namespaced since #2240 —
-    /// `role_for_load` normalizes, so it is stored as given).
     primary: String,
-    /// (#2914) The machine's one utility SEAT, under every id this dispatch
-    /// declared for it: the compactor's wire id when one is bound, and the
-    /// binding itself (the same model in either spelling, normally; a
-    /// pinned compactor that differs still shares the seat, #2914 review C7).
+    /// (#2914) The machine's one utility seat, under every id this dispatch declared for it.
     utility: Vec<String>,
-    /// The previous SUCCESSFUL `list_loaded` snapshot. A failed probe leaves
-    /// this intact so a transient `lms` hiccup can't emit a flurry of
-    /// spurious unloads.
+    /// (#1934) A failed probe leaves this intact, so a transient `lms` hiccup cannot emit spurious unloads.
     prev: Vec<darkmux_types::LoadedModel>,
-    /// False until the first successful probe. Drives the one-shot seed
-    /// branch below — and therefore `baseline`.
     seeded: bool,
 }
 
@@ -8623,17 +7410,8 @@ impl LmsTelemetryTracker {
         Self { primary, utility, prev: Vec::new(), seeded: false }
     }
 
-    /// One sampler tick. Probes via `list_loaded`, emits one tagged
-    /// `telemetry.lms` payload per load/unload delta through `emit`, and
-    /// advances the tracker's own state.
-    ///
-    /// The FIRST successful probe diffs against an EMPTY previous set, so
-    /// every already-resident model is emitted as a `load` and the viewer's
-    /// model section shows what is actually serving this dispatch (darkmux
-    /// loads the model just before this thread starts, so "pre-existing,
-    /// emit nothing" made the dispatch's own model never appear at all).
-    /// Those seed loads — and ONLY those — carry `baseline: true`: they are
-    /// the starting lineup, never an event this attempt caused.
+    /// (#1934) The first probe diffs against an empty set, so the dispatch's own loaded model appears; only those
+    /// seed loads carry `baseline: true`.
     fn tick(
         &mut self,
         list_loaded: &dyn Fn() -> Result<Vec<darkmux_types::LoadedModel>>,
@@ -8653,14 +7431,7 @@ impl LmsTelemetryTracker {
     }
 }
 
-/// (#2641 follow-up review, MUST FIX 1) Construct the sampler's panic-safe
-/// `StopFlagGuard` AND spawn the real `run_telemetry_sampler` thread
-/// together, as ONE function — same shape and same reasoning as
-/// `spawn_guarded_tailer` (see that function's own doc): a test calling
-/// THIS exact function proves `dispatch()`'s own wiring rather than just
-/// Drop semantics on a hand-rolled guard. See
-/// `spawn_guarded_sampler_wiring_survives_a_real_thread_spawn` for the
-/// red-prove.
+/// (#2641) Guard and spawn in one function, as `spawn_guarded_tailer`, so a test of it proves `dispatch()`'s wiring.
 #[allow(clippy::too_many_arguments)]
 fn spawn_guarded_sampler(
     sampler_stop: &Arc<AtomicBool>,
@@ -8680,7 +7451,6 @@ fn spawn_guarded_sampler(
 ) -> (StopFlagGuard, thread::JoinHandle<(HostStats, HostExtras, crate::thermal_governor::ThermalLadderSummary)>) {
     let guard = StopFlagGuard(Arc::clone(sampler_stop));
     let stop = Arc::clone(sampler_stop);
-    // (#2643) Named via `spawn_detached_named` — see its doc comment.
     let handle = crate::concurrent_dispatch::spawn_detached_named(move || {
         run_telemetry_sampler(
             stop,
@@ -8702,24 +7472,16 @@ fn spawn_guarded_sampler(
     (guard, handle)
 }
 
-/// (#316) Whether the registry this dispatch runs on (`config_path`, else the
-/// default search) has anything on LM Studio, so its sampler polls it. A
-/// registry that cannot be loaded polls, as before.
+/// (#316) A registry that cannot be loaded polls LM Studio, as before.
 fn registry_polls_lmstudio(config_path: Option<&str>) -> bool {
     darkmux_profiles::profiles::load_registry_quiet(config_path).map_or(true, |l| l.registry.needs_lmstudio())
 }
 
-/// The per-tier extras a governor's `dispatch.rest` carries beyond its
-/// reason, state and pause flag.
 #[derive(Default)]
 struct RestExtra {
-    /// A duty-cycle entry: the delay it instructs.
     delay_ms: Option<u64>,
-    /// An episode-limit hold: how many times the machine reached `serious`.
     episode: Option<u64>,
-    /// An episode-limit hold: what to check.
     checklist: Option<String>,
-    /// An episode-limit hold: the command that continues the run.
     resume_hint: Option<String>,
 }
 
@@ -8730,27 +7492,17 @@ fn run_telemetry_sampler(
     session: SessionId,
     execution: ExecutionId,
     model: String,
-    // (#1934) This dispatch's own declared compactor/utility model ids —
-    // `None` when this dispatch runs no compaction, or utility-model
-    // resolution came back empty. Used only to tag each `telemetry.lms`
-    // load with its SEAT (`role_for_load`); never fed into selection or
-    // loading logic.
+    // (#1934) Only tags each `telemetry.lms` load with its seat; never fed into selection or loading.
     compactor_model: Option<String>,
     utility_model: Option<String>,
     phase_id: Option<String>,
     host_out: PathBuf,
     record_context: Option<darkmux_flow::payload::RecordContext>,
-    // (#2947) Resolved by the caller, where a bad `pause_at`/`resume_at` is
-    // an error the dispatch returns, rather than on this thread, which has
-    // no way to refuse.
+    // (#2947) Resolved by the caller, where a bad threshold is an error; this thread has no way to refuse.
     thermal_config: crate::thermal_governor::ThermalGovernorConfig,
-    // (#2902 step 5) An agentic-remote brain's endpoint budget, when it
-    // counts (see `crate::budget::BudgetPacer`). `None` for a local brain.
     budget_pacer: Option<crate::budget::BudgetPacer>,
-    // (#2925) Where a phase- or mission-scoped stop lands: this dispatch only.
+    // (#2925) A phase- or mission-scoped stop lands on this dispatch only.
     local_stop: DispatchStop,
-    // (#316) Whether this dispatch's profile registry has anything on LM
-    // Studio ([`registry_polls_lmstudio`]); `false` polls it not at all.
     polls_lmstudio: bool,
 ) -> (HostStats, HostExtras, crate::thermal_governor::ThermalLadderSummary) {
     let records = SamplerRecords { role_id, session, execution, model, phase_id, record_context };
@@ -8765,8 +7517,6 @@ fn run_telemetry_sampler(
     );
     while !stop_flag.load(Ordering::SeqCst) {
         sampler.tick(&records);
-        // Teardown mid-interval: return what was observed, never a
-        // default. A killed or short dispatch still has real stats.
         if nap_until_stopped(&stop_flag) {
             break;
         }
@@ -8774,10 +7524,6 @@ fn run_telemetry_sampler(
     sampler.finish()
 }
 
-/// Wait out the sample interval, but poll the stop flag every
-/// `SAMPLER_POLL_INTERVAL` so teardown after `wait_with_output()`
-/// is prompt (≤500ms) rather than blocking for a full 2s tick.
-/// `true` when the stop flag was seen set before the interval ran out.
 fn nap_until_stopped(stop_flag: &AtomicBool) -> bool {
     let mut slept = Duration::ZERO;
     while slept < TELEMETRY_SAMPLE_INTERVAL {
@@ -8791,8 +7537,6 @@ fn nap_until_stopped(stop_flag: &AtomicBool) -> bool {
     false
 }
 
-/// Who the sampler's records are about: this dispatch's identity, and the
-/// crawl's provenance when it is a crawl unit.
 struct SamplerRecords {
     role_id: String,
     session: SessionId,
@@ -8803,11 +7547,7 @@ struct SamplerRecords {
 }
 
 impl SamplerRecords {
-    /// (#2774 tiers 2/4) A governor's `dispatch.rest` decision, plus the
-    /// per-tier extras: the duty-cycle events want to carry `delay_ms`, the
-    /// tier-4 hold wants `episode`, and neither deserves a bespoke one-off
-    /// closure. `level` is explicit (not always `Info`) because tier 4's hold
-    /// is operator-actionable, not routine pacing telemetry.
+    /// (#2774) `level` is explicit because tier 4's hold is operator-actionable, not routine pacing.
     fn emit_rest_with_extra(&self, level: darkmux_flow::Level, reason: &str, state: &str, pause: bool, extra: RestExtra) {
         let mut payload = darkmux_flow::Payload::DispatchRest(DispatchRestPayload {
             reason: Some(reason.to_string()),
@@ -8819,9 +7559,7 @@ impl SamplerRecords {
             resume_hint: extra.resume_hint,
             ..Default::default()
         });
-        // (#2779) `simulated_host_source` when — and only when — this
-        // decision was made on scenario readings. Absent on a real run, so
-        // its PRESENCE alone answers "were these readings real".
+        // (#2779) Present only on scenario readings, so its presence alone answers "were these readings real".
         crate::host_source::stamp(&mut payload);
         merge_record_context(&mut payload, &self.record_context);
         let _ = darkmux_flow::record(crate::dispatch::build_dispatch_record(
@@ -8852,9 +7590,6 @@ impl SamplerRecords {
         ));
     }
 
-    /// An operator-actionable gap, not routine telemetry: a `Warn` record,
-    /// through `merge_record_context` so the crawl's own identifying fields
-    /// (unit, source, sha, rule) ride along, same as `emit_rest`.
     fn emit_warning(&self, source: darkmux_flow::FlowSource, mut payload: darkmux_flow::Payload) {
         merge_record_context(&mut payload, &self.record_context);
         let _ = darkmux_flow::record(crate::dispatch::build_telemetry_record(
@@ -8870,80 +7605,37 @@ impl SamplerRecords {
     }
 }
 
-/// The dispatch-side telemetry sampler's state between ticks.
 struct DispatchSampler {
-    // (#2107) Relative to THIS sampler's own start, not wall-clock — the
-    // reduction only needs the gaps BETWEEN samples, and a relative clock
-    // makes `reduce_host_stats` testable with plain integers instead of
-    // `SystemTime`.
+    // (#2107) Relative to this sampler's start: the reduction needs only the gaps, and tests use plain integers.
     started: Instant,
     raw: Vec<HostSampleAt>,
-    // (#2108) The power/thermal half of the same series, reduced by
-    // `reduce_host_extras` at the end exactly as `raw` is by
-    // `reduce_host_stats`. Kept as a SECOND list rather than widening
-    // `HostSampleAt` so the cpu/mem/gpu reduction the envelope has emitted
-    // since #2107 stays byte-identical.
+    // (#2108) A second list rather than a wider `HostSampleAt`, so the cpu/mem/gpu reduction stays byte-identical.
     extras: Vec<HostExtraAt>,
-    // Field order is drop order: the sampler lock is released before the
-    // probe is dropped, as when both were this thread's own locals.
-    // (#2413) See `DispatchSampler::start`.
+    // Field order is drop order: the sampler lock is released before the probe is dropped (#2413).
     sampler_lock: Option<crate::host_sampler_lock::SamplerLockGuard>,
-    // A probe PRIVATE to this dispatch: `cpu_pct` and every power rail are
-    // counter deltas, so a probe of our own gives deltas that line up with
-    // this sampler's own 2s cadence rather than with whoever sampled last.
-    // Construction is ~80-100ms once; each sample is ~5-10ms.
+    // Private to this dispatch, so counter deltas line up with this sampler's own cadence. Why: #3914.
     probe: crate::host_probe::HostProbe,
     host_out: PathBuf,
     thermal_stop_file: Option<PathBuf>,
-    // (#2110/#2109 review finding 5) `Some(reason)` only when this dispatch
-    // looked crawl-shaped but the STOP path came back `None` because
-    // derivation failed (not because this simply isn't a crawl dispatch) —
-    // see `stop_file_unresolved_reason`'s own doc for the distinction.
+    // (#2110) `Some` only when the dispatch looked crawl-shaped but STOP-path derivation failed.
     thermal_stop_unresolved_reason: Option<&'static str>,
     governors: crate::governor_tick::GovernorPair,
-    // (#2902 step 5) An agentic-remote brain's endpoint budget, when it
-    // counts (see `crate::budget::BudgetPacer`). `None` for a local brain.
     budget_pacer: Option<crate::budget::BudgetPacer>,
-    // (#2925) Where a phase- or mission-scoped stop lands: this dispatch only.
+    // (#2925) A phase- or mission-scoped stop lands on this dispatch only.
     local_stop: DispatchStop,
     machine_sampler_interval_ms: u64,
-    // (#2413 review finding) The MEASURED write duration of the PREVIOUS
-    // `machine.telemetry` emission — `None` until the first one has
-    // happened. A record cannot honestly report its OWN write cost (the
-    // write hasn't happened yet when the payload is built), so this stamps
-    // last time's measured cost instead of a build-only proxy mislabeled
-    // as "the write".
+    // (#2413) The previous emission's measured write cost: a record cannot report its own.
     prev_record_write_ms: Option<u64>,
-    // (#2413 M2, review round 2) `at_ms` of the last `machine.telemetry`
-    // EMISSION (not heartbeat) — feeds `telemetry_emission_due` so the
-    // curve honors `machine_sampler_interval_ms` instead of the 2s outer
-    // loop tick. `None` before the first emission.
+    // (#2413) The last emission's `at_ms`, so the curve honors its own interval, not the 2s tick.
     last_telemetry_emit_at_ms: Option<u64>,
-    // (#1934, review round 2) `prev`/`seeded` and the role/baseline tagging
-    // all moved into `LmsTelemetryTracker` — see its doc for why the state
-    // machine lives behind an injected-effect seam instead of inline here.
-    // (#316) `None` when nothing in the profile registry runs on LM Studio
-    // (every model on the default engine or another unmanaged endpoint):
-    // LM Studio is not polled at all, as on a machine without it.
+    // (#316) `None` when nothing in the profile registry runs on LM Studio: it is not polled at all.
     lms_tracker: Option<LmsTelemetryTracker>,
-    // (N1 of the #2110/#2109 review) The REAL wall-clock gap since the
-    // last thermal sample — NOT a hardcoded per-tick constant. A tick can
-    // block far longer than TELEMETRY_SAMPLE_INTERVAL_MS (the
-    // `lms list_loaded()` call can stall up to ~30s), and the whole
-    // process can sleep/suspend between ticks — feeding a fixed 2000ms in
-    // either case would under-report real elapsed time to the governor's
-    // hysteresis/max-pause/heartbeat accounting, which could let a
-    // thermal-critical pause's written_at_ms go stale past what the
-    // runtime's own ceiling honors. `0` on the very first tick is correct
-    // (there is no "last sample" yet).
+    // (#2110) The real gap since the last thermal sample, not the tick constant: a tick can stall ~30s and the host
+    // can sleep, which would let a critical pause go stale.
     prev_thermal_at_ms: u64,
 }
 
 impl DispatchSampler {
-    /// Everything the sampler sets up before its first tick, in the order
-    /// it always ran: the probe, the stale pace file, the thermal governor
-    /// and its start warnings, the STOP path, the battery governor, the
-    /// host source's warning, and the machine sampler lock.
     fn start(
         records: &SamplerRecords,
         utility_ids: [Option<String>; 2],
@@ -8955,63 +7647,30 @@ impl DispatchSampler {
     ) -> Self {
         let started = Instant::now();
         let probe = crate::host_probe::HostProbe::new();
-        // (N6 of the #2110/#2109 review) Clear any pace.json already sitting
-        // in this out-dir BEFORE the sampler's first tick — see
-        // `clear_stale_pace_file`'s own doc for why.
         clear_stale_pace_file(&host_out);
         let record_context = records.record_context.as_ref();
         let thermal_governor = start_thermal_governor(thermal_config, &records.session, record_context);
         let thermal_stop_file = crate::thermal_governor::stop_file_path_from_record_context(record_context);
         let thermal_stop_unresolved_reason = crate::thermal_governor::stop_file_unresolved_reason(record_context);
-        // (#2706) The battery governor rides this SAME tick — the probe
-        // already reads `sample.battery` every 2s, so no separate poller is
-        // needed, exactly as the thermal governor rides the thermal half.
-        //
-        // `pause_supported(true)`: this sampler exists only on the
-        // CONTAINER-backed dispatch path (its caller `spawn_guarded_sampler`
-        // is reached after a `child` is spawned), whose pause is an in-memory
-        // rest at a turn boundary — `runtime/src/pace.rs`'s bounded ≤2s poll
-        // loop, which keeps the whole conversation in memory and continues
-        // from exactly where it rested. That run type CAN be resumed, so it
-        // is allowed to pause. A run type that could not would pass `false`
-        // and get `BatteryEvent::PauseUnsupported` instead of a park it could
-        // not leave.
+        // (#2706) Rides the same tick as the thermal governor. `pause_supported(true)`: only the container path reaches
+        // here, and its in-memory rest can be resumed.
         let battery_governor =
             crate::power_policy::BatteryGovernor::new(crate::power_policy::PowerPolicyConfig::from_env());
-        // (#2779) The two governors tick THROUGH the shared seam, not as two
-        // inline calls here. The order, the `is_pausing` gate and the one-clock
-        // rule live in `governor_tick::GovernorPair::tick` so a scenario test
-        // proves the REAL wiring rather than a reimplementation of it — see
-        // that module's doc for the F1 inversion it exists to keep proven.
+        // (#2779) Both governors tick through the shared seam, so a scenario test proves the real wiring.
         let governors = crate::governor_tick::GovernorPair::new(thermal_governor, battery_governor);
-        // (#2779) A simulated host source is never silent. Same surface and
-        // same shape as the ladder's disarm notes, rendered off
-        // `host_source::provenance()` so doctor and the dispatch cannot
-        // disagree about what is driving the readings.
+        // (#2779) Rendered off `host_source::provenance()`, so doctor and the dispatch cannot disagree.
         if let Some(warning) = crate::host_source::provenance().warning() {
             eprintln!("darkmux: ⚠ host source — {warning}");
         }
-        // (#2413) This dispatch is, by definition, LIVE for as long as this
-        // sampler thread runs — so if it becomes the machine's singleton host
-        // sampler, it always emits at the base `host_sampler_interval_ms()`
-        // cadence (never the daemon's idle 10x backoff, which exists only
-        // because the DAEMON runs when nothing may be live). `try_acquire`
-        // returns `None` when a daemon (or another dispatch) already holds a
-        // fresh lock — in that case this dispatch emits NO `machine.telemetry`
-        // records at all, matching the rule "at most one emitter per machine."
-        // The guard lives in the sampler's state: RAII releases it on every
-        // exit from `run_telemetry_sampler` (normal return, a stop seen
-        // mid-interval, or a panic-unwind through it), same lifecycle
-        // contract as every other bookend guard in this codebase.
+        // (#2413) At most one `machine.telemetry` emitter per machine: `None` when another holds the lock. A live dispatch
+        // always emits at the base interval, never the daemon's idle backoff.
         let machine_sampler_interval_ms = darkmux_types::config_access::host_sampler_interval_ms();
         let sampler_lock = if machine_sampler_interval_ms > 0 {
             crate::host_sampler_lock::try_acquire("dispatch", machine_sampler_interval_ms)
         } else {
             None
         };
-        // (#2914) One utility seat, under every id this dispatch declared for
-        // it: the compactor's resolved wire id and the binding (normally the same
-        // model; a pinned compactor that differs still shares the seat).
+        // (#2914) One utility seat, under every id this dispatch declared for it.
         let lms_tracker = polls_lmstudio
             .then(|| LmsTelemetryTracker::new(records.model.clone(), utility_ids.into_iter().flatten().collect()));
         Self {
@@ -9034,40 +7693,20 @@ impl DispatchSampler {
         }
     }
 
-    /// One tick: the lms deltas, one host reading, what the governors and
-    /// the budget pacer decide on it, the reading recorded for the
-    /// reduction, and the machine-scoped curve.
     fn tick(&mut self, records: &SamplerRecords) {
-        // lms load/unload deltas — the seed/diff rule, the `role`/`baseline`
-        // tagging, and the skip-on-failed-probe behavior all live in
-        // `LmsTelemetryTracker::tick` so they are unit-testable without a
-        // live `lms` or a live flow sink. Nothing but the wiring is here.
         if let Some(tracker) = self.lms_tracker.as_mut() {
             tracker.tick(&|| engine::lmstudio().loaded(), &|payload| {
                 records.emit(darkmux_flow::FlowSource::Lms, darkmux_flow::Payload::TelemetryLms(payload))
             });
         }
 
-        // Host system load — CPU / RAM / GPU utilization%, plus (#2108) the
-        // per-cluster frequency, power and thermal state the same probe
-        // reads for free. Inference runs in LMStudio (off-container), so the
-        // load worth watching is the HOST's, not the runtime container's
-        // (which idles waiting on the model and reads ~0 — the
-        // wrong-question problem, #814/#1064). Each read is best-effort and
-        // unprivileged; a tick emits whichever fields succeed.
+        // (#814, #1064) The host's load, not the container's: inference runs in LMStudio. Each read is best effort.
         let sample = self.probe.sample();
         let at_ms = self.started.elapsed().as_millis() as u64;
-        // (N1 of the #2110/#2109 review) REAL elapsed since the last
-        // thermal tick, not TELEMETRY_SAMPLE_INTERVAL_MS — see
-        // `prev_thermal_at_ms`'s own doc for why the constant was
-        // wrong. `saturating_sub` on two `started.elapsed()` reads is
-        // monotonic (never underflows) regardless of how long this
-        // iteration's earlier work (the lms diff above) took.
+        // (#2110) Real elapsed since the last thermal tick; see `prev_thermal_at_ms`.
         let thermal_elapsed_ms = at_ms.saturating_sub(self.prev_thermal_at_ms);
         self.prev_thermal_at_ms = at_ms;
-        // (#2779) BOTH governors decide here, through the shared seam — the
-        // order, the `is_pausing` gate and the one-clock rule are the
-        // seam's, not this loop's. This loop reports what they decided.
+        // (#2779) The order, the `is_pausing` gate and the one-clock rule are the seam's, not this loop's.
         let tick_events = self.governors.tick(
             &crate::host_source::HostReading {
                 thermal: sample.thermal.clone(),
@@ -9078,30 +7717,12 @@ impl DispatchSampler {
             self.thermal_stop_file.as_deref(),
             self.budget_pacer.as_ref().is_some_and(crate::budget::BudgetPacer::is_pausing),
         );
-        // Every state change (pause/resume/breaker) is a
-        // `dispatch.rest`-family flow record, so a slowed or stopped run
-        // is attributable on the flow stream.
+        // (#2110) Every state change is a `dispatch.rest`-family record, so a slowed run is attributable.
         if let Some(event) = tick_events.thermal {
             self.on_thermal_event(records, event);
         }
-        // (#2706) The battery governor's decision for this tick — made in
-        // `governors.tick` above, fed the SAME reading and the SAME
-        // measured `thermal_elapsed_ms` the thermal governor got (one
-        // clock, so their heartbeat accounting can never disagree), and
-        // gated on the thermal governor's POST-decision `is_pausing`.
-        //
-        // (#2774 review F1 / #2779) That gate is deliberately `is_pausing`,
-        // NOT `is_pacing` — and it now lives in
-        // `governor_tick::GovernorPair::tick` rather than inline here, so
-        // a scenario test can prove it. See that module's doc for what the
-        // `is_pacing` version cost: a live battery-critical pause rewritten
-        // to `pause: false` for the whole duration of a duty-cycle episode,
-        // the run still working, the battery still draining.
-        //
-        // A machine with NO battery decides nothing at all: `sample.battery`
-        // is `None` on a desktop, and the governor's first act is to return
-        // on that — before any config read, threshold comparison or file
-        // write.
+        // (#2706, #2774) Fed the same reading and clock as the thermal governor, gated on its post-decision `is_pausing`,
+        // never `is_pacing`. A machine with no battery decides nothing.
         if let Some(event) = tick_events.battery {
             on_battery_event(records, event);
         }
@@ -9122,11 +7743,7 @@ impl DispatchSampler {
                 self.on_thermal_breaker(records, &state);
             }
             crate::thermal_governor::ThermalEvent::DutyCycleEntered { state, delay_ms } => {
-                // (#2774 tier 2) `pause: false` — this is NOT a rest
-                // the run stops for; it is the duty-cycle instruction
-                // itself. `delay_ms` rides the SAME `dispatch.rest`
-                // record family so a reader watching that one action
-                // string sees every pacing decision, tier 2 included.
+                // (#2774) `pause: false`: the duty-cycle instruction itself, in the same `dispatch.rest` family.
                 records.emit_rest_with_extra(
                     darkmux_flow::Level::Info,
                     "thermal-duty-cycle",
@@ -9146,56 +7763,11 @@ impl DispatchSampler {
 
     fn on_thermal_breaker(&self, records: &SamplerRecords, state: &str) {
         records.emit_rest("thermal-critical", state, true);
-        // (#2110/#2109 review finding 5, widened by #2456) Two
-        // DISTINCT ways the breaker can fail to stop a crawl,
-        // both surfaced through the same warning shape because
-        // from the operator's point of view they mean the
-        // same thing — "the breaker tried and could not write
-        // a STOP" — and both must be LOUD, never a silent
-        // no-op that lets the crawl keep dispatching units
-        // past a tripped breaker with no trace of why:
-        //
-        // - No trustworthy STOP path could even be DERIVED
-        //   (finding 5's original case — never write one at a
-        //   guessed path).
-        // - A path WAS derived, but the write itself was
-        //   REFUSED (#2456 — a symlink was sitting at the path
-        //   or its parent).
-        //
-        // The two are DISTINGUISHABLE in the record — `cause`
-        // is `"path_underivable"` vs `"write_refused"` — because
-        // the remedies differ sharply: the first is a crawl
-        // `record_context` bug, the second means something is
-        // sitting at the STOP path as a symlink and wants an
-        // operator to go LOOK. The selection lives in
-        // `thermal_governor::stop_unresolved_cause` (a pure,
-        // unit-tested function) rather than inline here: this
-        // sampler runs on its own thread inside a live dispatch
-        // and no test reaches it, so an inline version was
-        // pinned by nothing.
+        // (#2110, #2456) Loud either way: a STOP path that could not be derived and a write that was refused, told apart
+        // by `cause` because the remedies differ.
         self.warn_stop_unresolved(records, state);
-        // (#2774 tier 5) A literal `critical` OS thermal state
-        // — not the speed-limit-sustained trigger, and not the
-        // pre-existing max-pause-exceeded-while-paused
-        // escalation, both of which also reach this arm — gets
-        // the operator's own "hard stop plus eject" treatment
-        // on top of the breaker's existing pause+STOP-file
-        // behavior. Scoped to the literal state name (the
-        // issue's own condition), deliberately NOT widened to
-        // the speed-limit trigger: that one is a proxy signal,
-        // this is the hardware's own worst-case report.
-        //
-        // (#2774 review C6) **What "hard stop" reaches, stated
-        // exactly:** THIS dispatch (the pace file pauses it)
-        // and, if this is a crawl unit, that crawl's remaining
-        // units (the STOP file the breaker wrote).
-        // Plus every `darkmux:`-namespaced resident on
-        // this host, which the eject below releases. It does
-        // NOT reach other concurrent dispatches, other
-        // missions, or the fleet: a MACHINE-WIDE thermal
-        // broadcast is #2774's open half and is not built.
-        // An earlier wording here said "no question asked,"
-        // which read as a claim about scope it never had.
+        // (#2774) Only the literal `critical` state ejects. It reaches this dispatch, its crawl's remaining units and every
+        // `darkmux:` resident; a machine-wide broadcast is #2774's open half.
         if state == "critical" {
             let trip_wall = SystemTime::now();
             tier5_eject_on_critical(&self.host_out, trip_wall, &|payload| {
@@ -9204,35 +7776,15 @@ impl DispatchSampler {
         }
     }
 
-    /// (#2774 tier 4) The episode-limit hold: told to the operator on
-    /// stderr and in a `Warn` rest record, then the same STOP warning the
-    /// breaker gives.
     fn hold_for_operator(&self, records: &SamplerRecords, state: &str, episode: u32) {
-        // (#2774 tier 4) LOUD and operator-actionable, never a
-        // diagnosis (CLAUDE.md: darkmux describes, never
-        // adjudicates) — the checklist names things to CHECK,
-        // it does not assert what is wrong. `resume_hint` names
-        // the concrete, already-wired mechanism
-        // (`--resume-from`, #2114 follow-up) rather than
-        // leaving the operator to guess how to continue.
+        // (#2774) A checklist of things to check, never a diagnosis; `resume_hint` names the wired mechanism.
         let checklist = "worth checking: ambient temperature / air conditioning, an external \
              fan or active cooling on this machine, proximity to other hot machines, and \
              airflow obstruction";
-        // (#2774 review F2) Built from this dispatch's OWN
-        // the host-only origin record — the same file the resume gate
-        // reads — so the command the operator pastes is one
-        // darkmux accepts. The earlier bare
-        // `--resume-from <dir>` form was refused by
-        // `validate_resume_checkpoint` for every dispatch; see
-        // `resume_hint_from_origin`'s own doc.
+        // (#2774) Built from this dispatch's own origin record, the file the resume gate reads, so darkmux accepts it.
         let resume_hint =
             resume_hint_from_origin(&self.host_out, &records.role_id);
-        // (#2774 round-3 C9) "this mission", not "this run":
-        // F5 made the episode count MISSION-scoped (seeded
-        // across dispatches from the ladder-state file), so a
-        // unit whose own governor saw exactly one episode
-        // legitimately prints "2 time(s)". The old wording made
-        // that read as a bug in the count.
+        // (#2774) "This mission": the episode count is mission-scoped, so one unit can legitimately print "2 time(s)".
         eprintln!(
             "darkmux: this machine reached `serious` {episode} time(s) this mission — \
              pausing indefinitely, no further turns until you say to. {checklist}. \
@@ -9250,18 +7802,10 @@ impl DispatchSampler {
                 ..Default::default()
             },
         );
-        // (#2774 tier 4) Tier 4 also drops the crawl's STOP
-        // file (see `enter_paused`'s own doc) — same
-        // "the breaker tried and could not stop the crawl"
-        // warning shape the Breaker arm uses, reused
-        // rather than re-derived, since both mean the same
-        // thing to an operator reading the flow stream.
+        // (#2774) Tier 4 also drops the crawl's STOP file, so it reuses the breaker's warning.
         self.warn_stop_unresolved(records, state);
     }
 
-    /// (N3, final re-check) The breaker (or the tier-4 hold) could not stop
-    /// the crawl: say why, as a `Warn` — this is an operator-actionable gap,
-    /// not routine telemetry.
     fn warn_stop_unresolved(&self, records: &SamplerRecords, state: &str) {
         let unresolved = crate::thermal_governor::stop_unresolved_cause(
             self.thermal_stop_file.as_deref(),
@@ -9279,12 +7823,8 @@ impl DispatchSampler {
         }
     }
 
-    /// (#2902 step 5) The endpoint budget of an agentic-remote brain,
-    /// whose calls the runtime makes inside the container: under `wait`
-    /// a full window pauses the runtime between turns through the pace
-    /// file (reason `budget`), yielding to a thermal or battery pause
-    /// that already holds it. Decided AFTER both governors, so it reads
-    /// their post-decision state; reported as `dispatch.rest` like theirs.
+    /// (#2902) Under `wait`, a full window pauses the runtime through the pace file, yielding to a thermal or battery
+    /// pause. Decided after both governors.
     fn pace_budget(&mut self, records: &SamplerRecords, thermal_elapsed_ms: u64) {
         let Some(pacer) = self.budget_pacer.as_mut() else { return };
         let others = self.governors.other_pacing();
@@ -9306,51 +7846,23 @@ impl DispatchSampler {
                 records.emit_rest(crate::budget::PACE_REASON, &state, false)
             }
             Some(crate::budget::PacerEvent::Stopped { reason }) => {
-                // (#2902 step 5 review MF1) The run was stopped while the
-                // pacer held it (`mission abort` writes only terminal state;
-                // this is where it reaches a paused container). End it
-                // the way an interrupt does, for THIS dispatch only (#2925): the
-                // tailer kills this container on the stop, and the launcher
-                // takes its abort path. The process-global interrupt flag is
-                // not touched: it would end every other phase's dispatch. The
-                // pace file still says pause, so no turn goes out first.
+                // (#2902, #2925) A stop while the pacer held the run ends this dispatch only, never through the global interrupt.
                 self.local_stop.request(reason);
             }
             None => {}
         }
     }
 
-    /// Keep the tick's readings for the end-of-run reduction.
     fn record_host_sample(&mut self, at_ms: u64, sample: &crate::host_probe::HostSampleFull) {
-        // (#2107) Record the raw reading, timestamped against this
-        // sampler's own clock. The REDUCTION (peak/mean/p95/duty) is a
-        // pure fold over `raw` computed once at the end
-        // (`reduce_host_stats`) — this loop's only job is to capture
-        // what was observed, not to fold it live, so the reduction
-        // logic has exactly one implementation, shared with the unit
-        // tests that drive it directly.
+        // (#2107) Captured raw; the reduction is one pure fold at the end, shared with the tests.
         self.raw.extend(host_sample_at(at_ms, sample));
-        // (#2108) Recorded on EVERY tick, including one where cpu/mem/gpu
-        // all failed: a tick that read power but not utilization is still a
-        // power measurement, and `reduce_host_extras` skips the `None`s
-        // rather than zeroing them. Deliberately NOT emitted as a flow
-        // record — the live telemetry stream's `{cpu,mem,gpu}` payload is a
-        // viewer contract, and widening it is a schema change with no
-        // consumer yet; the reduction reaches the envelope instead.
+        // (#2108) Recorded every tick, even with cpu/mem/gpu failed. Not a flow record: the live `{cpu,mem,gpu}` payload
+        // is a viewer contract.
         self.extras.extend(host_extra_at(at_ms, sample));
     }
 
-    /// (#2413) The machine-scoped `machine.telemetry` curve — emitted
-    /// ONLY when this dispatch is the machine's singleton host sampler
-    /// (no daemon, and no other dispatch, currently holds the lock).
-    /// Every tick, never every Nth: unlike the retired per-dispatch
-    /// curve, a dispatch-owned sampler exists only because a dispatch
-    /// (itself) is live, so there is no idle backoff to apply here —
-    /// that only makes sense for the DAEMON's sampler (see
-    /// `darkmux-serve::host_sampler`), which keeps running when nothing
-    /// is live. `heartbeat` returning `false` means another process won
-    /// a steal race; drop the guard so this loop stops trying (and lets
-    /// whoever won be the sole emitter, per the "at most one" rule).
+    /// (#2413) Only when this dispatch is the machine's singleton host sampler; every tick, with no idle backoff. A
+    /// `false` heartbeat means another process won the lock, so the guard is dropped.
     fn machine_telemetry_tick(&mut self, at_ms: u64, sample: &crate::host_probe::HostSampleFull) {
         if let Some(guard) = self.sampler_lock.as_ref() {
             if guard.heartbeat(self.machine_sampler_interval_ms) {
@@ -9359,62 +7871,18 @@ impl DispatchSampler {
                 self.sampler_lock = None;
             }
         } else if self.machine_sampler_interval_ms > 0 {
-            // (#2413 C1) Retry every tick even after failing (or never
-            // holding) the lock — a file read every `TELEMETRY_SAMPLE_
-            // INTERVAL_MS` (2s) is cheap, and it means a live dispatch
-            // takes over the machine's sampler role as soon as whoever
-            // held it (typically the daemon) dies mid-run, instead of the
-            // machine going emitter-less until this dispatch happens to
-            // restart. `0` (disabled) never retries, matching the initial
-            // acquire's own `> 0` gate.
-            // (#2413 C2, and round 3 MF1) This is the SAME "opportunistic,
-            // usually-declined" shape as the daemon's own per-tick retry
-            // (see `darkmux-serve::host_sampler`'s identical comment) —
-            // `try_acquire` never records a routine decline as contention
-            // (the channel is retired; see `host_sampler_lock`'s module
-            // doc), so this call is exactly as quiet as the initial
-            // acquire.
+            // (#2413) Retried every tick, so a live dispatch takes over the sampler role when the holder dies; `0` never retries.
             self.sampler_lock = crate::host_sampler_lock::try_acquire("dispatch", self.machine_sampler_interval_ms);
             if self.sampler_lock.is_some() {
-                // Fresh acquisition: the next tick's heartbeat branch
-                // above will find `last_telemetry_emit_at_ms` still
-                // reflecting whatever it was before (`None` at dispatch
-                // start, or a stale past value if we previously held and
-                // lost the lock) — either way `telemetry_emission_due`
-                // treats a `None` as always-due, and a stale `Some` from
-                // long before `at_ms` also reads as due, so the newly
-                // reacquired sampler emits promptly rather than waiting a
-                // full stale interval.
+                // (#2413) A fresh acquisition emits promptly: `None` reads as always due.
                 self.last_telemetry_emit_at_ms = None;
             }
         }
     }
 
-    /// One `machine.telemetry` emission, when one is due.
     fn emit_machine_telemetry(&mut self, at_ms: u64, sample: &crate::host_probe::HostSampleFull) {
-        // (#2413 M2 / round 3 MF2) The outer loop ticks every
-        // `TELEMETRY_SAMPLE_INTERVAL_MS` (2s) — right for the lms
-        // diffs and thermal governor, which want fine-grained
-        // sampling, but wrong for the `machine.telemetry` curve,
-        // which must honor the operator's `host_sampler_interval_ms`
-        // knob (`machine_sampler_interval_ms` here) or it silently
-        // emits ~2.5x more records than its own `interval_ms` field
-        // claims. The heartbeat still runs every tick (cheap,
-        // keeps the lock's staleness window nowhere near tripping);
-        // only the flow-record emission itself is gated — decided
-        // and built by `maybe_build_machine_telemetry_record`
-        // (extracted so this call site is directly testable with a
-        // fake clock; see that function's own test).
-        //
-        // (#2111 review finding, kept) `at_ms` is RELATIVE to
-        // this sampler's own start (`started.elapsed()`) — correct
-        // for the reduction math and the thermal governor's gap
-        // timing, but wrong for a flow record's `sampled_at_ms`:
-        // `machine.thermal` (the daemon sampler) and
-        // `/machine/resources` both stamp real UNIX epoch ms, so a
-        // relative offset here would read as 1970 next to either
-        // of them on a chart. `epoch_ms_now()` is the one shared
-        // wall-clock read every `sampled_at_ms` producer uses.
+        // (#2413) Only the emission is gated on the operator's interval; the heartbeat runs every tick. (#2111) `at_ms` is
+        // relative, so `sampled_at_ms` takes epoch ms like every other producer.
         let sampled_at_epoch_ms = crate::host_probe::epoch_ms_now();
         let Some((mut rec, new_last_emit_at_ms)) = maybe_build_machine_telemetry_record(
             self.last_telemetry_emit_at_ms,
@@ -9425,12 +7893,7 @@ impl DispatchSampler {
         ) else {
             return;
         };
-        // (CLAUDE.md "samplers stamp their own cost") This
-        // record's OWN write hasn't happened yet — it can't
-        // honestly report its own cost — so it carries the
-        // PREVIOUS emission's measured write duration instead.
-        // `None` on the first emission (no previous write to
-        // report).
+        // (#2413) A record cannot report its own write cost, so it carries the previous emission's.
         if let (Some(ms), Some(darkmux_flow::Payload::MachineTelemetry(p))) =
             (self.prev_record_write_ms, rec.payload.as_mut())
         {
@@ -9442,7 +7905,6 @@ impl DispatchSampler {
         self.last_telemetry_emit_at_ms = Some(new_last_emit_at_ms);
     }
 
-    /// The run's readings, reduced: what was observed, never a default.
     fn finish(self) -> (HostStats, HostExtras, crate::thermal_governor::ThermalLadderSummary) {
         (
             reduce_host_stats(&self.raw),
@@ -9452,74 +7914,29 @@ impl DispatchSampler {
     }
 }
 
-/// (#2110/#2109) The thermal governor/breaker — see its module doc — built
-/// for this dispatch, with its start warnings printed.
 fn start_thermal_governor(
     thermal_config: crate::thermal_governor::ThermalGovernorConfig,
     session: &SessionId,
     record_context: Option<&darkmux_flow::payload::RecordContext>,
 ) -> crate::thermal_governor::ThermalGovernor {
-    // `stop_file` resolves once, up front: the crawl `STOP` path (if this
-    // dispatch is a crawl unit) never changes mid-dispatch.
-    // (#2454) `.owned_by` stamps this mission into any STOP file the
-    // breaker drops, so the NEXT mission on the same workspace can tell a
-    // previous run's thermal event from its own and is not refused by it
-    // forever — nothing removes that file. See `thermal_governor::
-    // stop_file_body`.
-    // (#2774 review F5) `.seeded_from_mission` is what makes the ratchet
-    // and the episode count mean the whole crawl MISSION, not just this
-    // one dispatch: `ThermalGovernor` is constructed fresh per `dispatch()`
-    // call, and a crawl mission calls `dispatch()` once per unit — without
-    // this, "the delay doubles for the rest of the run" and "the Nth
-    // `serious` episode" would both silently reset every single unit.
+    // (#2454) `.owned_by` lets the next mission on the workspace tell a previous run's STOP file from its own.
+    // (#2774) `.seeded_from_mission` makes the ratchet and episode count mission-wide, not per unit.
     let thermal_ladder_state_file =
         crate::thermal_governor::ladder_state_file_path_from_record_context(record_context);
     let thermal_governor =
         crate::thermal_governor::ThermalGovernor::new(thermal_config)
             .owned_by(session.mission_id())
             .seeded_from_mission(thermal_ladder_state_file.as_deref());
-    // (#2774 round-3 MF1) A `pause_at`/`resume_at` pair that leaves a tier
-    // no usable band runs that tier not at all. `darkmux doctor` warns
-    // about the config itself, but an operator who never ran doctor would
-    // otherwise watch a hot machine simply never pace and have no way to
-    // know why — the exact "never wonder where a decision came from"
-    // failure operator sovereignty (#44) exists to prevent. Says it at
-    // dispatch start, not per sample.
-    //
-    // (#2774 round-4) Reports whatever the governor's OWN bands value says
-    // is disarmed, rather than restating one hardcoded reason. Round 3's
-    // version was gated on the WHOLE ladder being disarmed and phrased for
-    // a single cause, so it stayed silent for both of round 4's findings: a
-    // typo'd `pause_at` (which used to rank above `critical` and therefore
-    // "armed" the ladder, silencing this very warning), and `resume_at =
-    // nominal` (which disarms tier 2 alone). These are the same notes
-    // doctor renders, so the two surfaces cannot disagree.
-    //
-    // (#2774 round-9 MF1) …and the COMPOSITION of those lines moved onto
-    // the governor itself (`dispatch_start_warnings`), for the same
-    // reason the notes did. The sentence printed here used to assert
-    // unconditionally that "The breaker … still runs", with no
-    // `min_cpu_speed_limit_pct` check anywhere on this path — so a floor
-    // above the reading's own 100% ceiling (a breaker that trips on every
-    // dispatch of a cold machine) was disclosed by neither this surface
-    // nor doctor. This loop now prints whatever the governor says its
-    // config earns, and the `enabled` gate lives in there too so the two
-    // cannot drift apart.
+    // (#2774) A config that disarms a tier is said at dispatch start, composed by the governor itself, so this and
+    // doctor cannot disagree (#44).
     for line in thermal_governor.dispatch_start_warnings() {
         eprintln!("{line}");
     }
     thermal_governor
 }
 
-/// (#2706) The battery governor's decision for one tick, reported: a rest
-/// record, or a `Warn` when a pause was asked for and this run cannot take
-/// one.
 fn on_battery_event(records: &SamplerRecords, event: crate::power_policy::BatteryEvent) {
-    // The `state` string carries BOTH numbers the decision was made
-    // on (the observation and the operator's floor), or for a blind
-    // probe the charge it is holding at (#3074), so the flow record
-    // answers "why did this rest" without a reader having to go look
-    // up the config that was in force at the time.
+    // (#3074) `state` carries the numbers the decision was made on, so the record answers "why did this rest".
     if let Some((level, state, pause)) = event.rest_decision() {
         records.emit_rest_with_extra(
             level,
@@ -9529,12 +7946,7 @@ fn on_battery_event(records: &SamplerRecords, event: crate::power_policy::Batter
             RestExtra::default(),
         );
     } else if let crate::power_policy::BatteryEvent::PauseUnsupported { charge_pct, floor_pct } = event {
-        // WARN, not Info: the operator asked for a pause and is
-        // not getting one. Loud beats quiet — a silent
-        // non-pause is exactly the "silently disables itself"
-        // failure #2706 exists to prevent. Names the numbers
-        // and the field, and gives no advice, same contract as
-        // the start refusal.
+        // (#2706) `Warn`: a pause was asked for and is not taken, which must never be silent.
         let payload = battery_pause_unsupported_payload(
             charge_pct,
             floor_pct,
@@ -9544,8 +7956,6 @@ fn on_battery_event(records: &SamplerRecords, event: crate::power_policy::Batter
     }
 }
 
-/// (#2107) The utilization half of one reading, for `reduce_host_stats`:
-/// `None` when the probe read none of cpu, mem or gpu.
 fn host_sample_at(at_ms: u64, sample: &crate::host_probe::HostSampleFull) -> Option<HostSampleAt> {
     (sample.cpu_pct.is_some() || sample.mem_pct.is_some() || sample.gpu_pct.is_some()).then_some(HostSampleAt {
         at_ms,
@@ -9555,8 +7965,6 @@ fn host_sample_at(at_ms: u64, sample: &crate::host_probe::HostSampleFull) -> Opt
     })
 }
 
-/// (#2108) The power/thermal half of one reading, for `reduce_host_extras`:
-/// `None` when the probe read neither.
 fn host_extra_at(at_ms: u64, sample: &crate::host_probe::HostSampleFull) -> Option<HostExtraAt> {
     (sample.power.is_some() || sample.thermal.is_some()).then(|| HostExtraAt {
         at_ms,
@@ -9565,26 +7973,11 @@ fn host_extra_at(at_ms: u64, sample: &crate::host_probe::HostSampleFull) -> Opti
     })
 }
 
-/// State machine for tailing `trajectory.jsonl`. Tracks the file offset,
-/// Drain complete (newline-terminated) lines from a byte buffer,
-/// returning each as a decoded `String`. The buffer is mutated in
-/// place: drained line bytes are removed; any partial tail without a
-/// trailing `\n` stays in the buffer for the next call.
-///
-/// Decoding via `from_utf8_lossy` happens ONCE per complete line —
-/// never on a partial read. This is the load-bearing invariant for
-/// #329: multi-byte UTF-8 sequences (emoji, CJK) that straddle a
-/// read boundary stay intact across calls. Pre-fix, the buffer was a
-/// `String` with per-poll `from_utf8_lossy(&buf)`, which replaced
-/// any partial multi-byte tail with U+FFFD and silently corrupted
-/// the subsequent JSON payload.
-///
-/// Empty lines are skipped (matches the pre-fix loop's semantics).
+/// (#329) Decodes once per complete line, never a partial read, so a multi-byte character straddling a read
+/// boundary stays intact. Empty lines are skipped.
 fn drain_complete_lines_from_bytes(pending: &mut Vec<u8>) -> Vec<String> {
     let mut out = Vec::new();
     while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
-        // Drain through and including the newline; line content is
-        // everything before the newline byte.
         let line_bytes: Vec<u8> = pending.drain(..=nl).collect();
         let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]).into_owned();
         if !line.is_empty() {
@@ -9594,22 +7987,7 @@ fn drain_complete_lines_from_bytes(pending: &mut Vec<u8>) -> Vec<String> {
     out
 }
 
-/// (#1959, revised — no bespoke per-finding action; `record_context`
-/// rides EVERY tailer/bookend record instead) Merge `record_context` under
-/// `payload.context` — provenance a dispatch caller supplied (the crawl
-/// launcher's `workspace`/`source`/`sha`/`rule`/`unit`) that no runtime
-/// signal can derive on its own. Applied uniformly wherever a flow record
-/// leaves this dispatch's surface: the `dispatch start`/`dispatch
-/// complete`/`dispatch error` bookends (call sites in `dispatch()`) and
-/// every `TailerState`-emitted record (`dispatch.tool`, `dispatch.turn`,
-/// `dispatch.checkpoint`, `telemetry.*`, …, via `emit`/`emit_telemetry`).
-/// One nested key so it can never collide with a record's own top-level
-/// fields. A `None` context, or a payload type with no `context` field, is a
-/// no-op — never a partial/corrupted merge.
-/// The container path's `dispatch.start` payload, from the runtime metadata
-/// [`dispatch_start_payload`] built. Split out (#3125) so the `beats` promise,
-/// the one fact a reader needs to read this dispatch's lost beat as its end,
-/// is tested without Docker.
+/// (#3125) The container path's `dispatch.start` payload, split out so the `beats` promise is tested without Docker.
 fn container_start_payload(
     mut payload: DispatchStartPayload,
     endpoint_label: Option<&str>,
@@ -9617,27 +7995,16 @@ fn container_start_payload(
     session_emitter: Option<&darkmux_flow::session_presence::SessionEmitter>,
     record_context: &Option<darkmux_flow::payload::RecordContext>,
 ) -> darkmux_flow::Payload {
-    // (#1187 follow-up) Mirror `dispatch_unmanaged`'s `"endpoint": label` field —
-    // its absence, not just its presence, is meaningful to the viewer (no
-    // field ⇒ rendered as local LMStudio), so this must be set whenever the
-    // container's brain is actually remote.
+    // (#1187) Its absence renders as local LMStudio, so it is set whenever the container's brain is remote.
     if let Some(label) = endpoint_label {
         payload.endpoint = Some(label.to_string());
     }
-    // (#2114 follow-up) Resume provenance the viewer/flow log render —
-    // names the SOURCE dir (the prior dispatch's host_out), distinct from
-    // this dispatch's own `out_dir` (recorded elsewhere on the result).
-    // Absence ⇒ this dispatch started fresh, same convention as `endpoint`
-    // above.
+    // (#2114) Names the source out-dir; absent means this dispatch started fresh.
     if let Some(resume_from) = resume_from {
         payload.resumed_from = Some(resume_from.display().to_string());
     }
-    // (#3125) The beat this dispatch publishes, promised on its start.
     payload.beats = darkmux_flow::session_presence::beats(session_emitter);
-    // (#1959) Provenance the runtime can't derive on its own (the crawl
-    // launcher's workspace/source/sha/rule/unit) — see `merge_record_context`'s
-    // own doc. A no-op for every caller that leaves `DispatchOpts::record_context`
-    // unset.
+    // (#1959) Provenance the runtime cannot derive; a no-op when `record_context` is unset.
     let mut payload = darkmux_flow::Payload::DispatchStart(payload);
     merge_record_context(&mut payload, record_context);
     payload
@@ -9649,190 +8016,90 @@ fn merge_record_context(payload: &mut darkmux_flow::Payload, record_context: &Op
     }
 }
 
-/// (#2869) Most bytes one tailer poll reads. A long trajectory streams
-/// across polls; a sparse or runaway one cannot make the host allocate its
-/// whole claimed size.
+/// (#2869) A long trajectory streams across polls; a runaway one cannot make the host allocate its claimed size.
 const TAILER_MAX_POLL_BYTES: u64 = 8 * 1024 * 1024;
 
-/// (#2869) Longest trajectory line the tailer will carry across polls.
-/// Real events are bounded far below this; a line past it is dropped.
+/// (#2869) Real events are bounded far below this; a line past it is dropped.
 const TAILER_MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
-/// (#2869) Most polls the tailer's final drain makes after stop.
 const TAILER_MAX_DRAIN_POLLS: usize = 128;
 
-/// any partial-line tail bytes carried across polls, and the last
-/// heartbeat instant for rate limiting.
-///
-/// (#2869) The trajectory file is model-writable, so its size is not a
-/// number the host may trust: one poll reads at most
-/// [`TAILER_MAX_POLL_BYTES`], and an unterminated line longer than
-/// [`TAILER_MAX_PENDING_BYTES`] is dropped (one warning) rather than
-/// buffered without bound.
+/// (#2869) The trajectory is model-writable, so its size is not trusted: reads are bounded per poll, and an
+/// oversize unterminated line is dropped with one warning.
 struct TailerState {
     trajectory_path: PathBuf,
-    /// (#2869) Set once the tailer has warned that the trajectory file was
-    /// refused (a symlink, a non-regular file, a swapped directory), so a
-    /// 250ms poll loop warns once, not four times a second.
+    /// (#2869) Warns once, not four times a second.
     trajectory_refusal_warned: bool,
-    /// (#2869) Most bytes one poll reads (`TAILER_MAX_POLL_BYTES`).
     max_poll_bytes: u64,
-    /// (#2869) Largest unterminated line the tailer carries across polls
-    /// (`TAILER_MAX_PENDING_BYTES`).
     max_pending_bytes: usize,
-    /// (#2869) Skipping the remainder of an oversize line until its newline.
     discarding_line: bool,
-    /// (#2869) The oversize-line warning has been given (once per tailer).
     pending_overflow_warned: bool,
     offset: u64,
-    /// Trailing partial line carried from one poll to the next when the
-    /// file ends mid-line (a write was in progress at our read).
-    ///
-    /// Raw bytes — NOT a string. Multi-byte UTF-8 characters (emoji,
-    /// CJK) can split across `poll_and_emit` rounds; decoding via
-    /// `from_utf8_lossy` on partial bytes would emit U+FFFD
-    /// replacement chars and silently corrupt the JSON payload (#329).
-    /// We accumulate bytes here and decode per-line, after the
-    /// trailing newline arrives.
+    /// (#329) Raw bytes, decoded per line: a multi-byte character can split across polls.
     pending: Vec<u8>,
-    /// (#2863) Turns whose generation time a `dispatch.turn` record already
-    /// carried.
     generation_reported: std::collections::HashSet<u64>,
     session: SessionId,
-    /// The execution every record this tailer writes is about.
     execution: ExecutionId,
     role_id: String,
     model: String,
-    /// (#2265) The profile this dispatch resolved to, when one did. Names the
-    /// proposer on a mod this execution's `create_mod` call records.
     profile: Option<String>,
-    /// (#2265, 5.0) `DispatchOpts::finding_sites`: stamped onto the findings
-    /// this execution records, never onto its flow records.
+    /// (#2265) Stamped onto findings, never onto flow records.
     finding_sites: Option<serde_json::Value>,
-    /// (#714) Mission/phase this dispatch belongs to (when phase-bound),
-    /// stamped onto every per-event flow record so they group under the
-    /// mission in the observability view. `None` for a one-off dispatch.
+    /// (#714) Stamped on every per-event record so it groups under the mission.
     phase_id: Option<String>,
-    /// (#1483) The mission-graph step id this dispatch runs as, stamped into
-    /// every live per-event flow record's payload (`dispatch.turn`,
-    /// `dispatch.tool`, `telemetry.tokens`, …) so the viewer attributes the
-    /// live turn/tool/token climb to the seat card. `None` for a non-graph
-    /// dispatch — those records attribute via `session_id` alone.
+    /// (#1483) Stamped on every live per-event record so the viewer attributes the climb to the seat card.
     step_id: Option<String>,
     last_heartbeat_at: Option<Instant>,
-    /// (#2889 review, M2) Set by the opening heartbeat and by an emitted
-    /// writing tick; the next real `model.partial` then emits (and resets
-    /// the inactivity deadline) regardless of the 2 s coalescing window.
+    /// (#2889) The next real `model.partial` then emits regardless of the 2 s coalescing window.
     chunk_owed: bool,
-    /// (#3210) The latest prefill progress the engine reported on the open
-    /// stream, with its turn: every heartbeat of that turn carries it, so a
-    /// report the 2 s window held back still reaches the record. Cleared
-    /// when a stream opens.
+    /// (#3210) Every heartbeat of the turn carries it, so a report the 2 s window held back still reaches a record.
     prompt_progress: Option<(u64, darkmux_trajectory::PromptProgressSample)>,
-    /// (#3210) Which of this execution's generation beats also ride the hub.
     hub_relay: darkmux_flow::HubRelayGate,
-    /// (#3210) The turn whose reply has started streaming chunks, since its
-    /// stream opened: a prefill report after that writes no beat of its own.
+    /// (#3210) After the reply starts streaming, a prefill report writes no beat of its own.
     reply_started: Option<u64>,
     summary: TrajectorySummary,
-    /// (#2947 review M-A) Turn seqs the `warn` policy already warned on.
-    /// Under `conclude` the first degenerate finding in a turn acts and the
-    /// turn ends; under `warn` the turn keeps streaming, so every later
-    /// gate observation and every continuation's `would_conclude`
-    /// checkpoint in the SAME turn is the same finding again. One warning
-    /// per turn is what "warn where `conclude` would have acted" means.
+    /// (#2947) Under `warn` the turn keeps streaming, so later findings in the same turn are the same one: warn once.
     warned_turns: std::collections::HashSet<u64>,
-    /// (#2947 review C-a) Where a `warn`-policy warning line goes. The
-    /// production default prints it on stderr (`style::warn`); a test
-    /// captures it.
+    /// (#2947) Production prints on stderr; a test captures it.
     warning_sink: Arc<dyn Fn(&str) + Send + Sync>,
-    /// (#457) Shared with the watchdog thread. Tailer writes a new
-    /// deadline (`now + inactivity_secs`) when a `compaction` event
-    /// fires; watchdog reads each tick to decide whether to kill the
-    /// container. `None` in test fixtures that don't exercise the
-    /// reset path.
+    /// (#457) Shared with the watchdog: each compaction pushes it forward. `None` in fixtures that skip the reset.
     inactivity_deadline: Option<Arc<Mutex<Instant>>>,
     inactivity_secs: u64,
-    /// (#threshold) Effective compaction threshold — the prompt-token level the
-    /// runtime triggers compaction at — forwarded on every context telemetry
-    /// record so the viewer can draw the trigger line. `None` in tests / when
-    /// no window is configured.
-    /// (#2794) The UTILITY model that performs compaction — the registry's
-    /// `internal.utility` binding — as distinct from `model` above, which is
-    /// the SPECIALIST this dispatch is for. `None` when no compactor is bound.
+    /// (#2794) The utility model that performs compaction, distinct from the dispatch's specialist.
     compactor_model: Option<String>,
-    /// (#2915 review) Compaction attempts seen in this execution (the job
-    /// id's counter), and the one in flight: its job id, start ms and the
-    /// execution it is (each attempt is a utility role's own role execution,
-    /// contract 8, never the specialist's).
+    /// (#2915) Each attempt is a utility role's own role execution (contract 8), never the specialist's.
     compaction_attempts: u64,
     open_compaction: Option<(String, u64, ExecutionId)>,
     compaction_threshold: Option<u32>,
-    /// (#2902 step 1a) The endpoint this dispatch's model calls went to, as
-    /// a fact: the hosted label for an endpoint-staffed brain, else the
-    /// resolved LMStudio base. Stamped on every per-turn usage record.
-    /// `None` only in test fixtures that never set it.
+    /// (#2902) Stamped on every per-turn usage record.
     endpoint: Option<String>,
-    /// (#2902 step 5) The `endpoints` id of a hosted brain's endpoint,
-    /// stamped as `endpoint_id` on each per-turn usage record (what the
-    /// endpoint's window budget sums). `None` for a local brain.
+    /// (#2902) Stamped as `endpoint_id` on each per-turn usage record, which the endpoint's window budget sums.
     endpoint_id: Option<String>,
-    /// (#3035) This dispatch's token cap (`limits.tokens_per_dispatch` on its
-    /// brain's endpoint): each model call settles into it, and the first
-    /// crossing warns once. `None` when the endpoint sets no counting cap.
+    /// (#3035) Each model call settles into it, and the first crossing warns once.
     dispatch_cap: Option<Mutex<crate::dispatch_budget::DispatchBudget>>,
-    /// (#2902 step 1b) The endpoint the runtime's COMPACTOR client called:
-    /// always the resolved LMStudio base (host-side form), because the
-    /// runtime never routes the compactor through a hosted brain's URL or
-    /// auth (`runtime/src/main.rs`, #1187). Stamped on every
-    /// `call_kind: "compaction"` usage record. `None` only in test fixtures.
-    /// (#3207) The utility endpoint's route label instead, when the binding
-    /// is on an unmanaged endpoint the runtime's compactor client dials.
+    /// (#2902) The LMStudio base: the compactor never routes through a hosted brain (#1187). (#3207) Or the utility
+    /// endpoint's route label, when the binding is unmanaged.
     compactor_endpoint: Option<String>,
-    /// (#3207) That unmanaged endpoint's `endpoints` id, stamped on each
-    /// compaction usage record so the endpoint's window counts it. `None`
-    /// for an LM Studio compactor (as before) and an inline endpoint.
+    /// (#3207) Stamped on each compaction usage record so the endpoint's window counts it.
     compactor_endpoint_id: Option<String>,
-    /// (#1959 flow-record vocabulary retirement) `DispatchOpts::record_context`
-    /// forwarded from the call site — provenance the runtime cannot know
-    /// (e.g. the crawl launcher's `workspace`/`source`/`sha`/`rule`/`unit`),
-    /// merged under `payload.context` on every record this dispatch's
-    /// tailer emits. `None` for every caller that doesn't set
-    /// `DispatchOpts::record_context` — a complete no-op.
+    /// (#1959) Merged under `payload.context` on every record the tailer emits.
     record_context: Option<darkmux_flow::payload::RecordContext>,
-    /// (#2928) The live channel for this execution: the sampler and the
-    /// sender to the local daemon. `None` when the channel is off
-    /// (`runtime.live_sample_ms: 0`) and in every test that does not opt in.
-    /// Nothing it does writes a flow record.
+    /// (#2928) Nothing it does writes a flow record.
     live: Option<LiveChannel>,
 }
 
-/// (#2928) One execution's live channel. See `darkmux_flow::live` for the
-/// transport and `crate::live_gate` for which events become samples.
 struct LiveChannel {
     sender: darkmux_flow::live::LiveSender,
     gate: crate::live_gate::LiveGate,
     cadence_ms: u64,
-    /// Every nanosecond the channel spent on this execution. Summed before
-    /// any rounding, so the stamped `sampler_us` can never read below the
-    /// sender's `forward_us`, which is rounded once from its own sum.
+    /// (#2928) Summed before rounding, so `sampler_us` can never read below the sender's `forward_us`.
     spent_ns: u64,
 }
 
-/// (#2928) The live channel's own cost for one execution, stamped on its
-/// `dispatch complete` record as `payload.live` so the observer's cost is a
-/// number in the artifact rather than an assumption. `sampler_ms` is ALL the
-/// time the channel spent on this execution (building each chunk's sample,
-/// the sampler's decision, and the sends); `forward_ms` is the sends' share.
-/// Both are summed in nanoseconds, held in microseconds and written as
-/// fractional milliseconds, like every other duration on the wire.
-/// Drops are split by cause: `dropped_no_receiver` (no daemon, or a stale
-/// socket nobody reads) and `dropped_full` (a daemon too slow to drain).
+/// (#2928) The observer's cost as a number in the artifact. Drops are split by cause: no receiver, or a full queue.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct LiveSummary {
-    /// (#2928 re-review, C-5) Whether this execution fed the channel at
-    /// all. `false` (the lab, or `runtime.live_sample_ms: 0`) reads cadence
-    /// 0 and zeros throughout.
+    /// (#2928) `false` reads cadence 0 and zeros throughout.
     enabled: bool,
     cadence_ms: u64,
     samples_sent: u64,
@@ -9858,32 +8125,15 @@ impl LiveSummary {
     }
 }
 
-/// (#2779) The `dispatch.rest` payload the `runtime.rest` tailer arm emits —
-/// the record reporting the rest a run ACTUALLY took, carrying the pace
-/// file's own `reason` and thermal `state` forward onto the flow stream.
-///
-/// Pulled out of the arm as a free function for the reason
-/// [`crate::host_source::stamp_with`] exists at all: the arm builds its
-/// payload inside a tailer thread against a process-wide `OnceLock`
-/// provenance, which in any test process resolves `Real` — so the branch
-/// that matters (a scripted run stamping `simulated_host_source`) would be
-/// reachable from no test. With `provenance` an argument it is a plain
-/// table-driven unit test.
-///
-/// This is the most pacing-ish record in the system, which is why leaving it
-/// unstamped falsified even the narrow reading of the contract ("every
-/// pacing flow record"): a scripted `thermal` rest here is indistinguishable
-/// on the wire from a real one.
+/// (#2779) The `dispatch.rest` payload of a rest the run actually took. A free function with `provenance` an
+/// argument, so a scripted run's stamp is unit-testable.
 fn runtime_rest_payload(
     r: &darkmux_trajectory::Rest,
     rest_ms: u64,
     rests: u32,
     provenance: &crate::host_source::Provenance,
 ) -> darkmux_flow::Payload {
-    // (2026-08-30 fleet-observability finding) The pace file's own `state`
-    // (an OS thermal-state name when the governor wrote the pause), only
-    // when the rest carries one (a plain turn-delay rest never does), rather
-    // than a `null` a reader has to learn means "not applicable."
+    // The pace file's `state`, only when the rest carries one, never a `null` a reader must decode. Why: #3914.
     let mut payload = darkmux_flow::Payload::DispatchRest(DispatchRestPayload {
         ms: Some(r.ms),
         turn: Some(r.seq),
@@ -9949,49 +8199,37 @@ impl TailerState {
         }
     }
 
-    /// (#2902 step 1a) The endpoint fact every per-turn usage record carries.
-    /// Builder-style like its neighbors; only production `run_tailer` opts in.
-    /// (#1959 flow-record vocabulary retirement, next fn) Forward
-    /// `DispatchOpts::record_context` so every record this tailer emits
-    /// can carry provenance the runtime itself has no concept of.
-    /// Builder-style, same pattern as `with_step`/`with_compaction_threshold`;
-    /// only production `run_tailer` opts in.
+    /// (#2902) The endpoint fact every per-turn usage record carries; only production `run_tailer` opts in.
     fn with_endpoint(mut self, endpoint: Option<String>) -> Self {
         self.endpoint = endpoint;
         self
     }
 
-    /// (#2265) The resolved profile name; see the field.
     fn with_profile(mut self, profile: Option<String>) -> Self {
         self.profile = profile;
         self
     }
 
-    /// (#2265, 5.0) The planned spans; see the field.
     fn with_finding_sites(mut self, sites: Option<serde_json::Value>) -> Self {
         self.finding_sites = sites;
         self
     }
 
-    /// (#2902 step 5) The hosted brain's `endpoints` id; see the field.
     fn with_endpoint_id(mut self, endpoint_id: Option<String>) -> Self {
         self.endpoint_id = endpoint_id;
         self
     }
 
-    /// (#3035) The dispatch's token cap bucket; see the field.
     fn with_dispatch_cap(mut self, cap: Option<Mutex<crate::dispatch_budget::DispatchBudget>>) -> Self {
         self.dispatch_cap = cap;
         self
     }
 
-    /// (#2902 step 1b) The compactor's endpoint fact; see the field.
     fn with_compactor_endpoint(mut self, endpoint: Option<String>) -> Self {
         self.compactor_endpoint = endpoint;
         self
     }
 
-    /// (#3207) The compactor's unmanaged `endpoints` id; see the field.
     fn with_compactor_endpoint_id(mut self, endpoint_id: Option<String>) -> Self {
         self.compactor_endpoint_id = endpoint_id;
         self
@@ -10002,8 +8240,6 @@ impl TailerState {
         self
     }
 
-    /// (#2928) Open this execution's live channel: `sender` to the local
-    /// daemon, sampled at `cadence_ms`. `None` leaves it off.
     fn with_live(mut self, sender: Option<darkmux_flow::live::LiveSender>, cadence_ms: u64) -> Self {
         self.summary.live.enabled = sender.is_some();
         self.summary.live.cadence_ms = if sender.is_some() { cadence_ms } else { 0 };
@@ -10016,10 +8252,7 @@ impl TailerState {
         self
     }
 
-    /// (#2928) Offer one heartbeat-shaped payload to the live sampler and
-    /// send whatever it releases. Never a flow record. `build` makes the
-    /// payload, so a dispatch with no channel pays nothing, and building it
-    /// is counted in `sampler_us` with everything else the channel does here.
+    /// (#2928) Never a flow record. `build` makes the payload, so a dispatch with no channel pays nothing.
     fn live_model(&mut self, ts: u64, build: impl FnOnce() -> serde_json::Value) {
         if self.live.is_none() {
             return;
@@ -10043,10 +8276,8 @@ impl TailerState {
         }
     }
 
-    /// (#2928) After a poll, on the host's clock `now_ms`: send the sampler's
-    /// held sample once its window has closed (a burst's last state is never
-    /// stranded), else, through a silence, refresh the current silent state
-    /// (see `LiveGate::refresh_due`).
+    /// (#2928) Sends the held sample once its window closes, so a burst's last state is never stranded; through a
+    /// silence, refreshes the silent state.
     fn live_flush(&mut self, now_ms: u64) {
         if self.live.is_none() {
             return;
@@ -10062,9 +8293,7 @@ impl TailerState {
         self.add_sampler_time(t0);
     }
 
-    /// (#2928 re-review, MF-A) The last flush, after the container exited:
-    /// the held sample only, never a refresh (a stream that is over has no
-    /// silence to keep fresh).
+    /// (#2928) The held sample only, never a refresh: a stream that is over has no silence to keep fresh.
     fn live_flush_final(&mut self) {
         if self.live.is_none() {
             return;
@@ -10079,10 +8308,8 @@ impl TailerState {
         self.add_sampler_time(t0);
     }
 
-    /// (#2928 re-review, C-6) `at_ms` is the HOST's clock at send time: the
-    /// daemon's skew check and every ordering use one clock, even if the
-    /// container's drifts. The runtime's own time stays in the payload's
-    /// `sampled_at_ms`, which is what rates are measured on.
+    /// (#2928) The host's clock, so the daemon's skew check and every ordering use one clock; rates use the payload's
+    /// `sampled_at_ms`.
     fn model_sample(&self, payload: serde_json::Value) -> darkmux_flow::live::LiveSample {
         let cadence = self.live.as_ref().map(|l| l.cadence_ms).unwrap_or(0);
         let mut s = darkmux_flow::live::LiveSample::new(darkmux_flow::live::LiveKind::Model, crate::usage::unix_ms_now(), cadence);
@@ -10095,10 +8322,7 @@ impl TailerState {
         s
     }
 
-    /// (#2928) A utility job's start or end on the live channel, sent at
-    /// once (never gated: a job's two edges are the whole signal).
-    /// `at_ms` is the host's send time (C-6); the job's own times ride in
-    /// `started_at_ms` / `ended_at_ms`.
+    /// (#2928) Sent at once, never gated: a job's two edges are the whole signal.
     fn live_utility(&mut self, fields: serde_json::Value, model: Option<&str>) {
         let t0 = Instant::now();
         let Some(live) = self.live.as_mut() else { return };
@@ -10113,8 +8337,6 @@ impl TailerState {
         self.add_sampler_time(t0);
     }
 
-    /// (#2928) Fold the sender's own counters into the summary. Called once,
-    /// after the final poll.
     fn finish_live(&mut self) {
         if let Some(live) = self.live.as_ref() {
             let st = live.sender.stats();
@@ -10126,45 +8348,30 @@ impl TailerState {
         }
     }
 
-    /// (#714) Stamp the phase → mission this dispatch belongs to so the
-    /// per-event flow records group under the mission. Builder-style so the
-    /// `new`/`new_for_test` call sites (incl. unit tests) stay unchanged;
-    /// only the production `run_tailer` opts in.
+    /// (#714) So per-event records group under the mission; only production `run_tailer` opts in.
     fn with_phase(mut self, phase_id: Option<String>) -> Self {
         self.phase_id = phase_id;
         self
     }
 
-    /// (#1483) Stamp the mission-graph step id this dispatch runs as, so every
-    /// live per-event flow record carries `payload.step_id` and the viewer can
-    /// attribute the turn/tool/token climb to the seat card. Builder-style;
-    /// only production `run_tailer` opts in (new/test callers keep `None`).
+    /// (#1483) So the viewer attributes the live climb to the seat card; only production `run_tailer` opts in.
     fn with_step(mut self, step_id: Option<String>) -> Self {
         self.step_id = step_id;
         self
     }
 
-    /// (#threshold) Forward the effective compaction threshold so context
-    /// telemetry carries it and the viewer can draw the trigger line.
-    /// Builder-style; only production `run_tailer` opts in (new/test callers
-    /// keep the `None` default).
     fn with_compaction_threshold(mut self, threshold: Option<u32>) -> Self {
         self.compaction_threshold = threshold;
         self
     }
 
 
-    /// (#2794) Forward the compactor's own model id so compaction records can
-    /// name whose work they describe. Builder-style; a caller that does not
-    /// opt in keeps `None` and the records read exactly as before.
+    /// (#2794) So compaction records name the compactor; a caller that does not opt in reads as before.
     fn with_compactor_model(mut self, compactor_model: Option<String>) -> Self {
         self.compactor_model = compactor_model;
         self
     }
 
-    /// Test-only constructor — no inactivity-deadline plumbing. Used by
-    /// the unit tests that exercise event-handling shape without
-    /// spawning a watchdog thread.
     #[cfg(test)]
     fn new_for_test(
         trajectory_path: PathBuf,
@@ -10214,14 +8421,8 @@ impl TailerState {
         }
     }
 
-    /// One poll round: open the trajectory file, read new bytes since
-    /// the previous offset, drain complete lines, dispatch each event.
-    /// Silent on errors — file may not exist yet (container hasn't
-    /// written) and any IO hiccup is best-effort. The one exception is a
-    /// REFUSED open (#2869): the out-dir is model-writable, so the file is
-    /// opened with no-follow at `.darkmux-runtime/trajectory.jsonl` and
-    /// must be a regular file; a symlink or FIFO planted there is never
-    /// read, and the tailer says so once through its warning sink.
+    /// Silent on errors: the file may not exist yet. (#2869) Except a refused open: the file is opened no-follow and
+    /// must be regular, and the tailer says so once.
     fn poll_and_emit(&mut self) -> u64 {
         use crate::contained_file::{open_path_tail, ContainedFileError};
         use std::io::{Read, Seek, SeekFrom};
@@ -10245,13 +8446,10 @@ impl TailerState {
             Ok(m) => m.len(),
             Err(_) => return 0,
         };
-        // File truncated below our offset (shouldn't happen in practice
-        // since the runtime writes append-only, but defensive): reset.
         if size < self.offset {
             self.offset = 0;
             self.pending.clear();
-            // (#2869) A rewritten file starts clean: the oversize line
-            // being skipped belonged to the old contents.
+            // (#2869) A rewritten file starts clean: the skipped oversize line belonged to the old contents.
             self.discarding_line = false;
         }
         if size <= self.offset {
@@ -10261,11 +8459,7 @@ impl TailerState {
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
             return 0;
         }
-        // (#2869) Bounded: never size a buffer from `fstat` (the model can
-        // make the file claim any size, e.g. a sparse petabyte, and a
-        // `with_capacity` of that aborts the host process). Read at most
-        // `max_poll_bytes` and advance by what was ACTUALLY read; the rest
-        // streams on later polls.
+        // (#2869) Never size a buffer from `fstat`: the model can make the file claim any size.
         let budget = (size - self.offset).min(self.max_poll_bytes);
         let mut buf = Vec::new();
         if (&mut file).take(budget).read_to_end(&mut buf).is_err() {
@@ -10274,8 +8468,6 @@ impl TailerState {
         let read = buf.len() as u64;
         self.offset += read;
 
-        // (#2869) A line being discarded (it outgrew the cap) is skipped up
-        // to and including its newline.
         let mut bytes: &[u8] = &buf;
         if self.discarding_line {
             match bytes.iter().position(|&b| b == b'\n') {
@@ -10287,15 +8479,12 @@ impl TailerState {
             }
         }
 
-        // Append raw bytes; decode happens per-line (after the
-        // trailing newline arrives) so multi-byte UTF-8 chars that
-        // straddle a poll boundary don't corrupt to U+FFFD (#329).
+        // (#329) Decoded per line, so a multi-byte character straddling a poll boundary stays intact.
         self.pending.extend_from_slice(bytes);
         for line in drain_complete_lines_from_bytes(&mut self.pending) {
             self.handle_event(&line);
         }
-        // (#2869) What remains is one unterminated line. Past the cap it is
-        // dropped, not buffered without bound, and so is the rest of it.
+        // (#2869) Past the cap, the unterminated line is dropped, the rest of it too.
         if self.pending.len() > self.max_pending_bytes {
             let dropped = self.pending.len();
             self.pending = Vec::new();
@@ -10314,10 +8503,7 @@ impl TailerState {
         read
     }
 
-    /// (#2869) Poll until a poll reads nothing, at most
-    /// [`TAILER_MAX_DRAIN_POLLS`] times (1 GiB at the default poll size), so
-    /// a stopped dispatch's whole backlog is read but a file still growing
-    /// under a runaway writer cannot hold the tailer forever.
+    /// (#2869) Bounded, so a file still growing under a runaway writer cannot hold the tailer forever.
     fn drain_to_end(&mut self) {
         for _ in 0..TAILER_MAX_DRAIN_POLLS {
             if self.poll_and_emit() == 0 {
@@ -10326,11 +8512,8 @@ impl TailerState {
         }
     }
 
-    /// One trajectory line: parsed once into the shared event type, folded
-    /// into this execution's counts (`darkmux_trajectory::TrajectoryFold`, the
-    /// one reading every surface quotes), then turned into whatever flow
-    /// records and deadline resets it calls for. A line that does not parse
-    /// (a partial write) is dropped here and by every other reader alike.
+    /// One parse, folded into the one reading every surface quotes; an unparsable line is dropped by every
+    /// reader alike. Why: #3914.
     fn handle_event(&mut self, line: &str) {
         use darkmux_trajectory::TrajectoryEvent as E;
         let Some(event) = darkmux_trajectory::parse_line(line) else { return };
@@ -10365,9 +8548,7 @@ impl TailerState {
             | E::CompactionSkipped(_)
             | E::GateAbort(_) => self.on_detector(&event),
             E::Context(c) => {
-                // (#557 slice 3) Per-turn context-window occupancy: the exact
-                // prompt-token count and the configured n_ctx, as the
-                // sawtooth the viewer draws.
+                // (#557) Per-turn context occupancy, the sawtooth the viewer draws.
                 self.emit_telemetry(darkmux_flow::FlowSource::Context, darkmux_flow::Payload::TelemetryContext(TelemetryContextPayload {
                     used: c.used,
                     max: c.max,
@@ -10378,9 +8559,6 @@ impl TailerState {
             }
             E::Rest(r) => self.on_rest(r),
             E::Header(h) => warn_on_newer_trajectory(&h.schema_version),
-            // The runtime's own bookends (the host emits the canonical
-            // dispatch bookends) and the events with no flow consumer are
-            // counted by the fold above and forwarded nowhere.
             E::DispatchStart(_)
             | E::DispatchComplete(_)
             | E::ToolCallPromoted(_)
@@ -10395,37 +8573,24 @@ impl TailerState {
         }
     }
 
-    /// A model call returned: its usage record, and the turn's record when
-    /// the call ended the turn.
     fn on_model_completed(&mut self, m: &darkmux_trajectory::ModelCompleted) {
-        // (#1221) ONE `dispatch.turn` per LOGICAL turn, emitted when that turn
-        // ENDS. A `length` finish mid-checkpointing is a continuation, not a
-        // turn boundary: one long reasoning turn once wrote a turn record per
-        // API call (66 for a run whose `turns` was 1). Continuations emit
-        // `dispatch.checkpoint` instead.
-        // (#2967) A salvaged turn (#479) also ends: it keeps the raw `length`
-        // but dispatches its well-formed calls, and the next call opens a new
-        // `seq`. A continuation's calls are all marked `runs: false`.
+        // (#1221) One `dispatch.turn` per logical turn, when it ends: a `length` continuation emits `dispatch.checkpoint`.
+        // (#2967) A salvaged turn also ends.
         if m.ends_turn() || running_tool_calls(m).is_some_and(|calls| !calls.is_empty()) {
             let payload = DispatchTurnPayload {
                 turn_seq: m.seq,
                 finish_reason: cap_str(&m.finish_reason, MAX_TRAJ_FIELD_BYTES),
                 tool_calls_count: m.tool_calls.as_ref().map_or(0, Vec::len) as u64,
                 usage: m.usage.as_ref().map(turn_usage),
-                // (#1483) The AUTHORITATIVE running turn count (monotonic,
-                // 1-based), so a viewer opened MID-dispatch reads the true
-                // count rather than counting from the tail it saw.
+                // (#1483) The authoritative running count, so a viewer opened mid-dispatch reads the true count.
                 turns_so_far: Some(self.summary.fold.turns() as u64),
-                // (#2863) The turn's model time (request sent to stream end),
-                // absent (not zero) when no stream was recorded, and reported
-                // once: a seq seen ending again never re-reports it.
+                // (#2863) Absent, not zero, when no stream was recorded; reported once per seq.
                 generation_ms: self
                     .summary
                     .fold
                     .generation_ms(m.seq)
                     .filter(|_| self.generation_reported.insert(m.seq)),
-                // (#2963, FLOW 1.64.0) Each running call's file and tool name, in
-                // order, so the viewer names the call running now.
+                // (#2963) So the viewer names the call running now.
                 tool_paths: turn_tool_paths(m),
                 tool_names: turn_tool_names(m),
                 step_id: None,
@@ -10433,10 +8598,7 @@ impl TailerState {
             };
             self.emit(darkmux_flow::Level::Info, darkmux_flow::Payload::DispatchTurn(payload));
         }
-        // (#795, #2902 step 1a) ONE usage record per CALL, usage or not: a
-        // call whose event carried no usage is marked `token_source:
-        // "absent"` and adds zero to every sum. The live odometer climbs
-        // DURING the dispatch because each call's record is its own.
+        // (#795, #2902) One usage record per call, usage or not, so the live odometer climbs during the dispatch.
         let tokens_payload = turn_tokens_payload(
             m,
             &self.role_id,
@@ -10448,22 +8610,11 @@ impl TailerState {
         self.emit_telemetry(darkmux_flow::FlowSource::Tokens, darkmux_flow::Payload::TelemetryTokens(tokens_payload));
     }
 
-    /// (#3035) Settle one model call's spend into this dispatch's token cap,
-    /// warning once when the dispatch's total reaches it. A call that
-    /// reported no usage is charged the conservative stand-in
-    /// ([`crate::budget::conservative_spend`]: the granted per-call cap), so a
-    /// silent endpoint cannot run past the cap unseen.
-    ///
-    /// COMPACTOR calls are deliberately NOT settled here ([`Self::on_compaction_call`]):
-    /// the cap is `limits.tokens_per_dispatch` of the BRAIN's endpoint, and a
-    /// compactor call goes to the machine's LMStudio, never through that
-    /// endpoint. It is a sub-execution of its own role and model (contract 8),
-    /// so its spend rides its own usage record and is never blended into the
-    /// specialist's cap.
+    /// (#3035) Warns once when the dispatch reaches its cap; a call with no usage is charged the granted per-call cap.
+    /// Compactor calls go to LMStudio, never the brain's endpoint, so they are not settled here (contract 8).
     fn settle_dispatch_cap(&self, m: &darkmux_trajectory::ModelCompleted) {
         let Some(bucket) = &self.dispatch_cap else { return };
-        // The prompt the container sent is not visible here; the granted
-        // per-call cap is what bounds a turn that reports no usage.
+        // (#3035) The prompt is not visible here; the granted per-call cap bounds a turn that reports no usage.
         let granted = darkmux_types::config_access::max_tokens_per_call().unwrap_or(RUNTIME_MAX_TOKENS_PER_CALL);
         let spent = crate::budget::conservative_spend(
             darkmux_trajectory::UsageCounts::of(m.usage.as_ref()).total_tokens(),
@@ -10481,43 +8632,28 @@ impl TailerState {
         crate::budget::settle_dispatch_live(bucket, spent, &self.role_id, &caller);
     }
 
-    /// A tool call ran: its record, the finding or mod it emitted, and
-    /// (when it worked) proof of work for the watchdog.
     fn on_tool_completed(&mut self, t: &darkmux_trajectory::ToolCompleted) {
-        // (#464, #469) Tool completion is proof of work: reset the
-        // inactivity deadline, but ONLY for a call that worked. A model
-        // fast-failing with varying calls would otherwise keep the deadline
-        // alive indefinitely; the pathological patterns (cycles, failure
-        // cascades) have their own detectors.
+        // (#464, #469) Only a call that worked is proof of work, or fast-failing calls would keep the deadline alive.
         if t.ok {
             self.reset_deadline(Duration::ZERO);
         }
-        // (#2265 review) Bound ONCE, then share: the flow record and the
-        // finding record must hold the SAME bytes, since `finding sync`
-        // replays the (bounded) flow record.
+        // (#2265) Bound once: the flow record and the finding record must hold the same bytes for `finding sync`.
         let bounded_emission = bound_emitted(t.emitted.as_ref());
         let payload = DispatchToolPayload {
             tool_seq: t.tool_seq,
-            // (#1483) The AUTHORITATIVE running tool-call count (monotonic,
-            // 1-based), same mid-dispatch robustness as `turns_so_far`.
+            // (#1483) The authoritative running count, as `turns_so_far`.
             tool_calls_so_far: Some(self.summary.fold.tool_calls() as u64),
             tool_name: cap_str(&t.tool_name, MAX_TRAJ_FIELD_BYTES),
-            // The arguments preview (search pattern / path / command), already
-            // capped by the runtime, re-bound here for the flow record.
             args: Some(cap_str(&t.args, MAX_TRAJ_FIELD_BYTES)),
             args_chars: Some(t.args_chars),
-            // (#2272) An accepted `create_finding`'s emission, whole (bounded
-            // loudly), and its 1-based ordinal. `null` for every other call.
-            // The crawl's product rides THIS, never the `args` preview.
+            // (#2272) The crawl's product rides this, whole, never the `args` preview.
             emitted: bounded_emission.clone(),
             emit_seq: t.emit_seq,
             result_chars: Some(t.result_chars),
-            // (#2007) The result itself, bounded by eliding its middle; the
-            // true length stays in `result_chars`.
+            // (#2007) The true length stays in `result_chars`.
             result: Some(cap_result_middle(&t.result, MAX_TOOL_RESULT_BYTES)),
             ok: Some(t.ok),
-            // (#2008) The three-way outcome, forwarded as classified, so the
-            // viewer can render "exit 1" rather than a bare cross.
+            // (#2008) So the viewer can render "exit 1" rather than a bare cross.
             outcome: t.outcome.and_then(tool_outcome),
             exit_code: t.exit_code,
             failure_reason: t.failure_reason.as_deref().map(|r| cap_str(r, MAX_TRAJ_FIELD_BYTES)),
@@ -10525,23 +8661,16 @@ impl TailerState {
             context: None,
         };
         self.emit(darkmux_flow::Level::Info, darkmux_flow::Payload::DispatchTool(payload));
-        // (#2265) The tailer is the LIVE producer of the finding and mod
-        // records; `finding sync` replays the same stream for anything this
-        // missed, through the same write-once materializers.
+        // (#2265) The live producer; `finding sync` replays the stream through the same write-once materializers.
         let bounded_emission = bounded_emission.unwrap_or(serde_json::Value::Null);
         self.materialize_finding(t, &bounded_emission);
         self.materialize_mod(t, &bounded_emission);
     }
 
-    /// (#2915) The runtime is about to call its compactor: one lean
-    /// `utility.start` (job `compaction`), attributed to the compactor like
-    /// the call's usage record (contract 8). Not proof of progress, so the
-    /// deadline stays where it was.
+    /// (#2915) Attributed to the compactor (contract 8). Not proof of progress, so the deadline stays.
     fn on_compaction_start(&mut self, c: &darkmux_trajectory::CompactionStart) {
         let model = model_id(c.requested_model.as_deref()).or_else(|| self.compactor_model.clone()).unwrap_or_default();
-        // (#2915 review, MUST 1 / C4) One job id per compaction ATTEMPT (a
-        // refused attempt can repeat its generation); the event's own ms `ts`
-        // is the start time.
+        // (#2915) One job id per attempt: a refused attempt can repeat its generation.
         self.compaction_attempts += 1;
         let job_id = format!("{}:compaction:{}", self.session, self.compaction_attempts);
         let execution = ExecutionId::mint();
@@ -10555,9 +8684,7 @@ impl TailerState {
             c.ts,
         );
         payload.generation = Some(c.generation);
-        // (#2928) The same start on the live channel, at once: a compaction
-        // shorter than the durable stream's delivery window is otherwise
-        // never seen open.
+        // (#2928) At once: a compaction shorter than the durable stream's delivery window is otherwise never seen open.
         let mut live = serde_json::to_value(&payload).unwrap_or_default();
         live["event"] = serde_json::json!("start");
         self.live_utility(live, Some(&model));
@@ -10570,11 +8697,8 @@ impl TailerState {
         );
     }
 
-    /// (#2902 step 1b) One COMPACTOR call, installed or refused: exactly one
-    /// usage record, attributed to the compactor (record `handle` + `model`),
-    /// never to the specialist (contract 8). Neither a turn nor a
-    /// compaction, so the fold does not count it. It is not settled into the
-    /// dispatch's token cap either: see [`Self::settle_dispatch_cap`].
+    /// (#2902) Exactly one usage record, attributed to the compactor (contract 8); not counted by the fold, and not
+    /// settled into the dispatch cap.
     fn on_compaction_call(&mut self, c: &darkmux_trajectory::CompactionCall) {
         let mut payload = compaction_call_tokens_payload(
             c,
@@ -10584,13 +8708,10 @@ impl TailerState {
             &self.role_id,
             &self.model,
         );
-        // (#2915 review) The attempt this call served: its job id and ms
-        // times.
         let mut execution = None;
         if let Some((job_id, started_at_ms, attempt)) = self.open_compaction.clone() {
             execution = Some(attempt);
             crate::usage::stamp_utility_end(&mut payload, &job_id, started_at_ms, c.ts);
-            // (#2928) The job's end on the live channel, at once.
             let live = serde_json::json!({
                 "event": "end",
                 "job": crate::usage::UtilityJobKind::Compaction,
@@ -10602,8 +8723,6 @@ impl TailerState {
             self.live_utility(live, m.as_deref());
         }
         let model = payload.requested_model.clone();
-        // A call with no `compaction.start` before it is still its own
-        // execution.
         let execution = execution.unwrap_or_else(ExecutionId::mint);
         self.emit_telemetry_as(
             &execution,
@@ -10614,14 +8733,10 @@ impl TailerState {
         );
     }
 
-    /// A compaction was installed: proof the dispatch is alive (#457), its
-    /// record, and the occupancy drop it made.
     fn on_compaction(&mut self, c: &darkmux_trajectory::Compaction) {
         self.reset_deadline(Duration::ZERO);
-        // (#2794) The record's `model` stays the SPECIALIST (the parent
-        // execution's identity, which consumers key on); the payload names
-        // the utility model that did the work, so cost attribution has the
-        // number it was missing rather than a wrong one (contract 8).
+        // (#2794) The record's `model` stays the specialist, which consumers key on; the payload names the utility model
+        // (contract 8).
         let payload = DispatchCompactionPayload {
             generation: c.generation,
             before_messages: c.before_messages,
@@ -10633,9 +8748,7 @@ impl TailerState {
             context: None,
         };
         self.emit(darkmux_flow::Level::Info, darkmux_flow::Payload::DispatchCompaction(payload));
-        // (#557 slice 3) The drop in the context-occupancy sawtooth: the exact
-        // prompt-token count that triggered it, and a chars/4 estimate of the
-        // compacted buffer.
+        // (#557) The drop in the context-occupancy sawtooth.
         self.emit_telemetry(darkmux_flow::FlowSource::Compaction, darkmux_flow::Payload::TelemetryCompaction(TelemetryCompactionPayload {
             from: c.tokens_before,
             to: c.tokens_after,
@@ -10645,20 +8758,14 @@ impl TailerState {
         }));
     }
 
-    /// (#1221) The harness decided, mid-turn, whether the model keeps
-    /// thinking. Without its own record one long thought reads as a dozen
-    /// turns with nothing saying why. `verdict` is the decision and
-    /// `tail_ratio` its evidence; `bound`, `policy` and `would_conclude` ride
-    /// verbatim (#2165, #2887) so the surfaces can tell an enforced
-    /// conclusion from a recorded finding.
+    /// (#1221) Without its own record one long thought reads as a dozen turns. `bound`, `policy` and `would_conclude`
+    /// ride verbatim (#2165, #2887).
     fn on_checkpoint(&mut self, c: &darkmux_trajectory::Checkpoint) {
         match checkpoint_payload(c) {
             Some(payload) => {
                 self.emit(darkmux_flow::Level::Info, darkmux_flow::Payload::DispatchCheckpoint(payload))
             }
-            // (#3035) A verdict a newer runtime named has no word in the flow
-            // vocabulary, and reporting it as `continue` would be a claim
-            // nobody observed: the record is left out, and said so.
+            // (#3035) A verdict with no word in the flow vocabulary is left out, and said so, never reported as `continue`.
             None => eprintln!(
                 "darkmux dispatch: ⚠ a checkpoint carried a verdict this darkmux does not know (a newer \
                  runtime wrote it); no checkpoint record is written for it"
@@ -10669,15 +8776,12 @@ impl TailerState {
         }
     }
 
-    /// (#2928) The stream ended: the live sampler stops refreshing.
     fn on_stream_end(&mut self) {
         if let Some(live) = self.live.as_mut() {
             live.gate.end_stream();
         }
     }
 
-    /// (#204, #231) The turn's reasoning text, capped, for the viewer's
-    /// collapse/expand block.
     fn on_reasoning(&mut self, r: &darkmux_trajectory::Reasoning) {
         let payload = DispatchReasoningPayload {
             turn_seq: Some(r.seq),
@@ -10690,8 +8794,6 @@ impl TailerState {
         self.emit(darkmux_flow::Level::Info, darkmux_flow::Payload::DispatchReasoning(payload));
     }
 
-    /// (#454) The runtime delivered system messages to the model: the
-    /// model-visible delivery, which fleet surfaces want to see.
     fn on_feedback_injected(&mut self, f: &darkmux_trajectory::FeedbackInjected) {
         let payload = DispatchFeedbackPayload {
             turn_seq: f.seq,
@@ -10703,8 +8805,6 @@ impl TailerState {
         self.emit(darkmux_flow::Level::Info, darkmux_flow::Payload::DispatchFeedbackInjected(payload));
     }
 
-    /// A model stream's own events: its opening and end, each chunk, a
-    /// writing tick, and (#3210) a prefill progress report.
     fn on_stream_event(&mut self, event: &darkmux_trajectory::TrajectoryEvent) {
         use darkmux_trajectory::TrajectoryEvent as E;
         match event {
@@ -10720,37 +8820,21 @@ impl TailerState {
         }
     }
 
-    /// (#2889) A stream opens: the opening heartbeat, with the request's size
-    /// and `generated_chars: 0`, before the request is sent. Always emitted,
-    /// and never proof of work. It must not consume the chunk rate gate
-    /// either (#2889 review, M2): the next real chunk is owed an emission.
+    /// (#2889) Always emitted, never proof of work, and it must not consume the chunk rate gate.
     fn on_stream_start(&mut self, s: &darkmux_trajectory::StreamingStart) {
         self.chunk_owed = true;
         self.prompt_progress = None;
         self.reply_started = None;
-        // (#3210) Every stream's first generation beat rides the hub.
         self.hub_relay.reset();
         self.summary.heartbeats += 1;
         let payload = opening_heartbeat_payload(s);
-        // (#2928) The opener is a transition: it goes live at once.
         let live = serde_json::to_value(&payload).unwrap_or_default();
         self.emit(darkmux_flow::Level::Info, darkmux_flow::Payload::DispatchTurnHeartbeat(payload));
         self.live_model(s.ts, || live);
     }
 
-    /// (#3210) The engine reported how far it has read the prompt. A report
-    /// that ADVANCED past the turn's previous one is a heartbeat like a
-    /// chunk's (proof of work, coalesced the same way): a wedged engine can
-    /// repeat itself, but cannot read more of the prompt.
-    ///
-    /// A repeat of the same count reaches the live channel only. It writes no
-    /// durable heartbeat at all, even when the 2 s window is open: it carries
-    /// no fact the turn's previous beat does not, and a durable beat every 2 s
-    /// from an engine stuck on one count would read as activity to every
-    /// consumer that keys on the action (the lifecycle, the runs board). That
-    /// is cleaner than emitting it as a non-proof tick: a tick exists to say
-    /// "the model is writing a tool call", which is a state the viewer
-    /// shows; a repeat says nothing new.
+    /// (#3210) An advanced report is proof of work: a wedged engine can repeat itself but cannot read more. A repeat
+    /// reaches the live channel only, or a stuck engine would read as activity.
     fn on_prompt_progress(&mut self, p: &darkmux_trajectory::PromptProgress) {
         let before = self.prompt_progress.filter(|(seq, _)| *seq == p.seq).map_or(0, |(_, s)| s.processed);
         let chunk = Chunk::of_progress(p);
@@ -10760,10 +8844,7 @@ impl TailerState {
         }
         let sample = darkmux_trajectory::PromptProgressSample { processed: p.processed, total: p.total };
         self.prompt_progress = Some((p.seq, sample));
-        // (#3210, PR #3293 re-review) A report after the reply's first chunk:
-        // the prefill is over. Its count rides the turn's later beats; a beat
-        // of its own would read as prefill progress (and ride the hub as a
-        // prompt-phase beat) after the reply started.
+        // (#3210) After the reply's first chunk the prefill is over; a beat of its own would misread as prefill progress.
         if self.reply_started == Some(p.seq) {
             self.live_model(p.ts, || serde_json::to_value(heartbeat_payload(&chunk)).unwrap_or_default());
             return;
@@ -10771,50 +8852,35 @@ impl TailerState {
         self.on_stream_tick(chunk);
     }
 
-    /// A streamed chunk (`model.partial`) or a writing tick
-    /// (`model.tool_call.writing`, #2889): one coalesced heartbeat per
-    /// `HEARTBEAT_MIN_INTERVAL`, so topology edges stay animated without
-    /// flooding the stream. (#3210) Also a prefill progress report.
+    /// One coalesced heartbeat per `HEARTBEAT_MIN_INTERVAL`, so topology edges stay animated without flooding (#2889).
     fn on_stream_tick(&mut self, mut chunk: Chunk<'_>) {
-        // (#3210) Every heartbeat of the turn carries its latest progress.
         if chunk.prompt.is_none() {
             chunk.prompt = self.prompt_progress.filter(|(seq, _)| *seq == chunk.seq).map(|(_, s)| s);
         }
-        // (#2928) The live channel samples every chunk and tick on its own
-        // cadence, independent of the durable gate below.
         self.live_model(chunk.ts, || serde_json::to_value(heartbeat_payload(&chunk)).unwrap_or_default());
         let now = Instant::now();
         let window_open = self
             .last_heartbeat_at
             .is_none_or(|prev| now.duration_since(prev) >= HEARTBEAT_MIN_INTERVAL);
-        // (#2889 review, M2) A real chunk after an opener or a tick always
-        // emits: those are not proof of work, so they must never be what
-        // keeps the next proof of work from resetting the deadline.
+        // (#2889) A real chunk after an opener or a tick always emits: those are not proof of work.
         if !(window_open || (chunk.is_chunk && self.chunk_owed)) {
             return;
         }
         self.last_heartbeat_at = Some(now);
-        // A chunk settles the debt; a tick creates it.
+        // (#2889) A chunk settles the debt; a tick creates it.
         self.chunk_owed = !chunk.is_chunk;
         self.summary.heartbeats += 1;
-        // (#1222) A streamed chunk is proof of work: a wedged server
-        // delivers none, so true hangs still die. A writing tick is not: a
-        // wedged endpoint produces those too (#2889).
+        // (#1222) A streamed chunk is proof of work: a wedged server delivers none. A writing tick is not (#2889).
         if chunk.is_chunk {
             self.reset_deadline(Duration::ZERO);
         }
-        // (#3210) One generation beat per 20 s also rides the fleet hub, so a
-        // peer's card keeps a rate and never reads STALL while this generates.
+        // (#3210) One beat per 20 s rides the hub, so a peer's card never reads STALL while this generates.
         let mut beat = heartbeat_payload(&chunk);
         self.hub_relay.mark(&mut beat);
         self.emit(darkmux_flow::Level::Info, darkmux_flow::Payload::DispatchTurnHeartbeat(beat));
     }
 
-    /// (#557 slice 2) A detector firing becomes one `category=telemetry,
-    /// source=detector` record (`{kind, severity, detail}`), and the same
-    /// payload goes to the envelope (#1955): one producer, so the viewer and
-    /// the orchestrator cannot disagree about what fired. A clean stream-gate
-    /// observation produces none.
+    /// (#557, #1955) One producer for the detector record and the envelope, so the viewer and orchestrator agree.
     fn on_detector(&mut self, event: &darkmux_trajectory::TrajectoryEvent) {
         if let Some(payload) = detector_telemetry_payload(event) {
             self.summary.detections.push(payload.clone());
@@ -10822,12 +8888,9 @@ impl TailerState {
         }
     }
 
-    /// (#2094) A rest is host-side proof of work: the runtime sleeps between
-    /// turns by design, so the watchdog must not count it as a stall, and the
-    /// live view must show it.
+    /// (#2094) The runtime rests between turns by design, so the watchdog must not count a rest as a stall.
     fn on_rest(&mut self, r: &darkmux_trajectory::Rest) {
-        // (#2877) The runtime records a rest as it STARTS, so the margin
-        // covers the rest itself as well as the usual inactivity window.
+        // (#2877) Recorded as the rest starts, so the margin covers the rest itself.
         self.reset_deadline(Duration::from_millis(r.ms));
         let payload = runtime_rest_payload(
             r,
@@ -10838,22 +8901,15 @@ impl TailerState {
         self.emit(darkmux_flow::Level::Info, payload);
     }
 
-    /// Push the shared inactivity deadline to `now + inactivity_secs +
-    /// extra`. `None` in test fixtures that do not exercise the watchdog.
     fn reset_deadline(&self, extra: Duration) {
         if let Some(deadline) = &self.inactivity_deadline {
             *lock_deadline(deadline) = inactivity_deadline_after(self.inactivity_secs, extra);
         }
     }
 
-    /// (#2947) The `warn` detection policy's surfaces, all three: a line on
-    /// this process's stderr (the dispatch's CLI), a Warn-level
-    /// `dispatch.degeneracy.warning` flow record the viewer shows, and the
-    /// envelope's `degeneracy_warnings` count. Nothing is cut: the runtime
-    /// never acts under `warn`.
+    /// (#2947) Stderr, a Warn-level record and the envelope count. Nothing is cut: the runtime never acts under `warn`.
     fn surface_degeneracy_warning(&mut self, w: DegeneracyWarning) {
-        // (#2947 review M-A) Once per turn: the first finding is where
-        // `conclude` would have acted; the rest of that turn repeats it.
+        // (#2947) Once per turn: the first finding is where `conclude` would have acted.
         if let Some(turn) = w.turn_seq {
             if !self.warned_turns.insert(turn) {
                 return;
@@ -10877,31 +8933,14 @@ impl TailerState {
         ));
     }
 
-    /// (#2265) Materialize the finding record for an accepted finding call.
-    ///
-    /// Three conditions, all required: the tool is a finding tool
-    /// (`create_finding`, or the pre-2026-09-03 `report_finding` — the stream
-    /// is append-only, so the old name stays readable forever), the call
-    /// SUCCEEDED, and the runtime carried a non-null `emitted`. A runtime that
-    /// predates the field sends no key at all; that call exists in the stream
-    /// and cannot become a record, which `finding sync` reports honestly
-    /// rather than inventing an empty one.
-    ///
-    /// **A failure here never fails the dispatch.** The record is a derived
-    /// convenience over the flow stream (which already has the emission, and
-    /// is the audit trail); a full disk or a permission error must not kill
-    /// work in flight. It warns on stderr and returns.
-    ///
-    /// Cost: one `create_dir_all` + one small file write per ACCEPTED finding
-    /// call, and a bare `exists()` on a replay. Nothing on any other tool call.
+    /// (#2265) Only for a finding tool that succeeded with a non-null `emitted`. A failure here warns and never fails
+    /// the dispatch: the flow stream already holds the emission.
     fn materialize_finding(
         &self,
         t: &darkmux_trajectory::ToolCompleted,
         bounded_emission: &serde_json::Value,
     ) {
-        // A REJECTED citation (a wrong line, an unresolvable path, a spent
-        // budget) is a FAILED tool call, and the store is write-once — a bad
-        // record written here would be permanent.
+        // (#2265) A rejected citation is a failed call, and the store is write-once.
         if !t.ok {
             return;
         }
@@ -10912,7 +8951,6 @@ impl TailerState {
         if bounded_emission.is_null() {
             return;
         }
-        // The SAME value the flow record carries, never the raw event field.
         let emitted = bounded_emission.clone();
         let Some(seq) = t.emit_seq else {
             return;
@@ -10928,10 +8966,7 @@ impl TailerState {
                 machine_id: darkmux_flow::resolve_machine_id(),
             },
             crate::findings::Scope {
-                // The dispatch's own scope, from the SAME values every record
-                // this tailer emits carries. Top-level on the flow record, and
-                // deliberately not merged into `context` — that blob is the
-                // launcher's, verbatim.
+                // (#2265) Top-level on the record, never merged into `context`, which is the launcher's verbatim.
                 mission_id: self.session.mission_id().map(str::to_string),
                 phase_id: self.phase_id.clone(),
                 step_id: self.step_id.clone(),
@@ -10951,27 +8986,8 @@ impl TailerState {
         }
     }
 
-    /// (#2265) Materialize the MOD record for an accepted `create_mod` call.
-    ///
-    /// Same three conditions as its finding sibling — the right tool, a call
-    /// that SUCCEEDED, a non-null emission — and the same contract on failure:
-    /// **a failure here never fails the dispatch**, because the record is a
-    /// derived convenience over the flow stream, which already carries the
-    /// emission and is the audit trail.
-    ///
-    /// **The kit is never discarded over a bad PART** (#2265 review). A
-    /// malformed attachment or a `for` key that addresses no finding drops
-    /// that part, records the reason in the mod's own `warnings`, and writes
-    /// the record anyway. The first version returned early on either, so one
-    /// bad sibling field threw away the entire product of a dispatch — and
-    /// silently, since a warning on a successful unit's stderr is kept only as
-    /// a byte count. A partial mod that says it is partial beats no mod.
-    ///
-    /// The one thing that genuinely cannot be written is an emission with no
-    /// `kit` at all (`bound_emitted` truncated it, or the call came from a
-    /// runtime older than the resolved-attachment wire shape): there is no
-    /// change to record. The runtime bounds the emission itself so that case
-    /// is unreachable from the current tool.
+    /// (#2265) Same conditions and failure contract as `materialize_finding`. A bad part is dropped into the mod's
+    /// `warnings`, never the whole kit; only an emission with no `kit` cannot be written.
     fn materialize_mod(
         &self,
         t: &darkmux_trajectory::ToolCompleted,
@@ -10991,10 +9007,7 @@ impl TailerState {
             );
             return;
         };
-        // A `for` key that can address no finding would be a link nothing
-        // could follow. The runtime refuses one at the tool boundary, where
-        // the model reads the refusal; anything that still arrives here is
-        // dropped from the list rather than taking the mod down with it.
+        // (#2265) A `for` key that addresses no finding is dropped rather than taking the mod down.
         let mut for_keys: Vec<String> = Vec::new();
         for named in bounded_emission
             .get("for")
@@ -11014,8 +9027,7 @@ impl TailerState {
                 )),
             }
         }
-        // Each attachment rode out of the container as base64 — no host path
-        // reaches the container's workspace copy, so the bytes ARE the file.
+        // (#2265) Base64 out of the container: no host path reaches the container's workspace copy.
         let mut attachments: Vec<crate::mods::InlineAttachment> = Vec::new();
         for a in bounded_emission
             .get("attach")
@@ -11056,13 +9068,8 @@ impl TailerState {
         for w in &warnings {
             eprintln!("[darkmux] warning: create_mod: {w}");
         }
-        // The same proposer string the finding record's `proposer` names, in
-        // the one free-actor field a mod has: role handle plus the model that
-        // ran it.
         let by = format!("{} ({})", self.role_id, self.model);
-        // (#3112 review) A kit proposed in a sandbox on the host names its
-        // files under the root the launcher stamped; in container
-        // coordinates it is stored exactly as one proposed in a container.
+        // (#3112) Stored in container coordinates whichever sandbox proposed it.
         let kit = crate::mods::kit_in_container_coords(
             self.record_context.as_ref().and_then(|c| c.root.as_deref()),
             kit,
@@ -11079,12 +9086,8 @@ impl TailerState {
                 phase_id: self.phase_id.clone(),
                 step_id: self.step_id.clone(),
             },
-            // (#2361) The HOST-known workspace source id, off the SAME
-            // launcher `context` the finding record's own mapping reads:
-            // the kit left the container in `/workspace/<source>/…`
-            // coordinates, and `mods.gate` applies it inside a copy of the
-            // source checkout, whose paths are repo-relative. A dispatch
-            // whose launcher named no source is not mapped at all.
+            // (#2361) The kit left the container in `/workspace/<source>/` coordinates and `mods.gate` applies it repo-relative;
+            // a launcher that named no source is not mapped.
             crate::findings::source_id_of(self.record_context.as_ref()).as_deref(),
             Some(crate::mods::ModProposer {
                 role: self.role_id.clone(),
@@ -11097,13 +9100,8 @@ impl TailerState {
         }
     }
 
-    /// (#1483) Attribute a payload to the graph step this dispatch is, so the
-    /// mission-graph viewer can attribute this live record to the seat card via
-    /// its `payload.step_id` -> step lookup — the attribution path that works
-    /// even when `session_id` isn't the `step-<id>` default (the coder-phase
-    /// seat's shared `mission-run-<…>` session) — and merge the caller's
-    /// `record_context` (#1959). No-op when this dispatch isn't a graph step
-    /// (`step_id` unset), and for a payload whose type carries neither field.
+    /// (#1483) The viewer attributes by `payload.step_id`, which works when the session is not `step-<id>`; also merges
+    /// `record_context` (#1959).
     fn attribute(&self, payload: &mut darkmux_flow::Payload) {
         if let Some(step_id) = self.step_id.as_deref() {
             payload.attribute_step(step_id);
@@ -11111,19 +9109,13 @@ impl TailerState {
         merge_record_context(payload, &self.record_context);
     }
 
-    /// (#557 slice 2) Emit a telemetry flow record. Same plumbing as
-    /// `emit` but routes through `build_telemetry_record` so the record
-    /// lands under `category=telemetry` with a caller-supplied `source`
-    /// (`"detector"`, `"runtime"`, …) the observability viewer keys on.
+    /// (#557) Under `category=telemetry` with the `source` the viewer keys on.
     fn emit_telemetry(&self, source: darkmux_flow::FlowSource, payload: darkmux_flow::Payload) {
         self.emit_telemetry_as(&self.execution, &self.role_id, Some(&self.model), source, payload);
     }
 
-    /// (#2902 step 1b) `emit_telemetry` for a record whose work was done by
-    /// a SUB-EXECUTION: the record's `execution`, `handle` and `model` name
-    /// that sub-execution's own identity, role and model (CLAUDE.md contract
-    /// 8), while the session, mission, phase and step stay the parent's, so
-    /// the record still joins the run it happened in.
+    /// (#2902) The record names the sub-execution's identity, role and model (contract 8); session, mission, phase
+    /// and step stay the parent's.
     fn emit_telemetry_as(
         &self,
         execution: &ExecutionId,
@@ -11146,26 +9138,20 @@ impl TailerState {
     }
 }
 
-/// A streamed chunk (`model.partial`) or a writing tick
-/// (`model.tool_call.writing`), as the heartbeat reads it.
 struct Chunk<'a> {
-    /// A real chunk (proof of work), not a writing tick.
     is_chunk: bool,
     seq: u64,
     ts: u64,
-    /// `None` for a progress report: no chunk was read.
     partial_index: Option<u64>,
     cumulative_chars: u64,
     generated_chars: Option<u64>,
     phase: Option<darkmux_trajectory::StreamPhase>,
     tool_name: Option<&'a str>,
-    /// (#3210) The turn's latest prefill progress, when the engine reported any.
     prompt: Option<darkmux_trajectory::PromptProgressSample>,
 }
 
 impl<'a> Chunk<'a> {
-    /// (#3210) A prefill progress report that advanced: proof of work, as a
-    /// chunk is (a repeat never becomes one; see `on_prompt_progress`).
+    /// (#3210) Only an advanced report is proof of work; see `on_prompt_progress`.
     fn of_progress(p: &darkmux_trajectory::PromptProgress) -> Self {
         Self {
             is_chunk: true,
@@ -11209,19 +9195,8 @@ impl<'a> Chunk<'a> {
     }
 }
 
-/// (#2877) The `dispatch.turn.heartbeat` flow payload for a chunk or a
-/// writing tick. Pure, so the mapping is unit-testable apart from the
-/// tailer's emission.
-///
-/// `sampled_at_ms` is the runtime's own millisecond clock and
-/// `generated_chars` counts reasoning and tool-call arguments too, unlike
-/// `cumulative_chars` (answer text only, which stays 0 while a
-/// separate-field-reasoning model reasons); the viewer's rate is measured
-/// on those two.
-///
-/// (#2889) `phase` + `tool_name` are present when the model is writing a
-/// named tool call and ABSENT otherwise, never null: the keys mean
-/// "writing", so absence is the other reading.
+/// (#2877) Pure, so the mapping is testable. (#2889) `phase` and `tool_name` are absent, never null, when the model
+/// is not writing a tool call.
 fn heartbeat_payload(c: &Chunk<'_>) -> DispatchHeartbeatPayload {
     DispatchHeartbeatPayload {
         turn_seq: c.seq,
@@ -11244,11 +9219,7 @@ fn heartbeat_payload(c: &Chunk<'_>) -> DispatchHeartbeatPayload {
     }
 }
 
-/// (#2889) The turn's OPENING heartbeat, from `model.streaming.start`:
-/// `generated_chars: 0` and `prompt_chars`, the size of the request about to
-/// be sent. The runtime splits that size into `system_chars` + `prompt_chars`
-/// (non-system messages); the model reads both, so the heartbeat carries the
-/// sum.
+/// (#2889) The opening heartbeat carries `system_chars` + `prompt_chars`: the model reads both.
 fn opening_heartbeat_payload(s: &darkmux_trajectory::StreamingStart) -> DispatchHeartbeatPayload {
     DispatchHeartbeatPayload {
         turn_seq: s.seq,
@@ -11267,11 +9238,7 @@ fn opening_heartbeat_payload(s: &darkmux_trajectory::StreamingStart) -> Dispatch
     }
 }
 
-/// (#2902 step 1a) One turn call's usage record, through the one accounting
-/// writer, from the SAME counts the fold sums (`UsageCounts::of`), so the
-/// records and every total derived from the trajectory are one number.
-/// `turn_seq` is the one field only a turn has; `reported_model` is the
-/// reply's own `model`, absent when it named none.
+/// (#2902) From the same counts the fold sums, so records and every trajectory total are one number.
 fn turn_tokens_payload(
     m: &darkmux_trajectory::ModelCompleted,
     role_id: &str,
@@ -11294,22 +9261,13 @@ fn turn_tokens_payload(
     payload
 }
 
-/// (#2902 step 1b) A model id a runtime event names, when non-empty,
-/// bounded like every other string lifted out of the container's
-/// trajectory: a served model id comes from the endpoint's reply, which
-/// darkmux does not control.
+/// (#2902) Bounded: a served model id comes from the endpoint's reply, which darkmux does not control.
 fn model_id(m: Option<&str>) -> Option<String> {
     m.filter(|m| !m.is_empty()).map(|m| cap_str(m, MAX_TRAJ_FIELD_BYTES))
 }
 
-/// (#2902 step 1b) One COMPACTOR call's usage record, through the one
-/// writer. `requested_model` is the model the runtime put on the wire;
-/// `compactor_model` (the tailer's own copy of the same id) is only the
-/// fallback for an event that omits it. `endpoint` is the compactor's
-/// endpoint fact (the LMStudio base). `generation` names the compaction the
-/// call served, and `parent_role_id`/`parent_model` the specialist
-/// execution it ran inside, so a reader can relate the two without
-/// blending them.
+/// (#2902) `compactor_model` is only the fallback for an event that omits the wire model; the parent fields relate
+/// the call to the specialist without blending them.
 fn compaction_call_tokens_payload(
     c: &darkmux_trajectory::CompactionCall,
     compactor_model: Option<&str>,
@@ -11328,9 +9286,7 @@ fn compaction_call_tokens_payload(
             requested_model: &requested_model,
             reported_model: model_id(c.reported_model.as_deref()).as_deref(),
             endpoint,
-            // A compactor call never goes through a hosted BRAIN's endpoint:
-            // it goes to the machine's LM Studio (no id), or (#3207) to the
-            // utility binding's own unmanaged endpoint (its id).
+            // A compactor call never goes through a hosted brain: LM Studio (no id), or (#3207) the utility's own endpoint.
             endpoint_id,
         },
         &darkmux_trajectory::UsageCounts::of(c.usage.as_ref()),
@@ -11341,18 +9297,10 @@ fn compaction_call_tokens_payload(
     payload
 }
 
-/// The role label a compactor call's usage record is attributed to: the
-/// JOB, the way a routing call's record is attributed to `radio-router`.
-/// No role manifest names the compactor; the machine's utility model
-/// (`internal.utility`) runs it. (#2914) Distinct from the model-load SEAT
-/// tag on `telemetry.lms` records, which is `utility` for every load of
-/// that model whichever job it serves: the seat says WHICH model, the
-/// handle says WHICH job.
+/// Attributed to the job, as a routing call is to `radio-router`. (#2914) Distinct from the `utility` seat tag: the
+/// seat says which model, the handle which job.
 const COMPACTOR_ROLE: &str = "compactor";
 
-/// The detection policy a runtime event recorded, read through the one
-/// config vocabulary (a pre-4.0 spelling maps to its successor). `None`
-/// for an absent or unknown policy.
 fn recorded_policy(policy: Option<&str>) -> Option<darkmux_types::config::DetectionPolicy> {
     use darkmux_types::config::DetectionPolicy;
     use darkmux_types::config_enum::ConfigEnum;
@@ -11365,23 +9313,14 @@ fn recorded_policy(policy: Option<&str>) -> Option<darkmux_types::config::Detect
     })
 }
 
-/// (#557 slice 2) Map a detector-class trajectory event to its telemetry
-/// payload: the `{kind, severity, detail}` object the observability viewer
-/// renders, plus the structured fields a reader filters on. Pure (no IO, no
-/// global sink), so the mapping is unit-testable apart from the tailer's
-/// emission. `None` for an event that is not a detector finding, and for a
-/// clean stream-gate observation (the same filter that keeps
-/// `dispatch.context` from flooding the stream).
+/// (#557) Pure, so the mapping is testable. `None` for a non-detector event and a clean stream-gate observation.
 fn detector_telemetry_payload(event: &darkmux_trajectory::TrajectoryEvent) -> Option<TelemetryDetectorPayload> {
     let mut finding = detector_finding(event).or_else(|| compaction_skipped_finding(event))?;
     finding.detail = cap_str(&finding.detail, MAX_TRAJ_FIELD_BYTES);
     Some(finding)
 }
 
-/// (#2799) A refused compaction (#2797), live, so an operator watching
-/// occupancy stay high sees why no compaction landed. `Warn`, not `Info`:
-/// `Info` reads as "recovered" (the viewer draws it with a check mark), and
-/// a refusal recovered nothing: the thread is as full as before.
+/// (#2799) `Warn`, not `Info`: `Info` reads as recovered in the viewer, and a refusal recovered nothing.
 fn compaction_skipped_finding(event: &darkmux_trajectory::TrajectoryEvent) -> Option<TelemetryDetectorPayload> {
     let darkmux_trajectory::TrajectoryEvent::CompactionSkipped(e) = event else { return None };
     Some(TelemetryDetectorPayload::new(DetectorKind::CompactionSkipped, DetectorSeverity::Warn, format!(
@@ -11390,7 +9329,6 @@ fn compaction_skipped_finding(event: &darkmux_trajectory::TrajectoryEvent) -> Op
     )))
 }
 
-/// Each detector-class event's finding. See [`detector_telemetry_payload`].
 fn detector_finding(event: &darkmux_trajectory::TrajectoryEvent) -> Option<TelemetryDetectorPayload> {
     use darkmux_trajectory::TrajectoryEvent as E;
     let new = TelemetryDetectorPayload::new;
@@ -11512,14 +9450,11 @@ fn detector_finding(event: &darkmux_trajectory::TrajectoryEvent) -> Option<Telem
     }
 }
 
-/// `completion_tokens` a stall event carries: `unknown` when the upstream
-/// response omitted `usage`, never a misleading 0.
 fn count_or_unknown(n: Option<u64>) -> String {
     n.map_or_else(|| "unknown".to_string(), |n| n.to_string())
 }
 
-/// (#2169) A malformed-names firing names WHY the calls never ran: a
-/// permission refusal is not a garbage name.
+/// (#2169) A permission refusal is not a garbage name.
 fn malformed_detail(e: &darkmux_trajectory::MalformedToolNames) -> String {
     let (count, model, sample) = (e.count, &e.model, &e.sample_name_prefix);
     match e.reason {
@@ -11528,8 +9463,7 @@ fn malformed_detail(e: &darkmux_trajectory::MalformedToolNames) -> String {
              (model={model}, sample=\"{sample}\"): never dispatched, coalesced into one feedback \
              message (#2169)"
         ),
-        // (#3035) A reason a newer runtime named: say only what is known, that
-        // the calls never ran. Never "not a real tool", which is a claim.
+        // (#3035) A reason a newer runtime named: say only that the calls never ran.
         darkmux_trajectory::MalformedReason::Unknown => format!(
             "{count} tool call(s) this turn were malformed for a reason this darkmux does not know \
              (model={model}, sample=\"{sample}\"): never dispatched (#2169)"
@@ -11542,8 +9476,6 @@ fn malformed_detail(e: &darkmux_trajectory::MalformedToolNames) -> String {
     }
 }
 
-/// (#2887) A stream-gate observation is a finding only when the gate judged
-/// it degenerate; the detail says what the policy did about it.
 fn gate_observation_detail(g: &darkmux_trajectory::GateObservation) -> Option<String> {
     use darkmux_types::config::DetectionPolicy;
     if !g.degenerate {
@@ -11565,9 +9497,6 @@ fn gate_observation_detail(g: &darkmux_trajectory::GateObservation) -> Option<St
     })
 }
 
-/// (#2165) The request bound a detector event names, in words: `the
-/// reasoning check-in interval (built-in 1000)`. The per-call cap when the
-/// runtime named none.
 fn bound_clause(bound: Option<&serde_json::Value>) -> String {
     let Some(bound) = bound else { return "the per-call cap".to_string() };
     let Some(kind) = bound.get("kind").and_then(|v| v.as_str()) else {
@@ -11581,9 +9510,7 @@ fn bound_clause(bound: Option<&serde_json::Value>) -> String {
     format!("{} ({source} {value})", bound_label(kind))
 }
 
-/// (#994) The file a `read`/`edit`/`write` firing is about, with the file's
-/// firing-time content hash for staleness ranking. `None` for any other
-/// tool, or args that carry no `path`.
+/// (#994) The file's firing-time content hash is for staleness ranking.
 fn tool_target_area(tool: &str, canonical_args: &str, code_hash: Option<&str>) -> Option<DetectorArea> {
     if !matches!(tool, "read" | "edit" | "write") {
         return None;
@@ -11607,33 +9534,15 @@ fn bound_label(kind: &str) -> String {
     }
 }
 
-/// (#994) Parse the target file path from a tool call's canonicalized JSON
-/// args — the `path` field the runtime's `read`/`edit`/`write` tools carry.
-/// This mirrors only the *parse* step of the runtime-side
-/// `extract_edit_target_path` (`runtime/src/loop_runner.rs`); the runtime crate
-/// is out-of-workspace, so the tiny parser is replicated here per the repo's
-/// "inline-over-crate for small needs" convention rather than shared across the
-/// boundary. It deliberately does NOT replicate that function's lexical path
-/// normalization (#471): the #994 retrieve slice normalizes both the stored
-/// keys and the current files *together* at match time, so capturing the path
-/// verbatim here is sufficient (and keeps the raw record faithful to what the
-/// model passed). The normalizer lands once, in the retrieve slice where it is
-/// actually used, rather than speculatively here.
-///
-/// Returns `None` when the args don't parse as JSON or carry no string `path`.
+/// (#994) Mirrors only the parse step of the runtime's `extract_edit_target_path`; normalization (#471) happens at
+/// match time, so the path is kept verbatim.
 fn extract_tool_target_path(raw_args: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(raw_args)
         .ok()
         .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(String::from))
 }
 
-/// Cap a string at `max` bytes, truncating at a UTF-8 char boundary (so the
-/// result stays valid) and appending a marker that records the original size.
-/// Short strings are returned unchanged. Container-written trajectory fields
-/// flow into flow-record payloads (flow stream, audit chain, Redis, viewer);
-/// bounding them at ingest stops an adversarial or buggy container from
-/// injecting a pathologically large string (#237 defense-in-depth, layered
-/// under the viewer's output encoding).
+/// (#237) Bounds container-written fields at ingest, at a char boundary, with a marker naming the original size.
 fn cap_str(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -11650,38 +9559,15 @@ fn cap_str(s: &str, max: usize) -> String {
     )
 }
 
-/// (#2007) Cap a tool RESULT at `max` bytes by removing the MIDDLE, keeping
-/// both ends.
-///
-/// `cap_str` keeps the head, which is right for the fields it guards (a tool
-/// name, a command, a finish reason — the meaning is at the front). It is
-/// wrong for a tool result: a test run's verdict is the LAST line
-/// (`Tests: 2 failed, 86 passed`), so head-only truncation discards precisely
-/// the diagnostic the record exists to preserve, while keeping the setup
-/// noise. The command echo at the top and the verdict at the bottom are the
-/// two regions that carry meaning; the middle is the part nobody reads.
-///
-/// Deterministic and model-free ON PURPOSE. The obvious alternative — have
-/// the utility model summarize an oversized result — is the pattern CLAUDE.md
-/// names forbidden ("Using the LLM to observe the LLM ... is the forbidden
-/// pattern", #1286, the observer must not join the observed), and it would
-/// turn an evidence artifact into an interpretation: a truncation announces
-/// itself, whereas a summary reads as fact and misleads whoever is diagnosing
-/// if it drops the line that mattered. This record feeds the tamper-evident
-/// audit chain, where derived text has no business.
-///
-/// The elision marker carries the true original size, so the cut is never
-/// silent — the same in-band contract `cap_str` established.
+/// (#2007) Removes the middle: a test run's verdict is the last line. Deterministic and model-free on purpose (#1286):
+/// a summary would read as fact in the audit chain.
 fn cap_result_middle(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
     let marker_budget = 96;
     let keep = max.saturating_sub(marker_budget);
-    // 3:1 head:tail. The head carries the command and the first failures; the
-    // tail carries the verdict. Weighted to the head because a result that is
-    // ONLY long is usually long at the front (a file listing, a build log),
-    // while the tail's value is concentrated in its last few lines.
+    // (#2007) 3:1 head to tail: a long result is usually long at the front; the tail's value is its last lines.
     let head_len = keep * 3 / 4;
     let tail_len = keep - head_len;
 
@@ -11693,7 +9579,6 @@ fn cap_result_middle(s: &str, max: usize) -> String {
     while tail_start < s.len() && !s.is_char_boundary(tail_start) {
         tail_start += 1;
     }
-    // Degenerate bounds (a tiny `max`) must not produce overlapping slices.
     if tail_start <= head_cut {
         return cap_str(s, max);
     }
@@ -11707,12 +9592,8 @@ fn cap_result_middle(s: &str, max: usize) -> String {
     )
 }
 
-/// (#2963) The turn's tool calls that RUN, in order: the runtime marks a
-/// call it will not dispatch (ungranted, not a tool, cut off mid-arguments;
-/// its `plan_tool_calls`) `runs: false`. `None` when the record does not
-/// say its calls were planned, or carries no calls: neither list is then
-/// written, so a call never reads as "running" without the runtime saying
-/// so.
+/// (#2963) `None` unless the record says its calls were planned, so a call never reads as running unless the
+/// runtime said so.
 fn running_tool_calls(m: &darkmux_trajectory::ModelCompleted) -> Option<Vec<&darkmux_trajectory::ToolCallEntry>> {
     if !m.calls_planned {
         return None;
@@ -11720,20 +9601,12 @@ fn running_tool_calls(m: &darkmux_trajectory::ModelCompleted) -> Option<Vec<&dar
     Some(m.tool_calls.as_ref()?.iter().filter(|c| c.runs != Some(false)).collect())
 }
 
-/// (#2963 review, CONSIDER 2) A name the runtime knows as a tool: one some
-/// role-vocab token grants (`role_to_runtime` over `KNOWN_ROLE_VOCAB`, the
-/// one mapping). A model-invented name never rides the flow stream (#2169
-/// cleans them for the same reason).
+/// (#2963) A model-invented name never rides the flow stream (#2169).
 fn is_known_runtime_tool(name: &str) -> bool {
     KNOWN_ROLE_VOCAB.iter().any(|token| role_to_runtime(token).contains(&name))
 }
 
-/// (#2963) `dispatch.turn`'s `tool_names`: the tool name of each call that
-/// RUNS (`running_tool_calls`), in order, `null` for a name that is not a
-/// known runtime tool. Present (possibly empty) whenever the turn made any
-/// calls, so its length is how many will complete; `None` for a turn with
-/// none. The viewer names `tool_names[k]` (the word and the icon) while the
-/// turn's k-th running call runs.
+/// (#2963) Present whenever the turn made calls, so its length is how many will complete; `null` for an unknown name.
 fn turn_tool_names(m: &darkmux_trajectory::ModelCompleted) -> Option<Vec<Option<String>>> {
     let running = running_tool_calls(m)?;
     if m.tool_calls.as_ref()?.is_empty() {
@@ -11742,12 +9615,7 @@ fn turn_tool_names(m: &darkmux_trajectory::ModelCompleted) -> Option<Vec<Option<
     Some(running.into_iter().map(|c| is_known_runtime_tool(&c.name).then(|| c.name.clone())).collect())
 }
 
-/// (#2963) `dispatch.turn`'s `tool_paths`: the runtime's `path` (the path
-/// argument only, never the content) of each call that RUNS, aligned with
-/// `tool_names`, `null` for a call without one. A path over
-/// `MAX_TRAJ_FIELD_BYTES` is `null`, not clipped, since a clipped path names
-/// a different file. `None` (the key is left out) when no running call has
-/// a path.
+/// (#2963) A path over `MAX_TRAJ_FIELD_BYTES` is `null`, not clipped: a clipped path names a different file.
 fn turn_tool_paths(m: &darkmux_trajectory::ModelCompleted) -> Option<Vec<Option<String>>> {
     let paths: Vec<Option<String>> = running_tool_calls(m)?
         .into_iter()
@@ -11759,7 +9627,6 @@ fn turn_tool_paths(m: &darkmux_trajectory::ModelCompleted) -> Option<Vec<Option<
     paths.iter().any(Option::is_some).then_some(paths)
 }
 
-/// A turn reply's usage block as the payload carries it.
 fn turn_usage(u: &darkmux_trajectory::Usage) -> TurnUsage {
     TurnUsage {
         prompt_tokens: u.prompt_tokens,
@@ -11770,9 +9637,7 @@ fn turn_usage(u: &darkmux_trajectory::Usage) -> TurnUsage {
     }
 }
 
-/// How a tool call ended, as the payload carries it. `None` for an outcome a
-/// newer runtime named (#3035): the payload has no word for it, and absent is
-/// what a record from before the field reads as.
+/// (#3035) `None` for an outcome a newer runtime named: absent reads as a record from before the field.
 fn tool_outcome(o: darkmux_trajectory::ToolOutcomeKind) -> Option<ToolOutcome> {
     match o {
         darkmux_trajectory::ToolOutcomeKind::Ok => Some(ToolOutcome::Ok),
@@ -11782,9 +9647,6 @@ fn tool_outcome(o: darkmux_trajectory::ToolOutcomeKind) -> Option<ToolOutcome> {
     }
 }
 
-/// The request bound a runtime event names, as the payload carries it. The
-/// runtime forwards it as an opaque object; a shape it does not name is left
-/// out rather than guessed.
 fn bound_ref(bound: &serde_json::Value) -> BoundRef {
     BoundRef {
         kind: bound.get("kind").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
@@ -11793,45 +9655,20 @@ fn bound_ref(bound: &serde_json::Value) -> BoundRef {
     }
 }
 
-/// Result of probing the host for the internal Docker runtime's two
-/// prerequisites (daemon reachable + `darkmux-runtime:latest` built).
-///
-/// Single source of truth shared by two consumers with different
-/// presentation: the dispatch-time `check_docker_preflight()` maps these
-/// to a hard bail (a stuck dispatch is worse than a refused one), while
-/// `darkmux doctor`'s `check_docker_runtime` maps them to a non-fatal Warn
-/// so a fresh operator learns the requirement at setup time rather than
-/// only when their first dispatch fails (#680).
+/// (#680) One probe for two consumers: dispatch bails, doctor warns so the requirement is learned at setup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DockerRuntimeStatus {
-    /// Docker daemon reachable AND the `RUNTIME_IMAGE` is built — ready.
     Ready,
-    /// The `docker` binary isn't on PATH.
     BinaryMissing,
-    /// `docker` is present but `docker version` failed (daemon not running).
-    /// Carries the trimmed stderr for diagnostics.
     DaemonUnreachable(String),
-    /// Docker is up but no runtime image built for this darkmux is local —
-    /// the dispatch pulls the version-pinned one.
     ImageMissing,
-    /// (#2923) Docker is up and a runtime image is present where dispatch
-    /// would take it from, but it does not match this darkmux and dispatch
-    /// refuses it rather than pulling (a present pinned image with a
-    /// contradicting or missing label, or one that could not be inspected).
-    /// Carries the refusal dispatch would print.
+    /// (#2923) A present image that does not match this darkmux: dispatch refuses it rather than pulling.
     ImageRefused(String),
-    /// Couldn't run the image probe even though the daemon answered (rare —
-    /// same binary as the version probe). Carries the error string.
     ProbeError(String),
 }
 
-/// Probe the host for Docker availability + the runtime image. Pure of any
-/// presentation decision — callers map the returned status to a bail
-/// (dispatch) or a Warn (doctor).
 pub fn docker_runtime_status() -> DockerRuntimeStatus {
-    // (#2923) This crate's unit tests never touch the host's Docker: the
-    // daemon is taken as up and the image plan runs against the same fixed
-    // store `ensure_darkmux_image_present` uses under `cfg(test)`.
+    // (#2923) Unit tests never touch the host's Docker.
     #[cfg(test)]
     {
         status_for_plan(crate::runtime_image::plan_default_image(
@@ -11846,22 +9683,12 @@ pub fn docker_runtime_status() -> DockerRuntimeStatus {
 
 #[cfg(not(test))]
 fn docker_runtime_status_live() -> DockerRuntimeStatus {
-    // Step 1: docker binary exists + daemon is reachable.
     if let Some(down) = probe_docker_daemon(crate::runtime_image::INSPECT_TIMEOUT) {
         return down;
     }
 
-    // Step 2: a darkmux runtime image is present locally — either the dev-built
-    // `RUNTIME_IMAGE` tag OR the version-pinned GHCR image pulled on demand
-    // (#759). `Ready` means at least one is present (no pull needed); otherwise
-    // `ImageMissing`, which the dispatch preflight resolves by pulling GHCR.
-    // (Daemon-unreachable cases were caught in Step 1.)
-    //
-    // (#2923) "Present" means a USABLE image: one whose version matches this
-    // darkmux. A stale or unlabeled local `:latest` next to an absent pin is
-    // `ImageMissing`, because the dispatch will pull.
-    // (#2923 review C8) A plan dispatch would REFUSE is reported as such, so
-    // doctor never says "will pull" where dispatch refuses.
+    // (#759, #2923) `Ready` means a usable image matching this darkmux is local; a plan dispatch would refuse is
+    // reported as such, so doctor never says "will pull" where dispatch refuses.
     status_for_plan(crate::runtime_image::plan_default_image(
         &crate::runtime_image::DockerImageInspector::default(),
         env!("CARGO_PKG_VERSION"),
@@ -11869,9 +9696,7 @@ fn docker_runtime_status_live() -> DockerRuntimeStatus {
     ))
 }
 
-/// `docker version`, bounded: `None` when the daemon answered, otherwise why
-/// not. A wedged Docker Desktop leaves this call hanging, so an unbounded
-/// probe would hang doctor and every dispatch preflight with it.
+/// A wedged Docker Desktop hangs `docker version`, so the probe is bounded. Why: #3914.
 fn probe_docker_daemon(timeout: Duration) -> Option<DockerRuntimeStatus> {
     use crate::bounded_command::{run_bounded, Bounded};
     match run_bounded(darkmux_sandbox::DockerBackend::version(), timeout) {
@@ -11887,8 +9712,6 @@ fn probe_docker_daemon(timeout: Duration) -> Option<DockerRuntimeStatus> {
     }
 }
 
-/// Pure: the default-image plan → the status doctor shows. A plan dispatch
-/// would refuse is `ImageRefused`, never `ImageMissing` ("will pull").
 fn status_for_plan(plan: Result<crate::runtime_image::DefaultImagePlan>) -> DockerRuntimeStatus {
     match plan {
         Ok(plan) if !plan.needs_pull => DockerRuntimeStatus::Ready,
@@ -11897,56 +9720,30 @@ fn status_for_plan(plan: Result<crate::runtime_image::DefaultImagePlan>) -> Dock
     }
 }
 
-/// Verify Docker is reachable, then resolve the darkmux runtime image —
-/// pulling the version-pinned GHCR image on demand if no local image exists
-/// (#759). Returns the resolved image ref. Called by `dispatch()` BEFORE the
-/// role-load / model-probe / workspace setup so a new user without Docker gets
-/// a clean, operator-actionable bail, and a `brew install` user without a
-/// local image gets a one-time pull instead of a "build from source" dead-end.
-///
-/// `remedy` is why Docker was needed and the way to need none, from the
-/// caller's one read of the setting ([`darkmux_sandbox::Selection::docker_remedy`]).
+/// (#759) Runs before role load and model probe, so a user without Docker gets a clean bail and one without a local
+/// image gets a one-time pull.
 fn check_docker_preflight(explicit: Option<&str>, remedy: Option<String>) -> Result<crate::runtime_image::ResolvedImage> {
     match docker_runtime_status() {
-        // Daemon up (image present OR absent) — resolve the darkmux image,
-        // pulling the version-pinned GHCR image on demand if none is local.
-        // `ImageRefused` resolves too: an explicitly named image may still be
-        // fine, and on the default path the resolver produces the refusal.
+        // (#2923) `ImageRefused` resolves too: a named image may be fine, and on the default path the resolver refuses.
         DockerRuntimeStatus::Ready
         | DockerRuntimeStatus::ImageMissing
         | DockerRuntimeStatus::ImageRefused(_) => ensure_darkmux_image_present(explicit),
-        // Docker missing / daemon unreachable / probe error → actionable bail
-        // (reuse the pure mapper, which returns Err for all of these). The
-        // `.and_then` only adapts the Ok type so the signature lines up —
-        // these variants never produce Ok.
         other => preflight_result_for(other, remedy.as_deref())
             .and_then(|()| Err(anyhow!("docker preflight produced no runtime image"))),
     }
 }
 
-/// The darkmux runtime image as a dispatch resolves it (Docker reachable,
-/// the version-checked local or pinned image, pulled when absent), by the
-/// content id that was checked. For containers darkmux runs beside
-/// dispatch: client previews (#3456). It reads `runtime.sandbox` for its
-/// Docker remedy; a run that already read it uses
+/// (#3456) For containers darkmux runs beside dispatch. It reads `runtime.sandbox`; a run that already did uses
 /// [`resolved_runtime_image_with`].
 pub fn resolved_runtime_image() -> Result<String> {
     resolved_runtime_image_with(darkmux_sandbox::selection().ok().and_then(|s| s.docker_remedy()))
 }
 
-/// (#906, #3355 review) [`resolved_runtime_image`] with the Docker remedy of
-/// the caller's own read of the setting (`None`: no remedy is named), for a
-/// lab run's tests: the same preflight and version check a dispatch gets,
-/// by the content id that was checked, so a tag re-pointed after the check
-/// cannot swap the image.
+/// (#906, #3355) By the content id that was checked, so a tag re-pointed after the check cannot swap the image.
 pub fn resolved_runtime_image_with(remedy: Option<String>) -> Result<String> {
     check_docker_preflight(None, remedy).map(|image| image.id)
 }
 
-/// The `--user` a darkmux container runs as, as the dispatch container
-/// gets it: the operator's `runtime.container_user`, else the platform's
-/// answer (`None` keeps the image's user). Files written into a bind mount
-/// then belong to whoever owns it.
 pub fn runtime_container_user() -> Result<Option<String>> {
     let user = resolve_container_user(
         darkmux_types::config_access::container_user_override().as_deref(),
@@ -11955,20 +9752,14 @@ pub fn runtime_container_user() -> Result<Option<String>> {
     Ok(user.docker_user())
 }
 
-/// (#3112) `\n<why Docker, and the way to need none>`, or nothing when the
-/// sandbox read is not Docker (`remedy` is `None`).
 fn docker_remedy_line(remedy: Option<&str>) -> String {
     remedy.map(|r| format!("\n{r}.")).unwrap_or_default()
 }
 
-/// Map a probe result to the dispatch-time bail (pure — unit-testable
-/// without Docker on the host). `remedy` is the caller's
-/// [`darkmux_sandbox::Selection::docker_remedy`].
 fn preflight_result_for(status: DockerRuntimeStatus, remedy: Option<&str>) -> Result<()> {
     match status {
         DockerRuntimeStatus::Ready => Ok(()),
-        // (#3112) Each names why Docker was asked for (the sandbox setting)
-        // and, where Seatbelt can run, how to need no Docker.
+        // (#3112) Each names why Docker was asked for and, where Seatbelt can run, how to need none.
         DockerRuntimeStatus::DaemonUnreachable(stderr) => bail!(
             "darkmux's runtime requires Docker, but `docker version` failed:\n  {}\n\
              Start Docker Desktop and retry.{}",
@@ -11996,122 +9787,14 @@ fn preflight_result_for(status: DockerRuntimeStatus, remedy: Option<&str>) -> Re
     }
 }
 
-/// (#450, E14 refactor 1b) Resolve the model id this internal-runtime
-/// dispatch should target for the given role.
-///
-/// Selection chain:
-/// 1. Load the profile registry, then resolve the active profile via
-///    `ProfileRegistry::resolve_active(profile_override)` (#1054): the CLI
-///    `--profile` override when it names a profile defined here, else
-///    `registry.default_profile`. An override that ISN'T defined on this
-///    machine falls back to `default_profile` (logged) rather than failing —
-///    a machine-agnostic caller names the profile it wants and each machine
-///    maps it to a lab-validated model. When nothing resolves, a hard error
-///    naming the fix.
-/// 2. Look up the profile + call `select_model(role, profile, skill_lookup)`,
-///    which capability-scores the role against the profile's models (#590),
-///    falling back to the profile's default model when no vectors
-///    are populated (ModelRole removed in #601).
-/// 3. On no-default / no-model failures (a registry that LOADED fine but has
-///    nothing usable), a hard error naming the profile and the fix. (4.0)
-///    There is no fallback to "whatever LMStudio happens to have loaded":
-///    that is the contaminating-dispatch anti-pattern (a user-loaded model
-///    has unknown load configuration, the #1135 ghost).
-///
-/// (#1269) A registry-LOAD failure (step 1 itself erroring — malformed
-/// JSON, a bad profile) gets its own named error too: one config mistake,
-/// ONE clear error.
-///
-/// `skip_lmstudio_residency`: mock-model harness escape hatch (real Docker
-/// dispatch, fake "model" — see `crates/darkmux-crew/tests/mock_dispatch_proof.rs`
-/// and `tools/darkmux-mock-model`). When `true` (set by `dispatch()` exactly
-/// when `opts.model_base_url_override` is `Some`), this function resolves
-/// the model NAME only — it skips `ensure_model_loaded_at_ctx` (a REAL `lms
-/// load` call) and the loaded-vs-selected cross-check (a REAL `lms ps`
-/// call). Without this, a dispatch pointed at a scripted mock server still
-/// tried to load the mock's made-up model id into the operator's REAL
-/// LMStudio — `lms load <unknown-id>` fell into an interactive
-/// disambiguation picker and hung forever waiting on a TTY that a
-/// non-interactive test never provides (found empirically building the
-/// mock-model harness: `resolve_dispatch_model_internal` looked I/O-free
-/// from its name and doc, but touches real LMStudio as a side effect of
-/// "just resolving a model id"). `false` everywhere else preserves
-/// existing behavior exactly.
-///
-/// (#2240) The wire `model` id for a REAL LMStudio dispatch of the selected
-/// `id`: the SAME darkmux-namespaced identifier `ensure_model_resident`
-/// derives for its `lms load`/`lms ps` calls (`bare_model_key` +
-/// `darkmux_gestalt::namespaced_identifier`), so the id landing in the HTTP
-/// `model` field / the container's `--model` flag is byte-identical to the
-/// one LMStudio just loaded (or reused) it under.
-///
-/// Before this, `resolve_dispatch_model_internal` put the BARE `id` on the
-/// wire while the residency preflight loaded the model under `darkmux:<id>`
-/// — a real contract split, not a cosmetic one: the namespace convention
-/// (registry item 4, ABSOLUTE for model lifecycle, #1274) says darkmux
-/// dispatches only TO `darkmux:*` instances, because a user-loaded copy of
-/// the right model has unknown load configuration (the #1135 ghost — a
-/// model silently JIT-loaded at LMStudio's 4096 default instead of the
-/// profile's declared `n_ctx`, producing confident-but-truncated output a
-/// smoke test can't catch). A bare-key dispatch happened to resolve
-/// correctly when darkmux's was the ONLY resident under that base model —
-/// but the planner deliberately creates co-residency on purpose (loading
-/// `darkmux:foo` alongside a foreign `foo` is a sanctioned outcome), and
-/// LMStudio's own bug tracker documents bare-key resolution across
-/// multiple same-key residents as undocumented/ambiguous (its own
-/// maintainers have open "more-info-needed" reports on exactly this
-/// shape). LMStudio's own docs confirm the fix direction is valid: an
-/// instance loaded under `--identifier <name>` is addressed in the chat
-/// completions `model` field BY that identifier — the documented way to
-/// disambiguate multiple resident copies of the same base model, and
-/// exactly the mechanism `is_reloadable_target`/`ensure_model_resident`
-/// already lean on for load/unload. This function now returns that same
-/// identifier for dispatch, not just for residency bookkeeping.
-///
-/// (#2902 step 3) Takes the selected model itself (`Target::wire_model`
-/// calls it), so the pre-#2902 "id not found in the profile" fallback is
-/// gone with the lookup it guarded.
-///
-/// **This trades a silent wrong answer for a loud failure, and the loud
-/// failure is NEW.** A bare model key always resolves — worst case by
-/// LMStudio JIT-loading a fresh copy at its own 4096 default (the #1135
-/// ghost). A namespaced identifier exists only while darkmux's own
-/// instance is resident, and LMStudio answers a request naming an absent
-/// identifier with a hard 400 "not found" rather than loading anything.
-/// So if the instance disappears BETWEEN the residency preflight and the
-/// call — a TTL expiry, an `lms unload` or `darkmux machine eject` from
-/// another shell, an LMStudio restart — this dispatch now fails instead of
-/// silently running against a JIT-loaded copy at the wrong context. That
-/// is the right trade (a confidently-truncated answer is worse than an
-/// error), but it is a real behavior change, and
-/// [`residency_lost_detail`] exists so the operator reads it as "darkmux's
-/// instance went away" and not as a raw LMStudio 400.
+/// (#2240) The `darkmux:`-namespaced id the preflight loaded under: darkmux dispatches only to its own instances
+/// (#1274). An instance that vanishes now fails loudly; see [`residency_lost_detail`].
 pub(crate) fn managed_wire_model(pm: &darkmux_types::ProfileModel) -> String {
     darkmux_gestalt::namespaced_identifier(bare_model_key(&pm.id), pm.identifier.as_deref())
 }
 
-/// (#2240) Re-word a dispatch failure that means *darkmux's own instance is
-/// no longer resident* — the new hard-failure mode
-/// [`managed_wire_model`] introduces.
-///
-/// Pre-#2240 the wire carried a bare model KEY, which LMStudio would always
-/// resolve, JIT-loading a copy at its own default context if it had to. The
-/// wire now carries the darkmux IDENTIFIER, which exists only while our
-/// instance is loaded — so a preflight-then-vanish window (TTL expiry, an
-/// `lms unload`/`darkmux machine eject` from another shell, an LMStudio
-/// restart) surfaces as LMStudio's raw 400 "model not found", which reads
-/// like the profile names a model the operator never downloaded. It does
-/// not; it names an instance that was there a moment ago.
-///
-/// Deliberately NARROW: `None` unless the wire id carries the darkmux
-/// namespace, so this can never re-word a genuine "you typed a model id
-/// that does not exist". That does leave the documented `identifier`
-/// opt-out uncovered — an operator who named their own alias sees
-/// LMStudio's own error naming that same alias back, which is already
-/// recognizable to the person who chose it.
-///
-/// Pure over its inputs so the classification is unit-testable without a
-/// live LMStudio, exactly like [`identifier_already_resident`].
+/// (#2240) Rewords LMStudio's 400 for a darkmux instance that vanished after the preflight. Narrow: only a
+/// namespaced id, so a genuinely unknown model id is never reworded.
 pub(crate) fn residency_lost_detail(wire_model: &str, detail: &str) -> Option<String> {
     if !darkmux_gestalt::is_darkmux_owned(wire_model) {
         return None;
@@ -12133,14 +9816,10 @@ pub(crate) fn residency_lost_detail(wire_model: &str, detail: &str) -> Option<St
     ))
 }
 
-/// (#2265) What one dispatch's model resolution settled on: the wire model id
-/// and the profile it came from, from the ONE resolution (the profile name is
-/// provenance for a mod's `proposer`, so it must be the one that selected the
-/// model, not a second derivation).
+/// (#2265) From the one resolution: the profile name is a mod's `proposer`, so it must be the one that selected.
 struct ResolvedDispatch {
     wire_id: String,
     profile_name: String,
-    /// The lease on the model the preflight just loaded.
     hold: PreflightHold,
 }
 
@@ -12155,7 +9834,6 @@ fn resolve_dispatch_model_internal(
         .map(|r| r.wire_id)
 }
 
-/// [`resolve_dispatch_model_internal`] keeping the resolved profile name.
 fn resolve_dispatch_internal(
     role: &crate::types::Role,
     profile_override: Option<&str>,
@@ -12179,23 +9857,8 @@ fn resolve_dispatch_internal(
     Ok(ResolvedDispatch { hold: hold.into_inner(), ..resolved })
 }
 
-/// (#2240) The host-effect seam for [`resolve_dispatch_model_internal`],
-/// following the one [`ensure_model_resident`] already established rather
-/// than inventing a second shape.
-///
-/// The RETURN VALUE of this function IS the dispatch's wire `model` id — it
-/// reaches LMStudio's chat-completions body and the container's `--model`
-/// flag with no further transformation, so the return value is a contract
-/// in its own right. Pinning only the pure [`managed_wire_model`]
-/// helper left the CALL SITE untested: deleting the
-/// `wire_id = target.wire_model()` assignment, and hoisting it OUT
-/// of the `!skip_lmstudio_residency` guard (which would put
-/// `darkmux:<mock-id>` on the wire for every mock-server dispatch), each
-/// left the whole crate green. The two injected effects are precisely the
-/// ones that would otherwise shell out to a real `lms`
-/// (`ensure_model_loaded_at_ctx` → `lms load`, `engine::lmstudio().resident_ids()`
-/// → `lms ps`), so a unit test can drive BOTH arms of that guard and assert
-/// the returned wire id without touching the operator's LMStudio.
+/// (#2240) The return value is the wire `model` id. The `lms` effects are injected so a test drives both arms of
+/// the residency guard; pinning only [`managed_wire_model`] left the call site untested.
 fn resolve_dispatch_model_with_hosts(
     role: &crate::types::Role,
     profile_override: Option<&str>,
@@ -12208,10 +9871,7 @@ fn resolve_dispatch_model_with_hosts(
     use darkmux_profiles::profiles::load_registry;
 
     let loaded = load_registry(config_path).map_err(|e| {
-        // No registry at all is the first-run case and the inner message
-        // already says the fix (`darkmux init`). The "fix the file" wrapper
-        // is for a registry that EXISTS and is broken; wrapping a not-found
-        // in it told a fresh user to fix a file they do not have.
+        // No registry is the first-run case, whose message already says `darkmux init`. Why: #3914.
         if e.to_string().contains("no profile registry found") {
             return anyhow!("{e:#}");
         }
@@ -12223,33 +9883,16 @@ fn resolve_dispatch_model_with_hosts(
         )
     })?;
 
-    // (#2902 step 3) ONE resolution: quarantine (#1282), the role-aware
-    // profile precedence (#1054/#1547), `select_model` with the utility
-    // set-aside (#2914), and the selected model's endpoint.
+    // (#2902) One resolution: quarantine (#1282), role-aware precedence (#1547), utility set-aside (#2914), endpoint.
     let mapped = role_profile_binding(Some(&role.id), profile_override);
     let resolution =
         crate::target::resolve_in(&loaded.registry, role, profile_override, mapped, allow_utility_model)?;
 
-    // (#1054) Resolve the active profile: the CLI `--profile` override is
-    // tried first, then the registry's `default_profile`. A `--profile` that
-    // names a profile NOT defined on this machine falls back to
-    // `default_profile` (the machine-agnostic-caller contract — a workflow
-    // names the profile it wants; each machine maps it to a lab-validated
-    // model or degrades to its default). When nothing resolves, a hard error.
-    // (#1547) Role-aware: when no `--profile` override is given, this now
-    // honors the `role_profiles.<role.id>` map before falling to
-    // `default_profile` — the same precedence the review launcher already
-    // applies to this map, now honored on the container dispatch path too.
-    // (4.0) No profile, or a profile that selects no model, is a hard error
-    // with the one shared message; there is no fallback to whatever LMStudio
-    // has loaded (a user-loaded model has unknown load configuration, the
-    // #1135 ghost). A quarantined `default_profile` already hard-stopped in
-    // `resolve_in`.
+    // (#1054, #1547) `--profile`, then `role_profiles.<role>`, then `default_profile`; an undefined override falls back.
+    // Nothing resolving is a hard error, never whatever LMStudio has loaded (#1135).
     let target = resolution.require(&role.id, profile_override, &loaded.path)?;
     let active_name = target.profile_name.clone();
-    // Surface the fallback so the operator isn't surprised which model ran:
-    // an explicit `--profile X` that resolved to a different name means X
-    // wasn't defined here.
+    // (#1054) An explicit `--profile X` that resolved to another name means X is not defined here: say so.
     if let Some(req) = profile_override {
         if req != active_name.as_str() {
             eprintln!(
@@ -12262,67 +9905,24 @@ fn resolve_dispatch_model_with_hosts(
     }
 
         let id = target.model.id.clone();
-        // (#2038) Before anything else: a placeholder id would reach
-        // LM Studio and come back as "model not found", which reads as
-        // an LM Studio problem. It is an unfilled blank from
-        // `darkmux init`, and the message has to say so. Unconditional,
-        // so a residency-skipping path cannot carry the placeholder on.
+        // (#2038) A placeholder id is an unfilled blank from `darkmux init`; unconditional, so no path carries it on.
         if is_placeholder_model_id(&id) {
             bail!(placeholder_model_error(&active_name, &id, &loaded.path));
         }
-        // (#1135) Load the selected model at the profile's DECLARED n_ctx
-        // before dispatch — and before the #408 cross-check below, which
-        // then finds it resident. Pre-#1135 the dispatch only resolved the
-        // model *id* and let LMStudio JIT-load it at the MODEL default
-        // (e.g. 4096 on devstral), silently truncating large inputs (a
-        // pr-review diff overflows 4096 → garbage review, no error). The
-        // profile *declares* the context; honor it.
-        //
-        // (#2240) `wire_id` starts as the bare selection and is upgraded
-        // below, only for a real LMStudio dispatch, to the SAME
-        // darkmux-namespaced identifier the JIT-load just created (or
-        // reused). Putting the bare key on the wire let a dispatch aimed
-        // at "foo" resolve to a co-resident user-loaded "foo" instead of
-        // darkmux's own instance — the namespace convention's registry
-        // item 4 is ABSOLUTE for model lifecycle (#1274): darkmux
-        // dispatches only TO `darkmux:*` instances, because a
-        // user-loaded copy of the right model has unknown load
-        // configuration (the #1135 ghost — a model silently JIT-loaded
-        // at LMStudio's 4096 default instead of the profile's n_ctx).
-        // This mirrors the identifier `ensure_model_resident` itself
-        // derives for the `lms load`/`lms ps` calls — see that
-        // function's `model_key`/`identifier` derivation — so the id
-        // this function hands back to the wire is byte-identical to the
-        // one that now answers for it.
+        // (#1135) Load at the profile's declared `n_ctx`, never LMStudio's JIT default. (#2240) The wire id is upgraded to
+        // the namespaced identifier the load used, never a co-resident user copy (#1274).
         let mut wire_id = id.clone();
         if !skip_lmstudio_residency {
             ensure_resident(&target.model)?;
             wire_id = target.wire_model();
         }
-        // (#450 review note / #408) Cross-check against actual
-        // LMStudio loaded models. Residents loaded for one profile (a
-        // prior dispatch, or a hand `lms load`) don't update
-        // `default_profile` in the registry — so this path could select
-        // `balanced`'s default model while LMStudio holds `fast`'s
-        // models. The dispatch would then fail at the LMStudio call
-        // (or worse, silently route to a different model if the id
-        // collides). Surfacing the mismatch here makes the
-        // misconfiguration operator-visible at dispatch time, not at
-        // LMStudio's cryptic "model not loaded" error.
+        // (#408) A resident set from another profile would fail or misroute at the call: surface the mismatch now.
         if !skip_lmstudio_residency {
             if let Ok(loaded_ids) = list_loaded() {
             if !loaded_ids.is_empty() && !loaded_ids.iter().any(|m| m == &id) {
                 let loaded = loaded_ids.join(", ");
                 if strict_selection_enabled() {
-                    // (#408) Strict mode: a selected-vs-loaded
-                    // mismatch is the dispatch-contamination case from
-                    // the `feedback_model_unload_load_authority` memory
-                    // note — proceeding risks measuring or attributing
-                    // the wrong model, inheriting class-wide errors
-                    // into every downstream claim. In a methodology /
-                    // CI run the operator opts into hard-fail rather
-                    // than a silent route to whatever LMStudio has
-                    // loaded.
+                    // (#408) Strict mode: a mismatch would contaminate a methodology or CI run's claims, so it hard-fails.
                     bail!(
                         "darkmux dispatch: profile `{active_name}` selects \
                          `{id}`, but LMStudio has loaded [{loaded}] and \
@@ -12347,14 +9947,7 @@ fn resolve_dispatch_model_with_hosts(
             }
             }
         }
-        // (#2240 review) The #408 mismatch warning ~30 lines above names
-        // this model by its KEY (``selects `{id}` ``) and advises
-        // ``lms load {id}`` — `lms load` takes a KEY, never an
-        // identifier, so THAT remedy has to stay bare. Both lines can
-        // fire in one dispatch, so this one names the same key and then
-        // discloses the instance actually being dispatched against,
-        // rather than silently printing a second spelling of one model
-        // and leaving the operator to work out they are the same thing.
+        // (#2240) `lms load` takes a key, so the mismatch remedy stays bare; this line names the key, then the instance.
         if wire_id == id {
             darkmux_types::diag_eprintln!("darkmux dispatch: selected model `{id}` via profile `{active_name}`");
         } else {
@@ -12366,73 +9959,36 @@ fn resolve_dispatch_model_with_hosts(
         Ok(ResolvedDispatch { wire_id, profile_name: active_name, hold: None })
 }
 
-/// (#590) Best-effort: the machine's registered utility model
-/// (`internal.utility`) and (#2914) its declared window, for overlaying onto
-/// the compactor. `None` if the registry isn't loadable or no utility model
-/// is registered — (#2571) NOT a case where the runtime keeps a built-in
-/// default compactor; there is no runtime default any more. This `None`
-/// flows straight through `apply_utility_model` into
-/// `compaction.compactor_model`, which stays `None`, which means compaction
-/// is OFF outright for the dispatch (disclosed loudly by
-/// `unset_compactor_warning` at the call site above). Mirrors the
-/// loud-but-soft posture of `resolve_dispatch_model_internal`: a missing
-/// binding is not an error, just an absent overlay — but "absent overlay"
-/// is a genuinely different, disclosed degraded mode now, not a silent
-/// substitution.
-///
-/// The window is `n_ctx`: `internal.utility.n_ctx`, `None` when none is
-/// declared. Since #2914 this is the only source of the compactor's own
-/// window — never a profile's `models[]` entry, which would make the
-/// utility model a work model.
-///
-/// (#3207) With its endpoint ([`crate::target::utility_target_in`]): `Err`
-/// when the binding names an endpoint that does not resolve or cannot be
-/// used as written, never a fall to LM Studio.
+/// (#590, #2914) The utility model and its `internal.utility.n_ctx`. `None` turns compaction off outright, disclosed
+/// (#2571). (#3207) `Err` for an endpoint that does not resolve, never a fall to LM Studio.
 pub(crate) fn resolve_utility_target_internal(config_path: Option<&str>) -> Result<Option<crate::target::UtilityTarget>> {
     let Ok(loaded) = darkmux_profiles::profiles::load_registry(config_path) else { return Ok(None) };
     crate::target::utility_target_in(&loaded.registry)
 }
 
-/// (#2905) What `dispatch()` resolves about compaction before the container
-/// starts: the args (role override, utility model, primary window applied),
-/// the compactor's own declared `n_ctx` (#2914: `internal.utility.n_ctx`),
-/// and the utility model binding.
+/// (#2905) The compactor's own window is `internal.utility.n_ctx` (#2914).
 #[derive(Debug)]
 struct DispatchCompaction {
     compaction: crate::dispatch::CompactionDispatchArgs,
     compactor_n_ctx: Option<u32>,
     utility_model: Option<String>,
-    /// (#3207) The binding on an UNMANAGED endpoint, when it is this
-    /// dispatch's compactor: no residency, the bare id, and the runtime's
-    /// compactor client pointed at that endpoint. `None` otherwise (no
-    /// binding, a managed one, or a caller-pinned compactor).
+    /// (#3207) An unmanaged endpoint: no residency, the bare id, the runtime's compactor client pointed at it.
     unmanaged_compactor: Option<crate::target::UtilityTarget>,
 }
 
-/// (#2905) `dispatch()`'s compaction resolution, extracted so a test drives
-/// it with the SAME inputs `dispatch()` has (the role and the opts) and the
-/// live `role_profiles` binding read from config. ONE role-aware profile
-/// resolution feeds the primary's compaction-trigger window, with the same
-/// precedence model selection uses: `--profile` > `role_profiles.<role>` >
-/// `default_profile`. (#2914) The compactor's own `n_ctx` does NOT come
-/// from that profile: it is `internal.utility`'s declaration, the same for
-/// every profile, so switching profiles never reloads the utility model.
+/// (#2905) Driven by tests with `dispatch()`'s own inputs. (#2914) The compactor's window is the binding's, the same
+/// for every profile, so switching profiles never reloads it.
 fn resolve_dispatch_compaction(
     role: &crate::types::Role,
     opts: &crate::dispatch::DispatchOpts,
 ) -> Result<DispatchCompaction> {
     let mut compaction = opts.compaction.clone();
     compaction.apply_role_override(role);
-    // (#3207) The binding with its endpoint: one naming an endpoint that does
-    // not resolve fails the dispatch here, naming the id, rather than
-    // compacting on LM Studio by a guess.
+    // (#3207) An endpoint that does not resolve fails the dispatch, never compacting on LM Studio by a guess.
     let utility = resolve_utility_target_internal(opts.config_path.as_deref())?;
     let utility_model = utility.as_ref().map(|u| u.id.clone());
     compaction.apply_utility_model(utility_model.as_deref());
-    // The binding's window applies only when the binding IS the compactor
-    // (the common case). A caller that pinned a different compactor on
-    // `opts.compaction` gets no window from the binding; the primary's
-    // window is then the named fallback, as before.
+    // (#2914) The binding's window applies only when the binding is the compactor; a pinned one gets the primary's.
     let binding_compacts = match (&compaction.compactor_model, &utility) {
         (Some(compactor), Some(u)) => bare_model_key(compactor) == bare_model_key(&u.id),
         _ => false,
@@ -12450,34 +10006,8 @@ fn resolve_dispatch_compaction(
     Ok(DispatchCompaction { compaction, compactor_n_ctx, utility_model, unmanaged_compactor })
 }
 
-/// (#632) Resolve the context window the runtime needs to compute its
-/// compaction threshold, from the resolved profile's default model.
-/// Delegates the derivation to `CompactionDispatchArgs::from_profile` so the
-/// default-model → `n_ctx` rule has a single source of truth. Returns
-/// `Ok(None)` when the registry/profile can't be resolved — the same edge
-/// cases where model selection fails — and `Err`
-/// when the requested (or default) profile is QUARANTINED (#1282): the
-/// window must never silently come from a DIFFERENT profile than the one
-/// the dispatch names.
-///
-/// (#2905) `role_id` makes the resolution role-aware, with the SAME
-/// precedence model selection uses (`target::resolve_role_aware_profile_with`): an
-/// explicit `--profile` wins, then `role_profiles.<role>`, then
-/// `default_profile`. Pre-#2905 this read only `--profile` / default, so a
-/// role mapped to profile X ran X's model but compacted at the default
-/// profile's window. `None` is for a caller with no role in hand (the lab
-/// A/B brief sizing, where the workload manifest picks the role later).
-// `pub` so the mission-run brief path can size its proportional injected-context
-// budget (#1011) from the SAME profile resolver the runtime uses for its
-// compaction window. They share the resolver; a profile that declares no
-// `context_window` falls back independently on each side (the budget to its own
-// default), so they agree whenever the profile actually declares a window.
-/// (#2902 review M2) The compaction window a dispatch of `role_id` on
-/// `profile_override` RUNS with: the selected model's own `n_ctx`, through
-/// the same resolver and the same utility set-aside the dispatch uses.
-/// `allow_utility_model` is the lab's benchmark opt-in, as on
-/// `DispatchOpts`. A role this binary does not know falls back to the
-/// profile-level answer, as [`resolve_context_window_internal`] does.
+// (#1011) `pub` so the mission-run brief sizes its budget from the same resolver as the compaction window.
+/// (#2902) The window the dispatch runs with: the selected model's own `n_ctx`, through the dispatch's resolver.
 pub fn dispatch_window(
     role_id: &str,
     profile_override: Option<&str>,
@@ -12496,9 +10026,6 @@ pub fn dispatch_window(
     }
 }
 
-/// (#3363) [`dispatch_window`] for a lab dispatch: the role from its pinned
-/// inputs (`crate::role_inputs`), as the dispatch itself resolves it, with
-/// the lab's utility-model opt-in.
 pub fn lab_dispatch_window(
     inputs: &crate::dispatch::LabInputs,
     role_id: &str,
@@ -12515,9 +10042,7 @@ pub fn resolve_context_window_internal(
     profile_override: Option<&str>,
     config_path: Option<&str>,
 ) -> Result<Option<u32>> {
-    // (#2902 step 3) With a role in hand, the window is the SELECTED model's
-    // own (`resolve_dispatch_windows_with`), the same one the dispatch runs.
-    // A role id this binary does not know keeps the profile-level answer.
+    // (#2902) With a role, the selected model's own window; an unknown role keeps the profile-level answer.
     if let Some(role_id) = role_id {
         return dispatch_window(role_id, profile_override, config_path, false);
     }
@@ -12525,12 +10050,7 @@ pub fn resolve_context_window_internal(
     Ok(profile.as_ref().and_then(profile_context_window))
 }
 
-/// (#1616) The registry-resolution half of `resolve_context_window_internal`,
-/// extracted so the dispatch path can read the SAME resolved profile's
-/// `models[]` for a DIFFERENT model's `n_ctx` (the compactor's) without
-/// resolving twice. Owned `Profile` (not a borrow of `loaded`) since `loaded`
-/// doesn't outlive this call. Impure wrapper over
-/// [`resolve_active_profile_with`]: supplies the live `role_profiles` binding.
+/// (#1616) Extracted so the dispatch path reads the same resolved profile without resolving twice.
 fn resolve_active_profile_internal(
     role_id: Option<&str>,
     profile_override: Option<&str>,
@@ -12540,12 +10060,7 @@ fn resolve_active_profile_internal(
     resolve_active_profile_with(role_id, profile_override, mapped, config_path)
 }
 
-/// (#2905) Pure-binding core of [`resolve_active_profile_internal`]: the
-/// `role_profiles` binding is supplied (`mapped`) rather than read live, so
-/// the mapped arm is unit-testable (`config_access` is hard-empty under test
-/// builds, #811). Precedence is `resolve_role_aware_profile_with`'s own — the
-/// function model selection chains through — so the window and the model can
-/// only come from different profiles if the registry changes mid-dispatch.
+/// (#2905) The binding is supplied, so the mapped arm is testable (`config_access` is empty under test, #811).
 fn resolve_active_profile_with(
     role_id: Option<&str>,
     profile_override: Option<&str>,
@@ -12555,18 +10070,13 @@ fn resolve_active_profile_with(
     let Ok(loaded) = darkmux_profiles::profiles::load_registry(config_path) else {
         return Ok(None);
     };
-    // (#1282) Quarantine-aware, mirroring `resolve_dispatch_model_internal`:
-    // a quarantined requested profile hard-fails instead of taking the
-    // #1054 default fallback below.
+    // (#1282) A quarantined requested profile hard-fails instead of taking the default fallback.
     if let Some(req) = profile_override {
         if let Some(msg) = loaded.registry.quarantine_error_for(req) {
             bail!(msg);
         }
     }
-    // (#1054) Same graceful resolution as model selection — a requested profile
-    // undefined here falls back to default_profile. (#2905) Through the SAME
-    // role-aware core model selection uses, so the context window comes from
-    // the same profile the model does, `role_profiles` mapping included.
+    // (#1054, #2905) Through the same role-aware core model selection uses, so window and model share a profile.
     let resolved = resolve_role_aware_profile_with(
         role_id.unwrap_or_default(),
         profile_override,
@@ -12574,8 +10084,7 @@ fn resolve_active_profile_with(
         &loaded.registry,
     )?;
     let Some((_active_name, profile)) = resolved else {
-        // (#1282) A quarantined `default_profile` hard-fails rather than
-        // reporting "no window" for a profile that IS in the file, broken.
+        // (#1282) A quarantined `default_profile` hard-fails rather than reporting "no window".
         if let Some(default_name) = loaded.registry.default_profile.as_deref() {
             if let Some(msg) = loaded.registry.quarantine_error_for(default_name) {
                 bail!(msg);
@@ -12586,30 +10095,13 @@ fn resolve_active_profile_with(
     Ok(Some(profile.clone()))
 }
 
-/// (#632) The compaction-trigger window of a resolved profile: its default
-/// model's declared `n_ctx` (`dispatch::profile_default_window`). Only for a
-/// caller with no role, or a profile with no selectable model.
 fn profile_context_window(profile: &darkmux_types::Profile) -> Option<u32> {
     crate::dispatch::profile_default_window(profile)
 }
 
-// (#2914) `profile_model_n_ctx` — the #1616 lookup of the compactor's `n_ctx`
-// by id in the resolved profile's `models[]` — is gone. The compactor's own
-// window is `internal.utility.n_ctx` (`resolve_utility_target_internal`); a
-// profile entry for the utility model is a leftover `darkmux doctor` flags,
-// never a source.
 
-/// (#2905, #2902 step 3) The dispatch's compaction-trigger window from the
-/// ONE resolver: the SELECTED model's own declared `n_ctx`
-/// (`Target::n_ctx`). Before #2902 this was the profile's DEFAULT model's
-/// window even when `select_model` picked another model from the same
-/// profile, so a multi-model profile compacted the selected model at the
-/// wrong window. It also cannot come from `default_profile` while the model
-/// came from a `role_profiles` mapping (#2905). Takes the binding explicitly
-/// (`mapped`) so a test can drive the mapped arm.
-///
-/// When a profile resolves but no model is selectable (the dispatch itself
-/// then fails), the profile's default model's window is kept. A registry that does not load is `Ok(None)`.
+/// (#2902, #2905) The selected model's own `n_ctx` from the one resolver, never the default model's or another
+/// profile's. A profile with no selectable model keeps its default model's window.
 fn resolve_dispatch_windows_with(
     role: &crate::types::Role,
     profile_override: Option<&str>,
@@ -12627,26 +10119,8 @@ fn resolve_dispatch_windows_with(
     })
 }
 
-/// (#1616) Pick the window the compactor loads at: its OWN declared `n_ctx`
-/// when the active profile has an entry for it, else the primary's
-/// `context_window` as a NAMED fallback (`used_fallback` tells the caller to
-/// say so in the load message — operator sovereignty, #44, never a silent
-/// substitution). Pure so the precedence itself is unit-testable without a
-/// live registry.
-/// (#2808 round-2 merge gate) Resolve the compactor's window AND record it on
-/// the dispatch args, as one testable step.
-///
-/// The assignment used to sit inline in `dispatch_via_internal`'s residency
-/// block, which needs a live LMStudio and a real profile to reach — so no test
-/// observed it, and a source-sweep guard had to stand in. That guard asserted
-/// the SPELLING of the assignment's right-hand side, which a realistic
-/// regression walks straight past: rewriting what FEEDS `load_window` (the
-/// shape #1616 originally had) left the sweep and all 1,929 crate tests green
-/// while reverting #2808 and #1616 together.
-///
-/// So the three lines became a function over data. `#2536`'s own blocker note,
-/// eight lines below the call site, says this is the fix the last defect in
-/// this exact function needed; this applies it rather than quoting it.
+/// (#1616) The compactor's own `n_ctx`, else the primary's as a named fallback (#44). (#2808) Resolve and record in
+/// one function, so a test observes the assignment.
 fn apply_compactor_window(
     compaction: &mut crate::dispatch::CompactionDispatchArgs,
     compactor_n_ctx: Option<u32>,
@@ -12667,14 +10141,7 @@ fn resolve_compactor_load_window(
     }
 }
 
-/// (#632) Guard that the runtime always receives a context window. Some
-/// dispatch paths (bare `dispatch`, the lab `prompt` provider) build a
-/// `default()` `CompactionDispatchArgs` with `context_window: None`, but the
-/// runtime has no built-in default and hard-errors without one. Fill it from
-/// the profile-derived `fallback`; a path that already set a window (e.g. the
-/// coding-task provider via `from_profile`) is left untouched. Pure so the
-/// guard rule is unit-testable without resolving a registry or spawning a
-/// container.
+/// (#632) The runtime has no built-in window and hard-errors without one: fill it from `fallback` when unset.
 fn ensure_context_window(
     compaction: &mut crate::dispatch::CompactionDispatchArgs,
     fallback: Option<u32>,
@@ -12684,15 +10151,8 @@ fn ensure_context_window(
     }
 }
 
-// (#1280) `utility_preflight_warning` (the #590 warn-only preflight) was
-// retired: the utility/compactor model is now ENSURED resident at its declared
-// context (namespaced) via `ensure_model_loaded_at_ctx` at dispatch start, the
-// same guard the dispatch model gets — not merely warned about.
 
-/// (#1280) Build the utility/compactor model's residency spec (the compaction
-/// CONTEXT WINDOW is its required `n_ctx` — a compaction payload is sized to
-/// that window, so the model must be loaded at least that large). Pure; the
-/// wiring's unit-test seam.
+/// (#1280) A compaction payload is sized to the window, so the model must be loaded at least that large.
 pub(crate) fn utility_residency_pm(util_id: &str, context_window: u32) -> darkmux_types::ProfileModel {
     darkmux_types::ProfileModel {
         id: util_id.to_string(),
@@ -12701,34 +10161,8 @@ pub(crate) fn utility_residency_pm(util_id: &str, context_window: u32) -> darkmu
     }
 }
 
-/// (#1280) Ensure the utility/compactor model is resident at the compaction
-/// context window via `load` (production: `ensure_model_loaded_at_ctx`, which
-/// loads under the `darkmux:` namespace with the bounded #1139 machinery).
-/// Returns `Some(warning)` on a load failure. `None` when there is no
-/// compactor, no window, or the load succeeded. Pure over the injected `load`
-/// so the contract is unit-testable without LMStudio.
-///
-/// **This function warns rather than aborting, but since #2536 that no longer
-/// means the dispatch degrades gracefully.** Pre-#2536 the wire carried a bare
-/// model key, so a failed load left compaction to JIT-load a copy at
-/// LMStudio's own default context — degraded (truncated summaries) but
-/// completing, which is what "WARN, never abort" bought. The wire now carries
-/// the darkmux IDENTIFIER (`apply_compactor_residency`), which exists only
-/// while our instance is resident: after a failed load LMStudio answers with a
-/// hard 400 rather than loading anything, and the runtime propagates a
-/// compaction failure (`compaction::compact(..)?` in
-/// `runtime/src/loop_runner.rs`) — so the dispatch DIES at its first
-/// compaction, hours in, on exactly the long runs compaction exists to save.
-/// That is #2240's disclosed loud-over-silent trade inherited here, with one
-/// difference worth naming: #2240's version fails BEFORE the dispatch starts,
-/// this one fails mid-run. The warning below is therefore an
-/// early-abort-worthy signal, not a footnote; whether it should abort here
-/// instead is a live question, not a settled design.
-///
-/// A load refused for memory (`busy`, `memory_in_use`, `wont_fit`) is the
-/// one failure that is not a warning: it is returned, code and all, and the
-/// dispatch ends before its container starts rather than at its first
-/// compaction.
+/// (#1280) `Some(warning)` on a load failure; since #2536 that run dies at its first compaction, and whether to abort
+/// here is open. A load refused for memory is returned and ends the dispatch.
 fn ensure_utility_resident(
     compactor_model: Option<&str>,
     context_window: Option<u32>,
@@ -12751,67 +10185,20 @@ fn ensure_utility_resident(
     }
 }
 
-/// A load darkmux refused for memory, by its code: retrying later can help,
-/// starting the run without the model cannot.
+/// (#3514) Retrying later can help; starting the run without the model cannot.
 fn refused_for_memory(e: &anyhow::Error) -> bool {
     use darkmux_types::client_code::ClientCode;
     let code = crate::engine_dispatch::refusal_code(e);
     [ClientCode::Busy, ClientCode::MemoryInUse, ClientCode::WontFit].iter().any(|c| code == Some(c.as_str()))
 }
 
-/// (#2536) The wire `--compactor-model` id for a compactor darkmux actually
-/// ensured resident: the SAME darkmux-namespaced identifier `utility_
-/// residency_pm` / `ensure_model_loaded_at_ctx` load it under — the
-/// compactor's own instance of the split #2240 closed for the main dispatch
-/// model.
-///
-/// `internal.utility` accepts either spelling (#1615: a bare LMStudio key OR
-/// an already-namespaced `darkmux:<key>` identifier). `bare_model_key` strips
-/// a leading `darkmux:` if present before `namespaced_identifier` re-applies
-/// it, so both spellings converge on the identical wire id here — the same
-/// normalize-once shape `ensure_model_resident` and `resolve_compactor_n_ctx_
-/// internal` already apply to this same value.
-///
-/// Unlike `managed_wire_model` (the main dispatch model's sibling), there
-/// is no `profile.models[]` entry consulted for an explicit `identifier`
-/// opt-out: `utility_residency_pm` synthesizes the compactor's `ProfileModel`
-/// fresh with `identifier: None`, so the LOAD itself never honors one either
-/// — this mirrors that exactly rather than widening it. The two computations
-/// therefore AGREE on a bare key with no opt-out and DIVERGE the moment a
-/// profile entry names one; `wire_model_id_computations_agree_without_an_
-/// identifier_opt_out_and_diverge_with_one` pins both halves. Collapsing them
-/// into one shared helper is #2537's concern, not this fix's.
-///
-/// (#2571) This function closes the shape where `internal.utility` IS
-/// bound. When it is UNSET the host skips the residency block entirely and
-/// leaves `compaction.compactor_model` as `None` — the container then
-/// receives no `--compactor-model` flag at all
-/// (`apply_compaction_flags`'s `if let Some(model) = &compaction.
-/// compactor_model`). Pre-#2571 the RUNTIME independently filled that gap
-/// with its own hardcoded `DEFAULT_COMPACTOR_MODEL` fallback, addressing a
-/// darkmux instance nothing on the host ever loaded — the #2571 fix is
-/// entirely on the runtime side (`runtime/src/compaction.rs`:
-/// `CompactionConfig.compactor_model` is `Option<String>` now, and
-/// `needs_compaction` refuses whenever it's `None`), so the host's own
-/// behavior here — correctly reporting "nothing loaded" by omitting the
-/// flag — needed no change at all. Host and runtime now agree by
-/// construction: no flag in, no compaction attempted.
+/// (#2536) The namespaced compactor id it was loaded under; both `internal.utility` spellings converge (#1615). It
+/// honors no `identifier` opt-out, as the load does not (#2537).
 pub(crate) fn compactor_wire_model_id(compactor_id: &str) -> String {
     darkmux_gestalt::namespaced_identifier(bare_model_key(compactor_id), None)
 }
 
-/// (#3074) Resolve the compactor model's context window and residency, or
-/// refuse compaction if no context window could be resolved.
-///
-/// Pre-#3074, when neither the compactor binding nor the primary model declared
-/// an `n_ctx`, `apply_compactor_residency` was skipped, leaving
-/// `compaction.compactor_model` as a bare key. The runtime would accept an
-/// absolute `--compact-threshold-tokens`, causing LM Studio to JIT-load the
-/// compactor at default context.
-///
-/// Here, if no window resolves, compaction is refused for this dispatch by
-/// clearing `compaction.compactor_model` to `None` and emitting a loud warning.
-/// No bare key is ever posted on the container CLI or wire.
+/// (#3074) With no resolvable window, compaction is refused and warned: no bare key ever reaches the wire.
 pub(crate) fn apply_compactor_setup(
     compaction: &mut crate::dispatch::CompactionDispatchArgs,
     compactor_id: &str,
@@ -12856,28 +10243,8 @@ pub(crate) fn apply_compactor_setup(
     }
 }
 
-/// (#2536) Ensure the compactor is resident AND write the wire id it was made
-/// resident under onto `compaction.compactor_model` — the field that becomes
-/// the container's `--compactor-model` flag and then the `model` field of the
-/// compactor's own chat-completions request (`runtime/src/compaction.rs`).
-///
-/// The ensure and the WRITE are one function on purpose (#2536 review, blocker
-/// 1): a variant that only returned the id left the single assignment at the
-/// call site untested, so deleting it restored the bug with a green suite.
-/// Everything the call site still has to do is print the returned warning.
-///
-/// Both parameters are non-optional. Its caller, `apply_compactor_setup`,
-/// only calls it once a compactor is configured and a window resolved, so an
-/// "ensured nothing, namespace nothing" arm inside here would be unreachable
-/// (#2536 review, finding 2). When no window resolves, `apply_compactor_setup`
-/// does not call this: it clears `compaction.compactor_model` to `None` and
-/// compaction is refused for the dispatch (#3074).
-///
-/// A load FAILURE still writes the namespaced id (alongside the warning): the
-/// load was attempted under that identifier, and addressing a bare key instead
-/// would silently JIT-load at the wrong context (the #1135 ghost). See
-/// `ensure_utility_resident`'s doc for what that failure now costs — since
-/// this change the run dies at its first compaction rather than degrading.
+/// (#2536) Ensure and write in one function, so a test pins the assignment. A failed load still writes the
+/// namespaced id: a bare key would JIT-load at the wrong context (#1135).
 fn apply_compactor_residency(
     compaction: &mut crate::dispatch::CompactionDispatchArgs,
     compactor_id: &str,
@@ -12890,10 +10257,6 @@ fn apply_compactor_residency(
     Ok(warning)
 }
 
-/// (#3207) `dispatch()`'s setup of a compactor on an UNMANAGED utility
-/// endpoint: [`apply_unmanaged_compactor`] with the endpoint's chat URL as
-/// the container reaches it, then the endpoint's auth header when compaction
-/// is on (`None` when it was refused, or the endpoint declares no auth).
 fn prepare_unmanaged_compactor(
     compaction: &mut crate::dispatch::CompactionDispatchArgs,
     utility: &crate::target::UtilityTarget,
@@ -12907,14 +10270,8 @@ fn prepare_unmanaged_compactor(
     }
 }
 
-/// (#3207) The compactor on an UNMANAGED utility endpoint: the window the
-/// runtime bounds a compaction payload by (the binding's declared `n_ctx`,
-/// else the primary's, disclosed), the BARE id on the wire (contract 4:
-/// darkmux owns no instance there), and the runtime's compactor client
-/// pointed at the endpoint (`chat_url`, as the container reaches it) in the
-/// endpoint's dialect. Nothing is loaded, so nothing can fail to load. With
-/// no window at all, compaction is refused for the dispatch exactly as on
-/// the managed arm (#3074), and the refusal is returned.
+/// (#3207) The bare id on the wire (contract 4: darkmux owns no instance there); nothing loads. With no window,
+/// compaction is refused as on the managed arm (#3074).
 fn apply_unmanaged_compactor(
     compaction: &mut crate::dispatch::CompactionDispatchArgs,
     compactor_id: &str,
@@ -12946,86 +10303,14 @@ fn apply_unmanaged_compactor(
     None
 }
 
-/// (#408) Whether a selected-vs-loaded model mismatch should be fatal.
-///
-/// Opt-in via `DARKMUX_STRICT_SELECTION` (truthy: `1` / `true` / `yes` /
-/// `on`, case-insensitive). Default off keeps back-compat: a mismatch
-/// warns but proceeds, since LMStudio may JIT-load the selected model and
-/// the operator owns loaded state (operator-sovereignty). Strict mode is
-/// the methodology-grade setting — in lab / CI runs where dispatching
-/// against the wrong model contaminates downstream measurement claims
-/// (#408), the mismatch should hard-fail rather than silently route.
+/// (#408) Off by default: a mismatch warns, since the operator owns loaded state. Strict is for runs where the wrong
+/// model would contaminate measurements.
 fn strict_selection_enabled() -> bool {
-    // env(DARKMUX_STRICT_SELECTION) truthy > config.runtime.strict_selection >
-    // false (#661 Slice 4).
     darkmux_types::config_access::strict_selection()
 }
 
-/// (#450 review note) Return the list of currently-LOADED LMStudio
-/// model identifiers — both `modelKey` (bare, what profiles reference)
-/// and `identifier` (namespaced, what darkmux-loaded models surface as).
-///
-/// Uses `lms ps --json` because LMStudio's `/v1/models` endpoint
-/// returns the full CATALOG (including unloaded models), not the
-/// loaded set — so `/v1/models` would silently match any catalogued
-/// model and defeat the cross-check.
-///
-/// Returns `Err` on probe failure (caller treats as "can't validate"
-/// and proceeds without the warning). The function intentionally
-/// returns BOTH modelKey and identifier so a profile that names
-/// either form (`qwen3.6-35b-a3b-turboquant-mlx` OR
-/// `darkmux:qwen3.6-35b-a3b-turboquant-mlx`) can match correctly.
-/// (#1135) Ensure the dispatch's selected profile model is resident in
-/// LMStudio AT the profile's declared `n_ctx` before the dispatch runs.
-///
-/// Pre-#1135 the dispatch sent chat-completions to a model id and let LMStudio
-/// JIT-load it at the MODEL default context (e.g. 4096 on devstral) — silently
-/// truncating large inputs (a pr-review diff overflows 4096 → garbage review,
-/// with no error; a tiny smoke message fits 4096 so the defect hides). Here
-/// darkmux loads it at the declared context:
-///   - already resident at `>= n_ctx` → reuse (no churn, even if user-loaded);
-///   - resident at a SMALLER context → unload + reload at `n_ctx` (standing
-///     unload/load authority for dispatch correctness, #408 / the
-///     model-unload-load-authority operator note);
-///   - not resident → load at `n_ctx` under the `darkmux:<id>` namespace.
-///
-/// A load failure (insufficient RAM / LMStudio load timeout) returns a clear,
-/// operator-actionable error rather than degrading silently to the default —
-/// the early-detection half of #1139 (the fallback/eviction half is #1139/#1140).
-/// (#1609) Is this resident a legitimate unload/reload target for `want`?
-///
-/// BOTH conditions, and the second is the one that was missing: the resident
-/// must serve the model we want AND be one darkmux owns. `lms ps` reports a
-/// darkmux load as `identifier=darkmux:foo, modelKey=foo` and a hand-loaded
-/// one as `identifier=foo, modelKey=foo`, so a model-key-only match selects
-/// the operator's copy just as readily as ours — and the caller unloads what
-/// it selects.
-///
-/// Extracted as a free function so the namespace guarantee is TESTABLE without
-/// a live `lms`. The contract it enforces (#1274) is absolute, and an absolute
-/// contract defended only by a line of prose inside a match arm is how this
-/// broke in the first place.
-/// (#1617 review) Ownership is "the identifier THIS PROFILE declares", not
-/// "starts with `darkmux:`". The namespace is the DEFAULT spelling of that
-/// declaration, not the whole of it: `ProfileModel.identifier` is a documented
-/// opt-out (see `darkmux_gestalt::namespaced_identifier`, and the namespace
-/// convention's "Pass-through explicit overrides" rule), and a profile using it
-/// loads under a bare name that `is_darkmux_owned` rejects.
-///
-/// The first shape of this guard tested the prefix alone, which quietly broke
-/// that opt-out: a profile declaring `identifier: "myid"` loaded once as
-/// `myid`, then FAILED its own ownership check on every later dispatch —
-/// darkmux printed the "which darkmux does not own and will not unload" notice
-/// about its own load and re-loaded under a name already taken.
-///
-/// Comparing against the minted identifier recognizes both forms and still
-/// excludes a hand-loaded bare copy, because a resident darkmux did not load
-/// cannot carry the identifier this profile would have minted. The rule is
-/// [`darkmux_gestalt::is_own_instance`], the planner's own: the default
-/// `darkmux:<id>` identifier names the instance by itself (a variant or path
-/// id is listed under a key other than its id), and an explicit identifier
-/// also needs the listed key, so one left in place after the `id` changed
-/// never reuses the old model's load.
+/// (#1609, #1617) A resident darkmux may unload and reload: it serves `want` and carries the identifier this profile
+/// would mint, so a hand-loaded copy is never touched (#1274).
 pub(crate) fn is_reloadable_target(
     resident_model: &str,
     resident_identifier: &str,
@@ -13036,27 +10321,16 @@ pub(crate) fn is_reloadable_target(
     darkmux_gestalt::is_own_instance(resident_identifier, resident_model, want, &identifier)
 }
 
-/// What the dispatch residency preflight does about the resident set for one
-/// profile model. The single owner of that rule: [`ensure_model_resident_from`]
-/// acts on it and the lab's pre-run warning reports it, so the two cannot
-/// disagree (#2985 tracks unifying it with the gestalt planner's rule).
+/// The single owner of the rule, so the preflight and the lab's pre-run warning cannot disagree (#2985).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreflightDecision {
-    /// The identifier this profile would mint is resident with enough context.
     Reuse { identifier: String, resident_ctx: u64 },
-    /// That identifier is resident but its context is insufficient (an
-    /// unreported context of 0 included): unload it, then load.
     Reload { stale_identifier: String, stale_ctx: u64 },
-    /// Nothing darkmux may reuse is resident: load a new instance. Carries the
-    /// identifier of a foreign (not darkmux-loaded) copy of the same weights
-    /// when one is resident, which darkmux loads beside and never touches.
+    /// (#1609) A foreign copy of the same weights is loaded beside, never touched.
     LoadFresh { foreign_identifier: Option<String> },
 }
 
-/// Decide what the preflight does for `model_id` (a key or a `darkmux:`
-/// identifier, normalized per #1615) wanting `n_ctx`, given `loaded`.
-/// Only the exact identifier [`is_reloadable_target`] recognizes is ever reused
-/// or reloaded, because the wire `model` is that identifier (#2240).
+/// Only the exact identifier [`is_reloadable_target`] recognizes is reused or reloaded: it is the wire `model` (#2240).
 pub fn decide_preflight(
     model_id: &str,
     want_identifier: Option<&str>,
@@ -13084,39 +10358,13 @@ pub fn decide_preflight(
     }
 }
 
-// The loadable model key is `darkmux_gestalt::bare_model_key` (#1615): the
-// namespace is a load-time decoration, never part of the key. One definition.
 use darkmux_gestalt::bare_model_key;
 
-/// (#2318) Serializes the residency preflight's check-then-load window inside
-/// this process.
-///
-/// The preflight is a classic check-then-act: read `lms ps`, decide the model
-/// is absent, then `lms load` it. A mission phase that runs sibling steps
-/// CONCURRENTLY (the wave scheduler) runs one preflight per sibling on its own
-/// worker thread, so every sibling can read the same "absent" answer before any
-/// of them has finished loading. They then all mint the SAME
-/// `darkmux:<model-key>` identifier and all call `lms load`; LMStudio admits
-/// the first and refuses the rest with "A model with identifier … already
-/// exists", which surfaced as five of six steps failing before dispatch while
-/// the sixth ran fine (mission `crawl-followon-1788459820-486c3d`).
-///
-/// One process-wide lock is the right grain: `lms load` is serialized by
-/// LMStudio anyway, and holding it across check+load means the losers re-read
-/// residency AFTER the winner's load has landed and take the reuse arm. It does
-/// NOT cover two darkmux processes racing each other — that is what the
-/// already-resident recovery below the load is for.
+/// (#2318) Serializes the preflight's check-then-load across sibling steps, so the losers re-read residency after the
+/// winner loads. It does not cover two darkmux processes; the already-resident recovery does.
 static RESIDENCY_PREFLIGHT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// (#2318) Does this `lms load` failure detail mean the identifier we tried to
-/// mint is ALREADY resident?
-///
-/// The real refusal, verbatim from the failing run:
-/// `Error: A model with identifier darkmux:qwen/qwen3.8-27b already exists.`
-///
-/// A refusal of that shape is not a load failure at all — it is proof that the
-/// thing we wanted resident IS resident. Pure and case-insensitive so the
-/// classification is unit-testable without a live `lms`.
+/// (#2318) An "already exists" refusal proves the identifier is resident: not a load failure.
 pub(crate) fn identifier_already_resident(detail: &str) -> bool {
     let detail = detail.to_ascii_lowercase();
     detail.contains("identifier") && detail.contains("already exists")
@@ -13126,17 +10374,10 @@ pub(crate) fn ensure_model_loaded_at_ctx(pm: &darkmux_types::ProfileModel) -> Re
     ensure_model_loaded_at_ctx_from(pm, WindowSource::Profile)
 }
 
-/// The lease on a model a preflight just loaded (`None` when it reused one
-/// already resident): the caller keeps it until the dispatch that runs on
-/// the model holds it with its own ([`crate::lms_room::hold_dispatch_models`]),
-/// so the model never reads as idle in between.
+/// Kept until the dispatch holds the model with its own lease, so it never reads as idle. Why: #3914.
 pub(crate) type PreflightHold = Option<darkmux_types::residency_lease::LeaseGuard>;
 
-/// (#2914 review, C5) Where the `n_ctx` a residency load is asked for came
-/// from, so the load message can say so: a work model's window is its
-/// profile entry's; the utility model's is the `internal.utility` binding,
-/// or the named fallback when the binding declares none. Wording only; the
-/// load itself is identical.
+/// (#2914) Wording only; the load itself is identical.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowSource {
     Profile,
@@ -13154,8 +10395,6 @@ impl WindowSource {
     }
 }
 
-/// The one line printed before a fresh residency load. Pure, so the wording
-/// per [`WindowSource`] is pinned by a test.
 pub(crate) fn loading_message(model_key: &str, n_ctx: u32, source: WindowSource) -> String {
     format!(
         "darkmux dispatch: loading `{model_key}` at n_ctx={n_ctx} ({}) before dispatch. (#1135)",
@@ -13163,12 +10402,8 @@ pub(crate) fn loading_message(model_key: &str, n_ctx: u32, source: WindowSource)
     )
 }
 
-/// (#316, ENGINES.md open question 5) A model sent to this machine's default
-/// engine when that engine loads whatever a request names (`mlx_lm.server`
-/// holds one model and switches to the one asked for): the operator is told
-/// once per dispatch that this dispatch may replace the model the engine
-/// holds. Decided from the engine's declared capabilities, never its name,
-/// and said only when the engine could be holding another model (#3283).
+/// (#316) Told once per dispatch when the default engine loads whatever a request names and could be holding
+/// another model (#3283); decided from its declared capabilities, never its name.
 fn engine_switch_notice(model: &darkmux_types::ProfileModel) -> Option<String> {
     let endpoint_id = model.endpoint.as_ref()?.named_id()?;
     let default_engine = darkmux_types::config_access::default_engine();
@@ -13183,10 +10418,7 @@ fn engine_switch_notice(model: &darkmux_types::ProfileModel) -> Option<String> {
     switch_notice_for(endpoint_id, loading, models_it_could_hold(local.as_ref()).as_deref(), &model.id)
 }
 
-/// Every model `engine` could be holding, or `None` when it can't say. An
-/// engine that reports residency names what it holds. One that only lists
-/// models (`mlx_lm.server`: its Hugging Face cache plus the model it was
-/// started with, never which one it holds) can hold only a model it lists.
+/// (#316) An engine that only lists models (`mlx_lm.server`) can hold only a model it lists.
 fn models_it_could_hold(engine: &dyn engine::Engine) -> Option<Vec<String>> {
     match engine.capabilities().residency {
         engine::Residency::Reported => engine.resident_ids().ok(),
@@ -13194,9 +10426,6 @@ fn models_it_could_hold(engine: &dyn engine::Engine) -> Option<Vec<String>> {
     }
 }
 
-/// The decision and wording of [`engine_switch_notice`], pure. Said when the
-/// engine loads on request and could be holding a model other than
-/// `model_id`, or can't say what it holds (`could_hold` is `None`).
 fn switch_notice_for(engine_id: &str, loading: engine::Loading, could_hold: Option<&[String]>, model_id: &str) -> Option<String> {
     let holds_only_this = could_hold.is_some_and(|ids| ids.iter().all(|id| id == model_id));
     (loading == engine::Loading::Unknown && !holds_only_this).then(|| {
@@ -13207,22 +10436,11 @@ fn switch_notice_for(engine_id: &str, loading: engine::Loading, could_hold: Opti
     })
 }
 
-/// [`ensure_model_loaded_at_ctx`] with the window's source named in the
-/// load messages (#2914 review, C5).
-///
-/// (#3514) Its loads follow the residency protocol (lock, reservation),
-/// and a stale reload never unloads an instance a running dispatch holds.
-/// Each load makes a wave's memory decision first
-/// ([`crate::lms_room::load_reserved`]): it stops darkmux's idle engine
-/// servers and unloads its idle LM Studio loads to make room, or is refused
-/// `wont_fit`, `busy` or `memory_in_use`.
+/// (#3514) Loads follow the residency protocol, and a stale reload never unloads an instance a running dispatch
+/// holds. Each load makes a memory decision first ([`crate::lms_room::load_reserved`]).
 pub(crate) fn ensure_model_loaded_at_ctx_from(pm: &darkmux_types::ProfileModel, source: WindowSource) -> Result<PreflightHold> {
     let hold = preflight_load(pm, source, &crate::lms_room::ThisPreflight)?;
-    // (#3578) A resident model is no use while LM Studio's local server is
-    // off: when LM Studio reports it off on this machine, start it, as
-    // darkmux starts the engine servers it manages. No report (a stand-in
-    // `lms`) starts nothing. One process starts it once (the check holds
-    // its own lock); a start that fails refuses the dispatch.
+    // (#3578) A resident model is no use while LM Studio's server is off: start it. A failed start refuses the dispatch.
     let port = darkmux_types::endpoint::url_port(&darkmux_types::config_access::lmstudio_url());
     lmstudio_server_for_dispatch(engine::ensure_lmstudio_server(), port, &mut |r| {
         let _ = darkmux_flow::record(r);
@@ -13230,12 +10448,7 @@ pub(crate) fn ensure_model_loaded_at_ctx_from(pm: &darkmux_types::ProfileModel, 
     Ok(hold)
 }
 
-/// (#3578) What a dispatch does with the LM Studio server check's outcome:
-/// a start is said on stderr and recorded (`machine.engine_server.start`);
-/// a start that failed is recorded at error level
-/// (`machine.engine_server.error`) and refuses the dispatch
-/// `engine_unavailable`, naming the command to run, so it never goes on to
-/// a refused connection.
+/// (#3578) A failed start refuses the dispatch `engine_unavailable`, naming the command, never a refused connection.
 pub(crate) fn lmstudio_server_for_dispatch(
     outcome: std::result::Result<engine::ServerStart, engine::ServerStartFailed>,
     port: Option<u16>,
@@ -13264,7 +10477,6 @@ pub(crate) fn lmstudio_server_for_dispatch(
     }
 }
 
-/// A record of this machine's state: no session, no execution.
 fn machine_record(level: darkmux_flow::Level, payload: darkmux_flow::Payload) -> darkmux_flow::FlowRecord {
     darkmux_flow::FlowRecord {
         ts: darkmux_flow::ts_utc_now(),
@@ -13289,8 +10501,6 @@ fn machine_record(level: darkmux_flow::Level, payload: darkmux_flow::Payload) ->
     }
 }
 
-/// [`ensure_model_loaded_at_ctx_from`] against `gate`'s LM Studio and
-/// machine, so a test drives the preflight exactly as a dispatch does.
 pub(crate) fn preflight_load(pm: &darkmux_types::ProfileModel, source: WindowSource, gate: &dyn crate::lms_room::Preflight) -> Result<PreflightHold> {
     let hold = std::cell::RefCell::new(None);
     ensure_model_resident_from(
@@ -13308,10 +10518,8 @@ pub(crate) fn preflight_load(pm: &darkmux_types::ProfileModel, source: WindowSou
     Ok(hold.into_inner())
 }
 
-/// (#1135/#2318) The residency preflight, pure over its host effects so the
-/// concurrency + recovery contracts are unit-testable without LMStudio.
-/// (#2914 review, C5) Test-facing shorthand for [`ensure_model_resident_from`]
-/// with the profile as the window's source; production callers name theirs.
+/// (#1135, #2318) Pure over its host effects, so the concurrency and recovery contracts are testable. (#2914) The
+/// test-facing shorthand; production callers name the window's source.
 #[cfg(test)]
 fn ensure_model_resident(
     pm: &darkmux_types::ProfileModel,
@@ -13322,9 +10530,7 @@ fn ensure_model_resident(
     ensure_model_resident_from(pm, WindowSource::Profile, list, unload, load, &|_| None)
 }
 
-/// (#3083) Unload the stale instance a reload replaces. It can vanish between
-/// `lms ps` and the unload; that is the end state the reload wants, so a
-/// not-resident answer is success and the caller goes on to load.
+/// (#3083) A not-resident answer is success: the stale instance can vanish between `lms ps` and the unload.
 fn unload_stale_for_reload(
     unload: &dyn Fn(&str) -> Result<()>,
     stale_identifier: &str,
@@ -13338,8 +10544,6 @@ fn unload_stale_for_reload(
     }
 }
 
-/// `limit` is the model's maximum context as the engine's catalog states it
-/// (`ModelHost::context_limit`), read only when the preflight would load.
 fn ensure_model_resident_from(
     pm: &darkmux_types::ProfileModel,
     source: WindowSource,
@@ -13348,68 +10552,28 @@ fn ensure_model_resident_from(
     load: &dyn Fn(&str, &str, u32) -> Result<()>,
     limit: &dyn Fn(&str) -> Option<u64>,
 ) -> Result<()> {
-    // (#1282) This is a LOCAL load path (remote-brained dispatches skip it) —
-    // a model without a declared `n_ctx` is a resolution error here, with the
-    // uniform require_n_ctx message, never a parse-stage failure.
+    // (#1282) A local load path: a model without `n_ctx` is a resolution error here.
     let n_ctx = pm.require_n_ctx()?;
-    // (#1615) Normalize ONCE, at the point the key is first derived from the
-    // profile, so the residency check, the operator-facing messages and the
-    // load all speak the same vocabulary. A config that names its utility
-    // model as `darkmux:qwen3-4b-instruct-2507` (a namespaced IDENTIFIER where
-    // a KEY belongs — `internal.utility` accepts both spellings) otherwise
-    // failed in two places at once: the load could never resolve, AND
-    // `is_reloadable_target` compared the prefixed string against `lms ps`'s
-    // bare `modelKey`, so the model read as absent even when it was resident.
-    // The compactor was therefore unloadable, and every dispatch that compacted
-    // fell through to LMStudio's JIT-load at the model default with truncated
-    // summaries — silently, behind one warning line.
-    //
-    // Stripping is safe in both directions: a bare key is unchanged, and a
-    // namespaced string could never have been a valid key. `namespaced_
-    // identifier` below is idempotent over the prefix, so the identifier
-    // darkmux mints is byte-identical either way.
+    // (#1615) Normalized once, so the residency check, the messages and the load speak one vocabulary; a namespaced
+    // `internal.utility` otherwise read as absent while resident.
     let model_key = bare_model_key(&pm.id);
-    // (#1617 review) "What it loaded" is the identifier this profile DECLARES,
-    // which is the `darkmux:` form by default and the operator's own string
-    // when they take the documented `identifier` opt-out — see
-    // `is_reloadable_target`.
+    // (#1617) The identifier this profile declares: `darkmux:` by default, or the operator's own opt-out string.
     let want_identifier = pm.identifier.as_deref();
     let identifier = darkmux_gestalt::namespaced_identifier(model_key, want_identifier);
 
-    // (#2318) Held across the read AND the load — concurrent siblings on this
-    // process's wave now serialize here instead of all reading "absent" and all
-    // issuing the same `lms load`. A poisoned lock still admits us: the guarded
-    // state is the host's residency, which the re-read below establishes
-    // afresh, so there is nothing corrupt to inherit.
+    // (#2318) Held across the read and the load. A poisoned lock still admits: the re-read establishes state afresh.
     let _serialized = RESIDENCY_PREFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
 
     let loaded = list();
-    // (#1609) Consider ONLY darkmux-owned residents. This used to match on the
-    // bare model key alone — and `lms ps` reports a darkmux load as
-    // `identifier=darkmux:foo, modelKey=foo` and a hand-loaded one as
-    // `identifier=foo, modelKey=foo`, so BOTH matched. The unload below then
-    // took whichever came first, which on the sanctioned ForeignDuplicate path
-    // is the operator's own copy: darkmux deleted user state mid-dispatch,
-    // with a stderr line that read like a routine reload.
-    //
-    // The namespace convention exists precisely so this is impossible by
-    // construction (#1274, ABSOLUTE for model lifecycle): darkmux loads,
-    // unloads and reconciles only what IT loaded. `darkmux-gestalt` enforces
-    // that structurally through `OwnedTarget`; this legacy path unloads through
-    // `Engine::unload`, which takes identifiers verbatim, so the guarantee has
-    // to be restated here until the call moves to the `ModelHost` seam.
+    // (#1609, #1274) Only darkmux-owned residents: a key-only match once unloaded the operator's own copy mid-dispatch.
+    // `Engine::unload` takes identifiers verbatim, so the guarantee is restated here.
     let decision = decide_preflight(&pm.id, want_identifier, n_ctx, &loaded);
     if !prepare_load(model_key, n_ctx, source, decision, unload, limit)? {
         return Ok(());
     }
     match load(model_key, &identifier, n_ctx) {
         Ok(()) => Ok(()),
-        // (#2318) A refusal naming the identifier as already taken is the
-        // cross-process half of the race the lock above closes in-process
-        // (another darkmux, or an operator, loaded it between our read and our
-        // load). Re-read residency and reuse when the instance now there
-        // satisfies the declared context — the namespace contract says a
-        // resident `darkmux:<id>` at the right context IS the thing to reuse.
+        // (#2318) The cross-process half of the race: re-read and reuse when the instance now there has the context.
         Err(e) if identifier_already_resident(&format!("{e:#}")) => {
             let listed = list();
             match decide_preflight(&pm.id, want_identifier, n_ctx, &listed) {
@@ -13436,11 +10600,7 @@ fn ensure_model_resident_from(
     }
 }
 
-/// (#2318) How the operator frees `identifier` after a load was refused
-/// because it is taken. `darkmux machine eject` unloads only the `darkmux:`
-/// namespace, so it is named only for such an identifier; an opt-out
-/// identifier is freed with `lms unload`, or the profile model is given a
-/// namespaced one.
+/// (#2318) `darkmux machine eject` unloads only the `darkmux:` namespace, so it is named only for such an identifier.
 pub(crate) fn free_identifier_hint(identifier: &str) -> String {
     if darkmux_gestalt::is_darkmux_owned(identifier) {
         return "evict it with `darkmux machine eject`, then retry".to_string();
@@ -13451,12 +10611,8 @@ pub(crate) fn free_identifier_hint(identifier: &str) -> String {
     )
 }
 
-/// (#2318) The refusal when a load was refused as identifier-taken and the
-/// re-probe of `listed` found nothing darkmux may reuse or reload.
 fn identifier_taken_error(model_key: &str, n_ctx: u32, identifier: &str, listed: &[darkmux_types::LoadedModel], e: &anyhow::Error) -> anyhow::Error {
     let hint = free_identifier_hint(identifier);
-    // A holder the probe listed is a load of another model under this
-    // identifier (an opt-out identifier is matched with its key).
     if let Some(holder) = listed.iter().find(|m| m.identifier == identifier) {
         return anyhow::anyhow!(
             "darkmux: loading `{model_key}` at n_ctx={n_ctx} was refused because `{identifier}` is \
@@ -13464,12 +10620,7 @@ fn identifier_taken_error(model_key: &str, n_ctx: u32, identifier: &str, listed:
             holder.model
         );
     }
-    // Say only what is known. LMStudio refused the load as already-resident,
-    // and the follow-up `lms ps` probe did not list it, which is equally
-    // consistent with the probe itself failing (`list_loaded()
-    // .unwrap_or_default()` yields an empty list on error) as with a
-    // residency the match missed. #2318 is cited as where this was first
-    // seen, not as a diagnosis.
+    // (#2318) Say only what is known: an empty re-probe fits a failed probe as well as a missed match.
     anyhow::anyhow!(
         "darkmux: loading `{model_key}` at n_ctx={n_ctx} was refused because `{identifier}` is already \
          taken, but the follow-up `lms ps` probe listed no resident under that identifier, so either the \
@@ -13478,11 +10629,7 @@ fn identifier_taken_error(model_key: &str, n_ctx: u32, identifier: &str, listed:
     )
 }
 
-/// What the residency preflight does before it loads, given its decision.
-/// `false` when the resident is reused (no load). Otherwise the model's
-/// own maximum context comes first (#1135 class): a profile asking more
-/// than the model takes is refused before anything is unloaded or loaded.
-/// Then the load is announced, and a reload's stale instance unloaded.
+/// (#1135) A profile asking more context than the model takes is refused before anything is unloaded or loaded.
 fn prepare_load(
     model_key: &str,
     n_ctx: u32,
@@ -13499,8 +10646,6 @@ fn prepare_load(
     Ok(true)
 }
 
-/// [`prepare_load`]'s announcement, and a reload's unload of the stale
-/// instance.
 fn clear_for_load(
     model_key: &str,
     n_ctx: u32,
@@ -13509,7 +10654,6 @@ fn clear_for_load(
     unload: &dyn Fn(&str) -> Result<()>,
 ) -> Result<()> {
     match decision {
-        // `prepare_load` returns before a reuse reaches here.
         PreflightDecision::Reuse { .. } => {}
         PreflightDecision::Reload { stale_identifier, stale_ctx } => {
             eprintln!(
@@ -13524,11 +10668,7 @@ fn clear_for_load(
             unload_stale_for_reload(unload, &stale_identifier, n_ctx)?;
         }
         PreflightDecision::LoadFresh { foreign_identifier } => {
-            // (#1609) A foreign resident of the same model is NOT an error and
-            // NOT ours to remove — the contract is "surface a reason naming the
-            // blocking instance and suggest; never touch". darkmux loads its
-            // own namespaced copy alongside it, exactly as the gestalt planner
-            // already decides for a ForeignDuplicate.
+            // (#1609) A foreign resident is not ours to remove: darkmux loads its own namespaced copy beside it.
             if let Some(foreign) = foreign_identifier {
                 eprintln!(
                     "darkmux dispatch: `{}` is already resident as `{}`, which darkmux \
@@ -13545,39 +10685,20 @@ fn clear_for_load(
     Ok(())
 }
 
-/// (#1139) Load `model_key` under `identifier` at `n_ctx` through the local
-/// engine's bounded `ModelHost` port (#1276; `LmsHost` today) instead of the raw, uncapped
-/// `lms::load_with_identifier` (since removed; `Command::status`, which blocked indefinitely on
-/// a RAM-starved / stuck load until the workflow's outer kill). The port
-/// enforces the resolved model-load deadline and classifies the failure into a
-/// TYPED error, so a RAM-exhausted load becomes a clear, operator-actionable
-/// message — never a hang or a silent degrade.
-///
-/// `model_key` must already be BARE (`ensure_model_loaded_at_ctx` normalizes it
-/// via [`bare_model_key`], #1615) — the namespace belongs only in `identifier`.
+/// (#1139, #1276) Through the engine's bounded `ModelHost` port, so a stuck or RAM-starved load becomes a typed
+/// error, never a hang. `model_key` must already be bare (#1615).
 pub(crate) fn load_at_ctx_bounded(model_key: &str, identifier: &str, n_ctx: u32) -> Result<()> {
     use darkmux_gestalt::Deadline;
-    // (#316) As `concurrent_dispatch::lms_host_factory`: a managed model
-    // loads on LM Studio, which always has a load lifecycle.
     let mut host = engine::lmstudio()
         .host()
         .expect("LM Studio has a load lifecycle");
     let deadline = Deadline::from_secs(darkmux_types::config_access::model_load_timeout_seconds());
-    // (#1135 class) The context LM Studio reports for the load is checked
-    // against `n_ctx`: a load that landed below it is an error, never a
-    // dispatch that runs truncated.
+    // (#1135) A load that landed below `n_ctx` is an error, never a dispatch that runs truncated.
     map_load_result(darkmux_gestalt::load_verified(host.as_mut(), model_key, identifier, n_ctx, deadline), model_key, n_ctx)
 }
 
-/// (#1139) Map the bounded [`ModelHost::load`] outcome to an operator-actionable
-/// `anyhow` result — the RAM-exhaustion case becomes a clear, named error, not a
-/// hang or silent degrade. Pure so the message mapping is unit-testable without
-/// a live host.
-/// `darkmux init` writes `profiles.example.json`, whose worker profiles name
-/// `<your-worker-model-id>` (#2038). A fresh install dispatching that id got
-/// "model `<your-worker-model-id>` was not found by LMStudio", which reads as
-/// an LM Studio problem. It is a fill-in-the-blank the operator has not
-/// filled in yet, and the message has to say so.
+/// (#2038) `darkmux init`'s example profiles name `<your-worker-model-id>`; an unfilled blank must not read as an
+/// LM Studio problem.
 pub(crate) fn is_placeholder_model_id(id: &str) -> bool {
     id.len() > 2 && id.starts_with('<') && id.ends_with('>')
 }
@@ -13591,13 +10712,9 @@ pub(crate) fn placeholder_model_error(profile: &str, id: &str, registry: &std::p
     )
 }
 
-/// The curl exit code for "could not connect" (CURLE_COULDNT_CONNECT).
 const CURL_COULDNT_CONNECT: i32 = 7;
 
-/// One sentence a first-run user can act on. The same helper serves LM
-/// Studio (the local single-shot path, `single_shot.rs`) and hosted
-/// endpoints, so it never calls the target "hosted": it names the URL and,
-/// for a refused connection, the server that most likely is not running.
+/// Serves LM Studio and hosted endpoints alike, so it never calls the target "hosted". Why: #3914.
 pub(crate) fn describe_curl_failure(url: &str, exit: i32, stderr: &str) -> String {
     let stderr = stderr.trim();
     if exit == CURL_COULDNT_CONNECT {
@@ -13618,7 +10735,6 @@ fn map_load_result(
     result.map(drop).map_err(|e| load_error(e, model_key, n_ctx))
 }
 
-/// [`map_load_result`]'s error: a failed load as the operator acts on it.
 fn load_error(e: darkmux_gestalt::HostError, model_key: &str, n_ctx: u32) -> anyhow::Error {
     use darkmux_gestalt::HostError;
     match e {
@@ -13638,16 +10754,11 @@ fn load_error(e: darkmux_gestalt::HostError, model_key: &str, n_ctx: u32) -> any
              against `lms ls`; if it is not there, download it in LM Studio or point the \
              profile at a model you have. (#1139)"
         ),
-        // A command that failed to run or exited non-zero already carries
-        // its own detail (a missing `lms`, a load error text). Guessing
-        // "insufficient RAM" on top of it sent first-run users after the
-        // wrong problem.
+        // A failed command carries its own detail; guessing "insufficient RAM" misled first-run users. Why: #3914.
         HostError::CommandFailed { detail } => anyhow!(
             "darkmux: loading `{model_key}` at n_ctx={n_ctx} failed: {detail} (#1139)"
         ),
-        // (#1135 class) The context the load was asked for is more than the
-        // model takes, or more than it landed at: the error says which, and
-        // that the profile's `n_ctx` is what to change.
+        // (#1135) The error says which bound was hit, and that the profile's `n_ctx` is what to change.
         e @ (HostError::ContextBeyondModel { .. } | HostError::ContextShort { .. }) => anyhow!("darkmux: {e} (#1135)"),
         e => anyhow!(
             "darkmux: loading `{model_key}` at n_ctx={n_ctx} failed: {e}. Likely insufficient \
@@ -13657,83 +10768,32 @@ fn load_error(e: darkmux_gestalt::HostError, model_key: &str, n_ctx: u32) -> any
 }
 
 
-// `first_user_symlink_in` and `is_macos_firmlink` moved to
-// `darkmux_types::workdir` as part of Wave-E.2 (#255). Runners + both runtime
-// paths now share one implementation via `workdir::validate_workdir`.
 
-/// Map a role's tool_palette (allow/deny in role-vocab) to the list of
-/// runtime-vocab tool names that should be exposed to the model via
-/// `--allowed-tools`.
-///
-/// Role-vocab and runtime-vocab don't align 1-to-1:
-///   - role "read" → runtime ["read", "search"] (search is a specialized
-///     read; "you may read files" implies it)
-///   - role "edit" → runtime ["edit"]
-///   - role "write" → runtime ["write"]
-///   - role "exec" → runtime ["bash"]
-///   - role "process", "update_plan" → no runtime equivalent (silently
-///     dropped; no runtime tool implements these concepts today)
-///
-/// Allow first, then deny removes. Deny wins on conflict. Unknown
-/// role-vocab tokens are silently dropped — keeps forward-compatibility
-/// for roles that name tools the runtime doesn't yet implement.
-///
-/// Returns `None` when the palette is empty (no allow, no deny) so the
-/// caller can decide between "fail loud (no tools)" and "back-compat
-/// default (full catalog)." Today the caller passes `None` →
-/// runtime's `--allowed-tools` flag is omitted → runtime exposes full
-/// catalog. The empty-palette case usually means "role definition is
-/// incomplete," not "no tools allowed."
-/// All role-vocab tokens darkmux currently knows how to map to
-/// runtime tools. Source of truth for `role_to_runtime` (mapping)
-/// AND `unknown_role_vocab_tokens` (typo detection). When the
-/// runtime gains a new tool or roles gain a new capability token,
-/// add it here AND to the match in `role_to_runtime`.
+/// (#340) The source of truth for `role_to_runtime` and `unknown_role_vocab_tokens`: a new token goes here
+/// and in `role_to_runtime`'s match.
 const KNOWN_ROLE_VOCAB: &[&str] =
     &["read", "edit", "write", "exec", "process", "update_plan", "create_finding", "create_mod"];
 
-/// Single source of truth for role-vocab → runtime-vocab. Add new
-/// mappings here when the runtime gains a new tool or roles gain
-/// new capability tokens. Unknown tokens return an empty slice;
-/// detection of unknowns lives in `unknown_role_vocab_tokens` so
-/// the caller can warn loudly (#340).
+/// Unknown tokens return an empty slice; `unknown_role_vocab_tokens` detects them so the caller warns (#340).
 fn role_to_runtime(role_name: &str) -> &'static [&'static str] {
     match role_name {
         "read" => &["read", "search"],
         "edit" => &["edit"],
         "write" => &["write"],
         "exec" => &["bash"],
-        // (#1959) The crawler's output channel. Granted on its own token rather
-        // than folded into `write`, because a role that may RECORD A CLAIM is
-        // categorically different from one that may modify the tree — the
-        // crawler is read-only and must stay that way.
+        // (#1959) Its own token, never folded into `write`: recording a claim is not modifying the tree.
         "create_finding" => &["create_finding"],
-        // (#2265) The mod channel, granted on its own token for the same
-        // reason: a role that may RECORD A PROPOSED CHANGE is categorically
-        // different from one that may make it, and the two grants are
-        // independent — a read-only reviewer can propose without editing.
+        // (#2265) Its own token: a read-only reviewer can propose a change without editing.
         "create_mod" => &["create_mod"],
-        // Known role-vocab tokens with no runtime equivalent today.
-        // NOT typos — silently dropped is correct behavior.
+        // (#340) Known tokens with no runtime equivalent today, not typos.
         "process" | "update_plan" => &[],
-        // Truly unknown. Empty result here; the caller should run
-        // `unknown_role_vocab_tokens` separately to surface this as
-        // an operator-visible warning (#340 — silent drops are
-        // typo-prone). Don't bail here; doing so would break valid
-        // dispatches when a future role manifest references a token
-        // we haven't wired yet.
+        // (#340) The caller warns through `unknown_role_vocab_tokens`; bailing here would break a manifest naming a future
+        // token.
         _ => &[],
     }
 }
 
-/// Tokens in a role's tool_palette that aren't in [`KNOWN_ROLE_VOCAB`]
-/// — typos, future tokens, vendor-specific names. Returned sorted +
-/// deduplicated. Empty when the palette only contains known tokens.
-///
-/// Caller pattern: call before dispatch; if non-empty, warn the
-/// operator with the unknown tokens + the list of known ones so
-/// they can correct the manifest. Doctor uses the same helper to
-/// surface unknowns across all role manifests proactively (#340).
+/// (#340) Typos and future tokens, sorted and deduplicated; doctor uses the same helper across all manifests.
 pub fn unknown_role_vocab_tokens(palette: &crate::types::ToolPalette) -> Vec<String> {
     let mut unknowns: Vec<String> = palette
         .allow
@@ -13748,20 +10808,16 @@ pub fn unknown_role_vocab_tokens(palette: &crate::types::ToolPalette) -> Vec<Str
 }
 
 fn compute_runtime_allowed_tools(palette: &crate::types::ToolPalette) -> Option<Vec<String>> {
-    // Empty palette: caller decides; today we return None so the
-    // runtime exposes its full catalog (back-compat).
     if palette.allow.is_empty() && palette.deny.is_empty() {
         return None;
     }
 
-    // Allow first.
     let mut allowed: Vec<String> = palette
         .allow
         .iter()
         .flat_map(|name| role_to_runtime(name).iter().map(|s| s.to_string()))
         .collect();
 
-    // Deny removes. Deny wins on conflict.
     let denied: Vec<String> = palette
         .deny
         .iter()
@@ -13769,18 +10825,13 @@ fn compute_runtime_allowed_tools(palette: &crate::types::ToolPalette) -> Option<
         .collect();
     allowed.retain(|t| !denied.contains(t));
 
-    // Dedupe while preserving order (a role manifest could allow both
-    // "read" and "edit" — `read` brings ["read","search"] and we don't
-    // want duplicates of either if some future mapping overlaps).
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     allowed.retain(|t| seen.insert(t.clone()));
 
     Some(allowed)
 }
 
-/// Comma-separated list of all known role-vocab tokens, for use in
-/// operator-facing warning messages (#340). Wrapped in a helper so
-/// the formatting stays consistent across dispatch + doctor surfaces.
+/// (#340) One formatting for the dispatch and doctor surfaces.
 pub fn known_role_vocab_csv() -> String {
     KNOWN_ROLE_VOCAB.join(", ")
 }

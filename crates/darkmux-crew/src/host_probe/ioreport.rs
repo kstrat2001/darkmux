@@ -1,67 +1,14 @@
-//! (#2108) Apple Silicon power + DVFS-frequency counters, read through the
-//! PRIVATE IOReport framework.
-//!
-//! **IOReport is loaded at RUNTIME via `dlopen`/`dlsym`, never at link
-//! time.** It is a private framework: its path moved between macOS releases
-//! (on macOS 26 the `/System/Library/PrivateFrameworks/IOReport.framework`
-//! bundle is gone entirely and only `/usr/lib/libIOReport.dylib` resolves),
-//! and a link-time dependency on it would mean a darkmux binary that refuses
-//! to START on a host where the symbol moved. Every failure mode here —
-//! framework missing, symbol missing, channel absent, unit label unknown,
-//! subscription refused — degrades to `None` fields on the sample. Nothing
-//! panics, nothing aborts the sampler, and the unavailability is logged
-//! ONCE per process rather than once per tick.
-//!
-//! Costs measured on this machine (M5 Max, macOS 26.5.1, 2026-08-29):
-//! enumerating + filtering all 11,141 channels down to the 24 darkmux wants
-//! is a ~75-95 ms ONE-TIME construction cost; `IOReportCreateSubscription`
-//! is 0.7 ms; and each subsequent `IOReportCreateSamples` + delta is
-//! ~4.4 ms. Subscribing to the unfiltered channel set instead costs 78 ms
-//! PER SAMPLE — which is why the filter is applied once at construction and
-//! the subscription is held for the probe's lifetime.
-//!
-//! Observed channel inventory on this host (recorded so a future reader can
-//! tell "this chip doesn't have it" from "our filter is wrong"):
-//!
-//! | group | subgroup | channels | unit |
-//! |---|---|---|---|
-//! | `Energy Model` | (none) | `CPU Energy`, `ANE`, `GPU` | `mJ` |
-//! | `Energy Model` | (none) | `GPU Energy` | `nJ` |
-//! | `Energy Model` | (none) | `PCIe Port 0 Energy`, … | `uJ` |
-//! | `CPU Stats` | `CPU Core Performance States` | `PCPU0`-`PCPU5` (22 states), `MCPU00`-`MCPU05`, `MCPU10`-`MCPU15` (17 states) | `24Mticks` |
-//! | `GPU Stats` | `GPU Performance States` | `GPUPH` (16 states) | `24Mticks` |
-//!
-//! Three different energy units appear in ONE group, which is why the unit
-//! label is read per channel and an unrecognized one yields `None` instead
-//! of a guessed scale.
+//! (#2108) Power and DVFS counters through the PRIVATE IOReport framework, loaded with `dlopen` so a
+//! moved library degrades every field to `None` instead of a binary that cannot start.
 
 use std::collections::BTreeMap;
 
-// ── Pure arithmetic (compiled and tested on every target) ──────────────────
 
-/// State names that mean "this core/GPU was not executing" and therefore sit
-/// BEFORE the DVFS-state residencies in a channel's state list.
+/// The states that sit BEFORE the DVFS residencies in a channel's state list.
 const INACTIVE_STATES: [&str; 3] = ["IDLE", "DOWN", "OFF"];
 
-/// Residency-weighted mean operating frequency, in MHz.
-///
-/// A perf-state channel reports `[<inactive states…>, <one residency per
-/// DVFS state…>]` — e.g. `[DOWN, IDLE, V0P14, …, V14P0]` for a CPU core, or
-/// `[OFF, P1, …, P15]` for the GPU. `freqs` is the SoC's frequency table for
-/// that cluster, one entry per DVFS state in the same order. The result is
-/// Σ(residency_i / active_total) × freq_i — the frequency the unit actually
-/// ran at while it was running, not a nominal maximum.
-///
-/// Trailing states past `freqs.len()` are IGNORED rather than treated as an
-/// error: the GPU reports 15 P-states while the SoC's table lists 13, and
-/// the extra two are always zero. `res.len() > freqs.len()` is required so a
-/// table that is too LONG for the channel (a mis-picked table) is rejected
-/// instead of silently reading past the residencies.
-///
-/// A fully-idle interval (no active residency at all) reports the DVFS FLOOR
-/// rather than `None` — "parked at its lowest state" is a true statement
-/// about the interval, and it is what the operator sees on a quiet machine.
-/// Pure.
+/// Trailing states past `freqs.len()` are ignored (the GPU reports 15 P-states, its table 13); a table
+/// too long for the channel is refused. A fully idle interval reads as the DVFS floor, not `None`.
 pub fn mean_mhz_from_residency(res: &[(String, i64)], freqs: &[u32]) -> Option<u32> {
     if freqs.is_empty() || res.len() <= freqs.len() {
         return None;
@@ -84,9 +31,7 @@ pub fn mean_mhz_from_residency(res: &[(String, i64)], freqs: &[u32]) -> Option<u
     Some(avg.round() as u32)
 }
 
-/// How many DVFS states a channel's residency list carries — the count used
-/// to pick its frequency table. `None` when the list is all-inactive (no
-/// active state to anchor on). Pure.
+/// The DVFS state count that picks a channel's frequency table; `None` when every state is inactive.
 pub fn active_state_count(res: &[(String, i64)]) -> Option<usize> {
     let off = res
         .iter()
@@ -94,25 +39,15 @@ pub fn active_state_count(res: &[(String, i64)]) -> Option<usize> {
     Some(res.len() - off)
 }
 
-/// Convert an IOReport Energy Model delta into milliwatts over the interval.
-///
-/// The unit label is read PER CHANNEL and matched against a closed set —
-/// on this machine one `Energy Model` group carries `mJ`, `uJ` AND `nJ`
-/// channels, so a single assumed scale would be wrong by a factor of a
-/// million for some of them. **An unrecognized unit yields `None`**, never a
-/// guessed scale: a silently mis-scaled watt number is worse than an absent
-/// one, because it looks like data.
-///
-/// A negative delta (a counter reset across e.g. a sleep/wake) also yields
-/// `None` rather than a negative wattage. Pure.
+/// The unit is read per channel (one group carries `mJ`, `uJ` and `nJ`); an unknown unit or a
+/// negative delta yields `None`, never a guessed scale.
 pub fn energy_delta_to_mw(delta: i64, unit: &str, interval_ms: u64) -> Option<f64> {
     if interval_ms == 0 || delta < 0 {
         return None;
     }
     let joules = match unit.trim() {
         "mJ" => delta as f64 / 1e3,
-        // Both the ASCII and the micro-sign spellings; IOReport emits the
-        // ASCII one on this host.
+        // IOReport emits the ASCII spelling on this host; the micro sign is accepted too.
         "uJ" | "\u{b5}J" => delta as f64 / 1e6,
         "nJ" => delta as f64 / 1e9,
         _ => return None,
@@ -120,9 +55,7 @@ pub fn energy_delta_to_mw(delta: i64, unit: &str, interval_ms: u64) -> Option<f6
     Some(joules / (interval_ms as f64 / 1000.0) * 1000.0)
 }
 
-/// Parse a `voltage-states*` IORegistry blob into its first-u32-per-8-bytes
-/// values. Each entry is an 8-byte `(value, voltage)` pair, little-endian.
-/// Pure.
+/// Each entry is an 8-byte little-endian `(value, voltage)` pair.
 pub fn parse_voltage_states(bytes: &[u8]) -> Vec<u32> {
     bytes
         .chunks_exact(8)
@@ -130,32 +63,16 @@ pub fn parse_voltage_states(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// Is this a plausible CPU frequency table, once scaled to MHz?
-///
-/// The `pmgr` node carries ~24 `voltage-states*` blobs, most of which are
-/// voltages, GPU tables, or all-ones placeholders. A CPU table is
-/// strictly ascending and lands in a physically sensible MHz band. Without
-/// this guard the table picker would happily match a voltage table that
-/// happened to have the right LENGTH. Pure.
+/// A CPU table is strictly ascending in a sensible MHz band; without this the picker matches a
+/// voltage table of the right length.
 fn plausible_cpu_mhz(t: &[u32]) -> bool {
     t.len() >= 2
         && t.iter().all(|v| (200..=10_000).contains(v))
         && t.windows(2).all(|w| w[0] < w[1])
 }
 
-/// The SoC's CPU frequency tables in MHz, keyed by table length.
-///
-/// On M4+ the FREQUENCIES live in the `-sram` variants (kHz) while the bare
-/// `voltage-statesN` keys hold voltages; on M1-M3 they were in Hz. Both
-/// scalings are attempted and whichever produces a plausible MHz table wins,
-/// so this does not need a chip-family lookup that would go stale.
-///
-/// Keying by LENGTH is what lets a core channel find its own table without
-/// any cluster-name or `acc-clusters`-ordering guesswork: a channel with N
-/// DVFS states needs the N-entry table. Verified on this machine — the
-/// 6 `PCPU*` cores have 20 DVFS states and `voltage-states5-sram` has 20
-/// entries (1308-4608 MHz); the 12 `MCPU*` cores have 15 and
-/// `voltage-states22-sram`/`23-sram` have 15 (1344-4380 MHz). Pure.
+/// Keyed by length, so a channel with N DVFS states finds the N-entry table without cluster-name guesswork.
+/// Hz (M1-M3) and kHz (M4+ `-sram`) scalings are both tried; the plausible one wins.
 pub fn cpu_freq_tables(props: &[(String, Vec<u8>)]) -> BTreeMap<usize, Vec<u32>> {
     let mut out: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
     for (key, bytes) in props {
@@ -174,15 +91,8 @@ pub fn cpu_freq_tables(props: &[(String, Vec<u8>)]) -> BTreeMap<usize, Vec<u32>>
     out
 }
 
-/// The GPU's DVFS frequency table in MHz.
-///
-/// Read from `voltage-states9` (Hz) and with the leading `0` dropped — that
-/// first entry is the OFF state, which has no residency slot of its own in
-/// `GPUPH`'s active states. The key is named explicitly rather than
-/// discovered by shape: several `voltage-states*` blobs on this machine
-/// share the GPU's value range (`voltage-states8` is a 26-entry
-/// 732-2472 MHz table), so a shape-matching search would be a coin flip.
-/// An absent key means `gpu_mhz: null`, which is the honest outcome. Pure.
+/// From `voltage-states9` (Hz) with the leading OFF entry dropped; named, not shape-matched, because
+/// other blobs share the GPU's range. Why: #3914.
 pub fn gpu_freq_table(props: &[(String, Vec<u8>)]) -> Vec<u32> {
     let Some((_, bytes)) = props.iter().find(|(k, _)| k == "voltage-states9") else {
         return Vec::new();
@@ -199,41 +109,8 @@ pub fn gpu_freq_table(props: &[(String, Vec<u8>)]) -> Vec<u32> {
     }
 }
 
-/// Assign IOReport core-channel groups to `hw.perflevelN` clusters.
-///
-/// IOReport names core channels by SoC cluster (`PCPU0`-`PCPU5`,
-/// `MCPU00`-`MCPU15`), which is not the same partition as the perf levels —
-/// this chip's 12 `Performance` cores are two IOReport clusters (`MCPU0*`
-/// and `MCPU1*`). Grouping by name PREFIX (the leading run of non-digits)
-/// collapses those back together, and the resulting group sizes are then
-/// matched to each level's core count.
-///
-/// **Core count alone is not a unique key on a chip whose perf levels have
-/// equal core counts** (e.g. a hypothetical 4-Performance + 4-Efficiency
-/// part) — matching by count only, in `groups`' BTreeMap-sorted (i.e.
-/// alphabetical, NOT tier) order, silently assigned whichever
-/// same-sized group's NAME happened to sort first to the FIRST level
-/// asking, regardless of which tier either one actually was. On a chip
-/// with `groups = {ECPU: 4 → 1200 MHz, PCPU: 4 → 3000 MHz}` (alphabetical:
-/// ECPU before PCPU) and `levels = [Performance(4), Efficiency(4)]`, the
-/// Performance cluster silently got ECPU's 1200 MHz instead of PCPU's
-/// 3000 MHz.
-///
-/// `levels` is already given in TIER order (index 0 = highest-performance
-/// tier — see [`crate::host_probe::mach_cpu::PerfLevel`]), and a
-/// higher-performance cluster always clocks at or above a
-/// lower-performance one, so a same-count tie is broken by matching the
-/// HIGHEST-mean-MHz unused candidate to the EARLIEST (highest-tier) level
-/// asking for that count. A genuine tie in BOTH count and mean MHz can't be
-/// told apart this way — left `None` rather than guessed, same as an
-/// unmatched count.
-///
-/// `groups`/`group_mean_mhz` must be sorted the same way and index-aligned
-/// (the caller uses a `BTreeMap`, so both come from the same sorted key
-/// iteration). Returns, per level, the index into `groups` that serves it —
-/// `None` when no unused group has that level's exact core count, or when
-/// the tie-break above can't disambiguate, which degrades that cluster's
-/// `mhz` to null rather than attaching another cluster's number. Pure.
+/// A same-count tie goes to the highest-mean-MHz group for the highest-tier level (#2108); a tie in
+/// both count and MHz stays `None`. `groups` and `group_mean_mhz` must be index-aligned.
 pub fn assign_groups_to_levels(
     group_sizes: &[usize],
     group_mean_mhz: &[u32],
@@ -257,12 +134,8 @@ pub fn assign_groups_to_levels(
                     Some(idx)
                 }
                 _ => {
-                    // Highest mean MHz first — matches the earliest
-                    // (highest-tier) level asking for this count.
                     candidates.sort_by(|&a, &b| group_mean_mhz[b].cmp(&group_mean_mhz[a]));
                     if group_mean_mhz[candidates[0]] == group_mean_mhz[candidates[1]] {
-                        // A genuine tie in both count and clock — cannot
-                        // disambiguate, leave unassigned rather than guess.
                         return None;
                     }
                     let idx = candidates[0];
@@ -274,15 +147,12 @@ pub fn assign_groups_to_levels(
         .collect()
 }
 
-/// The leading run of non-digit characters in an IOReport channel name —
-/// `MCPU00` and `MCPU15` both collapse to `MCPU`. Pure.
+/// `MCPU00` and `MCPU15` both collapse to `MCPU`.
 pub fn channel_prefix(name: &str) -> String {
     name.chars().take_while(|c| !c.is_ascii_digit()).collect()
 }
 
-// ── The live probe ─────────────────────────────────────────────────────────
 
-/// One channel's reading out of a delta sample.
 #[derive(Debug, Clone)]
 pub struct ChannelReading {
     pub group: String,
@@ -295,13 +165,9 @@ pub struct ChannelReading {
     pub states: Vec<(String, i64)>,
 }
 
-/// What one delta sample yielded: per-cluster mean MHz (keyed by the
-/// channel-name prefix), GPU mean MHz, and the three power rails in mW.
 #[derive(Debug, Clone, Default)]
 pub struct IoReportSample {
     pub cluster_mhz: BTreeMap<String, u32>,
-    /// Core count per cluster prefix, so the caller can match clusters to
-    /// perf levels without re-deriving the grouping.
     pub cluster_cores: BTreeMap<String, usize>,
     pub gpu_mhz: Option<u32>,
     pub cpu_mw: Option<f64>,
@@ -309,9 +175,7 @@ pub struct IoReportSample {
     pub ane_mw: Option<f64>,
 }
 
-/// Fold a delta sample's channel readings into an [`IoReportSample`]. Pure —
-/// this is where every number the probe reports is actually computed, so the
-/// whole derivation is unit-testable from fixtures without IOReport present.
+/// Pure: every number the probe reports is computed here, so it tests from fixtures.
 pub fn fold_readings(
     readings: &[ChannelReading],
     cpu_tables: &BTreeMap<usize, Vec<u32>>,
@@ -320,10 +184,7 @@ pub fn fold_readings(
 ) -> IoReportSample {
     let mut out = IoReportSample::default();
     let mut per_cluster: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-    // Energy rails accumulate: an Ultra part reports `DIE_0_CPU Energy` and
-    // `DIE_1_CPU Energy` as separate channels, and a chip with several ANE
-    // blocks reports `ANE0`, `ANE1`, … — summing is the only reading of
-    // "the CPU drew N mW" that stays true across package topologies.
+    // Rails sum: an Ultra part reports one CPU Energy channel per die, several ANE blocks one each.
     let (mut cpu, mut gpu, mut ane) = (None::<f64>, None::<f64>, None::<f64>);
 
     for r in readings {
@@ -331,9 +192,7 @@ pub fn fold_readings(
             let Some(n_active) = active_state_count(&r.states) else {
                 continue;
             };
-            // A channel's own DVFS-state count picks its table; a channel
-            // whose count matches no table contributes nothing (null), which
-            // is why one unrecognized cluster can't poison the others.
+            // A channel whose state count matches no table contributes null, so one unknown cluster cannot poison the rest.
             let Some(freqs) = cpu_tables.get(&n_active) else {
                 continue;
             };
@@ -383,9 +242,7 @@ mod imp {
     use std::collections::BTreeMap;
     use std::ffi::{c_void, CString};
 
-    /// Where `libIOReport` has lived. macOS 26 removed the
-    /// `PrivateFrameworks` bundle and ships only the `/usr/lib` dylib;
-    /// earlier releases had the bundle. Tried in order, first hit wins.
+    /// macOS 26 ships only the `/usr/lib` dylib; earlier releases had the `PrivateFrameworks` bundle.
     const IOREPORT_PATHS: [&str; 3] = [
         "/usr/lib/libIOReport.dylib",
         "/System/Library/PrivateFrameworks/IOReport.framework/IOReport",
@@ -425,9 +282,7 @@ mod imp {
         state_res: FnStateRes,
     }
 
-    /// `dlsym` one symbol, transmuting to its declared signature. `None` when
-    /// the symbol is absent — which makes the WHOLE probe unavailable rather
-    /// than leaving a half-bound function table that would fault on use.
+    /// `None` for an absent symbol makes the whole probe unavailable, never a half-bound table.
     unsafe fn sym<T: Copy>(handle: *mut c_void, name: &str) -> Option<T> {
         debug_assert_eq!(
             std::mem::size_of::<T>(),
@@ -469,14 +324,10 @@ mod imp {
         Some((handle, s))
     }
 
-    /// A held IOReport subscription plus the SoC's static frequency tables.
-    ///
-    /// Constructed once and reused: building the filtered channel set costs
-    /// ~75-95 ms and the frequency-table read ~7 ms, while each subsequent
-    /// sample is ~4.4 ms.
+    /// Built once and held: the filtered channel set costs ~75-95 ms, a sample ~4.4 ms, and an unfiltered
+    /// subscription 78 ms per sample. Why: #3914.
     pub struct IoReportProbe {
         syms: Syms,
-        /// The filtered channel dictionary the subscription samples against.
         chan: *mut c_void,
         subs: *mut c_void,
         prev: *const c_void,
@@ -484,19 +335,14 @@ mod imp {
         gpu_freqs: Vec<u32>,
     }
 
-    // SAFETY: every field is an owned CF/IOReport handle. The probe is never
-    // shared without external synchronization — the daemon and dispatch
-    // samplers each construct their own inside their own thread, and the
-    // process-wide `sample_host()` probe is behind a `Mutex`. `Send` is
-    // needed only so that `Mutex<HostProbe>` can live in a `static`.
+    // SAFETY: owned CF/IOReport handles, never shared unsynchronized (each sampler builds its own; the
+    // `sample_host()` probe is behind a `Mutex`); `Send` only lets `Mutex<HostProbe>` live in a `static`.
     unsafe impl Send for IoReportProbe {}
 
     impl Drop for IoReportProbe {
         fn drop(&mut self) {
-            // SAFETY: each pointer was either created by us (owned) or is
-            // null; `release` no-ops on null. The dlopen handle is
-            // deliberately NOT closed — other probes in the process may hold
-            // symbols from it, and the loader keeps one copy regardless.
+            // SAFETY: each pointer is owned or null, and `release` no-ops on null. The dlopen handle is not closed:
+            // other probes may hold symbols from it.
             unsafe {
                 iokit::release(self.prev);
                 iokit::release(self.subs as *const c_void);
@@ -506,23 +352,16 @@ mod imp {
     }
 
     impl IoReportProbe {
-        /// Build the subscription, or `None` when IOReport is unavailable on
-        /// this host. Never panics.
         pub fn new() -> Option<Self> {
-            // SAFETY: every call below is null-checked before use, and each
-            // owned CF reference is either stored on `self` (released in
-            // `Drop`) or released before returning.
+            // SAFETY: every call is null-checked before use, and each owned CF reference is stored on `self`
+            // (released in `Drop`) or released before returning.
             unsafe {
                 let (_handle, syms) = load_syms()?;
                 let all = (syms.copy_all)(0, 0);
                 if all.is_null() {
                     return None;
                 }
-                // (#2108 review finding) `all` is owned from here on, so
-                // every early return below must release it first — a `?`
-                // on `key`/`arr` would skip that (a one-time leak, since
-                // `new()` runs once per probe construction, not once per
-                // sample, but a leak all the same).
+                // (#2108) `all` is owned from here, so every early return below must release it first.
                 let Some(key) = iokit::CfString::new("IOReportChannels") else {
                     iokit::release(all);
                     return None;
@@ -539,9 +378,7 @@ mod imp {
                 let chan = iokit::dict_mutable_copy(all);
                 let sel = iokit::array_mutable(n);
                 if chan.is_null() || sel.is_null() {
-                    // Whichever of `chan`/`sel` DID allocate is a real,
-                    // owned CF reference — `release` no-ops on the null one,
-                    // so both calls are safe regardless of which failed.
+                    // `release` no-ops on null, so releasing both is safe whichever allocation failed.
                     iokit::release(chan as *const c_void);
                     iokit::release(sel as *const c_void);
                     iokit::release(all);
@@ -567,10 +404,7 @@ mod imp {
                     }
                 }
                 iokit::dict_set(chan, key.as_ptr(), sel);
-                // `chan` retained `sel` on insert, and `sel` retains each
-                // channel dict it holds (see `iokit::array_mutable`), so both
-                // our own reference to `sel` and the source dictionary can go
-                // now — the filtered channels outlive `all`.
+                // `chan` retained `sel` and `sel` retains each channel (`iokit::array_mutable`), so both can go now.
                 iokit::release(sel as *const c_void);
                 iokit::release(all);
 
@@ -600,19 +434,15 @@ mod imp {
             }
         }
 
-        /// Whether the SoC frequency tables resolved. When they didn't, power
-        /// still reports but every `mhz` field is null.
+        /// When the tables did not resolve, power still reports but every `mhz` is null.
         pub fn has_freq_tables(&self) -> bool {
             !self.cpu_tables.is_empty()
         }
 
-        /// Take one sample. Returns `None` on the FIRST call (there is no
-        /// previous sample to difference against — every number IOReport
-        /// gives us is a counter delta) and on any sampling failure.
+        /// `None` on the first call (every IOReport number is a counter delta) and on any sampling failure.
         pub fn sample(&mut self, interval_ms: u64) -> Option<IoReportSample> {
-            // SAFETY: `subs`/`chan` are non-null for the probe's lifetime
-            // (checked in `new`); the sample dictionaries are owned and
-            // released exactly once each.
+            // SAFETY: `subs`/`chan` are non-null for the probe's lifetime (checked in `new`); the sample
+            // dictionaries are owned and released exactly once each.
             unsafe {
                 let cur = (self.syms.create_samples)(
                     self.subs,
@@ -681,43 +511,8 @@ mod imp {
         }
     }
 
-    /// Every `voltage-states*` blob on the `pmgr` node — the SoC's DVFS
-    /// frequency tables. Read ONCE at probe construction (~7 ms); these are
-    /// static hardware descriptors, not counters.
-    ///
-    /// (#2137) Node identification used to gate on the presence of an
-    /// `acc-clusters` key ("the pmgr node is the one carrying
-    /// `acc-clusters`"), which is what this file was originally written
-    /// against and **verified on real M5 Max hardware** (2026-09-10:
-    /// `ioreg -c AppleARMIODevice -l` shows exactly one node —
-    /// `pmgr@80600000` — carrying both `acc-clusters` and every
-    /// `voltage-states*` key on this chip). That gate silently dropped the
-    /// whole table on M1 Max, which reported `mhz: null` everywhere even
-    /// though IOReport itself worked fine.
-    ///
-    /// The M1 key spelling itself is **not verified on hardware here** — no
-    /// M1 was available to probe directly. Third-party tooling (the
-    /// `vladkens/macmon` project, issue #47, as surfaced by a public
-    /// search — treat this as a hypothesis carried over from research, not
-    /// a fact this codebase confirmed) hard-codes `voltage-states1-sram`
-    /// (E-cluster) / `voltage-states5-sram` (P-cluster) for M1-M4 and only
-    /// falls back to `acc-clusters`-based discovery on M5, which reads as
-    /// `acc-clusters` being an M5-and-later addition — consistent with the
-    /// null-everywhere symptom in #2137 (an M1 pmgr node without
-    /// `acc-clusters` would make the OLD gate here reject it outright).
-    ///
-    /// Rather than pin the lookup to either generation's specific key
-    /// NUMBERS (1/5 vs 22/23 vs whatever a future chip uses), this drops
-    /// the node-identification gate entirely and keys off the same
-    /// `voltage-states` PREFIX the table picker already uses below —
-    /// verified on this machine to be unambiguous: `pmgr` is the only
-    /// `AppleARMIODevice` node carrying any `voltage-states*` property at
-    /// all, so no gate is needed to avoid picking up an unrelated node. If
-    /// a future generation puts unrelated `voltage-states*`-prefixed data
-    /// on some other node, `cpu_freq_tables`/`gpu_freq_table`'s own
-    /// plausibility + exact-key checks (see below) are the second line of
-    /// defense — a table that fails those checks degrades to `None` rather
-    /// than reporting a wrong frequency.
+    /// (#2137) Identified by the `voltage-states` prefix alone: the old `acc-clusters` gate dropped M1 Max's
+    /// tables. The M1 key spelling is unverified on hardware; the pickers' plausibility checks are the backstop.
     fn read_pmgr_voltage_states() -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::new();
         iokit::for_each_service("AppleARMIODevice", |props| {
@@ -734,10 +529,6 @@ mod imp {
         out
     }
 
-    /// Filters one node's already-collected property pairs down to its
-    /// `voltage-states*` entries — the generation-agnostic identification
-    /// test extracted so it can be exercised without a live IORegistry.
-    /// Pure.
     fn voltage_states_entries(
         pairs: Vec<(String, Vec<u8>)>,
     ) -> impl Iterator<Item = (String, Vec<u8>)> {
@@ -750,16 +541,7 @@ mod imp {
     mod tests {
         use super::voltage_states_entries;
 
-        /// A synthetic node shaped like #2137's report: real
-        /// `voltage-states*` keys (under the numbering third-party tooling
-        /// reports for M1 — `voltage-states1-sram`/`voltage-states5-sram`;
-        /// unverified on real M1 hardware, see the doc comment on
-        /// `read_pmgr_voltage_states`) but NO `acc-clusters` key. The OLD
-        /// gate (`if dict_get(props, "acc-clusters").is_none() { return }`)
-        /// rejected this node outright, producing an empty table and every
-        /// `mhz` field null even though the keys were right there — this is
-        /// the regression test for that: it fails if the node-identification
-        /// gate is reintroduced.
+        /// (#2137) A node with M1-style `voltage-states*` keys but no `acc-clusters` key.
         #[test]
         fn identifies_a_node_with_no_acc_clusters_key_by_its_voltage_states_prefix() {
             let pairs = vec![
@@ -799,8 +581,7 @@ mod tests {
         pairs.iter().map(|(n, v)| (n.to_string(), *v)).collect()
     }
 
-    /// Captured from this machine (M5 Max, macOS 26.5.1, 2026-08-29):
-    /// `MCPU00`'s 17-state residency list over a real delta interval.
+    /// Captured on an M5 Max (macOS 26.5.1): `MCPU00`'s 17-state residency list over a real interval.
     fn mcpu00_states() -> Vec<(String, i64)> {
         res(&[
             ("DOWN", 6_118_204),
@@ -1023,23 +804,13 @@ mod tests {
 
     #[test]
     fn groups_map_to_perf_levels_by_core_count() {
-        // This machine: groups {MCPU: 12, PCPU: 6} (BTreeMap order → MCPU
-        // first), levels [Super(6), Performance(12)]. Counts alone
-        // disambiguate here (6 ≠ 12), so mean MHz is irrelevant.
+        // This machine: groups {MCPU: 12, PCPU: 6}, levels [Super(6), Performance(12)]; counts alone disambiguate.
         let got = assign_groups_to_levels(&[12, 6], &[3200, 4200], &[6, 12]);
         assert_eq!(got, vec![Some(1), Some(0)], "Super→PCPU(6), Performance→MCPU(12)");
     }
 
-    // (#2108 review finding) A hypothetical 4-Performance + 4-Efficiency
-    // chip: two IOReport groups tie on core count, so matching by count
-    // ALONE can't tell them apart — the original bug matched whichever
-    // same-sized group's NAME sorted first (alphabetical BTreeMap order),
-    // regardless of tier, silently swapping Performance's and Efficiency's
-    // MHz. BTreeMap-sorted group order is alphabetical → keys = [ECPU,
-    // PCPU], sizes = [4, 4], mean_mhz = [1200, 3000]. `levels` is tier
-    // order: [Performance(4), Efficiency(4)] (index 0 = highest tier). The
-    // fix ties-break by mean MHz: the highest-tier level must get the
-    // highest-clocked candidate.
+    // (#2108) Equal core counts, alphabetical groups [ECPU, PCPU] at [1200, 3000] MHz: the highest tier
+    // must get the highest-clocked group.
     #[test]
     fn groups_with_equal_counts_are_consumed_once_each() {
         let got = assign_groups_to_levels(&[4, 4], &[1200, 3000], &[4, 4]);
@@ -1052,10 +823,7 @@ mod tests {
 
     #[test]
     fn groups_with_equal_count_and_equal_mhz_are_left_unassigned() {
-        // Count ties AND the clocks tie too — no signal left to
-        // disambiguate. Guessing would be wrong half the time; `None`
-        // degrades both clusters' mhz to null instead, same as an
-        // unmatched count.
+        // Count and clock both tie: `None` for both, same as an unmatched count.
         let got = assign_groups_to_levels(&[4, 4], &[1200, 1200], &[4, 4]);
         assert_eq!(got, vec![None, None], "an exact count+clock tie can't be told apart");
     }

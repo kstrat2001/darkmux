@@ -1,22 +1,5 @@
-//! `darkmux mod` (#2265) — write and read the mod store.
-//!
-//! A mod is how something COULD change: a kit of instructions plus data, in
-//! whatever form the proposer chose. **darkmux never types a kit and never
-//! opens it.** `list` previews the raw kit truncated and nothing else — no
-//! parsed fields, no diff rendering, no verdict — the same discipline
-//! `finding list` applies to an emission. Every human rendering shows an
-//! escape sequence in the kit or a field as text (`\u{1b}`), never passing
-//! it to the terminal; `--json` carries the bytes.
-//!
-//! `--mission` answers from the mod's own create-time SNAPSHOT of its
-//! findings, not from the finding store as it stands now: a mod created
-//! before its finding was synced carries no mission and will not match. The
-//! snapshot is what makes a mod self-describing, and this is its limit.
-//!
-//! This module is the CLI producer: a change made OUTSIDE darkmux, recorded by
-//! whoever made it. The runtime `create_mod` tool is the second producer, for
-//! a change made inside a dispatch; both write the same record through
-//! `darkmux_crew::mods`.
+//! darkmux never types or opens a kit. `--mission` answers from the mod's create-time snapshot of its
+//! findings, so a mod created before its finding synced matches no mission. Why: #2265.
 
 use anyhow::{Context, Result};
 use darkmux_crew::mods::{self, ModRecord};
@@ -42,37 +25,21 @@ pub struct ModList<'a> {
     pub mods: Vec<&'a ModRecord>,
 }
 
-/// How many characters of the raw kit `list` previews. Enough to recognize a
-/// mod, short enough to keep one mod on one line.
 const PREVIEW_CHARS: usize = 100;
 
-/// `mod create` — mint one mod and write it.
-///
-/// Every call mints a NEW key. Idempotence is deliberately not a goal: two
-/// agents proposing for one finding at different times are two mods, and a
-/// finding-derived key would have made the second overwrite the first.
+/// Every call mints a new key: two proposals for one finding are two mods, never an overwrite. Why: #2265.
 #[allow(clippy::too_many_arguments)]
 pub fn create(
     by: &str,
     for_keys: &[String],
     kit_source: Option<&str>,
     attachments: &[PathBuf],
-    // (#2310 P4b review, M-B) `--kit-kind` — an optional, proposer-declared
-    // hint at the kit's shape (`"unified-diff"` is the one a consumer
-    // recognizes today). Threaded straight through to `ModRecord::
-    // kit_kind`, unvalidated — see that field's own doc.
     kit_kind: Option<&str>,
-    // (#2386) `--allow-missing-finding` — record a `for` key whose finding
-    // is not in the store. Off by default: the usual cause of such a key is
-    // a typo or a copied example, and a link nothing can follow is what the
-    // store exists to prevent. On, for the deliberate case (a finding not
-    // synced yet, or one recorded on another machine).
+    // Off by default: such a key is usually a typo, and a link nothing can follow is what the store prevents. Why: #2386.
     allow_missing_finding: bool,
     json: bool,
 ) -> Result<i32> {
     let root = config_access::mods_dir();
-    // `-` is stdin, so a kit can be piped from whatever composed it without a
-    // temp file. Anything else is a path.
     let kit = match kit_source {
         None => None,
         Some("-") => {
@@ -101,24 +68,14 @@ pub fn create(
     let path = mods::record_path_at(&root, &rec.key);
 
     if json {
-        // `path` sits BESIDE the record, never inside it: `record` has to stay
-        // byte-equal to what is on disk, or a consumer that diffs the two sees
-        // a field darkmux invented.
+        // `path` sits beside the record, so `record` stays byte-equal to what is on disk.
         cli_json::emit(&ModCreated { record: &rec, path: path.to_string_lossy().into_owned() })?;
         return Ok(0);
     }
 
-    // **stdout is the KEY, alone.** The caller of this verb is usually an
-    // orchestrator that pipes the output straight into `mod show <key>`, a
-    // `--for`, or a tracker — so a second stdout line would be captured by
-    // `$(darkmux mod create …)` and turn a key into a key-plus-a-path.
-    // Everything else this command has to say goes to stderr, where it is
-    // still visible to a person and invisible to a substitution.
+    // Stdout is the key alone, for callers that capture it; everything else goes to stderr.
     println!("{}", rec.key);
-    // (#2386) Only reachable under `--allow-missing-finding` now — without
-    // it, a `for` key with no stored finding is refused before anything is
-    // written. Still named here, because the operator who asked for the
-    // link anyway should see which one is dangling.
+    // Reached only under `--allow-missing-finding`. Why: #2386.
     let missing: Vec<&str> =
         rec.context.findings.iter().filter(|f| f.missing).map(|f| f.key.as_str()).collect();
     if !missing.is_empty() {
@@ -128,7 +85,6 @@ pub fn create(
     Ok(0)
 }
 
-/// One `mod list` row: key, time, author, the findings it answers, and a kit preview.
 fn list_row(m: &ModRecord) -> String {
     let for_bit = if m.r#for.is_empty() {
         "for (none)".to_string()
@@ -139,8 +95,6 @@ fn list_row(m: &ModRecord) -> String {
         0 => String::new(),
         n => format!("  {n} attachment(s)"),
     };
-    // (#2310 P4c-2b neighbor check) A compact gate indicator, same
-    // discipline `mod show`'s own `gate` line follows.
     let gate = match (&m.gate, &m.gate_skipped_reason) {
         (Some(g), _) if g.passed => "  [gate: pass]".to_string(),
         (Some(_), _) => "  [gate: fail]".to_string(),
@@ -150,13 +104,9 @@ fn list_row(m: &ModRecord) -> String {
     format!("{}  {}  {}  [{for_bit}]{attach}{gate}\n    {}", shown(&m.key), shown(&m.ts), shown(&m.by), preview(m.kit.as_deref()))
 }
 
-/// `mod list` — every mod in the store, ts-ascending.
 pub fn list(for_key: Option<&str>, mission: Option<&str>, json: bool) -> Result<i32> {
     let root = config_access::mods_dir();
-    // The query is canonicalized to the one form every stored key is in, and
-    // a key that can address no finding is refused rather than returning an
-    // empty list — "no mods for that finding" and "that names no finding" are
-    // different answers.
+    // "No mods for that finding" and "that names no finding" are different answers.
     let for_key = for_key
         .map(|k| {
             mods::canonical_finding_key(k).with_context(|| {
@@ -168,9 +118,7 @@ pub fn list(for_key: Option<&str>, mission: Option<&str>, json: bool) -> Result<
     let rows: Vec<&ModRecord> = all
         .iter()
         .filter(|m| for_key.as_deref().is_none_or(|k| m.r#for.iter().any(|f| f == k)))
-        // The mission is matched through the `for` finding's OWN mission,
-        // copied onto the mod at create time — so the filter answers from the
-        // mod alone, and a mod naming no finding belongs to no mission.
+        // Matched through the mission copied onto the mod at create time.
         .filter(|m| mission.is_none_or(|x| mods::names_mission(m, x)))
         .collect();
 
@@ -180,8 +128,7 @@ pub fn list(for_key: Option<&str>, mission: Option<&str>, json: bool) -> Result<
     }
 
     if rows.is_empty() {
-        // An empty RESULT and an empty STORE need different remedies, so they
-        // must not print the same line.
+        // An empty result and an empty store need different remedies.
         let filtered = for_key.is_some() || mission.is_some();
         if filtered && !all.is_empty() {
             println!("(no mods match — {} in the store)", all.len());
@@ -206,7 +153,6 @@ pub fn list(for_key: Option<&str>, mission: Option<&str>, json: bool) -> Result<
     Ok(0)
 }
 
-/// The `gate` line of `mod show`: passed, failed, skipped (with why), or not yet gated.
 fn gate_summary(rec: &ModRecord) -> String {
     match (&rec.gate, &rec.gate_skipped_reason) {
         (Some(g), _) if g.passed => format!("passed ({})", shown(&g.command)),
@@ -216,10 +162,7 @@ fn gate_summary(rec: &ModRecord) -> String {
     }
 }
 
-/// (#2265, 5.0) The `mod show` lines for the fields a darkmux-written mod
-/// adds: the convergence handle, the proposing role, the planned site. Each
-/// line appears only when its field is present, so a schema-2 record or a
-/// `mod create` mod renders as before.
+/// Each line appears only when its field is present, so a schema-2 record renders as before. Why: #2265.
 fn provenance_lines(rec: &ModRecord) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(k) = &rec.change_key {
@@ -236,8 +179,6 @@ fn provenance_lines(rec: &ModRecord) -> Vec<String> {
     lines
 }
 
-/// The `for` lines of `mod show`: each finding the mod answers, with its
-/// mission, or `(none)`.
 fn for_lines(rec: &ModRecord) -> Vec<String> {
     if rec.r#for.is_empty() {
         return vec!["for       (none)".to_string()];
@@ -256,7 +197,6 @@ fn for_lines(rec: &ModRecord) -> Vec<String> {
         .collect()
 }
 
-/// The `attachments` section of `mod show`, empty when the mod has none.
 fn attachment_lines(rec: &ModRecord, root: &Path) -> Vec<String> {
     if rec.attachments.is_empty() {
         return Vec::new();
@@ -267,35 +207,19 @@ fn attachment_lines(rec: &ModRecord, root: &Path) -> Vec<String> {
 }
 
 fn attachment_line(rec: &ModRecord, root: &Path, name: &str) -> String {
-    // Checked BEFORE the path is joined or stat'd: a recorded name is data
-    // off disk, and only a plain basename addresses a file inside this mod's
-    // own directory.
+    // Checked before the path is joined: a recorded name is data off disk.
     if !mods::is_safe_basename(name) {
         return format!("  {}  (not a usable file name — skipped)", shown(name));
     }
     let path = mods::attachments_dir_at(root, &rec.key).join(name);
     match std::fs::metadata(&path).map(|m| m.len()) {
         Ok(n) => format!("  {}  ({n} bytes)", shown(name)),
-        // A recorded attachment whose file is gone is a fact worth showing,
-        // not a reason to fail the read.
         Err(_) => format!("  {}  (missing from {})", shown(name), shown(&path.display().to_string())),
     }
 }
 
-/// `mod show`'s whole text for `rec`. Every field a model or a peer can
-/// have written goes through ONE escape step (`escape_text`, one line per
-/// field; the kit through `escape_text_keeping_lines`), so an escape
-/// sequence in it is shown as text and never acted on by the terminal.
-///
-/// A mod the host wrote PARTIALLY says so above the kit: the `warnings`
-/// field exists so the record is honest about what was dropped, and a
-/// rendering that hid it would make the record look whole again.
-///
-/// The kit is the proposer's own text, printed unindented, unparsed, and
-/// with NOTHING appended: a trailing newline this did not receive is one it
-/// must not add. This rendering is for reading; the byte-exact channel a
-/// script should use is `mod show --json | jq -j .kit`, named in the verb's
-/// own `--help`.
+/// A partially written mod says so above the kit, and the kit prints with nothing appended.
+/// The byte-exact channel is `mod show --json | jq -j .kit`. Why: #2265.
 fn show_text(rec: &ModRecord, root: &Path) -> String {
     let mut lines = vec![
         format!("mod       {}", shown(&rec.key)),
@@ -304,9 +228,7 @@ fn show_text(rec: &ModRecord, root: &Path) -> String {
         format!("kind      {}", shown(rec.kit_kind.as_deref().unwrap_or("(untyped)"))),
     ];
     lines.extend(provenance_lines(rec));
-    // (#2310 P4c-2b neighbor check) `mods.gate` is the one write path
-    // besides `mod create`/the runtime `create_mod` tool that mutates a
-    // stored mod, so a gated mod must not look identical to a never-gated one.
+    // A gated mod must not look identical to a never-gated one. Why: #2310.
     lines.push(format!("gate      {}", gate_summary(rec)));
     lines.extend(for_lines(rec));
     lines.extend(attachment_lines(rec, root));
@@ -321,12 +243,9 @@ fn show_text(rec: &ModRecord, root: &Path) -> String {
     text
 }
 
-/// `mod show <key>` — one record, whole, the kit as its proposer wrote it
-/// with every escape sequence shown as text ([`show_text`]).
 pub fn show(key: &str, json: bool) -> Result<i32> {
     let root = config_access::mods_dir();
-    // An invalid key and a missing one need different remedies, so they must
-    // not print the same line — the same split `finding show` makes.
+    // An invalid key and a missing one need different remedies.
     if !mods::is_safe_key(key) {
         eprintln!("not a mod key: {key} (expected a minted key, e.g. mod-1788423454-3b4ef1)");
         return Ok(1);
@@ -348,9 +267,6 @@ pub fn show(key: &str, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// A one-line, TRUNCATED clip of the kit's own text — whitespace runs
-/// collapsed so it fits a line, then cut. Plain text, not JSON: the kit is
-/// never parsed, and this is a glance at it, not an interpretation of it.
 fn preview(kit: Option<&str>) -> String {
     let compact = shown(&kit.unwrap_or("(attachments only)").split_whitespace().collect::<Vec<_>>().join(" "));
     if compact.chars().count() <= PREVIEW_CHARS {
@@ -392,8 +308,6 @@ mod tests {
         );
     }
 
-    /// An OSC 0 title, a screen clear and an OSC 52 clipboard write, the
-    /// kind of bytes a local seat can put in a kit through `create_mod`.
     const HOSTILE: &str = "\x1b]0;owned\x07\x1b[2J\x1b]52;c;aGk=\x07\u{9b}2J\u{202e}";
 
     fn hostile() -> ModRecord {

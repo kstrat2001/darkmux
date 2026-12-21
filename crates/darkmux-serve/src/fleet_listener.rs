@@ -1,42 +1,5 @@
-//! The work-submission listener (#2916, stage 1).
-//!
-//! A second listener beside the viewer port, bound ONLY to the overlay
-//! address the identity provider reports for this machine (never `0.0.0.0`,
-//! never a LAN address, never loopback), so every connection it accepts has a
-//! real peer address the provider can name. It is deliberately not behind
-//! `tailscale serve`: that front proxies to loopback, so every peer would
-//! arrive as 127.0.0.1 and could not be told apart.
-//!
-//! Two routes, `POST /fleet/work` (a job, or a check of one: `mode: check`
-//! answers what a run would meet and runs nothing) and `GET /fleet/card` (this
-//! machine's card, and what this machine lets the caller do), and every
-//! request on this listener (any path) is AUTHENTICATED first
-//! ([`darkmux_fleet::authenticate`]): the fleet token, then the connecting
-//! node (the provider's answer for the socket's peer address), then "not this
-//! machine". That is all a card read needs: a machine is visible to every
-//! fleet node that authenticates, whether or not it lets that node run work,
-//! and the grant is reported as data ([`crate::machine_card::CardGrant`]).
-//! A job is then AUTHORIZED ([`darkmux_fleet::authorize`], the allow-list) by
-//! the submission handler; the scope check after parsing is
-//! [`darkmux_fleet::check_scope`]. All are pure and table-tested in
-//! `darkmux-fleet`; this module is the wiring, tested over real HTTP with a
-//! fake provider.
-//!
-//! **Cost (#2916 self-QA, #3004).** The identity lookup runs the provider's
-//! tool (~25 ms measured on the laptop, 2026-09-27). For a JOB it runs on
-//! every request, uncached: a submitted job occupies the machine for minutes,
-//! and without a cache a node leaving the network takes effect on the very
-//! next request. For a CARD read, which every peer's fleet view repeats about
-//! every five seconds, the answer is kept per address for
-//! [`IdentityCache::TTL`], and the card itself is served from a
-//! [`crate::machine_card::CardCache`], so a card read costs neither a
-//! provider call nor a specs gather while the caches are warm. The allow-list
-//! is read from `config.json` on every authorization (a few KB), so `machine
-//! trust` / `untrust` need no daemon restart. A caller without the token costs
-//! one constant-time compare and never makes this machine spawn anything.
-//! Refusal log lines are throttled per address ([`RefusalLog`]: five a minute,
-//! the rest counted), so a caller with the wrong token cannot grow this
-//! machine's log.
+//! Bound only to this machine's overlay address, never behind `tailscale serve` (it would make every peer
+//! 127.0.0.1); every request is authenticated, and a job is then authorized. Why: #2916, #3004.
 
 use axum::{
     body::Bytes,
@@ -61,72 +24,50 @@ type AllowList = BTreeMap<String, AcceptWorkEntry>;
 type ResolveProfile = dyn Fn(&str, Option<&str>) -> ProfileResolution + Send + Sync;
 type ExecuteJob = dyn Fn(WorkJob, String, String) -> anyhow::Result<DispatchResult> + Send + Sync;
 
-/// Everything the listener needs, injectable so tests drive the real router
-/// over a real socket with a fake provider and a fake executor.
+/// Injectable, so tests drive the real router over a real socket with a fake provider and executor.
 #[derive(Clone)]
 pub(crate) struct FleetListenerState {
-    /// This machine's name (its `machine_id`).
     pub receiver: String,
-    /// This machine's hardware uid, when it has one (#3028): a job that
-    /// carries its target's uid is checked against this, not the name.
+    /// A job that carries its target's uid is checked against this, not the name. Why: #3028.
     pub receiver_uid: Option<String>,
     pub provider: Arc<dyn IdentityProvider>,
-    /// This machine's own node id: a request from it is refused.
+    /// A request from it is refused.
     pub local_node_id: Option<String>,
-    /// The expected fleet token, read per request (`None` = not configured).
+    /// Read per request (`None` = not configured).
     pub token: Arc<dyn Fn() -> Option<String> + Send + Sync>,
-    /// The allow-list, read per request. An error refuses everything.
+    /// Read per request; an error refuses everything.
     pub allow_list: Arc<dyn Fn() -> Result<AllowList, String> + Send + Sync>,
-    /// (role, requested profile) → what this machine would run.
     pub resolve_profile: Arc<ResolveProfile>,
-    /// Runs an admitted, in-scope job on the resolved profile. Blocking.
+    /// Blocking.
     pub execute: Arc<ExecuteJob>,
-    /// (#2916 stage 2) The submitted jobs running now, by the seat each
-    /// holds: one per local model, one endpoint's jobs up to its
-    /// `limits.concurrent_calls` (one at a time when it declares none).
+    /// One seat per local model; one endpoint's jobs up to its `limits.concurrent_calls`. Why: #2916.
     pub seats: Arc<SeatBook>,
-    /// (#2916 stage 2) What a job whose seat is busy gets: `refuse` or
-    /// `queue` (`fleet.busy_policy`, read once at start).
+    /// Read once at start. Why: #2916.
     pub busy_policy: BusyPolicy,
-    /// Queued jobs per sending node, capped like its requests in flight
-    /// ([`NODE_CAP`]), so a queue cannot grow without bound.
+    /// Capped like requests in flight, so a queue cannot grow without bound.
     pub queue_slots: Arc<KeySlots<String>>,
-    /// How often a waiting sender hears that its job is still queued.
     pub queue_heartbeat: std::time::Duration,
-    /// How long a queued job may wait for its seat ([`queue_deadline`]).
     pub queue_limits: QueueLimits,
-    /// How long a submission's body may take to arrive ([`BODY_READ_TIMEOUT`]).
     pub body_read_timeout: std::time::Duration,
-    /// Per-peer throttle on refusal log lines.
     pub refusal_log: Arc<RefusalLog>,
-    /// (#2916 round 3 C5) Requests in flight per admitted NODE, so a node
-    /// that spreads connections over several addresses (a subnet router)
-    /// is still capped once it is identified.
+    /// So a node spreading connections over several addresses (a subnet router) is still capped. Why: #2916.
     pub node_slots: Arc<KeySlots<String>>,
-    /// Card reads in flight per admitted NODE ([`CARD_NODE_CAP`]). A card read
-    /// is not a job: it takes a slot of its own, so a sender whose jobs fill
-    /// its [`node_slots`](Self::node_slots) still gets its card, and a poller
-    /// still cannot ask for more than a few at a time.
+    /// A slot of its own, so a sender whose jobs fill its slots still gets its card. Why: #3004.
     pub card_slots: Arc<KeySlots<String>>,
-    /// (#2947) This machine's dispatch-scope config preflight, run per
-    /// submission before the job is accepted. `Err` carries the refusal
-    /// text. Production: `darkmux_crew::user_files::preflight(Scope::Dispatch)`.
+    /// `Err` carries the refusal text. Why: #2947.
     pub config_preflight: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-    /// (#3004) This machine's gathered card, kept for its TTL so a burst of
-    /// card reads costs one gather.
+    /// Why: #3004.
     pub card_cache: Arc<crate::machine_card::CardCache>,
-    /// (#3004) Identity lookups for card reads, kept per address for a few
-    /// seconds. A job's admission never reads it.
+    /// A job's admission never reads it. Why: #3004.
     pub identity_cache: Arc<IdentityCache>,
 }
 
-/// (#2947) The production config preflight a submission runs.
+/// Why: #2947.
 pub(crate) fn dispatch_config_preflight() -> Result<(), String> {
     darkmux_crew::user_files::preflight(darkmux_types::config_enum::Scope::Dispatch).map_err(|e| e.to_string())
 }
 
 impl FleetListenerState {
-    /// The listener's admission inputs, as [`Admission`] takes them.
     pub(crate) fn admission(&self) -> Admission {
         let local = self.local_node_id.clone();
         Admission {
@@ -138,9 +79,6 @@ impl FleetListenerState {
         }
     }
 
-    /// Production wiring: the configured provider, the serve token, the
-    /// allow-list from `config.json`, this machine's registry, and
-    /// `darkmux_fleet::execute_job`.
     pub(crate) fn production(
         receiver: String,
         provider: Arc<dyn IdentityProvider>,
@@ -175,8 +113,6 @@ impl FleetListenerState {
     }
 }
 
-/// The listener's router: work submission and the card read, both behind the
-/// gate.
 pub(crate) fn router(state: FleetListenerState) -> Router {
     Router::new()
         .route(darkmux_fleet::SUBMISSION_PATH, axum::routing::post(submit_route))
@@ -185,24 +121,17 @@ pub(crate) fn router(state: FleetListenerState) -> Router {
         .with_state(state)
 }
 
-/// (#2916 re-review MUST 2) Refusals are logged at most
-/// [`RefusalLog::PER_WINDOW`] times per peer address per minute; the rest
-/// are counted, and the count is logged once the next minute begins. A
-/// peer hammering the listener could otherwise grow the daemon's log
-/// (under `brew services`, an unrotated file) without bound.
+/// A peer hammering the listener could otherwise grow the daemon's (unrotated) log without bound. Why: #2916.
 pub(crate) struct RefusalLog {
     peers: Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32, u64)>>,
-    /// (#2916 round 3 C6) Refusals from addresses the full table could not
-    /// track: counted here, never dropped silently.
+    /// Counted, never dropped silently. Why: #2916.
     overflow: std::sync::atomic::AtomicU64,
-    /// Lines actually written (for tests).
     pub written: std::sync::atomic::AtomicU64,
 }
 
-/// What to do with one refusal's log line.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LogDecision {
-    /// Write it; `Some(k)`: first say `k` lines were suppressed last window.
+    /// `Some(k)`: first say `k` lines were suppressed last window.
     Write(Option<u64>),
     Suppress,
 }
@@ -244,10 +173,7 @@ impl RefusalLog {
         }
     }
 
-    /// (#2916 round 3 C6) Report counts nobody has reported yet, on a
-    /// timer rather than only on the next refusal: every address whose
-    /// minute has ended with suppressed lines, and the overflow counter.
-    /// Returns the lines it wrote (for tests).
+    /// On a timer, not only on the next refusal. Why: #2916.
     pub(crate) fn flush(&self, now: std::time::Instant) -> Vec<String> {
         let mut lines = Vec::new();
         {
@@ -298,9 +224,7 @@ fn refuse(state: &FleetListenerState, peer: Option<std::net::IpAddr>, r: &Refusa
     (code, Json(r.reply(receiver))).into_response()
 }
 
-/// (#2916 stage 2 review F1) A hash of the fleet token a request was
-/// admitted with. Kept with a queued job so the token can be checked again
-/// when its seat frees, without keeping the token itself.
+/// Kept with a queued job so the token is checked again when its seat frees, without keeping it. Why: #2916.
 #[derive(Clone, Copy)]
 pub(crate) struct TokenFingerprint([u8; 32]);
 
@@ -309,8 +233,7 @@ impl TokenFingerprint {
         Self(*blake3::hash(token.as_bytes()).as_bytes())
     }
 
-    /// The token gate against the token in force NOW: the same token the
-    /// request was admitted with, a different one (rotated), or none.
+    /// The same token, a different one (rotated), or none.
     fn check_now(&self, now: Option<String>) -> TokenCheck {
         match now.filter(|t| !t.is_empty()) {
             None => TokenCheck::NotConfigured,
@@ -320,7 +243,7 @@ impl TokenFingerprint {
     }
 }
 
-/// Constant-time-ish comparison (same shape as the viewer's `tokens_match`).
+/// The same shape as the viewer's `tokens_match`.
 fn tokens_match(presented: &[u8], expected: &[u8]) -> bool {
     if presented.len() != expected.len() {
         return false;
@@ -344,32 +267,23 @@ fn check_token(headers: &axum::http::HeaderMap, expected: Option<String>) -> Tok
     }
 }
 
-/// Why a request is being admitted: a card read may be served from a recent
-/// identity lookup, a job may not.
+/// A card read may be served from a recent identity lookup, a job may not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purpose {
     Card,
     Work,
 }
 
-/// Identity lookups kept per peer address: here for card reads only, and
-/// (#3560) for every request through `client serve`'s tailnet entry
-/// ([`crate::client_tailnet::device_at`]). Only a lookup that named a node is
-/// kept: an outage or an unplaced address is asked again the next time, so a
-/// recovered provider is seen at once.
+/// Only a lookup that named a node is kept, so a recovered provider is seen at once. Why: #3004, #3560.
 pub(crate) struct IdentityCache {
     slots: Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, NodeIdentity)>>,
 }
 
 impl IdentityCache {
-    /// How long a lookup is served. A card read states a card and a grant to
-    /// a caller that already holds the fleet token; a job never reads this
-    /// cache. (#3560) A tailnet request through `client serve`'s entry has
-    /// already shown its device's token and user, and what is kept (an
-    /// address's device) changes only if Tailscale gives that address to
-    /// another device, which it does not do while the device exists.
+    /// A job never reads this cache; a tailnet address's device changes only if Tailscale reassigns it.
+    /// Why: #3004, #3560.
     pub(crate) const TTL: std::time::Duration = std::time::Duration::from_secs(10);
-    /// The most addresses kept: a full table stops caching, it does not evict.
+    /// A full table stops caching, it does not evict.
     const MAX: usize = 256;
 
     pub(crate) fn new() -> Self {
@@ -393,27 +307,20 @@ impl IdentityCache {
     }
 }
 
-/// The two steps that make a caller a fleet peer this machine works for:
-/// [`Admission::authenticate`] (the fleet token, the connecting node as the
-/// overlay network names it, not this machine) and [`Admission::authorize`]
-/// (the allow-list). The gate runs the first for every request; a job runs the
-/// second as well, and a card read reports its result as data.
+/// The gate authenticates every request; a job also authorizes, a card read reports the result as data.
 #[derive(Clone)]
 pub(crate) struct Admission {
     pub provider: Arc<dyn IdentityProvider>,
-    /// This machine's own node id, read per request: a request from it is
-    /// refused.
+    /// Read per request: a request from it is refused.
     pub local_node_id: Arc<dyn Fn() -> Option<String> + Send + Sync>,
-    /// The expected fleet token, read per request (`None` = not configured).
+    /// Read per request (`None` = not configured).
     pub token: Arc<dyn Fn() -> Option<String> + Send + Sync>,
-    /// The allow-list, read per request. An error refuses everything.
+    /// Read per request; an error refuses everything.
     pub allow_list: Arc<dyn Fn() -> Result<AllowList, String> + Send + Sync>,
     pub identity_cache: Arc<IdentityCache>,
 }
 
 impl Admission {
-    /// The identity lookup for `peer`: the provider's answer, or for a card
-    /// read a recent one.
     fn identify(&self, peer: std::net::IpAddr, purpose: Purpose) -> Result<Option<NodeIdentity>, String> {
         let now = std::time::Instant::now();
         if purpose == Purpose::Card {
@@ -428,11 +335,7 @@ impl Admission {
         answer
     }
 
-    /// Token, then the connecting node, then "not this machine", in that
-    /// order. A caller without the token is answered before this machine runs
-    /// the provider's tool. On success the fingerprint of the token in force
-    /// comes back with the node, so a queued job can be checked against it
-    /// again later.
+    /// A caller without the token is answered before this machine runs the provider's tool. Why: #2916.
     pub(crate) async fn authenticate(
         &self,
         peer: std::net::IpAddr,
@@ -446,9 +349,7 @@ impl Admission {
             (TokenCheck::Mismatch, _) => return Err(Refusal::Token),
             (TokenCheck::Match, None) | (TokenCheck::NotConfigured, _) => return Err(Refusal::NoTokenConfigured),
         };
-        // The identity lookup is blocking (a subprocess) and runs only after
-        // the token matched: `authenticate` calls this closure after its own
-        // token check.
+        // Blocking (a subprocess), and runs only after the token matched.
         let this = self.clone();
         let provider_name = self.provider.provider_name().to_string();
         let decision = tokio::task::spawn_blocking(move || {
@@ -467,8 +368,7 @@ impl Admission {
         }
     }
 
-    /// What an authenticated node may do here: its allow-list entry. Read
-    /// after the identity lookup, so an `untrust` during it is seen.
+    /// Read after the identity lookup, so an `untrust` during it is seen.
     pub(crate) async fn authorize(&self, node: NodeIdentity) -> Result<Admitted, Refusal> {
         let allow = self.allow_list.clone();
         match tokio::task::spawn_blocking(move || darkmux_fleet::authorize(&node, || allow())).await {
@@ -478,14 +378,12 @@ impl Admission {
     }
 }
 
-/// A caller that passed [`Admission::authenticate`]: the node the overlay
-/// network named. It carries no grant; a handler that needs one authorizes.
+/// It carries no grant; a handler that needs one authorizes.
 #[derive(Clone)]
 pub(crate) struct Authenticated {
     pub node: NodeIdentity,
 }
 
-/// Which slot table a request counts against once its caller is admitted.
 fn slots_for<'a>(state: &'a FleetListenerState, req: &Request) -> &'a Arc<KeySlots<String>> {
     if req.method() == axum::http::Method::GET && req.uri().path() == darkmux_fleet::CARD_PATH {
         &state.card_slots
@@ -494,11 +392,7 @@ fn slots_for<'a>(state: &'a FleetListenerState, req: &Request) -> &'a Arc<KeySlo
     }
 }
 
-/// The gate on EVERY request: token, network identity, not this machine
-/// ([`Admission::authenticate`]). The allow-list is not the gate's: a job
-/// authorizes in its handler, a card read reports the grant. A request with no
-/// peer address (no `ConnectInfo`) is refused: absence of evidence is not a
-/// peer.
+/// A request with no peer address is refused: absence of evidence is not a peer.
 async fn gate(State(state): State<FleetListenerState>, mut req: Request, next: Next) -> Response {
     let Some(peer) = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()) else {
         return refuse(
@@ -517,9 +411,8 @@ async fn gate(State(state): State<FleetListenerState>, mut req: Request, next: N
             let Some(_node_slot) = slots_for(&state, &req).try_take(node.node_id.clone()) else {
                 return refuse(&state, Some(peer), &Refusal::TooManyAtOnce { peer: node.name.clone() });
             };
-            // (#2916 stage 2 review F1) Which token was in force, so a job
-            // queued now can be checked against the token in force when its
-            // seat frees. A fingerprint, never the token.
+            // A fingerprint, never the token, so a queued job is checked against the token in force later.
+            // Why: #2916.
             req.extensions_mut().insert(fingerprint);
             req.extensions_mut().insert(Authenticated { node });
             next.run(req).await
@@ -528,27 +421,19 @@ async fn gate(State(state): State<FleetListenerState>, mut req: Request, next: N
     }
 }
 
-/// How an admitted, in-scope job gets its seat.
 enum Start {
-    /// The seat was free: the job holds it now.
     Now(SeatGuard),
-    /// The seat is busy and this machine queues (`fleet.busy_policy =
-    /// queue`): the job waits for it until `deadline`, holding one of its
-    /// sender's queue slots while it waits.
+    /// It holds one of its sender's queue slots while it waits.
     Queued { what: String, queue_slot: KeySlot<String>, deadline: std::time::Instant },
 }
 
-/// One line of a reply body. Every body is newline-delimited JSON: one line
-/// for every answer except a waited-on queued job, whose body carries a
-/// `queued` line (again every heartbeat) before the final one.
+/// Newline-delimited JSON: a waited-on queued job's body repeats `queued` every heartbeat.
 fn reply_line(reply: &SubmissionReply) -> String {
     let mut s = serde_json::to_string(reply).unwrap_or_else(|_| "{\"status\":\"error\"}".into());
     s.push('\n');
     s
 }
 
-/// The final reply for a finished job, and its HTTP status (for a body that
-/// is not streamed).
 fn finished_reply(
     base: &SubmissionReply,
     result: Option<anyhow::Result<DispatchResult>>,
@@ -563,8 +448,7 @@ fn finished_reply(
                 ..with_status(base, ReplyStatus::Completed)
             },
         ),
-        // (#3505) A dispatch refused before its role ran carries its code,
-        // the same reading its `dispatch.error` record's takes.
+        // Why: #3505.
         Some(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             SubmissionReply {
@@ -583,12 +467,10 @@ fn finished_reply(
     }
 }
 
-/// `base` (machine, session, profile) with `status`.
 fn with_status(base: &SubmissionReply, status: ReplyStatus) -> SubmissionReply {
     SubmissionReply { status, ..base.clone() }
 }
 
-/// The `queued` line a waiting sender reads.
 fn queued_reply(base: &SubmissionReply, receiver: &str, what: &str) -> SubmissionReply {
     SubmissionReply {
         reason: Some(format!("{receiver} is busy ({what}); the job is queued and runs when its seat frees")),
@@ -596,27 +478,14 @@ fn queued_reply(base: &SubmissionReply, receiver: &str, what: &str) -> Submissio
     }
 }
 
-/// (#2916 stage 2 review C1) How long a job may wait for its seat, or
-/// `None` when it cannot wait at all. A job the sender waits on must finish
-/// inside its connection's lifetime, so its queue time is what the
-/// connection has left after the job's run needs (its timeout, the
-/// sandbox's first-use setup, the answer's slack: the same bound the
-/// sender's read deadline is, `darkmux_fleet::WaitBudget::run_needs`); a
-/// job queued without `--wait` may wait [`QueueLimits::no_wait_max_age`].
-///
-/// The job's `timeout_seconds` bounds a tool-less (hosted single-shot)
-/// call; a container-agentic dispatch runs on its inactivity budget
-/// instead and can outlast it. Such a run can outlive the connection: the
-/// job keeps running here, and the sender reports that the answer was lost
-/// and the job may still be running, naming the session to follow.
+/// What the connection has left after the run's needs; an agentic run can outlast its timeout and the
+/// connection, and keeps running here. Why: #2916, #3647.
 fn queue_deadline(limits: &QueueLimits, wait: bool, job: &WorkJob) -> Option<std::time::Instant> {
     let window = if wait { limits.budget.queue_room(job) } else { limits.no_wait_max_age };
     (!window.is_zero()).then(|| std::time::Instant::now() + window)
 }
 
-/// What a busy seat means for a job under this machine's busy policy: how
-/// long it may wait for the seat, or the refusal it gets instead. The one
-/// reading of `fleet.busy_policy`, shared by a real start and a check.
+/// The one reading of `fleet.busy_policy`, shared by a real start and a check.
 fn wait_or_refuse(
     state: &FleetListenerState,
     sub: &WorkSubmission,
@@ -635,8 +504,7 @@ fn wait_or_refuse(
     }
 }
 
-/// A waited-on job whose run does not fit one connection here is refused
-/// before it starts: the connection would end before its answer is sent.
+/// Refused before it starts: the connection would end before its answer is sent. Why: #3647.
 fn fits_its_connection(limits: &QueueLimits, sub: &WorkSubmission) -> Result<(), Refusal> {
     if !sub.wait {
         return Ok(());
@@ -644,8 +512,6 @@ fn fits_its_connection(limits: &QueueLimits, sub: &WorkSubmission) -> Result<(),
     limits.budget.fits(&sub.job).map_err(|detail| Refusal::TooLongToWait { detail })
 }
 
-/// Decide how a scoped job starts: its seat now, a place in the queue, or a
-/// refusal (busy, or too long for one connection).
 fn start_or_refuse(
     state: &FleetListenerState,
     admitted: &Admitted,
@@ -665,9 +531,7 @@ fn start_or_refuse(
     }
 }
 
-/// What [`start_or_refuse`] would decide for a scoped job right now, without
-/// taking a seat or a queue slot: the seat it meets, or the refusal a run
-/// would get.
+/// Without taking a seat or a queue slot.
 fn seat_outlook(
     state: &FleetListenerState,
     admitted: &Admitted,
@@ -683,8 +547,7 @@ fn seat_outlook(
     }
 }
 
-/// The `checked` reply for a scoped job: the profile it would run on and
-/// what it meets. Nothing ran, and no seat or queue slot was held.
+/// Nothing ran, and no seat or queue slot was held.
 fn checked_reply(
     state: &FleetListenerState,
     admitted: &Admitted,
@@ -714,24 +577,16 @@ fn checked_reply(
     })
 }
 
-/// Everything a submitted job's worker thread needs.
 struct Worker {
     state: FleetListenerState,
     admitted: Admitted,
-    /// The fleet token the request was admitted with.
     token: TokenFingerprint,
     peer: std::net::IpAddr,
     job: WorkJob,
     scoped: ScopedJob,
     base: SubmissionReply,
-    /// A waited-on queued job's reply stream. Closed = the sender hung up.
-    /// A sender that closes its connection is noticed within moments (the
-    /// next heartbeat write fails). One that vanishes without closing it
-    /// (a machine that sleeps, a dropped network) is noticed only when TCP
-    /// gives up on the connection, and its job may run if its seat frees
-    /// first.
+    /// Closed = the sender hung up; one that vanishes unclosed is noticed only when TCP gives up.
     progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    /// The result, for a job that is not streamed.
     result_tx: tokio::sync::oneshot::Sender<anyhow::Result<DispatchResult>>,
 }
 
@@ -740,8 +595,6 @@ impl Worker {
         self.progress.as_ref().is_some_and(|p| p.is_closed())
     }
 
-    /// A refusal decided after the job was answered `queued`: to a waiting
-    /// sender as the last line of its reply, and to the log either way.
     fn refuse_late(&self, r: &Refusal) {
         let receiver = &self.state.receiver;
         self.state.refusal_log.log(
@@ -754,31 +607,13 @@ impl Worker {
         }
     }
 
-    /// (#2916 stage 2 review M1, F1) A queued job is checked again when its
-    /// seat frees, against the state of THIS moment, and still runs on the
-    /// seat it waited for, or not at all.
-    ///
-    /// Every gate the request passed is passed again, in the gate's own
-    /// order, through the one `darkmux_fleet::admit`: the fleet token (the
-    /// one `state.token` gives now, against the one the request was
-    /// admitted with), the network identity of the same peer address (still
-    /// a node, still this node, never this machine's own), then the
-    /// allow-list (readable, read AFTER the lookup so an `untrust` during it
-    /// is seen) and the entry for that node; then the config preflight and
-    /// the scope. The per-node request cap is not a trust gate and is not
-    /// re-applied. Returns the entry as it stands now and the profile.
-    ///
-    /// In production the daemon reads the fleet token once
-    /// (`serve_token`'s Keychain tier and `serve.token_keychain` are cached
-    /// for the process), so a rotated or removed token is seen only after a
-    /// restart, which drops the queue anyway; the token check here holds
-    /// for whatever `state.token` returns.
+    /// Every gate is passed again in the gate's order, through the one `darkmux_fleet::admit`; the per-node cap
+    /// is not a trust gate. Why: #2916.
     fn recheck(&self) -> Result<(Admitted, String), Refusal> {
         let state = &self.state;
         let token = self.token.check_now((state.token)());
         let provider = &state.provider;
-        // `admit` reads the allow-list only after the identity lookup, so an
-        // `untrust` that lands while the provider answers is still seen.
+        // The allow-list is read after the identity lookup, so an `untrust` during it is seen. Why: #2916.
         let admitted = darkmux_fleet::admit(
             token,
             || provider.identify(self.peer).map_err(|e| format!("{e:#}")),
@@ -787,8 +622,7 @@ impl Worker {
             state.local_node_id.as_deref(),
             || (state.allow_list)(),
         )?;
-        // The address now belongs to another node (one the allow-list also
-        // trusts): not the machine that queued this job.
+        // The address now belongs to another node: not the machine that queued this job.
         if admitted.node_id != self.admitted.node_id {
             return Err(Refusal::NotOnOverlay {
                 provider: provider.provider_name().to_string(),
@@ -803,9 +637,7 @@ impl Worker {
         Ok((admitted, now.profile))
     }
 
-    /// Wait for the seat, then check again; the seat, the allow-list entry
-    /// as it stands now and the profile to run on, or `None` when the job
-    /// ends here (its end already reported).
+    /// `None` when the job ends here, its end already reported.
     fn wait_for_seat(
         &self,
         queue_slot: KeySlot<String>,
@@ -819,7 +651,6 @@ impl Worker {
                 let _ = p.send(reply_line(&queued_reply(&self.base, receiver, &o.what)));
             }
         });
-        // Waiting is over, however it ended: the sender's queue slot frees.
         drop(queue_slot);
         match waited {
             Waited::Cancelled => {
@@ -841,7 +672,6 @@ impl Worker {
         }
     }
 
-    /// The worker thread's body.
     fn run(self, start: Start) {
         let (seat, admitted, profile) = match start {
             Start::Now(guard) => (guard, self.admitted.clone(), self.scoped.profile.clone()),
@@ -854,8 +684,7 @@ impl Worker {
         if self.sender_gone() {
             return;
         }
-        // (#2916 stage 2 review C4) Attributed to the entry as it stands now,
-        // so an entry renamed while the job waited is named correctly.
+        // Attributed to the entry as it stands now, so a renamed entry is named correctly. Why: #2916.
         let result = (self.state.execute)(self.job.clone(), profile, admitted.peer_name);
         drop(seat);
         match &self.progress {
@@ -869,13 +698,7 @@ impl Worker {
     }
 }
 
-/// `GET /fleet/card`: this machine's card and what it lets the caller do.
-/// The gate has authenticated the caller (token, the node the socket's
-/// address belongs to, not this machine); the allow-list is read here and its
-/// answer is stated as the grant: the caller's own entry and no other, or "not
-/// listed", or "could not say". A caller with no entry still gets the card:
-/// visibility is not an execution grant. The card comes from the card cache;
-/// a gather runs off the async threads.
+/// A caller with no entry still gets the card: visibility is not an execution grant. Why: #3004.
 async fn card_handler(State(state): State<FleetListenerState>, Extension(auth): Extension<Authenticated>) -> Response {
     let grant = crate::machine_card::CardGrant::from_authorization(&state.admission().authorize(auth.node).await);
     let cache = state.card_cache.clone();
@@ -885,11 +708,7 @@ async fn card_handler(State(state): State<FleetListenerState>, Extension(auth): 
     }
 }
 
-/// A caller the gate authenticated, and what the allow-list said of it: what
-/// a job needs and a card read does not. The gate does not require the
-/// allow-list entry. This extractor reads it and leaves the refusal to the
-/// handler, which has the body: an unlisted sender's refusal names the trust
-/// command for the job it posted.
+/// The refusal is left to the handler, which has the body, so it names the trust command for the job.
 struct Authorization {
     node: NodeIdentity,
     result: Result<Admitted, Refusal>,
@@ -915,9 +734,6 @@ impl axum::extract::FromRequestParts<FleetListenerState> for Authorization {
 }
 
 impl Authorization {
-    /// The admitted caller, or the refusal. An unlisted caller's refusal
-    /// carries the `machine trust` command that admits it, resolved against
-    /// this machine's roster and the job in `body`.
     fn admitted(self, body: &[u8]) -> Result<Admitted, Refusal> {
         self.result.map_err(|r| match r {
             Refusal::NotAllowed { .. } => {
@@ -929,10 +745,7 @@ impl Authorization {
     }
 }
 
-/// Parse a request body and check the job against the admitted peer's scope:
-/// the version, the shape, the profile as this machine resolves it, the
-/// allow-list scope and the boundary. The one path a job (or a check) takes
-/// to a [`ScopedJob`].
+/// The one path a job (or a check) takes to a [`ScopedJob`].
 async fn scope_submission(
     state: &FleetListenerState,
     admitted: &Admitted,
@@ -946,23 +759,16 @@ async fn scope_submission(
     Ok((sub, scoped))
 }
 
-/// The ONE owner of the scoped-job rule: resolve the job's profile as this
-/// machine does now, then check it against `admitted`'s scope and the
-/// boundary. A new submission and a queued job's recheck both go through it.
+/// The one owner of the scoped-job rule: a new submission and a queued job's recheck both go through it.
 fn scope_job(state: &FleetListenerState, admitted: &Admitted, job: &WorkJob) -> Result<ScopedJob, Refusal> {
     let resolution = (state.resolve_profile)(&job.role_id, job.profile.as_deref());
     darkmux_fleet::check_scope(&state.receiver, state.receiver_uid.as_deref(), admitted, job, resolution)
 }
 
-/// The longest a submission's body may take to arrive once its headers
-/// have: the sender's write timeout ([`darkmux_fleet::SUBMISSION_WRITE_TIMEOUT`])
-/// and as long again for a slow link. A peer that drips its body in is
-/// answered and cut off then, never held to its connection's lifetime.
+/// A peer that drips its body in is cut off then, never held to its connection's lifetime. Why: #3647.
 pub(crate) const BODY_READ_TIMEOUT: std::time::Duration = darkmux_fleet::SUBMISSION_WRITE_TIMEOUT.saturating_mul(2);
 
-/// A submission's body, read within `deadline` by axum's own `Bytes`
-/// extractor, so its size limit (axum's default) and the 413 for a body
-/// over it are what they always were.
+/// axum's own extractor, so its size limit and 413 are unchanged.
 async fn read_body(deadline: std::time::Duration, request: Request) -> Result<Bytes, Refusal> {
     use axum::extract::FromRequest;
     match tokio::time::timeout(deadline, Bytes::from_request(request, &())).await {
@@ -972,8 +778,6 @@ async fn read_body(deadline: std::time::Duration, request: Request) -> Result<By
     }
 }
 
-/// The refusal for a body axum could not read: too large (413), or
-/// anything else (400).
 fn body_refusal(status: StatusCode, detail: String) -> Refusal {
     if status == StatusCode::PAYLOAD_TOO_LARGE {
         Refusal::BodyTooLarge { detail }
@@ -982,8 +786,6 @@ fn body_refusal(status: StatusCode, detail: String) -> Refusal {
     }
 }
 
-/// `POST` a job or a check: refuses a caller the allow-list does not list,
-/// with the remedy for the job it posted, else hands the admitted job on.
 async fn submit_route(
     State(state): State<FleetListenerState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
@@ -1008,11 +810,7 @@ async fn submit_handler(
     token: TokenFingerprint,
     body: Bytes,
 ) -> Response {
-    // (#2947 review M1) A job this machine would refuse at its dispatch
-    // preflight (a bad enum config value) is refused HERE, synchronously,
-    // before a seat is taken or the job is accepted: otherwise the sender
-    // reads "accepted" and the failure arrives later, after the runner has
-    // already reconciled residency.
+    // Refused here, synchronously, before a seat is taken or the job accepted. Why: #2947.
     if let Err(detail) = (state.config_preflight)() {
         return refuse(&state, Some(peer_addr.ip()), &Refusal::BadConfig { detail });
     }
@@ -1022,8 +820,7 @@ async fn submit_handler(
         Err(r) => return refuse(&state, Some(peer_addr.ip()), &r),
     };
 
-    // A check answers here: every gate above has run, and nothing below (a
-    // relay session, a seat, a worker) is started for it.
+    // A check answers here: every gate has run, and nothing below is started for it.
     if sub.job.mode == SubmissionMode::Check {
         return match checked_reply(&state, &admitted, &scoped, &sub) {
             Ok(reply) => (StatusCode::OK, Json(reply)).into_response(),
@@ -1031,16 +828,11 @@ async fn submit_handler(
         };
     }
 
-    // (#2916 review C2) The receiver's own session for this job, never the
-    // sender's verbatim: a relay of it, in a standalone run, so a peer can
-    // neither reuse one of this machine's sessions nor name one of its
-    // missions.
+    // The receiver's own relay session, never the sender's verbatim. Why: #2916.
     sub.job.session_id = darkmux_types::session_id::SessionId::relay(sub.job.session_id.clone(), &admitted.peer_name);
     let session_id = sub.job.session_id.clone();
 
-    // (#2916 stage 2, #3035) Busy is per seat: one job per local model, an
-    // endpoint's jobs up to its `limits.concurrent_calls`. Past that,
-    // `fleet.busy_policy`.
+    // Why: #2916, #3035.
     let start = match start_or_refuse(&state, &admitted, &scoped, &session_id, &sub) {
         Ok(s) => s,
         Err(r) => return refuse(&state, Some(peer_addr.ip()), &r),
@@ -1063,7 +855,6 @@ async fn submit_handler(
         profile: Some(scoped.profile.clone()),
         ..SubmissionReply::of(ReplyStatus::Accepted)
     };
-    // A waited-on queued job streams its `queued` lines as they happen.
     let (progress, progress_rx) = if queued_what.is_some() && sub.wait {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         (Some(tx), Some(rx))
@@ -1082,10 +873,8 @@ async fn submit_handler(
         progress,
         result_tx,
     };
-    // A dedicated OS thread, not the async runtime: a dispatch blocks for
-    // minutes, and a queued job blocks until its seat frees. The seat guard
-    // lives in the thread, so the seat frees when the work ends, even if
-    // the sender stopped waiting.
+    // A dedicated OS thread: a dispatch blocks for minutes. The seat guard lives here, so the seat frees
+    // when the work ends. Why: #2916.
     let spawned = std::thread::Builder::new().name("darkmux-fleet-job".into()).spawn(move || worker.run(start));
     if let Err(e) = spawned {
         return refuse(&state, Some(peer_addr.ip()), &Refusal::BadRequest(format!("could not start the job: {e}")));
@@ -1106,10 +895,7 @@ async fn submit_handler(
     (code, Json(reply)).into_response()
 }
 
-/// The address the listener binds: the provider's report of this machine's
-/// own overlay address (IPv4 preferred), on `port`. Refuses anything that is
-/// not a specific, non-loopback address — the listener must never answer on
-/// `0.0.0.0` or on loopback (where every caller looks like this machine).
+/// Never `0.0.0.0` or loopback, where every caller looks like this machine. Why: #2916.
 pub(crate) fn listen_addr(local: &darkmux_fleet::NodeIdentity, port: u16) -> Result<SocketAddr, String> {
     let ip = local
         .addresses
@@ -1124,48 +910,30 @@ pub(crate) fn listen_addr(local: &darkmux_fleet::NodeIdentity, port: u16) -> Res
     Ok(SocketAddr::new(ip, port))
 }
 
-/// (#2916 stage 2) True only in a binary built with the
-/// `e2e-fleet-loopback` cargo feature, which exists for ONE test target
-/// (`tests/fleet_profile_address_two_daemons.rs`: two daemons on one machine, each
-/// with a fake identity tool that places the other at 127.0.0.1). It lets
-/// the listener bind the loopback address its fake provider reports. It is
-/// a compile-time switch, not a runtime knob: no config value or env var
-/// reaches it, and a release build (`cargo build --release`, brew) never
-/// enables the feature, so production still refuses loopback.
+/// A compile-time switch for one two-daemon test; no config or env var reaches it. Why: #2916.
 pub(crate) const LOOPBACK_FOR_E2E: bool = cfg!(feature = "e2e-fleet-loopback");
 
-// (#2916 stage 2 review C7) The loopback seam must never reach an optimized
-// build: a release binary (brew, `cargo build --release`) with it would let
-// a real listener answer on loopback, where every caller looks like this
-// machine. The two-daemon test builds a debug binary.
+// Why: #2916.
 #[cfg(all(feature = "e2e-fleet-loopback", not(debug_assertions)))]
 compile_error!("the `e2e-fleet-loopback` feature is for the debug-build two-daemon test only; never build it with optimizations");
 
-/// What the listener is doing, for `/health` and so for `darkmux doctor`
-/// (#2916 review C8): a daemon started by launchd can fail where a shell
-/// succeeds, and the reason used to live only in the daemon's log. Coarse
-/// phrases only: no provider output, no ids.
+/// A daemon started by launchd can fail where a shell succeeds. Coarse phrases only: no provider output.
+/// Why: #2916.
 pub(crate) static LISTENER_STATE: std::sync::Mutex<Option<(&'static str, String)>> = std::sync::Mutex::new(None);
 
-/// (#2916 stage 2 review C5) The busy policy the running listener was
-/// started with (it reads config once), so `darkmux doctor` can report what
-/// is in force rather than what the file says now.
+/// Read once at start, so doctor reports what is in force. Why: #2916.
 pub(crate) static LISTENER_BUSY: std::sync::Mutex<Option<BusyPolicy>> = std::sync::Mutex::new(None);
 
-/// The running listener's seat book, for the machine card. `None` until the
-/// listener has started (this machine takes no fleet work).
+/// `None` until the listener has started.
 pub(crate) static LISTENER_SEATS: std::sync::Mutex<Option<Arc<SeatBook>>> = std::sync::Mutex::new(None);
 
-/// The running listener's busy policy and seats, for the machine card;
-/// `None` when the listener has not started.
 pub(crate) fn listener_seats() -> Option<(BusyPolicy, darkmux_fleet::SeatSnapshot)> {
     let policy = (*LISTENER_BUSY.lock().ok()?)?;
     let book = LISTENER_SEATS.lock().ok()?.clone()?;
     Some((policy, book.snapshot()))
 }
 
-/// [`LISTENER_BUSY`] for `/health`, for this machine only (`local` is
-/// `is_local_request`'s answer); `None` when the listener has not started.
+/// `local` is `is_local_request`'s answer.
 pub(crate) fn listener_busy(local: bool) -> Option<crate::wire::FleetBusy> {
     if !local {
         return None;
@@ -1174,50 +942,33 @@ pub(crate) fn listener_busy(local: bool) -> Option<crate::wire::FleetBusy> {
     Some(crate::wire::FleetBusy { policy })
 }
 
-/// `coarse` is one of `off` / `starting` / `waiting` / `listening` / `not started`;
-/// `detail` may name the address and the reason.
 fn set_state(coarse: &'static str, detail: impl Into<String>) {
     if let Ok(mut g) = LISTENER_STATE.lock() {
         *g = Some((coarse, detail.into()));
     }
 }
 
-/// The listener's state for `/health` (`None` = the listener is off):
-/// the full detail for a loopback caller (this machine, e.g. `darkmux
-/// doctor`), only the coarse word for anyone else (#2916 re-review C9), so
-/// a peer learns neither the address nor why the listener is down.
+/// A peer learns neither the address nor why the listener is down. Why: #2916.
 pub(crate) fn listener_state(loopback_caller: bool) -> Option<String> {
     let g = LISTENER_STATE.lock().ok()?;
     let (coarse, detail) = g.as_ref()?;
     Some(if loopback_caller { detail.clone() } else { (*coarse).to_string() })
 }
 
-/// Bounds on the listener's connections (#2916 review M1). A tokenless
-/// peer could open hundreds of half-sent requests and exhaust the daemon's
-/// file descriptors, taking the VIEWER port down with the listener.
+/// A tokenless peer could otherwise exhaust the daemon's file descriptors, taking the viewer down.
+/// Why: #2916.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConnLimits {
-    /// Connections served at once; one more is closed on accept.
     pub max_conns: usize,
-    /// Connections from ONE peer address at once (#2916 re-review MUST 1):
-    /// one node cannot take every slot, and cannot run more than this many
-    /// identity lookups at a time either.
+    /// One node cannot take every slot, nor run more identity lookups than this at once. Why: #2916.
     pub per_ip: usize,
-    /// Time allowed to send the request headers.
     pub header_read_timeout: std::time::Duration,
-    /// Longest a connection may live: a waiting submission holds its
-    /// connection while its job queues and runs, so this is
-    /// `darkmux_fleet::WaitBudget`'s connection lifetime, the one bound the
-    /// queue window and the sender's read deadline are cut from.
+    /// `darkmux_fleet::WaitBudget`'s connection lifetime, the one bound the queue and read deadline are cut from.
+    /// Why: #3647.
     pub conn_deadline: std::time::Duration,
-    /// (#3190) After the answer, how long the listener reads what the sender
-    /// still sends before closing: time for it to read the answer and hang
-    /// up, so the close never resets a connection whose answer is unread.
-    /// The connection keeps its slots (`max_conns`, `per_ip`) meanwhile.
+    /// So the close never resets a connection whose answer is unread; the slots are kept meanwhile. Why: #3190.
     pub linger: std::time::Duration,
-    /// (#3190) The most the listener reads while it lingers; past it the
-    /// connection is dropped (and reset), so a sender that keeps writing
-    /// cannot keep the listener reading for the whole `linger`.
+    /// Why: #3190.
     pub linger_bytes: usize,
 }
 
@@ -1232,38 +983,23 @@ impl ConnLimits {
     };
 }
 
-/// Requests one admitted node may have in flight at once (#2916 round 3 C5),
-/// and (#2916 stage 2) jobs it may have queued at once.
+/// Why: #2916.
 pub(crate) const NODE_CAP: usize = 4;
 
-/// Connections one peer address may hold at once: every job it may have in
-/// flight AND every card read it may make, so a peer whose jobs hold
-/// [`NODE_CAP`] connections for the whole job (a waited job holds its
-/// connection until it finishes) can still read this machine's card. The cap
-/// is enforced at accept, before the router knows the path, so it is the sum
-/// of the two per-node caps, not either one.
+/// Enforced at accept, before the path is known, so it is the sum of the two per-node caps. Why: #3004.
 pub(crate) const PER_IP_CONNECTIONS: usize = NODE_CAP + CARD_NODE_CAP;
 
-/// Card reads one admitted node may have in flight at once. A card is one
-/// gather (a few subprocess reads), so a couple at a time is generous for
-/// one poller.
+/// A card is one gather, so a couple at a time is generous for one poller.
 pub(crate) const CARD_NODE_CAP: usize = 2;
 
-/// (#2916 stage 2) How often a sender waiting on a queued job hears that it
-/// is still queued: well inside the shortest read deadline a sender uses
-/// (60 s), so the connection never looks dead while the job waits.
+/// Well inside the shortest sender read deadline (60 s), so the connection never looks dead. Why: #2916.
 pub(crate) const QUEUE_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// (#2916 stage 2 review C1) How long queued jobs may wait for a seat.
+/// Why: #2916.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QueueLimits {
-    /// How long one connection lives ([`ConnLimits::conn_deadline`]) and
-    /// what a waited-on job's run needs of it: the job waits for its seat
-    /// only as long as the rest allows.
     pub budget: darkmux_fleet::WaitBudget,
-    /// How long a job queued without `--wait` may wait before it is
-    /// dropped as stale: 30 minutes. Nobody is listening for it, and work
-    /// sent half an hour ago is rarely still wanted.
+    /// Nobody is listening for it, and work sent half an hour ago is rarely still wanted. Why: #2916.
     pub no_wait_max_age: std::time::Duration,
 }
 
@@ -1274,9 +1010,6 @@ impl QueueLimits {
     };
 }
 
-/// In-flight counts per key (a peer address, or an admitted node); a slot
-/// is released when its guard drops (the connection's task, or the
-/// request, ends).
 pub(crate) struct KeySlots<K: std::hash::Hash + Eq + Clone> {
     max: usize,
     counts: Mutex<std::collections::HashMap<K, usize>>,
@@ -1304,7 +1037,6 @@ impl<K: std::hash::Hash + Eq + Clone> KeySlots<K> {
         Self { max, counts: Mutex::new(Default::default()) }
     }
 
-    /// Whether `key` could take a slot now (without taking one).
     pub(crate) fn has_room(&self, key: &K) -> bool {
         let c = self.counts.lock().unwrap_or_else(|p| p.into_inner());
         c.get(key).copied().unwrap_or(0) < self.max
@@ -1314,7 +1046,6 @@ impl<K: std::hash::Hash + Eq + Clone> KeySlots<K> {
         self.try_take_counted(key).map(|(slot, _)| slot)
     }
 
-    /// A slot for `key`, with how many `key` held before it took this one.
     pub(crate) fn try_take_counted(self: &Arc<Self>, key: K) -> Option<(KeySlot<K>, usize)> {
         let mut c = self.counts.lock().unwrap_or_else(|p| p.into_inner());
         let n = c.entry(key.clone()).or_insert(0);
@@ -1327,14 +1058,8 @@ impl<K: std::hash::Hash + Eq + Clone> KeySlots<K> {
     }
 }
 
-/// Serve `app` on `listener` with [`ConnLimits`]: a connection past the cap
-/// is closed at once (so the listener never holds more than `max_conns`
-/// descriptors; [`crate::bounded_serve::Admission`], which the viewer and
-/// the client listener share), headers must arrive within
-/// `header_read_timeout`, one request per connection, and no connection
-/// outlives `conn_deadline` plus `linger` (the answer, then the drain after
-/// it; the connection keeps its slots through both). The peer address is
-/// attached as `ConnectInfo` for the gate.
+/// One request per connection, the cap enforced at accept (shared with the viewer and client listener).
+/// Why: #2916, #3658.
 pub(crate) async fn serve_bounded(
     listener: tokio::net::TcpListener,
     app: Router,
@@ -1348,8 +1073,6 @@ pub(crate) async fn serve_bounded(
     }
 }
 
-/// Serves one request on an admitted connection, then closes it
-/// ([`close_after_answer`]) while it still holds its slots.
 async fn one_request(conn: crate::bounded_serve::Admitted, app: Router, limits: ConnLimits) {
     use hyper_util::rt::{TokioIo, TokioTimer};
     let crate::bounded_serve::Admitted { stream, peer, slots: _slots, .. } = conn;
@@ -1365,14 +1088,8 @@ async fn one_request(conn: crate::bounded_serve::Admitted, app: Router, limits: 
     }
 }
 
-/// (#3190) Close a connection whose answer is written without resetting it.
-/// A request answered before its body was read (a refusal at the gate) can
-/// leave body bytes unread, or still on their way; closing then resets the
-/// connection, and a reset sender loses the answer it has not read yet
-/// (macOS fails its next `setsockopt` with EINVAL). So: send FIN, then read
-/// and discard until the sender hangs up, for at most `linger` and at most
-/// `max_bytes`; past either, the connection is dropped. The caller holds the
-/// connection's slots until this returns.
+/// FIN, then drain for at most `linger` and `max_bytes`: a reset sender loses the unread answer.
+/// Why: #3190.
 async fn close_after_answer(mut stream: tokio::net::TcpStream, linger: std::time::Duration, max_bytes: usize) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if stream.shutdown().await.is_err() {
@@ -1389,10 +1106,7 @@ async fn close_after_answer(mut stream: tokio::net::TcpStream, linger: std::time
     let _ = tokio::time::timeout(linger, drain).await;
 }
 
-/// Start the listener if `fleet.listener.enabled`. Never fails the daemon:
-/// each reason it cannot start is logged, recorded for `/health`, and
-/// reported by `darkmux doctor`. Waits for the provider to come up (it may
-/// start after the daemon at boot), retrying every 30 s.
+/// Never fails the daemon: each reason it cannot start is logged and reported by doctor.
 pub(crate) fn spawn_if_enabled(shutdown: tokio::sync::watch::Receiver<bool>) {
     if !darkmux_types::config_access::fleet_listener_enabled() {
         set_state("off", "off (fleet.listener.enabled is false)");
@@ -1418,9 +1132,7 @@ async fn run(mut shutdown: tokio::sync::watch::Receiver<bool>) -> Result<(), Str
         Arc::from(darkmux_fleet::configured_provider().map_err(|e| format!("{e:#}"))?);
     let receiver = darkmux_flow::resolve_machine_id()
         .ok_or_else(|| "this machine has no machine_id, so it cannot tell a misaddressed job".to_string())?;
-    // (#2916 stage 2) Read once at start, like the rest of the listener's
-    // config. `configured_provider` above already ran the fleet-submission
-    // preflight, which refuses a bad value; this is the typed read.
+    // Why: #2916.
     let busy_policy = darkmux_types::config_access::fleet_busy_policy().map_err(|e| e.to_string())?;
     let port = darkmux_types::config_access::fleet_listener_port();
     let (addr, local_id) = loop {
@@ -1462,8 +1174,7 @@ async fn run(mut shutdown: tokio::sync::watch::Receiver<bool>) -> Result<(), Str
     if let Ok(mut g) = LISTENER_SEATS.lock() {
         *g = Some(state.seats.clone());
     }
-    // (#2916 round 3 C6) Suppressed refusal counts are reported every minute,
-    // not only when the next refusal arrives.
+    // Why: #2916.
     let log = state.refusal_log.clone();
     let mut flush_shutdown = shutdown.clone();
     tokio::spawn(async move {
@@ -1486,9 +1197,7 @@ mod tests {
     use darkmux_fleet::{test_node, StaticIdentityProvider};
     use std::time::Duration;
 
-    /// (#3505) A finished job whose dispatch was refused before its role ran
-    /// answers `error` with the refusal's code, read through any context the
-    /// error gathered; any other failure carries none.
+    /// Why: #3505.
     #[test]
     fn a_refused_dispatchs_reply_carries_its_code() {
         let base = SubmissionReply::of(ReplyStatus::Accepted);
@@ -1509,7 +1218,6 @@ mod tests {
 
     const TOKEN: &str = "fleet-test-token";
 
-    /// The harness's card cache TTL: long, so two reads in one test are one gather.
     const CARD_TTL: Duration = Duration::from_secs(600);
 
     fn allow() -> AllowList {
@@ -1529,32 +1237,22 @@ mod tests {
         m
     }
 
-    /// The fixed allow-list above already lets the laptop run these.
     fn allow_profiles(_h: &Harness, profiles: &[&str]) {
         let listed = allow()["macbook-pro"].profiles.clone().unwrap();
         assert!(profiles.iter().all(|p| listed.iter().any(|l| l == p)), "{profiles:?} not in {listed:?}");
     }
 
-    /// A real listener on 127.0.0.1 whose fake provider says the loopback
-    /// peer is `peer` (or nobody, or is down). Returns the URL and a counter
-    /// of executed jobs.
     struct Harness {
         refusal_log: Arc<RefusalLog>,
         url: String,
         ran: Arc<Mutex<Vec<(String, String)>>>,
         seats: Arc<SeatBook>,
-        /// The allow-list the listener reads per request; a test may revoke.
         allow: Arc<Mutex<AllowList>>,
         queue_slots: Arc<KeySlots<String>>,
-        /// When set, the default profile resolves to another local model.
         model_moved: Arc<std::sync::atomic::AtomicBool>,
-        /// When set, the default profile resolves to a hosted endpoint.
         went_hosted: Arc<std::sync::atomic::AtomicBool>,
-        /// The fleet token the listener expects; a test may rotate it.
         token: Arc<Mutex<Option<String>>>,
-        /// What the identity provider answers; a test may change it.
         network: Arc<Switchable>,
-        /// The allow-list name each job ran under, in order.
         origins: Arc<Mutex<Vec<String>>>,
     }
 
@@ -1564,11 +1262,7 @@ mod tests {
         }
     }
 
-    /// An identity provider a test can change mid-run: a node leaving the
-    /// network, the provider going down, another node taking the address.
-    /// The fields: the provider, how long every lookup takes, how many
-    /// lookups have begun, and the first lookup (counted from 0) that is
-    /// held until the test releases it ([`Switchable::hold_from`]).
+    /// The fields: the provider, each lookup's delay, lookups begun, and the first lookup held until release.
     struct Switchable(
         Mutex<StaticIdentityProvider>,
         Mutex<Duration>,
@@ -1578,15 +1272,12 @@ mod tests {
     );
 
     impl Switchable {
-        /// Make every later `identify` take `d` (a slow provider tool).
         fn slow(&self, d: Duration) {
             *self.1.lock().unwrap() = d;
         }
 
-        /// (#3218) Hold lookup `n` (counted from 0) and every later one until
-        /// [`Switchable::release`], then let it take `slow`'s delay. Set
-        /// before any request, so which lookup is held does not depend on
-        /// when the test thread runs.
+        /// Set before any request, so which lookup is held does not depend on when the test thread runs.
+        /// Why: #3218.
         fn hold_from(&self, n: usize) {
             *self.3.lock().unwrap() = Some(n);
         }
@@ -1629,11 +1320,8 @@ mod tests {
         }
     }
 
-    /// The test receiver's body-read deadline: a local test's body arrives
-    /// in moments, and a dripping one is cut off well inside a test.
     const TEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-    /// Wide queue limits: nothing in a test waits long enough to hit them.
     const WIDE: QueueLimits = QueueLimits {
         budget: darkmux_fleet::WaitBudget { connection_lifetime: Duration::from_secs(3600), ..darkmux_fleet::WaitBudget::PRODUCTION },
         no_wait_max_age: Duration::from_secs(3600),
@@ -1652,9 +1340,6 @@ mod tests {
         start_full(peer, down, job_ms, config_preflight, BusyPolicy::Refuse, None, WIDE)
     }
 
-    /// The test resolver: `utility` is utility-only, `cloud` is a hosted
-    /// endpoint, `small` a second local model, anything else the local `big`.
-    /// The test receiver's one unmanaged endpoint, declaring `concurrent_calls`.
     fn cloud_seat(concurrent_calls: Option<u32>) -> darkmux_fleet::WorkSeat {
         darkmux_fleet::WorkSeat::Unmanaged { endpoint: "cloud-endpoint".into(), label: "cloud-endpoint".into(), model: "gpt-x".into(), concurrent_calls }
     }
@@ -1682,7 +1367,6 @@ mod tests {
         start_full_as(peer, down, job_ms, config_preflight, busy_policy, cloud_calls, queue_limits, None)
     }
 
-    /// [`start_full`] for a receiver that knows its own hardware uid.
     #[allow(clippy::too_many_arguments)]
     fn start_full_as(
         peer: Option<darkmux_fleet::NodeIdentity>,
@@ -1690,7 +1374,6 @@ mod tests {
         job_ms: u64,
         config_preflight: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
         busy_policy: BusyPolicy,
-        // The `limits.concurrent_calls` the test receiver's `cloud` endpoint declares.
         cloud_calls: Option<u32>,
         queue_limits: QueueLimits,
         receiver_uid: Option<&str>,
@@ -1722,8 +1405,7 @@ mod tests {
         let origins_c = origins.clone();
         let seats = Arc::new(SeatBook::new());
         let refusal_log = Arc::new(RefusalLog::new());
-        // The test receiver ends its connections at its own budget's
-        // lifetime, as production does at its own.
+        // Ended at the test budget's own lifetime, as production does at its own.
         let conn_limits = ConnLimits { conn_deadline: queue_limits.budget.connection_lifetime, ..ConnLimits::PRODUCTION };
         let state = FleetListenerState {
             receiver: "studio".into(),
@@ -1757,9 +1439,7 @@ mod tests {
             }),
             execute: Arc::new(move |job: WorkJob, profile: String, origin: String| {
                 origins_c.lock().unwrap().push(origin);
-                // A job whose message is "slow" runs ten times as long, so a test
-                // can end one job while another still runs; one whose message is
-                // "ms:<n>" runs n milliseconds.
+                // "slow" runs ten times as long; "ms:<n>" runs n milliseconds.
                 let ms = match job.message.strip_prefix("ms:") {
                     Some(n) => n.parse().expect("a test's ms:<n> message"),
                     None if job.message == "slow" => job_ms * 10,
@@ -1808,8 +1488,6 @@ mod tests {
         test_node("nLAPTOP", "macbook-pro", "127.0.0.1")
     }
 
-    /// The sender's session `nonce`: an ad-hoc `radio-host` dispatch in its
-    /// mission `m-1`.
     fn sender(nonce: &str) -> darkmux_types::session_id::SessionId {
         darkmux_types::session_id::SessionId::adhoc(
             darkmux_types::session_id::RunId::mission("m-1").unwrap(),
@@ -1818,8 +1496,6 @@ mod tests {
         )
     }
 
-    /// The receiver's relay session for the sender's `nonce` from the
-    /// laptop, as a wire string.
     fn relay(nonce: &str) -> String {
         darkmux_types::session_id::SessionId::relay(sender(nonce), "macbook-pro").wire()
     }
@@ -1855,8 +1531,6 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().as_slice(), &[(relay("s-ok"), "host".to_string())]);
     }
 
-    /// Every refusal over real HTTP: immediate, with the reason, and nothing
-    /// runs.
     #[test]
     fn refusals_come_back_at_once_with_the_reason() {
         let h = start(Some(laptop()), false, 0);
@@ -1885,8 +1559,7 @@ mod tests {
         assert_eq!(code, 403);
         let said = reply.reason.unwrap();
         assert!(said.starts_with("studio does not accept work from phone"), "{said}");
-        // The remedy carries the role the job asked for, read from the body
-        // the extractor could not see.
+        // The remedy carries the role, read from the body the extractor could not see.
         assert!(said.contains("--roles radio-host"), "{said}");
         assert!(h.ran.lock().unwrap().is_empty());
     }
@@ -1904,19 +1577,16 @@ mod tests {
         assert!(h.ran.lock().unwrap().is_empty());
     }
 
-    /// (#2916 review C4) A request from this machine's OWN node is refused,
-    /// even when a (mistaken) allow-list entry names it.
+    /// Why: #2916.
     #[test]
     fn a_request_from_this_machines_own_node_is_refused() {
         let h = start(Some(test_node("nSTUDIO", "studio", "127.0.0.1")), false, 0);
         let (code, reply) = post(&h, TOKEN, job("s", None), true);
-        // `start`'s allow-list does not list nSTUDIO; a hand-edited one
-        // might, so check the refusal names self regardless of the list.
+        // A hand-edited list might name nSTUDIO, so the refusal must name self regardless.
         assert_eq!(code, 403, "{reply:?}");
         assert!(reply.reason.unwrap().contains("does not take fleet work from itself"));
     }
 
-    /// Every path on this listener is gated, not only the submission route.
     #[test]
     fn the_gate_covers_every_path() {
         let h = start(None, false, 0);
@@ -1928,8 +1598,6 @@ mod tests {
         }
     }
 
-    /// GET the card at `url` with `token`; the status and the body (a
-    /// refusal's reply, or the card).
     fn get_card(url: &str, token: &str) -> (u16, serde_json::Value) {
         let resp = ureq::get(url).set("Authorization", &format!("Bearer {token}")).call();
         let (code, resp) = match resp {
@@ -1944,8 +1612,6 @@ mod tests {
         h.url.replace(darkmux_fleet::SUBMISSION_PATH, darkmux_fleet::CARD_PATH)
     }
 
-    /// The promise: the listener's card read states the verified caller's own
-    /// grant and no other sender's.
     #[test]
     fn a_card_read_states_the_verified_callers_entry_and_no_ones_elses() {
         let h = start(Some(laptop()), false, 0);
@@ -1974,10 +1640,6 @@ mod tests {
         assert!(!text.contains("mini-1") && !text.contains("secret-profile"), "another sender's grant leaked: {text}");
     }
 
-    /// The promise of symmetric visibility: a card read is AUTHENTICATED, not
-    /// authorized. A node the network names, holding the token, gets this
-    /// machine's card whether or not the allow-list has an entry for it; the
-    /// grant says which. A job from the same node is still refused by name.
     #[test]
     fn a_verified_node_with_no_allow_list_entry_still_gets_the_card_and_the_grant_says_not_listed() {
         let h = start(Some(test_node("nPHONE", "phone", "127.0.0.1")), false, 0);
@@ -1991,8 +1653,6 @@ mod tests {
         assert!(reply.reason.unwrap().starts_with("studio does not accept work from phone"));
     }
 
-    /// An allow-list this machine cannot read, or one that names the caller
-    /// twice, is "unknown", never "not listed": the card is still served.
     #[test]
     fn an_allow_list_that_cannot_say_states_an_unknown_grant_and_still_serves_the_card() {
         let h = start(Some(laptop()), false, 0);
@@ -2014,10 +1674,7 @@ mod tests {
         assert!(body["card"]["profiles"].is_array(), "the card is intact: {body}");
     }
 
-    /// The gate on a card read is authentication: a wrong token, a node the
-    /// network does not place, and a provider that cannot answer are refused
-    /// with the listener's own sentence, so the asker can tell a refused
-    /// machine from one with the listener off.
+    /// Refused with the listener's own sentence, so a refused machine reads apart from one with it off.
     #[test]
     fn a_card_read_is_refused_at_the_gate_when_the_caller_cannot_be_authenticated() {
         let h = start(Some(laptop()), false, 0);
@@ -2035,8 +1692,6 @@ mod tests {
         assert!(body["reason"].as_str().unwrap().contains("cannot tell which machine sent this request"), "{body}");
     }
 
-    /// A poller that cannot be placed asks every few seconds; its refusals
-    /// share the per-address log budget, so the log stays bounded.
     #[test]
     fn refused_card_reads_share_the_per_address_log_budget() {
         let h = start(None, false, 0);
@@ -2046,9 +1701,6 @@ mod tests {
         assert_eq!(h.refusal_log.written.load(std::sync::atomic::Ordering::SeqCst), u64::from(RefusalLog::PER_WINDOW));
     }
 
-    /// The promise: a burst of card reads costs one gather. The second read
-    /// is the first's card (same `generated_at_ms`), and the card records the
-    /// TTL it is served under.
     #[test]
     fn card_reads_are_served_from_the_card_cache_and_the_card_says_so() {
         let h = start(Some(laptop()), false, 0);
@@ -2059,9 +1711,6 @@ mod tests {
         assert_eq!(second["card"]["cache_ttl_ms"], CARD_TTL.as_millis() as u64);
     }
 
-    /// The promise: a card read may reuse a recent identity lookup for its
-    /// address, and a job never does. Two card reads run the provider once;
-    /// two jobs run it twice.
     #[test]
     fn card_reads_reuse_an_identity_lookup_and_jobs_never_do() {
         let lookups = |h: &Harness| h.network.2.load(std::sync::atomic::Ordering::SeqCst);
@@ -2075,9 +1724,7 @@ mod tests {
         assert_eq!(lookups(&h), 2, "every job is placed by the provider, so untrust and a node leaving take effect at once");
     }
 
-    /// (#3004 A2) Connections are capped per address at accept, before the
-    /// router knows the path. A peer whose waited jobs hold every connection
-    /// it may use for jobs still gets its card: the cap leaves room for reads.
+    /// Why: #3004.
     #[test]
     fn a_peer_whose_jobs_hold_every_job_connection_can_still_read_the_card() {
         use std::io::Write;
@@ -2095,9 +1742,7 @@ mod tests {
         assert_eq!(code, 200, "{NODE_CAP} connections held for jobs starved the card read: {body}");
     }
 
-    /// (#2947 review M1) A receiver whose own config would refuse the
-    /// dispatch refuses the SUBMISSION synchronously: 503 with the preflight
-    /// text, the busy slot never taken, the job never executed.
+    /// Why: #2947.
     #[test]
     fn a_bad_config_receiver_refuses_the_submission_synchronously() {
         let h = start_with_preflight(
@@ -2111,14 +1756,13 @@ mod tests {
         assert_eq!(reply.status, ReplyStatus::Refused);
         let reason = reply.reason.unwrap_or_default();
         assert!(reason.contains("`seroius`") && reason.contains("darkmux doctor"), "{reason}");
-        // (#2947 review C-e) The daemon reads config once at start.
+        // Why: #2947.
         assert!(reason.contains("restart `darkmux serve`"), "{reason}");
         assert!(h.seats.running().is_empty(), "a seat was taken");
         assert!(h.ran.lock().unwrap().is_empty(), "the job ran");
     }
 
-    /// (#2947) The production state's preflight is the real dispatch-scope
-    /// preflight, not a stub: a bad env value makes it refuse.
+    /// Why: #2947.
     #[serial_test::serial]
     #[test]
     fn the_production_submission_preflight_is_the_dispatch_scope_preflight() {
@@ -2154,7 +1798,6 @@ mod tests {
         assert!(reason.starts_with("busy: studio"), "{reason}");
         assert!(reason.contains(&format!("{} is running on big", relay("s-long"))), "names what is running: {reason}");
         assert!(started.elapsed() < Duration::from_millis(500), "busy is answered at once, not queued");
-        // The seat frees when the first job ends.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !h.seats.running().is_empty() {
             assert!(std::time::Instant::now() < deadline, "the seat never freed");
@@ -2164,8 +1807,7 @@ mod tests {
         assert_eq!(code, 200);
     }
 
-    /// (#2916 stage 2) Busy is per local MODEL: a job on another local
-    /// model runs while the first is still running.
+    /// Why: #2916.
     #[test]
     fn a_job_on_another_local_model_is_not_busy() {
         let h = start(Some(laptop()), false, 600);
@@ -2177,8 +1819,7 @@ mod tests {
         assert_eq!(reply.status, ReplyStatus::Completed);
     }
 
-    /// (#2916 stage 2, #3035) Jobs on one unmanaged endpoint run beside each
-    /// other up to its `limits.concurrent_calls`, and busy past it.
+    /// Why: #2916, #3035.
     #[test]
     fn jobs_on_an_endpoint_run_together_up_to_its_concurrent_calls() {
         let h = start_full(Some(laptop()), false, 600, Arc::new(|| Ok(())), BusyPolicy::Refuse, Some(2), WIDE);
@@ -2189,13 +1830,9 @@ mod tests {
         assert_eq!(code, 503, "{reply:?}");
         let reason = reply.reason.unwrap();
         assert!(reason.contains("limits.concurrent_calls") && reason.contains("cloud-endpoint"), "{reason}");
-        // A local job is not held up by endpoint jobs.
         assert_eq!(post(&h, TOKEN, job("l1", None), false).0, 202);
     }
 
-    /// (5.0) The receiver's session id is derived from the sender's, with no
-    /// dedup, so a retry or a repeated sender session is two jobs under ONE
-    /// id. Both hold a seat, and the cap still bounds them.
     #[test]
     fn a_repeated_sender_session_takes_two_seats_and_the_cap_holds() {
         let h = start_full(Some(laptop()), false, 300, Arc::new(|| Ok(())), BusyPolicy::Refuse, Some(2), WIDE);
@@ -2208,8 +1845,7 @@ mod tests {
         assert_eq!(post(&h, TOKEN, job("dup", Some("cloud")), false).0, 202);
         assert_eq!(post(&h, TOKEN, slow("dup"), false).0, 202, "same session id, second seat");
         assert_eq!(h.seats.running().len(), 2, "two claims, one session id");
-        // The first dup finishes; the slow one still runs. Freeing by session
-        // id would free both seats here.
+        // Freeing by session id would free both seats here.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while h.seats.running().len() > 1 {
             assert!(std::time::Instant::now() < deadline, "the fast dup never finished");
@@ -2220,9 +1856,6 @@ mod tests {
         assert_eq!(code, 503, "the cap of 2 holds while the other dup runs: {reply:?}");
     }
 
-    /// (5.0) A resolver that panics on a new submission is a 503 the sender
-    /// can read, and the sentence does not send the operator to fix a config
-    /// that is not at fault.
     #[test]
     fn a_resolver_panic_is_a_503_that_does_not_blame_the_config() {
         let h = start(Some(laptop()), false, 0);
@@ -2235,8 +1868,7 @@ mod tests {
         assert!(h.seats.running().is_empty() && h.ran.lock().unwrap().is_empty(), "nothing ran");
     }
 
-    /// (#2916 stage 2) `queue`: a waited-on job hears it is queued at once,
-    /// then runs when the seat frees and gets its result.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_is_told_it_waits_then_runs() {
         let h = start_full(Some(laptop()), false, 500, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
@@ -2260,8 +1892,7 @@ mod tests {
         assert_eq!(ran.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>(), vec![relay("s-first"), relay("s-second")]);
     }
 
-    /// (#2916 stage 2) `queue` without `--wait`: the answer is `queued`,
-    /// at once, and the job still runs.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_without_wait_is_answered_queued_and_still_runs() {
         let h = start_full(Some(laptop()), false, 300, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
@@ -2278,8 +1909,7 @@ mod tests {
         }
     }
 
-    /// (#2916 stage 2 review C5) `/health` reports the listener's busy
-    /// settings to this machine only.
+    /// Why: #2916.
     #[test]
     fn the_busy_settings_are_reported_to_this_machine_only() {
         *LISTENER_BUSY.lock().unwrap() = Some(BusyPolicy::Queue);
@@ -2290,7 +1920,6 @@ mod tests {
         *LISTENER_BUSY.lock().unwrap() = None;
     }
 
-    /// Wait until `ran` holds `n` jobs (or fail after 10 s).
     fn wait_ran(h: &Harness, n: usize) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while h.ran.lock().unwrap().len() < n {
@@ -2299,7 +1928,6 @@ mod tests {
         }
     }
 
-    /// Wait until nothing holds a seat and nothing is queued for the laptop.
     fn wait_idle(h: &Harness) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -2312,8 +1940,6 @@ mod tests {
         }
     }
 
-    /// Post `j` with `wait` from a background thread; the reply and every
-    /// `queued` line it heard come back on the handle.
     fn post_in_background(h: &Harness, j: WorkJob) -> std::thread::JoinHandle<(u16, SubmissionReply, Vec<SubmissionReply>)> {
         let url = h.url.clone();
         std::thread::spawn(move || {
@@ -2330,9 +1956,7 @@ mod tests {
         })
     }
 
-    /// (#2916 stage 2 review M1) A job queued while its sender was trusted is
-    /// checked again when its seat frees: after `untrust`, it is refused, and
-    /// it never runs.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_is_refused_when_its_sender_was_untrusted_while_it_waited() {
         let h = start_full(Some(laptop()), false, 600, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
@@ -2348,8 +1972,7 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "only the first job ran");
     }
 
-    /// (#2916 stage 2 review M1) The same for a job queued without `--wait`:
-    /// nobody is listening, and it still never runs.
+    /// Why: #2916.
     #[test]
     fn a_no_wait_queued_job_never_runs_after_untrust() {
         let h = start_full(Some(laptop()), false, 400, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
@@ -2361,9 +1984,6 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "the queued job ran after untrust");
     }
 
-    /// Start a queuing listener with a job running and a second, waited-on
-    /// job queued behind it; `revoke` runs while it waits. The queued job's
-    /// reply comes back, and nothing but the first job may have run.
     fn queue_then(revoke: impl FnOnce(&Harness)) -> (Harness, SubmissionReply) {
         let h = start_full(Some(laptop()), false, 600, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
         assert_eq!(post(&h, TOKEN, job("s-first", None), false).0, 202);
@@ -2384,39 +2004,35 @@ mod tests {
         assert!(reason.contains(needle), "wanted {needle:?} in: {reason}");
     }
 
-    /// (#2916 stage 2 review F1) Rotating the fleet token revokes a job
-    /// already queued under the old one.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_is_refused_after_the_fleet_token_rotates() {
         let (_, reply) = queue_then(|h| *h.token.lock().unwrap() = Some("rotated-token".into()));
         refused_because(&reply, "fleet token is missing or does not match");
     }
 
-    /// (#2916 stage 2 review F1) So does removing the token altogether.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_is_refused_after_the_fleet_token_is_removed() {
         let (_, reply) = queue_then(|h| *h.token.lock().unwrap() = None);
         refused_because(&reply, "no fleet token configured");
     }
 
-    /// (#2916 stage 2 review F1) A sender removed from the network while its
-    /// job waited is refused: the address is no node any more.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_is_refused_after_its_sender_leaves_the_network() {
         let (_, reply) = queue_then(|h| h.network.set(vec![], None));
         refused_because(&reply, "did not come from a node");
     }
 
-    /// (#2916 stage 2 review F1) A provider that cannot answer when the seat
-    /// frees fails closed.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_is_refused_when_the_identity_provider_is_down() {
         let (_, reply) = queue_then(|h| h.network.set(vec![laptop()], Some("daemon not running")));
         refused_because(&reply, "cannot tell which machine sent this request");
     }
 
-    /// (#2916 stage 2 review F1) Another node now holding the sender's
-    /// address (even one this machine also trusts) is not the sender.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_is_refused_when_another_node_holds_its_senders_address() {
         let (_, reply) = queue_then(|h| {
@@ -2437,18 +2053,14 @@ mod tests {
         refused_because(&reply, "did not come from a node");
     }
 
-    /// (#2916 stage 2 final review 2) The allow-list is read AFTER the
-    /// identity lookup when a queued job is checked again: an `untrust` that
-    /// lands while the provider is still answering is seen.
+    /// Why: #2916.
     #[test]
     fn an_untrust_during_the_rechecks_identity_lookup_is_seen() {
         let h = start_full(Some(laptop()), false, 600, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
         assert_eq!(post(&h, TOKEN, job("s-first", None), false).0, 202);
         let waiting = post_in_background(&h, job("s-queued", None));
         std::thread::sleep(Duration::from_millis(200));
-        // From now on the provider takes 800 ms to answer: the recheck's
-        // lookup starts when the first job ends, and the untrust lands
-        // inside it.
+        // The recheck's lookup starts when the first job ends, and the untrust lands inside it.
         h.network.slow(Duration::from_millis(800));
         wait_ran(&h, 1);
         std::thread::sleep(Duration::from_millis(300));
@@ -2458,22 +2070,12 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "the queued job ran");
     }
 
-    /// (#2916 stage 2 final review 3) A sender that hangs up WHILE its job is
-    /// being checked again (the seat already taken, the provider still
-    /// answering) is caught by the check just before the job runs.
-    ///
-    /// (#3218) Deterministic: the recheck's lookup is held from before the
-    /// first request until the sender has hung up, then takes 1.2 s, so the
-    /// hang-up always lands inside the recheck however late this thread
-    /// runs. It used to slow the provider only after reading `queued`; on a
-    /// loaded runner that came after the first job ended, the recheck was
-    /// already done, and the job ran before the hang-up.
+    /// Why: #2916, #3218.
     #[test]
     fn a_sender_that_hangs_up_during_the_recheck_never_runs() {
         use std::io::{Read, Write};
         let h = start_full(Some(laptop()), false, 600, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
-        // Lookups 0 and 1 are the gate's, for the first job and the waiter;
-        // lookup 2 is the waiter's recheck once the first job frees the seat.
+        // Lookups 0 and 1 are the gate's; lookup 2 is the waiter's recheck.
         h.network.hold_from(2);
         assert_eq!(post(&h, TOKEN, job("s-first", None), false).0, 202);
         let body = serde_json::to_vec(&WorkSubmission::new(job("s-gone", None), true)).unwrap();
@@ -2495,8 +2097,6 @@ mod tests {
             assert!(n > 0, "the listener closed before saying queued");
             got.extend_from_slice(&b[..n]);
         }
-        // The first job ends and the waiter takes the freed seat; its
-        // recheck's lookup begins and is held.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while h.network.lookups() < 3 {
             assert!(std::time::Instant::now() < deadline, "the recheck never looked the sender up");
@@ -2505,7 +2105,6 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "the first job ended before the recheck");
         assert!(!h.seats.running().is_empty(), "the waiter should hold the seat, mid-recheck");
         drop(sock);
-        // The lookup answers 1.2 s after the hang-up.
         h.network.slow(Duration::from_millis(1_200));
         h.network.release();
         wait_idle(&h);
@@ -2513,8 +2112,7 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "a job whose sender hung up during its recheck ran");
     }
 
-    /// (#2916 stage 2 review C3) The scope is checked again: an entry
-    /// narrowed while the job waited refuses a profile it no longer lists.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_is_refused_when_its_entry_is_narrowed_while_it_waits() {
         let (_, reply) = queue_then(|h| {
@@ -2523,9 +2121,7 @@ mod tests {
         refused_because(&reply, "not in the allow-list scope: profile host");
     }
 
-    /// (#2916 stage 2 review C4) A job runs under the allow-list entry as it
-    /// stands when its seat frees: an entry renamed while it waited is the
-    /// name the job is attributed to.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_runs_under_its_entrys_current_name() {
         let h = start_full(Some(laptop()), false, 600, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
@@ -2542,9 +2138,7 @@ mod tests {
         assert_eq!(h.origins(), vec!["macbook-pro".to_string(), "laptop".to_string()]);
     }
 
-    /// (#2916 stage 2 review M1) The config preflight runs again when a
-    /// queued job's seat frees: a receiver whose config went bad while the
-    /// job waited refuses it.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_is_refused_when_the_receivers_config_went_bad_while_it_waited() {
         let bad = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2567,9 +2161,7 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "only the first job ran");
     }
 
-    /// (#2916 stage 2 review M1) The profile is resolved again too: if it now
-    /// runs on another model than the seat the job waited for, the job is
-    /// refused rather than run on a seat it does not hold.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_is_refused_when_its_profile_moved_to_another_model() {
         let h = start_full(Some(laptop()), false, 600, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
@@ -2593,10 +2185,6 @@ mod tests {
         j
     }
 
-    /// The boundary is checked when the job ARRIVES, against the profile the
-    /// receiver resolves it to: a managed profile runs under `managed_only`,
-    /// a hosted one is refused with the `boundary` code and nothing runs,
-    /// and a job with no boundary runs on either.
     #[test]
     fn a_managed_only_job_is_refused_on_a_hosted_profile_and_runs_on_a_managed_one() {
         let h = start(Some(laptop()), false, 0);
@@ -2610,7 +2198,6 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 2, "the refused job never ran");
     }
 
-    /// A boundary this receiver cannot enforce is refused, never run.
     #[test]
     fn a_boundary_the_receiver_does_not_know_is_refused() {
         let h = start(Some(laptop()), false, 0);
@@ -2621,10 +2208,7 @@ mod tests {
         assert!(h.ran.lock().unwrap().is_empty());
     }
 
-    /// (#3028) The receiver's own hardware uid reaches both places the
-    /// listener checks a job's address (a run, and a `check`): a job
-    /// addressed to the machine's former name, carrying its uid, is taken; the
-    /// same name with another machine's uid is `misaddressed`.
+    /// Why: #3028.
     #[test]
     fn a_job_for_the_former_name_with_the_receivers_uid_is_taken_over_http() {
         let h = start_full_as(Some(laptop()), false, 0, Arc::new(|| Ok(())), BusyPolicy::Refuse, None, WIDE, Some("UID-STUDIO"));
@@ -2644,8 +2228,6 @@ mod tests {
         assert_eq!((code, reply.refusal), (421, Some(darkmux_fleet::RefusalCode::Misaddressed)), "{reply:?}");
     }
 
-    /// The typed code reaches the sender for each refusal, beside the
-    /// sentence, over real HTTP.
     #[test]
     fn each_refusal_reaches_the_sender_with_its_code() {
         use darkmux_fleet::RefusalCode as C;
@@ -2665,11 +2247,7 @@ mod tests {
         }
     }
 
-    /// (M1 of the boundary) A queued job is checked against its boundary
-    /// again when its seat frees: a profile that moved to a hosted endpoint
-    /// while the job waited refuses it with the `boundary` code, and it never
-    /// runs. Deterministic: the first job holds the seat until the flip is
-    /// made, and the waiter is decided only after it frees.
+    /// Deterministic: the first job holds the seat until the flip, and the waiter is decided after it frees.
     #[test]
     fn a_queued_managed_only_job_is_refused_when_its_profile_went_hosted_while_it_waited() {
         let h = start_full(Some(laptop()), false, 600, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
@@ -2685,8 +2263,6 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "only the first job ran");
     }
 
-    /// A check answers `checked` with what a run would meet, and runs
-    /// nothing, holds no seat, and starts no worker.
     #[test]
     fn a_check_answers_what_a_run_would_meet_and_runs_nothing() {
         let h = start(Some(laptop()), false, 0);
@@ -2704,9 +2280,6 @@ mod tests {
         assert!(h.seats.running().is_empty(), "a check held a seat");
     }
 
-    /// A check meets every gate a run meets and refuses with the same code:
-    /// the token, the allow-list, role and profile scope, the boundary, the
-    /// version, and the busy seat under `refuse`.
     #[test]
     fn a_check_is_refused_exactly_as_a_run_would_be() {
         use darkmux_fleet::RefusalCode as C;
@@ -2726,8 +2299,6 @@ mod tests {
             assert_eq!(checked.refusal, Some(want), "{checked:?}");
             assert_eq!(ran.refusal, Some(want), "the run is refused the same way: {ran:?}");
         }
-        // Busy under `refuse`: the same code a run gets, and the check
-        // itself never took the seat.
         assert_eq!(post(&h, TOKEN, job("k-first", None), false).0, 202);
         let (_, busy) = post(&h, TOKEN, check(job("k6", None)), true);
         assert_eq!((busy.status, busy.refusal), (ReplyStatus::Refused, Some(C::Busy)), "{busy:?}");
@@ -2738,8 +2309,6 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "no check ran anything");
     }
 
-    /// Under `queue` a check on a busy seat says the run would wait, takes no
-    /// queue slot, and leaves the queue as it was.
     #[test]
     fn a_check_on_a_busy_seat_under_queue_says_would_queue_and_takes_no_slot() {
         let h = start_full(Some(laptop()), false, 600, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
@@ -2753,7 +2322,6 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "no check ran, and none was queued to run");
     }
 
-    /// A check answers a full queue as a run does: `busy`.
     #[test]
     fn a_check_when_the_peers_queue_is_full_is_refused_busy() {
         let h = start_full(Some(laptop()), false, 1_500, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
@@ -2763,8 +2331,6 @@ mod tests {
         assert_eq!((reply.status, reply.refusal), (ReplyStatus::Refused, Some(darkmux_fleet::RefusalCode::Busy)), "{reply:?}");
     }
 
-    /// A newer minor is refused naming both versions, over the wire, with the
-    /// `version` code; the current version is taken.
     #[test]
     fn a_newer_minor_is_refused_with_the_version_code_over_the_wire() {
         let h = start(Some(laptop()), false, 0);
@@ -2778,9 +2344,7 @@ mod tests {
         assert!(h.ran.lock().unwrap().is_empty());
     }
 
-    /// (#2916 stage 2 review M2) A sender that waits on a queued job and then
-    /// hangs up gives its place back: its queue slot frees, and its job never
-    /// runs.
+    /// Why: #2916.
     #[test]
     fn a_waiting_sender_that_hangs_up_frees_its_slot_and_its_job_never_runs() {
         use std::io::{Read, Write};
@@ -2806,9 +2370,7 @@ mod tests {
             got.extend_from_slice(&b[..n]);
         }
         drop(sock);
-        // (#2916 stage 2 review C2) Its place comes back WHILE the first job
-        // still runs: the wait itself notices the hang-up. Without that, the
-        // slot would free only once the first job released the seat.
+        // The wait itself notices the hang-up, so the slot frees while the first job still runs. Why: #2916.
         let deadline = std::time::Instant::now() + Duration::from_millis(1_000);
         loop {
             let slots: Vec<_> = (0..NODE_CAP).map(|_| h.queue_slots.try_take("macbook-pro".into())).collect();
@@ -2826,17 +2388,12 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "the abandoned job ran");
     }
 
-    /// A waited-on job's connection holds the longest it may queue and then
-    /// the whole wait its sender reads the answer with (its run, the
-    /// sandbox's first-use setup, the answer's slack), for every timeout up
-    /// to the cap: otherwise the receiver ends the connection mid-run and
-    /// the sender reports the answer lost.
+    /// Why: #3647.
     #[test]
     fn a_waited_jobs_connection_outlasts_its_queue_and_its_senders_wait() {
         for timeout_seconds in [1, 60, 300, 600, 1800, 3600] {
             let j = WorkJob { timeout_seconds, ..job("s-fit", None) };
-            // Measured from after the call, so the clock moving during it
-            // never counts as queue time.
+            // Measured from after the call, so the clock moving during it never counts as queue time.
             let deadline = queue_deadline(&QueueLimits::PRODUCTION, true, &j);
             let queued_for = deadline.map_or(Duration::ZERO, |d| d.saturating_duration_since(std::time::Instant::now()));
             let sender_waits = darkmux_fleet::reply_wait(&j, true);
@@ -2849,54 +2406,43 @@ mod tests {
         }
     }
 
-    /// A shortened [`darkmux_fleet::WaitBudget`]: a 1 s job needs 3 s of a
-    /// 5 s connection (1.5 s of first-use setup, 0.5 s for the answer), so it
-    /// may queue 2 s.
+    /// A 1 s job needs 3 s of a 5 s connection (1.5 s setup, 0.5 s answer), so it may queue 2 s.
     const SHORT_BUDGET: darkmux_fleet::WaitBudget = darkmux_fleet::WaitBudget {
         first_use: Duration::from_millis(1_500),
         answer_slack: Duration::from_millis(500),
         connection_lifetime: Duration::from_secs(5),
     };
 
-    /// A 1 s job whose run takes `ms` (its first-use setup and its work).
     fn short_job(session: &str, ms: u64) -> WorkJob {
         WorkJob { timeout_seconds: 1, message: format!("ms:{ms}"), ..job(session, None) }
     }
 
-    /// A receiver that queues, with [`SHORT_BUDGET`].
     fn short_receiver() -> Harness {
         let limits = QueueLimits { budget: SHORT_BUDGET, no_wait_max_age: Duration::from_secs(60) };
         start_full(Some(laptop()), false, 0, Arc::new(|| Ok(())), BusyPolicy::Queue, None, limits)
     }
 
-    /// Post `j`, waiting, with the read deadline a sender holding
-    /// [`SHORT_BUDGET`] uses: what the job's run needs.
     fn post_waiting_short(h: &Harness, j: WorkJob) -> anyhow::Result<(u16, SubmissionReply)> {
         let wait = SHORT_BUDGET.run_needs(&j);
         darkmux_fleet::post_submission_with_progress(&h.url, TOKEN, &WorkSubmission::new(j, true), wait, &mut |_| {})
     }
 
-    /// A waited-on job that queues, then spends its whole first-use setup
-    /// before its work, still gets its answer inside its connection.
+    /// Why: #3647.
     #[test]
     fn a_queued_job_that_then_sets_up_its_sandbox_returns_its_answer() {
         let h = short_receiver();
         assert_eq!(post(&h, TOKEN, short_job("s-first", 1_000), false).0, 202);
-        // Queued about 1 s, then 1.5 s of setup and 0.8 s of work.
         let (code, reply) = post_waiting_short(&h, short_job("s-wait", 2_300)).expect("the answer reached the sender");
         assert_eq!((code, reply.status), (200, ReplyStatus::Completed), "{reply:?}");
         wait_idle(&h);
     }
 
-    /// A waited-on job never queues into the time its run needs: one whose
-    /// seat stays busy past its queue room is answered busy while its
-    /// connection is open, never cut off mid-setup with its answer lost.
+    /// Why: #3647.
     #[test]
     fn a_waited_job_never_queues_into_its_first_use_setup() {
         let h = short_receiver();
         assert_eq!(post(&h, TOKEN, short_job("s-first", 3_200), false).0, 202);
-        // Queued 3.2 s and then 2.3 s of setup and work would end at 5.5 s,
-        // past the 5 s connection; its 2 s of queue room end first.
+        // Queued 3.2 s plus 2.3 s would end past the 5 s connection; its 2 s of queue room end first.
         let (_, reply) = post_waiting_short(&h, short_job("s-wait", 2_300)).expect("the answer reached the sender");
         assert_eq!(reply.status, ReplyStatus::Refused, "{reply:?}");
         assert!(reply.reason.as_deref().unwrap_or_default().contains("waited as long as it may"), "{reply:?}");
@@ -2905,10 +2451,7 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "the waited job ran after it was refused");
     }
 
-    /// The receiver ends a connection at its own budget's lifetime: a
-    /// waited-on job that fits its budget but runs past it (an agentic run
-    /// outlasting its timeout) loses its connection at 5 s, before its
-    /// answer at 7 s, and the job still runs to its end.
+    /// Why: #3647.
     #[test]
     fn the_receiver_ends_a_connection_at_its_budgets_lifetime() {
         let h = short_receiver();
@@ -2928,8 +2471,7 @@ mod tests {
         wait_ran(&h, 1);
     }
 
-    /// A peer that drips its request body in is answered and cut off at the
-    /// body-read deadline, not held to its connection's lifetime.
+    /// Why: #3647.
     #[test]
     fn a_body_that_drips_in_is_refused_at_the_body_read_deadline() {
         use std::io::{Read, Write};
@@ -2943,8 +2485,7 @@ mod tests {
         )
         .unwrap();
         let sent = std::time::Instant::now();
-        // One byte every 200 ms, for longer than the deadline and the
-        // reader's own wait, until the listener stops reading.
+        // One byte every 200 ms, until the listener stops reading.
         let mut drip = sock.try_clone().unwrap();
         std::thread::spawn(move || {
             for _ in 0..50 {
@@ -2967,9 +2508,6 @@ mod tests {
         assert!(h.ran.lock().unwrap().is_empty());
     }
 
-    /// A body over the listener's size limit (axum's default for a body,
-    /// 2 MiB) is refused 413, as it always was, with the JSON refusal and
-    /// the `bad_request` code; nothing runs.
     #[test]
     fn a_body_over_the_size_limit_is_refused_413() {
         use std::io::{Read, Write};
@@ -2983,8 +2521,7 @@ mod tests {
             darkmux_fleet::SUBMISSION_PATH,
         )
         .unwrap();
-        // The listener may answer before the body is all sent, and stop
-        // reading: the writer stops at its first failed write.
+        // The listener may answer before the body is all sent: the writer stops at its first failed write.
         let mut writer = sock.try_clone().unwrap();
         std::thread::spawn(move || {
             let chunk = vec![b' '; 64 * 1024];
@@ -3009,8 +2546,6 @@ mod tests {
         assert!(h.ran.lock().unwrap().is_empty());
     }
 
-    /// Only a body over the size limit is a 413; any other failure to read
-    /// one is a 400.
     #[test]
     fn only_an_oversized_body_is_refused_413() {
         let too_large = body_refusal(StatusCode::PAYLOAD_TOO_LARGE, "length limit exceeded".into());
@@ -3020,17 +2555,13 @@ mod tests {
         assert!(broken.reason("studio").contains("the body could not be read: the connection broke off"));
     }
 
-    /// The production body-read deadline: the sender's write timeout and
-    /// as long again, far inside the connection's lifetime.
     #[test]
     fn the_body_read_deadline_is_twice_the_senders_write_timeout() {
         assert_eq!(BODY_READ_TIMEOUT, darkmux_fleet::SUBMISSION_WRITE_TIMEOUT * 2);
         assert!(BODY_READ_TIMEOUT < ConnLimits::PRODUCTION.conn_deadline / 10);
     }
 
-    /// A waited-on job whose run cannot fit one connection is refused when
-    /// it is submitted, naming the bound, and nothing runs. Sent without
-    /// waiting it holds no connection, and is taken.
+    /// Why: #3647.
     #[test]
     fn a_waited_job_too_long_for_its_connection_is_refused_at_submit() {
         let h = short_receiver();
@@ -3049,8 +2580,7 @@ mod tests {
         wait_ran(&h, 1);
     }
 
-    /// (#2916 stage 2 review C1) A waited-on job whose timeout leaves no time
-    /// to wait inside one connection is answered busy at once, not queued.
+    /// Why: #2916.
     #[test]
     fn a_waited_job_with_no_room_in_its_connection_is_busy_not_queued() {
         let budget = darkmux_fleet::WaitBudget {
@@ -3061,16 +2591,13 @@ mod tests {
         let tight = QueueLimits { budget, no_wait_max_age: Duration::from_secs(60) };
         let h = start_full(Some(laptop()), false, 600, Arc::new(|| Ok(())), BusyPolicy::Queue, None, tight);
         assert_eq!(post(&h, TOKEN, job("s-first", None), false).0, 202);
-        // A 60 s job, 30 s of first-use setup and 30 s for the answer fill a
-        // 120 s connection: it fits, with no time left to wait.
+        // A 60 s job, 30 s of setup and 30 s for the answer fill a 120 s connection: no time left to wait.
         let (code, reply) = post(&h, TOKEN, job("s-second", None), true);
         assert_eq!((code, reply.status), (503, ReplyStatus::Refused), "{reply:?}");
         assert!(reply.reason.unwrap().contains("no time left to wait"));
     }
 
-    /// (#2916 stage 2 review C1) A queued job that waits past its limit is
-    /// dropped: busy to a waiting sender, silently for a job sent without
-    /// `--wait`. Neither runs.
+    /// Why: #2916.
     #[test]
     fn a_queued_job_past_its_limit_is_dropped_and_never_runs() {
         let short = QueueLimits {
@@ -3093,7 +2620,7 @@ mod tests {
         assert_eq!(h.ran.lock().unwrap().len(), 1, "a timed-out queued job ran");
     }
 
-    /// (#2916 stage 2) A peer may queue at most `NODE_CAP` jobs.
+    /// Why: #2916.
     #[test]
     fn a_peer_cannot_queue_without_bound() {
         let h = start_full(Some(laptop()), false, 2_000, Arc::new(|| Ok(())), BusyPolicy::Queue, None, WIDE);
@@ -3107,8 +2634,6 @@ mod tests {
         assert!(r.reason.unwrap().contains("as many jobs queued"));
     }
 
-    /// A listener state whose allow-list read is counted in `reads` and
-    /// whose executor must never run: for tests about what the gate refuses.
     fn gate_only_state(reads: Arc<std::sync::atomic::AtomicUsize>) -> FleetListenerState {
         FleetListenerState {
             receiver: "studio".into(),
@@ -3141,8 +2666,6 @@ mod tests {
         }
     }
 
-    /// Submit a job from a loopback peer carrying `headers`; returns the
-    /// status and how many times the allow-list was read.
     fn submit_from_loopback(headers: &[(&str, &str)]) -> (StatusCode, usize) {
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let state = gate_only_state(reads.clone());
@@ -3161,8 +2684,6 @@ mod tests {
         (resp.status(), reads.load(std::sync::atomic::Ordering::SeqCst))
     }
 
-    /// A caller without the token is answered before the allow-list is
-    /// read or the provider runs.
     #[test]
     fn a_caller_without_the_token_reads_nothing() {
         let (status, reads) = submit_from_loopback(&[("Authorization", "Bearer wrong")]);
@@ -3170,10 +2691,7 @@ mod tests {
         assert_eq!(reads, 0, "the allow-list was read for a caller without the token");
     }
 
-    /// (#2988 follow-up) Execution never inherits the read posture: a work
-    /// submission that arrives through a reverse proxy (`tailscale serve`'s
-    /// headers) with no token is refused before anything is read, whatever
-    /// `serve.read_auth` says. The fleet gate reads no read-auth switch.
+    /// The fleet gate reads no read-auth switch. Why: #2988.
     #[test]
     fn a_proxied_submission_without_the_token_is_refused() {
         for proxied in [
@@ -3187,8 +2705,6 @@ mod tests {
         }
     }
 
-    /// A request with no peer address is refused (fail closed), even with
-    /// the right token.
     #[test]
     fn a_request_without_a_peer_address_is_refused() {
         let h_state = FleetListenerState {
@@ -3230,15 +2746,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    /// (#3190) A request refused before its body is read still gets its
-    /// answer whole. Closing a socket that holds unread bytes resets the
-    /// connection, and a reset sender cannot read the answer that arrived
-    /// before it: macOS refuses the next `setsockopt` (ureq sets its read
-    /// timeout before every read) with EINVAL, Linux the next read with
-    /// ECONNRESET. The listener answers, stops writing, and reads what the
-    /// sender still sends until it hangs up. The sender here sends its body
-    /// only after the answer, and reads only after that: without the drain
-    /// the body meets a closed socket and this fails every time.
+    /// The sender sends its body only after the answer: without the drain this fails every time.
+    /// Why: #3190.
     #[test]
     fn a_refusal_before_the_body_is_read_reaches_the_sender_whole() {
         use std::io::{Read, Write};
@@ -3253,9 +2762,7 @@ mod tests {
             body.len()
         )
         .unwrap();
-        // The body arrives after the gate has answered: as from a sender
-        // that writes its headers and its body separately (ureq does), on a
-        // listener that answers in between.
+        // The body arrives after the gate has answered, as ureq writes headers and body separately.
         std::thread::sleep(Duration::from_millis(300));
         sock.write_all(&body).unwrap();
         std::thread::sleep(Duration::from_millis(300));
@@ -3263,20 +2770,14 @@ mod tests {
         let mut got = String::new();
         let reading = std::time::Instant::now();
         sock.read_to_string(&mut got).expect("the answer broke off");
-        // The listener sends FIN with the answer: the sender's read ends at
-        // once, not when the listener stops lingering.
+        // The listener sends FIN with the answer: the read ends at once, not when lingering stops.
         let took = reading.elapsed();
         assert!(took < ConnLimits::PRODUCTION.linger / 4, "the answer ended only after {took:?}: no FIN");
         assert!(got.starts_with("HTTP/1.1 401"), "{got}");
         assert!(got.contains("\"refusal\":\"token\""), "{got}");
     }
 
-    /// (#3190) The drain after an answer is capped in bytes as well as in
-    /// time: a sender that keeps writing is dropped once it passes
-    /// `linger_bytes`, and its connection slot frees then, not when `linger`
-    /// ends. One connection per address, a 30 s linger: a second request
-    /// from the address is served only once the first connection's slot
-    /// is gone.
+    /// Why: #3190.
     #[test]
     fn a_sender_that_keeps_writing_after_its_answer_is_dropped_at_the_cap() {
         use std::io::{Read, Write};
@@ -3291,7 +2792,6 @@ mod tests {
             linger: Duration::from_secs(30),
             linger_bytes: 1024 * 1024,
         };
-        // Answers at once, without reading the body.
         let app = Router::new().route("/early", axum::routing::post(|| async { "no" }));
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -3302,7 +2802,6 @@ mod tests {
             });
         });
         let request = |len: usize| format!("POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: {len}\r\n\r\n");
-        // Declares 64 MiB and sends 8 MiB of it, then keeps the socket open.
         let mut flood = std::net::TcpStream::connect(addr).unwrap();
         flood.write_all(request(64 << 20).as_bytes()).unwrap();
         let chunk = vec![b'x'; 64 * 1024];
@@ -3327,9 +2826,7 @@ mod tests {
         drop(flood);
     }
 
-    /// (#2916 review M1) Bounded connections: a half-sent request is closed
-    /// once the header deadline passes, connections past the cap are closed
-    /// on accept, and once the slots free a real request is served.
+    /// Why: #2916.
     #[test]
     fn half_open_connections_are_bounded_and_timed_out() {
         use std::io::{Read, Write};
@@ -3372,24 +2869,19 @@ mod tests {
             held.push(s);
         }
         std::thread::sleep(Duration::from_millis(100));
-        // A fifth connection is past the cap: closed at once.
         let mut extra = std::net::TcpStream::connect(addr).unwrap();
-        // A half-sent request: served, it would be held until the 800 ms
-        // header deadline; past the cap, it is closed at once.
+        // Served, it would be held until the 800 ms header deadline; past the cap, it is closed at once.
         let _ = extra.write_all(b"GET /ok HTTP/1.1\r\nHost: x\r\n");
         assert!(closed_within(&mut extra, Duration::from_millis(400)), "a connection past the cap must be closed on accept");
-        // The half-sent ones are closed by the header deadline.
         for s in held.iter_mut() {
             assert!(closed_within(s, Duration::from_secs(3)), "a half-sent request must be closed after the header deadline");
         }
-        // Slots are free again: a real request is served.
         std::thread::sleep(Duration::from_millis(100));
         let body = ureq::get(&format!("http://{addr}/ok")).call().unwrap().into_string().unwrap();
         assert_eq!(body, "ok");
     }
 
-    /// (#2916 re-review MUST 1) One address holding its per-IP cap cannot
-    /// block a request from another address.
+    /// Why: #2916.
     #[test]
     fn one_address_at_its_cap_cannot_block_another() {
         use std::io::{Read, Write};
@@ -3422,12 +2914,9 @@ mod tests {
             held.push(s);
         }
         std::thread::sleep(Duration::from_millis(150));
-        // A third from the same address is closed at once.
         let mut third = std::net::TcpStream::connect(v4).unwrap();
         let _ = third.write_all(b"GET /ok HTTP/1.1\r\nHost: x\r\n");
-        // macOS answers EINVAL to setsockopt on a socket the peer already
-        // closed, which is exactly the outcome under test: ignore it, and the
-        // read below then sees the close.
+        // macOS answers EINVAL to setsockopt on a peer-closed socket, the outcome under test: ignore it.
         let _ = third.set_read_timeout(Some(Duration::from_millis(400)));
         let mut b = [0u8; 64];
         let closed = match third.read(&mut b) {
@@ -3436,15 +2925,13 @@ mod tests {
             Ok(_) => false,
         };
         assert!(closed, "a connection past the per-address cap is closed on accept");
-        // Another address is served.
         let Ok(other) = std::net::TcpStream::connect(v6) else { return };
         drop(other);
         let body = ureq::get(&format!("http://[::1]:{port}/ok")).call().unwrap().into_string().unwrap();
         assert_eq!(body, "ok");
     }
 
-    /// (#2916 re-review MUST 2) Refusal logging: the first few per address
-    /// per minute, then counted, and the count reported once.
+    /// Why: #2916.
     #[test]
     fn refusal_logging_is_throttled_per_address() {
         let log = RefusalLog::new();
@@ -3459,7 +2946,6 @@ mod tests {
         }
         assert_eq!(log.decide(b, t0), LogDecision::Write(None), "another address has its own budget");
         assert_eq!(log.decide(a, t0 + RefusalLog::WINDOW), LogDecision::Write(Some(10)));
-        // Wired into the listener: 20 tokenless requests, 5 lines.
         let h = start(Some(laptop()), false, 0);
         for i in 0..20 {
             let (code, _) = post(&h, "wrong", job(&format!("s{i}"), None), true);
@@ -3468,8 +2954,7 @@ mod tests {
         assert_eq!(h.refusal_log.written.load(std::sync::atomic::Ordering::SeqCst), u64::from(RefusalLog::PER_WINDOW));
     }
 
-    /// (#2916 re-review C5) The per-address cap also bounds how many
-    /// identity lookups one address (holding the token) runs at once.
+    /// Why: #2916.
     #[test]
     fn one_address_runs_at_most_its_cap_of_identity_lookups() {
         struct Slow {
@@ -3550,9 +3035,6 @@ mod tests {
         assert!((1..=ConnLimits::PRODUCTION.per_ip).contains(&max), "concurrent lookups from one address: {max}");
     }
 
-    /// A listener whose node cap is ONE request and whose profile resolution
-    /// takes `resolve_ms`, so a job holds the node's only slot for that long.
-    /// Returns its base URL.
     fn spawn_one_slot_listener(resolve_ms: u64) -> String {
         let state = FleetListenerState {
             receiver: "studio".into(),
@@ -3599,8 +3081,7 @@ mod tests {
         format!("http://127.0.0.1:{port}")
     }
 
-    /// (#2916 round 3 C5) Once identified, one node has at most its cap of
-    /// requests in flight, whatever addresses they came from.
+    /// Why: #2916.
     #[test]
     fn one_node_has_at_most_its_cap_of_requests_in_flight() {
         let url = format!("{}{}", spawn_one_slot_listener(600), darkmux_fleet::SUBMISSION_PATH);
@@ -3616,9 +3097,6 @@ mod tests {
         assert_eq!(first.join().unwrap().0, 200);
     }
 
-    /// A card read takes a slot of its own: a sender whose job holds every
-    /// request slot it has still gets its card, and a sender's card reads are
-    /// still capped (a poller cannot ask for more than a few at a time).
     #[test]
     fn a_sender_whose_job_slots_are_full_still_gets_its_card() {
         let base = spawn_one_slot_listener(1_500);
@@ -3633,8 +3111,7 @@ mod tests {
         assert_eq!(running.join().unwrap().0, 200);
     }
 
-    /// (#2916 round 3 C6) Suppressed counts are flushed on a timer, and
-    /// refusals from addresses past the table's size are counted, not lost.
+    /// Why: #2916.
     #[test]
     fn suppressed_counts_are_flushed_and_overflow_is_counted() {
         let log = RefusalLog::new();
@@ -3657,8 +3134,6 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("suppressed 1") && l.contains("beyond")), "{lines:?}");
     }
 
-    /// A listener that is switched off says so on `/health`, to a peer and to
-    /// this machine, instead of reporting `null`.
     #[serial_test::serial]
     #[test]
     fn an_off_listener_reports_off_not_null() {
@@ -3672,9 +3147,7 @@ mod tests {
         *LISTENER_STATE.lock().unwrap() = None;
     }
 
-    /// Only the `Bearer` scheme carries the token: the same value under any
-    /// other scheme, or with no scheme, is a mismatch. The scheme name is
-    /// case-insensitive.
+    /// The scheme name is case-insensitive.
     #[test]
     fn only_the_bearer_scheme_carries_the_token() {
         let check = |value: &str| {
@@ -3697,9 +3170,7 @@ mod tests {
         assert_eq!(listener_state(true).as_deref(), Some("listening on 100.64.0.2:8766"));
     }
 
-    /// (#2988 review) The listener's no-token reason names the switch that
-    /// reads the Keychain, so an operator with the item stored is not told it
-    /// is missing.
+    /// Why: #2988.
     #[tokio::test]
     #[serial_test::serial]
     async fn the_listener_without_a_token_names_the_keychain_switch() {
@@ -3716,8 +3187,7 @@ mod tests {
     }
 
     #[test]
-    // Without the test-only `e2e-fleet-loopback` feature, which is how every
-    // release binary is built: loopback is refused.
+    // Release binaries never carry the test-only `e2e-fleet-loopback` feature.
     #[cfg(not(feature = "e2e-fleet-loopback"))]
     fn the_listener_binds_only_a_specific_overlay_address() {
         let local = test_node("n", "studio", "100.64.0.2");

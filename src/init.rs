@@ -1,22 +1,5 @@
-//! `darkmux init` — one-command integration setup.
-//!
-//! Installs skills + (optional) SessionStart hook + (optional) CLAUDE.md
-//! merge so Claude Code knows about darkmux without further configuration.
-//!
-//! Safe to re-run; refreshes the bundled skills after a darkmux upgrade. The
-//! skill-install step passes `refresh_darkmux: true` (#1426), so a re-run
-//! overwrites an installed `darkmux-*` skill with this binary's embedded
-//! copy — but ONLY when that installed copy is unmodified (#1927: content
-//! hash-verified against what darkmux itself last wrote there). A
-//! locally-edited `darkmux-*` skill, or one with no recorded provenance at
-//! all (every skill installed before #1927), is protected instead — the edit
-//! survives, and `--force` is the explicit "yes, overwrite it" escape hatch.
-//! Never touches the operator's own non-darkmux skills either way. This is
-//! what the doctor freshness check's fix_hint relies on; that hint (#1927)
-//! now describes the mechanism rather than promising a refresh will happen.
-//! The profile registry and config file keep their own never-overwrite
-//! discipline; only the darkmux-owned skills ever refresh, and only when
-//! provably safe to.
+//! `darkmux init`: skills, the optional SessionStart hook and doc merges. A re-run refreshes a `darkmux-*` skill
+//! only when its installed copy is unmodified; `--force` overwrites an edit. Why: #1426, #1927.
 
 use crate::init_engine::{self, Outcome};
 use crate::skills;
@@ -33,15 +16,9 @@ pub struct InitOptions {
     pub with_agents_md: Option<PathBuf>,
     pub force: bool,
     pub dry_run: bool,
-    /// (#316) `--engine-url`: the OpenAI-compatible server to record as this
-    /// machine's engine, probed alone and chosen when it answers.
     pub engine_url: Option<String>,
-    /// (#3569) `--add-engine`: the detected engine to add to profiles.json,
-    /// after the operator confirms.
     pub add_engine: Option<String>,
-    /// (#3569) `--engine-model`: which of its models to add.
     pub engine_model: Option<String>,
-    /// (#3569) `--n-ctx`: the context to add it at.
     pub n_ctx: Option<u32>,
 }
 
@@ -50,55 +27,36 @@ pub struct InitReport {
     pub profile_registry_path: Option<PathBuf>,
     pub profile_registry_created: bool,
     pub profile_registry_already_present: bool,
-    /// (#2038) The model id `init` wrote into the registry's worker slots in
-    /// place of `<your-worker-model-id>`, chosen from what LM Studio has.
+    /// Chosen from what LM Studio has, in place of `<your-worker-model-id>`. Why: #2038.
     pub worker_model_filled: Option<String>,
-    /// (#2038) Why the placeholder was left in place, when it was.
     pub worker_model_unfilled_reason: Option<String>,
-    /// (#2053) The utility (compactor) model id `init` wrote in place of one
-    /// LM Studio does not have, chosen from what is downloaded.
+    /// In place of a utility id LM Studio does not have. Why: #2053.
     pub utility_model_filled: Option<String>,
-    /// (#2053) Why the utility binding was left as written, when it was.
     pub utility_model_unfilled_reason: Option<String>,
-    /// (#3020) The window `init` wrote into `internal.utility.n_ctx`, sized
-    /// from the machine's AI headroom, when it changed the shipped one.
+    /// Sized from the machine's AI headroom, when it changed the shipped one. Why: #3020.
     pub utility_model_n_ctx: Option<u32>,
-    /// (#3020) Why `init` removed the shipped `internal.utility` binding
-    /// instead of registering a utility model, when it did.
     pub utility_model_unregistered_reason: Option<String>,
-    /// (#316) The engine the models were planned from, when it is not LM
-    /// Studio: the endpoint id (or URL) of an OpenAI-compatible server.
+    /// Set only when the engine is not LM Studio: an OpenAI-compatible server's endpoint id or URL. Why: #316.
     pub models_engine: Option<String>,
-    /// (#316, ENGINES.md 9.2) Which engine `init` found answering, and what
-    /// it recorded as `default_engine`.
     pub engine: Option<Outcome>,
-    /// (#316) Why the chosen engine could not be recorded, when it could not.
     pub engine_unrecorded: Option<String>,
-    /// (#3569) The engines darkmux starts servers for that are installed here.
+    /// The engines darkmux starts servers for that are installed here. Why: #3569.
     pub detected: Option<darkmux_profiles::engine::detect::Detected>,
-    /// (#3569) What `--add-engine` did, and the registry it planned against.
     pub engine_add: Option<(crate::init_detect::AddOutcome, PathBuf)>,
     pub config_path: Option<PathBuf>,
     pub config_created: bool,
     pub config_already_present: bool,
-    /// The dotted keys `init` added to a config that already existed but
-    /// lacked them (a `config set` before the first `init` leaves a one-key
-    /// file), each with its default; the operator's own keys are kept. Empty
-    /// when nothing was missing or the file is not a JSON object.
+    /// Keys added to an existing config that lacked them; the operator's own keys are kept.
     pub config_completed: Vec<String>,
     pub skills_targets: Vec<PathBuf>,
     pub skills_installed: Vec<String>,
     pub skills_overwritten: Vec<String>,
     pub skills_skipped: Vec<String>,
-    /// (#1927) `darkmux-*` skills whose installed copy is locally modified
-    /// (or has no recorded provenance) and so was NOT refreshed — the edit
-    /// survives. Pass `--force` to overwrite one of these anyway.
+    /// Locally modified (or unrecorded) skills, not refreshed; `--force` overwrites them. Why: #1927.
     pub skills_protected: Vec<String>,
-    /// (#1927) `darkmux-*` skills from `skills_protected` that `--force`
-    /// overwrote anyway. Always a subset of `skills_overwritten`.
+    /// Always a subset of `skills_overwritten`. Why: #1927.
     pub skills_force_overwrote_modified: Vec<String>,
-    /// (#3795) Skills the on-disk source offered outside the `darkmux-*`
-    /// namespace. Never installed, even with `--force`.
+    /// Outside the `darkmux-*` namespace: never installed, even with `--force`. Why: #3795.
     pub skills_ignored: Vec<String>,
     pub hook_added: Option<PathBuf>,
     pub hook_already_present: bool,
@@ -110,69 +68,47 @@ pub struct InitReport {
     pub agents_md_already_present: bool,
 }
 
-/// The example profile registry, embedded at compile time. Copied to
-/// `~/.darkmux/profiles.json` on `darkmux init` if no registry exists yet.
 const EXAMPLE_PROFILES_JSON: &str = include_str!("../profiles.example.json");
 
-/// The committed default config (`config.example.json`) — byte-equal to
-/// `DarkmuxConfig::with_defaults()`'s pretty output, i.e. exactly what
-/// `darkmux init` writes (modulo the personalized `machine_id`). `#[cfg(test)]`
-/// only: not embedded in the release binary; it exists so
-/// `example_config_matches_with_defaults` can drift-guard the committed
-/// reference against the code (#661).
+/// Test only: drift-guards the committed `config.example.json` against `with_defaults()`. Why: #661.
 #[cfg(test)]
 const EXAMPLE_CONFIG: &str = include_str!("../config.example.json");
 
 pub fn init(opts: &InitOptions) -> Result<InitReport> {
     let mut report = InitReport::default();
 
-    // 0) (#3143 item 5) Refuse a bad input before the first write, so a
-    //    failing run leaves the machine as it found it.
+    // Refuse a bad input before the first write. Why: #3143.
     preflight(opts)?;
 
-    // 1) Bootstrap the profile registry (the "fresh user has no config" case).
     let registry_path = bootstrap_registry(opts.dry_run, &mut report)?;
 
-    // 1b) Bootstrap the config file (#661). Same never-overwrite discipline as
-    //     the profile registry — the operator's config edits outrank a re-run.
+    // Never overwrites: the operator's config edits outrank a re-run. Why: #661.
     let (config_path, config_created, config_completed) = bootstrap_config(opts.dry_run)?;
     report.config_already_present = !config_created;
     report.config_path = Some(config_path.clone());
     report.config_created = config_created;
     report.config_completed = config_completed;
 
-    // 1c) (#316, ENGINES.md 9.2) Which engine answers on this machine, recorded
-    //     as `default_engine` while none was chosen yet (`may_detect`), or
-    //     when the operator names one with `--engine-url`.
+    // Recorded only while none was chosen, or with `--engine-url`. Why: #316.
     settle_engine(opts, &registry_path, &config_path, &mut report)?;
 
-    // 1d) (#2038) Fill the placeholder worker model from what the engine has.
-    //     Runs on a fresh registry AND on a re-run against one that still holds
-    //     the placeholder (the operator downloaded a model after the first
-    //     init). A registry without the placeholder is never touched, so an
-    //     operator's own edits outrank this every time.
+    // Also on a re-run that still holds the placeholder; a registry without it is never touched. Why: #2038.
     if !opts.dry_run && registry_path.exists() {
         let engine = models_engine(&report, &registry_path, &config_path);
         fill_models(&registry_path, &engine, &mut report);
     }
 
-    // 1f) (#3569) The engines installed here, and `--add-engine`.
     detect_and_add(opts, &registry_path, &mut report);
 
-    // 3)-6) Skills, and the optional hook and doc merges.
     install_integrations(opts, &mut report)?;
 
     Ok(report)
 }
 
-/// Every input `init` can refuse, checked without writing: a bad
-/// `--engine-url`, a settings.json the hook cannot go into, and a malformed
-/// CLAUDE.md or AGENTS.md block under `--force`. The merges run as dry runs,
-/// so the check is the same code that refuses later.
+/// The merges run as dry runs, so the check is the same code that refuses later.
 fn preflight(opts: &InitOptions) -> Result<()> {
     preflight_engine_flags(opts)?;
-    // (#3795) A relative skills source would make the repository `init` runs
-    // in the source of the skills it installs; refused before any write.
+    // A relative skills source would make the repository `init` runs in the source. Why: #3795.
     if let Some(problem) = darkmux_types::config_access::relative_skills_dir_problem() {
         return Err(anyhow!(problem));
     }
@@ -188,7 +124,6 @@ fn preflight(opts: &InitOptions) -> Result<()> {
     Ok(())
 }
 
-/// `--engine-url` and `--add-engine`, refused before anything is written.
 fn preflight_engine_flags(opts: &InitOptions) -> Result<()> {
     if let Some(url) = opts.engine_url.as_deref() {
         init_engine::engine_url(url).map_err(|e| anyhow!("--engine-url: {e}"))?;
@@ -199,9 +134,7 @@ fn preflight_engine_flags(opts: &InitOptions) -> Result<()> {
     Ok(())
 }
 
-/// Step 1: bootstrap the profile registry. Never overwrites — even with
-/// --force — because the user's profile edits matter more than re-running
-/// init. A dry run reports what it would create and writes nothing.
+/// Never overwrites, even with `--force`: the user's profile edits outrank a re-run.
 fn bootstrap_registry(dry_run: bool, report: &mut InitReport) -> Result<PathBuf> {
     let registry_path = user_profile_registry_path()?;
     report.profile_registry_path = Some(registry_path.clone());
@@ -215,24 +148,14 @@ fn bootstrap_registry(dry_run: bool, report: &mut InitReport) -> Result<PathBuf>
         write_registry(&registry_path, None, EXAMPLE_PROFILES_JSON).map_err(|e| anyhow!(e))?;
         report.profile_registry_created = true;
     } else {
-        // dry-run: report what would happen without writing
         report.profile_registry_created = true;
     }
     Ok(registry_path)
 }
 
-/// Step 3: install the skills, recording what happened on `report`.
 fn install_skills_step(opts: &InitOptions, report: &mut InitReport) -> Result<()> {
-    // 3) Skills install. `refresh_darkmux: true` (#1426) makes a re-run after a
-    //    binary upgrade refresh an installed darkmux-* skill (idempotent
-    //    refresh) — but only an unmodified one (#1927); a locally-edited copy
-    //    is protected and needs `--force` to overwrite. (#3795) The source
-    //    is one the operator placed or named (`DARKMUX_SKILLS_DIR` /
-    //    `dirs.skills`, `~/.darkmux/skills`, the system path) or the embedded
-    //    copy, never the working directory, and only darkmux-* names are
-    //    installed from it, so a repository `init` runs in cannot add a skill
-    //    or replace a shipped one, and the operator's own skills are never
-    //    touched.
+    // Refreshes only an unmodified `darkmux-*` skill, and installs only `darkmux-*` names from a source
+    // the operator placed or named, never the working directory. Why: #1927, #3795.
     let skills_report = skills::install_skills(&skills::InstallOptions {
         target: None,
         force: opts.force,
@@ -249,12 +172,9 @@ fn install_skills_step(opts: &InitOptions, report: &mut InitReport) -> Result<()
     Ok(())
 }
 
-/// Steps 3-6: install the skills, then the optional SessionStart hook and
-/// CLAUDE.md / AGENTS.md merges, recording each on `report`.
 fn install_integrations(opts: &InitOptions, report: &mut InitReport) -> Result<()> {
     install_skills_step(opts, report)?;
 
-    // 4) SessionStart hook (optional)
     if opts.with_hook {
         let settings = claude_settings_path()?;
         let result = ensure_session_start_hook(&settings, opts.dry_run, opts.force)?;
@@ -262,8 +182,7 @@ fn install_integrations(opts: &InitOptions, report: &mut InitReport) -> Result<(
         report.hook_already_present = !result;
     }
 
-    // 5) CLAUDE.md merge (optional). `--force` refreshes a stale block in place
-    //    (#1449 — the upgrade path); without it, an existing block is a no-op.
+    // `--force` refreshes a stale block in place; without it an existing block is a no-op. Why: #1449.
     if let Some(target) = opts.with_claude_md.as_ref() {
         let appended = ensure_claude_md_section(target, opts.dry_run, opts.force)?;
         report.claude_md_path = Some(target.clone());
@@ -271,7 +190,6 @@ fn install_integrations(opts: &InitOptions, report: &mut InitReport) -> Result<(
         report.claude_md_already_present = !appended;
     }
 
-    // 6) AGENTS.md merge (optional). Same --force refresh semantics (#1449).
     if let Some(target) = opts.with_agents_md.as_ref() {
         let appended = ensure_agents_md_section(target, opts.dry_run, opts.force)?;
         report.agents_md_path = Some(target.clone());
@@ -281,9 +199,7 @@ fn install_integrations(opts: &InitOptions, report: &mut InitReport) -> Result<(
     Ok(())
 }
 
-/// (#316) Step 1c: detect the answering engines and record the choice.
-/// An engine already chosen is kept unless the operator passed
-/// `--engine-url` ([`init_engine::may_detect`]).
+/// An engine already chosen is kept unless the operator passed `--engine-url`. Why: #316.
 fn settle_engine(opts: &InitOptions, registry_path: &Path, config_path: &Path, report: &mut InitReport) -> Result<()> {
     let explicit = opts
         .engine_url
@@ -308,11 +224,8 @@ fn settle_engine(opts: &InitOptions, registry_path: &Path, config_path: &Path, r
     Ok(())
 }
 
-/// Write a chosen server: its endpoint into the registry (when new), then
-/// `default_engine` into the config, through `config set`'s own checks.
-/// Everything that could refuse is checked first ([`init_engine::record_blocker`]),
-/// and a config write that still fails puts the registry back, so a refusal
-/// never leaves half a record.
+/// Everything that could refuse is checked first, and a failed config write puts the registry back,
+/// so a refusal never leaves half a record.
 fn record_engine(
     outcome: &mut Outcome,
     text: &str,
@@ -341,12 +254,7 @@ fn record_engine(
     set.map(|_| ()).map_err(|e| format!("{e:#}"))
 }
 
-/// (#3569) Step 1f: detect the engines darkmux starts servers for that are
-/// installed here (LM Studio and a server are step 1c's), and add the one
-/// `--add-engine` names once the operator confirms. The add plans against
-/// the registry dispatch reads (`DARKMUX_PROFILES`, else the one `init`
-/// manages); a dry run on a machine with none yet plans against the one
-/// `init` would create.
+/// Plans against the registry dispatch reads (`DARKMUX_PROFILES`, else `init`'s own). Why: #3569.
 fn detect_and_add(opts: &InitOptions, registry_path: &Path, report: &mut InitReport) {
     let target = darkmux_profiles::profiles::registry_path(None).unwrap_or_else(|| registry_path.to_path_buf());
     let text = fs::read_to_string(&target).ok().or_else(|| opts.dry_run.then(|| EXAMPLE_PROFILES_JSON.to_string()));
@@ -369,10 +277,8 @@ fn detect_and_add(opts: &InitOptions, registry_path: &Path, report: &mut InitRep
     report.detected = Some(found);
 }
 
-/// (#3569) Write `text` to the registry through the one write path every
-/// `profiles.json` writer shares (`darkmux_profiles::registry_write`: its
-/// lock, a compare with `expected`, what this run read, and an atomic
-/// replace that keeps a symlink a symlink).
+/// Through the shared `profiles.json` write path: its lock, a compare with `expected`, an atomic replace.
+/// Why: #3569.
 fn write_registry(path: &Path, expected: Option<&str>, text: &str) -> std::result::Result<(), String> {
     darkmux_profiles::registry_write::replace(path, expected, text).map_err(|e| format!("writing {}: {e}", path.display()))
 }
@@ -387,16 +293,12 @@ fn put_back(registry_path: &Path, previous: Option<&str>, written: &str) -> &'st
     if restored { "profiles.json was put back" } else { "profiles.json could NOT be put back" }
 }
 
-/// The engine whose models `init` plans from.
 #[derive(Debug)]
 enum ModelsEngine {
     Lmstudio,
-    /// An OpenAI-compatible server, named as messages name it, and the ids it
-    /// lists (or why it did not answer).
     Server { name: String, models: std::result::Result<Vec<String>, String> },
 }
 
-/// The engine chosen this run, else the one the config names.
 fn models_engine(report: &InitReport, registry_path: &Path, config_path: &Path) -> ModelsEngine {
     // An engine found but not recorded is not the one dispatch will use.
     let recorded = report.engine.as_ref().filter(|_| report.engine_unrecorded.is_none());
@@ -422,8 +324,6 @@ fn models_engine(report: &InitReport, registry_path: &Path, config_path: &Path) 
     ModelsEngine::Server { name, models }
 }
 
-/// Steps 1d and 1e: fill the worker placeholder and verify the utility
-/// binding against what the engine has, recording each outcome on `report`.
 fn fill_models(registry_path: &Path, engine: &ModelsEngine, report: &mut InitReport) {
     if let ModelsEngine::Server { name, models } = engine {
         report.models_engine = Some(name.clone());
@@ -435,11 +335,8 @@ fn fill_models(registry_path: &Path, engine: &ModelsEngine, report: &mut InitRep
         Ok(None) => {}
         Err(reason) => report.worker_model_unfilled_reason = Some(reason),
     }
-    // (#2053) The utility binding ships as a literal id too; on a machine
-    // whose key differs (publisher prefix, or no such model) the first
-    // dispatch warned about its compactor. Verify it the same way.
-    // (#3020) It also ships a window, sized here from the machine's AI
-    // headroom; a machine that cannot hold one registers no utility.
+    // The utility binding ships a literal id and a window; a machine that cannot hold one registers none.
+    // Why: #2053, #3020.
     match fill_utility_model(registry_path) {
         Ok(Some(UtilityPlan::Bind { id, n_ctx })) => {
             report.utility_model_filled = id;
@@ -452,26 +349,16 @@ fn fill_models(registry_path: &Path, engine: &ModelsEngine, report: &mut InitRep
     }
 }
 
-/// The fill-in-the-blank `profiles.example.json` ships in every worker slot.
-/// `dispatch_internal::is_placeholder_model_id` catches any `<...>` id at
-/// dispatch time; this is the one `init` knows how to fill.
+/// `dispatch_internal::is_placeholder_model_id` catches any `<...>` id; this is the one `init` fills.
 pub const PLACEHOLDER_MODEL_ID: &str = "<your-worker-model-id>";
 
-/// (#316 re-review) Whether a worker slot still names the placeholder: a
-/// profile model whose `id` is it. The example's `_comment` mentions the
-/// placeholder too, so a substring test reads a registry whose slots the
-/// operator filled by hand as unfilled. A registry that does not parse has
-/// no slot `init` can fill.
+/// A profile model whose `id` is it: the example's `_comment` mentions it too, so no substring test. Why: #316.
 pub fn has_placeholder_slot(registry_json: &str) -> bool {
     darkmux_profiles::profiles::parse_registry_lenient(registry_json)
         .is_ok_and(|r| r.profiles.values().flat_map(|p| p.models.iter()).any(|m| m.id == PLACEHOLDER_MODEL_ID))
 }
 
-/// (#2038) Replace every placeholder worker id in the registry text with
-/// `model_id`. Text-level on purpose: the registry is the operator's file,
-/// and a parse-and-reserialize would reorder keys and drop their formatting.
-/// `None` when the placeholder is absent, so callers can leave the file
-/// byte-identical.
+/// Text-level: a parse-and-reserialize would reorder the operator's keys and drop their formatting. Why: #2038.
 pub fn fill_placeholder_models(registry_json: &str, model_id: &str) -> Option<String> {
     if !registry_json.contains(PLACEHOLDER_MODEL_ID) {
         return None;
@@ -479,17 +366,12 @@ pub fn fill_placeholder_models(registry_json: &str, model_id: &str) -> Option<St
     Some(registry_json.replace(PLACEHOLDER_MODEL_ID, model_id))
 }
 
-/// The share of RAM a first worker model may occupy on disk-size terms:
-/// the OS, the KV cache at the profile's context, and a utility model all
-/// need room, so the largest model that "fits" is the largest under this.
+/// The OS, the KV cache and a utility model all need room beside the worker.
 pub fn worker_model_budget_bytes(total_ram_gb: u32) -> u64 {
     u64::from(total_ram_gb) * 1_000_000_000 * 6 / 10
 }
 
-/// (#2038) Pick the worker model: a model LM Studio already has loaded wins
-/// (the operator chose it), else the largest downloaded LLM under the RAM
-/// budget. Embeddings are never workers. `loaded` entries may carry the
-/// `darkmux:` namespace prefix; it is stripped for matching.
+/// A loaded model wins (the operator chose it), else the largest downloaded LLM under the budget. Why: #2038.
 pub fn choose_worker_model(
     loaded: &[String],
     available: &[engine::ModelMeta],
@@ -509,10 +391,6 @@ pub fn choose_worker_model(
         .map(|m| m.model_key.clone())
 }
 
-/// The IO half: read the registry, ask LM Studio, write the fill. `Ok(None)`
-/// when there was no placeholder; `Err(reason)` when there was one and it
-/// could not be filled (no `lms`, nothing downloaded), with the reason in
-/// operator words.
 fn fill_worker_model(registry_path: &std::path::Path) -> std::result::Result<Option<String>, String> {
     let text = fs::read_to_string(registry_path).map_err(|e| format!("reading {}: {e}", registry_path.display()))?;
     if !has_placeholder_slot(&text) {
@@ -534,10 +412,7 @@ fn fill_worker_model(registry_path: &std::path::Path) -> std::result::Result<Opt
     Ok(Some(id))
 }
 
-/// Why the worker fill could not ask LM Studio, in operator words. A spawn
-/// error for a missing `lms` already names the fix
-/// (`gestalt_host::lms_host::spawn_capped`), so the install line is added
-/// only when the error does not carry it: said once, never twice.
+/// A missing-`lms` spawn error already names the fix, so the install line is said once, never twice.
 fn catalog_failure_reason(error: &str) -> String {
     let fix = if error.contains("lms bootstrap") {
         ""
@@ -548,10 +423,8 @@ fn catalog_failure_reason(error: &str) -> String {
     format!("could not ask LM Studio what is downloaded ({error}).{fix} Then download a model and re-run `darkmux init`.")
 }
 
-/// (#316, ENGINES.md 9.2 step 5) The worker model on an OpenAI-compatible
-/// server: the one model it lists, when it lists one. It reports no sizes and
-/// loads whichever listed model a request names, so with several `init`
-/// cannot pick one, nor a context to load it at, and says so.
+/// A server reports no sizes and loads whatever a request names, so with several models `init` cannot pick.
+/// Why: #316.
 pub fn choose_server_worker(name: &str, models: &[String]) -> std::result::Result<String, String> {
     match models {
         [only] => Ok(only.clone()),
@@ -566,9 +439,7 @@ pub fn choose_server_worker(name: &str, models: &[String]) -> std::result::Resul
     }
 }
 
-/// The utility model on a server: the shipped id when it lists that, or the
-/// same model under a publisher-prefixed key. Sizes are unknown there, so
-/// there is no smallest-real-model fallback.
+/// Sizes are unknown there, so there is no smallest-real-model fallback.
 pub fn choose_server_utility(current: &str, models: &[String]) -> Option<String> {
     let metas: Vec<engine::ModelMeta> = models
         .iter()
@@ -588,7 +459,6 @@ pub fn choose_server_utility(current: &str, models: &[String]) -> Option<String>
     choose_utility_model(current, &metas)
 }
 
-/// The IO half of [`choose_server_worker`] and [`choose_server_utility`].
 fn fill_models_on_server(
     registry_path: &Path,
     name: &str,
@@ -621,7 +491,6 @@ fn fill_models_on_server(
     }
 }
 
-/// `text` with the worker placeholder filled from the server's one model.
 fn fill_server_worker(text: String, name: &str, models: &[String], report: &mut InitReport) -> String {
     if !has_placeholder_slot(&text) {
         return text;
@@ -639,8 +508,7 @@ fn fill_server_worker(text: String, name: &str, models: &[String], report: &mut 
     }
 }
 
-/// `text` with the shipped utility binding checked against what the server
-/// lists. A hand-set binding, or one naming its own endpoint, is left alone.
+/// A hand-set binding, or one naming its own endpoint, is left alone.
 fn fill_server_utility(text: String, name: &str, models: &[String], report: &mut InitReport) -> String {
     let Some((current, _)) = shipped_utility_binding(&text) else {
         return text;
@@ -651,15 +519,11 @@ fn fill_server_utility(text: String, name: &str, models: &[String], report: &mut
     match choose_server_utility(&current, models) {
         Some(id) if id != current => rebind_server_utility(text, id, report),
         Some(_) => text,
-        // (#316) Unbound, not kept: a server asked for a model it does not
-        // list may fetch it (mlx_lm.server downloads it from Hugging Face) on
-        // the first compaction or radio-routing call.
+        // Unbound, not kept: mlx_lm.server downloads a model it does not list on first use. Why: #316.
         None => unbind_server_utility(text, name, &current, report),
     }
 }
 
-/// `text` with the utility binding moved to `id`, the key the server lists it
-/// under.
 fn rebind_server_utility(text: String, id: String, report: &mut InitReport) -> String {
     match set_utility_binding(&text, &id, None) {
         Some(t) => {
@@ -670,7 +534,6 @@ fn rebind_server_utility(text: String, id: String, report: &mut InitReport) -> S
     }
 }
 
-/// `text` with the utility binding removed, and the reason on `report`.
 fn unbind_server_utility(text: String, name: &str, current: &str, report: &mut InitReport) -> String {
     match remove_utility_binding(&text) {
         Some(t) => {
@@ -685,9 +548,7 @@ fn unbind_server_utility(text: String, name: &str, current: &str, report: &mut I
     }
 }
 
-/// Why no worker model was chosen from an answered catalog.
-/// `ram_gb` is 0 when the RAM size could not be read, and then nothing
-/// "fits"; the reason says that rather than naming a 0 GB budget.
+/// `ram_gb` is 0 when RAM could not be read; the reason says so rather than naming a 0 GB budget.
 fn no_worker_model_reason(ram_gb: u32) -> String {
     if ram_gb == 0 {
         return "could not detect this machine's RAM, so no downloaded LLM could be sized against it. \
@@ -701,15 +562,11 @@ fn no_worker_model_reason(ram_gb: u32) -> String {
     )
 }
 
-/// A utility model has to be a real model, not a toy: the smallest LLM at or
-/// above this size. Keeps a 0.5B experiment from becoming the compactor.
+/// Keeps a 0.5B experiment from becoming the compactor.
 const UTILITY_MODEL_MIN_BYTES: u64 = 1_000_000_000;
 
-/// (#2053) The utility (compactor) model: the registry's `current` id if
-/// LM Studio has it under that key; the bare key if `current` only differs
-/// by a publisher prefix (`qwen/qwen3-4b-instruct-2507` vs
-/// `qwen3-4b-instruct-2507`, the shape that shipped in the example
-/// registry); else the smallest downloaded LLM that is a real model.
+/// The bare key wins when `current` differs only by a publisher prefix, the shape the example shipped.
+/// Why: #2053.
 pub fn choose_utility_model(current: &str, available: &[engine::ModelMeta]) -> Option<String> {
     let llms: Vec<&engine::ModelMeta> = available.iter().filter(|m| m.model_type == "llm").collect();
     if llms.iter().any(|m| m.model_key == current) {
@@ -725,16 +582,11 @@ pub fn choose_utility_model(current: &str, available: &[engine::ModelMeta]) -> O
         .map(|m| m.model_key.clone())
 }
 
-/// Locate the model id of the registry's `internal.utility` binding in the
-/// raw text: the byte range of `<id>` in `"utility": { "id": "<id>", "n_ctx": N }`.
-/// A hand-rolled scan rather than a regex dependency (the dep set is small on
-/// purpose). `None` when the key is absent, or not followed by an object with
-/// a string `id` (a bare string is not a valid binding).
+/// A hand-rolled scan, not a regex dependency; a bare string is not a valid binding.
 fn utility_value_span(registry_json: &str) -> Option<(usize, usize)> {
     let ValueAt::Object(open) = string_value_after_key(registry_json, 0, "\"utility\"")? else {
         return None;
     };
-    // The first `"id"` string inside the object.
     let close = open + registry_json[open..].find('}')?;
     match string_value_after_key(&registry_json[..close], open, "\"id\"")? {
         ValueAt::Str(start, end) => Some((start, end)),
@@ -742,8 +594,6 @@ fn utility_value_span(registry_json: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// What follows `key:` in `text`, searching from `from`: a string's byte
-/// range (exclusive of its quotes) or the byte offset of an object's `{`.
 enum ValueAt {
     Str(usize, usize),
     Object(usize),
@@ -770,44 +620,25 @@ fn string_value_after_key(text: &str, from: usize, key: &str) -> Option<ValueAt>
     Some(ValueAt::Str(start, end))
 }
 
-/// (#3020) What `init` does to the shipped `internal.utility` binding.
 #[derive(Debug, PartialEq, Eq)]
 pub enum UtilityPlan {
-    /// Nothing to change.
     Keep,
-    /// Rewrite the binding: `id` and `n_ctx` are each `Some` only when that
-    /// part changes (a publisher-prefixed id renamed to LM Studio's key, the
-    /// shipped window resized to the machine).
+    /// `id` and `n_ctx` are each `Some` only when that part changes.
     Bind { id: Option<String>, n_ctx: Option<u32> },
-    /// Keep a binding the operator set, whose model LM Studio does not have;
-    /// the reason says so in operator words.
     Missing(String),
-    /// Remove the binding: this machine should not register a utility model.
-    /// The reason is in operator words.
     Unbind(String),
 }
 
-/// (#3020) The utility model's window on this machine, in tokens: what is
-/// left of the AI headroom after the worker's and the utility's weights,
-/// split evenly between the two models' KV caches (both are resident while
-/// a dispatch compacts, and neither has a measured claim on more), priced at
-/// the ledger's size-derived KV rate, and never above `cap`. 0 when the
-/// weights alone do not fit.
+/// Headroom after both models' weights, split evenly between their KV caches (both resident while a
+/// dispatch compacts), at the ledger's KV rate, capped at `cap`. Why: #3020.
 pub fn utility_window(headroom_bytes: u64, worker_bytes: u64, utility_bytes: u64, cap: u32) -> u32 {
     let kv_each = headroom_bytes.saturating_sub(worker_bytes).saturating_sub(utility_bytes) / 2;
     let rate = darkmux_profiles::model_ledger::fallback_kv_rate_for_size(utility_bytes).max(1);
     u32::try_from(kv_each / rate).unwrap_or(u32::MAX).min(cap)
 }
 
-/// (#3020) Decide the shipped utility binding from what LM Studio has and
-/// what the machine can hold. `window` is the binding's `n_ctx` when it is
-/// still the shipped one (init's to size), `None` when the operator set it
-/// (never resized or removed, even when its model is missing). `headroom` is doctor's AI headroom in
-/// bytes, `None` when it could not be read (the shipped window is kept).
-/// `worker_bytes` is the largest worker model the registry names that LM
-/// Studio has. `floor` is the smallest window worth registering: the
-/// smallest window a worker profile on this machine declares, since the
-/// compactor takes in what a worker's context holds.
+/// `window` is `None` when the operator set it: never resized or removed. `floor` is the smallest worker
+/// window, since the compactor takes in what a worker's context holds. Why: #3020.
 pub fn plan_utility_binding(
     current: &str,
     window: Option<u32>,
@@ -857,7 +688,6 @@ pub fn plan_utility_binding(
     UtilityPlan::Bind { id, n_ctx }
 }
 
-/// The byte range of the `n_ctx` number inside the `internal.utility` object.
 fn utility_n_ctx_span(registry_json: &str) -> Option<(usize, usize)> {
     let ValueAt::Object(open) = string_value_after_key(registry_json, 0, "\"utility\"")? else {
         return None;
@@ -872,14 +702,10 @@ fn utility_n_ctx_span(registry_json: &str) -> Option<(usize, usize)> {
     (len > 0).then_some((start, start + len))
 }
 
-/// (#3020) Rewrite the `internal.utility` binding's `id`, and its `n_ctx`
-/// when `n_ctx` is `Some`. Text-level, like the other fills. `None` when the
-/// registry has no object-form binding (or no `n_ctx` to rewrite).
 pub fn set_utility_binding(registry_json: &str, id: &str, n_ctx: Option<u32>) -> Option<String> {
     let (vs, ve) = utility_value_span(registry_json)?;
     let mut out = registry_json.to_string();
-    // The window sits after the id inside the object; rewrite it first so the
-    // id's byte range is still valid.
+    // Rewrite the window first: it sits after the id, so the id's byte range stays valid.
     if let Some(n) = n_ctx {
         let (ns, ne) = utility_n_ctx_span(registry_json)?;
         if ns < ve {
@@ -891,9 +717,7 @@ pub fn set_utility_binding(registry_json: &str, id: &str, n_ctx: Option<u32>) ->
     Some(out)
 }
 
-/// (#3020) Remove the `"utility": { .. }` member from the registry text,
-/// with the comma that joined it to a sibling, so the file stays valid JSON
-/// and keeps its shape. `None` when there is no object-form binding.
+/// With the joining comma, so the file stays valid JSON and keeps its shape. Why: #3020.
 pub fn remove_utility_binding(registry_json: &str) -> Option<String> {
     let key = "\"utility\"";
     let ValueAt::Object(open) = string_value_after_key(registry_json, 0, key)? else {
@@ -916,9 +740,6 @@ pub fn remove_utility_binding(registry_json: &str) -> Option<String> {
     })
 }
 
-/// The AI headroom `init` sizes the utility window from: doctor's figure,
-/// or a test's pinned value (in process, or the [`TEST_HEADROOM_HOOK`] a test
-/// driving the binary sets).
 fn ai_headroom_bytes() -> Option<u64> {
     #[cfg(test)]
     if let Some(v) = *AI_HEADROOM_OVERRIDE.lock().unwrap() {
@@ -930,24 +751,17 @@ fn ai_headroom_bytes() -> Option<u64> {
     darkmux_doctor::ai_headroom_bytes()
 }
 
-/// The TEST hook `DARKMUX_TEST_AI_HEADROOM_BYTES`: the AI headroom, in bytes,
-/// a test driving the binary pins, so `init`'s utility window reads the same
-/// on any runner. A `PATH` stub for `vm_stat` pinned it on macOS only; Linux
-/// reads `/proc/meminfo`, so an 8-12 GB CI runner read its own memory. Not an
-/// operator knob, like the other `DARKMUX_TEST_*` hooks.
+/// A test hook, not an operator knob: a `vm_stat` stub pinned macOS only, and Linux CI read its own memory.
 pub const TEST_HEADROOM_HOOK: &str = "DARKMUX_TEST_AI_HEADROOM_BYTES";
 
 #[cfg(test)]
 static AI_HEADROOM_OVERRIDE: std::sync::Mutex<Option<Option<u64>>> = std::sync::Mutex::new(None);
 
-/// Pin (`Some`) or release (`None`) the headroom `init` reads, for tests.
 #[cfg(test)]
 fn set_ai_headroom_override(v: Option<Option<u64>>) {
     *AI_HEADROOM_OVERRIDE.lock().unwrap() = v;
 }
 
-/// The worker models the registry names and the smallest window a managed
-/// worker declares: (largest worker size LM Studio lists, floor window).
 fn worker_facts(registry_json: &str, available: &[engine::ModelMeta]) -> (u64, u32) {
     let Ok(reg) = serde_json::from_str::<darkmux_types::ProfileRegistry>(registry_json) else {
         return (0, 1);
@@ -967,24 +781,20 @@ fn worker_facts(registry_json: &str, available: &[engine::ModelMeta]) -> (u64, u
     (bytes, floor)
 }
 
-/// The shipped binding's id, and its window when that is the shipped one
-/// too: `None` when there is no binding or the operator set its id by hand.
 fn shipped_utility_binding(text: &str) -> Option<(String, Option<u32>)> {
     let (vs, ve) = utility_value_span(text)?;
     let current = &text[vs..ve];
-    // Only the value the example registry ships is init's to change. An
-    // operator who set a utility id by hand, downloaded or not, keeps it.
+    // Only the shipped id is init's to change; a hand-set one is kept, downloaded or not.
     let shipped = utility_value_span(EXAMPLE_PROFILES_JSON).map(|(a, b)| &EXAMPLE_PROFILES_JSON[a..b]);
     if shipped != Some(current) {
         return None;
     }
-    // (#3020) Likewise the window: only the shipped one is init's to size.
+    // Likewise only the shipped window is init's to size. Why: #3020.
     let window_of = |t: &str| utility_n_ctx_span(t).and_then(|(a, b)| t[a..b].parse::<u32>().ok());
     let shipped_window = window_of(EXAMPLE_PROFILES_JSON);
     Some((current.to_string(), window_of(text).filter(|w| Some(*w) == shipped_window)))
 }
 
-/// The registry text after applying `plan`; `None` when nothing is written.
 fn apply_utility_plan(text: &str, current: &str, plan: &UtilityPlan) -> Option<String> {
     match plan {
         UtilityPlan::Keep | UtilityPlan::Missing(_) => None,
@@ -993,11 +803,7 @@ fn apply_utility_plan(text: &str, current: &str, plan: &UtilityPlan) -> Option<S
     }
 }
 
-/// (#3207) Whether the registry text's utility binding names an unmanaged
-/// endpoint. Parsed the way the loader parses it (#1282: a mistyped entry is
-/// quarantined, the rest stands), so a broken profile elsewhere cannot switch
-/// this guard off. A registry that does not parse at all is not (the fill
-/// goes on as before).
+/// Parsed as the loader parses it, so a broken profile elsewhere cannot switch this guard off. Why: #3207, #1282.
 fn utility_on_unmanaged_endpoint(text: &str) -> bool {
     darkmux_profiles::profiles::parse_registry_lenient(text).is_ok_and(|mut r| {
         r.materialize_endpoints();
@@ -1010,9 +816,7 @@ fn fill_utility_model(registry_path: &std::path::Path) -> std::result::Result<Op
     let Some((current, window)) = shipped_utility_binding(&text) else {
         return Ok(None);
     };
-    // (#3207) A binding on an endpoint darkmux does not manage is served
-    // there, not by LM Studio: its downloads and RAM headroom say nothing
-    // about it, so init leaves it as written.
+    // Served there, not by LM Studio: its downloads and headroom say nothing about it. Why: #3207.
     if utility_on_unmanaged_endpoint(&text) {
         return Ok(None);
     }
@@ -1031,54 +835,15 @@ fn fill_utility_model(registry_path: &std::path::Path) -> std::result::Result<Op
     Ok(Some(plan))
 }
 
-/// (#2450) The profile registry `init` bootstraps, routed through the SAME
-/// root resolution `init`'s own `config.json` write already uses
-/// (`resolve(ForceUser)`, which honors `DARKMUX_HOME`) rather than straight at
-/// `dirs::home_dir()`.
-///
-/// Probed and confirmed broken before this fix, and it was the worst-shaped
-/// member of the class because it SPLIT THE INSTALL IN HALF:
-/// `HOME=$A DARKMUX_HOME=$B darkmux init` wrote `config.json` to
-/// `$B/config.json` (correct — that write already used `resolve`) while
-/// writing `profiles.json` to `$A/.darkmux/profiles.json`, the operator's REAL
-/// home. One command, two roots, no warning.
-///
-/// `ForceUser` (not `Auto`) keeps this byte-identical to the old behavior
-/// whenever `DARKMUX_HOME` is unset — `resolve(ForceUser).root` IS
-/// `~/.darkmux` then — so no existing install's registry moves. It only
-/// changes where a `DARKMUX_HOME`-scoped install looks, which is the bug.
-/// `darkmux_profiles::default_locations` was taught the same tier in the same
-/// change, so the reader and this writer cannot disagree.
+/// The same root `config.json` uses, honoring `DARKMUX_HOME`: the two once split one install across two
+/// roots. Why: #2450.
 fn user_profile_registry_path() -> Result<PathBuf> {
     use darkmux_types::paths::{ResolveScope, resolve};
-    // `.profiles` is the field `paths.rs` documents as "the canonical registry
-    // path" — reading it here rather than re-joining the literal is what makes
-    // that claim true instead of aspirational.
     Ok(resolve(ResolveScope::ForceUser).profiles)
 }
 
-/// Bootstrap `<root>/config.json` (#661). Writes the **full self-documenting
-/// default config** (`DarkmuxConfig::with_defaults`) with `machine_id`
-/// personalized to this machine — every common knob visible + editable, so the
-/// operator tunes the file rather than hunting hidden code-defaults. The
-/// integration features (`redis`, `audit`) are written as `enabled: false`
-/// blocks with their sub-defaults populated (the full surface is discoverable
-/// and one flip from on). Returns `(path, created, completed)`; `created` is
-/// `true` in dry-run to report the intent.
-///
-/// An existing file is never overwritten, even under `--force`: the
-/// operator's values outrank a re-run. It is **completed** instead
-/// ([`complete_config`]): a `config set` before the first `init` leaves a
-/// one-key file, and `init` used to stop at "already present" there, so the
-/// full default was never written. Completing adds only the keys the file
-/// lacks, except the ones whose absence darkmux reads differently from the
-/// default ([`NEVER_COMPLETED`], `machine_id` among them: an existing file
-/// keeps the machine's name), so the visible defaults are the same whichever
-/// command ran first.
-///
-/// The write target routes through `paths::resolve(ForceUser).config`, so it
-/// honors the `DARKMUX_HOME` bootstrap pointer and lands where the runtime
-/// reads.
+/// The full self-documenting default, `machine_id` personalized. An existing file is completed, never
+/// overwritten; [`NEVER_COMPLETED`] keys stay absent. Why: #661.
 fn bootstrap_config(dry_run: bool) -> Result<(PathBuf, bool, Vec<String>)> {
     use darkmux_types::paths::{ResolveScope, resolve};
 
@@ -1097,9 +862,7 @@ fn bootstrap_config(dry_run: bool) -> Result<(PathBuf, bool, Vec<String>)> {
     Ok((config_path, true, Vec::new()))
 }
 
-/// The config `init` writes on this machine: the defaults, `machine_id`
-/// seeded from the computer name, and the hooks and audit directories under
-/// a non-default `DARKMUX_HOME`.
+/// The defaults, a seeded `machine_id`, and the hooks and audit directories under a non-default `DARKMUX_HOME`.
 fn default_config() -> Result<Value> {
     use darkmux_types::config::DarkmuxConfig;
     use darkmux_types::paths::{ResolveScope, resolve};
@@ -1127,9 +890,6 @@ fn write_config(path: &Path, value: &Value) -> Result<()> {
     fs::write(path, json).with_context(|| format!("writing {}", path.display()))
 }
 
-/// The `config:` line for a config `init` completed: how many defaults it
-/// added (or would add, on a dry run), and that the operator's own values
-/// were kept.
 pub fn config_completed_line(path: &Path, added: &[String], dry_run: bool) -> String {
     let verb = if dry_run { "would add" } else { "added" };
     format!(
@@ -1139,12 +899,8 @@ pub fn config_completed_line(path: &Path, added: &[String], dry_run: bool) -> St
     )
 }
 
-/// Add every default the existing config at `path` lacks, keeping each of
-/// the operator's own values (a key already present is never replaced, at
-/// any depth), and return the dotted keys added. A file `config set` would
-/// also refuse to rewrite (not a JSON object, written by a newer darkmux, a
-/// key written twice) is left as it is: doctor names its problem. A dry run
-/// returns what it would add and writes nothing.
+/// A key already present is never replaced, at any depth. A file `config set` would refuse to rewrite is
+/// left as it is: doctor names its problem.
 fn complete_config(path: &Path, dry_run: bool) -> Result<Vec<String>> {
     let Ok(mut existing) = crate::config_cmd::load_object_for_write(path) else {
         return Ok(Vec::new());
@@ -1160,22 +916,10 @@ fn complete_config(path: &Path, dry_run: bool) -> Result<Vec<String>> {
     Ok(added)
 }
 
-/// The keys completion never adds, because darkmux reads their absence
-/// differently from the value `init` writes on a fresh machine. Every other
-/// key resolves the same absent or present: `init_completion_tests` reads
-/// every `config_access` accessor and enum setting with each key removed and
-/// fails on a new one that differs, and on an entry here that no longer does.
-/// - `machine_id`: absent, the machine is named by `hostname(1)`
-///   (`resolve_machine_id`); the seeded computer name differs from it, so
-///   adding one would rename an established machine on the fleet (roster
-///   entries, `<profile>@<machine>` addresses, flow records).
-/// - `redis.host`: absent, nothing assembles a Redis URL, even with
-///   `redis.enabled` true; adding `127.0.0.1` would point it at localhost.
-/// - `audit.dir`, `hooks.outbox_dir`: absent, each is derived from the
-///   darkmux root at run time; a literal freezes today's root.
+/// Keys whose absence darkmux reads differently: `machine_id` falls back to `hostname(1)`, `redis.host`
+/// assembles no URL, and the two dirs derive from the root. `init_completion_tests` pins the list. Why: #3656.
 const NEVER_COMPLETED: &[&str] = &["machine_id", "redis.host", "audit.dir", "hooks.outbox_dir"];
 
-/// Remove the dotted `key` from a JSON object, when present.
 fn remove_dotted(root: &mut Value, key: &str) {
     let (parent, leaf) = match key.rsplit_once('.') {
         Some((parent, leaf)) => (parent.split('.').try_fold(&mut *root, |v, seg| v.get_mut(seg)), leaf),
@@ -1186,9 +930,7 @@ fn remove_dotted(root: &mut Value, key: &str) {
     }
 }
 
-/// Copy each key of `defaults` that `target` lacks into it, descending into
-/// objects both sides hold, and return the dotted paths copied. A key
-/// `target` holds with any other value is the operator's and is left alone.
+/// A key `target` holds with any other value is the operator's and is left alone.
 fn add_missing_keys(target: &mut Value, defaults: &Value, prefix: &str) -> Vec<String> {
     let (Some(target), Some(defaults)) = (target.as_object_mut(), defaults.as_object()) else {
         return Vec::new();
@@ -1207,12 +949,8 @@ fn add_missing_keys(target: &mut Value, defaults: &Value, prefix: &str) -> Vec<S
     added
 }
 
-/// The friendly machine name to seed `machine_id` with, so the operator gets a
-/// visible, editable identity in their config rather than a silent hostname
-/// fallback at every record write. macOS `scutil --get LocalHostName` (the
-/// Bonjour name — friendly *and* identifier-safe, no spaces) → `hostname`
-/// (with a trailing `.local` trimmed) → `None`. Operator-sovereignty: the
-/// seed is a starting point they'll likely rename to `studio`/`laptop`.
+/// macOS `scutil --get LocalHostName` (friendly and identifier-safe), else `hostname` minus `.local`.
+/// A visible seed the operator will likely rename.
 fn computer_name() -> Option<String> {
     fn run(cmd: &str, args: &[&str]) -> Option<String> {
         let out = std::process::Command::new(cmd).args(args).output().ok()?;
@@ -1227,9 +965,7 @@ fn computer_name() -> Option<String> {
     if let Some(name) = run("scutil", &["--get", "LocalHostName"]) {
         return Some(name);
     }
-    // Trim a trailing `.local`, then re-check for empty — a host named literally
-    // `.local` trims to `""`, which must stay `None` (cleanly omitted), never a
-    // `machine_id: ""` written into the config.
+    // A host named `.local` trims to empty, which must stay `None`, never `machine_id: ""`.
     run("hostname", &[]).and_then(|h| {
         let trimmed = h.trim_end_matches(".local");
         if trimmed.is_empty() {
@@ -1246,10 +982,7 @@ const CLAUDE_MD_FOOTER: &str = "<!-- darkmux:integration:end -->";
 const AGENTS_MD_HEADER: &str = "<!-- darkmux:integration:agents:start -->";
 const AGENTS_MD_FOOTER: &str = "<!-- darkmux:integration:agents:end -->";
 
-/// Shared body of the integration section that `--with-claude-md` /
-/// `--with-agents-md` emit into users' project docs. One constant feeds both
-/// templates so they cannot drift from each other or from the 2.0 identity
-/// (#1449).
+/// One body for both templates, so they cannot drift. Why: #1449.
 const INTEGRATION_SECTION_BODY: &str = r#"# darkmux
 
 This project uses [darkmux](https://github.com/kstrat2001/darkmux), a mission orchestrator and lab for local AI. You dispatch roles and launch missions to a crew of local-AI seats; each seat runs on the model its profile names: one of your own local models, or a hosted endpoint when a role needs frontier weights. darkmux keeps the right models resident at the right context under your RAM budget — you don't manage residency by hand.
@@ -1270,10 +1003,6 @@ fn claude_settings_path() -> Result<PathBuf> {
     Ok(home.join(".claude").join("settings.json"))
 }
 
-/// Add a SessionStart hook that runs `darkmux machine status` so Claude sees
-/// the current stack at the start of every session. Returns true if the hook
-/// was newly added (false if already present). (#1426 — `status` folded into
-/// the `machine` family.)
 fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -> Result<bool> {
     if !settings_path.exists() {
         if dry_run {
@@ -1334,14 +1063,8 @@ fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -
     Ok(true)
 }
 
-/// Append (or replace, with --force) a darkmux integration section into a
-/// CLAUDE.md file. Idempotent via the marker comments — running twice
-/// without --force is a no-op. (#1449) With --force, a stale block is
-/// refreshed in place: the content between the existing start/end markers is
-/// replaced with the freshly generated block, and everything OUTSIDE the
-/// markers (the user's own prose) is preserved. Without this, an existing
-/// user's doc never receives the 2.0-clean generator — there was no upgrade
-/// path at all.
+/// Idempotent via the marker comments; with `--force` the marked block is refreshed and the user's prose
+/// outside it kept. Why: #1449.
 fn ensure_claude_md_section(target: &Path, dry_run: bool, force: bool) -> Result<bool> {
     let existing = if target.exists() {
         fs::read_to_string(target)?
@@ -1356,7 +1079,6 @@ fn ensure_claude_md_section(target: &Path, dry_run: bool, force: bool) -> Result
 
     let section = darkmux_claude_md_section();
     let new_contents = if has_block {
-        // --force refresh: replace the marked block in place.
         replace_marked_section(target, &existing, CLAUDE_MD_HEADER, CLAUDE_MD_FOOTER, &section)?
     } else if existing.is_empty() {
         section
@@ -1373,16 +1095,7 @@ fn ensure_claude_md_section(target: &Path, dry_run: bool, force: bool) -> Result
     Ok(true)
 }
 
-/// Replace the marked darkmux block `[header ..= footer]` in `existing` with
-/// `section` (a freshly generated `header\n\nbody\n\nfooter\n`), preserving
-/// everything before the start marker and after the end marker — the user's own
-/// prose. (#1449)
-///
-/// Marker handling is robust: it bails LOUDLY rather than corrupt the file when
-/// the end marker is missing (a half-written block) or the markers are out of
-/// order (footer before header). The caller only reaches this when the header
-/// is present, so a missing footer means a genuinely malformed block the
-/// operator should fix by hand, never one we silently overwrite.
+/// Bails rather than corrupt the file on a missing end marker or markers out of order. Why: #1449.
 fn replace_marked_section(
     doc: &Path,
     existing: &str,
@@ -1411,8 +1124,7 @@ fn replace_marked_section(
     let end_idx = end + footer.len();
     let before = &existing[..start];
     let after = &existing[end_idx..];
-    // The generated section carries a trailing newline; drop it when splicing so
-    // we don't inject a blank line ahead of the user's following prose.
+    // Drop the section's trailing newline so no blank line lands ahead of the user's prose.
     let block = section.trim_end_matches('\n');
     let mut out = String::with_capacity(before.len() + block.len() + after.len() + 1);
     out.push_str(before);
@@ -1434,11 +1146,7 @@ fn darkmux_claude_md_section() -> String {
     )
 }
 
-/// Append (or replace, with --force) a darkmux integration section into an
-/// AGENTS.md file. Idempotent via the marker comments — running twice
-/// without --force is a no-op. (#1449) With --force, a stale block is refreshed
-/// in place (see `ensure_claude_md_section` — same marker-replace semantics, so
-/// an existing user's AGENTS.md finally receives the 2.0-clean generator).
+/// Same marker-replace semantics as `ensure_claude_md_section`. Why: #1449.
 fn ensure_agents_md_section(target: &Path, dry_run: bool, force: bool) -> Result<bool> {
     let existing = if target.exists() {
         fs::read_to_string(target)?
@@ -1483,9 +1191,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    // (#316 finding B) A server that does not list the shipped utility model
-    // must not keep it bound: mlx_lm.server fetches an unknown model id from
-    // Hugging Face on the first compaction or radio-routing call.
+    // Why: #316.
     #[test]
     fn a_server_that_does_not_list_the_shipped_utility_unbinds_it() {
         let mut report = InitReport::default();
@@ -1498,10 +1204,7 @@ mod tests {
         assert_eq!(report.utility_model_unfilled_reason, None);
     }
 
-    /// (#3287) The other three answers a server gives about the shipped
-    /// utility: listed under a publisher-prefixed key, the binding moves to
-    /// it; listed under its own key, nothing changes; and a binding on an
-    /// unmanaged endpoint, or one the operator set, is never touched.
+    /// Why: #3287.
     #[test]
     fn a_server_utility_is_rebound_kept_or_left_alone() {
         let shipped = {
@@ -1538,20 +1241,18 @@ mod tests {
         }
     }
 
-    /// (#3287) `record_engine`'s undo: the registry is rewritten as it was,
-    /// or removed when there was none, and a failed undo says so.
+    /// Why: #3287.
     #[test]
     fn put_back_restores_or_removes_the_registry_and_says_whether_it_could() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profiles.json");
         fs::write(&path, "changed").unwrap();
-        // (#3569) A registry someone else changed since is not ours to put back.
+        // A registry someone else changed since is not ours to put back. Why: #3569.
         assert_eq!(put_back(&path, Some("before"), "what this run wrote"), "profiles.json could NOT be put back");
         assert_eq!(fs::read_to_string(&path).unwrap(), "changed");
         assert_eq!(put_back(&path, Some("before"), "changed"), "profiles.json was put back");
         assert_eq!(fs::read_to_string(&path).unwrap(), "before");
-        // (#3569) With no registry before, it is removed only while it holds
-        // what this run wrote: one another writer changed is kept.
+        // With no registry before, removed only while it holds what this run wrote. Why: #3569.
         assert_eq!(put_back(&path, None, "what this run wrote"), "profiles.json could NOT be put back");
         assert_eq!(fs::read_to_string(&path).unwrap(), "before");
         assert_eq!(put_back(&path, None, "before"), "profiles.json was put back");
@@ -1563,11 +1264,7 @@ mod tests {
 
     #[test]
     fn example_config_matches_with_defaults() {
-        // The committed `config.example.json` is the single source of truth's
-        // output: it must equal `to_string_pretty(with_defaults())` + a trailing
-        // newline (exactly what `init` writes, modulo the personalized
-        // machine_id). This is the drift guard — change a default in code and
-        // this test fails until the example is regenerated.
+        // The drift guard: a changed default fails until `config.example.json` is regenerated.
         use darkmux_types::config::DarkmuxConfig;
         let expected = format!(
             "{}\n",
@@ -1577,12 +1274,9 @@ mod tests {
             EXAMPLE_CONFIG, expected,
             "config.example.json drifted from DarkmuxConfig::with_defaults() — regenerate it"
         );
-        // And the integration features are present as `enabled: false` blocks
-        // (visible surface, off), not absent.
         let cfg: DarkmuxConfig = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
         assert_eq!(cfg.redis.as_ref().and_then(|r| r.enabled), Some(false));
         assert_eq!(cfg.audit.as_ref().and_then(|a| a.enabled), Some(false));
-        // (#2093) The hooks block ships visible + off too, outbox_dir populated.
         assert_eq!(cfg.hooks.as_ref().and_then(|h| h.enabled), Some(false));
         assert_eq!(cfg.hooks.as_ref().and_then(|h| h.outbox_dir.as_deref()), Some("~/.darkmux/hooks"));
         assert_eq!(cfg.hooks.as_ref().and_then(|h| h.rules.as_ref().map(|r| r.is_empty())), Some(true));
@@ -1611,15 +1305,12 @@ mod tests {
         let prev = std::env::var("DARKMUX_HOME").ok();
         unsafe { std::env::set_var("DARKMUX_HOME", tmp.path()); }
 
-        // First run writes the full self-documenting default config.
         let (path, created, _) = bootstrap_config(false).unwrap();
         assert!(created, "fresh config is created");
         assert_eq!(path, tmp.path().join("config.json"));
         let cfg: DarkmuxConfig = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(cfg.schema_version.as_deref(), Some(CONFIG_SCHEMA_VERSION));
         assert!(cfg.machine_id.is_some(), "machine_id seeded from the computer name");
-        // Full, visible surface: the feature blocks are present + off, and the
-        // scalar defaults are written (not left to invisible code-defaults).
         assert_eq!(cfg.redis.as_ref().and_then(|r| r.enabled), Some(false));
         assert_eq!(cfg.redis.as_ref().and_then(|r| r.maxlen), Some(10_000));
         assert_eq!(cfg.redis.as_ref().and_then(|r| r.telemetry_maxlen), Some(10_000));
@@ -1638,31 +1329,23 @@ mod tests {
             cfg.runtime.as_ref().and_then(|r| r.inactivity_timeout_seconds),
             Some(600)
         );
-        // (#1276) The bounded model-load phase ships visible, same pattern.
         assert_eq!(
             cfg.runtime.as_ref().and_then(|r| r.model_load_timeout_seconds),
             Some(600)
         );
-        // (#2678) The run-level wall-clock bound ships visible too, at its
-        // unbounded (`0`) default — an existing mission's behavior must not
-        // change until an operator opts in.
+        // Unbounded by default: an existing mission's behavior must not change until an operator opts in. Why: #2678.
         assert_eq!(
             cfg.runtime.as_ref().and_then(|r| r.mission_wall_clock_timeout_seconds),
             Some(0)
         );
-        // (#2107, #1833) The daemon host-sampler cadence ships visible too.
         assert_eq!(
             cfg.runtime.as_ref().and_then(|r| r.host_sampler_interval_ms),
             Some(5000)
         );
-        // (#2093) The hooks feature block ships visible + off, same pattern.
         assert_eq!(cfg.hooks.as_ref().and_then(|h| h.enabled), Some(false));
-        // The written config personalizes machine_id away from the placeholder.
         assert_ne!(cfg.machine_id.as_deref(), Some("my-machine"));
-        // Derived/advanced fields stay absent (dirs derived; caps = uncapped).
         assert!(cfg.dirs.is_none(), "derived dirs are surfaced by doctor, not frozen");
 
-        // Second run never overwrites — returns (same path, false).
         let (path2, created2, completed2) = bootstrap_config(false).unwrap();
         assert_eq!(path2, path);
         assert!(!created2, "existing config is left untouched");
@@ -1719,7 +1402,6 @@ mod tests {
         assert!(s.contains("mission orchestrator and lab"));
         assert!(s.contains("mission launch"));
         assert!(s.contains("lab run"));
-        // The retired multiplexer/swap identity must not resurface (#1449).
         assert!(!s.contains("multiplex"));
         assert!(!s.contains("swap"));
     }
@@ -1753,7 +1435,6 @@ mod tests {
         ensure_claude_md_section(&p, false, false).unwrap();
         let second = ensure_claude_md_section(&p, false, false).unwrap();
         assert!(!second);
-        // Verify the section appears exactly once.
         let after = fs::read_to_string(&p).unwrap();
         assert_eq!(after.matches(CLAUDE_MD_HEADER).count(), 1);
     }
@@ -1771,8 +1452,6 @@ mod tests {
 
     #[test]
     fn ensure_claude_md_force_refreshes_block_in_place() {
-        // (#1449) --force replaces a stale block between the markers while
-        // preserving the user's prose above and below — the upgrade path.
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join("CLAUDE.md");
         let stale = format!(
@@ -1781,12 +1460,10 @@ mod tests {
         );
         fs::write(&p, &stale).unwrap();
 
-        // Without --force it's a no-op (the stale block survives).
         let noop = ensure_claude_md_section(&p, false, false).unwrap();
         assert!(!noop);
         assert!(fs::read_to_string(&p).unwrap().contains("STALE"));
 
-        // With --force the block refreshes to the clean generator output.
         let changed = ensure_claude_md_section(&p, false, true).unwrap();
         assert!(changed);
         let after = fs::read_to_string(&p).unwrap();
@@ -1794,18 +1471,14 @@ mod tests {
         assert!(!after.contains("multiplex"), "retired identity gone: {after}");
         assert!(!after.contains("darkmux swap"), "retired verb gone: {after}"); // drift-guard:allow darkmux swap — test asserts the retired verb is stripped (#1469)
         assert!(after.contains("mission orchestrator and lab"));
-        // User prose on both sides is preserved.
         assert!(after.contains("My own notes above."));
         assert!(after.contains("My own notes below."));
-        // Exactly one block.
         assert_eq!(after.matches(CLAUDE_MD_HEADER).count(), 1);
         assert_eq!(after.matches(CLAUDE_MD_FOOTER).count(), 1);
     }
 
     #[test]
     fn ensure_claude_md_force_bails_on_missing_end_marker() {
-        // (#1449) A half-written block (start present, end missing) must NOT be
-        // silently rewritten — bail loudly and leave the file untouched.
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join("CLAUDE.md");
         let malformed = format!("# Project\n\n{CLAUDE_MD_HEADER}\n\n# darkmux\n\nno end marker here.\n");
@@ -1816,13 +1489,11 @@ mod tests {
             err.to_string().contains("end marker"),
             "error names the missing end marker: {err}"
         );
-        // File is untouched.
         assert_eq!(fs::read_to_string(&p).unwrap(), malformed);
     }
 
     #[test]
     fn ensure_claude_md_force_bails_on_out_of_order_markers() {
-        // (#1449) footer-before-header is malformed — bail, don't corrupt.
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join("CLAUDE.md");
         let malformed = format!("{CLAUDE_MD_FOOTER}\n\nbody\n\n{CLAUDE_MD_HEADER}\n");
@@ -1886,16 +1557,7 @@ mod tests {
         assert_eq!(arr.len(), 1); // not duplicated
     }
 
-    /// The embedded example registry parses as valid JSON. Caught at build time
-    /// via `include_str!`, but verifying serde-shaped is a cheap belt-and-braces.
-    /// (#2055) The shipped example is the FIRST darkmux artifact a new user
-    /// reads — `init` writes it verbatim as their `profiles.json`. It must not
-    /// name a subsystem darkmux no longer has: the pre-2.0 openclaw shell-out
-    /// (removed in #1405) survived here for four releases as a `Requires
-    /// OpenClaw >= ...` note on a profile description, so a fresh install's
-    /// own registry told the operator to go install a dependency that does not
-    /// exist. Text-level and case-insensitive on purpose — the failure mode is
-    /// prose in a `description`, not a structural field any parser would catch.
+    /// Text-level and case-insensitive: the failure was prose in a `description`. Why: #2055.
     #[test]
     fn the_shipped_example_names_no_retired_subsystem() {
         let lowered = EXAMPLE_PROFILES_JSON.to_ascii_lowercase();
@@ -1918,20 +1580,7 @@ mod tests {
         assert!(parsed.get("profiles").is_some(), "missing 'profiles' field");
     }
 
-    /// `darkmux init` writes `EXAMPLE_PROFILES_JSON` VERBATIM to
-    /// `~/.darkmux/profiles.json` — the next `darkmux` invocation that reads
-    /// the registry runs it through `load_registry`'s validation pass
-    /// (profile-level only). A fresh `darkmux init` must never hand the
-    /// operator a registry that fails that pass. Since #1426 ship-2 the example
-    /// carries NO `crews` map (review staffing is derived by the resourcing
-    /// resolver from the active profile) — this asserts that too, so the
-    /// example doesn't reintroduce the retired declaration surface.
-    ///
-    /// Also drift-guards the example's stamped `schema_version` against
-    /// `PROFILES_SCHEMA_VERSION` (the same committed-reference-vs-code
-    /// discipline as `example_config_matches_with_defaults`) — a schema bump
-    /// that forgets to restamp the example fails here, not on an operator's
-    /// machine.
+    /// Also drift-guards the example's `schema_version` against `PROFILES_SCHEMA_VERSION`.
     #[test]
     fn embedded_example_profiles_passes_full_registry_validation() {
         let tmp = TempDir::new().unwrap();
@@ -1939,8 +1588,7 @@ mod tests {
         fs::write(&p, EXAMPLE_PROFILES_JSON).unwrap();
         let loaded = darkmux_profiles::profiles::load_registry(Some(p.to_str().unwrap()))
             .expect("embedded example registry must pass load_registry's validation");
-        // (#1426 ship-2) The example ships no declared crews map — staffing is
-        // derived from the profile roster, never a `crews` entry.
+        // No declared crews map: staffing is derived from the profile roster. Why: #1426.
         assert!(
             !loaded.registry.extras.contains_key("crews"),
             "the shipped example must not reintroduce the retired `crews` map"
@@ -1950,9 +1598,7 @@ mod tests {
             Some(darkmux_types::PROFILES_SCHEMA_VERSION),
             "profiles.example.json schema_version must match PROFILES_SCHEMA_VERSION"
         );
-        // (#2902 step 4) The shipped example is clean under the ONE registry
-        // validation, advice included: its hosted endpoint is declared once
-        // under `endpoints` and named by id, the spelling doctor asks for.
+        // Clean under the one registry validation, advice included. Why: #2902.
         let issues = loaded.registry.validate();
         assert!(issues.is_empty(), "the example registry must validate clean: {issues:?}");
         let hosted = &loaded.registry.profiles["hosted-frontier"].models[0];
@@ -2009,13 +1655,10 @@ mod tests {
     #[test]
     fn choose_prefers_a_loaded_model_then_the_largest_llm_that_fits() {
         let avail = vec![meta("small-4b", 3, "llm"), meta("big-70b", 45, "llm"), meta("huge-120b", 70, "llm"), meta("embed", 1, "embedding")];
-        // A loaded model wins outright.
         assert_eq!(choose_worker_model(&["small-4b".to_string()], &avail, 128).as_deref(), Some("small-4b"));
-        // Nothing loaded: the largest LLM that fits the RAM budget.
         assert_eq!(choose_worker_model(&[], &avail, 128).as_deref(), Some("huge-120b"));
         assert_eq!(choose_worker_model(&[], &avail, 80).as_deref(), Some("big-70b"));
         assert_eq!(choose_worker_model(&[], &avail, 16).as_deref(), Some("small-4b"));
-        // Embeddings are never a worker; nothing downloaded is None.
         assert_eq!(choose_worker_model(&[], &[meta("embed", 1, "embedding")], 128), None);
         assert_eq!(choose_worker_model(&[], &[], 128), None);
         // A loaded id that is not in the catalog (a namespaced identifier) still counts.
@@ -2024,8 +1667,6 @@ mod tests {
 
     #[test]
     fn worker_model_budget_leaves_headroom() {
-        // The budget is a fraction of RAM, never all of it: the OS, the KV
-        // cache, and a utility model need room too.
         assert!(worker_model_budget_bytes(32) < 32 * 1_000_000_000);
         assert!(worker_model_budget_bytes(32) >= 16 * 1_000_000_000);
     }
@@ -2035,45 +1676,33 @@ mod tests {
     #[test]
     fn utility_model_keeps_a_present_key_and_otherwise_picks_the_smallest_real_llm() {
         let avail = vec![meta("qwen3-4b-instruct-2507", 2, "llm"), meta("big-70b", 45, "llm"), meta("tiny-0.5b", 0, "llm"), meta("embed", 1, "embedding")];
-        // Present as written: keep it, even if a smaller one exists.
         assert_eq!(choose_utility_model("big-70b", &avail).as_deref(), Some("big-70b"));
-        // A publisher-prefixed id that LM Studio knows by its bare key: the bare key wins.
         assert_eq!(choose_utility_model("qwen/qwen3-4b-instruct-2507", &avail).as_deref(), Some("qwen3-4b-instruct-2507"));
-        // Absent entirely: the smallest LLM that is at least a real model (>= 1 GB), never an embedding.
         assert_eq!(choose_utility_model("nobody/4b", &avail).as_deref(), Some("qwen3-4b-instruct-2507"));
-        // Nothing usable downloaded.
         assert_eq!(choose_utility_model("nobody/4b", &[meta("embed", 1, "embedding")]), None);
     }
 
-    /// The removed bare-string binding is not one init recognizes.
     #[test]
     fn set_utility_binding_ignores_a_bare_string() {
         let reg = r#"{"internal":{"utility":"qwen/qwen3-4b-instruct-2507"},"profiles":{}}"#;
         assert_eq!(set_utility_binding(reg, "x", None), None);
     }
 
-    /// (#2914) The object form `"utility": { "id": .., "n_ctx": .. }` — the
-    /// shape the example now ships — rewrites only the `id`, keeping the
-    /// window and the operator's file shape. A profile model with the same
-    /// id (a leftover from before #2914) is still not the binding.
+    /// Why: #2914.
     #[test]
     fn set_utility_binding_rewrites_the_id_inside_the_object_form() {
         let reg = r#"{"internal":{"utility":{"id":"qwen/qwen3-4b-instruct-2507","n_ctx":120000}},"profiles":{"fast":{"models":[{"id":"qwen/qwen3-4b-instruct-2507","n_ctx":32000}]}}}"#;
         let out = set_utility_binding(reg, "qwen3-4b-instruct-2507", None).expect("binding present");
         assert!(out.contains(r#""utility":{"id":"qwen3-4b-instruct-2507","n_ctx":120000}"#), "{out}");
         assert!(out.contains(r#""models":[{"id":"qwen/qwen3-4b-instruct-2507""#), "the profile model keeps its id: {out}");
-        // An object with no `id` string is not a binding the scanner can fill.
         assert_eq!(utility_value_span(r#"{"internal":{"utility":{"n_ctx":1}}}"#), None);
     }
 
-    /// The scanner reads the shipped example's own binding, so the gate that
-    /// protects an operator's hand-set value compares against the real
-    /// shipped string, not a copy that could drift.
+    /// Compared against the real shipped string, not a copy that could drift.
     #[test]
     fn the_shipped_utility_binding_is_readable_from_the_example() {
         let (a, b) = utility_value_span(EXAMPLE_PROFILES_JSON).expect("example registry declares internal.utility");
         assert_eq!(&EXAMPLE_PROFILES_JSON[a..b], "qwen/qwen3-4b-instruct-2507");
-        // (#2914) The example ships the object form, window included.
         let reg: darkmux_types::ProfileRegistry = serde_json::from_str(EXAMPLE_PROFILES_JSON).unwrap();
         assert_eq!(reg.utility_model_n_ctx(), Some(120_000), "the shipped binding declares its window");
     }
@@ -2082,7 +1711,6 @@ mod tests {
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
-    /// A 2 GB utility candidate whose own maximum window is above the shipped one.
     fn util_meta() -> engine::ModelMeta {
         engine::ModelMeta { max_context_length: Some(262_144), ..meta("qwen3-4b-instruct-2507", 2, "llm") }
     }
@@ -2093,9 +1721,7 @@ mod tests {
         // 2 GiB worker + 2 GiB utility, then 2 * 50_000 tokens of KV: 50_000 each.
         let headroom = 4 * GIB + 2 * 50_000 * rate;
         assert_eq!(utility_window(headroom, 2 * GIB, 2 * GIB, 120_000), 50_000);
-        // Never above the cap (the shipped window, or the model's own maximum).
         assert_eq!(utility_window(1024 * GIB, 2 * GIB, 2 * GIB, 120_000), 120_000);
-        // Less headroom than the two models' weights: no window at all.
         assert_eq!(utility_window(3 * GIB, 2 * GIB, 2 * GIB, 120_000), 0);
         assert_eq!(utility_window(0, 0, 2 * GIB, 120_000), 0);
     }
@@ -2107,11 +1733,8 @@ mod tests {
         let UtilityPlan::Unbind(reason) = plan else { panic!("expected Unbind, got {plan:?}") };
         assert!(reason.contains("0 GB available for AI"), "{reason}");
         assert!(reason.contains("profile@machine"), "{reason}");
-        // No usable LLM downloaded is an unbind too, not a stale id left behind.
         let plan = plan_utility_binding("qwen/qwen3-4b-instruct-2507", Some(120_000), &[meta("embed", 1, "embedding")], Some(500 * GIB), 0, 32_000);
         assert!(matches!(plan, UtilityPlan::Unbind(ref r) if r.contains("no LLM of at least 1 GB")), "{plan:?}");
-        // ...unless the window is hand-set: then the binding is the operator's
-        // and stays, and init says its model is not downloaded.
         let plan = plan_utility_binding("qwen/qwen3-4b-instruct-2507", None, &[meta("embed", 1, "embedding")], Some(500 * GIB), 0, 32_000);
         assert!(matches!(plan, UtilityPlan::Missing(ref r) if r.contains("is not downloaded") && r.contains("kept")), "{plan:?}");
     }
@@ -2126,23 +1749,17 @@ mod tests {
             plan_utility_binding("qwen3-4b-instruct-2507", Some(120_000), &avail, Some(headroom), 0, 32_000),
             UtilityPlan::Bind { id: None, n_ctx: Some(60_000) }
         );
-        // The model's own maximum caps the window too.
         let capped = vec![meta("qwen3-4b-instruct-2507", 2, "llm")];
         assert_eq!(
             plan_utility_binding("qwen3-4b-instruct-2507", Some(120_000), &capped, Some(1024 * GIB), 0, 32_000),
             UtilityPlan::Bind { id: None, n_ctx: Some(32_768) }
         );
-        // Below the floor: unbound, naming the window it could have had.
         let tight = size + 2 * 10_000 * rate;
         let plan = plan_utility_binding("qwen3-4b-instruct-2507", Some(120_000), &avail, Some(tight), 0, 32_000);
         assert!(matches!(plan, UtilityPlan::Unbind(ref r) if r.contains("10000")), "{plan:?}");
-        // Ample headroom and the id present: nothing to change.
         assert_eq!(plan_utility_binding("qwen3-4b-instruct-2507", Some(120_000), &avail, Some(1024 * GIB), 0, 32_000), UtilityPlan::Keep);
-        // A window that is not init's to size (None) is never resized or unbound.
         assert_eq!(plan_utility_binding("qwen3-4b-instruct-2507", None, &avail, Some(0), 0, 32_000), UtilityPlan::Keep);
-        // Headroom that cannot be read leaves the window as shipped.
         assert_eq!(plan_utility_binding("qwen3-4b-instruct-2507", Some(120_000), &avail, None, 0, 32_000), UtilityPlan::Keep);
-        // A publisher-prefixed id is still renamed when the window stays.
         assert_eq!(
             plan_utility_binding("qwen/qwen3-4b-instruct-2507", Some(120_000), &avail, Some(1024 * GIB), 0, 32_000),
             UtilityPlan::Bind { id: Some("qwen3-4b-instruct-2507".into()), n_ctx: None }
@@ -2159,7 +1776,6 @@ mod tests {
         let v: Value = serde_json::from_str(&out).expect("still valid JSON");
         assert_eq!(v["internal"], serde_json::json!({}), "{out}");
         assert_eq!(v["profiles"]["fast"]["models"][0]["n_ctx"], 120_000);
-        // A sibling member keeps the object valid whichever side it is on.
         for reg in [r#"{"internal":{"x":1,"utility":{"id":"q","n_ctx":1}}}"#, r#"{"internal":{"utility":{"id":"q","n_ctx":1}, "x":1}}"#] {
             let v: Value = serde_json::from_str(&remove_utility_binding(reg).unwrap()).unwrap();
             assert_eq!(v["internal"], serde_json::json!({"x": 1}), "{reg}");

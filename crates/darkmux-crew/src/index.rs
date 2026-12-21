@@ -1,60 +1,5 @@
-//! SQLite-backed derived index over crew manifests. **Phase B of issue #45.**
-//!
-//! # Schema rationale
-//!
-//! The non-obvious choices and why:
-//!
-//! - **Composite PK `(id, mission_id)` on phases** — phase IDs are scoped
-//!   per mission, not globally unique. The Rust `Phase` struct's
-//!   `mission_id: String` field aligns with this; the issue spec's "nested
-//!   under missions or sibling — implementer choice" is resolved by
-//!   composite.
-//! - **`PRAGMA defer_foreign_keys = ON` during rebuild** — bulk inserts
-//!   in arbitrary order would otherwise hit FK constraint violations
-//!   mid-rebuild. Deferred enforcement runs at transaction commit.
-//! - **`PRAGMA foreign_keys = ON`** as a connection-default — FKs are off
-//!   by default in SQLite; explicit opt-in is required.
-//! - **`source_files.kind` covers ALL entity types** —
-//!   `kind IN ('role', 'skill', 'crew', 'mission', 'phase')`.
-//! - **`PRAGMA user_version` for schema versioning** — SQLite-native; no
-//!   external migration tooling needed.
-//! - **`role_escalation_targets` table** — the
-//!   `EscalationContract::HandOffTo(String)` enum variant carries a
-//!   `role_id` payload. Storing the enum variant as a plain string in
-//!   `roles.escalation_contract_tag` loses the FK relationship. So:
-//!   `roles.escalation_contract_tag` stores only the tag
-//!   (`'bail-with-explanation'` / `'retry-with-hint'` / `'hand-off-to'`)
-//!   and `'hand-off-to'` requires a row in `role_escalation_targets`.
-//! - **`unmatched_terms` table** — for allocator FTS fallback (terms in
-//!   ticket text that did not match any skill keyword).
-//! - **FTS5 sync triggers** — `skill_keywords_ai` / `_ad` / `_au`
-//!   propagate INSERT / DELETE / UPDATE on `skill_keywords` to the
-//!   `skill_keywords_fts` mirror automatically.
-//! - **`Mission.phase_ids` is JSON-only**, NOT a denormalized DB column —
-//!   phase membership is derived from `phases WHERE mission_id = ?`.
-//!   The JSON-side field stays in the manifest for operator hand-editing.
-//! - **`outcomes.phase_id` + `outcomes.mission_id`** — both columns
-//!   present. A composite FK to `phases(id, mission_id)` isn't
-//!   expressible in SQLite without extra triggers; the redundancy is a
-//!   deliberate denormalization for query ergonomics + application-side
-//!   validation.
-//!
-//! # Public surface
-//!
-//! - `rebuild()` — DELETE+INSERT all derivable tables from manifests on
-//!   disk. Idempotent.
-//! - `status()` — last-rebuild timestamp, per-kind source count, drift
-//!   summary (added / modified / deleted user-side files).
-//!
-//! # Acceptance criteria (from #45) covered here
-//!
-//! - Index rebuild from a clean state produces a queryable DB
-//! - FTS5 keyword search produces ranked skills for a known fixture
-//! - Index rebuild is idempotent (running twice produces the same state)
-//! - `darkmux crew index status` flags drift (file mtime + content_hash)
-//!
-//! NOT covered here: CRUD CLI for each entity, audit-log / outcomes /
-//! allocator population. Those land in follow-up PRs.
+//! (#45) SQLite index derived from crew manifests: `rebuild()` refills it from disk, `status()` reports drift. The
+//! schema choices (composite phase key, deferred FKs, the hand-off targets table) and their reasons are in #3914.
 
 use crate::loader;
 use crate::types::*;
@@ -65,65 +10,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Bumped to 2 in refactor 0 (`capability` → `skill` rename, #448); to 3
-/// for the #95 mission/phase transition-timestamp columns (#914); to 4 for
-/// the #994 engagement-context `cautions` table (derived from the flow stream);
-/// to 5 (#999) when the scaffolded `knowledge` table was dropped — authored
-/// lessons live in their own durable `lessons.db` store now (`darkmux memory lesson`),
-/// not in this derived crew index. Two independent mechanisms in [`init_schema`]
-/// keep an on-disk DB current: (1) version-gated migration blocks drop legacy
-/// artifacts (the `< 2` capability-rename tables; the `< 5` vestigial
-/// `knowledge` table); (2) every rebuild drops + recreates the derived
-/// `REBUILD_TABLES` so a column added to the DDL (e.g. the #95 timestamps)
-/// lands even on a pre-existing DB — a plain `CREATE TABLE IF NOT EXISTS`
-/// cannot evolve an existing table's columns. Bumping this constant also
-/// gives the read path a staleness signal (see [`ensure_fresh_index`]).
-/// Allocator tables + `meta_kv` are NOT derived and are preserved across
-/// rebuilds. No data is lost — every dropped table is rebuilt from the on-disk
-/// manifests + the flow stream.
-///
-/// Bumped 5 -> 6 for the Sprint -> Phase rename: the `cautions` table's
-/// `sprint_id` column is now `phase_id`. A stale on-disk index still
-/// carrying the old column name is harmless — it's just detected as
-/// stale by this bump and rebuilt from the JSON source-of-truth.
-///
-/// Bumped 6 -> 7 for the Closed -> Finalized rename (#1463 lineage): the
-/// `missions` table's `closed_ts` column is now `finalized_ts`, and the
-/// `status` CHECK constraint's `'closed'` literal is now `'finalized'`.
-/// Same self-heal story as the prior bump — a stale on-disk index is
-/// harmless, detected as stale by this bump, and rebuilt from the JSON
-/// source-of-truth.
-///
-/// Bumped 7 -> 8 (#2142): the `missions.status` CHECK constraint never
-/// widened to include `'aborted'` when `MissionStatus::Aborted` was added
-/// (#1463's KILL terminal, written by `darkmux mission abort`). Every
-/// rebuild on a store holding an aborted mission — any machine that had
-/// ever run `mission abort` — failed outright with `CHECK constraint
-/// failed`, which took `darkmux role list` (and everything else the
-/// derived index backs) down with it. The CHECK is now generated from
-/// `MISSION_STATUS_VALUES` (see its doc comment) instead of hand-widened,
-/// and a stale on-disk index built under the old, too-narrow CHECK needs
-/// this version bump to force a rebuild onto the fixed schema.
-///
-/// Bumped 8 -> 9 (#2954): `MissionStatus::Paused` and `Mission.paused_ts` are
-/// gone, so the `missions` table lost its `paused_ts` column and the status
-/// CHECK lost `'paused'`. A stale index is detected by this bump and rebuilt
-/// from `mission.json`, which still reads a `paused` status as `active`.
+/// Bump on every derived-table shape change: the bump is the read path's staleness signal ([`ensure_fresh_index`]),
+/// and each rebuild recreates `REBUILD_TABLES` (#914). Per-version history: #448, #914, #999, #2142, #2954.
 const SCHEMA_VERSION: i32 = 9;
 
-/// Canonical wire-form values for every `MissionStatus` variant. Single
-/// source of truth for the `missions.status` CHECK constraint baked into
-/// [`rendered_schema_sql`] — a new `MissionStatus` variant now has exactly
-/// one place to add its wire string, and a test
-/// (`mission_status_values_cover_every_mission_status_variant`) fails loudly
-/// if this list and `mission_status_str`'s exhaustive match ever disagree.
-/// This is the fix for #2142: the constraint used to be a hand-widened SQL
-/// literal that silently fell behind the enum for the better part of a
-/// milestone.
+/// (#2142) The one list of `missions.status` wire values the CHECK is generated from; a test keeps it in step with
+/// `mission_status_str`.
 const MISSION_STATUS_VALUES: &[&str] = &["active", "finalized", "aborted"];
 
-/// Build the `IN (...)` list for the `missions.status` CHECK from
-/// [`MISSION_STATUS_VALUES`] — see that constant's doc comment.
 fn mission_status_check_sql() -> String {
     MISSION_STATUS_VALUES
         .iter()
@@ -132,10 +26,7 @@ fn mission_status_check_sql() -> String {
         .join(",")
 }
 
-/// [`SCHEMA_SQL`] with `{MISSION_STATUS_LIST}` substituted from
-/// [`mission_status_check_sql`]. A plain `str::replace` rather than
-/// `format!` — the DDL below has no other `{}` placeholders, and this
-/// avoids escaping every literal brace in a few-hundred-line SQL template.
+/// A plain `str::replace` rather than `format!`, so the DDL's literal braces need no escaping.
 fn rendered_schema_sql() -> String {
     SCHEMA_SQL.replace("{MISSION_STATUS_LIST}", &mission_status_check_sql())
 }
@@ -311,12 +202,8 @@ CREATE INDEX IF NOT EXISTS idx_cautions_file ON cautions(file);
 -- migration in `init_schema`.
 "#;
 
-/// Tables (and only tables) that `rebuild()` clears + repopulates. Most are
-/// derived from manifests; `cautions` is derived from the flow stream (#994).
-/// Allocator tables (allocations / outcomes / unmatched_terms) and `meta_kv`
-/// are preserved across rebuilds — those carry runtime state, not derived data.
-/// (Operator-authored lessons live in a separate `lessons.db` store, not in
-/// this index at all — #999.)
+/// Cleared and refilled by `rebuild()`: derived from manifests, and `cautions` from the flow stream (#994). Allocator
+/// tables and `meta_kv` hold runtime state and are preserved.
 const REBUILD_TABLES: &[&str] = &[
     "source_files",
     "role_escalation_targets",
@@ -331,13 +218,8 @@ const REBUILD_TABLES: &[&str] = &[
     "cautions",
 ];
 
-/// Default index path: `<paths.root>/index.db`. Resolved through the same
-/// Stable across releases — changing this silently invalidates every operator's
-/// existing index. Tests use the `_at(&path)` variants (`rebuild_at`,
-/// `role_list_at`, `crew_list_at`, etc.) rather than overriding this path.
-/// The index is DERIVED from the user-scope crew / missions / phases, so it
-/// lives at the user root; a bare `<cwd>/.darkmux/` does not relocate it.
-/// DARKMUX_HOME still wins.
+/// `<paths.root>/index.db`, stable across releases: changing it silently invalidates every operator's index. Derived
+/// from user-scope state, so a bare `<cwd>/.darkmux/` does not relocate it; `DARKMUX_HOME` still wins.
 pub fn default_index_path() -> PathBuf {
     resolve(ResolveScope::ForceUser).root.join("index.db")
 }
@@ -349,10 +231,7 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// FNV-1a 64-bit content hash for drift detection. NOT cryptographic —
-/// strictly to disambiguate "mtime changed but content didn't" from real
-/// edits. 6-line inline implementation per the project's "small inline
-/// beats a crate" convention (`src/providers/coding_task.rs` precedent).
+/// FNV-1a 64, not cryptographic: it only tells an mtime change from a real edit.
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce4_84222325;
     for &b in bytes {
@@ -422,16 +301,8 @@ pub fn open_index(path: &Path) -> Result<Connection> {
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {
-    // Self-heal derived-table schema drift (#914): drop + recreate every
-    // derived table on each rebuild so a column added to the DDL (e.g. the
-    // #95 mission/phase timestamp columns) lands even on a pre-existing DB —
-    // the `CREATE TABLE IF NOT EXISTS` in SCHEMA_SQL below cannot add columns
-    // to a table that already exists. Dropping `skill_keywords` also drops
-    // its three FTS-sync triggers, which SCHEMA_SQL then recreates; the FTS
-    // mirror itself is cleared + refilled by `populate`. FKs are toggled off
-    // for the drop so order is immaterial (FK-cascading re-INSERT happens in
-    // `populate`). Allocator tables + `meta_kv` are NOT in REBUILD_TABLES and
-    // carry non-derived runtime state, so they are deliberately preserved.
+    // (#914) Drop and recreate every derived table each rebuild, since `CREATE TABLE IF NOT EXISTS` cannot add a column to
+    // an existing table. FKs are off for the drop so order is immaterial.
     let mut drop_sql = String::from("PRAGMA foreign_keys = OFF;\n");
     for tbl in REBUILD_TABLES {
         drop_sql.push_str("DROP TABLE IF EXISTS ");
@@ -449,11 +320,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Enumerate user-side manifest files for one entity kind. Returns
-/// (path, role-or-cap-or-..-id, content) tuples. Only enumerates the
-/// caller-resolved directory; builtins are intentionally excluded so
-/// drift detection scopes to operator-owned state. Caller is
-/// responsible for resolving the right dir (e.g., `loader::roles_dir()`).
+/// User-side files only: builtins are excluded so drift detection covers operator-owned state.
 fn enumerate_user_files(dir: &Path) -> Result<Vec<(PathBuf, String, Vec<u8>)>> {
     if !dir.exists() {
         return Ok(Vec::new());
@@ -477,8 +344,7 @@ fn enumerate_user_files(dir: &Path) -> Result<Vec<(PathBuf, String, Vec<u8>)>> {
         if !name.ends_with(".json") {
             continue;
         }
-        // #892: strip exactly one ".json" suffix (trim_end_matches would strip
-        // repeated trailing matches).
+        // (#892) Strip exactly one `.json` suffix; `trim_end_matches` would strip repeats.
         let id = name.strip_suffix(".json").unwrap_or(name).to_string();
         let bytes = fs::read(&path)
             .with_context(|| format!("reading {}", path.display()))?;
@@ -487,9 +353,7 @@ fn enumerate_user_files(dir: &Path) -> Result<Vec<(PathBuf, String, Vec<u8>)>> {
     Ok(out)
 }
 
-/// Resolve the per-kind directory through the loader's helpers, so the
-/// index reads exactly the directories the loader does. Centralized here so
-/// populate() + status_at() never drift apart.
+/// Through the loader's helpers, so `populate` and `status_at` read exactly the loader's directories.
 fn kind_to_dir(kind: &str) -> PathBuf {
     match kind {
         "role" => loader::roles_dir(),
@@ -501,22 +365,17 @@ fn kind_to_dir(kind: &str) -> PathBuf {
     }
 }
 
-/// (#2912 review M1) A role's `skills` entry naming a skill no manifest
-/// (builtin or user tier) defines. Reachable on upgrade: 4.0 deleted the
-/// builtin `mission-compiling` skill, and a pre-4.0 user-tier
-/// `roles/mission-compiler.json` still names it.
+/// (#2912) A role's `skills` entry naming no defined skill, reachable on upgrade: 4.0 deleted the builtin
+/// `mission-compiling` that a pre-4.0 user-tier role still names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DanglingSkillRef {
     pub role_id: String,
     pub skill_id: String,
-    /// The user-tier manifest declaring the role, when one exists (the file
-    /// the operator edits). `None` for a builtin role.
+    /// The user-tier manifest the operator edits; `None` for a builtin role.
     pub manifest: Option<PathBuf>,
 }
 
-/// The (role id, skill id) pairs whose skill is not in `skills`, in role
-/// then declaration order. Pure: `populate` and [`dangling_skill_refs`]
-/// share it so the index skip and the doctor report cannot disagree.
+/// Pure, so `populate` and [`dangling_skill_refs`] cannot disagree.
 fn dangling_pairs<'a>(roles: &'a [Role], skills: &[Skill]) -> Vec<(&'a str, &'a str)> {
     let known: std::collections::HashSet<&str> = skills.iter().map(|s| s.id.as_str()).collect();
     roles
@@ -526,9 +385,7 @@ fn dangling_pairs<'a>(roles: &'a [Role], skills: &[Skill]) -> Vec<(&'a str, &'a 
         .collect()
 }
 
-/// Every role → skill reference that resolves to no skill manifest, from
-/// the merged-effective role and skill sets. The index skips these links
-/// rather than failing the rebuild; `darkmux doctor` reports them.
+/// (#2912) The index skips these links rather than failing the rebuild; `darkmux doctor` reports them.
 pub fn dangling_skill_refs() -> Result<Vec<DanglingSkillRef>> {
     let roles = loader::load_roles()?;
     let skills = loader::load_skills()?;
@@ -542,8 +399,6 @@ pub fn dangling_skill_refs() -> Result<Vec<DanglingSkillRef>> {
         .collect())
 }
 
-/// Insert merged-effective entities into all derived tables, plus populate
-/// `source_files` with whichever user-side files exist on disk.
 fn populate(conn: &mut Connection) -> Result<()> {
     let roles = loader::load_roles()?;
     let skills = loader::load_skills()?;
@@ -557,10 +412,7 @@ fn populate(conn: &mut Connection) -> Result<()> {
     for tbl in REBUILD_TABLES {
         tx.execute(&format!("DELETE FROM {tbl};"), [])?;
     }
-    // FTS5 mirror has triggers wired to skill_keywords, but the
-    // DELETE-cascade only fires per-row — clearing skill_keywords
-    // above already empties the FTS mirror via the AD trigger. Belt and
-    // braces: ensure FTS is empty before re-INSERT.
+    // Belt and braces: the delete trigger already emptied the FTS mirror.
     tx.execute("DELETE FROM skill_keywords_fts;", [])?;
 
     // Insert skills + keywords first (roles depend on skills via FK).
@@ -577,11 +429,8 @@ fn populate(conn: &mut Connection) -> Result<()> {
         }
     }
 
-    // (#906) Pre-validate escalation hand-off targets resolve to a known
-    // role BEFORE inserting, so a dangling `HandOffTo` target fails with a
-    // clear, role-named message instead of an opaque deferred-FK abort at
-    // COMMIT that rolls back the entire rebuild. Validates against the full
-    // role set so forward references (target defined later) are allowed.
+    // (#906) Checked before inserting, so a dangling `HandOffTo` fails naming the role, not as an opaque deferred-FK
+    // abort. Checked against the full role set, so forward references work.
     let known_role_ids: std::collections::HashSet<&str> =
         roles.iter().map(|r| r.id.as_str()).collect();
     for role in &roles {
@@ -598,12 +447,8 @@ fn populate(conn: &mut Connection) -> Result<()> {
         }
     }
 
-    // (#2912 review M1) A role naming a skill no manifest defines would fail
-    // the deferred `role_skills.skill_id` FK at COMMIT and roll back the
-    // WHOLE rebuild — every `role list`/`role show` then errors. Skip only
-    // the dangling link (the role itself still indexes) and warn;
-    // `darkmux doctor` names the manifest and the fix (lenient on read, loud
-    // in doctor — contract 7).
+    // (#2912) A dangling skill link would fail the deferred FK and roll back the whole rebuild: skip the link, keep the
+    // role, warn; doctor names the fix (contract 7).
     let dangling: std::collections::HashSet<(&str, &str)> =
         dangling_pairs(&roles, &skills).into_iter().collect();
     for (role_id, skill_id) in &dangling_pairs(&roles, &skills) {
@@ -613,7 +458,6 @@ fn populate(conn: &mut Connection) -> Result<()> {
         );
     }
 
-    // Roles.
     for role in &roles {
         let tool_palette_json = serde_json::to_string(&role.tool_palette)?;
         let tag = escalation_tag(&role.escalation_contract);
@@ -643,7 +487,6 @@ fn populate(conn: &mut Connection) -> Result<()> {
         }
     }
 
-    // Crews + members.
     for crew in &crews {
         tx.execute(
             "INSERT INTO crews (id, description) VALUES (?1, ?2)",
@@ -657,17 +500,8 @@ fn populate(conn: &mut Connection) -> Result<()> {
         }
     }
 
-    // Missions. A single mission's INSERT is NOT allowed to take down the
-    // whole rebuild (#2142): SQLite's default CHECK-constraint conflict
-    // resolution (ABORT) only unwinds the failing statement, not the open
-    // `tx`, so it's safe to warn and keep going rather than propagate the
-    // error. This is a second, independent line of defense on top of the
-    // generated CHECK above — the CHECK should never actually reject a
-    // status `mission_status_str` produced (that match is exhaustive and
-    // tested against the same `MISSION_STATUS_VALUES` the CHECK is built
-    // from), but a rebuild should survive even a mismatch neither of those
-    // guards caught, rather than take every role/skill/crew query down
-    // with it.
+    // (#2142) One mission's failed INSERT must not take down the rebuild: an ABORT conflict unwinds only the statement, so
+    // warn and continue.
     let mut skipped_mission_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for mission in &missions {
         let status_str = mission_status_str(mission.status);
@@ -693,22 +527,13 @@ fn populate(conn: &mut Connection) -> Result<()> {
         }
     }
 
-    // Phases. A phase whose mission is not indexed is skipped:
-    // `phases.mission_id` has a deferred FK to `missions(id)` (checked at
-    // `tx.commit()`, see `defer_foreign_keys` above), so inserting it would
-    // fail the whole rebuild at commit. Its mission was either skipped above
-    // (#2142) or never loaded: no `mission.json`, or one that would not read
-    // (#3675).
+    // (#2142, #3675) A phase whose mission is not indexed is skipped, since its deferred FK would fail the whole rebuild.
     let indexed_mission_ids = indexed_missions(&missions, &skipped_mission_ids);
     for phase in &phases {
         if skip_unindexed_phase(phase, &indexed_mission_ids, &skipped_mission_ids) {
             continue;
         }
-        // (#1341) `Phase` no longer carries `depends_on` — Phases are
-        // strictly linear, ordered by `Mission.phase_ids` position; real
-        // dependency data lives on `Task.depends_on` instead. The column
-        // stays (schema stability) but is now always the empty array —
-        // vestigial, not read by any consumer.
+        // (#1341) Phases are linear now; the column stays for schema stability and is always `[]`.
         let depends_on_json = "[]";
         tx.execute(
             "INSERT INTO phases (id, mission_id, description, status, depends_on_json, created_ts, started_ts, completed_ts, abandoned_ts)
@@ -727,9 +552,7 @@ fn populate(conn: &mut Connection) -> Result<()> {
         )?;
     }
 
-    // source_files — scan user-side disk only (builtins are version-gated by
-    // the stored darkmux_version in meta_kv, not by per-file mtime). Each
-    // kind's directory is resolved through the loader's helpers.
+    // User-side files only: builtins are gated by `meta_kv.darkmux_version`, not per-file mtime.
     let kinds: &[&str] = &["role", "skill", "crew", "mission", "phase"];
     for kind in kinds {
         let dir = kind_to_dir(kind);
@@ -743,11 +566,9 @@ fn populate(conn: &mut Connection) -> Result<()> {
         }
     }
 
-    // cautions — derive from the flow stream (#994). Source of truth is the
-    // per-day JSONL; this is a queryable index of the detector firings in it.
+    // (#994) The per-day JSONL is the source of truth; this indexes its detector firings.
     derive_cautions(&tx)?;
 
-    // meta_kv — capture rebuild context for status() to surface later.
     let now = now_unix();
     let darkmux_version = env!("CARGO_PKG_VERSION");
     upsert_meta(&tx, "last_rebuild_ts", &now.to_string())?;
@@ -758,8 +579,6 @@ fn populate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// The missions the rebuild indexed: every loaded mission whose INSERT was
-/// not skipped (#2142).
 fn indexed_missions<'a>(
     missions: &'a [Mission],
     skipped: &std::collections::HashSet<&str>,
@@ -767,7 +586,6 @@ fn indexed_missions<'a>(
     missions.iter().map(|m| m.id.as_str()).filter(|id| !skipped.contains(id)).collect()
 }
 
-/// What the rebuild does with a phase, by whether its mission is indexed.
 #[derive(Debug, PartialEq, Eq)]
 enum PhaseFate {
     Index,
@@ -791,7 +609,6 @@ fn phase_fate(
     }
 }
 
-/// Whether `phase` must stay out of the index, saying why for an orphan.
 fn skip_unindexed_phase(
     phase: &Phase,
     indexed: &std::collections::HashSet<&str>,
@@ -805,9 +622,7 @@ fn skip_unindexed_phase(
     fate != PhaseFate::Index
 }
 
-/// The warning for a phase whose mission never loaded. The "remove it" advice
-/// is only for a missing `mission.json`: one that exists but was refused (a
-/// newer darkmux wrote it, say) holds a real mission, warned about above.
+/// "Remove it" is advice only for a missing `mission.json`; a refused one holds a real mission, already warned about.
 fn orphan_phase_warning(phase: &Phase, mission_file: &Path, exists: bool) -> String {
     let why = if exists {
         format!("whose {} could not be read (see the warning above)", mission_file.display())
@@ -840,28 +655,14 @@ fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(v)
 }
 
-/// (#994) Whether a flow record is a detector firing — the source of a
-/// *caution*. Detector telemetry records are `category=Telemetry` with
-/// `source="detector"` (the discriminator the observability viewer keys on);
-/// the capture path emits one per detector trajectory event.
-///
-/// (#994 QA / #1002) This typed predicate has a Value-based twin in
-/// `coder_phase::mission_cautions` (the hot per-dispatch brief-inject path,
-/// which scans the raw flow stream). They classify the same records from
-/// different representations — keep them in sync: a change to `source`/
-/// `category` semantics must update BOTH.
+/// (#994, #1002) Mirrors the value-based `coder_phase::mission_cautions`; a change to `source` or `category` semantics
+/// must update both.
 fn is_detector_caution(rec: &darkmux_flow::FlowRecord) -> bool {
     matches!(rec.category, darkmux_flow::Category::Telemetry)
         && rec.source == Some(darkmux_flow::FlowSource::Detector)
 }
 
-/// (#994) Pull the caution columns out of a detector record's `payload`
-/// (`{kind, severity, detail, area?}` — see `detector_telemetry_payload`).
-/// Returns `(kind, severity, detail, file, code_hash)`; `file` and `code_hash`
-/// are `None` when the firing carries no `area` (engagement-level) or no
-/// firing-time hash (until runtime slice 2). Defaults are defensive — a
-/// malformed payload still yields a storable row rather than dropping the
-/// firing.
+/// (#994) Defaults are defensive: a malformed payload still yields a storable row rather than dropping the firing.
 fn caution_fields(
     rec: &darkmux_flow::FlowRecord,
 ) -> (String, String, String, Option<String>, Option<String>) {
@@ -873,17 +674,8 @@ fn caution_fields(
     (p.kind.as_str().to_string(), p.severity.as_str().to_string(), p.detail.clone(), file, code_hash)
 }
 
-/// (#994) Derive the `cautions` table from the flow stream: scan the per-day
-/// JSONL files under `flows_dir()`, parse each line as a `FlowRecord`, and
-/// insert one row per detector firing — keyed (when present) to the file the
-/// firing touched. Lines that don't parse as a `FlowRecord` (the schema-header
-/// line each file opens with, a partial tail write) are skipped, matching the
-/// casual LocalFileSink reader contract (unknown/garbage lines ignored).
-///
-/// The scan is currently unbounded (every day file). Rebuilds are occasional
-/// (schema bump / manual / first read after a stale index), so this is
-/// acceptable for the MVP; bounding to recent day files is a follow-up if a
-/// large flow corpus makes the rebuild slow.
+/// (#994) Lines that do not parse (the schema header, a partial tail) are skipped. The scan is unbounded, acceptable
+/// while rebuilds are occasional (#996).
 fn derive_cautions(tx: &Connection) -> Result<()> {
     let dir = darkmux_flow::flows_dir();
     if !dir.exists() {
@@ -916,13 +708,7 @@ fn derive_cautions(tx: &Connection) -> Result<()> {
                 continue;
             }
             let (kind, severity, detail, file, code_hash) = caution_fields(&rec);
-            // (#2887 F5) Same exclusion as `coder_phase::mission_cautions`'s
-            // own copy — keep them in sync, per this module's own doc a few
-            // lines up. `repetition` (the degeneracy gate + reasoning
-            // checkpoint) is not a finding about a file or a pattern the
-            // next dispatch should be cautioned about; it is an
-            // operator-facing signal about THIS run's own output. (#2799)
-            // One list for both copies, so they cannot drift again.
+            // (#2887, #2799) `repetition` is a signal about this run's own output, not a caution; one list serves both copies.
             if darkmux_flow::payload::DARKMUX_INTERNAL_DETECTOR_KINDS.contains(&kind.as_str()) {
                 continue;
             }
@@ -944,7 +730,6 @@ fn derive_cautions(tx: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Internal entry point for tests + the public `rebuild()` wrapper.
 pub fn rebuild_at(path: &Path) -> Result<()> {
     let mut conn = open_index(path)?;
     init_schema(&conn)?;
@@ -952,9 +737,7 @@ pub fn rebuild_at(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Rebuild the index from manifests on disk. `init_schema` drops + recreates
-/// the derived tables, then `populate` refills them — idempotent, and
-/// self-healing across schema drift (#914).
+/// (#914) `init_schema` drops and recreates the derived tables and `populate` refills them: idempotent and self-healing.
 pub fn rebuild() -> Result<()> {
     let path = default_index_path();
     rebuild_at(&path)?;
@@ -962,32 +745,8 @@ pub fn rebuild() -> Result<()> {
     Ok(())
 }
 
-/// Ensure the derived index at `path` exists and matches the current
-/// `SCHEMA_VERSION` AND `darkmux_version`, rebuilding from manifests if it is
-/// missing, stale, or unreadable. The index is derived state (the JSON
-/// manifests under the crew root are the source of truth), so an on-demand
-/// rebuild is always safe and recoverable — this is what lets the `role` /
-/// `crew` read-verbs work without a manual `darkmux crew index rebuild`.
-/// (#914)
-///
-/// **The `darkmux_version` check (#2144):** builtin manifests (`role`,
-/// `skill`, ...) are embedded in the binary, not scanned from disk —
-/// `populate()`'s `source_files` table deliberately only walks the
-/// operator's user-side manifests, so per-file mtime/hash drift detection
-/// can never see a builtin change. `SCHEMA_VERSION` alone doesn't cover this
-/// gap either: it versions the DB's *table shape*, not *which builtin ids
-/// are embedded* — a release that adds a brand-new builtin role (e.g. the
-/// crawler role, #2098) ships with the SAME `SCHEMA_VERSION` as the release
-/// before it. Without this check, upgrading the binary (`brew upgrade`,
-/// `cargo install --path .`) while a `role list`/`role show`-populated
-/// `index.db` from the OLD binary already sits on disk left the new builtin
-/// invisible forever — `schema_version` still matched, so the index read as
-/// "fresh" and the lazy rebuild never fired, even though the persisted
-/// row set was minted by a binary that never embedded the new role.
-/// `populate()` already stamps `meta_kv.darkmux_version` with
-/// `CARGO_PKG_VERSION` on every successful rebuild (originally for
-/// `crew index status`'s drift hint) — this just wires that same signal into
-/// the freshness gate so the auto-rebuild path benefits from it too.
+/// (#914, #2144) Rebuilds when missing, stale or unreadable. Also gates on `darkmux_version`: builtins are embedded, so a
+/// new builtin role ships with the same `SCHEMA_VERSION` and would otherwise stay invisible.
 pub fn ensure_fresh_index(path: &Path) -> Result<()> {
     let fresh = path.exists()
         && populated_schema_version(path) == Some(SCHEMA_VERSION)
@@ -998,17 +757,8 @@ pub fn ensure_fresh_index(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read the schema version recorded by the last *successful* `populate` — the
-/// `meta_kv.schema_version` row, which is written inside populate's
-/// transaction — or `None` if it's absent/unreadable. This is deliberately
-/// NOT `PRAGMA user_version`: `init_schema` bumps `user_version` *before*
-/// `populate` runs, so a rebuild whose populate failed (rolling back to empty
-/// derived tables) would still report the current `user_version` and the lazy
-/// read path would trust it as fresh — re-arming the silent-stale failure
-/// #914 exists to eliminate. `meta_kv.schema_version` only advances when the
-/// refill actually commits, so a failed populate correctly reads as stale and
-/// is rebuilt on the next access. `None` (absent table/row, unreadable DB) is
-/// treated as stale by callers. (#914)
+/// (#914) Deliberately not `PRAGMA user_version`, which `init_schema` bumps before `populate`: only a committed refill
+/// advances this row, so a failed populate reads as stale.
 fn populated_schema_version(path: &Path) -> Option<i32> {
     let conn = Connection::open(path).ok()?;
     let raw: String = conn
@@ -1021,12 +771,7 @@ fn populated_schema_version(path: &Path) -> Option<i32> {
     raw.parse::<i32>().ok()
 }
 
-/// Read the darkmux binary version recorded by the last *successful*
-/// `populate` — the `meta_kv.darkmux_version` row — or `None` if it's
-/// absent/unreadable. Sibling of [`populated_schema_version`]; see
-/// `ensure_fresh_index`'s doc comment (#2144) for why the freshness gate
-/// needs both. `None` is treated as stale by callers, same as the schema
-/// counterpart.
+/// (#2144) Sibling of [`populated_schema_version`]; `None` reads as stale.
 fn populated_darkmux_version(path: &Path) -> Option<String> {
     let conn = Connection::open(path).ok()?;
     conn.query_row(
@@ -1071,7 +816,6 @@ fn status_at(path: &Path) -> Result<StatusReport> {
         ..Default::default()
     };
 
-    // Per-kind source counts.
     let mut counts_stmt = conn.prepare(
         "SELECT kind, COUNT(*) FROM source_files GROUP BY kind ORDER BY kind",
     )?;
@@ -1080,18 +824,12 @@ fn status_at(path: &Path) -> Result<StatusReport> {
         report.per_kind_counts.push(row?);
     }
 
-    // (#994) Derived caution count. (Authored *lessons* live in their own
-    // durable `lessons.db` store — surfaced by `darkmux memory lesson list`, not the
-    // crew index; the scaffolded index.db `knowledge` table was dropped in #999.)
     report.caution_count = conn
         .query_row("SELECT COUNT(*) FROM cautions", [], |r| r.get(0))
         .unwrap_or(0);
 
-    // Drift detection: compare on-disk state to source_files. Each kind's
-    // directory is resolved through the loader's helpers.
     let kinds: &[&str] = &["role", "skill", "crew", "mission", "phase"];
 
-    // Build set of all paths currently recorded.
     let mut recorded_paths: std::collections::BTreeMap<String, (String, i64, String)> =
         std::collections::BTreeMap::new();
     {
@@ -1121,12 +859,7 @@ fn status_at(path: &Path) -> Result<StatusReport> {
                     report.added.push(((*kind).to_string(), path_str));
                 }
                 Some((_recorded_kind, _recorded_mtime, recorded_hash)) => {
-                    // #891: compare the content hash UNCONDITIONALLY. An edit
-                    // that doesn't advance mtime (a same-second write, or an
-                    // mtime-preserving copy/restore) still changed the file,
-                    // and the hash — not mtime — is the source of truth for
-                    // "modified". Gating the hash check behind a mtime change
-                    // silently missed those edits.
+                    // (#891) Compare the hash unconditionally: an edit that does not advance mtime still changed the file.
                     let cur_hash = content_hash_hex(&bytes);
                     if &cur_hash != recorded_hash {
                         report.modified.push(((*kind).to_string(), path_str));
@@ -1147,9 +880,6 @@ fn status_at(path: &Path) -> Result<StatusReport> {
     Ok(report)
 }
 
-/// Report index status: last-rebuild timestamp, per-kind source count,
-/// drift summary (user-side files added / modified / deleted since
-/// last rebuild).
 pub fn status() -> Result<()> {
     let path = default_index_path();
     let report = status_at(&path)?;
@@ -1184,8 +914,6 @@ pub fn status() -> Result<()> {
         }
     }
     println!();
-    // (#994) Derived cautions in the index. Authored lessons are a separate
-    // durable store (`darkmux memory lesson list`), not part of the crew index.
     println!("engagement context:");
     println!("  {:12} {} (derived from the flow stream)", "cautions", report.caution_count);
     println!();
@@ -1216,7 +944,6 @@ mod tests {
     use std::env;
     use tempfile::TempDir;
 
-    /// A warn-level detector finding as a flow payload.
     fn finding(kind: DetectorKind, detail: &str, area: Option<DetectorArea>) -> darkmux_flow::Payload {
         darkmux_flow::Payload::TelemetryDetector(TelemetryDetectorPayload {
             area,
@@ -1224,15 +951,8 @@ mod tests {
         })
     }
 
-    /// RAII guard: point DARKMUX_HOME at a TempDir for the test's
-    /// lifetime. Mirrors the loader's pattern; serialized via #[serial].
-    ///
-    /// (#994) Also isolates DARKMUX_FLOWS_DIR to an (initially absent) subdir of
-    /// the same TempDir: the `cautions` derive scans `flows_dir()` on every
-    /// rebuild, so without this a crew rebuild test would read the operator's
-    /// real `~/.darkmux/flows`. An un-seeded test thus gets an empty stream by
-    /// construction (the derive no-ops); a test that wants cautions seeds the
-    /// stream via `write_flow_day`.
+    /// (#994) Isolates `DARKMUX_HOME` and `DARKMUX_FLOWS_DIR` to a TempDir, since the caution derive scans the flow stream
+    /// on every rebuild.
     struct CrewDirGuard {
         prev_crew: Option<String>,
         prev_flows: Option<String>,
@@ -1255,7 +975,6 @@ mod tests {
             self.tmp.path()
         }
 
-        /// Seed the isolated flow stream with one per-day JSONL file (#994).
         fn write_flow_day(&self, name: &str, lines: &[String]) {
             let dir = self.tmp.path().join("flows");
             fs::create_dir_all(&dir).unwrap();
@@ -1278,9 +997,7 @@ mod tests {
         }
     }
 
-    /// Build one flow-stream line via the SAME constructor the runtime capture
-    /// path uses (`build_telemetry_record`), so the test fixture format can't
-    /// drift from what `derive_cautions` parses.
+    /// Built with the runtime's own `build_telemetry_record`, so the fixture cannot drift from what `derive_cautions` parses.
     fn detector_line(source: darkmux_flow::FlowSource, payload: darkmux_flow::Payload) -> String {
         let rec = crate::dispatch::build_telemetry_record(
             darkmux_flow::Level::Info,
@@ -1301,22 +1018,16 @@ mod tests {
         crew.write_flow_day(
             "2026-06-22.jsonl",
             &[
-                // The real schema-header line each flow file opens with
-                // (`_type:"schema"`, per `integrity::schema_header_line`) — it
-                // must be skipped, not error the rebuild (it doesn't
-                // deserialize as a FlowRecord).
+                // The real schema-header line: skipped, never an error.
                 r#"{"_type":"schema","version":"1.13.0","darkmux_version":"1.7.0"}"#.to_string(),
-                // A file-keyed cycle firing → caution with file=src/x.rs.
                 detector_line(
                     darkmux_flow::FlowSource::Detector,
                     finding(DetectorKind::Cycle, "`edit` called 3×", Some(DetectorArea { files: vec!["src/x.rs".to_string()], code_hash: None })),
                 ),
-                // An engagement-level firing (no area) → caution with NULL file.
                 detector_line(
                     darkmux_flow::FlowSource::Detector,
                     finding(DetectorKind::ReasoningLoop, "same reasoning 3×", None),
                 ),
-                // A non-detector telemetry record (source=runtime) → ignored.
                 detector_line(
                     darkmux_flow::FlowSource::Runtime,
                     darkmux_flow::Payload::TelemetryContext(TelemetryContextPayload {
@@ -1366,12 +1077,6 @@ mod tests {
         assert_eq!(engagement_level, None, "engagement-level firing → NULL file");
     }
 
-    /// (#2887 F5) `repetition` (the degeneracy gate + reasoning checkpoint)
-    /// must never become a caution — it is a signal about THIS run's own
-    /// output, not a finding about a file or pattern the next dispatch
-    /// should be cautioned about. Same exclusion as `coder_phase::
-    /// mission_cautions`'s own copy — this module's own doc on
-    /// `is_detector_caution` says to keep the two in sync.
     #[serial_test::serial]
     #[test]
     fn derive_cautions_excludes_repetition_kind() {
@@ -1392,7 +1097,6 @@ mod tests {
                         None,
                     ),
                 ),
-                // (#2799) A refused compaction is the same class.
                 detector_line(
                     darkmux_flow::FlowSource::Detector,
                     finding(DetectorKind::CompactionSkipped, "compaction triggered at turn 7 and refused", None),
@@ -1414,11 +1118,6 @@ mod tests {
         assert_eq!(repetition_count, 0, "repetition must never reach the cautions store");
     }
 
-    // (#999) The former `knowledge_preserved_but_cautions_rederived_across_rebuild`
-    // test was dropped with the vestigial index.db `knowledge` table: its
-    // preserved-across-rebuild property is covered by
-    // `rebuild_preserves_non_derived_runtime_state`, and its caution-rederive
-    // property by `rebuild_derives_cautions_from_flow_stream`.
 
     #[test]
     fn caution_fields_extracts_area_and_defaults() {
@@ -1449,7 +1148,6 @@ mod tests {
         assert_eq!(file2, None);
         assert_eq!(hash2, None);
 
-        // Malformed payload (no kind/severity/detail) → defaults, never panics.
         let malformed = crate::dispatch::build_telemetry_record(
             darkmux_flow::Level::Info,
             darkmux_flow::FlowSource::Detector,
@@ -1487,8 +1185,6 @@ mod tests {
         );
         assert!(!is_detector_caution(&runtime), "non-detector telemetry is not a caution");
 
-        // A non-telemetry record, even with source=detector, is not a caution
-        // (the category gate). Deserialized from the minimal required fields.
         let work: darkmux_flow::FlowRecord = serde_json::from_str(
             r#"{"ts":"2026-06-22T00:00:00Z","level":"info","category":"work","tier":"local","stage":"dispatch","action":"dispatch.turn","handle":"coder","source":"detector"}"#,
         )
@@ -1551,7 +1247,6 @@ mod tests {
     }
 
     fn write_mission(crew_root: &Path, id: &str, description: &str) {
-        // Per-mission layout (#148): <crew_root>/missions/<id>/mission.json
         let dir = crew_root.join("missions").join(id);
         fs::create_dir_all(&dir).unwrap();
         let json = format!(
@@ -1566,9 +1261,6 @@ mod tests {
         fs::write(dir.join("mission.json"), json).unwrap();
     }
 
-    /// Like `write_mission` but with an explicit wire-form `status` (one of
-    /// `MISSION_STATUS_VALUES`) — used by #2142's regression test to seed
-    /// one mission per `MissionStatus` variant.
     fn write_mission_with_status(crew_root: &Path, id: &str, status: &str) {
         let dir = crew_root.join("missions").join(id);
         fs::create_dir_all(&dir).unwrap();
@@ -1584,15 +1276,6 @@ mod tests {
         fs::write(dir.join("mission.json"), json).unwrap();
     }
 
-    /// #2142 regression test. Pre-fix, this failed with `CHECK constraint
-    /// failed: status IN ('active','finalized','paused')` the moment a
-    /// mission carried `status: "aborted"` — the exact state written by
-    /// `darkmux mission abort` (#1463) on any machine that ever ran it.
-    /// Seeds one mission per `MissionStatus` variant and proves the
-    /// rebuild succeeds AND the derived `roles` table (what `darkmux role
-    /// list` reads) still comes back populated afterward — the live
-    /// symptom reported against this issue was an EMPTY `role list`, not
-    /// just a rebuild error.
     #[serial_test::serial]
     #[test]
     fn rebuild_survives_every_mission_status_including_aborted() {
@@ -1622,10 +1305,6 @@ mod tests {
         );
     }
 
-    /// #3675 regression test. Pre-fix, one phase file whose mission has no
-    /// `mission.json` failed the whole rebuild at commit with a bare
-    /// `FOREIGN KEY constraint failed`, so every role verb failed with it.
-    /// The orphan is skipped; the rest of the store is still indexed.
     #[serial_test::serial]
     #[test]
     fn rebuild_skips_a_phase_whose_mission_has_no_mission_json() {
@@ -1690,14 +1369,6 @@ mod tests {
     }
 
 
-    /// Drift guard for #2142: `mission_status_str`'s match is exhaustive
-    /// over `MissionStatus`, so it cannot silently skip a variant — but
-    /// nothing forced `MISSION_STATUS_VALUES` (and therefore the generated
-    /// `missions.status` CHECK) to stay in lockstep with it. This test
-    /// enumerates every `MissionStatus` variant explicitly, so adding a
-    /// new one without updating `MISSION_STATUS_VALUES` fails here loudly
-    /// instead of surfacing as a rebuild-time CHECK failure on whichever
-    /// operator's machine first writes the new status.
     #[test]
     fn mission_status_values_cover_every_mission_status_variant() {
         let variants = [
@@ -1713,10 +1384,6 @@ mod tests {
         );
     }
 
-    /// The `missions.status` CHECK, once rendered, must actually enumerate
-    /// every value in `MISSION_STATUS_VALUES` — guards `rendered_schema_sql`
-    /// / `mission_status_check_sql` against a future refactor that changes
-    /// the substitution mechanics but silently narrows the list.
     #[test]
     fn rendered_schema_sql_check_contains_every_mission_status_value() {
         let sql = rendered_schema_sql();
@@ -1730,7 +1397,6 @@ mod tests {
     }
 
     fn write_phase(crew_root: &Path, id: &str, mission_id: &str, description: &str) {
-        // Per-mission layout (#148): <crew_root>/missions/<mission_id>/phases/<id>.json
         let dir = crew_root.join("missions").join(mission_id).join("phases");
         fs::create_dir_all(&dir).unwrap();
         let json = format!(
@@ -1757,7 +1423,6 @@ mod tests {
         let idx = index_path(guard.path());
         let conn = open_index(&idx).unwrap();
         init_schema(&conn).unwrap();
-        // Apply twice — IF NOT EXISTS makes this safe.
         init_schema(&conn).unwrap();
         let v: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -1769,8 +1434,6 @@ mod tests {
     #[test]
     fn rebuild_round_trips_custom_role_with_handoff() {
         let guard = CrewDirGuard::new();
-        // The builtin "coder" role exists; we add a "supervisor" that
-        // hands off to it.
         write_role(
             guard.path(),
             "supervisor",
@@ -1804,13 +1467,6 @@ mod tests {
         assert_eq!(target, "coder");
     }
 
-    /// (#2912 review M1) A role naming a skill no manifest defines — the
-    /// exact shape of a pre-4.0 user-tier `roles/mission-compiler.json`
-    /// naming the deleted builtin `mission-compiling` — must not take the
-    /// whole index down. Before the fix, the `role_skills` INSERT's deferred
-    /// FK failed at COMMIT (`FOREIGN KEY constraint failed`, code 787) and
-    /// every `role list` / `role show` errored. The role itself still indexes;
-    /// only the dangling link is skipped (lenient on read, loud in doctor).
     #[serial_test::serial]
     #[test]
     fn rebuild_survives_a_role_naming_a_missing_skill() {
@@ -1842,9 +1498,6 @@ mod tests {
         assert_eq!(linked, vec!["analyzing".to_string()], "only the resolvable link is kept");
     }
 
-    /// (#2912 review M1) The same dangling reference is reported by
-    /// `dangling_skill_refs`, naming the role, the missing skill, and the
-    /// user-tier manifest the operator has to edit.
     #[serial_test::serial]
     #[test]
     fn dangling_skill_refs_names_role_skill_and_manifest() {
@@ -1867,9 +1520,6 @@ mod tests {
         );
     }
 
-    /// The inverted case: the builtin role set, with no user overrides,
-    /// has no dangling skill references. A regression here would mean a
-    /// shipped role names a skill the binary no longer embeds.
     #[serial_test::serial]
     #[test]
     fn dangling_skill_refs_is_empty_for_the_builtin_set() {
@@ -1985,10 +1635,6 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn index_does_not_read_a_legacy_crew_layout() {
-        // (4.0) The index resolves each kind through the loader's helpers,
-        // which no longer fall back to the pre-Beat-33 `<root>/crew/<subdir>/`
-        // layout. A role left there is invisible to the index, as it is to
-        // the loader.
         let guard = CrewDirGuard::new();
         let legacy_roles = guard.path().join("crew").join("roles");
         std::fs::create_dir_all(&legacy_roles).unwrap();
@@ -2015,7 +1661,6 @@ mod tests {
         let idx = index_path(guard.path());
         rebuild_at(&idx).unwrap();
 
-        // Add a new user-side role AFTER rebuild.
         write_role(guard.path(), "newcomer", "new role", &[], "bail-with-explanation", None);
 
         let report = status_at(&idx).unwrap();
@@ -2046,13 +1691,11 @@ mod tests {
         let idx = index_path(guard.path());
         rebuild_at(&idx).unwrap();
 
-        // Rewrite with different content + force a newer mtime.
         let path = guard.path().join("roles").join("mutable.json");
         // sleep briefly so mtime is guaranteed distinct on coarse FS clocks
         std::thread::sleep(std::time::Duration::from_millis(1100));
         write_role(guard.path(), "mutable", "v2-different-content", &[], "bail-with-explanation", None);
 
-        // Sanity: the file's mtime is actually newer than the recorded one.
         let new_mt = file_mtime(&path).unwrap();
         let recorded_mt: i64 = {
             let conn = open_index(&idx).unwrap();
@@ -2070,18 +1713,10 @@ mod tests {
         assert_eq!(report.modified[0].0, "role");
     }
 
-    /// (#914) A pre-#95 index whose `missions` table predates the
-    /// `started_ts`/`finalized_ts` columns. Pre-fix, the
-    /// `CREATE TABLE IF NOT EXISTS` in SCHEMA_SQL skipped the existing table
-    /// (so a `populate` INSERT with `started_ts` crashed, or rolled back to
-    /// stale data). The self-healing drop+recreate in `init_schema` must
-    /// rebuild the table with the current columns.
     #[serial_test::serial]
     #[test]
     fn rebuild_heals_stale_table_missing_a_column() {
-        // #2142: populate() reads missions/roles/etc from the real crew
-        // dir unless isolated — without this guard, `rebuild_at` pulls in
-        // whatever this MACHINE'S live ~/.darkmux happens to hold.
+        // Isolates from this machine's live `~/.darkmux` (#2142).
         let _guard = CrewDirGuard::new();
         let tmp = TempDir::new().unwrap();
         let idx = tmp.path().join("stale.db");
@@ -2101,8 +1736,6 @@ mod tests {
             .unwrap();
         }
 
-        // Pre-fix this errored with `table missions has no column named
-        // started_ts`; post-fix the table is dropped + recreated fresh.
         rebuild_at(&idx).unwrap();
 
         let conn = open_index(&idx).unwrap();
@@ -2120,21 +1753,13 @@ mod tests {
         );
     }
 
-    /// (#914, CONSIDER-1) A DB whose structural `user_version` is current but
-    /// whose `populate` never committed (no `meta_kv.schema_version` row) —
-    /// the state a rebuild leaves behind when `init_schema` succeeds but
-    /// `populate` rolls back. `ensure_fresh_index` must treat it as stale and
-    /// rebuild, NOT trust the header version and serve empty derived tables.
     #[serial_test::serial]
     #[test]
     fn ensure_fresh_rebuilds_when_populate_signal_absent() {
-        // #2142: isolate from the live crew dir — see the sibling comment
-        // in `rebuild_heals_stale_table_missing_a_column`.
         let _guard = CrewDirGuard::new();
         let tmp = TempDir::new().unwrap();
         let idx = tmp.path().join("half.db");
         {
-            // Header stamped current; no committed populate → no meta_kv row.
             let conn = Connection::open(&idx).unwrap();
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
                 .unwrap();
@@ -2142,8 +1767,6 @@ mod tests {
 
         ensure_fresh_index(&idx).unwrap();
 
-        // Post-condition: populate committed → meta_kv records the version and
-        // the derived tables are filled from the builtin manifests.
         let conn = open_index(&idx).unwrap();
         let recorded: String = conn
             .query_row(
@@ -2162,34 +1785,15 @@ mod tests {
         );
     }
 
-    /// (#2144) An index.db minted by an OLDER binary — same `SCHEMA_VERSION`
-    /// (adding a builtin role doesn't change the DB's table shape) but a
-    /// lower `darkmux_version` — is what a real `brew upgrade`/
-    /// `cargo install` leaves on disk: the new binary embeds a role the old
-    /// one didn't (the crawler role, #2098), but the persisted `roles` table
-    /// still reflects the old binary's builtin set. `ensure_fresh_index`
-    /// must notice the version drift and rebuild so `role show`'s lookup
-    /// path resolves EVERY id in `loader::builtin_roles_ids()`, not just the
-    /// subset the index happened to be populated with.
-    ///
-    /// Red-proved: before the `darkmux_version` check was wired into
-    /// `ensure_fresh_index`'s freshness gate, this failed — the stale index
-    /// (schema_version matching, darkmux_version stale) read as "fresh" and
-    /// `crawler` stayed missing from `roles` forever.
     #[serial_test::serial]
     #[test]
     fn ensure_fresh_index_picks_up_new_builtin_role_after_binary_upgrade() {
         let guard = CrewDirGuard::new();
         let idx = index_path(guard.path());
 
-        // Build a fully current index first (this is what any rebuild does,
-        // regardless of which binary ran it).
         rebuild_at(&idx).unwrap();
 
-        // Now roll it back to look like it was minted by an OLDER binary
-        // that pre-dates the crawler builtin role: drop the crawler role's
-        // row and stamp an old `darkmux_version`, leaving `schema_version`
-        // untouched (a new builtin role does not bump the table shape).
+        // Rolled back to look minted by an older binary: crawler row gone, old `darkmux_version`, same `schema_version`.
         {
             let conn = open_index(&idx).unwrap();
             conn.execute("DELETE FROM roles WHERE id = 'crawler'", [])
@@ -2201,8 +1805,6 @@ mod tests {
             .unwrap();
         }
 
-        // `role show`'s exact lookup path: ensure_fresh_index() then a
-        // SELECT by id against the reopened index.
         ensure_fresh_index(&idx).unwrap();
         let conn = open_index(&idx).unwrap();
         for id in loader::builtin_roles_ids() {
@@ -2248,18 +1850,10 @@ mod tests {
             .unwrap()
     }
 
-    /// (#914, CONSIDER-2 — recurrence guard) Pins the column set of every
-    /// rebuild-managed table to the schema version. The #914 bug was a column
-    /// added to the DDL (#95 timestamps) without a `SCHEMA_VERSION` bump,
-    /// invisible until a rebuild crashed. If you change a derived table's
-    /// columns, update this snapshot AND bump `SCHEMA_VERSION` (and weigh the
-    /// heal/migration path). A pure "remember to bump" comment is the same
-    /// discipline-as-willpower that already failed once here.
+    /// (#914) Changing a derived table's columns means updating this snapshot and bumping `SCHEMA_VERSION`.
     #[serial_test::serial]
     #[test]
     fn derived_table_columns_match_versioned_snapshot() {
-        // #2142: isolate from the live crew dir — see the sibling comment
-        // in `rebuild_heals_stale_table_missing_a_column`.
         let _guard = CrewDirGuard::new();
         let tmp = TempDir::new().unwrap();
         let idx = tmp.path().join("snap.db");
@@ -2337,11 +1931,7 @@ mod tests {
             );
         }
 
-        // (#994) Guard the guard: the snapshot must cover EXACTLY the derived
-        // tables (`REBUILD_TABLES`), so adding a rebuild table without a
-        // snapshot row fails HERE rather than silently passing. That per-table-
-        // only gap is how `cautions` slipped through this guard once — the very
-        // drift the #914 CONSIDER-2 guard exists to catch.
+        // (#994) The snapshot must cover exactly `REBUILD_TABLES`, or a new rebuild table slips past this guard.
         let snapshot_tables: std::collections::BTreeSet<&str> =
             expected.iter().map(|(t, _)| *t).collect();
         let rebuild_tables: std::collections::BTreeSet<&str> =
@@ -2353,10 +1943,6 @@ mod tests {
         );
     }
 
-    /// (#914) The literal crash path: a pre-#95 `missions` table plus a
-    /// mission manifest carrying `started_ts`. Pre-fix, `populate`'s INSERT
-    /// errored with `table missions has no column named started_ts`; post-fix
-    /// the table is dropped + recreated, so the INSERT lands.
     #[serial_test::serial]
     #[test]
     fn rebuild_heals_stale_table_then_inserts_mission_timestamps() {
@@ -2390,14 +1976,9 @@ mod tests {
         assert_eq!(started, Some(1_700_000_100));
     }
 
-    /// (#914) Non-derived runtime tables (allocator + meta) are NOT in
-    /// `REBUILD_TABLES` and must survive a rebuild that wipes + refills the
-    /// derived tables. Guards against a future change folding them in.
     #[serial_test::serial]
     #[test]
     fn rebuild_preserves_non_derived_runtime_state() {
-        // #2142: isolate from the live crew dir — see the sibling comment
-        // in `rebuild_heals_stale_table_missing_a_column`.
         let _guard = CrewDirGuard::new();
         let tmp = TempDir::new().unwrap();
         let idx = tmp.path().join("preserve.db");
@@ -2411,7 +1992,6 @@ mod tests {
             .unwrap();
         }
 
-        // A second rebuild drops + recreates the derived tables.
         rebuild_at(&idx).unwrap();
 
         let conn = open_index(&idx).unwrap();
@@ -2429,15 +2009,9 @@ mod tests {
         assert!(role_count > 0, "derived tables should be refilled from manifests");
     }
 
-    /// (#914) `skill_keywords` is dropped + recreated each rebuild but the FTS
-    /// virtual mirror `skill_keywords_fts` is not — `populate` clears + refills
-    /// it. After repeated rebuilds the mirror must hold exactly one row per
-    /// `skill_keywords` row (no stale survivors, no duplicates).
     #[serial_test::serial]
     #[test]
     fn fts_mirror_stays_consistent_across_repeated_rebuilds() {
-        // #2142: isolate from the live crew dir — see the sibling comment
-        // in `rebuild_heals_stale_table_missing_a_column`.
         let _guard = CrewDirGuard::new();
         let tmp = TempDir::new().unwrap();
         let idx = tmp.path().join("fts.db");
@@ -2454,10 +2028,6 @@ mod tests {
         assert!(kw > 0, "builtin skills declare keywords — otherwise this guard is vacuous");
     }
 
-    /// (#891) Drift detection must flag a content edit even when mtime did not
-    /// advance. We simulate "content changed, mtime unchanged" by staling only
-    /// the recorded `content_hash` (the recorded mtime still matches disk),
-    /// then assert `status_at` reports the role as modified.
     #[serial_test::serial]
     #[test]
     fn drift_detects_content_edit_without_mtime_change() {

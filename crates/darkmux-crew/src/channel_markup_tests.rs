@@ -36,8 +36,6 @@ fn a_parsed_reply_is_not_a_leak() {
 
 #[test]
 fn markup_quoted_after_the_opening_is_not_a_leak() {
-    // A reviewer quoting a parser's source, or an answer explaining the
-    // format: the markers are content, not an unparsed channel.
     for reply in [
         "The parser matches `<|channel|>` at the start of a reply.",
         "A Muse Glimmer reply looks like to=self<|message|>... when unparsed.",
@@ -63,8 +61,6 @@ fn the_warning_names_the_model_the_marker_and_engines_that_parse_it() {
 
 #[test]
 fn a_recipient_must_be_a_short_name() {
-    // No name, or prose running far past a recipient's length, before a
-    // `<|message|>`: not a channel header.
     let long = format!("to={}<|message|>x", "a".repeat(80));
     for reply in ["to=<|message|>x", long.as_str()] {
         assert!(leaked(reply).is_none(), "{reply:?}");

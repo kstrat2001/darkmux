@@ -1,12 +1,4 @@
-//! Launch inputs a config cannot consume are refused before anything is
-//! minted, naming the closest valid value (contracts 7 and 9 in
-//! `docs/agents/CONTRACTS.md`): an undeclared `--param` key, an unknown
-//! `role=` override on a coder-phase graph (#3634), and a non-string value
-//! for an input the launcher reads as text (#3635).
-//!
-//! Only dry runs launch here: a real launch is never run by a test in this
-//! file. The real launch reaches the same checks because they run before the
-//! `--dry-run` short-circuit in [`launch`].
+//! Only dry runs launch here; the checks run before the `--dry-run` short-circuit, so a real launch reaches them. Why: #3656.
 
 use super::*;
 use darkmux_types::test_isolation::IsolatedState;
@@ -25,8 +17,7 @@ fn strings(params: &[&str]) -> Vec<String> {
     params.iter().map(|p| p.to_string()).collect()
 }
 
-/// An isolated darkmux home with no reachable model server, so nothing a
-/// dry run does can touch the operator's state or a real LM Studio.
+/// An isolated home with no reachable model server, so a dry run cannot touch real state.
 struct DryRunEnv {
     _state: IsolatedState,
     stub: tempfile::TempDir,
@@ -91,7 +82,6 @@ fn coder_phase_dry_run(extra: &[&str]) -> Result<i32> {
     launch("coder-phase", None, &params, None)
 }
 
-// ── #3634: the coder-phase `role=` override ─────────────────────────────────
 
 #[test]
 #[serial_test::serial]
@@ -164,7 +154,6 @@ fn the_role_check_names_the_closest_known_role_and_passes_a_known_one() {
     );
 }
 
-// ── #3635: a `rules` input that is not a string ─────────────────────────────
 
 #[test]
 fn a_rules_input_that_is_not_a_string_is_refused_naming_the_accepted_shape() {
@@ -198,7 +187,6 @@ fn every_input_the_launcher_reads_as_text_refuses_a_non_string() {
     assert!(refuse_non_string_inputs(&config, &fine).is_ok());
 }
 
-// ── an undeclared `--param` key ─────────────────────────────────────────────
 
 #[test]
 fn an_undeclared_param_is_refused_naming_the_closest_declared_input() {
@@ -267,7 +255,6 @@ fn an_undeclared_param_refuses_a_dry_run_and_mints_nothing() {
     assert!(env.minted_nothing());
 }
 
-// ── #3634, related: an unknown `mod_seat_profile` names the closest ─────────
 
 #[test]
 #[serial_test::serial]
@@ -278,8 +265,6 @@ fn an_unknown_mod_seat_profile_names_the_closest_defined_profile() {
     std::fs::write(&reg, r#"{"profiles":{"deep":{"models":[{"id":"m","n_ctx":1}]}}}"#).unwrap();
     let diff = dir.path().join("d.diff");
     std::fs::write(&diff, "").unwrap();
-    // `review` declares no `profiles` input, so the registry comes from the
-    // variable dispatch reads too (`IsolatedState` restores it).
     // SAFETY: serial.
     unsafe { std::env::set_var("DARKMUX_PROFILES", &reg) };
     let params = vec![
@@ -293,8 +278,7 @@ fn an_unknown_mod_seat_profile_names_the_closest_defined_profile() {
     assert!(env.minted_nothing());
 }
 
-/// The coder-phase gate's re-run command names only inputs `review`
-/// declares (it named `worktree`, which a launch refuses).
+/// Why: #3656.
 #[test]
 fn the_gates_review_rerun_command_names_only_declared_inputs() {
     let review = shipped("review.json");
@@ -308,7 +292,6 @@ fn the_gates_review_rerun_command_names_only_declared_inputs() {
     assert!(line.contains("/wt/x"), "{line}");
 }
 
-/// Every JSON type a refusal can name, so a refusal never says the wrong one.
 #[test]
 fn json_type_phrase_names_every_json_type() {
     for (value, phrase) in [

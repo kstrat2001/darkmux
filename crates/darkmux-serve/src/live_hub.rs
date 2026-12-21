@@ -1,21 +1,5 @@
-//! (#2928) The daemon's half of the live channel: receive samples from this
-//! machine's dispatch processes and fan them out to every open SSE viewer.
-//!
-//! Receive: one std thread blocks on the unix datagram socket
-//! (`darkmux_flow::live::local_socket_path`), accepts only what
-//! `LiveSample::from_datagram` accepts, and re-serializes it, so a local
-//! process can never push arbitrary bytes into a viewer.
-//!
-//! Fan-out: a bounded `tokio::sync::broadcast` channel. A viewer that falls
-//! behind skips the samples it missed (`Lagged`) instead of holding the
-//! others back or growing a queue; a live sample is worth nothing late.
-//!
-//! **No persistence, by construction.** Nothing in this module calls
-//! `darkmux_flow::record`, opens a flow file, touches Redis or the audit
-//! chain, or keeps a history. A sample exists in the socket buffer, in the
-//! broadcast ring (at most [`HUB_CAPACITY`] of them, overwritten), and on the
-//! wire to viewers that are connected at that moment. A viewer that connects
-//! later, and playback, see only durable heartbeats.
+//! The live channel's receiver and SSE fan-out: a lagging viewer skips samples, since a live sample is worth nothing late. Why: #2928.
+//! No persistence, by construction: no flow record, Redis, audit chain or history; only validated samples are re-serialized.
 
 use axum::response::sse::Event;
 use std::path::PathBuf;
@@ -23,15 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
 
-/// Samples held for slow viewers before the oldest are overwritten.
 pub(crate) const HUB_CAPACITY: usize = 1024;
 
-/// The ingest's own counters, for `/health` and the cost report.
 #[derive(Default)]
 pub(crate) struct IngestStats {
     pub received: AtomicU64,
     pub rejected: AtomicU64,
-    /// Total time spent validating + publishing accepted samples, in ns.
     pub handle_ns: AtomicU64,
 }
 
@@ -45,9 +26,7 @@ pub(crate) fn stats() -> &'static IngestStats {
     STATS.get_or_init(IngestStats::default)
 }
 
-/// (#2928 review, C4) How far a sample's `at_ms` may sit from the daemon's
-/// own clock. The producer is on this machine (the same clock, give or take
-/// a container's drift); anything further off is not live.
+/// The producer shares this clock (give or take a container's drift); further off is not live. Why: #2928.
 pub(crate) const MAX_SKEW_MS: u64 = 5_000;
 
 fn now_ms() -> u64 {
@@ -57,12 +36,10 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Validate one datagram and publish it. Returns whether it was accepted.
 pub(crate) fn accept(bytes: &[u8]) -> bool {
     accept_at(bytes, now_ms())
 }
 
-/// [`accept`] against an explicit clock `now_ms` (tests).
 pub(crate) fn accept_at(bytes: &[u8], now_ms: u64) -> bool {
     let t0 = std::time::Instant::now();
     let st = stats();
@@ -84,14 +61,10 @@ pub(crate) fn accept_at(bytes: &[u8], now_ms: u64) -> bool {
     true
 }
 
-/// (#2928 review, C3/C5) The ingest socket as this daemon bound it: what
-/// `/health` reports (a fingerprint and the port, never the path), and
-/// whether it is still this daemon's.
+/// `/health` gets a fingerprint and the port, never the path. Why: #2928.
 pub(crate) struct IngestState {
     path: PathBuf,
     port: u16,
-    /// The bound socket file's identity: how "is it still ours?" is
-    /// answered.
     id: FileId,
     bound: AtomicBool,
 }
@@ -115,8 +88,7 @@ impl IngestState {
             .unwrap_or(false)
     }
 
-    /// Remove the socket on shutdown, but only if it is still this daemon's
-    /// file: a second daemon that replaced it keeps its own.
+    /// A second daemon that replaced it keeps its own.
     pub(crate) fn remove_socket_if_ours(&self) {
         if self.still_ours() {
             let _ = std::fs::remove_file(&self.path);
@@ -124,10 +96,7 @@ impl IngestState {
     }
 }
 
-/// (#2928 re-review, C-3) A file's identity for "is this still the socket
-/// this daemon bound": device, inode AND change time. An inode alone is
-/// reused by some filesystems (ext4) the moment a file is deleted, so a
-/// replacement socket could share it.
+/// Device, inode AND change time: ext4 reuses an inode the moment a file is deleted. Why: #2928.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileId {
     dev: u64,
@@ -148,21 +117,10 @@ impl FileId {
     }
 }
 
-/// How often the ingest checks that its socket file is still its own.
 pub(crate) const OWNERSHIP_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Bind the ingest socket at `path` (keyed by `port`, the port this daemon
-/// bound) and serve it on a dedicated thread for the daemon's lifetime,
-/// checking every `check_every` ([`OWNERSHIP_CHECK`] in production) that the
-/// socket file is still this daemon's. Bound whatever
-/// `runtime.live_sample_ms` says: the knob is the producers' cadence, and a
-/// daemon always accepts. `None` (with one stderr line) when the socket
-/// cannot be bound: the daemon serves on without a live channel.
-///
-/// The returned state belongs to the caller, which hands it to the router it
-/// serves (`/health`) and to its shutdown. Nothing is registered
-/// process-wide, so a second ingest in the same process can never be
-/// reported as, or mistaken for, the first.
+/// Bound whatever `runtime.live_sample_ms` says; `None` (one stderr line) when it cannot be.
+/// Nothing is registered process-wide, so a second ingest is never mistaken for the first.
 pub(crate) fn spawn_ingest(
     path: PathBuf,
     port: u16,
@@ -204,11 +162,7 @@ pub(crate) fn spawn_ingest(
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                        // A quiet interval: is the socket file still ours? A
-                        // second daemon on the same port and home (bound to
-                        // another address) replaces it; this one then
-                        // receives nothing. Report it rather than fight over
-                        // the path.
+                        // A second daemon on the same port and home replaces it: report rather than fight over the path.
                         if !st.still_ours() {
                             st.bound.store(false, Ordering::Relaxed);
                             eprintln!(
@@ -232,8 +186,7 @@ pub(crate) fn spawn_ingest(
     Some((handle, state))
 }
 
-/// Every sample published from now on, as SSE `event: live` frames, for one
-/// viewer. Tail-from-now like the flow tail: nothing is replayed.
+/// Tail-from-now, like the flow tail: nothing is replayed.
 pub(crate) fn live_events(
     redaction: Option<std::sync::Arc<crate::redaction::Redaction>>,
 ) -> futures::stream::BoxStream<'static, Result<Event, std::convert::Infallible>> {
@@ -256,8 +209,7 @@ pub(crate) fn live_events(
 mod tests {
     use super::*;
 
-    /// (#2928 re-review, C-3) Same inode, different change time: not the
-    /// same file (ext4 hands a freed inode to the next file created).
+    /// Why: #2928.
     #[test]
     fn a_reused_inode_with_a_new_change_time_is_not_ours() {
         let a = FileId {
@@ -270,9 +222,7 @@ mod tests {
         assert_ne!(a, FileId { ctime_nsec: 6, ..a });
         assert_ne!(a, FileId { ctime: 101, ..a });
         assert_ne!(a, FileId { dev: 2, ..a });
-        // Read from a real file: a change to its inode (here a chmod, which
-        // is what a replaced-in-place socket also shows) changes the identity
-        // even though the inode number is the same.
+        // A chmod changes the inode's change time, as a socket replaced in place does.
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("x");

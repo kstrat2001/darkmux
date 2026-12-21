@@ -1,36 +1,21 @@
-//! The files a workspace's branch holds that its base lacks, as `/changes`
-//! returns them: read through [`crate::client_git`], so every call names the
-//! repository darkmux holds and carries host git's hardening.
+//! A branch's files its base lacks, read only through [`crate::client_git`]. Why: #3531.
 
 use crate::client_git::WorkCopy;
 use crate::client_wire::BranchFile;
 
-/// Why the branch's files could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ChangesError {
-    /// Listing what changed between base and head failed.
     Listing,
-    /// Reading this changed file's content failed.
     Unreadable(String),
-    /// The changed files' contents add up to more than the cap.
     TooLarge,
 }
 
-/// Every file that differs between `base` and `head`, in git's path order:
-/// `{path, deleted: true}`, or the file's content (base64) and mode at
-/// `head`. [`ChangesError::TooLarge`] once the contents pass `cap` bytes.
-///
-/// Two git calls whatever the branch holds: `diff --raw` names each file
-/// with its mode and blob id at `head`, and one `cat-file --batch` streams
-/// every blob (raw bytes, no filter or textconv). A submodule, or a changed
-/// name that is not UTF-8 (the reply's paths are strings), is
-/// [`ChangesError::Unreadable`].
+/// Two git calls whatever the branch holds; a submodule or a non-UTF-8 changed name is Unreadable. Why: #3531.
 pub(crate) fn branch_files(wc: &WorkCopy, base: &str, head: &str, cap: usize) -> Result<Vec<BranchFile>, ChangesError> {
     let listing = crate::client_git::run(wc, None, &["diff", "--no-renames", "--raw", "--no-abbrev", "-z", base, head])
         .ok_or(ChangesError::Listing)?;
     let changes = parse_raw(&listing.stdout);
-    // Blobs are read up to the first file that can't be, so a cap passed
-    // before it still answers TooLarge.
+    // Read up to the first unreadable file, so a cap passed before it still answers TooLarge.
     let wanted: Vec<&Change> = changes.iter().take_while(|c| c.readable()).filter(|c| !c.deleted).collect();
     let mut blobs = read_blobs(wc, &wanted, cap)?.into_iter();
     let mut files = Vec::with_capacity(changes.len());
@@ -53,8 +38,6 @@ pub(crate) fn branch_files(wc: &WorkCopy, base: &str, head: &str, cap: usize) ->
     Ok(files)
 }
 
-/// One file `diff --raw` names: its path as git stores it, and at `head`
-/// its mode and blob id, unless it is gone there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Change {
     path: Vec<u8>,
@@ -64,8 +47,7 @@ struct Change {
 }
 
 impl Change {
-    /// Whether it can be sent by name: a deletion, or a file whose name is
-    /// UTF-8. (A submodule is refused when its "blob" turns out not to be.)
+    /// A submodule is refused later, when its "blob" turns out not to be one.
     fn readable(&self) -> bool {
         self.deleted || std::str::from_utf8(&self.path).is_ok()
     }
@@ -90,8 +72,6 @@ fn parse_raw(raw: &[u8]) -> Vec<Change> {
     out
 }
 
-/// Each change's blob, in order, from one `git cat-file --batch`; stops at
-/// [`ChangesError::TooLarge`] as soon as the sizes pass `cap`.
 fn read_blobs(wc: &WorkCopy, wanted: &[&Change], cap: usize) -> Result<Vec<Vec<u8>>, ChangesError> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::Stdio;
@@ -112,8 +92,7 @@ fn read_blobs(wc: &WorkCopy, wanted: &[&Change], cap: usize) -> Result<Vec<Vec<u
     };
     let ids: String = wanted.iter().map(|c| format!("{}\n", c.oid)).collect();
     std::thread::scope(|s| {
-        // Written from its own thread: git answers as it reads, and a full
-        // pipe each way would otherwise stall both.
+        // Own thread: git answers as it reads, so a full pipe each way would stall both.
         s.spawn(move || {
             let _ = stdin.write_all(ids.as_bytes());
         });
@@ -137,17 +116,14 @@ fn read_blobs(wc: &WorkCopy, wanted: &[&Change], cap: usize) -> Result<Vec<Vec<u
             Ok(())
         };
         let result = read();
-        // Killed rather than drained: a refused read stops git at once, and
-        // the writer then fails on the closed pipe instead of blocking.
+        // Killed, not drained: git stops at once and the writer fails on the closed pipe.
         let _ = child.kill();
         let _ = child.wait();
         result.map(|()| blobs)
     })
 }
 
-/// The size `cat-file --batch`'s header gives for a blob: `<oid> blob
-/// <size>`. `None` for anything else (`<oid> missing`, a submodule's
-/// commit).
+/// `None` for anything but `<oid> blob <size>` (`<oid> missing`, a submodule's commit).
 fn blob_size(header: &str) -> Option<usize> {
     let mut parts = header.trim_end_matches('\n').split(' ').skip(1);
     match (parts.next(), parts.next()) {

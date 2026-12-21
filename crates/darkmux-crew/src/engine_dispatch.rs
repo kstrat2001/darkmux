@@ -1,79 +1,5 @@
-//! (#3448) A dispatch to a model on an engine darkmux starts servers for
-//! (DESIGN.md, "Engine servers darkmux starts"): Tensorfold, and rec's Flint
-//! (#3453).
-//!
-//! Called by each dispatch path after its `dispatch.start` and before its
-//! first request, [`prepare`] makes the model resident:
-//!
-//! 1. The engine is installed at a release darkmux was verified against, or
-//!    the dispatch fails `engine_unavailable`. A server the engine started
-//!    itself (rec's own, which holds rec's single-instance lock) is used as
-//!    an external engine when it already serves the model, and nothing below
-//!    happens; otherwise it fails the dispatch `engine_in_use`. darkmux never
-//!    stops or takes over one. That is decided once, before the dispatch's
-//!    `dispatch.start` ([`decide_own`], contract 4 in
-//!    `docs/agents/CONTRACTS.md`), so its records, its request and its
-//!    refusal all name the same server.
-//!    A Tensorfold model's `engine_args` are checked against the installed
-//!    engine's own flags first, as doctor and a listing check them, and
-//!    refused `model_start_failed` before anything starts.
-//! 2. When darkmux's server on the endpoint already runs this exact command,
-//!    it is reused and nothing else happens.
-//! 3. Otherwise darkmux makes room: while the machine's reclaimable memory is
-//!    below what the start is priced at (never less than it commits:
-//!    [`ServerEngine::memory_need`]),
-//!    it stops its own idle engine servers on other endpoints, oldest first,
-//!    then unloads its own idle LM Studio `darkmux:` loads. A resident a
-//!    running dispatch holds (a residency lease) is never touched: the
-//!    leases are read again before each eviction, and a server's under its
-//!    endpoint's lock, where it is stopped. When nothing is left to free,
-//!    the dispatch fails `busy` (something darkmux holds would free it
-//!    later) or `wont_fit`. A start that fits is still refused
-//!    `memory_in_use` while the machine's memory is already under pressure
-//!    ([`refuse_under_pressure`]).
-//! 4. It starts the server ([`darkmux_profiles::engine::server::ensure`]) and
-//!    waits until it answers, failing `port_in_use` or `model_start_failed`.
-//!    While it waits it reads the machine's memory pressure at every poll:
-//!    critical stops the server it is starting and fails `memory_in_use`.
-//!    Whether a running dispatch holds darkmux's server on the endpoint is
-//!    asked under the endpoint's lock, with the decision to stop it: one
-//!    that is held is reused when it runs the same command (however slowly
-//!    it answers) and otherwise refused `busy`, never stopped.
-//!
-//! **No dispatch waits blind on an endpoint's lock.** A start in flight
-//! holds its endpoint's lock until its server answers, which takes minutes
-//! for a large model. A dispatch that finds the lock taken reads the
-//! endpoint's record and the leases first: when the server there runs
-//! another command for a running dispatch, it is `busy` at once, as it is
-//! before any lock is asked for. Otherwise (the same command is starting, or
-//! another dispatch is deciding there) it asks for the lock again every
-//! [`server::Bounds::poll`] ([`Start::endpoint_lock`]), saying
-//! `dispatch.model.loading` as a start of its own does, and gives up at the
-//! dispatch's timeout (`busy`) or at its run's stop ([`Patience`]).
-//!
-//! The dispatch's lease names the served model for as long as the returned
-//! [`EngineReady`] lives, so no other darkmux process evicts it mid-run.
-//! What a start needs is reserved apart from the lease, in a record of its
-//! own bound to the server ([`darkmux_types::residency_reservation`]): it
-//! stays counted while the server's memory pages in, whatever becomes of the
-//! dispatch, and never makes the model read as held.
-//! Every step is reported through `note` as the payload of a
-//! `dispatch.model.*` record.
-//!
-//! (#3504) A `busy` dispatch follows `fleet.busy_policy` ([`BusyWait`]):
-//! `refuse` (the default) returns the refusal at once; `queue` waits and
-//! tries again from step 1, so every retry re-reads the leases and decides
-//! under the endpoint's lock as the first try did, and a model a running
-//! dispatch holds is never evicted however long the wait. The wait reuses
-//! the endpoint budget's machinery ([`crate::budget::BudgetEnv`]): bounded
-//! sleeps that notice a stop (Ctrl-C or a client's cancel, `mission abort`,
-//! an abandoned phase), the pause recorded in [`darkmux_types::run_pause`]
-//! so the run's wall-clock bound extends, and a frozen clock in tests. It
-//! is bounded by the dispatch's timeout and ends `busy` when that passes
-//! (one bound for all of a dispatch's waiting: [`Patience`]).
-//! While it waits it says so every [`QUEUED_EVERY`], on the CLI and as a
-//! `dispatch.queue.wait` record, and writes `dispatch.queue.resume` when it
-//! goes on. `wont_fit` never waits: no wait can make it fit.
+//! (#3448) A dispatch to a model on an engine darkmux starts servers for (Tensorfold, rec's Flint):
+//! [`prepare`] makes the model resident. The rules: DESIGN.md, "Engine servers darkmux starts".
 
 use std::cell::Cell;
 use std::time::Duration;
@@ -98,12 +24,10 @@ pub enum Note {
     Ready,
     /// `dispatch.queue.wait`: waiting for a busy endpoint or memory.
     Queued,
-    /// `dispatch.queue.resume`: the wait ended.
     Resumed,
 }
 
-/// Why a dispatch could not make its model resident, with the stable code
-/// an app branches on (`dispatch.error`'s `payload.code`).
+/// The stable `code` an app branches on is `dispatch.error`'s `payload.code`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineRefusal {
     pub code: &'static str,
@@ -127,14 +51,10 @@ pub(crate) fn refuse(code: ClientCode, message: impl Into<String>) -> EngineRefu
     EngineRefusal { code: code.as_str(), message: message.into(), waiting_on: None }
 }
 
-/// `busy`: `waiting_on` is held by a running dispatch; the message ends with
-/// `advice`.
 fn busy(waiting_on: String, advice: &str) -> EngineRefusal {
     EngineRefusal { code: ClientCode::Busy.as_str(), message: format!("{waiting_on}; {advice}"), waiting_on: Some(waiting_on) }
 }
 
-/// A server lifecycle failure as the refusal it is, its `busy` naming what
-/// holds the endpoint.
 fn server_refusal(e: server::ServerError) -> EngineRefusal {
     match e {
         server::ServerError::Busy { endpoint, model } => {
@@ -144,9 +64,7 @@ fn server_refusal(e: server::ServerError) -> EngineRefusal {
     }
 }
 
-/// (#3504) Why [`prepare`] made no model resident: a refusal carrying its
-/// code, or a queued wait its run's stop ended (no code: an operator's stop
-/// is not a refusal, and the stop is named on the record by its own rule).
+/// (#3504) A refusal with its code, or a queued wait its run's stop ended: a stop is not a refusal, so no code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotResident {
     Refused(EngineRefusal),
@@ -168,7 +86,6 @@ impl NotResident {
         }
     }
 
-    /// The sentence for a person.
     pub fn message(&self) -> &str {
         match self {
             NotResident::Refused(r) => &r.message,
@@ -185,22 +102,16 @@ impl NotResident {
     }
 }
 
-/// (#3504) What a `busy` dispatch does: this machine's `fleet.busy_policy`,
-/// bounded by the dispatch's own timeout, on behalf of `caller` (whose run's
-/// stop ends the wait).
+/// (#3504) This machine's `fleet.busy_policy`, bounded by the dispatch's timeout; `caller`'s stop ends the wait.
 pub struct BusyWait<'a> {
     pub policy: BusyPolicy,
-    /// The longest the dispatch waits; `None` for a timeout of `0`, which on
-    /// a darkmux bound means unbounded.
+    /// `None` for a timeout of `0`: unbounded on a darkmux bound.
     pub bound: Option<Duration>,
     pub caller: BudgetCaller<'a>,
 }
 
 impl<'a> BusyWait<'a> {
-    /// The policy this machine is configured with, and `timeout_secs` as the
-    /// bound. A value the policy does not know never reaches here: every
-    /// entry point that dispatches refuses it at its preflight (contract 9);
-    /// a config edited to one mid-run refuses, as the default does.
+    /// An unknown policy value never reaches here: every dispatching preflight refuses it (contract 9).
     pub fn configured(timeout_secs: u64, caller: BudgetCaller<'a>) -> Self {
         BusyWait {
             policy: darkmux_types::config_access::fleet_busy_policy().unwrap_or(BusyPolicy::Refuse),
@@ -210,15 +121,11 @@ impl<'a> BusyWait<'a> {
     }
 }
 
-/// How long a dispatch may wait in all, and what ends a wait early: its
-/// timeout and its run's stop. Every wait [`prepare`] makes goes through
-/// one (the queue's, and the wait for an endpoint another dispatch has
-/// locked), so none is unbounded or deaf to a stop, and together they never
-/// outlast the timeout.
+/// Every wait [`prepare`] makes goes through one, so none is unbounded or deaf to a stop, and together
+/// they never outlast the timeout.
 pub(crate) struct Patience<'a> {
     /// Sleep up to the span, ending early at a stop; the milliseconds slept.
     sleep: &'a dyn Fn(Duration) -> u64,
-    /// Why the dispatch's run was stopped, when it was.
     stop: &'a dyn Fn() -> Option<String>,
     bound_ms: Option<u64>,
     waited_ms: Cell<u64>,
@@ -229,13 +136,10 @@ impl<'a> Patience<'a> {
         Patience { sleep, stop, bound_ms: bound.map(|b| b.as_millis() as u64), waited_ms: Cell::new(0) }
     }
 
-    /// The milliseconds waited so far.
     fn waited(&self) -> u64 {
         self.waited_ms.get()
     }
 
-    /// Sleep `span`, less when the bound or a stop comes first; the
-    /// milliseconds slept.
     fn sleep(&self, span: Duration) -> u64 {
         let left = self.bound_ms.map_or(u64::MAX, |b| b.saturating_sub(self.waited()));
         if left == 0 {
@@ -246,7 +150,6 @@ impl<'a> Patience<'a> {
         slept
     }
 
-    /// The bound, once the dispatch has waited it.
     fn spent(&self) -> Option<u64> {
         self.bound_ms.filter(|b| self.waited() >= *b)
     }
@@ -261,12 +164,10 @@ impl<'a> Patience<'a> {
     }
 }
 
-/// A wait its run's stop ended.
 fn stopped_waiting(model: &str, why: &str) -> NotResident {
     NotResident::Stopped(format!("darkmux dispatch: stopped waiting for `{model}` ({why}); nothing was started or evicted"))
 }
 
-/// `busy`, saying the dispatch waited its whole timeout (`bound_ms`).
 fn still_busy(waiting_on: &str, bound_ms: u64) -> EngineRefusal {
     busy(
         waiting_on.to_string(),
@@ -277,23 +178,17 @@ fn still_busy(waiting_on: &str, bound_ms: u64) -> EngineRefusal {
     )
 }
 
-/// How often a dispatch waiting for an endpoint another dispatch is starting
-/// says so (`dispatch.model.loading`), after the first: a start's own
-/// cadence ([`server::ensure`]'s `Progress::Waiting`).
+/// After the first, at a start's own cadence (`server::ensure`'s `Progress::Waiting`).
 const LOADING_EVERY: Duration = Duration::from_secs(10);
 
 /// (#3504) How often a queued dispatch says it still waits: a CLI line and
 /// a `dispatch.queue.wait` record, so the wait never looks like a stall.
 pub const QUEUED_EVERY: Duration = Duration::from_secs(20);
-/// How often a queued dispatch tries again. Each try reads the leases and
-/// the engine's records again (and LM Studio's residents, when memory is
-/// short), so it is not a tight loop.
+/// Each try re-reads the leases and records, so it is not a tight loop.
 const QUEUE_RETRY: Duration = Duration::from_secs(5);
 
-/// (#3574) What rec's own server means for one dispatch, decided once by
-/// [`decide_own`] before its `dispatch.start`: the dispatch's records and
-/// request go where it says ([`OwnRoute::routed`], [`OwnRoute::auth`]), and
-/// [`prepare`] ends with it rather than asking again.
+/// (#3574) Decided once by [`decide_own`] before `dispatch.start`, so records, request and refusal
+/// all name the same server.
 #[derive(Debug, Default)]
 pub enum OwnRoute {
     /// rec's own server has no bearing: darkmux's own server serves.
@@ -306,8 +201,7 @@ pub enum OwnRoute {
     Refused(EngineRefusal),
 }
 
-/// (#3574) rec's own server as a dispatch sends to it: its chat URL and
-/// rec's local key. The key never prints (`Debug` leaves it out).
+/// (#3574) rec's own server's chat URL and local key; `Debug` leaves the key out.
 pub struct RecsOwnServer {
     pub chat_url: String,
     key: String,
@@ -324,16 +218,13 @@ impl RecsOwnServer {
         Self { chat_url, key }
     }
 
-    /// The header rec's server asks of every request.
     pub fn auth_header(&self) -> (String, String) {
         ("Authorization".to_string(), format!("Bearer {}", self.key))
     }
 }
 
 impl OwnRoute {
-    /// `target` as the dispatch sends to it: its `chat_url` rec's own
-    /// server's when that is reused, so the request and every record's route
-    /// label (`Target::route_label`) name that server.
+    /// rec's own server's `chat_url` when reused, so the request and every route label name that server.
     pub fn routed(&self, target: &crate::target::Target) -> crate::target::Target {
         let mut routed = target.clone();
         if let OwnRoute::Reuse(own) = self {
@@ -361,7 +252,6 @@ impl OwnRoute {
         }
     }
 
-    /// Say on the CLI where a reused dispatch goes.
     fn announced(self) -> Self {
         if let OwnRoute::Reuse(own) = &self {
             darkmux_types::diag_eprintln!(
@@ -373,9 +263,7 @@ impl OwnRoute {
     }
 }
 
-/// (#3574) What rec's own server means for a dispatch of `target` in
-/// `session`: [`OwnRoute::Free`] for any model not on Flint, else
-/// [`decide_own_with`] against rec's install, a lab session never reusing.
+/// (#3574) `Free` for any model not on Flint; a lab session never reuses.
 pub fn decide_own(target: &crate::target::Target, session: &darkmux_types::session_id::SessionId) -> OwnRoute {
     if target.kind != EndpointKind::Managed(ManagedBackend::Flint) {
         return OwnRoute::Free;
@@ -384,11 +272,7 @@ pub fn decide_own(target: &crate::target::Target, session: &darkmux_types::sessi
     decide_own_with(target, &Dirs::under_home(), &Rec::installed(), lab).announced()
 }
 
-/// [`decide_own`] against the directories and engine it is given. An
-/// engine darkmux cannot plan for is left `Free`, for [`prepare`] to refuse
-/// after `dispatch.start` as it always has. Otherwise the one decision
-/// ([`flint::own_server_use`], made a refusal for a lab run:
-/// [`flint::OwnServerUse::for_lab`]), with rec's key read for a reuse.
+/// An engine darkmux cannot plan for stays `Free`, for [`prepare`] to refuse after `dispatch.start`.
 pub(crate) fn decide_own_with(target: &crate::target::Target, dirs: &Dirs, engine: &dyn ServerEngine, lab: bool) -> OwnRoute {
     let endpoint = target.endpoint.named_id().unwrap_or_default().to_string();
     if engine.plan(&endpoint, target.endpoint.port.unwrap_or_default(), &target.model).is_err() {
@@ -424,20 +308,15 @@ pub struct EngineReady {
     _lease: LeaseGuard,
 }
 
-/// Whether `target`'s model runs on a server darkmux starts.
 pub fn is_engine_server(target: &crate::target::Target) -> bool {
     target.kind.starts_servers()
 }
 
-/// What [`prepare`] asks of the engine it starts a server for, one
-/// implementation per engine.
 pub(crate) trait ServerEngine {
     /// The command for `model` on `endpoint`, refused with the code an app
     /// branches on (`engine_unavailable` for an engine darkmux cannot run).
     fn plan(&self, endpoint: &str, port: u16, model: &darkmux_types::ProfileModel) -> Result<ServerSpec, EngineRefusal>;
-    /// What a start of the model is priced at: never less than it commits
-    /// (the engine's own conservative figure), or `None` when the engine's
-    /// install gives nothing to price it from.
+    /// Never less than the start commits; `None` when the install gives nothing to price it from.
     fn memory_need(&self, model: &darkmux_types::ProfileModel) -> Option<u64>;
     /// What the engine says of a server it started itself (not darkmux),
     /// when one is up and it allows only one.
@@ -454,17 +333,14 @@ fn unavailable(e: anyhow::Error) -> EngineRefusal {
 impl ServerEngine for Tensorfold {
     fn plan(&self, endpoint: &str, port: u16, model: &darkmux_types::ProfileModel) -> Result<ServerSpec, EngineRefusal> {
         let version = self.verified_version().map_err(unavailable)?;
-        // The installed engine's own flags, as doctor and a listing check
-        // them: a flag it does not take would only fail the start later.
+        // A flag the installed engine does not take would only fail the start later.
         if !model.engine_args.is_empty() {
             let flags = self.serve_flags().map_err(|e| unavailable(e.context("reading the flags its `serve` takes")))?;
             flags.check(&model.engine_args).map_err(|why| refuse(ClientCode::ModelStartFailed, format!("engine_args: {why}")))?;
         }
         self.serve_spec(endpoint, port, model, version).map_err(|e| refuse(ClientCode::ModelStartFailed, format!("{e:#}")))
     }
-    /// `info`'s weights and floor, priced with the KV cache Tensorfold
-    /// reserves at start for the model's context, and its drafter
-    /// ([`tensorfold::conservative_commitment`]).
+    /// Weights and floor, priced with the KV cache Tensorfold reserves for the context, and its drafter.
     fn memory_need(&self, model: &darkmux_types::ProfileModel) -> Option<u64> {
         let (info, n_ctx) = (self.info(&model.id).ok()?, model.require_n_ctx().ok()?);
         Some(tensorfold::conservative_commitment(info, n_ctx, tensorfold::has_drafter(&model.engine_args)))
@@ -481,9 +357,7 @@ impl ServerEngine for Tensorfold {
 
 /// (#3453) rec's Flint: paths from rec's own install, verified release only.
 impl ServerEngine for Rec {
-    /// (#1135 class) A profile asking more context than the revision's
-    /// manifest states is refused before a server starts: rec would serve
-    /// less than the profile declares.
+    /// (#1135) A profile asking more context than the manifest states is refused before a server starts.
     fn plan(&self, endpoint: &str, port: u16, model: &darkmux_types::ProfileModel) -> Result<ServerSpec, EngineRefusal> {
         let version = self.verified_version().map_err(unavailable)?;
         let n_ctx = model.require_n_ctx().map_err(unavailable)?;
@@ -491,9 +365,7 @@ impl ServerEngine for Rec {
             .map_err(|e| refuse(ClientCode::ModelStartFailed, e.to_string()))?;
         self.serve_spec(endpoint, port, model, &version).map_err(unavailable)
     }
-    /// The weights on disk, priced with a margin and the cache the model's
-    /// context can grow to ([`flint::conservative_commitment`]): rec says
-    /// nothing of a model's memory.
+    /// rec says nothing of a model's memory, so the weights on disk are priced with a margin and the cache.
     fn memory_need(&self, model: &darkmux_types::ProfileModel) -> Option<u64> {
         let weights = self.model_dir(&model.id).ok().and_then(|d| flint::weights_bytes(&d))?;
         Some(flint::conservative_commitment(weights, model.require_n_ctx().ok()?))
@@ -507,22 +379,17 @@ impl ServerEngine for Rec {
     }
 }
 
-/// The `code` of a dispatch failure that [`prepare`] refused, if it was one:
-/// read off the error anywhere in its chain, or off a crew-of-one run's
-/// error that carries it ([`RefusedRun`]).
+/// Read off the error's chain, or off a crew-of-one run's error ([`RefusedRun`]).
 pub fn refusal_code(err: &anyhow::Error) -> Option<&'static str> {
     err.chain().find_map(|e| {
         e.downcast_ref::<EngineRefusal>().map(|r| r.code).or_else(|| e.downcast_ref::<RefusedRun>().map(|r| r.code))
     })
 }
 
-/// (#3505) A crew-of-one dispatch's error when its role execution was
-/// refused: the step graph hands the error back as its text, so the code
-/// rides beside it ([`stash_refusal`]) to be read by [`refusal_code`].
+/// (#3505) The step graph hands a crew-of-one error back as text, so the code rides beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedRun {
     pub code: &'static str,
-    /// The error as the run reports it.
     pub text: String,
 }
 
@@ -555,9 +422,7 @@ pub(crate) fn take_refusal(session: &darkmux_types::session_id::SessionId) -> Op
     stashed().lock().unwrap_or_else(|p| p.into_inner()).remove(&session.wire())
 }
 
-/// Make `target`'s model resident on its engine server, a `busy` model
-/// waiting as `wait` says; `None` when rec's own server serves it, as `own`
-/// (decided before `dispatch.start`) says. See the module doc.
+/// `None` when rec's own server serves it, as `own` says. See DESIGN.md, "Engine servers darkmux starts".
 pub fn prepare(
     target: &crate::target::Target,
     own: &OwnRoute,
@@ -588,10 +453,8 @@ pub fn prepare(
 
 #[cfg(test)]
 thread_local! {
-    /// A test's stand-in for this machine in [`prepare`], so a test that
-    /// dispatches end to end through a real engine-server start never
-    /// prices it against the host's memory, capacity or pressure.
-    /// Thread-local: [`prepare`] runs on the dispatching thread.
+    /// A test's stand-in for this machine in [`prepare`], never priced against the host. Thread-local:
+    /// [`prepare`] runs on the dispatching thread.
     static TEST_MACHINE: std::cell::RefCell<Option<std::rc::Rc<dyn Machine>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -615,7 +478,6 @@ fn with_machine<T>(profiles_file: Option<&str>, f: impl FnOnce(&dyn Machine) -> 
     f(&ThisMachine { profiles_file })
 }
 
-/// What a `dispatch.queue.*` record names: the engine, endpoint and model.
 fn queue_payload(target: &crate::target::Target) -> DispatchModelPayload {
     use darkmux_types::config_enum::ConfigEnum;
     DispatchModelPayload {
@@ -633,10 +495,7 @@ fn queue_payload(target: &crate::target::Target) -> DispatchModelPayload {
 /// allows and reporting through the note it is given.
 type Attempt<'a, T> = dyn FnMut(&Patience<'_>, &mut dyn FnMut(Note, DispatchModelPayload)) -> Result<T, NotResident> + 'a;
 
-/// (#3504) Run `attempt`; while it is `busy` and the policy is `queue`, wait
-/// and try again, until it is not busy, the bound passes (`busy`, saying how
-/// long it waited) or the caller's run is stopped (nothing is tried after
-/// the stop is seen).
+/// (#3504) Retries while `busy` under `queue`, until not busy, the bound passes, or the run is stopped.
 fn wait_while_busy<T>(
     wait: &BusyWait<'_>,
     env: &dyn BudgetEnv,
@@ -665,7 +524,6 @@ fn wait_while_busy<T>(
     }
 }
 
-/// A queued dispatch's wait so far ([`wait_while_busy`]).
 struct Waiting<'a> {
     wait: &'a BusyWait<'a>,
     env: &'a dyn BudgetEnv,
@@ -684,10 +542,8 @@ impl Waiting<'_> {
         Some(stopped_waiting(&self.base.model, &why))
     }
 
-    /// One try: `Ok` with its outcome when it is done (anything but a busy
-    /// it should wait out), `Err` with the busy refusal otherwise. A wait
-    /// that ends says so before the try's own records (its start), at the
-    /// try's first record, or after it when it wrote none.
+    /// `Err` with the busy refusal when the try should be waited out. A wait that ends says so before
+    /// the try's own records.
     fn try_once<T>(
         &self,
         attempt: &mut Attempt<'_, T>,
@@ -712,7 +568,6 @@ impl Waiting<'_> {
         }
     }
 
-    /// `dispatch.queue.resume`, and its line.
     fn resume(&self, note: &mut dyn FnMut(Note, DispatchModelPayload)) {
         self.env.say(&format!(
             "darkmux dispatch: `{}` is no longer waiting after {}; going on",
@@ -722,7 +577,6 @@ impl Waiting<'_> {
         note(Note::Resumed, DispatchModelPayload { elapsed_ms: Some(self.patience.waited()), ..self.base.clone() });
     }
 
-    /// `busy`, saying how long it waited, once it has waited its bound.
     fn timed_out(&self, waiting_on: &str) -> Option<NotResident> {
         self.patience.spent().map(|bound| NotResident::Refused(still_busy(waiting_on, bound)))
     }
@@ -777,8 +631,7 @@ fn queued_line(waiting_on: &str, waited_ms: u64, bound_ms: Option<u64>, caller: 
     )
 }
 
-/// What [`prepare`] asks of the machine beyond the engine server itself, so
-/// a test never reads the real memory or touches the real LM Studio.
+/// So a test never reads the real memory or touches the real LM Studio.
 pub(crate) trait Machine {
     /// Bytes the OS could hand out now, reclaimable cache included.
     fn reclaimable(&self) -> Option<u64>;
@@ -793,10 +646,7 @@ pub(crate) trait Machine {
     fn leased(&self, own: &LeaseGuard) -> Vec<String>;
     /// The machine's memory, for a model that could never fit.
     fn capacity(&self) -> Option<u64>;
-    /// (#3509) The memory starts still paging in reserve
-    /// ([`darkmux_types::residency_reservation`]), each engine server's read
-    /// against its footprint now. Not `replacing`'s, a server this decision
-    /// stops: what it has not paged in, it never will.
+    /// (#3509) Memory starts still paging in reserve; not `replacing`'s, a server this decision stops.
     fn reserved(&self, replacing: Option<u32>) -> u64 {
         let servers = residency_reservation::Servers { alive: &server::process_alive, footprint: &|pid| self.footprint(pid) };
         residency_reservation::reserved_except(replacing, &servers)
@@ -818,15 +668,8 @@ pub(crate) trait Machine {
     }
 }
 
-/// (#3509) How long a started server's reservation may outlive its answer
-/// while its memory pages in. A server answers before it has paged in all
-/// its weights (MLX maps them and touches them on first use), so the
-/// reservation is kept until the server's footprint reaches the need, and
-/// at most this long: two minutes covers the first request of a large
-/// model reading from disk, and bounds the time a footprint that never
-/// reaches the floor (its margin is never all resident) keeps a phantom
-/// reservation that refuses other starts as `busy`. An LM Studio load's
-/// reservation has the same bound ([`crate::lms_room::settle_load`]).
+/// (#3509) A server answers before its weights page in, so its reservation lasts until the footprint
+/// reaches the need, at most this long; an LM Studio load has the same bound.
 pub(crate) const SETTLE_BOUND: Duration = Duration::from_secs(120);
 pub(crate) struct ThisMachine<'a> {
     /// The registry the dispatch resolved from, for its utility binding.
@@ -871,12 +714,8 @@ impl Machine for ThisMachine<'_> {
     }
 }
 
-/// Refuse `memory_in_use` while the machine's memory is already under
-/// pressure, naming the reading
-/// ([`darkmux_types::memory_pressure::refuses_start`]): asked under the
-/// residency lock by every start and load, before its memory arithmetic and
-/// anything it would evict, so a price that is wrong ends as a refusal and
-/// a refusal frees nothing for nobody.
+/// Asked under the residency lock before any memory arithmetic or eviction, so a wrong price ends as a
+/// refusal that frees nothing.
 pub(crate) fn refuse_under_pressure(machine: &dyn Machine) -> Result<(), EngineRefusal> {
     match darkmux_types::memory_pressure::refuses_start(machine.pressure_gate(), machine.pressure().as_ref()) {
         Some(why) => Err(refuse(ClientCode::MemoryInUse, format!("{why}; retry once memory is free"))),
@@ -899,17 +738,14 @@ pub(crate) fn prepare_with(
     let port = target.endpoint.port.unwrap_or_default();
     let spec = engine.plan(&endpoint, port, &target.model)?;
     refuse_engines_own_server(engine, dirs, &endpoint, &target.model)?;
-    // (#3504) No lease is written until this dispatch has decided to run:
-    // a dispatch that turns out `busy`, and so may queue, holds nothing
-    // another dispatch would read as held (every Flint server answers
-    // `flint`, so a waiter's lease would pin them all).
+    // (#3504) No lease until this dispatch decides to run: every Flint server answers `flint`, so a
+    // waiter's lease would pin them all.
     let lease = LeaseGuard::acquire();
     let start = Start { spec: &spec, need: engine.memory_need(&target.model), dirs, bounds, machine, lease: &lease, patience };
     let (record, started) = start.darkmuxs(&endpoint, note)?;
     Ok(EngineReady { record, started, _lease: lease })
 }
 
-/// One start's inputs.
 struct Start<'a> {
     spec: &'a ServerSpec,
     need: Option<u64>,
@@ -921,14 +757,8 @@ struct Start<'a> {
 }
 
 impl Start<'_> {
-    /// darkmux's own server for the model on `endpoint`, reused or started:
-    /// the record, and whether this dispatch started it. The lease names the
-    /// served model once it answers.
-    ///
-    /// A reuse decides nothing about memory and takes no residency lock.
-    /// (#3511) It is decided under the endpoint's lock and never starts
-    /// anything: a server judged reusable and then lost (an evictor stopped
-    /// it in between) is started below, through the memory decision.
+    /// A reuse decides nothing about memory and takes no residency lock. (#3511) A server lost after being
+    /// judged reusable is started below, through the memory decision.
     fn darkmuxs(&self, endpoint: &str, note: &mut dyn FnMut(Note, DispatchModelPayload)) -> Result<(EngineRecord, bool), NotResident> {
         let served = std::slice::from_ref(&self.spec.served_name);
         if server::running(self.dirs, endpoint).is_some_and(|r| r.argv == self.spec.argv) {
@@ -945,15 +775,8 @@ impl Start<'_> {
         Ok((record, started))
     }
 
-    /// Start the server, or reuse the one another dispatch started
-    /// meanwhile: the record, and whether this dispatch started it. (#3509)
-    /// Decided under both the machine-wide residency lock and the endpoint's
-    /// own lock, taken in that order ([`Self::locks`]): the endpoint is read
-    /// again under them, so a start another dispatch made in between is
-    /// reused (the same command) or refused `busy` (another), never decided
-    /// on a stale look. The residency lock is never held while waiting on
-    /// the endpoint's lock, nor past the spawn: from then on the start's
-    /// reservation counts it.
+    /// (#3509) Decided under the residency lock then the endpoint's ([`Self::locks`]), so a start made in
+    /// between is reused or refused `busy`. The residency lock is never held across a wait or past the spawn.
     fn server(&self, note: &mut dyn FnMut(Note, DispatchModelPayload)) -> Result<(EngineRecord, bool), NotResident> {
         loop {
             let (machine_lock, endpoint_lock) = self.locks(note)?;
@@ -963,12 +786,7 @@ impl Start<'_> {
         }
     }
 
-    /// The residency lock, then the endpoint's. While another holder has the
-    /// endpoint's (a start in flight there, until its server answers), the
-    /// residency lock is let go before waiting for it
-    /// ([`Self::endpoint_lock`]), and both are taken again. A server there
-    /// that runs another command for a running dispatch is `busy` before any
-    /// lock is asked for.
+    /// While another holds the endpoint's lock, the residency lock is let go before waiting for it.
     fn locks(
         &self,
         note: &mut dyn FnMut(Note, DispatchModelPayload),
@@ -984,13 +802,7 @@ impl Start<'_> {
         }
     }
 
-    /// The endpoint's lock, never waited for blind (the module doc): asked
-    /// for again every poll, until it is free, the server there turns out to
-    /// run another command for a running dispatch (`busy`, at once), the
-    /// dispatch has waited its timeout (`busy`), or its run is stopped.
-    /// While the same command is starting there for another dispatch, the
-    /// wait says `dispatch.model.loading`: at its first poll, then every
-    /// [`LOADING_EVERY`].
+    /// Never waited for blind: asked again every poll until free, `busy`, the timeout, or the run's stop (#3522).
     fn endpoint_lock(&self, note: &mut dyn FnMut(Note, DispatchModelPayload)) -> Result<darkmux_types::flock::FlockGuard, NotResident> {
         let (spec, began) = (self.spec, self.patience.waited());
         let mut said_at: Option<u64> = None;
@@ -1018,10 +830,7 @@ impl Start<'_> {
         }
     }
 
-    /// `busy` when darkmux's server on the endpoint runs another command
-    /// than this dispatch's and a running dispatch holds it: read without
-    /// any lock, so it is answered at once, however long a start in flight
-    /// there holds the endpoint's lock.
+    /// Read without any lock, so it answers at once however long a start in flight holds the endpoint.
     fn refuse_another_commands_held_server(&self) -> Result<(), EngineRefusal> {
         self.refuse_held(server::running_now(self.dirs, &self.spec.endpoint).as_ref())
     }
@@ -1042,9 +851,7 @@ impl Start<'_> {
         }
     }
 
-    /// Decide and start under both locks: `Some((record, started))` when the
-    /// model answers, `None` to take the locks and decide again (a server of
-    /// the same command was found unhealthy and stopped).
+    /// `None` to take the locks and decide again: a same-command server was found unhealthy and stopped.
     fn under(
         &self,
         machine_lock: darkmux_types::residency_lock::ResidencyLock,
@@ -1093,9 +900,7 @@ impl Start<'_> {
         Ok(Some((ensured.record().clone(), started)))
     }
 
-    /// The same command's server, reused under the endpoint's lock with this
-    /// dispatch's lease (already written) on it; `None`, the lease
-    /// withdrawn, when it was found unhealthy and stopped.
+    /// `None`, the lease withdrawn, when the server was found unhealthy and stopped.
     fn reuse(&self, endpoint_lock: &darkmux_types::flock::FlockGuard) -> Result<Option<EngineRecord>, EngineRefusal> {
         let (spec, machine, lease) = (self.spec, self.machine, self.lease);
         let held = |r: &EngineRecord| held_now(machine, lease).contains(&server::served_name(r));
@@ -1107,9 +912,7 @@ impl Start<'_> {
     }
 }
 
-/// Reserve the `need` bytes a start is about to take
-/// ([`darkmux_types::residency_reservation`]), or refuse: a start no other
-/// decision counts would be admitted beside one it does not fit with.
+/// A start no other decision counts would be admitted beside one it does not fit with.
 fn reserve(need: u64, served_name: &str) -> Result<Reserved, EngineRefusal> {
     Reserved::begin(need).map_err(|e| {
         refuse(
@@ -1122,10 +925,7 @@ fn reserve(need: u64, served_name: &str) -> Result<Reserved, EngineRefusal> {
     })
 }
 
-/// `reserved`, bound to the server just spawned on `endpoint`: it lasts
-/// while that server's memory pages in, for a whole start and
-/// [`SETTLE_BOUND`] at the longest, whatever becomes of this dispatch. A
-/// record that cannot be read or written leaves it this dispatch's.
+/// Lasts while that server's memory pages in, [`SETTLE_BOUND`] at the longest, whatever becomes of this dispatch.
 fn bound_to_server(mut reserved: Reserved, dirs: &Dirs, endpoint: &str, bounds: server::Bounds) -> Reserved {
     if let Ok(Some(rec)) = engine_record::read_in(&dirs.records, endpoint) {
         let longest = (bounds.start + SETTLE_BOUND).as_millis() as u64;
@@ -1134,25 +934,19 @@ fn bound_to_server(mut reserved: Reserved, dirs: &Dirs, endpoint: &str, bounds: 
     reserved
 }
 
-/// The server answers: what it has not paged in stays reserved for
-/// [`SETTLE_BOUND`] at the longest, left to the server (every decision reads
-/// it against the server's footprint, and ends it).
+/// What has not paged in stays reserved for [`SETTLE_BOUND`] at the longest, left to the server.
 fn leave_settling(mut reserved: Reserved) {
     let _ = reserved.settle_by(residency_reservation::now_ms().saturating_add(SETTLE_BOUND.as_millis() as u64));
     reserved.leave_to_server();
 }
 
-/// The machine-wide residency lock, or the refusal saying why not.
 fn residency_lock() -> Result<darkmux_types::residency_lock::ResidencyLock, EngineRefusal> {
     darkmux_types::residency_lock::acquire().map_err(|e| {
         refuse(ClientCode::ModelStartFailed, format!("could not take darkmux's residency lock ({e:#}); check that darkmux's home is writable"))
     })
 }
 
-/// darkmux's own server on this endpoint (`current`) runs another model or
-/// context; one a running dispatch is using is never replaced under it.
-/// Refused here before anything is evicted for a start that cannot happen;
-/// `ensure` asks again under the endpoint's lock.
+/// One a running dispatch uses is never replaced under it; refused before anything is evicted.
 fn refuse_a_held_server(current: Option<&EngineRecord>, leased: &[String], endpoint: &str) -> Result<(), EngineRefusal> {
     match current.filter(|r| leased.contains(&server::served_name(r))) {
         Some(cur) => Err(busy(
@@ -1163,9 +957,7 @@ fn refuse_a_held_server(current: Option<&EngineRecord>, leased: &[String], endpo
     }
 }
 
-/// Record this dispatch's lease on `served_name`. Without it another darkmux
-/// process reads the server as idle and may stop it under this dispatch:
-/// refuse rather than run unguarded.
+/// Without the lease another process reads the server as idle and may stop it: refuse rather than run unguarded.
 fn write_lease(lease: &LeaseGuard, served_name: &str) -> Result<(), EngineRefusal> {
     lease.write(&[served_name.to_string()]).map_err(|e| {
         refuse(
@@ -1178,23 +970,15 @@ fn write_lease(lease: &LeaseGuard, served_name: &str) -> Result<(), EngineRefusa
     })
 }
 
-/// What other dispatches hold now, plus (#3507) the machine's standing
-/// utility binding: the compactor a running dispatch loads on demand holds
-/// no lease, and evicting it fails that dispatch's next compaction.
+/// (#3507) Plus the standing utility binding: it holds no lease, and evicting it fails the next compaction.
 fn held_now(machine: &dyn Machine, lease: &LeaseGuard) -> Vec<String> {
     let mut held = machine.leased(lease);
     held.extend(machine.utility());
     held
 }
 
-/// (#3453, #3574) Refuse `engine_in_use` when the engine's own server (one
-/// darkmux did not start) is up, judged by [`flint::own_server_use`]: rec
-/// holds a single-instance lock, and darkmux never stops or takes it over.
-/// The server darkmux itself runs on this endpoint is not that one (its port
-/// and darkmux's recorded server listening there, #3453 review). A dispatch
-/// that uses rec's own server never gets here ([`decide_own`]); one that
-/// finds it serving the model now, after deciding otherwise (it came up
-/// while the dispatch waited), is refused to dispatch again.
+/// (#3453, #3574) rec holds a single-instance lock, and darkmux never stops or takes over its server.
+/// One that came up while the dispatch waited is refused, to dispatch again.
 fn refuse_engines_own_server(
     engine: &dyn ServerEngine,
     dirs: &Dirs,
@@ -1216,7 +1000,6 @@ fn refuse_engines_own_server(
 /// One of darkmux's own residents that could be evicted to make room.
 pub(crate) enum Resident {
     Server(EngineRecord),
-    /// A `darkmux:` load in LM Studio, by identifier.
     Load(String),
 }
 
@@ -1258,7 +1041,6 @@ fn report(
     note(kind, payload);
 }
 
-/// What a start needs room for.
 struct Room<'a> {
     /// What the start is priced at; `None` when the engine gave nothing to
     /// price it from.
@@ -1272,20 +1054,14 @@ struct Room<'a> {
     lease: &'a LeaseGuard,
 }
 
-/// A start's whole memory decision: the machine's own state
-/// ([`refuse_under_pressure`]), then [`make_room`] for its price. The gate
-/// comes first: a start refused under pressure evicts nothing.
+/// The pressure gate first: a start refused under pressure evicts nothing.
 fn room_unless_pressed(room: &Room<'_>, dirs: &Dirs, bounds: server::Bounds, machine: &dyn Machine) -> Result<(u64, Vec<String>), EngineRefusal> {
     refuse_under_pressure(machine)?;
     make_room(room, dirs, bounds, machine)
 }
 
-/// Evict darkmux's own idle residents until the model's need is reclaimable
-/// (less what starts still paging in reserve, read again after each
-/// eviction: a stopped server reserves nothing), returning the need and what
-/// it evicted. A model larger than the machine is `wont_fit` before free
-/// memory is read; a missing figure (the model's need, or free memory)
-/// refuses rather than starting blind.
+/// Evict darkmux's idle residents until the need is reclaimable, less what starts reserve. A model larger
+/// than the machine is `wont_fit`; a missing figure refuses rather than starting blind.
 fn make_room(room: &Room<'_>, dirs: &Dirs, bounds: server::Bounds, machine: &dyn Machine) -> Result<(u64, Vec<String>), EngineRefusal> {
     let gib = |b: u64| b as f64 / f64::from(1u32 << 30);
     // (#3510) A figure darkmux cannot read never lets a start through blind.
@@ -1351,11 +1127,8 @@ fn make_room(room: &Room<'_>, dirs: &Dirs, bounds: server::Bounds, machine: &dyn
 const ESTIMATED: &str = "The figure is darkmux's estimate of what the start commits (the engine reports none before it \
                          starts); a smaller `n_ctx` needs less";
 
-/// (#3510) Short of memory with nothing of darkmux's idle left to evict:
-/// `busy` when running dispatches hold some of it, or starts still paging in
-/// reserve some, so it frees when they finish or settle; otherwise `memory_in_use`, programs darkmux
-/// did not start hold it. Both are retryable: `wont_fit` is only for a
-/// model larger than the machine.
+/// (#3510) `busy` when running dispatches hold or reserve memory, else `memory_in_use`; both retryable.
+/// `wont_fit` is only for a model larger than the machine.
 pub(crate) fn short_of_memory(need: u64, free: u64, held: &[String], reserved: u64) -> EngineRefusal {
     let gib = |b: u64| b as f64 / f64::from(1u32 << 30);
     let short = format!(
@@ -1379,9 +1152,7 @@ pub(crate) fn short_of_memory(need: u64, free: u64, held: &[String], reserved: u
     busy(format!("{short}; {}", holders.join(" and ")), "retry when they finish")
 }
 
-/// darkmux's own residents other than `endpoint`'s server: the idle ones,
-/// in eviction order (last is evicted first), and the names of those a
-/// running dispatch holds.
+/// The idle ones in eviction order (last first), and the names of those a running dispatch holds.
 pub(crate) fn darkmux_residents(dirs: &Dirs, endpoint: &str, leased: &[String], lms: Vec<String>) -> (Vec<Resident>, Vec<String>) {
     let (mut idle, mut held) = (Vec::new(), Vec::new());
     let mut servers: Vec<EngineRecord> = engine_record::list_in(&dirs.records)
@@ -1408,9 +1179,7 @@ pub(crate) fn darkmux_residents(dirs: &Dirs, endpoint: &str, leased: &[String], 
     (idle, held)
 }
 
-/// Evict `resident` unless a running dispatch holds it now: `Ok(false)`
-/// when held. A server's lease is read under its endpoint's lock, where it
-/// is stopped; a load's right before its unload.
+/// `Ok(false)` when held. A server's lease is read under its endpoint's lock; a load's right before its unload.
 pub(crate) fn evict(resident: &Resident, dirs: &Dirs, bounds: server::Bounds, machine: &dyn Machine, lease: &LeaseGuard) -> Result<bool, EngineRefusal> {
     match resident {
         Resident::Server(r) => {

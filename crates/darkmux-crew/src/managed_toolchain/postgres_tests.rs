@@ -1,9 +1,7 @@
-//! (#3834) PostgreSQL as a managed runtime, from local `file://` fixtures only.
 
 use super::*;
 use std::path::PathBuf;
 
-/// A platform every runtime pins, whatever this host is.
 const PLATFORM: &str = "darwin-arm64";
 
 fn a_dir() -> (tempfile::TempDir, PathBuf) {
@@ -12,7 +10,6 @@ fn a_dir() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
-/// (#3834) The pins: release 17.12.0 for darwin-arm64, linux-arm64 and linux-x64.
 #[test]
 fn the_postgres_pins_are_the_17_12_0_release_for_three_platforms() {
     let rows = [
@@ -71,7 +68,6 @@ fn the_postgres_pins_are_the_17_12_0_release_for_three_platforms() {
     );
 }
 
-/// (#3834) An image prints PostgreSQL's two numbers; a banner before the version is not it.
 #[test]
 fn an_images_postgres_version_is_its_two_numbers() {
     let printed = "postgres (PostgreSQL) 17.7 (Debian 17.7-3.pgdg120+1)\n";
@@ -118,7 +114,6 @@ fn an_images_postgres_version_is_its_two_numbers() {
     );
 }
 
-/// (#3834) A declared postgres 17 installs 17.12.0 and makes its sandbox a local server's.
 #[test]
 fn a_declared_postgres_is_installed_and_makes_its_sandbox_a_local_servers() {
     let (_d, root) = a_dir();
@@ -167,8 +162,6 @@ fn a_declared_postgres_is_installed_and_makes_its_sandbox_a_local_servers() {
     );
 }
 
-/// An archive whose layout is not the one assumed (no `<top>/bin/postgres`)
-/// installs nothing and says what it looked for.
 #[test]
 fn a_postgres_archive_without_its_server_installs_nothing() {
     let (_d, root) = a_dir();
@@ -199,7 +192,6 @@ fn a_postgres_archive_without_its_server_installs_nothing() {
     assert!(!toolchains.join(pin.dir_name()).exists());
 }
 
-/// (#3834) A runtime with its own server is refused only where the sandbox cannot hold one.
 #[test]
 fn a_local_server_runtime_is_refused_only_where_its_sandbox_cannot_hold_one() {
     use darkmux_sandbox::BackendKind;

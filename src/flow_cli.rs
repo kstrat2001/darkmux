@@ -1,4 +1,3 @@
-//! CLI dispatcher for `darkmux flow` shortcut verbs.
 
 use crate::cli_json;
 use crate::flow;
@@ -206,8 +205,6 @@ pub enum FlowCmd {
 }
 
 pub fn run(cmd: FlowCmd) -> Result<()> {
-    // Read verbs are intercepted ahead of build_record so the latter
-    // only sees write verbs.
     match cmd {
         FlowCmd::Status { json } => return print_status(json),
         FlowCmd::IntegrityCheck { path, json } => {
@@ -226,20 +223,14 @@ pub fn run(cmd: FlowCmd) -> Result<()> {
     flow::record(record).context("writing flow record")
 }
 
-/// The value of an `--execution` flag: the `exec-...` id `darkmux dispatch`
-/// prints. Anything else, a session id included, is refused at parse time,
-/// so no verb takes one for the other.
+/// Anything but an `exec-...` id, a session id included, is refused at parse time.
 pub(crate) fn parse_execution_arg(wire: &str) -> std::result::Result<ExecutionId, String> {
     ExecutionId::parse_minted(wire).map_err(|e| {
         format!("`{wire}` is not a role execution id: {e}; pass the `exec-...` id that `darkmux dispatch` prints")
     })
 }
 
-/// A note about a role execution carries that execution's session too, so
-/// the readers keyed on sessions and phases (the coder brief's corrections)
-/// still find it. The session is the one the execution's `dispatch.start`
-/// record names; an execution `resolve` cannot find is refused, never
-/// recorded as a note that nothing can key on.
+/// Carries the execution's session so session-keyed readers still find it; an unknown execution is refused. Why: #849.
 fn stamp_execution_session(
     record: &mut FlowRecord,
     resolve: impl FnOnce(&ExecutionId) -> Option<String>,
@@ -255,9 +246,6 @@ fn stamp_execution_session(
     Ok(())
 }
 
-/// (fix-round finding 6, #1959 renamed from `run_hooks_drain_file`)
-/// `flow drain --file <path> --to <url>` — see
-/// `flow::hooks::drain_stray_file`'s doc for the one-shot semantics.
 fn run_drain_file(file: &std::path::Path, to: &str, json: bool) -> Result<()> {
     let result = flow::hooks::drain_stray_file(file, to)?;
     if json {
@@ -281,13 +269,7 @@ fn run_drain_file(file: &std::path::Path, to: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// A `FlowSink` that counts `hook.fired`/`hook.failed` records for ONE
-/// targeted rule index (or every rule, when unfiltered) — the drain
-/// verb's report is "how many did THIS run deliver/fail", which the
-/// persisted `.last`/`.dropped` sidecar files don't distinguish (they
-/// hold the latest outcome / a running total, not "since I started
-/// draining"), so counting live through a dedicated sink for the
-/// duration of this one call is the correct source of truth.
+/// The sidecar files hold the latest outcome or a running total, not this call's, so the drain counts live. Why: #2093.
 #[derive(Default)]
 struct DrainCountingSink {
     rule_filter: Option<usize>,
@@ -323,27 +305,16 @@ impl flow::FlowSink for DrainCountingSink {
     }
 }
 
-/// Outcome of one `drain_hooks` call — split out from the CLI's own
-/// render/print so it's testable directly against synthetic `rules`,
-/// mirroring `build_hooks_check`'s split (#811 empties the global config
-/// tier in test builds, so there's no way to inject `hooks.rules` through
-/// the real accessor path in a unit test).
+/// Split from the CLI render so it tests against synthetic rules: test builds empty the global config tier. Why: #811.
 #[derive(Debug, PartialEq, Eq)]
 struct DrainResult {
     rule_filter: Option<usize>,
     delivered: u64,
     failed: u64,
     remaining_undelivered: usize,
-    /// (fix-round finding 8) Target rule indices whose drain lock a
-    /// post-timeout probe found held by ANOTHER process — see
-    /// `flow::hooks::rules_with_drain_lock_held_elsewhere`'s doc on why
-    /// this is best-effort. Always empty when `remaining_undelivered`
-    /// is 0 (nothing left to explain).
     lock_held_rules: Vec<usize>,
 }
 
-/// Run the drainer SYNCHRONOUSLY, against `rules`/`outbox_dir` directly,
-/// until every targeted rule's outbox is empty or `max_seconds` elapses.
 fn drain_hooks(
     rules: &[darkmux_types::config::HookRule],
     outbox_dir: &std::path::Path,
@@ -367,13 +338,8 @@ fn drain_hooks(
 
     let counting = std::sync::Arc::new(DrainCountingSink { rule_filter, ..Default::default() });
     let report: std::sync::Arc<dyn flow::FlowSink> = counting.clone();
-    // Constructed against the FULL rule set (not a filtered slice) so
-    // every rule's outbox/cursor/lock file paths — which are derived from
-    // a content hash of the rule's (match, host), NOT its array position
-    // (see `darkmux_flow::hooks::rule_key`) — line up EXACTLY with what
-    // the live dispatch process already wrote. `--rule N` narrows what
-    // this call WAITS on and REPORTS, not which rules get a `HookSink`
-    // at all.
+    // The full rule set, so outbox paths (hashed from each rule's match and host) match the live writer's;
+    // `--rule N` narrows only what this call waits on and reports. Why: #2093.
     let sink = flow::hooks::HookSink::new(rules, outbox_dir.to_path_buf(), report)
         .context("constructing hook sink for drain")?;
 
@@ -399,9 +365,7 @@ fn drain_hooks(
         let summaries = flow::hooks::summarize_configured_rules(rules, outbox_dir);
         targets.iter().filter_map(|&idx| summaries.get(idx).map(|s| s.undelivered)).sum()
     };
-    // (fix-round finding 8) Only worth probing when something's actually
-    // left undelivered — distinguishes "another drainer is already
-    // working this rule" from an ordinary down/slow receiver.
+    // Probed only when something is left: tells another drainer apart from a slow receiver.
     let lock_held_rules = if remaining_undelivered > 0 {
         let held = flow::hooks::rules_with_drain_lock_held_elsewhere(rules, outbox_dir);
         held.into_iter().filter(|idx| targets.contains(idx)).collect()
@@ -427,10 +391,6 @@ fn render_drain_result_human(r: &DrainResult, max_seconds: u64) -> String {
              in a real dispatch process; this was a bounded wait, not an error.",
             r.remaining_undelivered
         );
-        // (fix-round finding 8) A specific, actionable reason ON TOP of
-        // the generic line above: a live process's own drainer already
-        // holds this rule's lock, so nothing was ever going to be
-        // delivered by THIS invocation regardless of how long it waited.
         for idx in &r.lock_held_rules {
             let _ =
                 writeln!(out, "  another drainer holds the lock for rule #{idx}; nothing delivered by this process.");
@@ -497,15 +457,12 @@ fn run_drain(rule_filter: Option<usize>, max_seconds: u64, json: bool) -> Result
     Ok(())
 }
 
-/// Render `darkmux flow status` to stdout. Calls `flow::collect_status()`
-/// for the snapshot; format gated by `--json`.
 fn print_status(json: bool) -> Result<()> {
     let mut status = flow::collect_status();
     if darkmux_types::panel_audience::remote() {
         shape_status_for_remote(&mut status, &darkmux_serve::panel_withheld());
     }
     if json {
-        // (#776) machine-readable: force color off (defense-in-depth).
         darkmux_types::style::set_colorize_override(Some(false));
         cli_json::emit(&status)?;
     } else {
@@ -514,12 +471,7 @@ fn print_status(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// (5.0) `flow status` as a viewer that is not this machine reads it in the
-/// console: the Redis URL, the flows and outbox directories and each hook's
-/// target are withheld where they are printed, and every other string loses
-/// the values in `darkmux_serve::panel_withheld` (an audit directory in the
-/// sink composition, a path in a hook's last error). Shaped on the data,
-/// before the renderer wraps it.
+/// Shaped on the data, before the renderer wraps it. Why: #3157.
 fn shape_status_for_remote(status: &mut flow::FlowStatus, w: &darkmux_types::panel_audience::Withheld) {
     use darkmux_types::panel_audience::WITHHELD;
     if let Some(r) = status.redis.as_mut() {
@@ -530,10 +482,7 @@ fn shape_status_for_remote(status: &mut flow::FlowStatus, w: &darkmux_types::pan
     for rule in &mut status.hooks.rules {
         rule.url = WITHHELD.to_string();
     }
-    // Through its JSON form, so every string field is covered without naming
-    // each one. The status is ours and round-trips (pinned by
-    // `the_remote_status_withholds_every_location_and_round_trips`); were that
-    // ever to break, the structural withholding above still stands.
+    // Through the JSON form, so every string field is covered; the round trip is pinned by a test.
     if let Ok(mut v) = serde_json::to_value(&*status) {
         w.scrub_json(&mut v);
         if let Ok(shaped) = serde_json::from_value(v) {
@@ -542,7 +491,6 @@ fn shape_status_for_remote(status: &mut flow::FlowStatus, w: &darkmux_types::pan
     }
 }
 
-/// One line per sidecar a torn audit tail was set aside into.
 fn print_torn_tails(r: &flow::IntegrityReport) {
     for sidecar in &r.torn_tails {
         println!(
@@ -552,8 +500,6 @@ fn print_torn_tails(r: &flow::IntegrityReport) {
     }
 }
 
-/// What `flow integrity-check` walks: every audit file (or the one at `path`)
-/// and the dropped audit writes over the same days.
 fn integrity_walk(path: Option<&std::path::Path>) -> Result<(Vec<flow::IntegrityReport>, Vec<flow::DroppedAuditWrites>)> {
     let reports = match path {
         Some(p) => vec![flow::integrity_check_file(p)?],
@@ -562,16 +508,12 @@ fn integrity_walk(path: Option<&std::path::Path>) -> Result<(Vec<flow::Integrity
     Ok((reports, dropped_writes_for(path, flow::dropped_audit_writes())))
 }
 
-/// The dropped audit writes a walk reports: every one the audit trail's days
-/// hold, or, for `--path`, those of that file's day.
 fn dropped_writes_for(path: Option<&std::path::Path>, all: Vec<flow::DroppedAuditWrites>) -> Vec<flow::DroppedAuditWrites> {
     let Some(path) = path else { return all };
     let day = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".jsonl"));
     all.into_iter().filter(|d| Some(d.day.as_str()) == day).collect()
 }
 
-/// One line per day the tee recorded dropped audit writes on: records that
-/// never reached the chain, which no walk of it can show.
 fn print_dropped_writes(dropped: &[flow::DroppedAuditWrites]) {
     for d in dropped {
         println!(
@@ -584,15 +526,6 @@ fn print_dropped_writes(dropped: &[flow::DroppedAuditWrites]) {
     }
 }
 
-/// Render `darkmux flow integrity-check` to stdout. Walks the audit dir
-/// (or a single `--path`), recomputes each file's hash chain, reports
-/// pass/break per file. Exits with status 2 when any chain is broken
-/// (`chain_valid == false`), including a file whose header is not in the
-/// byte-hash format (a file from before 2.6.0: nothing in it is verified),
-/// so CI / cron / monitoring can flag it, and with status 3 when every chain
-/// verifies but the trail is incomplete (a restarted chain, or dropped audit
-/// writes the local flow files record). The status decision itself lives
-/// in `flow::integrity_exit_code`, which is unit tested.
 fn print_integrity_check(path: Option<std::path::PathBuf>, json: bool) -> Result<()> {
     let (reports, dropped) = integrity_walk(path.as_deref())?;
 
@@ -600,7 +533,6 @@ fn print_integrity_check(path: Option<std::path::PathBuf>, json: bool) -> Result
 
     use darkmux_types::style;
     if json {
-        // (#776) machine-readable: force color off (defense-in-depth).
         style::set_colorize_override(Some(false));
         cli_json::emit(&IntegrityCheckOutput { reports: &reports, dropped_writes: &dropped })?;
     } else if reports.is_empty() && dropped.is_empty() {
@@ -613,8 +545,6 @@ fn print_integrity_check(path: Option<std::path::PathBuf>, json: bool) -> Result
         );
     } else {
         for r in &reports {
-            // Status token isn't column-padded here, so coloring it directly
-            // is alignment-safe.
             let status = if r.chain_valid {
                 style::success("✓ valid")
             } else {
@@ -650,12 +580,6 @@ fn print_integrity_check(path: Option<std::path::PathBuf>, json: bool) -> Result
     }
 }
 
-/// Filter a single JSONL line for tail output.
-///
-/// Returns `Some(string)` when the line should be printed, `None` otherwise.
-/// When `execution` is `Some(id)`, only records whose `execution_id` equals
-/// `id` are returned. When `json` is true, the line is returned verbatim;
-/// otherwise a concise one-line summary is built from available fields.
 fn tail_match(line: &str, execution: Option<&ExecutionId>, json: bool) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(line).ok().filter(serde_json::Value::is_object)?;
 
@@ -673,7 +597,6 @@ fn tail_match(line: &str, execution: Option<&ExecutionId>, json: bool) -> Option
         let action = parsed.get("action").and_then(|v| v.as_str()).unwrap_or("-");
         let handle = parsed.get("handle").and_then(|v| v.as_str()).unwrap_or("-");
         let origin = tail_origin(&parsed);
-        // Space-separated (not column-padded) → coloring is alignment-safe.
         Some(format!(
             "{} {} {} {}",
             style::dim(ts),
@@ -684,9 +607,6 @@ fn tail_match(line: &str, execution: Option<&ExecutionId>, json: bool) -> Option
     }
 }
 
-/// What a tailed record is about, for its last column: the role execution
-/// when it names one it was minted with, else the run its session belongs to,
-/// else `-`. The session itself never shows.
 fn tail_origin(record: &serde_json::Value) -> String {
     let text = |key: &str| record.get(key).and_then(|v| v.as_str());
     if let Some(id) = text("execution_id").and_then(|wire| ExecutionId::parse_minted(wire).ok()) {
@@ -697,25 +617,17 @@ fn tail_origin(record: &serde_json::Value) -> String {
         .map_or_else(|| "-".to_string(), |session| session.run_id().to_string())
 }
 
-/// Run `darkmux flow tail`: read today's JSONL file, then follow new appends
-/// until interrupted (Ctrl-C / SIGINT — default signal handler).
 pub fn run_tail(execution: Option<&ExecutionId>, json: bool) -> anyhow::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::thread;
     use std::time::Duration;
 
-    // (#776) When emitting raw JSON lines, force color off (defense-in-depth;
-    // tail_match returns the verbatim line under --json, but a future styled
-    // path must not leak ANSI into a piped consumer).
     if json {
         darkmux_types::style::set_colorize_override(Some(false));
     }
 
     let flows_dir = flow::flows_dir();
-    // Track which day file we're tailing + our byte offset into it. The day is
-    // recomputed each tick so a tail running across UTC midnight follows the new
-    // day's `<date>.jsonl` instead of going silent (#695; same rollover the
-    // viewer handles per #730). First iteration: day == "" → reads from offset 0.
+    // The day is recomputed each tick, so a tail across UTC midnight follows the new day's file. Why: #695.
     let mut day = String::new();
     let mut offset: u64 = 0;
 
@@ -743,12 +655,10 @@ pub fn run_tail(execution: Option<&ExecutionId>, json: bool) -> anyhow::Result<(
                         let _ = std::io::stdout().flush();
                     }
                 } else if current_len < offset {
-                    // File shrank/rotated under us — restart from the top.
                     offset = 0;
                 }
             }
         }
-        // (If the file doesn't exist yet, just keep polling until it appears.)
 
         thread::sleep(Duration::from_millis(500));
     }
@@ -844,15 +754,10 @@ pub fn build_record(cmd: FlowCmd) -> FlowRecord {
             ts,
             level: Level::Info,
             category: Category::Audit,
-            // The frontier orchestrator is the tier doing the routing, so
-            // its decisions are frontier-tier records. Even when the
-            // decision routes work TO local, the act of deciding lives at
-            // frontier.
+            // The frontier orchestrator does the routing, so its decisions are frontier-tier, even routing to local.
             tier: Tier::Frontier,
             stage: Stage::TierDecision,
-            // `action` is the operator-facing event name; `handle` carries
-            // role-chosen for searchability. When no role is chosen
-            // (decision=direct), handle is the decision itself.
+            // `handle` carries the chosen role for searchability, else the decision itself.
             action: FlowAction::TierDecision,
             handle: role_chosen.clone().unwrap_or_else(|| decision.clone()),
             phase_id,
@@ -868,8 +773,6 @@ pub fn build_record(cmd: FlowCmd) -> FlowRecord {
             hash: None,
             payload: None,
         },
-        // Read verbs are intercepted by `run` before build_record.
-        // Reaching here would mean run() was bypassed; assert loudly.
         FlowCmd::Status { .. } => unreachable!(
             "FlowCmd::Status is a read verb and must be handled by run() before build_record"
         ),
@@ -894,8 +797,6 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::TempDir;
 
-    /// `integrity-check --path <day file>` reports that day's dropped audit
-    /// writes and no other day's; the full walk reports every day's.
     #[test]
     fn a_single_file_walk_reports_only_its_days_dropped_writes() {
         let day = |d: &str| flow::DroppedAuditWrites { day: d.into(), path: format!("/flows/{d}.jsonl"), count: 1 };
@@ -906,19 +807,8 @@ mod tests {
         assert_eq!(dropped_writes_for(None, all.clone()), all);
     }
 
-    // (#1959 flow-hooks-family retirement) the retired `hooks status` sub-verb's render/JSON
-    // tests moved to `darkmux-flow`'s `status::hooks_status_tests` — the
-    // hooks section is now part of `FlowStatus`/`format_status_human`
-    // rather than a CLI-local render path. `flow_json_paths_force_colorize_off`
-    // below still covers this crate's own responsibility: `flow status --json`
-    // forces color off regardless of what FlowStatus now carries.
 
-    // ─── (#2093 merge-gate finding 10) drain verb ────────────────────────
 
-    /// (5.0) The remote `flow status`: the Redis URL, both directories and
-    /// each hook's target read "(shown on this machine only)", and a
-    /// configured location anywhere else in the status (a hook's last error,
-    /// the sink composition's config) is scrubbed through the JSON round trip.
     #[test]
     fn the_remote_status_withholds_every_location_and_round_trips() {
         let mut status: flow::FlowStatus = serde_json::from_value(serde_json::json!({
@@ -967,10 +857,7 @@ mod tests {
             extras: Default::default(),
         }];
 
-        // Seed the outbox directly (bypassing a live HookSink write) —
-        // simulates lines a PRIOR dispatch process already wrote.
-        // `summarize_configured_rules` is the read-only path that derives
-        // the same deterministic outbox path a real `HookSink` would.
+        // Seeds the outbox directly, as lines a prior dispatch process wrote.
         let outbox_path = flow::hooks::summarize_configured_rules(&rules, tmp.path())[0].outbox_path.clone();
         std::fs::create_dir_all(tmp.path()).unwrap();
         std::fs::write(&outbox_path, "{\"action\":\"work.a\"}\n{\"action\":\"work.b\"}\n{\"action\":\"work.c\"}\n").unwrap();
@@ -1001,24 +888,16 @@ mod tests {
     #[test]
     fn flow_json_paths_force_colorize_off() {
         use darkmux_types::style;
-        // Pretend stdout is a color-capable TTY.
         style::set_colorize_override(Some(true));
         assert!(style::colorize_enabled(), "precondition: forced on");
-        // The --json status path must disable color (defense-in-depth belt).
         let _ = print_status(true);
         assert!(
             !style::colorize_enabled(),
             "`flow status --json` must force colorize OFF so the envelope stays ANSI-free"
         );
-        // And the rendered helpers must now produce plain text.
         assert!(!style::accent("x").contains("\u{1b}["));
 
-        // `flow tail --json` returns each line verbatim — assert the json arm
-        // is ANSI-free even with color forced ON (covers the tail belt's
-        // intent without entering run_tail's infinite follow-loop). The
-        // fleet `emit_json` + integrity-check belts share this one-line
-        // pattern but can't be unit-called safely (network probe /
-        // `process::exit(2)` respectively) — they're covered by review.
+        // The fleet `emit_json` and integrity-check paths cannot be unit-called (network probe, process exit).
         style::set_colorize_override(Some(true));
         let line = r#"{"ts":"t","action":"a","handle":"h","session_id":"s"}"#;
         let out = tail_match(line, None, true).expect("json line passes the filter");
@@ -1030,18 +909,7 @@ mod tests {
         style::set_colorize_override(None); // restore auto-detect
     }
 
-    /// Isolates the flow-write env vars so a test runs against a clean
-    /// flows-dir AND doesn't inherit the operator's daily-shell
-    /// `DARKMUX_REDIS_URL` / `DARKMUX_AUDIT_DIR` (which would route
-    /// flow records to a possibly-unreachable Redis or to the
-    /// operator's real audit log). Pre-#278, an operator with their
-    /// daily Redis URL exported saw flow tests run 75s/record while
-    /// the connect-timeout wedged; even with the timeout fix landed,
-    /// flow records were still being shipped at an unreachable peer
-    /// and TeeSink::write returned errors that legitimately failed
-    /// the asserts. Two layers of fix: (a) flow.rs bounds the wall-
-    /// clock per write; (b) THIS guard removes the env vars at the
-    /// start of any test that uses it.
+    /// Removes the operator's shell Redis and audit env vars, so flow records never reach a real Redis or audit log. Why: #278.
     struct FlowsDirGuard {
         prev_flows_dir: Option<String>,
         prev_redis_url: Option<String>,
@@ -1051,14 +919,7 @@ mod tests {
 
     impl FlowsDirGuard {
         fn new() -> Self {
-            // Scrub the binary-wide env once (#278). The OnceLock at
-            // `flow::isolate_test_env_once` handles the common case
-            // (operator's daily-shell env var pollution). The
-            // per-instance removes below are belt-and-suspenders for
-            // a future test that might set these env vars mid-run —
-            // no current test in this module does that, but the
-            // restore-in-Drop semantics make the guard safe to
-            // extend later without re-thinking isolation.
+            // Binary-wide scrub once; the per-instance removes below guard a test that sets these mid-run. Why: #278.
             crate::flow::isolate_test_env_once();
             let tmp = TempDir::new().unwrap();
             let prev_flows_dir = env::var("DARKMUX_FLOWS_DIR").ok();
@@ -1104,10 +965,7 @@ mod tests {
         }
     }
 
-    /// Read every `.jsonl` file under the guard's temp dir and return them
-    /// sorted by filename. Midnight-UTC-safe: if records straddle UTC midnight
-    /// they end up in two files; callers either expect exactly one (single-call
-    /// tests) or sum across files (multi-call tests).
+    /// Midnight-UTC-safe: records that straddle midnight land in two files.
     fn jsonl_files(guard: &FlowsDirGuard) -> Vec<PathBuf> {
         let mut paths: Vec<_> = std::fs::read_dir(guard.path())
             .unwrap()
@@ -1119,9 +977,6 @@ mod tests {
         paths
     }
 
-    /// Return all non-header record lines across every day file. Used by
-    /// single-call tests; asserts there's exactly one record total (regardless
-    /// of how many day files).
     fn single_record(guard: &FlowsDirGuard) -> Value {
         let files = jsonl_files(guard);
         let lines: Vec<String> = files
@@ -1234,9 +1089,7 @@ mod tests {
         })
     }
 
-    /// A note about an execution keys on the execution AND carries the
-    /// session that execution ran under, so the session-keyed corrections
-    /// reader (#849) still finds it.
+    /// Why: #849.
     #[test]
     fn a_note_about_an_execution_is_stamped_with_it_and_its_session() {
         let execution = ExecutionId::mint();
@@ -1252,8 +1105,6 @@ mod tests {
         assert_eq!(rec.execution_id, Some(execution));
     }
 
-    /// The inverse: an execution the flow trail never saw is refused, naming
-    /// the id, rather than recorded as a note nothing can key on.
     #[test]
     fn a_note_about_an_unknown_execution_is_refused_naming_it() {
         let execution = ExecutionId::mint();
@@ -1270,8 +1121,6 @@ mod tests {
         assert_eq!(rec.session_id, None);
     }
 
-    /// End to end: a `dispatch.start` in the flow trail is what a note's
-    /// `--execution` resolves against.
     #[serial_test::serial]
     #[test]
     fn run_resolves_the_session_from_the_flow_trail_and_refuses_an_unseen_execution() {
@@ -1306,8 +1155,6 @@ mod tests {
         assert_eq!(note["session_id"], "run-a.adhoc.coder.x");
     }
 
-    /// A session id is not an execution id, and is refused where the flag
-    /// is parsed, so `--execution` cannot be handed the wrong noun.
     #[test]
     fn a_session_shaped_value_is_refused_as_an_execution() {
         for wrong in ["run-a.adhoc.coder.x", "mission-run-auth-s1", "", "legacy:s:m", "exec-zz-1-2"] {
@@ -1318,9 +1165,6 @@ mod tests {
         assert_eq!(parse_execution_arg(minted.as_str()).unwrap(), minted);
     }
 
-    /// `--source` is the operator-writable subset of `FlowSource`, and the
-    /// channels other features read (`adjudication`, `orchestrator`) parse to
-    /// the source they name; a source only darkmux writes is refused.
     #[test]
     fn source_flag_accepts_the_operator_writable_sources_only() {
         use clap::Parser;
@@ -1355,8 +1199,6 @@ mod tests {
         run(FlowCmd::Note { text: "b".into(), phase_id: None, execution: None, source: None }).unwrap();
         run(FlowCmd::Note { text: "c".into(), phase_id: None, execution: None, source: None }).unwrap();
 
-        // Sum non-schema lines across however many day files the calls
-        // produced (one in steady state; two if straddling UTC midnight).
         let files = jsonl_files(&guard);
         let total_records: usize = files
             .iter()
@@ -1392,12 +1234,10 @@ mod tests {
         assert_eq!(rec["tier"], "frontier");
         assert_eq!(rec["stage"], "tier-decision");
         assert_eq!(rec["action"], "tier.decision");
-        // handle carries role-chosen when dispatch + role known.
         assert_eq!(rec["handle"], "coder");
         assert_eq!(rec["phase_id"], "113-s1");
         assert_eq!(rec["mission_id"], "113-mission-propose-pipeline");
         assert_eq!(rec["source"], "frontier");
-        // reasoning carries the decision prefix + the operator's prose.
         let reasoning = rec["reasoning"].as_str().unwrap();
         assert!(reasoning.starts_with("[dispatch] "), "got: {reasoning}");
         assert!(reasoning.contains("Bounded mechanical"), "got: {reasoning}");
@@ -1421,7 +1261,6 @@ mod tests {
 
         let rec = single_record(&guard);
         assert_eq!(rec["stage"], "tier-decision");
-        // No role_chosen → handle falls back to the decision value.
         assert_eq!(rec["handle"], "direct");
         let reasoning = rec["reasoning"].as_str().unwrap();
         assert!(reasoning.starts_with("[direct] "), "got: {reasoning}");
@@ -1435,8 +1274,6 @@ mod tests {
         assert!(tail_match(&line, Some(&id), false).is_some());
     }
 
-    /// The inverse, and the noun's whole point: a record of the same session
-    /// but another execution is not this execution's.
     #[test]
     fn tail_match_execution_filter_excludes_other_executions_of_the_same_session() {
         let (mine, other) = (ExecutionId::mint(), ExecutionId::mint());
@@ -1454,8 +1291,6 @@ mod tests {
         assert!(tail_match(line, None, false).is_some());
     }
 
-    /// The last column names the role execution, or the run for a record
-    /// outside any execution; the session never shows.
     #[test]
     fn tail_column_is_the_execution_or_else_the_run_never_the_session() {
         let id = ExecutionId::mint();
@@ -1471,8 +1306,6 @@ mod tests {
         assert!(shown.ends_with("m-auth"), "the run, not the phase session: {shown}");
         assert!(!shown.contains("phase"), "{shown}");
 
-        // A pre-4.0 record's session is not in the session grammar: it names
-        // no run, so the column is empty and the session never shows.
         // flow-action-guard:allow — a pre-4.0 archive spelling
         let old = r#"{"ts":"2025-01-01T00:00:00Z","action":"dispatch start","handle":"coder","session_id":"mission-run-auth-s1","mission_id":"auth"}"#;
         let shown = tail_match(old, None, false).unwrap();
@@ -1493,8 +1326,7 @@ mod tests {
         assert_eq!(tail_match(line, None, true), Some(line.to_string()));
     }
 
-    /// (#3036) A pre-4.0 line tails as written, in both modes: nothing is
-    /// upgraded, and a line that is not a JSON object is dropped.
+    /// Why: #3036.
     #[test]
     fn tail_match_prints_a_retired_spelling_as_written() {
         // flow-action-guard:allow — a retired spelling is this test's input

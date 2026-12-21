@@ -1,30 +1,20 @@
-//! (#849 / #1426) Tests for the shared adjudication-corrections reader — the
-//! single definition of "what a correction is" that both the coder-brief
-//! injection path and `darkmux memory correction list` read.
 
 use super::*;
 
-/// A day-file carrying the load-bearing cases: two corrections in one mission
-/// family, an exact duplicate, a SIBLING mission whose id is a hyphen-extension
-/// (the #849 prefix-bleed regression), and a wrong-source note.
+/// Two corrections in one mission, a duplicate, a hyphen-extension sibling (#849) and a wrong-source note.
 const DAY: &str = concat!(
     r#"{"ts":"2026-06-21T10:00:00Z","action":"operator.note","source":"adjudication","session_id":"auth.phase.s1","handle":"Do not rename the field."}"#, "\n",
     r#"{"ts":"2026-06-21T11:00:00Z","action":"operator.note","source":"adjudication","session_id":"auth.phase.s2","handle":"Use cargo test -p foo."}"#, "\n",
     r#"{"ts":"2026-06-21T11:30:00Z","action":"operator.note","source":"adjudication","session_id":"auth.phase.s1","handle":"Do not rename the field."}"#, "\n",
     r#"{"ts":"2026-06-21T11:45:00Z","action":"operator.note","source":"adjudication","session_id":"auth-v2.phase.s1","handle":"Belongs to auth-v2 ONLY."}"#, "\n",
     r#"{"ts":"2026-06-21T12:00:00Z","action":"operator.note","source":"orchestrator","session_id":"auth.phase.s1","handle":"crew shipped it!"}"#, "\n",
-    // An adjudication note with empty text — never a correction.
     r#"{"ts":"2026-06-21T12:30:00Z","action":"operator.note","source":"adjudication","session_id":"auth.phase.s1","handle":"   "}"#, "\n",
-    // A later note on this mission's phase `s2`, and one on the sibling's `s1`.
     r#"{"ts":"2026-06-21T12:40:00Z","action":"operator.note","source":"adjudication","session_id":"auth.phase.s2","handle":"Also this mission."}"#, "\n",
     r#"{"ts":"2026-06-21T12:50:00Z","action":"operator.note","source":"adjudication","session_id":"auth-v2.phase.s1","handle":"Also auth-v2 ONLY."}"#, "\n",
-    // Unparsable line — skipped, must not poison the rest of the file.
     "{not json at all", "\n",
 );
 
-/// Run `f` with `DARKMUX_FLOWS_DIR` pointed at a temp dir seeded with `DAY`,
-/// restoring the previous value afterward. Callers are `#[serial]` — this
-/// mutates a process-wide env var the reader resolves live per-access.
+/// Callers are `#[serial]`: this mutates a process-wide env var the reader resolves per access.
 fn with_flows<T>(f: impl FnOnce() -> T) -> T {
     let tmp = tempfile::TempDir::new().unwrap();
     std::fs::write(tmp.path().join("2026-06-21.jsonl"), DAY).unwrap();
@@ -41,10 +31,6 @@ fn with_flows<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// An exact-set scope reads only that mission's sessions. The load-bearing
-/// assertion is the sibling-mission exclusion: `auth-v2`'s note must NOT appear
-/// for `auth` (a prefix match would bleed it). Duplicates are NOT collapsed here
-/// — dedup is the brief path's policy, not the reader's.
 #[test]
 #[serial_test::serial]
 fn scan_exact_set_scopes_to_the_mission_family_and_excludes_siblings() {
@@ -67,14 +53,11 @@ fn scan_exact_set_scopes_to_the_mission_family_and_excludes_siblings() {
         !got.iter().any(|c| c.text.trim().is_empty()),
         "an empty-text note is not a correction: {got:?}"
     );
-    // Oldest→newest within the window.
     assert_eq!(got[0].ts, "2026-06-21T10:00:00Z", "{got:?}");
     assert_eq!(got[0].text, "Do not rename the field.");
     assert_eq!(got[2].ts, "2026-06-21T11:30:00Z", "{got:?}");
 }
 
-/// `None` = unscoped: every adjudication note in the window, across missions.
-/// This is what `memory correction list` reads with no `--mission`/`--execution`.
 #[test]
 #[serial_test::serial]
 fn scan_unscoped_reads_every_session() {
@@ -86,7 +69,6 @@ fn scan_unscoped_reads_every_session() {
     );
 }
 
-/// An empty scope set matches nothing — and short-circuits before any IO.
 #[test]
 #[serial_test::serial]
 fn scan_empty_scope_reads_as_none() {
@@ -94,8 +76,6 @@ fn scan_empty_scope_reads_as_none() {
     assert!(got.is_empty(), "an empty session-id set reads as none: {got:?}");
 }
 
-/// A missing flows dir is best-effort-empty, never an error — the injection
-/// path must never fail a dispatch over an unreadable trail.
 #[test]
 #[serial_test::serial]
 fn scan_missing_flows_dir_is_empty_not_an_error() {
@@ -112,7 +92,6 @@ fn scan_missing_flows_dir_is_empty_not_an_error() {
     assert!(got.is_empty(), "{got:?}");
 }
 
-/// `days` bounds the scan to the most-recent N day-files.
 #[test]
 #[serial_test::serial]
 fn scan_day_window_bounds_the_read() {
@@ -144,8 +123,6 @@ fn scan_day_window_bounds_the_read() {
     assert_eq!(two[0].text, "older day", "oldest first: {two:?}");
 }
 
-/// `Scope::Execution` reads the record's `execution_id`, never its session: a
-/// session holds several executions, and a session-shaped value names none.
 #[test]
 #[serial_test::serial]
 fn scan_execution_scope_matches_the_execution_and_not_its_session() {
@@ -176,10 +153,6 @@ fn scan_execution_scope_matches_the_execution_and_not_its_session() {
     assert_eq!(got.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["mine"], "{got:?}");
 }
 
-/// A correction names the role execution it is about, never the session it
-/// ran under. A record with no execution of its own (a pre-4.0 note), or one
-/// whose id is not a minted one, names none, so the session cannot leak back
-/// out through either.
 #[test]
 #[serial_test::serial]
 fn a_correction_names_its_execution_and_an_old_one_names_none() {

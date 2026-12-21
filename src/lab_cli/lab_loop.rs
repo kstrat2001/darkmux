@@ -1,26 +1,11 @@
-//! `darkmux lab loop` (#986): the single-run loop-engineering bench. Runs ONE
-//! dispatch under the chosen harness config, then classifies how the loop
-//! behaved via `lab::loop_report`. With `--ab` (#1004) it runs the workload
-//! twice, without and with the engagement context, and reports the shift.
-//!
-//! Two loop-variation axes. [`LabLoopArgs::flags`] maps every flag to its
-//! report label and every cap to its env var; [`LabLoopArgs::compaction_overlay`]
-//! maps the compaction flags to their typed overlay.
-//!   - **Caps** (`--max-turns` / `--max-tokens` / `--timeout`) resolve through
-//!     `config_access`'s live env tier, so the documented env override is set
-//!     for this dispatch. This process is single-shot (it exits right after),
-//!     so a process-wide `set_var` is the simplest honest mechanism: it is
-//!     the same tier an operator would `export` for one run.
-//!   - **Compaction** (`--compact-*` / `--bail-after-compactions` /
-//!     `--context-window`) overlays onto the profile-derived
-//!     `CompactionDispatchArgs` via the provider (`loop_override`).
+//! Caps go through the live env tier with a process-wide `set_var`: this process exits after one run,
+//! the same tier an operator would `export`. Why: #986.
 
 use crate::cli_json;
 use anyhow::Result;
 use serde::Serialize;
 use darkmux_lab::lab::loop_report::{self, LoopCompactionOverride, LoopReport, Verdict};
 
-/// Flattened args for `darkmux lab loop`, one field per CLI flag.
 pub(super) struct LabLoopArgs {
     pub(super) workload: String,
     pub(super) profile: Option<String>,
@@ -38,9 +23,6 @@ pub(super) struct LabLoopArgs {
     pub(super) json: bool,
 }
 
-/// One harness flag as the report names it: the `loop_config` label, the
-/// value as given (`None` = flag not given), the unit the label appends, and,
-/// for a cap, the env var the runtime reads the bare value from.
 struct LoopFlag {
     label: &'static str,
     value: Option<String>,
@@ -48,8 +30,6 @@ struct LoopFlag {
     cap_env: Option<&'static str>,
 }
 
-/// Everything one `lab loop` invocation needs besides the workload: the
-/// compaction overlay, the self-describing config summary, and the env caps.
 struct LoopPlan {
     overlay: LoopCompactionOverride,
     loop_config: Vec<String>,
@@ -57,10 +37,6 @@ struct LoopPlan {
 }
 
 impl LabLoopArgs {
-    /// Every profile and harness flag, in the order the report lists them.
-    /// The single place a flag is mapped to its label and, for a cap, to its
-    /// env var; the typed compaction values go through
-    /// [`Self::compaction_overlay`].
     fn flags(&self) -> [LoopFlag; 10] {
         fn flag(label: &'static str, value: Option<String>) -> LoopFlag {
             LoopFlag { label, value, unit: "", cap_env: None }
@@ -85,9 +61,7 @@ impl LabLoopArgs {
         ]
     }
 
-    /// The compaction overlay (axis 2). Parses `--compact-strategy` and
-    /// range-checks `--compact-threshold-ratio`: this is a trust-the-bench
-    /// surface, so a bad value is refused loudly before any dispatch.
+    /// A trust-the-bench surface: a bad value is refused before any dispatch. Why: #986.
     fn compaction_overlay(&self) -> Result<LoopCompactionOverride> {
         let strategy = self.compact_strategy.as_deref().map(parse_compact_strategy).transpose()?;
         if let Some(r) = self.compact_threshold_ratio {
@@ -123,8 +97,6 @@ impl LabLoopArgs {
     }
 }
 
-/// Parse the `--compact-strategy` flag into the typed enum. Accepts the two
-/// strategies the runtime supports, kebab- or snake-cased, any case.
 fn parse_compact_strategy(raw: &str) -> Result<darkmux_types::CompactionStrategy> {
     match raw.trim().to_lowercase().replace('_', "-").as_str() {
         "narrative" => Ok(darkmux_types::CompactionStrategy::Narrative),
@@ -136,7 +108,6 @@ fn parse_compact_strategy(raw: &str) -> Result<darkmux_types::CompactionStrategy
 }
 
 pub(super) fn cmd_lab_loop(args: LabLoopArgs) -> Result<i32> {
-    // Armed once, ahead of both the single-run and the two-run `--ab` shape.
     super::signal_aware(|| loop_verb(&args))
 }
 
@@ -155,16 +126,12 @@ fn loop_verb(args: &LabLoopArgs) -> Result<i32> {
     Ok(verdict_exit(report.verdict))
 }
 
-/// Set each cap on the live env-override tier (axis 1) for this process's
-/// dispatches.
 fn apply_caps(caps: &[(&'static str, String)]) {
     for (env, value) in caps {
         std::env::set_var(env, value);
     }
 }
 
-/// One arm of the bench: a single dispatch, classified. `inject` carries the
-/// engagement context for the A/B treatment arm; `None` is the baseline.
 /// Quiet in `--json` mode so stdout stays pure JSON.
 fn run_arm(args: &LabLoopArgs, plan: &LoopPlan, inject: Option<String>) -> Result<LoopReport> {
     let outcomes = darkmux_lab::lab::run::lab_run(darkmux_lab::lab::run::RunOpts {
@@ -173,8 +140,7 @@ fn run_arm(args: &LabLoopArgs, plan: &LoopPlan, inject: Option<String>) -> Resul
         runs: 1,
         config_path: args.profiles.clone(),
         quiet: args.json,
-        // No compaction flag: `None`, so the dispatch takes the exact `lab
-        // run` compaction path (caps still apply via env).
+        // No compaction flag: the dispatch takes the exact `lab run` compaction path.
         loop_override: (!plan.overlay.is_empty()).then(|| plan.overlay.clone()),
         inject_context: inject,
     })?;
@@ -185,9 +151,7 @@ fn run_arm(args: &LabLoopArgs, plan: &LoopPlan, inject: Option<String>) -> Resul
     analyze_outcome(&outcome, plan.loop_config.clone())
 }
 
-/// The loop report for one finished lab run. How its dispatch ended comes from
-/// [`RunOutcome::end`], so an escalation reads as one (F2), never as the
-/// `Failed` that `ok == false` alone would give it.
+/// How the dispatch ended comes from `RunOutcome::end`, so an escalation never reads as `Failed`. Why: #3923.
 fn analyze_outcome(outcome: &darkmux_lab::lab::run::RunOutcome, loop_config: Vec<String>) -> Result<LoopReport> {
     loop_report::analyze_run(
         &outcome.run_dir,
@@ -199,9 +163,7 @@ fn analyze_outcome(outcome: &darkmux_lab::lab::run::RunOutcome, loop_config: Vec
     )
 }
 
-/// Exit 0 when the loop achieved the task (productive or struggled through);
-/// 1 when it did not: it failed, falsely passed while inert, or escalated (an
-/// escalation is not an error, but the task is unfinished, so it is no pass).
+/// An escalation is not an error, but the task is unfinished, so it exits 1.
 fn verdict_exit(v: Verdict) -> i32 {
     match v {
         Verdict::Productive | Verdict::Struggled => 0,
@@ -209,8 +171,6 @@ fn verdict_exit(v: Verdict) -> i32 {
     }
 }
 
-/// (#1004) Run the baseline and treatment arms and report the shift; the
-/// exit code is [`ab_exit`]'s.
 fn run_ab_compare(args: &LabLoopArgs, plan: &LoopPlan) -> Result<i32> {
     let ctx = ab_context(args)?;
     let ctx_chars = ctx.len();
@@ -226,16 +186,12 @@ fn run_ab_compare(args: &LabLoopArgs, plan: &LoopPlan) -> Result<i32> {
     Ok(ab_exit(&without, &with))
 }
 
-/// The `--ab` exit code follows the WITH arm: that is the configuration the
-/// operator would ship. The baseline arm never decides it.
+/// The WITH arm decides: that is the configuration the operator would ship. Why: #1004.
 fn ab_exit(_without: &LoopReport, with: &LoopReport) -> i32 {
     verdict_exit(with.verdict)
 }
 
-/// The engagement context the treatment arm injects: the repo's authored
-/// lessons, plus a mission's detected cautions with `--inject-from-mission`.
-/// Budgeted for the model that reads it, which the workload's dispatch role
-/// picks (#2902). Refuses when there is nothing to inject.
+/// Budgeted for the model the workload's dispatch role picks. Why: #2902.
 fn ab_context(args: &LabLoopArgs) -> Result<String> {
     let ws = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let role = darkmux_lab::lab::run::workload_dispatch_role(&args.workload);
@@ -290,7 +246,6 @@ impl VerdictShift {
     }
 }
 
-/// Verdicts ranked best to worst, so a shift is one signed comparison.
 fn verdict_rank(v: Verdict) -> u8 {
     match v {
         Verdict::Productive => 3,
@@ -313,8 +268,6 @@ pub struct LoopAbReport<'a> {
     pub with: &'a LoopReport,
 }
 
-/// The A/B result as printed: one JSON object in `--json` mode, else the
-/// human block.
 fn render_ab(json: bool, ctx_chars: usize, without: &LoopReport, with: &LoopReport) -> Result<String> {
     let shift = VerdictShift::between(without.verdict, with.verdict);
     if json {
@@ -387,8 +340,6 @@ mod tests {
         assert!(bare("w").plan().unwrap().overlay.is_empty());
     }
 
-    /// Each compaction flag on its own makes the overlay non-empty, so the
-    /// dispatch takes the override path.
     #[test]
     fn each_compaction_flag_alone_makes_the_overlay_non_empty() {
         let alone = [
@@ -420,9 +371,7 @@ mod tests {
         assert!(bare("w").plan().unwrap().caps.is_empty());
     }
 
-    /// `cmd_lab_loop` applies the caps to the process env the runtime's
-    /// `config_access` reads before its first dispatch: an unknown workload
-    /// fails the dispatch after the caps are already set.
+    /// An unknown workload fails the dispatch after the caps are set.
     #[test]
     #[serial_test::serial]
     fn cmd_lab_loop_sets_each_cap_on_the_process_env_before_dispatch() {
@@ -501,8 +450,6 @@ mod tests {
         assert_eq!(ab_exit(&productive, &failed), 1, "Productive -> Failed ships a failing one");
     }
 
-    /// (F2) A lab run whose dispatch escalated reaches the loop report as an
-    /// escalation, through the function `run_arm` calls.
     #[test]
     fn an_escalated_lab_run_reports_escalated_not_failed() {
         let tmp = tempfile::TempDir::new().unwrap();

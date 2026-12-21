@@ -1,15 +1,5 @@
-//! (#2779) The scenario library's regression suite — one test per shipped
-//! scenario, each pinning a defect that ACTUALLY shipped in #2774 and was
-//! proven exactly once, by a hand-written probe that was then deleted.
-//!
-//! Every test constructs its governor config LITERALLY rather than through
-//! `from_env()`. That is not fastidiousness: `from_env` reads process-wide
-//! env, so a suite built on it passes or fails on whoever exported
-//! `DARKMUX_THERMAL_*`, and the scenarios would then be pinning the
-//! developer's shell rather than the shipped behavior. [`shipped_defaults`]
-//! is the literal restatement of what `config_access`'s defaults resolve
-//! to, and [`the_shipped_defaults_match_config_access`] is the drift guard
-//! that keeps the restatement honest.
+//! (#2779) One test per shipped scenario. Each builds its governor config literally: `from_env()` would pin
+//! the developer's shell, and [`the_shipped_defaults_match_config_access`] guards the restatement.
 
 use super::*;
 use crate::governor_tick::GovernorPair;
@@ -17,10 +7,7 @@ use crate::host_source::{parse_scenario, ScriptedSource};
 use crate::power_policy::{BatteryEvent, BatteryGovernor, PowerPolicyConfig};
 use crate::thermal_governor::{ThermalEvent, ThermalGovernor, ThermalGovernorConfig};
 
-/// The knob values `config_access`'s `thermal_*` accessors resolve to with
-/// no env and no `config.json` — i.e. what an operator who has tuned
-/// nothing actually runs. Restated literally so the scenarios are immune
-/// to the ambient environment; kept honest by the drift guard below.
+/// What `config_access`'s `thermal_*` accessors resolve to with no env and no `config.json`, restated literally.
 fn shipped_defaults() -> ThermalGovernorConfig {
     ThermalGovernorConfig {
         enabled: true,
@@ -37,8 +24,6 @@ fn shipped_defaults() -> ThermalGovernorConfig {
     }
 }
 
-/// Every scenario writes into a temp out-dir. The pace file lives at
-/// `<host_out>/pace.json`, exactly as a real dispatch's does.
 fn out_dir() -> tempfile::TempDir {
     tempfile::tempdir().expect("tempdir")
 }
@@ -50,10 +35,7 @@ fn source(text: &str) -> ScriptedSource {
     )
 }
 
-/// A governor pair with a battery governor that is INERT — its floor is 0,
-/// so no charge reading can reach it. Every thermal-only scenario uses
-/// this, so a thermal assertion can never be quietly satisfied by a battery
-/// decision.
+/// The battery floor is 0, so a thermal assertion can never be satisfied by a battery decision.
 fn thermal_only(cfg: ThermalGovernorConfig) -> GovernorPair {
     GovernorPair::new(
         ThermalGovernor::new(cfg),
@@ -84,18 +66,11 @@ fn thermal_event_names(driver: &ScenarioDriver) -> Vec<&'static str> {
         .collect()
 }
 
-// ── the drift guard on the literal config ────────────────────────────────
 
 #[test]
 #[serial_test::serial]
 fn the_shipped_defaults_match_config_access() {
-    // Reads the process env, so it is `#[serial]` — and it is the ONE test
-    // in this file that does. Every scenario below is env-independent by
-    // construction, which is the whole point of the literal config.
-    //
-    // A `DARKMUX_THERMAL_*` export in the ambient environment would make
-    // this compare the operator's tuning against the built-in defaults and
-    // fail for the wrong reason, so each is cleared for the duration.
+    // The one `#[serial]` test here: it clears every `DARKMUX_THERMAL_*` export so it compares only the defaults.
     struct Cleared(Vec<(&'static str, Option<String>)>);
     impl Drop for Cleared {
         fn drop(&mut self) {
@@ -162,7 +137,6 @@ fn every_shipped_scenario_parses_and_none_is_silently_missing() {
     }
 }
 
-// ── scenario 1: nominal throughout ───────────────────────────────────────
 
 #[test]
 fn nominal_throughout_never_engages_the_governor_at_all() {
@@ -191,7 +165,6 @@ fn nominal_throughout_never_engages_the_governor_at_all() {
     );
 }
 
-// ── scenario 2: sustained fair ───────────────────────────────────────────
 
 #[test]
 fn sustained_fair_engages_the_duty_cycle_and_writes_a_real_turn_delay() {
@@ -214,10 +187,7 @@ fn sustained_fair_engages_the_duty_cycle_and_writes_a_real_turn_delay() {
         ThermalEvent::DutyCycleEntered { state: "fair".into(), delay_ms: 15_000 },
         "the delay written is the base one — nothing has ratcheted yet"
     );
-    // 20s of `nominal`, then the 30th consecutive `fair` sample (2s apart)
-    // is the first at which the accumulated hold reaches 60s:
-    // 20_000 + 29*2_000 = 78_000. Asserted as a tight window rather than the
-    // exact number so a tick-cadence change reads as a shift, not a break.
+    // 20_000 + 29*2_000 = 78_000, asserted as a window so a tick-cadence change reads as a shift, not a break.
     assert!(
         (76_000..=82_000).contains(&at_ms),
         "entry needs a CONTINUOUS resume_hold_ms (60s) inside the band, starting from the \
@@ -229,28 +199,21 @@ fn sustained_fair_engages_the_duty_cycle_and_writes_a_real_turn_delay() {
         vec![(false, "thermal-duty-cycle".to_string(), Some(15_000))],
         "the pace file's THIRD state: not a pause, a per-turn delay"
     );
-    // The F3 gap this closes on the host side: the number the runtime rests
-    // on has to actually REACH the file. A governor that decided correctly
-    // and wrote nothing is the same outage as one that decided wrong.
+    // A governor that decided correctly and wrote nothing is the same outage as one that decided wrong.
     let pace = d.pace().expect("a duty cycle owns a pace instruction");
     assert_eq!(pace["turn_delay_ms"], serde_json::json!(15_000));
     assert_eq!(pace["pause"], serde_json::json!(false));
     assert_eq!(d.pair().thermal.ladder_summary().serious_episodes, 0);
 }
 
-// ── scenario 3: the ratchet, across a dispatch boundary ──────────────────
 
 #[test]
 fn the_ratchet_doubles_never_resets_and_carries_across_a_dispatch_boundary() {
     let out = out_dir();
     let ladder = out.path().join("thermal-ladder.json");
-    // `episode_threshold: 0` — unbounded — so this scenario isolates the
-    // RATCHET. At the shipped default of 2 the second episode would escalate
-    // to tier 4's terminal hold before it could ratchet, which is what
-    // `nth_serious_episode_...` below pins instead.
+    // Unbounded, so this isolates the ratchet: at the default of 2 the second episode reaches tier 4 first.
     let cfg = ThermalGovernorConfig { episode_threshold: 0, ..shipped_defaults() };
 
-    // Dispatch 1.
     let gov1 = ThermalGovernor::new(cfg.clone())
         .owned_by(Some("mission-a"))
         .seeded_from_mission(Some(&ladder));
@@ -263,9 +226,7 @@ fn the_ratchet_doubles_never_resets_and_carries_across_a_dispatch_boundary() {
         })),
         out.path(),
     );
-    // Stop one tick SHORT of the frame boundary at 380_000, so dispatch 1's
-    // last sample is still the `fair` recovery and dispatch 2 gets the
-    // `serious` transition — which is the boundary this scenario is about.
+    // One tick short of the 380_000 frame boundary, so dispatch 2 gets the `serious` transition.
     d1.run_for(378_000);
     assert_eq!(
         thermal_event_names(&d1),
@@ -275,9 +236,7 @@ fn the_ratchet_doubles_never_resets_and_carries_across_a_dispatch_boundary() {
     assert_eq!(d1.turn_delays(), vec![15_000, 30_000], "one recovery, one doubling");
     assert_eq!(d1.pair().thermal.ladder_summary().serious_episodes, 1);
 
-    // Dispatch 2 — a FRESH governor, exactly as a crawl's next unit gets,
-    // seeded from the mission's ladder-state file. The machine's condition
-    // continues: the same source, at the position dispatch 1 left it.
+    // A fresh governor, as a crawl's next unit gets, on the same source where dispatch 1 left it.
     let src = d1.into_source();
     let gov2 = ThermalGovernor::new(cfg).owned_by(Some("mission-a")).seeded_from_mission(Some(&ladder));
     assert_eq!(
@@ -318,7 +277,6 @@ fn the_ratchet_doubles_never_resets_and_carries_across_a_dispatch_boundary() {
     );
 }
 
-// ── scenario 4: the Nth serious episode ──────────────────────────────────
 
 #[test]
 fn the_nth_serious_episode_holds_for_the_operator_and_nothing_cool_releases_it() {
@@ -356,7 +314,6 @@ fn the_nth_serious_episode_holds_for_the_operator_and_nothing_cool_releases_it()
          `thermal-critical` for an event that was not critical: {stop_body}"
     );
 
-    // The scenario ends with FIVE MINUTES of a cool machine after the hold.
     let after: Vec<_> = d
         .thermal_events()
         .into_iter()
@@ -373,16 +330,7 @@ fn the_nth_serious_episode_holds_for_the_operator_and_nothing_cool_releases_it()
 
 #[test]
 fn the_tier_four_resume_hint_is_accepted_by_the_resume_gate_it_names() {
-    // (#2774 review F2) The hold's whole value is that the operator can act
-    // on it. The hint the sampler prints is built by
-    // `dispatch_internal::resume_hint_from_origin` from the dispatch's own
-    // host-only origin record, and the gate that has to ACCEPT it is
-    // `validate_resume_checkpoint`. Both are private to `dispatch_internal`
-    // and both are exercised by that module's own tests
-    // (`resume_hint_*` / `validate_resume_checkpoint_*`), which is where
-    // the round trip is pinned; this test exists to record the LINK so a
-    // reader of the scenario suite is not left thinking the hint is
-    // unchecked. See `dispatch_internal_tests.rs`.
+    // (#2774) The resume hint's round trip is pinned in `dispatch_internal_tests.rs`; this records the link.
     let src = include_str!("dispatch_internal_tests.rs");
     assert!(
         src.contains("validate_resume_checkpoint"),
@@ -396,14 +344,11 @@ fn the_tier_four_resume_hint_is_accepted_by_the_resume_gate_it_names() {
     );
 }
 
-// ── scenario 5: one sustained serious stretch ────────────────────────────
 
 #[test]
 fn one_sustained_serious_stretch_is_exactly_one_episode() {
     let out = out_dir();
-    // Unbounded threshold so this test measures the COUNT rather than being
-    // cut short by tier 4 — which is precisely what a per-sample count would
-    // have triggered on the second tick.
+    // Unbounded threshold, so this measures the count rather than being cut short by tier 4.
     let mut d = ScenarioDriver::new(
         source(library::ONE_SUSTAINED_SERIOUS),
         thermal_only(ThermalGovernorConfig { episode_threshold: 0, ..shipped_defaults() }),
@@ -428,7 +373,6 @@ fn one_sustained_serious_stretch_is_exactly_one_episode() {
     );
 }
 
-// ── scenario 6: critical ─────────────────────────────────────────────────
 
 #[test]
 fn critical_trips_the_breaker_and_it_never_releases_itself() {
@@ -468,25 +412,8 @@ fn critical_trips_the_breaker_and_it_never_releases_itself() {
 
 #[test]
 fn a_critical_breaker_event_is_what_tier_five_s_eject_keys_on() {
-    // The eject sweep itself is a SHELL-OUT (`lms unload` per resident), so
-    // no in-process scenario can execute it, and this test does not pretend
-    // to. The claim is split into the two halves that ARE checkable, and
-    // stated so a reader can see the seam rather than assume coverage:
-    //
-    // 1. **The sweep's own semantics** — every managed model attempted, a
-    //    failed unload recorded and the loop CONTINUED, user state never
-    //    touched — are pinned by `darkmux_profiles::ownership::eject_each`'s
-    //    injected-unloader tests (#2774 review C1).
-    // 2. **The trigger** is a `Breaker` event whose state string is
-    //    literally `critical` — deliberately NOT the speed-limit trigger,
-    //    which also reaches the same arm. The scenario above proves the
-    //    governor produces exactly that value; this proves the sampler's
-    //    arm still keys on it, which is a wiring fact no test can reach
-    //    (the sampler runs on its own thread inside a live dispatch).
-    //
-    // Same posture as `preflight`'s own `the_pre_flight_calls_the_battery_
-    // gate_at_all`: a physical source check for wiring, not a comment that
-    // can drift.
+    // The eject sweep is a shell-out no scenario can run: `eject_each`'s tests pin its semantics, and this pins
+    // that the sampler's arm keys on `critical`, a wiring fact no test can reach.
     let src = include_str!("dispatch_internal.rs");
     assert!(
         src.contains("if state == \"critical\" {")
@@ -497,16 +424,11 @@ fn a_critical_breaker_event_is_what_tier_five_s_eject_keys_on() {
     );
 }
 
-// ── scenario 7: the battery/thermal interaction ──────────────────────────
 
 #[test]
 fn a_live_battery_pause_survives_a_thermal_duty_cycle() {
     let out = out_dir();
-    // The battery governor's heartbeat is PINNED rather than derived from
-    // `thermal_max_pause_ms()`, which reads process env (see
-    // `with_restamp_interval_ms`'s own doc), and pinned at the PRODUCTION
-    // cadence: a quarter of the shipped `max_pause_ms`. A short test
-    // interval hides an overwrite inside a gap too brief to notice.
+    // Pinned at the production cadence: a short test interval hides an overwrite inside a gap too brief to notice.
     let pair = GovernorPair::new(
         ThermalGovernor::new(shipped_defaults()),
         BatteryGovernor::new(PowerPolicyConfig {
@@ -519,8 +441,7 @@ fn a_live_battery_pause_survives_a_thermal_duty_cycle() {
     let mut d = ScenarioDriver::new(source(library::BATTERY_CRITICAL_THEN_FAIR), pair, out.path());
     d.run_to_end();
 
-    // Both halves must actually fire, or the interaction this test is about
-    // was never exercised and every assertion below is vacuous.
+    // Both halves must fire, or every assertion below is vacuous.
     let battery = d.battery_events();
     assert_eq!(
         battery.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>(),
@@ -541,12 +462,8 @@ fn a_live_battery_pause_survives_a_thermal_duty_cycle() {
         "the duty cycle must run long enough for its own heartbeat to fire, or only its entry is tested"
     );
 
-    // The safety property, on EVERY tick from the battery pause on: the
-    // runtime polls the file on its own cadence, so a tick that ends with
-    // `pause: false` is a window in which the run takes turns on a battery
-    // below the floor. Checking only the final state (or only that the
-    // pause comes back eventually) passes while most of those ticks read
-    // `pause: false`.
+    // Every tick, not just the final state: the runtime polls on its own cadence, so one `pause: false` tick is a
+    // turn taken below the floor.
     let held: Vec<&TickRecord> = d.ticks().iter().filter(|t| t.at_ms >= battery_paused_at).collect();
     let unpaused: Vec<u64> = held
         .iter()
@@ -570,12 +487,6 @@ fn a_live_battery_pause_survives_a_thermal_duty_cycle() {
     );
 }
 
-/// The full round trip beside a live battery pause: a thermal pause on top
-/// of it, the resume into a duty cycle, the duty cycle's heartbeats, and
-/// then the charge coming back. Every tick below the floor must end paused,
-/// carrying the battery's reason whenever thermal is not itself pausing, and
-/// the battery's release must hand the run back to the duty cycle in force
-/// rather than to a bare `pause: false`.
 #[test]
 fn a_battery_pause_holds_through_a_thermal_pause_and_resume_and_hands_back_the_duty_cycle() {
     let text = r#"
@@ -628,10 +539,8 @@ fn a_battery_pause_holds_through_a_thermal_pause_and_resume_and_hands_back_the_d
     );
 }
 
-/// A thermal duty cycle never writes over the budget pacer's live pause:
-/// the pacer re-holds only after the governors decide, and the runtime polls
-/// on its own cadence, so a duty-cycle write in between is a turn taken
-/// while the window is full.
+/// The runtime polls on its own cadence, so a duty-cycle write between the governors and the pacer's re-hold is
+/// a turn taken while the window is full.
 #[test]
 fn a_thermal_duty_cycle_never_writes_over_the_budget_pacers_pause() {
     use crate::host_source::HostSource;
@@ -650,8 +559,6 @@ fn a_thermal_duty_cycle_never_writes_over_the_budget_pacers_pause() {
     assert_eq!(pair.other_pacing().duty_cycle.map(|(ms, _)| ms), Some(15_000), "the pacer's release restores this");
 }
 
-/// The battery's release never writes over the budget pacer's live pause:
-/// the charge coming back must not let a turn out while the window is full.
 #[test]
 fn a_battery_release_never_writes_over_the_budget_pacers_pause() {
     use crate::host_source::HostSource;
@@ -680,9 +587,7 @@ fn a_battery_release_never_writes_over_the_budget_pacers_pause() {
     assert!(resumed, "the charge must recover, or nothing was tested");
 }
 
-// ── the budget pacer beside the two governors ────────────────────────────
 
-/// A `wait` budget whose window is full at `T0` and free a day later.
 fn full_then_free_window() -> (crate::budget::BudgetPacer, crate::budget::tests::FakeEnv) {
     use crate::budget::tests::{budget, FakeEnv, T0};
     let env = FakeEnv::new(vec![(T0 - 10, 1_000_000)]);
@@ -694,10 +599,6 @@ fn pace_on_disk(dir: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(crate::pace_file::path(dir)).unwrap()).unwrap()
 }
 
-/// The pacer yields to a live BATTERY pause: it neither writes over it while
-/// its own window is full nor releases it when its window frees. Reading the
-/// battery's state as "not pausing" here is the run resuming on a critical
-/// battery, so the pause in force must still be the battery's at every step.
 #[test]
 fn the_budget_pacer_yields_to_a_live_battery_pause() {
     use crate::budget::tests::{solo_caller, T0};
@@ -733,8 +634,6 @@ fn the_budget_pacer_yields_to_a_live_battery_pause() {
     );
 }
 
-/// The pacer's release during a thermal duty cycle restores the duty cycle's
-/// turn delay rather than dropping it to a bare `pause: false`.
 #[test]
 fn the_budget_pacer_release_restores_the_thermal_duty_cycle() {
     use crate::budget::tests::{solo_caller, T0};
@@ -761,7 +660,6 @@ fn the_budget_pacer_release_restores_the_thermal_duty_cycle() {
     );
 }
 
-// ── scenario 8: degenerate threshold pairs ───────────────────────────────
 
 #[test]
 fn pause_at_equal_to_resume_at_disarms_every_soft_tier_with_a_stated_reason() {
@@ -840,7 +738,6 @@ fn resume_at_nominal_disarms_tier_two_alone_and_leaves_the_pause_ladder_running(
     );
 }
 
-// ── scenario 9: a gap in the OS thermal reading ──────────────────────────
 
 #[test]
 fn a_gap_in_the_thermal_reading_is_neither_recovery_nor_a_new_episode() {
@@ -848,9 +745,7 @@ fn a_gap_in_the_thermal_reading_is_neither_recovery_nor_a_new_episode() {
     let stop = out.path().join("STOP");
     let mut d = ScenarioDriver::new(
         source(library::READING_GAPS),
-        // Unbounded episodes AND an unbounded pause, so the only thing that
-        // can end the pause in this scenario is a genuine recovery — which
-        // is exactly the thing under test.
+        // Unbounded episodes and pause, so only a genuine recovery can end the pause.
         thermal_only(ThermalGovernorConfig {
             episode_threshold: 0,
             max_pause_ms: 0,
@@ -874,16 +769,12 @@ fn a_gap_in_the_thermal_reading_is_neither_recovery_nor_a_new_episode() {
     assert_eq!(d.pair().thermal.ladder_summary().serious_episodes, 1);
     assert!(!d.stop_file_written(), "no breaker, no hold, so no crawl may be stopped");
 
-    // The resume must come from the CONTINUOUS cool stretch at the end, not
-    // from the gap — the gap resets the hold rather than accumulating it.
+    // The gap resets the hold rather than accumulating it.
     let (resumed_at, _) = d
         .thermal_events()
         .into_iter()
         .find(|(_, e)| matches!(e, ThermalEvent::Resumed { .. }))
         .expect("the final cool stretch resumes");
-    // The final cool frame starts at 320s. A resume must be a full
-    // resume_hold_ms (60s) of CONTINUOUS readings INSIDE it — the two
-    // minutes of gap before it count for nothing.
     assert!(
         resumed_at.saturating_sub(320_000) >= 56_000,
         "resume must wait for a full resume_hold_ms of CONTINUOUS cool readings inside the \
@@ -891,7 +782,6 @@ fn a_gap_in_the_thermal_reading_is_neither_recovery_nor_a_new_episode() {
     );
 }
 
-// ── scenario 10: flapping right at the threshold ─────────────────────────
 
 #[test]
 fn a_state_flapping_at_the_threshold_never_resumes_on_accumulated_good_ticks() {
@@ -942,7 +832,6 @@ fn a_state_flapping_at_the_threshold_never_resumes_on_accumulated_good_ticks() {
     );
 }
 
-// ── scenario 11: the CPU speed-limit floor ───────────────────────────────
 
 #[test]
 fn a_lone_low_speed_sample_is_noise_and_a_sustained_one_trips_the_breaker() {
@@ -962,22 +851,8 @@ fn a_lone_low_speed_sample_is_noise_and_a_sustained_one_trips_the_breaker() {
          SPEED-LIMIT signal and nothing else"
     );
 
-    // WHEN the breaker trips is the whole assertion, not just that it
-    // eventually does. The scenario's frames end at 20000 / 22000 / 62000 /
-    // 102000 and the driver ticks every 2000ms, so exactly one sample
-    // (at 20_000) reads low before the forty-second recovery, and the
-    // sustained stretch's samples land at 62_000, 64_000, 66_000, …
-    // `speed_limit_hold_samples` defaults to 3, so:
-    //
-    // | streak reset on a healthy sample | trips on |
-    // |---|---|
-    // | yes (the contract, frame 3's `note`) | the THIRD sustained sample, 66_000 |
-    // | no (the reset line deleted)          | the SECOND, 64_000 — the lone noise sample carried across forty seconds |
-    //
-    // A `> 60_000` bound is satisfied by BOTH, which is how deleting
-    // `else { self.speed_limit_low_streak = 0; }` left this whole scenario
-    // suite green. The window below excludes 64_000 on purpose: it is the
-    // only thing here that pins frame 3's stated invariant.
+    // The window excludes 64_000 on purpose: a `> 60_000` bound also passes with the healthy-sample streak reset
+    // deleted, so only this pins frame 3's invariant.
     let first_event_at = d.thermal_events().first().map(|(at, _)| *at);
     assert!(
         matches!(first_event_at, Some(at) if (65_000..=67_000).contains(&at)),
@@ -997,7 +872,6 @@ fn a_lone_low_speed_sample_is_noise_and_a_sustained_one_trips_the_breaker() {
     assert!(d.stop_file_written(), "a tripped breaker stops the crawl regardless of trigger");
 }
 
-// ── scenario 12: a pause that never recovers ─────────────────────────────
 
 #[test]
 fn a_pause_that_outlasts_max_pause_ms_hands_off_to_the_breaker() {
@@ -1038,12 +912,7 @@ fn max_pause_ms_of_zero_means_unbounded_and_never_hands_off() {
     let stop = out.path().join("STOP");
     let mut d = ScenarioDriver::new(
         source(library::MAX_PAUSE_EXHAUSTED),
-        // `0` is darkmux's UNBOUNDED convention at every bound. The bare
-        // comparison this replaced read it as the opposite — `elapsed >= 0`
-        // is a tautology on the first sample — so an operator who set `0`
-        // to mean "never escalate" got the breaker one tick after the
-        // pause, plus a STOP file whose reason named a state the machine
-        // had never reported.
+        // `0` is darkmux's unbounded convention at every bound; a bare `elapsed >= 0` tripped the breaker one tick in.
         thermal_only(ThermalGovernorConfig {
             max_pause_ms: 0,
             episode_threshold: 0,
@@ -1067,7 +936,6 @@ fn max_pause_ms_of_zero_means_unbounded_and_never_hands_off() {
     );
 }
 
-// ── scenario 13: the Nth episode, entered from Idle ──────────────────────
 
 #[test]
 fn the_terminal_hold_is_reachable_from_idle_as_well_as_from_the_duty_cycle() {
@@ -1093,7 +961,6 @@ fn the_terminal_hold_is_reachable_from_idle_as_well_as_from_the_duty_cycle() {
     );
 }
 
-// ── scenario 14: an unrecognized reading ─────────────────────────────────
 
 #[test]
 fn a_state_name_this_build_does_not_know_is_breaker_class_not_nominal() {
@@ -1120,7 +987,6 @@ fn a_state_name_this_build_does_not_know_is_breaker_class_not_nominal() {
     );
 }
 
-// ── the annotated template is a real scenario, not a comment block ───────
 
 #[test]
 fn the_authoring_template_is_itself_a_runnable_scenario() {
@@ -1143,9 +1009,7 @@ fn the_authoring_template_is_itself_a_runnable_scenario() {
     );
     d.run_to_end();
 
-    // The template is the artifact an operator copies. If it stops being a
-    // scenario that actually drives the ladder, the first thing they write
-    // is built on something broken — so it gets a test like any other.
+    // The template is what an operator copies, so it gets a test like any other.
     let names = thermal_event_names(&d);
     assert!(names.contains(&"DutyCycleEntered"), "the template must reach tier 2: {names:?}");
     assert!(names.contains(&"Paused"), "and tier 3: {names:?}");
@@ -1161,14 +1025,11 @@ fn the_authoring_template_is_itself_a_runnable_scenario() {
     );
 }
 
-// ── degenerate configs the ladder must refuse ────────────────────────────
 
 #[test]
 fn an_unrecognized_state_token_in_the_config_disarms_the_whole_soft_ladder() {
     let out = out_dir();
-    // A typo. Round 3 of #2774 ranked an unknown token ABOVE `critical`,
-    // which armed the ladder while tiers 3 and 4 were unreachable — and
-    // silenced the very warning that would have said so.
+    // (#2774) An unknown token once ranked above `critical`, arming the ladder with tiers 3 and 4 unreachable.
     let cfg = ThermalGovernorConfig { pause_at: "seroius".to_string(), ..shipped_defaults() };
     let gov = ThermalGovernor::new(cfg.clone());
 
@@ -1192,8 +1053,7 @@ fn an_unrecognized_state_token_in_the_config_disarms_the_whole_soft_ladder() {
 #[test]
 fn pause_at_critical_disarms_the_pause_tiers_and_leaves_the_duty_cycle_running() {
     let out = out_dir();
-    // `critical` is the breaker's own reading, so no soft-tier reading can
-    // ever reach a pause threshold set there. Tier 2's band is unaffected.
+    // `critical` is the breaker's own reading, so no soft-tier reading can reach a pause threshold there.
     let cfg = ThermalGovernorConfig { pause_at: "critical".to_string(), ..shipped_defaults() };
     let gov = ThermalGovernor::new(cfg.clone());
     let notes = gov.disarm_notes().to_vec();
@@ -1233,10 +1093,8 @@ fn a_disabled_governor_decides_nothing_at_all() {
     assert!(!d.stop_file_written(), "and must never stop a crawl");
 }
 
-// ── the budget pacer as a scenario writer ────────────────────────────────
 
-/// A battery governor with the floor at 50% whose heartbeat and blind
-/// ceiling follow `max_pause_ms` the way production derives both.
+/// Heartbeat and blind ceiling follow `max_pause_ms` the way production derives both.
 fn battery_at_floor_50(max_pause_ms: u64) -> BatteryGovernor {
     let ceiling = if max_pause_ms == 0 { darkmux_types::config_access::THERMAL_MAX_PAUSE_MS_DEFAULT } else { max_pause_ms };
     BatteryGovernor::new(PowerPolicyConfig { min_battery_pct: 50, refuse_start_below_min: true, pause_running_below_min: true })
@@ -1291,10 +1149,8 @@ fn the_pacer_holds_across_a_duty_cycle_and_a_battery_pause_and_hands_back_the_du
     );
 }
 
-// ── all three writers under random host histories ────────────────────────
 
-/// A small deterministic PRNG (splitmix64), so the fuzz below runs the same
-/// histories on every machine and every CI run.
+/// Deterministic (splitmix64), so the fuzz runs the same histories on every machine.
 struct SplitMix(u64);
 
 impl SplitMix {
@@ -1306,15 +1162,12 @@ impl SplitMix {
         z ^ (z >> 31)
     }
 
-    /// A value in `0..n`.
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
 
-/// A random host history as scenario text: segments of one to 40 ticks,
-/// each a thermal reading (critical rarely, since the breaker is terminal)
-/// or a gap, and a charge either side of the 50% floor or a gap.
+/// Critical rarely, since the breaker is terminal.
 fn random_history(rng: &mut SplitMix, ticks: u64) -> String {
     let mut text = String::new();
     let mut left = ticks;
@@ -1338,8 +1191,6 @@ fn random_history(rng: &mut SplitMix, ticks: u64) -> String {
     text
 }
 
-/// What one tick of the fuzz saw: each writer's pause before and after,
-/// every write made inside the tick, and the file it left.
 struct FuzzTick {
     at_ms: u64,
     before: [bool; 3],
@@ -1349,12 +1200,8 @@ struct FuzzTick {
     duty_delay: Option<u64>,
 }
 
-/// The five properties every tick must hold, whatever the history:
-/// A, no release is written in a tick where some writer held its pause
-/// throughout; B, any writer pausing means the file says pause; C, none
-/// pausing means it does not; D, with none pausing the file's turn delay is
-/// exactly the duty cycle in force; E, a held pause was written less than
-/// the runtime's staleness ceiling ago (the heartbeat contract).
+/// A: no release while a writer held its pause; B and C: the file says pause iff a writer pauses; D: otherwise
+/// the duty cycle's delay; E: a held pause was written within the staleness ceiling.
 fn check_fuzz_tick(t: &FuzzTick, last_write_at: u64, ceiling_ms: u64, label: &str) {
     let held_throughout = (0..3).any(|i| t.before[i] && t.after[i]);
     let any_pausing = t.after.iter().any(|p| *p);
@@ -1368,9 +1215,7 @@ fn check_fuzz_tick(t: &FuzzTick, last_write_at: u64, ceiling_ms: u64, label: &st
     assert!(!any_pausing || t.at_ms - last_write_at < ceiling_ms, "E: a held pause went stale, {at}, last write {last_write_at} ms");
 }
 
-/// The overlaps the fuzz exists to meet, counted so it cannot quietly stop
-/// meeting them (a changed history generator, a governor that no longer
-/// reaches a state): `(name, ticks seen)`.
+/// Counted so the fuzz cannot quietly stop meeting the overlaps it exists for.
 fn fuzz_overlaps(t: &FuzzTick, seen: &mut std::collections::BTreeMap<&'static str, u64>) {
     let [thermal, battery, pacer] = t.after;
     let duty = t.duty_delay.is_some();
@@ -1390,8 +1235,6 @@ fn fuzz_overlaps(t: &FuzzTick, seen: &mut std::collections::BTreeMap<&'static st
     }
 }
 
-/// One random history through the live order: both governors, then the
-/// pacer when there is one, its window flipped between full and free.
 fn fuzz_one(
     seed: u64,
     cfg: &ThermalGovernorConfig,
@@ -1434,10 +1277,7 @@ fn fuzz_one(
     }
 }
 
-/// The reviewer's fuzz of PR #3638, kept as a regression test: fixed seeds
-/// across three configs, with and without the pacer, so every ordering of
-/// the three writers' pauses, releases and heartbeats is met and the run is
-/// the same on every machine.
+/// The reviewer's fuzz of PR #3638, on fixed seeds so the run is the same on every machine.
 #[test]
 fn every_tick_of_random_histories_keeps_the_pace_file_rule() {
     let configs = [

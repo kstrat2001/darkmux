@@ -22,9 +22,7 @@ fn labeled(name: &str, pid: u32, start: u64, machine: &str) -> ListedContainer {
     }
 }
 
-/// Host pid 100 started at 1000 and is alive; pid 200 is gone; pid 300 is
-/// a different process (started at 9999) on a reused pid; pid 400 is alive
-/// but its start time cannot be read.
+/// Pid 100 alive at 1000; 200 gone; 300 a reused pid (started 9999); 400 alive, start time unreadable.
 fn liveness(pid: u32) -> HostLiveness {
     match pid {
         100 => HostLiveness::Running { start: Some(1000) },
@@ -122,10 +120,6 @@ fn the_reap_rule_table() {
     }
 }
 
-/// (#3456) A client preview container is judged by the same rule under its
-/// own name prefix, and each reaper touches only its own kind: the
-/// dispatch reaper never removes a preview, nor the preview reaper a
-/// dispatch.
 #[test]
 fn each_prefix_reaps_only_its_own_containers() {
     let listed = [
@@ -154,7 +148,6 @@ fn each_prefix_reaps_only_its_own_containers() {
     assert!(!query.stopped_too, "a reaper lists running sandboxes only");
 }
 
-/// The reaper cannot read its own machine or namespace: nothing is reaped.
 #[test]
 fn an_unknown_machine_identity_reaps_nothing() {
     let dead = labeled("darkmux-dispatch-dead", 200, 1000, MACHINE);
@@ -209,8 +202,7 @@ fn this_process_is_alive_by_its_own_reading() {
     assert_eq!(start, darkmux_platform::current().process_start_stamp(pid));
 }
 
-/// A fake `docker` on `PATH` that lists `ps_output` for `ps` and records
-/// every invocation. Returns the record path and the previous `PATH`.
+/// Returns the record path and the previous `PATH`.
 fn install_fake_docker(dir: &TempDir, ps_output: &str) -> (std::path::PathBuf, Option<String>) {
     let record = dir.path().join("invoked-with.txt");
     let listing = dir.path().join("ps.txt");
@@ -258,11 +250,6 @@ fn restore_path(prev: Option<String>) {
     }
 }
 
-/// One tick against a fake docker: it lists dispatch containers only,
-/// removes exactly the orphan, and leaves the live host's and the unlabeled
-/// one. (#3112) Through the sandbox backend's `kill`, whose success, like
-/// `docker kill`'s, means the container was running: the reaper's "killed"
-/// line names only a container it actually ended.
 #[test]
 #[serial]
 fn a_tick_lists_once_and_kills_only_the_orphan() {
@@ -301,11 +288,6 @@ fn a_tick_lists_once_and_kills_only_the_orphan() {
     assert_eq!(calls[1], "kill darkmux-dispatch-dead");
 }
 
-/// No docker on `PATH`: Docker is not listed. (#3112 review) The tick
-/// lists every other backend this host runs, whatever `runtime.sandbox`
-/// says (Docker in a test build): on a Mac, Seatbelt answers, so a sandbox
-/// left there from before the setting changed is still found. Where no
-/// backend answers, the tick says so and does nothing else.
 #[test]
 #[serial]
 fn a_tick_without_docker_lists_the_other_backends() {
@@ -333,9 +315,7 @@ fn a_tick_without_docker_lists_the_other_backends() {
     }
 }
 
-/// (#3200 review) `kill(pid, 0)` answers `EPERM` for a live process owned by
-/// another user; that must read as running, never as gone. pid 1 is launchd
-/// or init, owned by root.
+/// pid 1 is launchd or init, owned by root.
 #[test]
 fn another_users_live_process_reads_as_running() {
     assert!(

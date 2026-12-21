@@ -1,17 +1,5 @@
-//! (#316 stage 4, `docs/architecture/ENGINES.md` section 9.2) Which engine
-//! `darkmux init` records as this machine's `default_engine`.
-//!
-//! `init` asks which engines are answering, not which OS it runs on: LM Studio
-//! when `lms ps` answers, and an OpenAI-compatible server when `GET /v1/models`
-//! answers at an endpoint `profiles.json` already names on this machine, at
-//! `--engine-url`, or at a well-known local default. One answering is
-//! suggested; several on a terminal are asked about (LM Studio first); none
-//! writes nothing and names every address probed.
-//!
-//! The choice is recorded once. A config `init` creates gets it, and so does
-//! an explicit `--engine-url`; a re-run against an existing config keeps the
-//! engine it names, so an engine that is down one morning never moves the
-//! machine to another one.
+//! Which engine `darkmux init` records as `default_engine`: asked of the answering engines, not the OS.
+//! Recorded once; a re-run keeps it, so an engine down one morning never moves the machine. Why: #316.
 
 use anyhow::Result;
 use darkmux_profiles::engine::{self, Engine};
@@ -27,10 +15,8 @@ pub const MLX_DEFAULT_URL: &str = "http://127.0.0.1:8080/v1";
 /// `mlx_lm.server` reads (the Omarchy guide's `mlx-local` endpoint, too).
 const ADDED_DIALECT: &str = "chat-completions-max-tokens";
 
-/// How many listed model ids a message names before saying "and N more".
 const NAMED_MODELS: usize = 8;
 
-/// An engine that answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
     Lmstudio,
@@ -55,25 +41,21 @@ fn count_models(n: usize) -> String {
     if n == 1 { "1 model".to_string() } else { format!("{n} models") }
 }
 
-/// The ids in `models`, the first [`NAMED_MODELS`] of them by name.
 pub fn name_models(models: &[String]) -> String {
     let shown: Vec<String> = models.iter().take(NAMED_MODELS).map(|m| format!("`{m}`")).collect();
     let more = models.len().saturating_sub(NAMED_MODELS);
     if more == 0 { shown.join(", ") } else { format!("{} and {more} more", shown.join(", ")) }
 }
 
-/// How the recorded engine was picked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
     /// It was the only one answering (or the one `--engine-url` named).
     Only,
-    /// The operator chose it on the terminal.
     Asked,
     /// Several answered and no choice was made: LM Studio, listed first.
     Default,
 }
 
-/// What `init` decided about the engine, and what it wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// The engine was already chosen (`from` config.json or the
@@ -82,9 +64,7 @@ pub enum Outcome {
     /// `found` is this machine's engine. `endpoint` is the id `default_engine`
     /// names (added to `profiles.json` when `added`); `others` also answered.
     Chosen { found: Found, endpoint: Option<String>, added: bool, others: Vec<Found>, how: How },
-    /// Nothing answered at any of `probed`.
     NoneAnswering { probed: Vec<String> },
-    /// `--engine-url` was given and did not answer.
     NotAnswering { url: String, error: String },
     /// Several answered, none of them LM Studio, and there was no terminal to
     /// ask on (or the answer named none of them).
@@ -92,8 +72,7 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    /// `init`'s report lines for the engine. `written` is false on a dry run,
-    /// or when recording failed: the lines then say what would be written.
+    /// `written` is false on a dry run or a failed record: the lines then say what would be written.
     pub fn lines(&self, written: bool) -> Vec<String> {
         match self {
             Outcome::Kept { engine, from } => vec![kept_line(engine, from)],
@@ -174,16 +153,12 @@ fn none_answering_lines(probed: &[String]) -> Vec<String> {
 /// Asks the engines whether they answer. A trait so tests decide.
 pub trait Probe {
     fn lmstudio_answers(&self) -> bool;
-    /// The ids `GET {url}/models` lists.
     fn served(&self, url: &str) -> Result<Vec<String>>;
-    /// The addresses probed beyond the registry and `--engine-url`.
     fn well_known(&self) -> Vec<String> {
         vec![MLX_DEFAULT_URL.to_string()]
     }
 }
 
-/// The live probe: `lms ps` through the LM Studio engine, `GET /v1/models`
-/// through the OpenAI-compatible one.
 pub struct LiveProbe;
 
 impl Probe for LiveProbe {
@@ -207,12 +182,8 @@ impl Probe for LiveProbe {
     }
 }
 
-/// The TEST hook `DARKMUX_TEST_INIT_SERVERS`: when set (even empty), the
-/// comma-separated servers `LiveProbe` may reach. They are its well-known
-/// addresses, and any other URL (a registry endpoint on 8080, say) does not
-/// answer, so no test, in process or driving the binary, reaches a server
-/// this machine happens to run. Not an operator knob, like the other
-/// `DARKMUX_TEST_*` hooks.
+/// Set (even empty), the only servers `LiveProbe` reaches, so no test reaches a server this machine runs.
+/// A test hook, not an operator knob.
 pub const TEST_SERVERS_HOOK: &str = "DARKMUX_TEST_INIT_SERVERS";
 
 fn test_servers() -> Option<Vec<String>> {
@@ -227,7 +198,6 @@ pub trait Ask {
     fn choose(&mut self, options: &[Found]) -> Option<usize>;
 }
 
-/// Asks on the terminal; with none, asks nobody.
 pub struct TerminalAsk;
 
 impl Ask for TerminalAsk {
@@ -237,9 +207,7 @@ impl Ask for TerminalAsk {
     }
 }
 
-/// [`TerminalAsk`]'s question: with someone to ask, list `options` on `out`,
-/// read one answer line from `input` and [`parse_choice`] it. Nobody to ask,
-/// or no line read, is no choice.
+/// Nobody to ask, or no line read, is no choice.
 pub fn prompt_choice(
     interactive: bool,
     options: &[Found],
@@ -289,9 +257,8 @@ fn same_url(a: &str, b: &str) -> bool {
     a.trim().trim_end_matches('/').eq_ignore_ascii_case(b.trim().trim_end_matches('/'))
 }
 
-/// The registry's OpenAI-compatible endpoints on this machine, `(id, url)`:
-/// unmanaged, not the Messages dialect (a hosted API), and a URL that names
-/// this machine. A remote server is never this machine's engine.
+/// Unmanaged, not the Messages dialect, and a URL naming this machine:
+/// a remote server is never this machine's engine.
 pub fn local_endpoints(registry_json: &str) -> Vec<(String, String)> {
     let Ok(mut reg) = darkmux_profiles::profiles::parse_registry_lenient(registry_json) else {
         return Vec::new();
@@ -371,8 +338,6 @@ pub fn decide(
     }
 }
 
-/// Several answering: the operator's pick, else LM Studio (listed first),
-/// else nothing.
 fn pick_among(answering: Vec<Found>, ask: Option<&mut dyn Ask>) -> Outcome {
     match ask.and_then(|a| a.choose(&answering)) {
         Some(i) if i < answering.len() => chosen(answering, i, How::Asked),
@@ -401,10 +366,7 @@ pub fn new_endpoint_id(url: &str, taken: &[String]) -> String {
     id
 }
 
-/// `registry_json` with `endpoints.<id>` added as `{ "url", "dialect" }`.
-/// Text-level, like every other `init` edit of the operator's file, and
-/// checked by parsing the result: an edit that would not read back as that
-/// endpoint is refused rather than written.
+/// Text-level, like every `init` edit of the operator's file; an edit that would not read back is refused.
 pub fn add_endpoint(registry_json: &str, id: &str, url: &str) -> std::result::Result<String, String> {
     let q = |s: &str| serde_json::to_string(s).expect("a string serializes");
     let entry = format!("{}: {{ \"url\": {}, \"dialect\": \"{ADDED_DIALECT}\" }}", q(id), q(url));
@@ -431,9 +393,7 @@ pub fn add_endpoint(registry_json: &str, id: &str, url: &str) -> std::result::Re
     Ok(out)
 }
 
-/// The byte offset of the `{` that opens the registry's `"endpoints"` map.
-/// The key appears only at the top level (a model names its endpoint as
-/// `"endpoint"`), so the first `"endpoints"` followed by `:` and `{` is it.
+/// The key appears only at the top level (a model names its `"endpoint"`), so the first match is it.
 fn endpoints_open_brace(text: &str) -> Option<usize> {
     let key = "\"endpoints\"";
     let mut from = 0;
@@ -451,12 +411,9 @@ fn endpoints_open_brace(text: &str) -> Option<usize> {
     None
 }
 
-/// Where [`configured`] read the engine from when the variable set it.
 pub const FROM_ENV: &str = default_engine_setting::ENV;
 
-/// The engine already chosen, and where from: `DARKMUX_DEFAULT_ENGINE`, else
-/// config.json's `default_engine`, else `lmstudio`. Read from the file, since
-/// `init` may run before any config tier is loaded.
+/// Read from the file: `init` may run before any config tier is loaded.
 pub fn configured(config_path: &Path) -> (String, &'static str) {
     if let Ok(v) = std::env::var(default_engine_setting::ENV) {
         if !v.trim().is_empty() {
@@ -471,22 +428,16 @@ pub fn configured(config_path: &Path) -> (String, &'static str) {
     (engine, "config.json")
 }
 
-/// (#316) Whether `init` may detect and record an engine without being told
-/// to: nothing chose one yet. The variable has not; the config names LM
-/// Studio (its default); and the registry still holds the worker placeholder,
-/// so no model was ever planned on any engine. A tuned registry, or an
-/// engine already recorded, is never moved by an engine that happens to be
-/// down one morning.
+/// Only while nothing chose an engine: a tuned registry or a recorded engine is never moved by one
+/// that is down one morning. Why: #316.
 pub fn may_detect(registry_json: &str, engine: &str, from: &str) -> bool {
     from != FROM_ENV
         && engine.trim().eq_ignore_ascii_case(LMSTUDIO)
         && crate::init::has_placeholder_slot(registry_json)
 }
 
-/// Why a chosen server cannot be recorded, checked before anything is
-/// written: the variable overrides config.json, `DARKMUX_PROFILES` points
-/// dispatch at another registry, or the setting would not resolve against
-/// the registry `init` would write.
+/// Checked before anything is written: the variable overrides config.json, `DARKMUX_PROFILES` points
+/// elsewhere, or the setting would not resolve against the new registry.
 pub fn record_blocker(new_registry: &str, id: &str, registry_path: &Path) -> Option<String> {
     if let Ok(v) = std::env::var(default_engine_setting::ENV).map(|v| v.trim().to_string()) {
         if !v.is_empty() {
@@ -517,9 +468,7 @@ pub fn record_blocker(new_registry: &str, id: &str, registry_path: &Path) -> Opt
         .map(|e| format!("`{id}` would not resolve: {}", e.problem))
 }
 
-/// Whether two paths name one file: compared resolved (symlinks such as
-/// macOS `/tmp` -> `/private/tmp`), falling back to the spelling when a path
-/// does not resolve (the registry may not exist yet on a dry run).
+/// Resolved (macOS `/tmp` is a link), else by spelling: the registry may not exist yet on a dry run.
 fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
@@ -527,15 +476,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The URL of the registry endpoint `id`, when it is one.
 pub fn endpoint_url(registry_json: &str, id: &str) -> Option<String> {
     let mut reg = darkmux_profiles::profiles::parse_registry_lenient(registry_json).ok()?;
     reg.materialize_endpoints();
     reg.endpoints.get(id)?.url.clone()
 }
 
-/// Record a chosen server: add its endpoint to the registry text when it is
-/// not one already, and return the endpoint id with whether it was added.
 /// `Err` names why nothing could be recorded.
 pub fn plan_record(outcome: &mut Outcome, registry_json: &str) -> std::result::Result<Option<String>, String> {
     let Outcome::Chosen { found: Found::Server { id, url, .. }, endpoint, added, .. } = outcome else {

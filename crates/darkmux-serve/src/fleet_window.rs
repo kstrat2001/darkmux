@@ -1,35 +1,5 @@
-//! The fleet window (#3217): the hub's work and telemetry streams, held by
-//! the daemon in a compact form and brought up to date incrementally.
-//!
-//! `/runs`, `/flow-missions`, the catalog routes and the CLI panels all read
-//! the newest [`crate::MAX_FLOW_FILE_RECORDS`] entries of the hub's streams.
-//! Before #3217 every read past a 2-second cache re-read and re-parsed the
-//! whole window into `serde_json::Value` (five to ten times the record text:
-//! ~200 MB measured for the hub's 22 MB), cloned it out of the cache for each
-//! request, and a remote `/runs` wrote all of it to a snapshot file for its
-//! `run-list` child to parse again.
-//!
-//! Now each stream is read from the last entry id seen (an entry is parsed
-//! once, when it arrives), the window is shared between requests by
-//! reference, and each [`FleetRecord`] holds:
-//!
-//! - its record cut to what the window's readers read: the top-level
-//!   [`READ_FIELDS`], and the payload only for the actions whose payload a
-//!   reader acts on ([`payload_is_read`]). The bulk of the text is tool
-//!   results, reasoning, heartbeats, context and compaction records, which no
-//!   `/runs`-shaped reader looks inside;
-//! - its de-duplication identity, computed once from the whole record, so
-//!   dropping the payload does not change which local records it matches;
-//! - the record's text as the hub stores it, which the catalog routes parse
-//!   on demand for the records they actually serve ([`FleetRecord::full`]).
-//!
-//! The window's contents are the same as a fresh `XREVRANGE + - COUNT cap`
-//! would return: entries the hub trimmed off the head leave it, it never
-//! holds more than the cap, and a stream that no longer holds the last entry
-//! read (deleted, rewritten, a hub restarted empty, ids gone backwards,
-//! trimmed past it) is read afresh. The hub never deletes from the middle of
-//! a stream (no `XDEL` anywhere in darkmux), which is what lets the head trim
-//! and the cursor check together stand in for a full re-read.
+//! The hub's work and telemetry streams, read incrementally into a compact window shared by reference.
+//! The hub never deletes mid-stream (no `XDEL`), so head trim plus the cursor check stand in for a full read. Why: #3217.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -39,12 +9,9 @@ use serde_json::Value;
 
 use crate::source_state::SourceState;
 
-/// How many hub stream entries this process has parsed into records: the
-/// instrument a test reads to prove a repeated fleet read does not re-parse
-/// what it already holds.
+/// The instrument a test reads to prove a repeated fleet read does not re-parse what it holds.
 pub(crate) static STREAM_ENTRY_PARSES: AtomicU64 = AtomicU64::new(0);
 
-/// A hub stream entry id, `<ms>-<seq>`, as a sortable pair.
 pub(crate) type StreamId = (u64, u64);
 
 pub(crate) fn parse_stream_id(id: &str) -> Option<StreamId> {
@@ -52,12 +19,7 @@ pub(crate) fn parse_stream_id(id: &str) -> Option<StreamId> {
     Some((ms.parse().ok()?, seq.parse().ok()?))
 }
 
-/// The de-duplication identity of a flow record: a digest of
-/// [`darkmux_flow::flow_record_identity`], the one definition of "the same
-/// record" across the fleet stream and the local day files. Held as a digest
-/// so a fleet record keeps its identity after its payload is dropped, and so
-/// a reader's set of identities costs 32 bytes a record instead of a copy of
-/// the record's text.
+/// A digest, so a record keeps its identity after its payload is dropped. Why: #3217.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RecordIdentity([u8; 32]);
 
@@ -77,27 +39,8 @@ impl RecordIdentity {
     }
 }
 
-/// Whether a reader of the fleet window acts on this record's payload. Every
-/// reader, by the payload it reads:
-///
-/// - the run and mission indexes (`runs.rs`): a `mission.start`'s
-///   `config_id`, the `beats` of a `dispatch.start`/`run.start`, the
-///   `endpoint` of a `dispatch.*` bookend;
-/// - the lifecycle fold (`run_lifecycle.rs`): a `budget.stop`'s `reason`, the
-///   `stop_reason` of a `dispatch.error`/`run.error`/`step.error`, a
-///   `budget.wait`'s `wait_ms`, a `step.complete`'s `later_step_planned`, a
-///   `run.complete`'s status;
-/// - the usage fold (`usage_sum.rs`): a usage record's counts, endpoint and
-///   models;
-/// - `/flow-missions` (`scan_flow_missions`) and the peer-graph owner lookup:
-///   none.
-///
-/// The catalog routes serve whole records, which they read from the entry
-/// text ([`FleetRecord::full`]), never from this form. A reader that starts
-/// acting on another action's payload, or another top-level field, adds it
-/// here or to [`READ_FIELDS`]; the equality test over the realistic fixture
-/// (`every_reader_answers_the_same_from_the_compact_form`) is what fails when
-/// one does not.
+/// A reader that starts acting on another action's payload adds it here;
+/// `every_reader_answers_the_same_from_the_compact_form` fails when one does not. Why: #3217.
 pub(crate) fn payload_is_read(record: &Value) -> bool {
     use darkmux_flow::FlowAction::*;
     crate::usage_sum::is_usage_record(record)
@@ -119,15 +62,7 @@ pub(crate) fn payload_is_read(record: &Value) -> bool {
         )
 }
 
-/// The top-level fields a reader of the fleet window reads: the run and
-/// mission indexes (`ts`, `action`, `session_id`, `mission_id`,
-/// `execution_id`, `machine_id`, `machine_uid`, `handle`, `model`, `hub_id`),
-/// the usage fold (`category`, `source`, and the ids and machine above),
-/// `/flow-missions` and the catalog filters (`mission_id`, `session_id`,
-/// `machine_uid`, `ts`, `action`), and a day file's header check (`_type`).
-/// The payload is kept separately, by [`payload_is_read`]. The identity
-/// fields no reader looks at once the identity is computed (`level`,
-/// `stage`, `tier`, `phase_id`, `reasoning`, ...) are dropped.
+/// What the window's readers read; the payload is kept separately, by [`payload_is_read`]. Why: #3217.
 const READ_FIELDS: &[&str] = &[
     "ts",
     "action",
@@ -144,10 +79,7 @@ const READ_FIELDS: &[&str] = &[
     "_type",
 ];
 
-/// `record` as the window holds it: the [`READ_FIELDS`], and the payload
-/// when [`payload_is_read`], in their order, every object and string
-/// allocated to its exact size (a parsed object grows by doubling, so a
-/// thirteen-field record reserves sixteen).
+/// Every object and string at its exact size: a parsed object grows by doubling. Why: #3217.
 fn compact(record: Value) -> Value {
     let keep_payload = payload_is_read(&record);
     let Value::Object(whole) = record else {
@@ -163,7 +95,6 @@ fn compact(record: Value) -> Value {
     Value::Object(slim)
 }
 
-/// `value` rebuilt with every object, array and string at its exact size.
 fn tight(value: Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -190,21 +121,17 @@ fn tight(value: Value) -> Value {
     }
 }
 
-/// One record of the fleet window. See the module doc for what it holds.
 #[derive(Debug)]
 pub struct FleetRecord {
     value: Value,
     identity: RecordIdentity,
-    /// The record's text as the hub stores it; `None` for a record that did
-    /// not come off the hub in this process (a caller's own values, which
-    /// are held whole, or a snapshot file's compact records).
+    /// `None` for a record that did not come off the hub in this process.
     text: Option<Box<str>>,
     hub_id: Option<StreamId>,
 }
 
 impl FleetRecord {
-    /// A hub stream entry, parsed once: `None` when its text is not a
-    /// record, the same entries a full read skips.
+    /// `None` when its text is not a record, the same entries a full read skips.
     pub(crate) fn from_entry(id: &str, text: &str) -> Option<Self> {
         STREAM_ENTRY_PARSES.fetch_add(1, Ordering::Relaxed);
         let mut whole = darkmux_flow::reader::parse_value(text)?;
@@ -218,7 +145,6 @@ impl FleetRecord {
         })
     }
 
-    /// A record the caller already holds whole, kept whole.
     pub(crate) fn whole(value: Value) -> Self {
         let identity = RecordIdentity::of(&value);
         let hub_id = hub_id_of(&value);
@@ -230,8 +156,6 @@ impl FleetRecord {
         }
     }
 
-    /// The record as a fleet reader reads it: whole, or with an unread
-    /// payload dropped.
     pub fn value(&self) -> &Value {
         &self.value
     }
@@ -240,9 +164,7 @@ impl FleetRecord {
         self.identity
     }
 
-    /// The whole record, for a route that serves records rather than
-    /// reading them: parsed from the hub's text and stamped with its hub id,
-    /// exactly as a full read of the stream returns it.
+    /// Parsed from the hub's text and stamped with its hub id, exactly as a full read returns it.
     pub fn full(&self) -> Value {
         let parsed = self
             .text
@@ -267,8 +189,6 @@ fn hub_id_of(record: &Value) -> Option<StreamId> {
         .and_then(parse_stream_id)
 }
 
-/// A fleet read's records, in hub order, shared by reference: a request
-/// holds the window it was served without copying it.
 #[derive(Debug, Clone, Default)]
 pub struct FleetRecords(Arc<Vec<Arc<FleetRecord>>>);
 
@@ -277,7 +197,6 @@ impl FleetRecords {
         self.0.iter().map(|r| r.as_ref())
     }
 
-    /// Each record as a fleet reader reads it ([`FleetRecord::value`]).
     pub fn values(&self) -> impl Iterator<Item = &Value> {
         self.iter().map(FleetRecord::value)
     }
@@ -295,9 +214,6 @@ impl FleetRecords {
     }
 }
 
-/// Two reads hold the same records when each record reads the same and has
-/// the same identity, whatever form it came in (off the hub, a snapshot
-/// file, a caller's values).
 impl PartialEq for FleetRecords {
     fn eq(&self, other: &Self) -> bool {
         self.len() == other.len()
@@ -308,8 +224,6 @@ impl PartialEq for FleetRecords {
     }
 }
 
-/// Values a caller holds become whole records (a test fixture, or any
-/// caller that read records some other way): nothing is dropped.
 impl From<&[Value]> for FleetRecords {
     fn from(values: &[Value]) -> Self {
         Self(Arc::new(
@@ -351,8 +265,7 @@ impl From<&FleetRecords> for FleetRecords {
     }
 }
 
-/// One record of a snapshot file (#1914): the compact record and its
-/// identity, which the record alone can no longer reproduce.
+/// The identity rides along because the compact record alone can no longer reproduce it. Why: #1914.
 #[derive(serde::Serialize)]
 pub(crate) struct SnapshotRecordOut<'a> {
     identity: String,
@@ -375,8 +288,7 @@ impl FleetRecords {
             .collect()
     }
 
-    /// `None` when any identity is malformed: the caller falls back to a
-    /// live read rather than de-duplicate against a wrong identity.
+    /// `None` when any identity is malformed: a live read beats de-duplicating against a wrong one.
     pub(crate) fn from_snapshot(records: Vec<SnapshotRecordIn>) -> Option<Self> {
         let records = records
             .into_iter()
@@ -395,28 +307,20 @@ impl FleetRecords {
     }
 }
 
-/// What an incremental read of one stream found.
 #[derive(Debug)]
 pub(crate) enum Delta {
-    /// The stream still holds the last entry read: `newer` (oldest first)
-    /// follow it, `oldest` is the first entry the stream still holds, and
-    /// `newest` the id of its newest entry, parsed or not (`None` when there
-    /// is nothing newer).
     Continues {
         newer: Vec<Arc<FleetRecord>>,
         oldest: StreamId,
         newest: Option<StreamId>,
     },
-    /// It does not (or nothing was read yet): the window is these records
-    /// alone, oldest first, and `newest` the stream's newest entry id.
     Replaces {
         records: Vec<Arc<FleetRecord>>,
         newest: Option<StreamId>,
     },
 }
 
-/// The window after `delta`: what a fresh read of the newest `cap` entries
-/// would hold.
+/// What a fresh read of the newest `cap` entries would hold.
 pub(crate) fn advance(
     window: &[Arc<FleetRecord>],
     delta: Delta,
@@ -425,7 +329,6 @@ pub(crate) fn advance(
     let mut out = match delta {
         Delta::Replaces { records, .. } => records,
         Delta::Continues { newer, oldest, .. } => {
-            // The hub trims from the head: what it no longer holds leaves.
             let mut kept: Vec<Arc<FleetRecord>> = window
                 .iter()
                 .filter(|r| r.hub_id.is_some_and(|id| id >= oldest))
@@ -441,28 +344,20 @@ pub(crate) fn advance(
     out
 }
 
-/// One stream's held window. Cloning it copies a pointer to the records.
 #[derive(Default, Clone)]
 struct StreamWindow {
-    /// When it was last brought up to date; `None` before the first read.
     at: Option<SystemTime>,
-    /// Which hub and stream it was read from (a digest: the URL can carry a
-    /// password). A different source starts over.
+    /// A digest: the URL can carry a password.
     source: Option<[u8; 32]>,
-    /// The newest entry id read, parsed or not.
     cursor: Option<StreamId>,
     records: Arc<Vec<Arc<FleetRecord>>>,
 }
 
-/// The fleet read's cache: the work stream's window and the telemetry
-/// stream's, shared by every reader in the process, and the condition a
-/// request waiting on another's refresh sleeps on.
 #[derive(Default)]
 pub(crate) struct FleetCaches {
     windows: Mutex<FleetWindows>,
     settled: std::sync::Condvar,
-    /// (#3432) The connection its refreshes read the hub on, kept between
-    /// them.
+    /// Why: #3432.
     conn: crate::hub_conn::KeptHubConnection,
 }
 
@@ -470,74 +365,31 @@ pub(crate) struct FleetCaches {
 struct FleetWindows {
     work: StreamWindow,
     telemetry: StreamWindow,
-    /// A request is reading the hub right now (outside the lock).
     refreshing: bool,
-    /// When the last refresh failed; cleared by a successful one. Inside the
-    /// TTL of a failure nothing asks the hub again.
+    /// Inside the TTL of a failure nothing asks the hub again.
     failed_at: Option<SystemTime>,
-    /// Which hub the windows and the failure are from (a digest: the URL can
-    /// carry a password). Another hub starts over.
+    /// A digest: the URL can carry a password.
     hub: Option<[u8; 32]>,
 }
 
-/// The longest a request waits on another request's refresh: one round
-/// trip's bound, the connect plus one reply. A refresh still going past it
-/// (a slow hub, a cold read of the whole window, or a silent one: the
-/// incremental read pipelines two commands and redis-rs waits out each
-/// reply's bound, so the refresher itself gives up after the connect plus
-/// two) does not hold the waiter, which is served the last window instead.
+/// A refresh still going past this does not hold the waiter, which is served the last window. Why: #3217.
 fn refresh_wait() -> std::time::Duration {
     darkmux_flow::REDIS_CONNECT_TIMEOUT + darkmux_flow::REDIS_RESPONSE_TIMEOUT
 }
 
-/// What a read of the hub's streams returns. Machine samples are half the
-/// entries a full read parses (measured: 300 ms for 10k work entries, 610 ms
-/// with 10k samples beside them), and only a session's host charts use them,
-/// so the run and mission listings read the work stream alone. (#2101)
+/// Samples are half the entries a full read parses, and only host charts use them. Why: #2101.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FleetScope {
-    /// Work records only.
     Work,
-    /// Work records and the machine-telemetry stream.
     WithSamples,
 }
 
-/// (#1705) How long a fleet window is served without asking the hub for
-/// anything newer. The read is incremental now (#3217), so the TTL bounds
-/// the round trips a polled lens makes, not a re-parse. A NAMED CONSTANT,
-/// not an adaptive guess (the observability doctrine's "cadence is a
-/// recorded knob"): 2s is well under any human-perceptible staleness in a
-/// lens that renders whole missions, and well over the poll interval it is
-/// protecting.
+/// A named constant, not an adaptive guess: the read is incremental (#3217), so this bounds round trips.
+/// Why: #1705.
 const FLEET_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The fleet records `scope` covers, from `caches`, brought up to date when
-/// older than [`FLEET_CACHE_TTL`] at `now`. Explicit cache, clock and URL so
-/// a test drives the window without sleeping or touching the environment.
-///
-/// Single-flight, and never holding the lock across I/O: the first request
-/// past the TTL reads the hub with the lock released, on its own copy of the
-/// windows (a pointer copy), and installs the result. A request arriving
-/// meanwhile waits for that one refresh, at most [`refresh_wait`], and is
-/// served what it produced, or the last window when it failed or is still
-/// going. A failed refresh is recorded, and inside the TTL of a failure no
-/// request asks the hub again: a hub that accepts and never answers costs
-/// one bounded attempt per TTL, not one per request, in turn. Each new entry
-/// is parsed once.
-///
-/// The URL is resolved before anything is served, and the windows and the
-/// backoff belong to the hub they were read from: with no URL the answer is
-/// `Off` whatever is held, and another hub's window or failure is never
-/// served.
-///
-/// Degradation is unchanged from the full-read cache it replaces: no URL is
-/// `Off` (a standalone install, not a fault); a failed read serves the
-/// last-known-good window as `Stale` with its age, or nothing as
-/// `Unavailable` when there is none (#1707: an empty answer during a blip
-/// would make a live remote mission vanish from the lenses, the "empty lens
-/// indistinguishable from an idle fleet" silence #1705 exists to kill). A
-/// failed refresh leaves the window's timestamp untouched, so a window inside
-/// the TTL is always a successful read, never a fallback.
+/// Single-flight and never holding the lock across I/O; a failed refresh backs off for a TTL, and a blip
+/// serves the last window as `Stale`, never an empty answer. Why: #3217, #1707.
 pub(crate) fn read_fleet_cached(
     caches: &FleetCaches,
     scope: FleetScope,
@@ -545,8 +397,7 @@ pub(crate) fn read_fleet_cached(
     redis_url: impl FnOnce() -> Option<darkmux_flow::RawRedisUrl>,
 ) -> crate::FleetRead {
     let Some(url) = crate::hub_conn::url_or_forget(redis_url(), &caches.conn) else {
-        // Not a degradation: a single-machine install has no fleet substrate
-        // by design, and warning about it would be the bug.
+        // A single-machine install has no fleet substrate by design: warning about it would be the bug.
         return crate::FleetRead {
             records: FleetRecords::default(),
             state: SourceState::Off,
@@ -601,16 +452,12 @@ pub(crate) fn read_fleet_cached(
     read
 }
 
-/// Which hub a set of windows was read from, as a digest (the URL can carry
-/// a password).
 fn hub_key(url: &str) -> [u8; 32] {
     *blake3::hash(url.as_bytes()).as_bytes()
 }
 
-/// Whether a time stamped `at` is within [`FLEET_CACHE_TTL`] of `now`. A time
-/// up to a TTL AFTER `now` counts too: another request that read the clock
-/// later published it while this one waited on the lock. A larger gap is a
-/// clock that stepped backward, and stays not fresh (#2479).
+/// Up to a TTL after `now` counts: another request published it meanwhile. A larger gap is a clock step.
+/// Why: #2479.
 fn within_ttl_of(at: SystemTime, now: SystemTime) -> bool {
     crate::wall_clock_cache_is_fresh(at, now, FLEET_CACHE_TTL)
         || at
@@ -618,10 +465,7 @@ fn within_ttl_of(at: SystemTime, now: SystemTime) -> bool {
             .is_ok_and(|ahead| ahead < FLEET_CACHE_TTL)
 }
 
-/// Wait, at most [`refresh_wait`], for the refresh in flight. `Err` is the
-/// answer: the refreshed window, or the last one when it failed or is still
-/// going. `Ok` hands the lock back to read the hub: the refresh succeeded but
-/// covered the other scope's streams.
+/// `Ok` hands the lock back to read the hub: the refresh succeeded but covered the other scope's streams.
 fn wait_for_refresh<'a>(
     caches: &'a FleetCaches,
     windows: std::sync::MutexGuard<'a, FleetWindows>,
@@ -641,16 +485,13 @@ fn wait_for_refresh<'a>(
             state: SourceState::Ok,
         });
     }
-    // Never wait twice.
     if windows.refreshing || failed_recently(&windows) {
         return Err(windows.degraded(scope, now));
     }
     Ok(windows)
 }
 
-/// Wakes the requests waiting on a refresh when it ends, and clears the
-/// in-flight mark even if the refresh panicked, so no request waits on a
-/// refresh that will never finish.
+/// Clears the in-flight mark even on panic, so no request waits on a refresh that will never finish.
 struct Settle<'a>(&'a FleetCaches);
 
 impl Drop for Settle<'_> {
@@ -664,7 +505,6 @@ impl Drop for Settle<'_> {
     }
 }
 
-/// Bring the streams `scope` covers up to date, on the caller's copies.
 fn refresh(
     kept: &crate::hub_conn::KeptHubConnection,
     url: &str,
@@ -685,7 +525,6 @@ fn refresh(
 }
 
 impl FleetCaches {
-    /// Whether the window keeps a hub connection (tests).
     #[cfg(test)]
     pub(crate) fn keeps_a_connection(&self) -> bool {
         self.conn.is_kept()
@@ -693,8 +532,6 @@ impl FleetCaches {
 }
 
 impl FleetWindows {
-    /// Start over when `hub` is not the hub these windows are from, keeping
-    /// only the mark of a refresh in flight.
     fn adopt_hub(&mut self, hub: [u8; 32]) {
         if self.hub != Some(hub) {
             *self = FleetWindows {
@@ -705,11 +542,7 @@ impl FleetWindows {
         }
     }
 
-    /// Install a refresh of `hub`'s windows, begun at `now` and ended at
-    /// `ended`, and answer from the result. A stream read successfully keeps
-    /// its new window even when the other failed; one that failed is
-    /// unchanged. A refresh of a hub these windows are no longer from is
-    /// dropped.
+    /// A refresh of a hub these windows are no longer from is dropped.
     fn install(
         &mut self,
         hub: [u8; 32],
@@ -734,13 +567,10 @@ impl FleetWindows {
                 }
             }
             Err(e) => {
-                // When it failed, on the caller's clock: a failure against a
-                // hub that stalls each reply takes about the TTL itself, and
-                // stamping when the attempt began left the backoff spent.
+                // On the caller's clock: a stalled hub's failure takes about the TTL, so its start would spend the backoff.
+                // Why: #3217.
                 self.failed_at = Some(ended);
-                // Never interpolate the url (#661 Slice 5): it can carry an
-                // inline password. The full error goes to stderr; the wire
-                // gets the classification only.
+                // Never interpolate the url: it can carry an inline password. Why: #661.
                 eprintln!(
                     "darkmux serve: fleet-wide flow aggregation could not read Redis ({e}); \
                      serving the last-known-good fleet snapshot, if any, plus this machine's own"
@@ -750,10 +580,7 @@ impl FleetWindows {
         }
     }
 
-    /// The records `scope` covers: the work window itself, or the two
-    /// windows merged in hub order (the hub assigns ids, so they order
-    /// records across the two streams even where the writers' clocks
-    /// disagree; stable, work first on equal ids).
+    /// The hub assigns ids, so they order records across the two streams even where writer clocks disagree.
     fn assemble(&self, scope: FleetScope) -> FleetRecords {
         if scope == FleetScope::Work {
             return FleetRecords::shared(&self.work.records);
@@ -770,8 +597,6 @@ impl FleetWindows {
         FleetRecords(Arc::new(out))
     }
 
-    /// The last window `scope` covers, marked `Stale` with its age, or
-    /// nothing, `Unavailable`, when it was never read.
     fn degraded(&self, scope: FleetScope, now: SystemTime) -> crate::FleetRead {
         let read_at = match scope {
             FleetScope::Work => self.work.at,
@@ -795,13 +620,10 @@ impl FleetWindows {
     }
 }
 
-/// Which hub and stream a window was read from, as a digest (the URL can
-/// carry a password).
 fn source_key(url: &str, stream: &str) -> [u8; 32] {
     *blake3::hash(format!("{url}\u{1f}{stream}").as_bytes()).as_bytes()
 }
 
-/// Bring one stream's window up to date.
 fn refresh_stream(
     conn: &mut redis::Connection,
     window: &mut StreamWindow,
@@ -831,10 +653,7 @@ fn refresh_stream(
     Ok(())
 }
 
-/// Read what `stream` holds past `cursor`, or the newest `cap` entries when
-/// there is no cursor or the stream no longer holds it. One round trip for
-/// the incremental case (the entries from the cursor up, newest first,
-/// beside the stream's oldest id), a second only when it must start over.
+/// One round trip for the incremental case, a second only when it must start over. Why: #3217.
 fn read_delta(
     conn: &mut redis::Connection,
     stream: &str,
@@ -861,9 +680,7 @@ fn read_delta(
             .with_context(|| format!("incremental XREVRANGE on {stream}"))?;
         let entries = entries_of(newest_first)?;
         let oldest = entries_of(oldest)?.first().and_then(entry_id);
-        // The range is inclusive: the cursor's own entry comes back last
-        // exactly when the stream still holds it and no more than `cap`
-        // entries followed it.
+        // The range is inclusive: the cursor's entry comes back last exactly when the stream still holds it.
         if let (Some(oldest), Some(last)) = (oldest, entries.last().and_then(entry_id)) {
             if last == (ms, seq) {
                 let newest = entries
@@ -911,9 +728,6 @@ fn entry_id(entry: &redis::Value) -> Option<StreamId> {
     parse_stream_id(crate::redis_value_as_str(pair.first()?)?)
 }
 
-/// The records newest-first `entries` hold, oldest first. An entry with no
-/// `record` field, or one that is not a record, is skipped, as a full read
-/// skips it.
 fn records_of(entries: &[redis::Value]) -> Vec<Arc<FleetRecord>> {
     let mut out: Vec<Arc<FleetRecord>> = entries
         .iter()
@@ -947,17 +761,12 @@ mod tests {
         records.iter().map(|r| r.hub_id).collect()
     }
 
-    /// A hub that accepts connections and never answers anything: the
-    /// worst a peer that is half up (a wedged Redis, a stalled tailnet
-    /// relay) can do. Counts the connections it accepted.
+    /// The worst a half-up peer (a wedged Redis, a stalled relay) can do.
     struct SilentHub {
         url: String,
         accepts: Arc<AtomicU64>,
     }
 
-    /// `answers_setup`: the hub completes redis-rs's connection setup (the
-    /// two `CLIENT SETINFO` replies) before going silent, so the connect
-    /// succeeds and the read is what stalls.
     fn silent_hub(userinfo: &str, answers_setup: bool) -> SilentHub {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -983,8 +792,7 @@ mod tests {
         SilentHub { url, accepts }
     }
 
-    /// Run `f` on a thread and wait at most `limit` for it: a test of a
-    /// bound that is missing must fail in seconds, not hang the suite.
+    /// A test of a bound that is missing must fail in seconds, not hang the suite.
     fn within<T: Send + 'static>(
         limit: std::time::Duration,
         f: impl FnOnce() -> T + Send + 'static,
@@ -996,16 +804,11 @@ mod tests {
         rx.recv_timeout(limit).ok()
     }
 
-    /// One Redis round trip's worth of bound: the connect, then one reply.
     fn one_bound() -> std::time::Duration {
         darkmux_flow::REDIS_CONNECT_TIMEOUT + darkmux_flow::REDIS_RESPONSE_TIMEOUT
     }
 
-    /// The connect itself is bounded against a hub that accepts and never
-    /// answers: redis-rs reads its connection-setup replies (`CLIENT
-    /// SETINFO`, `AUTH`, `SELECT`) before any read timeout is set, so it
-    /// waited on them forever. Plain, with a password, with a user, and with
-    /// a database.
+    /// redis-rs reads its setup replies before any read timeout is set, so it waited forever. Why: #3217.
     #[test]
     fn a_connect_to_a_hub_that_never_answers_fails_within_its_bound() {
         for userinfo in ["", ":s3cret@", "user:s3cret@"] {
@@ -1014,8 +817,6 @@ mod tests {
             let url_db = format!("{url}/3");
             for url in [url, url_db] {
                 let started = std::time::Instant::now();
-                // Connect, then one command: whichever phase the silence
-                // stops, the whole costs one round trip's bound.
                 let result = within(3 * one_bound(), move || {
                     let mut conn = crate::bounded_redis_connection(&url, "a probe")?;
                     redis::cmd("PING").query::<String>(&mut conn)?;
@@ -1034,7 +835,6 @@ mod tests {
         }
     }
 
-    /// A window read long enough ago to be past the TTL, from `url`.
     fn seeded_past_ttl(url: &str, read_at: SystemTime) -> FleetCaches {
         let caches = FleetCaches::default();
         {
@@ -1053,12 +853,7 @@ mod tests {
         caches
     }
 
-    /// The backoff runs from when the attempt failed, not from when the
-    /// request that made it began: a failure against a hub that answers the
-    /// connect and then goes silent takes the connect plus two replies' bounds
-    /// (about the TTL itself), so stamping the request's entry time left the
-    /// backoff already spent and the next request went straight back to the
-    /// hub. The clock here advances by the attempt's real duration.
+    /// Why: #3217.
     #[test]
     fn a_failure_backs_off_from_when_it_failed_not_when_it_began() {
         let hub = silent_hub("", true);
@@ -1077,7 +872,6 @@ mod tests {
             first.state
         );
         assert_eq!(hub.accepts.load(Ordering::SeqCst), 1);
-        // The next request arrives just after the failure, by the same clock.
         let next_at = first_at + took + std::time::Duration::from_millis(50);
         let url = hub.url.clone();
         let next = within(std::time::Duration::from_millis(500), move || {
@@ -1097,8 +891,6 @@ mod tests {
         );
     }
 
-    /// A read of `url`, a hub that refuses every connection: `Ok` only when
-    /// the hub was not asked.
     fn read_refused(caches: &FleetCaches, url: &str, now: SystemTime) -> crate::FleetRead {
         let url = url.to_string();
         read_fleet_cached(caches, FleetScope::Work, now, move || {
@@ -1106,10 +898,6 @@ mod tests {
         })
     }
 
-    /// A request that read the clock before another request published a
-    /// newer window (it waited on the lock meanwhile) is served that window:
-    /// a window up to a TTL newer than the request is fresh, not a reason to
-    /// read the hub again and move the window's time backward.
     #[test]
     fn a_window_published_after_the_request_began_is_fresh() {
         let hub = "redis://127.0.0.1:1";
@@ -1123,8 +911,7 @@ mod tests {
         );
         assert_eq!(read.records.len(), 1);
 
-        // A window an hour ahead is a clock that stepped backward (#2479):
-        // not fresh, so the hub is asked (and refuses).
+        // Why: #2479.
         let caches = seeded_past_ttl(hub, t0 + std::time::Duration::from_secs(3_600));
         let read = read_refused(&caches, hub, t0);
         assert!(
@@ -1134,8 +921,6 @@ mod tests {
         );
     }
 
-    /// No URL is `Off` even with a fresh window held: the window came from a
-    /// hub this process is no longer configured for.
     #[test]
     fn no_url_is_off_whatever_the_window_holds() {
         let t0 = SystemTime::now();
@@ -1145,8 +930,6 @@ mod tests {
         assert!(read.records.is_empty(), "a hub's window was served with no URL set");
     }
 
-    /// Another hub's fresh window, or its recent failure, is never served:
-    /// the windows start over and the new hub is asked.
     #[test]
     fn another_hubs_window_or_failure_is_never_served() {
         let (a, b) = ("redis://127.0.0.1:1", "redis://127.0.0.1:2");
@@ -1170,8 +953,6 @@ mod tests {
         );
     }
 
-    /// A refresh that ends after the windows moved to another hub installs
-    /// nothing: its records are from a hub no longer configured.
     #[test]
     fn a_refresh_of_a_hub_no_longer_held_is_dropped() {
         let t0 = SystemTime::now();
@@ -1200,12 +981,7 @@ mod tests {
         );
     }
 
-    /// Eight requests past the TTL against a hub that answers the connect and
-    /// never a read (the slowest failure: the connect, then both pipelined
-    /// replies' bounds): one of them asks the hub, the others wait at most for that one attempt, and
-    /// none waits behind another's I/O in turn. Every one is served the last
-    /// window, marked stale, and the hub saw one connection. A read just
-    /// after, inside the TTL of the failure, does not ask again.
+    /// Why: #3217.
     #[test]
     fn concurrent_reads_never_queue_behind_a_hub_that_never_answers() {
         let hub = silent_hub("", true);
@@ -1247,8 +1023,6 @@ mod tests {
         took.sort();
         eprintln!("8 concurrent reads against a silent hub: {took:?}");
         let margin = std::time::Duration::from_millis(300);
-        // The one that asked: the connect, then its two pipelined replies'
-        // bounds. The seven that waited: at most one round trip's bound.
         assert!(
             took[7]
                 < darkmux_flow::REDIS_CONNECT_TIMEOUT
@@ -1275,7 +1049,6 @@ mod tests {
             "one attempt reached the hub, not one per request"
         );
 
-        // Inside the TTL of that failure, nothing asks the hub again.
         let url = hub.url.clone();
         let again = within(one_bound(), move || {
             let began = std::time::Instant::now();
@@ -1392,8 +1165,6 @@ mod tests {
         );
     }
 
-    /// The realistic fixture as the hub would hand it over: stream entries
-    /// with ids, read into the window's compact form.
     fn compact_fixture(n: usize) -> (Vec<Value>, FleetRecords) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1413,17 +1184,12 @@ mod tests {
         (whole, FleetRecords(Arc::new(compact)))
     }
 
-    /// (d) without a hub, so it runs wherever the suite runs: every reader
-    /// of the window answers the same from the compact form as from the
-    /// whole records, on the realistic fixture.
     #[test]
     #[serial_test::serial]
     fn every_reader_answers_the_same_from_the_compact_form() {
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         let (whole, compact) = compact_fixture(1_500);
-        // This machine's own records land in both sinks: the day files hold
-        // a third of the fleet's records too (without a hub id), so every
-        // reader's de-duplication against the local walk is exercised.
+        // The day files hold a third of the fleet's records too, so de-duplication against the local walk runs.
         let flows = tempfile::tempdir().unwrap();
         let mut days: std::collections::BTreeMap<String, String> = Default::default();
         for r in whole.iter().step_by(3) {
@@ -1491,7 +1257,6 @@ mod tests {
                 crate::runs::mission_owner_machine(flows.path(), &compact, mission),
                 crate::runs::mission_owner_machine(flows.path(), &whole, mission)
             );
-            // The catalog serves whole records, byte for byte.
             assert_eq!(
                 crate::collect_records_by_field(flows.path(), &compact, "mission_id", mission),
                 crate::collect_records_by_field(flows.path(), &whole, "mission_id", mission)
@@ -1500,7 +1265,6 @@ mod tests {
         let full: Vec<Value> = compact.iter().map(FleetRecord::full).collect();
         assert_eq!(full, whole, "every record is still served whole");
 
-        // A dispatch replay joins the machine's samples in its window, served whole.
         let session = "task-0001-1-implement-the-incremental-reader-and-tests";
         let (records, _, _) =
             crate::collect_records_by_field(flows.path(), &whole, "session_id", session);
@@ -1540,8 +1304,6 @@ mod tests {
         assert_eq!(a, b);
     }
 
-    /// The snapshot file a remote `run-list` reads is the compact form: under
-    /// half the whole records' JSON on the realistic fixture.
     #[test]
     fn the_snapshot_file_is_the_compact_form() {
         let (whole, compact) = compact_fixture(3_000);
@@ -1575,12 +1337,7 @@ mod tests {
         .is_none());
     }
 
-    /// (#3210) A peer's prompt-phase heartbeats ride the hub (its opener and
-    /// the engine's prefill reports), and every receiving hop the viewer reads
-    /// keeps them whole: the live tail's date filter, `/flow/:date`'s hub read
-    /// and its union with the local day file, and a replay route's window
-    /// (`/flow-dispatch/:id`, `/flow-mission/:id`), which holds a heartbeat
-    /// without its payload and must serve it from the entry's text.
+    /// Why: #3210.
     #[test]
     fn a_peers_prompt_heartbeats_reach_every_route_whole() {
         let beat = |ts: &str, payload: Value| {
@@ -1593,10 +1350,8 @@ mod tests {
         let report = beat("2026-10-18T01:00:09Z", json!({ "turn_seq": 1, "cumulative_chars": 0, "generated_chars": 0, "prompt_processed": 1024, "prompt_total": 20_480 }));
         let progress = |r: &Value| (r["payload"]["prompt_processed"].as_u64(), r["payload"]["prompt_total"].as_u64());
 
-        // The live tail (`/flow/:date/stream`): only the date filters an entry.
         assert!(crate::record_ts_matches_date(&report, "2026-10-18"));
 
-        // `/flow/:date`: the hub read, then the union with this machine's file.
         let entry = |id: &str, text: &str| {
             redis::Value::Array(vec![
                 redis::Value::BulkString(id.as_bytes().to_vec()),
@@ -1608,15 +1363,11 @@ mod tests {
         assert_eq!(hub.len(), 2);
         assert_eq!(hub[0]["payload"]["prompt_chars"], 90_000);
         assert_eq!(progress(&hub[1]), (Some(1024), Some(20_480)));
-        // A peer's beat has no twin on this machine: the union keeps it. The
-        // writer's own copy (no hub id) is the same record as the hub's.
         let own = darkmux_flow::reader::parse_value(&report).unwrap();
         let union = crate::union_flow_records(hub.clone(), vec![own]);
         assert_eq!(union.len(), 2, "the local copy of a hub record is one record: {union:?}");
         assert_eq!(progress(&union[1]), (Some(1024), Some(20_480)));
 
-        // A replay route: the window drops a heartbeat's payload, the route
-        // serves the whole record from the entry's text.
         let window = FleetRecords(Arc::new(vec![
             Arc::new(FleetRecord::from_entry("1-0", &opener).unwrap()),
             Arc::new(FleetRecord::from_entry("2-0", &report).unwrap()),

@@ -1,16 +1,10 @@
-//! (#3450) The servers darkmux starts (Tensorfold, rec's Flint) on the
-//! `machine` verbs: `machine status` lists them beside darkmux's LM Studio
-//! loads and counts a profile served by one as loaded, and `machine eject`
-//! stops them. Which server is darkmux's is its record matching the live
-//! process (contract 4), read through `darkmux_profiles::engine::server`;
-//! nothing here decides it again.
+//! Which server is darkmux's is its record matching the live process (contract 4), decided in
+//! `darkmux_profiles::engine::server`, never here. Why: #3450.
 
 use darkmux_profiles::ownership::ServerEjectSummary;
 use darkmux_serve::wire::EngineServer;
 use darkmux_types::style;
 
-/// `machine status`'s section for darkmux's servers, or nothing when none
-/// runs. `now_ms` is the clock their uptime is read against.
 pub(crate) fn status_section(servers: &[EngineServer], now_ms: u64) -> String {
     if servers.is_empty() {
         return String::new();
@@ -32,8 +26,6 @@ pub(crate) fn status_section(servers: &[EngineServer], now_ms: u64) -> String {
     out
 }
 
-/// What a server is doing: its uptime when it answers, else what its
-/// silence means (`EngineServer::silent_word`: starting, or not answering).
 fn state_words(s: &EngineServer, now_ms: u64) -> String {
     if s.answering {
         format!("up {}", uptime(now_ms.saturating_sub(s.started_at_ms)))
@@ -42,7 +34,6 @@ fn state_words(s: &EngineServer, now_ms: u64) -> String {
     }
 }
 
-/// An uptime in its two largest units: `45s`, `12m`, `3h12m`, `2d4h`.
 fn uptime(ms: u64) -> String {
     let s = ms / 1000;
     match s {
@@ -53,21 +44,15 @@ fn uptime(ms: u64) -> String {
     }
 }
 
-/// Whether `m`, a model on an endpoint darkmux starts servers for, is served
-/// now: darkmux's server on its endpoint runs its id at its declared context.
 pub(crate) fn serves(servers: &[EngineServer], m: &darkmux_types::ProfileModel) -> bool {
     let endpoint = m.endpoint.as_ref().and_then(|e| e.named_id());
     servers.iter().any(|s| Some(s.endpoint.as_str()) == endpoint && s.model == m.id && m.n_ctx == Some(s.n_ctx))
 }
 
-/// Whether darkmux starts a server for `m` (its endpoint is Tensorfold or
-/// rec's Flint), so its residency is a server, not an LM Studio load.
 pub(crate) fn on_a_server(m: &darkmux_types::ProfileModel) -> bool {
     m.endpoint_kind().is_ok_and(|k| k.starts_servers())
 }
 
-/// `machine eject`'s lines for darkmux's servers, before the LM Studio half:
-/// stdout and stderr, and whether a stop failed. Nothing when none runs.
 pub(crate) fn eject_lines(summary: &ServerEjectSummary, dry_run: bool) -> (String, String, bool) {
     if summary.is_empty() {
         return (String::new(), String::new(), false);
@@ -92,7 +77,6 @@ pub(crate) fn eject_lines(summary: &ServerEjectSummary, dry_run: bool) -> (Strin
     (out, err, !summary.failed.is_empty())
 }
 
-/// The eject's one summary line for the servers.
 fn summary_line(summary: &ServerEjectSummary, dry_run: bool) -> String {
     let mut line = format!("{} {} engine server(s)", if dry_run { "would stop" } else { "stopped" }, summary.stopped.len());
     let counts = [
@@ -138,12 +122,10 @@ mod tests {
         }
     }
 
-    /// (#3450) Each server is a line: model, context, engine, endpoint, port,
-    /// pid, and its uptime, or "starting the model" while it does not answer.
+    /// Why: #3450.
     #[test]
     fn the_status_section_names_each_server_and_its_uptime() {
         let now = 1_000_000 + (3 * 3600 + 12 * 60 + 5) * 1000;
-        // `tg` started a minute ago: its start is young.
         let young = EngineServer { started_at_ms: now - 60_000, ..server("tg", "TensorFold/b", 8192, false) };
         let text = status_section(&[server("tf", "TensorFold/q38", 262_144, true), young], now);
         assert!(text.contains("darkmux engine servers (2):"), "{text}");
@@ -154,9 +136,7 @@ mod tests {
         assert_eq!(status_section(&[], now), "", "no server, no section");
     }
 
-    /// A resident server too busy to answer the listing read "starting the
-    /// model" hours after it started. Past the start bound no start is still
-    /// running, so it does not answer.
+    /// Why: #3532.
     #[test]
     fn a_server_silent_past_the_start_bound_reads_not_answering() {
         let bound = darkmux_profiles::engine::server::START_BOUND.as_millis() as u64;
@@ -168,8 +148,7 @@ mod tests {
         assert!(early.contains("starting the model"), "{early}");
     }
 
-    /// The viewer words a silent server on the same bound: its mirror of
-    /// `START_BOUND` must say the same number of minutes.
+    /// The viewer's mirror of `START_BOUND` must say the same minutes. Why: #3532.
     #[test]
     fn the_viewer_mirrors_the_start_bound() {
         let ts = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/src/lib/engineServers.ts")).unwrap();
@@ -185,8 +164,7 @@ mod tests {
         assert_eq!(uptime((26 * 3600 + 30) * 1000), "1d2h");
     }
 
-    /// (#3450) A model is served when darkmux's server on its endpoint runs
-    /// its id at its context; another endpoint, model or context is not.
+    /// Why: #3450.
     #[test]
     fn a_model_is_served_by_its_endpoints_server_at_its_context() {
         let servers = [server("tf", "TensorFold/q38", 262_144, true)];
@@ -196,7 +174,7 @@ mod tests {
         assert!(!serves(&servers, &on("tf", "TensorFold/other", 262_144)), "another model");
     }
 
-    /// (#3450) What the eject did with each server, and a summary line.
+    /// Why: #3450.
     #[test]
     fn the_eject_lines_say_what_stopped_what_was_kept_and_what_failed() {
         let one = |e: &str| EjectedServer { endpoint: e.into(), model: format!("m/{e}"), pid: 7, without_lock: false };

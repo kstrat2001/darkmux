@@ -2,19 +2,9 @@
     use crew::types::{NodeStatus, Phase, PhaseStatus, Task};
     use std::process::Command;
 
-    /// (#1402) `darkmux-serve`'s `mission_graph::mission_step_kind_display_name`
-    /// is a STATIC literal table (that crate can't depend on this root
-    /// binary crate — see its own doc for why) for the three `mission.*`
-    /// Tier 3 kinds this module owns. This is the "conformance test in a
-    /// crate that sees both" #1352's tiering doctrine asks for instead of
-    /// unguarded duplication: THIS crate depends on `darkmux-serve` (to
-    /// embed the daemon) AND owns these kinds, so it's the one place that
-    /// can pin the static table against the REAL `StepKind::display_name()`
-    /// each kind returns.
+    /// Why: #1402.
     #[test]
     fn mission_step_kind_display_names_match_this_crates_static_table() {
-        // (#1530 Packet 3b-1) All three kinds are now stateless unit
-        // structs — no per-run fields to fill in.
         let worktree = MissionWorktreeStepKind;
         let coder = MissionCoderStepKind;
         let verify = MissionVerifyStepKind;
@@ -32,11 +22,7 @@
         }
     }
 
-    /// The seat class of each coder-phase kind, pinned by value: the worktree
-    /// kind runs no model (`NoModel`, so it schedules under the dispatch-free
-    /// cap, #2394); the coder and the verify (code-reviewer) seats need a local
-    /// model, and with no run context on the artifact bus say so as an
-    /// unresolved local seat rather than claiming no model.
+    /// Why: #2394.
     #[test]
     fn coder_phase_kinds_claim_the_seat_class_pinned_for_each() {
         use crew::step_kinds::SeatClaim;
@@ -77,10 +63,6 @@
         }
     }
 
-    /// The coder's tokens are the dispatch result's fold, never a second read
-    /// of the model-writable out-dir: here the out-dir holds a trajectory
-    /// reporting 999 tokens and the fold 130. With no fold the count is zero,
-    /// whatever the out-dir holds.
     #[test]
     fn coder_tokens_come_from_the_dispatch_fold_not_the_out_dir() {
         let completed = |prompt: u64, completion: u64| {
@@ -109,32 +91,23 @@
         assert_eq!(coder_tokens(&result).total, 0, "no fold: the out-dir is never read");
     }
 
-    /// (#816) conventions_branch: template + ticket → conventioned ref;
-    /// ticketless mission or invalid expansion → darkmux default (soft
-    /// fallback, never an error).
+    /// Why: #816.
     #[test]
     fn conventions_branch_expands_and_falls_back() {
         let s = phase("s1-fix", "m1", PhaseStatus::Planned);
         let mut m = mission("m1", "desc");
         let conv: crate::conventions::Conventions =
             serde_json::from_str(r#"{"branch_template":"{ticket}/{phase}"}"#).unwrap();
-        // ticketless → default
         assert_eq!(conventions_branch(&s, &m, Some(&conv)), "darkmux/s1-fix");
-        // ticketed → conventioned
         m.ticket = Some("SAMPLE-4101".into());
         assert_eq!(conventions_branch(&s, &m, Some(&conv)), "SAMPLE-4101/s1-fix");
-        // no conventions at all → default
         assert_eq!(conventions_branch(&s, &m, None), "darkmux/s1-fix");
-        // template expanding to an invalid ref → default
         let bad: crate::conventions::Conventions =
             serde_json::from_str(r#"{"branch_template":"-{phase}"}"#).unwrap();
         assert_eq!(conventions_branch(&s, &m, Some(&bad)), "darkmux/s1-fix");
     }
 
-    /// (#815) With a mission-level source_input, the coder brief carries the
-    /// compiled description AND the verbatim operator prose under the
-    /// provenance-tagged block; without one (hand-authored / pre-#815
-    /// missions) the brief is the bare description, unchanged.
+    /// Why: #815.
     #[test]
     fn coder_brief_appends_verbatim_source_when_present() {
         let s = phase("s1", "m1", PhaseStatus::Planned);
@@ -145,9 +118,7 @@
         assert!(brief.contains("<operator-source-input>"), "provenance tag present");
         assert!(brief.contains("Do NOT rename fields."), "verbatim constraint survives");
         assert!(brief.contains("THIS text is authoritative"), "authority statement present");
-        // The preamble must read as clean prose — no literal space-runs from
-        // string-continuation mistakes (QA caught exactly this on the first
-        // cut; the model-facing text is the product here).
+        // The model-facing text is the product: no space-runs from string continuations.
         assert!(
             !brief.contains("  "),
             "brief preamble contains a literal space-run: {brief:?}"
@@ -160,7 +131,6 @@
         let s = phase("s1", "m1", PhaseStatus::Planned);
         let m = mission("m1", "compiled summary");
         assert_eq!(coder_brief(&s, &m, &[], &[], &[]), "desc s1");
-        // Whitespace-only source_input behaves as absent.
         let mut m2 = mission("m1", "compiled summary");
         m2.source_input = Some("   \n ".into());
         assert_eq!(coder_brief(&s, &m2, &[], &[], &[]), "desc s1");
@@ -182,9 +152,7 @@
         );
         assert!(brief.contains("- Do NOT rename the APIM key field."), "{brief:?}");
         assert!(brief.contains("- The verify command is `cargo test -p foo`"), "{brief:?}");
-        // (#453) Corrections are framed as findings-to-verify, not directives —
-        // the reframe of the prior "Honor them — do not re-make these mistakes"
-        // anchoring framing. Assert the verify-against-workspace framing is present.
+        // Why: #453.
         assert!(
             brief.contains("not a fact about your current workspace"),
             "hypothesis-to-verify framing present: {brief:?}"
@@ -193,19 +161,11 @@
             !brief.contains("Honor them"),
             "old anchoring framing must be gone: {brief:?}"
         );
-        // Injected preamble prose must read clean — no literal space-runs from
-        // string-continuation slips (the source-input block has the same guard;
-        // the test notes here are space-run-free, so this covers the framing).
         assert!(!brief.contains("  "), "injected block has a space-run: {brief:?}");
-        // Empty corrections leave the brief unchanged — the no-op the dispatch
-        // hits on an honest first run with no prior adjudication.
         assert_eq!(coder_brief(&s, &m, &[], &[], &[]), "desc s1");
     }
 
-    /// (#994 retrieve+inject) The detected-cautions block injects independently
-    /// of the corrections block (either / both / neither), names the firing's
-    /// file as the "where", carries the findings-to-verify framing (#453), and
-    /// orders authored corrections before auto-detected cautions.
+    /// Why: #994.
     #[test]
     fn coder_brief_injects_detected_cautions() {
         let s = phase("s1", "m1", PhaseStatus::Planned);
@@ -215,7 +175,6 @@
             "- [reasoning-loop] same reasoning repeated 3× in 6 turns".to_string(),
         ];
 
-        // Cautions alone (no corrections).
         let brief = coder_brief(&s, &m, &[], &[], &cautions);
         assert!(brief.starts_with("desc s1"), "base description leads: {brief:?}");
         assert!(brief.contains("<detected-cautions>"), "cautions block present: {brief:?}");
@@ -229,23 +188,18 @@
             !brief.contains("<prior-adjudication-corrections>"),
             "no corrections block when corrections are empty: {brief:?}"
         );
-        // Model-facing prose must read clean — no string-continuation space-runs.
         assert!(!brief.contains("  "), "cautions block has a space-run: {brief:?}");
 
-        // Both blocks coexist; authored corrections precede auto-detected cautions.
         let corrections = vec!["Do not rename the field.".to_string()];
         let both = coder_brief(&s, &m, &[], &corrections, &cautions);
         let corr_at = both.find("<prior-adjudication-corrections>").unwrap();
         let caut_at = both.find("<detected-cautions>").unwrap();
         assert!(corr_at < caut_at, "corrections (authored) precede detected cautions: {both:?}");
 
-        // Neither → bare description.
         assert_eq!(coder_brief(&s, &m, &[], &[], &[]), "desc s1");
     }
 
-    /// (#994) The lessons block injects independently, carries the FOLLOW
-    /// framing (authoritative, not verify — distinct from cautions), and orders
-    /// base → lessons → corrections → cautions.
+    /// Why: #994.
     #[test]
     fn coder_brief_injects_lessons_authoritative_and_first() {
         let s = phase("s1", "m1", PhaseStatus::Planned);
@@ -255,7 +209,6 @@
         let corrections = vec!["Do not rename the field.".to_string()];
         let cautions = vec!["- [cycle] looped on src/x.rs".to_string()];
 
-        // Lessons alone.
         let brief = coder_brief(&s, &m, &lessons, &[], &[]);
         assert!(brief.starts_with("desc s1"), "task leads: {brief:?}");
         assert!(brief.contains("<lessons>"), "lessons block present: {brief:?}");
@@ -266,7 +219,6 @@
         );
         assert!(!brief.contains("  "), "lessons block has a space-run: {brief:?}");
 
-        // All three present: base → lessons → corrections → cautions.
         let all = coder_brief(&s, &m, &lessons, &corrections, &cautions);
         let less_at = all.find("<lessons>").unwrap();
         let corr_at = all.find("<prior-adjudication-corrections>").unwrap();
@@ -276,17 +228,10 @@
             "authored lessons lead, then corrections, then auto-detected cautions: {all:?}"
         );
 
-        // Empty lessons → no block.
         assert!(!coder_brief(&s, &m, &[], &corrections, &cautions).contains("<lessons>"));
     }
 
-    /// (#1256 frozen-text / #1426 ship-4) GOLDEN: the FULLY-ASSEMBLED coder
-    /// brief with the operator source-input and ALL THREE injected blocks
-    /// populated, byte-locked. The launch coder-phase path is now the ONLY
-    /// producer of this model-facing text; per the frozen-model-facing-text
-    /// contract, "frozen" means one hash — a drive-by rewording of any block's
-    /// framing (or a lost block, the class of the retired-verb collapse's
-    /// near-miss) fails here, not in production dispatches.
+    /// Why: #1256.
     #[test]
     fn coder_brief_fully_assembled_matches_the_golden_byte_for_byte() {
         let m = {
@@ -330,10 +275,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(brief, golden, "the assembled coder brief is frozen model-facing text (#1256)");
     }
 
-    /// (#994) `engagement_lessons` reads the lessons.db store and formats
-    /// entries as bullets — the file scope rendered as the "where", the why in
-    /// the body. `#[serial]` — mutates DARKMUX_HOME (which collapses both
-    /// lessons tiers to one db, so the read is exercised single-store).
+    /// Why: #994.
     #[test]
     #[serial_test::serial]
     fn engagement_lessons_reads_lessons_db() {
@@ -375,10 +317,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    /// (#1002) A lesson scoped to a file this dispatch will touch sorts ahead of
-    /// an engagement-level one, even when the engagement-level lesson is newer
-    /// (so the boost — not mere recency — is what flips the order). `#[serial]`
-    /// — mutates DARKMUX_HOME.
+    /// Why: #1002.
     #[test]
     #[serial_test::serial]
     fn engagement_lessons_boosts_file_in_play() {
@@ -387,10 +326,8 @@ edit loop detected on src/widget.rs in an earlier dispatch
         unsafe { std::env::set_var("DARKMUX_HOME", tmp.path()) };
         {
             let conn = crew::lessons::open_at(&crew::lessons::repo_db_path()).unwrap();
-            // file-scoped lesson added FIRST (older updated_ts)...
             crew::lessons::add(&conn, "Target rule", "why", Some("./src/target.rs"), None).unwrap();
-            // ...engagement-level lesson added SECOND (newer) — by recency this
-            // would come first; the file-in-play boost must put the target first.
+            // By recency this would come first: the boost must put the target first.
             crew::lessons::add(&conn, "House style", "applies everywhere", None, None).unwrap();
         }
         let intent: std::collections::HashSet<String> =
@@ -409,12 +346,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    /// (#1004) The loop-lab A/B context builder wraps the repo's authored
-    /// lessons in the real `<lessons>` block (no mission → no cautions). The
-    /// block is the same one a coder dispatch would inject (shared
-    /// `append_injected_blocks`). `#[serial]` — mutates DARKMUX_HOME.
-    /// (#2902 re-review C4) The lab A/B brief is budgeted for the model that
-    /// reads it: with the workload's role, the selected model's window.
+    /// Why: #1004, #2902.
     #[test]
     #[serial_test::serial]
     fn the_lab_brief_is_budgeted_for_the_roles_selected_model() {
@@ -456,12 +388,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!ctx.contains("<detected-cautions>"), "no mission → no cautions block: {ctx:?}");
     }
 
-    /// (#994 retrieve+inject) The caution reader: collects detector telemetry
-    /// firings for a mission's EXACT dispatch session ids, deduped + ranked
-    /// severity-then-recency, naming the firing's file. Excludes non-detector
-    /// telemetry, non-telemetry categories, and sibling missions (same
-    /// exact-set scope + sibling-bleed guard as the adjudication notes).
-    /// `#[serial]` — mutates the shared DARKMUX_FLOWS_DIR.
+    /// Why: #994.
     #[test]
     #[serial_test::serial]
     fn mission_cautions_filters_scopes_and_ranks() {
@@ -489,9 +416,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         unsafe { std::env::set_var("DARKMUX_FLOWS_DIR", tmp.path()) };
 
         let auth_ids = crew::corrections::PhaseSessions::new("auth", ["s1", "s2"].map(String::from));
-        // Empty intent + a root with no matching files: no file-in-play boost
-        // and (no code_hash on these records) no staleness reorder, so this
-        // exercises the severity-then-recency fallthrough unchanged.
+        // No intent and no code_hash: only the severity-then-recency order applies.
         let no_intent = std::collections::HashSet::new();
         let cautions = mission_cautions(&auth_ids, &no_intent, tmp.path());
         let unknown = mission_cautions(&crew::corrections::PhaseSessions::new("auth", []), &no_intent, tmp.path());
@@ -525,12 +450,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(unknown.is_empty(), "an empty session-id set reads as none");
     }
 
-    /// (#2887 F5) `repetition` (the degeneracy gate + reasoning checkpoint,
-    /// #2887) is darkmux-internal vocabulary about THIS run's own output —
-    /// not a finding about a file or pattern the next dispatch should be
-    /// cautioned about. Before this exclusion, a mission whose gate fired
-    /// repeatedly would inject up to one bullet per flagged observation into
-    /// every future dispatch's brief.
+    /// Why: #2887.
     #[test]
     #[serial_test::serial]
     fn mission_cautions_excludes_repetition_kind() {
@@ -540,7 +460,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
             concat!(
                 r#"{"ts":"2026-06-22T10:00:00Z","category":"telemetry","source":"detector","action":"telemetry.detector","session_id":"rep.phase.s1","handle":"coder","payload":{"kind":"cycle","severity":"warn","detail":"`edit` called 3×","area":{"files":["src/x.rs"]}}}"#, "\n",
                 r#"{"ts":"2026-06-22T10:01:00Z","category":"telemetry","source":"detector","action":"telemetry.detector","session_id":"rep.phase.s1","handle":"coder","payload":{"kind":"repetition","severity":"warn","detail":"observation 17: tail_ratio=0.242 over 68000 characters: the degeneracy gate judged this repeating (#2836)"}}"#, "\n",
-                // (#2799) A refused compaction is the same class: never a caution.
+                // A refused compaction is the same class. Why: #2799.
                 r#"{"ts":"2026-06-22T10:02:00Z","category":"telemetry","source":"detector","action":"telemetry.detector","session_id":"rep.phase.s1","handle":"coder","payload":{"kind":"compaction_skipped","severity":"info","detail":"compaction triggered at turn 7 (generation 3, 42 messages) and refused: summary too long; the thread is unchanged (#2797)"}}"#, "\n",
             ),
         )
@@ -572,7 +492,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    // ─── (#1002) intent extraction + file-in-play / staleness ranking ────
 
     #[test]
     fn intent_files_extracts_path_like_tokens() {
@@ -583,7 +502,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(got.contains("crates/darkmux-crew/src/lessons.rs"));
         assert!(got.contains("Cargo.toml"));
         assert!(got.contains("src/main.rs"), "normalized ./src/main.rs: {got:?}");
-        // Prose with a trailing dot is not a path.
         assert!(!got.iter().any(|f| f == "e.g" || f == "g"));
     }
 
@@ -594,9 +512,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(normalize_path_lexical("src/x.rs/"), "src/x.rs");
     }
 
-    /// (#1002) A caution about a file this dispatch will touch (intent match)
-    /// outranks an engagement-level / other-file one, even when the other is
-    /// newer. `#[serial]` — mutates the shared DARKMUX_FLOWS_DIR.
+    /// Why: #1002.
     #[test]
     #[serial_test::serial]
     fn mission_cautions_ranks_file_in_play_first() {
@@ -617,8 +533,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         let ids = crew::corrections::PhaseSessions::new("m", ["s1".to_string()]);
         let intent: std::collections::HashSet<String> =
             ["src/target.rs"].iter().map(|s| s.to_string()).collect();
-        // workspace_root has no such files → no code_hash on records anyway → no
-        // staleness reorder; this isolates the file-in-play boost.
+        // No code_hash on these records: this isolates the file-in-play boost.
         let cautions = mission_cautions(&ids, &intent, tmp.path());
 
         unsafe {
@@ -634,9 +549,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    /// (#1002 + #1001) A caution whose firing-time `code_hash` no longer matches
-    /// the file's current content (stale) is de-prioritized below a fresh one.
-    /// `#[serial]` — mutates the shared DARKMUX_FLOWS_DIR.
+    /// Why: #1002, #1001.
     #[test]
     #[serial_test::serial]
     fn mission_cautions_ranks_fresh_over_stale() {
@@ -667,8 +580,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         unsafe { std::env::set_var("DARKMUX_FLOWS_DIR", flows.path()) };
 
         let ids = crew::corrections::PhaseSessions::new("m", ["s1".to_string()]);
-        // No intent match for either (neither file is in play) so the only
-        // discriminator is freshness.
         let cautions = mission_cautions(&ids, &std::collections::HashSet::new(), ws.path());
 
         unsafe {
@@ -684,23 +595,17 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    // ─── (#1011) proportional injected-context budget + distribution ─────
 
     #[test]
     fn budget_chars_scales_with_window_and_floors_at_min() {
-        // fraction × window × 4 chars/token.
         assert_eq!(budget_chars_for(Some(100_000), 0.15), (100_000f64 * 0.15) as usize * 4);
-        // A bigger window → a bigger budget (auto-scaling from one fraction).
         assert!(budget_chars_for(Some(100_000), 0.15) > budget_chars_for(Some(8_000), 0.15));
-        // A pathologically small window still floors at the minimum.
         assert_eq!(budget_chars_for(Some(10), 0.15), 2_000);
-        // Unresolved window → the default fallback (non-zero, above the floor).
         assert!(budget_chars_for(None, 0.15) > 2_000);
     }
 
     fn bullets(prefix: &str, n: usize, len: usize) -> Vec<String> {
-        // Each bullet is exactly `len` chars (prefix + padding) for predictable
-        // budget math.
+        // Each bullet is exactly `len` chars, for predictable budget math.
         (0..n)
             .map(|i| {
                 let head = format!("{prefix}{i}:");
@@ -711,7 +616,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
     #[test]
     fn allocate_gives_each_nonempty_category_its_floor() {
-        // Generous budget: everything fits, nothing is dropped.
         let corr = bullets("c", 3, 50);
         let caut = bullets("a", 3, 50);
         let less = bullets("l", 3, 50);
@@ -722,21 +626,17 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
     #[test]
     fn allocate_caps_cautions_so_they_cannot_flood() {
-        // Only cautions have content, and a LOT of it. The cautions cap (35% of
-        // budget) bounds them even though the whole pool is otherwise free.
+        // The cautions cap bounds them even with the rest of the pool free.
         let caut = bullets("a", 100, 100); // 100 bullets × 100 chars ≈ 10 100 chars demand
         let budget = 10_000;
         let (_, rca, _) = allocate_injected_context(Vec::new(), caut, Vec::new(), budget);
         let used: usize = rca.iter().map(|s| s.len() + 1).sum::<usize>().saturating_sub(1);
-        // ≤ 35% of budget (+ one bullet's slack for the boundary item).
         assert!(used <= (budget * 35 / 100) + 101, "cautions capped near 35%: used={used}");
         assert!(!rca.is_empty(), "but still get their floor");
     }
 
     #[test]
     fn allocate_reallocates_empty_floors_and_prioritizes_corrections() {
-        // No lessons, no cautions → their floors return to the pool, so the
-        // high-authority corrections can use the whole budget.
         let corr = bullets("c", 50, 100); // 50 × 100 ≈ 5 049 chars demand
         let budget = 6_000;
         let (rc, rca, rl) =
@@ -747,21 +647,14 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
     #[test]
     fn allocate_floor_protects_corrections_from_a_caution_flood() {
-        // Cautions demand far exceeds budget, but corrections' floor guarantees
-        // it lands regardless (the doom-loop's named failure: a correction
-        // evaporating under a flood).
+        // The corrections floor guarantees it lands under a flood of cautions.
         let corr = bullets("c", 2, 100);
         let caut = bullets("a", 200, 100);
         let (rc, _, _) = allocate_injected_context(corr, caut, Vec::new(), 8_000);
         assert_eq!(rc.len(), 2, "both corrections survive the caution flood");
     }
 
-    /// (#849 half 1) The brief-injection reader: collects adjudication notes
-    /// for a mission's EXACT dispatch session ids, dedups, and excludes other
-    /// sources + sibling missions. The load-bearing case is the sibling-mission
-    /// regression QA caught: `auth-v2`'s notes must NOT bleed into `auth` (a
-    /// prefix match on `auth` would, since `auth-v2.phase.s1` starts with
-    /// `auth`). `#[serial]` — mutates the shared DARKMUX_FLOWS_DIR.
+    /// Why: #849.
     #[test]
     #[serial_test::serial]
     fn mission_adjudication_notes_reads_family_and_filters() {
@@ -775,9 +668,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
                 r#"{"ts":"2026-06-21T11:00:00Z","action":"operator.note","source":"adjudication","session_id":"auth.phase.s2","handle":"Use cargo test -p foo."}"#, "\n",
                 // exact duplicate of the first — must not repeat
                 r#"{"ts":"2026-06-21T11:30:00Z","action":"operator.note","source":"adjudication","session_id":"auth.phase.s1","handle":"Do not rename the field."}"#, "\n",
-                // SIBLING mission `auth-v2` (id is a hyphen-extension of `auth`)
-                // — a prefix match would bleed this in; the exact-set match must
-                // NOT (the #849 QA regression).
+                // SIBLING mission `auth-v2`: a prefix match would bleed this in.
                 r#"{"ts":"2026-06-21T11:45:00Z","action":"operator.note","source":"adjudication","session_id":"auth-v2.phase.s1","handle":"Belongs to auth-v2 ONLY."}"#, "\n",
                 // an ORCHESTRATOR (dashboard) note for `auth` — wrong source, skip
                 r#"{"ts":"2026-06-21T12:00:00Z","action":"operator.note","source":"orchestrator","session_id":"auth.phase.s1","handle":"crew shipped it!"}"#, "\n",
@@ -788,8 +679,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         // SAFETY: serialized via #[serial]; restored below.
         unsafe { std::env::set_var("DARKMUX_FLOWS_DIR", tmp.path()) };
 
-        // `auth`'s EXACT dispatch session ids — as run() builds them from the
-        // mission's phases. Note `auth-v2`'s session id is deliberately absent.
         let auth_ids = crew::corrections::PhaseSessions::new("auth", ["s1", "s2"].map(String::from));
         let notes = mission_adjudication_notes(&auth_ids);
         let unknown = mission_adjudication_notes(&crew::corrections::PhaseSessions::new("auth", []));
@@ -811,12 +700,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(unknown.is_empty(), "an empty session-id set reads as none");
     }
 
-    /// (#1000) The debrief gather assembles a mission's review material from
-    /// on-disk mission/phase state + the flow stream: the mission identity, its
-    /// phases + how each ended, the detector cautions, and the reviewer's
-    /// corrections — all scoped to THIS mission's exact dispatch sessions.
-    /// `#[serial]` — mutates DARKMUX_HOME (mission/phase loaders) + the
-    /// DARKMUX_FLOWS_DIR (the collectors read it live per-access).
+    /// Why: #1000.
     #[test]
     #[serial_test::serial]
     fn gather_debrief_assembles_mission_material() {
@@ -882,8 +766,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
         let report = report.expect("mission found");
         assert_eq!(report.mission.id, mid);
-        // The legacy `"closed"` on disk (above) reads as `Finalized` via the
-        // alias, and `MissionStatus` serializes the canonical new word.
+        // The legacy `"closed"` on disk reads as `Finalized` via the alias.
         assert_eq!(report.mission.status, crew::types::MissionStatus::Finalized);
         assert_eq!(report.phases.len(), 2, "both phases surfaced: {:?}", report.phases);
         assert!(
@@ -902,19 +785,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(missing.is_err(), "an unknown mission errors");
     }
 
-    /// (#2406) The debrief names a DEGRADED phase, and names the mix.
-    ///
-    /// The defect: `Degraded` drives `lifecycle::phase_complete` on purpose
-    /// (a degraded phase IS terminal-and-produced-output, and `PhaseStatus`
-    /// has no third terminal), so a phase with 2 completed and 2
-    /// cascade-abandoned steps persists as `complete` — and the debrief,
-    /// which reads only disk, called it plainly `complete`. #2406's display
-    /// fix had moved that phase from wrong-and-loud (`abandoned`) to
-    /// wrong-and-quiet.
-    ///
-    /// The `reason` half is pure wiring: the launcher has been WRITING
-    /// `PhaseOutcome::reason` for some time and nothing ever read it back.
-    /// `#[serial]` — mutates DARKMUX_HOME.
+    /// Why: #2406.
     #[test]
     #[serial_test::serial]
     fn gather_debrief_names_a_degraded_phase_and_its_mix() {
@@ -927,8 +798,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
             format!(r#"{{"id":"{mid}","description":"d","status":"finalized","phase_ids":["p1","p2"],"created_ts":1700000000}}"#),
         )
         .unwrap();
-        // BOTH phases are `complete` ON DISK — which is exactly the point:
-        // nothing about the persisted record distinguishes them.
+        // Both phases are `complete` on disk: nothing persisted distinguishes them.
         for pid in ["p1", "p2"] {
             std::fs::write(
                 mdir.join("phases").join(format!("{pid}.json")),
@@ -980,10 +850,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    /// (#2406) The overlay is one-way and narrow: an envelope `Degraded`
-    /// refines a persisted `Complete` and NOTHING else. Same
-    /// monotone-authority shape the graph lens applies, so a stale or
-    /// hand-edited envelope can never contradict a persisted terminal.
+    /// Why: #2406.
     #[test]
     fn phase_label_with_outcome_only_refines_a_persisted_complete() {
         use crew::envelope::PhaseOutcomeKind;
@@ -1002,8 +869,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
             DebriefPhaseStatus::Running,
             "a live phase is not relabeled by a stale envelope"
         );
-        // No envelope row at all (never finalized, or an envelope written
-        // before `Degraded` existed) → disk, unchanged.
         assert_eq!(phase_label_with_outcome(PhaseStatus::Complete, None), DebriefPhaseStatus::Complete);
         assert_eq!(
             phase_label_with_outcome(PhaseStatus::Complete, Some(PhaseOutcomeKind::Complete)),
@@ -1011,11 +876,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    /// (#2421) `gather_debrief` reads `records_emitted` off a persisted
-    /// `envelope.json` — separate from `finalize_mission`'s own wiring test
-    /// in `darkmux-crew::envelope` (which proves the block gets COMPUTED
-    /// correctly); this proves the debrief command's READ path picks up
-    /// whatever finalize already wrote. `#[serial]` — mutates DARKMUX_HOME.
+    /// Why: #2421.
     #[test]
     #[serial_test::serial]
     fn gather_debrief_reads_records_emitted_from_the_envelope() {
@@ -1062,8 +923,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         }
 
         let report = report.expect("mission found");
-        // The human-readable rendering: top actions by count (highest
-        // first), then the totals line naming dispatch/wall seconds.
         let lines = format_records_emitted_lines(&report.records_emitted);
         let re = report.records_emitted.expect("records_emitted read from envelope.json");
         assert_eq!(re.total_records, 46);
@@ -1094,9 +953,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    /// (#1000) Closing a mission nudges the debrief — and that nudge emits a
-    /// `Stage::Debrief` flow record (the variant's first real emission; #999
-    /// added it unemitted). `#[serial]` — mutates DARKMUX_FLOWS_DIR.
+    /// Why: #1000.
     #[test]
     #[serial_test::serial]
     fn nudge_mission_debrief_emits_debrief_stage_record() {
@@ -1121,16 +978,13 @@ edit loop detected on src/widget.rs in an earlier dispatch
                 continue;
             }
             for line in std::fs::read_to_string(&p).unwrap().lines() {
-                // (#1847) A flow file may hold a line that is not one record
-                // (a partial write, a blank); skip it rather than panic.
+                // A flow file may hold a line that is not one record: skip it. Why: #1847.
                 let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else { continue };
                 if r.get("stage").and_then(|v| v.as_str()) == Some("debrief")
                     && r.get("action").and_then(|v| v.as_str()) == Some("mission.debrief.prompt")
                     && r.get("mission_id").and_then(|v| v.as_str()) == Some("m-x")
                 {
                     found = true;
-                    // The prompt joins the mission's own run session, the one
-                    // its close record lands under.
                     assert_eq!(
                         r.get("session_id").and_then(|v| v.as_str()),
                         Some("m-x.run"),
@@ -1161,12 +1015,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         names.iter().map(|s| s.to_string()).collect()
     }
 
-    /// A no-assignment Task fixture for `StepKind::run` tests that don't
-    /// exercise Task-sourced `role_id`/`profile_name`/`workdir`/`image`
-    /// (#1230/#1341) — the assignment-carrying coder-phase graph shape is now
-    /// covered by `darkmux-crew`'s `mission_config` interpret tests (which
-    /// materialize the built-in `coder-phase.json` and assert the
-    /// `mission.worktree`/`mission.coder`/`mission.verify` kinds).
     fn test_task(id: &str) -> Task {
         Task {
             repo_root: None,
@@ -1202,10 +1050,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
     #[test]
     fn select_phase_auto_picks_single_ready() {
-        // (#1341) Phases are strictly linear — `s2` sits after `s1` in
-        // `phase_ids` order, so it's blocked until `s1` completes; `s3`
-        // belongs to a different mission (`phases`' own `mission_id`
-        // scopes it out regardless of list order).
+        // Strictly linear: `s2` is blocked until `s1` completes; `s3` is another mission's. Why: #1341.
         let phases = vec![
             phase("s1", "m1", PhaseStatus::Planned),
             phase("s2", "m1", PhaseStatus::Planned),
@@ -1222,8 +1067,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(err.to_string().contains("no ready phase"), "{err}");
     }
 
-    /// (#1230 Packet 2, revised #1341) A phase whose predecessor in
-    /// `phase_ids` order has already completed is auto-selected.
+    /// Why: #1341.
     #[test]
     fn select_phase_auto_picks_phase_whose_predecessor_is_complete() {
         let phases = vec![
@@ -1234,8 +1078,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(chosen.id, "s2", "s2's predecessor (s1) is Complete: it's ready");
     }
 
-    /// Companion negative case: same shape, but the predecessor is only
-    /// `Running` (not yet `Complete`) — s2 must NOT be selected.
     #[test]
     fn select_phase_auto_excludes_phase_whose_predecessor_is_still_running() {
         let phases = vec![
@@ -1251,32 +1093,18 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(branch_name("s1"), "darkmux/s1");
     }
 
-    /// `worktree_path` joins `worktrees_base_dir()` — which reads the shared
-    /// `DARKMUX_HOME` env var live, uncached, on every call. This test
-    /// never sets `DARKMUX_HOME` itself, but the two `worktree_path` calls
-    /// below straddle a window in which *another* test can: without
-    /// `#[serial]` this test can interleave with any of the many
-    /// `#[serial]`-marked tests elsewhere in this binary that
-    /// `set_var("DARKMUX_HOME", ...)` then restore it, so the first call can
-    /// observe the operator's real `~/.darkmux` and the second call can
-    /// observe a concurrent test's tempdir — same repo-relative path, two
-    /// different bases, spurious inequality. `#[serial]` closes the window by
-    /// excluding this test from running while any other `#[serial]` test
-    /// (the full set of `DARKMUX_HOME` mutators in this binary) is active.
+    /// Serial: `worktree_path` reads `DARKMUX_HOME` live, which other serial tests set.
     #[test]
     #[serial_test::serial]
     fn worktree_path_is_deterministic_under_repo_name() {
         let p = worktree_path(Path::new("/home/k/proj/darkmux-public"), "s1");
         assert!(p.ends_with("darkmux-public/s1"), "{}", p.display());
-        // Recomputable: same inputs → same path.
         assert_eq!(p, worktree_path(Path::new("/home/k/proj/darkmux-public"), "s1"));
     }
 
     #[test]
     fn parse_main_worktree_picks_first_entry() {
-        // The first `worktree` line is the main working tree; a linked
-        // worktree follows. #846: ship from inside the linked one must still
-        // resolve the repo name from the FIRST entry, not the current tree.
+        // The first `worktree` line is the main working tree. Why: #846.
         let porcelain = "worktree /home/k/proj/darkmux-public\n\
                          HEAD 1111111111111111111111111111111111111111\n\
                          branch refs/heads/main\n\
@@ -1288,8 +1116,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
             parse_main_worktree(porcelain),
             Some(PathBuf::from("/home/k/proj/darkmux-public"))
         );
-        // The repo-name component derived from it is stable regardless of which
-        // tree `mission ship` was invoked from.
         let root = parse_main_worktree(porcelain).unwrap();
         assert!(worktree_path(&root, "s2-foo").ends_with("darkmux-public/s2-foo"));
     }
@@ -1303,7 +1129,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
     #[test]
     fn parse_main_worktree_unquoted_path_roundtrips_verbatim() {
-        // No special chars → git emits the path unquoted; trailing space kept.
         assert_eq!(
             parse_main_worktree("worktree /home/me/repo \nHEAD abc\n"),
             Some(PathBuf::from("/home/me/repo "))
@@ -1312,14 +1137,11 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
     #[test]
     fn parse_main_worktree_decodes_c_quoted_path() {
-        // (#907) git C-quotes paths with special chars: a space-containing or
-        // non-ASCII path is wrapped in quotes with escapes. The leading `"`
-        // signals the quoted form.
+        // Why: #907.
         assert_eq!(
             parse_main_worktree("worktree \"/home/me/my repo\"\nHEAD abc\n"),
             Some(PathBuf::from("/home/me/my repo"))
         );
-        // Escaped tab + backslash + quote.
         assert_eq!(
             parse_main_worktree("worktree \"/tmp/a\\tb\\\\c\\\"d\"\n"),
             Some(PathBuf::from("/tmp/a\tb\\c\"d"))
@@ -1333,12 +1155,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
     #[test]
     fn git_lists_main_worktree_first_from_inside_a_linked_worktree() {
-        // Locks the load-bearing #846 contract against REAL git: invoked from
-        // INSIDE a linked worktree, `git worktree list --porcelain` still lists
-        // the MAIN working tree first — so repo_root() (= this command +
-        // parse_main_worktree) resolves the repo, not the phase dir. A future
-        // git change or an output-ordering refactor that broke this is caught
-        // here. No process-cwd mutation: git is invoked with `current_dir`.
+        // Against real git: from inside a linked worktree the main tree still lists first. Why: #846.
         let tmp = tempfile::TempDir::new().unwrap();
         let main_repo = tmp.path().join("mainrepo");
         let linked = tmp.path().join("linked-phase");
@@ -1358,7 +1175,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         git(&main_repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
         git(&main_repo, &["worktree", "add", "-q", linked.to_str().unwrap(), "-b", "phase-x"]);
 
-        // Invoked FROM the linked worktree — the exact #846 scenario.
         let out = Command::new("git")
             .current_dir(&linked)
             .args(["worktree", "list", "--porcelain"])
@@ -1393,15 +1209,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
     #[test]
     fn the_abort_echo_says_aborted_and_the_finalize_echo_says_finalized() {
-        // (#1660) THE bug: #1627 made a teardown store `Aborted` so it stops
-        // reading as a success — and the line printed right beside that
-        // write still said "Finalized" for both verbs. Three tests pinned
-        // the disk value; none read the echo, which is how one action came
-        // to tell two stories.
-        //
-        // A frontier session parsing this stdout is the reader that matters:
-        // it sees a green check plus the success terminal and concludes the
-        // mission completed.
+        // Why: #1660, #1627.
         let mut m = mission("m-1", "d");
         m.started_ts = Some(1_000);
         m.finalized_ts = Some(1_060);
@@ -1420,17 +1228,12 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(finalized.contains("→ Finalized"), "{finalized}");
         assert!(!finalized.contains("Aborted"), "{finalized}");
 
-        // The control: the fix must not have broken the ordinary duration.
         assert!(finalized.contains("duration=60s"), "{finalized}");
     }
 
     #[test]
     fn a_mission_that_never_started_reports_no_duration_instead_of_56_years() {
-        // (#1660) `started_ts.unwrap_or(0)` treated the epoch as a start
-        // time, so a mission finalized without ever starting printed
-        // `duration=1785…s` — about 56 years. A number that cannot be true
-        // is worse than an honest absence, and this one appears in the same
-        // line an agent parses for the outcome.
+        // Why: #1660.
         let mut m = mission("m-2", "d");
         m.started_ts = None;
         m.finalized_ts = Some(1_785_000_000);
@@ -1443,14 +1246,8 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    // (#1463) `commit_subject_*` and `pr_body_*` tests retired with the
-    // `commit_subject`/`pr_body` helpers — those only fed the retired `ship`
-    // verb's commit/PR authoring, now the frontier orchestrator's job.
 
-    // (#799 part 2) parse_failed_verifiers — the verifier-fabrication backstop's
-    // consumer-side parse. The governing discipline is FALSE-ALARM avoidance:
-    // anything unparseable or absent must read as "nothing failed", never as a
-    // failure — a soft signal that cries wolf is worse than one that stays quiet.
+    // Unparseable or absent reads as nothing failed, never a false alarm. Why: #799.
     fn envelope_with(failed: &str) -> String {
         format!(
             r#"{{"result":"stop","final_assistant":"done","metrics":{{}},"trajectory_path":"/x","failed_tool_invocations":{failed}}}"#
@@ -1470,30 +1267,23 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
     #[test]
     fn parse_failed_verifiers_empty_array_is_empty() {
-        // An honest run stamps an empty array — the no-op case.
         assert!(parse_failed_verifiers(&envelope_with("[]")).is_empty());
     }
 
     #[test]
     fn parse_failed_verifiers_missing_field_is_empty() {
-        // A pre-#799 runtime (or a non-success envelope) omits the field
-        // entirely — must NOT be read as a failure.
         let env = r#"{"result":"stop","final_assistant":"done","metrics":{}}"#;
         assert!(parse_failed_verifiers(env).is_empty());
     }
 
     #[test]
     fn parse_failed_verifiers_malformed_json_is_empty() {
-        // Garbage on stdout must fail OPEN to "nothing failed" — never a false
-        // alarm that would hold a clean run's merge.
         assert!(parse_failed_verifiers("not json at all").is_empty());
         assert!(parse_failed_verifiers("").is_empty());
     }
 
     #[test]
     fn parse_failed_verifiers_last_line_fallback() {
-        // Defense: if an unexpected leading line precedes the envelope, the
-        // last-non-empty-line fallback still recovers the stamp.
         let env = envelope_with(r#"[{"command":"pytest","reason":"toolchain failed to load"}]"#);
         let stdout = format!("some stray log line\n{env}\n");
         let got = parse_failed_verifiers(&stdout);
@@ -1501,21 +1291,10 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(got[0].command, "pytest");
     }
 
-    // (#1463) `session_failed_verifiers_latest_run_wins` retired with
-    // `session_failed_verifiers` — that reader only served the retired `ship`
-    // verb's pre-merge verifier-fabrication hold. The producer-side parse
-    // (`parse_failed_verifiers`, tested above) survives: the coder-phase gate
-    // still surfaces failed verifiers via `print_unverified_banner`.
 
-    // ─── (#1230 Packet 3) Task/Step graph migration ─────────────────────
+    // The step kinds, run outside the scheduler.
 
 
-    /// `MissionWorktreeStepKind` against a REAL git repo (no LMStudio, no
-    /// Docker — pure git plumbing) — proves the migrated worktree step
-    /// reproduces `add_worktree`'s two real-world outcomes: a clean
-    /// creation, and the "already exists" bail on a second run for the
-    /// same phase (the exact scenario a resumed/un-shipped coder-phase run
-    /// hits).
     #[serial_test::serial]
     #[test]
     fn mission_worktree_step_kind_creates_then_rejects_duplicate() {
@@ -1532,11 +1311,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         git(&["commit", "-q", "--allow-empty", "-m", "init"]);
 
         let wt_path = tmp.path().join("worktrees").join("s1");
-        // (#1530 Packet 3b-1) `MissionWorktreeStepKind` is now a stateless
-        // unit struct — the run's identity comes off the run-scoped
-        // `ArtifactBus` (`CODER_CONTEXT_ARTIFACT`), read via `run_streaming`.
-        // Hand-build a bus seeded with the context, exactly the seam
-        // `StepRunCtx::new`'s own doc names for out-of-scheduler unit tests.
+        // Hand-builds a bus seeded with the context, the seam `StepRunCtx::new` names for unit tests.
         let kind = MissionWorktreeStepKind;
         let ctx = Arc::new(CoderPhaseContext {
             repo_root: main_repo.clone(),
@@ -1570,24 +1345,17 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(wt_path.is_dir(), "worktree dir must exist after a clean run");
         assert_eq!(outcome.output, wt_path.display().to_string());
 
-        // A second run against the SAME phase (the resumed-run case) must
-        // fail loud, not silently clobber — same contract `add_worktree`
-        // always had.
         let err = kind
             .run(&step, &task, &std::collections::BTreeMap::new(), &run_ctx)
             .unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
     }
 
-    /// Runs `MissionVerifyStepKind` over a real linked worktree with an empty
-    /// diff, reviewing against `base`, with flow records in a temp dir. Returns
-    /// the step's outcome and what it left in the verify-result slot.
     #[allow(clippy::type_complexity)]
     fn run_verify_step(
         base: &str,
     ) -> (Result<StepOutcome>, Option<std::result::Result<crate::phase_review::PhaseReviewOutput, String>>) {
-        // (#3457) A real linked worktree: the step refuses a "worktree" that
-        // is the main checkout itself.
+        // A real linked worktree: the step refuses the main checkout itself. Why: #3457.
         let f = PlantedWorktree::new();
 
         let flows = tempfile::TempDir::new().unwrap();
@@ -1595,14 +1363,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         // SAFETY: serialized via #[serial]; restored below.
         unsafe { std::env::set_var("DARKMUX_FLOWS_DIR", flows.path()) };
 
-        // (#1530 Packets 2/3b-1) `MissionVerifyStepKind` writes its result
-        // onto the run-scoped `ArtifactBus` (via `run_streaming`), not a
-        // constructor-field slot, and is now a stateless unit struct — the
-        // run's identity comes off the SAME bus via `CODER_CONTEXT_ARTIFACT`.
-        // Hand-build a bus seeded with both (the same `ArtifactBus::seed`
-        // caller-seed path `register_coder_phase_kinds` uses in production)
-        // and a `StepRunCtx` around it, exactly the seam `StepRunCtx::new`'s
-        // own doc names for out-of-scheduler unit tests.
+        // Hand-builds a bus seeded with the slot and the context, as `register_coder_phase_kinds` seeds it.
         let slot: Arc<Mutex<Option<std::result::Result<crate::phase_review::PhaseReviewOutput, String>>>> =
             Arc::new(Mutex::new(None));
         let ctx = Arc::new(CoderPhaseContext {
@@ -1648,9 +1409,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         (outcome, taken)
     }
 
-    /// (#3703) A base git cannot diff against fails the verify step: the
-    /// slot holds the error naming the base, never a review, so the mission
-    /// gate takes its "QA unavailable" exit rather than a pass.
+    /// Why: #3703.
     #[test]
     #[serial_test::serial]
     fn mission_verify_step_kind_fails_when_the_diff_fails() {
@@ -1663,14 +1422,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         }
     }
 
-    /// `MissionVerifyStepKind` against a REAL git repo with an EMPTY diff
-    /// (no coder changes made yet). `phase_review_output_at` short-
-    /// circuits an empty diff to a canned "clean" `PhaseReviewOutput`
-    /// with ZERO reviewer dispatch — so this exercises the real verify
-    /// step end to end with no LMStudio/Docker involved, matching the
-    /// operator's no-live-dispatch constraint. `#[serial]` — mutates the
-    /// shared `DARKMUX_FLOWS_DIR` (the empty-diff path still emits a
-    /// "phase review begin"/"verdict: clean" flow record pair).
+    /// An empty diff dispatches no reviewer, so this runs the real step with no live model.
     #[test]
     #[serial_test::serial]
     fn mission_verify_step_kind_clean_diff_needs_no_dispatch() {
@@ -1687,28 +1439,8 @@ edit loop detected on src/widget.rs in an earlier dispatch
         }
     }
 
-    // ─── (#1546) brief composition moves into the graph ──────────────────
 
-    /// THE faithfulness pin this packet's PR is built on, mirroring #1545's
-    /// `review_bundle_step_run_time_output_matches_the_retired_prelude_computation`.
-    /// Before #1546, `mission_launch.rs::register_coder_phase_kinds` called
-    /// `coder_brief_with_injected_context(mission_id, &mission, &phase,
-    /// &workdir)` BEFORE the graph ran — the mission/phase records were
-    /// already loaded, and the function resolved its own budget. This test
-    /// proves relocating that composition into `MissionCoderStepKind::
-    /// run_streaming` (which now calls the SAME function with only the
-    /// build-time-known SPEC — mission id / phase id / worktree path /
-    /// a pre-resolved budget — and lets the function load the records +
-    /// walk corrections/cautions/lessons itself) computes BYTE-IDENTICAL
-    /// output: the REFERENCE side below is the retired call site's own
-    /// inline computation, invoked directly against the SAME mission/phase/
-    /// worktree/budget this test wrote to disk (`mission_adjudication_notes`/
-    /// `mission_cautions`/`engagement_lessons`/`allocate_injected_context`/
-    /// `coder_brief` — the same private collectors the pre-#1546 function
-    /// body called, unchanged by this packet); the RUN-TIME side is the
-    /// actual `coder_brief_with_injected_context` call
-    /// `MissionCoderStepKind::run_streaming` now makes. `#[serial]` —
-    /// mutates DARKMUX_HOME/DARKMUX_FLOWS_DIR.
+    /// Why: #1546.
     #[test]
     #[serial_test::serial]
     fn coder_brief_with_injected_context_matches_the_retired_prelude_computation() {
@@ -1723,10 +1455,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
             std::env::set_var("DARKMUX_FLOWS_DIR", &flows_dir);
         }
 
-        // A REAL worktree with real content — the staleness check
-        // (`mission_cautions`) reads it, mirroring the graph's real order
-        // (the worktree step runs before the coder step, so by the time
-        // composition runs the worktree genuinely exists).
+        // A real worktree: composition runs after the worktree step, and the staleness check reads it.
         let wt_path = tmp.path().join("worktree");
         std::fs::create_dir_all(&wt_path).unwrap();
         std::fs::write(wt_path.join("widget.rs"), b"fn widget() {}\n").unwrap();
@@ -1740,10 +1469,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         )
         .wire();
 
-        // One recorded adjudication correction (#849) + one detector
-        // caution (#994), scoped to this mission's exact session id — the
-        // SAME flow-record shapes `mission_adjudication_notes_reads_family_
-        // and_filters` / `mission_cautions_filters_scopes_and_ranks` pin.
         std::fs::write(
             flows_dir.join("2026-07-26.jsonl"),
             format!(
@@ -1757,15 +1482,12 @@ edit loop detected on src/widget.rs in an earlier dispatch
         )
         .unwrap();
 
-        // One engagement lesson.
         {
             let conn = crew::lessons::open_at(&crew::lessons::repo_db_path()).unwrap();
             crew::lessons::add(&conn, "American English", "house style across all work", None, None)
                 .unwrap();
         }
 
-        // The mission/phase records — the SAME disk records
-        // `coder_brief_with_injected_context` now loads for itself.
         let mut m = mission(mission_id, "improve the widget pipeline");
         m.phase_ids = vec![phase_id.to_string()];
         m.source_input = Some("Operator: make the widget faster.".to_string());
@@ -1775,8 +1497,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
         let budget = injected_budget_chars(Some(32_768));
 
-        // REFERENCE: the retired pre-#1546 call site's own inline
-        // computation, invoked directly against the SAME inputs.
         let mission_session_ids = crew::corrections::PhaseSessions::new(mission_id, m.phase_ids.iter().cloned());
         let intent = intent_files(&p.description);
         let corrections = mission_adjudication_notes(&mission_session_ids);
@@ -1786,9 +1506,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
             allocate_injected_context(corrections, cautions, authored, budget);
         let expected = coder_brief(&p, &m, &lessons, &prior_corrections, &detected_cautions);
 
-        // RUN-TIME PATH: the exact call `MissionCoderStepKind::run`
-        // now makes — mission id / phase id / worktree path / a
-        // pre-resolved budget only (the SPEC #1546 stamps).
         let actual = coder_brief_with_injected_context(mission_id, phase_id, &wt_path, budget).unwrap();
 
         unsafe {
@@ -1817,11 +1534,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    /// The degenerate no-context-to-inject case is unchanged: a mission with
-    /// no recorded corrections/cautions/lessons still composes cleanly
-    /// through the new run-time entry point, reducing to the bare
-    /// `coder_brief` (plus the operator-source-input block when present) —
-    /// same as calling `coder_brief` directly with empty slices.
     #[test]
     #[serial_test::serial]
     fn coder_brief_with_injected_context_with_no_sources_is_the_bare_brief() {
@@ -1842,10 +1554,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         let p = phase(phase_id, mission_id, PhaseStatus::Running);
         crew::lifecycle::save_phase(&p).unwrap();
 
-        // No worktree at all — the staleness check must tolerate a
-        // not-yet-existing dir the same way it always has (see
-        // `current_file_blake3`'s doc: a missing file reads "unknown
-        // freshness", never an error).
+        // No worktree at all: a missing file reads as unknown freshness, never an error.
         let wt_path = tmp.path().join("nonexistent-worktree");
 
         let actual =
@@ -1866,16 +1575,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(actual, coder_brief(&p, &m, &[], &[], &[]), "no sources → the bare description: {actual:?}");
     }
 
-    /// `resolve_local_seat` — the best-effort role→profile→model
-    /// classification `StepKind::seat` implementations use.
-    ///
-    /// (#2394) The three outcomes are now three DIFFERENT claims, and this
-    /// test asserts each one by name. It used to assert `.is_none()` twice
-    /// — once for a legitimately remote model, once for an unresolvable
-    /// role — which is precisely the conflation #2394 removed: the first is
-    /// correct and silent, the second is a lost residency lease that has to
-    /// be surfaced. Uses an explicit `--profiles`-equivalent temp file path,
-    /// so this never touches the real `~/.darkmux/profiles.json`.
+    /// Uses a temp profiles file, never the real one. Why: #2394.
     #[test]
     fn resolve_local_seat_classifies_local_vs_remote_vs_unresolvable() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1899,8 +1599,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         .unwrap();
         let path_str = profiles_path.to_str().unwrap();
 
-        // A known role ("coder" — built-in) on the default profile's
-        // default (local) model resolves to a real Placement.
         let SeatClaim::LocalModel(placement) = resolve_local_seat("coder", None, Some(path_str), "test-seat")
         else {
             panic!("a local default model must claim LocalModel");
@@ -1910,10 +1608,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(placement.seat, "test-seat");
         assert!(placement.identifier.starts_with("darkmux:"), "{}", placement.identifier);
 
-        // An explicit request for the remote-endpoint model — swap the
-        // default so `select_model`'s no-vectors fallback picks it — must
-        // classify UnmanagedEndpoint, never a Placement. This is the CORRECT
-        // silent case: it was never going to touch local residency.
+        // The correct silent case: it was never going to touch local residency.
         std::fs::write(
             &profiles_path,
             r#"{
@@ -1938,10 +1633,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
             "an unmanaged-endpoint model must classify UnmanagedEndpoint, not a Placement"
         );
 
-        // An unresolvable role still fails OPEN (no panic, no error) — but
-        // as its OWN claim, so the scheduler can say so out loud. Sharing
-        // the remote arm with the case above is what made a broken local
-        // dispatch indistinguishable from a healthy hosted one.
+        // Its own claim, so the scheduler can say so out loud. Why: #2394.
         let claim = resolve_local_seat("no-such-role-xyz", None, Some(path_str), "seat");
         let SeatClaim::LocalModelUnresolved { reason } = claim else {
             panic!("an unresolvable role must claim LocalModelUnresolved, got {:?}", claim.class());
@@ -1949,10 +1641,8 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(reason.contains("no-such-role-xyz"), "the reason names the role: {reason}");
     }
 
-    // ── (#1426 ship-4 / #1433) ship/abort honest-finalize + workdir align ──
 
-    /// Point `DARKMUX_HOME` + `DARKMUX_FLOWS_DIR` at fresh TempDirs and
-    /// restore on drop. Every user MUST be `#[serial]` (global env mutation).
+    /// Every user must be `#[serial]`: global env mutation.
     struct CrewEnvGuard {
         _crew: tempfile::TempDir,
         _flows: tempfile::TempDir,
@@ -1989,7 +1679,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         }
     }
 
-    /// Seed an Active mission + its phases at the given statuses.
     fn seed_finalize_mission(mid: &str, phases: &[(&str, PhaseStatus)]) {
         let mut m = mission(mid, "finalize test");
         m.phase_ids = phases.iter().map(|(id, _)| id.to_string()).collect();
@@ -2017,8 +1706,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
     #[test]
     #[serial_test::serial]
     fn finalize_closes_mission_when_every_phase_is_terminal() {
-        // ship completing the (single) phase leaves the mission all-terminal →
-        // it closes honestly with a Clean envelope, not stranded Active.
         let _g = CrewEnvGuard::new();
         let mid = "fin-all-complete";
         seed_finalize_mission(mid, &[("p1", PhaseStatus::Complete)]);
@@ -2031,8 +1718,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
     #[test]
     #[serial_test::serial]
     fn finalize_abandoned_phase_closes_mission_degraded() {
-        // abort abandoning the only phase → the mission closes (no strand), but
-        // Degraded: real work happened yet no phase completed cleanly.
         let _g = CrewEnvGuard::new();
         let mid = "fin-abandoned";
         seed_finalize_mission(mid, &[("p1", PhaseStatus::Abandoned)]);
@@ -2045,8 +1730,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
     #[test]
     #[serial_test::serial]
     fn finalize_leaves_mission_active_when_a_phase_is_still_open() {
-        // A multi-phase mission where ship/abort closed only ONE phase: the
-        // mission stays Active (the operator finishes the rest), no envelope.
         let _g = CrewEnvGuard::new();
         let mid = "fin-partial";
         seed_finalize_mission(mid, &[("p1", PhaseStatus::Complete), ("p2", PhaseStatus::Planned)]);
@@ -2065,8 +1748,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
     #[test]
     #[serial_test::serial]
     fn resolve_run_workdir_reads_task_workdir_then_falls_back() {
-        // A launched coder-phase run persists its worktree on Task.workdir;
-        // ship/abort must target THAT, not the derived default.
         let _g = CrewEnvGuard::new();
         let mid = "wd-align";
         let mut t = test_task("p1-worktree");
@@ -2080,7 +1761,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
             std::path::PathBuf::from("/custom/launch/wt"),
             "reads the persisted launch workdir"
         );
-        // A phase with no task record → the derived-path fallback.
         assert_eq!(
             resolve_run_workdir(mid, "p2", root),
             worktree_path(root, "p2"),
@@ -2088,17 +1768,8 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    // ── (#1463) whole-mission finalize/abort state machine ──────────────────
-    //
-    // These pin `terminate_mission` (the engine behind `mission finalize` and
-    // the default whole-mission `mission abort`). They run from a NON-git temp
-    // cwd so `repo_root()` returns Err → the teardown runs with `root = None`
-    // (the pure state-machine path, no git side effects against the real repo).
-    // That is also exactly the "finalized/aborted from a non-git dir" case a
-    // pure-planning mission hits. Every one MUST be `#[serial]` — both env vars
-    // and the process cwd are global.
+    // Run from a non-git cwd, so the teardown takes `root = None`: no git side effects on the real repo.
 
-    /// Chdir into a fresh NON-git temp dir; restore the previous cwd on drop.
     struct NonGitCwdGuard {
         _dir: tempfile::TempDir,
         prev: std::path::PathBuf,
@@ -2108,9 +1779,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
             let dir = tempfile::TempDir::new().unwrap();
             let prev = std::env::current_dir().unwrap();
             std::env::set_current_dir(dir.path()).unwrap();
-            // Sanity: a temp dir must NOT resolve to a git repo, or the tests
-            // below would touch the real repo. `repo_root()` failing is the
-            // contract these tests depend on.
+            // A temp dir inside a git repo would let these tests touch the real repo.
             assert!(repo_root().is_err(), "temp cwd must not be inside a git repo");
             Self { _dir: dir, prev }
         }
@@ -2151,10 +1820,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
         assert_eq!(finalize(mid, None).unwrap(), 0);
 
-        // The Planned phase must reach Complete — this is the two-step
-        // `phase_start`→`phase_complete` path (#1463). A regression to a bare
-        // `phase_complete` would bail from Planned, warn-swallow, and leave p1
-        // Planned; this assertion is what fails if that ever happens.
+        // A bare `phase_complete` would bail from Planned. Why: #1463.
         assert_eq!(phase_status_now("p1"), PhaseStatus::Complete, "Planned → Complete via the two-step");
         assert_eq!(phase_status_now("p2"), PhaseStatus::Complete, "Running → Complete");
         assert_eq!(mission_status_now(mid), crew::types::MissionStatus::Finalized);
@@ -2184,8 +1850,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         let _g = CrewEnvGuard::new();
         let _cwd = NonGitCwdGuard::new();
 
-        // finalize must NOT re-stamp an already-Abandoned phase to Complete —
-        // its recorded outcome stays honest.
         let fin = "fin-terminal-untouched";
         seed_finalize_mission(
             fin,
@@ -2196,7 +1860,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(phase_status_now("f2"), PhaseStatus::Abandoned, "Abandoned is left as-is, never flipped to Complete");
         assert_eq!(mission_status_now(fin), crew::types::MissionStatus::Finalized);
 
-        // abort must NOT re-stamp an already-Complete phase to Abandoned.
         let ab = "abort-terminal-untouched";
         seed_finalize_mission(
             ab,
@@ -2211,9 +1874,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
     #[test]
     #[serial_test::serial]
     fn terminate_mission_degrades_gracefully_without_a_git_repo() {
-        // The `root = None` path explicitly: a pure-planning mission finalized
-        // from a non-git dir flips its phases + closes with no panic and no git
-        // teardown (there is nothing to remove).
         let _g = CrewEnvGuard::new();
         let _cwd = NonGitCwdGuard::new();
         let mid = "fin-no-git";
@@ -2264,8 +1924,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
     #[test]
     #[serial_test::serial]
     fn finalize_leaves_no_phase_non_terminal_impossibility_pin() {
-        // (#1463) The invariant the removed "Finalized + non-terminal phase" drift
-        // detector used to guard: after finalize, NO phase is left non-terminal.
         let _g = CrewEnvGuard::new();
         let _cwd = NonGitCwdGuard::new();
         let mid = "fin-impossibility";
@@ -2283,17 +1941,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(mission_status_now(mid), crew::types::MissionStatus::Finalized);
     }
 
-    /// (#1507 MUST-FIX 1) The impossibility pin above seeds an Active mission
-    /// and calls finalize ONCE — it never seeds the shape `mission finalize`
-    /// actually has to reconcile in production: a mission that is ALREADY
-    /// terminal but still holds a Planned phase (`terminate_mission`'s own
-    /// reconcile-steps comment names this exact on-disk shape). Before
-    /// #1507's guard drew a reconcile-vs-re-liven distinction
-    /// (`phase_start_for_reconcile`), `teardown_and_terminate_phase`'s
-    /// Planned arm called the PLAIN `phase_start`, which the #1507 guard
-    /// refuses on a terminal mission — stranding the phase Planned forever
-    /// and making the operator's suggested remedy (re-run `mission
-    /// finalize`) fail identically every time.
+    /// Why: #1507.
     #[test]
     #[serial_test::serial]
     fn finalize_reconciles_a_planned_phase_inside_an_already_terminal_mission() {
@@ -2318,9 +1966,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
     #[test]
     #[serial_test::serial]
     fn abort_leaves_no_phase_non_terminal_impossibility_pin() {
-        // (#1463) Same invariant for the kill terminal: after abort, NO phase is
-        // left non-terminal. A Finalized mission can no longer strand a Planned or
-        // Running phase — the impossibility the removed detector arm asserted.
         let _g = CrewEnvGuard::new();
         let _cwd = NonGitCwdGuard::new();
         let mid = "abort-impossibility";
@@ -2338,18 +1983,13 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(mission_status_now(mid), crew::types::MissionStatus::Aborted);  // (#1627) abort writes its OWN terminal
     }
 
-    // ── (#1463 CONSIDER 6) branch force-delete guard (pure) ──────────────────
 
     #[test]
     fn should_force_delete_branch_only_for_a_confirmed_branch() {
-        // A branch darkmux recorded, or the one the main repository says the
-        // worktree had checked out, is deletable. A DERIVED name is not, even
-        // when the worktree exists: it may be an unrelated branch.
         assert!(should_force_delete_branch(true), "a recorded or checked-out branch");
         assert!(!should_force_delete_branch(false), "a derived name is never force-deleted");
     }
 
-    // ── (#1463 CONSIDER 3) unsaved-work guard (real temp git repo) ───────────
 
     #[test]
     fn worktree_has_unsaved_work_detects_dirty_and_unpushed() {
@@ -2387,13 +2027,10 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(worktree_has_unsaved_work(&darkmux_types::host_git::HostGit::run_written(rp.join(".git"), rp)), "uncommitted changes → unsaved");
     }
 
-    // ── (#3457) host git never reads a git dir the run could write ──────────
 
     use darkmux_types::host_git::fixture::{PlantedWorktree, TreeChange};
 
-    /// The coder's worktree was mounted read-write: the run replaced its
-    /// `.git` pointer with a directory whose config runs commands. finalize's
-    /// unsaved-work check still sees the real change, and runs none of them.
+    /// Why: #3457.
     #[test]
     fn unsaved_work_check_runs_nothing_a_run_planted() {
         let f = PlantedWorktree::new();
@@ -2405,12 +2042,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!f.clean_ran(), "the planted clean filter ran on the host");
     }
 
-    /// The `mission.verify` step reviews the worktree through the git dir
-    /// the main repository holds: the planted HEAD (`keep-me`) and the
-    /// planted commands never reach it. (`TouchOnly`, with the attributes in
-    /// the planted git dir, keeps the tree free of new files and the diff
-    /// empty, so no reviewer is dispatched; #3740 reviews a new
-    /// `.gitattributes` like any other new file.)
+    /// Why: #3457.
     #[test]
     #[serial_test::serial]
     fn verify_step_reviews_the_worktree_without_reading_what_a_run_planted() {
@@ -2451,9 +2083,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!f.anything_ran(), "a planted command ran on the host");
     }
 
-    /// finalize's unsaved-work check on a worktree whose `.git` the run
-    /// replaced: it reads the real index (the change is unsaved, so the
-    /// worktree is spared) and runs nothing the run planted.
+    /// Why: #3457.
     #[test]
     #[serial_test::serial]
     fn finalize_checks_unsaved_work_without_running_what_a_run_planted() {
@@ -2477,7 +2107,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!f.anything_ran(), "a planted command ran on the host");
     }
 
-    /// Points the process cwd at `dir` for the guard's life. `#[serial]` only.
+    /// `#[serial]` only: the cwd is process-wide.
     struct CwdGuard {
         prev: std::path::PathBuf,
     }
@@ -2494,10 +2124,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         }
     }
 
-    /// `mission finalize` run from INSIDE the coder's worktree, whose `.git`
-    /// the run replaced, for a mission whose records name no main repo (one
-    /// launched before they did): the cwd's "repository" is the planted one,
-    /// so darkmux refuses it as the main repo and runs nothing it planted.
+    /// Why: #3457.
     #[test]
     #[serial_test::serial]
     fn finalize_from_inside_a_planted_worktree_refuses_it_as_the_main_repo() {
@@ -2522,8 +2149,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(f.wt.join("a.txt").exists(), "nothing is torn down through a refused root");
     }
 
-    /// A root resolved from inside the worktree, or from anywhere under the
-    /// worktrees base, is never taken as the main repository.
+    /// Why: #3457.
     #[test]
     #[serial_test::serial]
     fn a_worktree_is_never_its_own_main_repo() {
@@ -2542,8 +2168,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(refuse_as_main_repo(&f.repo, &f.wt).is_ok());
     }
 
-    /// `mission launch coder-phase` from a cwd inside an earlier coder
-    /// worktree (under the worktrees base) refuses to take it as the main repo.
+    /// Why: #3457.
     #[test]
     #[serial_test::serial]
     fn launch_from_inside_a_coder_worktree_refuses_it_as_the_main_repo() {
@@ -2556,10 +2181,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(err.to_string().contains("worktrees dir"), "{err}");
     }
 
-    /// The same cwd, for a mission launched with this change: its worktree
-    /// task records the main repo, so `mission abort` run from inside the
-    /// planted worktree still tears it down through the real repository,
-    /// deleting the recorded branch and running nothing the run planted.
+    /// Why: #3457.
     #[test]
     #[serial_test::serial]
     fn abort_from_inside_a_planted_worktree_uses_the_recorded_main_repo() {
@@ -2585,9 +2207,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!f.wt.exists(), "the worktree is torn down");
     }
 
-    /// The run's `.git` names `keep-me` as HEAD. abort force-deletes the
-    /// branch darkmux recorded at launch (`phase`), never the one the
-    /// planted HEAD names, and runs nothing the run planted.
+    /// Why: #3457.
     #[test]
     #[serial_test::serial]
     fn abort_deletes_the_recorded_branch_not_the_one_a_planted_head_names() {
@@ -2612,10 +2232,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!f.anything_ran(), "a planted command ran on the host");
     }
 
-    /// A worktree task an older darkmux wrote (no `Task.branch`), aborted
-    /// under a conventions template that names an unrelated branch of the
-    /// user's: abort deletes the branch the main repository says the
-    /// worktree has checked out (`phase`), never the derived `feat/ABC-1`.
+    /// Why: #3457.
     #[test]
     #[serial_test::serial]
     fn abort_of_an_unrecorded_branch_never_deletes_the_name_conventions_derive() {
@@ -2641,9 +2258,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!f.wt.exists(), "the worktree is torn down");
     }
 
-    /// The same older task with no conventions: the derived default name is
-    /// not the worktree's branch, so abort reads the branch from the main
-    /// repository's record of the worktree, never from the HEAD a run planted.
+    /// Why: #3457.
     #[test]
     #[serial_test::serial]
     fn abort_of_an_unrecorded_branch_deletes_the_branch_the_worktree_has_checked_out() {
@@ -2668,9 +2283,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!f.anything_ran(), "a planted command ran on the host");
     }
 
-    /// When the main repository's record of the worktree names no branch
-    /// (a detached HEAD), an unrecorded branch cannot be confirmed: abort
-    /// deletes no branch at all, and says which commands clean up.
+    /// Why: #3457.
     #[test]
     #[serial_test::serial]
     fn abort_deletes_no_branch_it_cannot_confirm() {
@@ -2696,8 +2309,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!f.wt.exists(), "the worktree is still torn down");
     }
 
-    /// The branch an unrecorded teardown may delete is the one the main
-    /// repository's admin record says is checked out, and only a real one.
+    /// Why: #3457.
     #[test]
     fn checked_out_branch_reads_only_a_real_branch_from_the_admin_record() {
         let f = PlantedWorktree::new();
@@ -2712,9 +2324,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(checked_out_branch(&f.repo, &f.admin), None, "a detached HEAD");
     }
 
-    /// (#2869) The workspace is model-writable: a caution's file that the
-    /// model replaced with a symlink to a host file reads as "unknown
-    /// freshness", never as the host file's hash.
+    /// Why: #2869.
     #[test]
     fn current_file_blake3_does_not_follow_a_workspace_symlink() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2733,10 +2343,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         );
     }
 
-    /// (#3457) Whatever a run left at a worktree's `.git` (a directory, a
-    /// file, a symlink, or nothing) is replaced by the pointer to its admin
-    /// directory; a symlink's target is never touched, and a path that
-    /// cannot be read is refused.
+    /// Why: #3457.
     #[test]
     fn restore_worktree_pointer_replaces_whatever_the_run_left() {
         let dir = tempfile::tempdir().unwrap();
@@ -2764,11 +2371,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(restore_worktree_pointer(&dir.path().join("file/wt"), &admin).is_err());
     }
 
-    /// A reviewer's finding and a recorded correction holding an OSC 0 title,
-    /// a screen clear and an OSC 52 clipboard write print as text; plain text
-    /// prints unchanged.
-    // Colors forced off (a process-global override, hence serial), so the
-    // only control bytes the output could hold are the hostile text's.
+    // Colors forced off, so the only control bytes the output could hold are the hostile text's.
     #[test]
     #[serial_test::serial]
     fn review_findings_and_debrief_bullets_print_hostile_text_inert() {
@@ -2788,8 +2391,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(plain.ends_with(" café 🇺🇸"), "{plain:?}");
     }
 
-    /// (#3703) The QA summary says a file count git could not take is not
-    /// measured, and never prints it as 0; a measured 0 still reads as 0.
+    /// Why: #3703.
     #[test]
     fn the_qa_summary_says_an_unmeasured_file_count_is_not_measured() {
         assert_eq!(files_changed_text(None), "files changed: not measured");
@@ -2797,7 +2399,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(files_changed_text(Some(3)), "3 files changed");
     }
 
-    /// Puts the colorize override back on drop, even when an assertion fails.
     struct RestoreColor;
     impl Drop for RestoreColor {
         fn drop(&mut self) {
@@ -2805,8 +2406,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         }
     }
 
-    /// A mission description holding an OSC 0 title, a screen clear and an
-    /// OSC 52 clipboard write prints as text in the debrief.
     #[test]
     fn the_debrief_description_prints_hostile_text_inert() {
         let line = debrief_description_line(&format!("Fix it{}\nsecond", "\x1b]0;owned\x07\x1b[2J\x1b]52;c;aGk=\x07\u{9b}2J\u{202e}")).unwrap();

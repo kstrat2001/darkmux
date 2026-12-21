@@ -1,9 +1,4 @@
-//! `darkmux client` (local prototype): the CLI half of client pairing. The
-//! store, the listener and the HTTP contract live in
-//! `darkmux_serve::client_pairing`; this module is the operator's side:
-//! `serve`, `approve` (the operator's way to grant a pairing; `client serve`
-//! also grants one to a verified app, or on the dialog's Allow, #3544),
-//! `list`, `revoke`, `forget`.
+//! `client serve` also grants a pairing, to a verified app or on the dialog's Allow. Why: #3544.
 
 use anyhow::Result;
 use darkmux_serve::client_pairing::{self as cp, ClientStore, PendingRequest};
@@ -26,8 +21,6 @@ pub fn run(sub: ClientCmd) -> Result<i32> {
     run_verb(sub, &here, &mut stdin.lock(), &mut std::io::stdout(), &mut std::io::stderr())
 }
 
-/// What the operator's verbs act on: the client store, the worktrees base,
-/// the time, and what apps may run here (`client list`'s policy line).
 struct Here {
     store: ClientStore,
     base: std::path::PathBuf,
@@ -35,8 +28,6 @@ struct Here {
     policy: String,
 }
 
-/// Every verb but `serve`, against `here`, reading answers from `input`
-/// and writing to `out` (and refusals to `err`).
 fn run_verb(sub: ClientCmd, here: &Here, input: &mut dyn BufRead, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     match sub {
         ClientCmd::Approve { code, code_arg } => {
@@ -53,7 +44,6 @@ fn run_verb(sub: ClientCmd, here: &Here, input: &mut dyn BufRead, out: &mut dyn 
     }
 }
 
-/// `client revoke <name>`.
 fn revoke(here: &Here, name: &str, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     if cp::revoke(&here.store, name)? {
         writeln!(out, "revoked client {name}")?;
@@ -63,7 +53,6 @@ fn revoke(here: &Here, name: &str, out: &mut dyn Write, err: &mut dyn Write) -> 
     Ok(1)
 }
 
-/// `client forget <team>/<bundle>`.
 fn forget(here: &Here, app: &str, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     let Some(identity) = cp::SigningIdentity::parse(app) else {
         writeln!(err, "`{app}` is not <team>/<bundle> (see `darkmux client list`)")?;
@@ -77,10 +66,7 @@ fn forget(here: &Here, app: &str, out: &mut dyn Write, err: &mut dyn Write) -> R
     Ok(1)
 }
 
-/// `client workspace rm <name> [--force]`: a workspace darkmux made for a
-/// paired app, whoever owns it (or no one), removed with what darkmux made
-/// for it. A run, an Undo or a live preview in it (in `client serve`, which
-/// holds its name while it uses it) refuses it.
+/// A run, an Undo or a live preview in it (held by `client serve`) refuses removal.
 fn remove_workspace(here: &Here, name: &str, force: bool, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     use darkmux_serve::client_workspace as ws;
     let base = match here.base.canonicalize() {
@@ -96,7 +82,6 @@ fn remove_workspace(here: &Here, name: &str, force: bool, out: &mut dyn Write, e
     }
 }
 
-/// What `client workspace rm` says about the removed workspace's branch.
 fn branch_said(r: &darkmux_serve::client_workspace::Removal) -> String {
     match (&r.branch, r.branch_removed) {
         (Some(b), true) => format!("; branch {b} removed"),
@@ -108,7 +93,6 @@ fn branch_said(r: &darkmux_serve::client_workspace::Removal) -> String {
     }
 }
 
-/// `client claim <workspace> <client>`.
 fn claim(here: &Here, workspace: &str, client: &str, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     match cp::claim(&here.store, &here.base, workspace, client) {
         Ok(_) => writeln!(out, "workspace {workspace} now belongs to client {client}").map(|()| 0),
@@ -117,8 +101,6 @@ fn claim(here: &Here, workspace: &str, client: &str, out: &mut dyn Write, err: &
     .map_err(Into::into)
 }
 
-/// The code `client approve` was given: `--code <CODE>` or the bare `<CODE>`
-/// (clap refuses both at once).
 fn approve_code(code: Option<String>, code_arg: Option<String>) -> Option<String> {
     code.or(code_arg)
 }
@@ -141,9 +123,6 @@ fn age(now: u64, then: u64) -> String {
     }
 }
 
-/// One request as `client approve` offers it: what the app says (its device
-/// name and code), its age, and (#3560) for one through the tailnet entry,
-/// what Tailscale says about the device.
 fn describe(p: &PendingRequest, now: u64) -> String {
     let tailnet = p
         .tailnet
@@ -167,8 +146,6 @@ fn describe(p: &PendingRequest, now: u64) -> String {
     )
 }
 
-/// What every paired app may run here: `clients.profiles`, else any local
-/// profile, credited to the tier that set it.
 fn policy_line(list: Option<Vec<String>>, source: darkmux_types::config_access::Source) -> String {
     use darkmux_types::config_access::Source;
     let from = match source {
@@ -191,8 +168,6 @@ fn ask(input: &mut dyn BufRead, out: &mut dyn Write, prompt: &str) -> Result<Str
     Ok(line.trim().to_ascii_lowercase())
 }
 
-/// Offer each live request (or the one showing `code`). `y` approves; with
-/// no `--code`, `d` denies and anything else leaves it pending.
 pub(crate) fn approve_interactive(
     store: &ClientStore,
     now: u64,
@@ -206,7 +181,6 @@ pub(crate) fn approve_interactive(
     }
 }
 
-/// `--code`: the one request showing it, approved only on an explicit `y`.
 fn approve_by_code(
     store: &ClientStore,
     now: u64,
@@ -225,8 +199,6 @@ fn approve_by_code(
     Ok(code)
 }
 
-/// `--code`'s reply carried out: only `y` approves. What to say, and the
-/// exit code.
 fn approve_on_yes(store: &ClientStore, now: u64, p: &PendingRequest, reply: &str) -> Result<(String, i32)> {
     if reply != "y" {
         return Ok(("not approved".to_string(), 1));
@@ -235,7 +207,6 @@ fn approve_on_yes(store: &ClientStore, now: u64, p: &PendingRequest, reply: &str
     Ok((format!("approved as client {name}; the app collects its token on its next poll"), 0))
 }
 
-/// No `--code`: every live request in turn.
 fn approve_each_pending(
     store: &ClientStore,
     now: u64,
@@ -253,7 +224,6 @@ fn approve_each_pending(
     Ok(0)
 }
 
-/// One request: `y` approves, `d` denies, anything else leaves it pending.
 fn offer(
     store: &ClientStore,
     now: u64,
@@ -268,7 +238,6 @@ fn offer(
     Ok(())
 }
 
-/// Carries out one reply to a request and says what happened.
 fn act_on(store: &ClientStore, now: u64, p: &PendingRequest, reply: &str) -> Result<String> {
     Ok(match reply {
         "y" | "yes" => {
@@ -283,8 +252,6 @@ fn act_on(store: &ClientStore, now: u64, p: &PendingRequest, reply: &str) -> Res
     })
 }
 
-/// One line per paired client, then per approval its app has not collected
-/// yet; "no paired clients" when there are neither.
 fn client_lines(store: &ClientStore, now: u64) -> Result<Vec<String>> {
     let mut lines: Vec<String> = cp::list_clients(store)?
         .into_iter()
@@ -312,19 +279,15 @@ fn client_lines(store: &ClientStore, now: u64) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-/// What `client list` adds for a pairing approved with no operator step.
 fn on_its_own(auto: Option<&cp::SigningIdentity>) -> String {
     auto.map(|app| format!(", auto-approved: signed by {app}")).unwrap_or_default()
 }
 
-/// (#3560) What `client list` adds for a pairing made through the tailnet
-/// entry: the user and device it is answered from there.
 fn over_the_tailnet(t: Option<&darkmux_serve::client_tailnet::TailnetIdentity>) -> String {
     let shown = darkmux_serve::client_tailnet::shown_name;
     t.map(|t| format!(", over the tailnet as {} from {}", shown(&t.login), shown(&t.device.name))).unwrap_or_default()
 }
 
-/// `darkmux doctor`'s row for client workspaces no paired client owns.
 pub(crate) fn doctor_checks() -> Vec<crate::doctor::Check> {
     let base = darkmux_types::workdir::worktrees_base_dir();
     let unowned = if base.is_dir() {
@@ -338,8 +301,6 @@ pub(crate) fn doctor_checks() -> Vec<crate::doctor::Check> {
     vec![unowned_row(unowned), remembered_row(remembered), auto_approved_row(auto)]
 }
 
-/// (#3544) The row naming each paired client that paired with no operator
-/// step, by the signature that verified it.
 fn auto_approved_row(clients: Result<Vec<cp::ApprovedClient>>) -> crate::doctor::Check {
     use crate::doctor::{Check, Status};
     let name = "client auto-approvals".to_string();
@@ -359,8 +320,6 @@ fn auto_approved_row(clients: Result<Vec<cp::ApprovedClient>>) -> crate::doctor:
     Check { name, status, message, hint: Some("`darkmux client revoke <name>` removes a client".to_string()) }
 }
 
-/// (#3544) The row naming the apps the operator allowed in the pairing
-/// dialog, each of which pairs again with no dialog.
 fn remembered_row(remembered: Result<Vec<cp::RememberedApp>>) -> crate::doctor::Check {
     use crate::doctor::{Check, Status};
     let name = "client remembered apps".to_string();
@@ -379,9 +338,6 @@ fn remembered_row(remembered: Result<Vec<cp::RememberedApp>>) -> crate::doctor::
     Check { name, status, message, hint }
 }
 
-/// The row for `unowned`: Pass when every client workspace has a paired
-/// owner, Warn naming each one that has none and the command that gives it
-/// to a client.
 fn unowned_row(unowned: Result<Vec<String>>) -> crate::doctor::Check {
     use crate::doctor::{Check, Status};
     let name = "client workspaces".to_string();
@@ -411,12 +367,8 @@ fn unowned_row(unowned: Result<Vec<String>>) -> crate::doctor::Check {
     }
 }
 
-/// The command that approves a pairing, as every text names it.
 pub(crate) const APPROVE_COMMAND: &str = "darkmux client approve --code <CODE>";
 
-/// `client list`: paired clients, approvals whose app has not collected its
-/// token yet (revocable by name like a client), what apps may run here, and
-/// how to approve what waits.
 fn list_to(store: &ClientStore, now: u64, policy: &str, out: &mut dyn Write) -> Result<i32> {
     let waiting = cp::list_pending(store, now)?.len();
     let mut lines = client_lines(store, now)?;
@@ -465,7 +417,6 @@ mod tests {
         (dir, store, ids)
     }
 
-    /// (#3560) Sam's phone, as a pairing through the tailnet entry records it.
     fn sams_phone() -> darkmux_serve::client_tailnet::TailnetIdentity {
         darkmux_serve::client_tailnet::TailnetIdentity {
             login: "sam@example.com".into(),
@@ -477,10 +428,7 @@ mod tests {
         }
     }
 
-    /// (#3560) `client approve` shows a request through the tailnet entry
-    /// with what Tailscale says about it, beside what the app says, so the
-    /// operator knows what they are approving; `client list` then shows the
-    /// client as paired over the tailnet. Neither shows the device's id.
+    /// Why: #3560.
     #[test]
     fn approve_and_list_show_what_tailscale_says_about_a_remote_device() {
         let (_d, store, ids) = store_with(&["AAA", "BBB"]);
@@ -506,10 +454,7 @@ mod tests {
         assert!(!shown.contains("nPHONE1CNTRL"), "{shown}");
     }
 
-    /// (#3626) `client approve` and `client list` show a device's own long
-    /// names (its tailnet names, and the device name its app sent) cut at the
-    /// same limit as the serve log does, wherever a name appears, so what
-    /// follows each name stays on screen.
+    /// Why: #3626.
     #[test]
     fn approve_and_list_bound_a_remote_device_s_long_names() {
         use darkmux_serve::client_tailnet::NAME_COLUMNS;
@@ -593,9 +538,6 @@ mod tests {
         );
     }
 
-    /// The approve command darkmux and the app show, `darkmux client approve
-    /// --code <CODE>`, parses; so does the bare `darkmux client approve
-    /// <CODE>` an earlier text showed. Both name the same code.
     #[test]
     fn the_approve_command_every_text_shows_parses() {
         use clap::Parser;
@@ -619,10 +561,7 @@ mod tests {
         assert!(crate::cli::Cli::try_parse_from(argv).is_ok(), "{APPROVE_COMMAND}");
     }
 
-    /// Whether `span`, a `darkmux ...` command as a document writes it
-    /// (`<CODE>` and the like standing for a value), names a command this
-    /// binary has: it parses once each placeholder is a value, or fails only
-    /// for a missing argument (the guide names `client revoke` without one).
+    /// Fails only for a missing argument: the guide names `client revoke` without one.
     fn command_exists(span: &str) -> bool {
         use clap::Parser;
         let argv: Vec<&str> = span.split_whitespace().map(|w| if w.starts_with('<') { "X" } else { w }).collect();
@@ -632,9 +571,7 @@ mod tests {
         }
     }
 
-    /// (#3560) Every `darkmux ...` command `docs/CLIENTS.md` names is one this
-    /// binary has (`darkmux-serve` checks its routes, codes and names). The
-    /// check refuses a command that does not exist.
+    /// Why: #3560.
     #[test]
     fn the_clients_guide_names_only_commands_that_exist() {
         let guide = include_str!("../docs/CLIENTS.md");
@@ -654,9 +591,6 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    /// `client list` shows an approval its app has not collected yet, by
-    /// the name `client revoke` takes it back with, and names the approve
-    /// command that works for what still waits.
     #[test]
     fn list_shows_uncollected_approvals_and_the_approve_command() {
         let (_d, store, ids) = store_with(&["AAA", "BBB"]);
@@ -669,8 +603,6 @@ mod tests {
         assert!(!listed(&store, 200, "x").contains(&name), "taken back");
     }
 
-    /// `client claim <workspace> <client>` parses, and doctor's row names each
-    /// workspace no paired app owns with the command that gives it to one.
     #[test]
     fn claim_parses_and_doctor_names_unowned_workspaces() {
         use clap::Parser;
@@ -686,8 +618,6 @@ mod tests {
         assert_eq!(unowned_row(Ok(Vec::new())).status, crate::doctor::Status::Pass);
     }
 
-    /// The policy line credits `clients.profiles` to the tier that set it:
-    /// an env value is never called config's.
     #[test]
     fn the_policy_line_credits_its_real_source() {
         use darkmux_types::config_access::Source;
@@ -698,9 +628,6 @@ mod tests {
         assert!(policy_line(None, Source::BuiltIn).ends_with("(clients.profiles unset)"));
     }
 
-    /// The verbs `run` hands on, against a store and worktrees base of the
-    /// test's own: `Here` with `paired` clients and `ws` workspaces darkmux
-    /// made for an app.
     fn here(paired: &[&str], ws: &[&str]) -> (tempfile::TempDir, Here) {
         let dir = tempfile::tempdir().unwrap();
         let store = ClientStore::at(dir.path().join("clients.json"));
@@ -730,17 +657,13 @@ mod tests {
         (dir, here)
     }
 
-    /// Runs `sub` with `answers` as the operator's replies: (exit code, out, err).
     fn verb(here: &Here, sub: ClientCmd, answers: &str) -> (i32, String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run_verb(sub, here, &mut answers.as_bytes(), &mut out, &mut err).unwrap();
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
-    /// (#3544) `client list` names a client that paired on its own by the
-    /// signature that verified it, and each remembered app with how to
-    /// forget it; `client forget` forgets it, and refuses one not remembered
-    /// or not written `<team>/<bundle>`.
+    /// Why: #3544.
     #[test]
     fn list_shows_auto_approvals_and_remembered_apps_and_forget_forgets() {
         let (_d, here) = here(&["mux-bot"], &[]);
@@ -790,7 +713,6 @@ mod tests {
         assert_eq!(none, "none: no app has been allowed in the pairing dialog", "true on every platform (#3547 review)");
     }
 
-    /// `client revoke` says what it revoked, or refuses a name no client has.
     #[test]
     fn revoke_names_what_it_took_back_or_refuses() {
         let (_d, here) = here(&["phone"], &[]);
@@ -801,8 +723,6 @@ mod tests {
         assert!(err.contains("no paired client named phone"), "{err}");
     }
 
-    /// `client claim` gives a workspace darkmux made to a paired client, and
-    /// refuses an unknown client or a folder darkmux did not make.
     #[test]
     fn claim_gives_a_workspace_or_says_why_not() {
         let (_d, here) = here(&["phone"], &["hcr"]);
@@ -818,8 +738,7 @@ mod tests {
         assert!(err.contains("missions is not a workspace darkmux made"), "{err}");
     }
 
-    /// A real clone under `here`'s base, made the way darkmux makes one
-    /// (its repository beside it, recorded), on a fresh `mux/` branch.
+    /// Made the way darkmux makes one: its repository beside it, recorded.
     fn real_clone(here: &Here, name: &str) {
         let git = |dir: &std::path::Path, args: &[&str]| {
             let ok = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
@@ -836,9 +755,6 @@ mod tests {
         darkmux_serve::client_git::record_git_dir(&here.base, name, &held).unwrap();
     }
 
-    /// `client workspace rm` removes a workspace darkmux made, whoever owns
-    /// it; refuses one in use (`client serve` holds its name) and a folder
-    /// darkmux did not make; and parses with `--force`.
     #[test]
     fn workspace_rm_removes_a_workspace_or_says_why_not() {
         use clap::Parser;
@@ -872,9 +788,6 @@ mod tests {
         assert_eq!((name.as_str(), force), ("hcr", true));
     }
 
-    /// What `client workspace rm` says about the branch: removed, a `mux/`
-    /// branch kept (and how to remove it), a branch of the user's left as
-    /// it is, or nothing when detached.
     #[test]
     fn workspace_rm_says_what_became_of_the_branch() {
         use darkmux_serve::client_workspace::{Removal, WorkspaceKind};
@@ -890,9 +803,6 @@ mod tests {
         assert_eq!(said(None, false), "");
     }
 
-    /// `client list` with no clients says so and how to approve what waits;
-    /// with nothing waiting it names no approve command; an unreadable store
-    /// refuses.
     #[test]
     fn list_says_what_is_paired_and_what_waits() {
         let (_d, here) = here(&[], &[]);
@@ -906,8 +816,6 @@ mod tests {
         assert!(run_verb(ClientCmd::List, &here, &mut "".as_bytes(), &mut Vec::new(), &mut Vec::new()).is_err());
     }
 
-    /// `client approve --code` names a code no request shows, approves on
-    /// `y` and leaves it pending otherwise; `serve` is not a verb here.
     #[test]
     fn approve_by_code_through_the_verb() {
         let (_d, store, _) = store_with(&["AAA"]);

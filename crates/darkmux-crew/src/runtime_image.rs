@@ -1,78 +1,28 @@
-//! (#2923) Which darkmux runtime image a dispatch runs, and the check that it
-//! was built for THIS darkmux.
-//!
-//! The host binary and the runtime inside the container speak one interface
-//! (argv flags, the `/darkmux-out` layout, the trajectory shapes). A runtime
-//! built for a different darkmux either dies at arg-parse (`unknown flag:
-//! --session-id`, the #975 class) or, worse, runs and behaves differently.
-//! Before #2923 the resolver preferred a local `darkmux-runtime:latest` on
-//! PRESENCE alone, so a weeks-old unlabeled dev build silently shadowed the
-//! version-pinned `ghcr.io/kstrat2001/darkmux-runtime:<version>`.
-//!
-//! **How an image's version is known, without running it.** The runtime
-//! Dockerfile stamps `org.opencontainers.image.version` from the
-//! `DARKMUX_VERSION` build-arg (#1461), and the publish workflow passes it for
-//! every GHCR tag. That label is read with `docker image inspect`: metadata,
-//! no container. Running `darkmux-runtime --version` would not help anyway: it
-//! reports the runtime crate's own version, not darkmux's.
-//!
-//! **When an image carries no label** its version is UNKNOWN, and unknown is
-//! treated as "not this darkmux": the default path skips it for the
-//! version-pinned image, and an explicitly named one is refused with the
-//! rebuild command. Never run a runtime whose version cannot be established;
-//! that is exactly the image that bit the Studio. A GHCR version tag on an
-//! unlabeled image may EXPLAIN a mismatch (`…:3.9.0` under a 3.13.0 host
-//! reads "built for darkmux 3.9.0"), but never declares a match: every image
-//! the publish workflow has pushed since 2.0.0 carries the label, so an
-//! unlabeled one at this host's tag was not produced by it.
-//!
-//! **What the check cannot see.** A version number names a release, not a
-//! build: two builds that share `CARGO_PKG_VERSION` look identical here. A
-//! development build that falls back to the RELEASE image for its version
-//! says so on stderr ([`dev_build_notice`]), naming the command that builds a
-//! matching one from the checkout.
-//!
-//! **Run by id.** Resolution returns the image's content id alongside its
-//! ref, and the container runs by id, so a tag re-pointed between the check
-//! and `docker run` (a concurrent `docker build -t darkmux-runtime:latest`)
-//! cannot swap an unchecked image in.
-//!
-//! Everything that decides is pure over an [`ImageInspector`], so the
-//! decisions are unit-tested with a fake; [`DockerImageInspector`] is the one
-//! implementation that shells out, bounded by [`INSPECT_TIMEOUT`].
+//! (#2923) Which runtime image a dispatch runs, checked by its OCI version label (#1461) without running it: an
+//! unlabeled image is unknown and never runs. The container runs by the checked id, so a re-pointed tag cannot swap in.
 
 use anyhow::{bail, Result};
 use darkmux_types::BuildKind;
 use std::process::Command;
 use std::time::Duration;
 
-/// Local repository name a source checkout builds the runtime under.
 pub const RUNTIME_IMAGE_REPO: &str = "darkmux-runtime";
 
-/// The local dev tag the default path considers first.
 pub const RUNTIME_IMAGE: &str = "darkmux-runtime:latest";
 
-/// GHCR repository for the published runtime image (#759).
 pub const RUNTIME_IMAGE_GHCR_REPO: &str = "ghcr.io/kstrat2001/darkmux-runtime";
 
-/// The OCI label the runtime Dockerfile stamps the darkmux version into.
 pub const RUNTIME_IMAGE_VERSION_LABEL: &str = "org.opencontainers.image.version";
 
-/// Bound on one `docker image inspect`. A local metadata read answers in
-/// milliseconds; a wedged daemon must fail the dispatch, not hang it.
+/// A local metadata read answers in milliseconds; a wedged daemon must fail the dispatch, not hang it.
 pub const INSPECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The version-pinned GHCR ref for a given darkmux version.
 pub fn pinned_runtime_image(host_version: &str) -> String {
     format!("{RUNTIME_IMAGE_GHCR_REPO}:{host_version}")
 }
 
-/// `Some(build string)` when this binary is a development build (a git build:
-/// `darkmux_types::build_version()` carries a SHA tag), `None` for a release
-/// or a source-tarball build. Only a development build can be newer than the
-/// release image of its own version number. A release is told by the build
-/// kind `build.rs` baked, not the display string: a release names its commit
-/// (`release d85aab9`, #3373), so no string suffix marks it (#3420).
+/// Only a development build can be newer than its version's release image. A release is told by the build kind
+/// `build.rs` baked, not the display string (#3373, #3420).
 pub fn host_dev_build() -> Option<String> {
     dev_build_from(
         &darkmux_types::build_version(),
@@ -85,28 +35,21 @@ fn dev_build_from(build: &str, version: &str, kind: Option<BuildKind>) -> Option
     (build != version && kind != Some(BuildKind::Release)).then(|| build.to_string())
 }
 
-/// What `docker image inspect` could say about one ref.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageInspection {
-    /// Not present locally.
     Absent,
-    /// Present: its content id, and the version label if it carries one.
     Present {
         id: String,
         version_label: Option<String>,
     },
-    /// The inspect could not answer (timed out, could not start). Nothing is
-    /// known, so nothing may run.
+    /// Nothing is known, so nothing may run.
     Unreadable(String),
 }
 
-/// The seam: the only question the resolver asks Docker.
 pub trait ImageInspector {
     fn inspect(&self, image: &str) -> ImageInspection;
 }
 
-/// The real inspector: one bounded `docker image inspect --format
-/// '{{.Id}}|<label>' -- <ref>`.
 pub struct DockerImageInspector {
     pub timeout: Duration,
 }
@@ -119,8 +62,6 @@ impl Default for DockerImageInspector {
     }
 }
 
-/// `docker image inspect` printing `<id>|<version label>`, the line
-/// `parse_inspect_line` reads.
 fn inspect_command(image: &str) -> std::process::Command {
     let format = format!("{{{{.Id}}}}|{{{{index .Config.Labels \"{RUNTIME_IMAGE_VERSION_LABEL}\"}}}}");
     darkmux_sandbox::DockerBackend::image_inspect(&format, &[image])
@@ -147,31 +88,12 @@ impl ImageInspector for DockerImageInspector {
     }
 }
 
-/// Bound on pulling the runtime image (#3419). The image is about 236 MB, so
-/// ten minutes allows a ~3 Mbit/s link; a pull past that is wedged (a
-/// credential prompt nobody can answer, a stalled registry), and the dispatch
-/// ends with a remedy instead of hanging.
+/// (#3419) About 236 MB: ten minutes allows a ~3 Mbit/s link; past that the pull is wedged and the dispatch ends
+/// with a remedy.
 pub const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// `docker pull` a PUBLIC image (#3419), anonymously first, so the user's
-/// credential store is never asked. Docker Desktop's helper (`credsStore:
-/// "desktop"`) waits for a GUI session a launchd-started daemon does not have,
-/// which hung a brew-service daemon's first dispatch.
-///
-/// An empty `DOCKER_CONFIG` is not enough: with no credential settings the CLI
-/// falls back to a default helper (`osxkeychain` on a Docker Desktop Mac;
-/// `pass` or `secretservice` on Linux when installed), so the anonymous config
-/// names the image's registry under `auths` with no credentials, which the CLI
-/// reads as "no login" without calling any helper (#3422 review, probed).
-/// `DOCKER_HOST` carries the endpoint the user's own context names, since that
-/// config has no context. When neither `DOCKER_HOST` nor a context endpoint is
-/// known, the anonymous attempt is skipped rather than aimed at a default
-/// socket that may be another daemon.
-///
-/// A pull refused anonymously (a private mirror, a rate limit, a TLS context
-/// whose certificates live in the user's config dir) is tried once more with
-/// the user's own config. A pull that TIMES OUT is never retried. Both attempts
-/// share one budget, `timeout`.
+/// (#3419) Anonymous first, so Docker Desktop's credential helper (which waits for a GUI session under launchd) is never
+/// asked; a refusal retries once with the user's config, a timeout never does (#3422).
 pub fn pull_public_image(image: &str, timeout: Duration) -> Result<()> {
     let deadline = std::time::Instant::now() + timeout;
     let anonymous_refusal = match anonymous_attempt(image, deadline, timeout)? {
@@ -185,16 +107,13 @@ pub fn pull_public_image(image: &str, timeout: Duration) -> Result<()> {
     })
 }
 
-/// The anonymous half of [`pull_public_image`]: `None` when it is skipped
-/// (no `DOCKER_HOST` and no context endpoint to aim it at), else the attempt's
-/// outcome as [`run_pull`] reports it.
+/// `None` when skipped: no `DOCKER_HOST` and no context endpoint, where a default socket may be another daemon.
 fn anonymous_attempt(
     image: &str,
     deadline: std::time::Instant,
     budget: Duration,
 ) -> Result<Option<std::result::Result<(), String>>> {
-    // An empty DOCKER_HOST is unset to the docker CLI, which then uses the
-    // context, so it is unset here too (#3422 re-review).
+    // An empty DOCKER_HOST is unset to the docker CLI, which then uses the context, so it is unset here too (#3422).
     let host = match std::env::var_os("DOCKER_HOST").filter(|v| !v.is_empty()) {
         Some(_) => None,
         None => match context_endpoint() {
@@ -211,8 +130,8 @@ fn anonymous_attempt(
     run_pull(cmd, image, deadline, budget).map(Some)
 }
 
-/// A scratch `DOCKER_CONFIG` holding only `{"auths":{"<registry>":{}}}`: no
-/// credential store, no helper, no login (see [`pull_public_image`]).
+/// (#3422) An empty config still falls back to a default helper; a registry under `auths` with no credentials reads as
+/// "no login" without calling one.
 fn anonymous_docker_config(image: &str) -> Result<tempfile::TempDir> {
     let dir = tempfile::TempDir::new()?;
     let config = serde_json::json!({ "auths": { registry_of(image): {} } });
@@ -220,9 +139,7 @@ fn anonymous_docker_config(image: &str) -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-/// The registry key docker's config uses for `image`: the first path
-/// component when it names a host (has a `.` or `:`, or is `localhost`),
-/// else Docker Hub's legacy key.
+/// A host when it has a `.` or `:`, or is `localhost`; else Docker Hub's legacy key.
 fn registry_of(image: &str) -> String {
     match image.split_once('/') {
         Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => first.to_string(),
@@ -230,9 +147,7 @@ fn registry_of(image: &str) -> String {
     }
 }
 
-/// The Docker endpoint the user's current context names, e.g.
-/// `unix:///Users/me/.docker/run/docker.sock` for Docker Desktop. Reading a
-/// context never touches the credential store. `None` when docker cannot say.
+/// Reading a context never touches the credential store.
 fn context_endpoint() -> Option<String> {
     use crate::bounded_command::{run_bounded, Bounded};
     match run_bounded(darkmux_sandbox::DockerBackend::context_host(), INSPECT_TIMEOUT) {
@@ -244,9 +159,7 @@ fn context_endpoint() -> Option<String> {
     }
 }
 
-/// One pull attempt, bounded by what is left of the pull's budget:
-/// `Ok(Ok(()))` pulled, `Ok(Err(stderr))` docker refused it, `Err` for an
-/// attempt that never finished (`budget` is named in the remedy).
+/// `Ok(Err(stderr))` docker refused it; `Err` for an attempt that never finished.
 fn run_pull(
     cmd: Command,
     image: &str,
@@ -269,8 +182,7 @@ fn run_pull(
     }
 }
 
-/// Parse one `{{.Id}}|<label>` line. An answer with no id is not a usable
-/// answer: nothing could be run by it.
+/// An answer with no id is not usable: nothing could be run by it.
 pub fn parse_inspect_line(stdout: &str) -> ImageInspection {
     let line = stdout.trim();
     let (id, label) = line.split_once('|').unwrap_or((line, ""));
@@ -286,17 +198,13 @@ pub fn parse_inspect_line(stdout: &str) -> ImageInspection {
     }
 }
 
-/// Parse the label template's output. Docker prints an empty line for a
-/// null label map and `<no value>` for a missing key in a non-null one; both
-/// mean "unlabeled".
+/// Docker prints an empty line for a null label map and `<no value>` for a missing key; both mean unlabeled.
 pub fn parse_version_label(stdout: &str) -> Option<String> {
     let s = stdout.trim();
     (!s.is_empty() && s != "<no value>").then(|| s.to_string())
 }
 
-/// Split an image ref into (repository, tag). A digest ref (`repo@sha256:…`)
-/// has no tag. The tag separator is the last `:` AFTER the last `/`, so a
-/// registry port (`localhost:5000/repo`) is not mistaken for one.
+/// The tag separator is the last `:` after the last `/`, so a registry port is not mistaken for one.
 pub fn repository_and_tag(image: &str) -> (&str, Option<&str>) {
     let name = image.split('@').next().unwrap_or(image);
     let slash = name.rfind('/').map_or(0, |i| i + 1);
@@ -306,29 +214,20 @@ pub fn repository_and_tag(image: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// True if `image` names one of darkmux's own runtime images: the local
-/// `darkmux-runtime` repository (ANY tag, e.g. `darkmux-runtime:4.0-rc`) or
-/// the GHCR repository. Such images have the runtime baked in and run
-/// directly; everything else is an operator environment (#703) that gets the
-/// runtime binary injected.
+/// (#703) Any tag of the local repository, or the GHCR one: these run directly; anything else gets the runtime injected.
 pub fn is_darkmux_runtime_ref(image: &str) -> bool {
     let (repo, _) = repository_and_tag(image);
     repo == RUNTIME_IMAGE_REPO || repo == RUNTIME_IMAGE_GHCR_REPO
 }
 
-/// Whether a present image can run under this host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageVerdict {
     Matches,
-    /// Built for a different darkmux.
     Mismatch { built_for: String },
-    /// No version could be established.
     Unknown,
 }
 
-/// Only the label can declare a match. With no label, a GHCR version tag
-/// that differs from the host explains the mismatch; anything else is
-/// unknown.
+/// (#2923) Only the label can declare a match; an unlabeled GHCR tag at another version only explains a mismatch.
 pub fn image_verdict(image: &str, version_label: Option<&str>, host_version: &str) -> ImageVerdict {
     match version_label {
         Some(v) if v == host_version => ImageVerdict::Matches,
@@ -342,8 +241,6 @@ pub fn image_verdict(image: &str, version_label: Option<&str>, host_version: &st
     }
 }
 
-/// "was built for darkmux X" / "carries no version label …" — the clause
-/// every message about a non-matching image uses.
 pub fn describe_non_match(image: &str, verdict: &ImageVerdict) -> String {
     match verdict {
         ImageVerdict::Mismatch { built_for } => {
@@ -356,9 +253,7 @@ pub fn describe_non_match(image: &str, verdict: &ImageVerdict) -> String {
     }
 }
 
-/// The exact rebuild command for a local tag. A GHCR ref is never rebuilt
-/// locally, and a digest ref has no tag to rebuild under, so both fall back
-/// to the dev tag.
+/// A GHCR ref is never rebuilt locally, and a digest ref has no tag, so both fall back to the dev tag.
 pub fn rebuild_command(image: &str, host_version: &str) -> String {
     let (repo, tag) = repository_and_tag(image);
     let target = match tag {
@@ -370,7 +265,6 @@ pub fn rebuild_command(image: &str, host_version: &str) -> String {
     )
 }
 
-/// The refusal for an image that does not match this host.
 pub fn mismatch_refusal(image: &str, verdict: &ImageVerdict, host_version: &str) -> String {
     let pinned = pinned_runtime_image(host_version);
     format!(
@@ -386,7 +280,6 @@ pub fn mismatch_refusal(image: &str, verdict: &ImageVerdict, host_version: &str)
     )
 }
 
-/// The stderr notice when the default path skips a local `:latest`.
 pub fn skipped_latest_notice(verdict: &ImageVerdict, host_version: &str) -> String {
     format!(
         "darkmux dispatch: local {}; this darkmux is {host_version}: not using it; \
@@ -398,9 +291,7 @@ pub fn skipped_latest_notice(verdict: &ImageVerdict, host_version: &str) -> Stri
     )
 }
 
-/// The stderr notice when a DEVELOPMENT build is about to run the RELEASE
-/// image for its version number: that image was built from the release
-/// commit, and this binary was not.
+/// That image was built from the release commit, and this binary was not.
 pub fn dev_build_notice(dev_build: &str, host_version: &str) -> String {
     format!(
         "darkmux dispatch: this is a development build ({dev_build}), and it is running the \
@@ -411,28 +302,20 @@ pub fn dev_build_notice(dev_build: &str, host_version: &str) -> String {
     )
 }
 
-/// A checked image: the ref it was resolved under and the content id it
-/// runs by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedImage {
     pub reference: String,
     pub id: String,
 }
 
-/// Where the default (no `--image`, or injection-source) image comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultImagePlan {
-    /// The ref to run.
     pub image: String,
-    /// The checked id, when the image is already present and matches.
     /// `None` exactly when `needs_pull`.
     pub id: Option<String>,
-    /// The ref is the pinned GHCR image and is not present yet.
     pub needs_pull: bool,
-    /// Set when a local `:latest` was present but skipped — the notice to
-    /// print, so the operator learns why their local build was not used.
+    /// So the operator learns why their local build was not used.
     pub skipped_latest: Option<String>,
-    /// Set when a development build resolves to the release image.
     pub dev_build_note: Option<String>,
 }
 
@@ -444,10 +327,7 @@ fn unreadable(image: &str, why: &str) -> anyhow::Error {
     )
 }
 
-/// Decide the default image. Prefers a local `:latest` ONLY when its version
-/// matches the host; otherwise the version-pinned GHCR image (present, or to
-/// be pulled). A present pinned image that does not match (a contradicting
-/// label, or none) is refused rather than trusted.
+/// (#2923) A local `:latest` only when its version matches; a present pinned image that does not match is refused.
 pub fn plan_default_image(
     inspector: &dyn ImageInspector,
     host_version: &str,
@@ -498,9 +378,7 @@ pub fn plan_default_image(
     }
 }
 
-/// Resolve the default image end to end: plan, print the notices, pull the
-/// pinned image when absent, and re-verify what the pull produced. `pull`
-/// and `notice` are seams so the whole sequence is testable without Docker.
+/// `pull` and `notice` are seams so the whole sequence is testable without Docker.
 pub fn resolve_default_image(
     inspector: &dyn ImageInspector,
     host_version: &str,
@@ -516,9 +394,7 @@ pub fn resolve_default_image(
         Some(id) => id,
         None => {
             if let Err(e) = pull(&plan.image) {
-                // The pull was the only matching runtime on offer. When a local
-                // `:latest` was skipped to get here, say so in the error: the
-                // operator is looking at a present image and a failed dispatch.
+                // When a local `:latest` was skipped to get here, say so: the operator sees a present image and a failed dispatch.
                 return Err(match &plan.skipped_latest {
                     Some(skipped) => e.context(format!(
                         "no runtime image for darkmux {host_version} is available: the local \
@@ -536,7 +412,6 @@ pub fn resolve_default_image(
     })
 }
 
-/// Refuse unless `image` is present AND matches the host; returns its id.
 pub fn verify_present_image(
     inspector: &dyn ImageInspector,
     image: &str,
@@ -560,10 +435,7 @@ pub fn verify_present_image(
     }
 }
 
-/// Resolve an explicitly named darkmux runtime image (`--image
-/// darkmux-runtime:4.0-rc`, `--image ghcr.io/…:<v>`). The pinned ref for this
-/// host is pulled when absent, exactly as the default path would; any other
-/// explicit ref must already be present and match.
+/// The pinned ref for this host is pulled when absent; any other explicit ref must already be present and match.
 pub fn resolve_explicit_image(
     inspector: &dyn ImageInspector,
     image: &str,
@@ -582,9 +454,7 @@ pub fn resolve_explicit_image(
     })
 }
 
-/// Unit-test image store for `dispatch_internal`'s own tests, which drive
-/// `dispatch()` end to end and must never reach the host's Docker: exactly
-/// one `darkmux-runtime:latest`, labeled with this crate's version.
+/// For `dispatch_internal`'s tests, which must never reach the host's Docker.
 #[cfg(test)]
 pub(crate) struct UnitTestMatchingLatest;
 
@@ -608,7 +478,6 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    /// A fake Docker image store: ref -> label (None = present, unlabeled).
     /// `pull` inserts what the registry would serve for a ref.
     #[derive(Default)]
     struct FakeImages {
@@ -684,12 +553,10 @@ mod tests {
         resolve_as(f, None)
     }
 
-    // ── the #2923 regression: the Studio's shape ──────────────────────────
 
     #[test]
     fn an_unlabeled_local_latest_does_not_shadow_the_pinned_image() {
-        // A 3-week-old `docker build` with no build-arg, next to the pinned
-        // image for this host. Before #2923 the local tag won on presence.
+        // A stale `docker build` with no build-arg, next to the pinned image for this host (#2923).
         let f = FakeImages::default()
             .with(RUNTIME_IMAGE, None)
             .with(&pinned(), Some(HOST));
@@ -718,8 +585,6 @@ mod tests {
 
     #[test]
     fn a_matching_local_latest_is_preferred_as_before() {
-        // The dev workflow with a stamped build keeps working, and stays
-        // quiet.
         let f = FakeImages::default()
             .with(RUNTIME_IMAGE, Some(HOST))
             .with(&pinned(), Some(HOST));
@@ -740,7 +605,6 @@ mod tests {
 
     #[test]
     fn a_failed_pull_after_a_skip_refuses_naming_both_versions_and_the_fix() {
-        // Only the mismatched image is available: refuse before running.
         let f = FakeImages::default().with(RUNTIME_IMAGE, Some("3.12.0"));
         let (r, _) = resolve(&f);
         let msg = format!("{:#}", r.unwrap_err());
@@ -760,8 +624,7 @@ mod tests {
 
     #[test]
     fn a_pulled_image_is_verified_before_it_runs() {
-        // A registry serving a pinned tag whose label names another version
-        // (a mistagged publish) is refused, not run.
+        // A mistagged publish: the label names another version.
         let f = FakeImages::default().serving(&pinned(), Some("3.12.0"));
         let (r, _) = resolve(&f);
         let msg = r.unwrap_err().to_string();
@@ -778,9 +641,7 @@ mod tests {
 
     #[test]
     fn an_unlabeled_image_at_the_pinned_tag_is_refused_not_trusted_by_its_tag() {
-        // (#2923 review C8) Every published image carries the label, so an
-        // unlabeled one at this host's tag was not produced by the publish
-        // workflow. Its tag cannot vouch for it.
+        // (#2923) Every published image carries the label, so an unlabeled one at this tag cannot vouch for itself.
         let f = FakeImages::default().with(&pinned(), None);
         let msg = plan_default_image(&f, HOST, None).unwrap_err().to_string();
         assert!(msg.contains("no version label"), "{msg}");
@@ -788,9 +649,6 @@ mod tests {
 
     #[test]
     fn a_development_build_is_told_it_runs_the_release_image() {
-        // (#2923 review C2) A dev build shares its version number with the
-        // release, so the release image passes the label check while possibly
-        // predating the checkout. Say so, with the build that would match.
         let f = FakeImages::default().with(&pinned(), Some(HOST));
         let (r, notices) = resolve_as(&f, Some("3.13.0 (2c3ee0fdd✱)"));
         assert_eq!(r.unwrap(), pinned());
@@ -828,17 +686,11 @@ mod tests {
 
     #[test]
     fn a_release_build_that_names_its_commit_is_not_a_development_build() {
-        // (#3420) Release builds have printed `release <short sha>` since
-        // #3373 (git at the tag, or the formula's DARKMUX_COMMIT); a brew
-        // 5.9.1 was told it was "a development build" at every dispatch.
         assert_eq!(dev_build_from("5.9.1 (release d85aab9)", "5.9.1", Some(BuildKind::Release)), None);
     }
 
     #[test]
     fn this_binary_reports_its_own_build_string_as_a_development_build() {
-        // The wrapper reads THIS binary's build: a git build (a tag other
-        // than `release`) is a development build and reports its full build
-        // string; a release or tagless build is not one.
         let build = darkmux_types::build_version();
         let tagged = build.len() > env!("CARGO_PKG_VERSION").len();
         let release = darkmux_types::build_info().build == Some(BuildKind::Release);
@@ -856,8 +708,6 @@ mod tests {
         assert!(f.pulls.borrow().is_empty(), "a wedged docker is not a reason to pull");
     }
 
-    /// (#2923 review C7) A docker that never answers must not hang the
-    /// dispatch: the inspect is bounded and reads as Unreadable.
     #[test]
     #[serial_test::serial] // mutates PATH
     fn a_docker_inspect_that_hangs_is_bounded_and_unreadable() {
@@ -890,8 +740,7 @@ mod tests {
         assert!(took < Duration::from_secs(10), "bounded, took {took:?}");
     }
 
-    /// A fake `docker` on PATH for the pull tests. `context inspect` answers
-    /// `unix:///fake.sock`; `pull` runs `pull_body`. Restores PATH on drop.
+    /// `context inspect` answers `unix:///fake.sock`; `pull` runs `pull_body`. Restores PATH on drop.
     struct FakeDocker {
         _dir: tempfile::TempDir,
         prev_path: Option<String>,
@@ -948,21 +797,13 @@ mod tests {
         }
     }
 
-    /// The pull answers at once only when it is anonymous: DOCKER_CONFIG's
-    /// config.json carries an `auths` entry for ghcr.io and no credential
-    /// store (the real docker CLI otherwise falls back to a default helper,
-    /// `osxkeychain` on a Docker Desktop Mac, even for an EMPTY config), and
-    /// DOCKER_HOST carries the endpoint the user's context names. Anything
-    /// else hangs, as Docker Desktop's credential helper does under launchd.
+    /// Anything but an anonymous pull hangs, as Docker Desktop's credential helper does under launchd.
     const PULL_OK_ONLY_IF_ANONYMOUS: &str = "    c=\"$DOCKER_CONFIG/config.json\"\n    if [ -n \"$DOCKER_CONFIG\" ] && grep -q '\"ghcr.io\"' \"$c\" 2>/dev/null && ! grep -q credsStore \"$c\" \\\n       && [ \"$DOCKER_HOST\" = unix:///fake.sock ]; then exit 0; fi\n    sleep 30; exit 1";
 
     fn ghcr_image() -> String {
         pinned_runtime_image("5.9.1")
     }
 
-    /// (#3419) A daemon started by launchd hung its first dispatch on `docker
-    /// pull` waiting for Docker Desktop's credential helper. The runtime image
-    /// is public, so the pull must not consult the user's credential store.
     #[test]
     #[serial_test::serial] // mutates PATH
     fn the_runtime_image_is_pulled_anonymously_without_the_users_credential_helper() {
@@ -973,8 +814,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
     }
 
-    /// (#3419) A pull that never answers ends in an error naming the remedy,
-    /// within the bound, instead of hanging the dispatch.
     #[test]
     #[serial_test::serial] // mutates PATH
     fn a_pull_that_never_answers_is_bounded_and_names_the_remedy() {
@@ -986,8 +825,6 @@ mod tests {
         assert!(msg.contains("did not finish") && msg.contains(&format!("docker pull {image}")), "{msg}");
     }
 
-    /// (#3419) An anonymous pull the registry refuses (a private mirror, a
-    /// rate limit) falls back to the user's own docker config once.
     #[test]
     #[serial_test::serial] // mutates PATH
     fn a_refused_anonymous_pull_falls_back_to_the_users_docker_config() {
@@ -996,8 +833,6 @@ mod tests {
         assert!(got.is_ok(), "{got:?}");
     }
 
-    /// (#3422 review) An anonymous pull that HANGS must not be retried through
-    /// the user's credential store: that is the path that hangs under launchd.
     #[test]
     #[serial_test::serial] // mutates PATH
     fn an_anonymous_pull_that_times_out_is_not_retried_with_the_users_config() {
@@ -1007,8 +842,6 @@ mod tests {
         assert!(msg.contains("did not finish"), "{msg}");
     }
 
-    /// (#3422 review) Both attempts share ONE budget: the fallback gets what
-    /// the anonymous attempt left, so the pull ends within `timeout`.
     #[test]
     #[serial_test::serial] // mutates PATH
     fn the_anonymous_attempt_and_the_fallback_share_one_time_budget() {
@@ -1020,23 +853,15 @@ mod tests {
         assert!(took < Duration::from_millis(2900), "took {took:?}: the fallback got a fresh budget");
     }
 
-    /// (#3422 review) With no DOCKER_HOST and no context endpoint, an
-    /// anonymous pull would go to the default socket, possibly another daemon
-    /// than the one the run uses; it is skipped, and the user's config pulls.
     #[test]
     #[serial_test::serial] // mutates PATH
     fn with_no_known_endpoint_the_anonymous_attempt_is_skipped() {
         let _fake = FakeDocker::install_with("exit 1", "    if [ -n \"$DOCKER_CONFIG\" ]; then sleep 30; exit 1; fi\n    exit 0");
-        // Generous: the budget also covers the (fake) context lookup, which a
-        // loaded test host can make slow. Without the skip the anonymous
-        // attempt hangs to the bound and this fails.
+        // Generous: the budget also covers the fake context lookup, which a loaded test host can make slow.
         let got = pull_public_image(&ghcr_image(), Duration::from_secs(5));
         assert!(got.is_ok(), "{got:?}");
     }
 
-    /// (#3422 re-review) An exported but EMPTY DOCKER_HOST is "unset" to the
-    /// docker CLI (it uses the context), so it must not stop the context
-    /// lookup: otherwise the anonymous pull goes to the default socket.
     #[test]
     #[serial_test::serial] // mutates PATH and DOCKER_HOST
     fn an_empty_docker_host_still_uses_the_context_endpoint() {
@@ -1073,8 +898,6 @@ mod tests {
         );
     }
 
-    /// (#3552 review) The inspect prints exactly what `parse_inspect_line`
-    /// reads: the id, `|`, the version label.
     #[test]
     fn the_inspect_prints_the_id_and_version_label_the_parser_reads() {
         let cmd = inspect_command("darkmux-runtime:latest");
@@ -1092,7 +915,6 @@ mod tests {
         );
     }
 
-    // ── explicitly named darkmux images ───────────────────────────────────
 
     fn explicit(f: &FakeImages, image: &str) -> Result<String> {
         resolve_explicit_image(f, image, HOST, &|i| f.pull(i)).map(|r| {
@@ -1154,7 +976,6 @@ mod tests {
         assert_eq!(*f.pulls.borrow(), vec![pinned()]);
     }
 
-    // ── ref parsing ───────────────────────────────────────────────────────
 
     #[test]
     fn darkmux_runtime_refs_are_recognized_by_repository_not_by_one_tag() {
@@ -1184,17 +1005,13 @@ mod tests {
     #[test]
     fn a_ghcr_tag_explains_a_mismatch_but_never_declares_a_match() {
         let v = |image: &str, label: Option<&str>| image_verdict(image, label, "3.13.0");
-        // A local tag says nothing, whatever it spells.
         assert_eq!(v("darkmux-runtime:3.13.0", None), ImageVerdict::Unknown);
         assert_eq!(v("ghcr.io/kstrat2001/darkmux-runtime:latest", None), ImageVerdict::Unknown);
-        // An unlabeled GHCR image at THIS version is unknown, not a match.
         assert_eq!(v("ghcr.io/kstrat2001/darkmux-runtime:3.13.0", None), ImageVerdict::Unknown);
-        // At another version, the tag explains the mismatch.
         assert_eq!(
             v("ghcr.io/kstrat2001/darkmux-runtime:3.9.0", None),
             ImageVerdict::Mismatch { built_for: "3.9.0".into() }
         );
-        // A label always wins over a tag.
         assert_eq!(
             v("ghcr.io/kstrat2001/darkmux-runtime:3.13.0", Some("3.12.0")),
             ImageVerdict::Mismatch { built_for: "3.12.0".into() }

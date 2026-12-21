@@ -1,15 +1,5 @@
-//! (#3200) The daemon's reaper for dispatch containers whose darkmux host
-//! died without its handlers running (SIGKILL, an OOM kill). The rule and
-//! the docker calls live in `darkmux_crew::orphan_reaper`; this module is
-//! the cadence and the log.
-//!
-//! Same dedicated-`std::thread` shape and stop flag as `host_sampler`. One
-//! bounded listing per tick; a `docker kill` only for an orphan. It
-//! writes no flow record: each reaped container gets one log line naming it
-//! and its dead host pid, so an operator who sees a container vanish can
-//! find why. The dispatch it belonged to keeps the terminal state the read
-//! side already derives for a host that died mid-run (#3125's lost beat);
-//! the reaper writes no dispatch terminal of its own.
+//! The cadence and log of the reaper for dispatch containers whose host died unhandled; the rule is `darkmux_crew::orphan_reaper`. Why: #3200.
+//! It writes no flow record: one log line per reaped container; the read side derives the dispatch's end (#3125).
 
 use darkmux_crew::orphan_reaper::{host_liveness, reap_tick, HostLiveness, LocalHost, ReapTick};
 use darkmux_sandbox::seatbelt::Undecided;
@@ -18,16 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How often the reaper looks. An orphan holds memory and a pids budget,
-/// not a model, so a minute is prompt enough, and the cost is one
-/// `docker ps` a minute.
+/// An orphan holds memory and a pids budget, not a model, so a minute is prompt enough. Why: #3200.
 pub(crate) const REAP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How often the thread checks its stop flag between ticks.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-/// One tick's log lines. `docker_warned` carries "already said docker is
-/// unavailable" between ticks, so a machine without docker logs that once.
+/// `docker_warned` carries between ticks, so a machine without docker logs that once.
 pub(crate) fn tick_lines(
     local: Option<&LocalHost>,
     liveness: impl Fn(u32) -> HostLiveness,
@@ -56,8 +42,7 @@ pub(crate) fn tick_lines(
     }
 }
 
-/// (#3112) The line for a tick no backend's listing answered, naming the
-/// backends it asked (`kinds`, every one this host runs).
+/// Why: #3112.
 fn idle_line(kinds: &[darkmux_sandbox::BackendKind]) -> String {
     if kinds.is_empty() {
         return "darkmux serve: dispatch reaper idle: this host runs no sandbox backend (no `docker` on PATH, no sandbox-exec)".to_string();
@@ -66,13 +51,8 @@ fn idle_line(kinds: &[darkmux_sandbox::BackendKind]) -> String {
     format!("darkmux serve: dispatch reaper idle: no sandbox listing answered (asked {asked})")
 }
 
-/// One production tick: this host's own machine and pid namespace, and this
-/// machine's real liveness answers. The thread runs exactly this.
 pub(crate) fn this_host_tick_lines(docker_warned: &mut bool) -> Vec<String> {
-    // (#3112 review) Contained runs (a lab run's tests, the mods gate) whose
-    // owner is gone, in every backend this host runs: a contained run reaps
-    // only its own backend, so a leftover from before `runtime.sandbox`
-    // changed is this tick's.
+    // A contained run reaps only its own backend, so a leftover from before `runtime.sandbox` changed is this tick's. Why: #3112.
     darkmux_crew::contained_command::reap_orphaned_containers();
     tick_lines(
         LocalHost::this_host().as_ref(),
@@ -81,19 +61,12 @@ pub(crate) fn this_host_tick_lines(docker_warned: &mut bool) -> Vec<String> {
     )
 }
 
-/// The lines for Seatbelt sandboxes darkmux cannot decide on (`found`,
-/// [`Undecided`]): one naming each and its remedy the first tick it is
-/// found, none while it stays undecided. `said` carries the names between
-/// ticks; one no longer found is forgotten, so it is named again if it
-/// comes back. darkmux never kills one (the pid may not be its own), so
-/// this is all a tick does about it.
+/// Named once, when first found; one no longer found is forgotten. darkmux never kills one: the pid may not be its own.
 pub(crate) fn undecided_lines(found: &[Undecided], said: &mut BTreeSet<String>) -> Vec<String> {
     said.retain(|name| found.iter().any(|u| &u.name == name));
     found.iter().filter(|u| said.insert(u.name.clone())).map(|u| format!("darkmux serve: {}", u.remedy())).collect()
 }
 
-/// [`undecided_lines`] for this host's Seatbelt sandboxes, where it runs
-/// Seatbelt.
 fn this_host_undecided_lines(said: &mut BTreeSet<String>) -> Vec<String> {
     if !darkmux_sandbox::SeatbeltBackend::available() {
         return Vec::new();
@@ -101,8 +74,6 @@ fn this_host_undecided_lines(said: &mut BTreeSet<String>) -> Vec<String> {
     undecided_lines(&darkmux_sandbox::seatbelt::undecided_sandboxes(), said)
 }
 
-/// Start the reaper thread: a tick at once, then every `interval` until
-/// `stop_flag` is set.
 pub(crate) fn spawn(interval: Duration, stop_flag: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut docker_warned = false;
@@ -140,8 +111,7 @@ mod tests {
         }
     }
 
-    /// A fake `docker` in `dir` that prints `listing` for `ps` and records
-    /// every call to `<dir>/calls.txt`.
+    /// Prints `listing` for `ps` and records every call to `<dir>/calls.txt`.
     fn fake_docker(dir: &std::path::Path, listing: &str) -> std::path::PathBuf {
         let record = dir.join("calls.txt");
         let listing_path = dir.join("ps.txt");
@@ -161,10 +131,7 @@ mod tests {
         record
     }
 
-    /// (#3200 review) The production wiring, run once against a fake
-    /// docker: a container labeled with THIS test process as its host must
-    /// survive, and one whose host pid has exited must be killed (proving
-    /// the tick listed and judged at all).
+    /// Why: #3200.
     #[test]
     #[serial]
     fn the_production_tick_keeps_a_live_hosts_container_and_kills_a_dead_ones() {
@@ -212,9 +179,6 @@ mod tests {
         out
     }
 
-    /// The serve tick against a fake docker listing one orphan and one live
-    /// host's container: one line, naming the orphan and its dead pid; the
-    /// fake saw exactly one `ps` and one `kill`.
     #[test]
     #[serial]
     fn a_serve_tick_kills_the_orphan_and_names_it_and_its_host() {
@@ -262,12 +226,10 @@ mod tests {
         );
     }
 
-    /// No docker: one line on the first tick, silence after.
     #[test]
     #[serial]
     fn without_docker_the_reaper_says_so_once() {
-        // Its own process: it empties `PATH`, which a test spawning git
-        // alongside in this binary would read.
+        // Own process: it empties `PATH`, which a test spawning git alongside would read. Why: #3542.
         darkmux_types::run_in_own_process!();
         let empty = TempDir::new().unwrap();
         let prev = std::env::var("PATH").ok();
@@ -282,8 +244,7 @@ mod tests {
                 None => std::env::remove_var("PATH"),
             }
         }
-        // (#3112 review) Seatbelt or Landlock, where it runs, still answers:
-        // nothing to say. Where nothing runs, one line, then silence.
+        // Where Seatbelt or Landlock runs, it still answers: nothing to say. Why: #3112.
         if darkmux_sandbox::SeatbeltBackend::available() || darkmux_sandbox::LandlockBackend::available().is_ok() {
             assert!(first.is_empty() && second.is_empty(), "{first:?} {second:?}");
             return;
@@ -293,8 +254,7 @@ mod tests {
         assert!(first[0].contains("no sandbox backend"), "{first:?}");
     }
 
-    /// (#3112 review) The daemon's tick reaps orphaned contained runs in
-    /// every backend, the leftovers a contained run no longer lists.
+    /// Why: #3112.
     #[test]
     fn the_daemon_tick_reaps_contained_runs_in_every_backend() {
         let src = include_str!("dispatch_reaper.rs");
@@ -303,9 +263,6 @@ mod tests {
         assert!(tick.contains("darkmux_crew::contained_command::reap_orphaned_containers();"), "{tick}");
     }
 
-    /// An undecided sandbox is named once with its remedy, not every tick;
-    /// one that is no longer undecided is forgotten and named again if it
-    /// comes back.
     #[test]
     fn an_undecided_sandbox_is_named_once_not_every_tick() {
         let u = |name: &str| Undecided { name: name.into(), dir: std::path::PathBuf::from(format!("/s/{name}")), pid: Some(7) };
@@ -319,8 +276,7 @@ mod tests {
         assert_eq!(undecided_lines(&[u("a"), u("b")], &mut said).len(), 1, "a came back");
     }
 
-    /// (#3112) The idle line names every backend the tick asked, or says
-    /// there is none.
+    /// Why: #3112.
     #[test]
     fn the_idle_line_names_the_backends_it_asked() {
         use darkmux_sandbox::BackendKind;

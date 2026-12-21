@@ -1,42 +1,5 @@
-//! (#2107, #1833, #2108) Daemon-side continuous host sampler for the machine
-//! stats drawer (phone bottom tab, desktop modal).
-//!
-//! Before this module, the only host samples anywhere in darkmux were the
-//! per-dispatch `telemetry.process` flow records
-//! `darkmux-crew::dispatch_internal::run_telemetry_sampler` writes WHILE a
-//! dispatch is running — so the drawer read `idle · no samples in the last
-//! 10 min` between dispatches, even though the operator wants to glance at
-//! machine load at any time. This module gives `darkmux serve` its own
-//! background sampler, independent of any dispatch, feeding
-//! `GET /machine/resources`' `load` block.
-//!
-//! **CLAUDE.md "the observer must not join the observed" (#1286 origin,
-//! restated #1833):** this sampler contains ZERO model dispatches. As of
-//! #2108 it also contains zero PROCESS SPAWNS: it owns a
-//! [`darkmux_crew::host_probe::HostProbe`], which reads mach kernel
-//! counters, the IORegistry and IOReport IN PROCESS. The previous mechanism
-//! (`top`/`vm_stat`/`sysctl`/`ioreg`) cost ~780 ms of the measured machine's
-//! time per tick — a sixth of a 5 s cadence spent on four process spawns
-//! just to watch the machine — and its CPU figure was `top -l 1`'s
-//! since-boot average rather than a reading of the interval. It writes NO
-//! flow records: a continuous background sampler emitting a record every
-//! tick would double (or worse) the fleet stream's size for a signal that's
-//! daemon-local by nature, which is exactly the "casual observability path
-//! grows a durable-storage cost" failure this rule guards against. It only
-//! ever feeds an in-memory ring this process holds for its own
-//! `/machine/resources` handler to read.
-//!
-//! Constraint 3 ("samplers stamp their own cost") and constraint 4
-//! ("cadence is a recorded knob") are honored explicitly: each ring entry
-//! carries the probe's OWN measured cost for that sample, surfaced verbatim
-//! as `load.now.sampler_cost_ms` (host-sample-shape v2 replaced the pre-v2
-//! running `sampler_cost_ms_mean` with this per-sample figure), and the
-//! configured cadence (`runtime.host_sampler_interval_ms`,
-//! `config_access::host_sampler_interval_ms`) rides into the payload
-//! alongside the MEASURED mean gap between samples (`window.interval_ms`,
-//! via the shared `reduce_host_stats` reduction) — so "the observer was
-//! negligible" and "the cadence is what it claims" are both verifiable
-//! facts in the response, not assumptions.
+//! The daemon's own host sampler for the stats drawer: no model calls, no process spawns, an in-memory ring,
+//! each sample stamping its own cost. Why: #2107, #1833, #2108.
 
 use darkmux_crew::host_probe::{
     battery, reduce_host_extras, BatteryHealth, BatterySample, HostExtraAt, HostProbe,
@@ -53,63 +16,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// 10 minutes of history at the default 5s cadence. The ring is capacity-
-/// bounded by ENTRY COUNT, not by wall-clock span — at a faster-than-default
-/// cadence the window is shorter than 10 minutes; at a slower one, longer.
-/// That's an intentional, visible tradeoff (the configured cadence is in
-/// the payload) rather than a second hidden knob.
+/// Bounded by entry count, not wall-clock span: the configured cadence is in the payload. Why: #2107.
 const RING_CAPACITY: usize = 120;
 
-/// How often the sampler thread polls its stop flag while napping between
-/// ticks — bounds shutdown latency to this, not a full sample interval.
+/// Bounds shutdown latency to this, not a full sample interval.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-/// (#2413) While idle (no dispatch live anywhere on this machine), the
-/// singleton sampler emits `machine.telemetry` flow records at this many
-/// times the configured `interval_ms` — the issue's own "one tenth of that
-/// rate idle" (the multiplier reads as ticks-between-emissions, so a 10x
-/// SLOWER rate is expressed as "emit every 10th tick").
+/// Emits while idle every this many ticks: one tenth of the live rate. Why: #2413.
 const IDLE_EMIT_MULTIPLIER: u64 = 10;
 
-/// One ring entry: a host reading plus the wall-clock it was taken at.
-///
-/// The probe stamps its own cost INTO the sample
-/// (`HostSampleFull::cost_ms`), so unlike the pre-#2108 shape there is no
-/// separate `cost_ms` field for the ring to keep in sync with the reading it
-/// describes.
+/// The probe stamps its own cost into the sample. Why: #2108.
 #[derive(Debug, Clone)]
 struct RingEntry {
-    /// Wall-clock epoch ms this sample was taken — unlike the dispatch-
-    /// scoped sampler's `Instant`-relative clock, this sampler has no
-    /// single dispatch start to be relative to, and the drawer wants an
-    /// absolute `sampled_at_ms` for its "now" reading anyway.
+    /// Wall-clock: this sampler has no dispatch start to be relative to.
     at_ms: u64,
     sample: HostSampleFull,
 }
 
-/// Thread-safe fixed-capacity ring of the daemon's own host samples. Cheap
-/// to `Clone` (an `Arc` around the actual storage) so it can live in
-/// `AppState` and be shared between the sampler thread (writer) and every
-/// `/machine/resources` request (reader) without contention beyond a brief
-/// mutex hold.
 #[derive(Clone)]
 pub(crate) struct HostSamplerRing {
     inner: Arc<Mutex<VecDeque<RingEntry>>>,
-    /// The sampler thread's configured cadence in ms — `0` until [`spawn`]
-    /// sets it (or forever, for a ring [`spawn`] never ran against). Feeds
-    /// [`reduce_host_extras`]'s sleep-gap cap: `snapshot` reads this and
-    /// passes it through as `Some`/`None` so a laptop that slept for hours
-    /// between two ring entries can't bill the whole gap at the pre-sleep
-    /// reading (#2108 review finding). An `AtomicU64`, not a plain field, so
-    /// every clone of this `Arc`-backed ring sees the same value the
-    /// sampler thread stored, without a second lock.
+    /// So a laptop that slept for hours cannot bill the whole gap at the pre-sleep reading. Why: #2108.
     configured_interval_ms: Arc<std::sync::atomic::AtomicU64>,
-    /// (#2705) The most recent battery HEALTH reading — a MACHINE FACT,
-    /// not a time series, so it is a single latest value rather than a
-    /// ring entry. Refreshed on `battery::HEALTH_POLL_INTERVAL_MS`, which
-    /// is three orders of magnitude slower than the ring's own cadence;
-    /// keeping it in the ring would mean 1,800 identical copies of one
-    /// unchanged reading per poll interval.
+    /// A machine fact, not a time series: refreshed hourly, so it is one latest value, not a ring entry.
+    /// Why: #2705.
     battery_health: Arc<Mutex<Option<BatteryHealth>>>,
 }
 
@@ -133,12 +63,7 @@ impl HostSamplerRing {
         g.push_back(entry);
     }
 
-    /// Test-only injection hook: push a fabricated sample straight into the
-    /// ring, bypassing `spawn`'s real [`HostProbe`] reads entirely. This is
-    /// the "injected sampler" the `/machine/resources` route test
-    /// (`lib_tests.rs`) uses so the route's `load` shape is exercised
-    /// without touching the machine. `pub(crate)` (not `pub`) — the crate's
-    /// own tests are the only external callers.
+    /// Test-only: bypasses the real probe so the route's `load` shape is exercised without the machine.
     #[cfg(test)]
     pub(crate) fn push_for_test(&self, at_ms: u64, cpu: u64, mem: u64, gpu: u64, cost_ms: u64) {
         self.push(RingEntry {
@@ -153,40 +78,25 @@ impl HostSamplerRing {
         });
     }
 
-    /// Test-only: the snapshot as the JSON it serializes to.
     #[cfg(test)]
     pub(crate) fn snapshot_json(&self) -> Option<serde_json::Value> {
         self.snapshot().map(|load| serde_json::to_value(load).unwrap_or_default())
     }
 
-    /// Test-only: set the cadence [`spawn`] would otherwise record, without
-    /// actually spawning a sampler thread. Needed to exercise
-    /// `snapshot`'s sleep-gap cap (`reduce_host_extras`'s
-    /// `configured_interval_ms`) against a scripted ring built with
-    /// `push`/`push_for_test` directly.
+    /// Test-only: exercises the sleep-gap cap against a scripted ring.
     #[cfg(test)]
     pub(crate) fn set_configured_interval_for_test(&self, ms: u64) {
         self.configured_interval_ms.store(ms, Ordering::Relaxed);
     }
 
-    /// The `load` block for `GET /machine/resources` (host-sample-shape v2 —
-    /// [`MachineLoad`], whose generated twin the viewer imports). `None` when no sample has landed yet (the sampler
-    /// just started, or is disabled via `runtime.host_sampler_interval_ms:
-    /// 0`, in which case the caller never spawned the thread and this ring
-    /// simply stays empty forever).
-    ///
-    /// Every field the probe could not read is emitted as JSON `null` rather
-    /// than as a zero — "not measured" and "measured, and idle" are
-    /// different claims, and the viewer renders them differently.
+    /// A field the probe could not read is `null`, never zero: "not measured" and "idle" differ.
     pub(crate) fn snapshot(&self) -> Option<MachineLoad> {
         let g = match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         let latest = g.back()?.clone();
-        // cpu/mem/gpu go through the SAME reduction the dispatch envelope's
-        // `host` block uses, so the two surfaces can never silently disagree
-        // about what "mean"/"p95"/"max" mean.
+        // The same reduction as the dispatch envelope's `host` block, so the two cannot disagree.
         let raw: Vec<HostSampleAt> = g
             .iter()
             .map(|e| HostSampleAt {
@@ -197,8 +107,7 @@ impl HostSamplerRing {
             })
             .collect();
         let stats = reduce_host_stats(&raw);
-        // …and power/thermal/energy through its #2108 sibling, which follows
-        // the same conventions (left-Riemann duty, nearest-rank p95).
+        // Why: #2108.
         let extras: Vec<HostExtraAt> = g
             .iter()
             .map(|e| HostExtraAt {
@@ -207,29 +116,18 @@ impl HostSamplerRing {
                 thermal: e.sample.thermal.clone(),
             })
             .collect();
-        // `0` means "spawn never configured this ring" (a `push_for_test`-
-        // only ring in a test, or a snapshot taken before `spawn` ran) —
-        // translated to `None` so the sleep-gap cap has nothing to guess a
-        // cadence from.
+        // `0` means `spawn` never configured this ring, so the sleep-gap cap has no cadence to guess from.
         let configured_interval_ms = match self.configured_interval_ms.load(Ordering::Relaxed) {
             0 => None,
             ms => Some(ms),
         };
         let ex = reduce_host_extras(&extras, configured_interval_ms);
-        // `unwrap`s below are safe: `raw` is non-empty because `latest`
-        // (from `g.back()?` above) proved the ring holds at least one entry.
+        // `raw` is non-empty: `latest` proved the ring holds an entry.
         let span_ms = raw.last().unwrap().at_ms.saturating_sub(raw.first().unwrap().at_ms);
         drop(g);
 
-        // (#2111) The "now" shape is the shared `host_sample_now` mapping —
-        // the same one `dispatch_internal::run_telemetry_sampler` uses for
-        // the periodic `machine.telemetry` flow record's payload — so the
-        // two never independently drift on what a host reading's JSON shape
-        // means.
-        // (#2705) Battery HEALTH sits beside `now`/`window` rather than
-        // inside either: it is not a reading of this instant (`now`) and
-        // not a reduction over the window — it is a slow-moving machine
-        // FACT, refreshed hourly. `null` on a machine with no battery.
+        // The shared `host_sample_now` mapping (#2111); battery health beside `now`/`window`, being a slow fact.
+        // Why: #2705.
         let health = self.battery_health.lock().ok().and_then(|h| h.clone());
         Some(MachineLoad {
             battery_health: health.as_ref().map(BatteryHealthNow::from),
@@ -237,17 +135,13 @@ impl HostSamplerRing {
             window: LoadWindow {
                 samples: stats.samples,
                 span_ms,
-                // MEASURED mean gap between samples, not the nominal
-                // configured cadence — see this module's own doc.
+                // Measured mean gap, not the configured cadence.
                 interval_ms: stats.sample_interval_ms,
                 cpu_pct: (&stats.cpu).into(),
                 gpu_pct: (&stats.gpu).into(),
                 mem_pct: (&stats.mem).into(),
                 power_mw: ex.power.as_ref().map(PowerWindowWire::from),
-                // (#2775) `level_ms`/`level_entries` ride the SAME reduction
-                // `above_nominal_ms` comes from, so the two cannot disagree
-                // about how long the machine spent hot or how often it got
-                // there.
+                // The same reduction as `above_nominal_ms`, so the two cannot disagree. Why: #2775.
                 thermal: ex.thermal.as_ref().map(ThermalWindowWire::from),
                 energy_mwh: ex.energy_mwh,
             },
@@ -255,26 +149,13 @@ impl HostSamplerRing {
     }
 }
 
-/// The process-wide ring `run()` spawns the sampler thread against and
-/// `machine_resources_handler` reads from — same `OnceLock`-backed static
-/// shape this crate already uses for `MACHINE_RESOURCES_CACHE`'s gather
-/// lock. One ring per process; `HostSamplerRing::clone()` is cheap (an
-/// `Arc` clone), so the sampler thread and every request handler share the
-/// same underlying storage without either side owning the daemon's startup
-/// sequencing.
 pub(crate) fn ring() -> &'static HostSamplerRing {
     static RING: std::sync::OnceLock<HostSamplerRing> = std::sync::OnceLock::new();
     RING.get_or_init(HostSamplerRing::new)
 }
 
-/// (#2111) Build a `machine.thermal` TRANSITION flow record. `Level::Warn`
-/// only when the state RISES into `serious` or `critical` — an
-/// operator-actionable event; every other transition (recovering, or a
-/// lateral move between non-elevated states) is `Level::Info`. No
-/// mission/session context (the daemon sampler runs independently of any
-/// dispatch); `machine_id`/`machine_uid` are left `None` so
-/// `darkmux_flow::record`'s write-time auto-stamp fills them from this
-/// machine's own provenance, the same as `machine.online`/`machine.offline`.
+/// `Warn` only on a rise into `serious` or `critical`; `machine_id` is left for the write-time stamp.
+/// Why: #2111.
 fn build_thermal_transition_record(
     from: &str,
     to: &str,
@@ -284,15 +165,8 @@ fn build_thermal_transition_record(
     build_thermal_transition_record_with(from, to, sample, sampled_at_ms, darkmux_crew::host_source::provenance())
 }
 
-/// (#2779) [`build_thermal_transition_record`]'s body, with the host
-/// provenance passed in rather than read from the process-wide resolution —
-/// split for the reason `darkmux_crew::host_source::stamp_with` is split
-/// from `stamp`, so the scripted branch is reachable from a test at all.
-///
-/// A `machine.thermal` escalation is the loudest record this daemon emits
-/// (`Level::Warn` on a rise into `serious`), so an UNSTAMPED one produced
-/// from a scenario file is a fictional heat alarm — on the fleet stream,
-/// read by another machine's machine lens, with no marker.
+/// Provenance passed in so the scripted branch is testable: an unstamped escalation is a fictional heat alarm.
+/// Why: #2779.
 fn build_thermal_transition_record_with(
     from: &str,
     to: &str,
@@ -341,27 +215,8 @@ fn build_thermal_transition_record_with(
     }
 }
 
-/// (#2111) Pure edge detector: given the previously KNOWN thermal state (or
-/// `None` before any reading has landed) and this tick's own reading,
-/// decide whether a `machine.thermal` TRANSITION should fire, and what the
-/// known state becomes for the NEXT call. Testable without a probe, a ring,
-/// or a thread — `spawn`'s loop below is a thin, unit-untestable wrapper
-/// around this.
-///
-/// - `sample.thermal` absent (the probe couldn't read it this tick): no
-///   transition, and the known state is UNCHANGED — an absent reading is
-///   not evidence the state changed, or that it didn't.
-/// - No prior known state (daemon just started): this reading seeds the
-///   baseline SILENTLY. The first reading is never a "transition" — there
-///   is nothing to have transitioned FROM.
-/// - Same state as before: no emit, REGARDLESS of how much wall-clock
-///   elapsed since the prior tick — including across a sleep/wake gap the
-///   ring's own gap-capping logic (`reduce_host_extras`) would separately
-///   flag downstream. A state that reads the same on both sides of a gap
-///   never fires.
-/// - Different state: a genuine transition — emit, whether or not a gap
-///   preceded it. "The state actually differs" is the only condition that
-///   matters here.
+/// An absent reading changes nothing, the first reading seeds silently, and only a different state emits,
+/// gap or not. Why: #2111.
 fn thermal_edge(
     prev: Option<&str>,
     sample: &HostSampleFull,
@@ -380,56 +235,14 @@ fn thermal_edge(
     }
 }
 
-/// (#2705, #2775) Has `interval_ms` of MEASURED time elapsed since this
-/// thing last happened?
-///
-/// Named for the RULE rather than for its caller (the hourly battery-HEALTH
-/// poll, #2705), because it is one rule: a second copy would be one place
-/// for the zero-means-off convention below to be mis-implemented.
-///
-/// Pure and integer-only ON PURPOSE: one of the cadences it gates is an
-/// hour long, and an assertion about an hourly cadence that consulted the
-/// wall clock would either take an hour to run or prove nothing. The caller
-/// accumulates the MEASURED gap between sampler ticks and hands it here, so
-/// the tests drive a scripted clock.
-///
-/// `interval_ms == 0` is "never" — the same zero-means-off convention
-/// `runtime.host_sampler_interval_ms` and `redis.maxlen` use, never
-/// "continuously", which is what a naive `>=` would give it.
+/// Pure and integer-only so an hourly cadence is testable; `0` is never (zero-means-off), unlike a naive `>=`.
+/// Why: #2705, #2775.
 fn interval_due(ms_since_last: u64, interval_ms: u64) -> bool {
     interval_ms != 0 && ms_since_last >= interval_ms
 }
 
-/// (#2705) Build a `machine.battery_health` MACHINE-RECORD flow record.
-///
-/// Always `Level::Info`: these are inventory numbers, and darkmux does not
-/// adjudicate what a cycle count or a capacity ratio means. A `Warn` here
-/// would BE the advice the issue rules out.
-///
-/// `poll_interval_ms` rides in the payload because the observability
-/// contract says the cadence is a recorded knob, never adaptive-silent: an
-/// artifact says what cadence produced it, and a tightened debug cadence is
-/// visible in the data rather than inferred from row spacing.
-///
-/// **Deliberately carries no `simulated_host_source`, and that is not an
-/// oversight** — it is the one `machine.*` record in this module a scenario
-/// file cannot reach. `DARKMUX_HOST_SOURCE_SCRIPT` substitutes
-/// `host_probe::thermal::sample` and `host_probe::battery::sample`; HEALTH
-/// comes from `host_probe::battery::health()`, which reads IOKit
-/// unconditionally and never consults `host_source` in either its macOS or
-/// its non-Apple-Silicon implementation. Stamping a reading that is always
-/// real would be its own lie, the same reason `ScriptedUnavailable` stamps
-/// nothing. Registered as `StampDuty::Exempt` in
-/// `darkmux_crew::host_source::HOST_READING_ACTIONS` so the next sweep reads
-/// the call instead of re-deriving it.
-///
-/// The claim is pinned where it can actually be OBSERVED —
-/// `host_source::producer_registry_tests::
-/// the_probes_the_facade_substitutes_never_read_the_facade_themselves`, a
-/// source check over `host_probe/battery.rs`. A test driving THIS builder
-/// cannot see it: the builder takes a `&BatteryHealth` that is already read,
-/// so routing `health()` through the facade would leave every assertion here
-/// green.
+/// Always `Info`: darkmux does not adjudicate inventory numbers. Carries no `simulated_host_source` because
+/// `health()` never reads the facade (`StampDuty::Exempt`). Why: #2705.
 fn build_battery_health_record(
     health: &BatteryHealth,
     poll_interval_ms: u64,
@@ -464,29 +277,8 @@ fn build_battery_health_record(
     }
 }
 
-/// (#2705) Pure edge detector for battery HEALTH — emit only when a value
-/// actually CHANGED, the same edge-triggered shape [`thermal_edge`] uses.
-///
-/// - `now` absent (no battery, or the poll failed): no record, and the
-///   known health is UNCHANGED. An absent reading is not evidence anything
-///   moved.
-/// - **No prior reading: EMIT.** This is the one deliberate divergence from
-///   [`thermal_edge`], which seeds its first reading silently. A thermal
-///   record is a TRANSITION and a first reading has nothing to have
-///   transitioned from; a health record is an INVENTORY, and the first one
-///   at daemon start IS the machine fact. Seeding it silently would mean a
-///   battery whose numbers never change never reports its cycle count at
-///   all — which is exactly the "the charge number looked healthy every day
-///   and the cost was only visible in the slow fields" failure the issue
-///   was filed from.
-/// - The same HEALTH as the last reading (see [`same_health`]; temperature
-///   and running totals are ignored): no record. Hour-over-hour capacity
-///   differences are below the noise floor, and emitting anyway would add
-///   24 identical rows a day to a stream this feature is supposed to keep
-///   quiet.
-/// - Any field differs: a real movement — emit, stamped with the time it
-///   was observed, which is what makes the series answer "when did this
-///   start degrading" rather than only "what is it now".
+/// Unlike [`thermal_edge`], the first reading emits: a health record is an inventory, and an unchanging
+/// battery would otherwise never report it. Why: #2705.
 fn battery_health_edge(
     prev: Option<&BatteryHealth>,
     now: Option<&BatteryHealth>,
@@ -496,24 +288,17 @@ fn battery_health_edge(
     let Some(h) = now else {
         return (prev.cloned(), None);
     };
-    // Unchanged health keeps the LAST RECORDED reading as the reference,
-    // not this one: otherwise a slow loss of a few mAh per poll never looks
-    // like a change from one poll to the next, and is never recorded.
+    // Against the last recorded reading, so a slow loss of a few mAh per poll is still recorded.
     if prev.is_some_and(|p| same_health(p, h)) {
         return (prev.cloned(), None);
     }
     (Some(h.clone()), Some(build_battery_health_record(h, poll_interval_ms, sampled_at_ms)))
 }
 
-/// Whether two readings describe the same HEALTH: cycles, capacity and
-/// condition. Temperature, operating hours and the time-at-charge counters
-/// move every poll, so comparing the whole struct emitted a record every
-/// hour, which is exactly what the edge exists to prevent. Those fields still
-/// ride on each record that IS emitted.
+/// Temperature, hours and time-at-charge move every poll, so comparing them emitted a record hourly.
+/// Why: #2705.
 fn same_health(a: &BatteryHealth, b: &BatteryHealth) -> bool {
-    // Capacity estimates wobble by a few mAh between polls (live: raw max
-    // 5,702 then 5,700). Only a move of more than 1% of the original
-    // capacity counts as wear.
+    // Capacity estimates wobble by a few mAh between polls; only a move past 1% of design counts as wear.
     let tol = a.design_capacity_mah.or(b.design_capacity_mah).map(|d| d / 100).unwrap_or(0);
     let close = |x: Option<u64>, y: Option<u64>| match (x, y) {
         (Some(x), Some(y)) => x.abs_diff(y) <= tol,
@@ -528,14 +313,8 @@ fn same_health(a: &BatteryHealth, b: &BatteryHealth) -> bool {
         && a.permanent_failure_status == b.permanent_failure_status
 }
 
-/// (#2705) The battery TRANSITIONS worth a record, as stable strings a
-/// consumer can key on. Pure, and separate from the record builder so every
-/// crossing is table-tested without a battery.
-///
-/// The floor crossings are computed against the SAME
-/// `power.min_battery_pct` #2706's gate enforces, so "the stream said it
-/// crossed" and "the gate refused" can never disagree about where the line
-/// was.
+/// Against the same `power.min_battery_pct` the gate enforces, so stream and gate cannot disagree.
+/// Why: #2705, #2706.
 fn battery_transitions(prev: &BatterySample, now: &BatterySample, floor_pct: u8) -> Vec<BatteryTransition> {
     let mut out = Vec::new();
     match (prev.on_ac, now.on_ac) {
@@ -553,13 +332,7 @@ fn battery_transitions(prev: &BatterySample, now: &BatterySample, floor_pct: u8)
     out
 }
 
-/// (#2705) Build a `machine.battery` TRANSITION flow record.
-///
-/// `Level::Warn` only for `below-floor` — the one transition that changes
-/// what the machine will DO (runs refuse to start, and an in-flight run
-/// pauses, per #2706). Going onto battery or back to AC is `Info`: it is
-/// normal laptop life, and warning on it would be the editorializing the
-/// issue rules out.
+/// `Warn` only for `below-floor`, the one that changes what the machine does. Why: #2705, #2706.
 fn build_battery_transition_record(
     transitions: &[BatteryTransition],
     from: &BatterySample,
@@ -577,19 +350,7 @@ fn build_battery_transition_record(
     )
 }
 
-/// [`build_battery_transition_record`]'s body, with the host provenance
-/// passed in rather than read from the process-wide resolution — split for
-/// the reason `darkmux_crew::host_source::stamp_with` is split from `stamp`,
-/// so the scripted branch is reachable from a test at all.
-///
-/// This record predates the scripted-source facade (#2705/#2706 shipped
-/// before #2779) and the retrofit that stamped `machine.telemetry` and
-/// `machine.thermal` never reached it. It is the stamp that matters MOST of
-/// the three: `below-floor` is `Level::Warn`, and #2706 acts on it — an
-/// in-flight dispatch PAUSES. A fabricated low-battery event was, until
-/// this split, indistinguishable from a real one on the very record the
-/// pause is justified by, and being machine-scoped it rides the fleet
-/// stream to another machine's machine lens.
+/// Provenance passed in: `below-floor` pauses a dispatch, so a fabricated one must be marked. Why: #2779.
 fn build_battery_transition_record_with(
     transitions: &[BatteryTransition],
     from: &BatterySample,
@@ -607,8 +368,7 @@ fn build_battery_transition_record_with(
         transitions: transitions.to_vec(),
         from: BatteryCharge::from(from),
         to: BatteryCharge::from(to),
-        // The floor this crossing was judged against, recorded so a reader
-        // is not left to guess which config was in force at the time.
+        // Recorded so a reader is not left to guess which floor was in force.
         floor_pct,
         floor_field: darkmux_crew::power_policy::FLOOR_FIELD.to_string(),
         sampled_at_ms,
@@ -639,15 +399,7 @@ fn build_battery_transition_record_with(
     }
 }
 
-/// (#2705) Pure edge detector for battery CHARGE transitions — the same
-/// contract [`thermal_edge`] documents, field for field:
-///
-/// - `sample.battery` absent: no transition, known state UNCHANGED.
-/// - No prior state (daemon just started, or a battery just appeared): seed
-///   SILENTLY. A first reading is not a transition — unlike health above,
-///   which is an inventory rather than an edge.
-/// - No qualifying transition: no emit, however much wall-clock passed.
-/// - A qualifying transition: emit, whether or not a gap preceded it.
+/// The same contract as [`thermal_edge`]. Why: #2705.
 fn battery_edge(
     prev: Option<&BatterySample>,
     sample: &HostSampleFull,
@@ -668,33 +420,8 @@ fn battery_edge(
     (Some(*b), Some(rec))
 }
 
-/// Spawn the daemon-side host sampler thread. `interval_ms` is the
-/// resolved `config_access::host_sampler_interval_ms()` cadence; `0`
-/// disables the sampler entirely and this returns `None` without spawning
-/// anything (the "0 means hard off" convention). The returned thread runs until
-/// `stop_flag` is set, polling it every [`STOP_POLL_INTERVAL`] so shutdown
-/// is prompt rather than blocking for a full sample interval — the same
-/// teardown shape `dispatch_internal::run_telemetry_sampler` uses.
-///
-/// (#2108) The [`HostProbe`] is constructed INSIDE the thread and owned by
-/// it: the probe is stateful (CPU percent and every power rail are counter
-/// deltas), so a private probe gives this sampler deltas that line up with
-/// its own cadence rather than with whoever sampled last. Construction costs
-/// ~80-100 ms once; each subsequent sample is ~5-10 ms. The FIRST sample
-/// therefore carries no `cpu_pct` and no `power` — it is the one that seeds
-/// the deltas, and the drawer renders those two as "not measured" for that
-/// one tick.
-/// (#2413 round 4 MF1) The `interval_ms` value to stamp on THIS
-/// `machine.telemetry` emission — one rule, shared with `dispatch_
-/// internal.rs`'s `maybe_build_machine_telemetry_record`: the MEASURED
-/// gap since the previous emission (`at_ms - last_emit_at_ms`), or, on
-/// the very first emission (no prior gap to measure), the configured
-/// cadence for whatever live/idle multiplier is in effect at that tick
-/// (`interval_ms * emit_every_n_ticks`). Pure and extracted specifically
-/// so this can be unit-tested with fake timestamps — a real-thread test
-/// driving the actual sampler can't reliably distinguish "measured" from
-/// "configured" in the common case, since a healthy real clock makes the
-/// two numbers land in the same neighborhood anyway.
+/// The measured gap since the previous emission, or the configured cadence on the first one.
+/// Why: #2413.
 fn machine_telemetry_effective_interval_ms(
     last_emit_at_ms: Option<u64>,
     at_ms: u64,
@@ -707,17 +434,12 @@ fn machine_telemetry_effective_interval_ms(
     }
 }
 
-/// The production host reading: a [`HostProbe`] built on the sampler thread
-/// (see [`spawn`]), sampled once per tick.
 pub(crate) fn real_probe() -> impl FnMut() -> HostSampleFull {
     let mut probe = HostProbe::new();
     move || probe.sample()
 }
 
-/// `source` runs once, on the sampler thread, and returns what each tick
-/// calls for its reading: [`real_probe`] in production, a fake in a test, so
-/// a test's cadence and record assertions never hinge on how long this
-/// host takes to read itself (#3621).
+/// A fake source in a test, so cadence assertions never hinge on how long this host reads itself. Why: #3621.
 pub(crate) fn spawn<F, S>(
     interval_ms: u64,
     ring: HostSamplerRing,
@@ -731,62 +453,26 @@ where
     if interval_ms == 0 {
         return None;
     }
-    // `snapshot`'s sleep-gap cap (`reduce_host_extras`) reads this back —
-    // recorded here, once, rather than re-resolved from config on every
-    // request.
+    // Recorded once for the sleep-gap cap, not re-resolved per request.
     ring.configured_interval_ms.store(interval_ms, Ordering::Relaxed);
     let interval = Duration::from_millis(interval_ms);
     Some(std::thread::spawn(move || {
         let mut sample_host = source();
-        // (#2111) The known thermal state carried between ticks for
-        // `thermal_edge`'s edge detection — see that function's own doc.
+        // Why: #2111.
         let mut known_thermal_state: Option<String> = None;
-        // (#2705) The battery CHARGE state carried between ticks for
-        // `battery_edge`'s edge detection, and the battery HEALTH reading
-        // carried between POLLS for `battery_health_edge`'s. Two different
-        // clocks on purpose — see the battery module's own doc for why
-        // health on the telemetry cadence would be a kernel read per tick
-        // for a value unchanged since the last thousand.
+        // Two clocks on purpose: health on the telemetry cadence would be a kernel read per tick. Why: #2705.
         let mut known_battery: Option<BatterySample> = None;
         let mut known_battery_health: Option<BatteryHealth> = None;
-        // Accumulated MEASURED time since the last health poll, seeded past
-        // the interval so the FIRST tick polls — the issue's "plus one read
-        // at daemon start, so a short-lived daemon still contributes a
-        // reading".
+        // Seeded past the interval so the first tick polls. Why: #2705.
         let mut ms_since_health_poll: u64 = u64::MAX;
-        // Previous tick's epoch stamp, for that measured gap. `None` on the
-        // first tick, which has no gap to measure and does not need one
-        // (the seed above already makes that tick due).
         let mut prev_tick_at_ms: Option<u64> = None;
-        // (#2413) This thread is a candidate to be the machine's singleton
-        // `machine.telemetry` emitter — see the module doc's "one emitter
-        // per machine" section. `None` means it currently does NOT hold
-        // the lock (a dispatch process, or nothing yet, holds it); the
-        // ring above still samples unconditionally either way, since
-        // `/machine/resources` must keep working regardless of who else
-        // is emitting flow records.
+        // `None`: not the singleton `machine.telemetry` emitter; the ring samples either way. Why: #2413.
         let mut sampler_lock: Option<darkmux_crew::host_sampler_lock::SamplerLockGuard> = None;
-        // (#2413) Ticks since the last EMITTED `machine.telemetry` record
-        // — independent of the ring's OWN cadence, which stays at
-        // `interval_ms` unconditionally per the issue's "the ring keeps
-        // sampling at the configured rate regardless" rule.
+        // Independent of the ring's cadence, which stays at `interval_ms`. Why: #2413.
         let mut ticks_since_emit: u64 = 0;
-        // (#2413 C3, revised — found live 2026-09-06) The live-vs-idle
-        // decision, re-probed every tick (see inside the loop below) rather
-        // than only right before an emission — the prior once-per-emission
-        // scheme let `cached_live` go stale for up to `IDLE_EMIT_MULTIPLIER`
-        // ticks while idle. No eager pre-loop probe needed any more: the
-        // loop's first iteration probes (and assigns this) before it reads
-        // it for the first time.
+        // Re-probed every tick. Why: #2413.
         let mut cached_live: bool;
-        // (#2413 round 4 MF1) One rule for `interval_ms` on both host-sample
-        // producers (this daemon sampler and the dispatch-owned one in
-        // `dispatch_internal.rs`): the MEASURED gap since the previous
-        // emission, not the configured cadence stamped verbatim. `None`
-        // before the first emission — that one has no prior gap to
-        // measure, so it stamps the configured cadence for the tick it
-        // lands on instead (`interval_ms * emit_every_n_ticks`, matching
-        // whatever live/idle multiplier was in effect at that moment).
+        // Why: #2413.
         let mut last_emit_at_ms: Option<u64> = None;
         loop {
             if stop_flag.load(Ordering::SeqCst) {
@@ -794,26 +480,16 @@ where
             }
 
             let sample = sample_host();
-            // (#2111 review finding) The shared epoch-ms read — the same
-            // one the machine-scoped telemetry record below (and a
-            // dispatch process's own sampler) uses for `sampled_at_ms`, so
-            // a viewer strip charting both possible producers is
-            // comparing the same clock, not one producer's epoch against
-            // another's sampler-relative offset.
+            // The shared epoch-ms read, so a chart of both producers compares one clock. Why: #2111.
             let at_ms = darkmux_crew::host_probe::epoch_ms_now();
-            // (#2111) Edge-detect BEFORE the sample moves into the ring —
-            // `thermal_edge` only borrows it.
+            // Why: #2111.
             let (next_state, transition) = thermal_edge(known_thermal_state.as_deref(), &sample, at_ms);
             known_thermal_state = next_state;
             if let Some(rec) = transition {
                 let _ = darkmux_flow::record(rec);
             }
 
-            // (#2705) Battery CHARGE transitions — onto battery, back to
-            // AC, and crossing the #2706 floor. Same pure-edge shape as
-            // thermal above, and the same "an absent sample means no
-            // transition" rule: a desktop's permanent `None` emits nothing,
-            // ever.
+            // A desktop's permanent `None` emits nothing, ever. Why: #2705.
             let floor_pct = darkmux_types::config_access::power_min_battery_pct();
             let (next_battery, battery_transition) =
                 battery_edge(known_battery.as_ref(), &sample, floor_pct, at_ms);
@@ -822,10 +498,7 @@ where
                 let _ = darkmux_flow::record(rec);
             }
 
-            // (#2705) Battery HEALTH — polled on its OWN long cadence off
-            // the MEASURED gap between ticks (not a tick count, which would
-            // drift with the configured interval and lie across a host
-            // sleep), and recorded only when a value actually changed.
+            // Off the measured gap, not a tick count, which would lie across a host sleep. Why: #2705.
             ms_since_health_poll = match prev_tick_at_ms {
                 Some(prev) => ms_since_health_poll.saturating_add(at_ms.saturating_sub(prev)),
                 None => ms_since_health_poll,
@@ -840,10 +513,7 @@ where
                     at_ms,
                 );
                 known_battery_health = next_health;
-                // The machine-facts surface (`/machine/resources`'s
-                // `battery_health`) is refreshed on every POLL, not only on
-                // an emitted change — a reader asking "what is it now"
-                // should get an answer even when nothing moved.
+                // Refreshed on every poll, not only on a change, so "what is it now" always has an answer.
                 if let Ok(mut slot) = ring.battery_health.lock() {
                     slot.clone_from(&known_battery_health);
                 }
@@ -852,58 +522,24 @@ where
                 }
             }
 
-            // (found live 2026-09-06) Re-probe liveness on a FIXED PER-TICK
-            // FLOOR — every `interval_ms`, independent of whether this tick
-            // actually emits — rather than only right before an emission.
-            // The prior "re-probe only right before an emission" scheme
-            // meant an idle machine's `cached_live` could go stale for up
-            // to `IDLE_EMIT_MULTIPLIER` ticks (~52s at the default 5s
-            // cadence): a dispatch that started and finished inside that
-            // window got 0-1 samples instead of the 1x cadence it should
-            // have gotten from the moment it appeared. The probe itself is
-            // ~15ms (already stamped below), so paying it every tick — not
-            // just every emission — is cheap relative to the visibility it
-            // buys; the switch to live cadence now lands within one
-            // interval instead of up to ten.
+            // Re-probed every tick: probing only before an emission left an idle machine blind for up to ten ticks.
+            // Why: #2413.
             let probe_start = Instant::now();
             cached_live = crate::runs::any_dispatch_live_locally(at_ms, crate::runs::stale_after_ms());
             let liveness_probe_ms = probe_start.elapsed().as_millis() as u64;
 
-            // (#2413, C2, and round 3 MF1) Opportunistically (re)acquire
-            // the singleton lock every tick this thread doesn't already
-            // hold it — a dispatch process that held it may have exited
-            // (releasing it via its own `Drop`) since our last attempt,
-            // freeing the machine up for the daemon to take over as the
-            // steady-state emitter. A fresh, alive lock declining this
-            // call is the CORRECT, expected steady state whenever a
-            // dispatch legitimately holds the sampler role, not a race —
-            // `try_acquire` never records that as contention (the channel
-            // is retired, see `host_sampler_lock`'s module doc).
+            // Re-acquired every tick while not held; a fresh lock declining is the expected steady state. Why: #2413.
             if sampler_lock.is_none() {
                 sampler_lock = darkmux_crew::host_sampler_lock::try_acquire("daemon", interval_ms);
             }
             if let Some(guard) = sampler_lock.as_ref() {
                 if guard.heartbeat(interval_ms) {
                     ticks_since_emit += 1;
-                    // (#2413) Live-vs-idle cadence: the base
-                    // `interval_ms` while at least one dispatch is
-                    // running anywhere on this machine, else
-                    // `IDLE_EMIT_MULTIPLIER`x that. The ring sampled
-                    // above regardless — only the FLOW-RECORD WRITE is
-                    // gated, per the observer-cost rule (the sample is
-                    // already taken; only the write is the added cost).
-                    // `cached_live` is now this TICK's fresh probe result
-                    // (probed unconditionally above), so a live/idle
-                    // transition gates THIS tick's decision directly.
+                    // Only the flow-record write is gated by live/idle; the ring sampled regardless. Why: #2413.
                     let emit_every_n_ticks = if cached_live { 1 } else { IDLE_EMIT_MULTIPLIER };
                     if ticks_since_emit >= emit_every_n_ticks {
                         ticks_since_emit = 0;
-                        // (#2413 round 4 MF1) Measured gap since the LAST
-                        // emission, not the knob times the multiplier — a
-                        // tick that ran late (a slow probe, a paused
-                        // thread) reports what actually happened, same
-                        // rule `dispatch_internal.rs`'s dispatch-owned
-                        // sampler already follows.
+                        // Measured gap, so a tick that ran late reports what happened. Why: #2413.
                         let effective_interval_ms =
                             machine_telemetry_effective_interval_ms(last_emit_at_ms, at_ms, interval_ms, emit_every_n_ticks);
                         last_emit_at_ms = Some(at_ms);
@@ -912,29 +548,19 @@ where
                             at_ms,
                             effective_interval_ms,
                         );
-                        // (CLAUDE.md "samplers stamp their own cost") The
-                        // liveness probe this emission's cadence decision
-                        // depended on is part of this record's own write
-                        // cost — stamped so "the observer was negligible"
-                        // stays a verifiable claim in the data.
+                        // The liveness probe is part of this record's write cost, so it is stamped. Why: #2413.
                         if let Some(darkmux_flow::Payload::MachineTelemetry(p)) = rec.payload.as_mut() {
                             p.liveness_probe_ms = Some(liveness_probe_ms);
                         }
                         let _ = darkmux_flow::record(rec);
                     }
                 } else {
-                    // Lost the lock to a steal race — stop emitting until
-                    // the next tick's opportunistic re-acquire (which will
-                    // fail again, harmlessly, for as long as someone else
-                    // holds a fresh lock).
+                    // Lost the lock to a steal race: stop emitting until the next tick's re-acquire.
                     sampler_lock = None;
                 }
             }
 
-            // Best-effort like a dispatch-scoped sampler: a tick where
-            // every field failed still gets recorded (with the probe's own
-            // cost stamped) rather than skipped, since the cost of the
-            // failed gather is itself part of the observer-cost claim.
+            // A tick where every field failed is still recorded: its cost is part of the observer-cost claim.
             ring.push(RingEntry { at_ms, sample });
 
             let mut slept = Duration::ZERO;
@@ -990,9 +616,7 @@ mod tests {
 
     #[test]
     fn a_machine_with_no_battery_never_emits_a_transition_however_long_it_runs() {
-        // A desktop's permanent `None`. This is the daemon-side half of the
-        // inertness requirement: the always-on hub must not fill the fleet
-        // stream with battery records it has no battery for.
+        // The hub must not fill the fleet stream with battery records it has no battery for.
         let mut known: Option<BatterySample> = None;
         for tick in 0..50u64 {
             let (next, rec) = battery_edge(known.as_ref(), &sample_with_battery(None), 50, tick * 5_000);
@@ -1026,7 +650,6 @@ mod tests {
         assert_eq!(p["from"]["on_ac"], true);
         assert_eq!(p["to"]["on_ac"], false);
 
-        // Staying on battery emits nothing, however many ticks pass.
         let (known, rec) = battery_edge(known.as_ref(), &sample_with_battery(Some(unplugged)), 50, 3_000);
         assert!(rec.is_none(), "an unchanged state is not a transition");
 
@@ -1053,9 +676,7 @@ mod tests {
 
     #[test]
     fn exactly_at_the_floor_is_not_a_crossing_matching_the_gate_that_enforces_it() {
-        // The stream and the gate must agree about where the line is:
-        // `power_policy::start_decision` starts AT the floor, so landing on
-        // it is not "below-floor" here either.
+        // `start_decision` starts at the floor, so landing on it is not "below-floor" here either.
         let above = battery_at(51, false);
         let at = battery_at(50, false);
         let (_, rec) = battery_edge(Some(&above), &sample_with_battery(Some(at)), 50, 1_000);
@@ -1070,7 +691,6 @@ mod tests {
         let rec = rec.expect("recovery is a transition");
         assert!(matches!(rec.level, darkmux_flow::Level::Info));
         let p = rec.payload_json();
-        // Plugging in and crossing back up happen together and are both named.
         assert_eq!(p["transitions"], serde_json::json!(["to-ac", "at-or-above-floor"]));
     }
 
@@ -1087,9 +707,6 @@ mod tests {
 
     #[test]
     fn the_health_poll_is_due_only_once_the_injected_gap_reaches_the_interval() {
-        // Integer-only on purpose: an assertion about an HOURLY cadence
-        // that consulted the wall clock would either take an hour to run or
-        // prove nothing.
         let hour = battery::HEALTH_POLL_INTERVAL_MS;
         assert!(!interval_due(0, hour));
         assert!(!interval_due(hour - 1, hour), "one millisecond short is not due");
@@ -1099,19 +716,13 @@ mod tests {
 
     #[test]
     fn a_zero_health_interval_means_never_poll_not_poll_continuously() {
-        // The zero-means-off convention `host_sampler_interval_ms` and
-        // `redis.maxlen` already use — a naive `>=` would read it as
-        // "always due", which is the opposite.
         assert!(!interval_due(0, 0));
         assert!(!interval_due(u64::MAX, 0));
     }
 
     #[test]
     fn the_seeded_accumulator_makes_the_first_tick_due_at_daemon_start() {
-        // The issue's "plus one read at daemon start, so a short-lived
-        // daemon still contributes a reading" — expressed in the loop as a
-        // `u64::MAX` seed, pinned here so a later refactor to `0` (the
-        // obvious-looking initial value) is caught.
+        // Pins the `u64::MAX` seed, so a refactor to `0` is caught.
         assert!(
             interval_due(u64::MAX, battery::HEALTH_POLL_INTERVAL_MS),
             "the daemon's first tick must poll rather than wait an hour"
@@ -1129,9 +740,6 @@ mod tests {
 
     #[test]
     fn the_first_health_reading_is_emitted_because_it_is_an_inventory_not_an_edge() {
-        // The deliberate divergence from `thermal_edge`: a battery whose
-        // numbers never move would otherwise never report its cycle count
-        // at all.
         let (known, rec) = battery_health_edge(None, Some(&health_with(26)), 3_600_000, 1_000);
         let rec = rec.expect("the first reading IS the machine fact");
         assert_eq!(rec.action, darkmux_flow::FlowAction::MachineBatteryHealth);
@@ -1159,10 +767,7 @@ mod tests {
 
     #[test]
     fn temperature_and_running_totals_moving_is_not_a_health_change() {
-        // Live, the stream got one `machine.battery_health` row EVERY hour:
-        // the edge compared the whole struct, and temperature, operating
-        // hours and the time-at-charge counters move every poll. Health is
-        // cycles, capacity and condition; those didn't move.
+        // Why: #2705.
         let mut h = health_with(28);
         h.temperature_c = Some(30.77);
         h.total_operating_ms = Some(5358 * HOUR_MS);
@@ -1181,8 +786,7 @@ mod tests {
 
     #[test]
     fn a_few_mah_of_capacity_jitter_is_not_a_health_change() {
-        // Live: raw max read 5,702 then 5,700, nominal 5,854 then 5,852, and
-        // each wobble wrote a row.
+        // Why: #2705.
         let mut h = health_with(28);
         h.raw_max_capacity_mah = Some(5702);
         h.nominal_charge_capacity_mah = Some(5854);
@@ -1199,9 +803,6 @@ mod tests {
 
     #[test]
     fn slow_capacity_loss_is_recorded_once_it_adds_up() {
-        // Compared against the last RECORDED reading, not the last seen:
-        // 10 mAh an hour never looks like a change hour-to-hour, but it is
-        // real wear once it passes the threshold.
         let mut h = health_with(28);
         h.raw_max_capacity_mah = Some(5700);
         let (mut known, _) = battery_health_edge(None, Some(&h), 3_600_000, 0);
@@ -1239,7 +840,6 @@ mod tests {
             "the cadence is a RECORDED knob — an artifact must say what produced it"
         );
         assert_eq!(p["sampled_at_ms"], 3_600_000, "stamped with when it was observed, not when it was read back");
-        // Both capacity readings ride along, each labeled by its source.
         assert_eq!(p["raw_capacity_pct"], 90.4);
         assert!(p.get("nominal_capacity_pct").is_some(), "the other reading is recorded too: {p}");
     }
@@ -1325,7 +925,7 @@ mod tests {
         assert_eq!(v["now"]["mem_pct"], 62);
         assert_eq!(v["now"]["gpu_pct"], 30);
         assert_eq!(v["now"]["sampled_at_ms"], 4000);
-        // (#2108, v2) the per-sample observer cost, not a running mean.
+        // Why: #2108.
         assert_eq!(v["now"]["sampler_cost_ms"], 4);
 
         assert_eq!(v["window"]["samples"], 3);
@@ -1358,12 +958,7 @@ mod tests {
     #[test]
     fn snapshot_carries_the_2108_blocks_when_the_probe_read_them() {
         let ring = HostSamplerRing::new();
-        // A real daemon ring always has this set — `spawn` is the only
-        // production path that populates the ring with real probe reads,
-        // and it records the cadence before the first sample lands. Setting
-        // it here makes this test representative of what `snapshot`
-        // actually returns in production, including the sleep-gap cap
-        // below (#2108 review finding).
+        // `spawn` records the cadence before the first sample lands, so the sleep-gap cap applies. Why: #2108.
         ring.set_configured_interval_for_test(5000);
         let mk = |at_ms: u64| RingEntry {
             at_ms,
@@ -1389,8 +984,6 @@ mod tests {
                 }),
                 power: Some(PowerSample::rails(1200.0, 30.0, 0.0)),
                 sensors: None,
-                // (#2705) A laptop on battery, so the `now` block's charge
-                // half is exercised by this full-shape snapshot test too.
                 battery: Some(BatterySample {
                     charge_pct: 73,
                     on_ac: false,
@@ -1401,9 +994,7 @@ mod tests {
             },
         };
         ring.push(mk(0));
-        // A full hour apart — far past the 5000ms cadence's 3x/15000ms cap,
-        // deliberately: this pins that the cap engages, not the pre-fix
-        // "held continuously for the whole gap" arithmetic.
+        // An hour apart, far past the cadence's 15000ms cap, so the cap engages.
         ring.push(mk(3_600_000));
 
         let v = ring.snapshot_json().expect("samples present");
@@ -1426,11 +1017,7 @@ mod tests {
         assert_eq!(v["window"]["power_mw"]["total"]["max"], 1230);
         assert_eq!(v["window"]["thermal"]["worst_state"], "nominal");
         assert_eq!(v["window"]["thermal"]["min_cpu_speed_limit_pct"], 100);
-        // (#2108 review finding) 1230 mW held for the FULL one-hour gap
-        // would be 1230 mWh — that was the bug: a left-Riemann sum with no
-        // cap bills a sleep/wake gap as if the pre-sleep reading held
-        // throughout. Capped at 3x the 5000ms cadence (15000ms):
-        // 1230 * 15000 / 3.6e6 = 5.125 mWh.
+        // Capped at 3x the 5000ms cadence: 1230 * 15000 / 3.6e6 = 5.125 mWh. Why: #2108.
         let e = v["window"]["energy_mwh"].as_f64().expect("energy");
         assert!((e - 5.125).abs() < 0.001, "got {e}, expected the capped 5.125 mWh, not 1230");
     }
@@ -1443,8 +1030,6 @@ mod tests {
         }
         let v = ring.snapshot_json().expect("samples present");
         assert_eq!(v["window"]["samples"], RING_CAPACITY as u64, "capped at RING_CAPACITY");
-        // The oldest 5 entries (at_ms 0..5000) must have been evicted — the
-        // window's span should reflect only the newest RING_CAPACITY entries.
         let expected_span = (RING_CAPACITY as u64 - 1) * 1000;
         assert_eq!(v["window"]["span_ms"], expected_span);
     }
@@ -1458,28 +1043,17 @@ mod tests {
         assert!(ring.snapshot_json().is_none(), "and the ring stays empty");
     }
 
-    /// (#2762) `spawn` takes the singleton sampler lock, and `lock_path()`
-    /// resolves through process-global `DARKMUX_HOME`. Left un-isolated,
-    /// this test contended for the FIXED machine-global fallback path
-    /// (`paths::user_root_guarded` →
-    /// `<test-isolated root>/liveness/host-sampler.lock`) — shared
-    /// with every other test binary in the workspace running with
-    /// `DARKMUX_HOME` unset — and, being non-serial, could also run
-    /// alongside the serial tests below, whose isolated `DARKMUX_HOME` it
-    /// would then resolve into. Isolate and serialize it like its
-    /// neighbors: this test is about the ring and the teardown, and has no
-    /// business touching a lock any other test can see.
+    /// Why: #2762.
     #[serial_test::serial]
     #[test]
     fn spawned_sampler_populates_the_ring_and_stops_promptly() {
         with_isolated_env(|_flows_dir| {
         let ring = HostSamplerRing::new();
         let stop = Arc::new(AtomicBool::new(false));
-        // A tight interval so the test doesn't wait long for a sample to land.
         let handle = spawn(50, ring.clone(), Arc::clone(&stop), test_source);
         assert!(handle.is_some(), "non-zero interval spawns a thread");
 
-        // Wait for at least one sample; the deadline is only a hang guard.
+        // The deadline is only a hang guard.
         let deadline = Instant::now() + HANG_GUARD;
         while ring.snapshot_json().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -1496,23 +1070,16 @@ mod tests {
         });
     }
 
-    // ─── (#2413) spawn() — the singleton machine.telemetry emitter ─────
+    // ─── #2413: spawn(), the singleton machine.telemetry emitter ───
 
-    /// How long a test waits for the sampler before calling it hung: never
-    /// the thing a test measures.
     const HANG_GUARD: Duration = Duration::from_secs(60);
 
-    /// The tests' host reading: instant and empty, so no test here waits on
-    /// how long this machine takes to read itself (#3621). A test about the
-    /// probe's own readings lives with the probe.
+    /// Why: #3621.
     fn test_source() -> impl FnMut() -> HostSampleFull {
         HostSampleFull::default
     }
 
-    /// Isolate `DARKMUX_HOME` (the lock path) and `DARKMUX_FLOWS_DIR` (where
-    /// records land) to fresh tempdirs for the duration of `f`, restoring
-    /// both afterward. Every test below mutates process-global env, hence
-    /// `#[serial_test::serial]` on each.
+    /// Every test below mutates process-global env, hence `#[serial_test::serial]` on each.
     fn with_isolated_env(f: impl FnOnce(&std::path::Path)) {
         let home = TempDir::new().unwrap();
         let flows = TempDir::new().unwrap();
@@ -1535,10 +1102,7 @@ mod tests {
         }
     }
 
-    /// Poll `flows_dir/<today>.jsonl` until a `machine.telemetry` record
-    /// appears (bounded), returning it as raw JSON. Panics past the
-    /// deadline — every caller expects one to land.
-    // ─── (#2413 round 4 MF1) machine_telemetry_effective_interval_ms — the real pin ─
+    // ─── #2413: machine_telemetry_effective_interval_ms ───
 
     #[test]
     fn machine_telemetry_effective_interval_ms_first_emission_stamps_the_configured_cadence() {
@@ -1548,9 +1112,6 @@ mod tests {
 
     #[test]
     fn machine_telemetry_effective_interval_ms_later_emissions_stamp_the_measured_gap() {
-        // A tick that ran LATE (an 8s gap against a 500ms knob) must
-        // report the real 8s, not the configured 500ms it would report if
-        // this had regressed back to stamping the knob verbatim.
         assert_eq!(machine_telemetry_effective_interval_ms(Some(1_000), 9_000, 500, 1), 8_000);
         assert_eq!(machine_telemetry_effective_interval_ms(Some(1_000), 9_000, 500, 10), 8_000, "knob ignored once a prior emission exists");
     }
@@ -1575,10 +1136,7 @@ mod tests {
         }
     }
 
-    /// (#2413 round 4 MF1) Same idea as [`wait_for_machine_telemetry_record`]
-    /// but collects at least `n` of them — needed to assert the FIRST
-    /// emission stamps the configured cadence while the SECOND+ stamps the
-    /// measured gap since the previous one.
+    /// Why: #2413.
     fn wait_for_n_machine_telemetry_records(
         flows_dir: &std::path::Path,
         n: usize,
@@ -1633,10 +1191,7 @@ mod tests {
             let payload = &rec["payload"];
             assert!(payload["sampled_at_ms"].is_u64(), "carries sampled_at_ms: {payload}");
             assert!(payload["interval_ms"].is_u64(), "carries the effective interval_ms: {payload}");
-            // (#2413 C3) The liveness probe this emission's cadence
-            // decision depended on stamps its own cost — "the observer was
-            // negligible" stays a verifiable claim in the data rather than
-            // an assumption (CLAUDE.md's samplers-stamp-their-own-cost rule).
+            // Why: #2413.
             assert!(payload["liveness_probe_ms"].is_u64(), "carries liveness_probe_ms: {payload}");
         });
     }
@@ -1645,14 +1200,7 @@ mod tests {
     #[test]
     fn spawn_emits_at_10x_the_base_interval_while_idle() {
         with_isolated_env(|flows_dir| {
-            // Nothing live on this machine: `any_dispatch_live_locally`
-            // reads false, so an emission lands every 10th tick. (#2413
-            // round 4 MF1) The FIRST emission has no prior emission to
-            // measure a gap against, so it stamps the CONFIGURED cadence
-            // (500 = 50 * 10x); the SECOND stamps the MEASURED gap since the
-            // first. (#3621) Both claims are read in the sampler's own ticks
-            // and stamps, never against the wall clock, so a slow reading
-            // cannot fail them; the deadline is only a hang guard.
+            // Why: #2413, #3621.
             let ring = HostSamplerRing::new();
             let stop = Arc::new(AtomicBool::new(false));
             let handle = spawn(50, ring.clone(), Arc::clone(&stop), test_source).unwrap();
@@ -1674,8 +1222,6 @@ mod tests {
     #[test]
     fn spawn_emits_at_1x_the_base_interval_while_a_dispatch_is_live() {
         with_isolated_env(|flows_dir| {
-            // A fresh, still-open dispatch bookend on THIS machine —
-            // `any_dispatch_live_locally` must read true.
             let day_path = flows_dir.join(format!("{}.jsonl", darkmux_flow::day_utc_now()));
             let live_start = darkmux_flow::ts_utc_now();
             std::fs::write(
@@ -1694,10 +1240,7 @@ mod tests {
             let ring = HostSamplerRing::new();
             let stop = Arc::new(AtomicBool::new(false));
             let handle = spawn(50, ring.clone(), Arc::clone(&stop), test_source).unwrap();
-            // (#2413 round 4 MF1) First emission stamps the CONFIGURED 1x
-            // cadence (no prior gap to measure); the second stamps the
-            // MEASURED gap. (#3621) Read in ticks and stamps, not wall
-            // clock; the deadline is only a hang guard.
+            // Why: #2413, #3621.
             let recs = wait_for_n_machine_telemetry_records(flows_dir, 2, HANG_GUARD);
             stop.store(true, Ordering::SeqCst);
             handle.join().unwrap();
@@ -1712,11 +1255,7 @@ mod tests {
         });
     }
 
-    // (found live 2026-09-06) `cached_live` used to be re-probed only right
-    // before an emission, so from idle (up to `IDLE_EMIT_MULTIPLIER` x the
-    // base interval, ~52s at the default 5s cadence) a dispatch shorter
-    // than that window got 0-1 samples. Re-probing on a fixed per-tick
-    // floor catches the idle→live transition within one interval instead.
+    // Why: #2413.
     #[serial_test::serial]
     #[test]
     fn spawn_catches_a_new_dispatch_live_within_a_couple_of_intervals_from_idle() {
@@ -1726,12 +1265,9 @@ mod tests {
             let interval_ms = 50u64;
             let handle = spawn(interval_ms, ring.clone(), Arc::clone(&stop), test_source).unwrap();
 
-            // Let the sampler land its first (idle, 10x-cadence) emission —
-            // confirms it has settled into steady idle state — before the
-            // dispatch appears. The deadline is only a hang guard.
+            // The deadline is only a hang guard.
             let _first = wait_for_n_machine_telemetry_records(flows_dir, 1, Duration::from_secs(60));
 
-            // A dispatch appears right after.
             let day_path = flows_dir.join(format!("{}.jsonl", darkmux_flow::day_utc_now()));
             let live_start = darkmux_flow::ts_utc_now();
             {
@@ -1748,16 +1284,10 @@ mod tests {
                 )
                 .unwrap();
             }
-            // Stamped once the line is written: a tick before this moment
-            // may not have seen the dispatch yet, so none is counted.
+            // Stamped once the line is written: a tick before this moment may not have seen the dispatch.
             let appeared_at_ms = darkmux_crew::host_probe::epoch_ms_now();
 
-            // (#2823) The first emission sampled after the dispatch appeared.
-            // How soon it came is counted in the sampler's own TICKS (ring
-            // entries, each stamped on the same clock as the emission), not
-            // in wall-clock time, so a loaded host that slows every tick
-            // cannot fail it, and an observer starved for a while cannot
-            // either. The deadline is only a hang guard.
+            // Counted in the sampler's own ticks, never wall clock, so a loaded host cannot fail it. Why: #2823.
             let hang_guard = Instant::now() + Duration::from_secs(60);
             let emitted_at_ms = loop {
                 let after = emissions_sampled_after(&day_path, appeared_at_ms);
@@ -1771,10 +1301,6 @@ mod tests {
             handle.join().unwrap();
 
             let ticks = ring.inner.lock().unwrap().iter().filter(|e| e.at_ms > appeared_at_ms && e.at_ms <= emitted_at_ms).count();
-            // Re-probed every tick, the first tick to start after the
-            // dispatch appeared emits. Probed only before an idle emission
-            // (the pre-fix scheme), it would wait out up to
-            // `IDLE_EMIT_MULTIPLIER` ticks.
             assert!(
                 ticks <= 2,
                 "expected the next emission within a couple of ticks of the dispatch appearing \
@@ -1783,19 +1309,14 @@ mod tests {
         });
     }
 
-    /// A `machine.telemetry` record's `sampled_at_ms`.
     fn sampled_at(rec: &serde_json::Value) -> u64 {
         rec["payload"]["sampled_at_ms"].as_u64().expect("sampled_at_ms is a number")
     }
 
-    /// Ring entries (one per tick, stamped on the emission's clock) taken
-    /// after `after_ms` and at or before `upto_ms`.
     fn ticks_between(ring: &HostSamplerRing, after_ms: u64, upto_ms: u64) -> usize {
         ring.inner.lock().unwrap().iter().filter(|e| e.at_ms > after_ms && e.at_ms <= upto_ms).count()
     }
 
-    /// The `sampled_at_ms` of each `machine.telemetry` record in `day_path`
-    /// sampled after `after_ms`, in file order.
     fn emissions_sampled_after(day_path: &std::path::Path, after_ms: u64) -> Vec<u64> {
         let text = std::fs::read_to_string(day_path).unwrap_or_default();
         text.lines()
@@ -1810,22 +1331,9 @@ mod tests {
     #[test]
     fn spawn_stops_emitting_once_another_process_holds_the_lock() {
         with_isolated_env(|flows_dir| {
-            // Simulate a dispatch process already holding the singleton
-            // lock, using pid 1 (launchd/init — DETERMINISTICALLY alive on
-            // any Unix, unlike `std::process::id() + 1`, which is only
-            // alive BY LUCK depending on what else happens to be running)
-            // as the "other" pid so `try_acquire`'s alive-check reliably
-            // reads true; see `host_sampler_lock::try_acquire_as_for_test`'s
-            // own doc for why a distinct pid must be injected at all.
-            // A large declared interval (unrelated to the daemon's own
-            // 50ms cadence below) so this simulated lock's OWN staleness
-            // threshold (3x its interval) vastly outlives the test's
-            // wait — a real dispatch holder would keep heartbeating every
-            // tick; this test doesn't, so it needs a generous declared
-            // interval instead to stay "fresh" without one.
+            // pid 1 is alive on any Unix; a 60s declared interval keeps the simulated lock fresh with no heartbeat.
             let other_pid = 1u32;
-            // Held for the whole test body — `Drop` releases the lock, so
-            // it must outlive the ownership check after the window.
+            // Held for the whole test body: `Drop` releases the lock.
             let _guard = darkmux_crew::host_sampler_lock::try_acquire_as_for_test(other_pid, "dispatch", 60_000)
                 .expect("the lock is free at test start");
 
@@ -1833,58 +1341,8 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let handle = spawn(50, ring.clone(), Arc::clone(&stop), test_source).unwrap();
 
-            // (#2786) The window is counted in TICKS, not wall-clock: the
-            // test waits until the sampler has finished
-            // `IDLE_EMIT_MULTIPLIER` ticks (each tick pushes one ring entry
-            // after its emit decision), the point by which a sampler that
-            // held the lock would have emitted. A fixed 3s sleep made both
-            // claims below hostage to scheduling: with ~10 sibling samplers
-            // starving the probe, no tick landed in the window, so the ring
-            // was empty (failing every first try under a full-crate run)
-            // and the no-emission check passed without the threshold ever
-            // being reached. The deadline is only a hang guard.
-            //
-            // (#2475) A real dispatch holder keeps this lock fresh by
-            // heartbeating every tick. An earlier round of this fixture
-            // imitated that with a 50ms refresh loop that ALSO asserted
-            // ownership on every iteration — sixty assertions per run, each
-            // one able to abort the test.
-            //
-            // (#2762) That refresh loop WAS the flake, not the cure. Two
-            // things make a per-iteration `guard.heartbeat()` assertion
-            // structurally fragile in a threaded test binary:
-            //
-            //   1. `heartbeat()` re-resolves the lock's ADDRESS on every
-            //      call — `lock_path()` reads process-global `DARKMUX_HOME`
-            //      live. Any sibling test that mutates that env var while
-            //      this window is open sends the heartbeat to a different
-            //      file, where it correctly finds no lock of ours and
-            //      reports `false`. The holder never lost anything; the
-            //      assertion was just pointed somewhere else.
-            //   2. With `DARKMUX_HOME` unset, every test build in this
-            //      workspace falls back to ONE fixed machine-global path
-            //      (`paths::user_root_guarded`), so
-            //      "a sibling test" is not even bounded to this binary.
-            //
-            // Neither is a timing problem, which is why widening the timing
-            // tolerance twice never helped. So stop depending on a
-            // re-resolved address and a maintained clock at all:
-            //
-            //   * Freshness is STRUCTURAL, not maintained. The declared
-            //     interval is 60s, so this holder's own staleness threshold
-            //     (3x = 180s) outlives the ten 50ms ticks waited for with no
-            //     refreshing whatsoever — which is what the `other_pid`
-            //     comment above already said before the refresh loop was
-            //     layered on top of it.
-            //   * Ownership is checked ONCE, after the window, against the
-            //     lock path CAPTURED AT ACQUIRE TIME rather than
-            //     re-resolved. A sibling's env mutation can no longer reach
-            //     that assertion; a genuine takeover (a different pid
-            //     written to that same file) still fails it.
-            //
-            // One check instead of sixty, and the one that remains cannot
-            // be perturbed by anything except the takeover it exists to
-            // detect.
+            // Counted in ticks (#2786); freshness is structural and ownership is checked once, against the path
+            // captured at acquire, which no sibling's env change can move. Why: #2475, #2762.
             let lock_path_at_acquire = darkmux_types::config_access::host_sampler_lock_path();
             let home_at_acquire = std::env::var("DARKMUX_HOME").ok();
             let ticks = || ring.inner.lock().unwrap().len();
@@ -1896,11 +1354,7 @@ mod tests {
             stop.store(true, Ordering::SeqCst);
             handle.join().unwrap();
 
-            // (#2762) The one ownership check — reads the CAPTURED path, so
-            // it is about the lock itself, never about where `DARKMUX_HOME`
-            // happens to point by now. Without it the no-emission assertion
-            // below could pass vacuously: a sampler that never faced a
-            // contended lock trivially emits nothing.
+            // Why: #2762.
             let held: Option<darkmux_crew::host_sampler_lock::LockState> = std::fs::read_to_string(&lock_path_at_acquire)
                 .ok()
                 .and_then(|t| serde_json::from_str(&t).ok());
@@ -1929,14 +1383,8 @@ mod tests {
                     .as_deref()
                     == Some("machine.telemetry")
             });
-            // (#2762) The other assertion that a mid-window `DARKMUX_HOME`
-            // mutation can trip, and for a DIFFERENT reason than the
-            // ownership check above: if the lock's address moves, the
-            // daemon finds no holder at the new address, correctly takes
-            // over, and emits. Measured — a HOME-only swap for 1.5s of this
-            // window produces exactly this failure while the ownership
-            // check stays green. Say so here, so that occurrence is not
-            // misread as the sampler ignoring a lock it could plainly see.
+            // A mid-window `DARKMUX_HOME` change moves the lock's address, and the daemon then takes over.
+            // Why: #2762.
             assert!(
                 !emitted_machine_telemetry,
                 "the daemon sampler must not emit while another process holds a fresh lock.\n  \
@@ -1953,8 +1401,6 @@ mod tests {
                 same_path = darkmux_types::config_access::host_sampler_lock_path() == lock_path_at_acquire,
                 now_home = std::env::var("DARKMUX_HOME").ok(),
             );
-            // The ring samples regardless of who holds the lock: every one
-            // of the ticks above pushed an entry while the lock was held.
             assert!(
                 ticks() >= IDLE_EMIT_MULTIPLIER as usize,
                 "the ring keeps sampling regardless of who holds the lock: {} ticks in 60 s",
@@ -1974,11 +1420,6 @@ mod tests {
 
     #[test]
     fn thermal_edge_emits_only_on_real_transitions_with_correct_levels() {
-        // nominal (seeds the baseline, no emit) -> nominal (no-op) -> fair
-        // (Info: rising, but not into serious/critical) -> serious (Warn:
-        // rising INTO serious) -> nominal (Info: falling). Mirrors the
-        // original issue's acceptance criteria exactly (3 records from this
-        // sequence).
         let sequence = ["nominal", "nominal", "fair", "serious", "nominal"];
         let mut prev: Option<String> = None;
         let mut records = Vec::new();
@@ -2027,12 +1468,7 @@ mod tests {
     fn thermal_edge_same_state_across_a_large_gap_emits_nothing() {
         let (prev, seed_rec) = thermal_edge(None, &thermal_sample("nominal"), 0);
         assert!(seed_rec.is_none());
-        // A sample taken a very long time later (simulating a sleep/wake
-        // gap) that reports the SAME state must not emit — live edge
-        // detection only cares whether the state differs; the ring's own
-        // gap-capping logic (`reduce_host_extras`) is a separate,
-        // retrospective concern over the reduced window, not this
-        // per-tick detector.
+        // The ring's gap-capping is a separate, retrospective concern, not this per-tick detector.
         let (_next, rec) = thermal_edge(prev.as_deref(), &thermal_sample("nominal"), 3_600_000);
         assert!(rec.is_none(), "same state across any gap must not emit a transition");
     }
@@ -2065,9 +1501,7 @@ mod tests {
         assert_eq!(payload["cpu_speed_limit_pct"], 62);
         assert_eq!(payload["power_mw_total"], 1230);
         assert_eq!(payload["sampled_at_ms"], 5000);
-        // (#2779) A real-hardware transition carries no simulation marker
-        // at all — the absence is what makes its presence meaningful on
-        // the scripted record below.
+        // Why: #2779.
         assert!(
             payload.get("simulated_host_source").is_none(),
             "real readings must be stamped with nothing, not with a null: {payload}"
@@ -2076,15 +1510,7 @@ mod tests {
 
     // ── #2779: a scripted escalation is not allowed to look real ──────────
 
-    /// `machine.thermal` is the loudest record this daemon emits —
-    /// `Level::Warn` on a rise into `serious` — and it is machine-SCOPED,
-    /// so with Redis enabled it rides the fleet stream to another machine's
-    /// machine lens. Unstamped, a scenario file produces a fictional heat
-    /// alarm on a second machine with no marker on it.
-    ///
-    /// Driven through the `_with` split because the process-wide provenance
-    /// is a `OnceLock` read of an env var that resolves `Real` in any test
-    /// process — the scripted branch is reachable no other way.
+    /// Why: #2779.
     #[test]
     fn a_scripted_thermal_transition_names_the_scenario_that_produced_it() {
         let sample = HostSampleFull {
@@ -2109,9 +1535,7 @@ mod tests {
             "a scripted heat alarm must name the scenario file behind it: {payload}"
         );
 
-        // A NAMED scenario that failed to load is reading REAL hardware, so
-        // it must not be marked — stamping there would label real readings
-        // as simulated.
+        // A named scenario that failed to load reads real hardware, so it is not marked.
         let unavailable = build_thermal_transition_record_with(
             "nominal",
             "critical",
@@ -2128,15 +1552,7 @@ mod tests {
         );
     }
 
-    /// `machine.battery` predates the facade (#2705/#2706 shipped before
-    /// #2779) and the retrofit never reached it. It is the
-    /// operator-ACTIONABLE one: `below-floor` is `Level::Warn` and #2706
-    /// PAUSES an in-flight dispatch on it, so a fabricated low-battery
-    /// event was indistinguishable from a real one on the record that acts
-    /// on it.
-    ///
-    /// Real-hardware first, so the absence is what makes the presence below
-    /// mean something.
+    /// Why: #2779.
     #[test]
     fn a_scripted_battery_crossing_names_the_scenario_that_produced_it() {
         let above = battery_at(60, false);
@@ -2167,8 +1583,6 @@ mod tests {
             "a scripted pause trigger must name the scenario file behind it: {payload}"
         );
 
-        // A NAMED scenario that failed to load reads REAL hardware, so it
-        // must not be marked — same rule the thermal record follows.
         let unavailable = build_battery_transition_record_with(
             &[BatteryTransition::BelowFloor],
             &above,
@@ -2186,20 +1600,7 @@ mod tests {
         );
     }
 
-    /// `machine.battery_health` is the one `machine.*` record in this module
-    /// that is CORRECTLY unstamped: `host_probe::battery::health()` reads
-    /// IOKit unconditionally and never consults `host_source`, so there is
-    /// nothing to stamp and stamping would label a real reading simulated.
-    ///
-    /// **What this test can and cannot see.** It pins the BUILDER's output
-    /// and the registry classification. It cannot observe where
-    /// `health()` reads from — the builder takes an already-read
-    /// `&BatteryHealth` — so it is not the tripwire for the exemption
-    /// itself. That one is
-    /// `darkmux_crew::host_source::producer_registry_tests::
-    /// the_probes_the_facade_substitutes_never_read_the_facade_themselves`,
-    /// a source check that goes red the moment `host_probe/battery.rs`
-    /// references `host_source` at all.
+    /// Why: #2705.
     #[test]
     fn battery_health_is_never_stamped_because_the_facade_cannot_reach_it() {
         let payload =
@@ -2216,22 +1617,17 @@ mod tests {
              instead of re-deriving it"
         );
     }
-    /// The emission clock is `interval_due`, and `0` there means OFF — this
-    /// codebase's zero convention (`runtime.host_sampler_interval_ms`,
-    /// `redis.maxlen`), never "emit continuously", which is exactly what a
-    /// naive `>=` would give a zero period.
+    /// Why: #2705.
     #[test]
     fn a_zero_period_never_comes_due() {
         assert!(!interval_due(0, 0));
         assert!(!interval_due(60_000, 0));
         assert!(!interval_due(u64::MAX, 0), "an unbounded wait on a 0 period is still off");
-        // …and a real period behaves normally.
         assert!(!interval_due(59_999, 60_000));
         assert!(interval_due(60_000, 60_000));
     }
 
-    /// `level_ms`/`level_entries` count ARRIVALS into a level, not samples
-    /// spent in it, in the `/machine/resources` window block.
+    /// Why: #2775.
     #[test]
     fn the_window_thermal_block_counts_arrivals_not_samples() {
         let ring = HostSamplerRing::new();

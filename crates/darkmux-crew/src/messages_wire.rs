@@ -1,28 +1,18 @@
-//! (#3162) The host side of the `messages` dialect: the request body a
-//! single-shot call posts to a Messages endpoint, and its reply read back as
-//! the chat-completions shape every host-side reader already parses
-//! (`parse_hosted_response`, `single_shot::extract_reply`, the usage fold).
-//! The agent loop's twin lives in the runtime crate (`messages_dialect`),
-//! which cannot depend on this one; both read usage through
-//! `UsageCounts::from_messages_usage`.
+//! (#3162) The host side of the `messages` dialect: a single-shot body, and its reply read back as the
+//! chat-completions shape. The runtime crate's twin is `messages_dialect`.
 
 use serde_json::{json, Map, Value};
 
-/// The version header every Messages request carries.
 pub(crate) const ANTHROPIC_VERSION_HEADER: (&str, &str) = ("anthropic-version", "2023-06-01");
 
-/// True when `url` is a Messages endpoint. The URL is built in one place
-/// from the endpoint's resolved dialect (`ModelEndpoint::chat_url`), so its
-/// path is the dialect: `{url}/messages` exactly when it is `messages`.
+/// The URL is built in one place from the endpoint's resolved dialect (`ModelEndpoint::chat_url`), so its path is the
+/// dialect.
 pub(crate) fn speaks_messages(url: &str) -> bool {
     url.split(['?', '#']).next().is_some_and(|path| path.trim_end_matches('/').ends_with("/messages"))
 }
 
-/// The Messages body for a chat-completions message list: leading `system`
-/// messages become the top-level `system`, the rest keep their role and
-/// text. Model-facing text is byte-identical to the other dialects
-/// (contract 6). No `cache_control`: a single-shot call's prefix is not
-/// guaranteed to repeat, and a cache write costs more than an uncached read.
+/// Model-facing text is byte-identical to the other dialects (contract 6). No `cache_control`: a single-shot prefix
+/// rarely repeats (#3162).
 pub(crate) fn body(model: &str, messages: &Value, max_tokens: u32) -> Value {
     let all = messages.as_array().map(Vec::as_slice).unwrap_or_default();
     let leading = all.iter().take_while(|m| m["role"] == "system").count();
@@ -45,16 +35,12 @@ pub(crate) fn body(model: &str, messages: &Value, max_tokens: u32) -> Value {
     Value::Object(b)
 }
 
-/// The curl-config line carrying the version header on a Messages call,
-/// empty on any other.
 pub(crate) fn version_header_line(messages: bool) -> String {
     let (h, v) = ANTHROPIC_VERSION_HEADER;
     if messages { format!("header = \"{h}: {v}\"\n") } else { String::new() }
 }
 
-/// A reply body read as the chat-completions shape when the call was a
-/// Messages call; a body that is not JSON is left for the classifier to
-/// report.
+/// A body that is not JSON is left for the classifier to report.
 pub(crate) fn reply_bytes_as_chat(messages: bool, body: Vec<u8>) -> Vec<u8> {
     match serde_json::from_slice::<Value>(&body) {
         Ok(reply) if messages => reply_as_chat(reply).to_string().into_bytes(),
@@ -62,15 +48,13 @@ pub(crate) fn reply_bytes_as_chat(messages: bool, body: Vec<u8>) -> Vec<u8> {
     }
 }
 
-/// A Messages reply as a chat-completions reply. An error body (`"error"`)
-/// passes through unchanged for `parse_hosted_response` to classify.
+/// An error body (`"error"`) passes through unchanged for `parse_hosted_response` to classify.
 pub(crate) fn reply_as_chat(reply: Value) -> Value {
     if reply.get("error").is_some() || reply.get("content").is_none() {
         return reply;
     }
     if reply["stop_reason"] == "refusal" {
-        // An answer the model withheld is not an empty success: it reads as
-        // a rejected call, so a judge never records "" as its verdict.
+        // A withheld answer reads as a rejected call, so a judge never records "" as its verdict.
         return json!({ "error": { "message": "the model declined to answer (stop_reason: refusal)" } });
     }
     let text: String = reply["content"]
@@ -99,7 +83,6 @@ pub(crate) fn reply_as_chat(reply: Value) -> Value {
     out
 }
 
-/// The chat-completions `usage` object carrying exactly the reported counts.
 fn usage_as_chat(c: &darkmux_trajectory::UsageCounts) -> Value {
     let mut u = Map::new();
     for (k, v) in [("prompt_tokens", c.prompt), ("completion_tokens", c.completion), ("total_tokens", c.total)] {
@@ -171,11 +154,6 @@ mod tests {
         assert!(crate::dispatch_internal::parse_hosted_response(err.to_string().as_bytes()).is_err());
     }
 
-    /// The whole host path against a local server: the version header goes
-    /// out on a Messages URL, and the reply comes back in the chat shape.
-    /// (#316 4.6) A streamed Messages call through the real curl path: the
-    /// body asks to stream, progress is reported as events arrive, and the
-    /// reply reads as the unstreamed one.
     #[test]
     fn a_streamed_messages_call_reports_progress_and_reads_the_reply() {
         let sse = concat!(
@@ -229,7 +207,6 @@ mod tests {
         assert_eq!(r.counts.total, Some(11));
     }
 
-    /// And the other dialects never send it.
     #[test]
     fn a_hosted_call_to_a_chat_completions_url_sends_no_version() {
         let server = httpmock::MockServer::start();

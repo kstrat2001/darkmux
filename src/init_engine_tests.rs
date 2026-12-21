@@ -1,6 +1,4 @@
-//! Tests for `init_engine`: the decision, the endpoint `init` adds, and the
-//! addresses it probes. The probe is a fake; `init_tests.rs` drives a real
-//! server end to end.
+//! The probe is a fake here; `init_tests.rs` drives a real server end to end.
 
 use super::*;
 use std::cell::RefCell;
@@ -90,7 +88,7 @@ fn several_answering_with_no_one_to_ask_take_lm_studio_and_name_the_others() {
     assert_eq!((found, others, *how), (&Found::Lmstudio, &vec![server(MLX_DEFAULT_URL, &["m"])], How::Default));
     let lines = out.lines(true).join("\n");
     assert!(lines.contains("also answering:") && lines.contains(MLX_DEFAULT_URL), "{lines}");
-    // (#316 review) Not "the one answering" when others answered too.
+    // Not "the one answering" when others answered too. Why: #316.
     assert!(lines.contains("no choice was made") && !lines.contains("the one answering"), "{lines}");
 }
 
@@ -177,10 +175,7 @@ fn parse_choice_reads_a_number_in_range_or_the_default() {
     assert_eq!(parse_choice("mlx", 2), None);
 }
 
-/// (#3287) The terminal question: the options are listed numbered, the answer
-/// line is read and parsed (end of input reads as the empty answer, the
-/// first option); nobody to ask reads nothing and prints nothing, and an
-/// input that cannot be read is no choice.
+/// Why: #3287.
 #[test]
 fn prompt_choice_lists_the_options_and_reads_one_answer() {
     let options = [
@@ -213,8 +208,7 @@ fn prompt_choice_lists_the_options_and_reads_one_answer() {
     assert_eq!(prompt_choice(true, &options, &mut std::io::BufReader::new(Broken), &mut out), None);
 }
 
-/// (#3287) An endpoint's URL, read from the registry it is defined in; an id
-/// that is no endpoint, or a registry that does not parse, has none.
+/// Why: #3287.
 #[test]
 fn endpoint_url_reads_the_registry_endpoint_or_nothing() {
     let reg = r#"{"profiles":{"p":{"models":[{"id":"m"}]}},"endpoints":{"mlx":{"url":"http://127.0.0.1:8080/v1"}}}"#;
@@ -309,9 +303,7 @@ fn the_kept_line_names_where_the_engine_came_from() {
     assert!(out.lines(true)[0].contains("from DARKMUX_DEFAULT_ENGINE"), "{:?}", out.lines(true));
 }
 
-/// (#316 review finding 3) Only a machine where nothing chose an engine yet
-/// is detected on: the variable unset, the config at its `lmstudio`
-/// default, and the registry still holding the worker placeholder.
+/// Why: #316.
 #[test]
 fn may_detect_only_while_no_engine_or_model_was_chosen() {
     let fresh = format!("{{ \"profiles\": {{ \"p\": {{ \"models\": [{{ \"id\": \"{}\" }}] }} }} }}", crate::init::PLACEHOLDER_MODEL_ID);
@@ -323,9 +315,7 @@ fn may_detect_only_while_no_engine_or_model_was_chosen() {
     assert!(!may_detect(&tuned, "lmstudio", "config.json"), "a tuned registry is never moved");
 }
 
-/// (#316 re-review A) The example's `_comment` names the placeholder; a
-/// registry whose slots the operator filled by hand has no placeholder slot,
-/// so nothing chose-nothing about it.
+/// Why: #316.
 #[test]
 fn a_hand_filled_example_is_not_detected_on_despite_its_comment() {
     let example = include_str!("../profiles.example.json");
@@ -335,9 +325,7 @@ fn a_hand_filled_example_is_not_detected_on_despite_its_comment() {
     assert!(!may_detect(&filled, "lmstudio", "config.json"));
 }
 
-/// (#316 re-review B, C) The remedies name commands that work: `init` alone
-/// does not re-detect once a model is set, and `--engine-url` takes no
-/// `lmstudio`, so the way back is `config set`.
+/// Why: #316.
 #[test]
 fn the_remedies_name_commands_that_work() {
     let none = Outcome::NoneAnswering { probed: vec![MLX_DEFAULT_URL.into()] }.lines(true).join("\n");

@@ -34,25 +34,21 @@ pub struct RoleShow {
     pub escalation_target: Option<String>,
 }
 
-/// The kind an index row's tag names. The index constrains the column to the
-/// three tags, so an unknown one means the index is not darkmux's.
+/// The index constrains the column to three tags, so an unknown one means the index is not darkmux's.
 fn escalation_of(tag: &str) -> Result<EscalationKind> {
     EscalationKind::from_tag(tag)
         .with_context(|| format!("the role index holds an unknown escalation contract `{tag}`"))
 }
 
-/// Print a table listing every role in the index.
 pub fn role_list(json: bool) -> Result<i32> {
     role_list_at(&default_index_path(), json)
 }
 
-/// Print full details for a single role.
 pub fn role_show(role_id: &str, json: bool) -> Result<i32> {
     role_show_at(&default_index_path(), role_id, json)
 }
 
-/// Every role's list row, ordered by id. The description is the full text: the text table
-/// truncates it, `--json` does not (#907).
+/// The text table truncates the description; `--json` does not. Why: #907.
 fn load_role_rows(conn: &rusqlite::Connection) -> Result<Vec<RoleListRow>> {
     let mut stmt = conn.prepare(
         "SELECT r.id, r.description, \
@@ -80,8 +76,6 @@ fn load_role_rows(conn: &rusqlite::Connection) -> Result<Vec<RoleListRow>> {
     Ok(rows)
 }
 
-/// The text table of `role list`. The description is truncated here only (mirrors the old SQL
-/// `CASE WHEN LENGTH > 60 THEN SUBSTR(.,1,57) || '…'`).
 fn print_role_table(rows: &[RoleListRow]) {
     let truncate = |d: &str| -> String {
         if d.chars().count() > 60 {
@@ -119,11 +113,8 @@ fn print_role_table(rows: &[RoleListRow]) {
     }
 }
 
-/// Internal entry for `role list` taking an explicit index path. Tests use
-/// this to avoid querying the live `~/.darkmux/index.db`.
 pub(crate) fn role_list_at(path: &Path, json: bool) -> Result<i32> {
-    // Derived index: build it on demand if missing or stale (#914) so the
-    // verb just works — no manual `darkmux crew index rebuild`.
+    // Built on demand when missing or stale. Why: #914.
     ensure_fresh_index(path)?;
 
     let conn = open_index(path)?;
@@ -131,7 +122,6 @@ pub(crate) fn role_list_at(path: &Path, json: bool) -> Result<i32> {
     let rows = load_role_rows(&conn)?;
 
     if json {
-        // (#907) Full, untruncated description for machine consumers.
         cli_json::emit(&RoleList { roles: rows })?;
         return Ok(0);
     }
@@ -145,9 +135,7 @@ pub(crate) fn role_list_at(path: &Path, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// Internal entry for `role show` taking an explicit index path.
 pub(crate) fn role_show_at(path: &Path, role_id: &str, json: bool) -> Result<i32> {
-    // Build the derived index on demand if missing or stale (#914).
     ensure_fresh_index(path)?;
 
     let conn = open_index(path)?;
@@ -196,9 +184,7 @@ pub(crate) fn role_show_at(path: &Path, role_id: &str, json: bool) -> Result<i32
         .context("parsing tool_palette_json")?;
     let escalation = escalation_of(&escalation_tag)?;
 
-    // #894: a `hand-off-to` role should have a target row, but the index could
-    // be inconsistent. `.optional()` so a missing row surfaces as a clear
-    // note/null rather than a raw `QueryReturnedNoRows` error.
+    // A missing target row surfaces as a note, not a raw query error. Why: #894.
     let escalation_target: Option<String> = if escalation == EscalationKind::HandOffTo {
         conn.query_row(
             "SELECT target_role_id FROM role_escalation_targets WHERE role_id = ?1",
@@ -212,7 +198,6 @@ pub(crate) fn role_show_at(path: &Path, role_id: &str, json: bool) -> Result<i32
 
     let show = RoleShow { id, description, prompt_path, skills, tool_palette: palette, escalation, escalation_target };
     if json {
-        // (#907) machine-readable parity.
         cli_json::emit(&show)?;
         return Ok(0);
     }
@@ -220,7 +205,6 @@ pub(crate) fn role_show_at(path: &Path, role_id: &str, json: bool) -> Result<i32
     Ok(0)
 }
 
-/// The text rendering of `role show`.
 fn print_role_show(show: &RoleShow) {
     println!("id: {}", show.id);
     println!("description: {}", show.description);
@@ -372,10 +356,7 @@ mod tests {
     #[test]
     fn role_show_handoff_shows_target() {
         let guard = CrewDirGuard::new();
-        // Target must exist in the roles table (FK constraint on
-        // role_escalation_targets.target_role_id). Use the `coder` builtin
-        // which falls through from the bundled templates when the user dir
-        // has no override.
+        // The target must exist in the roles table (foreign key); `coder` falls through from the bundled templates.
         write_role(
             guard.path(),
             "supervisor",
@@ -402,8 +383,7 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn role_list_lazy_rebuilds_when_index_missing() {
-        // #914: the read-verb must build the derived index on demand instead
-        // of bailing with "run `crew index rebuild` first".
+        // Why: #914.
         let guard = CrewDirGuard::new();
         write_role(guard.path(), "lazy", "a lazily-indexed role", &["coding"], "bail-with-explanation", None);
         let idx = index_path(guard.path());
@@ -430,9 +410,7 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn role_skills_are_populated_on_rebuild() {
-        // #914 regression: a partial/aborted rebuild left `role_skills` empty
-        // so every role rendered `skills: 0`. The prior tests only asserted
-        // `is_ok()`, never the skill *content* — this closes that gap.
+        // Why: #914.
         let guard = CrewDirGuard::new();
         write_role(guard.path(), "skilled", "has a declared skill", &["coding"], "bail-with-explanation", None);
         let idx = index_path(guard.path());
@@ -452,8 +430,7 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn role_show_handoff_without_target_row_does_not_crash() {
-        // #894: a hand-off-to role whose target row is absent (an inconsistent
-        // index) must not crash role_show with a raw QueryReturnedNoRows.
+        // Why: #894.
         let guard = CrewDirGuard::new();
         write_role(
             guard.path(),
@@ -465,7 +442,6 @@ mod tests {
         );
         let idx = index_path(guard.path());
         rebuild_at(&idx).unwrap();
-        // Simulate an inconsistent index: drop the recorded target row.
         {
             let conn = open_index(&idx).unwrap();
             conn.execute(
@@ -486,7 +462,7 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn role_list_json_mode_succeeds() {
-        // (#907) the --json branch must build + serialize without panicking.
+        // Why: #907.
         let guard = CrewDirGuard::new();
         write_role(guard.path(), "jsonrole", "a role", &["coding"], "bail-with-explanation", None);
         let idx = index_path(guard.path());
@@ -499,7 +475,6 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn role_show_json_mode_succeeds_with_handoff() {
-        // (#907) json branch over the richest shape: skills + palette + handoff.
         let guard = CrewDirGuard::new();
         write_role(
             guard.path(),

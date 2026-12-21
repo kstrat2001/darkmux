@@ -1,42 +1,5 @@
-//! The machine card: what one machine says about itself, served by its fleet
-//! listener at `GET /fleet/card` and gathered by every other daemon's fleet
-//! view ([`crate::fleet_view`]). The listener is the one channel a card
-//! travels between machines; a machine reads its OWN card from its own row of
-//! `GET /fleet/view`.
-//!
-//! A card states facts and never infers them. Each block is read from the
-//! thing that owns the fact:
-//!
-//! - identity, hardware, loaded and utility models: [`crate::gather_served_specs`],
-//!   the same gather `/machine/specs` serves (the card embeds its type);
-//! - profiles and their endpoint kind: the profile registry, through
-//!   `ProfileModel::endpoint_kind`, the classification every dispatch,
-//!   residency and doctor path reads;
-//! - what this machine accepts from the CALLER: the caller's own allow-list
-//!   entry and no other ([`CardGrant`], beside the card in [`ListenerCard`];
-//!   the card itself never carries it);
-//! - seats: the running fleet listener's `SeatBook`, which counts only jobs
-//!   OTHER machines submitted (`counts_own_work` says so, and no field says
-//!   "free");
-//! - governor: the host sampler's own reading, plus the battery policy the
-//!   operator wrote;
-//! - fleet role: the position the operator DECLARED (`fleet.mode`), whether
-//!   this machine's own `redis.host` reaches this machine, and, on a card
-//!   that declares `hub` only, the fleet defaults the hub hands out
-//!   ([`CardFleetDefaults`]). Nobody has to ask a machine which role it plays.
-//!
-//! **Trust.** A card read is AUTHENTICATED, not authorized: the caller holds
-//! the fleet token and comes from a node the overlay network names
-//! ([`darkmux_fleet::authenticate`]). Whether this machine also LETS that
-//! node run work is reported as data in the grant, so a machine that grants
-//! nothing is still visible. A card is never read from Redis: presence says
-//! who is alive, and the peer itself says what it is.
-//!
-//! **Forward compatibility.** Every enum a peer's card carries has an
-//! `unknown` arm, so a newer machine's card still reads on an older one
-//! (`Unknown` is never read as any known value). The shape is tied to
-//! [`CARD_SCHEMA_VERSION`] by a golden hash: a shape change without a version
-//! bump fails a test.
+//! What one machine says about itself, served at `GET /fleet/card`: facts read from their owners, never inferred.
+//! A card read is authenticated, not authorized, and never read from Redis. Why: #3004.
 
 use crate::wire::MachineSpecsResponse;
 use darkmux_crew::power_policy::{self, PowerPolicyConfig, StartDecision};
@@ -49,36 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// The card's own shape version. Minor for an added field a reader can
-/// ignore, major for a rename or retype. A peer whose card is on another
-/// major is shown as "card unavailable", never guessed at.
-///
-/// 1.2 (#3035): `seats.hosted` is `seats.unmanaged` ("remote" and "hosted"
-/// were the wrong axis), and its `cap` is gone. `cap` was the machine's
-/// `remote.concurrent_cap`; concurrency is per endpoint now
-/// (`endpoints.<id>.limits.concurrent_calls`), so there is no one number to
-/// report. 1.2 also adds `serves_radio` and `serves_profiles`, optional facts
-/// about what this machine serves to peers (absent when not stated), and
-/// `specs.redis_url_redacted` is `specs.hub_configured`: whether a hub is
-/// configured, never where it is (#3072). 1.0 and
-/// 1.1 are unreleased, so no shipped reader meets a 1.2 card.
-///
-/// 1.3 (#316): `specs.engine`, the machine's engine by name, whether it
-/// reports what it holds, and whether it is usable. Absent on a 1.2 card,
-/// whose engine is LM Studio. `specs.lms_unreachable` now means the resident
-/// list is not known for any of those reasons, so a 1.2 reader shows an
-/// engine that does not report residency as unknown, never as empty.
-///
-/// 1.4 (#3450): additive. Each `profiles[].models[]` entry carries its
-/// `availability` (DESIGN.md, "What an app reads"), absent when no listing
-/// has answered yet, and `specs.engine_servers` lists the servers darkmux
-/// started that are running now (Tensorfold, rec's Flint), darkmux's own
-/// residents beside `specs.loaded_models`. A 1.3 reader ignores both.
-///
-/// 1.5 (#3574): additive. An `availability` may carry a `code`, the code a
-/// dispatch refusing for the same reason carries (`engine_in_use` while
-/// rec's own server runs, `engine_unavailable`, `port_in_use`,
-/// `model_start_failed`), absent when none fits. A 1.4 reader ignores it.
+/// Minor for an added field a reader can ignore, major for a rename or retype; another major reads as
+/// "card unavailable". Why: #3035 (1.2), #316 (1.3), #3450 (1.4), #3574 (1.5).
 pub const CARD_SCHEMA_VERSION: &str = "1.5";
 
 /// What darkmux does at an endpoint (darkmux's own action, never a location
@@ -200,9 +135,7 @@ pub struct ListenerCard {
 }
 
 impl CardGrant {
-    /// The grant an authorization result states: an entry, no entry, or "could
-    /// not say". A refusal that is not about the allow-list is not a grant
-    /// decision, so it is `Unknown`, never `NotListed`.
+    /// A refusal that is not about the allow-list is not a grant decision, so it is `Unknown`. Why: #3004.
     pub fn from_authorization(result: &Result<Admitted, darkmux_fleet::Refusal>) -> Self {
         match result {
             Ok(admitted) => CardGrant::Listed { accepts: CardAccepts::from(admitted) },
@@ -315,8 +248,7 @@ pub struct CardGovernor {
     pub battery_gate: CardBatteryGate,
 }
 
-/// The shape version of [`CardFleetDefaults`]. A reader that meets another
-/// value uses none of the block: a default it cannot read is never guessed at.
+/// A reader that meets another value uses none of the block: a default is never guessed at. Why: #3022.
 pub const FLEET_DEFAULTS_VERSION: u32 = 1;
 
 /// What a fleet hub hands to the machines that have no setting of their own.
@@ -418,10 +350,7 @@ pub struct MachineCard {
 }
 
 impl MachineCard {
-    /// The fleet defaults this card may hand out: present, written in a shape
-    /// this darkmux reads, and on a card that declares `hub`. The one place
-    /// that decides it, so a card that is not the hub's never sets a default
-    /// on any machine, whatever else it carries.
+    /// The one place that decides it, so a card that is not the hub's never sets a default. Why: #3022.
     pub fn hub_defaults(&self) -> Option<&CardFleetDefaults> {
         (self.fleet_mode == Some(DeclaredFleetMode::Hub))
             .then_some(self.fleet_defaults.as_ref())
@@ -430,13 +359,10 @@ impl MachineCard {
     }
 }
 
-/// The literal a card carries when the profile registry could not be read.
 const REGISTRY_UNREADABLE: &str = "this machine's profile registry could not be read";
 
-/// A model's endpoint kind, resolved the way every dispatch resolves its
-/// target ([`darkmux_crew::target::target_for`]): a target that cannot be
-/// built (an undefined endpoint id, a bad URL, an unknown dialect) is
-/// `Unresolved`, never a guess at managed or unmanaged.
+/// Resolved as every dispatch resolves its target: one that cannot be built is `Unresolved`, never a guess.
+/// Why: #3004.
 fn kind_of(profile_name: &str, profile: &darkmux_types::Profile, model: &darkmux_types::ProfileModel) -> CardEndpointKind {
     match darkmux_crew::target::target_for(profile_name.to_string(), profile.clone(), model.clone()) {
         Ok(target) => match target.kind {
@@ -447,8 +373,6 @@ fn kind_of(profile_name: &str, profile: &darkmux_types::Profile, model: &darkmux
     }
 }
 
-/// A profile's kind: the one kind all its models share, `Mixed` when they
-/// differ, `Unresolved` when it declares none.
 fn profile_kind(models: &[CardModel]) -> CardEndpointKind {
     let mut kinds = models.iter().map(|m| m.endpoint_kind);
     let Some(first) = kinds.next() else { return CardEndpointKind::Unresolved };
@@ -459,8 +383,7 @@ fn profile_kind(models: &[CardModel]) -> CardEndpointKind {
     }
 }
 
-/// The registry's profiles as a card states them. A quarantined profile is
-/// absent from the registry, so it is absent here.
+/// A quarantined profile is absent from the registry, so it is absent here.
 pub(crate) fn card_profiles(registry: &ProfileRegistry) -> Vec<CardProfile> {
     registry
         .profiles
@@ -487,14 +410,12 @@ pub(crate) fn card_profiles(registry: &ProfileRegistry) -> Vec<CardProfile> {
         .collect()
 }
 
-/// (#3450) Every model the card states, in [`card_profiles`]' order: the
-/// list an availability listing answers, one entry each.
+/// Why: #3450.
 pub(crate) fn card_models(registry: &ProfileRegistry) -> Vec<darkmux_types::ProfileModel> {
     registry.profiles.values().flat_map(|p| p.models.iter().cloned()).collect()
 }
 
-/// (#3450) Put a listing's answers (one per [`card_models`] entry) on the
-/// card's models; `None` states none.
+/// Why: #3450.
 pub(crate) fn state_availability(profiles: &mut [CardProfile], each: Option<&[Availability]>) {
     let mut answers = each.unwrap_or_default().iter();
     for m in profiles.iter_mut().flat_map(|p| p.models.iter_mut()) {
@@ -502,28 +423,18 @@ pub(crate) fn state_availability(profiles: &mut [CardProfile], each: Option<&[Av
     }
 }
 
-/// (#3450) How often the serving machine lists its models' availability for
-/// its card. A listing asks each engine its read-only questions (`lms ps`
-/// and `lms ls`, a server binary's `--version` and model list), up to 10 s
-/// for LM Studio, so it runs behind the card, never inside a card read.
+/// A listing can take 10 s for LM Studio, so it runs behind the card, never inside a card read. Why: #3450.
 pub(crate) const CARD_AVAILABILITY_TTL: Duration = Duration::from_secs(30);
 
-/// The oldest availability listing a card states: two refresh periods and a
-/// listing's longest bound. Past it (refreshes failing, say) the card states
-/// none rather than an old answer as current.
+/// Two refresh periods and a listing's longest bound; past it the card states none. Why: #3450.
 pub(crate) const CARD_AVAILABILITY_MAX_AGE: Duration = Duration::from_secs(2 * 30 + 15);
 
 type Listing = dyn Fn(&[darkmux_types::ProfileModel]) -> Vec<Availability> + Send + Sync;
-/// The last listing: the models it answered (their JSON), when, and its answers.
 type ListingSlot = Option<(String, std::time::SystemTime, Vec<Availability>)>;
 
-/// (#3450) The last availability listing of the card's models, refreshed
-/// behind the card: a stale or absent one starts one refresh and answers
-/// with what it has, so a card read never waits on an engine. Keyed by the
-/// models listed, so a changed registry is never answered by another's.
+/// A card read never waits on an engine; keyed by the models listed. Why: #3450.
 pub(crate) struct AvailabilityCache {
     ttl: Duration,
-    /// The oldest listing a non-waiting read still states.
     max_age: Duration,
     list: std::sync::Arc<Listing>,
     slot: std::sync::Arc<std::sync::Mutex<ListingSlot>>,
@@ -544,17 +455,13 @@ impl AvailabilityCache {
         }
     }
 
-    /// The oldest listing a card states, past which it states none (while
-    /// one refresh runs behind it).
     #[cfg(test)]
     pub(crate) fn stated_for(mut self, max_age: Duration) -> Self {
         self.max_age = max_age;
         self
     }
 
-    /// The listing for `models`. `wait`: list now when there is no fresh
-    /// one (a CLI reader); otherwise answer with the last listing of these
-    /// models, or `None`, and refresh behind.
+    /// `wait`: list now when none is fresh (a CLI reader); otherwise answer with the last and refresh behind.
     pub(crate) fn get(&self, models: &[darkmux_types::ProfileModel], wait: bool) -> Option<Vec<Availability>> {
         if models.is_empty() {
             return Some(Vec::new());
@@ -579,7 +486,6 @@ impl AvailabilityCache {
         last.filter(|(at, _)| crate::wall_clock_cache_is_fresh(*at, now, self.max_age)).map(|(_, each)| each)
     }
 
-    /// One listing on its own thread, unless one already runs.
     fn refresh_behind(&self, key: String, models: Vec<darkmux_types::ProfileModel>) {
         use std::sync::atomic::Ordering;
         if self.refreshing.swap(true, Ordering::SeqCst) {
@@ -587,8 +493,7 @@ impl AvailabilityCache {
         }
         let (list, slot, refreshing) = (self.list.clone(), self.slot.clone(), self.refreshing.clone());
         let spawned = std::thread::Builder::new().name("card-availability".into()).spawn(move || {
-            // Cleared on every exit, a panicking listing included, so the
-            // next stale read lists again.
+            // Cleared on every exit, a panicking listing included, so the next stale read lists again. Why: #3450.
             let _done = Cleared(refreshing);
             let each = list(&models);
             *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((key, std::time::SystemTime::now(), each));
@@ -599,7 +504,6 @@ impl AvailabilityCache {
     }
 }
 
-/// Clears a refresh's in-flight flag when the refresh ends, however it ends.
 struct Cleared(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for Cleared {
@@ -608,9 +512,7 @@ impl Drop for Cleared {
     }
 }
 
-/// The listing a card's availability comes from: the one `profile list
-/// --json` gives, after the preflight every dispatch runs. A unit test asks
-/// no engine.
+/// A unit test asks no engine.
 fn production_listing(models: &[darkmux_types::ProfileModel]) -> Vec<Availability> {
     if cfg!(test) {
         return models.iter().map(|_| Availability::unknown("no engine is asked in a unit test")).collect();
@@ -618,22 +520,17 @@ fn production_listing(models: &[darkmux_types::ProfileModel]) -> Vec<Availabilit
     darkmux_profiles::engine::availability::list(models, darkmux_crew::user_files::dispatch_refusal(None)).each
 }
 
-/// The one availability cache of a process.
 fn process_availability_cache() -> &'static AvailabilityCache {
     static CACHE: std::sync::OnceLock<AvailabilityCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| AvailabilityCache::new(CARD_AVAILABILITY_TTL, production_listing))
 }
 
-/// A profile whose every model is the utility model: the listener refuses it
-/// (utility work is never taken from another machine), so it seats nothing.
+/// The listener refuses it (utility work is never taken from another machine), so it seats nothing.
 fn is_utility_only(profile: &CardProfile, utility: Option<&str>) -> bool {
     utility.is_some() && !profile.models.is_empty() && profile.models.iter().all(|m| Some(m.id.as_str()) == utility)
 }
 
-/// The seat block from the listener's book and the profiles it can run.
-/// `utility` is the registry's utility model id: a profile of only that model
-/// is not one a peer can seat, so its model is not listed unless a peer job
-/// holds it or a work profile also names it.
+/// A profile of only the utility model is not one a peer can seat.
 pub(crate) fn card_seats(
     policy: BusyPolicy,
     seats: &SeatSnapshot,
@@ -659,9 +556,7 @@ pub(crate) fn card_seats(
     }
 }
 
-/// The governor block from the host sampler's reading and the operator's
-/// battery policy. The start decision is `power_policy::start_decision`, the
-/// one the launch pre-flight runs.
+/// The start decision is `power_policy::start_decision`, the one the launch pre-flight runs.
 pub(crate) fn card_governor(now: Option<&HostSampleNow>, cfg: &PowerPolicyConfig) -> CardGovernor {
     let battery = now.and_then(|n| n.battery.clone());
     let sample = battery.as_ref().map(|b| darkmux_crew::host_probe::BatterySample {
@@ -671,8 +566,7 @@ pub(crate) fn card_governor(now: Option<&HostSampleNow>, cfg: &PowerPolicyConfig
         state: b.state,
         minutes_to_empty: b.minutes_to_empty,
     });
-    // (#3074) When there is no battery sample (or probe failed), publish
-    // refusing_start as None so viewers render unknown rather than a confident false.
+    // No battery sample means unknown, never a confident false. Why: #3074.
     let refusing_start = sample
         .as_ref()
         .map(|s| matches!(power_policy::start_decision(Some(s), cfg), StartDecision::Refuse(_)));
@@ -688,17 +582,13 @@ pub(crate) fn card_governor(now: Option<&HostSampleNow>, cfg: &PowerPolicyConfig
     }
 }
 
-/// The role a peer is granted to have this machine answer its radio questions.
 const RADIO_HOST_ROLE: &str = "radio-host";
 
-/// Whether any peer in the allow-list may dispatch the `radio-host` role here.
 fn serves_radio(list: &std::collections::BTreeMap<String, darkmux_types::config::AcceptWorkEntry>) -> bool {
     list.values().any(|e| e.roles.as_ref().is_some_and(|r| r.iter().any(|role| role == RADIO_HOST_ROLE)))
 }
 
-/// How many distinct profiles of `registry` the allow-list grants to at least
-/// one peer. A name the registry does not define, and a profile that runs only
-/// the utility model (admission refuses both), do not count.
+/// A name the registry does not define, and a utility-only profile (admission refuses both), do not count.
 fn serves_profiles(
     list: &std::collections::BTreeMap<String, darkmux_types::config::AcceptWorkEntry>,
     registry: &[CardProfile],
@@ -710,9 +600,7 @@ fn serves_profiles(
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// Whether the Redis this machine is configured to use is on this machine:
-/// Redis is on here, and its host is loopback or this machine's own node.
-/// Pure over its inputs so the decision is testable without a provider.
+/// Pure over its inputs so the decision is testable without a provider. Why: #3022.
 fn hosts_fleet_redis(
     redis_enabled: bool,
     redis_host: Option<&str>,
@@ -721,7 +609,6 @@ fn hosts_fleet_redis(
     redis_enabled && redis_host.is_some_and(|host| darkmux_fleet::host_reaches_this_machine(host, local_node))
 }
 
-/// The defaults this machine hands out, stated only by a hub.
 fn card_fleet_defaults(mode: DeclaredFleetMode) -> Option<CardFleetDefaults> {
     (mode == DeclaredFleetMode::Hub).then(|| CardFleetDefaults {
         version: FLEET_DEFAULTS_VERSION,
@@ -729,21 +616,17 @@ fn card_fleet_defaults(mode: DeclaredFleetMode) -> Option<CardFleetDefaults> {
     })
 }
 
-/// The work wire version a card states: the one this build speaks (#3028).
-/// The gathered card and the fixture builder both take it from here.
+/// Why: #3028.
 pub(crate) fn stated_work_version() -> String {
     darkmux_fleet::WORK_JOB_SCHEMA_VERSION.to_string()
 }
 
-/// This machine's card, as the daemon serves it: its models' availability
-/// is the last listing, refreshed behind the card. Blocking: the specs
-/// gather shells out.
+/// Blocking: the specs gather shells out.
 pub(crate) fn gather_local_card() -> MachineCard {
     gather_card(false)
 }
 
-/// (#3450) This machine's card for a reader with no daemon behind it (the
-/// CLI): its models' availability is listed now when none is fresh.
+/// Why: #3450.
 pub(crate) fn gather_local_card_now() -> MachineCard {
     gather_card(true)
 }
@@ -765,10 +648,7 @@ fn gather_card(wait_for_availability: bool) -> MachineCard {
             (profiles, default, utility, None)
         }
         Err(e) => {
-            // Informational: the card itself carries the failure (`REGISTRY_UNREADABLE`), and a
-            // CLI read of the fleet view (`profile list --machine <x>`) gathers this card on
-            // the way. Printed for a log (non-terminal stderr, the daemon) or `--verbose`, quiet
-            // in a terminal.
+            // Informational: the card itself carries the failure, and a CLI fleet view read gathers it on the way.
             darkmux_types::diag_eprintln!("darkmux serve: machine card: reading the profile registry failed ({e:#})");
             (Vec::new(), None, None, Some(REGISTRY_UNREADABLE.to_string()))
         }
@@ -809,16 +689,11 @@ fn gather_card(wait_for_availability: bool) -> MachineCard {
     }
 }
 
-/// How long a serving machine keeps its gathered card. Recorded on the card
-/// (`cache_ttl_ms`), never adaptive.
+/// Recorded on the card (`cache_ttl_ms`), never adaptive.
 pub(crate) const CARD_CACHE_TTL: Duration = Duration::from_secs(2);
 
-/// The gathered card, kept for a TTL. A card read costs a specs gather (a
-/// `lms ps` spawn) on the observed machine, and every peer's view reads it
-/// about every five seconds, so serving from a cache keeps the observer from
-/// joining the observed. Single-flight: the lock is held across the gather,
-/// so a burst on a cold cache costs one. Wall-clock time, so a daemon that
-/// slept does not serve a pre-sleep card as fresh.
+/// Peers read every card about every five seconds, so a cache keeps the observer from joining the observed.
+/// Single-flight; wall-clock, so a slept daemon never serves a pre-sleep card. Why: #3004.
 pub(crate) struct CardCache {
     ttl: Duration,
     slot: std::sync::Mutex<Option<(std::time::SystemTime, MachineCard)>>,
@@ -829,8 +704,6 @@ impl CardCache {
         Self { ttl, slot: std::sync::Mutex::new(None) }
     }
 
-    /// The cached card, or the result of `gather` stamped with this cache's
-    /// TTL. Blocking.
     pub(crate) fn get(&self, gather: impl FnOnce() -> MachineCard) -> MachineCard {
         let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((at, card)) = slot.as_ref() {
@@ -845,8 +718,6 @@ impl CardCache {
     }
 }
 
-/// The one card cache of a daemon process: the fleet listener serves from it
-/// and this machine's own row of the fleet view reads it.
 pub(crate) fn process_card_cache() -> std::sync::Arc<CardCache> {
     static CACHE: std::sync::OnceLock<std::sync::Arc<CardCache>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Arc::new(CardCache::new(CARD_CACHE_TTL))).clone()
@@ -881,9 +752,7 @@ pub(crate) mod tests {
         p.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("no profile {n} in {p:?}"))
     }
 
-    /// The promise: a card's endpoint kinds ARE the registry's resolution.
-    /// Cross-checked against the resolver every dispatch uses
-    /// (`target_for`), not against the function the card calls.
+    /// Cross-checked against `target_for`, the resolver every dispatch uses, not the function the card calls.
     #[test]
     fn endpoint_kinds_match_the_registry_resolution() {
         let reg = mixed_registry();
@@ -942,9 +811,6 @@ pub(crate) mod tests {
         seats.local.iter().find(|s| s.model == model).unwrap_or_else(|| panic!("no seat for {model} in {seats:?}"))
     }
 
-    /// The promise: the seat block states what peers' jobs hold and NOTHING
-    /// that reads as "free". A model no peer job holds is `held_by_peer_job:
-    /// false`, and the block says it does not count this machine's own work.
     #[test]
     fn seats_state_what_peer_jobs_hold_and_say_they_do_not_count_own_work() {
         let cards = card_profiles(&mixed_registry());
@@ -960,8 +826,6 @@ pub(crate) mod tests {
         assert!(!wire.contains("free"), "no seat field may read as free: {wire}");
     }
 
-    /// A profile of only the utility model is refused by the listener, so its
-    /// model is not a seat; the same model inside a work profile still is.
     #[test]
     fn the_utility_model_is_not_a_seat() {
         let cards = card_profiles(&mixed_registry());
@@ -977,7 +841,6 @@ pub(crate) mod tests {
         assert_eq!(models(Some("qwen-35b")), vec!["qwen-4b".to_string()], "`local` holds only the utility model");
     }
 
-    /// A model a peer job holds is listed even when no work profile names it.
     #[test]
     fn a_held_model_is_listed_whatever_the_profiles_say() {
         let seats = card_seats(BusyPolicy::Refuse, &snap(&["orphan"], 0, 0), &[], None);
@@ -1028,8 +891,7 @@ pub(crate) mod tests {
         assert_eq!(card_governor(Some(&now(None, Some(charge(50)))), &cfg(true)).battery_gate.refusing_start, Some(false), "at the floor starts");
     }
 
-    /// (#3074) A machine with no battery sample (or probe failed) has no
-    /// measurement, so refusing_start is `None` (`null`), not a confident `false`.
+    /// Why: #3074.
     #[test]
     fn a_gate_nobody_measured_is_not_observed_rather_than_false() {
         assert_eq!(card_governor(Some(&now(Some("nominal"), None)), &cfg(true)).battery_gate.refusing_start, None);
@@ -1039,9 +901,6 @@ pub(crate) mod tests {
         assert!(serde_json::to_value(&nothing).unwrap()["battery_gate"]["refusing_start"].is_null());
     }
 
-    /// A profile whose dispatch target cannot be built is `unresolved`, by the
-    /// same resolution every dispatch runs: an unknown dialect, not only an
-    /// undefined endpoint id.
     #[test]
     fn a_target_that_cannot_be_built_is_unresolved_whatever_the_reason() {
         let reg = registry(serde_json::json!({
@@ -1066,8 +925,6 @@ pub(crate) mod tests {
         assert_eq!(by_name(&cards, "baddialect").endpoint_kind, CardEndpointKind::Unresolved);
     }
 
-    /// The card states no grant itself: the grant rides beside it in the
-    /// listener's answer, so a card is the same document whoever asks.
     #[test]
     fn the_cards_own_shape_has_no_grant_and_the_listeners_answer_carries_it() {
         let card = sample_card();
@@ -1083,9 +940,6 @@ pub(crate) mod tests {
         Admitted { peer_name: "laptop".into(), node_id: "nLAPTOP".into(), profiles: vec!["deep".into()], roles: vec![], images: vec![], workspace: false }
     }
 
-    /// The grant is what the allow-list said: an entry, no entry, or "could
-    /// not say". A refusal that is not about the allow-list is never "not
-    /// listed".
     #[test]
     fn a_grant_is_listed_not_listed_or_unknown_and_never_guessed() {
         use darkmux_fleet::Refusal;
@@ -1101,8 +955,6 @@ pub(crate) mod tests {
 
     // ── forward compatibility ──────────────────────────────────────────
 
-    /// A card carrying enum values a newer darkmux invented still parses, and
-    /// the rest of the card is intact: each unknown value reads as `Unknown`.
     #[test]
     fn a_card_with_values_from_a_newer_darkmux_still_parses() {
         let mut v = serde_json::to_value(sample_card()).unwrap();
@@ -1121,8 +973,6 @@ pub(crate) mod tests {
 
     // ── the card cache ─────────────────────────────────────────────────
 
-    /// The promise: a burst of reads inside the TTL costs one gather; a read
-    /// after it gathers again; the TTL is recorded on the card.
     #[test]
     fn a_card_is_gathered_once_per_ttl_and_says_so() {
         let gathers = std::sync::atomic::AtomicUsize::new(0);
@@ -1143,9 +993,6 @@ pub(crate) mod tests {
 
     // ── availability (#3450) ───────────────────────────────────────────
 
-    /// The promise: each card model states the availability its listing
-    /// gave it, in the registry's order, and states none when no listing
-    /// has answered yet (absent is "not stated", never a guess).
     #[test]
     fn each_card_model_states_its_availability() {
         let reg = mixed_registry();
@@ -1170,10 +1017,6 @@ pub(crate) mod tests {
         move |models: &[ProfileModel]| models.iter().map(|_| Availability { state, reason: None, code: None }).collect()
     }
 
-    /// The promise: the card never waits on a listing. Inside the TTL the
-    /// last listing answers; past it, the last listing still answers while
-    /// one refresh runs behind it; a changed model set is never answered by
-    /// another set's listing; and a reader that can wait (the CLI) lists.
     #[test]
     fn the_cards_availability_is_listed_behind_it_never_inline() {
         let models = vec![ProfileModel { id: "m".into(), n_ctx: Some(8), ..Default::default() }];
@@ -1202,8 +1045,7 @@ pub(crate) mod tests {
         assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     }
 
-    /// (#3450 review) A listing that panics does not stop the refreshes: the
-    /// next stale read lists again.
+    /// Why: #3450.
     #[test]
     fn a_listing_that_panics_is_retried_on_the_next_stale_read() {
         let models = vec![ProfileModel { id: "m".into(), ..Default::default() }];
@@ -1223,8 +1065,7 @@ pub(crate) mod tests {
         assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     }
 
-    /// (#3450 review) A listing older than the cache's bound is never stated
-    /// as current: a card read past it states none (and lists again behind).
+    /// Why: #3450.
     #[test]
     fn a_listing_past_its_bound_is_not_stated() {
         let models = vec![ProfileModel { id: "m".into(), ..Default::default() }];
@@ -1246,10 +1087,7 @@ pub(crate) mod tests {
         CardFleetDefaults { version, radio: CardRadioDefaults { answerer_profile: profile.map(str::to_string) } }
     }
 
-    /// The promise: a card's defaults are taken only from a card that declares
-    /// `hub`, in a shape this darkmux reads. A peer, a standalone machine, an
-    /// `unknown` mode or another block version that carries the same block
-    /// sets nothing.
+    /// Why: #3022.
     #[test]
     fn defaults_are_taken_only_from_a_hub_card_in_a_known_shape() {
         let hub = card_declaring(DeclaredFleetMode::Hub, Some(defaults_with(FLEET_DEFAULTS_VERSION, Some("deep@studio"))));
@@ -1263,8 +1101,6 @@ pub(crate) mod tests {
         assert!(card_declaring(DeclaredFleetMode::Hub, None).hub_defaults().is_none());
     }
 
-    /// A card from a newer darkmux with a mode this one does not name reads as
-    /// `unknown`, never as a known mode.
     #[test]
     fn a_mode_this_darkmux_does_not_know_reads_as_unknown() {
         let mut v = serde_json::to_value(sample_card()).unwrap();
@@ -1274,7 +1110,6 @@ pub(crate) mod tests {
         assert!(card.hub_defaults().is_none());
     }
 
-    /// Only a hub states defaults, and what it states is its own config.
     #[serial_test::serial]
     #[test]
     fn only_a_hub_states_defaults_and_they_are_its_config() {
@@ -1303,8 +1138,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A machine hosts the fleet's Redis only when Redis is on here and its
-    /// host is this machine.
     #[test]
     fn a_machine_hosts_the_fleet_redis_only_when_its_redis_host_is_itself() {
         let me = || Some(darkmux_fleet::test_node("n1", "hub", "100.64.0.1"));
@@ -1317,8 +1150,7 @@ pub(crate) mod tests {
 
     // ── the frozen shape ───────────────────────────────────────────────
 
-    /// A deterministic card built by hand, so a fixture of it is the
-    /// writer's own output and does not move with the machine running the test.
+    /// Built by hand, so its fixture does not move with the machine running the test.
     pub(crate) fn sample_card() -> MachineCard {
         MachineCard {
             card_schema_version: CARD_SCHEMA_VERSION.to_string(),
@@ -1370,7 +1202,6 @@ pub(crate) mod tests {
                             endpoint_kind: CardEndpointKind::Managed,
                             availability: Some(Availability::resident()),
                         },
-                        // (1.5) An `unavailable` carries its dispatch code.
                         CardModel {
                             id: "flint-int4".into(),
                             n_ctx: Some(262_144),
@@ -1432,9 +1263,7 @@ pub(crate) mod tests {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
     }
 
-    /// Write-or-assert a fixture: the writer's output for [`sample_card`] and
-    /// its listener wrapper is committed, so a card of schema 1.0 keeps
-    /// reading for as long as the major holds.
+    /// The writer's output is committed, so a card of schema 1.0 keeps reading for as long as the major holds.
     fn fixture(name: &str, value: &impl Serialize) -> serde_json::Value {
         let path = fixtures_dir().join(name);
         let written = serde_json::to_value(value).unwrap();
@@ -1456,16 +1285,13 @@ pub(crate) mod tests {
         on_disk
     }
 
-    /// (#3028) The card states the work wire version this build speaks, which
-    /// is what a sender reads to know what a peer takes.
+    /// Why: #3028.
     #[test]
     fn a_card_states_the_work_wire_version_this_build_speaks() {
         assert_eq!(stated_work_version(), darkmux_fleet::WORK_JOB_SCHEMA_VERSION);
         assert_eq!(sample_card().work_job_schema_version, darkmux_fleet::WORK_JOB_SCHEMA_VERSION);
     }
 
-    /// The current version's fixtures parse as themselves, through the parser
-    /// peers use.
     #[test]
     fn the_current_card_fixtures_still_parse() {
         let card = fixture(&format!("machine-card-{CARD_SCHEMA_VERSION}.json"), &sample_card());
@@ -1498,7 +1324,6 @@ pub(crate) mod tests {
         assert!(serves_radio(&list), "one peer granted radio-host is enough");
     }
 
-    /// The card says THAT the machine serves radio, never to whom.
     #[test]
     fn the_card_carries_the_flag_and_no_peer_names() {
         let card = MachineCard { serves_radio: Some(true), ..sample_card() };
@@ -1554,8 +1379,6 @@ pub(crate) mod tests {
         assert_eq!(json["serves_profiles"], serde_json::json!(3));
     }
 
-    /// A schema with its object keys sorted, so its hash does not move with
-    /// map ordering.
     fn canonical(v: &mut serde_json::Value) {
         match v {
             serde_json::Value::Object(map) => {
@@ -1571,19 +1394,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// The hash of the listener card's JSON Schema: the card and everything a
-    /// reader can meet in it.
     fn shape_hash() -> String {
         let mut schema = serde_json::to_value(schemars::schema_for!(ListenerCard)).unwrap();
         canonical(&mut schema);
         blake3::hash(schema.to_string().as_bytes()).to_hex().to_string()
     }
 
-    /// The promise: the card's shape and [`CARD_SCHEMA_VERSION`] move
-    /// together. `tests/fixtures/card-shape.golden` holds one `<version>
-    /// <hash>` line per released version; the line for the current version
-    /// must match the shape. Change the shape without bumping the version
-    /// and the hash disagrees; bump the version and the line is missing.
+    /// `tests/fixtures/card-shape.golden` holds one `<version> <hash>` line per released version.
     #[test]
     fn the_cards_shape_is_tied_to_its_schema_version() {
         let path = fixtures_dir().join("card-shape.golden");

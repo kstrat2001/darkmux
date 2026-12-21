@@ -1,23 +1,10 @@
-//! (#3561) A local stand-in for a runtime's download host, for test
-//! builds: every pinned version, for this host's platform, as a small
-//! archive shaped like the official one (`<top>/bin/<program>`; for Node
-//! `bin/npm` a link into `lib/node_modules/npm`, for Python (#3831)
-//! `bin/python3` a link to `python3.<minor>`, as python-build-standalone
-//! ships them; for PostgreSQL (#3834) `bin/postgres`, `initdb`, `pg_ctl`
-//! and `psql` with `lib/` and `share/`, as theseus-rs ships them), pinned
-//! by its own SHA-256 and served from a `file://` folder. A sandbox start in a test installs it through the same download,
-//! hash check and atomic install production uses, and reaches no network.
-//! Its program is a shell script printing its version: Node's `v<version>`
-//! and then its `NODE_OPTIONS`, Python's `Python <version>`, PostgreSQL's
-//! `postgres (PostgreSQL) <major>.<minor>`.
+//! (#3561) A local `file://` stand-in for a runtime's download host: each pin as a small archive shaped like the
+//! official one, so a test sandbox start runs production's download, hash check and atomic install offline.
 
 use super::{Pin, Runtime, Source};
 use std::path::Path;
 use std::sync::Mutex;
 
-/// Write a release folder `top` under `into` for `runtime` at `version`:
-/// its program, and what the official release links to it (Node's npm,
-/// Python's `python3`).
 pub fn release_tree(into: &Path, top: &str, runtime: &str, version: &str) {
     use std::os::unix::fs::PermissionsExt;
     let root = into.join(top);
@@ -54,8 +41,6 @@ pub fn release_tree(into: &Path, top: &str, runtime: &str, version: &str) {
     link("../lib/node_modules/npm/bin/npm-cli.js", "npm");
 }
 
-/// (#3834) A theseus-shaped PostgreSQL release folder: `postgres` prints two numbers like the
-/// real server; `initdb`, `pg_ctl` and `psql` print their names.
 fn postgres_tree(root: &Path, version: &str, exe: &dyn Fn(&Path, &str)) {
     let server = version.split('.').take(2).collect::<Vec<_>>().join(".");
     exe(
@@ -74,8 +59,6 @@ fn postgres_tree(root: &Path, version: &str, exe: &dyn Fn(&Path, &str)) {
     }
 }
 
-/// The release folder `top` under `staging` packed as `archive`, the way
-/// the official archives are (the folder at the archive's top).
 pub fn pack(staging: &Path, top: &str, archive: &Path) {
     std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
     // No AppleDouble `._` entries for extended attributes (bsdtar on a Mac).
@@ -91,8 +74,7 @@ pub fn pack(staging: &Path, top: &str, archive: &Path) {
     assert!(ok.success(), "tar -czf {}", archive.display());
 }
 
-/// `runtime`'s fixture for this host: built once per process under its
-/// isolated scratch folder.
+/// Built once per process under its isolated scratch folder.
 pub fn source(runtime: &Runtime) -> Source {
     static BUILT: Mutex<Vec<(&'static str, Source)>> = Mutex::new(Vec::new());
     let mut built = BUILT.lock().unwrap();
@@ -109,9 +91,6 @@ pub fn source(runtime: &Runtime) -> Source {
     s
 }
 
-/// Every pin of `runtime` for `platform`, packed under `root` as
-/// `<root>/<version>/<archive>`, and the source serving them, each at its
-/// `file://` URL with its own archive's hash pinned.
 pub fn build(runtime: &Runtime, root: &Path, platform: Option<&str>) -> Source {
     let staging = root.join("staging");
     let mut pins = Vec::new();
@@ -133,7 +112,6 @@ pub fn build(runtime: &Runtime, root: &Path, platform: Option<&str>) -> Source {
     Source { pins }
 }
 
-/// A test build's string that lives as long as the pins it is in.
 pub fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }

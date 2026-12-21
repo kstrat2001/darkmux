@@ -1,31 +1,12 @@
-//! (#2108) Thermal pressure: the OS's own thermal state, and whether the
-//! kernel is currently capping CPU speed.
-//!
-//! Both reads are in-process kernel/runtime lookups, not shell-outs.
-//! `pmset -g therm` — the obvious source, and the one the contract names —
-//! is a ~8 ms process spawn that prints a human sentence; it reads
-//! `IOPMCopyCPUPowerStatus` underneath, so this module calls that directly
-//! (~0.06 ms) and keeps the same semantics. `ProcessInfo.thermalState` has
-//! no C entry point at all, so it is reached through `objc_msgSend` on
-//! `NSProcessInfo` (~0.001 ms).
-//!
-//! Both degrade to `None` independently: no thermal source is worth a panic,
-//! and a machine that reports neither still reports CPU, memory, GPU and
-//! power.
+//! (#2108) Thermal pressure through in-process reads, not the ~8 ms `pmset -g therm` spawn.
+//! Each read degrades to `None` on its own.
 
-/// `NSProcessInfoThermalState`'s four values, lowercased — the vocabulary the
-/// viewer's `ThermalState` union expects verbatim. (#2947) The token list of
-/// `darkmux_types::config::ThermalState`, the enum `runtime.thermal.pause_at`
-/// / `resume_at` parse into, so the OS vocabulary and the settable values are
-/// one list. Severity order, mildest first (index = the OS's raw value).
+/// (#2947) `NSProcessInfoThermalState`'s values, lowercased, mildest first: the same list as
+/// `darkmux_types::config::ThermalState`.
 pub const THERMAL_STATES: &[&str] =
     <darkmux_types::config::ThermalState as darkmux_types::config_enum::ConfigEnum>::TOKENS;
 
-/// Map the raw `NSProcessInfoThermalState` integer to its name. An
-/// out-of-range value (a state a future macOS adds) becomes
-/// `"unknown-<n>"` rather than being clamped into a state it isn't — the
-/// viewer's union has a `string` fallback precisely so an unrecognized state
-/// renders as unrecognized instead of silently reading as "nominal". Pure.
+/// An out-of-range value becomes `"unknown-<n>"`, never clamped into a known state (#2108).
 pub fn thermal_state_name(raw: i64) -> String {
     THERMAL_STATES
         .get(raw as usize)
@@ -33,15 +14,10 @@ pub fn thermal_state_name(raw: i64) -> String {
         .unwrap_or_else(|| format!("unknown-{raw}"))
 }
 
-/// One thermal reading.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThermalSample {
     pub state: String,
-    /// The kernel's current CPU speed cap as a percent. **100 means "no cap
-    /// recorded"**, which is what an idle, cool machine reports —
-    /// `IOPMCopyCPUPowerStatus` returns `kIOReturnNotFound` until something
-    /// has actually throttled, exactly as `pmset -g therm` prints "No CPU
-    /// power status has been recorded".
+    /// 100 means no cap recorded: `IOPMCopyCPUPowerStatus` returns `kIOReturnNotFound` until something throttles.
     pub cpu_speed_limit_pct: u64,
 }
 
@@ -68,22 +44,17 @@ mod imp {
         msg_send_i64: FnMsgSendI64,
     }
 
-    // SAFETY: `process_info` is the `+[NSProcessInfo processInfo]` singleton
-    // and `sel_thermal_state` an interned selector — both are immortal,
-    // immutable process-wide values, and `-thermalState` is documented as
-    // safe to read from any thread.
+    // SAFETY: the `processInfo` singleton and an interned selector are immortal and immutable process-wide,
+    // and `-thermalState` is documented as safe to read from any thread.
     unsafe impl Send for Objc {}
     unsafe impl Sync for Objc {}
 
-    /// Resolve `NSProcessInfo`'s thermal-state accessor ONCE. `None` when the
-    /// Objective-C runtime or the class/selector is unavailable, which is
-    /// also the "log once, then stay quiet" signal the caller reports.
+    /// Resolved once; `None` is also the caller's "log once, then stay quiet" signal.
     fn objc() -> Option<&'static Objc> {
         static CELL: OnceLock<Option<Objc>> = OnceLock::new();
         CELL.get_or_init(|| {
-            // SAFETY: every pointer is null-checked before the next use, and
-            // each transmute is from a `dlsym` result to that symbol's real
-            // C signature.
+            // SAFETY: every pointer is null-checked before the next use, and each transmute is from a `dlsym` result
+            // to that symbol's real C signature.
             unsafe {
                 let path = CString::new("/usr/lib/libobjc.A.dylib").ok()?;
                 let h = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
@@ -141,7 +112,6 @@ mod imp {
         .as_ref()
     }
 
-    /// `ProcessInfo.processInfo.thermalState`, as its lowercase name.
     pub fn thermal_state() -> Option<String> {
         let o = objc()?;
         // SAFETY: `-thermalState` returns an `NSProcessInfoThermalState`
@@ -150,14 +120,7 @@ mod imp {
         Some(super::thermal_state_name(raw))
     }
 
-    /// The kernel's current CPU speed cap, as a percent.
-    ///
-    /// `IOPMCopyCPUPowerStatus` returns `kIOReturnNotFound` when nothing has
-    /// throttled since boot — the overwhelmingly common case on a healthy
-    /// machine, and the one `pmset -g therm` renders as "No CPU power status
-    /// has been recorded". That is reported as **100** (no cap), not as
-    /// `None`: "the kernel is not capping us" is a measurement, not a
-    /// missing source.
+    /// `kIOReturnNotFound` (nothing throttled since boot) reads as 100, a measurement, not `None`.
     pub fn cpu_speed_limit_pct() -> u64 {
         let mut dict: *const c_void = std::ptr::null();
         // SAFETY: `dict` is a valid out-param; on success we own the returned
@@ -176,9 +139,7 @@ mod imp {
         v.map(|n| n.clamp(0, 100) as u64).unwrap_or(100)
     }
 
-    /// One thermal reading, or `None` when the OS thermal state is
-    /// unreadable (in which case a bare speed-limit number would have no
-    /// context to sit in).
+    /// `None` when the thermal state is unreadable: a bare speed limit has no context.
     pub fn sample() -> Option<ThermalSample> {
         Some(ThermalSample {
             state: thermal_state()?,

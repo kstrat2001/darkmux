@@ -1,18 +1,5 @@
-//! `darkmux run list` (#1905) — the CLI twin of `GET /runs`. Calls the SAME
-//! `darkmux_serve::build_runs` union the daemon's `/runs` handler calls;
-//! neither this verb nor the handler computes its own union (see
-//! `darkmux_serve::runs`'s module doc, "Two callers, one union"). This
-//! module owns only SELECTION (kind filter, live-never-truncated ordering,
-//! honest cap disclosure) and RENDERING — no aggregation logic lives here.
-//!
-//! `--json` follows `mission status --json`'s posture (per #1905's design):
-//! never paginated. A machine reader gets every row the kind filter
-//! selected; `--limit`/`--all` only shape the human table.
-//!
-//! (#2902 step 2b) Tokens ride the same union: every row's `tokens` and
-//! the `--usage` breakdown come from `darkmux_serve::usage_sum`, the one
-//! fold `build_runs_with_usage` runs over the same records, so this verb
-//! renders counts and never sums anything itself. `--since` bounds both.
+//! `darkmux run list`: the CLI twin of `GET /runs`, over the same `darkmux_serve::build_runs` union;
+//! this module only selects and renders, and `--json` is never paginated. Why: #1905, #2902.
 
 use anyhow::Result;
 use serde::Serialize;
@@ -39,9 +26,7 @@ pub(crate) fn run(
         ),
         None => None,
     };
-    // (#1905) The SAME three inputs `runs_handler` assembles for `GET
-    // /runs` — `fleet_records_for_runs()` degrades to an empty vec on a
-    // standalone install (no `DARKMUX_REDIS_URL`), same as the handler.
+    // The same three inputs `runs_handler` assembles for `GET /runs`. Why: #1905.
     let fleet = darkmux_serve::fleet_records_for_runs();
     let mut built = darkmux_serve::build_runs_with_usage(&flows_dir, Some(&lab_dir), &fleet.records, since_secs);
     overlay_not_reporting(&mut built.runs, || {
@@ -58,7 +43,6 @@ pub(crate) fn run(
         withhold_addresses(&mut filtered, report.as_mut());
     }
 
-    // The bound to name, whenever the operator gave one.
     let since_label = since.map(|_| built.since.as_str());
     if json {
         let payload = json_payload(&filtered, kind, &fleet.state, since_label, report.as_ref());
@@ -77,13 +61,8 @@ pub(crate) fn run(
     Ok(0)
 }
 
-/// (5.0) The remote form, for a console viewer that is not this machine
-/// (`darkmux_types::panel_audience`): every field darkmux knows is an address
-/// is withheld whatever its value, because a peer's records name endpoints
-/// this machine's configuration does not, so no list of known values could
-/// catch them. A run's route (`kind:host/model`) and a usage group's endpoint
-/// string go; a named endpoint still reads as its registry id, which is a
-/// name, not an address.
+/// Every field known to be an address is withheld whatever its value: a peer's records name
+/// endpoints this machine's configuration does not. Why: #3157.
 fn withhold_addresses(rows: &mut [Run], report: Option<&mut UsageReport>) {
     use darkmux_types::panel_audience::WITHHELD;
     for route in rows.iter_mut().filter_map(|r| r.route.as_mut()) {
@@ -94,9 +73,7 @@ fn withhold_addresses(rows: &mut [Run], report: Option<&mut UsageReport>) {
     }
 }
 
-/// (#2902) `--since`: keep the rows active at or after the bound — the
-/// same activity stamp [`select_rows`] orders by, so the window and the
-/// ordering agree on what "recent" means. `None` keeps everything.
+/// Why: #2902.
 fn filter_since(rows: Vec<Run>, since: Option<u64>) -> Vec<Run> {
     match since {
         Some(bound) => rows.into_iter().filter(|r| run_activity(r) >= bound).collect(),
@@ -104,14 +81,7 @@ fn filter_since(rows: Vec<Run>, since: Option<u64>) -> Vec<Run> {
     }
 }
 
-/// One line naming an INCOMPLETE fleet read, or `None` when the answer is
-/// whole.
-///
-/// `source_state`'s module doc calls this contract "empty is never
-/// silent": a hub whose Redis just died and a genuinely quiet fleet
-/// produce the same rows, and without this they would produce the same
-/// output too. `Off` is deliberately silent — a standalone install has no
-/// fleet substrate by design, and warning about it would be the bug.
+/// Empty is never silent; `Off` is silent by design: a standalone install has no fleet substrate. Why: #1905.
 fn fleet_warning(state: &darkmux_serve::source_state::SourceState) -> Option<String> {
     use darkmux_serve::source_state::SourceState;
     match state {
@@ -135,51 +105,25 @@ fn filter_by_kind(rows: Vec<Run>, kind: RunKindArg) -> Vec<Run> {
     }
 }
 
-/// `updated_ts || completed_ts || started_ts || 0`: the row's own time, for the
-/// `--since` bound only. Ordering is by `Run::receive_key`.
+/// For the `--since` bound only; ordering is by `Run::receive_key`. Why: #3066.
 fn run_activity(r: &Run) -> u64 {
     r.updated_ts.or(r.completed_ts).or(r.started_ts).unwrap_or(0)
 }
 
-/// What [`select_rows`] hands the renderer: the rows to print (running
-/// rows first, newest-activity-first within each half — see that
-/// function's own doc), plus enough of the terminal-side pagination
-/// arithmetic that the footer never has to re-derive it.
 struct Selection {
     rows: Vec<Run>,
     shown_terminal: usize,
     total_terminal: usize,
 }
 
-/// Split `rows` into (running, terminal) and fill up to `limit` ROWS
-/// TOTAL, running first.
-///
-/// Two rules, in this order (operator direction, #1905):
-///
-/// 1. **`limit` is the total row count, not a per-half cap** — the ask was
-///    "most recent 10 in union", so a default render is 10 ROWS, not 10
-///    terminal rows plus however many happen to be live. Running rows are
-///    laid down first and the terminal half fills whatever budget is left.
-/// 2. **Running rows are never truncated**, and rule 1 yields to this one.
-///    More live runs than `limit` prints all of them and no history: the
-///    whole reason this verb exists is that "the console was hiding an
-///    in-flight run", and a cap that could hide live work reintroduces
-///    that bug in a new place. A shorter table is the better failure.
-///
-/// Both halves are ordered newest-first by the hub's receive order (`Run::receive_key`).
-/// `all` lifts the cap, and `limit == 0` is treated as unlimited too — the
-/// SAME convention `mission status --limit` documents ("0 = no cap"), kept
-/// consistent here rather than reinventing a second meaning for zero.
+/// `limit` is the total row count, but running rows are never truncated: a cap must never hide
+/// live work. `limit == 0` is unlimited, as in `mission status`. Why: #1905.
 fn select_rows(mut rows: Vec<Run>, limit: usize, all: bool) -> Selection {
     rows.sort_by_key(|r| std::cmp::Reverse(r.receive_key));
     let (running, terminal): (Vec<Run>, Vec<Run>) =
         rows.into_iter().partition(|r| r.status == RunStatus::Running);
     let total_terminal = terminal.len();
     let unlimited = all || limit == 0;
-    // Rule 1 + rule 2: the live rows are already committed, so the
-    // terminal budget is whatever `limit` has left over. `saturating_sub`
-    // IS rule 2's yield — more live rows than `limit` leaves 0 budget and
-    // prints every live row anyway, rather than dropping any of them.
     let terminal_budget = limit.saturating_sub(running.len());
     let terminal_shown: Vec<Run> =
         if unlimited { terminal } else { terminal.into_iter().take(terminal_budget).collect() };
@@ -189,16 +133,7 @@ fn select_rows(mut rows: Vec<Run>, limit: usize, all: bool) -> Selection {
     Selection { rows: out, shown_terminal, total_terminal }
 }
 
-/// The honest cap-disclosure footer (#1876, #1891: never report the cap as
-/// the total). `None` when nothing was hidden — `select_rows` already
-/// returned everything, so a footer here would be noise, not disclosure.
-///
-/// Counts are stated over the WHOLE union, not the terminal half alone.
-/// The reader sees N rows on screen, live and terminal together, so a
-/// footer counting only the terminal half would disagree with the table
-/// directly above it ("showing 9 of 15" under a 10-row table). Only
-/// terminal rows are ever hidden, so the difference between the two
-/// numbers is still exactly the terminal rows that were cut.
+/// Counts are over the whole union, so the footer agrees with the table above it. Why: #1876, #1891.
 fn footer(sel: &Selection, width: Option<usize>) -> Option<String> {
     if sel.shown_terminal >= sel.total_terminal {
         return None;
@@ -209,14 +144,6 @@ fn footer(sel: &Selection, width: Option<usize>) -> Option<String> {
     let full = format!("showing {shown} of {total} runs ({hidden} more not shown: `--all` for every run)");
     match width {
         Some(w) if full.chars().count() > w => {
-            // The compact form keeps all three load-bearing facts: what
-            // was shown, the REAL total, and the escape hatch. Only the
-            // "N more" restatement is dropped, and it is pure subtraction
-            // of the two numbers still present — so a narrow pane loses
-            // no disclosure, just a wrapped line it did not need. (The
-            // rows themselves are clamped by `id_width`; a footer that
-            // wrapped while every row fit would be the same overflow bug
-            // one line lower.)
             Some(format!("showing {shown} of {total} runs · `--all` for every run"))
         }
         _ => Some(full),
@@ -241,16 +168,13 @@ fn kind_arg_label(kind: RunKindArg) -> &'static str {
 }
 
 
-/// Whether a running row executed on a machine other than this one: the only
-/// rows that can read "not reporting".
 fn running_on_another_machine(r: &Run) -> bool {
     if r.status != RunStatus::Running {
         return false;
     }
     match (&r.machine_uid, darkmux_hardware::machine_uid()) {
         (Some(uid), Some(mine)) => !uid.eq_ignore_ascii_case(mine),
-        // No uid to compare: by name. A machine whose own name is unknown cannot rule
-        // a row out, and a needless look costs only time (the view never marks this machine).
+        // A machine whose own name is unknown cannot rule a row out. Why: #3066.
         _ => match (&r.machine, darkmux_types::config_access::machine_id()) {
             (Some(name), Some(mine)) => !name.eq_ignore_ascii_case(&mine),
             (Some(_), None) => true,
@@ -259,12 +183,8 @@ fn running_on_another_machine(r: &Run) -> bool {
     }
 }
 
-/// The overlay the daemon's `/runs` applies (`darkmux_serve::apply_not_reporting`,
-/// the one owner of "not reporting"). It gathers only when some running row is on
-/// ANOTHER machine, quietly and within a bound (the view from its own local daemon,
-/// which on a cold cache waits up to one peer-card timeout; the live beats from
-/// Redis, read directly and bounded); a gather that fails marks nothing
-/// and says nothing.
+/// The daemon's overlay (`darkmux_serve::apply_not_reporting`): it gathers only for a running row
+/// on another machine, bounded, and a failed gather marks nothing. Why: #3066.
 fn overlay_not_reporting(
     rows: &mut [Run],
     gather: impl FnOnce() -> Option<(darkmux_serve::fleet_view::FleetView, Option<std::collections::HashSet<String>>)>,
@@ -277,10 +197,7 @@ fn overlay_not_reporting(
     }
 }
 
-/// The STATUS column's word: the same one the viewer's board and run page
-/// read (`ui/src/lib/runStatusWord.ts`). `tests/fixtures/run-status-words.json`
-/// holds the words both sides must give. An abandoned run says why in its own
-/// word, so the column needs no second line for it.
+/// The viewer's word too (`ui/src/lib/runStatusWord.ts`), pinned by `tests/fixtures/run-status-words.json`. Why: #3066.
 pub(crate) fn status_label(r: &Run) -> &'static str {
     match r.status {
         RunStatus::Running if r.not_reporting => "not reporting",
@@ -294,10 +211,6 @@ fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// One-unit relative age (`now`/`Nm`/`Nh`/`Nd`/`Nw`), rounding down. Same
-/// shape as `mission_status.rs::relative_age` — kept local rather than
-/// shared (this module has no other dependency on `mission_status`, and
-/// the function is four lines).
 fn relative_age(now: u64, then: u64) -> String {
     let secs = now.saturating_sub(then);
     match secs {
@@ -309,17 +222,8 @@ fn relative_age(now: u64, then: u64) -> String {
     }
 }
 
-/// (#2902) The TOKENS cell: the row's ALL-tokens sum, compact the way the
-/// viewer's `fmtC` (`ui/src/lib/format.ts`) prints a tile — exact below
-/// 1000, two decimals in the thousands (so a difference of a few hundred
-/// tokens between two rows stays visible), one in the millions, none from
-/// 10M. `-` when nothing was measured; never a `0` standing in for
-/// "unknown".
-///
-/// One deliberate difference: from 999,995 the millions arm takes over,
-/// because two decimals of thousands round that to `1000.00k`, a cell one
-/// column too wide that also spells a million as a thousand. (`fmtC` has
-/// the same boundary and renders it that way today.)
+/// Compact like the viewer's `fmtC`; `-` when nothing was measured. From 999,995 the millions arm
+/// takes over, since two decimals of thousands would read `1000.00k`. Why: #2902.
 fn tokens_cell(tokens: Option<u64>) -> String {
     let Some(n) = tokens else {
         return "-".to_string();
@@ -335,8 +239,6 @@ fn tokens_cell(tokens: Option<u64>) -> String {
     }
 }
 
-/// Thousands-grouped integer (the viewer's `fmtN`), for the breakdown's
-/// exact counts.
 pub(crate) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -352,16 +254,10 @@ pub(crate) fn grouped(n: u64) -> String {
 fn started_cell(now: u64, r: &Run) -> String {
     match r.started_ts {
         Some(ts) => format!("{} ago", relative_age(now, ts)),
-        // Honest, not a guess: a lab run in particular carries no start
-        // timestamp at all (`Run::started_ts`'s own doc) — see that field's
-        // comment for why leaving it absent beats a wrong inference.
         None => "-".to_string(),
     }
 }
 
-/// One-unit elapsed span (`Ns`/`Nm`/`Nh`/`Nd`), rounding down. Distinct
-/// constant table from [`relative_age`] (no `w` bucket — a run's own
-/// duration realistically never reaches weeks the way "last touched" can).
 fn format_span(secs: u64) -> String {
     match secs {
         0..=59 => format!("{secs}s"),
@@ -376,8 +272,7 @@ fn duration_cell(now: u64, r: &Run) -> String {
         return "-".to_string();
     };
     if r.status == RunStatus::Running {
-        // Still going: elapsed-so-far, marked with a trailing `+` so it
-        // reads as "at least this long", not a finished duration.
+        // The trailing `+` reads as "at least this long", not a finished duration. Why: #1905.
         return format!("{}+", format_span(now.saturating_sub(started)));
     }
     match r.completed_ts {
@@ -386,13 +281,7 @@ fn duration_cell(now: u64, r: &Run) -> String {
     }
 }
 
-/// Truncate to `max` CHARS, eliding the MIDDLE with a `…` — same rationale
-/// as `mission_status.rs::ellipsize`: darkmux's machine-minted ids carry
-/// their discriminating suffix at the END
-/// (`dispatch-code-reviewer-1785589698-5d6a-0`), so tail-truncating a
-/// screenful renders every row as the same string. Kept local rather than
-/// shared (four lines, no IO, and `mission_status`'s copy is private to
-/// that module).
+/// Elides the middle: machine-minted ids carry their discriminating suffix at the end. Why: #1905.
 fn ellipsize(s: &str, max: usize) -> String {
     let n = s.chars().count();
     if n <= max || max == 0 {
@@ -410,40 +299,25 @@ fn ellipsize(s: &str, max: usize) -> String {
     format!("{front}…{back}")
 }
 
-/// A column cell of text a peer or an endpoint chose (a machine name, an
-/// endpoint, a model id): escaped (`escape_text`, so an escape sequence is
-/// shown and never acted on), cut to `cols` display columns at a middle `…`
-/// (`bounded_for_display`, the one width answer in this workspace), and
-/// padded to exactly `cols` columns, so a wide character cannot push the
-/// columns after it out of line.
+/// Escaped, cut at a middle `…` and padded to `cols` display columns, so a wide character cannot
+/// push later columns out of line. Why: #3641.
 pub(crate) fn cell(s: &str, cols: usize) -> String {
     let fitted = darkmux_flow::hooks::bounded_for_display(&shown(s), cols);
     let pad = cols.saturating_sub(darkmux_flow::hooks::display_columns(&fitted));
     format!("{fitted}{}", " ".repeat(pad))
 }
 
-/// Display columns of `s` as [`cell`] shows it, before any cut.
 pub(crate) fn cell_width(s: &str) -> usize {
     darkmux_flow::hooks::display_columns(&shown(s))
 }
 
-/// Strip the `darkmux:` residency namespace off a model id for display —
-/// the Rust twin of `ui/src/lib/format.ts::shortModel`, which
-/// `runSubtitle` applies before pushing the model.
-///
-/// Not cosmetic. The namespace convention states the prefix is "invisible
-/// at dispatch time" and exists so darkmux can recognize its OWN loaded
-/// instances in `lms ps`; printing it in a run listing leaks bookkeeping
-/// into an operator-facing column. It also costs 8 columns, and under
-/// [`format_row`]'s drop-the-subtitle-whole rule those 8 can be what
-/// pushes a line past the terminal width, costing role, route AND machine
-/// together on a row that would otherwise have fit.
+/// The Rust twin of `ui/src/lib/format.ts::shortModel`: the prefix is bookkeeping, and its 8 columns
+/// can drop a row's whole subtitle. Why: #1905.
 fn short_model(model: &str) -> &str {
     darkmux_gestalt::bare_model_key(model)
 }
 
-/// The narrow-pane subtitle: everything [`subtitle_for`] carries, plus the
-/// machine, for when the MACHINE column has been shed (#1929).
+/// For when the MACHINE column has been shed. Why: #1929.
 fn subtitle_with_machine(r: &Run) -> String {
     let mut bits = subtitle_bits(r);
     bits.extend(r.machine.as_deref().map(shown));
@@ -451,32 +325,20 @@ fn subtitle_with_machine(r: &Run) -> String {
     bits.join(" · ")
 }
 
-/// A relayed run says where it was asked: "from <machine>", the same words as
-/// `ui/src/lib/relayWords.ts` (`tests/fixtures/run-status-words.json`).
+/// The same words as `ui/src/lib/relayWords.ts`. Why: #3066.
 fn relay_text(r: &Run) -> Option<String> {
     r.relay.as_ref().map(|relay| format!("from {}", shown(&relay.asked_on_machine)))
 }
 
-/// `[workload ·] [verify ·] role · model · via route · [from machine]` — the
-/// same fields, join and order as `ui/src/lenses/runs/format.ts::runSubtitle`,
-/// including its `shortModel` treatment of the model id (see [`short_model`]).
-/// Why an abandoned run stopped is in its STATUS word, not here.
-///
-/// (#1929) Machine is NOT here any more — it is a real headed column. It
-/// used to ride in this subtitle, which reads as prose on a mission row
-/// (`gpt-4o · via azure:… · m1-max-32gb-studio`) but collapses on a lab
-/// row, which has no role, model or route, to a bare machine name under
-/// no header — reading exactly like a column the table forgot to label.
-/// See [`subtitle_with_machine`] for the narrow-pane case where the
-/// column is shed and machine rejoins the line.
+/// The same fields, join and order as `ui/src/lenses/runs/format.ts::runSubtitle`; machine is its
+/// own column. Why: #1929.
 fn subtitle_for(r: &Run) -> String {
     let mut bits = subtitle_bits(r);
     bits.extend(relay_text(r));
     bits.join(" · ")
 }
 
-/// Every bit is escaped (`escape_text`): a run row can come from a peer
-/// through the hub, so none of its text is this machine's own.
+/// Every bit is escaped: a run row can come from a peer through the hub. Why: #3641.
 fn subtitle_bits(r: &Run) -> Vec<String> {
     let mut bits: Vec<String> = Vec::new();
     if let Some(workload) = &r.workload {
@@ -497,18 +359,12 @@ fn subtitle_bits(r: &Run) -> Vec<String> {
     bits
 }
 
-/// A lab row's verify outcome, in three states rather than two (#2494): what
-/// the workload's own tests said is a different fact from how the dispatch
-/// ended (`status`), and a failed verify has to be visible in this table.
-/// Missions and dispatches have no verify to report, and a lab run with no
-/// manifest yet (still running) has none either.
+/// Three states: the workload's own tests are a different fact from how the dispatch ended. Why: #2494.
 fn verify_label(r: &Run) -> Option<&'static str> {
     match (r.kind, r.verify_passed, r.workload.is_some()) {
         (RunKind::Lab, Some(true), _) => Some("verify pass"),
         (RunKind::Lab, Some(false), _) => Some(VERIFY_FAIL_LABEL),
-        // A manifest exists (it names the workload) and declares no verify.
         (RunKind::Lab, None, true) => Some("verify \u{2014}"),
-        // No manifest yet, so nothing has been checked or declared.
         (RunKind::Lab, None, false) => None,
         (RunKind::Mission | RunKind::Dispatch, _, _) => None,
     }
@@ -516,43 +372,21 @@ fn verify_label(r: &Run) -> Option<&'static str> {
 
 const VERIFY_FAIL_LABEL: &str = "verify FAIL";
 
-/// Column widths. The format strings in [`header_line`]/[`format_row`]
-/// take their widths FROM these consts (`{:<w$}`) rather than repeating
-/// them as literals, so the "change one, change both" coupling that
-/// `mission_status.rs::ROW_FIXED_COLS` documents cannot exist here: there
-/// is one number per column, used by both the budget and the render.
-///
-/// Each width is the longest label its column can hold, pinned by
-/// `every_column_label_fits_its_width` — `status_label` can emit
-/// `unparseable` (11), which a 10-wide column silently renders ONE column
-/// over budget, since `{:<10}` is a minimum and never truncates.
+/// Each width is the longest label its column can hold (`{:<w$}` is a minimum, never a cut),
+/// pinned by `every_column_label_fits_its_width`. Why: #1905.
 const INDENT_COLS: usize = 2;
 const KIND_COLS: usize = 8; // "dispatch"
 const STATUS_COLS: usize = 13; // "not reporting"
 const STARTED_COLS: usize = 10;
 const DURATION_COLS: usize = 10;
-/// (#2902) `999.99k` is the widest [`tokens_cell`] below a billion tokens.
+/// `999.99k` is the widest [`tokens_cell`] below a billion tokens. Why: #2902.
 const TOKENS_COLS: usize = 7;
-/// The two-space gap between DURATION and ID (every other gap is one).
 const ID_GAP_COLS: usize = 2;
-/// (#1929) MACHINE is a real column, not a subtitle field. It is present on
-/// most rows and is genuinely tabular, and leaving it in the subtitle made
-/// a lab row — which has no role, model or route — render a bare machine
-/// name under no header, reading exactly like a column the table forgot to
-/// label. Widest fleet name today is `m1-max-32gb-studio` (18).
+/// Widest fleet name today is `m1-max-32gb-studio` (18). Why: #1929.
 const MACHINE_COLS: usize = 20;
 
-/// Everything a row spends before the ID column.
-///
-/// The LEADING INDENT is part of this budget, and forgetting it is the
-/// specific trap `mission_status.rs::ROW_FIXED_COLS` documents having
-/// already sprung twice ("the first draft of this constant said 23"). The
-/// first draft of THIS one omitted the indent AND undersized STATUS, so
-/// `id_width` planned a row two-to-three columns narrower than it rendered
-/// and the clamp branch could not fit at any width. Pinned by
-/// `every_clamped_row_fits_the_width_it_was_planned_for`, which measures
-/// the RENDERED string — a test that recomputed this sum would have agreed
-/// with the wrong constant.
+/// Includes the leading indent. Pinned by `every_clamped_row_fits_the_width_it_was_planned_for`,
+/// which measures the rendered string. Why: #1905.
 const FIXED_COLS: usize = INDENT_COLS
     + KIND_COLS
     + 1
@@ -565,23 +399,10 @@ const FIXED_COLS: usize = INDENT_COLS
     + TOKENS_COLS
     + ID_GAP_COLS;
 
-/// (#1929) What the MACHINE column costs when shown: the column plus its
-/// separating space. Kept OUT of [`FIXED_COLS`] because the column is
-/// SHED on a narrow pane rather than being unconditional -- see
-/// [`show_machine_column`]. Adding it unconditionally raised the narrowest
-/// honorable row from 58 to 79 columns, and the console panel negotiates
-/// as little as 36 on a phone, so a mandatory column would have made the
-/// mobile render worse to fix a desktop one.
+/// Out of [`FIXED_COLS`]: the column is shed on a narrow pane (a phone gets 36 columns). Why: #1929.
 const MACHINE_TOTAL_COLS: usize = MACHINE_COLS + 1;
 
-/// Is there room for the MACHINE column at this width?
-///
-/// Piped output (`None`) always shows it -- complete and greppable, the
-/// same rule `id_width` follows. A known width shows it only if the row
-/// still clears its floor with the column's cost added; otherwise machine
-/// falls back into the subtitle, where it lived before this change, and
-/// the table stays inside the pane. This is the column-shedding
-/// `MIN_ROW_COLS`'s own doc anticipated for the phone-width case.
+/// Piped output (`None`) always shows it; a known width only when the row still clears its floor. Why: #1929.
 fn show_machine_column(width: Option<usize>) -> bool {
     match width {
         None => true,
@@ -590,36 +411,14 @@ fn show_machine_column(width: Option<usize>) -> bool {
 }
 const MIN_ID_COLS: usize = 12;
 
-/// The narrowest terminal this row shape can honor. Below it, [`id_width`]
-/// hits its `MIN_ID_COLS` floor and the row is wider than the pane: an id
-/// elided past twelve characters stops identifying anything, so a narrow
-/// pane gets a slightly-too-wide row rather than a useless one. Named so
-/// the guarantee is stateable and testable, rather than being an
-/// unremarked property of two constants. (A narrow render that SHEDS
-/// columns, the way `mission status` sheds its optional ones, is the real
-/// fix when this verb becomes a phone-width console panel — #1905 step 2.)
+/// Below it the row is wider than the pane: an id elided past twelve characters stops identifying. Why: #1905.
 const MIN_ROW_COLS: usize = FIXED_COLS + MIN_ID_COLS;
 
-/// The ID column's width for this render: wide enough for the longest id
-/// present, clamped to fit `width` (when known) with the fixed columns
-/// already accounted for. `width == None` (piped output) never clamps —
-/// piped output stays complete and greppable, matching
-/// `mission_status.rs::plan_layout`'s same rule for the same reason.
+/// Piped output (`None`) never clamps: it stays complete and greppable. Why: #1905.
 fn id_width(rows: &[Run], width: Option<usize>) -> usize {
-    // (#1929) The MACHINE column's cost belongs in this budget whenever the
-    // column is actually shown. Omitting it let a width of 80 pass
-    // `show_machine_column` (floor 79) and then render 101 columns, because
-    // the id was sized as if the column were not there. Caught by
-    // `every_clamped_row_fits_the_width_it_was_planned_for`, which measures
-    // the RENDERED string rather than recomputing the sum.
+    // The MACHINE column's cost belongs in this budget whenever it is shown. Why: #1929.
     let fixed = FIXED_COLS + if show_machine_column(width) { MACHINE_TOTAL_COLS } else { 0 };
-    // (#1929) The 90th percentile, NOT the max. Measured on a real corpus:
-    // 501 rows, median id 26 chars, widest 83 — a single tempdir-derived
-    // `pr-review--var-folders-...-wt-...` id. Padding to the max made every
-    // one of the other 500 rows carry ~57 columns of whitespace before the
-    // next field, which is what the operator noticed. Ellipsizing one
-    // outlier costs less than spacing out the whole table for it, and
-    // `ellipsize` keeps the discriminating tail.
+    // The 90th percentile, not the max: one outlier id would pad every other row. Why: #1929.
     let mut lens: Vec<usize> = rows.iter().map(|r| shown(&r.id).chars().count()).collect();
     lens.sort_unstable();
     let max_id = if lens.is_empty() {
@@ -633,12 +432,7 @@ fn id_width(rows: &[Run], width: Option<usize>) -> usize {
             if max_id + fixed <= w {
                 max_id
             } else {
-                // Clamp to the pane, but never below [`MIN_ROW_COLS`]'s
-                // floor — expressed by raising `w` to the floor rather
-                // than by a second `.max(MIN_ID_COLS)`, so the narrowest
-                // honorable row is stated in ONE place and this branch
-                // cannot drift from it. (`MIN_ROW_COLS > FIXED_COLS` by
-                // construction, so this subtraction cannot underflow.)
+                // The floor is stated once, in `MIN_ROW_COLS`; by construction this cannot underflow. Why: #1905.
                 w.max(MIN_ROW_COLS + (fixed - FIXED_COLS)) - fixed
             }
         }
@@ -667,9 +461,7 @@ fn header_line(id_w: usize, machine_col: bool) -> String {
     )
 }
 
-/// Render one row. Split from the `println!` so a test can MEASURE what
-/// this returns — see [`FIXED_COLS`] for why measuring beats recomputing
-/// the budget.
+/// Split out so a test can measure the rendered row. Why: #1905.
 fn format_row(now: u64, r: &Run, id_w: usize, width: Option<usize>, machine_col: bool) -> String {
     let id_cell = format!("{:<id_w$}", ellipsize(&shown(&r.id), id_w));
     let base = format!(
@@ -695,24 +487,16 @@ fn format_row(now: u64, r: &Run, id_w: usize, width: Option<usize>, machine_col:
         n = TOKENS_COLS,
         g = ID_GAP_COLS,
     );
-    // (#1929) When the column is shed, machine rejoins the subtitle so the
-    // information is never simply lost on a narrow pane.
     let subtitle = if machine_col { subtitle_for(r) } else { subtitle_with_machine(r) };
     if subtitle.is_empty() {
         return base;
     }
-    // Only append the subtitle when it demonstrably fits — piped output
-    // (width None) always gets it; a real terminal gets it only if the
-    // combined line doesn't exceed the known width. No wrapping: an
-    // overflowing subtitle is dropped whole rather than broken mid-line
-    // (same "worse to wrap a gutter" call `mission_status.rs::wrap_indented`
-    // documents for its own overlong lines).
+    // An overflowing subtitle is dropped whole, never wrapped. Why: #1905.
     let full = format!("{base}  {subtitle}");
     match width {
         None => full,
         Some(w) if full.chars().count() <= w => full,
-        // A failed verify outlives the dropped subtitle: hiding it on a
-        // narrow terminal would bring back the tick #2494 removed.
+        // A failed verify outlives the dropped subtitle. Why: #2494.
         Some(w) => {
             let failed = format!("{base}  {VERIFY_FAIL_LABEL}");
             if verify_label(r) == Some(VERIFY_FAIL_LABEL) && failed.chars().count() <= w {
@@ -724,9 +508,7 @@ fn format_row(now: u64, r: &Run, id_w: usize, width: Option<usize>, machine_col:
     }
 }
 
-/// The empty state. With `--since` it names the bound (review CONSIDER
-/// 6): "nothing recorded yet" would be a claim about all history, and a
-/// bounded question deserves a bounded answer.
+/// With `--since` it names the bound: a bounded question gets a bounded answer. Why: #2902.
 fn empty_state_line(kind: RunKindArg, since: Option<&str>) -> String {
     match (kind, since) {
         (RunKindArg::All, None) => "no recorded run activity yet".to_string(),
@@ -742,9 +524,7 @@ fn render_text(
     fleet: &darkmux_serve::source_state::SourceState,
     since: Option<&str>,
 ) {
-    // Printed BEFORE the table (and before the empty-state line) — an
-    // incomplete answer has to be qualified where the reader meets it, not
-    // in a footnote under rows they have already believed.
+    // Before the table: an incomplete answer is qualified where the reader meets it. Why: #1905.
     if let Some(warning) = fleet_warning(fleet) {
         eprintln!("{}", style::warn(&warning));
     }
@@ -816,21 +596,15 @@ fn json_payload<'a>(
     RunListOutput { kind, total: sorted.len(), runs: sorted, fleet, since, usage }
 }
 
-// ── (#2902) the --usage breakdown ────────────────────────────────────
 
 const USAGE_INDENT: usize = 2;
 const CALLS_COLS: usize = 5;
 const COUNT_COLS: usize = 11; // "999,999,999"
-/// `GENERATED` is the widest numeric header.
 const GENERATED_COLS: usize = 10;
-/// Endpoint and model columns are sized to their content, capped so one
-/// long deployment label cannot push the counts off a pane.
 const ENDPOINT_MAX_COLS: usize = 40;
 const MACHINE_MAX_COLS: usize = 20;
 const MODEL_MAX_COLS: usize = 28;
 
-/// What the ENDPOINT cell shows: the registry id a named endpoint went
-/// through, else the endpoint string darkmux called.
 fn endpoint_cell(g: &UsageGroup) -> &str {
     none_or(g.endpoint_id.as_deref().or(g.endpoint.as_deref()))
 }
@@ -846,8 +620,6 @@ fn count_cell(n: Option<u64>) -> String {
     }
 }
 
-/// One numeric row of the breakdown: `CALLS INPUT CACHED GENERATED TOTAL`,
-/// right-aligned, `-` for a cached count nothing reported.
 fn usage_numbers(s: &UsageSplit) -> String {
     format!(
         "{:>c$} {:>w$} {:>w$} {:>g$} {:>w$}",
@@ -876,38 +648,25 @@ fn merged(a: &UsageSplit, b: &UsageSplit) -> UsageSplit {
     }
 }
 
-/// The calls that belong to no run (radio routing, a `doctor --probe`) are in
-/// the totals above but on no run's TOKENS cell; say how much, so the rows
-/// plus this line equal the total.
+/// So the rows plus this line equal the total. Why: #3067.
 fn no_run_note(split: &UsageSplit) -> String {
     let calls = if split.calls == 1 { "call" } else { "calls" };
     format!("{} {calls} on no run ({} tokens): in the totals, on no run's TOKENS cell", grouped(split.calls), grouped(split.total))
 }
 
-/// (#3067) Calls that name a run with no row in this listing (its start record
-/// is outside the window): in the totals, on no row.
+/// Why: #3067.
 fn unlisted_note(split: &UsageSplit) -> String {
     let calls = if split.calls == 1 { "call" } else { "calls" };
     format!("{} {calls} on a run with no row here ({} tokens): in the totals, on no row's TOKENS cell", grouped(split.calls), grouped(split.total))
 }
 
-/// The calls a provider answered without a usage block are counted as calls
-/// and add 0 tokens here, the same reading the endpoint window budget takes
-/// (the conservative charge applies only to a dispatch's own cap). Say so
-/// rather than let a short total pass for a complete one.
+/// Calls with no usage block add 0 tokens, as the endpoint window budget reads them. Why: #3067.
 fn unreported_note(n: u64) -> String {
     let calls = if n == 1 { "call" } else { "calls" };
     format!("{n} {calls} reported no usage: counted in CALLS, 0 tokens each")
 }
 
-/// The `--usage` section, as lines. One line per executing machine +
-/// endpoint + requested model carrying the group's ALL tokens; beneath it, `utility` when
-/// darkmux's own calls (compaction, radio routing) landed there, and
-/// `reported model:` when the reply named a model other than the one
-/// requested — each a fact off the records, nothing inferred. Then the
-/// totals. Endpoint and model cells are ellipsized only against a KNOWN
-/// width; piped output stays complete and greppable, the same rule the
-/// table above follows.
+/// Each line is a fact off the records, nothing inferred; cells are cut only against a known width. Why: #2902.
 fn usage_lines(report: &UsageReport, width: Option<usize>) -> Vec<String> {
     let b = &report.breakdown;
     let o = &b.overall;
@@ -1020,14 +779,7 @@ mod tests {
             completed_ts: if status == RunStatus::Running { None } else { Some(updated_ts) },
             updated_ts: Some(updated_ts),
             tracked: true,
-            // (#1915) This CLI-verb test helper only exercises filtering/
-            // sorting, never drill-in — `None` is the honest value for a
-            // synthetic row that was never joined to a real flow session.
             dispatch_id: None,
-            // (#1907) None of this module's tests exercise `abandoned_reason`
-            // directly — that behavior is covered in `darkmux-serve`'s own
-            // `runs.rs` tests, where every construction site lives. This
-            // helper's rows are never `Abandoned` in the existing suite.
             abandoned_reason: None,
             tokens: None,
             workload: None,
@@ -1040,7 +792,6 @@ mod tests {
         }
     }
 
-    // ── filter_by_kind ───────────────────────────────────────────────
 
     #[test]
     fn filter_by_kind_all_keeps_every_kind() {
@@ -1064,16 +815,12 @@ mod tests {
         assert_eq!(got[0].id, "l1");
     }
 
-    // ── select_rows: the live-never-truncated rule (#1905's own reason to exist) ─
 
-    /// A fixture with 1 running run OLDER than 15 terminal runs, `--limit
-    /// 10`. The running row must still appear — a limit that hides
-    /// in-flight work is exactly the bug this verb exists to fix.
+    /// Why: #1905.
     #[test]
     fn live_run_survives_a_limit_that_would_bury_it_by_recency() {
         let mut rows = vec![mk_run("running-old", RunKind::Dispatch, RunStatus::Running, 1)];
         for i in 0..15u64 {
-            // Every terminal row is strictly newer than the running one.
             rows.push(mk_run(&format!("terminal-{i}"), RunKind::Mission, RunStatus::Complete, 1_000 + i));
         }
 
@@ -1083,17 +830,12 @@ mod tests {
             sel.rows.iter().any(|r| r.id == "running-old"),
             "the live run was truncated away: this is the exact defect #1905 exists to fix"
         );
-        // `limit` is the TOTAL row count, so the one live row spends part
-        // of the budget: 1 live + 9 terminal = 10 rows.
         assert_eq!(sel.rows.len(), 10, "--limit 10 must render 10 ROWS, not 10 terminal rows plus the live one");
         assert_eq!(sel.total_terminal, 15);
         assert_eq!(sel.shown_terminal, 9);
     }
 
-    /// Rule 2 yielding rule 1 (see [`select_rows`]'s doc): more live runs
-    /// than `limit` prints every live run and no history. A shorter table
-    /// is the better failure; silently dropping an in-flight run is the
-    /// defect this verb exists to prevent.
+    /// Why: #1905.
     #[test]
     fn more_live_runs_than_the_limit_prints_all_of_them_and_no_history() {
         let mut rows: Vec<Run> = (0..12u64)
@@ -1110,14 +852,10 @@ mod tests {
             sel.rows.iter().all(|r| r.status == RunStatus::Running),
             "the terminal budget is exhausted by live rows, so no history should render"
         );
-        // The footer still tells the truth about what was hidden.
         assert_eq!(sel.shown_terminal, 0);
         assert_eq!(sel.total_terminal, 5);
     }
 
-    /// The plain case, stated on its own so the total-not-per-half rule
-    /// has a test that fails loudly if anyone reinstates a terminal-only
-    /// cap: 3 live + 20 terminal at `--limit 10` is 3 + 7, not 3 + 10.
     #[test]
     fn live_rows_count_against_the_limit_rather_than_adding_to_it() {
         let mut rows: Vec<Run> = (0..3u64)
@@ -1149,7 +887,6 @@ mod tests {
     fn terminal_rows_within_the_limit_are_the_most_recent_ones() {
         let rows: Vec<Run> =
             (0..5u64).map(|i| mk_run(&format!("t{i}"), RunKind::Mission, RunStatus::Complete, i)).collect();
-        // limit 2 of 5 -> the two NEWEST (t4, t3), not the first two inserted.
         let sel = select_rows(rows, 2, false);
         let ids: Vec<&str> = sel.rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["t4", "t3"]);
@@ -1173,7 +910,6 @@ mod tests {
         assert_eq!(sel.shown_terminal, 5);
     }
 
-    // ── footer: never report the cap as the total (#1876, #1891) ────────
 
     #[test]
     fn footer_is_absent_when_nothing_was_truncated() {
@@ -1183,7 +919,6 @@ mod tests {
 
     #[test]
     fn footer_names_the_real_total_not_the_cap() {
-        // 10 rows rendered, all terminal, out of 47 terminal runs on disk.
         let rows: Vec<Run> =
             (0..10u64).map(|i| mk_run(&format!("t{i}"), RunKind::Mission, RunStatus::Complete, i)).collect();
         let sel = Selection { rows, shown_terminal: 10, total_terminal: 47 };
@@ -1193,9 +928,7 @@ mod tests {
         assert!(line.contains("--all"), "must name the escape hatch: {line}");
     }
 
-    /// The footer's numbers must agree with the table directly above it:
-    /// a render of 1 live + 9 terminal out of 15 terminal reads "10 of 16",
-    /// never "9 of 15" under a ten-row table.
+    /// Why: #1876, #1891.
     #[test]
     fn footer_counts_the_union_it_rendered_not_the_terminal_half() {
         let mut rows = vec![mk_run("live", RunKind::Dispatch, RunStatus::Running, 1)];
@@ -1208,12 +941,8 @@ mod tests {
         assert!(line.contains("6 more"), "must name how many were hidden: {line}");
     }
 
-    // ── columns (#1929) ──────────────────────────────────────────────
 
-    /// One outlier id must not widen the table for every other row.
-    /// Measured on the real corpus: 501 rows, median id 26 chars, widest 83
-    /// (a single tempdir-derived id). Padding to the max left ~57 columns
-    /// of whitespace on every other row, which is what the operator saw.
+    /// Why: #1929.
     #[test]
     fn one_freakishly_long_id_does_not_pad_every_other_row() {
         let mut rows: Vec<Run> =
@@ -1226,10 +955,7 @@ mod tests {
         );
     }
 
-    /// MACHINE is a real, HEADED column. It used to ride in the subtitle,
-    /// which reads as prose on a mission row (`gpt-4o · via azure:…`) but
-    /// collapses to a bare machine name on a lab row, where it looks
-    /// exactly like a column the table forgot to label.
+    /// Why: #1929.
     #[test]
     fn machine_renders_under_its_own_header_and_not_in_the_subtitle() {
         let mut r = mk_run("run-1", RunKind::Lab, RunStatus::Complete, 1);
@@ -1245,10 +971,7 @@ mod tests {
         assert!(format_row(2, &r, 20, None, true).contains('-'));
     }
 
-    /// The column is SHED on a pane too narrow for it, and machine rejoins
-    /// the subtitle so the information is never simply lost. Adding it
-    /// unconditionally would have raised the narrowest honorable row from
-    /// 58 to 79 columns, and the console panel negotiates as little as 36.
+    /// Why: #1929.
     #[test]
     fn the_machine_column_sheds_on_a_narrow_pane_rather_than_overflowing() {
         assert!(show_machine_column(None), "piped output stays complete");
@@ -1262,20 +985,15 @@ mod tests {
         assert_eq!(subtitle_with_machine(&r), "coder · MacBook-Pro");
     }
 
-    /// Shedding must not have moved the floor: `MACHINE_TOTAL_COLS` stays
-    /// out of `FIXED_COLS` precisely so a narrow render is no worse than
-    /// before the column existed.
+    /// Why: #1929.
     #[test]
     fn adding_the_machine_column_did_not_raise_the_narrow_floor() {
         assert_eq!(MIN_ROW_COLS, FIXED_COLS + MIN_ID_COLS);
         assert!(!show_machine_column(Some(MIN_ROW_COLS)), "the floor row has no room for the column");
     }
 
-    // ── fleet-state disclosure: empty is never silent ────────────────
 
-    /// The load-bearing silence: a standalone install has no fleet
-    /// substrate BY DESIGN, and `source_state`'s own doc says warning
-    /// about it "would be the bug".
+    /// Why: #1905.
     #[test]
     fn a_standalone_install_is_never_warned_about_its_missing_fleet() {
         use darkmux_serve::source_state::SourceState;
@@ -1283,9 +1001,7 @@ mod tests {
         assert_eq!(fleet_warning(&SourceState::Ok), None);
     }
 
-    /// The inverse, and the reason this exists: an unreachable hub and a
-    /// quiet fleet return the same ROWS, so they must not return the same
-    /// OUTPUT.
+    /// Why: #1905.
     #[test]
     fn an_incomplete_fleet_read_is_named_rather_than_rendered_as_quiet() {
         use darkmux_serve::source_state::SourceState;
@@ -1299,11 +1015,7 @@ mod tests {
         assert!(gone.contains("missing"), "must say the list is incomplete: {gone}");
     }
 
-    /// The warning must never carry the underlying error text — a Redis
-    /// error can embed the connection URL, and the env tier of
-    /// `redis_url()` carries an inline password. `source_state`'s module
-    /// doc makes this rule explicit for the HTTP body; the CLI renders to
-    /// a terminal that gets pasted into issues, so it holds here too.
+    /// A Redis error can embed the connection URL, password included. Why: #1905.
     #[test]
     fn the_fleet_warning_never_echoes_the_source_detail() {
         use darkmux_serve::source_state::SourceState;
@@ -1313,9 +1025,6 @@ mod tests {
         assert!(!line.contains("redis://"), "the warning leaked a connection URL: {line}");
     }
 
-    /// A footer that wrapped while every row fit would be the same
-    /// overflow defect one line lower. The compact form must still carry
-    /// what was shown, the REAL total, and the escape hatch.
     #[test]
     fn the_footer_fits_a_narrow_pane_without_losing_disclosure() {
         let rows: Vec<Run> =
@@ -1328,12 +1037,10 @@ mod tests {
         assert!(narrow.contains("111"), "must still name the REAL total, not the cap: {narrow}");
         assert!(narrow.contains("--all"), "must still name the escape hatch: {narrow}");
 
-        // A wide pane keeps the fuller phrasing.
         let wide = footer(&sel, Some(120)).unwrap();
         assert!(wide.contains("108 more not shown"), "a wide pane should keep the restatement: {wide}");
     }
 
-    // ── run_activity ordering key ────────────────────────────────────
 
     #[test]
     fn run_activity_prefers_updated_then_completed_then_started() {
@@ -1348,17 +1055,10 @@ mod tests {
         assert_eq!(run_activity(&r), 9);
     }
 
-    // ── rendering: measure the RENDERED string, never the budget ─────
 
-    /// The guard [`FIXED_COLS`] earned. For every width `id_width` claims
-    /// it can honor, the rendered header AND row must actually fit. This
-    /// measures the output rather than recomputing the arithmetic, because
-    /// a test that recomputed it would have agreed with the wrong
-    /// constant (the first draft omitted the two-space indent and made the
-    /// clamp branch overflow at every width).
+    /// Measures the output: a test recomputing the arithmetic would agree with a wrong constant.
     #[test]
     fn every_clamped_row_fits_the_width_it_was_planned_for() {
-        // An id long enough to force the clamp branch at every width below.
         let mut r = mk_run(
             "dispatch-code-reviewer-1787054517-1526-0-and-then-some-more",
             RunKind::Dispatch,
@@ -1410,9 +1110,7 @@ mod tests {
         serde_json::from_str(include_str!("../tests/fixtures/run-status-words.json")).expect("the shared words parse")
     }
 
-    /// 5.0: the STATUS column reads the word the viewer's board and run page
-    /// read, from one shared fixture (`runStatusWord.test.ts` reads it too).
-    /// A degraded run is `degraded`, never `complete` (F10/F11).
+    /// Why: #3066.
     #[test]
     fn the_status_column_reads_the_words_the_board_reads() {
         for c in words().statuses {
@@ -1438,7 +1136,7 @@ mod tests {
         ])
     }
 
-    /// 5.0: `run list` pays for no gather unless a row is running on ANOTHER machine.
+    /// Why: #3066.
     #[test]
     fn the_overlay_gathers_nothing_when_no_row_runs_on_another_machine() {
         let mut done_elsewhere = running_on("far-peer");
@@ -1448,8 +1146,7 @@ mod tests {
         assert!(rows.iter().all(|r| !r.not_reporting));
     }
 
-    /// The overlay is wired at this call site: a running row on a down peer reads
-    /// not reporting; a gather that fails, or a failed beat read, marks nothing.
+    /// Why: #3066.
     #[test]
     fn the_overlay_marks_a_running_row_on_a_down_peer_and_nothing_on_a_failed_read() {
         let mut rows = vec![running_on("far-peer")];
@@ -1465,8 +1162,7 @@ mod tests {
         assert!(!rows[0].not_reporting, "a failed beat read: nothing is marked");
     }
 
-    /// 5.0 (#3017): `run list` orders by the hub's receive order like the board,
-    /// never by an executor's clock.
+    /// Why: #3017.
     #[test]
     fn rows_order_by_receive_key_not_by_the_executors_clock() {
         let mut skewed = mk_run("skewed", RunKind::Mission, RunStatus::Complete, 4_000_000_000);
@@ -1481,8 +1177,7 @@ mod tests {
         assert_eq!(payload.runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["honest", "skewed"]);
     }
 
-    /// A relayed run says "from <machine>", in the subtitle (and in the narrow
-    /// pane, after the machine), as the board does.
+    /// Why: #3066.
     #[test]
     fn a_relayed_run_reads_from_the_asking_machine() {
         let w = words().relay;
@@ -1494,10 +1189,7 @@ mod tests {
         assert_eq!(subtitle_with_machine(&r), format!("coder · studio · {}", w.text));
     }
 
-    /// Every label a column can emit must FIT that column, because
-    /// `{:<w$}` is a minimum width and never truncates: one label over
-    /// budget silently widens every row carrying it. `unparseable` (11)
-    /// is why `STATUS_COLS` is not 10.
+    /// `{:<w$}` is a minimum width and never truncates.
     #[test]
     fn every_column_label_fits_its_width() {
         for c in words().statuses {
@@ -1515,9 +1207,6 @@ mod tests {
         }
     }
 
-    /// The floor is a real, stated guarantee: at `MIN_ROW_COLS` the row
-    /// fits, and below it the row is deliberately wider than the pane
-    /// rather than eliding the id into uselessness.
     #[test]
     fn below_the_floor_the_id_holds_its_minimum_rather_than_vanishing() {
         let rows = vec![mk_run(
@@ -1534,9 +1223,6 @@ mod tests {
         );
     }
 
-    /// Piped output (`width == None`) is never clamped and never drops the
-    /// subtitle — complete and greppable, matching
-    /// `mission_status.rs::plan_layout`'s same rule.
     #[test]
     fn piped_output_keeps_the_full_id_and_subtitle() {
         let mut r = mk_run("a-very-long-run-identifier-indeed", RunKind::Mission, RunStatus::Complete, 1);
@@ -1548,12 +1234,8 @@ mod tests {
         assert!(line.contains("pr-reviewer"), "piped subtitle was dropped: {line}");
     }
 
-    /// The subtitle is dropped WHOLE rather than wrapped or half-printed
-    /// when it cannot fit the known width.
     #[test]
     fn an_overlong_subtitle_is_dropped_whole_not_wrapped() {
-        // The narrowest pane the table supports (`MIN_ROW_COLS`). The STATUS column grew to
-        // 13 for "not reporting", so this floor is 2 columns wider than it was at 60.
         let mut r = mk_run("run-1", RunKind::Mission, RunStatus::Complete, 1);
         r.role = Some("a-role-name-far-too-long-to-fit-in-this-narrow-pane".to_string());
         let rows = vec![r];
@@ -1564,10 +1246,7 @@ mod tests {
         assert_eq!(line.lines().count(), 1, "a dropped subtitle must never become a second line");
     }
 
-    /// (#2494) A run whose dispatch succeeded and whose tests failed must say
-    /// so on its row in the verb the operator reaches for first: three
-    /// states, never two. Verify rides the subtitle and never the STATUS
-    /// cell, so `status` keeps meaning how the dispatch ended.
+    /// Why: #2494.
     #[test]
     fn a_lab_row_shows_its_verify_outcome_in_three_states() {
         let lab = |verify: Option<bool>| {
@@ -1583,19 +1262,15 @@ mod tests {
         let failed = format_row(2, &lab(Some(false)), 20, None, true);
         assert!(failed.contains("verify FAIL"), "{failed}");
         assert!(failed.contains("complete"), "the dispatch result is still shown as it was: {failed}");
-        // A run still in flight has no manifest, hence no workload and no verify.
         let mut running = lab(None);
         running.workload = None;
         assert!(!subtitle_for(&running).contains("verify"), "{}", subtitle_for(&running));
-        // A mission or dispatch row has no verify to report.
         let mut m = mk_run("m1", RunKind::Mission, RunStatus::Complete, 1);
         m.verify_passed = Some(false);
         assert!(!subtitle_for(&m).contains("verify"), "verify is a lab-row fact");
     }
 
-    /// The subtitle is dropped whole when it does not fit, but a FAILED
-    /// verify must survive a narrow terminal: hiding it there would bring
-    /// back exactly what #2494 fixed.
+    /// Why: #2494.
     #[test]
     fn a_failed_verify_survives_a_terminal_too_narrow_for_the_subtitle() {
         let mut r = mk_run("quick-coding-1", RunKind::Lab, RunStatus::Complete, 1);
@@ -1610,25 +1285,20 @@ mod tests {
         assert!(line.ends_with("verify FAIL"), "{line}");
         assert!(line.chars().count() <= width, "still fits the width: {line}");
         assert!(!line.contains("qwen3.6"), "the rest of the subtitle is still dropped: {line}");
-        // Passing and unchecked rows stay dropped-whole.
         r.verify_passed = Some(true);
         assert!(!format_row(2, &r, 20, Some(width), false).contains("verify"));
     }
 
-    /// The `darkmux:` residency namespace is bookkeeping, not operator-
-    /// facing text (see [`short_model`]).
     #[test]
     fn the_darkmux_namespace_is_stripped_from_the_displayed_model() {
         let mut r = mk_run("run-1", RunKind::Dispatch, RunStatus::Complete, 1);
         r.model = Some("darkmux:qwen3.6-35b-a3b".to_string());
         let sub = subtitle_for(&r);
         assert_eq!(sub, "qwen3.6-35b-a3b", "the darkmux: prefix leaked into the run listing");
-        // A model that never carried the prefix is untouched.
         r.model = Some("gpt-4o".to_string());
         assert_eq!(subtitle_for(&r), "gpt-4o");
     }
 
-    /// An abandoned row's reason is its STATUS word, so the subtitle carries none.
     #[test]
     fn subtitle_for_carries_no_reason() {
         let r = mk_run("run-1", RunKind::Mission, RunStatus::Complete, 1);
@@ -1641,11 +1311,8 @@ mod tests {
         for max in 1..=id.chars().count() + 2 {
             assert!(ellipsize(id, max).chars().count() <= max.max(1), "max={max}");
         }
-        // The tail is what discriminates darkmux's minted ids, so it must
-        // survive a middle elision.
         let short = ellipsize(id, 20);
         assert!(short.ends_with("1526-0"), "the discriminating tail was elided: {short}");
-        // Multibyte safety: char-indexed, never byte-indexed.
         assert!(ellipsize("ααααααααααββββββββββ", 9).chars().count() <= 9);
     }
 
@@ -1665,11 +1332,8 @@ mod tests {
         assert_eq!(duration_cell(200, &r), "-");
     }
 
-    // ── #2902 step 2b: the TOKENS column, --since, --usage ────────────
 
-    /// The cell mirrors the viewer's `fmtC` (`ui/src/lib/format.ts`):
-    /// exact below 1000, two decimals in the thousands, one in the
-    /// millions, none from 10M — and `-` when nothing was measured.
+    /// Why: #2902.
     #[test]
     fn tokens_cell_is_compact_like_the_viewer_and_dashes_when_absent() {
         assert_eq!(tokens_cell(None), "-");
@@ -1688,8 +1352,6 @@ mod tests {
         }
     }
 
-    /// TOKENS sits between DURATION and ID, right-aligned under its header
-    /// so a column of counts lines up on the last digit.
     #[test]
     fn header_and_row_carry_the_tokens_column_between_duration_and_id() {
         let header = header_line(12, false);
@@ -1707,8 +1369,7 @@ mod tests {
         assert_eq!(row.find(" -  ").map(|p| p + 2), Some(t + "TOKENS".len()), "absent reads as a dash:\n{header}\n{row}");
     }
 
-    /// `--since` keeps the rows active at or after the bound (the same
-    /// activity stamp the table sorts by), in the order they came.
+    /// Why: #2902.
     #[test]
     fn filter_since_keeps_rows_active_at_or_after_the_bound() {
         let rows = vec![
@@ -1730,7 +1391,6 @@ mod tests {
             since: "2026-09-12T00:00:00Z".to_string(),
             default_window: true,
             breakdown: UsageBreakdown {
-                // The sum of the four groups below, field by field.
                 overall: darkmux_serve::usage_sum::UsageSum {
                     total: 2045,
                     prompt: 1755,
@@ -1784,10 +1444,7 @@ mod tests {
         }
     }
 
-    /// One line per machine + endpoint + requested model with the group's ALL
-    /// tokens; a `utility` line under it when darkmux's own calls landed
-    /// there; the served model as a fact under the line when it differs;
-    /// `-` for cached wherever nothing reported it; and the totals.
+    /// Why: #2902.
     #[test]
     fn usage_lines_render_each_endpoint_model_with_utility_split_and_reported_model_as_a_fact() {
         let lines = usage_lines(&sample_report(), None);
@@ -1799,11 +1456,9 @@ mod tests {
         for col in ["MACHINE", "ENDPOINT", "MODEL", "CALLS", "INPUT", "CACHED", "GENERATED", "TOTAL"] {
             assert!(header.contains(col), "{col} missing from {header:?}");
         }
-        // Every group line carries its endpoint, model and ALL-tokens total.
         let qwen = lines.iter().find(|l| l.contains("qwen-a")).expect("qwen-a line");
         assert!(qwen.contains("laptop") && qwen.contains("http://127.0.0.1:1234/v1") && qwen.ends_with("360"), "{qwen:?}");
-        // A named endpoint reads as its registry id, never the raw string; the
-        // same URL on another machine is its own line (#3067).
+        // The same URL on another machine is its own line. Why: #3067.
         let gpt_line = lines.iter().find(|l| l.contains("gpt-x ")).expect("gpt-x line");
         assert!(gpt_line.contains("azure ") && !gpt_line.contains("example.azure.com"), "{gpt_line:?}");
         let util_line = lines.iter().find(|l| l.contains("util-4b")).expect("util-4b line");
@@ -1814,25 +1469,20 @@ mod tests {
         assert!(lines[gpt + 1].trim_start().starts_with("utility") && lines[gpt + 1].ends_with("35"), "{:?}", lines[gpt + 1]);
         assert!(lines[gpt + 2].contains("reported model: gpt-x-2026-01"), "{:?}", lines[gpt + 2]);
         assert_eq!(text.matches("reported model:").count(), 1, "only the differing group says so");
-        // A utility-only group is one line with its total plus the split.
         let util = lines.iter().position(|l| l.contains("util-4b")).expect("util-4b line");
         assert!(lines[util].ends_with("110") && lines[util + 1].trim_start().starts_with("utility"), "{text}");
-        // Cached absent renders `-`, never 0.
         assert!(lines[util].contains(" - "), "{:?}", lines[util]);
-        // Records with no endpoint/model are still shown, labeled.
         assert!(text.contains("(none)"), "{text}");
-        // Totals: all tokens, and utility's share.
         let all = lines.iter().find(|l| l.trim_start().starts_with("all")).expect("all line");
         assert!(all.contains("1,755") && all.contains("140") && all.contains("290") && all.ends_with("2,045"), "{all:?}");
         let util_total = lines.iter().rev().find(|l| l.trim_start().starts_with("utility")).unwrap();
         assert!(util_total.ends_with("145"), "{util_total:?}");
-        // Nothing here prices, classifies or estimates anything.
         for word in ["$", "cost", "local", "cloud", "metered", "saved"] {
             assert!(!text.to_lowercase().contains(word), "{word:?} in {text}");
         }
     }
 
-    /// (#3067) Calls on a run with no row print their own line, only when there are some.
+    /// Why: #3067.
     #[test]
     fn usage_lines_name_calls_on_a_run_with_no_row_only_when_there_are_some() {
         let mut report = sample_report();
@@ -1842,8 +1492,7 @@ mod tests {
         assert!(text.contains("1 call on a run with no row here (50 tokens)"), "{text}");
     }
 
-    /// (#3067) A call that reported no usage is named under the totals, so a
-    /// short total is not read as a complete one.
+    /// Why: #3067.
     #[test]
     fn usage_lines_name_calls_that_reported_no_usage() {
         let mut report = sample_report();
@@ -1853,8 +1502,7 @@ mod tests {
         assert!(!usage_lines(&sample_report(), None).join("\n").contains("reported no usage"));
     }
 
-    /// (review CONSIDER 5) `--since` alone still names its bound in the
-    /// JSON, and the empty state names it in text (CONSIDER 6).
+    /// Why: #2902.
     #[test]
     fn since_without_usage_still_reports_its_bound() {
         let rows = vec![mk_run("m1", RunKind::Mission, RunStatus::Complete, 100)];
@@ -1868,7 +1516,6 @@ mod tests {
         assert_eq!(empty_state_line(RunKindArg::Lab, Some("2026-09-12T00:00:00Z")), "no lab runs since 2026-09-12T00:00:00Z");
     }
 
-    /// The same breakdown, structurally, plus the bound it covers.
     #[test]
     fn usage_json_carries_the_same_breakdown_structurally() {
         let rows = vec![mk_run("m1", RunKind::Mission, RunStatus::Complete, 100)];
@@ -1888,26 +1535,13 @@ mod tests {
         assert!(groups[1]["utility"].get("cached").is_none(), "absent, never 0: {}", groups[1]);
         assert!(groups[3].get("endpoint").is_none(), "absent on the wire: {}", groups[3]);
         assert_eq!(payload["since"], "2026-09-12T00:00:00Z");
-        // Without --usage there is no usage key at all, and rows still
-        // carry their own `tokens`.
         let plain = serde_json::to_value(json_payload(&rows, RunKindArg::All, &fleet, None, None)).unwrap();
         assert!(plain.get("usage").is_none() && plain.get("since").is_none());
         assert_eq!(plain["runs"][0]["id"], "m1");
     }
 
-    // ── cross-language kind-vocabulary drift guard ───────────────────
 
-    /// Pins `RunKindArg`'s accepted `--kind` values against
-    /// `ui/src/lib/route.ts::RUNS_KINDS` — the RUNS lens's own kind-chip
-    /// vocabulary (#1905's settled design: "the flag is its twin, and a
-    /// test should pin them to each other"). `include_str!` reaches
-    /// outside this crate into `ui/` on purpose (test-only,
-    /// `#[cfg(test)]`-gated, so it never ships in the release binary) —
-    /// there is no Rust-side binding to pin against on the TS side of this
-    /// contract, so a text scan is the mechanical tie, same pattern
-    /// `crates/darkmux-serve/src/lib_tests.rs`'s
-    /// `mission_graph_lens_pins_flow_action_strings` already uses against
-    /// `ui/src/lenses/mission/graph.ts`.
+    /// A text scan reaches into `ui/` on purpose: the TS side has no binding to pin against. Why: #1905.
     #[test]
     fn run_kind_arg_vocabulary_matches_the_ui_runs_kinds_twin() {
         let mut rust_kinds: Vec<String> = RunKindArg::value_variants()
@@ -1947,19 +1581,8 @@ mod tests {
              row and the CLI flag must show the same vocabulary"
         );
 
-        // (#1911) The THIRD leg. `panel.rs`'s `RUN_LIST_KIND_OPT` declares
-        // the same four values for the console's `--kind` option, and the
-        // panel spawns whatever that table says. Without this leg, dropping
-        // `Lab` from `RunKindArg` keeps the two legs above agreeing while
-        // the panel goes on spawning `run list --kind lab` — clap rejects
-        // it, and the operator sees an empty body with `exit_code: 2`, a
-        // wrong reading with no failing test anywhere. The reverse (a fifth
-        // kind) silently makes it unreachable from the console.
-        //
-        // Text-scanned for the same reason the TS leg is: `panel.rs`'s
-        // module is private to `darkmux-serve`, so there is no binding to
-        // compare against, and a scan that cannot find its anchor fails
-        // loudly rather than passing empty.
+        // The third leg, `panel.rs`'s `RUN_LIST_KIND_OPT`: a drift there leaves the console spawning a kind
+        // clap rejects. Text-scanned because that module is private. Why: #1911.
         let panel_rs = include_str!("../crates/darkmux-serve/src/panel.rs");
         let (_, after) = panel_rs.split_once("const RUN_LIST_KIND_OPT: PanelOpt = PanelOpt {").expect(
             "RUN_LIST_KIND_OPT not found in crates/darkmux-serve/src/panel.rs: the console \
@@ -1985,9 +1608,6 @@ mod tests {
         );
     }
 
-    /// An OSC 0 title, a screen clear and an OSC 52 clipboard write, plus a
-    /// C1 CSI and a bidi override: what a peer's record (through the hub) or
-    /// an endpoint's reply can carry into a run row.
     const HOSTILE: &str = "\x1b]0;owned\x07\x1b[2J\x1b]52;c;aGk=\x07\u{9b}2J\u{202e}";
 
     fn inert(text: &str) -> bool {
@@ -2014,8 +1634,7 @@ mod tests {
         }
     }
 
-    // Colors forced off (a process-global override, hence serial), so the
-    // only control bytes the output could hold are the hostile text's.
+    // Colors forced off (process-global, hence serial).
     #[test]
     #[serial_test::serial]
     fn a_hostile_usage_group_prints_inert_and_its_columns_hold_their_width() {
@@ -2031,7 +1650,6 @@ mod tests {
             let text = usage_lines(&report, width).join("\n");
             assert!(inert(&text), "{text:?}");
         }
-        // Every group line is exactly as wide as the header, the wide one too.
         let lines = usage_lines(&report, Some(200));
         let header = darkmux_flow::hooks::display_columns(&lines[1]);
         let wide = lines.iter().find(|l| l.contains("日本語")).expect("the wide-model row");
@@ -2048,7 +1666,6 @@ mod tests {
         assert!(text.contains("reported model: gpt-x-2026-01"), "{text}");
     }
 
-    /// Puts the colorize override back on drop, even when an assertion fails.
     struct RestoreColor;
     impl Drop for RestoreColor {
         fn drop(&mut self) {

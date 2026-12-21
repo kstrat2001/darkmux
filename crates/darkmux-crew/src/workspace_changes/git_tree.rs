@@ -1,10 +1,5 @@
-//! A work tree as one git tree id, and what changed between two of them.
-//!
-//! (#3236) Moved here from `darkmux-serve`'s client work copy, which still
-//! reads a run's changes with it, so a dispatch measures its workspace with
-//! the same mechanism. The caller builds every git command ([`GitRun`]): it
-//! holds the git directory and decides the config, so nothing here chooses
-//! which repository git reads, or discovers one from a tree a run wrote.
+//! A work tree as one git tree id, and what changed between two. The caller builds every git command, so nothing
+//! here picks the repository. Why: #3236.
 
 use std::path::Path;
 
@@ -12,33 +7,19 @@ use std::path::Path;
 /// its stdout when git succeeded, else why it did not.
 pub type GitRun<'a> = &'a dyn Fn(Option<&Path>, &[&str]) -> Result<Vec<u8>, String>;
 
-/// A work tree as one tree, and the repositories inside it the tree leaves
-/// out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeSnapshot {
     pub tree: String,
     pub skipped: Vec<String>,
 }
 
-/// The whole work tree as a git tree id: tracked AND untracked files (not
-/// ignored ones), staged or not, written through a throwaway index so the
-/// work tree's own index, branch and files are never touched (only blob and
-/// tree objects are added to the object store `git` writes to).
-///
-/// The index is FRESH and EMPTY, never a copy of the checkout's own: an
-/// index entry for a populated submodule makes `git add` spawn git inside
-/// it, in a `.git` a run can have written, where its config's commands run
-/// (`darkmux_types::host_git`'s module doc: a caller "adds into a fresh,
-/// empty index, which holds no gitlink to check"). A copied index also
-/// carries `--assume-unchanged` and `--skip-worktree` bits that hide a
-/// file's change from the add. So every file is hashed, every time.
+/// Tracked and untracked files through a fresh, empty index: a copied one can hold a gitlink that runs git in a run's
+/// `.git`, and skip bits that hide changes. Why: #3236.
 pub fn snapshot_tree(work_tree: &Path, git: GitRun<'_>) -> Result<TreeSnapshot, String> {
     let scratch = tempfile::tempdir().map_err(|e| format!("a scratch index: {e}"))?;
     let index = scratch.path().join("index");
     let skipped = nested_repositories(work_tree, git)?;
-    // A repository inside the work tree (an empty `git init sub` makes
-    // `git add` fail outright; one with commits would be added as a link)
-    // is left out, by name, literally.
+    // Why: #3236. A nested repository makes `git add` fail or add a link, so it is excluded by literal name.
     let excludes: Vec<String> = skipped
         .iter()
         .map(|p| format!(":(exclude,literal){p}"))
@@ -53,16 +34,8 @@ pub fn snapshot_tree(work_tree: &Path, git: GitRun<'_>) -> Result<TreeSnapshot, 
     })
 }
 
-/// Whether the `git ls-tree -r -z <tree>` that `cmd` runs lists a submodule
-/// (a gitlink, mode 160000) anywhere. A tree names a submodule by its commit
-/// only, so work inside one that is not committed there is not in the tree.
-///
-/// (#3236 review) Streamed, never collected: the listing is about 60 bytes
-/// an entry, so a capped capture made every repository past ~16k files (and,
-/// with `--format=%(objectmode)`, past ~150k) unmeasurable, and `--format`
-/// needs git 2.36. Plain `ls-tree -r -z` works on every git; this keeps only
-/// a "saw 160000" flag, stops git as soon as it is set, and kills it at
-/// `timeout`. `cmd`'s stdout is replaced with a pipe.
+/// Whether the tree lists a gitlink (mode 160000). Streamed and stopped early, never captured: a cap made large
+/// repositories unmeasurable. Why: #3236.
 pub fn has_gitlinks(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,

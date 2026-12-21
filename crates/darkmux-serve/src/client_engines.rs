@@ -1,18 +1,5 @@
-//! (#3569) `GET /client/engines` and `POST /client/engines`: which engines
-//! darkmux can run work on are installed on this Mac, whether any is usable,
-//! and adding one darkmux starts servers for.
-//!
-//! darkmux recommends nothing: the reply lists what it found
-//! (`darkmux_profiles::engine::detect`), and `usable: false` is what an app
-//! reads to decide whether to offer one. Detection is read-only and bounded
-//! (each engine's own version and model listing), and starts, loads and
-//! pulls nothing.
-//!
-//! An add writes `profiles.json` (`darkmux_profiles::engine::add`), so an app
-//! sends it only after its user confirms (an Approve card): the request is
-//! that confirmation. It adds an endpoint and a profile running the model
-//! the request names (or the engine's only one) at the context it names (or
-//! the one the engine states), and nothing darkmux chose.
+//! darkmux recommends nothing: detection is read-only and bounded, and starts, loads and pulls nothing. Why: #3569.
+//! An add writes `profiles.json`, so an app sends it only after its user confirms: the request is that confirmation.
 
 use crate::client_pairing::{
     authenticate, err, internal, json_body, ApprovedClient, ClientMachine, ClientServerState,
@@ -32,11 +19,8 @@ use darkmux_types::ProfileRegistry;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Every engine found on this Mac, read-only and bounded.
 pub type DetectEngines = Arc<dyn Fn() -> Detected + Send + Sync>;
-/// Record one line in the `client serve` log.
 pub type LogAdd = Arc<dyn Fn(&str) + Send + Sync>;
-/// Add one, writing `profiles.json`.
 pub type AddEngine = Arc<dyn Fn(&AddRequest) -> Result<Planned, Refusal> + Send + Sync>;
 
 /// `GET /client/engines`.
@@ -97,7 +81,6 @@ impl EngineAdded {
     }
 }
 
-/// An add's refusal as the API answers it.
 pub(crate) fn refusal_response(r: &Refusal) -> Response {
     let (status, code) = match r {
         Refusal::Unavailable(_) => (StatusCode::CONFLICT, ClientCode::EngineUnavailable),
@@ -129,10 +112,7 @@ pub(crate) async fn engines_handler(
     }
 }
 
-/// The add, from any paired client. The listener's gate already let the
-/// request in: from an app on this Mac, or (`RequestVia::Tailnet`) with a
-/// token paired over the tailnet, from the tailnet user and device it
-/// paired as. The handler takes the token again, as every route does.
+/// The listener's gate already let it in; the handler takes the token again, as every route does.
 pub(crate) async fn engine_add_handler(
     State(state): State<ClientServerState>,
     via: Option<Extension<RequestVia>>,
@@ -164,9 +144,7 @@ pub(crate) async fn engine_add_handler(
     }
 }
 
-/// The serve log's record of an add: which client (and the signing
-/// identity that approved it, when one did), where the request came from
-/// ([`origin`]), and what was written. No token, no path.
+/// The serve log's line for an add: no token, no path.
 pub(crate) fn added_line(client: &ApprovedClient, via: RequestVia, p: &Planned) -> String {
     use darkmux_types::config_enum::ConfigEnum;
     let signed = client
@@ -180,9 +158,7 @@ pub(crate) fn added_line(client: &ApprovedClient, via: RequestVia, p: &Planned) 
     ))
 }
 
-/// Where an add came from, as the serve log says it. Through the tailnet
-/// entry the gate let it in only from the tailnet user and device the
-/// client paired as, so that recorded identity is the one named.
+/// Through the tailnet entry the recorded identity is named: the gate let in only that one.
 fn origin(client: &ApprovedClient, via: RequestVia) -> String {
     match (via, &client.tailnet) {
         (RequestVia::Local, _) => "an app on this Mac".to_string(),
@@ -196,8 +172,6 @@ fn origin(client: &ApprovedClient, via: RequestVia) -> String {
     }
 }
 
-/// The production [`DetectEngines`]: this Mac's registry says which are
-/// configured.
 pub fn detect_here() -> Detected {
     let registry = darkmux_profiles::profiles::load_registry_quiet(None)
         .ok()
@@ -205,8 +179,6 @@ pub fn detect_here() -> Detected {
     darkmux_profiles::engine::detect::detect(registry.as_ref())
 }
 
-/// The production [`AddEngine`]: [`add_in`] the registry dispatch reads,
-/// asking this Mac's installed engines and ports.
 pub fn add_here(req: &AddRequest) -> Result<Planned, Refusal> {
     let path = darkmux_profiles::profiles::registry_path(None);
     add_in(
@@ -217,11 +189,9 @@ pub fn add_here(req: &AddRequest) -> Result<Planned, Refusal> {
     )
 }
 
-/// What the engines found by `detect` in a registry.
 pub type DetectIn<'a> = &'a dyn Fn(Option<&ProfileRegistry>) -> Vec<DetectedEngine>;
 
-/// Plan the add against the registry at `path` and write it: the request
-/// is the user's confirmation.
+/// The request is the user's confirmation.
 pub fn add_in(
     path: Option<&std::path::Path>,
     req: &AddRequest,
@@ -236,8 +206,7 @@ pub fn add_in(
             "this Mac has no profile registry; run `darkmux init` first".into(),
         ));
     }
-    // Which engines are installed does not depend on the registry; whether
-    // one is configured is read from the registry under the lock (`apply`).
+    // Installed engines do not depend on the registry; whether one is configured is read under the lock (`apply`).
     let found = detect(None);
     darkmux_profiles::engine::add::apply(path, &found, req, port_free)
 }

@@ -1,12 +1,4 @@
-//! The `darkmux` clap command tree — the `Cli`/`Cmd` derive types and every
-//! subcommand's arg struct. Pure declarative surface: no handler logic lives
-//! here (handlers stay in `main.rs`, or in their own module for the larger
-//! subsystems — `lab_cli.rs`, `fleet_cli.rs`, `flow_cli.rs`, `config_cmd.rs`).
-//!
-//! Extracted from `main.rs` (mechanical, zero behavior change) to keep the
-//! binary's entry point readable — this file is arg-surface-only, matching
-//! the pattern the smaller command modules (`flow_cli`, `config_cmd`,
-//! `phase_review`) already established.
+//! The clap command tree and every subcommand's arg struct; handlers live in `main.rs` and the subsystem modules.
 
 use clap::{Parser, Subcommand};
 
@@ -51,11 +43,7 @@ pub(crate) struct JsonFlagPlain {
     pub(crate) json: bool,
 }
 
-/// (#1129) `darkmux --version` shows the full build identifier (version + git
-/// SHA, or `release`) — the same string the viewer header + `darkmux doctor`
-/// render, so the first place anyone checks a version agrees with the rest.
-/// A `OnceLock` hands clap the `&'static str` its `version =` needs from the
-/// runtime `build_version()`.
+/// `--version` prints the same build identifier as the viewer header and `darkmux doctor`. Why: #1129.
 fn build_version_static() -> &'static str {
     use std::sync::OnceLock;
     static V: OnceLock<String> = OnceLock::new();
@@ -185,35 +173,8 @@ pub(crate) enum Cmd {
         ///
         /// Omit to use each path's own default (600 either way; from
         /// env/config for the container path).
-        //
-        // (#2480 review, blocker 3) `verbatim_doc_comment` because clap
-        // otherwise re-wraps this text as one flowed paragraph per
-        // paragraph, which broke `DARKMUX_INACTIVITY_TIMEOUT_SECONDS` and
-        // `config.runtime.inactivity_timeout_seconds` across a line each —
-        // rendering identifiers an operator cannot copy — and collapsed the
-        // markdown bullets this used to use into a run-on paragraph with
-        // literal `**` in it. The first paragraph is one self-contained
-        // sentence because clap uses it verbatim as the `-h` short help;
-        // the previous text ended there on a dangling "resolves to:".
-        //
-        // (#2480 review, blocker 6) `range(1..)` because `0` meant opposite
-        // things on the two paths: an already-elapsed inactivity deadline on
-        // the container path (killed at the watchdog's first poll) versus
-        // NO limit at all on the remote path (`curl -m 0`). Same flag, same
-        // value, opposite behavior, decided by routing the operator cannot
-        // see — refuse it at the parser instead.
-        //
-        // (Second-round frontier review of #2610) `range(1..)` is
-        // deliberately unbounded above — this flag sets a whole dispatch an
-        // operator explicitly asked to run, and "how long is reasonable" is
-        // genuinely open-ended and the operator's own call. Crawl's
-        // `config.timeout_seconds` step-config key mirrors this same `1..`
-        // window (`crawl::unit_step`). `darkmux-lab`'s tool-bench workload
-        // manifest key `taskTimeoutSeconds` sets the identical
-        // `timeout_override_seconds` field but narrows to 30-3600 — see
-        // that call site's own comment for why the narrower window there is
-        // a considered choice (one quick per-axis probe task, not an
-        // open-ended dispatch) rather than drift from this flag's range.
+        // `verbatim_doc_comment` keeps identifiers on one line; `range(1..)` because `0` meant opposite things per route,
+        // and it is unbounded above on purpose. Why: #2480, #2610.
         #[arg(long, verbatim_doc_comment, value_parser = clap::value_parser!(u32).range(1..))]
         timeout: Option<u32>,
         /// Explicit working directory override. When set, the
@@ -323,9 +284,7 @@ pub(crate) enum Cmd {
     /// Also covers RAM and power. Reports pass/warn/fail with actionable
     /// hints. Exit 0 if no failures, else 1.
     Doctor {
-        // (#1130) Default output is issues-only: the build identity line +
-        // any warnings/failures, with the passing checks collapsed to a
-        // count. The global `-v` / `--verbose` prints the full list.
+        // Default output is issues-only; the global `-v` prints every check. Why: #1130.
         /// Live-probe each profile model's remote endpoint with ONE
         /// minimal chat completion through the same URL/auth path a real
         /// dispatch uses: verifies the credential actually WORKS (the
@@ -357,11 +316,6 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         sub: Option<MachineCmd>,
     },
-    // (#1426 ship-2) The `crew` family retired ENTIRELY: phase 2 promoted
-    // single-role dispatch to the top-level `darkmux dispatch` verb, and the
-    // crew REGISTRY dissolved with the crews map — a crew is now a DERIVED
-    // VIEW of a mission's resourcing (`darkmux_crew::resourcing`), never a
-    // declared entity, so the registry-read verbs (list/show/index) go too.
     /// What darkmux knows: the durable memory that briefs future dispatches,
     /// one sub-noun per KIND. `memory lesson` is what the user authored
     /// (conventions, constraints, decisions + the reasoning behind them);
@@ -1548,10 +1502,7 @@ pub(crate) enum LabCmd {
         /// dispatch's model resolution).
         #[arg(long = "profiles-file")]
         profiles: Option<String>,
-        // ── loop-variation axis 1: caps ──────────────────────────────
-        // Applied via the documented live env-override tier
-        // (`DARKMUX_RUNTIME_MAX_TURNS` / `_MAX_TOKENS` /
-        // `DARKMUX_INACTIVITY_TIMEOUT_SECONDS`) for this dispatch only.
+        // Loop-variation axis 1: caps, through the live env-override tier, for this dispatch only.
         /// Cap the agent loop at N turns (overrides profile/config).
         #[arg(long = "max-turns")]
         max_turns: Option<u32>,
@@ -1562,8 +1513,7 @@ pub(crate) enum LabCmd {
         /// no-proof-of-work timeout).
         #[arg(long = "timeout")]
         timeout: Option<u64>,
-        // ── loop-variation axis 2: compaction ────────────────────────
-        // Overlaid on the resolved profile's compaction config for this run.
+        // Loop-variation axis 2: compaction, overlaid on the resolved profile's config for this run.
         /// Compaction absolute trigger (tokens).
         #[arg(long = "compact-threshold-tokens")]
         compact_threshold_tokens: Option<u32>,
@@ -1705,8 +1655,6 @@ pub(crate) enum LabCmd {
     },
 }
 
-/// (#3397) `--hardware`: one of the endpoint `hardware` values, refused
-/// otherwise (contract 9's rule: an unregistered value is never defaulted).
 fn parse_hardware(raw: &str) -> Result<darkmux_types::Hardware, String> {
     use darkmux_types::config_enum::ConfigEnum;
     darkmux_types::Hardware::from_token(raw)
