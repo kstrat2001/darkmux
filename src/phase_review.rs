@@ -1,15 +1,4 @@
-//! Code-review output rendering for the coder-phase QA gate.
-//!
-//! (#1463) The top-level `phase` verb family retired entirely — its
-//! `estimate` (a pre-graph budget oracle duplicating gestalt's planner) and
-//! its standalone `review` CLI verb (a second review path beside the funnel,
-//! `mission launch review`) both went, along with the manual `start`/
-//! `complete`/`abandon` bookkeeping the graph now derives (#1406). What
-//! SURVIVES here is the review-dispatch core the coder-phase pipeline's QA
-//! step depends on: [`phase_review_output_at`] runs the `code-reviewer` role
-//! against a worktree diff and parses its QA-REVIEW-SIGNOFF block into a typed
-//! [`PhaseReviewOutput`]. `src/coder_phase.rs`'s `MissionVerifyStepKind` calls
-//! it directly at the sign-off gate; there is no longer a CLI verb over it.
+//! The coder-phase QA gate's review core. Why: #1463.
 
 use anyhow::Result;
 use darkmux_flow::payload::{PhaseReviewVerdictPayload, ReviewVerdict};
@@ -25,7 +14,6 @@ mod untracked;
 
 use git::ReviewGit;
 
-/// Build a `FlowRecord` for phase review verbs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_review_record(
     level: crate::flow::Level,
@@ -37,10 +25,7 @@ pub(crate) fn build_review_record(
     session: &SessionId,
     phase_id: Option<&str>,
 ) -> crate::flow::FlowRecord {
-    // Phase review records describe the review verb's lifecycle — they
-    // don't represent a single model's work (no `model`). The inner crew
-    // dispatch (`code-reviewer`) emits its own dispatch records with the
-    // model stamped.
+    // No `model`: the inner `code-reviewer` dispatch records its own.
     crate::flow::FlowRecord {
         tier,
         phase_id: phase_id.map(String::from),
@@ -49,9 +34,6 @@ pub(crate) fn build_review_record(
     }
 }
 
-/// Truncate a string to at most `max` bytes, adding "..." if truncated.
-/// Honors UTF-8 char boundaries — cuts at the largest valid boundary ≤ max
-/// so multi-byte chars in error messages (emojis, accents) don't panic.
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
@@ -64,24 +46,18 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-/// Structured output for `phase review` (stdout JSON).
 #[derive(Debug, Clone, Serialize)]
 pub struct PhaseReviewOutput {
     pub branch: String,
     pub base: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer_session_id: Option<String>,
-    /// Files the diff touches. `None` when git could not count them (#3703):
-    /// not measured, which is not the same as nothing changed.
+    /// `None`: not measured, which is not the same as nothing changed. Why: #3703.
     pub diff_files_changed: Option<usize>,
-    /// (#3740) When `diff_files_changed` is `None`, what QA could not see
-    /// (why the listing is short, and the paths it did not list). The
-    /// coder-phase gate holds on it whatever the reviewer replied.
+    /// The coder-phase gate holds on it whatever the reviewer replied. Why: #3740.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_measured: Vec<String>,
-    /// (#3740 review 8) When the hold is from new self-ignoring directories
-    /// named like a Python tool's, the lines to add to the base branch's
-    /// `.gitignore` so later reviews stay measured. Message only.
+    /// Message only: the lines that keep later reviews measured. Why: #3740.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_ignore_lines: Vec<String>,
     pub total_findings: usize,
@@ -92,7 +68,6 @@ pub struct PhaseReviewOutput {
     pub verdict: ReviewVerdict,
 }
 
-/// Breakdown of findings by severity level.
 #[derive(Debug, Clone, Serialize)]
 pub struct SeverityCounts {
     pub block: usize,
@@ -100,16 +75,12 @@ pub struct SeverityCounts {
     pub nit: usize,
 }
 
-/// A single review finding: severity + freeform message.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReviewFinding {
     pub severity: String,
     pub text: String,
 }
 
-/// Parsed result from a QA-REVIEW-SIGNOFF block (internal, not serialized).
-/// Fields are module-private — `parse_signoff` returns the value; callers
-/// within `phase_review` read the fields directly. External `pub` was excessive.
 pub(crate) struct SignoffParse {
     block: usize,
     flag: usize,
@@ -118,13 +89,7 @@ pub(crate) struct SignoffParse {
     findings: Vec<ReviewFinding>,
 }
 
-/// Unwrap a legacy JSON envelope shape from `crew::dispatch` stdout to the
-/// inner assistant text, for reading historical run artifacts predating the
-/// internal runtime (#1405). The envelope shape is
-/// `{"payloads": [{"text": "..."}], ...}`; we concatenate every payload's
-/// `text` field with newlines. Falls back to the raw input when it doesn't
-/// parse as JSON — the common case today, since the internal runtime's
-/// plain-text dispatch mode (what `phase review` uses) returns unwrapped text.
+/// Reads historical run artifacts predating the internal runtime; raw input when not JSON. Why: #1405.
 pub fn unwrap_envelope_text(raw: &str) -> String {
     let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
         return raw.to_string();
@@ -143,20 +108,10 @@ pub fn unwrap_envelope_text(raw: &str) -> String {
     }
 }
 
-/// Extract a severity marker from a finding line. Accepts THREE marker forms
-/// reviewers actually emit in practice:
-///
-///   `- [SEVERITY] rest`     ← the prompt's documented form (bracketed)
-///   `- **SEVERITY** rest`   ← markdown-bold form (very common — Claude / Llama / etc.)
-///   `- SEVERITY: rest`      ← plain-colon form (occasional)
-///
-/// Returns `(severity, rest_after_marker)` if the line matches AND the
-/// severity tag is one of BLOCK / FLAG / NIT. Returns None for any other
-/// line (header, prose, malformed marker, unknown severity).
+/// Bracketed, bold and plain-colon markers: reviewers emit all three. Why: #3923.
 fn extract_severity_marker(line: &str) -> Option<(&str, &str)> {
     let line = line.strip_prefix("- ")?;
 
-    // Bracket form: [SEVERITY]
     if let Some(rest) = line.strip_prefix('[') {
         if let Some(end) = rest.find(']') {
             let severity = &rest[..end];
@@ -166,7 +121,6 @@ fn extract_severity_marker(line: &str) -> Option<(&str, &str)> {
         }
     }
 
-    // Markdown-bold form: **SEVERITY**
     if let Some(rest) = line.strip_prefix("**") {
         if let Some(end) = rest.find("**") {
             let severity = &rest[..end];
@@ -176,10 +130,7 @@ fn extract_severity_marker(line: &str) -> Option<(&str, &str)> {
         }
     }
 
-    // Plain form: `SEVERITY:` or `SEVERITY ` (severity followed by a clean
-    // separator — colon, space, or tab). Tighter than "any non-uppercase
-    // char" because that would match things like `FLAG-suffix`, which is
-    // not a severity marker and shouldn't parse as one.
+    // A clean separator only: `FLAG-suffix` is not a severity marker.
     let first_word_end = line
         .find(|c: char| !c.is_ascii_uppercase())
         .unwrap_or(line.len());
@@ -187,7 +138,6 @@ fn extract_severity_marker(line: &str) -> Option<(&str, &str)> {
         let severity = &line[..first_word_end];
         if matches!(severity, "BLOCK" | "FLAG" | "NIT") {
             let separator = line.as_bytes().get(first_word_end).copied();
-            // Only accept separator = `:`, ` `, `\t`, or end-of-line.
             if matches!(separator, Some(b':') | Some(b' ') | Some(b'\t') | None) {
                 let after = line[first_word_end..].trim_start();
                 let after = after.strip_prefix(':').unwrap_or(after).trim_start();
@@ -199,13 +149,6 @@ fn extract_severity_marker(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Parse a QA-REVIEW-SIGNOFF block from already-unwrapped reviewer text.
-///
-/// Extracts findings from lines matching any of the three documented severity
-/// marker forms (see `extract_severity_marker`) and returns BOTH the structured
-/// findings AND severity counts in one pass (single source of truth — earlier
-/// versions had two parsers that diverged on slice offsets). Handles malformed
-/// lines gracefully (skips them).
 pub fn parse_signoff(input: &str) -> SignoffParse {
     let mut findings: Vec<ReviewFinding> = Vec::new();
 
@@ -216,9 +159,7 @@ pub fn parse_signoff(input: &str) -> SignoffParse {
         };
 
         let finding_text = if let Some(pos) = rest.find(" — ") {
-            // " — " is 5 bytes total (em-dash is U+2014 = 3 UTF-8 bytes, plus
-            // leading + trailing ASCII space). find() returns the byte index
-            // of the first space, so rest[pos+5..] starts the message.
+            // The separator is 5 bytes: an em-dash (3 in UTF-8) between two spaces.
             let file_line = rest[..pos].trim();
             let message = rest[pos + 5..].trim();
             format!("{file_line} — {message}")
@@ -251,9 +192,7 @@ pub fn parse_signoff(input: &str) -> SignoffParse {
     } else if input.contains("No findings. PR is mergeable.") {
         ReviewVerdict::Clean
     } else {
-        // No findings, no explicit clean marker — reviewer may have failed
-        // to engage with the format. Surface as indeterminate so operator
-        // knows to inspect manually.
+        // No findings and no clean marker: the reviewer may not have engaged with the format.
         ReviewVerdict::Indeterminate
     };
 
@@ -266,20 +205,13 @@ pub fn parse_signoff(input: &str) -> SignoffParse {
     }
 }
 
-/// The paths `git diff --name-only <base>` lists, as bytes. `None` when git
-/// failed (#3703) or its output was cut: not measured. The base goes after
-/// `--end-of-options` and before `--`, as in [`review_diff`].
+/// `None` when git failed or its output was cut: not measured. Why: #3703.
 fn tracked_paths(git: &ReviewGit, base: &str) -> Option<Vec<Vec<u8>>> {
     let out = git.output(&["diff", "--name-only", "-z", "--end-of-options", base, "--"]).ok().filter(|o| o.success && !o.cut)?;
     Some(out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect())
 }
 
-/// The files changed between `base` and the working tree: the tracked
-/// paths `tracked` (from [`tracked_paths`]), plus every new file in
-/// `untracked` (#3740), a path in both counted once, names compared as
-/// bytes. `None` when the tracked paths were not read (#3703), or when the
-/// listing is not complete (truncated, or a directory it does not walk):
-/// the count was not measured, and an unmeasured count never reads as 0.
+/// `None` when not measured: an unmeasured count never reads as 0. Why: #3703, #3740.
 fn files_changed(tracked: Option<&[Vec<u8>]>, untracked: &untracked::UntrackedListing) -> Option<usize> {
     let tracked = tracked?;
     if !untracked.is_complete() {
@@ -290,15 +222,8 @@ fn files_changed(tracked: Option<&[Vec<u8>]>, untracked: &untracked::UntrackedLi
     Some(paths.len())
 }
 
-/// The diff under review: `git diff <base>` (working-tree-inclusive).
-/// (#3703) A git that exits non-zero is an error naming the base and the
-/// first line of git's message, cut to 300 bytes and escaped (it can echo a
-/// hostile base or path): an empty stdout from a failed diff is not "no
-/// changes". The base sits between `--end-of-options` and `--`, so git can
-/// read it only as a revision: a base like `--quiet` or `mian*` (an option
-/// or a pathspec, each an empty diff exiting 0) fails instead. (#3740
-/// review) Bounded by the review's deadline: a diff that does not finish in
-/// time is an error.
+/// A non-zero exit is an error: an empty stdout from a failed diff is not "no changes".
+/// The base sits between `--end-of-options` and `--`, read only as a revision. Why: #3703.
 fn review_diff(git: &ReviewGit, base: &str) -> Result<String> {
     let out = git.output(&["diff", "--end-of-options", base, "--"])?;
     if !out.success {
@@ -311,43 +236,27 @@ fn review_diff(git: &ReviewGit, base: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// What a review looks at: the diff its reviewer reads, and how many files
-/// it changes (`None` when not measured).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReviewChange {
     pub diff: String,
     pub files_changed: Option<usize>,
-    /// What the review could not see; empty exactly when `files_changed`
-    /// was measured.
+    /// Empty exactly when `files_changed` was measured.
     pub not_measured: Vec<String>,
-    /// The `.gitignore` lines the hold suggests for tool-named directories.
     pub tool_ignore_lines: Vec<String>,
 }
 
 impl ReviewChange {
-    /// Nothing to review: no reviewer is dispatched and the verdict is
-    /// `clean` with 0 files.
     fn is_empty(&self) -> bool {
         self.diff.trim().is_empty()
     }
 }
 
-/// The change under review against `base`: the tracked diff, and (#3740)
-/// every untracked, not-ignored file as a new-file diff, since the coder
-/// never commits or stages, and every file a changed `.gitignore` may hide.
-/// Every git call is bounded by `runtime.step_command_timeout_seconds` (the
-/// bound #3236's workspace read uses). An error when git could not diff
-/// (#3703) or list the new files in time: an unread change is not an empty
-/// one.
+/// An error when git could not diff or list the new files in time: an unread change is not an empty one. Why: #3703, #3740.
 fn review_change(git: &HostGit, base: &str) -> Result<ReviewChange> {
     review_change_within(git, base, REVIEW_DIFF_MAX_BYTES, darkmux_crew::bounded_command::configured_timeout())
 }
 
-/// [`review_change`] reading new files' contents only while the whole diff
-/// stays within `budget` bytes, the most the reviewer's prompt carries,
-/// less room for the note, and every git call ending within `timeout`. The
-/// note, naming every new file not shown, leads the diff, so cutting the
-/// prompt never cuts it.
+/// The note naming every new file not shown leads the diff, so cutting the prompt never cuts it. Why: #3740.
 fn review_change_within(git: &HostGit, base: &str, budget: usize, timeout: std::time::Duration) -> Result<ReviewChange> {
     let git = ReviewGit::new(git, timeout);
     let tracked = review_diff(&git, base)?;
@@ -362,11 +271,7 @@ fn review_change_within(git: &HostGit, base: &str, budget: usize, timeout: std::
     })
 }
 
-/// The review's one verdict (#3740 review 5, decided once): the reviewer's
-/// reply, except that a change QA could not MEASURE is never `clean` or
-/// `flags-only`, since the reviewer judged only what it was shown. It is
-/// `indeterminate` (inspect manually); blockers stand. Every record, the
-/// step's output and the gate read this.
+/// A change QA could not measure is never `clean` or `flags-only`: `indeterminate`, blockers stand. Why: #3740.
 fn decided_verdict(reply: ReviewVerdict, measured: bool) -> ReviewVerdict {
     if measured || reply == ReviewVerdict::Blockers {
         reply
@@ -375,9 +280,6 @@ fn decided_verdict(reply: ReviewVerdict, measured: bool) -> ReviewVerdict {
     }
 }
 
-/// The terminal a review that could not finish closes with:
-/// `phase.review.failed`, the error (cut to 200 bytes) in `handle`. Shared
-/// by the failed-diff and failed-dispatch paths.
 fn review_failed_record(e: &anyhow::Error, session: &SessionId, phase_id: Option<&str>) -> crate::flow::FlowRecord {
     build_review_record(
         crate::flow::Level::Error,
@@ -391,8 +293,6 @@ fn review_failed_record(e: &anyhow::Error, session: &SessionId, phase_id: Option
     )
 }
 
-/// The review's verdict terminal: `phase.review.verdict`, the verdict itself
-/// in `payload.verdict`, the finding counts in `handle`.
 fn verdict_record(
     verdict: ReviewVerdict,
     counts: String,
@@ -414,12 +314,7 @@ fn verdict_record(
     }
 }
 
-/// Builds the record fired by `phase_review_output_at`'s bookend guard on
-/// `Drop` when the guarded region exits without reaching one of its own
-/// named terminal emits (`phase.review.verdict` or `phase.review.failed`):
-/// a panic, or an early `?`-return with no terminal of its own. (The `git
-/// diff` call closes with `phase.review.failed` since #3703.)
-/// Named separately so a test can drive the abort shape directly (#1413).
+/// Named separately so a test can drive the abort shape directly. Why: #1413.
 fn phase_review_abort_record(
     branch: &str,
     session: &SessionId,
@@ -437,14 +332,12 @@ fn phase_review_abort_record(
     )
 }
 
-/// The `code-reviewer` dispatch a phase review runs over its diff `prompt`,
-/// under the review's own `session_id`.
 fn review_dispatch_opts(prompt: String, session_id: &SessionId) -> crate::crew::dispatch::DispatchOpts {
     crate::crew::dispatch::DispatchOpts {
         declared_runtimes: Default::default(),
         workdir_git_writable: false,
         finding_sites: None,
-        // (#2914) Work never runs on the utility model.
+        // Why: #2914.
         allow_utility_model: false,
         remote_origin: None,
         live_channel: true,
@@ -460,30 +353,14 @@ fn review_dispatch_opts(prompt: String, session_id: &SessionId) -> crate::crew::
         session: session_id.clone(),
         timeout_seconds: 600,
         skip_preflight: false,
-        // Phase review parses the SIGNOFF text from the dispatch's
-        // human-readable stdout — no JSON envelope needed.
         json: false,
-        // Phase review doesn't ask the reviewer to write files — it
-        // parses the SIGNOFF text from the dispatch's stdout. Skip the
-        // watched-state echo to keep phase review output focused.
-        // Phase review reads operator-supplied diffs; no scope override.
         workdir: None,
-        // Phase review is a code-reviewer dispatch on the phase's diff,
-        // not on the phase's own work. No cross-phase context needed.
         phase_id: None,
-        // Phase review dispatches through the internal Docker-bounded
-        // runtime — the only dispatch path (#309, #1405).
         machine: None,
         wait: true,
-        // Phase dispatch defaults to runtime's built-in compaction;
-        // phase context isn't tied to a profile in this entry path.
         compaction: crate::crew::dispatch::CompactionDispatchArgs::default(),
-        // (#549) No `--profile` override; fall back to `default_profile`.
         profile_name: None,
-        // (#984) No --profiles-file here; dispatch resolves from env > default.
         config_path: None,
-        // (#703) default image.
-        // (#1199) Bench-only knobs; defaults preserve existing behavior.
         force_container: false,
         max_completion_tokens: None,
         image: None,
@@ -495,16 +372,9 @@ fn review_dispatch_opts(prompt: String, session_id: &SessionId) -> crate::crew::
     }
 }
 
-/// The most of a diff the reviewer's prompt carries. A byte budget
-/// (`line.len()` counts bytes); for typical Rust + JSON diffs this is
-/// effectively chars, but a diff containing many multi-byte UTF-8 chars
-/// could under-count by up to ~4× and exceed the documented limit.
-/// Acceptable for this use; tighten if non-ASCII becomes common in reviewed
-/// diffs.
+/// A byte budget: a diff of many multi-byte chars could under-count by up to ~4x. Why: #3923.
 const REVIEW_DIFF_MAX_BYTES: usize = 80_000;
 
-/// `diff` cut after its last whole line within `max` bytes, with a note of
-/// how many lines were left out; unchanged when it fits.
 fn truncate_diff(diff: String, max: usize) -> String {
     if diff.len() <= max {
         return diff;
@@ -523,25 +393,14 @@ fn truncate_diff(diff: String, max: usize) -> String {
     format!("{}\n... [diff truncated, {} lines omitted]", &diff[..end_pos], remaining_lines)
 }
 
-/// The `code-reviewer` prompt for `diff`, branch `branch` against `base_ref`.
 fn review_prompt(branch: &str, base_ref: &str, truncated_diff: String) -> String {
     format!(
         "You are the darkmux `code-reviewer` role. Your job: read this PR's diff and emit a structured QA-REVIEW-SIGNOFF block.\n\n## The diff\n\nBranch `{branch}` vs base `{base_ref}`:\n\n```\n{truncated_diff}\n```\n\n## Reporting format (strict)\n\nEmit findings as:\n\nQA-REVIEW-SIGNOFF\n- [SEVERITY] <file>:<line> — <one-sentence finding>\n- ...\n\nSummary: <N blockers, M flags, K nits>\n\nSeverity levels:\n- BLOCK: must fix before merge (security, correctness, broken tests)\n- FLAG: should address but mergeable with operator awareness\n- NIT: style / consistency / minor\n\nIf you find no issues at all, say so explicitly: `No findings. PR is mergeable.`\n\nBe specific. \"logic error\" without a line is useless. \"src/foo.rs:192 — sum is missing `tool_schemas`\" is a real finding."
     )
 }
 
-/// The code-review core (#1463): run the `code-reviewer` role against `git`'s
-/// diff vs `base` and return the structured [`PhaseReviewOutput`] (verdict +
-/// findings). Does NOT print or map an exit code — callers decide how to
-/// surface it. The coder-phase pipeline's `MissionVerifyStepKind`
-/// (`src/coder_phase.rs`) consumes the struct directly for a colorized
-/// at-the-gate summary; there is no CLI verb over it (the `phase review` verb
-/// retired — the funnel, `mission launch review`, is the standalone review path).
-///
-/// (#3457) `git` names the tree: for the coder phase's worktree, which a run
-/// had mounted read-write, the git dir the main repository holds for it
-/// (`coder_phase::worktree_host_git`), so nothing the run left in the tree's
-/// `.git` is read.
+/// Does not print or map an exit code: callers decide. Why: #1463.
+/// `git` names the git dir the main repository holds, so nothing in the tree's `.git` is read. Why: #3457.
 pub(crate) fn phase_review_output_at(
     git: &HostGit,
     base: Option<&str>,
@@ -550,16 +409,13 @@ pub(crate) fn phase_review_output_at(
     phase_review_output_with(git, base, phase_id, crate::fleet::dispatch_routed)
 }
 
-/// [`phase_review_output_at`] with the reviewer dispatch given: production
-/// passes `fleet::dispatch_routed`; a test passes a scripted reply, so the
-/// whole review up to the model, and the gate after it, run for real.
+/// A test passes a scripted reply, so the whole review up to the model, and the gate after it, run for real. Why: #3740.
 pub(crate) fn phase_review_output_with(
     git: &HostGit,
     base: Option<&str>,
     phase_id: Option<&str>,
     dispatch: impl FnOnce(crate::crew::dispatch::DispatchOpts) -> Result<crate::crew::dispatch::DispatchResult>,
 ) -> Result<PhaseReviewOutput> {
-    // Capture branch name.
     let branch = git
         .output(&["branch", "--show-current"])
         .ok()
@@ -571,18 +427,13 @@ pub(crate) fn phase_review_output_with(
         })
         .unwrap_or_else(|| "unknown".to_string());
 
-    // The review IS a crew-of-one run of `code-reviewer` (its dispatch
-    // routes through `fleet::dispatch_routed`): its verb records and its
-    // dispatch share that run's session.
+    // The review is a crew-of-one run: its verb records and its dispatch share that run's session.
     let session_id = crate::crew::dispatch_as_crew_of_one::dispatch_session(
         "code-reviewer",
         Some(format!("phase-review-{}", std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs())),
     );
 
-    // (#1413) `phase.review.begin` / `phase.review.verdict` used to be plain
-    // paired writes: a panic (or an early `?`-return with no terminal of its
-    // own, e.g. the `git diff` call below) orphaned the begin record.
-    // Bookend-guard the pair so every exit path fires a matching terminal.
+    // Bookend-guarded so every exit path fires a matching terminal. Why: #1413.
     let mut sink = |r: crate::flow::FlowRecord| {
         let _ = crate::flow::record(r);
     };
@@ -594,7 +445,6 @@ pub(crate) fn phase_review_output_with(
     };
     let mut bookend = crate::flow::BookendGuard::new(&mut sink, on_abort);
 
-    // Emit review-start flow record.
     bookend.open(
         "phase-review",
         "phase-review",
@@ -610,14 +460,9 @@ pub(crate) fn phase_review_output_with(
         ),
     );
 
-    // Run `git diff <base>` (working-tree-inclusive). NOT `<base>..HEAD` —
-    // that would only see committed changes, missing the pre-PR review case
-    // (the whole point of `phase review` is to review work before it ships,
-    // which is by definition uncommitted at the moment of review). (#3740)
-    // Untracked files, which no `git diff` lists, are added as new files.
+    // `git diff <base>`, not `<base>..HEAD`: the work under review is uncommitted. Why: #3740.
     let base_ref = base.unwrap_or("main");
-    // (#3703) A failed diff is a failed review, closed with its own
-    // terminal: never an empty diff, which would read as `clean`.
+    // A failed diff is a failed review, never an empty diff read as `clean`. Why: #3703.
     let change = match review_change(git, base_ref) {
         Ok(change) => change,
         Err(e) => {
@@ -626,7 +471,6 @@ pub(crate) fn phase_review_output_with(
         }
     };
 
-    // Nothing to review → no dispatch needed.
     if change.is_empty() {
         let output = PhaseReviewOutput {
             branch: branch.clone(),
@@ -644,8 +488,6 @@ pub(crate) fn phase_review_output_with(
             findings: vec![],
             verdict: ReviewVerdict::Clean,
         };
-        // Emit verdict flow record. `close()` disarms the guard so this
-        // named terminal is the only record for this exit path.
         bookend.close(
             "phase-review",
             verdict_record(ReviewVerdict::Clean, "0B / 0F / 0N".to_string(), &session_id, phase_id),
@@ -660,8 +502,7 @@ pub(crate) fn phase_review_output_with(
 
     let dispatch_opts = review_dispatch_opts(prompt, &session_id);
 
-    // Emit dispatch flow record. This is a mid-point progress emit, not a
-    // terminal, so it goes through `emit_now` (the open unit stays armed).
+    // A mid-point progress emit, not a terminal: the open unit stays armed.
     bookend.emit_now(build_review_record(
         crate::flow::Level::Info,
         crate::flow::Category::Machinery,
@@ -676,20 +517,13 @@ pub(crate) fn phase_review_output_with(
     let dispatch_result = match dispatch(dispatch_opts) {
         Ok(r) => r,
         Err(e) => {
-            // `close()` disarms the guard. This named terminal is the
-            // only record for the dispatch-failure exit path.
             bookend.close("phase-review", review_failed_record(&e, &session_id, phase_id));
             eprintln!("{}", dispatch_failed_warning(&e));
             return Err(anyhow::anyhow!("dispatch failed: {e}"));
         }
     };
 
-    // Unwrap the legacy envelope shape FIRST (in case this is a historical
-    // dispatch reply) — the SIGNOFF text would otherwise live inside
-    // .payloads[].text, escaped. Without unwrapping, parse_signoff sees JSON
-    // keys instead of the actual newline-separated SIGNOFF lines and finds
-    // zero matches. Recursive bug from phase A's own dogfood. See
-    // unwrap_envelope_text.
+    // Unwrap first: in a historical reply the SIGNOFF text lives escaped inside `.payloads[].text`.
     let unwrapped = unwrap_envelope_text(&dispatch_result.stdout);
     let signoff = parse_signoff(&unwrapped);
     let verdict = decided_verdict(signoff.verdict, files_changed.is_some());
@@ -711,7 +545,6 @@ pub(crate) fn phase_review_output_with(
         verdict,
     };
 
-    // Emit verdict flow record.
     bookend.close(
         "phase-review",
         verdict_record(
@@ -725,9 +558,7 @@ pub(crate) fn phase_review_output_with(
     Ok(output)
 }
 
-/// The warning a failed review dispatch prints. The error can quote an
-/// endpoint's reply, so it is escaped (`escape_text_keeping_lines`): shown,
-/// never acted on by the terminal.
+/// The error can quote an endpoint's reply: escaped, never acted on by the terminal.
 fn dispatch_failed_warning(e: &anyhow::Error) -> String {
     let shown = darkmux_types::user_files::escape_text_keeping_lines(&e.to_string());
     format!("warning: dispatch failed ({shown}); emitting empty review")
@@ -737,8 +568,6 @@ fn dispatch_failed_warning(e: &anyhow::Error) -> String {
 mod tests {
     use super::*;
 
-    /// An endpoint error holding an OSC 0 title, a screen clear and an OSC 52
-    /// clipboard write prints as text in the dispatch-failed warning.
     #[test]
     fn the_dispatch_failed_warning_prints_a_hostile_error_inert() {
         let inert = |t: &str| !t.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || c == '\u{202e}');
@@ -750,18 +579,14 @@ mod tests {
         );
     }
 
-    /// The review's file count for `untracked`, against `base`.
     fn count(git: &HostGit, base: &str, untracked: &untracked::UntrackedListing) -> Option<usize> {
         files_changed(tracked_paths(&bounded(git), base).as_deref(), untracked)
     }
 
-    /// `git` for one review, bounded well past any test's need.
     fn bounded(git: &HostGit) -> ReviewGit {
         ReviewGit::new(git, std::time::Duration::from_secs(60))
     }
 
-    /// A throwaway repository with one commit on `main` holding `a.txt`.
-    /// The setup git runs without the operator's global or system config.
     fn committed_repo() -> tempfile::TempDir {
         let repo = tempfile::TempDir::new().unwrap();
         setup_git(repo.path(), &["init", "-q"]);
@@ -771,7 +596,6 @@ mod tests {
         repo
     }
 
-    /// Test-setup git in `dir`, without the operator's global or system config.
     fn setup_git(dir: &std::path::Path, args: &[&str]) {
         let out = std::process::Command::new("git")
             .args(["-c", "init.defaultBranch=main", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
@@ -784,11 +608,7 @@ mod tests {
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
-    /// (#3703) A base git would read as an option (`--quiet`, `--output=`)
-    /// or a pathspec (`mian*`) is an error, never a verdict: each used to
-    /// exit 0 with an empty diff and read `clean`. The tree holds a
-    /// committed edit and is clean, so only the base decides. `main` still
-    /// diffs and counts.
+    /// Why: #3703.
     #[serial_test::serial]
     #[test]
     fn a_base_git_would_read_as_an_option_or_pathspec_is_an_error() {
@@ -810,9 +630,7 @@ mod tests {
         assert_eq!(count(&git, "main", &Default::default()), Some(1));
     }
 
-    /// (#3703) When git cannot answer (here: a base it does not know), the
-    /// count is not measured, never 0. A clean tree is a measured 0, and an
-    /// edited file a measured 1.
+    /// Why: #3703.
     #[test]
     fn a_failed_git_call_counts_files_changed_as_not_measured() {
         let repo = committed_repo();
@@ -823,10 +641,7 @@ mod tests {
         assert_eq!(count(&git, "main", &Default::default()), Some(1));
     }
 
-    /// (#3703) A `git diff <base>` that exits non-zero is an error naming the
-    /// base and git's message, never an empty diff: an edited tree reviewed
-    /// against a base git does not know used to come back `clean` with 0
-    /// files and no reviewer run. A hostile base prints inert.
+    /// Why: #3703.
     #[serial_test::serial]
     #[test]
     fn a_failed_diff_is_an_error_and_never_a_clean_verdict() {
@@ -844,8 +659,7 @@ mod tests {
         assert!(!hostile.chars().any(|c| c.is_control() || c == '\u{202e}'), "{hostile:?}");
     }
 
-    /// (#3703) The failed diff closes the review's flow pair with
-    /// `phase.review.failed` (contract 2: every exit path ends the pair).
+    /// Why: #3703.
     #[serial_test::serial]
     #[test]
     fn a_failed_diff_closes_the_review_with_a_failed_record() {
@@ -860,12 +674,7 @@ mod tests {
         assert_eq!(actions, vec!["phase.review.begin", "phase.review.failed"]);
     }
 
-    /// (#3740) The coder never commits, so a change of only NEW files is
-    /// untracked and `git diff <base>` lists none of it: the review read an
-    /// empty diff, dispatched no reviewer and passed `clean` with 0 files.
-    /// The new file is now in what the reviewer reads, and counted. This is
-    /// the issue's own shape: the coder's linked worktree, read through the
-    /// git dir the main repository holds, with a base that diffs fine.
+    /// Why: #3740.
     #[test]
     fn a_change_of_only_new_files_is_reviewed_and_counted() {
         let f = darkmux_types::host_git::fixture::PlantedWorktree::new();
@@ -878,10 +687,7 @@ mod tests {
         assert_eq!(change.files_changed, Some(1));
     }
 
-    /// (#3740) The run's new `.gitattributes` (assigning the planted filter
-    /// and diff driver to every path) is a new file, so it is reviewed;
-    /// reading it, and every other new file, runs none of the planted
-    /// commands.
+    /// Why: #3740.
     #[test]
     fn a_planted_attributes_file_is_reviewed_and_runs_nothing() {
         let f = darkmux_types::host_git::fixture::PlantedWorktree::new();
@@ -894,9 +700,7 @@ mod tests {
         assert!(!f.anything_ran(), "a planted command ran on the host");
     }
 
-    /// (#3740) A new file over the budget is named at the HEAD of the diff
-    /// (so a cut prompt keeps the note) and still counted; a nested
-    /// repository makes the count not measured.
+    /// Why: #3740.
     #[test]
     fn new_files_not_shown_are_named_first_and_counted() {
         let repo = committed_repo();
@@ -914,8 +718,7 @@ mod tests {
         assert_eq!(change.files_changed, None, "a nested repository's files were counted as known");
     }
 
-    /// (#3740) A path both deleted from the index and left untracked (`git
-    /// rm --cached`) is one file changed, not two.
+    /// Why: #3740.
     #[test]
     fn a_path_both_tracked_and_untracked_counts_once() {
         let repo = committed_repo();
@@ -924,9 +727,7 @@ mod tests {
         assert_eq!(review_change(&git, "main").unwrap().files_changed, Some(1));
     }
 
-    /// (#3740 review) A `.gitignore` the run made a FIFO blocks every
-    /// `ls-files --exclude-standard` that reads it. The review is bounded:
-    /// past its time it fails (never `clean`), and git is stopped.
+    /// Why: #3740.
     #[cfg(unix)]
     #[test]
     fn a_fifo_gitignore_fails_the_review_within_its_bound() {
@@ -946,9 +747,7 @@ mod tests {
         assert!(err.to_string().contains("did not finish within 2 s"), "{err}");
     }
 
-    /// (#3740 review) A new `.gitignore` that ignores itself (`*`) hides
-    /// itself and every new file beside it from `--exclude-standard`. They
-    /// are reviewed anyway, and the change is never `clean` with 0 files.
+    /// Why: #3740.
     #[test]
     fn a_self_ignoring_gitignore_cannot_hide_new_files() {
         let repo = committed_repo();
@@ -963,8 +762,7 @@ mod tests {
         assert_ne!(change.files_changed, Some(0));
     }
 
-    /// (#3740 review) An edit to a TRACKED `.gitignore` that starts
-    /// ignoring a new file: the file is reviewed.
+    /// Why: #3740.
     #[test]
     fn an_edited_gitignore_cannot_hide_a_new_file() {
         let repo = committed_repo();
@@ -979,10 +777,7 @@ mod tests {
         assert_eq!(change.files_changed, Some(2));
     }
 
-    /// (#3740 review 2) On a case-insensitive file system git reads
-    /// `.GitIgnore` as the directory's ignore file, so a new one holding `*`
-    /// hid itself and `evil.rs`. Ignore-file names match whatever their
-    /// case, on every platform.
+    /// Why: #3740.
     #[test]
     fn a_case_variant_gitignore_cannot_hide_new_files() {
         let repo = committed_repo();
@@ -996,10 +791,7 @@ mod tests {
         assert_ne!(change.files_changed, Some(0));
     }
 
-    /// (#3740 review 2, review 4) More ignored entries than the listing
-    /// keeps, with a new self-ignoring `zzz/.gitignore` sorting past them:
-    /// the ignore file is found by its own query and `zzz/evil.rs` is
-    /// reviewed and counted, however much unrelated ignored output there is.
+    /// Why: #3740.
     #[test]
     fn a_self_ignoring_gitignore_past_many_ignored_files_is_still_found() {
         let repo = committed_repo();
@@ -1018,9 +810,7 @@ mod tests {
         assert_eq!(change.files_changed, Some(2));
     }
 
-    /// (#3740 review 2) More ignored entries than the listing keeps UNDER a
-    /// changed ignore file's directory: a truncated listing is never a
-    /// complete one, so not measured, never clean.
+    /// Why: #3740.
     #[test]
     fn a_truncated_ignored_listing_under_a_changed_ignore_file_is_not_measured() {
         let repo = committed_repo();
@@ -1036,8 +826,7 @@ mod tests {
         assert!(change.not_measured.iter().any(|l| l.contains("under a changed ignore file")), "{:?}", change.not_measured);
     }
 
-    /// (#3740 review 2) More new files than the listing keeps, with a new
-    /// `.gitignore` past the cap hiding `zzzz/hidden.rs`: not measured.
+    /// Why: #3740.
     #[test]
     fn a_truncated_new_file_listing_is_not_measured() {
         let repo = committed_repo();
@@ -1053,8 +842,7 @@ mod tests {
         assert_eq!(change.files_changed, None, "a count over a truncated listing read as measured");
     }
 
-    /// (#3740 review 2) A `.gitattributes` the run made a FIFO blocks the
-    /// tracked diff: bounded, an error, never a verdict.
+    /// Why: #3740.
     #[cfg(unix)]
     #[test]
     fn a_fifo_gitattributes_fails_the_review_within_its_bound() {
@@ -1073,12 +861,7 @@ mod tests {
         assert!(err.to_string().contains("did not finish within 3 s"), "{err}");
     }
 
-    /// (#3740 review 3) A gitlink (submodule) path is a directory git
-    /// never looks inside: the tracked diff ignores a submodule's own work
-    /// and `ls-files --others` does not descend into it. Files written
-    /// there were invisible (`clean`, 0 files). An empty or absent gitlink
-    /// directory still measures; one holding anything is not measured, and
-    /// the note names it.
+    /// Why: #3740.
     #[test]
     fn files_inside_a_submodule_path_are_not_measured_and_named() {
         let repo = committed_repo();
@@ -1099,10 +882,7 @@ mod tests {
         assert!(change.diff.contains("vendor/lib"), "{}", change.diff);
     }
 
-    /// (#3740 review 3) A tracked `Src/.gitignore` whose directory was
-    /// renamed `src` on a case-insensitive disk: git names the ignore file
-    /// `Src/.gitignore` and the file it hides `src/evil.rs`. Directories
-    /// compare without case, so `evil.rs` is reviewed.
+    /// Why: #3740.
     #[test]
     fn a_case_renamed_directory_cannot_hide_a_new_file() {
         let repo = committed_repo();
@@ -1120,9 +900,7 @@ mod tests {
         assert!(change.diff.contains("+fn evil() {}"), "{}", change.diff);
     }
 
-    /// (#3740 review 4) Build output the ignore rules already ignored, past
-    /// the listing cap, with NO ignore file changed: nothing is hidden by
-    /// the change, so a small real change stays measured.
+    /// Why: #3740.
     #[test]
     fn many_ignored_build_files_with_unchanged_ignore_rules_stay_measured() {
         let repo = committed_repo();
@@ -1138,8 +916,7 @@ mod tests {
         assert_eq!(change.files_changed, Some(1), "{}", &change.diff[..change.diff.len().min(400)]);
     }
 
-    /// (#3740 review 4) A large repository (an index past 1 MiB listed)
-    /// with one submodule whose directory is untouched: measured.
+    /// Why: #3740.
     #[test]
     fn a_large_repository_with_an_untouched_submodule_stays_measured() {
         let repo = committed_repo();
@@ -1161,11 +938,7 @@ mod tests {
         assert_eq!(change.files_changed, Some(1), "{}", &change.diff[..change.diff.len().min(400)]);
     }
 
-    /// (#3740 review 4) A new subproject whose own `.gitignore` ignores the
-    /// `build/` its first build produced: the ignore file is new, so what it
-    /// ignores is the change's to show. `build/` is a directory git does not
-    /// walk, so it is named and the review is not measured (the gate holds;
-    /// the operator looks at it). Conservative by design.
+    /// Why: #3740.
     #[test]
     fn a_new_subproject_ignoring_its_build_output_is_named_not_measured() {
         let repo = committed_repo();
@@ -1180,9 +953,7 @@ mod tests {
         assert!(change.diff.contains("+fn main() {}"), "{}", change.diff);
     }
 
-    /// (#3740 review 5) A held review is never RECORDED as clean: the
-    /// `phase.review.verdict` record of a not-measured change carries
-    /// `indeterminate`, whatever the reviewer replied.
+    /// Why: #3740.
     #[serial_test::serial]
     #[test]
     fn a_not_measured_review_is_recorded_indeterminate() {
@@ -1215,8 +986,7 @@ mod tests {
         assert_eq!(verdicts, vec!["indeterminate".to_string()]);
     }
 
-    /// (#3740 review) Two names that differ only in bytes that are not
-    /// UTF-8 (possible on Linux) are two files, never one lossy spelling.
+    /// Why: #3740.
     #[test]
     fn two_names_with_one_lossy_spelling_count_twice() {
         let repo = committed_repo();
@@ -1225,8 +995,7 @@ mod tests {
         assert_eq!(count(&git, "main", &listing), Some(2));
     }
 
-    /// (#3740) A change of new files AND edits: both reach the reviewer, and
-    /// the count is both.
+    /// Why: #3740.
     #[test]
     fn a_new_file_beside_an_edit_is_reviewed_with_it() {
         let repo = committed_repo();
@@ -1240,8 +1009,7 @@ mod tests {
         assert_eq!(change.files_changed, Some(2));
     }
 
-    /// (#3740) A new file git ignores stays out of the review, as before: a
-    /// build output is not the change.
+    /// Why: #3740.
     #[test]
     fn a_gitignored_new_file_stays_out_of_the_review() {
         let repo = committed_repo();
@@ -1257,25 +1025,19 @@ mod tests {
         assert_eq!(change.files_changed, Some(0));
     }
 
-    // ── phase review tests ─────────────────────────────────────────────
 
-    /// A diff within the budget reaches the reviewer whole; a longer one is
-    /// cut after its last whole line that fits, saying how many lines were
-    /// left out.
     #[test]
     fn a_diff_over_the_budget_is_cut_at_a_whole_line_and_says_how_much() {
         let diff = "+aaaa\n+bbbb\n+cccc\n+dddd\n".to_string();
         assert_eq!(truncate_diff(diff.clone(), diff.len()), diff, "a diff that fits is unchanged");
         let cut = truncate_diff(diff.clone(), 12);
         assert_eq!(cut, "+aaaa\n+bbbb\n\n... [diff truncated, 2 lines omitted]");
-        // A line whose bytes reach the budget exactly is kept (its newline is
-        // not counted against it).
+        // A line reaching the budget exactly is kept: its newline is not counted.
         assert_eq!(truncate_diff(diff, 11), cut);
         let first_line_too_long = truncate_diff("+0123456789\n+x\n".to_string(), 5);
         assert_eq!(first_line_too_long, "\n... [diff truncated, 2 lines omitted]");
     }
 
-    /// The prompt carries the branch, the base and the diff as given.
     #[test]
     fn the_review_prompt_names_the_branch_the_base_and_the_diff() {
         let prompt = review_prompt("feat/x", "main", "+added line".to_string());
@@ -1315,11 +1077,9 @@ mod tests {
 
     #[test]
     fn parse_signoff_handles_malformed_gracefully() {
-        // Lines without brackets → skipped.
         let input = "QA-REVIEW-SIGNOFF\nSome random finding line\n- [flag] src/foo.rs:1 — lowercase severity\n- [BLOCK] src/bar.rs:2 — valid finding\nSummary: 1 blockers";
         let result = parse_signoff(input);
 
-        // Only the BLOCK line should be parsed (lowercase flag is skipped).
         assert_eq!(result.block, 1);
         assert_eq!(result.flag, 0);
         assert_eq!(result.nit, 0);
@@ -1327,7 +1087,6 @@ mod tests {
 
     #[test]
     fn parse_signoff_handles_weird_lines_gracefully() {
-        // Lines with unrecognized severity → skipped.
         let input = "QA-REVIEW-SIGNOFF\n- [ERROR] src/x.rs:1 — weird severity\n- [NIT] src/y.rs:2 — valid nit\nSummary: 1 nits";
         let result = parse_signoff(input);
 
@@ -1338,10 +1097,7 @@ mod tests {
 
     #[test]
     fn parse_signoff_accepts_markdown_bold_marker() {
-        // Reviewers (especially Claude/Llama) often emit `- **FLAG**` instead
-        // of `- [FLAG]`. Empirically caught during Phase 1 of #66's dogfood
-        // — the verb returned `indeterminate` despite reviewer producing real
-        // findings, because the parser only accepted bracketed markers.
+        // Reviewers often emit the bold form.
         let input = "QA-REVIEW-SIGNOFF\n\
             - **BLOCK** src/flow.rs:1 — concurrent write race\n\
             - **FLAG** src/flow.rs:2 — sync_all errors swallowed\n\
@@ -1361,7 +1117,6 @@ mod tests {
 
     #[test]
     fn parse_signoff_accepts_plain_colon_marker() {
-        // Occasional third form: `- SEVERITY: message`.
         let input = "QA-REVIEW-SIGNOFF\n\
             - FLAG: src/foo.rs:10 — first finding\n\
             - NIT: src/bar.rs:20 — second finding\n\
@@ -1375,8 +1130,6 @@ mod tests {
 
     #[test]
     fn parse_signoff_mixed_marker_forms_in_one_block() {
-        // Real reviewers sometimes mix forms within one block. Parser must
-        // accept all three in the same SIGNOFF.
         let input = "QA-REVIEW-SIGNOFF\n\
             - [BLOCK] src/a.rs:1 — bracketed\n\
             - **FLAG** src/b.rs:2 — bold\n\
@@ -1410,7 +1163,6 @@ mod tests {
         assert_eq!(result.verdict, ReviewVerdict::Blockers);
     }
 
-    // ── phase review flow record tests ───────────────────────────────────
 
     struct FlowsDirGuard {
         prev: Option<String>,
@@ -1445,12 +1197,7 @@ mod tests {
         }
     }
 
-    /// (#3457) The review reads the coder's worktree after a run had it
-    /// mounted read-write; the run replaced the `.git` pointer with a
-    /// directory whose config runs commands and whose HEAD names
-    /// `keep-me`. The review reads the real branch and runs none of them.
-    /// (`TouchOnly`, attributes in the planted git dir: the tree gains no
-    /// file, so the diff stays empty and no reviewer is dispatched.)
+    /// Why: #3457.
     #[serial_test::serial]
     #[test]
     fn phase_review_reads_no_git_dir_the_run_planted() {
@@ -1471,12 +1218,10 @@ mod tests {
     fn review_start_record_has_review_category_and_frontier_tier() {
         let guard = FlowsDirGuard::new();
 
-        // A committed `main` (#3703): the diff against it succeeds and is empty.
         let repo = committed_repo();
 
         crate::phase_review::phase_review_output_at(&HostGit::run_written(repo.path().join(".git"), repo.path()), None, Some("66")).unwrap();
 
-        // Read all jsonl files; expect 2 records (start + verdict).
         let files: Vec<_> = std::fs::read_dir(guard.path())
             .unwrap()
             .filter_map(|e| e.ok())
@@ -1495,13 +1240,11 @@ mod tests {
 
         assert_eq!(records.len(), 2, "expected start + verdict records");
 
-        // Parse each and check the first is review-start.
         let start: serde_json::Value = serde_json::from_str(&records[0]).unwrap();
         assert_eq!(start["action"], "phase.review.begin");
         assert_eq!(start["category"], "review");
         assert_eq!(start["tier"], "frontier");
 
-        // Second is verdict.
         let verdict: serde_json::Value = serde_json::from_str(&records[1]).unwrap();
         assert_eq!(verdict["action"], "phase.review.verdict");
     }
@@ -1511,8 +1254,6 @@ mod tests {
     fn verdict_record_handle_has_block_flag_nit_count_format() {
         let guard = FlowsDirGuard::new();
 
-        // Empty diff → verdict handle = "0B / 0F / 0N".
-        // A committed `main` (#3703): the diff against it succeeds and is empty.
         let repo = committed_repo();
 
         crate::phase_review::phase_review_output_at(&HostGit::run_written(repo.path().join(".git"), repo.path()), None, Some("66")).unwrap();
@@ -1532,12 +1273,7 @@ mod tests {
 
     #[test]
     fn dispatch_failed_record_has_error_level_and_machinery_category() {
-        // Test the dispatch-failed record SHAPE directly via build_review_record.
-        // Triggering a real dispatch failure inside phase_review_output_at requires a
-        // repo with a non-empty diff against `main` AND a guaranteed dispatch
-        // path — neither is reliable across CI envs (the temp repo has no
-        // `main` branch in CI's git defaults). Testing the helper directly
-        // captures the contract without env-coupling.
+        // Tests the record shape directly: a real dispatch failure needs a non-empty diff and a dispatch path no CI env guarantees.
         let record = crate::phase_review::build_review_record(
             crate::flow::Level::Error,
             crate::flow::Category::Machinery,
@@ -1563,20 +1299,14 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn flow_record_failure_does_not_crash_review() {
-        // Point DARKMUX_FLOWS_DIR at a read-only path so flow::record fails.
-        // The review should still complete normally (observability is non-fatal).
-        // Empty-diff repo: avoids dispatching to live LMStudio.
+        // A read-only flows dir makes recording fail; the review still completes.
+        // An empty-diff repo, so nothing dispatches to a live model.
 
         let tmp = tempfile::TempDir::new().unwrap();
-        // Make the dir read-only — record() will fail to write.
         let mut perms = std::fs::metadata(tmp.path()).unwrap().permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(tmp.path(), perms).unwrap();
 
-        // Empty-diff git repo: the empty-diff early-return path still emits
-        // both start and verdict flow records, exercising the non-fatal
-        // contract without going down the dispatch path.
-        // A committed `main` (#3703): the diff against it succeeds and is empty.
         let repo = committed_repo();
 
         let prev = std::env::var("DARKMUX_FLOWS_DIR").ok();
@@ -1594,13 +1324,11 @@ mod tests {
             }
         }
 
-        // Even though flow recording fails, review should succeed (non-fatal).
         assert!(
             result.is_ok(),
             "review verb succeeds despite flow record failure"
         );
 
-        // Verify no records were written (flow recording failed non-fatally).
         let jsonl_count: usize = std::fs::read_dir(tmp.path())
             .unwrap()
             .filter_map(|e| e.ok())
@@ -1612,7 +1340,6 @@ mod tests {
         );
     }
 
-    /// Read all non-schema record lines from jsonl files in a directory.
     fn collect_records(dir: &std::path::Path) -> Vec<String> {
         let paths: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
@@ -1630,14 +1357,8 @@ mod tests {
             .collect()
     }
 
-    // ---- #1413: liveness-guard regression tests ----
 
-    /// `phase_review_output_at`'s begin/verdict pair used to be plain
-    /// paired writes (#1413): a panic between them orphaned the begin
-    /// record. Drives the same `BookendGuard` + `on_abort` shape the
-    /// production code wires up and confirms a panic mid-guarded-region
-    /// still fires the abort record on Drop (mirrors
-    /// `darkmux-flow::bookend`'s own `panic_while_armed_still_fires_the_abort_record`).
+    /// Why: #1413.
     #[test]
     fn phase_review_bookend_fires_abort_record_on_panic() {
         let mut actions: Vec<String> = Vec::new();
@@ -1669,11 +1390,7 @@ mod tests {
         assert_eq!(actions, vec!["phase.review.begin", "phase.review.aborted"]);
     }
 
-    /// Happy-path action-name pin: the empty-diff `phase review` path
-    /// still emits exactly `phase.review.begin` then `phase.review.verdict`,
-    /// the verdict itself in the payload.
-    /// The bookend-guard refactor (#1413) must not rename the vocabulary
-    /// downstream liveness/viewer consumers key on.
+    /// Why: #1413.
     #[serial_test::serial]
     #[test]
     fn phase_review_happy_path_action_names_unchanged() {

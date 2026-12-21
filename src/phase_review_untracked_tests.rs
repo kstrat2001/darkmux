@@ -1,11 +1,7 @@
 use super::*;
 use crate::phase_review::git::ReviewGit;
 
-/// A throwaway repository with one commit on `main` holding `a.txt`,
-/// set up without the operator's global or system config. Auto
-/// maintenance is off: `git commit` otherwise starts a detached `git
-/// maintenance run --auto` (seen in a trace2 run), which can still be
-/// writing in `.git` (its `objects/maintenance.lock`) while a test reads it.
+/// Auto maintenance off: a detached maintenance run can still be writing in `.git` while a test reads it.
 fn committed_repo() -> tempfile::TempDir {
     let repo = tempfile::TempDir::new().unwrap();
     for args in [&["init", "-q"][..], &["commit", "-q", "--allow-empty", "-m", "seed"]] {
@@ -27,13 +23,10 @@ fn git_for(repo: &Path) -> ReviewGit {
     ReviewGit::new(&darkmux_types::host_git::HostGit::run_written(repo.join(".git"), repo), std::time::Duration::from_secs(60))
 }
 
-/// The work tree's new files, as the review lists them.
 fn listed(repo: &Path) -> UntrackedListing {
     list(&git_for(repo), Some(&[])).unwrap()
 }
 
-/// The listing keeps at most [`MAX_LISTED`] paths and, past them, is not
-/// complete; a `dir/` entry is a nested repository, not a file.
 #[test]
 fn the_listing_keeps_a_bounded_number_of_paths_and_counts_them_all() {
     let mut raw = Vec::new();
@@ -50,8 +43,6 @@ fn the_listing_keeps_a_bounded_number_of_paths_and_counts_them_all() {
     assert!(small.incomplete.is_empty());
 }
 
-/// Files past the budget are not read, and the note at the head names
-/// each one with why. Files that fit are shown whole.
 #[test]
 fn a_file_over_the_budget_is_named_and_not_shown() {
     let repo = committed_repo();
@@ -65,8 +56,6 @@ fn a_file_over_the_budget_is_named_and_not_shown() {
     assert!(shown.note.contains("#   big.rs (over the review's budget)"), "{}", shown.note);
 }
 
-/// A symlink is shown as its target, never followed: a run's link to a
-/// file outside the work tree does not put that file in the prompt.
 #[cfg(unix)]
 #[test]
 fn a_new_symlink_shows_its_target_and_is_never_followed() {
@@ -80,7 +69,6 @@ fn a_new_symlink_shows_its_target_and_is_never_followed() {
     assert!(shown.diffs.contains(&format!("+{}\n\\ No newline at end of file", secret.display())), "{}", shown.diffs);
 }
 
-/// A file in a directory that resolves outside the work tree is not read.
 #[cfg(unix)]
 #[test]
 fn a_file_whose_directory_resolves_outside_the_work_tree_is_not_read() {
@@ -88,15 +76,13 @@ fn a_file_whose_directory_resolves_outside_the_work_tree_is_not_read() {
     let outside = tempfile::TempDir::new().unwrap();
     std::fs::write(outside.path().join("secret.txt"), "TOP-SECRET\n").unwrap();
     std::os::unix::fs::symlink(outside.path(), repo.path().join("dir")).unwrap();
-    // git lists the symlink itself; a path through it is what a listing
-    // could hold if the directory was swapped after git read it.
+    // A path through the symlink: what a listing could hold if the directory was swapped after the read.
     let listing = UntrackedListing { files: vec!["dir/secret.txt".into()], ..Default::default() };
     let shown = render(repo.path(), &listing, 10_000);
     assert!(!shown.diffs.contains("TOP-SECRET"), "{}", shown.diffs);
     assert!(shown.note.contains("dir/secret.txt (a symlink: not followed)"), "{}", shown.note);
 }
 
-/// A file with a NUL is binary, as git decides; an empty file is a header.
 #[test]
 fn binary_and_empty_new_files_render_as_git_would() {
     let repo = committed_repo();
@@ -108,7 +94,6 @@ fn binary_and_empty_new_files_render_as_git_would() {
     assert!(shown.note.is_empty(), "{}", shown.note);
 }
 
-/// A path holding a newline cannot forge a diff line: it is escaped.
 #[cfg(unix)]
 #[test]
 fn a_hostile_path_is_escaped_in_the_diff() {
@@ -120,8 +105,6 @@ fn a_hostile_path_is_escaped_in_the_diff() {
     assert!(shown.diffs.contains("+y\n"), "{}", shown.diffs);
 }
 
-/// A repository nested in the work tree is one listing entry; it is named
-/// as not shown.
 #[test]
 fn a_nested_repository_is_named_not_shown() {
     let repo = committed_repo();
@@ -138,9 +121,6 @@ fn a_nested_repository_is_named_not_shown() {
     assert!(shown.note.contains("sub/ (a nested repository"), "{}", shown.note);
 }
 
-/// The listing reads only: no path anywhere in `.git` is added or removed
-/// (no object, lock, cache or refreshed index file), and the index's bytes
-/// are unchanged. A failure names every path that appeared or went.
 #[test]
 fn listing_writes_nothing_to_the_repository() {
     let repo = committed_repo();
@@ -158,7 +138,6 @@ fn listing_writes_nothing_to_the_repository() {
     assert_eq!(std::fs::read(git_dir.join("index")).ok(), index_before, "the listing rewrote the index");
 }
 
-/// Every path under `dir`, relative to it.
 fn paths_under(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
     let mut out = std::collections::BTreeSet::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -174,8 +153,6 @@ fn paths_under(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
     out
 }
 
-/// A git that cannot list (no repository at the git dir) is an error,
-/// never an empty listing.
 #[test]
 fn a_failed_listing_is_an_error() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -184,8 +161,6 @@ fn a_failed_listing_is_an_error() {
     assert!(err.to_string().contains("git ls-files failed"), "{err}");
 }
 
-/// Unblock any reader of `fifo` (a git or a read a test is proving hangs):
-/// open its write end without blocking and close it.
 #[cfg(unix)]
 pub(crate) fn release_fifo(fifo: &Path) {
     use std::os::unix::fs::OpenOptionsExt;
@@ -195,9 +170,7 @@ pub(crate) fn release_fifo(fifo: &Path) {
     }
 }
 
-/// (#3740 review) The reader never follows a symlink at the file itself,
-/// even when it was a regular file when listed (the check-then-open race):
-/// a run's link to a private key never reaches the reviewer.
+/// Why: #3740.
 #[cfg(unix)]
 #[test]
 fn the_new_file_reader_never_follows_a_symlink() {
@@ -209,8 +182,7 @@ fn the_new_file_reader_never_follows_a_symlink() {
     assert!(got.as_ref().is_err_and(|why| why.contains("symlink")), "{:?}", got.map(|b| String::from_utf8_lossy(&b).into_owned()));
 }
 
-/// (#3740 review) The reader never blocks on a FIFO swapped in after the
-/// listing: it is refused at once.
+/// Why: #3740.
 #[cfg(unix)]
 #[test]
 fn the_new_file_reader_never_blocks_on_a_fifo() {
@@ -228,9 +200,7 @@ fn the_new_file_reader_never_blocks_on_a_fifo() {
     assert!(got.as_ref().is_err_and(|why| why.contains("not a regular file")), "{got:?}");
 }
 
-/// (#3740 review) A FIFO, a socket and a link to an outside file among the
-/// new files: none is read, the FIFO and socket are named as not shown,
-/// the link shows its target, a plain file beside them is shown.
+/// Why: #3740.
 #[cfg(unix)]
 #[test]
 fn a_fifo_a_socket_and_an_outside_link_among_new_files_are_not_read() {
@@ -248,14 +218,12 @@ fn a_fifo_a_socket_and_an_outside_link_among_new_files_are_not_read() {
     assert!(shown.diffs.contains("+ok\n"), "{}", shown.diffs);
     assert!(shown.diffs.contains(&format!("+{}\n", outside.path().join("id_key").display())), "{}", shown.diffs);
     assert!(shown.note.contains("#   pipe (not a regular file)"), "{}", shown.note);
-    // A socket cannot be opened at all: named, never read.
+    // A socket cannot be opened at all.
     assert!(shown.note.contains("#   sock ("), "{}", shown.note);
     assert!(!shown.diffs.contains("b/sock") && !shown.diffs.contains("b/pipe"), "{}", shown.diffs);
 }
 
-/// (#3740 review) However many files are left out and however their names
-/// escape, the note fits [`NOTE_RESERVE`], so cutting the prompt can never
-/// cut a file the note does not name: past the room it counts the rest.
+/// Why: #3740.
 #[test]
 fn the_note_never_outgrows_its_reserve() {
     let repo = committed_repo();
@@ -266,9 +234,6 @@ fn the_note_never_outgrows_its_reserve() {
     assert!(shown.note.contains("more"), "{}", shown.note);
 }
 
-/// Output the runner's cap cut is read only up to its cut note, its last
-/// partial entry dropped, and marked truncated; a name that merely holds
-/// the note's text in uncut output is a name.
 #[test]
 fn a_cut_listing_keeps_only_whole_entries_and_is_truncated() {
     let note = darkmux_crew::bounded_command::CUT_NOTE_PREFIX;
@@ -282,8 +247,6 @@ fn a_cut_listing_keeps_only_whole_entries_and_is_truncated() {
     assert!(!got.truncated);
 }
 
-/// When the tracked paths could not be read, an edited ignore file may
-/// hide new files the listing cannot find: incomplete, never countable.
 #[test]
 fn unread_tracked_paths_make_the_listing_incomplete() {
     let repo = committed_repo();
@@ -292,9 +255,7 @@ fn unread_tracked_paths_make_the_listing_incomplete() {
     assert!(listed(repo.path()).is_complete(), "a clean tree with its tracked paths read is complete");
 }
 
-/// (#3740 review 3) A link listed under a directory that was swapped for
-/// a link to outside the tree after the listing: its target is never read
-/// through the swapped directory.
+/// Why: #3740.
 #[cfg(unix)]
 #[test]
 fn a_link_under_a_swapped_directory_is_not_read() {
@@ -308,9 +269,6 @@ fn a_link_under_a_swapped_directory_is_not_read() {
     assert!(shown.note.contains("dir/link (a symlink: not followed)"), "{}", shown.note);
 }
 
-/// Directory prefixes compare without ASCII case; a name that is not all
-/// ASCII (where case folding and normalization could make two spellings
-/// one directory) counts as under the directory: fail closed.
 #[test]
 fn directory_prefixes_compare_without_case_and_fail_closed_on_non_ascii() {
     assert!(may_be_under(b"src/evil.rs", b"Src/"));
@@ -320,9 +278,7 @@ fn directory_prefixes_compare_without_case_and_fail_closed_on_non_ascii() {
     assert!(may_be_under(b"anything", b""));
 }
 
-/// (#3740 review 4) A submodule path whose parent is a link (to an empty
-/// directory outside) is never followed: a link on the way reads as
-/// holding work. An absent path and an empty directory hold nothing.
+/// Why: #3740.
 #[cfg(unix)]
 #[test]
 fn a_submodule_path_under_a_link_reads_as_holding_work() {
@@ -337,9 +293,7 @@ fn a_submodule_path_under_a_link_reads_as_holding_work() {
 }
 
 
-/// (#3740 review 8) The remedy's `.gitignore` lines come from directory
-/// names alone, for the message: a tool's name gives `<name>/`; any other
-/// name, and the top of the tree, gives none.
+/// Why: #3740.
 #[test]
 fn tool_ignore_lines_name_tool_directories_only() {
     let files: Vec<Vec<u8>> = [".venv/.gitignore", "sub/.pytest_cache/.gitignore", "tests/.gitignore", ".gitignore", ".venv/.gitignore"]
@@ -349,11 +303,7 @@ fn tool_ignore_lines_name_tool_directories_only() {
     assert_eq!(tool_ignore_lines(files.iter()), vec![".pytest_cache/".to_string(), ".venv/".to_string()]);
 }
 
-/// (#3740 CRAP follow-up) Every way a contained read can refuse a new file
-/// reads as its own reason, naming no path, in `contained_file`'s own
-/// words: absent, an I/O failure, not a regular file, over the cap, a
-/// symlink, and anything else (a path that escapes the directory, a
-/// component that is not a directory).
+/// Why: #3740.
 #[test]
 fn every_refusal_reads_as_its_reason_naming_no_path() {
     use darkmux_crew::contained_file::ContainedFileError as E;
