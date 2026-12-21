@@ -90,13 +90,17 @@
 //!   rule sees what is asked over it. launchd asks the sandbox whether the
 //!   caller may have process information before it answers a `print`,
 //!   `blame` or `dumpstate`, so those are refused (`(deny process-info*)`):
-//!   a sandbox cannot list the user's domain or read an agent's environment.
-//!   But `launchctl kickstart gui/<uid>/<label>` starts any loaded agent of
-//!   the user's, outside the sandbox and as the user, and no profile rule
-//!   found stops it (each of the 118 operations Apple's own profiles name,
-//!   denied alone, was tried); the agent runs what its own plist says, not
-//!   what the sandbox asks. launchd refuses a sandboxed
-//!   process's `submit` (a new job of its choosing).
+//!   a sandbox cannot list the user's domain or launchd's state. Nor can it
+//!   read another process's arguments and environment (an agent's, through
+//!   `kern.procargs2`) or the process table: the `kern.proc` sysctls are
+//!   denied (`sysctl-name-prefix`), its own excepted. But `launchctl
+//!   kickstart gui/<uid>/<label>` starts any loaded agent of the user's that
+//!   is not running, outside the sandbox and as the user, and no profile
+//!   rule found stops it (each of the 118 operations Apple's own profiles
+//!   name, denied alone, was tried); the agent runs what its own plist says,
+//!   not what the sandbox asks. One already running is left as it is
+//!   (`kickstart -k`, which would restart it, is refused), and so is a
+//!   sandboxed `submit` (a new job of its choosing).
 //! - **Own its POSIX names.** Python's named semaphores and shared memory
 //!   open under their own prefixes only ([`IPC_SEMAPHORE_PREFIXES`]), but
 //!   those names are the user's, not the sandbox's: one another of the
@@ -452,7 +456,12 @@ impl SeatbeltBackend {
         // included); the default deny does not hold it. First, so the allow
         // within the sandbox wins.
         p.push_str("(allow signal (target same-sandbox))\n(deny process-info*)\n(allow process-info* (target same-sandbox))\n");
-        p.push_str("(allow sysctl-read)\n(allow pseudo-tty)\n(allow file-ioctl)\n");
+        // (#3845) Every sysctl but the process table: `kern.procargs2` hands
+        // over another process's arguments and environment (an agent's API
+        // tokens), `kern.proc.*` its entry or the whole table. A process
+        // still reads its own. (The deny holds written before the allow too,
+        // measured: the narrower rule wins.)
+        p.push_str("(allow sysctl-read)\n(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))\n(allow pseudo-tty)\n(allow file-ioctl)\n");
         p.push_str(&Self::ipc_and_mach_rules());
         p.push_str(&format!("(allow file-read-metadata {})\n", join(Self::ancestors(policy, dir).iter().map(|a| format!("(literal {})", quote(&a.to_string_lossy()))))));
         let system = std::iter::once("(literal \"/\")".to_string()).chain(SYSTEM_READ.iter().map(|s| subpath(Path::new(s))));

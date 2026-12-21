@@ -338,8 +338,9 @@ fn a_loaded_label(domain: &str) -> Option<String> {
 /// process holds, which no Mach lookup rule sees, but it asks the sandbox
 /// whether the caller may have process information: so a sandbox cannot
 /// list the user's launchd domain, the system's, or one agent (whose
-/// `print` shows its environment variables, values included), which the
-/// control can. Nothing an agent holds is printed here: only exit codes.
+/// `print` shows its environment variables, values included), nor dump
+/// launchd's state, its cache or its disabled services, which the control
+/// can. Nothing an agent holds is printed here: only exit codes.
 #[test]
 #[serial_test::serial]
 fn a_sandbox_cannot_read_launchds_domains_or_an_agents_environment() {
@@ -352,11 +353,55 @@ fn a_sandbox_cannot_read_launchds_domains_or_an_agents_environment() {
         return;
     };
     let script = format!(
-        "for t in {domain} {domain}/{label} user/{uid} system pid/1; do /bin/launchctl print \"$t\" >/dev/null 2>&1 && echo \"printed $t\"; done; /bin/launchctl blame {domain}/{label} >/dev/null 2>&1 && echo blamed; true"
+        "for t in {domain} {domain}/{label} user/{uid} system pid/1; do /bin/launchctl print \"$t\" >/dev/null 2>&1 && echo \"printed $t\"; done; /bin/launchctl blame {domain}/{label} >/dev/null 2>&1 && echo blamed; /bin/launchctl dumpstate >/dev/null 2>&1 && echo dumped; /bin/launchctl print-cache >/dev/null 2>&1 && echo cache; /bin/launchctl print-disabled {domain} >/dev/null 2>&1 && echo disabled; true"
     );
     let outside = text(&control(SH, &["-c", &script]).stdout);
-    assert!(outside.contains(&format!("printed {domain}/{label}\n")) && outside.contains("printed system\n"), "the control prints them: {outside}");
+    for printed in [format!("printed {domain}/{label}\n"), "printed system\n".into(), "dumped\n".into(), "cache\n".into(), "disabled\n".into()] {
+        assert!(outside.contains(&printed), "the control prints {printed}: {outside}");
+    }
     let out = sandboxed(SH, &["-c", &script], &[]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "", "a sandbox read launchd");
+}
+
+/// The profile reads every sysctl but the process table (`kern.proc*`,
+/// `kern.procargs2` among them), written after the allow.
+#[test]
+fn the_process_table_is_not_readable_by_sysctl() {
+    let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/echo", &[], &[]), Path::new("/nonexistent-state/s"));
+    let sysctl: Vec<&str> = p.lines().filter(|l| l.contains("sysctl")).collect();
+    assert_eq!(sysctl, ["(allow sysctl-read)", "(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))"], "{p}");
+}
+
+/// Reads, by `sysctl`, the arguments and environment (`KERN_PROCARGS2`) and
+/// the process entry (`KERN_PROC_PID`) of itself and of the process named
+/// in `argv[1]`, and the whole process table (`KERN_PROC_ALL`), printing
+/// only whether each was read: never what it holds.
+const PROCESS_TABLE: &str = r#"import ctypes, os, sys
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+def read(*mib):
+    names = (ctypes.c_int * len(mib))(*mib)
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(names, len(mib), None, ctypes.byref(size), None, 0) != 0:
+        return "refused"
+    buf = ctypes.create_string_buffer(size.value)
+    return "read" if libc.sysctl(names, len(mib), buf, ctypes.byref(size), None, 0) == 0 else "refused"
+me, other = os.getpid(), int(sys.argv[1])
+print(read(1, 49, me), read(1, 49, other), read(1, 14, 1, me), read(1, 14, 1, other), read(1, 14, 0, 0))
+"#;
+
+/// (#3845) A sandbox cannot read another process's arguments and
+/// environment (an agent's API tokens, a shell's), its process entry, or the
+/// process table, which the control can; it still reads its own.
+#[test]
+#[serial_test::serial]
+fn a_sandbox_cannot_read_another_processs_arguments_and_environment() {
+    let Some(python) = a_python().filter(|_| SeatbeltBackend::available()) else {
+        return;
+    };
+    let test = std::process::id().to_string();
+    let args = ["-c", PROCESS_TABLE, &test];
+    assert_eq!(text(&control(&python, &args).stdout), "read read read read read\n", "the control reads them");
+    let out = sandboxed(&python, &args, &[]);
+    assert_eq!(text(&out.stdout), "read refused read refused refused\n", "{}", text(&out.stderr));
 }

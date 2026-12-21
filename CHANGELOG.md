@@ -90,8 +90,11 @@ darkmux release.
   user's certificate trust agent, where before it could look up any but four: Launch Services,
   Apple events, the window server, the preferences agent and every other service of the user's
   session now refuse it. It has no information about processes outside it, which launchd checks
-  before it answers: `launchctl print`, `blame` and `dumpstate` are refused, so a sandbox can no
-  longer list the user's launchd domain or read an agent's environment variables. Of `/Library`
+  before it answers: `launchctl print`, `blame`, `dumpstate`, `print-cache` and `print-disabled`
+  are refused. Nor does it read the process table by `sysctl` (`kern.proc*`) but for its own
+  process, so another process's arguments and environment (`kern.procargs2`) are out of reach:
+  a sandbox can no longer list the user's launchd domain or read an agent's environment
+  variables, through launchd or the kernel. Of `/Library`
   it reads only `/Library/Apple`, the Command Line Tools, `/Library/Frameworks`,
   `/Library/Java/JavaVirtualMachines` and the Xcode license plist, never the system keychain,
   preferences, application support, caches, logs or launch daemons. POSIX named semaphores and
@@ -102,7 +105,8 @@ darkmux release.
   `/Library/Java` is no longer readable. A side effect: the `xcrun` shims (`/usr/bin/git`,
   `python3`) keep their cache in the sandbox's own `TMPDIR`, so five `git` calls in a new sandbox
   take about 2.5 s instead of 13.5 s. What Seatbelt still cannot hold: `launchctl kickstart`
-  starts any loaded agent of the user's outside the sandbox (running what its plist says), and
+  starts any loaded agent of the user's that is not running, outside the sandbox (running what
+  its plist says; `kickstart -k`, a restart, is refused), and
   the Python IPC names are the user's (a `/psm_` name's random part is 8 hex digits).
 
 ## [5.13.2] - 2026-12-20
