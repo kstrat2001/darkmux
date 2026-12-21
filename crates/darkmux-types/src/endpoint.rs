@@ -1,40 +1,16 @@
-//! (#2902 steps 3 and 4) Endpoints: where a model's requests go, and what
-//! darkmux does there.
-//!
-//! darkmux records what it INVOKED (the endpoint and the model) and never
-//! classifies an endpoint by where it is or what it costs. The one
-//! distinction it draws is what darkmux itself DOES at the endpoint,
-//! [`EndpointKind`]: on a managed endpoint it loads and unloads models
-//! (`lms`), on an unmanaged one it only sends requests.
-//!
-//! An endpoint is declared once in the registry's `endpoints` map and named
-//! by id from each profile model (`"endpoint": "<id>"`). A profile model has
-//! no inline endpoint object: 4.0 refuses one, naming the rewrite
-//! ([`crate::ProfileRegistry::inline_endpoint_rewrites`]). Everything that
-//! decides a URL, a dialect, a host or a credential source reads a
-//! [`ModelEndpoint`] through the methods here, so the rules live in one
-//! place.
+//! Endpoints: where a model's requests go, and what darkmux does there. Everything that decides a URL,
+//! dialect, host or credential source reads a `ModelEndpoint` through the methods here. Why: #2902.
 
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
-/// What darkmux does at an endpoint: its own action, never the endpoint's
-/// location, owner or cost.
-///
-/// An enum so a later kind is additive: every `match` on this type then names
-/// what darkmux does for the new one. (A fleet machine is not a kind: running
-/// on another machine is a property of the profile address.)
+/// What darkmux does at an endpoint, never its location, owner or cost. Why: #2902.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointKind {
-    /// darkmux manages what is loaded: it runs the backend's own tool to load
-    /// and unload models, dispatches to its own `darkmux:`-namespaced
-    /// instance (#2240), and knows the loaded model and window because it
-    /// loaded them. The address is the machine's configured backend URL
-    /// (`lmstudio_url` for LM Studio), never a per-endpoint `url`.
+    /// darkmux loads and unloads models with the backend's own tool, at the machine's configured backend
+    /// address, never a per-endpoint `url`. Why: #2240.
     Managed(ManagedBackend),
-    /// darkmux only sends requests. What serves them can change without
-    /// darkmux seeing it; darkmux knows the model it requested and whatever
-    /// the response reports, nothing more.
+    /// darkmux only sends requests; it knows the model it asked for and what the response reports.
     Unmanaged,
 }
 
@@ -43,8 +19,7 @@ impl EndpointKind {
         matches!(self, EndpointKind::Managed(_))
     }
 
-    /// (#3453) Whether darkmux serves this kind by starting a server of its
-    /// own for the profile's model ([`ManagedBackend::starts_servers`]).
+    /// Why: #3453.
     pub fn starts_servers(self) -> bool {
         match self {
             EndpointKind::Managed(backend) => backend.starts_servers(),
@@ -52,26 +27,19 @@ impl EndpointKind {
         }
     }
 
-    /// The dialect this kind speaks when the endpoint declares none.
     pub fn default_dialect(self) -> Dialect {
         match self {
             EndpointKind::Managed(ManagedBackend::Lmstudio) => Dialect::ChatCompletionsMaxTokens,
-            // (#3448) What `tensorfold-native serve` answered on this machine
-            // as a plain `url` endpoint before darkmux managed it.
+            // Why: #3448.
             EndpointKind::Managed(ManagedBackend::Tensorfold) => Dialect::ChatCompletions,
-            // (#3453) What rec's own server answered as a plain `url`
-            // endpoint (`chat-completions`, the unmanaged default) before
-            // darkmux managed it.
+            // Why: #3453.
             EndpointKind::Managed(ManagedBackend::Flint) => Dialect::ChatCompletions,
             EndpointKind::Unmanaged => Dialect::ChatCompletions,
         }
     }
 
-    /// (#3833) What this kind does with a trailing assistant message when
-    /// the endpoint declares nothing. LM Studio continues it (verified,
-    /// `Message::assistant_prefill` in the runtime). No other kind is assumed
-    /// to: a prefill sent to a server that restarts it silently starts the
-    /// cut-off turn over, while the note that replaces it works everywhere.
+    /// Only LM Studio is known to continue a trailing assistant message; elsewhere a prefill could restart
+    /// the cut-off turn, so the note is sent instead. Why: #3833.
     pub fn default_assistant_prefill(self) -> AssistantPrefill {
         match self {
             EndpointKind::Managed(ManagedBackend::Lmstudio) => AssistantPrefill::Continues,
@@ -82,28 +50,19 @@ impl EndpointKind {
     }
 }
 
-/// The backend darkmux manages at a managed endpoint. Named only as a VALUE
-/// (`"managed": "lmstudio"`), never in a field or type name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ManagedBackend {
-    /// LM Studio, loaded and unloaded through `lms`.
     Lmstudio,
-    /// (#3448) Tensorfold: one model per server process, so darkmux loads a
-    /// model by starting `tensorfold-native serve` on the endpoint's `port`
-    /// and unloads it by stopping the server it started.
+    /// Why: #3448: one model per `tensorfold-native serve` process, on the endpoint's `port`.
     Tensorfold,
-    /// (#3453) rec's Flint: one model per server process, so darkmux loads it
-    /// by starting rec's own `rec-mlx serve flint` on the endpoint's `port`
-    /// (paths read from rec's install) and unloads it by stopping that server.
+    /// Why: #3453: one model per `rec-mlx serve flint` process, on the endpoint's `port`.
     Flint,
 }
 
 impl ManagedBackend {
-    /// (#3453) Whether darkmux loads a model here by starting a server of its
-    /// own (one model per server process) rather than asking a running
-    /// server to load one. Every `Managed(_)` decision that differs for such
-    /// an engine asks this, so a new one is named here once.
+    /// Whether darkmux loads a model by starting a server of its own; every `Managed(_)` decision that differs
+    /// for such an engine asks this. Why: #3453.
     pub fn starts_servers(self) -> bool {
         match self {
             ManagedBackend::Lmstudio => false,
@@ -111,7 +70,6 @@ impl ManagedBackend {
         }
     }
 
-    /// Where this backend's endpoint is served, for a refusal that names it.
     fn address_rule(self) -> &'static str {
         match self {
             ManagedBackend::Lmstudio => "darkmux sends to the machine's LM Studio at `lmstudio_url`",
@@ -119,7 +77,6 @@ impl ManagedBackend {
         }
     }
 
-    /// The backend's name in an operator message.
     pub(crate) fn display(self) -> &'static str {
         match self {
             ManagedBackend::Lmstudio => "LM Studio",
@@ -129,30 +86,20 @@ impl ManagedBackend {
     }
 }
 
-/// The request shape an endpoint accepts. Both are OpenAI-compatible chat
-/// completions; they differ in the fields around the messages, which are
-/// assembled identically for both (contract 6).
+/// The request shape: both are OpenAI-compatible chat completions, assembled identically (contract 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Dialect {
-    /// `max_completion_tokens`, an optional `reasoning_effort`, no
-    /// `temperature`: what hosted reasoning models require (they reject
-    /// `max_tokens` and a non-default temperature). The default for an
-    /// unmanaged endpoint.
+    /// `max_completion_tokens`, optional `reasoning_effort`, no `temperature` (hosted reasoning models).
+    /// The unmanaged default.
     ChatCompletions,
-    /// `max_tokens` and `temperature` (and, for a single-shot call,
-    /// `"stream": false`); `reasoning_effort` is never sent. What LM Studio
-    /// takes; the default for a managed endpoint.
+    /// `max_tokens` and `temperature`; never `reasoning_effort`. The managed (LM Studio) default.
     ChatCompletionsMaxTokens,
-    /// (#3162) Anthropic's native Messages API at `{url}/messages`:
-    /// `max_tokens`, a top-level `system`, no `temperature` or
-    /// `reasoning_effort`. The one dialect with prompt caching on Claude
-    /// endpoints (the OpenAI-compatible layer neither caches nor reports it).
+    /// Anthropic's native Messages API at `{url}/messages`, the one dialect with prompt caching. Why: #3162.
     Messages,
 }
 
 impl Dialect {
-    /// The request field that carries the completion cap.
     pub fn cap_field(self) -> &'static str {
         match self {
             Dialect::ChatCompletions => "max_completion_tokens",
@@ -160,14 +107,12 @@ impl Dialect {
         }
     }
 
-    /// The `serde` spelling, for messages and the runtime's `--dialect` flag.
     pub fn as_str(self) -> &'static str {
         crate::config_enum::ConfigEnum::token(self)
     }
 }
 
-/// (#2947) `"a"`, `"a" and "b"`, `"a", "b" and "c"`: a value list for an
-/// endpoint refusal, generated from the enum's own table.
+/// Why: #2947.
 fn quoted_tokens<T: crate::config_enum::ConfigEnum>() -> String {
     let q: Vec<String> = T::TOKENS.iter().map(|t| format!("\"{t}\"")).collect();
     match q.split_last() {
@@ -177,11 +122,7 @@ fn quoted_tokens<T: crate::config_enum::ConfigEnum>() -> String {
     }
 }
 
-// (#2947) The value tables for the two per-endpoint enums. They stay
-// `serde`-deserialized through `Lenient<T>` (an unknown value is kept and
-// refused by name at use); these give them the same token + meaning table
-// every config enum has, and `serde_spelling_matches_the_config_enum_token`
-// pins that `serde`'s spelling and the table cannot drift apart.
+// Why: #2947: these stay `Lenient<T>`; `serde_spelling_matches_the_config_enum_token` pins the spellings.
 crate::config_enum!(ManagedBackend, "managed backend", [
     Lmstudio = "lmstudio" => "LM Studio, loaded and unloaded through `lms`",
     Tensorfold = "tensorfold" => "Tensorfold: darkmux starts and stops `tensorfold-native serve` on the endpoint's `port`",
@@ -196,22 +137,12 @@ crate::config_enum!(Dialect, "endpoint dialect", [
         "Anthropic's native Messages API at `{url}/messages`, with prompt caching (Claude endpoints)",
 ]);
 
-/// (#3397) Which machine served an unmanaged endpoint's runs, as far as
-/// darkmux can vouch: the one that submits them, or one whose hardware it
-/// does not know. Declared per endpoint (`"hardware"`) for every `url`
-/// endpoint whose host the built-in provider registry
-/// ([`crate::provider`]) does not list; a listed host is always `unknown`,
-/// and a managed (LM Studio) endpoint always the submitting machine.
-/// darkmux never infers it from the address: the same Mac can serve a model
-/// to itself on one port and to another machine on the next.
+/// Which machine served an unmanaged endpoint's runs, as far as darkmux can vouch. Declared, never inferred
+/// from the address (one Mac can serve itself and another machine). Why: #3397.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Hardware {
-    /// The machine that submits the run served it: its chip, memory and
-    /// power figures are the run's own.
     SubmittingMachine,
-    /// Another machine served it (a provider's, or another Mac): the
-    /// submitting machine's figures describe a waiting client.
     Unknown,
 }
 
@@ -223,25 +154,18 @@ crate::config_enum!(Hardware, "endpoint hardware", [
 ]);
 
 impl Hardware {
-    /// The `serde` spelling, for a bundle and a message.
     pub fn as_str(self) -> &'static str {
         crate::config_enum::ConfigEnum::token(self)
     }
 }
 
-/// (#3833) What an endpoint does with a conversation that ends on an
-/// assistant message, which is how the runtime hands back a turn cut off at
-/// the output limit. Declared per endpoint (`"assistant_prefill"`) where it
-/// differs from the kind's default ([`EndpointKind::default_assistant_prefill`]).
-/// Read leniently: an unknown value is kept and refused by name at use and
-/// at preflight (contract 9).
+/// What an endpoint does with a conversation that ends on an assistant message. Read leniently (contract 9).
+/// Why: #3833.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum AssistantPrefill {
-    /// It continues that message, so the cut-off turn resumes mid-sentence.
     Continues,
-    /// It closes that message and opens a new turn, so darkmux sends the
-    /// cut-off turn as a note instead.
+    /// darkmux then sends the cut-off turn as a note.
     Restarts,
 }
 
@@ -253,38 +177,25 @@ crate::config_enum!(AssistantPrefill, "endpoint assistant prefill", [
 ]);
 
 impl AssistantPrefill {
-    /// The `serde` spelling, for a message and the runtime's
-    /// `--assistant-prefill` flag.
     pub fn as_str(self) -> &'static str {
         crate::config_enum::ConfigEnum::token(self)
     }
 }
 
-/// (#3397) How darkmux knows which machine served an endpoint's runs. The
-/// one classification: the lab run's snapshot and `lab submit` both read it.
+/// THE classification of which machine served an endpoint's runs. Why: #3397.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardwareBasis {
-    /// A managed (LM Studio) endpoint: always the submitting machine.
     Managed,
-    /// An unmanaged endpoint on a host the built-in registry lists: always
-    /// `unknown`, served by this provider.
     Provider(&'static crate::provider::Provider),
-    /// Any other unmanaged endpoint, which declares `hardware`.
     Declared(Hardware),
-    /// Any other unmanaged endpoint that declares none (or a value this
-    /// darkmux does not know, which preflight refuses).
     Undeclared,
-    /// An endpoint darkmux cannot use as written (`kind()` refuses it).
     Unusable,
-    /// (#3399 review) An unmanaged endpoint whose host darkmux cannot read
-    /// unambiguously ([`readable_host`]): a client may reach a provider there
-    /// that darkmux would not see, so it fixes no answer, the declaration is
-    /// never taken, and every dispatching preflight refuses the endpoint.
+    /// A host darkmux cannot read unambiguously: the declaration is never taken and preflight refuses it.
+    /// Why: #3399.
     UnreadableHost,
 }
 
 impl HardwareBasis {
-    /// The hardware it fixes, when it fixes one.
     pub fn hardware(self) -> Option<Hardware> {
         match self {
             HardwareBasis::Managed => Some(Hardware::SubmittingMachine),
@@ -295,25 +206,14 @@ impl HardwareBasis {
     }
 }
 
-/// (#2902 step 5) What darkmux does when an endpoint's budget is reached.
-/// Registered on the #2947 `ConfigEnum` rule: an unregistered value is
-/// refused at preflight, never resolved to a fallback. `wait` governs the
-/// rolling `window` only (a dispatch's own spend never expires, so nothing
-/// would free room under `tokens_per_dispatch`); there the cap warns.
-///
-/// There is deliberately no action that stops a run: a hard stop is the
-/// operator's own `darkmux mission abort`.
+/// What a breach does; an unregistered value is refused at preflight. No action stops a run: that is
+/// `darkmux mission abort`. Why: #2902.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum BudgetPolicy {
-    /// Nothing is counted.
     Off,
-    /// A breach is surfaced (CLI line, flow record, doctor) and the work
-    /// keeps going.
     Warn,
-    /// Calls to the endpoint pause until the budget has room again (for a
-    /// rolling window: until enough of it has expired), then resume. The
-    /// run is never killed and no work is lost.
+    /// Calls pause until the budget has room again, then resume; no work is lost.
     Wait,
 }
 
@@ -324,79 +224,41 @@ crate::config_enum!(BudgetPolicy, "budget policy", [
 ]);
 
 impl BudgetPolicy {
-    /// True when the policy counts spend at all.
     pub fn counts(self) -> bool {
         !matches!(self, BudgetPolicy::Off)
     }
 }
 
-/// Standard usage limits for one endpoint, managed or not (#3035: "remote"
-/// was the wrong axis, so the old `remote.*` knobs live here, per endpoint).
-///
-/// **Spend limits apply to any endpoint.** `tokens_per_dispatch` caps what
-/// ONE dispatch (one role execution) may spend there; `window` is a rolling
-/// budget (`tokens`, `calls`, or both, over `period`) summed from this
-/// machine's usage records, which carry the endpoint's id (`endpoint_id`),
-/// so the endpoint must be declared in the `endpoints` map and named by id.
-/// `policy` (`off` / `warn` / `wait`, see [`BudgetPolicy`]) says what a
-/// breach does, and absent means `warn` once a budget is set; with none,
-/// nothing is counted. `warn_at` is an early warning at a fraction of the
-/// `window` budget. Under `wait` a dispatch that finds the window full
-/// pauses in place, holding its seat, until the window has room.
-///
-/// **`concurrent_calls` is for an endpoint darkmux does NOT manage.** It is
-/// how many calls to it run at once; absent, they run one at a time and
-/// darkmux says so once per process (it never guesses a number). On a managed
-/// endpoint darkmux's scheduler owns parallelism (residency and the
-/// backend's parallel slots), so declaring it there is refused
-/// ([`ModelEndpoint::validate`]).
+/// Usage limits for one endpoint, managed or not. `concurrent_calls` is refused on a managed endpoint,
+/// whose parallelism the scheduler owns. Why: #3035.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UsageLimits {
-    /// Tokens one dispatch (one role execution) may spend at this endpoint,
-    /// managed or not. Reaching it is surfaced once (`warn`) and the dispatch
-    /// keeps going; `0` is no cap (a `0` bound is unbounded, never
-    /// "instantly"). A whole-run budget is `window`.
+    /// Tokens one dispatch may spend here; `0` is no cap. Why: #3035.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_per_dispatch: Option<u64>,
-    /// Calls in flight at once, on an endpoint darkmux does not manage;
-    /// refused on a managed one. Absent: one at a time, within ONE darkmux
-    /// process (two missions, radio or a fleet job at the same endpoint are not
-    /// serialized together). `0` is unbounded.
+    /// Calls in flight at once within one darkmux process; absent is one, `0` is unbounded. Why: #3035.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrent_calls: Option<u32>,
-    /// A budget over a rolling period of time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<UsageWindow>,
-    /// What a breach does. Absent: `warn` once a budget is set (with no
-    /// budget set, nothing is counted either way). `wait` needs a `window`.
-    /// Read leniently: an unknown value is kept and refused by name at
-    /// preflight.
+    /// Absent: `warn` once a budget is set. `wait` needs a `window`. Why: #2902.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<Lenient<BudgetPolicy>>,
-    /// An early warning at this fraction of the budget (e.g. `0.8`), ahead
-    /// of the at-limit one. Unset: only the at-limit warning fires; darkmux
-    /// never picks a threshold.
+    /// Unset: only the at-limit warning fires; darkmux never picks a threshold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warn_at: Option<f64>,
-    /// (#3160) The longest a `wait` may hold one call, as a period
-    /// (`"30m"`, `"2h"`, `"1d"`). A wait whose window frees later than that
-    /// fails at once, naming when it would have room, instead of holding the
-    /// call past what the caller can outlive (a CI job's timeout). Only
-    /// under `wait`; `0` is no bound; absent, a wait holds until the window
-    /// has room, however long that is.
+    /// The longest a `wait` may hold one call (`"30m"`); a later window fails at once. `0` is no bound.
+    /// Why: #3160.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait: Option<String>,
-    /// Forward-compat overflow.
     #[serde(flatten)]
     #[schemars(skip)]
     pub extras: serde_json::Map<String, serde_json::Value>,
 }
 
-/// A usage budget over a ROLLING period (`"period": "1d"` is the last 24
-/// hours from now, with no calendar reset), in tokens, calls, or both.
+/// A usage budget over a rolling period (no calendar reset), in tokens, calls, or both.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UsageWindow {
-    /// `<n>m`, `<n>h` or `<n>d`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,28 +270,22 @@ pub struct UsageWindow {
     pub extras: serde_json::Map<String, serde_json::Value>,
 }
 
-/// (#3035) How many calls to an unmanaged endpoint run at once, given its declared
-/// `limits.concurrent_calls`: the number (`0` is unbounded, the darkmux bound
-/// convention), else one (darkmux never guesses a number). The one rule; the
-/// scheduler's batches and a fleet receiver's seat book both ask here.
+/// The one width rule: declared `concurrent_calls` (`0` is unbounded), else one. Why: #3035.
 pub fn concurrent_width(declared: Option<u32>) -> usize {
     declared.map_or(1, |n| crate::config_access::jobs_at_once(n as usize))
 }
 
 impl UsageWindow {
-    /// True when a number is set: a window with neither `tokens` nor
-    /// `calls` (the shipped example's all-null shape) is no budget.
+    /// A window with neither `tokens` nor `calls` is no budget.
     pub fn is_set(&self) -> bool {
         self.tokens.is_some() || self.calls.is_some()
     }
 
-    /// The period in seconds, when it parses.
     pub fn period_secs(&self) -> Option<u64> {
         self.period.as_deref().and_then(period_secs)
     }
 }
 
-/// A window budget ready to enforce: the parsed period and the numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowBudget {
     pub period_secs: u64,
@@ -438,9 +294,7 @@ pub struct WindowBudget {
 }
 
 impl UsageLimits {
-    /// One line for `darkmux doctor`, e.g. `500000 tokens/dispatch · 2
-    /// concurrent calls · 2000000 tokens, 400 calls per 1d`. Empty when no
-    /// limit is set.
+    /// One `darkmux doctor` line; empty when no limit is set.
     pub fn summary(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(n) = self.tokens_per_dispatch {
@@ -468,24 +322,19 @@ impl UsageLimits {
         parts.join(" · ")
     }
 
-    /// True when any spend budget is set: the rolling `window`, or a
-    /// per-dispatch cap (a `0` cap is no cap).
     pub fn has_budget(&self) -> bool {
         self.window.as_ref().is_some_and(UsageWindow::is_set) || self.dispatch_cap().is_some()
     }
 
-    /// The per-dispatch token cap, when one is set (`0` is none).
     pub fn dispatch_cap(&self) -> Option<u64> {
         self.tokens_per_dispatch.filter(|n| *n > 0)
     }
 
-    /// (#3160) The `max_wait` bound in seconds, when one is set, parses, and
-    /// is not `0`.
+    /// Why: #3160.
     pub fn max_wait_secs(&self) -> Option<u64> {
         self.max_wait.as_deref().and_then(period_secs).filter(|s| *s > 0)
     }
 
-    /// `warn_at` is a fraction strictly between 0 and 1.
     fn validate_warn_at(&self) -> Result<(), String> {
         match self.warn_at {
             Some(f) if !(f.is_finite() && f > 0.0 && f < 1.0) => {
@@ -495,10 +344,9 @@ impl UsageLimits {
         }
     }
 
-    /// `max_wait` is a period, and it bounds only a `wait`.
     fn validate_max_wait(&self) -> Result<(), String> {
         let Some(m) = self.max_wait.as_deref() else { return Ok(()) };
-        // (zero doctrine) `0` in any unit is no bound, never "instantly".
+        // `0` in any unit is no bound, never "instantly".
         let zero = m.strip_suffix(['m', 'h', 'd']).is_some_and(|n| n.parse() == Ok(0u64));
         if !zero && !is_period(m) {
             return Err(format!("limits.max_wait must be `<n>m`, `<n>h` or `<n>d` (got {m:?})"));
@@ -511,16 +359,12 @@ impl UsageLimits {
         Ok(())
     }
 
-    /// The window budget, when one is set and its period parses.
     pub fn window_budget(&self) -> Option<WindowBudget> {
         let w = self.window.as_ref().filter(|w| w.is_set())?;
         Some(WindowBudget { period_secs: w.period_secs()?, tokens: w.tokens, calls: w.calls })
     }
 
-    /// The policy in force. Written: that value (an unregistered one is an
-    /// error naming it). Absent: `warn` when a budget is set (a window or a
-    /// per-dispatch cap), `off` otherwise, so a budget the operator writes
-    /// warns by default and no budget counts nothing.
+    /// Absent: `warn` when a budget is set, `off` otherwise. An unregistered value is an error naming it.
     pub fn resolved_policy(&self) -> Result<BudgetPolicy, String> {
         match &self.policy {
             Some(Lenient::Known(p)) => Ok(*p),
@@ -530,9 +374,7 @@ impl UsageLimits {
         }
     }
 
-    /// A counting policy needs a budget to govern, and `wait` needs a rolling
-    /// window (a dispatch's own spend never expires, so nothing would free
-    /// room under `tokens_per_dispatch` alone).
+    /// `wait` needs a rolling window: a dispatch's own spend never expires.
     fn validate_policy_has_a_budget(&self, p: BudgetPolicy) -> Result<(), String> {
         if p.counts() && !self.has_budget() {
             return Err(format!(
@@ -551,18 +393,12 @@ impl UsageLimits {
         Ok(())
     }
 
-    /// Shape checks: the window's period, `warn_at`'s range, and the
-    /// policy's value.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(Lenient::Known(p)) = &self.policy {
             self.validate_policy_has_a_budget(*p)?;
         }
         if let Some(w) = &self.window {
-            // (zero doctrine) A `0` on a darkmux bound means unbounded,
-            // never "instantly"; a zero budget would be an eternal wait, so
-            // it is refused rather than read either way. Under `off` the
-            // number is inert (nothing is counted), so it is left alone:
-            // `off` is exactly what the refusal tells the operator to set.
+            // A zero budget would be an eternal wait, so it is refused; under `off` the number is inert.
             let off = matches!(&self.policy, Some(Lenient::Known(p)) if !p.counts());
             for (field, n) in [("tokens", w.tokens), ("calls", w.calls)] {
                 if !off && n == Some(0) {
@@ -598,7 +434,6 @@ impl UsageLimits {
     }
 }
 
-/// `<n>m`, `<n>h` or `<n>d` in seconds, `n >= 1`.
 pub fn period_secs(p: &str) -> Option<u64> {
     let unit = p.chars().last()?;
     let n: u64 = p[..p.len() - unit.len_utf8()].parse().ok().filter(|n| *n >= 1)?;
@@ -611,19 +446,12 @@ pub fn period_secs(p: &str) -> Option<u64> {
     n.checked_mul(per)
 }
 
-/// `<n>m`, `<n>h` or `<n>d` with `n >= 1`.
 fn is_period(p: &str) -> bool {
     period_secs(p).is_some()
 }
 
-/// (#2902 review M1) A value read leniently: the known shape, or whatever was
-/// written when it does not match (a newer darkmux's value, a typo). An
-/// unknown value never fails the registry parse (contract 7); the consumer
-/// that needs the value refuses it by name, and `darkmux doctor` reports it.
-/// It serializes back as the JSON value that was read (a string or object
-/// verbatim; a number outside the integer range comes back in float form,
-/// e.g. `1e+23`). Nothing writes `profiles.json` today, so this matters only
-/// to `profile list --json`.
+/// A value read leniently: the known shape, or what was written. Consumers refuse an unknown value by
+/// name (contract 7). Why: #2902.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Lenient<T> {
@@ -638,7 +466,6 @@ impl<T> From<T> for Lenient<T> {
 }
 
 impl<T> Lenient<T> {
-    /// The known value, or the raw one as a compact string for a message.
     pub fn known(&self) -> Result<&T, String> {
         match self {
             Lenient::Known(v) => Ok(v),
@@ -647,89 +474,51 @@ impl<T> Lenient<T> {
     }
 }
 
-/// How a profile model's endpoint was written. Runtime-only: set by the
-/// deserializer and the registry loader, never serialized itself.
+/// How a profile model's endpoint was written. Runtime-only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum EndpointSource {
-    /// An `endpoints` entry itself, or an inline object on a mission step's
-    /// `config.endpoint`. Never a profile model's own endpoint.
     #[default]
     Inline,
-    /// `"endpoint": "<id>"`, matched to the `endpoints` map's definition,
-    /// whose fields this value now carries.
     Named(String),
-    /// `"endpoint": "<id>"` that no `endpoints` entry defines (or a registry
-    /// that was never passed through the loader's materialization). Carries
-    /// no fields; every consumer refuses it loudly rather than guessing.
+    /// No `endpoints` entry defines it: every consumer refuses it rather than guessing.
     Unresolved(String),
 }
 
-/// An endpoint a model is served from. Absent on a [`crate::ProfileModel`] ⇒
-/// the managed LM Studio default.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ModelEndpoint {
-    /// Base URL of an UNMANAGED OpenAI-compatible server, up to (not
-    /// including) `/chat/completions`, e.g. `https://api.openai.com/v1`.
-    /// A managed endpoint has none: its address is `lmstudio_url`. An
-    /// endpoint with a `url` is one darkmux only sends requests to; one with
-    /// neither `url` nor `managed` is refused (there is no implicit kind).
+    /// Base URL of an unmanaged server, up to `/chat/completions`. An endpoint declares `url` or `managed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// API-version query parameter (Azure OpenAI requires one, e.g.
-    /// `"2025-01-01-preview"`). Unmanaged endpoints only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
-    /// Where the credential lives (a Keychain item name or an env-var name,
-    /// never the secret). Absent ⇒ no auth header.
+    /// Where the credential lives (a Keychain item or env-var name, never the secret).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<EndpointAuth>,
-    /// Reasoning effort requested (`"low"`/`"medium"`/`"high"`, sent verbatim
-    /// as `reasoning_effort` in the `chat-completions` dialect). Absent ⇒ the
-    /// parameter is omitted. Reasoning tokens bill inside
-    /// `max_completion_tokens`, so setting this also raises the hosted
-    /// single-shot cap default (4096 → 16384); an explicit cap still wins.
+    /// Sent verbatim as `reasoning_effort` (chat-completions); raises the hosted single-shot cap default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// What darkmux manages here: `"lmstudio"`, `"tensorfold"` or `"flint"`, or absent for none (see
-    /// [`EndpointKind`]). An endpoint declares `managed` or a `url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed: Option<Lenient<ManagedBackend>>,
-    /// The request shape, when it differs from the kind's default
-    /// ([`EndpointKind::default_dialect`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialect: Option<Lenient<Dialect>>,
-    /// Usage limits and the budget policy (see [`UsageLimits`] for which
-    /// are enforced).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Lenient<UsageLimits>>,
-    /// (#3397) Which machine serves this endpoint (see [`Hardware`]): for a
-    /// `url` endpoint whose host the built-in provider registry does not
-    /// list. A lab run snapshots it when it starts. Read leniently: an
-    /// unknown value is kept and refused by name at preflight (contract 9).
+    /// Why: #3397 (read leniently, contract 9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<Lenient<Hardware>>,
-    /// (#3833) What the endpoint does with a trailing assistant message, when
-    /// it differs from the kind's default
-    /// ([`EndpointKind::default_assistant_prefill`]). Read leniently: an
-    /// unknown value is kept and refused by name at use (contract 9).
+    /// Why: #3833 (read leniently, contract 9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_prefill: Option<Lenient<AssistantPrefill>>,
-    /// (#3448, #3453) The loopback port darkmux serves a Tensorfold or Flint endpoint on.
-    /// Required there and refused on every other endpoint: an LM Studio
-    /// endpoint's address is `lmstudio_url`, an unmanaged one's its `url`.
+    /// Required on a Tensorfold or Flint endpoint, refused elsewhere. Why: #3448, #3453.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// How this value was written. Runtime-only.
     #[serde(skip)]
     pub source: EndpointSource,
-    /// Forward-compat overflow.
     #[serde(flatten)]
     #[schemars(skip)]
     pub extras: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Why an endpoint cannot be used as written. Its `Display` is the whole
-/// operator-facing message, fix included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointError(pub String);
 
@@ -742,18 +531,14 @@ impl std::fmt::Display for EndpointError {
 impl std::error::Error for EndpointError {}
 
 impl ModelEndpoint {
-    /// The managed LM Studio endpoint a model with no `endpoint` runs on.
     pub fn managed_lmstudio() -> Self {
         ModelEndpoint { managed: Some(ManagedBackend::Lmstudio.into()), ..Default::default() }
     }
 
-    /// A reference to `endpoints.<id>` that has not been matched to a
-    /// definition yet (what `"endpoint": "<id>"` deserializes to).
     pub fn reference(id: impl Into<String>) -> Self {
         ModelEndpoint { source: EndpointSource::Unresolved(id.into()), ..Default::default() }
     }
 
-    /// The `endpoints` id this value names, when it was written by id.
     pub fn named_id(&self) -> Option<&str> {
         match &self.source {
             EndpointSource::Named(id) | EndpointSource::Unresolved(id) => Some(id),
@@ -761,10 +546,7 @@ impl ModelEndpoint {
         }
     }
 
-    /// (#3035) The key this endpoint's calls claim a seat under, wherever a seat is
-    /// counted (the scheduler's batches, a fleet receiver's seat book): its
-    /// `endpoints` id, else (an inline endpoint, which has none) its URL, else a
-    /// placeholder. The one derivation; no consumer spells its own.
+    /// The key this endpoint's calls claim a seat under: its id, else its URL. The one derivation. Why: #3035.
     pub fn seat_key(&self) -> String {
         self.named_id()
             .map(str::to_string)
@@ -772,9 +554,8 @@ impl ModelEndpoint {
             .unwrap_or_else(|| "(unnamed endpoint)".to_string())
     }
 
-    /// THE classification: what darkmux does at this endpoint. An unresolved
-    /// reference is an error, never a guess (a dangling id treated as the
-    /// managed default would send the request to LM Studio unannounced).
+    /// THE classification. An unresolved reference is an error: a dangling id read as managed would send
+    /// the request to LM Studio unannounced.
     pub fn kind(&self) -> Result<EndpointKind, EndpointError> {
         if let EndpointSource::Unresolved(id) = &self.source {
             return Err(EndpointError(format!(
@@ -805,21 +586,15 @@ impl ModelEndpoint {
             (None, Some(_)) => EndpointKind::Unmanaged,
         };
         self.port_applies(kind)?;
-        // (#2902 review M3, C5) A managed endpoint's address is the backend's
-        // own (`lmstudio_url`, or a Tensorfold endpoint's `port`) and its
-        // request shape is the backend's. Declaring either otherwise is
-        // refused here, at use, rather than silently sent elsewhere. Only an
-        // EXPLICIT `managed` refuses a `url`/`api_version` (without one, a
-        // `url` means unmanaged).
+        // A managed endpoint's address and request shape are the backend's; declaring others is refused.
+        // Why: #2902.
         if let EndpointKind::Managed(backend) = kind {
             self.managed_fields_apply(backend)?;
         }
         Ok(kind)
     }
 
-    /// (#2902 review M3, C5) The fields a managed endpoint may not declare:
-    /// a `url` or `api_version` of its own (only with an EXPLICIT `managed`)
-    /// and a dialect other than its backend's.
+    /// Why: #2902.
     fn managed_fields_apply(&self, backend: ManagedBackend) -> Result<(), EndpointError> {
         let explicit = self.managed.is_some();
         if explicit && self.url.is_some() {
@@ -846,8 +621,6 @@ impl ModelEndpoint {
         self.managed_dialect_applies(backend)
     }
 
-    /// A managed endpoint speaks its backend's dialect; a declared other one
-    /// would not be honored.
     fn managed_dialect_applies(&self, backend: ManagedBackend) -> Result<(), EndpointError> {
         let speaks = EndpointKind::Managed(backend).default_dialect();
         match &self.dialect {
@@ -869,9 +642,7 @@ impl ModelEndpoint {
         Ok(())
     }
 
-    /// (#3448, #3453) `port` is the address of an endpoint darkmux starts a
-    /// server on (Tensorfold, Flint) and nothing else's: required there,
-    /// refused elsewhere rather than silently ignored.
+    /// Why: #3448, #3453.
     fn port_applies(&self, kind: EndpointKind) -> Result<(), EndpointError> {
         let refuse = |why: String| Err(EndpointError(format!("darkmux: {why}. (#3448)")));
         let backend = match kind {
@@ -901,8 +672,7 @@ impl ModelEndpoint {
         }
     }
 
-    /// The request shape: declared, else `messages` for an Anthropic host
-    /// (#3173), else the kind's default.
+    /// Declared, else `messages` for an Anthropic host (#3173), else the kind's default.
     pub fn resolved_dialect(&self) -> Result<Dialect, EndpointError> {
         let kind = self.kind()?;
         match &self.dialect {
@@ -917,11 +687,8 @@ impl ModelEndpoint {
         }
     }
 
-    /// (#3833) What the endpoint does with a trailing assistant message:
-    /// declared, else the kind's default. A declaration on a `messages`
-    /// endpoint is refused: that dialect never sends a trailing assistant
-    /// message (Claude refuses one), so it carries a cut-off turn forward
-    /// itself and the key would do nothing.
+    /// Declared, else the kind's default. Refused on a `messages` endpoint, which never sends a trailing
+    /// assistant message. Why: #3833.
     pub fn resolved_assistant_prefill(&self) -> Result<AssistantPrefill, EndpointError> {
         let kind = self.kind()?;
         let declared = match &self.assistant_prefill {
@@ -946,13 +713,8 @@ impl ModelEndpoint {
         Ok(declared)
     }
 
-    /// (#3833, contract 9) The first per-endpoint enum this endpoint
-    /// declares with a value this darkmux does not know, among those read
-    /// only where they are used (`hardware`, `assistant_prefill`), as
-    /// `(key, why)`. A registry entry's are refused at preflight by
-    /// `config_enum::bad_endpoint_*`; this is the same rule for an endpoint
-    /// written inline, where no registry pass sees it (a mission step's
-    /// `config.endpoint`).
+    /// The same unregistered-value rule as the registry preflight, for an endpoint written inline (a mission
+    /// step's `config.endpoint`). Why: #3833, contract 9.
     pub fn unregistered_declaration(&self) -> Option<(&'static str, String)> {
         fn unknown<T: crate::config_enum::ConfigEnum>(v: &Option<Lenient<T>>) -> Option<String> {
             let Some(Lenient::Unrecognized(raw)) = v else { return None };
@@ -964,21 +726,13 @@ impl ModelEndpoint {
             .or_else(|| unknown(&self.assistant_prefill).map(|why| ("assistant_prefill", why)))
     }
 
-    /// (#3173) An unmanaged endpoint that declares no dialect, on a host
-    /// whose provider defaults one (Anthropic's: the OpenAI-compatible layer
-    /// there neither caches nor reports caching, so every agent-loop turn
-    /// would pay full input price for the whole conversation again), speaks
-    /// that provider's dialect. The host is matched through the one
-    /// registry ([`crate::provider`]), never as a prefix. A declared dialect
-    /// wins.
+    /// An undeclared dialect on a provider host that defaults `messages` (Anthropic: only it caches) speaks it;
+    /// the host is matched through `crate::provider`. Why: #3173.
     fn speaks_messages_by_host(&self) -> bool {
         self.dialect.is_none() && self.provider().is_some_and(|p| p.default_dialect == Some(Dialect::Messages))
     }
 
-    /// (#3397) The provider the built-in registry lists for this unmanaged
-    /// endpoint's host, however the URL spells it (any case, an explicit
-    /// port, a trailing dot); `None` for an unlisted host or a managed
-    /// endpoint.
+    /// Why: #3397.
     pub fn provider(&self) -> Option<&'static crate::provider::Provider> {
         match self.kind() {
             Ok(EndpointKind::Unmanaged) => self.url.as_deref().and_then(|u| readable_host(u).ok()),
@@ -987,10 +741,7 @@ impl ModelEndpoint {
         .and_then(|h| crate::provider::provider_of_host(&h))
     }
 
-    /// (#3399 review) Why darkmux cannot read this unmanaged endpoint's host
-    /// unambiguously ([`readable_host`]); `None` when it can, and for a
-    /// managed or unusable endpoint. Every dispatching preflight refuses an
-    /// endpoint with one (`config_enum::invalid_endpoint_hosts`).
+    /// Why: #3399.
     pub fn host_problem(&self) -> Option<String> {
         match self.kind() {
             Ok(EndpointKind::Unmanaged) => readable_host(self.url.as_deref().unwrap_or_default()).err(),
@@ -998,7 +749,6 @@ impl ModelEndpoint {
         }
     }
 
-    /// (#3397) How darkmux knows which machine serves this endpoint.
     pub fn hardware_basis(&self) -> HardwareBasis {
         match self.kind() {
             Err(_) => HardwareBasis::Unusable,
@@ -1012,23 +762,17 @@ impl ModelEndpoint {
         }
     }
 
-    /// THE chat-completions URL builder. Managed: the configured LM Studio
-    /// URL normalized to its `/v1` root (`config_access::lmstudio_url`).
-    /// Unmanaged: `{url}/chat/completions`, plus `?api-version=` when set;
-    /// `{url}/messages` in the `messages` dialect (#3162).
+    /// THE chat-completions URL builder. Why: #3162.
     pub fn chat_url(&self) -> Result<String, EndpointError> {
         match self.kind()? {
             EndpointKind::Managed(ManagedBackend::Lmstudio) => {
                 Ok(lmstudio_chat_url(&crate::config_access::lmstudio_url()))
             }
-            // `kind()` is Tensorfold or Flint only with a nonzero `port`.
-            // Loopback by construction: darkmux starts the server bound
-            // there (#3448, #3453).
+            // Why: #3448, #3453: `kind()` guarantees a nonzero `port`, and darkmux binds the server to loopback.
             EndpointKind::Managed(ManagedBackend::Tensorfold | ManagedBackend::Flint) => {
                 Ok(lmstudio_chat_url(&format!("http://127.0.0.1:{}", self.port.unwrap_or_default())))
             }
             EndpointKind::Unmanaged => {
-                // `kind()` is Unmanaged only when a url is set.
                 let base = self.url.as_deref().unwrap_or_default().trim_end_matches('/');
                 if self.resolved_dialect()? == Dialect::Messages {
                     return Ok(format!("{base}/messages"));
@@ -1041,8 +785,6 @@ impl ModelEndpoint {
         }
     }
 
-    /// The limits line for doctor: the summary, `(unreadable)` when the
-    /// value did not parse, empty when none are set.
     pub fn limits_summary(&self) -> String {
         match &self.limits {
             None => String::new(),
@@ -1051,16 +793,12 @@ impl ModelEndpoint {
         }
     }
 
-    /// (#2902 step 5) The endpoint's readable limits, `None` when absent or
-    /// unreadable (an unreadable `limits` is `validate`'s finding).
+    /// Why: #2902.
     pub fn known_limits(&self) -> Option<&UsageLimits> {
         self.limits.as_ref().and_then(|l| l.known().ok())
     }
 
-    /// The host (authority, userinfo stripped) of an unmanaged endpoint's
-    /// URL, for labels and debug lines. `None` for a managed endpoint. Never
-    /// the path (an Azure deployment URL embeds the deployment name) and
-    /// never credentials (a `https://tok@proxy/v1` URL keeps its token out).
+    /// The host of an unmanaged URL, never the path (an Azure deployment name) or credentials.
     pub fn host(&self) -> Option<String> {
         match self.kind() {
             Ok(EndpointKind::Unmanaged) => self.url.as_deref().and_then(url_host),
@@ -1068,14 +806,10 @@ impl ModelEndpoint {
         }
     }
 
-    /// A declared field the resolved dialect never sends is refused beside it
-    /// rather than silently dropped: `reasoning_effort` in a declared
-    /// `chat-completions-max-tokens` or `messages`, `api_version` in
-    /// `messages` (#3162).
+    /// A declared field the resolved dialect never sends is refused, not dropped. Why: #3162.
     fn fields_the_dialect_sends(&self, dialect: Dialect) -> Result<(), String> {
         let effort_unsent = matches!(dialect, Dialect::ChatCompletionsMaxTokens | Dialect::Messages);
-        // (#3173) An inferred `messages` has no declared dialect to drop: the
-        // remedy names where it came from and how to keep the old shape.
+        // Why: #3173.
         let remedy = if self.speaks_messages_by_host() {
             let host = self.host().unwrap_or_default();
             let host = crate::panel_audience::host_of(&host).trim_end_matches('.').to_ascii_lowercase();
@@ -1096,8 +830,7 @@ impl ModelEndpoint {
         Ok(())
     }
 
-    /// Coherence of the endpoint AS WRITTEN (no I/O; the credential's
-    /// presence is `darkmux doctor`'s live check). Returns the reason.
+    /// Coherence as written, with no I/O (credential presence is doctor's live check).
     pub fn validate(&self) -> Result<(), String> {
         let kind = self.kind().map_err(|e| e.0)?;
         let dialect = self.resolved_dialect().map_err(|e| e.0)?;
@@ -1111,8 +844,7 @@ impl ModelEndpoint {
         }
         self.fields_the_dialect_sends(dialect)?;
         if let Some(auth) = &self.auth {
-            // (#1312) A credential SOURCE must be declared: the Keychain item
-            // (`keychain`) or the env-var name (`key_env`). One is enough.
+            // Why: #1312.
             if auth.auth_type.is_some()
                 && auth.keychain.as_deref().unwrap_or("").is_empty()
                 && auth.key_env.as_deref().unwrap_or("").is_empty()
@@ -1126,25 +858,18 @@ impl ModelEndpoint {
         self.declarations_apply()
     }
 
-    /// The endpoint's own declarations as written: `assistant_prefill`
-    /// (#3833), `hardware` (#3397) and `limits`.
     fn declarations_apply(&self) -> Result<(), String> {
         self.resolved_assistant_prefill().map_err(|e| e.0)?;
         self.hardware_applies()?;
         self.validate_limits()
     }
 
-    /// (#3397) `hardware` is declared only where darkmux cannot tell on its
-    /// own: a managed endpoint is always the submitting machine, and a host
-    /// the provider registry lists is always `unknown`.
+    /// Why: #3397.
     fn hardware_applies(&self) -> Result<(), String> {
         self.misplaced_hardware().map_or(Ok(()), Err)
     }
 
-    /// (#3397) Why this endpoint's `hardware` is not the operator's to set,
-    /// when it is not: a managed endpoint is always the submitting machine,
-    /// and a host the provider registry lists is always `unknown`. Every
-    /// dispatching preflight refuses it (`config_enum::misplaced_endpoint_hardware`).
+    /// Why: #3397.
     pub fn misplaced_hardware(&self) -> Option<String> {
         self.hardware.as_ref()?;
         self.hardware_misplaced_on(self.hardware_basis())
@@ -1164,10 +889,8 @@ impl ModelEndpoint {
         }
     }
 
-    /// THE rule (#3035) that `limits.concurrent_calls` is for an endpoint
-    /// darkmux does not manage: `Err` with the operator's message when a
-    /// managed endpoint declares it. Preflight, doctor and the runtime gate
-    /// all ask here.
+    /// THE rule that `limits.concurrent_calls` is for an unmanaged endpoint; preflight, doctor and the runtime
+    /// gate all ask here. Why: #3035.
     pub fn concurrent_calls_allowed(&self) -> Result<(), String> {
         let declared = self.known_limits().is_some_and(|l| l.concurrent_calls.is_some());
         if declared && self.kind().is_ok_and(EndpointKind::is_managed) {
@@ -1176,8 +899,7 @@ impl ModelEndpoint {
         Ok(())
     }
 
-    /// The endpoint's `limits` as written: readable, every shape rule, and no
-    /// `concurrent_calls` on a managed endpoint (#3035).
+    /// Why: #3035.
     fn validate_limits(&self) -> Result<(), String> {
         match &self.limits {
             None => Ok(()),
@@ -1193,26 +915,19 @@ impl ModelEndpoint {
     }
 }
 
-/// The `/v1` root of an LM Studio base URL: a trailing `/` and a trailing
-/// `/v1` are both tolerated, so `http://h:1234`, `http://h:1234/` and
-/// `http://h:1234/v1` all yield `http://h:1234/v1`.
+/// The `/v1` root of an LM Studio base URL; a trailing `/` and `/v1` are both tolerated.
 pub fn lmstudio_v1_base(base: &str) -> String {
     let base = base.trim_end_matches('/').trim_end_matches("/v1");
     format!("{base}/v1")
 }
 
-/// The chat-completions URL of an LM Studio server at `base` (any spelling
-/// [`lmstudio_v1_base`] accepts). The managed arm of
-/// [`ModelEndpoint::chat_url`], exposed for the callers that are handed an
-/// explicit base (the mock-model harness).
+/// The managed arm of `ModelEndpoint::chat_url`, for callers handed an explicit base.
 pub fn lmstudio_chat_url(base: &str) -> String {
     format!("{}/chat/completions", lmstudio_v1_base(base))
 }
 
-/// The port `url` is dialed on: the one it names, else its scheme's.
 pub fn url_port(url: &str) -> Option<u16> {
     let (scheme, _) = url.split_once("://")?;
-    // A host `url_host` accepts closes any `[` it opens.
     let hostport = url_host(url)?;
     let after_host = match hostport.strip_prefix('[') {
         Some(v6) => v6.split_once(']').map_or("", |(_, tail)| tail),
@@ -1224,7 +939,6 @@ pub fn url_port(url: &str) -> Option<u16> {
     }
 }
 
-/// The port a URL scheme dials when the URL names none.
 fn scheme_port(scheme: &str) -> Option<u16> {
     match scheme.to_ascii_lowercase().as_str() {
         "http" => Some(80),
@@ -1233,32 +947,20 @@ fn scheme_port(scheme: &str) -> Option<u16> {
     }
 }
 
-/// The authority of `url` with any userinfo stripped: `https://tok@h:1/p`
-/// → `h:1`. `None` when `url` has no `scheme://`.
+/// The authority of `url` without userinfo (`https://tok@h:1/p` gives `h:1`).
 pub fn url_host(url: &str) -> Option<String> {
     let (_, rest) = url.split_once("://")?;
-    // (#3079) The transport ends the authority at the first `/`, `?` or `#`;
-    // userinfo is then everything before the authority's last `@`. Malformed
-    // userinfo (a delimiter inside it) leaves a non-host remainder: `None`.
+    // Why: #3079: the authority ends at the first `/`, `?` or `#`; userinfo is before its last `@`.
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     is_hostport(hostport).then(|| hostport.to_string())
 }
 
-/// (#3399 review) IDNA's full stops, which a WHATWG URL parser (the one
-/// behind `ureq` and Node's `URL`) maps to `.`.
+/// Why: #3399.
 const IDN_FULL_STOPS: [char; 3] = ['\u{3002}', '\u{FF0E}', '\u{FF61}'];
 
-/// (#3399 review) The host (and port) of an unmanaged endpoint's `url` as
-/// every client would read it, or why darkmux cannot read it unambiguously.
-/// Two spellings are normalized the way a WHATWG parser does: IDNA's full
-/// stops become `.`, and an empty port (`host:`) is the scheme's default.
-/// Anything a client might read differently from darkmux fails closed
-/// (#3079, the same rule as [`url_names_this_machine`]): a backslash (WHATWG
-/// reads it as `/`, curl does not), whitespace or a control character, a
-/// percent-encoded host, any other non-ASCII host, or an authority that is
-/// not a host and an optional numeric port. Userinfo is dropped and never
-/// named in the reason.
+/// The host of an unmanaged `url` as every client reads it, or why it is ambiguous (fails closed, never
+/// naming userinfo). Why: #3399, #3079.
 pub fn readable_host(url: &str) -> Result<String, String> {
     if let Some(c) = url.chars().find(|c| *c == '\\' || c.is_whitespace() || c.is_control()) {
         let what = if c == '\\' { "a backslash".to_string() } else { format!("the character U+{:04X}", c as u32) };
@@ -1285,9 +987,7 @@ pub fn readable_host(url: &str) -> Result<String, String> {
     }
 }
 
-/// Whether `host` (no port; an IPv6 literal in brackets) names this machine:
-/// `localhost` (any case), all of `127.0.0.0/8`, the unspecified `0.0.0.0`
-/// and `[::]`, and IPv6 loopback in any spelling.
+/// `localhost`, `127.0.0.0/8`, `0.0.0.0`, `[::]` and IPv6 loopback in any spelling.
 pub fn host_means_this_machine(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
@@ -1298,12 +998,8 @@ pub fn host_means_this_machine(host: &str) -> bool {
     host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback() || a.is_unspecified())
 }
 
-/// (#316) Whether a request to `url` is answered on this machine, judged by
-/// the host the transport actually dials ([`url_host`], #3079: the authority
-/// ends at the first `/`, `?` or `#`). A URL whose host cannot be read is not.
-/// Neither is one any client might read differently: a backslash (a WHATWG
-/// parser, the runtime's `url` crate, reads it as `/`; curl does not), or any
-/// character that is not printable ASCII. Fails closed.
+/// Judged by the host the transport dials; anything a client might read differently fails closed.
+/// Why: #316, #3079.
 pub fn url_names_this_machine(url: &str) -> bool {
     if url.chars().any(|c| c == '\\' || !c.is_ascii_graphic()) {
         return false;
@@ -1317,13 +1013,8 @@ pub fn url_names_this_machine(url: &str) -> bool {
     host_means_this_machine(host)
 }
 
-/// (#316, operator decision 2026-10-17) THE data-boundary predicate: whether
-/// a brain of `kind` at `endpoint` sends the conversation off this machine.
-/// A managed model (LM Studio here) stays; so does an unmanaged endpoint
-/// that is this machine's `default_engine` and is reached on loopback, "local
-/// like LM Studio". Any other unmanaged endpoint leaves, including the
-/// default engine on another host, and so does an unmanaged brain with no
-/// endpoint to read (fails closed).
+/// THE data-boundary predicate: only a managed model, or the loopback `default_engine`, stays on this
+/// machine; everything else fails closed. Why: #316.
 pub fn brain_leaves_this_machine(kind: EndpointKind, endpoint: Option<&ModelEndpoint>, default_engine: &str) -> bool {
     match kind {
         EndpointKind::Managed(_) => false,
@@ -1336,8 +1027,6 @@ pub fn brain_leaves_this_machine(kind: EndpointKind, endpoint: Option<&ModelEndp
     }
 }
 
-/// A valid host (a bracketed IPv6 literal, or `[A-Za-z0-9._-]+`) plus an
-/// optional numeric port.
 fn is_hostport(s: &str) -> bool {
     let (host_ok, port) = if let Some(v6) = s.strip_prefix('[') {
         let Some((inner, tail)) = v6.split_once(']') else { return false };
@@ -1350,47 +1039,35 @@ fn is_hostport(s: &str) -> bool {
     host_ok && port.is_none_or(|p| p.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
 }
 
-/// (#3035) Why `limits.concurrent_calls` is refused on a managed endpoint.
+/// Why: #3035.
 const CONCURRENT_CALLS_ON_MANAGED: &str = "`limits.concurrent_calls` is for an endpoint darkmux does not \
      manage: on a managed endpoint darkmux's scheduler owns parallelism (residency and the backend's parallel \
      slots), so it is not yours to set. Remove it; the spend limits (`tokens_per_dispatch`, `window`, `policy`, \
      `warn_at`) do apply here";
 
-/// Auth for an endpoint. The secret is **never** stored here — only where it
-/// lives: a macOS Keychain item *name* and/or an environment variable's
-/// *name*. The machine holding the item is the endpoint's keymaster.
+/// Where an endpoint's secret lives (a Keychain item name or env-var name); never the secret itself.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EndpointAuth {
-    /// Header mechanics: `api-key` or `bearer`. Absent ⇒ no auth header.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub auth_type: Option<EndpointAuthType>,
-    /// macOS Keychain item name holding the secret. Read at runtime; never
-    /// logged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keychain: Option<String>,
-    /// (#1312) NAME of an environment variable holding the key. When set AND
-    /// present in the environment it is used verbatim and the Keychain is
-    /// never read (the headless-runner escape hatch).
+    /// Why: #1312: when set and present, used verbatim and the Keychain is never read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_env: Option<String>,
-    /// Forward-compat overflow.
     #[serde(flatten)]
     #[schemars(skip)]
     pub extras: serde_json::Map<String, serde_json::Value>,
 }
 
-/// The header mechanics for an endpoint's auth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum EndpointAuthType {
-    /// `api-key: <secret>`.
     ApiKey,
-    /// `Authorization: Bearer <secret>`.
     Bearer,
 }
 
 impl EndpointAuthType {
-    /// The header name this mechanic sends.
     pub fn header_name(self) -> &'static str {
         match self {
             EndpointAuthType::ApiKey => "api-key",
@@ -1399,26 +1076,17 @@ impl EndpointAuthType {
     }
 }
 
-/// Where an endpoint's credential comes from, in THE precedence order (the
-/// one place it is written): a declared env var that is present > the
-/// declared Keychain item. Names only; the value is read by the caller that
-/// sends the request, never here.
+/// THE credential precedence: a present declared env var, then the Keychain item. Names only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialSource<'a> {
-    /// No auth header is sent (no `auth`, or no `auth.type`).
     NoHeader,
-    /// The declared env var, present and non-empty in this environment.
     Env(&'a str),
-    /// The declared Keychain item.
     Keychain(&'a str),
-    /// A header is required but nothing resolves: `key_env` (if declared)
-    /// is not set here, and no Keychain item is declared.
     Missing { key_env: Option<&'a str> },
 }
 
 impl EndpointAuth {
-    /// THE credential-source precedence (see [`CredentialSource`]). Reads the
-    /// environment for the declared variable's PRESENCE only.
+    /// Reads the declared variable's presence only.
     pub fn credential_source(&self) -> CredentialSource<'_> {
         if self.auth_type.is_none() {
             return CredentialSource::NoHeader;
@@ -1436,8 +1104,7 @@ impl EndpointAuth {
     }
 }
 
-/// The schema of `ProfileModel.endpoint` (read through [`endpoint_field`]): an
-/// id naming an `endpoints` entry. Used only as `#[schemars(with)]`.
+/// Why: #2902.
 pub struct EndpointFieldSchema;
 
 impl schemars::JsonSchema for EndpointFieldSchema {
@@ -1450,11 +1117,7 @@ impl schemars::JsonSchema for EndpointFieldSchema {
     }
 }
 
-/// `serde(with)` for `ProfileModel.endpoint`: a string names an `endpoints`
-/// entry by id, and nothing else reads (an inline object is refused, naming
-/// the rewrite). A named endpoint serializes back as its id (a quarantined
-/// `endpoints` entry is not in the loaded registry at all, like a
-/// quarantined profile).
+/// A string names an `endpoints` entry by id; an inline object is refused, naming the rewrite. Why: #2902.
 pub(crate) mod endpoint_field {
     use super::*;
 
@@ -1463,8 +1126,6 @@ pub(crate) mod endpoint_field {
             None => s.serialize_none(),
             Some(ep) => match ep.named_id() {
                 Some(id) => s.serialize_some(id),
-                // Only an in-memory value built without an id has none; a
-                // loaded registry's model endpoint always names one.
                 None => s.serialize_some(ep),
             },
         }
@@ -1500,9 +1161,7 @@ pub(crate) mod endpoint_field {
 #[cfg(test)]
 mod tests {
 
-    /// (#2947) `serde`'s spelling of each endpoint enum value and its
-    /// `ConfigEnum` token are the same string, for every variant, so the
-    /// help/doctor value list is exactly what the deserializer accepts.
+    /// Why: #2947.
     #[test]
     fn serde_spelling_matches_the_config_enum_token() {
         use crate::config_enum::ConfigEnum;
@@ -1522,7 +1181,7 @@ mod tests {
     use super::*;
     use crate::ProfileModel;
 
-    /// (#3035) One width rule: absent is one at a time, `0` is unbounded.
+    /// Why: #3035.
     #[test]
     fn concurrent_width_is_one_unless_declared_and_zero_is_unbounded() {
         assert_eq!(concurrent_width(None), 1);
@@ -1530,7 +1189,7 @@ mod tests {
         assert_eq!(concurrent_width(Some(0)), usize::MAX);
     }
 
-    /// (#3035) One key rule: the id, else the URL, else a placeholder.
+    /// Why: #3035.
     #[test]
     fn seat_key_is_the_id_else_the_url() {
         assert_eq!(ModelEndpoint::reference("azure").seat_key(), "azure");
@@ -1543,9 +1202,7 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
 
-    /// What darkmux does at an endpoint is declared, never inferred: `managed`
-    /// or a `url`. A model with no endpoint is the managed default; an
-    /// endpoint declaring neither is refused.
+    /// Why: #2902.
     #[test]
     fn kind_is_declared_and_never_implied() {
         let r = registry(
@@ -1581,8 +1238,7 @@ mod tests {
         assert_eq!(out["endpoint"], "azure-east");
     }
 
-    /// A profile model's inline endpoint object is refused at parse, naming
-    /// the rewrite.
+    /// Why: #2902.
     #[test]
     fn an_inline_object_is_refused_naming_the_rewrite() {
         for object in [r#"{"url":"https://h/v1"}"#, r#"{"url":5}"#, "{}"] {
@@ -1633,9 +1289,7 @@ mod tests {
         assert!(ModelEndpoint::reference("nope").chat_url().is_err());
     }
 
-    /// (#3173) An `api.anthropic.com` endpoint that declares no dialect is
-    /// sent the Messages API, the only way its prompt caching applies. A
-    /// declared dialect still wins, and other hosts keep the kind's default.
+    /// Why: #3173.
     #[test]
     fn an_anthropic_endpoint_with_no_dialect_speaks_messages() {
         let ep = |url: &str, dialect: Option<Dialect>| ModelEndpoint { url: Some(url.into()), dialect: dialect.map(Into::into), ..Default::default() };
@@ -1660,8 +1314,7 @@ mod tests {
         );
     }
 
-    /// (#3162) The `messages` dialect's URL is `{url}/messages`, and the two
-    /// fields it never sends are refused beside it rather than dropped.
+    /// Why: #3162.
     #[test]
     fn a_messages_endpoint_posts_to_messages_and_refuses_fields_it_cannot_send() {
         let claude = ModelEndpoint {
@@ -1687,24 +1340,20 @@ mod tests {
         assert_eq!(url_host("no-scheme.example/v1"), None);
     }
 
-    /// (#3079) The transport ends the authority at the FIRST `/`, `?` or `#`,
-    /// so an `@` in the path is path, and userinfo holding a delimiter is a
-    /// malformed authority that fails closed (labeled "remote"), not a host
-    /// found past the delimiter.
+    /// Why: #3079.
     #[test]
     fn a_url_names_this_machine_only_by_the_host_the_transport_dials() {
         for url in ["http://127.0.0.1:8080/v1", "http://localhost:8080/v1", "http://LOCALHOST/v1", "http://[::1]:8080/v1", "http://127.9.9.9/v1"] {
             assert!(url_names_this_machine(url), "{url}");
         }
-        // (#316 review) The authority ends at `?` and `#` as well as `/`: these
-        // dial example.invalid, whatever follows the `@`.
+        // Why: #316.
         for url in [
             "http://example.invalid?@127.0.0.1:9/v1",
             "http://example.invalid#@127.0.0.1:9/v1",
             "http://127.0.0.1@evil.example/v1",
             "http://localhost.evil.example/v1",
             "http://evil.example/127.0.0.1/v1",
-            // (#316 re-review) The runtime's `url` crate reads `\` as `/`.
+            // The runtime's `url` crate reads `\` as `/`.
             "http://example.invalid\\@127.0.0.1:9/v1",
             "http://mlx.evil.example\\@localhost:8080/v1",
             "http://127.0.0.1:8080/v1 ",
@@ -1742,8 +1391,7 @@ mod tests {
         }
     }
 
-    /// (#3079) A bracketed host is an IPv6 literal only when it has a colon AND
-    /// holds nothing but hex digits, colons and dots; anything else fails closed.
+    /// Why: #3079.
     #[test]
     fn url_host_accepts_a_bracketed_host_only_when_it_is_an_ipv6_literal() {
         assert_eq!(url_host("http://[fe80::1]/v1").as_deref(), Some("[fe80::1]"));
@@ -1802,9 +1450,7 @@ mod tests {
         assert_eq!(ok.validate(), Ok(()));
     }
 
-    /// (#2902 step 5, zero doctrine) A window of 0 tokens or 0 calls is not
-    /// a budget: refused, naming the field and the way to turn a budget
-    /// off. Unset stays fine, and so does `policy: off` with a real number.
+    /// Why: #2902.
     #[test]
     fn a_zero_window_is_refused_and_names_policy_off() {
         let with_policy = |policy: Option<BudgetPolicy>, tokens: Option<u64>, calls: Option<u64>| ModelEndpoint {
@@ -1825,8 +1471,7 @@ mod tests {
         let c = with(None, Some(0)).validate().unwrap_err();
         assert!(c.contains("limits.window.calls is 0") && c.contains("set policy off"), "{c}");
         assert_eq!(with(Some(1), Some(1)).validate(), Ok(()));
-        // (5th review MF2) Under `off` the number is inert: the operator did
-        // what the refusal asks, so it is not refused. `warn` and `wait` are.
+        // Under `off` the number is inert, so it is not refused.
         assert_eq!(with_policy(Some(BudgetPolicy::Off), Some(0), Some(0)).validate(), Ok(()), "off + 0 is fine");
         for p in [BudgetPolicy::Warn, BudgetPolicy::Wait] {
             assert!(with_policy(Some(p), Some(0), None).validate().unwrap_err().contains("is 0"), "{p:?} + 0");
@@ -1898,11 +1543,7 @@ mod tests {
         assert_eq!(errors.len(), 3, "{errors:?}");
     }
 
-    /// (#2902 review M1) The three new fields read leniently: a value this
-    /// binary does not know (a NEWER darkmux's `"managed": "machine"`, a
-    /// typo'd dialect, a limit written as a string) never fails the parse,
-    /// serializes back as the value read, and is refused where it matters: at use for
-    /// `managed`/`dialect` (they decide routing), in `validate` for all three.
+    /// Why: #2902.
     #[test]
     fn unknown_values_in_the_new_fields_read_leniently_and_are_refused_at_use() {
         let r = registry(
@@ -1933,11 +1574,7 @@ mod tests {
         assert_eq!(ep.limits_summary(), "(unreadable)");
     }
 
-    /// (#2902 review M3, C5) A managed endpoint's address is `lmstudio_url`
-    /// and its request shape is LM Studio's: an explicit `managed` that also
-    /// declares a `url`, an `api_version` or another dialect is refused at
-    /// use (never silently sent to the local LM Studio). An endpoint that
-    /// declares neither `managed` nor `url` is refused too.
+    /// Why: #2902.
     #[test]
     fn a_managed_endpoint_that_declares_an_address_or_dialect_is_refused_at_use() {
         for (json, needle) in [
@@ -1956,10 +1593,7 @@ mod tests {
         assert_eq!(ok.kind().unwrap(), EndpointKind::Managed(ManagedBackend::Lmstudio));
     }
 
-    /// (#2902 review C6) Each distinct inline endpoint gets a UNIQUE
-    /// suggested id: two deployments on one host are told apart by the
-    /// deployment, the same definition shared by two models gets one id, and
-    /// an id `endpoints` already defines is never suggested again.
+    /// Why: #2902.
     #[test]
     fn inline_rewrites_suggest_a_unique_id_per_distinct_endpoint() {
         let doc: serde_json::Value = serde_json::from_str(
@@ -1992,11 +1626,7 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
 
-    /// (#3035) `concurrent_calls` is a limit on an endpoint darkmux does NOT
-    /// manage. On a managed one the scheduler owns parallelism (residency and
-    /// the backend's parallel slots), so declaring it is refused by
-    /// `validate`, naming the scheduler; the spend limits stay legal there.
-    /// The decision is `is_managed()`, never "is LM Studio".
+    /// Why: #3035.
     #[test]
     fn concurrent_calls_on_a_managed_endpoint_is_refused_naming_the_scheduler() {
         let managed = ep(r#"{"managed":"lmstudio","limits":{"concurrent_calls":2}}"#);
@@ -2011,10 +1641,7 @@ mod tests {
         assert!(unmanaged.validate().is_ok(), "{:?}", unmanaged.validate());
     }
 
-    /// (#3035) The per-dispatch cap is a budget in its own right: with only
-    /// `tokens_per_dispatch` set the policy defaults to `warn`; `wait` needs a
-    /// rolling `window` (a dispatch's own spend never expires, so nothing
-    /// would free room); a policy with no budget at all still refuses.
+    /// Why: #3035.
     #[test]
     fn the_per_dispatch_cap_counts_by_default_and_wait_needs_a_window() {
         let cap_only: UsageLimits = serde_json::from_str(r#"{"tokens_per_dispatch":9000}"#).unwrap();
@@ -2047,8 +1674,7 @@ mod tests {
         assert_eq!(UsageLimits::default().summary(), "");
     }
 
-    /// (#3160) `max_wait` bounds how long a `wait` may hold a call: a period
-    /// like the window's, meaningful only under `wait`, `0` is no bound.
+    /// Why: #3160.
     #[test]
     fn max_wait_is_a_period_that_applies_only_under_wait() {
         let window = || Some(UsageWindow { period: Some("30d".into()), tokens: Some(100), ..Default::default() });
@@ -2066,10 +1692,7 @@ mod tests {
         assert!(why.contains("max_wait") && why.contains("`wait`"), "{why}");
     }
 
-    /// (#3397) Caching reads the same registry as served-on: only the
-    /// provider whose row defaults `messages` (Anthropic) is sent it; every
-    /// other listed provider keeps the unmanaged default, and so does a
-    /// lookalike host.
+    /// Why: #3397.
     #[test]
     fn only_the_registry_row_that_defaults_messages_is_sent_it() {
         let ep = |url: &str| ModelEndpoint { url: Some(url.into()), ..Default::default() };
@@ -2088,9 +1711,7 @@ mod tests {
         assert_eq!(ModelEndpoint::managed_lmstudio().provider(), None, "a managed endpoint has no host");
     }
 
-    /// (#3397) Which machine served an endpoint: managed is the submitting
-    /// machine, a listed host is its provider's (`unknown`), any other `url`
-    /// endpoint says so itself, and one that does not is undeclared.
+    /// Why: #3397.
     #[test]
     fn hardware_is_fixed_for_managed_and_listed_hosts_and_declared_otherwise() {
         let ep = |json: &str| -> ModelEndpoint { serde_json::from_str(json).unwrap() };
@@ -2109,10 +1730,7 @@ mod tests {
         assert_eq!(ModelEndpoint::reference("gone").hardware_basis(), HardwareBasis::Unusable);
     }
 
-    /// (#3833) Whether an endpoint continues a trailing assistant message:
-    /// LM Studio does; every other kind is assumed to restart it (a prefill
-    /// sent to one silently starts the turn over, while the note works
-    /// everywhere). A declaration wins, in either direction.
+    /// Why: #3833.
     #[test]
     fn assistant_prefill_defaults_by_kind_and_can_be_declared() {
         let ep = |json: &str| -> ModelEndpoint { serde_json::from_str(json).unwrap() };
@@ -2127,11 +1745,7 @@ mod tests {
         assert_eq!(AssistantPrefill::Continues.as_str(), "continues");
     }
 
-    /// (#3833, contract 9) An unknown value reads leniently, is written back
-    /// as read, and is refused at use naming the valid values, never read as
-    /// either one. On a `messages` endpoint a declaration is refused: that
-    /// dialect never sends a trailing assistant message (Claude refuses one),
-    /// so it carries a cut-off turn forward itself and the key does nothing.
+    /// Why: #3833.
     #[test]
     fn assistant_prefill_refuses_an_unknown_value_and_a_messages_endpoint() {
         let ep = |json: &str| -> ModelEndpoint { serde_json::from_str(json).unwrap() };
@@ -2155,8 +1769,7 @@ mod tests {
         );
     }
 
-    /// (#3397) `hardware` where darkmux already knows the answer is refused
-    /// beside it rather than silently ignored.
+    /// Why: #3397.
     #[test]
     fn hardware_on_a_managed_endpoint_or_a_listed_host_is_refused() {
         let ep = |json: &str| -> ModelEndpoint { serde_json::from_str(json).unwrap() };
@@ -2167,12 +1780,7 @@ mod tests {
         assert_eq!(ep(r#"{"url":"http://studio.local:8080/v1","hardware":"unknown"}"#).validate(), Ok(()));
     }
 
-    /// (#3399 review) False NEGATIVES: a provider's host spelled the way a
-    /// WHATWG parser (`ureq`, Node's `URL`) or curl still reaches it is never
-    /// taken as `submitting-machine`. An empty port and IDNA's full stops are
-    /// read as the provider, so the registry's answer and its dialect hold;
-    /// a spelling darkmux cannot read unambiguously fixes no answer at all
-    /// and names why, without echoing the URL's credentials.
+    /// Why: #3399.
     #[test]
     fn a_provider_host_however_a_client_spells_it_is_never_the_submitting_machine() {
         let ep = |url: &str| -> ModelEndpoint {
@@ -2204,7 +1812,6 @@ mod tests {
             let why = e.host_problem().unwrap_or_else(|| panic!("{url}: a reason"));
             assert!(!why.contains("tok"), "{url}: the reason never names credentials: {why}");
         }
-        // Each reason names what darkmux could not read.
         for (url, says) in [
             ("https://api.anthropic.com\\v1", "backslash"),
             ("https://api.anth\tropic.com/v1", "U+0009"),
@@ -2220,10 +1827,7 @@ mod tests {
         assert_eq!(ModelEndpoint::managed_lmstudio().host_problem(), None);
     }
 
-    /// (#3448) A Tensorfold endpoint is managed (darkmux starts the server and
-    /// chooses its model) and is served on this machine at its own `port`:
-    /// no `url`, no provider, the submitting machine's hardware, and the
-    /// dialect proven against `tensorfold-native serve` on this machine.
+    /// Why: #3448.
     #[test]
     fn a_tensorfold_endpoint_is_managed_and_served_on_its_port() {
         let tf = ep(r#"{"managed":"tensorfold","port":8091}"#);
@@ -2238,11 +1842,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&tf).unwrap(), serde_json::json!({"managed": "tensorfold", "port": 8091}));
     }
 
-    /// (#3448) `port` is where darkmux serves a Tensorfold endpoint, and only
-    /// that: a Tensorfold endpoint without one, or with a `url`, `api_version`
-    /// or another dialect, is refused at use; a `port` anywhere else is
-    /// refused rather than silently ignored (an LM Studio endpoint's address
-    /// is `lmstudio_url`, an unmanaged one's is its `url`).
+    /// Why: #3448.
     #[test]
     fn port_belongs_to_a_tensorfold_endpoint_and_nothing_else() {
         for (json, needles) in [
@@ -2266,10 +1866,7 @@ mod tests {
         assert!(lms_dialect_msg.contains("LM Studio"), "the LM Studio refusal still names LM Studio: {lms_dialect_msg}");
     }
 
-    /// (#3448) `engine_args` are extra flags for the server darkmux starts,
-    /// so they belong only to a model on a Tensorfold endpoint, and never
-    /// name a flag darkmux sets itself or a secret. Refused at every
-    /// dispatching preflight, naming the model's path.
+    /// Why: #3448.
     #[test]
     fn engine_args_belong_to_a_tensorfold_model_and_never_set_what_darkmux_sets() {
         let r = registry(
@@ -2321,9 +1918,7 @@ mod tests {
         assert!(serde_json::to_value(pm(r#"{"id":"m"}"#)).unwrap().get("engine_args").is_none(), "absent stays absent");
     }
 
-    /// (#3448) A profile model on a Tensorfold endpoint is dispatchable (the
-    /// dispatch starts its server); the utility binding on one is refused,
-    /// naming the binding, since utility jobs do not start servers.
+    /// Why: #3448.
     #[test]
     fn only_the_utility_binding_on_a_tensorfold_endpoint_is_refused() {
         let with_utility = |utility: &str| {
@@ -2342,10 +1937,7 @@ mod tests {
         assert!(line.contains("internal.utility.endpoint") && line.contains("#3448"), "{line}");
     }
 
-    /// (#3453) A Flint endpoint is managed (darkmux starts rec's own server
-    /// for the profile's model) and is served on this machine at its own
-    /// `port`, exactly as a Tensorfold one: no `url`, no provider, the
-    /// submitting machine's hardware.
+    /// Why: #3453.
     #[test]
     fn a_flint_endpoint_is_managed_and_served_on_its_port() {
         let fl = ep(r#"{"managed":"flint","port":8092}"#);
@@ -2373,11 +1965,7 @@ mod tests {
         assert!(!EndpointKind::Unmanaged.starts_servers());
     }
 
-    /// (#3453) A Flint model's `engine_args` are `rec-mlx serve flint` flags
-    /// from the fixed set rec 0.1.0 accepts, checked at load (rec has no
-    /// `capabilities` command to ask): an unknown flag, a value outside a
-    /// listed set, a missing or non-numeric value, a value on a switch, and
-    /// the flags darkmux sets itself are refused, never echoing a value.
+    /// Why: #3453.
     #[test]
     fn flint_engine_args_are_the_flags_rec_accepts_and_never_what_darkmux_sets() {
         let model = |args: &[&str]| {
@@ -2425,11 +2013,7 @@ mod tests {
         assert!(why.contains("tensorfold") && why.contains("flint"), "names both engines that take them: {why}");
     }
 
-    /// A Tensorfold model's `engine_args` never reach a flag darkmux sets by
-    /// another spelling the engine could read as it (an abbreviation such as
-    /// `--ho`, `--por=9`), nor `--api-key-file` (a secret's path) or `--alias`
-    /// (another name the server would answer to beside its `darkmux:` one).
-    /// A longer flag that merely starts with a reserved one is the engine's.
+    /// Why: #3448.
     #[test]
     fn tensorfold_engine_args_refuse_abbreviations_the_key_file_and_alias() {
         let model = |args: &[&str]| {
@@ -2459,10 +2043,7 @@ mod tests {
         }
     }
 
-    /// (#3453) rec holds a single-instance lock, so a machine runs one Flint
-    /// server: a second `"managed": "flint"` endpoint is refused by every
-    /// dispatching preflight (contract 7 style: the key path and why),
-    /// naming the one already declared. One is fine.
+    /// Why: #3453: rec holds a single-instance lock.
     #[test]
     fn a_second_flint_endpoint_is_refused_naming_the_first() {
         let one = registry(
@@ -2482,9 +2063,7 @@ mod tests {
         assert!(lines[1].contains("`endpoints.fl3.managed`") && lines[0].contains("single-instance"), "{lines:?}");
     }
 
-    /// (#3453) A utility binding on a Flint endpoint is refused like one on
-    /// Tensorfold, naming the backend it is bound to; and nothing on a Flint
-    /// endpoint needs LM Studio.
+    /// Why: #3453.
     #[test]
     fn the_utility_binding_on_a_flint_endpoint_is_refused_and_flint_needs_no_lm_studio() {
         let r = registry(
@@ -2498,11 +2077,7 @@ mod tests {
         assert!(!r.needs_lmstudio(), "a Flint model and binding need no LM Studio");
     }
 
-    /// LM Studio names a load made without an identifier (its app, a bare
-    /// `lms load`) by the model key, so an opt-out `identifier` equal to that
-    /// key collides with the operator's own load of the model. Refused at
-    /// preflight naming the key and the fix; a namespaced or distinct
-    /// identifier, or none, passes.
+    /// Why: #3652.
     #[test]
     fn an_identifier_equal_to_the_bare_model_key_is_refused() {
         let r = registry(
@@ -2533,10 +2108,7 @@ mod tests {
         assert!(invalid.iter().all(|v| v.valid.contains("darkmux:")), "the fix names a namespaced identifier");
     }
 
-    /// Two models with different ids under one `darkmux:` identifier (an
-    /// explicit one, or one equal to another model's default) would let one
-    /// model's dispatch reuse the other's load. Refused at preflight naming
-    /// both; the same id in two profiles shares its identifier by design.
+    /// Why: #3652.
     #[test]
     fn two_models_sharing_one_darkmux_identifier_are_refused() {
         let r = registry(
@@ -2551,9 +2123,7 @@ mod tests {
                                {"id":"h2","endpoint":"hosted","identifier":"darkmux:h"}]}},
                 "endpoints":{"hosted":{"url":"https://h.example/v1"}}}"#,
         );
-        // An opt-out identifier outside the namespace is matched with its key
-        // (never reused across ids), and a hosted model loads nothing, so
-        // neither pair is refused.
+        // An opt-out identifier outside the namespace is matched with its key, and a hosted model loads nothing.
         let invalid = crate::config_enum::shared_darkmux_identifiers(&r);
         let found: Vec<(String, &str)> = invalid.iter().map(|v| (v.set_in.to_string(), v.problem.as_str())).collect();
         assert_eq!(found.len(), 2, "{found:?}");
@@ -2563,11 +2133,7 @@ mod tests {
         assert!(found[1].1.contains("`darkmux:y`") && found[1].1.contains("profiles.a.models[1]"), "{found:?}");
     }
 
-    /// An explicit `identifier` on a variant id cannot tell this variant's
-    /// load from another quantization's when LM Studio lists both under the
-    /// base key, so it is refused at preflight with the remedy: drop it, the
-    /// default `darkmux:<id>` names the variant exactly. The default, and an
-    /// explicit identifier on a non-variant id, pass.
+    /// Why: #3652.
     #[test]
     fn an_explicit_identifier_on_a_variant_id_is_refused() {
         let r = registry(

@@ -1,61 +1,5 @@
-//! (4.0) THE unknown-key gate for user files.
-//!
-//! **The rule.** A user file is a JSON document the operator writes and
-//! darkmux reads at run time: `config.json`, `profiles.json`, role / skill /
-//! crew manifests, mission configs, rule files, workloads, lab fixture
-//! manifests, and a crawl's workspace spec ([`UserFileKind`] is the full
-//! set). A key its schema does not know, a typo or a key a newer or older
-//! darkmux spelled differently, is bad config. Loading stays lenient, so one
-//! bad key never crashes a load or discards the rest of the file, and
-//! `darkmux doctor` still runs against it. What refuses is consumption: every
-//! entry point that consumes the file refuses at preflight, before minting
-//! anything, and doctor reports it as Fail. Both name the file, the key's
-//! dotted path, and the closest valid key.
-//!
-//! **A file written by a newer darkmux is refused for its version, not its
-//! keys** (#3035). Each kind has a data-shape version
-//! ([`UserFileKind::schema_version`], the constants in
-//! [`crate::data_version`]); a document whose `schema_version` is newer is
-//! [`Problem::Newer`] ("written by a newer darkmux ... Upgrade darkmux.") and
-//! none of its keys are judged, since a newer darkmux may have added them. At
-//! the same or an older version an unknown key is still a typo, and an absent
-//! marker means the file predates it.
-//!
-//! **A value of the wrong type is refused the same way** ([`Issue::WrongType`]):
-//! one such value fails the whole typed load, which for `config.json` means
-//! every setting falls back to its default, and for a user role, skill or
-//! rule means the builtin of the same id silently stands in. The refusal
-//! names the JSON type it got, never the value: a value is whatever the
-//! operator pasted (a Redis URL carries its password), and the message
-//! reaches preflight stderr, doctor and the daemon's log.
-//!
-//! **So is a key written twice in one object** ([`Issue::Duplicate`], at any
-//! depth). A `serde_json::Value` hides it, so [`check_text_and`] reads the
-//! text itself ([`duplicate_paths`]). What it costs depends on where it is
-//! ([`Repeat`]): a repeated struct field fails the whole typed load, while a
-//! repeated map entry or unknown key loads with only the last copy used.
-//! A repeated [`COMMENT_KEY`] where it is a note is not refused.
-//!
-//! **One mechanism, derived from the type.** Each file kind's valid keys and
-//! value types are its Rust type's derived JSON schema
-//! ([`schemars::JsonSchema`]), walked against the raw document by
-//! [`key_issues`]. A new field is valid the
-//! moment it exists; there is no key list to keep in step. The schema honors
-//! serde's own attributes (`rename`, `rename_all`, `flatten`, `tag`,
-//! `untagged`), so the keys it knows are the keys serde routes to a field.
-//! A forward-compat `extras` overflow is marked `#[schemars(skip)]`: it
-//! catches unknown keys so a load survives them, it does not make them
-//! valid. A flattened map that IS the schema (a hook rule's `match`, whose
-//! extra keys are payload predicates) keeps its `additionalProperties`, and
-//! `open_objects_are_declared` pins that set. What the schema cannot say, that
-//! an extra `match` key must be a `payload.<path>` predicate, is checked
-//! beside it (`hook_match_issues`), so a typo there is refused too.
-//! [`COMMENT_KEY`] (`_comment`)
-//! is valid in every struct-shaped object, as a note for the reader.
-//!
-//! **One suggester.** [`closest`] is the only "did you mean" in darkmux: this
-//! gate, `darkmux config set`, and `mission launch`'s undeclared-param
-//! warning all call it.
+//! THE unknown-key gate for user files: loading stays lenient, every consuming entry point refuses at
+//! preflight. The rules: contract 7 in `docs/agents/CONTRACTS.md`; #3035 (newer files), #3642 (repeats).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -67,11 +11,7 @@ use serde_json::Value;
 use crate::config_enum::Scope;
 use crate::unicode_tables::{in_ranges, DEFAULT_IGNORABLE, STRICT_RIGHT_TO_LEFT};
 
-/// Every kind of user file darkmux reads. The owner of each kind's Rust
-/// type runs the check (`darkmux-types` for config, `darkmux-profiles` for
-/// the registry, `darkmux-crew` for roles through rules, `darkmux-lab` for
-/// workloads and fixtures); this enum names the set and which entry points
-/// consume each.
+/// Every kind of user file darkmux reads; each kind's owning crate runs the check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UserFileKind {
     Config,
@@ -83,10 +23,7 @@ pub enum UserFileKind {
     Rule,
     Workload,
     LabFixture,
-    /// A crawl's workspace spec: not at a fixed location, so no directory
-    /// scan finds it; the mission-launch preflight checks the one a launch
-    /// input names (`"workspace": "{{<input>}}"` in a step), and
-    /// `WorkspaceSpec::load` checks it again where a plan step reads it.
+    /// Not at a fixed location: the mission-launch preflight checks the one a launch input names.
     WorkspaceSpec,
 }
 
@@ -104,7 +41,6 @@ impl UserFileKind {
         UserFileKind::WorkspaceSpec,
     ];
 
-    /// How a message names the kind.
     pub fn label(self) -> &'static str {
         match self {
             UserFileKind::Config => "config",
@@ -120,9 +56,7 @@ impl UserFileKind {
         }
     }
 
-    /// The data-shape version this binary reads for the kind
-    /// ([`crate::data_version`]): a file whose `schema_version` is newer is
-    /// refused as [`Problem::Newer`] before any key is judged.
+    /// A file whose `schema_version` is newer is refused as `Problem::Newer` before any key is judged.
     pub fn schema_version(self) -> &'static str {
         use crate::data_version as v;
         match self {
@@ -139,22 +73,13 @@ impl UserFileKind {
         }
     }
 
-    /// Whether the kind's loader reads its type straight from the file's
-    /// text, so a repeated struct field fails the load. The registry and
-    /// user rules are read through a `serde_json::Value` first (to
-    /// quarantine an entry, to merge onto the embedded rule), which keeps
-    /// the last copy of every key instead.
+    /// Whether the loader reads the type straight from the text, so a repeated struct field fails the load.
     pub fn typed_load(self) -> bool {
         !matches!(self, UserFileKind::Profiles | UserFileKind::Rule)
     }
 
-    /// The entry points whose preflight checks this kind. A dispatch reads
-    /// the config, the registry and the role library (skills route roles);
-    /// a mission launch adds mission configs and rules; a lab run adds
-    /// workloads and fixtures. Fleet submission and `serve` read only `config.json`.
-    /// Crews and the workspace spec have no scope here: nothing that starts
-    /// work reads the crew library, and the workspace spec is checked by the
-    /// mission launch itself, which knows which input names it.
+    /// The entry points whose preflight checks this kind. Crews and the workspace spec have none: nothing
+    /// that starts work reads the crew library, and the launch checks the workspace spec itself.
     pub fn scopes(self) -> &'static [Scope] {
         const EVERY: &[Scope] = &Scope::ALL;
         const DISPATCHING: &[Scope] = &[Scope::Dispatch, Scope::MissionLaunch, Scope::LabRun];
@@ -173,9 +98,7 @@ impl UserFileKind {
     }
 }
 
-/// The closest of `candidates` to `key` by edit distance, the first of
-/// several equally close. `None` only when there are no candidates. THE
-/// suggester: every "did you mean" in darkmux is this call.
+/// THE suggester: every "did you mean" in darkmux is this call.
 pub fn closest<'a>(key: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     candidates.into_iter().fold(None, |best: Option<(usize, &'a str)>, c| {
         let d = edit_distance(key, c);
@@ -187,8 +110,7 @@ pub fn closest<'a>(key: &str, candidates: impl IntoIterator<Item = &'a str>) -> 
     .map(|(_, c)| c)
 }
 
-/// Levenshtein distance (two-row DP). Inline rather than a crate: a ten-line
-/// need.
+/// Levenshtein distance, inline rather than a crate.
 fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -217,19 +139,13 @@ pub struct KeyIssue {
 /// What is wrong at one key, and what its message tells the operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Issue {
-    /// A key the schema does not know: the closest valid key at that level
-    /// (its full dotted path) and every valid key there. `closest` is `None`
-    /// only for an object that has no named keys at all.
+    /// `closest` is `None` only for an object that has no named keys at all.
     Unknown { closest: Option<String>, valid: Vec<String> },
     /// A key darkmux retired: the operator line naming what replaced it.
     Retired(String),
-    /// A key or shape darkmux removed, that a schema no longer describes: the
-    /// operator line naming the rewrite (a profile model's inline `endpoint`
-    /// object).
+    /// A shape darkmux removed that no schema describes (a profile model's inline `endpoint` object).
     Removed(String),
-    /// A known key whose value the schema does not accept. One such value
-    /// fails the whole typed load (`config.json` falls back to every
-    /// default), so it is refused like an unknown key.
+    /// One such value fails the whole typed load, so it is refused like an unknown key.
     WrongType { expected: String, got: String },
     /// A key the schema requires is absent, which fails the typed load the
     /// same way.
@@ -245,13 +161,9 @@ pub enum Issue {
 /// What a key written twice costs when the file loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Repeat {
-    /// A field the schema names, read by a typed load: serde refuses the
-    /// whole document over it (`config.json` falls back to every default,
-    /// a user role is replaced by its builtin).
+    /// serde refuses the whole document over it (`config.json` falls back to every default).
     Field,
-    /// A map entry, an unknown key, a free-form value's key, or any key of
-    /// a file read through a `serde_json::Value` (the registry, a rule):
-    /// the file loads and only the last copy is used, silently.
+    /// Anything else: the file loads and only the last copy is used, silently.
     Entry,
     /// Past [`MAX_REPEAT_TRIALS`] repeats in one file: refused without
     /// saying what it costs, since finding out takes a typed load each.
@@ -295,9 +207,7 @@ impl KeyIssue {
     }
 }
 
-/// Looks up a retired key by its path, with array indices dropped and a
-/// map's own keys written `*` (`hooks.rules.match.x`,
-/// `profiles.*.models.role`), and returns the line naming what replaced it.
+/// A map's own keys are written `*` and array indices dropped (`profiles.*.models.role`).
 pub type RetiredLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// The [`RetiredLookup`] of a file kind that has retired no keys.
@@ -305,24 +215,17 @@ pub fn no_retired(_: &str) -> Option<String> {
     None
 }
 
-/// Every key in `doc` that `T`'s schema does not accept, in key order: a key
-/// it does not know (a retired one names its replacement instead of the
-/// closest key), or a value of the wrong type.
+/// Unknown keys (a retired one names its replacement) and wrong-typed values, in key order.
 pub fn key_issues<T: JsonSchema + 'static>(doc: &Value, retired: RetiredLookup<'_>) -> Vec<KeyIssue> {
     key_issues_at::<T>(doc, retired, "")
 }
 
-/// [`key_issues`] for a document that sits at `prefix` inside a larger one
-/// (a mission step's `config`): every issue's path is written from the
-/// larger document's root. `retired` looks paths up from `doc`'s own root.
+/// For a document inside a larger one (a mission step's `config`): paths start at the larger root.
 pub fn key_issues_at<T: JsonSchema + 'static>(doc: &Value, retired: RetiredLookup<'_>, prefix: &str) -> Vec<KeyIssue> {
     walk_issues::<T>(doc, retired, prefix, Repeats::default())
 }
 
-/// [`key_issues`] of the document `text` parses to, plus each key it writes
-/// twice ([`Issue::Duplicate`]). `typed_load`: whether the file's loader
-/// reads `T` from the text itself; a loader that reads a `serde_json::Value`
-/// first keeps the last copy of every key.
+/// Plus each key written twice; `typed_load` says whether the loader reads `T` from the text itself.
 pub fn text_key_issues<T>(text: &str, doc: &Value, retired: RetiredLookup<'_>, typed_load: bool) -> Vec<KeyIssue>
 where
     T: JsonSchema + serde::de::DeserializeOwned + 'static,
@@ -332,14 +235,8 @@ where
     walk_issues::<T>(doc, retired, "", Repeats { paths: costs, typed_load })
 }
 
-/// What each repeat costs a typed load, found by trying it: the document
-/// with that one key written twice is read as `T`. Whether serde refuses a
-/// repeat is not in the schema (a field read through a lenient value keeps
-/// the last copy, like a map entry), so it is asked. Each trial reads the
-/// whole document, so a clean file runs none and a file with many repeats
-/// runs at most [`MAX_REPEAT_TRIALS`]; the rest are [`Repeat::Unjudged`].
-/// `None` for a judged repeat when the document fails to load without any
-/// (the walk then judges by the schema).
+/// What each repeat costs, found by a trial load (the schema cannot say); at most `MAX_REPEAT_TRIALS`
+/// trials, so a clean file runs none. Why: #3642.
 fn repeat_costs<T: serde::de::DeserializeOwned>(doc: &Value, found: &[Dup]) -> BTreeMap<String, Option<Repeat>> {
     if found.is_empty() {
         return BTreeMap::new();
@@ -376,17 +273,12 @@ fn walk_issues<T: JsonSchema + 'static>(doc: &Value, retired: RetiredLookup<'_>,
     let root = schema.as_ref();
     let mut walker = Walker { root, retired, out: Vec::new(), repeats };
     walker.walk(&[root], doc, prefix, "");
-    // A repeat the walk never reached sits inside a free-form value (or one
-    // already refused for its type): serde keeps its last copy, unless a
-    // trial said otherwise.
+    // A repeat the walk never reached sits in a free-form value: serde keeps its last copy.
     let unreached = std::mem::take(&mut walker.repeats.paths);
     walker.out.extend(unreached.into_iter().map(|(path, cost)| KeyIssue { path, issue: Issue::Duplicate(cost.unwrap_or(Repeat::Entry)) }));
     walker.out
 }
 
-/// The keys a document's text writes twice, by display path, not yet
-/// placed by the walk, each with what a trial load found it costs (`None`:
-/// no trial could say, so the schema decides).
 #[derive(Default)]
 struct Repeats {
     paths: BTreeMap<String, Option<Repeat>>,
@@ -405,17 +297,14 @@ pub fn top_level_keys<T: JsonSchema + 'static>() -> Vec<String> {
     keys
 }
 
-/// Every token an enum's schema allows: its `enum` list, or the `const` of
-/// each `oneOf`/`anyOf` branch (the form schemars uses when the variants are
-/// documented).
+/// Its `enum` list, or each `oneOf`/`anyOf` branch's `const` (schemars' form for documented variants).
 pub fn enum_tokens(schema: &Value) -> Vec<String> {
     let listed = schema.get("enum").and_then(Value::as_array).into_iter().flatten();
     let consts = branches(schema).filter_map(|b| b.get("const").or_else(|| b.get("enum").and_then(|e| e.get(0))));
     listed.chain(consts).filter_map(Value::as_str).map(str::to_string).collect()
 }
 
-/// `T`'s JSON schema, generated once per type: every dispatch runs the
-/// preflight, so the schema is not rebuilt on each one.
+/// Generated once per type: every dispatch runs the preflight.
 fn schema_of<T: JsonSchema + 'static>() -> std::sync::Arc<Value> {
     use std::any::TypeId;
     use std::collections::HashMap;
@@ -426,13 +315,7 @@ fn schema_of<T: JsonSchema + 'static>() -> std::sync::Arc<Value> {
     map.entry(TypeId::of::<T>()).or_insert_with(|| Arc::new(schemars::schema_for!(T).to_value())).clone()
 }
 
-/// The note key: valid in every object whose keys the schema NAMES (a
-/// struct), for the file's reader; darkmux never reads it. The shipped
-/// roles, rules and workloads carry one, and an operator's copy of them must
-/// not be refused for it. Inside a map (`fleet.accept_work`, a hook's
-/// `headers`) it is an entry like any other and is checked as one: serde
-/// reads it as an entry, so exempting it there would pass a file the load
-/// then rejects.
+/// Valid only in an object whose keys the schema names; in a map it is an entry, since serde reads it as one.
 pub const COMMENT_KEY: &str = "_comment";
 
 /// How an object schema treats a key it does not name.
@@ -445,9 +328,6 @@ enum Others<'a> {
     Map(&'a Value),
 }
 
-/// The keys an object schema names (each with every schema it may follow,
-/// when several accepted shapes name it), the keys it requires, and what it
-/// does with the rest.
 struct ObjectShape<'a> {
     named: BTreeMap<&'a str, Vec<&'a Value>>,
     required: Vec<&'a str>,
@@ -501,11 +381,8 @@ impl<'a> Walker<'a, '_> {
         self.root.pointer(r.strip_prefix('#')?)
     }
 
-    /// Of `nodes`, the ones that best fit `value`: those that accept it
-    /// fully, else those whose nested types fit (a required key missing),
-    /// else those whose own type fits (something nested is wrong). This is
-    /// how a tagged enum's variant, or an untagged value's shape, is chosen,
-    /// so each message is about the variant the file meant.
+    /// The best fit: full accept, else nested types, else own type. This picks a tagged enum's variant, so
+    /// each message is about the variant the file meant.
     fn select(&self, nodes: &[&'a Value], value: &Value) -> Vec<&'a Value> {
         for depth in [Depth::Full, Depth::Typed, Depth::Shallow] {
             let fit: Vec<&'a Value> = nodes.iter().copied().filter(|n| self.accepts(n, value, depth)).collect();
@@ -534,9 +411,6 @@ impl<'a> Walker<'a, '_> {
         depth == Depth::Shallow || self.children_accepted(node, value, depth)
     }
 
-    /// Whether the values inside `value` (an object's fields, a map's
-    /// values, a list's items) fit `node`, and, at [`Depth::Full`], its
-    /// required keys are present.
     fn children_accepted(&self, node: &'a Value, value: &Value, depth: Depth) -> bool {
         match value {
             Value::Object(map) => {
@@ -560,10 +434,7 @@ impl<'a> Walker<'a, '_> {
         }
     }
 
-    /// The object shape the best-fitting of `node` and its branches give
-    /// `value` (see [`Self::select`]). A bare `true` branch (a lenient
-    /// value's "whatever was written") does not make the keys free: the
-    /// keys a known shape names are still the only valid ones.
+    /// A bare `true` branch (a lenient value) does not make the keys free.
     fn object_shape(&self, node: &'a Value, value: &Value) -> Option<ObjectShape<'a>> {
         let node = self.resolve(node)?;
         let chosen = self.select(&branches(node).collect::<Vec<_>>(), value);
@@ -596,9 +467,7 @@ impl<'a> Walker<'a, '_> {
         branches(node).flat_map(|b| self.describe(b)).collect()
     }
 
-    /// Walk `doc` against the schemas `nodes` (several when merged shapes
-    /// name one key). `path` is the display path, `bare` the retired-key
-    /// lookup's form of it ([`RetiredLookup`]).
+    /// `bare` is the retired-key lookup's form of `path`.
     fn walk(&mut self, nodes: &[&'a Value], doc: &Value, path: &str, bare: &str) {
         let chosen = self.select(nodes, doc);
         if chosen.is_empty() {
@@ -622,11 +491,7 @@ impl<'a> Walker<'a, '_> {
         }
     }
 
-    /// What a refused value is, by its JSON type only, never the value: it
-    /// is whatever the operator pasted (a URL carries its password) and
-    /// would reach preflight stderr, doctor and the daemon's log. A value of
-    /// a type `nodes` accepts broke a narrower rule (a range, an enum token,
-    /// a text form), so it is "a <type> that does not fit".
+    /// By JSON type only, never the value: a pasted URL carries its password. Why: #3642.
     fn got_words(&self, nodes: &[&'a Value], doc: &Value) -> String {
         let kind = json_type(doc);
         if nodes.iter().any(|n| self.declares_type_of(n, doc)) {
@@ -670,10 +535,7 @@ impl<'a> Walker<'a, '_> {
         }
     }
 
-    /// When `key` (at `p`) is written twice, what that costs. A note
-    /// ([`COMMENT_KEY`] where the shape names its keys) is not refused.
-    /// Otherwise the trial load's answer stands; without one, a field the
-    /// shape names fails a typed load and anything else keeps its last copy.
+    /// A note is not refused; else the trial load's answer, else a named field fails a typed load.
     fn place_repeat(&mut self, shape: &ObjectShape<'a>, key: &str, p: &str) {
         let Some(tried) = self.repeats.paths.remove(p) else { return };
         let named = shape.named.contains_key(key);
@@ -773,9 +635,7 @@ fn in_range(node: &Value, value: &Value) -> bool {
     v >= min && v <= max
 }
 
-/// A node's own constraints in operator words; empty when it has none (its
-/// branches say it instead). `null` is left out beside another type: it
-/// means "unset", which every optional key allows.
+/// `null` is left out beside another type: it means unset, which every optional key allows.
 fn own_description(node: &Value) -> Vec<String> {
     if let Some(c) = node.get("const") {
         return vec![token(c)];
@@ -858,17 +718,11 @@ fn schema_types(value: &Value) -> &'static [&'static str] {
     }
 }
 
-/// A typed load's error in words that never quote the file: serde's own
-/// message names a wrong value by quoting it (`invalid type: string
-/// "redis://:pw@host"`), and the message reaches load warnings, doctor and
-/// a fleet sender's refusal. Keys, types and the position stay.
+/// Never quotes the file: serde names a wrong value by quoting it. Why: #3642.
 pub fn load_error(e: &serde_json::Error) -> String {
     without_values(&e.to_string())
 }
 
-/// `message` (a serde error) with each value it quotes replaced by what it
-/// is: serde writes a wrong string as `string "<value>"` (Rust-escaped) and
-/// an unregistered variant as ``unknown variant `<value>` ``.
 pub fn without_values(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
@@ -889,8 +743,7 @@ fn next_quoted_value(text: &str) -> Option<(usize, usize, &'static str)> {
     let string = text.find(STRING).map(|at| (at, at + STRING.len() + escaped_string_len(&text[at + STRING.len()..]), "a string"));
     let variant = text.find(VARIANT).map(|at| {
         let body = &text[at + VARIANT.len()..];
-        // The value may itself contain the delimiter, so the closing one is
-        // the last: serde's own text after it never repeats it.
+        // The value may contain the delimiter, so the closing one is the last.
         let len = ["`, expected", "`, there are no variants"].iter().find_map(|t| body.rfind(t)).map_or(body.len(), |i| i + 1);
         (at, at + VARIANT.len() + len, "an unknown variant")
     });
@@ -967,9 +820,7 @@ fn has_combinators(node: &Value) -> bool {
     branches(node).next().is_some()
 }
 
-/// Two shapes accepted at one place (two enum variants, say): a key either
-/// names is valid, following either's schema; a key is required only if
-/// both require it; the more permissive treatment of other keys wins.
+/// Two accepted shapes: a key either names is valid; a key is required only if both require it.
 fn merge<'a>(mut a: ObjectShape<'a>, b: ObjectShape<'a>) -> ObjectShape<'a> {
     a.required.retain(|r| b.required.contains(r));
     for (k, vs) in b.named {
@@ -994,11 +845,7 @@ pub(crate) fn join_display(parent: &str, key: &str) -> String {
     join(parent, &segment(key))
 }
 
-/// One key as a message shows it. A plain key (letters, digits, `_`, `-`)
-/// prints as is; any other is JSON-quoted with every control and invisible
-/// format character escaped, and capped at 48 characters, so a key can
-/// never break a line, indent a fake one, reorder text, or push the message
-/// off the screen.
+/// A non-plain key is JSON-quoted, escaped and capped at 48 characters, so it can never break or forge a line.
 fn segment(key: &str) -> String {
     const CAP: usize = 48;
     if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') && key.len() <= CAP {
@@ -1008,33 +855,14 @@ fn segment(key: &str) -> String {
     format!("\"{}\"", shorten_to(&escaped, CAP))
 }
 
-/// `text` with every control character and every invisible format
-/// character (bidi embeddings, overrides and isolates, zero-width spaces and
-/// word joiners, line and paragraph separators, tag characters, blank
-/// fillers) written as a `\u{..}` escape, so a terminal shows it instead of
-/// acting on it.
-///
-/// For readable prose, the joiners (ZWJ, ZWNJ), the direction marks (LRM,
-/// RLM, ALM), the variation selectors and the right-to-left letters are kept:
-/// real text needs them (an emoji family or presentation, Persian, Hebrew or
-/// Arabic next to Latin). They CAN change how the text around them is laid
-/// out (`5 / 500` between two RLMs, or between two Hebrew letters, displays
-/// as `500 / 5`), so text the operator must verify exactly (an approval
-/// prompt, a command about to run, an id to compare) uses
-/// [`escape_text_strict`].
+/// Every control and invisible format character as a `\u{..}` escape. The prose joiners, marks and
+/// right-to-left letters stay; text to verify exactly uses `escape_text_strict`. Why: #3641.
 pub fn escape_text(text: &str) -> String {
     escape_with(text, is_invisible_format)
 }
 
-/// [`escape_text`] for text the operator must verify character for
-/// character. It also escapes every Default_Ignorable_Code_Point (the
-/// joiners, marks, variation selectors, U+034F and the rest: nothing that
-/// takes no space is left unseen) and every character of bidi class R, AL
-/// or AN (Hebrew, Arabic and the Arabic-Indic digits: right-to-left letters
-/// reorder the neutral text between them). What remains is laid out left to
-/// right in the order it is stored. Hebrew or Arabic in an approval shows as
-/// `\u{..}` escapes; that is the price of reading it exactly. The tables are
-/// Unicode 16.0.0 (`unicode_tables`).
+/// Also escapes every Default_Ignorable_Code_Point and bidi class R, AL and AN, so the text lays out left
+/// to right as stored (Unicode 16.0.0 tables). Why: #3641.
 pub fn escape_text_strict(text: &str) -> String {
     escape_with(text, is_strict_escaped)
 }
@@ -1057,14 +885,8 @@ fn escape_with(text: &str, invisible: impl Fn(char) -> bool) -> String {
     out
 }
 
-/// [`escape_text`] for text printed whole, a block a model, a peer or an
-/// endpoint wrote (a kit, a reply, an error body): its lines and tabs are
-/// kept, so it still reads as written, and every other control and
-/// invisible format character in it is escaped, so it cannot move the
-/// cursor, clear the screen, set the title or the clipboard, or override
-/// the text's direction (the prose marks [`escape_text`] keeps still apply).
-/// A `\r\n` line end is a line end; a lone `\r` is escaped, since it
-/// would let one line overwrite another.
+/// For text printed whole (a model's reply, an error body): lines and tabs stay, a lone `\r` is escaped.
+/// Why: #3641.
 pub fn escape_text_keeping_lines(text: &str) -> String {
     let lines: Vec<String> = text
         .replace("\r\n", "\n")
@@ -1117,18 +939,14 @@ pub enum Problem {
 /// Which files of a kind a check reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reach {
-    /// Every file on disk, for `darkmux doctor`: a file nothing loads is
-    /// still reported, with a [`FileProblem::note`] saying why it refuses
-    /// nothing.
+    /// Every file on disk, for `darkmux doctor`, with a note on a file that refuses nothing.
     Every,
     /// Only the files an operation would load, for a preflight: the
     /// effective copy of each id, never one another tier shadows.
     Effective,
 }
 
-/// One user file that the gate refuses: where it is, what kind it is, and
-/// what is wrong. Its `Display` is the whole operator message, the same text
-/// at preflight and in `darkmux doctor`.
+/// Its `Display` is the whole operator message, the same at preflight and in `darkmux doctor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileProblem {
     pub kind: UserFileKind,
@@ -1160,10 +978,7 @@ impl fmt::Display for FileProblem {
     }
 }
 
-/// Check tiered documents: `docs` is every `(id, path)` in precedence order
-/// (the first copy of an id is the one that loads). [`Reach::Effective`]
-/// checks only those; [`Reach::Every`] checks all, noting on a shadowed copy
-/// which file shadows it.
+/// `docs` is every `(id, path)` in precedence order; the first copy of an id is the one that loads.
 pub fn check_tiered<T: JsonSchema + serde::de::DeserializeOwned + 'static>(
     kind: UserFileKind,
     docs: &[(String, PathBuf)],
@@ -1223,9 +1038,7 @@ pub fn check_text_and<T: JsonSchema + serde::de::DeserializeOwned + 'static>(
     Some(FileProblem { kind, path: path.to_path_buf(), problem, note: None })
 }
 
-/// What is wrong with the document `text` parses to (`doc`), `None` when it
-/// is clean. A marker newer than the binary's ends the check: its keys are
-/// not judged.
+/// A marker newer than the binary ends the check: its keys are not judged.
 fn doc_problem<T: JsonSchema + serde::de::DeserializeOwned + 'static>(
     kind: UserFileKind,
     text: &str,
@@ -1242,11 +1055,8 @@ fn doc_problem<T: JsonSchema + serde::de::DeserializeOwned + 'static>(
     (!keys.is_empty()).then_some(Problem::Keys(keys))
 }
 
-/// The display path of every key `text` writes more than once in one
-/// object, at any depth, once each, in document order. A
-/// `serde_json::Value` keeps only the last copy, so this reads the text
-/// itself. Text that is not JSON has none (its parse error is reported
-/// instead).
+/// Every key written twice in one object, once each, in document order; a `Value` keeps only the last.
+/// Why: #3642.
 pub fn duplicate_paths(text: &str) -> Vec<String> {
     duplicates(text).into_iter().map(|d| d.path).collect()
 }
@@ -1267,10 +1077,7 @@ fn duplicates(text: &str) -> Vec<Dup> {
     found
 }
 
-/// A refusal for every key `text` writes twice, for a document a loader
-/// reads through a `serde_json::Value` (so the last copy is used), `None`
-/// when there is none: the check a reader that is not one of the
-/// [`UserFileKind`]s runs before it trusts the parsed document.
+/// For a document a loader reads through a `serde_json::Value`: the check a non-`UserFileKind` reader runs.
 pub fn duplicate_refusal(text: &str) -> Option<String> {
     let lines: Vec<String> = duplicate_paths(text)
         .into_iter()
@@ -1344,9 +1151,7 @@ impl<'de> serde::de::Visitor<'de> for DuplicateScan<'_> {
     }
 }
 
-/// The largest user file the gate reads (and the crew loader parses): 1 MiB,
-/// far past any real manifest or config. A larger one is reported, never
-/// buffered.
+/// 1 MiB, far past any real manifest; a larger file is reported, never buffered.
 pub const MAX_USER_FILE_BYTES: u64 = 1024 * 1024;
 
 /// `path`'s text, bounded by [`MAX_USER_FILE_BYTES`].
@@ -1393,12 +1198,7 @@ fn read_user_file(kind: UserFileKind, path: &Path) -> Result<Option<String>, Fil
     }
 }
 
-/// A test build never reads the operator's own darkmux state (the same
-/// isolation `config_access` gives `config.json`, #811): a test that does not
-/// pin its root would otherwise pass or fail on whatever the developer's
-/// `~/.darkmux` holds. Every read this gate makes goes through it, including
-/// an index such as the lab's fixture registry. Always `false` in a release
-/// build.
+/// A test build never reads the operator's own darkmux state, through this one check. Why: #811.
 pub fn is_operator_state(path: &Path) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     {
@@ -1425,10 +1225,7 @@ pub fn check_dir<T: JsonSchema + serde::de::DeserializeOwned + 'static>(kind: Us
     paths.iter().filter_map(|p| check_path::<T>(kind, p, retired)).collect()
 }
 
-/// Every named object in `T`'s schema that accepts keys it does not name.
-/// Each file kind's tests pin this list, so a struct that forgets
-/// `#[schemars(skip)]` on its `extras` overflow, and so silently accepts
-/// every typo, fails a test instead.
+/// Each kind's tests pin this list, so an `extras` without `#[schemars(skip)]` fails a test.
 pub fn open_objects<T: JsonSchema>() -> Vec<String> {
     let schema = schemars::schema_for!(T);
     let defs = schema.as_value().get("$defs").and_then(Value::as_object);
@@ -1439,9 +1236,7 @@ pub fn open_objects<T: JsonSchema>() -> Vec<String> {
         .collect()
 }
 
-/// `doc` as JSON text in which the object at `pointer` writes its first key a
-/// second time, with the same value, and that key's display path: a document
-/// a `serde_json::Value` cannot hold, for tests of the duplicate-key refusal.
+/// For tests of the duplicate-key refusal.
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_duplicate_key(doc: &Value, pointer: &str) -> (String, String) {
     let object = doc.pointer(pointer).and_then(Value::as_object).expect("an object at the pointer");
@@ -1465,9 +1260,7 @@ pub fn config_retired(path: &str) -> Option<String> {
     crate::config::RETIRED_SETTINGS.iter().find(|r| r.key == path).map(|r| r.line.to_string())
 }
 
-/// A retired `config.json` key still holding a value ignoring which changes
-/// nothing (#3057): it never refuses anything, and is reported once per
-/// command (a `warning:` line) and in `darkmux doctor` (a Warn row).
+/// A retired key at a value that changes nothing: it only warns. Why: #3057.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftoverWarning {
     /// The dotted key (`remote`, `runtime.log_level`).
@@ -1495,11 +1288,7 @@ fn value_at<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(doc, |v, key| v.get(key))
 }
 
-/// Every key of a hook rule's `match` that
-/// [`crate::config::HookMatch::is_match_key`] refuses. The schema keeps
-/// `match` open for the predicates, so it cannot say this; the typed load
-/// drops such a key, and the rule then matches more than it says (a
-/// misspelled `level` matches every level).
+/// The schema keeps `match` open for predicates, so a misspelled `level` would load and match every level.
 fn hook_match_issues(doc: &Value) -> Vec<KeyIssue> {
     use crate::config::HookMatch;
     let named = HookMatch::field_names();
@@ -1513,9 +1302,7 @@ fn hook_match_issues(doc: &Value) -> Vec<KeyIssue> {
     out
 }
 
-/// The refusal of `key` in the `match` at `parent`: the closest named field,
-/// or for a dotted key the payload predicate it may have meant
-/// (`paylod.ok` is `payload.ok`).
+/// A dotted key may be a misspelled payload predicate (`paylod.ok`).
 fn unknown_hook_match_key(parent: &str, key: &str, named: &[String]) -> KeyIssue {
     use crate::config::PAYLOAD_PREDICATE_PREFIX;
     let path = key.split_once('.').map(|(_, path)| path).filter(|path| !path.is_empty());
@@ -1526,9 +1313,7 @@ fn unknown_hook_match_key(parent: &str, key: &str, named: &[String]) -> KeyIssue
     KeyIssue { path: join_display(parent, key), issue: Issue::Unknown { closest, valid } }
 }
 
-/// [`check_text`] of a `config.json`, with every retired key at a harmless
-/// value ([`crate::config::leftover_is_harmless`]) moved from the refusal to
-/// the warnings.
+/// A retired key at a harmless value moves from the refusal to the warnings.
 pub fn config_check_text(path: &Path, text: &str) -> ConfigCheck {
     let checked = check_text_and::<crate::config::DarkmuxConfig>(UserFileKind::Config, path, text, &config_retired, &hook_match_issues);
     let Some(mut found) = checked else {
@@ -1553,10 +1338,7 @@ pub fn config_check_text(path: &Path, text: &str) -> ConfigCheck {
     ConfigCheck { refusal: refused.then_some(found), warnings }
 }
 
-/// What a command that runs no preflight prints about a `config.json` that
-/// a work-starting command would refuse over (the file's problem, and that
-/// commands that start work refuse until it is fixed). `None` for a clean file
-/// or one with only harmless leftovers.
+/// For a command that runs no preflight: the file's problem and that work-starting commands refuse.
 pub fn config_notice_text(path: &Path, text: &str) -> Option<String> {
     config_check_text(path, text).refusal.map(|p| {
         format!("{p}\n  this command does not act on it, but a command that starts work refuses until it is fixed (`darkmux doctor` names the fix)")
@@ -1585,9 +1367,7 @@ pub fn config_json_problem_at(path: &Path) -> Option<FileProblem> {
     config_check_at(path).refusal
 }
 
-/// The resolved `config.json`, checked. A test build reads the in-process
-/// test config instead of the operator's file, the same isolation
-/// `config_access` gives every setting (#811).
+/// A test build reads the in-process test config instead (#811).
 pub fn config_json_check() -> ConfigCheck {
     #[cfg(any(test, feature = "test-support"))]
     {

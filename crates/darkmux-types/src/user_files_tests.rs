@@ -102,9 +102,7 @@ fn keys_inside_arrays_maps_and_enum_variants_are_checked() {
         "shape": {"kind": "square", "sid": 2.0},
     });
     let keys = key_issues::<Probe>(&doc, &no_retired);
-    // Problems come in the order the document holds them. The `kind` tag
-    // picks the `square` variant, so its missing `side` is named too, before
-    // the typo that was meant for it.
+    // The `kind` tag picks `square`, so its missing `side` is named before the typo meant for it.
     assert_eq!(paths(&keys), ["list[1].prot", "by_name.a.hst", "shape.side", "shape.sid"]);
     assert_eq!(closest_of(&keys[0]), Some("list[1].port"));
     assert!(matches!(keys[2].issue, Issue::Missing { .. }), "{keys:?}");
@@ -139,10 +137,7 @@ fn a_retired_key_under_a_map_is_looked_up_with_the_map_key_as_a_wildcard() {
     assert_eq!(keys[0].to_string(), "unknown key `by_name.any.old`: removed");
 }
 
-/// The key set is DERIVED from the type, never listed. This struct exists
-/// only here, with a field name that appears nowhere else in darkmux, so a
-/// hand-maintained key list could not know it: the gate passes it because
-/// the schema is generated from the type.
+/// A field named nowhere else in darkmux: only a schema derived from the type can know it.
 #[test]
 fn a_new_field_is_valid_without_being_listed_anywhere() {
     #[allow(dead_code)] // kept: serde-read-only probe type; its fields exist only to shape the generated JSON schema
@@ -188,10 +183,8 @@ fn check_dir_reads_every_json_file_and_skips_the_rest() {
     assert_eq!(check_dir::<Probe>(UserFileKind::Workload, &dir.path().join("absent"), &no_retired), vec![]);
 }
 
-// ── config.json ──
 
-/// Every key issue the gate finds, before a harmless retired leftover is
-/// moved to a warning (`config_check_text`, #3057).
+/// Why: #3057.
 fn config_keys(doc: Value) -> Vec<KeyIssue> {
     let keys = key_issues::<crate::config::DarkmuxConfig>(&doc, &config_retired);
     assert!(!keys.is_empty(), "expected unknown keys in {doc}");
@@ -236,9 +229,7 @@ fn config_retired_keys_name_their_replacement() {
     assert!(msgs.iter().any(|m| m.contains("`dirs.notebook`: removed in 5.0")), "{msgs:?}");
 }
 
-/// (#3036) `dirs.ack` went with the licensed-adjacent acknowledgment gate:
-/// a config still carrying it is an unknown key that names the removal (and
-/// the release), never a near-miss guess.
+/// Why: #3036.
 #[test]
 fn config_dirs_ack_is_named_as_retired() {
     let keys = config_keys(json!({"dirs": {"ack": "/x"}}));
@@ -262,11 +253,7 @@ fn config_hook_match_payload_keys_and_role_profiles_are_free() {
     assert_eq!(config_problem(&doc.to_string()), None);
 }
 
-/// A hook rule's `match` is open only to payload predicates. Any other key
-/// the typed load drops, so the rule matched more than it says: a misspelled
-/// `level` sent every `dispatch.*` record to a webhook meant for errors. It
-/// is refused at the gate, naming the closest valid key, and by every
-/// preflight.
+/// A misspelled `level` once sent every `dispatch.*` record to a webhook meant for errors.
 #[test]
 #[serial_test::serial]
 fn a_hook_match_key_that_is_no_field_and_no_payload_predicate_is_refused() {
@@ -307,15 +294,10 @@ fn config_syntax_error_is_reported_not_json() {
     assert_eq!(config_json_problem_at(Path::new("/nonexistent/darkmux/config.json")), None);
 }
 
-/// Every object in a user file's schema that accepts keys it does not name
-/// is listed here, with why. A struct that forgets `#[schemars(skip)]` on
-/// its `extras` overflow shows up as a new entry and fails this test,
-/// instead of silently accepting every typo.
+/// A struct whose `extras` forgets `#[schemars(skip)]` shows up here and fails this test.
 #[test]
 fn open_objects_are_declared() {
-    // HookMatch: its extra keys are payload predicates matched against
-    // records. Open in the schema only: the config gate refuses an extra key
-    // that is not `payload.<path>` (a_hook_match_key_that_is_no_field_...).
+    // Open in the schema only: the config gate refuses an extra key that is not `payload.<path>`.
     assert_eq!(open_objects::<crate::config::DarkmuxConfig>(), ["HookMatch"]);
     assert_eq!(open_objects::<crate::ProfileRegistry>(), Vec::<String>::new());
 }
@@ -358,7 +340,6 @@ fn a_test_build_skips_the_operators_own_state() {
     assert_eq!(check_path::<Probe>(UserFileKind::Config, &home.join(".darkmux/config.json"), &no_retired), None);
 }
 
-// ── wrong-type values ──
 
 fn wrong_type(k: &KeyIssue) -> Option<(&str, &str)> {
     match &k.issue {
@@ -367,9 +348,7 @@ fn wrong_type(k: &KeyIssue) -> Option<(&str, &str)> {
     }
 }
 
-/// One mistyped value fails the whole typed load, which for `config.json`
-/// means every setting falls back to its default (Redis and audit off).
-/// The gate names it: the path, the expected type, and what it got.
+/// One mistyped value would drop every setting to its default (Redis and audit off).
 #[test]
 fn a_mistyped_config_value_is_named_with_its_expected_type() {
     let text = r#"{"redis": {"enabled": true, "port": "x"}, "audit": {"enabled": true}}"#;
@@ -465,10 +444,7 @@ fn the_init_written_config_has_no_wrong_types() {
     assert_eq!(key_issues::<crate::config::DarkmuxConfig>(&init, &no_retired), vec![]);
 }
 
-/// (review C1) `_comment` is a note only where the schema names its keys.
-/// Inside a map it is an ENTRY: `accept_work` would read it as a peer named
-/// `_comment` and serde fails the whole load (every setting back to its
-/// default), so the gate must walk it like any other entry.
+/// `accept_work` would read `_comment` as a peer and serde fails the whole load.
 #[test]
 fn a_comment_key_inside_a_map_is_an_entry_not_a_note() {
     let text = r#"{"fleet": {"accept_work": {"_comment": "why", "peer": {}}}, "redis": {"enabled": true}}"#;
@@ -481,7 +457,6 @@ fn a_comment_key_inside_a_map_is_an_entry_not_a_note() {
     assert_eq!(paths(&keys), ["role_profiles._comment"]);
 }
 
-// ── a key written twice in one object ──
 
 fn refused_paths(fp: &FileProblem) -> Vec<String> {
     match &fp.problem {
@@ -490,11 +465,8 @@ fn refused_paths(fp: &FileProblem) -> Vec<String> {
     }
 }
 
-/// A key written twice fails the typed `config.json` load ("duplicate
-/// field"), and the lenient loader then drops EVERY setting to its default.
-/// `serde_json::Value` keeps only the last copy, so a gate that walks a
-/// `Value` never saw it: preflight and doctor passed while Redis and audit
-/// went silently off. The gate refuses it, naming the key's path.
+/// A `Value` keeps only the last copy, so the gate once passed a file whose typed load dropped every
+/// setting to default. Why: #3642.
 #[test]
 fn a_duplicate_config_key_is_refused_naming_its_path() {
     let text = r#"{"machine_id":"a","redis":{"enabled":true},"machine_id":"b"}"#;
@@ -532,9 +504,7 @@ fn repeats(fp: &FileProblem) -> Vec<(&str, Repeat)> {
     }
 }
 
-/// A repeated `_comment` is a note written twice, a common idiom, and the
-/// typed load accepts it (it lands in the overflow): it is not refused, at
-/// the top level or nested.
+/// A repeated `_comment` is a common idiom the typed load accepts.
 #[test]
 fn a_repeated_comment_note_is_not_refused() {
     for text in [r#"{"_comment":"a","machine_id":"x","_comment":"b"}"#, r#"{"redis":{"_comment":"a","enabled":true,"_comment":"b"}}"#] {
@@ -543,10 +513,7 @@ fn a_repeated_comment_note_is_not_refused() {
     }
 }
 
-/// Each repeat is named for what it costs. A repeated struct field fails
-/// the typed load; a repeated map entry or unknown key loads with only the
-/// last copy used, which is still a silent mistake, so it is refused, and
-/// said truthfully.
+/// A repeated map entry or unknown key loads with only the last copy used: still refused, said truthfully.
 #[test]
 fn each_repeat_is_named_for_what_it_costs() {
     let entry = r#"{"role_profiles":{"coder":"p","coder":"q"}}"#;
@@ -601,9 +568,7 @@ impl JsonSchema for Counted {
     }
 }
 
-/// A clean file costs no typed load, and a file with many repeats costs a
-/// bounded number: past the cap, a repeat is refused without saying what
-/// it costs, so a hostile file cannot stall a preflight.
+/// Past the cap a repeat is refused unjudged, so a hostile file cannot stall a preflight.
 #[test]
 fn classifying_repeats_costs_a_bounded_number_of_loads() {
     let loads = || LOADS.load(std::sync::atomic::Ordering::SeqCst);
@@ -645,11 +610,8 @@ fn with_duplicate_key_repeats_the_first_key_of_the_object_it_names() {
     assert_eq!(text.matches("\"list\"").count(), 2, "{text}");
 }
 
-// ── a refusal never quotes the value it refuses ──
 
-/// A wrong-typed value is named by its type, never quoted: the value is
-/// whatever the operator pasted, and a Redis URL carries its password into
-/// preflight stderr, doctor and the daemon's log.
+/// Why: #3642.
 #[test]
 fn a_wrong_typed_value_is_named_by_its_type_never_quoted() {
     let text = r#"{"redis": "redis://:hunter2@10.0.0.5:6379/0"}"#;
@@ -675,8 +637,6 @@ fn a_load_error_keeps_its_shape_and_loses_every_quoted_value() {
     assert_eq!(without_values(inside), "an unknown variant, expected `x` or `y` at line 1 column 9");
 }
 
-/// (review C1) A capability vector's keys are the `Capability` tokens: a
-/// misspelled one fails the load, so the gate names it.
 #[test]
 fn a_misspelled_capability_is_an_unknown_key() {
     let keys = key_issues::<crate::ProfileModel>(&json!({"id": "m", "capabilities": {"code": 1, "reasonin": 1}}), &no_retired);
@@ -684,7 +644,6 @@ fn a_misspelled_capability_is_an_unknown_key() {
     assert_eq!(closest_of(&keys[0]), Some("capabilities.reasoning"));
 }
 
-// ── (review C2) nothing from the file can forge an output line ──
 
 /// A key is printed through JSON escaping and a length cap: a newline and
 /// indentation inside it can never draw a fake line in preflight or doctor.
@@ -702,9 +661,6 @@ fn a_key_cannot_forge_an_output_line() {
     assert!(keys.iter().any(|k| k.path.starts_with("redis.\"")), "{keys:?}");
 }
 
-/// Bidi and other invisible format characters in a key are shown as
-/// escapes, never passed to the terminal to reorder the line (a value is
-/// never shown at all).
 #[test]
 fn bidi_and_format_characters_are_escaped() {
     let keys = key_issues::<Probe>(&json!({"type": ["a\u{202e}b\u{200b}"], "ab\u{2066}c": 1}), &no_retired);
@@ -723,12 +679,8 @@ fn a_file_path_cannot_forge_an_output_line() {
     assert!(!fp.to_string().contains('\n'), "{:?}", fp.to_string());
 }
 
-// ── (review C3) every key an older darkmux wrote is named as retired ──
 
-/// Every `config.json` key a released darkmux ever had and this one does
-/// not, from `git log` of `config.rs`: each is named with what replaced it,
-/// never a near-miss guess (`orchestrator` used to read "did you mean
-/// `redis`?").
+/// Every key a released darkmux had and this one does not (from `git log` of `config.rs`), named as retired.
 #[test]
 fn every_historical_config_key_is_named_as_retired() {
     let doc = json!({
@@ -752,9 +704,7 @@ fn every_historical_config_key_is_named_as_retired() {
     }
 }
 
-/// (#755) `fleet.accept_work.<name>.repos` is a known key, not an unknown
-/// one: a config carrying it passes the user-file gate, and a wrong-typed
-/// value is reported.
+/// Why: #755.
 #[test]
 fn the_reserved_repos_grant_passes_the_user_file_gate() {
     let dir = tempfile::tempdir().unwrap();
@@ -766,9 +716,7 @@ fn the_reserved_repos_grant_passes_the_user_file_gate() {
     assert!(shown.contains("repos"), "{shown}");
 }
 
-/// (#2988 review) A wrong-typed value is a reported problem, not a silent
-/// drop to defaults: `serve.read_auth` written as a string used to make the
-/// lenient loader discard the whole file, turning read auth off.
+/// Why: #2988.
 #[test]
 fn a_wrong_typed_config_value_is_a_reported_problem() {
     let dir = tempfile::tempdir().unwrap();
@@ -795,9 +743,7 @@ fn the_serve_preflight_refuses_the_retired_auth_switch_naming_both_replacements(
     }
 }
 
-/// The daemon's fleet listener reads `fleet.busy_policy` and
-/// `fleet.identity.provider`, so a bad value must refuse `serve` at start,
-/// not surface later on the listener path.
+/// The daemon's fleet listener reads these, so a bad value must refuse `serve` at start.
 #[test]
 #[serial_test::serial]
 fn the_serve_preflight_refuses_a_bad_fleet_listener_enum() {
@@ -814,8 +760,6 @@ fn the_serve_preflight_refuses_a_bad_fleet_listener_enum() {
     }
 }
 
-/// (review minor) A file larger than the cap is not read into memory: it is
-/// reported, the same cap the crew loader holds manifests to.
 #[test]
 fn an_oversized_file_is_reported_not_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -826,13 +770,10 @@ fn an_oversized_file_is_reported_not_read() {
     assert!(matches!(&found.problem, Problem::Unreadable(e) if e.contains("cap")), "{found:?}");
 }
 
-// ---- (#3035) version-aware gate ----
 
 #[test]
 fn a_newer_file_gets_the_upgrade_message_and_no_key_errors() {
     let p = Path::new("/x/coder.json");
-    // Carries a key this binary does not know AND a newer marker: the key is
-    // not judged, the file is refused for its version.
     let text = r#"{"schema_version": "99.0", "future_key": 1}"#;
     let fp = check_text::<Probe>(UserFileKind::Role, p, text, &no_retired).unwrap();
     let known = UserFileKind::Role.schema_version();
@@ -875,7 +816,6 @@ fn config_json_with_a_newer_marker_is_refused_for_its_version() {
     assert!(matches!(fp.problem, Problem::Newer { .. }), "{fp}");
 }
 
-// ── (#3057) a retired key at its old default warns; a value that was set refuses ──
 
 fn config_check(doc: Value) -> ConfigCheck {
     config_check_text(Path::new("config.json"), &doc.to_string())
@@ -897,9 +837,7 @@ fn an_unscoped_command_is_told_about_a_config_that_would_be_refused() {
     assert_eq!(notice(json!({})), None);
 }
 
-/// A real 4.x install (darkbook): what `darkmux init` wrote, verbatim. 5.0
-/// retired every one of these keys, and none holds a value that ignoring
-/// changes, so the config must warn and refuse nothing.
+/// A real 4.x `init` output, verbatim: 5.0 retired every key, none at a value that matters.
 #[test]
 fn the_retired_keys_init_wrote_at_their_defaults_warn_and_refuse_nothing() {
     let check = config_check(json!({
@@ -943,8 +881,7 @@ fn a_set_spend_cap_is_still_refused() {
     }
 }
 
-/// A feature turned on whose env twin only warns: ignoring the rollup loses a diagnostic
-/// record, nothing unsafe, so the config channel warns too (one rule across both channels).
+/// Ignoring the rollup loses a diagnostic record only, so config warns like its env var.
 #[test]
 fn machine_rollup_turned_on_only_warns_like_its_env_var() {
     let check = config_check(json!({"machine_rollup": {"enabled": true, "period_seconds": 60}}));
@@ -966,8 +903,6 @@ fn the_other_retired_gates_that_were_turned_on_are_still_refused() {
     }
 }
 
-/// One unsafe key does not drag the harmless ones into the refusal, and does
-/// not hide them: the refusal names only what is unsafe.
 #[test]
 fn a_harmless_leftover_beside_an_unsafe_one_still_warns() {
     let check = config_check(json!({
@@ -987,7 +922,6 @@ fn an_unknown_key_beside_a_harmless_leftover_still_refuses() {
     assert!(check.refusal.unwrap().to_string().contains("redis.hots"));
 }
 
-/// The per-key judgment, one row each.
 #[test]
 fn each_retired_key_is_judged_by_its_value() {
     let harmless = [
@@ -1020,9 +954,7 @@ fn each_retired_key_is_judged_by_its_value() {
     }
 }
 
-/// Text a model, a peer or an endpoint wrote, printed whole: every escape
-/// sequence is shown as text, never acted on, and the lines and tabs it
-/// holds still read as lines and tabs.
+/// Why: #3641.
 #[test]
 fn escape_text_keeping_lines_shows_escapes_and_keeps_lines_and_tabs() {
     let hostile = "a\x1b]0;owned\x07b\n\x1b[2J\tc\x1b]52;c;aGk=\x07\u{9b}31m\u{202e}d\r\ne";
@@ -1039,9 +971,7 @@ fn escape_text_keeping_lines_leaves_plain_text_and_unicode_unchanged() {
     }
 }
 
-/// Real text that needs a joiner or a direction mark reads as written: a
-/// ZWJ family, a ZWNJ in Persian, a flag, and Hebrew with a right-to-left
-/// mark. Prose needs them; exact-text surfaces use `escape_text_strict`.
+/// Why: #3641.
 #[test]
 fn escape_text_keeps_joiners_direction_marks_and_flags() {
     for text in ["👩\u{200d}💻 👨\u{200d}👩\u{200d}👧", "می\u{200c}خواهم", "🇺🇸🇯🇵", "שלום\u{200f} world\u{200e}"] {
@@ -1050,9 +980,7 @@ fn escape_text_keeps_joiners_direction_marks_and_flags() {
     }
 }
 
-/// The bidi overrides and isolates, zero-width characters and invisible
-/// tag characters are escaped: each can override the text's direction or
-/// hide content.
+/// Why: #3641.
 #[test]
 fn escape_text_escapes_overrides_isolates_zero_width_and_tags() {
     assert_eq!(escape_text("a\u{202e}b\u{2066}c\u{2069}d\u{200b}e\u{2060}f"), "a\\u{202e}b\\u{2066}c\\u{2069}d\\u{200b}e\\u{2060}f");
@@ -1066,10 +994,7 @@ fn escape_text_keeping_lines_escapes_a_lone_carriage_return() {
     assert_eq!(escape_text_keeping_lines("safe\rFORGED\r\nnext"), "safe\\u{d}FORGED\nnext");
 }
 
-/// Text the operator must verify exactly (an approval prompt, a command
-/// about to run) keeps no mark: the RLM and ALM probes that would show
-/// `budget=500 / 5` and `ids=42 ,17` show every mark as text, and so do the
-/// joiners, which are invisible.
+/// The RLM and ALM probes that would show `budget=500 / 5` and `ids=42 ,17` show every mark as text.
 #[test]
 fn escape_text_strict_shows_every_mark_and_joiner() {
     assert_eq!(escape_text_strict("budget=\u{200f}5 / 500\u{200f}"), "budget=\\u{200f}5 / 500\\u{200f}");
@@ -1079,9 +1004,7 @@ fn escape_text_strict_shows_every_mark_and_joiner() {
     assert_eq!(escape_text_strict("darkmux mission launch review --param pr=42 café"), "darkmux mission launch review --param pr=42 café");
 }
 
-/// Invisible format characters and blank-looking fillers are escaped in
-/// both variants: shorthand format controls, musical symbol format
-/// controls, and the Hangul fillers.
+/// Why: #3641.
 #[test]
 fn escape_text_escapes_shorthand_musical_and_hangul_fillers() {
     for c in ['\u{1bca0}', '\u{1bca3}', '\u{1d173}', '\u{1d17a}', '\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}'] {
@@ -1093,9 +1016,7 @@ fn escape_text_escapes_shorthand_musical_and_hangul_fillers() {
     }
 }
 
-/// Every Default_Ignorable_Code_Point (Unicode 16.0.0: 4174 of them) is
-/// escaped by the strict variant: `src/ma<U+034F>in.rs` cannot show as
-/// `src/main.rs`. Walks every code point.
+/// `src/ma<U+034F>in.rs` cannot show as `src/main.rs` (all 4174 in Unicode 16.0.0).
 #[test]
 fn escape_text_strict_escapes_every_default_ignorable_code_point() {
     let mut ignorable = 0u32;
@@ -1115,10 +1036,7 @@ fn escape_text_strict_escapes_every_default_ignorable_code_point() {
     assert_eq!(escape_text_strict("src/ma\u{34f}in.rs"), "src/ma\\u{34f}in.rs");
 }
 
-/// A visible right-to-left character on both sides of `5 / 500` would lay
-/// it out as `500 / 5`, so approval text escapes every character of bidi
-/// class R, AL and AN: a Hebrew letter, an Arabic letter, an Arabic-Indic
-/// digit.
+/// Right-to-left characters around `5 / 500` would lay it out as `500 / 5`.
 #[test]
 fn escape_text_strict_escapes_right_to_left_characters() {
     assert_eq!(escape_text_strict("\u{5d0}5 / 500\u{5d0}"), "\\u{5d0}5 / 500\\u{5d0}");
@@ -1129,9 +1047,7 @@ fn escape_text_strict_escapes_right_to_left_characters() {
     }
 }
 
-/// Only control, invisible and right-to-left characters are escaped: every
-/// other code point, Latin, CJK, emoji and all, prints as itself. Walks
-/// every code point.
+/// Why: #3641.
 #[test]
 fn escape_text_strict_leaves_every_other_character_unchanged() {
     for cp in 0..=0x10FFFFu32 {

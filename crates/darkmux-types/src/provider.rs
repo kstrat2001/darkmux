@@ -1,26 +1,5 @@
-//! (#3397) The built-in provider registry: the hosted model APIs darkmux
-//! knows by their host.
-//!
-//! One table, in code and nowhere else. It ships inside a tagged release, so
-//! it is covered by the release and commit checks, and it cannot be edited
-//! locally: there is no config key, env var or file that adds or changes a
-//! row. Two consumers read it, and nothing else decides either question:
-//!
-//! - **The request dialect** an endpoint speaks when it declares none
-//!   ([`crate::ModelEndpoint::resolved_dialect`], #3173): Anthropic's native
-//!   Messages API, the only way its prompt caching applies.
-//! - **Where a lab run was served** (`lab submit`, #3397): a run on a listed
-//!   host has hardware `unknown` (the provider's machines, not the one that
-//!   submits it), and the bundle's `engine` is the provider's name.
-//!
-//! A host is matched label by label, case-insensitively, with any port and
-//! one trailing dot dropped. `*` in a pattern stands for exactly one DNS
-//! label, so `*.openai.azure.com` takes `myres.openai.azure.com` and never
-//! `evil-openai.azure.com.attacker.net` or `a.b.openai.azure.com`; `*-x` is
-//! one label ending in `-x` with something before it (`us-central1-aiplatform`).
-//! The host is first read the way every client would
-//! ([`crate::endpoint::readable_host`]): one darkmux cannot read
-//! unambiguously is never matched, and preflight refuses its endpoint.
+//! The built-in provider registry: one table in code, with no config key, env var or file that changes it.
+//! Read for the default dialect (#3173) and where a lab run was served (#3397).
 
 use crate::endpoint::Dialect;
 
@@ -66,8 +45,6 @@ pub static PROVIDERS: &[Provider] = &[
     Provider { name: "xAI API", hosts: &["api.x.ai"], default_dialect: None },
 ];
 
-/// The provider whose API is at `hostport` (an authority without userinfo,
-/// as [`crate::endpoint::url_host`] gives it: a name, an optional port).
 /// `None` for any host the registry does not list.
 pub fn provider_of_host(hostport: &str) -> Option<&'static Provider> {
     let host = crate::panel_audience::host_of(hostport);
@@ -75,10 +52,7 @@ pub fn provider_of_host(hostport: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|p| p.hosts.iter().any(|pattern| host_matches(pattern, &host)))
 }
 
-/// `host` (lowercase, no port, no trailing dot) against one pattern, label
-/// by label. A wildcard label is one non-empty run of letters, digits and
-/// hyphens: never a dot, so it never spans two labels. `*-x` is such a run
-/// followed by `-x`.
+/// A wildcard label never holds a dot, so `*.openai.azure.com` never spans two labels.
 fn host_matches(pattern: &str, host: &str) -> bool {
     let (want, got): (Vec<&str>, Vec<&str>) = (pattern.split('.').collect(), host.split('.').collect());
     let label_chars = |l: &str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
@@ -126,9 +100,6 @@ mod tests {
         }
     }
 
-    /// A lookalike is not the provider: a listed host as a prefix or a
-    /// suffix of another, a label the wildcard would have to span, an empty
-    /// label, or a host that only resembles one.
     #[test]
     fn a_lookalike_host_is_no_provider() {
         for host in [

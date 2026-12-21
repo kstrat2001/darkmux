@@ -1,15 +1,5 @@
-//! (#316 stage 4, `docs/architecture/ENGINES.md` section 9.1) `default_engine`:
-//! the engine this machine's `engine::local()` answers with.
-//!
-//! Its values are an open set: `lmstudio`, or the id of an OpenAI-compatible
-//! endpoint in `profiles.json`. So it is not a [`crate::config_enum`]
-//! setting (those are closed token lists) but the same rule applies (contract
-//! 9): a value that names no usable engine is refused by every entry point
-//! that would consume it, naming where it was set, the closest valid value
-//! and the fix; never resolved to LM Studio. Whether a value is usable
-//! depends on the profile registry, which `darkmux-types` cannot locate on its
-//! own, so the registry is passed in, the way
-//! [`crate::config_enum::invalid_endpoint_limits`] takes it.
+//! `default_engine`: the engine `engine::local()` answers with, an open set (`lmstudio` or an endpoint id).
+//! A value naming no usable engine is refused, never resolved to LM Studio (contract 9). Why: #316.
 
 use crate::config_access::Source;
 use crate::config_enum::{InvalidSetting, SetIn};
@@ -33,12 +23,8 @@ pub enum EngineChoice {
     Endpoint(String),
 }
 
-/// What `raw` (set in the tier `source`) names, checked against `reg`.
-/// `lmstudio` is matched trimmed and case-insensitively, as an enum token
-/// is; an endpoint id exactly, after trimming, as profiles name it. An
-/// endpoint must be one darkmux only sends requests to and that speaks an
-/// OpenAI-compatible dialect: a managed endpoint is LM Studio itself, and a
-/// Messages endpoint is a hosted API, not this machine's engine.
+/// `lmstudio` is matched trimmed and case-insensitively, an endpoint id exactly. The endpoint must be
+/// unmanaged and OpenAI-compatible: a Messages endpoint is a hosted API, not this machine's engine.
 pub fn resolve(
     raw: &str,
     source: Source,
@@ -63,7 +49,7 @@ pub fn resolve(
         )));
     };
     match (ep.kind(), ep.resolved_dialect()) {
-        // (#3448, #3453) A server darkmux starts per profile (Tensorfold, Flint).
+        // Why: #3448, #3453.
         (Ok(EndpointKind::Managed(backend)), _) if backend.starts_servers() => Err(refuse(format!(
             "endpoint `{value}` is a {} server darkmux starts for the profiles that name it, not a \
              machine's engine; name `{LMSTUDIO}` or an endpoint darkmux only sends requests to",
@@ -92,9 +78,7 @@ pub fn invalid(reg: &ProfileRegistry) -> Vec<InvalidSetting> {
     current(reg).err().into_iter().collect()
 }
 
-/// [`resolve`] when the profile registry could not be loaded (`load_error`
-/// says why): `lmstudio` needs no registry; any other value cannot be checked
-/// and is refused naming the load error, never blamed for it.
+/// Without a registry only `lmstudio` can be checked; any other value is refused naming the load error.
 pub fn resolve_without_registry(
     raw: &str,
     source: Source,
@@ -232,12 +216,10 @@ mod tests {
             problem("lms"),
             "endpoint `lms` is managed by LM Studio; name that engine `lmstudio`"
         );
-        // (#3448) A Tensorfold endpoint is a server darkmux starts per
-        // profile, not a machine's engine, and the refusal says so rather
-        // than calling it LM Studio.
+        // Why: #3448.
         let tf = problem("tf");
         assert!(tf.contains("Tensorfold") && !tf.contains("LM Studio"), "{tf}");
-        // (#3453) So is a Flint one.
+        // Why: #3453.
         let fl = problem("fl");
         assert!(fl.contains("Flint server darkmux starts") && !fl.contains("LM Studio"), "{fl}");
         assert!(

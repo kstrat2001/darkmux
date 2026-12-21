@@ -1,9 +1,5 @@
-//! (#3453) The `engine_args` a model on a Flint endpoint may carry: flags of
-//! rec's `rec-mlx serve flint`, from the fixed set rec 0.1.0 accepts. rec has
-//! no `capabilities` command to ask (Tensorfold's flags are checked against
-//! the installed binary by `darkmux doctor`), so this set is checked at load,
-//! by every dispatching preflight and by doctor. A refusal never echoes a
-//! flag's value: it may be a secret.
+//! The `engine_args` a Flint model may carry: rec 0.1.0's fixed flag set, checked at load because rec has
+//! no `capabilities` command. A refusal never echoes a value. Why: #3453.
 
 /// What one flag takes.
 #[derive(Debug, Clone, Copy)]
@@ -174,11 +170,7 @@ mod tests {
             .collect()
     }
 
-    /// (#3453 review) The flag table matches rec 0.1.0's own usage: every
-    /// flag it lists is either one darkmux sets (reserved) or in the table,
-    /// and each table flag takes a value exactly when the usage gives it one.
-    /// A switch read as taking no value when rec wants one (`--metrics
-    /// METRICS`) is caught here.
+    /// Why: #3453.
     #[test]
     fn the_flag_table_matches_rec_0_1_0s_usage_including_arity() {
         let usage = usage_arity();

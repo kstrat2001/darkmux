@@ -1,30 +1,5 @@
-//! What a console panel shows a viewer that is not this machine (5.0).
-//!
-//! `darkmux serve`'s `GET /panel/:id` runs an allowlisted CLI verb and serves
-//! its output to the viewer. A caller that is neither this machine nor holding
-//! the serve token is never refused a panel for being remote: it is served the
-//! panel REDACTED. Two layers, one rule:
-//!
-//! - **The verb renders its remote form.** The daemon sets [`AUDIENCE_ENV`] to
-//!   [`REMOTE`] on the child, and a verb whose output carries this machine's
-//!   execution surface shapes its own data before printing: `config list`
-//!   withholds every `config.json` value [`config_verdict`] does not show,
-//!   `doctor` withholds its fleet listener, identity and allow-list rows'
-//!   detail, and `flow status` its directories and targets. A withheld value
-//!   reads [`WITHHELD`]. Shaping happens on the data, before the verb wraps
-//!   and colors it, so no fact can be split across a line break and slip
-//!   through.
-//! - **The daemon redacts every panel's text,** stdout and stderr alike
-//!   (stderr is redacted, never dropped, so a failed panel still says why).
-//!   Roster addresses, tailnet names, IP literals and home directories
-//!   (`darkmux-serve`'s shared redaction), plus every value in [`Withheld`]:
-//!   the addresses, paths, endpoint URLs and credential pointers this machine
-//!   is configured with (see `darkmux_serve::panel_withheld`).
-//!
-//! Where anything was withheld the response carries ONE plain notice
-//! ([`notice`]), the same sentence for every panel. Doctor still runs every
-//! check; only what it prints is shaped. This machine, and a caller with the
-//! serve token, read every panel unchanged.
+//! What a console panel shows a viewer that is not this machine: the verb renders its remote form and
+//! the daemon redacts every panel's text, never refusing one. Why: #3157.
 
 use serde_json::Value;
 
@@ -41,17 +16,13 @@ pub fn remote() -> bool {
     std::env::var(AUDIENCE_ENV).is_ok_and(|v| v == REMOTE)
 }
 
-/// The one notice a remote viewer reads where a panel withheld something.
-/// `command` is the panel's command line (`darkmux doctor`); `machine` is
-/// this machine's name, when it has one.
+/// `command` is the panel's command line (`darkmux doctor`); `machine` is this machine's name.
 pub fn notice(command: &str, machine: Option<&str>) -> String {
     let on = machine.map(|m| format!("on {m} itself")).unwrap_or_else(|| "on that machine itself".to_string());
     format!("shown on this machine only: run `{command}` {on}, or over ssh, for the full output")
 }
 
-/// What kind of fact a withheld `config.json` value is. Every kind is withheld
-/// from a remote viewer's `config list`; [`Kind::scrubbed`] says which are
-/// also hidden wherever else they appear.
+/// Every kind is withheld from a remote `config list`; `Kind::scrubbed` says which are hidden everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// A host, an IP or a bind address.
@@ -74,21 +45,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Whether a value of this kind is distinctive enough to hide wherever it
-    /// appears in a panel's text. A port or a role name is not: hiding `8766`
-    /// or `coder` everywhere would hide counts and ordinary words, so those
-    /// are withheld where they are printed as what they are instead.
+    /// A port or a role name is not: hiding `8766` or `coder` everywhere would hide counts and ordinary words.
     pub fn scrubbed(self) -> bool {
         matches!(self, Kind::Address | Kind::Path | Kind::Url | Kind::Credential | Kind::Identity)
     }
 }
 
-/// `config.json` paths a remote viewer is not shown, each with why. A pattern
-/// is dotted segments; `*` matches any key of a map, `[]` follows a list's
-/// name. A pattern withholds everything under it. Every leaf the schema has
-/// is named here or in [`CONFIG_SHOWN`] by its own path, even under a prefix
-/// that withholds it whole, so a new field is a decision about its kind (and
-/// so whether it is hidden wherever else it prints), never an inheritance.
+/// `config.json` paths a remote viewer is not shown (`*` is any map key, `[]` follows a list's name). Every
+/// leaf is named in this table or `CONFIG_SHOWN`, so a new field is a decision about its kind.
 pub const CONFIG_WITHHELD: &[(&str, Kind)] = &[
     ("lms_bin", Kind::Path),
     ("engines.tensorfold.bin", Kind::Path),
@@ -113,8 +77,7 @@ pub const CONFIG_WITHHELD: &[(&str, Kind)] = &[
     ("fleet.identity.bin", Kind::Path),
     ("fleet.listener.port", Kind::ExecutionSurface),
     ("fleet.busy_policy", Kind::ExecutionSurface),
-    // The whole entry: the machine name (the key) stays, its node id and the
-    // scope it grants do not.
+    // The machine name (the key) stays; its node id and scope do not.
     ("fleet.accept_work.*", Kind::ExecutionSurface),
     ("fleet.accept_work.*.node_id", Kind::Identity),
     ("fleet.accept_work.*.repos", Kind::Url),
@@ -132,10 +95,7 @@ pub const CONFIG_WITHHELD: &[(&str, Kind)] = &[
     ("hooks.rules[].transform", Kind::FreeText),
 ];
 
-/// `config.json` paths a remote viewer IS shown: settings that name no
-/// address, path, URL, credential pointer or execution-surface fact. Anything
-/// in neither list (a key a newer darkmux added, a hand-added key, `_comment`)
-/// is withheld: the default is to withhold.
+/// Paths a remote viewer IS shown; anything in neither list is withheld (the default is to withhold).
 pub const CONFIG_SHOWN: &[&str] = &[
     "schema_version",
     "machine_id",
@@ -235,10 +195,8 @@ fn prefix_match(pattern: &str, path: &[String]) -> bool {
     pat.len() <= path.len() && pat.iter().zip(path).all(|(p, s)| *p == "*" || p == s)
 }
 
-/// What a remote viewer is shown of the `config.json` value at `path` (dotted
-/// segments; a list item's segment is its list's name plus `[]`), judged by
-/// the key alone. [`shape_config_json`] also withholds a shown key whose
-/// value has the wrong type.
+/// Judged by the key alone (a list item's segment is its list's name plus `[]`); `shape_config_json`
+/// also withholds a shown key holding the wrong type.
 pub fn config_verdict(path: &[String]) -> Verdict {
     let withheld = CONFIG_WITHHELD
         .iter()
@@ -262,10 +220,7 @@ fn withheld_whole(path: &[String]) -> bool {
     CONFIG_WITHHELD.iter().any(|(p, _)| prefix_match(p, path))
 }
 
-/// The paths (as the user-file gate writes them: `runtime.max_turns`,
-/// `hooks.rules[0].http`) of every value in `root` whose JSON type
-/// `config.json`'s schema does not accept. What such a value holds is not
-/// what its key means, so a key that is shown is not shown with it.
+/// Every value whose JSON type the schema does not accept: a key that is shown is not shown with it.
 fn wrong_typed(root: &Value) -> std::collections::HashSet<String> {
     use crate::user_files::{config_retired, key_issues, Issue};
     key_issues::<crate::config::DarkmuxConfig>(root, &config_retired)
@@ -275,26 +230,19 @@ fn wrong_typed(root: &Value) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// Whether `v`, at `pattern`, is a string an enum-valued setting does not
-/// register as one of its tokens (`config_enum::ENUM_SETTINGS`). That is bad
-/// config, and doctor's refusal quotes it: what it holds is not what the key
-/// means, so it is withheld like a value of the wrong type. A retired
-/// spelling is not a token either.
+/// A string no registered token matches is bad config that doctor's refusal quotes, so it is withheld.
 fn bad_enum_token(pattern: &[String], v: &Value) -> bool {
     let Value::String(raw) = v else { return false };
     let key = pattern.join(".");
     crate::config_enum::ENUM_SETTINGS.iter().any(|s| s.key == key && s.canonical(raw).is_none())
 }
 
-/// An unknown key's NAME that looks like a location (it holds a `/`, `.` or
-/// `:`): `config list` prints keys, and doctor names an unknown key by path.
+/// `config list` prints keys, and doctor names an unknown key by path.
 fn location_like_key(k: &str) -> bool {
     k.contains(['/', '.', ':'])
 }
 
-/// One step down from a value: its pattern path (`hooks.rules[].http`, for the
-/// tables) and its display path (`hooks.rules[0].http`, as the user-file gate
-/// names it).
+/// Its pattern path (`hooks.rules[].http`) and its display path (`hooks.rules[0].http`).
 #[derive(Clone)]
 struct At {
     pattern: Vec<String>,
@@ -331,10 +279,8 @@ impl At {
     }
 }
 
-/// `config.json` as a remote viewer reads it: every value [`config_verdict`]
-/// does not show, and every value of the wrong type, reads [`WITHHELD`];
-/// keys, and the values it shows, stay. Returns whether anything was
-/// withheld.
+/// Every value `config_verdict` does not show, and every wrong-typed one, reads `WITHHELD`. Returns
+/// whether anything was withheld.
 pub fn shape_config_json(root: &mut Value) -> bool {
     type Wrong = std::collections::HashSet<String>;
     fn withhold(v: &mut Value) -> bool {
@@ -364,12 +310,8 @@ pub fn shape_config_json(root: &mut Value) -> bool {
     walk(root, &At::root(), &wrong)
 }
 
-/// Every string in `config.json` a remote viewer must not read anywhere a
-/// panel prints it: a value whose kind [`Kind::scrubbed`], a value under a
-/// key neither table names (an unknown or retired key, a note), a value of
-/// the wrong type, location-like keys inside it included (doctor's user-file
-/// row prints it), an unknown key whose name looks like a location, and a string an
-/// enum-valued setting does not register (doctor's refusal quotes it).
+/// Every string a remote viewer must not read anywhere a panel prints it: scrubbed kinds, unnamed keys,
+/// wrong-typed values, location-like keys, and unregistered enum strings.
 pub fn config_scrub_values(root: &Value) -> Vec<String> {
     fn scrubbed(verdict: Verdict) -> bool {
         matches!(verdict, Verdict::Withheld(None)) || matches!(verdict, Verdict::Withheld(Some(k)) if k.scrubbed())
@@ -379,9 +321,7 @@ pub fn config_scrub_values(root: &Value) -> Vec<String> {
             Value::String(s) => out.push(s.clone()),
             Value::Array(items) => items.iter().for_each(|i| every_string(i, out)),
             Value::Object(map) => map.iter().for_each(|(k, c)| {
-                // A key here is free text too, but hiding a plain word
-                // (`enabled`) everywhere would hide ordinary output: only a
-                // key that looks like a location is taken.
+                // Hiding a plain word (`enabled`) everywhere would hide ordinary output.
                 if location_like_key(k) {
                     out.push(k.clone());
                 }
@@ -428,10 +368,7 @@ const MIN_CUT_CHARS: usize = 4;
 /// What a truncating renderer puts where it cut a value short.
 const CUT: char = '…';
 
-/// The values a remote viewer must not read anywhere a panel prints them:
-/// this machine's addresses, paths, endpoint URLs and credential pointers.
-/// [`Self::scrub`] replaces each whole occurrence with [`WITHHELD`], in any
-/// ASCII case (a host is case-insensitive, and so is a default macOS path).
+/// This machine's addresses, paths, endpoint URLs and credential pointers, replaced in any ASCII case.
 #[derive(Debug, Clone, Default)]
 pub struct Withheld {
     /// Longest first, so a path is replaced before a prefix of it.
@@ -439,13 +376,8 @@ pub struct Withheld {
 }
 
 impl Withheld {
-    /// From raw values. A value too plain to be a host fact is dropped: one
-    /// shorter than four characters, a loopback address or URL (which the
-    /// shared redaction also leaves visible), and an address, path or URL
-    /// with no `/`, `.` or `:` in it (`lms`, the default `lms_bin`, is a
-    /// command name, not a path). A comma-separated list is split, and a URL
-    /// also contributes its host and `host:port`, since a verb may print only
-    /// those (`profile list` names an endpoint by its host).
+    /// A value too plain to be a host fact is dropped (short, loopback, or no `/`, `.` or `:`); a URL also
+    /// contributes its host and `host:port`, which a verb may print alone.
     pub fn from_values<I: IntoIterator<Item = String>>(values: I) -> Self {
         let mut needles: Vec<String> = Vec::new();
         for v in values {
@@ -480,11 +412,7 @@ impl Withheld {
         self.sorted()
     }
 
-    /// Without any value spelled like one of `public`, in any case: a machine,
-    /// endpoint, profile or fixture name every viewer reads. A credential
-    /// pointer that happens to share a public name (an endpoint's Keychain
-    /// item named after the endpoint) tells a viewer nothing the name does
-    /// not, and hiding it would hide the name everywhere.
+    /// A credential pointer that shares a public name tells a viewer nothing the name does not.
     pub fn sparing<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, public: I) -> Self {
         let public: Vec<S> = public.into_iter().collect();
         self.needles.retain(|n| !public.iter().any(|p| p.as_ref().eq_ignore_ascii_case(n)));
@@ -502,13 +430,8 @@ impl Withheld {
         &self.needles
     }
 
-    /// `text` with every whole occurrence of a value replaced by [`WITHHELD`].
-    /// An occurrence inside a longer word is not one (`/srv/x` in
-    /// `/srv/xy`); a path's own children are (`/srv/x` in `/srv/x/y`). A
-    /// value a renderer cut short with `…` is one too, head and tail
-    /// together, when at least [`MIN_CUT_CHARS`] of it show (`/srv/xy…` or
-    /// `/sr…xyz` for `/srv/xyz`, see [`cut_spans`]): truncating a cell must
-    /// not turn a withheld value into a readable part of it.
+    /// Whole occurrences only (`/srv/x` in `/srv/xy` is not one), and a `…`-cut value counts when at least
+    /// `MIN_CUT_CHARS` show, so truncation never leaks part of a value.
     pub fn scrub(&self, text: &str) -> String {
         let mut out = text.to_string();
         for n in &self.needles {
@@ -558,10 +481,7 @@ fn glued(text: &str, needle: &str, at: usize, len: usize) -> bool {
     (before.is_some_and(word_char) && needle.starts_with(word_char)) || (after.is_some_and(word_char) && needle.ends_with(word_char))
 }
 
-/// `text` with each whole, ASCII-case-insensitive occurrence of `needle`
-/// replaced by [`WITHHELD`]. Byte offsets are char boundaries: a match starts
-/// where the needle's first byte matches, which is ASCII or a UTF-8 lead byte
-/// (compared exactly), and spans the same complete characters.
+/// Byte offsets stay on char boundaries: a match starts where the needle's ASCII or lead byte matches.
 fn replace_whole(text: &str, needle: &str) -> String {
     let (t, n) = (text.as_bytes(), needle.as_bytes());
     let mut out = String::with_capacity(text.len());
@@ -582,12 +502,8 @@ fn replace_whole(text: &str, needle: &str) -> String {
     out
 }
 
-/// The byte spans of `text` that are `needle` cut short by a truncating
-/// renderer: a head of it, a `…`, then a tail of it (`head…tail`, as a cell
-/// cut in the middle reads; `head…` when the cut is at the end), with at least
-/// [`MIN_CUT_CHARS`] of it showing and neither end glued to a longer word.
-/// Each span runs from the head's first byte to the tail's last. Shared by
-/// [`Withheld::scrub`] and the daemon's address redaction.
+/// The spans of `text` that are `needle` cut by a truncating renderer (`head…tail`), shared with the daemon's
+/// address redaction.
 pub fn cut_spans(text: &str, needle: &str) -> Vec<(usize, usize)> {
     let cut = NeedleCut::new(needle);
     let mut out = Vec::new();
@@ -671,9 +587,7 @@ fn replace_cut(text: &str, needle: &str) -> String {
     out
 }
 
-/// The host of `host:port` or `[v6]:port`; `None` for anything else (a bare
-/// host, a bare IPv6 address, an unclosed bracket). The one parser for both
-/// this module and the daemon's address redaction.
+/// The one host parser for this module and the daemon's address redaction.
 pub fn address_host(addr: &str) -> Option<&str> {
     if let Some(rest) = addr.strip_prefix('[') {
         return rest.split_once(']').map(|(host, _)| host);
@@ -702,10 +616,7 @@ fn is_loopback(v: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The one host parser: a port is split off a name or a bracketed IPv6;
-    /// anything else has no host:port shape. A malformed address (an
-    /// unclosed `[`) is never read as loopback, so it is withheld like any
-    /// other value.
+    /// A malformed address (an unclosed `[`) is never read as loopback.
     #[test]
     fn address_host_splits_host_port_and_a_malformed_address_is_not_loopback() {
         assert_eq!(address_host("studio:8765"), Some("studio"));
@@ -774,12 +685,8 @@ mod tests {
         out
     }
 
-    /// The leaves the tables do not classify: a leaf must be named by its
-    /// own path in exactly one table, so a field added under a prefix that is
-    /// already withheld whole (`fleet.accept_work.*.x`) is a decision about
-    /// its kind, not an inheritance. A shown leaf under a withheld prefix is
-    /// a contradiction (it would be withheld at run time) and is reported
-    /// too.
+    /// A leaf must be named by its own path in exactly one table; a shown leaf under a withheld prefix is
+    /// a contradiction.
     fn unclassified(leaves: &[String]) -> Vec<&String> {
         leaves
             .iter()
@@ -792,17 +699,13 @@ mod tests {
             .collect()
     }
 
-    /// The guard that keeps the classification complete: every path
-    /// `config.json` can hold is either shown or withheld ON PURPOSE. A field
-    /// a new darkmux adds fails here until someone decides what a remote
-    /// viewer may read of it (and until then it is withheld anyway).
+    /// A field a new darkmux adds fails here until someone decides what a remote viewer may read of it.
     #[test]
     fn every_config_path_is_classified_for_a_remote_viewer() {
         let leaves = schema_leaves();
         assert!(leaves.len() > 60, "the walker found the schema: {leaves:?}");
         let unclassified = unclassified(&leaves);
         assert!(unclassified.is_empty(), "classify each (shown, or withheld with a kind): {unclassified:?}");
-        // And no entry names a path the schema does not have.
         for s in CONFIG_SHOWN {
             assert!(leaves.iter().any(|l| l == s), "CONFIG_SHOWN names `{s}`, which config.json does not have");
         }
@@ -811,18 +714,13 @@ mod tests {
         }
     }
 
-    /// (5.0 review) The guard catches a new field under a prefix that is
-    /// already withheld whole: it is withheld at run time anyway, but nobody
-    /// decided what KIND of fact it is, so whether it is also scrubbed
-    /// wherever else it prints was never chosen.
+    /// Why: #3157.
     #[test]
     fn a_new_field_under_a_withheld_prefix_is_unclassified() {
         for new in ["fleet.accept_work.*.new_field", "dirs.new_dir", "hooks.rules[].headers.*.new_part"] {
             let leaves = vec![new.to_string()];
             assert_eq!(unclassified(&leaves), vec![&leaves[0]], "{new} must be classified by name");
         }
-        // A shown leaf under a withheld prefix is a contradiction (it would be
-        // withheld at run time), so it is reported too.
         let leaves = vec!["dirs.flows".to_string()];
         assert!(unclassified(&leaves).is_empty(), "an exactly named leaf is classified");
     }
@@ -894,9 +792,7 @@ mod tests {
         assert_eq!(only_locations.values(), ["/opt/lms"]);
     }
 
-    /// (5.0 review item 3) A key a remote viewer is shown, holding a value
-    /// of the wrong JSON type, is withheld: what it holds is not what the key
-    /// means. A list where a string belongs is withheld whole.
+    /// Why: #3157.
     #[test]
     fn a_shown_key_holding_the_wrong_type_is_withheld() {
         let mut v = serde_json::json!({
@@ -912,9 +808,7 @@ mod tests {
         assert_eq!(v.pointer("/runtime/max_tokens"), Some(&Value::from(5)), "a value of the right type stays");
     }
 
-    /// (5.0 review item 3) Wherever a panel prints a wrong-typed value or an
-    /// unknown key's value (doctor's user-file row names it), it is scrubbed:
-    /// both are in the scrub set.
+    /// Why: #3157.
     #[test]
     fn wrong_typed_and_unknown_values_are_scrubbed_everywhere() {
         let doc = serde_json::json!({
@@ -929,12 +823,7 @@ mod tests {
         assert!(!vals.iter().any(|v| v == "standalone"), "a shown value is not scrubbed: {vals:?}");
     }
 
-    /// (5.0 security re-review N3) Three more places a value doctor or
-    /// `config list` prints could name a location: a KEY inside a value of the
-    /// wrong type, an unknown key whose NAME is a path or a host, and a shown
-    /// enum-valued key holding a value that is not one of its tokens (bad
-    /// config, which doctor's refusal quotes). Each is scrubbed everywhere,
-    /// and the enum value is withheld in `config list`; a valid token stays.
+    /// Why: #3157.
     #[test]
     fn wrong_typed_keys_path_named_keys_and_bad_enum_tokens_are_withheld() {
         let doc = serde_json::json!({
@@ -960,8 +849,7 @@ mod tests {
         assert_eq!(good.pointer("/hooks/rules/0/match/level").and_then(Value::as_str), Some("error"), "a registered token stays");
     }
 
-    /// (5.0 review item 6) Hosts are case-insensitive, so the scrub is: a
-    /// host written in another case is the same host.
+    /// Why: #3157.
     #[test]
     fn scrub_ignores_case() {
         let w = Withheld::from_values(["myres.Example.com".to_string(), "/Opt/Fake/lms".into()]);
@@ -971,8 +859,7 @@ mod tests {
         assert_eq!(w.scrub("myres.example.community"), "myres.example.community", "still whole tokens only");
     }
 
-    /// (5.0 review item 8) A value cut short by a truncating cell (`…`) is
-    /// still withheld: the visible part is a prefix of the value.
+    /// Why: #3157.
     #[test]
     fn a_value_truncated_with_an_ellipsis_is_still_withheld() {
         let w = Withheld::from_values(["/opt/fake-wrongtype-path/deep/inside".to_string(), "hosted-secret.example.com".into()]);
@@ -991,10 +878,7 @@ mod tests {
         format!("{}…{}", chars[..head].iter().collect::<String>(), chars[chars.len() - tail..].iter().collect::<String>())
     }
 
-    /// (5.0 security re-review C5) A value cut in the MIDDLE (`head…tail`, as
-    /// `run list` and `mission status` truncate a cell) is withheld whole: the
-    /// tail is as much the value as the head. At every width that shows at
-    /// least [`MIN_CUT_CHARS`] of it, inside a line or alone in a cell.
+    /// Why: #3157.
     #[test]
     fn a_value_cut_in_the_middle_is_withheld_with_its_tail() {
         let needles = ["http://gpubox.corp-fake.example:1234", "/opt/fake-wrongtype-path/deep/inside"];

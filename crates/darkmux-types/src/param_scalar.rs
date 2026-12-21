@@ -1,14 +1,5 @@
-//! The scalar types a mission step's config uses for numbers, flags and ids.
-//!
-//! A step's config reaches the step kind after `{{param}}` substitution, and
-//! a `--param name=value` value is always TEXT: `--param draws=3` puts the
-//! string `"3"` where the document wrote `"{{draws}}"`. A number or flag
-//! field therefore has to accept both its JSON form (`3`, `true`) and its
-//! text form (`"3"`, `"true"`), and the unknown-key gate has to accept a
-//! `{{param}}` reference there before substitution. [`Count`] and [`Flag`]
-//! are those fields' types (with [`Decimal`] for a float): one parse for the gate
-//! ([`count_text_ok`] / [`flag_text_ok`], keyed by the schema `format`) and
-//! for the step kind's own load, so they cannot disagree.
+//! Step-config scalars that accept their JSON form and their `--param` text form (`3` and `"3"`), with
+//! one parse for the unknown-key gate and the step kind's own load, so they cannot disagree.
 
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::de::{self, Deserializer};
@@ -27,9 +18,7 @@ pub const DECIMAL_FORMAT: &str = "darkmux-decimal";
 /// The schema `format` of a [`crate::session_id::SessionId`]'s wire string.
 pub const SESSION_ID_FORMAT: &str = "darkmux-session-id";
 
-/// `"{{name}}"` (and nothing else) -> `Some("name")`: the one definition of
-/// a whole-string `{{param}}` reference, shared by the mission config's
-/// substitution and this module's gate forms.
+/// The one definition of a whole-string `{{param}}` reference.
 pub fn whole_placeholder(text: &str) -> Option<&str> {
     let inner = text.strip_prefix("{{")?.strip_suffix("}}")?;
     if inner.contains("{{") || inner.contains("}}") {
@@ -38,9 +27,7 @@ pub fn whole_placeholder(text: &str) -> Option<&str> {
     Some(inner.trim())
 }
 
-/// Whether `text` is an unresolved whole-string `{{param}}` reference, which
-/// substitution replaces before a step kind reads it. An embedded one
-/// (`"n={{n}}"`) renders into a larger string, which is not a number.
+/// An embedded reference (`"n={{n}}"`) renders into a larger string, which is not a number.
 pub fn is_placeholder(text: &str) -> bool {
     whole_placeholder(text).is_some()
 }
