@@ -183,10 +183,8 @@ fn spawn_and_poll(mut cmd: Command, timeout: Duration, cap: usize) -> (Bounded, 
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        // SAFETY: `setpgid` is async-signal-safe and touches only the
-        // freshly-forked child, which is the one thing `pre_exec` is
-        // allowed to do. It moves the CHILD into its own group; darkmux's
-        // own group is never touched (see the module doc).
+        // SAFETY: `setpgid` is async-signal-safe and touches only the freshly forked child, moving it into its
+        // own group; darkmux's own group is never touched.
         unsafe {
             cmd.pre_exec(|| {
                 libc::setpgid(0, 0);
