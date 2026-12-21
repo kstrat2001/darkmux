@@ -1,28 +1,5 @@
-//! (#994 engagement-context) The operator-AUTHORED lessons store —
-//! conventions, constraints, and decisions for an engagement, plus the
-//! reasoning behind them. "Include the why" is the documentation point: a good
-//! lesson explains *why* the code is shaped the way it is, not just states the
-//! rule, so a fresh-context local model can apply it with judgment.
-//!
-//! **Durable, concurrent-safe SQLite** (`lessons.db`), not a JSON file. The
-//! store is detection-driven: the loop pathologies a churning run throws off
-//! (raw detections in the append-only flow stream) are distilled into durable
-//! lessons — so writes can land *while runs run*. A rewritten JSON file would
-//! race (lost updates) and a single interrupted write would corrupt the whole
-//! store; SQLite transactions are atomic (a crash rolls back), its locking
-//! serializes writers, WAL lets reads proceed during a write, and
-//! `PRAGMA user_version` gives a real migration path (JSON has none). Edited via
-//! verbs (`darkmux memory lesson add`/`list`), not raw-file editing; an
-//! `export`/`import` can restore the hand-edit/git roundtrip later.
-//!
-//! TWO TIERS (the gitconfig model), so lessons stay engagement-scoped and
-//! don't bleed across the operator's many engagements:
-//! - **per-repo** ([`repo_db_path`]) — `<repo>/.darkmux/lessons.db`, the
-//!   engagement's own conventions. A coder dispatch in repo X sees only X's.
-//! - **user-global** ([`global_db_path`]) — `~/.darkmux/lessons.db`,
-//!   conventions that apply to ALL the operator's work (house style, language).
-//!
-//! The coder-brief inject reads BOTH; repo Y's never reaches a dispatch in X.
+//! (#994) The operator-authored lessons store, in SQLite so writes land safely while runs run. Two tiers,
+//! per-repo ([`repo_db_path`]) and user-global ([`global_db_path`]): a dispatch in repo X never sees repo Y's.
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -32,9 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use darkmux_types::paths::{resolve, ResolveScope};
 
-/// Plain semver (integer, via `PRAGMA user_version`) on the lessons-db
-/// schema, independent of darkmux's version. Bump + add a migration block in
-/// [`init_schema`] when the table shape changes.
+/// Independent of darkmux's version: bump it and add a migration when the table shape changes. Why: #3035.
 pub const LESSONS_SCHEMA_VERSION: i32 = 1;
 
 const LESSONS_SCHEMA_SQL: &str = r#"
@@ -49,12 +24,7 @@ CREATE TABLE IF NOT EXISTS lessons (
 );
 "#;
 
-/// One authored lesson: a convention / constraint / decision and the reasoning
-/// behind it (the "why" lives in `body`, it is not a separate field).
-/// `Deserialize` is derived (not just `Serialize`) so [`import_json`] can read
-/// an exported store back. The optional fields take `#[serde(default)]` so a
-/// hand-authored entry can carry just `title` + `body`; the timestamps default
-/// to `0`, which [`import_json`] reads as "stamp now".
+/// One authored lesson; the why lives in `body`. Zero timestamps read as "stamp now" on [`import_json`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 pub struct Lesson {
     /// DB rowid — `None` for a lesson being constructed for insert, `Some` when
@@ -65,14 +35,10 @@ pub struct Lesson {
     pub title: String,
     /// The detail — explains the WHY, not just the rule.
     pub body: String,
-    /// Optional area scope. `None` = engagement-level (applies everywhere);
-    /// `Some(path)` = scoped to a file. File-precision retrieval is a later
-    /// increment — today every lesson is injected (engagement-coarse).
+    /// `None` is engagement-level; `Some(path)` scopes to a file, though every lesson is injected today.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// Provenance — who authored it (`"operator"`, `"orchestrator"`). The
-    /// authority signal the retrieve phase ranks on; defaults to `"operator"`
-    /// when added via the CLI.
+    /// Who authored it (`"operator"`, `"orchestrator"`): the authority signal retrieval ranks on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default)]
@@ -81,39 +47,26 @@ pub struct Lesson {
     pub updated_ts: i64,
 }
 
-/// Self-describing envelope for [`export_json`]/[`import_json`] — carries the
-/// schema version alongside the rows so a hand-edited / git-committed dump is
-/// unambiguous and a future migration can branch on it.
+/// The [`export_json`]/[`import_json`] envelope: the schema version rides with the rows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 pub struct LessonsExport {
     pub schema_version: i32,
     pub lessons: Vec<Lesson>,
 }
 
-/// What an [`import_json`] did — surfaced to the operator so the roundtrip is
-/// auditable (insert vs in-place update).
 #[derive(Debug, Default, Clone, Copy, Serialize, PartialEq)]
 pub struct ImportStats {
     pub inserted: usize,
     pub updated: usize,
 }
 
-/// Per-repo (engagement-scoped) lessons db: `<repo>/.darkmux/lessons.db`.
-/// The engagement boundary for a coder dispatch is the repo it edits, so each
-/// engagement's lessons live in its own tree — a dispatch in repo X can
-/// never see repo Y's. Resolved via the PROJECT scope (cwd-relative), never
-/// the user root, so lessons cannot bleed across engagements. This is the one
-/// reader of a project-local `.darkmux/`.
+/// Resolved via the project scope (cwd-relative), never the user root, so lessons cannot bleed across
+/// engagements. Why: #994.
 pub fn repo_db_path() -> PathBuf {
     resolve(ResolveScope::ForceProject).root.join("lessons.db")
 }
 
-/// User-global lessons db: `~/.darkmux/lessons.db`. Conventions that apply
-/// to ALL the operator's work regardless of engagement (house style, language,
-/// universal constraints). Injected into every coder brief ALONGSIDE the repo's
-/// own lessons — universal by opt-in (`memory lesson add --global`), never by
-/// accident. (When `$DARKMUX_HOME` relocates the root, both tiers resolve to it
-/// — a deliberate single-root install collapses the two tiers into one.)
+/// Injected alongside the repo's lessons; a `$DARKMUX_HOME` root collapses both tiers into one. Why: #994.
 pub fn global_db_path() -> PathBuf {
     resolve(ResolveScope::ForceUser).root.join("lessons.db")
 }
@@ -125,10 +78,6 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Open (creating if absent) a lessons db at `path`, ensuring the schema +
-/// version. WAL mode so a reader (an in-flight dispatch's inject) doesn't block
-/// a writer (`memory lesson add`) and vice versa — the concurrency the store exists
-/// to survive. Creates the parent dir as needed.
 pub fn open_at(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -138,37 +87,25 @@ pub fn open_at(path: &Path) -> Result<Connection> {
     }
     let conn =
         Connection::open(path).with_context(|| format!("opening lessons db {}", path.display()))?;
-    // (#994 QA) Wait for a concurrent writer rather than instantly returning
-    // SQLITE_BUSY. `open_at` is shared by the write verb AND the best-effort
-    // inject read, and the schema-init DDL/pragma below take a lock. Without
-    // this, a dispatch reading lessons while a `memory lesson add` (or the future
-    // distiller) is mid-write would degrade to "no lessons" for that run —
-    // silently losing exactly the concurrency the SQLite store was chosen to
-    // survive. With it, the read waits out the (sub-second) write and gets the
-    // full set. Set BEFORE the WAL pragma so even that first lock waits.
+    // Wait out a concurrent writer instead of SQLITE_BUSY, or the inject silently reads no lessons; set before
+    // the WAL pragma so that first lock waits too. Why: #994.
     conn.busy_timeout(std::time::Duration::from_millis(2000))
         .context("setting lessons db busy_timeout")?;
-    // WAL: concurrent reads during a write; persists on the file.
     conn.pragma_update(None, "journal_mode", "WAL")
         .context("setting WAL journal mode")?;
     init_schema(&conn)?;
     Ok(conn)
 }
 
-/// Ordered migrations past the baseline: `(to_version, sql)`, ascending.
-/// `lessons` is a SOURCE table (never dropped), so each is an additive
-/// `ALTER`. Empty while [`LESSONS_SCHEMA_VERSION`] is the baseline `1`.
+/// `lessons` is a source table, never dropped, so each migration is an additive `ALTER`. Why: #3035.
 const LESSONS_MIGRATIONS: &[(i32, &str)] = &[];
 
 fn init_schema(conn: &Connection) -> Result<()> {
     init_schema_with(conn, LESSONS_SCHEMA_VERSION, LESSONS_MIGRATIONS)
 }
 
-/// (#3035) Bring the db to `target`. A db stamped NEWER than `target` was
-/// written by a newer darkmux whose shape this binary cannot place: refused,
-/// never re-stamped down (which would let this binary write over a shape it
-/// does not know). An older or unstamped one gets the baseline schema, then
-/// every migration past its version in order, then the stamp.
+/// (#3035) A db stamped newer than `target` is refused, never re-stamped down over a shape this binary
+/// does not know.
 fn init_schema_with(conn: &Connection, target: i32, migrations: &[(i32, &str)]) -> Result<()> {
     let current: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -190,9 +127,6 @@ fn init_schema_with(conn: &Connection, target: i32, migrations: &[(i32, &str)]) 
     Ok(())
 }
 
-/// Append a new authored lesson (one atomic INSERT — a crash leaves the store
-/// intact, never half-written). Stamps timestamps now and defaults `source` to
-/// `"operator"` when unset. Returns the new rowid.
 pub fn add(
     conn: &Connection,
     title: &str,
@@ -210,8 +144,6 @@ pub fn add(
     Ok(conn.last_insert_rowid())
 }
 
-/// Shared row → [`Lesson`] mapping for the read paths ([`list`]/[`get`]/
-/// [`recall`]) — the column order is fixed by [`SELECT_COLS`].
 const SELECT_COLS: &str = "id, title, body, file, source, created_ts, updated_ts";
 
 fn row_to_lesson(r: &Row) -> rusqlite::Result<Lesson> {
@@ -226,7 +158,6 @@ fn row_to_lesson(r: &Row) -> rusqlite::Result<Lesson> {
     })
 }
 
-/// All lessons, most-recently-updated first.
 pub fn list(conn: &Connection) -> Result<Vec<Lesson>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {SELECT_COLS} FROM lessons ORDER BY updated_ts DESC, id DESC"
@@ -235,7 +166,6 @@ pub fn list(conn: &Connection) -> Result<Vec<Lesson>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// One lesson by rowid, or `None` if no row matches.
 pub fn get(conn: &Connection, id: i64) -> Result<Option<Lesson>> {
     let mut stmt = conn.prepare(&format!("SELECT {SELECT_COLS} FROM lessons WHERE id = ?1"))?;
     let mut rows = stmt.query_map(params![id], row_to_lesson)?;
@@ -245,10 +175,7 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Lesson>> {
     }
 }
 
-/// Edit a lesson in place (read-modify-write so `created_ts` is preserved and
-/// only the supplied fields change). `file` is **tri-state**: `None` leaves the
-/// scope unchanged, `Some(None)` clears it to engagement-level, `Some(Some(p))`
-/// re-scopes to a file. Bumps `updated_ts`. Returns `false` if no row matches.
+/// `file` is tri-state: `None` leaves it, `Some(None)` clears it, `Some(Some(p))` re-scopes it.
 pub fn edit(
     conn: &Connection,
     id: i64,
@@ -280,7 +207,6 @@ pub fn edit(
     Ok(true)
 }
 
-/// Delete a lesson by rowid. Returns `false` if no row matched.
 pub fn remove(conn: &Connection, id: i64) -> Result<bool> {
     let n = conn
         .execute("DELETE FROM lessons WHERE id = ?1", params![id])
@@ -288,12 +214,7 @@ pub fn remove(conn: &Connection, id: i64) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// Read-only recall for operator inspection: filter the store by a
-/// case-insensitive substring `term` (matched against title OR body) and/or an
-/// exact `file` scope. A `None` filter matches everything; both filters AND
-/// together. Ordering matches [`list`] (most-recently-updated first). Filtering
-/// happens in Rust — the store is operator-small, so this avoids SQL `LIKE`
-/// escaping and keeps the match rule one place for the file-precision work.
+/// Filtered in Rust, not SQL `LIKE`: the store is operator-small. Why: #1003.
 pub fn recall(conn: &Connection, term: Option<&str>, file: Option<&str>) -> Result<Vec<Lesson>> {
     let term_lc = term.map(str::to_lowercase);
     Ok(list(conn)?
@@ -308,8 +229,6 @@ pub fn recall(conn: &Connection, term: Option<&str>, file: Option<&str>) -> Resu
         .collect())
 }
 
-/// Serialize the whole store to a stable, self-describing JSON envelope for a
-/// hand-edit / git-commit / restore roundtrip (the inverse of [`import_json`]).
 pub fn export_json(conn: &Connection) -> Result<String> {
     let env = LessonsExport {
         schema_version: LESSONS_SCHEMA_VERSION,
@@ -318,16 +237,7 @@ pub fn export_json(conn: &Connection) -> Result<String> {
     serde_json::to_string_pretty(&env).context("serializing lessons export")
 }
 
-/// Restore an exported (or hand-authored) envelope into the store, in ONE
-/// transaction (all-or-nothing — a malformed entry rolls the whole import back,
-/// never half-applying). **Upsert by id**: an entry whose `id` already exists is
-/// updated in place (so export → edit → import is idempotent); an entry with no
-/// (or an unknown) `id` is inserted with a fresh rowid (so appending new entries
-/// to the file Just Works). Import never deletes — use [`remove`] for that.
-/// Timestamps from the file are preserved when positive; `0`/absent stamps now,
-/// and a missing `source` defaults to `"operator"` (matching [`add`]).
-/// (#3035) Parse an export. One a newer darkmux wrote may carry a shape this
-/// one cannot place: refused rather than half-imported.
+/// (#3035) An export a newer darkmux wrote is refused rather than half-imported.
 fn parse_export(data: &str) -> Result<LessonsExport> {
     let env: LessonsExport = serde_json::from_str(data).context("parsing lessons export")?;
     if env.schema_version > LESSONS_SCHEMA_VERSION {
@@ -344,22 +254,13 @@ pub fn import_json(conn: &mut Connection, data: &str) -> Result<ImportStats> {
     let now = now_unix();
     let mut stats = ImportStats::default();
     let tx = conn.transaction().context("opening import transaction")?;
-    // Process explicit-id entries (upsert) BEFORE no-id entries (autoincrement
-    // insert). AUTOINCREMENT picks above the current max id, so doing the
-    // id-bearing rows first guarantees a no-id insert can't land on an id a
-    // later entry preserves — closing the only id-collision a hand-authored
-    // file (mixing authored + explicit-id entries) could otherwise trip.
+    // Explicit-id entries go first, so a no-id entry's AUTOINCREMENT lands above every preserved id.
+    // Import is one transaction, upserts by id and never deletes. Why: #1003.
     let (with_id, without_id): (Vec<_>, Vec<_>) =
         env.lessons.into_iter().partition(|l| l.id.is_some());
     for l in with_id.into_iter().chain(without_id) {
         let created = if l.created_ts > 0 { l.created_ts } else { now };
         let updated = if l.updated_ts > 0 { l.updated_ts } else { now };
-        // Probe by the file's id (when present) so the dump's ids stay
-        // authoritative — INSERT preserves the id rather than letting
-        // autoincrement reassign it. That keeps export → import a stable,
-        // order-independent roundtrip: re-importing updates the same rows
-        // instead of duplicating, and an entry can't collide with another
-        // entry's freshly-assigned id mid-import.
         let existing_id = match l.id {
             Some(id) => tx
                 .query_row("SELECT 1 FROM lessons WHERE id = ?1", params![id], |_| Ok(()))
@@ -380,11 +281,6 @@ pub fn import_json(conn: &mut Connection, data: &str) -> Result<ImportStats> {
                 stats.updated += 1;
             }
             None => {
-                // Preserve the file's id when given (a fresh-store restore);
-                // a no-id (hand-authored) entry gets a fresh autoincrement id.
-                // Because all id-bearing entries are processed first (see the
-                // partition above), AUTOINCREMENT here is above every preserved
-                // id — no collision.
                 match l.id {
                     Some(id) => tx.execute(
                         "INSERT INTO lessons (id, title, body, file, source, created_ts, updated_ts) \
@@ -406,11 +302,8 @@ pub fn import_json(conn: &mut Connection, data: &str) -> Result<ImportStats> {
     Ok(stats)
 }
 
-/// Read a lessons db for `list`, `export` and `recall`: a MISSING db is an
-/// empty list (and is not created, so a read never writes), but a db that
-/// cannot be opened or read is an error, never an empty list. In particular a
-/// db a newer darkmux wrote is refused (#3035): reading it as "no lessons"
-/// would let `export` write an empty file over the operator's store.
+/// A missing db reads as empty and is not created, but one that cannot be read is an error: reading a newer
+/// darkmux's db as empty would let `export` overwrite the operator's store. Why: #3035.
 pub fn load_entries(path: &Path) -> Result<Vec<Lesson>> {
     if !path.exists() {
         return Ok(Vec::new());
@@ -418,18 +311,12 @@ pub fn load_entries(path: &Path) -> Result<Vec<Lesson>> {
     list(&open_at(path)?)
 }
 
-/// Read lessons for the per-dispatch inject — best-effort: a MISSING db is an
-/// empty list (and is NOT created, so a read never writes), and any open/query
-/// error also degrades to empty rather than erroring the dispatch (mirrors the
-/// #849 corrections + #994 cautions collectors). The `memory lesson add` write path
-/// uses [`open_at`] directly (loud on error) — only this read path is silent.
+/// Best-effort: a missing or unreadable db degrades to empty rather than failing the dispatch. Why: #994.
 pub fn load_entries_best_effort(path: &Path) -> Vec<Lesson> {
     if !path.exists() {
         return Vec::new();
     }
     load_entries(path).unwrap_or_else(|e| {
-        // The error names the cause (a store a newer darkmux wrote says so):
-        // the dispatch goes on without lessons, and says why.
         eprintln!("darkmux: lessons are not injected this dispatch: {e:#}");
         Vec::new()
     })
@@ -446,13 +333,10 @@ mod tests {
         let conn = open_at(&tmp.path().join("lessons.db")).unwrap();
         let v: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, LESSONS_SCHEMA_VERSION);
-        // Idempotent re-open is fine.
         let conn2 = open_at(&tmp.path().join("lessons.db")).unwrap();
         assert!(list(&conn2).unwrap().is_empty());
     }
 
-    /// (#3035) A db a newer darkmux stamped is refused, not re-stamped down,
-    /// and its rows are left alone.
     #[test]
     fn a_newer_db_is_refused_and_keeps_its_version() {
         let tmp = TempDir::new().unwrap();
@@ -475,7 +359,6 @@ mod tests {
         assert!(load_entries(&tmp.path().join("absent.db")).unwrap().is_empty(), "a missing db is empty");
     }
 
-    /// (#3035) An export a newer darkmux wrote is refused, not half-imported.
     #[test]
     fn a_lessons_export_from_a_newer_darkmux_is_refused() {
         let tmp = TempDir::new().unwrap();
@@ -486,8 +369,6 @@ mod tests {
         assert!(list(&conn).unwrap().is_empty(), "nothing was imported");
     }
 
-    /// (#3035) An older db runs the migrations past its version in order, then
-    /// is stamped; one already at a migration's version does not re-run it.
     #[test]
     fn an_older_db_runs_ordered_migrations_then_stamps() {
         let conn = Connection::open_in_memory().unwrap();
@@ -513,9 +394,6 @@ mod tests {
 
     #[test]
     fn open_sets_busy_timeout_so_reads_wait_out_a_writer() {
-        // (#994 QA) Without a busy_timeout, a read racing a `memory lesson add`
-        // returns SQLITE_BUSY immediately and the best-effort inject degrades to
-        // "no lessons". Assert the connection is configured to wait instead.
         let tmp = TempDir::new().unwrap();
         let conn = open_at(&tmp.path().join("lessons.db")).unwrap();
         let ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
@@ -539,7 +417,7 @@ mod tests {
 
         let entries = list(&conn).unwrap();
         assert_eq!(entries.len(), 2);
-        // Most-recent-updated first; both stamped this second so id DESC breaks the tie.
+        // Both stamped this second, so id DESC breaks the tie.
         let retry = entries.iter().find(|e| e.title == "Bound the retry loop").unwrap();
         assert!(retry.body.contains("entrenches its first answer"));
         assert_eq!(retry.file.as_deref(), Some("runtime/src/loop_runner.rs"));
@@ -588,7 +466,6 @@ mod tests {
         let id = add(&conn, "orig title", "orig body", Some("src/a.rs"), Some("operator")).unwrap();
         let created = get(&conn, id).unwrap().unwrap().created_ts;
 
-        // Only body changes; title + file + source untouched (None = leave).
         assert!(edit(&conn, id, None, Some("new body"), None, None).unwrap());
         let after = get(&conn, id).unwrap().unwrap();
         assert_eq!(after.title, "orig title", "title left untouched");
@@ -596,15 +473,12 @@ mod tests {
         assert_eq!(after.file.as_deref(), Some("src/a.rs"), "file left untouched");
         assert_eq!(after.created_ts, created, "created_ts preserved across edit");
 
-        // Some(None) clears the file scope to engagement-level.
         assert!(edit(&conn, id, None, None, Some(None), None).unwrap());
         assert_eq!(get(&conn, id).unwrap().unwrap().file, None, "Some(None) clears file");
 
-        // Some(Some(p)) re-scopes.
         assert!(edit(&conn, id, None, None, Some(Some("src/b.rs")), None).unwrap());
         assert_eq!(get(&conn, id).unwrap().unwrap().file.as_deref(), Some("src/b.rs"));
 
-        // Missing row → false, no panic.
         assert!(!edit(&conn, id + 999, Some("x"), None, None, None).unwrap());
     }
 
@@ -625,19 +499,15 @@ mod tests {
         add(&conn, "Bound the retry loop", "self-verification dilemma", Some("runtime/src/loop_runner.rs"), None).unwrap();
         add(&conn, "American English", "house STYLE everywhere", None, None).unwrap();
 
-        // Case-insensitive substring against title OR body.
         let hits = recall(&conn, Some("style"), None).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "American English");
 
-        // File-exact filter.
         let scoped = recall(&conn, None, Some("runtime/src/loop_runner.rs")).unwrap();
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].title, "Bound the retry loop");
 
-        // No filters → everything.
         assert_eq!(recall(&conn, None, None).unwrap().len(), 2);
-        // Both filters AND together → no match.
         assert!(recall(&conn, Some("style"), Some("runtime/src/loop_runner.rs")).unwrap().is_empty());
     }
 
@@ -650,13 +520,11 @@ mod tests {
         let dumped = export_json(&src).unwrap();
         assert!(dumped.contains("\"schema_version\""));
 
-        // Import into a fresh store inserts everything.
         let mut dst = open_at(&tmp.path().join("dst.db")).unwrap();
         let s1 = import_json(&mut dst, &dumped).unwrap();
         assert_eq!((s1.inserted, s1.updated), (2, 0));
         assert_eq!(list(&dst).unwrap().len(), 2);
 
-        // Re-importing the SAME dump upserts by id — no duplicates.
         let s2 = import_json(&mut dst, &dumped).unwrap();
         assert_eq!((s2.inserted, s2.updated), (0, 2), "second import updates in place");
         assert_eq!(list(&dst).unwrap().len(), 2, "no duplicate rows on re-import");
@@ -666,7 +534,6 @@ mod tests {
     fn import_hand_authored_entry_without_id_or_timestamps() {
         let tmp = TempDir::new().unwrap();
         let mut conn = open_at(&tmp.path().join("lessons.db")).unwrap();
-        // Minimal hand-authored envelope: no id, no timestamps, no source.
         let json = r#"{"schema_version":1,"lessons":[{"title":"Hand","body":"authored"}]}"#;
         let stats = import_json(&mut conn, json).unwrap();
         assert_eq!((stats.inserted, stats.updated), (1, 0));
@@ -678,9 +545,6 @@ mod tests {
 
     #[test]
     fn import_mixed_authored_and_explicit_ids_does_not_collide() {
-        // A hand-authored file mixing a no-id entry with an explicit id=1, into
-        // a fresh store. Processing the explicit-id row first means the no-id
-        // row's autoincrement lands above it — no UNIQUE collision, both land.
         let tmp = TempDir::new().unwrap();
         let mut conn = open_at(&tmp.path().join("lessons.db")).unwrap();
         let json = r#"{"schema_version":1,"lessons":[
@@ -700,7 +564,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut conn = open_at(&tmp.path().join("lessons.db")).unwrap();
         add(&conn, "pre-existing", "b", None, None).unwrap();
-        // Malformed JSON → parse error before the transaction touches anything.
         assert!(import_json(&mut conn, "{not json").is_err());
         assert_eq!(list(&conn).unwrap().len(), 1, "store unchanged after a failed import");
     }

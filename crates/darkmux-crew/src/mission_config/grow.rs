@@ -1,46 +1,13 @@
-//! (#2300) Growth — a step's OUTPUT grows tasks into the graph.
-//!
-//! The seam this module owns is small and deliberately dumb: given one
-//! [`TaskConfig`] that declares [`GrowSpec`] and the JSON artifact its
-//! `from` task produced, render N concrete `TaskConfig`s — one per item —
-//! with the template's `{{item.<field>}}` placeholders substituted. It
-//! reads no files, emits no records, and knows nothing about phases; the
-//! launcher owns all of that (`src/mission_launch.rs`).
-//!
-//! **Why this is not the retired `expand` primitive.** `expand`
-//! (schema 1.1–1.4, removed in 2.0) fanned a template out over a
-//! collection the LAUNCHER already held before the run started — which is
-//! why both production launchers always passed an empty map and nothing
-//! ever grew from it. `grow` fans out over an artifact the RUN produced:
-//! the plan does not exist until a step writes it, so the fan-out is
-//! structurally unknowable at launch time. Same shape on the page,
-//! opposite lifetime.
-//!
-//! **Why growth happens at a PHASE BOUNDARY.** `scheduler::run_step_graph`
-//! takes the task map by shared reference — the graph cannot grow while a
-//! run is in flight. So the generic launcher runs the graph phase by phase
-//! in config order and expands a phase's templates just before minting it,
-//! when every earlier phase (and therefore every legal `from`) is done.
+//! (#2300) Growth: one [`TaskConfig`] per item of the artifact a `grow` task's `from` produced. Unlike the retired
+//! `expand`, the fan-out is unknowable at launch, so it happens at a phase boundary.
 
 use super::{GrowSpec, TaskConfig};
 use anyhow::{bail, Context, Result};
 use darkmux_types::param_scalar::whole_placeholder;
 use serde::{Deserialize, Serialize};
 
-/// Where one grown task/step came from. Stamped onto every grown step's
-/// `config` under the `grown_from` key and mirrored into the run's
-/// `graph-report.json`.
-///
-/// **Why `Step.config` rather than a typed field on `Task`/`Step`.**
-/// `crew::types::Task`/`Step` have no `extras` overflow and no `Default`,
-/// so a new field is an exhaustive-struct-literal change at ~104 call
-/// sites across 17 files (48 `Task {`, 56 `Step {` — counted, not
-/// estimated), almost all of them test fixtures. `Step.config` is already
-/// the opaque per-step bag this codebase uses for kind-specific data, the
-/// grown steps' configs are being CONSTRUCTED here anyway, and the
-/// load-bearing track discriminator (`config.rule`, from the item) lands
-/// there regardless. The task-side record is `graph-report.json`'s `grown`
-/// section, which carries the same triple per copy.
+/// Stamped on each grown step's `config` and mirrored into `graph-report.json`. `Step.config`, not a typed
+/// field, spares ~104 struct-literal sites. Why: #2300.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrownFrom {
     /// The `grow.from` task id whose output produced this copy.
@@ -51,12 +18,8 @@ pub struct GrownFrom {
     pub index: usize,
 }
 
-/// (#2300) One growth event, as provenance: appended to the run's
-/// `graph-report.json` (`PruneReport::grown`) and mirrored into the
-/// `mission.grow` flow record. `minted` carries the REAL task ids the
-/// growth produced, so `minted.len()` is the count and the ids themselves
-/// join a grown task back to the template it came from without reading
-/// every task record.
+/// (#2300) One growth event, in `graph-report.json` (`PruneReport::grown`) and the `mission.grow` flow record;
+/// `minted` carries the real task ids.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
 pub struct Grown {
     /// Real phase id the growth minted into.
@@ -65,21 +28,8 @@ pub struct Grown {
     pub task_template: String,
     /// The `grow.from` task id whose output was read.
     pub from: String,
-    /// (#2310 swarm F / S2-2) The PRODUCING STEP's id — the last step of
-    /// the `from` task, whose output this growth read. **One meaning, in
-    /// every arm, on every surface** (`mission.grow`'s payload and
-    /// `graph-report.json` alike): a growth that minted copies, one that
-    /// found zero items, and one whose producer errored all name the same
-    /// kind of thing here.
-    ///
-    /// Deliberately NOT the artifact's path. This field rides the FLEET
-    /// stream, which crosses machines, and #2301's "resolved name" was an
-    /// ABSOLUTE host path whenever the producer wrote a file (the prose
-    /// `"the step's own output"` when it wrote inline JSON, and `""` on
-    /// the producer-errored arm) — three meanings, one of them a host
-    /// filesystem layout on a shared stream (contract 3, the lab/fleet
-    /// boundary). The artifact is not lost: it is the named step's own
-    /// `output`, on that step's record in this run.
+    /// (#2310) The producing step's id, one meaning in every arm. Never the artifact's path: this rides the fleet
+    /// stream across machines (contract 3).
     pub source: String,
     /// How many items the artifact's `items` array held.
     pub items: usize,
@@ -88,33 +38,21 @@ pub struct Grown {
     pub minted: Vec<String>,
 }
 
-/// One template's whole expansion: the concrete task configs to mint and
-/// the provenance triple for each, in item order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Growth {
     pub tasks: Vec<TaskConfig>,
     pub provenance: Vec<GrownFrom>,
 }
 
-/// Pull the `items` array out of an already-parsed artifact document.
-///
-/// The artifact is the JSON file a producing step's `output` PATH names.
-/// A missing key, or a key holding something other than an array, is an
-/// error naming both — a plan whose shape drifted must not quietly grow
-/// zero tasks (that is the `expand` failure mode this whole feature is
-/// built to not repeat). An array that is EMPTY is a legitimate outcome,
-/// not an error: a rule that matched nothing planned nothing.
+/// A missing or non-array `items` is an error, so a drifted plan cannot quietly grow zero tasks; an empty array
+/// is a legitimate outcome. Why: #2300.
 pub fn items_from_artifact<'a>(
     doc: &'a serde_json::Value,
     items_key: &str,
     source_path: &str,
 ) -> Result<&'a [serde_json::Value]> {
-    // (#2301) A producer that wraps its output in
-    // `darkmux_crew::step_output::Output` puts the real document under
-    // `body`; one that predates the wrapper writes the body bare. Both
-    // read — the transition needs no flag day — and a wrapped envelope is
-    // recognized by carrying BOTH `kind` and `body`, never by `body`
-    // alone (a body struct is free to have its own `body` field).
+    // (#2301) Reads a wrapped `step_output::Output` or a bare body. Wrapped means BOTH `kind` and `body`: a body
+    // struct may have its own `body` field.
     let doc = match (doc.get("kind"), doc.get("body")) {
         (Some(_), Some(body)) => body,
         _ => doc,
@@ -138,20 +76,8 @@ pub fn items_from_artifact<'a>(
     }
 }
 
-/// Render `template` into one concrete [`TaskConfig`] per item.
-///
-/// Each copy's task id is `<template id>-<rendered grow.id>`, and every
-/// step id in the copy gets the same `-<rendered>` suffix, so the ids stay
-/// readable and stay unique. `grow.config`'s keys are merged into EVERY
-/// step's config in the copy (overwriting a same-named key the template
-/// step declared — the grown value is the more specific one), and the
-/// `grown_from` key is stamped alongside them. The copy carries no `grow`
-/// of its own: growth is one level, never recursive.
-/// (#2301) `from_output` is the PRODUCER's own output — the path its last
-/// step named, i.e. the same artifact `items` were read out of. It renders
-/// through the `{{from.output}}` placeholder, so a grown step can be handed
-/// the plan it came from without the plan having to repeat its own path on
-/// every item.
+/// `grow.config` keys override every step's same-named key, and a copy carries no `grow`: growth is one level.
+/// `from_output` renders `{{from.output}}` (#2301). Why: #2300.
 pub fn grow_task(
     template: &TaskConfig,
     spec: &GrowSpec,
@@ -193,13 +119,10 @@ pub fn grow_task(
     Ok(Growth { tasks, provenance })
 }
 
-/// The key grow stamps onto every grown step's `config`: where the copy came
-/// from. A step kind never reads it, and no document names it.
+/// A step kind never reads it, and no document names it.
 pub const GROWN_FROM_KEY: &str = "grown_from";
 
-/// Render one step's own config for this copy, then merge the spec's
-/// rendered `config` templates plus `grown_from` into it. A step whose config is `null` (the `procedural.noop`
-/// default) becomes an object here rather than losing the merge.
+/// A `null` step config (the `procedural.noop` default) becomes an object rather than losing the merge.
 #[allow(clippy::too_many_arguments)]
 fn merge_grown_config(
     step_config: &mut serde_json::Value,
@@ -212,8 +135,7 @@ fn merge_grown_config(
     if step_config.is_null() {
         *step_config = serde_json::json!({});
     }
-    // The step's own config renders per copy too, so a key only this step
-    // reads lives here rather than in `grow.config`, which every step gets.
+    // The step's own config renders per copy, so a key only this step reads need not go in `grow.config`.
     *step_config = render_value(step_config, item, from_output, &format!("{}.steps.config", template.id))?;
     let Some(obj) = step_config.as_object_mut() else {
         bail!(
@@ -237,25 +159,8 @@ fn merge_grown_config(
     Ok(())
 }
 
-/// Substitute every `{{item.<field>}}` / `{{from.output}}` occurrence in a
-/// string.
-///
-/// A whole-string placeholder (`"{{item.est_tokens}}"` and nothing else)
-/// is NOT special-cased here — this returns a `String` because a task id
-/// suffix is one. [`render_value`] is what preserves an item's number or
-/// bool as a JSON number or bool.
-///
-/// (#2310 P4c-2 item 0) A placeholder in NEITHER namespace is left VERBATIM
-/// in the output, not refused — `grow.config` may carry a launch's own
-/// declared-input placeholder (`review.json`'s `unit-<rule>` tasks grow
-/// `"intent_file": "{{intent_file}}"` into every unit's config), which this
-/// function knows nothing about and has no `collected` map to resolve. The
-/// literal text survives into the grown step's config for
-/// `interpret_grown`'s OWN substitution pass
-/// (`mission_config::substitute_step_config`) to resolve — which is also
-/// where an actually-unrecognized placeholder (not `item.*`, not
-/// `from.output`, not a declared input) gets refused, just with that
-/// pass's own vocabulary in the error rather than this one's.
+/// (#2310) A placeholder in neither `item.*` nor `from.output` is left verbatim, for `interpret_grown`'s own
+/// substitution pass to resolve or refuse. Typed values: [`render_value`].
 fn render(template: &str, item: &serde_json::Value, from_output: &str, what: &str) -> Result<String> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -268,9 +173,6 @@ fn render(template: &str, item: &serde_json::Value, from_output: &str, what: &st
         let key = after[..close].trim();
         match key.strip_prefix("item.") {
             Some(field) => out.push_str(&scalar(item, field, what)?),
-            // (#2301) The producer's own output — one name, not a
-            // namespace: a producing step has exactly one output, and it
-            // is the path the items were read from.
             None if key == "from.output" => out.push_str(from_output),
             None => {
                 out.push_str("{{");
@@ -284,10 +186,7 @@ fn render(template: &str, item: &serde_json::Value, from_output: &str, what: &st
     Ok(out)
 }
 
-/// Render one `grow.config` value. A string that is EXACTLY one
-/// placeholder keeps the item field's own JSON type (a number stays a
-/// number); any other string is rendered by [`render`]; arrays and objects
-/// recurse; other scalars pass through.
+/// A string that is exactly one placeholder keeps the item field's JSON type; other strings go to [`render`].
 fn render_value(
     value: &serde_json::Value,
     item: &serde_json::Value,
@@ -297,10 +196,6 @@ fn render_value(
     match value {
         serde_json::Value::String(s) => {
             if let Some(field) = whole_item_placeholder(s) {
-                // Type-preserving: `"{{item.est_tokens}}"` yields the
-                // number, not `"1200"`. A step kind reading a typed config
-                // key must not have its type silently changed by the fact
-                // that the value arrived through a template.
                 scalar_value(item, field, what)
             } else {
                 Ok(serde_json::Value::String(render(s, item, from_output, what)?))
@@ -322,9 +217,7 @@ fn render_value(
     }
 }
 
-/// `"{{item.x}}"` (and nothing else) -> `Some("x")`. `{{from.output}}` is
-/// deliberately NOT a whole-placeholder: it is always a path string, so
-/// there is no item type to preserve, and [`render`] handles it.
+/// `{{from.output}}` is never a whole placeholder: it is always a path string, with no item type to preserve.
 fn whole_item_placeholder(s: &str) -> Option<&str> {
     whole_placeholder(s)?.strip_prefix("item.")
 }
@@ -372,21 +265,13 @@ mod tests {
     use crate::mission_config::StepConfig;
     use serde_json::json;
 
-    /// The producing step's output — the path `{{from.output}}` renders.
     const PLAN_PATH: &str = "/runs/crawl-1/plan/r-a.json";
 
-    /// (5.0 release gate) The shipped `review` config's `create-mod` task
-    /// grows one copy per finding, and every step of a copy must pass its
-    /// kind's key gate. `grow.config` used to carry the shell step's
-    /// `env`/`command` and the gate step's `for_key`/`test_command` in one
-    /// object merged into BOTH steps, so every review that found anything
-    /// was refused at the phase boundary once 5.0 refused unknown keys.
+    /// (5.0 release gate) Every step of a `create-mod` copy must pass its kind's key gate.
     #[test]
     fn the_shipped_review_create_mod_copies_pass_the_step_key_gate() {
         let config: crate::mission_config::MissionConfig =
             serde_json::from_str(include_str!("../../../../templates/builtin/mission-configs/review.json")).unwrap();
-        // Both ways a finding's mod is staffed: the frontier (default) and
-        // the cloud dispatch (`create-mod-dispatch`, off by default).
         for (id, first_kind) in [("create-mod", "procedural.shell"), ("create-mod-dispatch", "dispatch.internal")] {
             let task = config.phases.iter().flat_map(|p| &p.tasks).find(|t| t.id == id).expect(id);
             let spec = task.grow.as_ref().expect("a grow template");
@@ -401,9 +286,6 @@ mod tests {
         }
     }
 
-    /// A template step's own config renders `{{item.*}}` and `{{from.output}}`
-    /// for each copy, so keys only one step reads can live on that step
-    /// instead of in `grow.config`, which merges into every step.
     #[test]
     fn a_template_steps_own_config_renders_item_placeholders() {
         let mut t = template();
@@ -469,7 +351,6 @@ mod tests {
         assert_eq!(cfg["grown_from"]["task"], json!("plan"));
         assert_eq!(cfg["grown_from"]["item"], json!("u-0001"));
         assert_eq!(cfg["grown_from"]["index"], json!(0));
-        // Edges are inherited; copies never depend on each other.
         assert_eq!(grown.tasks[1].depends_on, vec!["plan".to_string()]);
         assert!(grown.tasks[1].grow.is_none(), "growth is one level, never recursive");
         assert_eq!(grown.provenance[1].index, 1);
@@ -526,8 +407,6 @@ mod tests {
 
     #[test]
     fn from_output_renders_the_producers_own_output_in_config_and_in_an_id() {
-        // (#2301) The plan a unit came from, without every item having to
-        // repeat the path.
         let mut spec = spec();
         spec.config = json!({ "plan": "{{from.output}}", "note": "plan={{from.output}} unit={{item.id}}" });
         let items = vec![json!({"id": "u-1", "rule": "r-a"})];
@@ -537,12 +416,6 @@ mod tests {
         assert_eq!(cfg["note"], json!(format!("plan={PLAN_PATH} unit=u-1")));
     }
 
-    /// (#2310 P4c-2 item 0) A placeholder outside grow's OWN namespace
-    /// (`item.*`/`from.output`) is no longer refused HERE — it survives
-    /// verbatim into the grown config, for `interpret_grown`'s later
-    /// declared-input substitution pass to resolve or refuse (see this
-    /// function's own doc, and `mission_config::inputs` for that pass's
-    /// own refusal test).
     #[test]
     fn an_unknown_placeholder_namespace_survives_verbatim_for_a_later_pass() {
         let mut spec = spec();
