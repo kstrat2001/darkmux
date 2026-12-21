@@ -1,18 +1,4 @@
-//! Internal runtime dispatch path.
-//!
-//! Routes a `darkmux dispatch <role>` invocation to the
-//! `darkmux-runtime` docker container. Per-dispatch container, mounted
-//! workspace, structured output collected from stdout.
-//!
-//! The ONLY dispatch path as of 2.0 (#1405 removed the legacy shell-out
-//! runtime and its `--runtime` opt-in flag).
-//!
-//! No `--workdir` symlink injection (workspace is a fresh tempdir per
-//! dispatch); no model pin enforcement (probes whatever LMStudio currently
-//! has loaded via `crew::select`, a different mechanism than the retired
-//! `role-model-pins.json` table).
-//!
-//! See `runtime/` for the container image this dispatches to.
+//! Internal runtime dispatch path: one sandboxed `darkmux-runtime` run per `darkmux dispatch <role>`. Why: #1405.
 
 use crate::dispatch::DispatchResult;
 use darkmux_flow::payload::{
@@ -42,65 +28,28 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use darkmux_sandbox::{Access, Limits, Mount, Network, SandboxPolicy};
 
-/// The host watchdog's structured-timeout marker prefix (#363), prepended
-/// to `stderr` when the inactivity timer fires. A public constant (rather
-/// than a literal duplicated at each detection call site) so any other
-/// consumer of a `DispatchResult` — the crawl's `dispatch.unit` step kind's
-/// `interpret_dispatch_result` is the first (#1959 merge-gate finding 9) —
-/// can detect the same event without re-deriving or hand-copying this
-/// string.
+/// (#363) The prefix the inactivity watchdog prepends to `stderr`; other consumers of a `DispatchResult` detect it by this.
 pub const INACTIVITY_TIMEOUT_MARKER: &str = "darkmux dispatch: INACTIVITY TIMEOUT";
 
-/// Local Docker image tag for the internal runtime, built from
-/// `runtime/Dockerfile` at the root of a source checkout
-/// ([`crate::runtime_image::rebuild_command`] spells the command). Preferred
-/// when present AND its version label matches this darkmux (#2923); an
-/// unlabeled or mismatched one is skipped for the version-pinned GHCR image.
-/// Resolution lives in [`crate::runtime_image`].
+/// Local runtime image tag, preferred only when its version label matches this darkmux. Why: #2923.
 pub use crate::runtime_image::RUNTIME_IMAGE;
 
-// (#839) Docker security hardening constants. The container runs untrusted LLM
-// output (the agent's bash tool), so Docker is the boundary — drop all Linux
-// capabilities, forbid privilege escalation, limit PIDs and memory.
-/// Drop ALL Linux capabilities — the runtime needs none for its job
-/// (HTTP calls to LMStudio, file reads/writes via bind mounts).
+// (#839) The container runs untrusted model output, so Docker is the boundary.
 pub const DOCKER_CAP_DROP: &str = darkmux_sandbox::docker::CAP_DROP;
-/// Prevent newpriv inside the container — even if a capability is
-/// granted, the kernel blocks setuid/setgid/binary-sUID tricks.
 pub const DOCKER_SECURITY_OPT: &str = darkmux_sandbox::docker::SECURITY_OPT;
-/// Per-container PID limit — prevents fork-bomb style resource exhaustion
-/// inside the container. 512 is a sane default for an LLM agent loop.
 pub const DOCKER_PIDS_LIMIT: u64 = 512;
-/// TODO (#839): Run the container as non-root (`--user 1000:1000`).
-/// This requires verifying that the workspace bind-mount and injected
-/// runtime binary are readable/executable by uid 1000:gid 1000 inside
-/// the target image. Not yet shipped because per-image uid/gid mapping
-/// is unpredictable — follow-up: add `--user` once verified safe.
-///
-/// The version-pinned GHCR runtime-image ref for THIS binary. Pins to the
-/// darkmux crate version so a `brew upgrade` pulls the matching image and a
-/// skewed binary/image pair never runs (#759). Public so `darkmux doctor` can
-/// show the exact ref it would pull.
+/// The version-pinned GHCR runtime image for this binary, so a skewed binary/image pair never runs. Why: #759.
 pub fn ghcr_runtime_image() -> String {
     crate::runtime_image::pinned_runtime_image(env!("CARGO_PKG_VERSION"))
 }
 
-/// True if `tag` is one of darkmux's own runtime images: the local
-/// `darkmux-runtime` repository under ANY tag (`darkmux-runtime:4.0-rc`, #2923)
-/// or any GHCR-published tag. Such images have the runtime binary baked in, so
-/// they run directly with NO `--image` injection, after their version label is
-/// checked against this darkmux. An operator-supplied `--image` (e.g.
-/// `rust:slim`) is everything else → injection.
+/// True for darkmux's own runtime images (local `darkmux-runtime:*` or GHCR), which run without `--image` injection. Why: #2923.
 fn is_darkmux_runtime_image(tag: &str) -> bool {
     crate::runtime_image::is_darkmux_runtime_ref(tag)
 }
 
-/// The two effects image resolution needs: inspecting, and pulling.
 type ImageSeams<'a> = (&'a dyn crate::runtime_image::ImageInspector, &'a dyn Fn(&str) -> Result<()>);
 
-/// `docker pull` the version-pinned GHCR runtime image (#759), anonymously and
-/// bounded (`runtime_image::pull_public_image`, #3419). Bails with an
-/// actionable message (network / build-locally) on failure.
 #[cfg_attr(test, allow(dead_code))]
 fn pull_runtime_image(image: &str) -> Result<()> {
     use crate::runtime_image::{pull_public_image, PULL_TIMEOUT};
@@ -121,13 +70,8 @@ fn pull_runtime_image(image: &str) -> Result<()> {
     })
 }
 
-/// Resolve + ensure a darkmux runtime image built for THIS darkmux is present
-/// (#2923): a local `darkmux-runtime:latest` only when its version label
-/// matches, else the version-pinned GHCR image, pulled on demand (#759).
-/// `explicit` is an operator-named darkmux runtime image (`--image
-/// darkmux-runtime:4.0-rc`), checked the same way and refused on mismatch.
-/// Returns the ref to use. The caller has already confirmed the Docker daemon
-/// is reachable.
+/// A runtime image built for this darkmux: local `:latest` only when its version label matches, else the pinned GHCR
+/// image, pulled on demand. Why: #2923, #759.
 fn ensure_darkmux_image_present(
     explicit: Option<&str>,
 ) -> Result<crate::runtime_image::ResolvedImage> {
@@ -135,12 +79,7 @@ fn ensure_darkmux_image_present(
     use crate::runtime_image::DockerImageInspector;
     use crate::runtime_image::{host_dev_build, resolve_default_image, resolve_explicit_image};
     let host = env!("CARGO_PKG_VERSION");
-    // This crate's own unit tests drive `dispatch()` end to end by the
-    // hundred and must never reach the host's Docker (or pull from GHCR):
-    // under `cfg(test)` the SAME resolver runs against a fixed image store
-    // holding one matching `:latest`. The resolver's decisions are unit-tested
-    // in `runtime_image`; the wired binary is tested with a fake `docker` on
-    // PATH (`tests/cli.rs`). Release builds only ever see `DockerImageInspector`.
+    // Under `cfg(test)` the same resolver runs against a fixed image store, so unit tests never reach Docker or GHCR.
     #[cfg(test)]
     let (inspector, pull): ImageSeams = (
         &crate::runtime_image::UnitTestMatchingLatest,
@@ -161,26 +100,13 @@ fn ensure_darkmux_image_present(
 }
 
 
-/// `sha256:0123456789ab…` → `sha256:0123456789ab`, for a one-line notice.
 fn short_image_id(id: &str) -> &str {
     let end = id.find(':').map_or(0, |i| i + 1) + 12;
     id.get(..end).unwrap_or(id)
 }
 
-/// Add the two host→container bind mounts to the docker run command:
-/// the agent's `/workspace` and the runtime's out-of-band bookkeeping
-/// dir at `/darkmux-out`. Both mount-point literals are duplicated here
-/// (not shared from the runtime crate) by necessity — the runtime is
-/// built INTO the Docker image, not linked against this crate, so the
-/// `/darkmux-out` literal MUST be kept in sync with
-/// `runtime::trajectory::RUNTIME_OUT_BASE` by hand.
-///
-/// Extracted from the docker-spawn site so the mount-translation rule is
-/// unit-testable without spawning a container (same rationale as
-/// `apply_compaction_flags`).
-/// `read_only` appends `:ro` to the workspace bind (#1959 packet 2) — the
-/// out-dir mount is NEVER read-only regardless of `read_only`, since the
-/// runtime writes its own bookkeeping (trajectory, findings) there.
+/// `/darkmux-out` must match `runtime::trajectory::RUNTIME_OUT_BASE` by hand: the runtime is built into the image,
+/// not linked. `read_only` applies to the workspace mount only (#1959). Why: #611.
 pub(crate) fn volume_mounts(workspace: &Path, host_out: &Path, read_only: bool) -> [Mount; 2] {
     let access = if read_only { Access::ReadOnly } else { Access::ReadWrite };
     [
@@ -195,8 +121,6 @@ pub(crate) fn workdir_git_read_only_mount(git_dir: Option<&Path>) -> Option<Moun
     git_dir.map(|git| Mount { host: git.to_path_buf(), at: "/workspace/.git".to_string(), access: Access::ReadOnly })
 }
 
-/// One checkout whose `.git` points outside the workdir, as the
-/// `dispatch.workdir_git_unavailable` record names it.
 fn git_checkout(workdir: &Path, found: &darkmux_types::workdir::SplitGitdir, kind: darkmux_sandbox::BackendKind) -> GitCheckout {
     GitCheckout {
         checkout: found.checkout.display().to_string(),
@@ -211,28 +135,18 @@ fn git_checkout(workdir: &Path, found: &darkmux_types::workdir::SplitGitdir, kin
     }
 }
 
-/// (#2294, #3112 review) The path a split-gitdir checkout is seen at in a
-/// `kind` sandbox, so both the operator warning and the model-facing note
-/// name a path the reader can actually see: beneath where the sandbox sees
-/// the workdir (`/workspace` in a container, so a checkout AT the workdir
-/// is `/workspace` and one level under it `/workspace/<child>`; the
-/// workdir's own host path in a sandbox on the host).
+/// (#2294, #3112) Where a split-gitdir checkout is seen in a `kind` sandbox, so the warnings name a path the reader can see.
 pub(crate) fn seen_path_for(kind: Option<darkmux_sandbox::BackendKind>, workdir: &Path, checkout: &Path) -> String {
     let root = darkmux_sandbox::seen_at(kind, workdir, "/workspace");
     match checkout.strip_prefix(workdir) {
         Ok(rel) if rel.as_os_str().is_empty() => root,
         Ok(rel) => format!("{root}/{}", rel.display()),
-        // Not under the workdir (shouldn't happen — `find_split_gitdirs`
-        // only ever returns the workdir or a child of it) — name the host
-        // path rather than inventing a container path.
+        // Unreachable: `find_split_gitdirs` returns only the workdir or a child of it.
         Err(_) => checkout.display().to_string(),
     }
 }
 
-/// (#3654) The path a split-gitdir checkout is named by in model-facing
-/// text: [`seen_path_for`] in a container (unchanged), and in a sandbox on
-/// the host the checkout under the current directory (`.` for the workdir
-/// itself), never its host path.
+/// (#3654) A split-gitdir checkout's path in model-facing text: [`seen_path_for`] in a container, relative on the host.
 pub(crate) fn model_path_for(kind: Option<darkmux_sandbox::BackendKind>, workdir: &Path, checkout: &Path) -> String {
     let root = crate::mission_config::workspace_paths::model_root(kind, workdir);
     if root != "/workspace" {
@@ -244,17 +158,7 @@ pub(crate) fn model_path_for(kind: Option<darkmux_sandbox::BackendKind>, workdir
     seen_path_for(kind, workdir, checkout)
 }
 
-/// (#2294) The per-checkout remedy sentence. Three shapes, three remedies
-/// (this is why the message isn't one string): a WORKTREE's gitdir is a
-/// sibling tree, so the fix is to dispatch against a plain clone; a
-/// SUBMODULE's gitdir is usually a RELATIVE path into the superproject, so
-/// the fix is to dispatch against the superproject root, where that same
-/// pointer resolves inside the mount and git works normally; a
-/// `--separate-git-dir` checkout has NEITHER, so its remedy stays neutral
-/// rather than naming a main checkout that does not exist. Telling a
-/// submodule operator to "use the main checkout" — which the
-/// pre-#2294-review message did, because it assumed every pointer file was
-/// a worktree — points away from the one thing that works.
+/// (#2294) A worktree, a submodule and a `--separate-git-dir` checkout each need a different remedy.
 fn split_gitdir_remedy(found: &darkmux_types::workdir::SplitGitdir) -> String {
     use darkmux_types::workdir::GitdirPointerKind;
     match found.kind {
@@ -283,7 +187,6 @@ fn split_gitdir_remedy(found: &darkmux_types::workdir::SplitGitdir) -> String {
     }
 }
 
-/// The human name for a pointer kind, as it appears in the warning.
 fn split_gitdir_kind_label(kind: darkmux_types::workdir::GitdirPointerKind) -> &'static str {
     use darkmux_types::workdir::GitdirPointerKind;
     match kind {
@@ -295,20 +198,8 @@ fn split_gitdir_kind_label(kind: darkmux_types::workdir::GitdirPointerKind) -> &
     }
 }
 
-/// (#2294) Build the operator-facing preflight warning for a workdir that
-/// holds one or more checkouts whose git directory lives outside what gets
-/// bind-mounted — see the call site in `dispatch()` for the full tradeoff
-/// writeup. `workdir` is the operator-typed path (named verbatim so the
-/// operator recognizes their own value).
-///
-/// ONE message for ALL hits, never one message per hit: the crawl's unit
-/// dispatch passes the shared `tree/` root as the workdir for every source
-/// (see [`darkmux_types::workdir::find_split_gitdirs`]), so a multi-source
-/// crawl would otherwise repeat this whole block once per sibling on top of
-/// once per unit.
-///
-/// Returns an empty string for an empty slice — callers guard on that, and
-/// an empty warning is a bug rather than a silent no-op.
+/// (#2294) One warning for all hits, never one per hit: a crawl passes the shared `tree/` root for every source.
+/// Empty for an empty slice.
 pub(crate) fn split_gitdir_warning(
     workdir: &Path,
     found: &[darkmux_types::workdir::SplitGitdir],
@@ -368,33 +259,8 @@ pub(crate) fn split_gitdir_warning(
     }
 }
 
-/// (#2294) The block appended to the role's system prompt when the
-/// workdir's git directory isn't mounted.
-///
-/// Warning the OPERATOR is not by itself a fix: on the paths that produce
-/// this defect the operator has no available action (`coder_phase` creates
-/// the worktree itself; the crawl mounts its own materialized tree root),
-/// and the MODEL is what burns turns retrying git. The runtime's
-/// consecutive-failure detector keys on `(tool, args)`, so `git status`,
-/// `git diff` and `git log` are three distinct signatures that never reach
-/// its threshold — nothing brakes. Telling the model up front is what stops
-/// the retries.
-///
-/// Written to AI conventions per `CLAUDE.md`: "the workspace", "your
-/// tools", literal command names, imperative verbs — no darkmux-internal
-/// vocabulary, and it says what to do rather than why.
-///
-/// **Both call sites are pinned by a test.** The WARNING's —
-/// `dispatch_warns_at_the_call_site_for_a_real_worktree_workdir` drives the
-/// real `dispatch()` with a real worktree workdir and asserts the message
-/// came out of the injectable warning sink. This note's —
-/// `dispatch_appends_the_no_git_note_at_the_call_site` drives the real
-/// `dispatch()` far enough to assemble the system prompt (a real built-in
-/// role out of a temp `DARKMUX_HOME`, then a `config_path` naming a
-/// registry file that does not exist, so the dispatch bails at model
-/// resolution, which runs AFTER prompt assembly) and asserts the note
-/// through [`capture_assembled_system_prompt`]. Deleting either call site
-/// reds its own test.
+/// (#2294) Telling the model up front is what stops its git retries: the failure detector keys on `(tool, args)`.
+/// Both call sites are pinned by tests.
 pub(crate) fn with_workspace_notes(
     system_prompt: String,
     workdir: Option<&Path>,
@@ -417,17 +283,7 @@ pub(crate) fn with_workspace_notes(
     }
 }
 
-/// The note text itself. See [`with_workspace_notes`].
-///
-/// **Every imperative is scoped to the named paths**, and the closing
-/// sentence says other directories may differ. The first draft opened
-/// path-scoped ("Git is not available in `<path>`") and then went global
-/// ("Do not run git, … Read and search the files directly with your
-/// tools"), which is wrong whenever the workspace holds more than the one
-/// broken checkout — the live shape on the author's own machine is a
-/// workdir with no `.git` holding an ordinary clone next to seven
-/// worktrees, where git works perfectly in the clone and the model would
-/// have been told to stop using it there too.
+/// (#2294) Every imperative is scoped to the named paths: git may work in other checkouts of the workspace.
 pub(crate) fn no_git_system_prompt_note(container_paths: &[String]) -> String {
     let (opening, these) = match container_paths {
         [one] => (format!("Git is not available in {one}."), "that directory"),
@@ -450,9 +306,7 @@ pub(crate) fn no_git_system_prompt_note(container_paths: &[String]) -> String {
     )
 }
 
-// (#2294) Where the preflight workdir warning goes. Production writes to
-// stderr; a test swaps in a capture buffer so the CALL SITE inside
-// `dispatch()` is pinned by a test, not only the message builder.
+// (#2294) The preflight warning sink: stderr in production, a capture buffer in tests.
 #[cfg(test)]
 thread_local! {
     static PREFLIGHT_WARN_CAPTURE: std::cell::RefCell<Option<Vec<String>>> =
@@ -476,9 +330,6 @@ pub(crate) fn emit_preflight_warning(msg: &str) {
     eprintln!("{msg}");
 }
 
-/// Run `f` with `emit_preflight_warning` redirected into a buffer, and
-/// return what it collected. Test-only; thread-local, so it captures only
-/// what the calling thread emits.
 #[cfg(test)]
 pub(crate) fn capture_preflight_warnings(f: impl FnOnce()) -> Vec<String> {
     PREFLIGHT_WARN_CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
@@ -488,20 +339,8 @@ pub(crate) fn capture_preflight_warnings(f: impl FnOnce()) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// (#2294) Warn ONCE per process for any given message.
-///
-/// The preflight runs per DISPATCH, and a crawl grows one task per unit —
-/// a few hundred units against the same materialized `tree/` root would
-/// otherwise print the same multi-line block a few hundred times, which
-/// buries every other line of the run's output. The flow record is
-/// deliberately NOT deduplicated: it is session-scoped, and "why did THIS
-/// session burn turns on git?" has to be answerable from that session's
-/// own records.
-///
-/// Keyed on the message text, so a second workdir with a genuinely
-/// different shape still warns. The tradeoff is that a long-lived process
-/// (the serve daemon, a mission launcher) shows a repeat of the identical
-/// warning only once for its whole lifetime.
+/// (#2294) Once per process per message: a crawl's hundreds of units would repeat it. The flow record is not
+/// deduplicated, so each session's records still say why.
 fn emit_preflight_warning_once(msg: &str) {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
@@ -509,7 +348,7 @@ fn emit_preflight_warning_once(msg: &str) {
     let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
     let first = match seen.lock() {
         Ok(mut set) => set.insert(msg.to_string()),
-        // A poisoned lock must not silence a diagnostic — warn.
+        // A poisoned lock must not silence a diagnostic.
         Err(_) => true,
     };
     if first {
@@ -517,10 +356,7 @@ fn emit_preflight_warning_once(msg: &str) {
     }
 }
 
-// (#2294) Where the ASSEMBLED system prompt goes, so the note's call site
-// inside `dispatch()` is pinned by a test rather than only its builder.
-// A no-op in production (the whole body is `#[cfg(test)]`); the same shape
-// as `emit_preflight_warning`'s capture above.
+// (#2294) The assembled system prompt, captured in tests so the note's call site is pinned. A no-op in production.
 #[cfg(test)]
 thread_local! {
     static SYSTEM_PROMPT_CAPTURE: std::cell::RefCell<Option<Vec<String>>> =
@@ -538,8 +374,6 @@ pub(crate) fn capture_assembled_system_prompt(prompt: &str) {
     let _ = prompt;
 }
 
-/// Run `f` with `capture_assembled_system_prompt` recording into a buffer,
-/// and return what it collected. Test-only; thread-local.
 #[cfg(test)]
 pub(crate) fn capture_system_prompts(f: impl FnOnce()) -> Vec<String> {
     SYSTEM_PROMPT_CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
@@ -549,20 +383,8 @@ pub(crate) fn capture_system_prompts(f: impl FnOnce()) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// (#2295) Bind-mount each briefed mod's `attachments/` READ-ONLY at
-/// `/darkmux-mods/<key>/attachments`, so a role handed a mod block can read
-/// the files that block names. `mounts` is `(host dir, container dir)` pairs
-/// from `brief_refs::mod_attachment_mounts`, which drops a mod with no
-/// attachments directory entirely — docker would otherwise CREATE an empty one
-/// on the host, inside the operator's mod store.
-///
-/// The container path comes from `mods::attachments_container_dir`, the same
-/// one `mods::brief_block` names in the text handed to the model: one
-/// constant, both sides. `:ro` because a mod is a record of a moment someone
-/// proposed a change — the container reads it and never writes it back.
-///
-/// Extracted from the docker-spawn site for the same reason as
-/// `volume_mounts`: the mount rule is unit-testable without a container.
+/// (#2295) A mod with no attachments directory gets no mount, or Docker would create one in the mod store.
+/// `:ro`: the container reads a mod and never writes it back.
 pub(crate) fn mod_attachment_mounts(mounts: &[(PathBuf, String)]) -> Vec<Mount> {
     mounts
         .iter()
@@ -570,20 +392,14 @@ pub(crate) fn mod_attachment_mounts(mounts: &[(PathBuf, String)]) -> Vec<Mount> 
         .collect()
 }
 
-/// (#3654) A sandbox on the host's [`crate::mods::MODS_ENV`]: the mod store
-/// the briefed mods' attachments sit in (each mount is
-/// `<store>/<key>/attachments`), or nothing when no mod is attached.
+/// (#3654) A host sandbox's [`crate::mods::MODS_ENV`]: the store the briefed mods' attachments sit in.
 fn mod_store_env(mounts: &[(PathBuf, String)]) -> Option<(String, String)> {
     let store = mounts.first()?.0.parent()?.parent()?;
     Some((crate::mods::MODS_ENV.to_string(), store.display().to_string()))
 }
 
-/// (#386) Filename the host writes the user message into (under `host_out`), and
-/// the matching container path the runtime reads it from via `--prompt-file`.
-/// Keeps a substantial brief off the `docker run` argv (ARG_MAX + `ps`).
-/// NOTE: `PROMPT_FILE_CONTAINER_PATH` embeds the `/darkmux-out` mount literal
-/// from `volume_mounts` above — if that mount point ever changes, this
-/// (and the `RUNTIME_OUT_BASE` sync the mount comment names) must change too.
+/// (#386) The user message goes in a file, off the `docker run` argv (ARG_MAX, `ps`).
+/// `PROMPT_FILE_CONTAINER_PATH` embeds the `/darkmux-out` mount literal of `volume_mounts`.
 pub(crate) const PROMPT_FILE_NAME: &str = ".prompt.txt";
 const PROMPT_FILE_CONTAINER_PATH: &str = "/darkmux-out/.prompt.txt";
 
@@ -591,28 +407,11 @@ const PROMPT_FILE_CONTAINER_PATH: &str = "/darkmux-out/.prompt.txt";
 /// paths under it are rebased on where the backend places it.
 const OUT_DIR_CONTAINER_PATH: &str = "/darkmux-out";
 
-/// (#2114 finding 3) Container-relative path to a resumed dispatch's
-/// checkpoint. `runtime/src/checkpoint.rs` writes checkpoints ONLY at
-/// `<out_dir>/checkpoint.json` — the `/darkmux-out` mount, NEVER
-/// `<workspace>/.darkmux` (that mount is `:ro` for crawl-kind dispatches,
-/// #1959, and even when writable is the operator's own repo tree — either
-/// EROFS's every write or leaves an untracked file in the operator's
-/// checkout). Unlike `PROMPT_FILE_CONTAINER_PATH` above, THIS one is not
-/// yet self-sufficient: `host_out` (below) is a FRESH tempdir per
-/// dispatch, so a resumed dispatch needs the host to point its NEW
-/// dispatch's out-dir mount at the PRIOR dispatch's `host_out`, not a
-/// fresh one — that host-side plumbing is part of the still-unwired
-/// `--resume` CLI flag (#2110/#2109 are the natural callers; see
-/// `resume_checkpoint`'s own doc below). NOTE: like
-/// `PROMPT_FILE_CONTAINER_PATH`, this embeds the `/darkmux-out` mount
-/// literal from `volume_mounts` — if that mount point ever changes,
-/// this must change too.
+/// (#2114) Checkpoints live only under the `/darkmux-out` mount, never the workspace (`:ro` for crawls, #1959).
+/// Embeds the mount literal of `volume_mounts`.
 const RESUME_CHECKPOINT_CONTAINER_PATH: &str = "/darkmux-out/checkpoint.json";
 
-/// (F7) A resume refusal, already prefixed `darkmux dispatch: RESUME ...` and
-/// naming what to do. Wrapping it in more context (a step's name, a flag's)
-/// stacks internal prefixes in front of the one clear one, so
-/// [`with_step_context`] leaves it bare.
+/// A resume refusal, already prefixed and naming the fix; [`with_step_context`] leaves it bare.
 #[derive(Debug)]
 pub(crate) struct ResumeRefusal(pub(crate) String);
 
@@ -624,22 +423,18 @@ impl std::fmt::Display for ResumeRefusal {
 
 impl std::error::Error for ResumeRefusal {}
 
-/// A [`ResumeRefusal`] as an `anyhow::Error` (the `anyhow!` form).
 macro_rules! resume_refusal {
     ($($arg:tt)*) => {
         anyhow::Error::new(ResumeRefusal(format!($($arg)*)))
     };
 }
 
-/// A [`ResumeRefusal`] returned from the enclosing fn (the `bail!` form).
 macro_rules! bail_resume {
     ($($arg:tt)*) => {
         return Err(resume_refusal!($($arg)*))
     };
 }
 
-/// Add a step's name to an error, except to a [`ResumeRefusal`], which
-/// already says everything the operator needs and reads worse with a prefix.
 pub(crate) fn with_step_context(e: anyhow::Error, context: impl FnOnce() -> String) -> anyhow::Error {
     if e.chain().any(|c| c.is::<ResumeRefusal>()) {
         e
@@ -648,105 +443,21 @@ pub(crate) fn with_step_context(e: anyhow::Error, context: impl FnOnce() -> Stri
     }
 }
 
-/// (#2114 follow-up) Checkpoint filename `runtime/src/checkpoint.rs` writes
-/// under a dispatch's `host_out` (see `RESUME_CHECKPOINT_CONTAINER_PATH`'s
-/// own doc for the container-side mount path). Named once here so
-/// `stage_resume_checkpoint` and its tests don't hand-duplicate the literal.
-/// `pub` (not `pub(crate)`) so the crawl's per-unit resume (#2303)
-/// planner — a different crate — can probe `<out_dir>/checkpoint.json`
-/// without re-typing the literal.
 pub const CHECKPOINT_FILENAME: &str = "checkpoint.json";
 
-/// (#2162) The no-`--workdir` auto-tempdir path `dispatch()` will mount as
-/// `workspace` — computed WITHOUT creating it, so a `--resume-from`
-/// checkpoint can be validated ahead of the residency and filesystem work:
-/// no model load, no eviction, no directory materialization, no
-/// `dispatch.start` flow record. NOT "before any side effect" — two
-/// things still run earlier in `dispatch()` and are unaffected by this
-/// hoist: the remote-endpoint fork
-/// (which early-returns through `dispatch_unmanaged`, a real HTTP call and a
-/// real token spend, so on that path this gate is never reached at all —
-/// #2561), and `check_docker_preflight` (a `docker pull` of the runtime
-/// image on a cold cache; every production call site passes
-/// `skip_preflight: false`, so it is live on real dispatches).
-///
-/// `dispatch()` calls this once, early (before model selection), and reuses
-/// the returned path both for that early validation and for the actual
-/// `create_dir_exclusive_unique_0700` call at workspace-resolution time —
-/// one place decides the name, so the two can't drift apart.
-///
-/// **Collision semantics, and the direction of error.** The `--workdir`
-/// case is exact: `validate_workdir` canonicalized the path above,
-/// workspace resolution reuses that same canonical `PathBuf`, and nothing
-/// creates it — the path validated is the path mounted. The no-`--workdir`
-/// case is not exact. This name is a `<role_id>-<unix_micros>` wall-clock
-/// derivation (the same naming `resolve_host_out`'s `None` branch uses),
-/// and on a collision `create_dir_exclusive_unique_0700` falls through to a
-/// suffixed name rather than reusing the occupied one — see its doc for why
-/// that fallback exists — so the dispatch would mount a path the resume
-/// gate never saw.
-///
-/// That is a NEW inversion introduced by #2162, not a pre-existing gap.
-/// Before the hoist the gate ran AFTER the exclusive create and was handed
-/// the REAL, post-suffix `workspace`: a collision made the two paths
-/// mismatch and the resume was REFUSED. Now the gate is handed the
-/// pre-suffix intended name, so a collision PASSES and the dispatch mounts
-/// a freshly created empty directory that is not the tree the checkpoint
-/// was recorded against. For a consent-style gate, erring toward accepting
-/// is the wrong direction, and the hoist also WIDENS the derive-to-create
-/// window from microseconds to the whole of model selection — minutes, when
-/// a model has to load.
-///
-/// It is left as-is regardless, because the branch is unreachable: a
-/// no-`--workdir` resume can never succeed at all, collision or not. The
-/// gate compares this dispatch's workspace path against the `workspace`
-/// string the PRIOR run stamped into its own host-only origin record, and
-/// that prior auto-tempdir carries the PRIOR run's `unix_micros` — never
-/// this one's — so every no-`--workdir` resume ends in RESUME WORKSPACE
-/// MISMATCH. `--resume-from` is therefore usable only alongside `--workdir`,
-/// which is the exact case. Revisit if the auto-tempdir path ever gains a
-/// way to name a prior run's workspace.
-///
-/// (#2585 review history) Was briefly widened to `pub(crate)` so
-/// `dispatch_as_crew_of_one`'s own pre-mint checkpoint hoist could call
-/// this directly and derive the identical intended-workspace name. #2614's
-/// review moved that gate into `StepKind::resume_precheck` (consulted by
-/// `scheduler::run_step_graph`, which never needs this workdir-dependent
-/// name — see that method's own doc on why the workdir check stays out of
-/// the scheduler entirely) and deleted the CLI wrapper's hoist, so this is
-/// private again: `dispatch()` above is its only caller.
+/// (#2162) The no-`--workdir` workspace path, derived without creating it so a resume is checked before any model load.
+/// On a name collision the gate passes a path never mounted; unreachable, as a no-`--workdir` resume never matches.
 fn auto_workspace_path(role_id: &str, unix_micros: u128) -> PathBuf {
     std::env::temp_dir().join(format!("darkmux-dispatch-{role_id}-{unix_micros}"))
 }
 
-/// (#2614 review) The WORKDIR-INDEPENDENT half of
-/// [`validate_resume_checkpoint`] — existence, JSON shape, schema version,
-/// and role match. Everything this function checks is knowable from
-/// `resume_from` and `expected_role_id` ALONE, with no dependency on the
-/// dispatch's resolved workspace — which is exactly what makes it safe to
-/// call from `StepKind::resume_precheck`, ahead of `plan_waves`/
-/// `ensure_wave_loaded`, for EVERY caller of `run_step_graph` (see that
-/// method's own doc for why a workdir-DEPENDENT check must never be hoisted
-/// there). `validate_resume_checkpoint` below calls this first, then adds
-/// the workspace/mount-mode checks that DO need the resolved workspace —
-/// splitting the function changes nothing about what a full
-/// `dispatch_internal::dispatch` call validates or in what order; it only
-/// gives the workdir-independent half a name a workdir-independent caller
-/// can reach on its own.
-///
-/// Returns the checkpoint's raw (already read, already schema-checked)
-/// file contents, same as `validate_resume_checkpoint` — a caller that
-/// only needs THIS half and never proceeds to stage the checkpoint (the
-/// scheduler precheck) can simply discard it.
+/// (#2614) The workdir-independent half of [`validate_resume_checkpoint`], safe to call from `StepKind::resume_precheck`.
 pub(crate) fn validate_resume_checkpoint_content(
     resume_from: &Path,
     expected_role_id: &str,
 ) -> Result<String> {
     let src = resume_from.join(CHECKPOINT_FILENAME);
-    // (#2869) `resume_from` is a prior dispatch's out-dir, which that
-    // dispatch's model could write. Read the checkpoint with no-follow and
-    // regular-file-only, so a planted `checkpoint.json -> <host file>` is
-    // refused here rather than read and staged into the new container.
+    // (#2869) A prior dispatch's model could write `resume_from`: read no-follow and regular-file-only.
     let read = crate::contained_file::read_contained_to_string(
         resume_from,
         Path::new(CHECKPOINT_FILENAME),
@@ -799,11 +510,7 @@ pub(crate) fn validate_resume_checkpoint_content(
             src.display()
         );
     }
-    // (CONSIDER 6, security audit) A stale pre-v3 checkpoint (no `role_id`
-    // field at all — written by a runtime that predates this fix) gets its
-    // own honest message here, BEFORE the role check below would otherwise
-    // misreport it as `role_id: "<missing>"` — an honest version gap is not
-    // a role mismatch.
+    // A pre-v3 checkpoint has no `role_id`: name the version gap, not a role mismatch. Why: #2114.
     if schema_version.is_some_and(|v| v < 3) {
         bail_resume!(
             "darkmux dispatch: RESUME CHECKPOINT STALE SCHEMA — {} has \
@@ -822,14 +529,7 @@ pub(crate) fn validate_resume_checkpoint_content(
             src.display()
         );
     }
-    // (Security audit, #2114 resume follow-up) Refuse a resume whose
-    // recorded role differs from the resuming role — see this fn's own
-    // doc for the threat this closes (and does NOT close). A missing/
-    // non-string `role_id` on a schema_version >= 3 checkpoint is ALSO
-    // refused (never treated as "no role, so anything matches") — every
-    // checkpoint a fixed runtime writes stamps one; its absence on a v3+
-    // file means something that didn't come from a genuine
-    // write_checkpoint call at all.
+    // (#2114) A missing `role_id` on a v3+ checkpoint is refused too, never read as matching any role.
     let checkpoint_role_id = obj.get("role_id").and_then(|v| v.as_str());
     if checkpoint_role_id != Some(expected_role_id) {
         bail_resume!(
@@ -844,105 +544,8 @@ pub(crate) fn validate_resume_checkpoint_content(
     Ok(contents)
 }
 
-/// (#2114 follow-up / #2162) `DispatchOpts::resume_from`'s host-side
-/// validation. This is what refuses an invalid resume — the checkpoint-
-/// carrying `--resume` argv flag has existed since #2114 finding 3, but
-/// nothing constructed a `DockerRunConfig` with `resume_checkpoint: true`
-/// until this landed.
-///
-/// **#2162: called early, before model selection.** Before #2162, this
-/// validation ran only as part of a single `stage_resume_checkpoint` call
-/// positioned AFTER model selection and AFTER the workspace/`host_out`
-/// dirs were created — so a resume that was always going to be refused
-/// had already paid for a full LMStudio residency reconcile (evict + load)
-/// and materialized a workspace dir first. `dispatch()` now calls this
-/// function immediately after `--workdir` validation: a refused resume now
-/// fails with no model load, no eviction, no directory materialization and
-/// no `dispatch.start` flow record. It is NOT the first thing `dispatch()`
-/// does — the remote-endpoint early return
-/// and the Docker preflight both still precede it; `auto_workspace_path`'s
-/// own doc names each and what it costs. It does
-/// everything the checkpoint gate needs to do EXCEPT the final copy into
-/// the fresh dispatch's `host_out` — that step needs `host_out` to exist,
-/// which isn't true yet this early — so it returns the checkpoint's raw
-/// (already read, already validated) file contents; the caller lands them
-/// once `host_out` exists via [`write_staged_resume_checkpoint`], with no
-/// second read/reparse and nothing able to change under the checkpoint in
-/// between. Never reuses `resume_from` as the mount source directly either
-/// way: this dispatch is a NEW run record with its own trajectory, and
-/// `resume_from` stays untouched as forensic evidence (matches the
-/// "host_out is never cleaned, even on error" contract — see
-/// `AutoWorkspaceCleanup`'s own doc for the sibling `workspace` cleanup
-/// this does NOT extend to).
-///
-/// Deliberately does NOT deserialize into `runtime::checkpoint::RunCheckpoint`
-/// — `runtime/` is a separate crate, built into the Docker image and NOT
-/// linked against this one (same boundary `volume_mounts`'s doc
-/// describes for the duplicated `/darkmux-out` literal), so this crate has
-/// no access to that type. Instead this does a light schema sanity check
-/// (object shape, numeric `schema_version`, array `messages`) — enough to
-/// catch "not a checkpoint at all" (empty file, truncated write, some
-/// unrelated JSON) before the container ever spawns. The runtime remains
-/// the one authority on schema-version *compatibility*
-/// (`checkpoint::read_checkpoint` exits the container 2 on a real
-/// version mismatch); this function only rules out "not a checkpoint".
-///
-/// Fails LOUD — a distinctly-worded, greppable error — on anything short
-/// of a valid checkpoint. Never silently starts the dispatch fresh under
-/// a name that looked like a resume.
-///
-/// **What this closes, and what it does NOT (security audit, #2114 resume
-/// follow-up — read this before trusting a resume):** this function and
-/// `checkpoint::validate_for_resume` (runtime-side) together refuse a
-/// CROSS-ROLE or CROSS-PROMPT resume — a checkpoint written under a
-/// different role, a different system prompt, or a workspace this
-/// dispatch would mount more permissively than the run that wrote it.
-/// They do **NOT** defend against a SAME-ROLE forgery: a resume replays
-/// the checkpoint's `pending_tool_calls` verbatim (name checked against
-/// this run's tool allowlist, but the ARGUMENTS are never validated), and
-/// restores every prior assistant/tool message from the file with zero
-/// validation at all. `/darkmux-out` stays read-write even when
-/// `/workspace` is `:ro` (crawl-kind dispatches), so a prompt-injected
-/// model can still get a same-role checkpoint's tool arguments — or its
-/// non-pending history — to say whatever it wants, and a later
-/// `--resume-from` under the SAME role replays it. Checkpoint integrity
-/// (making the file itself untamperable by the model it's checkpointing)
-/// is a follow-up: the real fix is uid separation between the runtime
-/// process and the tool-executing processes inside the container, so a
-/// tool call can never write the runtime's own checkpoint file. Until
-/// that lands, `--resume-from` is an operator-explicit action on a
-/// same-role run the operator trusts, not a boundary against a
-/// compromised one — see `--resume-from`'s own CLI help.
-///
-/// (Security audit, #2114 resume follow-up) `expected_role_id` is the
-/// role THIS dispatch is about to run as (`opts.role_id`). The checkpoint
-/// schema (v3+) carries a `role_id` field the runtime stamps on every
-/// write; refused HERE, before the container even spawns, when it
-/// doesn't match. A schema version below 3 (no `role_id` field at all —
-/// written by a pre-fix runtime) is refused with a STALE-SCHEMA message
-/// rather than read as `role_id: "<missing>"`, which would otherwise
-/// misreport an honest version gap as a role mismatch.
-///
-/// `expected_workspace`/`expected_workspace_read_only` close the mount-mode
-/// escalation the audit also found live: a checkpoint written under a
-/// READ-ONLY workspace (a crawl-kind unit, `:ro` so the model can't touch
-/// the tree it's scanning) resumed under a READ-WRITE mount would hand a
-/// prompt-injected model write access it never had. The host has no
-/// free way to know the ORIGINAL run's mount mode from `resume_from`
-/// alone, so `write_resume_origin_meta` stamps it into every dispatch's
-/// OWN host-only origin record at creation time ([`resume_origin_path`]); this
-/// reads it back from beside `resume_from` and refuses — never guesses — when it's
-/// missing, unparseable, names a different workspace path, or would
-/// upgrade a read-only origin to read-write. `dispatch()` passes
-/// `intended_workspace` here (the NOT-YET-CREATED path `workspace`
-/// resolution will materialize a moment later) rather than the real,
-/// already-mounted `workspace` the pre-#2162 call site passed. That is an
-/// exact match in the `--workdir` case; in the no-`--workdir` case it
-/// INVERTS the direction of error on a name collision (the old call site
-/// refused, this one accepts) — a NEW behavior in #2162, not a pre-existing
-/// one, and unreachable because a no-`--workdir` resume cannot match its
-/// origin's workspace regardless. `auto_workspace_path`'s own doc spells
-/// out both cases; read it before changing what is passed here.
+/// (#2114, #2162) Refuses a cross-role, cross-prompt or mount-escalating resume before model selection. It does NOT
+/// stop a same-role forgery: the model can write the checkpoint a resume replays. Why: #2114.
 pub(crate) fn validate_resume_checkpoint(
     resume_from: &Path,
     expected_role_id: &str,
@@ -951,8 +554,6 @@ pub(crate) fn validate_resume_checkpoint(
 ) -> Result<String> {
     let contents = validate_resume_checkpoint_content(resume_from, expected_role_id)?;
     let src = resume_from.join(CHECKPOINT_FILENAME);
-    // (Security audit, #2114 resume follow-up) Workspace mount-mode + path
-    // gate — see this fn's own doc for the escalation this closes.
     let origin_path = resume_origin_path(resume_from);
     let origin_contents = read_resume_origin(resume_from).map_err(|e| {
         resume_refusal!(
@@ -1011,37 +612,20 @@ pub(crate) fn validate_resume_checkpoint(
     Ok(contents)
 }
 
-/// (#2162 hoist) The staging half of what used to be a single
-/// `stage_resume_checkpoint` call — writes an ALREADY-VALIDATED checkpoint
-/// (the string [`validate_resume_checkpoint`] returned) into `new_host_out`.
-/// Never call this on unvalidated content; it does no schema/role/workspace
-/// checking of its own. Split out purely so `dispatch()` can run the real
-/// validation before model selection and the workspace/`host_out` dirs
-/// exist, then land the file once `new_host_out` is actually there.
+/// (#2162) Writes an already-validated checkpoint; it checks nothing itself.
 pub(crate) fn write_staged_resume_checkpoint(contents: &str, new_host_out: &Path) -> Result<()> {
     let dest = new_host_out.join(CHECKPOINT_FILENAME);
     fs::write(&dest, contents)
         .with_context(|| format!("writing staged resume checkpoint to {}", dest.display()))
 }
 
-/// Full path of the host-only resume-origin record for `out_dir`: BESIDE the
-/// out-dir (`<out-dir>.resume_origin.json`, in its parent), never inside it.
-/// The out-dir is bind-mounted read-write at `/darkmux-out`, so a record
-/// inside it is model-writable and a model could flip `workspace_read_only`
-/// to talk the resume gate (and the operator-facing resume hint) into a
-/// read-write mount (#2972). Nothing reads the old in-out-dir
-/// `resume_origin.json`: a checkpoint with no sibling record is refused for
-/// resume. The ONE place the path is derived is
-/// `darkmux_types::paths::resume_origin_record_path`; the writer and every
-/// reader go through this wrapper.
+/// (#2972) The host-only resume-origin record sits beside the out-dir, never inside it, where the model could write it.
 pub(crate) fn resume_origin_path(out_dir: &Path) -> PathBuf {
     darkmux_types::paths::resume_origin_record_path(out_dir)
         .unwrap_or_else(|| out_dir.join(darkmux_types::paths::RESUME_ORIGIN_SUFFIX))
 }
 
-/// Read the host-only resume-origin record: no-follow, size-capped, and
-/// refused unless the current user owns it (the parent may be a shared temp
-/// dir another local user can write to).
+/// No-follow, size-capped, and refused unless the current user owns it: the parent may be a shared temp dir. Why: #2972.
 fn read_resume_origin(out_dir: &Path) -> std::result::Result<String, crate::contained_file::ContainedFileError> {
     read_resume_origin_owned_by(out_dir, current_euid())
 }
@@ -1057,8 +641,7 @@ fn current_euid() -> Option<u32> {
     None
 }
 
-/// [`read_resume_origin`] with the expected owner injected (tests cannot
-/// chown a file to another uid without privilege). `None` skips the check.
+/// `None` skips the owner check: tests cannot chown a file to another uid.
 fn read_resume_origin_owned_by(
     out_dir: &Path,
     owner: Option<u32>,
@@ -1098,10 +681,6 @@ fn read_resume_origin_owned_by(
     Ok(body)
 }
 
-/// Write `bytes` at `path` without following a symlink planted there: an
-/// exclusive (`O_EXCL`, mode 0600) temp file beside it, then a rename, which
-/// replaces whatever is at `path` (a stale record or a planted symlink)
-/// rather than writing through it.
 fn write_private_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
@@ -1119,18 +698,12 @@ fn write_private_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// Refusals decided from the assembled container config, before docker runs:
-/// the image reference, and (#2972) that no mount can reach the host-only
-/// resume record.
 fn preflight_docker_config(config: &DockerRunConfig) -> Result<()> {
     validate_image_ref(&config.image)?;
     refuse_origin_record_in_mounts(config)
 }
 
-/// (#2972) The structural guarantee: the host-only record must not sit
-/// inside anything the container mounts (workspace, out-dir, mod attachments,
-/// cache, injected runtime binary), or the record is model-writable again.
-/// `Err` names the record and the mount that would expose it.
+/// (#2972) The host-only record must sit inside no mount, or it is model-writable again.
 pub(crate) fn refuse_origin_record_in_mounts(config: &DockerRunConfig) -> Result<()> {
     let mut mounts: Vec<(&str, &Path)> = vec![("workspace", &config.workspace), ("out-dir", &config.host_out)];
     mounts.extend(config.mod_attachment_mounts.iter().map(|(p, _)| ("mod attachment", p.as_path())));
@@ -1164,47 +737,10 @@ fn origin_record_exposed_by(out_dir: &Path, mounts: &[(&str, &Path)]) -> Result<
     Ok(())
 }
 
-/// (#3035) The data-shape version `write_resume_origin_meta` stamps and
-/// `validate_resume_checkpoint` reads: a file naming a newer one is refused.
 use darkmux_types::data_version::RESUME_ORIGIN_SCHEMA_VERSION;
 
-/// (Security audit, #2114 resume follow-up) Stamp this dispatch's
-/// workspace path + read-only mode into its own `host_out`, unconditionally
-/// — every dispatch writes this, not just ones that might later be resumed,
-/// since there's no way to know in advance which `host_out` an operator
-/// will later point `--resume-from` at. Best-effort: a write failure here
-/// doesn't fail this dispatch (matches `write_checkpoint`'s own
-/// "checkpoint bookkeeping never blocks the dispatch" convention in
-/// `loop_runner.rs`) — it just means a FUTURE resume attempt from this
-/// `host_out` will refuse with RESUME ORIGIN UNKNOWN rather than guess,
-/// which is the safe direction to fail in.
-///
-/// (#2774 review F2) Also carries `image` — the one flag tier 4's
-/// `resume_hint` needs that is NOT already a resume-acceptance input. This
-/// file is already "what mount this dispatch ran under"; the image is the
-/// rest of that same answer, and putting it here is what lets
-/// [`resume_hint_from_origin`] build a real command from `host_out` alone
-/// rather than growing two more parameters on the telemetry sampler. Purely
-/// additive and lenient-on-read: `validate_resume_checkpoint` never looks
-/// at it, and a file written before this field existed reads as `None`.
-///
-/// (#2774 round-3 MF2) The recorded `workspace` is CANONICALIZED. The gate
-/// compares this string against a path that has been through
-/// `darkmux_types::workdir::validate_workdir`, which canonicalizes — so
-/// recording a non-canonical path guarantees a mismatch no matter what the
-/// operator types. A no-`--workdir` dispatch's workspace is
-/// [`auto_workspace_path`], `std::env::temp_dir().join(...)`, raw: on
-/// macOS that is `/var/folders/...`, `/var` being a symlink to
-/// `/private/var`, so the two strings NEVER matched and every such resume
-/// was refused with RESUME WORKSPACE MISMATCH — the exact error F2 was
-/// filed to eliminate, still reachable after F2's own fix (proven round 3
-/// through the real gate). Canonicalizing HERE fixes it for every producer
-/// of a workspace path rather than for one call site's derivation.
-///
-/// Falls back to the raw path when canonicalize fails (the dir was removed
-/// under us): recording something is strictly better than recording
-/// nothing, since the gate's failure mode for a missing field is
-/// RESUME ORIGIN UNKNOWN either way.
+/// (#2114) Every dispatch stamps its workspace and mount mode; best effort, a failure makes a later resume refuse.
+/// The workspace is canonicalized, or a macOS `/var` temp path never matches the gate's (#2774).
 pub(crate) fn write_resume_origin_meta(
     host_out: &Path,
     workspace: &Path,
@@ -1220,8 +756,7 @@ pub(crate) fn write_resume_origin_meta(
         "workspace": recorded_workspace.display().to_string(),
         "workspace_read_only": workspace_read_only,
         "image": image,
-        // (#3112, resume origin 1.1) The sandbox this dispatch runs in, so a
-        // resume in another one is refused (`resume_sandbox_matches`).
+        // (#3112) The sandbox this dispatch runs in, so a resume in another one is refused.
         "sandbox": sandbox.map(darkmux_sandbox::setting_value),
         "execution_id": execution,
     });
@@ -1242,20 +777,12 @@ pub(crate) fn write_resume_origin_meta(
     }
 }
 
-/// The execution a dispatch runs as. A resumed dispatch continues the one
-/// its checkpoint's out-dir recorded (in the host-only record at
-/// [`resume_origin_path`]: the runtime writes the checkpoint itself, inside
-/// the container, and knows no host identity); every other dispatch is a new
-/// execution, as is a resume from a dir written before 4.0, which recorded
-/// none.
+/// A resume continues the execution its origin record names; every other dispatch, and a pre-4.0 origin, is a new one.
 pub(crate) fn execution_for(resume_from: Option<&Path>) -> ExecutionId {
     resume_from.and_then(recorded_execution).unwrap_or_else(ExecutionId::mint)
 }
 
-/// The execution `out_dir`'s host-only resume-origin record names, when it
-/// names one. Only a minted-grammar id is believed (defense in depth; the
-/// record is host-written); anything else is refused with a note and the
-/// caller mints anew.
+/// Only a minted-grammar id is believed; anything else is refused and the caller mints anew.
 fn recorded_execution(out_dir: &Path) -> Option<ExecutionId> {
     let origin: serde_json::Value = serde_json::from_str(&read_resume_origin(out_dir).ok()?).ok()?;
     let named = origin.get("execution_id")?.as_str()?;
@@ -1268,21 +795,8 @@ fn recorded_execution(out_dir: &Path) -> Option<ExecutionId> {
     }
 }
 
-/// The image a resume runs on, and the refusal when `requested` (the
-/// `--image` the resume was given) names a different one than the origin
-/// recorded. The origin's `image` is the explicit `--image` its dispatch ran
-/// with (`null` for the default runtime image), so:
-///
-/// - no `--image` on the resume: it runs on the origin's recorded image;
-/// - the same `--image`: passes;
-/// - a different `--image`, or one named when the origin ran the default:
-///   RESUME IMAGE MISMATCH. A checkpoint continues a conversation whose tool
-///   results came from one environment; resuming it in another would let the
-///   model act on state its new toolchain does not have.
-///
-/// An unreadable or unparseable origin record returns `requested` unchanged:
-/// the checkpoint gate ([`validate_resume_checkpoint`]) refuses that case
-/// with RESUME ORIGIN UNKNOWN, and one refusal per cause is enough.
+/// A resume runs on its origin's image; a different `--image` is refused, since the checkpoint's tool results
+/// came from that environment. An unreadable origin defers to the checkpoint gate.
 pub(crate) fn resume_effective_image(
     resume_from: &Path,
     requested: Option<&str>,
@@ -1309,14 +823,7 @@ pub(crate) fn resume_effective_image(
     }
 }
 
-/// (#3112 review) Refuse a resume in another sandbox than its origin's, as
-/// [`resume_effective_image`] refuses another image: a checkpoint written in
-/// a Docker container is not resumed in Seatbelt (or back), where the
-/// workspace, toolchain and paths differ. An origin with no `sandbox` (from
-/// before resume origin 1.1) ran in Docker, the only sandbox then. `current`
-/// is `None` when `runtime.sandbox` is refused, which the runtime image's
-/// resolution refuses next; an unreadable origin defers to the checkpoint
-/// gate, like the image.
+/// (#3112) A resume runs in its origin's sandbox; an origin with no `sandbox` ran in Docker.
 pub(crate) fn resume_sandbox_matches(resume_from: &Path, current: Option<darkmux_sandbox::BackendKind>) -> Result<()> {
     let Some(current) = current.map(darkmux_sandbox::setting_value) else {
         return Ok(());
@@ -1341,9 +848,6 @@ pub(crate) fn resume_sandbox_matches(resume_from: &Path, current: Option<darkmux
     )
 }
 
-/// A dispatch's own identity at start: its host-only resume-origin record and
-/// its out-dir's execution lock, held until `lock` drops. From here a resume of
-/// this out-dir is refused while the dispatch runs.
 fn stamp_own_execution(
     lock: &mut ExecutionLock,
     host_out: &Path,
@@ -1356,14 +860,10 @@ fn stamp_own_execution(
     hold_own_execution_lock(lock, host_out)
 }
 
-/// Record the container this dispatch runs in, in its resume-origin record, so
-/// a later resume can tell the container is still up after the darkmux
-/// process that started it (and held the lock) was killed. Best effort.
+/// The container is recorded so a later resume can see it is still up after a SIGKILL of the darkmux that held the lock.
 fn record_origin_container(host_out: &Path, container_name: &str, resume_from: Option<&Path>) {
     update_origin_field(host_out, "container", serde_json::Value::String(container_name.to_string()));
-    // A resume's container is also recorded on the origin it resumed, which a
-    // later `--resume-from` that origin reads: otherwise a resume whose darkmux
-    // process was killed leaves its container invisible to the next claim.
+    // A resume's container is recorded on its origin too, or a killed resume's container is invisible to the next claim.
     if let Some(origin) = resume_from {
         let mut names = origin_resume_containers(origin);
         if !names.iter().any(|n| n == container_name) {
@@ -1377,13 +877,10 @@ fn record_origin_container(host_out: &Path, container_name: &str, resume_from: O
     }
 }
 
-/// Set one key in `out_dir`'s host-only origin record, keeping the rest.
 fn update_origin_field(out_dir: &Path, key: &str, value: serde_json::Value) {
     let _ = set_origin_field(out_dir, key, value);
 }
 
-/// [`update_origin_field`], saying why when the field could not be written,
-/// naming the record.
 fn set_origin_field(out_dir: &Path, key: &str, value: serde_json::Value) -> Result<(), String> {
     let path = resume_origin_path(out_dir);
     let failed = |why: String| format!("could not record `{key}` in {}: {why}", path.display());
@@ -1396,29 +893,18 @@ fn set_origin_field(out_dir: &Path, key: &str, value: serde_json::Value) -> Resu
     write_private_no_follow(&path, &bytes).map_err(|e| failed(e.to_string()))
 }
 
-/// Holds one execution's exclusive lock for as long as it lives (released
-/// on drop, and by the kernel if the process dies).
 pub(crate) struct ExecutionLock {
     _guards: Vec<darkmux_types::flock::FlockGuard>,
 }
 
-/// Take the non-blocking exclusive lock on `out_dir`'s execution lock file.
-/// `Ok(None)` when another live dispatch or resume holds it.
 fn try_lock_out_dir(out_dir: &Path) -> Result<Option<darkmux_types::flock::FlockGuard>> {
     let path = darkmux_types::paths::execution_lock_path(out_dir)
         .ok_or_else(|| anyhow!("{} has no name to derive an execution lock path from", out_dir.display()))?;
     darkmux_types::flock::try_lock_exclusive_owned(&path)
 }
 
-/// One live execution per out-dir. A dispatch holds its own out-dir's lock
-/// for its whole life; a resume additionally holds its ORIGIN's, taken here
-/// before any image or model work. Without it, the original (or another
-/// resume) and a resume ran side by side on one execution id and one
-/// workspace. Refuses, naming the live execution, when the origin is held;
-/// refuses when the origin's execution already ended in success, since a
-/// completed execution has nothing to resume. A dispatch that ended any
-/// other way (interrupted, error, killed) released its lock and may be
-/// resumed again, in sequence.
+/// One live execution per out-dir: a resume also holds its origin's lock. An execution that ended in success
+/// is not resumable; any other end released the lock.
 pub(crate) fn claim_resume_origin(resume_from: &Path) -> Result<ExecutionLock> {
     let named = recorded_execution(resume_from)
         .map_or("an execution".to_string(), |id| format!("execution {}", id.as_str()));
@@ -1437,9 +923,7 @@ pub(crate) fn claim_resume_origin(resume_from: &Path) -> Result<ExecutionLock> {
             resume_from.display()
         );
     };
-    // The lock lives only as long as the darkmux process: after a SIGKILL of
-    // it the container keeps running with no lock held. Ask its sandbox
-    // too: the one the origin recorded, not the one configured now.
+    // The lock dies with darkmux, but after a SIGKILL the container keeps running: ask the origin's own sandbox too.
     for sandbox in origin_sandboxes(resume_from) {
         if probe_container_liveness(&sandbox) == Liveness::Running {
             let name = &sandbox.id;
@@ -1460,10 +944,7 @@ pub(crate) fn claim_resume_origin(resume_from: &Path) -> Result<ExecutionLock> {
     Ok(ExecutionLock { _guards: vec![guard] })
 }
 
-/// Take `host_out`'s own execution lock into `held`, so a resume of THIS
-/// dispatch is refused while it runs. The out-dir is fresh and named by this
-/// dispatch alone, so contention here means something else is wrong: refuse
-/// rather than run unlocked.
+/// The out-dir is fresh and named by this dispatch alone, so contention means something is wrong: refuse.
 pub(crate) fn hold_own_execution_lock(held: &mut ExecutionLock, host_out: &Path) -> Result<()> {
     match try_lock_out_dir(host_out).context("locking this execution")? {
         Some(guard) => {
@@ -1477,20 +958,13 @@ pub(crate) fn hold_own_execution_lock(held: &mut ExecutionLock, host_out: &Path)
     }
 }
 
-/// Record, in each of `out_dirs`' host-only origin records, that the
-/// execution ended in success: a later `--resume-from` any of them is
-/// refused ([`claim_resume_origin`]). Best effort: a record that cannot be
-/// read or rewritten leaves that dir resumable, which is the pre-existing
-/// behavior and never a wrong refusal.
+/// Best effort: a record that cannot be rewritten leaves the dir resumable, never a wrong refusal.
 pub(crate) fn mark_execution_completed(out_dirs: &[&Path]) {
     for dir in out_dirs {
         update_origin_field(dir, "completed", serde_json::Value::Bool(true));
     }
 }
 
-/// A clean exit completes the execution: `host_out`, and the origin it
-/// resumed, are marked so a later resume of either is refused
-/// ([`claim_resume_origin`]). Any other exit leaves them resumable.
 fn complete_execution_on_success(exit_code: i32, host_out: &Path, resume_from: Option<&Path>) {
     if exit_code == 0 {
         let origins: Vec<&Path> = std::iter::once(host_out).chain(resume_from).collect();
@@ -1498,8 +972,6 @@ fn complete_execution_on_success(exit_code: i32, host_out: &Path, resume_from: O
     }
 }
 
-/// The containers of the resumes that continued `out_dir`'s dispatch, as its
-/// origin record names them (`containers`).
 fn origin_resume_containers(out_dir: &Path) -> Vec<String> {
     let Some(origin) = read_resume_origin(out_dir).ok().and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok())
     else {
@@ -1514,8 +986,6 @@ fn origin_resume_containers(out_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Every container recorded in `out_dir`'s origin record: its own dispatch's
-/// (`container`) and those of the resumes that continued it.
 fn origin_containers(out_dir: &Path) -> Vec<String> {
     let own = read_resume_origin(out_dir)
         .ok()
@@ -1524,10 +994,7 @@ fn origin_containers(out_dir: &Path) -> Vec<String> {
     own.into_iter().chain(origin_resume_containers(out_dir)).collect()
 }
 
-/// (#3112 review, round 3) [`origin_containers`] as handles in the sandbox
-/// the origin recorded (resume origin 1.1 `sandbox`; an origin from before
-/// it ran in Docker). A resume runs in its origin's sandbox
-/// ([`resume_sandbox_matches`]), so one kind covers the whole chain.
+/// (#3112) A resume runs in its origin's sandbox, so one kind covers the whole chain.
 fn origin_sandboxes(out_dir: &Path) -> Vec<darkmux_sandbox::SandboxHandle> {
     let backend = read_resume_origin(out_dir)
         .ok()
@@ -1546,10 +1013,6 @@ fn resume_origin_completed(out_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// What a resume settles before any image, model or workspace work: the image
-/// it runs on ([`resume_effective_image`], refusing a different `--image`) and
-/// the origin's execution lock ([`claim_resume_origin`]). A dispatch that is
-/// not a resume keeps its own `--image` and takes no origin lock.
 fn resume_preflight(
     resume_from: Option<&Path>,
     image: Option<&str>,
@@ -1564,27 +1027,8 @@ fn resume_preflight(
     Ok((image, lock))
 }
 
-/// (#2774 review F2) Build tier 4's `resume_hint` — the command an
-/// operator reads at 3am and pastes — so that it is a command darkmux will
-/// actually ACCEPT.
-///
-/// The original hint was `darkmux dispatch <role> --resume-from <out-dir>`
-/// and nothing else, which [`validate_resume_checkpoint`] refuses for
-/// EVERY dispatch: without `--workdir` the resumed run resolves a fresh
-/// ephemeral tempdir ([`auto_workspace_path`]) that cannot match the
-/// origin's recorded `workspace`, so it fails RESUME WORKSPACE MISMATCH;
-/// and for a crawl unit (mounted `:ro`) even the right `--workdir` fails
-/// RESUME WORKSPACE MOUNT ESCALATION without `--workspace-read-only`. A
-/// hint whose whole product is "here is how to continue" has to clear that
-/// gate, so it is built from the SAME file the gate reads —
-/// the host-only record at [`resume_origin_path`], written by
-/// [`write_resume_origin_meta`] at dispatch start — rather than from a
-/// separately-maintained idea of what this dispatch was doing.
-///
-/// A missing or unreadable origin record is the one case where no
-/// valid command exists: the gate itself would refuse with RESUME ORIGIN
-/// UNKNOWN. The hint then says so plainly instead of printing a command
-/// that cannot work.
+/// (#2774) The tier 4 resume hint, built from the origin record the gate reads, so the printed command is accepted.
+/// With no origin record it says no valid command exists.
 pub(crate) fn resume_hint_from_origin(
     host_out: &Path,
     role_id: &str,
@@ -1610,8 +1054,7 @@ pub(crate) fn resume_hint_from_origin(
     };
     let read_only = origin.get("workspace_read_only").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    // No `--image`: a resume with none runs on the origin's recorded image
-    // ([`resume_effective_image`]), so naming it here would be noise.
+    // No `--image`: a resume with none runs on the origin's recorded image.
     let mut cmd = format!(
         "darkmux dispatch {} --resume-from {} --workdir {}",
         shell_quote(role_id),
@@ -1625,8 +1068,7 @@ pub(crate) fn resume_hint_from_origin(
     if origin.get("workdir_git_writable").and_then(|v| v.as_bool()) == Some(true) {
         cmd.push_str(" --workdir-git-writable");
     }
-    // The held dispatch still owns the execution lock, so this command is
-    // refused ("still running") until that dispatch is stopped: say so.
+    // The held dispatch still owns the execution lock, so this command is refused until it is stopped.
     format!(
         "{cmd} (once conditions look better, and only after you stop this dispatch with Ctrl-C: \
          it holds the execution lock, so a resume is refused while it runs; \
@@ -1634,42 +1076,10 @@ pub(crate) fn resume_hint_from_origin(
     )
 }
 
-// (#2158 / #2456) `create_dir_exclusive_0700` and
-// `create_dir_exclusive_unique_0700` moved to `crate::exclusive_fs` so
-// `thermal_governor.rs`'s STOP-file write (#2456 — filed out of this
-// module's own #2158 review as the same class of gap one directory over)
-// can share the convention instead of hand-rolling a second one. See that
-// module's own doc for the full reasoning; both functions' behavior here
-// is unchanged, only their address.
 use crate::exclusive_fs::{create_dir_exclusive_0700, create_dir_exclusive_unique_0700};
 
-/// (#2153) Resolve this dispatch's host out dir. See
-/// `DispatchOpts::host_out`'s own doc for the crawl-launcher motivation.
-///
-/// - `Some(dir)`: the caller named an exact dir. A caller-named path's
-///   parent is expected to already exist (e.g. the crawl launcher's own
-///   `runs/<mission>/units/` dir).
-/// - `None`: today's behavior — a fresh tempdir keyed off `role_id` and
-///   this dispatch's own unix-micros timestamp. This name is predictable
-///   ahead of creation, which is exactly the property #2158 exploited —
-///   `create_dir_exclusive_unique_0700` (not this function's job to
-///   re-derive) is what makes a pre-planted symlink or leftover dir at that
-///   name a STEP TO THE NEXT NAME instead of a silent redirect of the
-///   `/darkmux-out` bind mount.
-///
-/// Both branches create through the same exclusive-`mkdir(2)` core
-/// (`crate::exclusive_fs`'s private `try_create_dir_exclusive_0700`), so
-/// there is exactly one place that decides what "safe to create a
-/// dispatch-owned directory" means (#2158).
-/// They differ only in what a COLLISION means: a caller-named dir is a
-/// caller-contract violation and stays a hard refusal (the crawl's per-unit
-/// collision check depends on that); an auto-derived name is darkmux's own
-/// and simply moves to the next candidate.
-///
-/// Plain-argument signature (not `&DispatchOpts`) so tests can exercise it
-/// without constructing a whole `DispatchOpts` — same pattern as
-/// `volume_mounts`/`validate_resume_checkpoint`/`write_resume_origin_meta`
-/// above.
+/// (#2153, #2158) A caller-named out-dir that exists is a refusal; an auto-named one moves to the next name, so a
+/// planted symlink never redirects the `/darkmux-out` mount.
 fn resolve_host_out(host_out_override: Option<&Path>, role_id: &str, unix_micros: u128) -> Result<PathBuf> {
     match host_out_override {
         Some(dir) => {
@@ -1678,10 +1088,6 @@ fn resolve_host_out(host_out_override: Option<&Path>, role_id: &str, unix_micros
         }
         None => {
             let base = std::env::temp_dir().join(format!("darkmux-out-{role_id}-{unix_micros}"));
-            // (#2158) Auto-named: a collision means "pick the next name",
-            // never "reuse what is there" — see
-            // `create_dir_exclusive_unique_0700`'s own doc for why a hard
-            // refusal here would be an availability cliff.
             create_dir_exclusive_unique_0700(&base)
                 .with_context(|| format!("creating dispatch out-dir: {}", base.display()))
         }
@@ -1692,21 +1098,13 @@ fn resolve_host_out(host_out_override: Option<&Path>, role_id: &str, unix_micros
 /// the policy then runs.
 pub(crate) const RUNTIME_INJECTION_PATH: &str = "/darkmux-runtime";
 
-/// (#703) Inject the host-cached static runtime binary into an operator
-/// image: a read-only mount at [`RUNTIME_INJECTION_PATH`], which
-/// `dispatch_policy` also makes the entrypoint. Used when dispatching into
-/// an image OTHER than the default (which has the binary baked in). It is
-/// the policy's last mount, after the volumes, mods and cache.
+/// (#703) The host-cached runtime binary, read-only in an operator image; the policy's last mount.
 pub(crate) fn runtime_injection_mount(binary: &Path) -> Mount {
     Mount { host: binary.to_path_buf(), at: RUNTIME_INJECTION_PATH.to_string(), access: Access::ReadOnly }
 }
 
-/// (#2916) The shared toolchain cache a dispatch mounts: this machine's
-/// cache for work started here, NONE for work another machine submitted.
-/// The cache is writable and every later local dispatch (with a real
-/// worktree) runs whatever it holds (`CARGO_HOME` binaries, build scripts'
-/// inputs), so a peer that may not touch this machine's workspaces must
-/// not be able to write it either.
+/// (#2916) No shared cache for work another machine submitted: the cache is writable and every later local dispatch
+/// runs what it holds.
 pub(crate) fn shared_cache_dir_for(remote_origin: Option<&str>) -> Option<std::path::PathBuf> {
     match remote_origin {
         Some(_) => None,
@@ -1714,19 +1112,12 @@ pub(crate) fn shared_cache_dir_for(remote_origin: Option<&str>) -> Option<std::p
     }
 }
 
-/// (#703 Slice 3) Mount the shared toolchain cache at `/darkmux-cache` and
-/// point the language package managers at it, so the inner verify loop doesn't
-/// re-download deps on every dispatch. The registry/download caches are
-/// concurrency-safe; per-dispatch `target/` stays in the workspace, so
-/// concurrent dispatches don't contend on build artifacts. Returns the mount
-/// and the environment pointing the package managers at it. Unit-testable
-/// without docker.
+/// (#703) Package-manager caches are shared; each dispatch's `target/` stays in its workspace, so builds never contend.
 #[cfg(test)]
 fn cache_mount(cache: &Path) -> (Mount, Vec<(String, String)>) {
     cache_mount_placed(cache, &darkmux_sandbox::DockerBackend)
 }
 
-/// [`cache_mount`], its environment naming where `backend` places the cache.
 fn cache_mount_placed(cache: &Path, backend: &dyn darkmux_sandbox::SandboxBackend) -> (Mount, Vec<(String, String)>) {
     let mount = Mount { host: cache.to_path_buf(), at: "/darkmux-cache".to_string(), access: Access::ReadWrite };
     let at = backend.place(&mount);
@@ -1734,29 +1125,8 @@ fn cache_mount_placed(cache: &Path, backend: &dyn darkmux_sandbox::SandboxBacken
     (mount, env.iter().map(|(k, sub)| (k.to_string(), format!("{at}/{sub}"))).collect())
 }
 
-/// (#703) Ensure the static `darkmux-runtime` binary is extracted to the
-/// host cache (`~/.darkmux/runtime/darkmux-runtime`) so it can be
-/// bind-mounted into an arbitrary operator image. On a cache miss, extract
-/// it from `source_image` (the resolved darkmux image — local dev tag or the
-/// pulled GHCR image, #759) via `docker create` + `docker cp`. The binary is
-/// musl-static, so it runs in any Linux image (verified against alpine +
-/// debian). Returns the cached path.
-///
-/// Staleness: (#2386 review, C4) the cache IS auto-invalidated now — it
-/// carries a sibling stamp naming the darkmux build it was extracted for AND
-/// the source image's own id (`docker image inspect`), and a binary whose
-/// stamp names a different build, a different image id, or carries no stamp
-/// at all is re-extracted on the next dispatch. Both a `cargo install` of a
-/// new darkmux build and a `docker build` of the same-tagged image (new
-/// content, unchanged tag) invalidate it — a manual `rm
-/// ~/.darkmux/runtime/darkmux-runtime` is no longer needed for either case.
-/// `darkmux doctor` surfaces a stale one too.
-/// (#907, P2 defense-in-depth) Reject image refs that could be smuggled as a
-/// docker flag or carry shell/control characters. An image ref is a positional
-/// arg to `docker create`/`docker run`; a leading `-`, embedded whitespace, or
-/// a newline has no place in a legitimate registry ref. The `--` fence on the
-/// docker invocations already prevents flag interpretation — this keeps the
-/// contract explicit rather than fence-dependent.
+/// (#907) Refuse an image ref that could pass as a docker flag or carry whitespace or control characters; the `--`
+/// fence already stops flags, this keeps the contract explicit.
 pub(crate) fn validate_image_ref(image: &str) -> Result<()> {
     if image.is_empty() {
         bail!("image ref is empty");
@@ -1770,44 +1140,25 @@ pub(crate) fn validate_image_ref(image: &str) -> Result<()> {
     Ok(())
 }
 
-/// The cached binary's file name inside [`runtime_cache_dir`].
 pub const RUNTIME_BINARY_NAME: &str = "darkmux-runtime";
 
-/// (#2386 review, MUST FIX) The sibling stamp naming the darkmux build the
-/// cached binary was extracted for — the SAME string `darkmux --version`
-/// prints (`darkmux_types::build_version`).
-///
-/// **Why a stamp exists at all.** The cache was `if dest.exists() { return }`
-/// with no version key and no invalidation, so a binary extracted once was
-/// reused forever. That was survivable while the runtime's flag surface never
-/// grew; it stopped being survivable the moment the host started passing a
-/// flag the old runtime does not know — the runtime exits 2 on an unknown
-/// flag, so EVERY `dispatch --image <own image>` after an upgrade would die,
-/// and rebuilding or re-pulling the image would not fix it because nothing
-/// re-reads the image once the cache is warm. The stamp makes the cache
-/// self-invalidating on exactly the event that matters.
+/// (#2386) The build the cached binary was extracted for: without it an upgrade reused an old runtime that exits 2
+/// on new flags.
 pub const RUNTIME_BINARY_STAMP: &str = "darkmux-runtime.version";
 
-/// The lock file that serializes extraction into one cache directory, across
-/// threads and processes alike (an `flock` per open file).
 pub const RUNTIME_BINARY_LOCK: &str = "darkmux-runtime.lock";
 
-/// The prefix of every extraction's temp file. Only an extraction holding
-/// [`RUNTIME_BINARY_LOCK`] writes one, so any found while holding it is a
-/// crashed extraction's orphan.
+/// Only an extraction holding [`RUNTIME_BINARY_LOCK`] writes one, so any found while holding it is an orphan.
 const RUNTIME_BINARY_TEMP_PREFIX: &str = ".darkmux-runtime.tmp.";
 
 static RUNTIME_BINARY_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A temp path in `dir` unique per call (pid plus a process-wide counter), in
-/// the same directory as the binary so its publish is one atomic rename.
+/// Unique per call, in the binary's directory so its publish is one atomic rename.
 pub(crate) fn runtime_binary_temp_path(dir: &Path) -> PathBuf {
     let seq = RUNTIME_BINARY_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     dir.join(format!("{RUNTIME_BINARY_TEMP_PREFIX}{}.{seq}", std::process::id()))
 }
 
-/// Takes the cache directory's extraction lock, blocking until it is free.
-/// Released when the returned file drops.
 fn lock_runtime_binary_cache(dir: &Path) -> Result<fs::File> {
     let path = dir.join(RUNTIME_BINARY_LOCK);
     let file = fs::OpenOptions::new()
@@ -1820,7 +1171,6 @@ fn lock_runtime_binary_cache(dir: &Path) -> Result<fs::File> {
     loop {
         match file.lock() {
             Ok(()) => return Ok(file),
-            // A signal can interrupt a blocking lock; ask again.
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 return Err(anyhow::Error::new(e)
@@ -1830,8 +1180,6 @@ fn lock_runtime_binary_cache(dir: &Path) -> Result<fs::File> {
     }
 }
 
-/// Removes temp files a crashed extraction left in `dir`. Called with the
-/// extraction lock held, so none of them belongs to a live extraction.
 fn sweep_runtime_binary_temps(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -1841,27 +1189,14 @@ fn sweep_runtime_binary_temps(dir: &Path) {
     }
 }
 
-/// Paths of the cached runtime binary and its version stamp inside `dir`.
 pub fn runtime_binary_cache_paths_at(dir: &Path) -> (PathBuf, PathBuf) {
     (dir.join(RUNTIME_BINARY_NAME), dir.join(RUNTIME_BINARY_STAMP))
 }
 
-/// (#2386 C4) The stamp's second line when `docker image inspect` could not
-/// resolve the source image's id at write time — written explicitly rather
-/// than left blank, so an operator reading the stamp file sees a stated
-/// reason rather than an ambiguous empty line.
 const STAMP_IMAGE_ID_UNAVAILABLE: &str = "unavailable";
 
-/// Parsed contents of the runtime-binary version stamp.
-///
-/// (#2386 C4) `image_id` is the source image's own content-addressed id
-/// (`docker image inspect -f '{{.Id}}'`) at the time the binary was
-/// extracted — `None` means either a pre-C4 stamp (a single-line,
-/// version-only file) or one written when `docker image inspect` failed
-/// (recorded in the file as [`STAMP_IMAGE_ID_UNAVAILABLE`]). The two cases
-/// are indistinguishable on purpose and both fall back to a version-only
-/// comparison in [`stamp_is_current`] — "we don't know the image id" must
-/// never be treated as "the image id differs".
+/// (#2386) `image_id` is `None` for an old stamp or a failed inspect; both fall back to the version, since an unknown
+/// id must never read as a different one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeBinaryStamp {
     pub version: String,
@@ -1886,20 +1221,12 @@ fn stamp_contents(version: &str, image_id: Option<&str>) -> String {
     format!("{version}\n{}\n", image_id.unwrap_or(STAMP_IMAGE_ID_UNAVAILABLE))
 }
 
-/// Whether the cached BINARY FILE is present at all — independent of
-/// whether it carries a readable stamp. (#2386 C8) `doctor` needs this
-/// distinction: "nothing cached yet" and "a binary predates version
-/// stamping" are different states an operator should read differently,
-/// even though both currently invalidate the cache the same way.
+/// (#2386) `doctor` tells "nothing cached" apart from "an unstamped binary".
 pub fn runtime_binary_file_exists_at(dir: &Path) -> bool {
     runtime_binary_cache_paths_at(dir).0.exists()
 }
 
-/// The full stamp for the cached binary at `dir`, or `None` when there is no
-/// cached binary — or when it predates the stamp (no readable version line),
-/// which is indistinguishable from a stale one and is treated as stale for
-/// that reason. See [`runtime_binary_file_exists_at`] for telling "no binary"
-/// apart from "unstamped binary".
+/// `None` for no binary or an unstamped one, which is treated as stale.
 pub fn cached_runtime_binary_stamp_at(dir: &Path) -> Option<RuntimeBinaryStamp> {
     let (binary, stamp) = runtime_binary_cache_paths_at(dir);
     if !binary.exists() {
@@ -1909,46 +1236,26 @@ pub fn cached_runtime_binary_stamp_at(dir: &Path) -> Option<RuntimeBinaryStamp> 
     parse_stamp(&raw)
 }
 
-/// The build the cached binary was extracted for, or `None` when there is no
-/// cached binary — or when it predates the stamp, which is indistinguishable
-/// from a stale one and is treated as stale for that reason.
 pub fn cached_runtime_binary_version_at(dir: &Path) -> Option<String> {
     cached_runtime_binary_stamp_at(dir).map(|s| s.version)
 }
 
-/// (#2386 C4) Whether a stamp still describes what a fresh extraction would
-/// produce for `want_version`/`want_image_id`. Pure and docker-free —
-/// exercised directly so the id-comparison guard is testable without a
-/// docker daemon.
-///
-/// A rebuilt image (same darkmux build, different image content — a local
-/// `docker build` between two dispatches, say) must invalidate the cache
-/// even though the VERSION did not change; version alone stopped being
-/// sufficient the moment `--image` became something an operator rebuilds
-/// independently of darkmux's own release cycle.
+/// (#2386) A rebuilt image with the same darkmux build must invalidate the cache too.
 fn stamp_is_current(stamp: &RuntimeBinaryStamp, want_version: &str, want_image_id: Option<&str>) -> bool {
     if stamp.version != want_version {
         return false;
     }
     match (stamp.image_id.as_deref(), want_image_id) {
         (Some(have), Some(want)) => have == want,
-        // Either side lacks an id (a pre-C4 stamp, or `docker image
-        // inspect` failed at write time or now) — fall back to the pre-C4
-        // version-only rule rather than treating "unknown" as "different".
+        // An unknown id on either side falls back to the version-only rule, never reads as different.
         _ => true,
     }
 }
 
-/// Whether the cache can be used as-is for `want_version`/`want_image_id`.
 fn cached_binary_is_current_at(dir: &Path, want_version: &str, want_image_id: Option<&str>) -> bool {
     cached_runtime_binary_stamp_at(dir).is_some_and(|s| stamp_is_current(&s, want_version, want_image_id))
 }
 
-/// (#2386 C4) `docker image inspect -f '{{.Id}}'` — the source image's own
-/// content-addressed id, which changes when its layers change even under
-/// the same tag. `None` on any failure (docker unavailable, image not
-/// present locally, non-UTF8 output) — the caller falls back to
-/// version-only comparison rather than treating "unknown" as "different".
 fn resolve_image_id(source_image: &str) -> Option<String> {
     let out = darkmux_sandbox::DockerBackend::image_id(source_image).output().ok()?;
     if !out.status.success() {
@@ -1966,41 +1273,26 @@ fn ensure_runtime_binary_cached(source_image: &str) -> Result<PathBuf> {
     )
 }
 
-/// The version-keyed cache, with its directory and wanted build passed in so
-/// the cache DECISION is testable without docker.
 fn ensure_runtime_binary_cached_at(
     dir: &Path,
     source_image: &str,
     want_version: &str,
 ) -> Result<PathBuf> {
     let (dest, stamp) = runtime_binary_cache_paths_at(dir);
-    // (#2386 C4) Resolved BEFORE the cache-hit check, since the id is part
-    // of the decision — but never gated on `validate_image_ref` first: this
-    // `Command` is `--`-fenced exactly like `docker create` below, so a
-    // bogus ref just fails the docker call (caught by `.ok()`, folding to
-    // `None`) rather than aborting a would-be cache HIT before it is even
-    // checked. `a_cached_runtime_binary_stamped_for_this_build_is_reused`
-    // depends on exactly this: a stamp with no recorded image id (the
-    // pre-C4 shape) falls back to version-only comparison regardless of
-    // what this resolves to, so a hit must still short-circuit even when
-    // `source_image` is a ref `validate_image_ref` would refuse outright.
+    // (#2386) Resolved before the cache-hit check and not gated on `validate_image_ref`: a bogus ref only fails
+    // this fenced call, and an old stamp's hit must still short-circuit.
     let want_image_id = resolve_image_id(source_image);
     if cached_binary_is_current_at(dir, want_version, want_image_id.as_deref()) {
         return Ok(dest);
     }
     fs::create_dir_all(dir)
         .with_context(|| format!("creating runtime-binary cache dir {}", dir.display()))?;
-    // Concurrent first runs (several `lab run` queues in a fresh home) all
-    // miss above. One extracts; the rest wait here, then find its current,
-    // stamped binary and use it. Holding the lock through the stamp write
-    // also means no run ever stamps a binary another run published.
+    // Concurrent first runs all miss above; one extracts and the rest wait here, then find its stamped binary.
     let _lock = lock_runtime_binary_cache(dir)?;
     if cached_binary_is_current_at(dir, want_version, want_image_id.as_deref()) {
         return Ok(dest);
     }
-    // Not a cache miss but a cache INVALIDATION — say which, once, because
-    // the alternative (silence) is a dispatch that dies inside a container
-    // with `unknown flag` and no host-side breadcrumb.
+    // Say it is an invalidation, or the dispatch dies in the container with `unknown flag` and no host breadcrumb.
     if dest.exists() {
         eprintln!(
             "darkmux dispatch: cached runtime binary was built for {}, this darkmux is \
@@ -2022,14 +1314,8 @@ fn ensure_runtime_binary_cached_at(
     Ok(dest)
 }
 
-/// Copies the runtime binary out of `source_image` to `tmp` through a
-/// throwaway container. On failure `tmp` is removed.
 fn extract_runtime_binary_to(source_image: &str, tmp: &Path) -> Result<()> {
-    // A throwaway container is the standard `docker cp` source; clean it up
-    // unconditionally afterward.
-    // (#907) `--` fences the image ref as a positional arg (symmetry with the
-    // run path), and we validate it first so a ref starting with `-` / control
-    // chars can't be smuggled as a docker flag.
+    // (#907) Validated first and `--`-fenced, so the ref cannot pass as a docker flag.
     validate_image_ref(source_image)?;
     let created = darkmux_sandbox::DockerBackend::create_stopped(source_image)
         .output()
@@ -2041,18 +1327,12 @@ fn extract_runtime_binary_to(source_image: &str, tmp: &Path) -> Result<()> {
         );
     }
     let cid = String::from_utf8_lossy(&created.stdout).trim().to_string();
-    // (#907) `docker create` should echo the new container id; if stdout is
-    // empty we have no handle to `docker rm` it, so bail rather than proceed
-    // with an un-reapable throwaway container.
+    // (#907) No container id means no handle to remove it, so bail.
     if cid.is_empty() {
         bail!("docker create returned an empty container id while extracting the runtime binary");
     }
 
-    // `docker cp` is NOT atomic, so it writes to this call's own temp path,
-    // and only `publish_runtime_binary`'s rename ever puts a file at the
-    // binary's real name: a partial write must never be left there, or the
-    // cache-hit check would hand out a truncated binary on every later
-    // dispatch.
+    // `docker cp` is not atomic: only the publish rename puts a file at the binary's name, never a partial write.
     let tmp_str = tmp.to_str().ok_or_else(|| {
         anyhow!(
             "runtime-binary cache temp path is not valid UTF-8: {}",
@@ -2060,7 +1340,6 @@ fn extract_runtime_binary_to(source_image: &str, tmp: &Path) -> Result<()> {
         )
     })?;
     let cp = darkmux_sandbox::DockerBackend::copy_out(&cid, "/usr/local/bin/darkmux-runtime", tmp_str).output();
-    // Best-effort cleanup of the throwaway container regardless of cp result.
     let made = darkmux_sandbox::SandboxHandle { backend: darkmux_sandbox::BackendKind::Docker, id: cid.clone() };
     let _ = darkmux_sandbox::for_handle(&made).remove(&made).output();
     let cp = cp.context("docker cp (extracting the runtime binary)")?;
@@ -2074,9 +1353,6 @@ fn extract_runtime_binary_to(source_image: &str, tmp: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Makes the extracted `tmp` executable, renames it onto `dest` and writes
-/// `stamp`. On failure before the rename `tmp` is removed, so a
-/// non-executable partial is never promoted.
 fn publish_runtime_binary(tmp: &Path, dest: &Path, stamp: &Path, stamp_body: &str) -> Result<()> {
     #[cfg(unix)]
     {
@@ -2095,12 +1371,9 @@ fn publish_runtime_binary(tmp: &Path, dest: &Path, stamp: &Path, stamp_body: &st
         }
     }
 
-    // (#2386 review) The stamp is removed BEFORE the binary is published and
-    // written AFTER, so a crash between the two leaves an unstamped binary —
-    // which reads as stale and re-extracts, never as current-but-wrong.
+    // (#2386) The stamp is removed before the publish and written after, so a crash leaves a stale, never a wrong, stamp.
     let _ = fs::remove_file(stamp);
 
-    // Atomic publish — only a complete, executable binary ever appears at dest.
     if let Err(e) = fs::rename(tmp, dest) {
         let _ = fs::remove_file(tmp);
         return Err(e).with_context(|| format!("publishing runtime binary to {}", dest.display()));
@@ -2110,11 +1383,8 @@ fn publish_runtime_binary(tmp: &Path, dest: &Path, stamp: &Path, stamp_body: &st
         .with_context(|| format!("writing runtime-binary version stamp {}", stamp.display()))
 }
 
-/// (#3207) The compactor on an unmanaged utility endpoint: its URL, its
-/// dialect, and (`needs_auth`) the flag that tells the runtime its header
-/// rides stdin. All absent for every LM Studio compactor, so that argv is
-/// unchanged. Flag names match the runtime's parser
-/// (`CompactorEndpointArgs::parse` in `runtime/src/main.rs`) verbatim.
+/// (#3207) Absent for every LM Studio compactor, so that argv is unchanged. Flag names match
+/// `CompactorEndpointArgs::parse` in `runtime/src/main.rs`.
 fn apply_compactor_endpoint_flags(
     args: &mut Vec<String>,
     compaction: &crate::dispatch::CompactionDispatchArgs,
@@ -2133,12 +1403,7 @@ fn apply_compactor_endpoint_flags(
     }
 }
 
-/// (#368) Translate the host-side `CompactionDispatchArgs` into
-/// runtime CLI flags. Each `Some(v)` becomes a `--flag v` pair on
-/// the docker run command; `None` is omitted so the runtime falls
-/// back to its hardcoded default for that knob. Extracted from the
-/// docker-spawn site so the translation rule is unit-testable
-/// without spawning a container.
+/// (#368) `None` omits the flag, so the runtime uses its own default.
 fn apply_compaction_flags(
     args: &mut Vec<String>,
     compaction: &crate::dispatch::CompactionDispatchArgs,
@@ -2164,9 +1429,6 @@ fn apply_compaction_flags(
         args.push("--compactor-context-window".to_string());
         args.push(window.to_string());
     }
-    // (#372 T2-C) Strategy → `--compact-strategy <kebab>`. Runtime
-    // parses it back to its local enum; None ⇒ flag omitted ⇒
-    // runtime uses Narrative default.
     if let Some(strategy) = compaction.strategy {
         use darkmux_types::CompactionStrategy;
         let kebab = match strategy {
@@ -2176,37 +1438,18 @@ fn apply_compaction_flags(
         args.push("--compact-strategy".to_string());
         args.push(kebab.to_string());
     }
-    // (#377) Escalation bound → `--bail-after-compactions N`.
-    // Runtime exits with EscalationTriggered when this many
-    // compactions have occurred. None ⇒ flag omitted ⇒ runtime is
-    // unbounded (back-compat with pre-#377 behavior).
     if let Some(n) = compaction.bail_after_compactions {
         args.push("--bail-after-compactions".to_string());
         args.push(n.to_string());
     }
-    // (#383) Operator-tunable custom instructions →
-    // `--compactor-custom-instructions <text>`. Runtime appends to the
-    // compactor's system prompt at compaction time. None ⇒ flag
-    // omitted ⇒ runtime uses the V0 baseline system prompt.
-    // Schema-isolation doctrine: this comes from the typed
-    // `profile.runtime.compaction.custom_instructions` only — never
-    // from the untyped `extras["customInstructions"]` overflow. See
-    // DESIGN.md "Schema isolation".
+    // Only the typed `profile.runtime.compaction.custom_instructions`, never `extras`: DESIGN.md "Schema isolation". Why: #383.
     if let Some(text) = compaction.custom_instructions.as_deref() {
         args.push("--compactor-custom-instructions".to_string());
         args.push(text.to_string());
     }
 }
 
-/// (#2193) Resolve the `max_turns` this dispatch actually runs under.
-/// Precedence: `env(DARKMUX_RUNTIME_MAX_TURNS)`, then `config.runtime.
-/// max_turns`, then `max_turns_override`, then uncapped. The operator's
-/// own explicit setting (env or config — anything `max_turns_with_source`
-/// does NOT resolve as `Source::BuiltIn`) always wins over a caller-
-/// derived override; the override only fills the gap the operator left
-/// open. `max_turns_override` is `DispatchOpts::max_turns_override` —
-/// `None` for every caller except the crawl launcher, which derives one
-/// per unit from its own plan estimate.
+/// (#2193) The operator's own env or config setting wins over the caller-derived override, which only fills a gap.
 fn effective_max_turns(max_turns_override: Option<u32>) -> Option<u32> {
     let (configured, source) = darkmux_types::config_access::max_turns_with_source();
     if source != darkmux_types::config_access::Source::BuiltIn {
@@ -2215,65 +1458,8 @@ fn effective_max_turns(max_turns_override: Option<u32>) -> Option<u32> {
     max_turns_override.or(configured)
 }
 
-/// Default **inactivity** timeout — kills the dispatch if no compaction
-/// signal lands within this many seconds. RESETS each time a compaction
-/// event fires in the trajectory, because a successful compaction is
-/// observable proof the dispatch isn't pathologically hung (compactor
-/// model ran, primary accepted new state, turns continued).
-///
-/// **600s** (the `config_access` default) is the same value the prior
-/// absolute deadline used. Under inactivity-reset semantics it bounds the
-/// time between progress signals rather than total dispatch wall-clock —
-/// dispatches making compactions every ~5-10 min stay alive indefinitely
-/// up to the runtime's other bounds (per-call token cap, cumulative-tokens
-/// cap, MAX_TURNS).
-///
-/// (#457) Renamed from `DEFAULT_DISPATCH_DEADLINE_SECS` /
-/// `DARKMUX_RUNTIME_DEADLINE_SECONDS`. The prior absolute-deadline
-/// semantics killed dispatches making observable progress (Beat 53b: 88
-/// passing tests, killed at 600s with the model still iterating).
-/// Progress-signal-based limits trust empirical evidence; absolute caps
-/// embed a guess about how long good work should take.
-///
-/// (#2480) Resolve the inactivity budget THIS dispatch actually runs
-/// under, folding in `DispatchOpts::timeout_override_seconds`
-/// (`darkmux dispatch --timeout <n>`).
-///
-/// Deliberately the OPPOSITE precedence from `effective_max_turns` above:
-/// that override is caller-DERIVED (a fallback that only fills a gap the
-/// operator left open), so an operator's own `env`/`config` setting wins
-/// over it. `timeout_override_seconds` is direct operator input typed at
-/// the point of dispatch — strictly more specific than a standing
-/// `env`/`config` setting — so when `Some`, it wins outright: it is the
-/// literal answer to "what should THIS dispatch's inactivity budget be."
-///
-/// (#2480 review, finding 5) The returned source names the `Cli` tier for
-/// the override case, and it is NOT `config_access::Source` — that enum
-/// models the three tiers of the config-resolution contract and is matched
-/// exhaustively across the workspace (`darkmux-doctor` included), where a
-/// fourth tier no config file can produce would be noise. The earlier shape
-/// reused `Source::Env` for a `--timeout` value, which is what reached the
-/// operator's own warning text as "the inactivity timeout (env 45)" on a
-/// machine whose env said 1200 — the operator-sovereignty failure
-/// `CLAUDE.md` names ("the operator never has to wonder where a decision
-/// came from"). `runtime/src/bounds.rs`'s `BoundSource` gained a matching
-/// `Cli` arm, so the container renders `(cli 45)`; a stale runtime image
-/// falls to its `_ => BuiltIn` catch-all and renders `(built-in 45)`, no
-/// worse than the `(env 45)` it printed before and self-correcting on the
-/// next image refresh.
-///
-/// `resolved_runtime_bounds` (the operator-facing bounds JSON on the
-/// flow record + envelope) still does NOT reuse this helper — it hand-rolls
-/// its own `"cli"`-labeled block, the same way it hand-rolls `"launcher"`
-/// and `"forced-agentic-remote"`. The two spell the same tier the same way.
-///
-/// (#2234, #2639) No clamp here, on purpose. A `.min(...)` clamp was tried
-/// and reverted: it hid the change from `config get`, overrode `--timeout`'s
-/// deliberately unbounded parser, and desynced the bounds record from the
-/// watchdog. The only real hazard of a huge value, `Instant + secs`
-/// overflowing near 9.22e18 (uptime-dependent), is handled where the deadline
-/// is built ([`inactivity_deadline_after`]): an unrepresentable deadline reads
-/// as unbounded, which is what such a value means anyway.
+/// (#457) An inactivity budget: it resets on each compaction, so progress is never killed. `--timeout` wins outright
+/// (#2480); no clamp, a too-large value reads as unbounded (#2234, #2639).
 fn effective_inactivity_timeout_seconds(
     timeout_override_seconds: Option<u32>,
 ) -> (u64, InactivityBudgetSource) {
@@ -2287,18 +1473,11 @@ fn effective_inactivity_timeout_seconds(
     }
 }
 
-/// What a configured inactivity budget of `0` stands for: a hundred years,
-/// far past any dispatch and small enough that adding it to an `Instant`
-/// cannot overflow (the failure mode #2639 recorded for very large values).
+/// Small enough that adding it to an `Instant` cannot overflow (#2639).
 const UNBOUNDED_INACTIVITY: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
-/// The inactivity deadline `extra` past `now + secs`. A budget of `0` means
-/// UNBOUNDED, the reading every darkmux zero-knob has (#3074): it used to put
-/// the deadline at `now`, so the watchdog killed the container on its first
-/// poll. (#2639) A budget too large for an `Instant` to hold reads as
-/// unbounded too, instead of panicking: a deadline past the representable
-/// range never fires either way. The configured value is never clamped, so
-/// the bounds record and `config get` keep reporting it as typed.
+/// A budget of `0` is unbounded (#3074); one too large for an `Instant` is unbounded too (#2639). Never clamped,
+/// so the bounds record and `config get` report it as typed.
 fn inactivity_deadline_after(secs: u64, extra: Duration) -> Instant {
     let now = Instant::now();
     let budget = if secs == 0 { UNBOUNDED_INACTIVITY } else { Duration::from_secs(secs) };
@@ -2307,27 +1486,15 @@ fn inactivity_deadline_after(secs: u64, extra: Duration) -> Instant {
         .unwrap_or_else(|| now + UNBOUNDED_INACTIVITY + extra)
 }
 
-/// (#2480 review, finding 5) Where THIS dispatch's inactivity budget came
-/// from, including the one tier `darkmux_types::config_access::Source`
-/// deliberately does not model: `darkmux dispatch --timeout <n>`, typed at
-/// the point of dispatch and outranking `env`/`config`/built-in for that
-/// one dispatch.
-///
-/// Kept local to the container-dispatch path rather than added to the
-/// shared enum — see `effective_inactivity_timeout_seconds`'s doc. The
-/// wire strings match `runtime/src/bounds.rs`'s `BoundSource::from_cli_str`
-/// exactly; that parser is the only consumer.
+/// (#2480) Includes the `--timeout` tier, which `config_access::Source` does not model. Wire strings match
+/// `runtime/src/bounds.rs`'s `BoundSource::from_cli_str`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InactivityBudgetSource {
-    /// `darkmux dispatch --timeout <n>`.
     Cli,
-    /// The standing `env > config.json > built-in` resolution.
     Resolved(darkmux_types::config_access::Source),
 }
 
 impl InactivityBudgetSource {
-    /// The wire string forwarded as
-    /// `DARKMUX_INACTIVITY_TIMEOUT_SECONDS_SOURCE`.
     pub fn as_str(self) -> &'static str {
         match self {
             InactivityBudgetSource::Cli => "cli",
@@ -2336,80 +1503,43 @@ impl InactivityBudgetSource {
     }
 }
 
-/// (#457 Changes 2+3) Apply operator-opt-in per-dispatch caps.
-/// Reads two env vars on host side; passes them to the runtime via
-/// `--max-turns` / `--max-tokens` CLI flags. Both default unlimited;
-/// when neither env var is set, no flag is added and the runtime's
-/// `Option<u32>` parameters stay `None`.
-///
-/// Unparseable values fall back to "unset" (no flag added) with a
-/// stderr warning rather than aborting the dispatch — keeps the
-/// dispatch alive on operator-typo'd values, surfaces the issue.
+/// (#457) Unparseable values warn and add no flag rather than abort the dispatch.
 fn apply_runtime_limit_flags(cmd: &mut Command, max_turns_override: Option<u32>) {
-    // Resolve env(DARKMUX_RUNTIME_MAX_*) > config.runtime.max_* > None (#661
-    // Slice 4) and emit the container flag only when a cap is set. A set-but-
-    // unparseable env still warns (operator-typo help) before `config_access`
-    // falls it through to the config / unset tier.
+    // Warn on a set but unparseable env before `config_access` falls through to config. Why: #661.
     warn_if_unparseable_u32("DARKMUX_RUNTIME_MAX_TURNS");
     warn_if_unparseable_u32("DARKMUX_RUNTIME_MAX_TOKENS");
     warn_if_unparseable_u32("DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL");
     warn_if_unparseable_u32("DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL");
-    // (#2193) `effective_max_turns` is the ONE place that decides operator-
-    // explicit vs caller-derived precedence — this flag emission and the
-    // `resolved_runtime_bounds`'s `bounds.max_turns` block (what the
-    // flow record/envelope tell the operator governed the run) both call
-    // it, so the two can't independently drift on what actually bounded
-    // the container.
+    // (#2193) `effective_max_turns` decides precedence for both this flag and the bounds record, so they cannot drift.
     if let Some(n) = effective_max_turns(max_turns_override) {
         cmd.arg("--max-turns").arg(n.to_string());
     }
     if let Some(n) = darkmux_types::config_access::max_tokens() {
         cmd.arg("--max-tokens").arg(n.to_string());
     }
-    // (#1221) Per-call cap override — E19: the built-in 10000 truncates
-    // productive reasoning on thinking-family models; benches raise it.
-    //
-    // (#2165) A companion `--max-tokens-per-call-source` flag rides
-    // alongside — the runtime can't tell env from config on its own (it
-    // only sees "did I get a CLI flag"), so the host, the ONE place that
-    // resolved the tier, forwards it. See `crate::bounds::BoundSource` on
-    // the runtime side for the consumer.
+    // (#1221) The built-in 10000 truncates thinking models. (#2165) The source flag rides along: only the host knows
+    // the tier.
     let (max_tokens_per_call, max_tokens_per_call_source) =
         darkmux_types::config_access::max_tokens_per_call_with_source();
     if let Some(n) = max_tokens_per_call {
         cmd.arg("--max-tokens-per-call").arg(n.to_string());
         cmd.arg("--max-tokens-per-call-source").arg(max_tokens_per_call_source.as_str());
     }
-    // (#1221) The reasoning check-in rate — a SEPARATE knob from the answer
-    // bound above, because sampling a thought wants small and bounding an
-    // answer wants large. (#2165) Same companion-source pattern as above.
+    // (#1221) A separate knob from the answer bound: sampling a thought wants small, bounding an answer wants large.
     let (reasoning_checkpoint_interval, reasoning_checkpoint_interval_source) =
         darkmux_types::config_access::reasoning_checkpoint_interval_tokens_with_source();
     if let Some(n) = reasoning_checkpoint_interval {
         cmd.arg("--reasoning-checkpoint-interval").arg(n.to_string());
         cmd.arg("--reasoning-checkpoint-interval-source").arg(reasoning_checkpoint_interval_source.as_str());
     }
-    // (#2171) The GENERATION check-in — bounds every call that does NOT
-    // carry the reasoning bound above, not just reasoning ones. Fixes the
-    // Devstral inactivity-timeout kill: pre-#2171 a non-thinking model's
-    // whole dispatch carried the 10000-token answer bound with no check-in
-    // at all once #2164 gated the reasoning check-in on `dispatch_has_reasoned`.
-    // (#2171 rebase onto #2165) Same companion-source pattern as its two
-    // siblings above.
+    // (#2171) Bounds every call the reasoning bound does not cover, so a non-thinking model has a check-in too.
     let (generation_checkpoint_interval, generation_checkpoint_interval_source) =
         darkmux_types::config_access::generation_checkpoint_interval_tokens_with_source();
     if let Some(n) = generation_checkpoint_interval {
         cmd.arg("--generation-checkpoint-interval").arg(n.to_string());
         cmd.arg("--generation-checkpoint-interval-source").arg(generation_checkpoint_interval_source.as_str());
     }
-    // (#2190) The stall-recovery budget — how many useless turns (empty
-    // `tool_calls`, or a runaway-reasoning cut) the runtime tolerates before
-    // escalating out of local-tier. Pre-#2190 this was a hard-coded 2 with
-    // no operator override; live evidence (#2190) was a Devstral dispatch
-    // that hit the same shape on three consecutive turns at ~19k context
-    // and had no knob to trade turns for completions. No `-source`
-    // companion flag: unlike the per-call caps above, this budget isn't a
-    // `BoundKind` the runtime stamps per-hit provenance for.
+    // (#2190) No `-source` companion: this budget is not a `BoundKind` the runtime stamps provenance for.
     warn_if_unparseable_u32("DARKMUX_RUNTIME_MAX_STALL_RECOVERIES");
     if let Some(n) = darkmux_types::config_access::max_stall_recoveries() {
         cmd.arg("--max-stall-recoveries").arg(n.to_string());
@@ -2417,248 +1547,78 @@ fn apply_runtime_limit_flags(cmd: &mut Command, max_turns_override: Option<u32>)
 }
 
 
-/// Configuration for building the docker-run argv vector.
-/// (#842) This struct exists so `build_docker_run_argv` is a pure,
-/// testable function — construct it from dispatch inputs, call once,
-/// assert the full arg vector.
+/// (#842) Built from dispatch inputs so `build_docker_run_argv` stays pure and testable.
 #[derive(Debug, Clone)]
 pub struct DockerRunConfig {
-    /// Unique container name for `docker ps` debugging.
     pub container_name: String,
-    /// (#3200) The darkmux process starting this container, written as
-    /// labels (`orphan_reaper::host_labels`) so `darkmux serve`'s reaper
-    /// can tell a container whose host died unhandled. `None` (the host
-    /// cannot read its own start time or machine uid) labels nothing, and
-    /// the reaper leaves an unlabeled container alone.
+    /// (#3200) Labels for `darkmux serve`'s orphan reaper; `None` labels nothing, and the reaper leaves it alone.
     pub host_identity: Option<crate::orphan_reaper::HostIdentity>,
-    /// Host path of the agent's workspace tree (mounted at /workspace).
     pub workspace: PathBuf,
-    /// Host path for out-of-band bookkeeping (mounted at /darkmux-out).
     pub host_out: PathBuf,
-    /// (#2295) `(host attachments dir, container path)` for each briefed mod
-    /// that HAS attachments — bound read-only by
-    /// `mod_attachment_mounts`. Empty on every dispatch that names no
-    /// mod, and on a mod that carries no files.
     pub mod_attachment_mounts: Vec<(PathBuf, String)>,
-    /// Whether to inject the darkmux-runtime binary into a non-default image.
     pub inject: bool,
-    /// Path to the cached runtime binary (only used when `inject` is true).
     pub runtime_binary: Option<PathBuf>,
-    /// (#3112) The arguments `runtime_binary` takes before the runtime's own
-    /// (`run …`): `["runtime"]` when it is the darkmux executable, whose
-    /// `runtime` subcommand is the runtime; empty for a standalone runtime.
+    /// (#3112) `["runtime"]` when it is the darkmux executable; empty for a standalone runtime.
     pub runtime_leading_args: Vec<String>,
-    /// The Docker image to run (operator-supplied or resolved darkmux image).
     pub image: String,
-    /// (Security audit, #2114 resume follow-up) The role id this dispatch
-    /// runs as — passed to the container as `--role-id`, unconditionally,
-    /// on EVERY dispatch (not just a resumed one), so the runtime can stamp
-    /// it into every `checkpoint.json` write. `validate_resume_checkpoint`
-    /// reads it back on a LATER `--resume-from` to refuse resuming a
-    /// checkpoint recorded under a different role — before the container
-    /// even spawns. Not secret (already visible in the container name and
-    /// flow records), so plain argv/`ps` visibility is fine, same as
-    /// `--model`.
+    /// (#2114) Passed on every dispatch so each checkpoint carries it and a later resume can refuse another role.
     pub role_id: String,
-    /// (#2386) This dispatch's execution — passed to the container as
-    /// `--execution-id`. It is the `<execution>` half of every finding key
-    /// `materialize_finding` files an accepted `create_finding` call under
-    /// (`<execution_id>/<emit_seq>`), so handing it to the runtime is what
-    /// lets `create_finding` return the REAL key the model must name in a
-    /// later `create_mod`'s `for` — and what lets `create_mod` refuse a key
-    /// this run never recorded and its brief never handed it. Before this,
-    /// the only key-shaped text in a reviewer's context was the tool
-    /// description's own example, which one seat copied onto six mods that
-    /// linked to nothing. Not secret (it is already on every flow record),
-    /// so plain argv visibility is fine.
+    /// (#2386) The execution half of every finding key, so `create_finding` returns the real key a later `create_mod`
+    /// must name.
     pub execution: ExecutionId,
-    /// Resolved model name for the runtime CLI.
     pub model: String,
-    /// Full system prompt (preamble + role prompt, specialist roles only).
     pub system_prompt: String,
-    /// (#1038) The role's output JSON Schema, if it declares one. Passed to the
-    /// runtime as `--response-schema` → LMStudio `response_format: json_schema`
-    /// so the model is grammar-constrained. None ⇒ free-form output.
+    /// (#1038) Grammar-constrains the model through `response_format: json_schema`; `None` is free-form output.
     pub output_schema: Option<serde_json::Value>,
-    /// The operator's user message.
     pub message: String,
-    /// Whether to request JSON envelope output from the runtime.
     pub json: bool,
-    /// Allowed tools CSV (None = full catalog).
     pub allowed_tools: Option<Vec<String>>,
-    /// Compaction config (may be modified by role override / utility model).
     pub compaction: crate::dispatch::CompactionDispatchArgs,
-    /// Per-role feedback template overrides (empty map = no flag).
     pub feedback_templates: serde_json::Value,
-    /// Host path bind-mounted at `/darkmux-cache` (the shared toolchain
-    /// cache). Resolved + created at the call site so the inner verify loop
-    /// reuses downloaded deps across dispatches (#703 Slice 3). `None` (#2916)
-    /// for a job another machine submitted: no shared cache is mounted, so
-    /// nothing it writes outlives its own container.
+    /// (#703) The shared toolchain cache; `None` for a job another machine submitted (#2916).
     pub cache_dir: Option<std::path::PathBuf>,
-    /// (#1548) The resolved `feedback_injection` setting
-    /// (`darkmux_types::config_access::feedback_injection()`), forwarded into
-    /// the container as `-e DARKMUX_FEEDBACK_INJECTION=<true|false>`. Before
-    /// #1548 this was never forwarded at all — `runtime/src/feedback.rs`
-    /// read the raw env var straight off the host process, which `docker run`
-    /// never received, so the container always saw it unset and injection was
-    /// unconditionally on regardless of `config.json` or a host-side export.
+    /// (#1548) Forwarded into the container: the runtime cannot read the host's config or env.
     pub feedback_injection: bool,
-    /// (#2094) The resolved `runtime.turn_delay_ms` setting
-    /// (`darkmux_types::config_access::turn_delay_ms()`), forwarded into the
-    /// container as `-e DARKMUX_TURN_DELAY_MS=<ms>` — the SAME #1548 pattern
-    /// `feedback_injection` above uses (the runtime crate can't depend on
-    /// `config_access`; the host does the tier resolution and always
-    /// forwards its result, even at `0`). The unmanaged-endpoint single-shot path
-    /// never sets this at all — it never builds a `DockerRunConfig`. An
-    /// agentic-REMOTE dispatch (a tool-granting role on an endpoint
-    /// profile, `remote_chat_url.is_some()` below) DOES build one and run
-    /// the same container `loop_runner.rs` local dispatches use, so
-    /// leaving this at the operator's configured value there would
-    /// actually sleep between turns against an endpoint with no local GPU
-    /// to rest — the call site force-overrides this field to `0` whenever
-    /// the dispatch is agentic-remote, regardless of config (#2094 finding 4).
+    /// (#2094) Forced to `0` on an agentic-remote dispatch, which has no local GPU to rest.
     pub turn_delay_ms: u64,
-    /// (#2846, #2947) The resolved degeneracy-detector policy, forwarded as
-    /// `-e DARKMUX_RUNTIME_DETECTION_DEGENERACY_POLICY=<token>`. A resolved
-    /// value, not re-read here: `build_docker_run_argv` cannot fail, and a
-    /// bad policy is refused at the dispatch preflight instead of being
-    /// forwarded as a guess.
+    /// (#2846, #2947) Resolved, not re-read: a bad policy is refused at preflight, never forwarded as a guess.
     pub detection_policy: darkmux_types::config::DetectionPolicy,
-    /// (#2094 finding 1) The resolved `runtime.inactivity_timeout_seconds`
-    /// setting (`darkmux_types::config_access::inactivity_timeout_seconds()`),
-    /// forwarded into the container as
-    /// `-e DARKMUX_INACTIVITY_TIMEOUT_SECONDS=<n>` — the SAME #1548 pattern
-    /// `feedback_injection` and `turn_delay_ms` above use. Before this field
-    /// existed, the runtime's own soft-warning reader
-    /// (`runtime/src/loop_runner.rs`) fell back to its unconditional 600s
-    /// literal default on EVERY dispatch, silently diverging from an
-    /// operator override the host-side watchdog (which reads the same
-    /// config accessor directly, not through `docker run`) already honored
-    /// — the runtime and the host disagreed about when "inactivity" starts.
-    /// Always forwarded, matching the host's hard-kill value exactly.
+    /// (#2094) Forwarded so the runtime's soft warning and the host's hard kill use one budget.
     pub inactivity_timeout_seconds: u64,
-    /// (#2165) WHICH tier resolved `inactivity_timeout_seconds` above —
-    /// forwarded into the container as
-    /// `-e DARKMUX_INACTIVITY_TIMEOUT_SECONDS_SOURCE=<tier>`, the same
-    /// value/source-companion pattern the CLI-flag-carried knobs use (see
-    /// `apply_runtime_limit_flags`). The runtime reads it back at the same
-    /// site it reads the value (`runtime/src/loop_runner.rs`'s
-    /// `inactivity_bound`) so its soft-warning stderr line and the
-    /// inactivity-approach signal can name the tier, not just the number.
-    ///
-    /// (#2480 review, finding 5) Typed as `InactivityBudgetSource`, not
-    /// `config_access::Source`, so a `--timeout`-set budget can say so —
-    /// see that enum's own doc.
+    /// (#2165, #2480) The tier, so the runtime's warning names it; typed to carry `--timeout`.
     pub inactivity_timeout_seconds_source: InactivityBudgetSource,
-    /// (#2114 finding 4, resolved #2110/#2109) Forwarded into the
-    /// container as `-e DARKMUX_MAX_PAUSE_MS=<n>` so the runtime's own
-    /// staleness ceiling (`runtime/src/pace.rs::max_pause_ms`) agrees with
-    /// the SAME value the host-side thermal governor
-    /// (`ThermalGovernorConfig::max_pause_ms`) uses to decide when a
-    /// stalled pause hands off to the breaker — both sides now resolve
-    /// from `darkmux_types::config_access::thermal_max_pause_ms()`
-    /// (`env(DARKMUX_THERMAL_MAX_PAUSE_MS) > config.runtime.thermal.
-    /// max_pause_ms > 900_000`), always forwarded rather than
-    /// conditionally (matching `feedback_injection`/`turn_delay_ms`/
-    /// `inactivity_timeout_seconds` above) now that the config field
-    /// exists. `Option` is kept for signature stability across call sites
-    /// that may not want to forward it, but the production call site
-    /// below always sets `Some`.
+    /// (#2114, #2110) Forwarded so the runtime's staleness ceiling matches the thermal governor's.
     pub max_pause_ms_env: Option<u64>,
-    /// (#1187) When Some, this dispatch's "brain" is a remote OpenAI-compatible
-    /// endpoint rather than local LMStudio — passed to the container as
-    /// `--chat-url`. Set for a role whose tool_palette grants at least one
-    /// tool, OR for any role when `force_container` (#1199) opts a tool-less
-    /// dispatch into the container path for bench-substrate consistency (a
-    /// tool-less role otherwise stays on the light single-shot
-    /// `dispatch_unmanaged` path). The URL itself never carries a credential
-    /// (auth travels in a header, not the URL — see `remote_needs_auth`), so
-    /// it's safe to include in this `Debug`-derived, test-asserted struct.
+    /// (#1187, #1199) A remote brain's URL. It never carries a credential, so it is safe in this `Debug` struct.
     pub remote_chat_url: Option<String>,
-    /// (#1187) Whether the resolved remote endpoint declares an auth mechanism.
-    /// When true, `build_docker_run_argv` adds `-i` (keep stdin open) and
-    /// `--auth-header-stdin`, and the caller pipes the actual secret over the
-    /// container's stdin immediately after spawn (see
-    /// `write_remote_auth_header_stdin`) — never via a file or env var. This
-    /// flag carries no secret material itself.
+    /// (#1187) The secret rides the container's stdin after spawn, never a file or env var.
     pub remote_needs_auth: bool,
-    /// (#3207) Whether the compactor's unmanaged endpoint declares auth: the
-    /// container is kept on stdin (`-i`) and gets `--compactor-auth-header-stdin`,
-    /// and the secret rides the same stdin blob as the brain's, under
-    /// `compactor` (`write_auth_headers_stdin`). Carries no secret itself.
+    /// (#3207) The compactor's auth secret rides the same stdin blob as the brain's. Carries no secret itself.
     pub compactor_needs_auth: bool,
-    /// (#2902) The endpoint's declared request dialect, passed as
-    /// `--dialect` ONLY when it differs from what the runtime assumes for the
-    /// kind (`chat-completions` for a `--chat-url` brain, the LM Studio shape
-    /// otherwise), so an existing config's argv is unchanged. It decides the
-    /// completion-cap field the runtime sends.
+    /// (#2902) Passed only when it differs from the runtime's assumption for the kind, so existing argv is unchanged.
     pub dialect: Option<darkmux_types::Dialect>,
-    /// (#3833) `restarts` when the brain's endpoint does not continue a
-    /// trailing assistant message, passed as `--assistant-prefill` so the
-    /// runtime carries a cut-off turn forward as a note. `None` (the runtime
-    /// continues, as it always did) leaves argv unchanged.
+    /// (#3833) `restarts` when the endpoint cannot continue a trailing assistant message; `None` leaves argv unchanged.
     pub assistant_prefill: Option<darkmux_types::AssistantPrefill>,
-    /// The container's `--base-url` (the LMStudio-compatible
-    /// chat-completions host it dials for a LOCAL-brain dispatch — see
-    /// `runtime/src/lmstudio.rs::DEFAULT_BASE_URL`). `dispatch()` always
-    /// sets it from `container_lmstudio_base_url` (#2904): the configured
-    /// `lmstudio_url` translated for the container, or the mock-model
-    /// harness's override verbatim (the harness's mechanism for exercising
-    /// the real dispatch path with zero LMStudio/GPU involvement). `None`
-    /// leaves the flag omitted, so the runtime falls back to its baked-in
-    /// `http://host.docker.internal:1234/v1` default. Distinct
-    /// from `remote_chat_url`: that field marks an agentic-REMOTE (hosted
-    /// endpoint) brain and takes precedence when both are set, since
-    /// `LmStudioClient::with_chat_url` overrides request routing outright
-    /// (see `runtime/src/main.rs`'s client construction). Carries no secret
-    /// material — safe on argv/`ps`, same as `--model`.
+    /// (#2904) A local brain's base URL, from `container_lmstudio_base_url` or the mock harness. `remote_chat_url`
+    /// wins when both are set.
     pub base_url_override: Option<String>,
-    /// (#1959 packet 2) Mount `/workspace` `:ro` instead of read-write —
-    /// see `DispatchOpts::workspace_read_only`'s doc for why. `false`
-    /// preserves the existing read-write mount for every caller that
-    /// doesn't set it.
+    /// (#1959) Mount `/workspace` `:ro`; see `DispatchOpts::workspace_read_only`.
     pub workspace_read_only: bool,
-    /// (#3461) The host `.git` directory to bind read-only at
-    /// `/workspace/.git`, over the read-write workspace mount; `None` mounts
-    /// none ([`read_only_git_dir`]).
+    /// (#3461) Bound read-only at `/workspace/.git`, over the read-write workspace mount ([`read_only_git_dir`]).
     pub workdir_git_read_only: Option<PathBuf>,
-    /// (#2114 finding 3) When true, pass `--resume
-    /// <RESUME_CHECKPOINT_CONTAINER_PATH>` to the runtime — this dispatch
-    /// reloads a `checkpoint.json` (written by a prior, interrupted
-    /// dispatch) instead of starting from `system_prompt`/`message`.
-    /// `false` (the default for every existing caller) preserves the
-    /// pre-#2114 fresh-start behavior. The checkpoint lives in the
-    /// out-dir mount now, NOT the workspace — see
-    /// `RESUME_CHECKPOINT_CONTAINER_PATH`'s own doc for why, and for the
-    /// still-unwired host-side requirement (pointing this dispatch's
-    /// out-dir mount at the PRIOR dispatch's `host_out`) this flag alone
-    /// does not yet satisfy. The CALLER verifies the checkpoint actually
-    /// exists before setting this — the runtime fails loudly (exit 2)
-    /// rather than silently starting fresh on a missing/corrupt one.
+    /// (#2114) Pass `--resume`: the runtime reloads the checkpoint, failing loudly when it is missing. The caller checks
+    /// it exists first.
     pub resume_checkpoint: bool,
-    /// (#3275) How the container reaches this machine as
-    /// `host.docker.internal`, the name [`loopback_to_docker_host`] rewrites
-    /// to: the platform's answer (`darkmux_platform`). `HostGateway` adds
-    /// `--add-host=host.docker.internal:host-gateway`; `Builtin` adds nothing.
+    /// (#3275) How the container reaches this machine as `host.docker.internal` ([`loopback_to_docker_host`]):
+    /// the platform's answer.
     pub container_host_access: darkmux_platform::ContainerHostAccess,
-    /// (#3275) Which user the container runs as, from
-    /// [`resolve_container_user`]: the operator's override, else the
-    /// platform's answer. `Host` adds `--user=<uid>[:<gid>]` and
-    /// `-e HOME=/tmp` (the image's home belongs to the image's own uid);
-    /// `Image` adds nothing.
+    /// (#3275) `Host` adds `--user=<uid>[:<gid>]` and `HOME=/tmp`, since the image's home belongs to the image's uid.
     pub container_user: darkmux_platform::ContainerUser,
-    /// (#3561) A sandbox on the host's managed runtimes
-    /// ([`dispatch_toolchain`]): its PATH, its environment additions (Node's
-    /// listen preload) and its folders, read-only. Empty in a container, which keeps
-    /// its image's.
+    /// (#3561) A host sandbox's managed runtimes, read-only; empty in a container, which keeps its image's.
     pub toolchain: darkmux_sandbox::toolchain::Toolchain,
 }
 
-/// (#3275) Which user the dispatch container runs as: the operator's
-/// override (`runtime.container_user` / `DARKMUX_CONTAINER_USER`) when set,
-/// else `platform`'s answer. An override that doesn't parse refuses the
-/// dispatch, naming the setting, rather than falling back.
+/// (#3275) An override that does not parse refuses the dispatch, naming the setting, rather than falling back.
 pub(crate) fn resolve_container_user(
     override_value: Option<&str>,
     platform: &dyn darkmux_platform::Platform,
@@ -2673,20 +1633,12 @@ pub(crate) fn resolve_container_user(
 
 
 impl DockerRunConfig {
-    /// (#1187, #3207) Whether the container reads an auth header from stdin:
-    /// the hosted brain's, the unmanaged compactor's, or both.
     pub fn needs_stdin(&self) -> bool {
         self.remote_needs_auth || self.compactor_needs_auth
     }
 }
 
-/// (#842, #3112) The complete `docker` command for a dispatch: the program
-/// (`docker`) at `[0]`, then `run`, its options, `--`, the image and the
-/// runtime's arguments, as the sandbox backend renders [`dispatch_policy`].
-/// Pure function — no I/O, no side effects.
-///
-/// The argv is a rendering for tests and records; the dispatch spawns the
-/// backend's own `Command` (`container_command`), never one rebuilt from it.
+/// (#842, #3112) A rendering for tests and records; the dispatch spawns the backend's own `Command`, never this.
 pub fn build_docker_run_argv(config: &DockerRunConfig) -> Vec<String> {
     let (cmd, _) = darkmux_sandbox::SandboxBackend::run(&darkmux_sandbox::DockerBackend, &dispatch_policy(config));
     std::iter::once(cmd.get_program())
@@ -2695,38 +1647,17 @@ pub fn build_docker_run_argv(config: &DockerRunConfig) -> Vec<String> {
         .collect()
 }
 
-/// (#3112) What a dispatch container may see and do. Every sandbox is
-/// removed when it exits, drops every capability, cannot gain privileges
-/// and has an init as PID 1 (#2481: docker's tini reaps the orphans #2215's
-/// bash-tool group kill can leave, which would otherwise zombie against the
-/// pids limit for the container's lifetime); the dispatch adds:
-/// - the coder container's limits (#839);
-/// - the labels naming the darkmux process that started it, for `darkmux
-///   serve`'s reaper (#3200);
-/// - stdin only when the container reads its remote auth secret from it
-///   (#1187);
-/// - the workspace (read-only for a crawl, #1959) and out-dir, a
-///   `--workdir` checkout's `.git` read-only over the workspace (#3461),
-///   each briefed mod's attachments read-only (#2295), the shared toolchain
-///   cache (#703: a real host bind, so caches outlive the `--rm` container),
-///   and the injected runtime binary read-only for a non-default image;
-/// - the host's settings the runtime reads ([`forwarded_env`]), and a
-///   `HOME` the container user owns;
-/// - `host.docker.internal` where the platform says the engine lacks it,
-///   and the resolved container user (#3275).
+/// (#3112) What a dispatch container may see and do; each grant cites its issue in `dispatch_policy_for`.
+/// An init is PID 1 to reap the orphans of the bash tool's group kill (#2481).
 pub fn dispatch_policy(config: &DockerRunConfig) -> SandboxPolicy {
     dispatch_policy_for(config, &darkmux_sandbox::DockerBackend)
 }
 
-/// [`dispatch_policy`] for `backend`: every in-sandbox path is where it
-/// places the mount (#3112 step 2).
 pub(crate) fn dispatch_policy_for(config: &DockerRunConfig, backend: &dyn darkmux_sandbox::SandboxBackend) -> SandboxPolicy {
     let mut mounts = volume_mounts(&config.workspace, &config.host_out, config.workspace_read_only).to_vec();
-    // (#3112 step 2) Where the sandbox sees the workspace and the out-dir.
     let (ws_at, out_at) = (backend.place(&mounts[0]), backend.place(&mounts[1]));
     mounts.extend(workdir_git_read_only_mount(config.workdir_git_read_only.as_deref()));
     mounts.extend(mod_attachment_mounts(&config.mod_attachment_mounts));
-    // (#3561) A sandbox on the host's managed Node, read-only where it is.
     mounts.extend(crate::contained_command::toolchain_mounts(&config.toolchain));
     let mut env: Vec<(String, String)> = config.toolchain.path.iter().map(|p| ("PATH".to_string(), p.clone())).collect();
     if let Some(cache) = &config.cache_dir {
@@ -2735,11 +1666,10 @@ pub(crate) fn dispatch_policy_for(config: &DockerRunConfig, backend: &dyn darkmu
         env.extend(cache_env);
     }
     env.extend(forwarded_env(config));
-    // (#3112 step 2) A runtime that cannot assume its container paths is told them.
+    // (#3112) A runtime that cannot assume its container paths is told them.
     if ws_at != mounts[0].at {
         env.push(("DARKMUX_RUNTIME_WORKSPACE".to_string(), ws_at));
-        // (#3654) And where the mod store is, which its brief names a mod's
-        // attachments under (`brief_refs::attachments_seen`), never by path.
+        // (#3654) The brief names a mod's attachments under the mod store, never by path.
         env.extend(mod_store_env(&config.mod_attachment_mounts));
     }
     if out_at != mounts[1].at {
@@ -2751,21 +1681,18 @@ pub(crate) fn dispatch_policy_for(config: &DockerRunConfig, backend: &dyn darkmu
     let user = config.container_user.docker_user();
     // The image's home belongs to the image's own user.
     env.extend(user.iter().map(|_| ("HOME".to_string(), "/tmp".to_string())));
-    // (#3561) A managed runtime's additions (Node's listen preload).
     config.toolchain.append_env(&mut env);
     SandboxPolicy {
         name: config.container_name.clone(),
         image: config.image.clone(),
         network: Network::Default,
-        // (#3112) `sandbox.memory`, default `4g`, under every backend.
         limits: Limits { memory: Some(darkmux_types::config_access::sandbox_memory()), pids: Some(DOCKER_PIDS_LIMIT) },
         labels: config.host_identity.iter().flat_map(crate::orphan_reaper::host_labels).map(|l| split_kv(&l)).collect(),
         mounts,
         ports: Vec::new(),
         stdin: config.needs_stdin(),
         host_services: endpoint_ports(config),
-        // Refused even before they listen: a daemon started after the
-        // dispatch is planned (the profile's listing missed it).
+        // Refused even before they listen: a daemon started after the dispatch was planned.
         refused_ports: darkmux_types::config_enum::darkmux_service_ports(),
         host_alias: (config.container_host_access == darkmux_platform::ContainerHostAccess::HostGateway)
             .then(|| "host.docker.internal".to_string()),
@@ -2773,25 +1700,14 @@ pub(crate) fn dispatch_policy_for(config: &DockerRunConfig, backend: &dyn darkmu
         env,
         workdir: None,
         entrypoint,
-        // (#3112) The runtime's own arguments after any its program takes
-        // first (`darkmux runtime run …`).
         command: config.runtime_leading_args.iter().cloned().chain(runtime_args(config, &out_at)).collect(),
-        // (#3834) A managed runtime that runs a server of its own (PostgreSQL).
         local_server: config.toolchain.local_server,
     }
 }
 
-/// The port the runtime's model client dials when it is passed no
-/// `--base-url` (`runtime/src/lmstudio.rs`'s `DEFAULT_BASE_URL`).
 const RUNTIME_DEFAULT_MODEL_PORT: u16 = 1234;
 
-/// The ports of the endpoints a dispatch's runtime dials on this machine,
-/// sorted: its model server (`--base-url`, else the runtime's default, which
-/// names this host) when it dials one ([`dials_model_server`]), a brain's
-/// `--chat-url` and an unmanaged compactor's (a compactor with a model),
-/// each at the port its URL names or its scheme's, when its host is this
-/// machine ([`host_is_this_machine`]). A sandbox on the host is given these
-/// of this host's services and no other.
+/// A sandbox on the host is given only these ports of this host's services.
 fn endpoint_ports(config: &DockerRunConfig) -> Vec<u16> {
     let here = |url: &&str| host_is_this_machine(url, this_hosts_name().as_deref(), is_own_address);
     let model_server = dials_model_server(config);
@@ -2806,22 +1722,13 @@ fn endpoint_ports(config: &DockerRunConfig) -> Vec<u16> {
     ports
 }
 
-/// (#3855) Whether the runtime dials its model server (`--base-url`, or
-/// its default): the brain does when it has no `--chat-url`, the compactor
-/// when it has a model and no `--compactor-chat-url` (the runtime's
-/// `build_clients`; a compactor with no model never compacts). A hosted,
-/// Flint or Tensorfold brain with no LM Studio compactor never does.
+/// (#3855) Mirrors the runtime's `build_clients`: a compactor with no model never compacts.
 fn dials_model_server(config: &DockerRunConfig) -> bool {
     let compaction = &config.compaction;
     config.remote_chat_url.is_none() || (compaction.compactor_model.is_some() && compaction.compactor_chat_url.is_none())
 }
 
-/// Whether `url`'s host is this machine, read as the runtime's WHATWG URL
-/// parser reads it ([`runtime_host`]): `localhost`, a loopback or
-/// unspecified address in any spelling (an IPv4-mapped one included), an
-/// address of this host (`own`), or this host's `name`, with or without
-/// `.local`, in any case. Never a multicast or broadcast address. No name is
-/// looked up.
+/// Read as the runtime's WHATWG parser reads it; never a multicast or broadcast address, and no name is looked up.
 pub(crate) fn host_is_this_machine(url: &str, name: Option<&str>, own: impl Fn(std::net::IpAddr) -> bool) -> bool {
     match runtime_host(url) {
         Some(RuntimeHost::Ip(ip)) => ip_is_this_machine(ip, own),
@@ -2830,22 +1737,14 @@ pub(crate) fn host_is_this_machine(url: &str, name: Option<&str>, own: impl Fn(s
     }
 }
 
-/// A URL's host as the runtime reads it.
 #[derive(Debug, PartialEq)]
 enum RuntimeHost {
     Ip(std::net::IpAddr),
-    /// A domain, lowercased, without one trailing dot.
     Name(String),
 }
 
-/// `url`'s host as a WHATWG URL parser (the runtime's) reads it for an
-/// `http` URL: an IPv6 literal in brackets (no zone), else the host
-/// lowercased, an IPv4 address when it ends in a number ([`whatwg_ipv4`]),
-/// else a name. `None` for no host, a host the parser refuses, a
-/// percent-encoded one (`url_host` refuses it: the runtime would decode it,
-/// so such a URL is given no port, failing closed), or a URL any client
-/// might read differently (a backslash, which WHATWG reads as `/`, or a
-/// character that is not printable ASCII).
+/// A percent-encoded host, a backslash or non-printable ASCII gives `None`: a client may read it differently,
+/// so the URL gets no port and fails closed.
 fn runtime_host(url: &str) -> Option<RuntimeHost> {
     if url.chars().any(|c| c == '\\' || !c.is_ascii_graphic()) {
         return None;
@@ -2857,17 +1756,11 @@ fn runtime_host(url: &str) -> Option<RuntimeHost> {
     }
 }
 
-/// An IPv6 literal's host, `v6` being what follows its `[`: the address up
-/// to `]`, with no zone (WHATWG refuses one). `None` when it does not read.
 fn bracketed_host(v6: &str) -> Option<RuntimeHost> {
     let (inside, _) = v6.split_once(']')?;
     inside.parse::<std::net::Ipv6Addr>().ok().map(|a| RuntimeHost::Ip(a.into()))
 }
 
-/// A host that is not an IPv6 literal, `hostport` with any `:port`:
-/// lowercased, an IPv4 address when it ends in a number ([`whatwg_ipv4`],
-/// `None` when that parser refuses it), else a name without one trailing
-/// dot. `None` for an empty host.
 fn plain_host(hostport: &str) -> Option<RuntimeHost> {
     let host = hostport.split_once(':').map_or(hostport, |(h, _)| h).to_ascii_lowercase();
     if host.is_empty() {
@@ -2879,11 +1772,7 @@ fn plain_host(hostport: &str) -> Option<RuntimeHost> {
     }
 }
 
-/// The WHATWG URL standard's IPv4 parser over a host: `None` when the host
-/// does not end in a number (it is a name); else the address, or `None`
-/// inside when the parser refuses it. One to four dot-separated parts (one
-/// trailing dot allowed), each decimal, `0x` hex or `0`-led octal; every
-/// part but the last at most 255, the last filling the bytes left.
+/// The WHATWG IPv4 parser: `None` when the host does not end in a number; `Some(None)` when it refuses it.
 fn whatwg_ipv4(host: &str) -> Option<Option<std::net::Ipv4Addr>> {
     let mut parts: Vec<&str> = host.split('.').collect();
     if parts.len() > 1 && parts.last() == Some(&"") {
@@ -2896,8 +1785,6 @@ fn whatwg_ipv4(host: &str) -> Option<Option<std::net::Ipv4Addr>> {
     Some(ipv4_from_parts(&parts))
 }
 
-/// The address `parts` (each an IPv4 number) spell, or `None` when the
-/// parser refuses them.
 fn ipv4_from_parts(parts: &[&str]) -> Option<std::net::Ipv4Addr> {
     if parts.len() > 4 {
         return None;
@@ -2911,9 +1798,6 @@ fn ipv4_from_parts(parts: &[&str]) -> Option<std::net::Ipv4Addr> {
     Some(std::net::Ipv4Addr::from(u32::try_from(value).ok()?))
 }
 
-/// One part of a WHATWG IPv4 address: `0x` (or `0X`) hex, `0`-led octal,
-/// else decimal; `0x` alone is 0. `None` for an empty part or a digit its
-/// radix does not have.
 fn ipv4_number(part: &str) -> Option<u64> {
     if part.is_empty() {
         return None;
@@ -2932,9 +1816,6 @@ fn ipv4_number(part: &str) -> Option<u64> {
     u64::from_str_radix(digits, radix).ok()
 }
 
-/// Whether `ip` (an IPv4-mapped one read as its IPv4 address) is a loopback
-/// or unspecified address, or one `own` says is this host's; never a
-/// multicast or broadcast one.
 fn ip_is_this_machine(ip: std::net::IpAddr, own: impl Fn(std::net::IpAddr) -> bool) -> bool {
     let ip = ip.to_canonical();
     if ip.is_multicast() || matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast()) {
@@ -2943,7 +1824,6 @@ fn ip_is_this_machine(ip: std::net::IpAddr, own: impl Fn(std::net::IpAddr) -> bo
     ip.is_loopback() || ip.is_unspecified() || own(ip)
 }
 
-/// Whether two host names are one, ignoring case and a `.local` suffix.
 fn same_host_name(a: &str, b: &str) -> bool {
     let bare = |n: &str| {
         let n = n.trim_end_matches('.').to_ascii_lowercase();
@@ -2952,15 +1832,11 @@ fn same_host_name(a: &str, b: &str) -> bool {
     bare(a) == bare(b)
 }
 
-/// Whether `ip` is an address one of this host's interfaces holds: never a
-/// multicast or broadcast address (a subnet's broadcast is one a socket can
-/// bind, so a bind test would take it for this host's).
+/// Never a multicast or broadcast address: a subnet's broadcast is bindable, so a bind test would take it as ours.
 pub(crate) fn is_own_address(ip: std::net::IpAddr) -> bool {
     own_addresses().contains(&ip)
 }
 
-/// Every address this host's interfaces hold (`getifaddrs`): unicast only,
-/// the loopback included. Empty where it cannot be read.
 #[cfg(unix)]
 pub(crate) fn own_addresses() -> Vec<std::net::IpAddr> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -2986,7 +1862,6 @@ pub(crate) fn own_addresses() -> Vec<std::net::IpAddr> {
     Vec::new()
 }
 
-/// The IP address a `sockaddr` holds, when it is an IPv4 or IPv6 one.
 #[cfg(unix)]
 fn sockaddr_ip(addr: *const libc::sockaddr) -> Option<std::net::IpAddr> {
     if addr.is_null() {
@@ -3009,7 +1884,6 @@ fn sockaddr_ip(addr: *const libc::sockaddr) -> Option<std::net::IpAddr> {
     }
 }
 
-/// This host's own name, as the kernel has it.
 #[cfg(unix)]
 fn this_hosts_name() -> Option<String> {
     let mut buf = [0u8; 256];
@@ -3028,67 +1902,36 @@ fn this_hosts_name() -> Option<String> {
     None
 }
 
-/// `KEY=value` as its two halves (a value may hold `=`).
 fn split_kv(kv: &str) -> (String, String) {
     let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
     (k.to_string(), v.to_string())
 }
 
-/// The host's resolved settings the runtime reads, each `KEY=value`, in
-/// order.
 fn forwarded_env(config: &DockerRunConfig) -> Vec<(String, String)> {
     let mut env: Vec<String> = Vec::new();
-    // (#1548) Forward the resolved `feedback_injection` setting into the
-    // container — the piece that was missing pre-#1548: the config accessor
-    // existed nowhere, and even a host-side `export DARKMUX_FEEDBACK_INJECTION=0`
-    // never reached `docker run` (only the three cache vars above did), so
-    // `runtime/src/feedback.rs`'s reader always saw the var unset and
-    // injection was unconditionally on. Always emitted (not gated) so the
-    // container's own default-true reading is overridden by the HOST's
-    // resolved value on every dispatch, not just when the operator overrides.
+    // (#1548) Always emitted, so the host's resolved value overrides the container's default on every dispatch.
     env.push(format!("DARKMUX_FEEDBACK_INJECTION={}", config.feedback_injection));
 
-    // (#2094) Forward the resolved `turn_delay_ms` setting into the
-    // container — the SAME #1548 pattern as `feedback_injection` above.
-    // Always emitted, including at `0` (no rest, the pre-existing
-    // behavior), so the container's reader never has to guess whether an
-    // absent var means "not configured" or "the host forgot to forward it."
+    // (#2094) Always emitted, even `0`, so an absent var never has to be read as "not configured".
     env.push(format!("DARKMUX_TURN_DELAY_MS={}", config.turn_delay_ms));
 
-    // (#2846) Forward the resolved degeneracy-detector policy — the SAME
-    // #1548 pattern as `turn_delay_ms` above, and always emitted so the
-    // container never has to guess whether an absent var means "default" or
-    // "the host forgot". The runtime reads this in
-    // `runtime/src/detection.rs`, which is declared there rather than shared
-    // because that crate is independent of this workspace.
+    // (#2846) Always emitted. `runtime/src/detection.rs` declares its own copy: that crate is independent.
     env.push(format!(
         "DARKMUX_RUNTIME_DETECTION_DEGENERACY_POLICY={}",
         config.detection_policy.as_str()
     ));
 
-    // (#2094 finding 1) Forward the resolved `inactivity_timeout_seconds`
-    // setting — the SAME #1548 pattern as `feedback_injection` and
-    // `turn_delay_ms` above. Always emitted so the runtime's soft-warning
-    // detector (`runtime/src/loop_runner.rs`) reads the SAME budget the
-    // host-side hard-kill watchdog uses, instead of silently falling back
-    // to its own unconditional 600s literal on every dispatch regardless
-    // of an operator override.
+    // (#2094) Always emitted, so the runtime's soft warning uses the host watchdog's budget.
     env.push(format!(
         "DARKMUX_INACTIVITY_TIMEOUT_SECONDS={}",
         config.inactivity_timeout_seconds
     ));
-    // (#2165) Companion source var — see `inactivity_timeout_seconds_source`'s
-    // own doc.
     env.push(format!(
         "DARKMUX_INACTIVITY_TIMEOUT_SECONDS_SOURCE={}",
         config.inactivity_timeout_seconds_source.as_str()
     ));
 
-    // (#2114 finding 4, resolved #2110/#2109) Forward the resolved
-    // runtime.thermal.max_pause_ms value — see `max_pause_ms_env`'s own
-    // doc. `Option` stays the argv-building contract (kept `if let` rather
-    // than unconditional, so a future non-production caller that leaves
-    // this `None` still gets the container's own DEFAULT_MAX_PAUSE_MS).
+    // (#2114, #2110) `if let`, so a caller that leaves it `None` gets the container's own default.
     if let Some(max_pause_ms) = config.max_pause_ms_env {
         env.push(format!("DARKMUX_MAX_PAUSE_MS={max_pause_ms}"));
     }
@@ -3096,61 +1939,38 @@ fn forwarded_env(config: &DockerRunConfig) -> Vec<(String, String)> {
     env.iter().map(|kv| split_kv(kv)).collect()
 }
 
-/// The runtime's own arguments: everything after the image.
-/// `out_at` is where the sandbox sees the out-dir.
 fn runtime_args(config: &DockerRunConfig, out_at: &str) -> Vec<String> {
     let mut args = vec!["run".to_string(), "--model".to_string(), config.model.clone()];
-    // (Security audit, #2114 resume follow-up) Unconditional — every
-    // dispatch, resumed or not, stamps its role id into every
-    // checkpoint.json write, so a LATER --resume-from has something to
-    // check. See `DockerRunConfig::role_id`'s own doc.
+    // (#2114) Every dispatch stamps its role id into its checkpoints, so a later resume can check it.
     args.push("--role-id".to_string());
     args.push(config.role_id.clone());
-    // (#2386) Unconditional, same as `--role-id`: the runtime needs its own
-    // finding-key namespace on every dispatch, not only on a crawl — any
-    // role with the `create_finding`/`create_mod` palette mints keys.
+    // (#2386) Every role with the `create_finding`/`create_mod` palette mints keys, not only a crawl.
     args.push("--execution-id".to_string());
     args.push(config.execution.to_string());
     args.push("--system".to_string());
     args.push(config.system_prompt.clone());
-    // (#1038) Role-declared output schema → runtime `--response-schema` →
-    // LMStudio json_schema response_format (grammar-constrained output).
     if let Some(schema) = &config.output_schema {
         if let Ok(s) = serde_json::to_string(schema) {
             args.push("--response-schema".to_string());
             args.push(s);
         }
     }
-    // (#386) The message goes via the out-dir mount (`--prompt-file`), NOT argv,
-    // so a substantial brief can't hit ARG_MAX or show up in `ps`. The host
-    // wrote it to `<host_out>/.prompt.txt` before this runs.
+    // (#386) The message rides the out-dir mount, not argv, so a long brief cannot hit ARG_MAX or show in `ps`.
     args.push("--prompt-file".to_string());
     args.push(PROMPT_FILE_CONTAINER_PATH.replacen(OUT_DIR_CONTAINER_PATH, out_at, 1));
 
-    // (#2114) Resume: the checkpoint lives inside `config.workspace` itself
-    // (see `RESUME_CHECKPOINT_CONTAINER_PATH`'s doc), already visible at
-    // this fixed container path once `volume_mounts` above binds it —
-    // no extra mount needed.
     if config.resume_checkpoint {
         args.push("--resume".to_string());
         args.push(RESUME_CHECKPOINT_CONTAINER_PATH.replacen(OUT_DIR_CONTAINER_PATH, out_at, 1));
     }
 
-    // The container's local-brain base URL (#2904: the configured
-    // `lmstudio_url` translated for Docker, or the mock-model harness's
-    // override). Emitted whenever set — even alongside `remote_chat_url` below,
-    // since `--chat-url` (when present) wins request routing in the runtime's
-    // client construction (`with_chat_url` overrides `base_url` outright), so
-    // there's no ordering hazard in also passing `--base-url` for the
-    // compactor client, which never honors `--chat-url` (see
-    // `runtime/src/main.rs`'s `compactor_client` construction).
+    // (#2904) `--base-url` goes even with `--chat-url`: the chat URL wins the brain's routing, and the compactor
+    // client only honors `--base-url`.
     args.extend(runtime_endpoint_and_shape_args(config));
 
     args
 }
 
-/// The runtime's endpoint, output-shape, tool, compaction and feedback
-/// arguments.
 fn runtime_endpoint_and_shape_args(config: &DockerRunConfig) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(url) = &config.base_url_override {
@@ -3167,10 +1987,7 @@ fn runtime_endpoint_and_shape_args(config: &DockerRunConfig) -> Vec<String> {
         args.push(allowed.join(","));
     }
 
-    // (#1187) Agentic-remote: this dispatch's brain is a remote OpenAI-compat
-    // endpoint, not local LMStudio. The URL carries no secret (auth travels
-    // in a header — see `remote_needs_auth` below), so it's fine directly on
-    // argv/`ps`, same as `--model`.
+    // (#1187) The URL carries no secret (auth rides a header), so it is safe on argv.
     if let Some(url) = &config.remote_chat_url {
         args.push("--chat-url".to_string());
         args.push(url.clone());
@@ -3187,15 +2004,11 @@ fn runtime_endpoint_and_shape_args(config: &DockerRunConfig) -> Vec<String> {
         args.push(prefill.as_str().to_string());
     }
 
-    // Compaction flags (#368) — delegated to `apply_compaction_flags`, the
-    // single source of truth. Each must stay byte-for-byte identical to the
-    // runtime's accepted flag names (runtime/src/main.rs rejects an unknown
-    // flag with exit 2); None ⇒ flag omitted ⇒ runtime default.
+    // (#368) Flag names must match the runtime's byte for byte: `runtime/src/main.rs` exits 2 on an unknown flag.
     apply_compaction_flags(&mut args, &config.compaction);
     apply_compactor_endpoint_flags(&mut args, &config.compaction, config.compactor_needs_auth);
 
-    // Feedback templates (if a non-empty object). Guarded so a non-object
-    // Value can't panic this pure function.
+    // Guarded so a non-object value cannot panic this pure function.
     if config
         .feedback_templates
         .as_object()
@@ -3208,29 +2021,8 @@ fn runtime_endpoint_and_shape_args(config: &DockerRunConfig) -> Vec<String> {
     args
 }
 
-/// (#2904) The LMStudio base URL the dispatch container dials, as the
-/// runtime's `--base-url` (an OpenAI-compat `/v1` root; the runtime appends
-/// `/chat/completions`).
-///
-/// An explicit override (the mock-model harness) wins, verbatim. Otherwise
-/// it is the SAME resolved `lmstudio_url` the host-side single-shot path
-/// reads (`config_access::lmstudio_url`, env > config.json > default),
-/// normalized to `/v1` by the shared `darkmux_types::endpoint::lmstudio_v1_base`, then
-/// rewritten for the container's view of the network by
-/// [`loopback_to_docker_host`]. This is a networking translation only; it
-/// says nothing about where the endpoint is.
-///
-/// (#3827) A configured URL with no `scheme://` refuses the dispatch, naming
-/// where it was set and the form (`config_access::lmstudio_url_problem`, the
-/// check every preflight and doctor make). It used to omit the flag, leaving
-/// the runtime on its own default, `host.docker.internal`, which only Docker
-/// resolves: under a host sandbox every agentic dispatch then failed on its
-/// first model call. The preflight refuses it first; this holds a caller
-/// that ran none.
-///
-/// Before #2904 the flag was emitted only for the override, so an operator
-/// on a non-default port had it honored by single-shot calls but not by
-/// agentic dispatches, which kept dialing the runtime's `:1234` default.
+/// (#2904) An explicit override wins verbatim; else the resolved `lmstudio_url`, rewritten for the container.
+/// (#3827) A URL with no `scheme://` refuses, or a host sandbox fails on its first model call.
 pub(crate) fn container_lmstudio_base_url(
     override_url: Option<&str>,
     kind: darkmux_sandbox::BackendKind,
@@ -3246,19 +2038,12 @@ pub(crate) fn container_lmstudio_base_url(
     Ok(url_for(&base, kind))
 }
 
-/// (#2902) The `--dialect` the container gets for a target: only a declared
-/// dialect that differs from what the runtime already assumes for the kind
-/// (`chat-completions` for a `--chat-url` brain), so every existing config's
-/// argv is byte-identical.
+/// (#2902) Only a dialect that differs from the runtime's assumption for the kind, so existing argv is byte-identical.
 pub(crate) fn container_dialect_flag(t: &crate::target::Target) -> Option<darkmux_types::Dialect> {
     (t.dialect != t.kind.default_dialect()).then_some(t.dialect)
 }
 
-/// (#3833) The `--assistant-prefill` the container gets for the target that
-/// staffs it: only `restarts`, the one value that differs from what the
-/// runtime does without the flag, so a dispatch on LM Studio (or with no
-/// target) has byte-identical argv. Never for a `messages` endpoint, whose
-/// dialect carries a cut-off turn forward itself.
+/// (#3833) Only `restarts`, so LM Studio argv is unchanged; never for a `messages` endpoint, which handles it itself.
 pub(crate) fn container_assistant_prefill_flag(
     t: Option<&crate::target::Target>,
 ) -> Option<darkmux_types::AssistantPrefill> {
@@ -3267,15 +2052,8 @@ pub(crate) fn container_assistant_prefill_flag(
     (restarts && t.dialect != darkmux_types::Dialect::Messages).then_some(t.assistant_prefill)
 }
 
-/// (#2902 review C3) What an agentic-hosted target puts on the container's
-/// argv: its chat URL (`--chat-url`) and, when declared and non-default, its
-/// dialect (`--dialect`). `(None, None)` for a managed dispatch, whose
-/// container dials `--base-url`.
-///
-/// (#3209) The chat URL is dialed from inside the container, so a host that
-/// means this machine gets the same rewrite as the LM Studio base URL
-/// ([`loopback_to_docker_host`]). It is a transport detail: the endpoint's
-/// recorded address stays the one the operator wrote.
+/// (#2902) `(None, None)` for a managed dispatch. (#3209) The chat URL gets the container's loopback rewrite; the
+/// recorded address stays the operator's.
 pub(crate) fn agentic_brain_flags(
     agentic: Option<&crate::target::Target>,
     kind: darkmux_sandbox::BackendKind,
@@ -3286,11 +2064,7 @@ pub(crate) fn agentic_brain_flags(
     }
 }
 
-/// (#3112 step 2) `url` as a `kind` sandbox dials it: unchanged under a
-/// backend whose sandbox shares this host's loopback (Seatbelt and Landlock
-/// run on the host itself), else [`loopback_to_docker_host`]. `kind` is the
-/// backend the dispatch resolved and launches (`RuntimeImage::kind`), never
-/// `runtime.sandbox` read again.
+/// (#3112) `kind` is the backend the dispatch resolved and launches, never `runtime.sandbox` read again.
 fn url_for(url: &str, kind: darkmux_sandbox::BackendKind) -> String {
     if kind.on_host() {
         url.to_string()
@@ -3299,27 +2073,17 @@ fn url_for(url: &str, kind: darkmux_sandbox::BackendKind) -> String {
     }
 }
 
-/// Rewrite a host that means "this machine" in `url` to
-/// `host.docker.internal` (Docker Desktop's name for the host, which the
-/// runtime's baked-in default already relies on), because inside the
-/// container that same host names the container itself. "This machine" is
-/// `localhost` (any case), all of `127.0.0.0/8`, the unspecified `0.0.0.0`
-/// and `[::]`, and IPv6 loopback in any spelling (`[::1]`,
-/// `[0:0:0:0:0:0:0:1]`). Scheme, userinfo, port and path are kept. Any
-/// other URL, including one with no `scheme://`, is returned unchanged.
+/// Inside a container, a host meaning "this machine" names the container itself; `host.docker.internal` names the host.
 fn loopback_to_docker_host(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
     let authority_end = rest.find('/').unwrap_or(rest.len());
     let (authority, path) = rest.split_at(authority_end);
-    // Userinfo ends at the LAST `@` of the authority.
     let (userinfo, hostport) = match authority.rfind('@') {
         Some(i) => authority.split_at(i + 1),
         None => ("", authority),
     };
-    // `[v6]:port` keeps its colons inside the brackets; split the port off
-    // after the closing bracket, else at the last `:`.
     let (host, port) = if hostport.starts_with('[') {
         match hostport.find(']') {
             Some(i) => hostport.split_at(i + 1),
@@ -3337,20 +2101,13 @@ fn loopback_to_docker_host(url: &str) -> String {
     format!("{scheme}://{userinfo}host.docker.internal{port}{path}")
 }
 
-/// See [`loopback_to_docker_host`] for the set: the one rule in
-/// `darkmux_types::endpoint`, shared with the data boundary (#316).
+/// The one rule in `darkmux_types::endpoint`, shared with the data boundary (#316).
 fn host_means_this_machine(host: &str) -> bool {
     darkmux_types::endpoint::host_means_this_machine(host)
 }
 
 
-/// Construct the dispatch `Command` from [`build_docker_run_argv`]'s output.
-/// That vector is a FULL command — the program (`docker`) at `[0]` followed by
-/// its arguments — so the program comes from `argv[0]` and the arguments from
-/// `argv[1..]`. Passing the whole vector as arguments was the #975 regression:
-/// it ran `docker docker run …`, which docker rejects with exit 125, killing
-/// every internal-runtime dispatch. `build_docker_run_argv` always emits at
-/// least the program and `run`, so `argv[0]` is guaranteed present.
+/// (#975) `argv[0]` is the program: passing the whole vector as arguments ran `docker docker run`.
 #[cfg(test)]
 fn docker_command_from_argv(argv: &[String]) -> Command {
     debug_assert!(
@@ -3363,11 +2120,7 @@ fn docker_command_from_argv(argv: &[String]) -> Command {
 }
 
 
-/// Warn (don't abort) if a runtime-limit env var is set to a non-`u32` —
-/// keeps the dispatch alive on operator typos while surfacing the issue.
-/// The resolved value comes from `config_access` (which falls an unparseable
-/// env through to the config / unset tier), so this is purely the typo nudge.
-/// (#457 / #661 Slice 4)
+/// The typo nudge only: `config_access` already falls an unparseable env through. Why: #457, #661.
 fn warn_if_unparseable_u32(var: &str) {
     if let Ok(raw) = std::env::var(var) {
         let trimmed = raw.trim();
@@ -3380,39 +2133,11 @@ fn warn_if_unparseable_u32(var: &str) {
     }
 }
 
-/// (#717, unified onto `darkmux_flow::BookendGuard` in #1230 Packet 0)
-/// Bookend guard for the internal dispatch lifecycle. Once `dispatch.start`
-/// is emitted, the dispatch can still `?`-return before the clean
-/// `dispatch.complete` (runtime-binary extraction, container spawn, or
-/// `wait_with_output` failing) — or panic. Without a terminal record that
-/// leaves an orphaned start; since #714 stamped `mission_id` on it, the
-/// orphan now groups under its mission and would render as perpetually
-/// in-flight. This guard fires a `dispatch.error` terminal record on `Drop`
-/// unless the dispatch ended through [`close`](Self::close), so every start
-/// has a matching terminal event. The clean path (and the container-ran-but-
-/// failed path, which emits its own `dispatch.error`) ends in `close()`,
-/// which writes that record and disarms the guard, so a dispatch that
-/// reached its own terminal record is never counted twice.
-///
-/// A thin wrapper: this is a flat, depth-≤1 case of the generic
-/// `darkmux_flow::BookendGuard` stack (one dispatch, one open unit) — the
-/// `open`/`close` bookkeeping and the Drop-time abort emission both live in
-/// `darkmux-flow` now, shared with the review→dispatch bridge
-/// (`darkmux-lab::lab::review` + the now-deleted dedicated review
-/// launcher's `with_dispatch_bookends`), which bracketed a review run in the canonical
-/// `dispatch start`/`dispatch complete`/`dispatch error` record — the review
-/// module retired its own per-run task/step/ruling vocabulary in #1349/#1434
-/// and now relies on that outer wrap for liveness. Emits through the
-/// process-wide default sink (`darkmux_flow::record`) — same as every other
-/// record on this dispatch path — so, unlike the review bridge, there's no
-/// injected `ReviewEmitter` to bridge and no re-lending concern.
+/// (#717, #1230) Contract 2: any exit after `dispatch.start` without [`close`](Self::close) emits a `dispatch.error` on Drop.
 struct DispatchBookendGuard<'a> {
     inner: darkmux_flow::DynBookendGuard<'a>,
 }
 
-/// The unit id/kind this guard always opens/closes under — a flat guard
-/// only ever has one open unit, so the id is a constant rather than
-/// something derived per-call.
 const DISPATCH_BOOKEND_UNIT: &str = "dispatch";
 
 impl<'a> DispatchBookendGuard<'a> {
@@ -3423,16 +2148,11 @@ impl<'a> DispatchBookendGuard<'a> {
         execution: ExecutionId,
         model: String,
         phase_id: Option<String>,
-        // (#1959) Same provenance merge as every other record this
-        // dispatch's flow-record surface emits — see `merge_record_context`'s
-        // doc. `None` for every caller that doesn't set
-        // `DispatchOpts::record_context`.
+        // (#1959) The same provenance merge as every other record of this dispatch.
         record_context: Option<darkmux_flow::payload::RecordContext>,
     ) -> Self {
         let on_abort = move |_id: &str, _kind: &str| {
-            // Best-effort, same as every other emit on this path: a
-            // flow-sink write problem must not mask the original error
-            // propagating out.
+            // Best effort: a flow-sink write problem must not mask the error propagating out.
             let mut payload = darkmux_flow::Payload::DispatchError(DispatchEndPayload::aborted(None));
             merge_record_context(&mut payload, &record_context);
             crate::dispatch::build_dispatch_record(
@@ -3448,37 +2168,18 @@ impl<'a> DispatchBookendGuard<'a> {
         Self { inner: darkmux_flow::BookendGuard::new(sink, on_abort) }
     }
 
-    /// Arm the guard and emit `started` (the `dispatch.start` record).
     fn open(&mut self, started: darkmux_flow::FlowRecord) {
         self.inner.open(DISPATCH_BOOKEND_UNIT, DISPATCH_BOOKEND_UNIT, started);
     }
 
-    /// Emit `finished` (the `dispatch.complete`/`dispatch.error` record)
-    /// and disarm — the guard's Drop backstop never double-counts a
-    /// dispatch that reached this call.
     fn close(&mut self, finished: darkmux_flow::FlowRecord) {
         self.inner.close(DISPATCH_BOOKEND_UNIT, finished);
     }
 }
 
-/// (#888) Reclaims the auto-allocated dispatch workspace on an error/panic
-/// exit, so repeated failed dispatches don't accumulate throwaway scratch
-/// trees in `/tmp` (a slow disk/inode DoS). ARMED only for the auto-tempdir
-/// case — an operator `--workdir` is NEVER touched (`workspace` is `None`).
-/// `disarm`ed once the container has run to its terminal record, so a
-/// completed dispatch's workspace is retained for inspection (status quo).
-/// On the #889 wait-error path the container is explicitly killed before
-/// this guard drops, so the reclaim is safe. On a PANIC mid-dispatch the
-/// container may still be live (a `Child` is not killed on drop; the watchdog
-/// reaps it independently via `--rm`), so the `remove_dir_all` is a
-/// best-effort race there — an accepted edge for a `/tmp` scratch tree on an
-/// abnormal path.
-/// host_out (trajectory/metrics) is deliberately NOT cleaned even on error:
-/// failed-dispatch forensics stay debuggable; only the potentially-large
-/// scratch tree is reclaimed.
+/// (#888) Reclaims the auto-allocated workspace on an error or panic exit. Never an operator `--workdir`, and never
+/// `host_out` (kept for forensics). On a panic the container may still be live: an accepted race for a `/tmp` tree.
 struct AutoWorkspaceCleanup {
-    /// `Some(path)` only for an auto-allocated tempdir workspace; `None` for
-    /// an operator `--workdir`, which is never cleaned.
     workspace: Option<PathBuf>,
     armed: bool,
 }
@@ -3495,28 +2196,14 @@ impl Drop for AutoWorkspaceCleanup {
             return;
         }
         if let Some(path) = &self.workspace {
-            // Best-effort: a cleanup failure must not mask the original error
-            // propagating out (or a panic unwinding through here).
+            // Best effort: a cleanup failure must not mask the original error or panic.
             let _ = fs::remove_dir_all(path);
         }
     }
 }
 
-/// (#1187) Write the remote endpoint's auth header to the container's stdin as
-/// `{"header": "...", "value": "..."}` and close the pipe (EOF), so
-/// `runtime`'s startup read sees exactly one blob and returns — no file, no
-/// env var, no FILESYSTEM artifact for a `bash`-capable model to find at any
-/// point during the container's run (the secret still lives in the
-/// runtime process's memory for the dispatch's duration — this closes the
-/// file-based exposure, not every exposure vector; see the residual-risk
-/// note in `runtime/src/main.rs` on `auth_header_stdin`). Call this
-/// immediately after spawning a container built with `-i` (stdin piped);
-/// the container blocks reading stdin until this returns or the pipe closes.
-///
-/// (#3207) The compactor's header, when its unmanaged endpoint declares
-/// auth, rides the same blob under `"compactor": {"header", "value"}`; the
-/// brain's stays at the top level, so a dispatch with no compactor auth
-/// writes exactly the pre-#3207 bytes.
+/// (#1187) The secret reaches the runtime through stdin, never a file or env var a `bash` tool could find. (#3207)
+/// The compactor's rides the same blob; with no compactor auth the bytes are unchanged.
 fn write_auth_headers_stdin(
     stdin: &mut impl std::io::Write,
     brain: Option<&(String, String)>,
@@ -3527,9 +2214,6 @@ fn write_auth_headers_stdin(
         .context("writing remote auth header to container stdin")
 }
 
-/// Pipe the auth headers to a container spawned with `-i`, then close the
-/// pipe (EOF, unblocking the container's read). Nothing to do, and nothing
-/// touched, when neither the brain nor the compactor has a header.
 fn pipe_auth_headers(
     child: &mut std::process::Child,
     brain: Option<(String, String)>,
@@ -3543,10 +2227,8 @@ fn pipe_auth_headers(
         .take()
         .ok_or_else(|| anyhow!("container spawned with -i but stdin handle is missing"))?;
     write_auth_headers_stdin(&mut stdin, brain.as_ref(), compactor.as_ref())
-    // `stdin` drops here: the pipe closes and the container's read returns.
 }
 
-/// The stdin blob [`write_auth_headers_stdin`] writes. Pure.
 fn auth_headers_stdin_body(brain: Option<&(String, String)>, compactor: Option<&(String, String)>) -> String {
     let mut body = serde_json::Map::new();
     if let Some((header, value)) = brain {
@@ -3559,45 +2241,20 @@ fn auth_headers_stdin_body(brain: Option<&(String, String)>, compactor: Option<&
     serde_json::Value::Object(body).to_string()
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// (#1177) Light single-shot hosted-dispatch path.
-//
-// When a dispatch's resolved model names a REMOTE OpenAI-compatible endpoint
-// (Azure OpenAI, OpenAI, a LiteLLM proxy), darkmux does NOT start the container
-// runtime. It makes ONE OpenAI chat-completions call — via `curl`, so no Rust
-// HTTP-client dep is dragged in — and emits the same flow records the container path does, so the run
-// lands in the fleet viewer identically, distinguished only by its `endpoint`
-// (and by having no host-load, since the model computes off-fleet). The tier is
-// NOT inferred from remoteness: a dispatched model is a worker wherever it runs,
-// and a remote endpoint may serve a frontier model OR an OSS service (opencode,
-// a remote vLLM) — capability is never derived from location. Single-shot only
-// — no tools, no multi-turn, no compaction. The machine holding the endpoint's
-// Keychain credential is the keymaster.
-// ─────────────────────────────────────────────────────────────────────────
+// (#1177) A dispatch on an unmanaged endpoint makes one chat call via `curl`, with no container, and emits the
+// container path's flow records. Tier is never inferred from remoteness.
 
-// (#1547/#2902) The profile precedence (`--profile` > `role_profiles.<role>`
-// > `default_profile`) lives in `crate::target::resolve_role_aware_profile_with`,
-// the one resolver every path below routes through.
+// (#1547, #2902) Profile precedence lives in the one resolver, `crate::target::resolve_role_aware_profile_with`.
 use crate::target::{resolve_role_aware_profile_with, role_profile_binding};
 
-/// Resolve the dispatch's [`crate::target::Target`] (the selected model with
-/// its own endpoint) WITHOUT loading anything in LMStudio — so `dispatch` can
-/// branch to the hosted path before the container/load machinery. `Ok(None)`
-/// ⇒ the registry did not load (the container path raises the named #1269
-/// error for it). `Err` ⇒ no profile resolves or it selects no model (4.0:
-/// always fatal, so it fails here, ahead of the Docker preflight), the
-/// requested (or default) profile is QUARANTINED (#1282), a `role_profiles`
-/// binding names an undefined profile, or the selected model names an
-/// undefined endpoint (#2902).
+/// Resolves the target without loading anything, so `dispatch` can branch before the container. `Ok(None)`: the
+/// registry did not load, and the container path raises #1269 for it.
 fn resolve_target(
     role: &crate::types::Role,
     profile_override: Option<&str>,
     config_path: Option<&str>,
     allow_utility_model: bool,
 ) -> Result<Option<crate::target::Target>> {
-    // A registry-LOAD failure stays `Ok(None)`: the container path's
-    // `resolve_dispatch_model_internal` raises the loud #1269 hard stop for
-    // it, with the file named.
     let Ok(loaded) = darkmux_profiles::profiles::load_registry(config_path) else {
         return Ok(None);
     };
@@ -3606,37 +2263,18 @@ fn resolve_target(
     Ok(Some(resolution.require(&role.id, profile_override, &loaded.path)?))
 }
 
-/// (#1187) True when a role's tool palette grants at least one tool — the
-/// dividing line between the light single-shot remote path and the
-/// agentic-remote container path. A tool-less role (empty `allow`) has no
-/// use for a tool-calling loop regardless of backend, so it stays on the
-/// cheap path; a role with `allow` entries is expected to actually explore,
-/// which only the container's `loop_runner` can drive.
+/// (#1187) A role with tools needs the container's `loop_runner`; a tool-less role stays on the single-shot path.
 fn role_wants_agentic_remote(role: &crate::types::Role) -> bool {
     !role.tool_palette.allow.is_empty()
 }
 
-/// (#1199) The container-path routing decision for a remote-brained
-/// dispatch: tools require it (#1187), and `force_container` opts in even a
-/// tool-less role so benches get ONE consistent substrate (trajectory +
-/// per-turn telemetry) regardless of where the brain runs.
+/// (#1199) `force_container` puts even a tool-less role in the container, so benches get one substrate.
 fn container_path_required(role: &crate::types::Role, force_container: bool) -> bool {
     role_wants_agentic_remote(role) || force_container
 }
 
-/// (#1199) The single-shot hosted request body — pure so the cap contract
-/// is unit-testable. `cap = None` keeps the historical 4096 default —
-/// UNLESS `reasoning_effort` is set: reasoning tokens bill inside
-/// `max_completion_tokens` (Azure/OpenAI), so a 4096 cap under high effort
-/// gets consumed by invisible reasoning and returns empty content. Effort
-/// without an explicit cap therefore defaults to 16384; an explicit cap
-/// always wins (the operator may know their task is short).
-///
-/// (#2902) In the endpoint's dialect: the messages are
-/// always a system + user pair here (never the empty-system omission the
-/// seat bodies apply), and the body itself comes from the one builder,
-/// `single_shot::chat_body`. (#1177's "a per-endpoint knob is a follow-up"
-/// for a server that only accepts `max_tokens` is `endpoint.dialect`.)
+/// (#1199) With `reasoning_effort` and no cap, the default is 16384: reasoning bills inside the cap and would leave
+/// 4096 empty. An explicit cap always wins.
 fn single_shot_body(
     dialect: darkmux_types::Dialect,
     model_id: &str,
@@ -3658,20 +2296,12 @@ fn single_shot_body(
     })
 }
 
-/// The `max_tokens` a hosted single-shot request is granted: the caller's
-/// cap, else a default sized for whether the model reasons.
 fn single_shot_cap(cap: Option<u32>, reasoning_effort: Option<&str>) -> u32 {
     cap.unwrap_or(if reasoning_effort.is_some() { 16384 } else { 4096 })
 }
 
-/// This dispatch's role and its resolved [`crate::target::Target`], whichever
-/// kind of endpoint the target is. `Ok(None)` when the role is unknown (the
-/// main path raises the canonical "role not found") or no registry loads.
-/// Both the hosted route and the container route read their endpoint's
-/// limits from this one resolution (#3035: limits apply to any endpoint).
-///
-/// (#3363) The role comes from [`crate::role_inputs::resolve_role`], the one
-/// resolution every path makes: a lab dispatch's from its pinned inputs.
+/// (#3035) Both routes read their endpoint's limits from this one resolution. (#3363) The role comes from
+/// [`crate::role_inputs::resolve_role`].
 fn resolve_dispatch_route(
     opts: &DispatchOpts,
 ) -> Result<Option<(crate::role_inputs::ResolvedRole, crate::target::Target)>> {
@@ -3687,42 +2317,23 @@ fn resolve_dispatch_route(
     Ok(target.map(|t| (resolved, t)))
 }
 
-/// The system prompt of a HOSTED dispatch: the caller's override verbatim,
-/// else the role's prompt (with the specialist preamble for a specialist),
-/// plus the operator identity when the brain stays on this machine
-/// (`leaves_this_machine` false). Never the identity for a lab dispatch.
+/// The identity only when the brain stays on this machine, never for a lab dispatch or an override (#316).
 fn hosted_system_prompt(
     opts: &DispatchOpts,
     resolved: &crate::role_inputs::ResolvedRole,
     leaves_this_machine: bool,
 ) -> Result<(String, crate::role_inputs::PromptProvenance)> {
-    // (#1698 Packet B2) `system_prompt_override` is honored HERE too, not
-    // just in `dispatch_local_single_shot` — a caller-supplied override
-    // must be sent verbatim regardless of which underlying path a profile
-    // happens to resolve to (local single-shot vs remote endpoint). Without
-    // this, an override caller whose resolved profile targets a remote
-    // endpoint would silently get the UNSUBSTITUTED loader-resolved prompt
-    // instead (e.g. a literal `{{humor}}` placeholder) plus the specialist
-    // preamble the override caller explicitly opted out of — see that
-    // field's own doc on `DispatchOpts`. An override is sent verbatim, so it
-    // gets no identity either.
+    // (#1698) An override is sent verbatim on every path, with no preamble and no identity.
     if let Some(text) = &opts.system_prompt_override {
         return Ok((text.clone(), crate::role_inputs::PromptProvenance::default()));
     }
-    // (#1550 cluster item 3) The role prompt honors an explicit
-    // `role.prompt_path` (if the manifest set one) before falling to the
-    // conventional sibling-file/embedded search (`load_role_prompt_for`).
+    // (#1550) An explicit `role.prompt_path` wins over the sibling-file search.
     let (system_prompt, mut provenance) = resolved.role_and_preamble(": hosted dispatch requires one")?;
-    // (#316) A brain that stays on this machine (the default engine on
-    // loopback) gets the operator's identity, as LM Studio does.
     let system_prompt =
         resolved.with_identity(system_prompt, identity_augmentation_allowed(leaves_this_machine), &mut provenance);
     Ok((system_prompt, provenance))
 }
 
-/// `crate::dispatch::one_call_context`: the same route resolution
-/// `dispatch` makes, stopped before anything is sent. A one-call dispatch is
-/// an unmanaged target with a role that needs no container.
 pub fn one_call_context(opts: &DispatchOpts) -> Result<Option<crate::dispatch::OneCallContext>> {
     Ok(match route_dispatch(opts)? {
         Some(DispatchRoute::Unmanaged { role, system_prompt, target, .. })
@@ -3740,26 +2351,19 @@ pub fn one_call_context(opts: &DispatchOpts) -> Result<Option<crate::dispatch::O
     })
 }
 
-/// How a dispatch's resolved target routes: hosted (an endpoint darkmux only
-/// sends requests to) or through the container/local path (a managed one).
 enum DispatchRoute {
     Unmanaged {
         role: Box<crate::types::Role>,
         system_prompt: String,
-        /// (#3363) What `system_prompt` was built from, for `dispatch.start`.
         provenance: Box<crate::role_inputs::PromptProvenance>,
         target: Box<crate::target::Target>,
     },
     Managed(Box<crate::target::Target>),
 }
 
-/// [`resolve_dispatch_route`], classified by the target's kind and, for a
-/// hosted one, with its system prompt. `Ok(None)` ⇒ no role or registry.
 fn route_dispatch(opts: &DispatchOpts) -> Result<Option<DispatchRoute>> {
     let Some((resolved, target)) = resolve_dispatch_route(opts)? else { return Ok(None) };
-    // (#2902 review C4) An exhaustive match on the kind, so a new kind
-    // (#2916's fleet machine) is a compile error here, not a silent
-    // fall onto one arm.
+    // (#2902) Exhaustive on the kind, so a new kind is a compile error here, not a silent fall onto one arm.
     Ok(Some(match target.kind {
         darkmux_types::EndpointKind::Unmanaged => {
             let (system_prompt, provenance) =
@@ -3771,12 +2375,7 @@ fn route_dispatch(opts: &DispatchOpts) -> Result<Option<DispatchRoute>> {
                 target: Box::new(target),
             }
         }
-        // (#3448) A server darkmux starts takes the request path of an
-        // endpoint it sends to (its `chat_url` is the server's loopback
-        // port), local for the data boundary since it is a managed kind; the
-        // dispatch makes the model resident after its `dispatch.start`
-        // (`engine_dispatch::prepare`). Never the LM Studio route. (#3453)
-        // Flint, rec's server, takes the same path.
+        // (#3448, #3453) A server darkmux starts takes the endpoint request path; it is made resident after `dispatch.start`.
         darkmux_types::EndpointKind::Managed(
             darkmux_types::ManagedBackend::Tensorfold | darkmux_types::ManagedBackend::Flint,
         ) => {
@@ -3793,9 +2392,6 @@ fn route_dispatch(opts: &DispatchOpts) -> Result<Option<DispatchRoute>> {
     }))
 }
 
-/// If this dispatch's resolved model is REMOTE (an unmanaged endpoint),
-/// return the pieces the hosted path needs (role, system prompt, target).
-/// `None` ⇒ the container path.
 fn try_resolve_unmanaged_target(
     opts: &DispatchOpts,
 ) -> Result<Option<(crate::types::Role, String, crate::target::Target)>> {
@@ -3805,8 +2401,6 @@ fn try_resolve_unmanaged_target(
     })
 }
 
-/// (#316) [`darkmux_types::endpoint::brain_leaves_this_machine`] for a
-/// resolved dispatch target, against this machine's live `default_engine`.
 fn brain_leaves_this_machine(t: &crate::target::Target) -> bool {
     darkmux_types::endpoint::brain_leaves_this_machine(
         t.kind,
@@ -3815,34 +2409,13 @@ fn brain_leaves_this_machine(t: &crate::target::Target) -> bool {
     )
 }
 
-/// Data-boundary predicate: operator identity (`~/.darkmux/identity.md`)
-/// never leaves the machine — identity augmentation applies only when the
-/// dispatch's resolved brain is locally served (data-boundary decision,
-/// #1405 review). `remote_brained` is true when the resolved target is a
-/// remote endpoint, whether single-shot or agentic-remote container.
+/// The operator identity never leaves the machine (#1405).
 fn identity_augmentation_allowed(remote_brained: bool) -> bool {
     !remote_brained
 }
 
-/// (#1698 Packet B2 gate) Would a dispatch with this (role, profile) send the
-/// conversation off this machine ([`brain_leaves_this_machine`]: an unmanaged
-/// endpoint, other than the default engine on loopback, #316)? Answers the question a caller must ask BEFORE it
-/// assembles the payload — the identity gate above can decide late because
-/// it owns the augmentation, but a caller that composes its own message
-/// (the radio answering seat's grounding bundle) has to know the boundary
-/// while it is still choosing what to put IN that message.
-///
-/// Deliberately reuses `resolve_target` — the SAME
-/// resolution `try_resolve_unmanaged_target` routes on — so the predicate
-/// cannot drift from where the dispatch actually goes. A cheap alternative
-/// (reading `radio.answerer_profile` and looking it up directly) would
-/// re-implement the role-aware/`default_profile` precedence and silently
-/// disagree with routing the first time that precedence changed.
-///
-/// **Fails CLOSED**: an unresolvable profile answers `true` (treat as
-/// remote, withhold). Uncertainty never degrades to permissiveness — the
-/// cost of a false `true` is a thinner grounding bundle; the cost of a
-/// false `false` is private data on someone else's server.
+/// (#1698, #316) Fails closed: an unresolvable profile answers `true`. Reuses `resolve_target`, the resolution the
+/// dispatch routes on, so it cannot drift.
 pub fn dispatch_leaves_this_machine(
     role_id: &str,
     profile_name: Option<&str>,
@@ -3856,44 +2429,23 @@ pub fn dispatch_leaves_this_machine(
     };
     // (#2914) A work question: the utility model is set aside here too.
     match resolve_target(role, profile_name, config_path, false) {
-        // (#2902 review C4) Exhaustive on the kind; see `try_resolve_unmanaged_target`.
-        // (#316) The one data-boundary predicate, so this cannot drift from
-        // what the dispatch itself decides.
         Ok(Some(t)) => brain_leaves_this_machine(&t),
-        // The registry did not load. The dispatch itself is about to hard-fail.
         Ok(None) => false,
-        // No profile resolves, or a quarantined profile (#1282): the dispatch
-        // itself is about to hard-fail, but answer conservatively rather than
-        // assuming local.
+        // No profile, or a quarantined one (#1282): answer conservatively.
         Err(_) => true,
     }
 }
 
-/// (#2917) The LOCAL LM Studio instance a dispatch would send to: the
-/// namespaced identifier that goes on the wire (#2240) and the bare model
-/// key it was loaded from. A caller that wants to know whether that
-/// instance is BUSY before sending (radio, whose request would otherwise
-/// queue inside LM Studio until its timeout) checks `identifier` against
-/// `lms ps` and the residency-lease registry.
+/// (#2917) The local instance a dispatch would send to, so a caller can check it is busy before sending.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalTarget {
-    /// The instance identifier on the wire and in `lms ps`: `darkmux:<key>`,
-    /// or the profile's explicit `identifier` opt-out.
     pub identifier: String,
-    /// The bare catalog key the instance was loaded from.
     pub model_key: String,
 }
 
 impl LocalTarget {
-    /// Whether a model string RECORDED elsewhere (a flow record's `model`)
-    /// names this instance. Since #2240 a record carries the wire
-    /// identifier, so that is matched exactly: a record naming
-    /// `darkmux:<key>` is a DIFFERENT instance from a target with a custom
-    /// `identifier` loaded from the same key, and must not match it.
-    /// Older archives recorded the bare key; darkmux then addressed only
-    /// the namespaced instance, so a bare key matches a `darkmux:<key>`
-    /// target — and never a custom-identifier one, which it cannot be
-    /// told apart from (saying less beats naming the wrong run).
+    /// (#2240) A record carries the wire identifier, matched exactly. An older bare key matches only a `darkmux:<key>`
+    /// target, never a custom identifier it cannot be told apart from.
     pub fn matches_recorded_model(&self, recorded: &str) -> bool {
         recorded == self.identifier
             || (recorded == self.model_key
@@ -3901,15 +2453,7 @@ impl LocalTarget {
     }
 }
 
-/// (#2917) The local instance a dispatch with this (role, profile) would
-/// send to, or `None` when it would not target one at all: a remote
-/// endpoint, no resolvable profile model (the container path's own
-/// fallback), or a quarantined profile — in each case there is no local
-/// instance to check. Resolves through `resolve_target`,
-/// the SAME resolution the dispatch itself routes on (as
-/// [`dispatch_leaves_this_machine`] does), and mints the identifier the way
-/// the wire does (`Target::wire_model`), so the instance checked is the
-/// instance sent to.
+/// (#2917) Through `resolve_target` and `Target::wire_model`, so the instance checked is the instance sent to.
 pub fn dispatch_local_target(
     role_id: &str,
     profile_name: Option<&str>,
@@ -3919,7 +2463,6 @@ pub fn dispatch_local_target(
     let role = roles.iter().find(|r| r.id == role_id)?;
     // (#2914) A work question: the utility model is set aside here too.
     let t = resolve_target(role, profile_name, config_path, false).ok().flatten()?;
-    // (#2902 review C4) Exhaustive on the kind.
     match t.kind {
         darkmux_types::EndpointKind::Managed(_) => {}
         darkmux_types::EndpointKind::Unmanaged => return None,
@@ -3927,15 +2470,8 @@ pub fn dispatch_local_target(
     Some(LocalTarget { identifier: t.wire_model(), model_key: bare_model_key(&t.model.id).to_string() })
 }
 
-/// (#2917) The machine utility model's instance, addressed exactly as
-/// `crate::utility::run_utility_single_shot` addresses it
-/// ([`compactor_wire_model_id`] over the `internal.utility` binding). `None`
-/// when no binding is registered — the utility job itself then fails with
-/// the fix named, and there is nothing to check. (#3207) `None` too when the
-/// binding is on an endpoint darkmux does not manage (there is no local
-/// instance), or names one that does not resolve (the job refuses it).
-/// (#3698) `None` too when it is on a server darkmux starts (Flint,
-/// Tensorfold): `utility_target_in` refuses that binding, and so does the job.
+/// (#2917) Addressed as `run_utility_single_shot` addresses it. `None` when unbound, on an unmanaged endpoint (#3207)
+/// or on a server darkmux starts (#3698).
 pub fn utility_local_target(config_path: Option<&str>) -> Option<LocalTarget> {
     let target = resolve_utility_target_internal(config_path).ok()??;
     if !target.is_managed() {
@@ -3948,16 +2484,9 @@ pub fn utility_local_target(config_path: Option<&str>) -> Option<LocalTarget> {
     })
 }
 
-// (#2902 step 3) The chat-completions URL is `ModelEndpoint::chat_url` and
-// the route label is `crate::target::endpoint_route_label`: one builder and
-// one host extraction for every path (`step_kinds::endpoint_conformance`).
+// (#2902) One URL builder and one host extraction for every path (`step_kinds::endpoint_conformance`).
 
-/// Read the endpoint's auth secret from the Keychain and build the header
-/// `(name, value)`. Read via `security find-generic-password`; NEVER logged or
-/// placed on any argv. `None` ⇒ no auth (valid for an unauthenticated proxy).
-/// `pub(crate)` (#1260) — reused by `single_shot.rs`'s hosted single-shot
-/// path, same secret-handling discipline (Keychain read at call time, 0600
-/// curl config, never on argv, never logged).
+/// Never logged and never on any argv; `None` is no auth, valid for an unauthenticated proxy. Why: #1260.
 pub(crate) fn remote_auth_header(ep: &darkmux_types::ModelEndpoint) -> Result<Option<(String, String)>> {
     let Some(auth) = &ep.auth else {
         return Ok(None);
@@ -3965,10 +2494,6 @@ pub(crate) fn remote_auth_header(ep: &darkmux_types::ModelEndpoint) -> Result<Op
     let Some(kind) = auth.auth_type else {
         return Ok(None);
     };
-    // (#1312 root fix + #1311 floor) Resolve the secret via the operator-declared
-    // env var (`auth.key_env`) > per-dispatch cache > bounded Keychain read
-    // (`auth.keychain`). The env tier is the headless-runner escape hatch — when
-    // its var is present, `security` is NEVER spawned. NEVER logs the value.
     let secret = resolve_endpoint_secret(auth)?;
     let value = match kind {
         darkmux_types::EndpointAuthType::ApiKey => secret,
@@ -3977,27 +2502,11 @@ pub(crate) fn remote_auth_header(ep: &darkmux_types::ModelEndpoint) -> Result<Op
     Ok(Some((kind.header_name().to_string(), value)))
 }
 
-/// (#1312 — the ROOT fix for the locked-keychain class) Resolve an
-/// endpoint's auth secret. Precedence, mirroring darkmux's other secrets
-/// (`redis_url`/`serve_token`): the operator-declared env var (`auth.key_env`)
-/// VERBATIM > per-dispatch in-memory cache > bounded Keychain read
-/// (`auth.keychain`, #1311, via `darkmux_flow::read_keychain_bounded`).
-///
-/// The env tier is the escape hatch a headless runner needs — the operator
-/// names WHICH variable holds the key (any provider: `OPENAI_API_KEY`,
-/// `AZURE_OPENAI_KEY`, …) and the CI job exports it from its secret store;
-/// with the var present, `security` is NEVER spawned, so there is zero
-/// keychain-read hang risk. The cache collapses the per-call reads (this runs on
-/// every probe draw + judge ruling + verify) to ONE Keychain read per item per
-/// process. NEVER logs the value; the `credential-read` liveness marker records
-/// only the resolution TIER (`env:<var>` / `keychain:<item>`) + elapsed.
+/// (#1312, #1311) `auth.key_env` verbatim > process cache > bounded Keychain read. With the env var present `security`
+/// is never spawned; the value is never logged.
 fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String> {
-    // (#2902 step 3) The ORDER is `EndpointAuth::credential_source`, written
-    // once in darkmux-types and shared with doctor's presence check.
+    // (#2902) The order is `EndpointAuth::credential_source`, shared with doctor.
     let keychain = match auth.credential_source() {
-        // Tier 1: operator-declared env var — verbatim, no cache, no keychain.
-        // THE root fix for a runner whose env already carries the key (no
-        // `security` spawn ⇒ no hang).
         darkmux_types::CredentialSource::Env(var) => {
             if let Ok(v) = std::env::var(var) {
                 if !v.is_empty() {
@@ -4009,16 +2518,13 @@ fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String>
                     return Ok(v);
                 }
             }
-            // The var vanished between the check and the read: fall to the
-            // Keychain item when one is declared, exactly as an absent var does.
+            // The var vanished between the check and the read: fall to the Keychain item, as an absent var does.
             match auth.keychain.as_deref().filter(|s| !s.is_empty()) {
                 Some(item) => item,
                 None => bail!("endpoint auth: env var `{var}` was unset before it could be read"),
             }
         }
         darkmux_types::CredentialSource::Keychain(item) => item,
-        // If neither a present env var nor a keychain item is configured,
-        // there's no credential source — bail with both names.
         darkmux_types::CredentialSource::Missing { key_env } => bail!(
             "endpoint auth type is set but no credential resolved: the declared env var{} is not \
              present in the environment, and no `endpoint.auth.keychain` (macOS Keychain item \
@@ -4030,19 +2536,14 @@ fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String>
         }
     };
 
-    // Tier 2: per-dispatch (process-lifetime) in-memory cache. Without it a
-    // single review spawns DOZENS of `security` subprocesses for the same item.
-    // IN-MEMORY ONLY — the secret is already in process memory during use;
-    // NEVER written to disk (that would defeat the Keychain's at-rest
-    // protection + access control).
+    // In memory only, never on disk: without it one review spawns dozens of `security` reads for one item.
     static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(hit) = cache.lock().unwrap().get(keychain).cloned() {
         return Ok(hit);
     }
 
-    // Tier 3: bounded Keychain read (#1311). The liveness marker BEFORE the read
-    // makes a hang here visible as the last-alive phase.
+    // (#1311) The liveness marker before the read makes a hang visible as the last-alive phase.
     let env_hint = auth
         .key_env
         .as_deref()
@@ -4086,36 +2587,20 @@ fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String>
     Ok(secret)
 }
 
-/// (#1177 `doctor --probe`) Outcome of a live endpoint probe — everything the
-/// operator needs to trust the endpoint, nothing secret.
 #[derive(Debug)]
 pub struct ProbeReport {
-    /// The endpoint label (`azure:host/model-id` form — host + model, no auth).
     pub label: String,
-    /// Round-trip wall time.
     pub wall_ms: u64,
-    /// The model identifier the ENDPOINT says served the request
-    /// (`response.model`). May differ from the profile's model id — Azure
-    /// routes by deployment name, so this names what actually answered
-    /// (the #1135 "healthy while broken" class of check).
+    /// May differ from the profile's model: Azure routes by deployment name (#1135).
     pub served_model: Option<String>,
-    /// What the probe itself cost (the reply's total, by the one total
-    /// rule): tokens only, never a currency figure; surfaced so the opt-in
-    /// cost is visible.
+    /// Tokens only, never a currency figure.
     pub total_tokens: Option<u64>,
 }
 
-/// The `handle` of the usage record a `doctor --probe` leaves.
 const PROBE_HANDLE: &str = "doctor-probe";
 
-/// (#1177 `doctor --probe`) Live credential/routing probe: ONE minimal chat
-/// completion through the EXACT same URL/auth/POST path a real hosted
-/// dispatch uses (`ModelEndpoint::chat_url` + `remote_auth_header` +
-/// `remote_chat_completion`). Verifies the whole chain — DNS, TLS,
-/// credential validity, deployment routing, api-version — not just Keychain
-/// presence (which `darkmux doctor` checks offline for free). Costs a few
-/// real tokens on a paid endpoint, which is why it only runs under the
-/// opt-in `doctor --probe`, never by default.
+/// (#1177) One minimal call through the exact path a hosted dispatch uses. Spends real tokens, so only under
+/// `doctor --probe`.
 pub fn probe_unmanaged_endpoint(
     ep: &darkmux_types::ModelEndpoint,
     model_id: &str,
@@ -4124,10 +2609,7 @@ pub fn probe_unmanaged_endpoint(
     let label = crate::target::endpoint_route_label(ep, model_id);
     let url = ep.chat_url()?;
     let auth = remote_auth_header(ep)?;
-    // The endpoint's own dialect, through the one body builder. Small cap —
-    // the probe verifies the ROUND-TRIP, not the content: a reasoning model
-    // may spend the whole budget thinking and return empty content, and the
-    // response shape still proves credential + routing.
+    // A small cap: the probe proves the round trip, and a reasoning model may return empty content.
     let req_body = crate::single_shot::chat_body(&crate::single_shot::ChatBody {
         dialect: ep.resolved_dialect()?,
         model: model_id,
@@ -4144,8 +2626,7 @@ pub fn probe_unmanaged_endpoint(
     let wall_ms = t0.elapsed().map(|d| d.as_millis() as u64).unwrap_or(0);
     let counts = darkmux_trajectory::UsageCounts::of_reply(&resp);
     let served_model = resp.get("model").and_then(|m| m.as_str()).map(str::to_string);
-    // (#3067) A probe spends real tokens: it leaves the one usage record every
-    // model call leaves, on no run (it has no session and no bookends).
+    // (#3067) A probe spends real tokens, so it leaves the usage record every model call leaves.
     let payload = crate::usage::usage_payload(
         &crate::usage::CallFacts {
             call_kind: crate::usage::CallKind::SingleShot,
@@ -4166,54 +2647,30 @@ pub fn probe_unmanaged_endpoint(
     Ok(ProbeReport { label, wall_ms, served_model, total_tokens: counts.total_tokens() })
 }
 
-/// POST the chat-completions request via `curl`, keeping the auth secret OFF
-/// the process argv (a `ps` leak vector): url + headers + body go into a 0600
-/// curl config file (`-K`), removed immediately after the call.
-/// Process-local counter so concurrent same-process hosted dispatches never
-/// share the secret-bearing curl config filename.
+/// The secret stays off argv: url, headers and body go in a 0600 curl config, removed after the call.
+/// The counter keeps concurrent calls from sharing its name.
 static REMOTE_CFG_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Hosted-call failure, split so the retry wrapper can tell a rate limit
-/// (retryable: the endpoint SAYS try later) from everything else (fail loud
-/// immediately — retrying an auth error or a malformed body just burns time).
-///
-/// `pub(crate)` (#1222 Phase B packet 2) — `single_shot.rs` reuses the
-/// classification directly in its own tests rather than duplicating the
-/// error-shape corpus.
+/// A rate limit is retryable (the endpoint says try later); anything else fails loud at once. Why: #1222.
 #[derive(Debug)]
 pub(crate) enum HostedCallError {
-    /// 429 / RESOURCE_EXHAUSTED: the endpoint rejected the call, retryable.
     RateLimited(String),
-    /// 503 / UNAVAILABLE / "high demand": the endpoint shed load, retryable.
-    /// Kept apart from `RateLimited` only for the exhausted message: neither
-    /// is charged ([`call_may_have_spent`]).
+    /// Kept apart from `RateLimited` only for the exhausted message: neither is charged.
     ServerShed(String),
     Other(anyhow::Error),
 }
 
-/// How a failed hosted call failed, as far as the budget cares: whether the
-/// endpoint may have processed it. Carried inside the error as a
-/// [`HostedFailureError`]; read back by [`call_may_have_spent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostedFailure {
-    /// Failed before the request was sent (config, spawn, DNS, connect, TLS).
     NotSent,
-    /// Sent, and the answer never came whole: a timeout, a dropped or empty
-    /// reply, an unreadable body.
     Unanswered,
-    /// The endpoint refused it: 4xx (400, 401, 403, ...), never processed.
     Rejected,
-    /// 429: rejected for rate, never processed.
     RateLimited,
-    /// 5xx other than 503: the endpoint failed after taking the call.
     ServerError,
-    /// 503 / UNAVAILABLE / "high demand": the endpoint shed the load. Not
-    /// billed, and charging it can push the window into a false `wait` in an
-    /// outage, so it is never charged.
+    /// Never charged: it is not billed, and charging it can push the window into a false `wait` in an outage.
     Shed,
 }
 
-/// A hosted-call error tagged with its [`HostedFailure`] class.
 #[derive(Debug)]
 pub(crate) struct HostedFailureError {
     kind: HostedFailure,
@@ -4228,35 +2685,22 @@ impl std::fmt::Display for HostedFailureError {
 
 impl std::error::Error for HostedFailureError {}
 
-/// [`failure`] for another module's tests, which classify an error without a
-/// live endpoint.
 #[cfg(test)]
 pub(crate) fn failure_for_test(kind: HostedFailure, message: &str) -> anyhow::Error {
     failure(kind, message)
 }
 
-/// An error carrying its [`HostedFailure`] class, with `message` as its text.
 fn failure(kind: HostedFailure, message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(HostedFailureError { kind, message: message.into() })
 }
 
-/// (#2925) THE one policy for a hosted call that failed: did the endpoint
-/// possibly process it, so that it may have been billed? A timeout or dropped
-/// reply after the request was sent, and a 5xx other than 503, may have been;
-/// a failure before sending, a 4xx (400, 401, 403, ...), a 429 and a 503
-/// (shed load) never were. An error
-/// with no class (anything not raised by the hosted call itself) is not
-/// charged: a false budget wait costs more than one missed call. Every hosted
-/// path (`dispatch_unmanaged`, the `dispatch.single_shot` and `dispatch.map`
-/// steps) charges through [`unanswered_hosted_spend`], which asks this.
+/// (#2925) The one charging policy: a call the endpoint may have processed may have been billed. An unclassified
+/// error is not charged: a false budget wait costs more than one missed call.
 pub(crate) fn call_may_have_spent(err: &anyhow::Error) -> bool {
     let kind = err.chain().find_map(|c| c.downcast_ref::<HostedFailureError>()).map(|e| e.kind);
     matches!(kind, Some(HostedFailure::Unanswered | HostedFailure::ServerError))
 }
 
-/// What a failed hosted call charges: the conservative charge of a reply with
-/// no usage ([`crate::budget::conservative_hosted_spend`]) when the endpoint
-/// may have processed it, else nothing.
 pub(crate) fn unanswered_hosted_spend(err: &anyhow::Error, granted_max_tokens: u32, request: &serde_json::Value) -> u64 {
     if call_may_have_spent(err) {
         crate::budget::conservative_hosted_spend(None, granted_max_tokens, request)
@@ -4265,12 +2709,8 @@ pub(crate) fn unanswered_hosted_spend(err: &anyhow::Error, granted_max_tokens: u
     }
 }
 
-/// curl exit codes that mean the request went out and no whole answer came
-/// back: 18 partial file, 28 timeout, 52 empty reply, 55 send failure, 56
-/// receive failure. Every other nonzero exit (DNS 6, connect 7, TLS 35/60, a
-/// bad URL 3, ...) failed before the endpoint could have processed anything.
-/// A 28 can also be a connect timeout, which curl does not distinguish here;
-/// it is charged, the conservative side.
+/// Exits after the request went out with no whole answer; every other exit failed before sending. A 28 may be
+/// a connect timeout, charged as the conservative side.
 fn curl_failure_kind(exit: i32) -> HostedFailure {
     match exit {
         18 | 28 | 52 | 55 | 56 => HostedFailure::Unanswered,
@@ -4278,28 +2718,17 @@ fn curl_failure_kind(exit: i32) -> HostedFailure {
     }
 }
 
-/// Backoff ladder for endpoint rate limits (free tiers especially: Gemini's
-/// free tier 429s under normal sequential bench load, 2026-07-05). Attempt,
-/// then retry after each delay — bounded, loud on every wait, and only for
-/// 429-shaped errors.
+/// Gemini's free tier 429s under normal sequential bench load: bounded, loud on every wait, only for 429s.
 const RATE_LIMIT_BACKOFF_SECONDS: [u64; 3] = [30, 60, 120];
 
-/// `pub(crate)` (#1222 Phase B packet 2) — `single_shot.rs` reuses this
-/// hardened curl machinery (0600 secret-bearing config file, 429 backoff)
-/// for the local single-shot chat primitive.
-///
-/// Once the run is stopped no request is sent: the check runs before every
-/// attempt, and a stop during a backoff wakes it at once
-/// ([`darkmux_types::interrupt::sleep`]) rather than holding the stopped run
-/// for up to two minutes and then sending one more request. The error
-/// carries the interrupt marker and no failure class, so it is never charged.
+/// Once the run is stopped no request is sent, and a stop during a backoff wakes it at once. The error is never
+/// charged. Why: #1222.
 pub(crate) fn remote_chat_completion(
     url: &str,
     auth_header: Option<&(String, String)>,
     body: &serde_json::Value,
     timeout_seconds: u32,
-    // (#3211) For a body that asks to stream: called as the reply arrives,
-    // with what has streamed so far. `None` for a call that does not stream.
+    // (#3211) Called with what has streamed so far; `None` for a call that does not stream.
     mut progress: Option<&mut dyn FnMut(&crate::direct_stream::SseProgress)>,
 ) -> Result<serde_json::Value> {
     let attempts = RATE_LIMIT_BACKOFF_SECONDS.len() + 1;
@@ -4327,18 +2756,8 @@ pub(crate) fn remote_chat_completion(
     Err(exhausted_hosted_error(last, attempts))
 }
 
-/// (#3211) Read a streaming reply's file while curl writes it, reporting
-/// each time a read completes an event, until curl exits; the exit itself
-/// is collected by the caller. A file that cannot be read reports nothing,
-/// and the reply is still read whole once curl is done.
-///
-/// (#3296) Once the first body byte has arrived, if no byte (keepalive
-/// comments included) then arrives for `silence_limit`, curl is killed and
-/// the limit is returned: a server that died with the connection open would
-/// otherwise hold the call until curl's TOTAL timeout. Before the first byte
-/// the total timeout stays the bound, because LM Studio sends nothing while
-/// it prefills and a long prefill can outlast the limit (#3145, #3301).
-/// `None` is unbounded.
+/// (#3296) After the first byte, silence for `silence_limit` kills curl: a dead server would hold it to the total
+/// timeout. Before it, LM Studio's prefill sends nothing (#3145, #3301).
 fn follow_streamed_reply(
     child: &mut std::process::Child,
     body_path: &std::path::Path,
@@ -4351,8 +2770,7 @@ fn follow_streamed_reply(
     let mut tail = crate::direct_stream::SseTail::sent_at(Instant::now(), shape);
     let mut file = std::fs::File::open(body_path).ok();
     let mut buf = vec![0u8; 16 * 1024];
-    // When the last body byte arrived; `None` until the first one, so the
-    // cutoff is not armed during a silent prefill.
+    // `None` until the first byte, so the cutoff is not armed during a silent prefill.
     let mut last_byte: Option<Instant> = None;
     loop {
         let exited = !matches!(child.try_wait(), Ok(None));
@@ -4373,8 +2791,6 @@ fn follow_streamed_reply(
     }
 }
 
-/// (#3296) The no-data cutoff for a streamed reply: the runtime's own
-/// inactivity limit (`runtime.inactivity_timeout_seconds`), `0` unbounded.
 fn stream_silence_limit() -> Option<Duration> {
     match darkmux_types::config_access::inactivity_timeout_seconds() {
         0 => None,
@@ -4382,9 +2798,7 @@ fn stream_silence_limit() -> Option<Duration> {
     }
 }
 
-/// (#3296) The error for a streamed call ended by [`follow_streamed_reply`]
-/// after `limit` with no data: the request was sent, so it may have been
-/// processed (charged as `Unanswered`).
+/// (#3296) The request was sent, so it is charged as `Unanswered`.
 fn silent_stream_error(url: &str, limit: Duration) -> HostedCallError {
     let source = darkmux_types::config_access::inactivity_timeout_seconds_with_source().1.as_str();
     HostedCallError::Other(failure(
@@ -4397,8 +2811,6 @@ fn silent_stream_error(url: &str, limit: Duration) -> HostedCallError {
     ))
 }
 
-/// The hosted call's curl arguments; (#3211) a streamed reply is written to
-/// its file as it arrives (`-N`).
 fn curl_args(timeout_seconds: u32, cfg_path: &std::path::Path, streams: bool) -> Vec<String> {
     let mut args = vec!["-sS".to_string(), "-m".to_string(), timeout_seconds.to_string()];
     if streams {
@@ -4408,10 +2820,7 @@ fn curl_args(timeout_seconds: u32, cfg_path: &std::path::Path, streams: bool) ->
     args
 }
 
-/// (#3211) A streamed reply, put back together as the unstreamed one; any
-/// other reply as it came. A stream cut off before it finished is a call
-/// whose answer never came whole (`Unanswered`): failed, and charged as one
-/// the endpoint may have processed, never read as a complete reply.
+/// (#3211) A stream cut off before it finished is `Unanswered`, never read as a complete reply.
 fn streamed_reply_as_chat(
     streams: bool,
     shape: crate::direct_stream::Shape,
@@ -4427,10 +2836,7 @@ fn streamed_reply_as_chat(
     }
 }
 
-/// (#3211) An endpoint refusing the streamed request itself: a 4xx naming
-/// `stream` (an older API version rejecting `stream_options`, a server with
-/// no streaming). Never charged (a 4xx was not processed), and asked again
-/// unstreamed.
+/// (#3211) A 4xx naming `stream`: never charged, and asked again unstreamed.
 fn refused_stream_request(err: &anyhow::Error) -> bool {
     let kind = err.chain().find_map(|c| c.downcast_ref::<HostedFailureError>()).map(|e| e.kind);
     let text = format!("{err:#}").to_ascii_lowercase();
@@ -4441,12 +2847,9 @@ fn refused_stream_request(err: &anyhow::Error) -> bool {
     matches!(kind, Some(HostedFailure::Rejected)) && names_streaming
 }
 
-/// How often a streaming reply's file is read while curl writes it: well
-/// under the 2 s heartbeat coalescing, so the first event shows promptly.
+/// Well under the 2 s heartbeat coalescing, so the first event shows promptly.
 const STREAM_POLL: Duration = Duration::from_millis(100);
 
-/// The error for a hosted call whose retries ran out on 429s or shed load,
-/// each with its own text and class (a 503 is not "rate-limited (429)").
 fn exhausted_hosted_error(last: Option<HostedCallError>, attempts: usize) -> anyhow::Error {
     match last {
         Some(HostedCallError::ServerShed(msg)) => failure(
@@ -4471,9 +2874,7 @@ fn remote_chat_attempt(
 ) -> std::result::Result<serde_json::Value, HostedCallError> {
     use std::io::Write;
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    // (#1177) pid + a process-local counter — a unique name per call, so
-    // parallel same-process dispatches (e.g. a crawl's units) can't race the
-    // same secret-bearing file.
+    // (#1177) Unique per call, so parallel same-process dispatches cannot race the same secret-bearing file.
     let n = REMOTE_CFG_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let cfg_path =
         std::env::temp_dir().join(format!("darkmux-remote-{}-{}.curl", std::process::id(), n));
@@ -4487,16 +2888,11 @@ fn remote_chat_attempt(
     let messages = crate::messages_wire::speaks_messages(url);
     cfg.push_str(&crate::messages_wire::version_header_line(messages));
     cfg.push_str(&format!("data = \"{}\"\n", esc(&body.to_string())));
-    // The response body goes to its own 0600 file and curl's `%{http_code}`
-    // to stdout, so the status is read from a stream that never touches the
-    // body, and the charging policy keys on it (HTTP status first).
+    // The status goes to stdout and the body to its own 0600 file, so the charge keys on the status.
     let body_path = cfg_path.with_extension("body");
     cfg.push_str(&format!("output = \"{}\"\n", esc(&body_path.to_string_lossy())));
     cfg.push_str("write-out = \"%{http_code}\"\n");
-    // (#1177) Create the config 0600 ATOMICALLY (no world-readable window),
-    // write the secret-bearing body, run curl — then ALWAYS remove the file,
-    // even if the create/write/curl fails partway (a partial secret file must
-    // never linger).
+    // (#1177) Created 0600 atomically and always removed, even on a partial failure: no secret file may linger.
     let streams = progress.is_some();
     let mut silenced: Option<Duration> = None;
     let mut run = || -> Result<std::process::Output> {
@@ -4516,8 +2912,7 @@ fn remote_chat_attempt(
         f.write_all(cfg.as_bytes())
             .map_err(|e| failure(HostedFailure::NotSent, format!("writing curl config body: {e}")))?;
         drop(f);
-        // Pre-created 0600 so curl writes the response into a private file
-        // (curl keeps an existing file's mode).
+        // Pre-created 0600, since curl keeps an existing file's mode.
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -4537,19 +2932,8 @@ fn remote_chat_attempt(
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| failure(HostedFailure::NotSent, format!("spawning curl for hosted dispatch: {e}")))?;
-        // (#2124) Registered the moment the child exists — BEFORE the
-        // blocking wait below — so a signal-interrupted launcher (any of
-        // the three `mission launch` launchers share this guard as of
-        // #2131's `launch_guard::LaunchFinalizeGuard`, generalized from
-        // the review-only `ReviewFinalizeGuard` this comment used to
-        // name) can reap this EXACT pid on an interrupted run without
-        // touching this process's own process group. `spawn()` + `wait_with_output()`
-        // in place of the old single `.output()` call is what opens the
-        // window to register the pid before the blocking wait — see
-        // `darkmux_types::child_registry`'s own module doc for why a
-        // process-group-based approach was tried here first and rejected
-        // (proven, via a pty test, to silently break a terminal's Ctrl-C
-        // delivery to the launcher in a real invocation shape).
+        // (#2124, #2131) Registered before the blocking wait, so an interrupted launcher can reap this exact pid. A process
+        // group approach broke a terminal's Ctrl-C: see `darkmux_types::child_registry`.
         let child_pid = child.id();
         darkmux_types::child_registry::register(child_pid);
         silenced = follow_streamed_reply(
@@ -4574,31 +2958,12 @@ fn remote_chat_attempt(
         return Err(e);
     }
     let status = String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().ok();
-    // (#3211) A streamed reply, put back together as the unstreamed one.
     finish_reply(streams, messages, status, response)
 }
 
-/// The error for a curl call that did not exit cleanly, `None` for one that
-/// did: interrupted by the operator, (#3296) ended for a silent stream, or
-/// curl's own failure.
 fn failed_curl_exit(url: &str, out: &std::process::Output, silenced: Option<Duration>) -> Option<HostedCallError> {
-    // (#2462) Gated on `!success()`, never overriding a clean exit — and
-    // written as the SAME conjunction the docker container path's NEW-4
-    // check uses (`is_set() && !status.success()`, a few thousand lines
-    // below) rather than nested inside the failure block, so the claim
-    // "same pattern as the docker path" is checkable at a glance instead
-    // of by reasoning about an enclosing `if` (#2462 review, nit 4).
-    // `interrupt::is_set()` is sticky, so a signal observed anywhere
-    // during THIS dispatch is checked only once the underlying curl call
-    // has already failed; a genuinely successful response is never
-    // reclassified. Without this, a curl child SIGKILLed by
-    // `launch_guard::spawn_reap_watchdog` (the reap-on-signal watchdog
-    // every `dispatch`/`lab run`/etc. invocation arms) exits non-zero with
-    // empty stderr, and `describe_curl_failure` below turns that into
-    // "chat request to ... failed (curl exit -1): " — a bare,
-    // empty-suffixed message that reads as the ENDPOINT breaking. It
-    // didn't; darkmux killed its own child because the operator asked it
-    // to stop.
+    // (#2462) Only on a failed exit: a child killed by darkmux's own reap watchdog must not read as the endpoint
+    // breaking. A successful reply is never reclassified.
     if darkmux_types::interrupt::is_set() && !out.status.success() {
         return Some(HostedCallError::Other(anyhow!(
             "hosted dispatch {} (SIGINT/SIGTERM/SIGHUP): \
@@ -4609,8 +2974,7 @@ fn failed_curl_exit(url: &str, out: &std::process::Output, silenced: Option<Dura
     if out.status.success() {
         return None;
     }
-    // (#3296) darkmux ended a silent stream itself: say so, never curl's
-    // bare kill exit. A curl that finished cleanly first keeps its reply.
+    // (#3296) darkmux ended a silent stream itself: say so. A curl that finished cleanly first keeps its reply.
     if let Some(limit) = silenced {
         return Some(silent_stream_error(url, limit));
     }
@@ -4621,9 +2985,6 @@ fn failed_curl_exit(url: &str, out: &std::process::Output, silenced: Option<Dura
     )))
 }
 
-/// A finished call's reply, classified: (#3211) a streamed one put back
-/// together first, then a Messages one read as chat, then the HTTP status
-/// and the body decide ([`classify_hosted_response`]).
 fn finish_reply(
     streams: bool,
     messages: bool,
@@ -4635,31 +2996,18 @@ fn finish_reply(
     classify_hosted_response(status, &response)
 }
 
-/// THE production mapping from a hosted reply to its result: the HTTP status
-/// first, the body only when there is no usable status.
-///
-/// curl runs without `--fail`, so a 4xx/5xx still exits 0 with the error in
-/// the body, and providers disagree on that body (OpenAI's 500 has
-/// `"code":null`, Azure's `"code":"InternalServerError"`, a gateway returns
-/// HTML). Keying the charge on `error.code` therefore missed real 500s and
-/// charged an HTML 404. The status decides instead: 429 is rate-limited, 503
-/// is shed load (both retried, neither charged), any other 5xx is a call the
-/// endpoint may have processed (charged), any other 4xx was rejected
-/// (not charged). A 2xx, or no status, falls through to the body's own shape
-/// ([`parse_hosted_response`]), which still catches an error object in a 200
-/// body (Google's "high demand").
+/// curl runs without `--fail`, and providers disagree on error bodies, so the HTTP status decides the charge.
+/// A 2xx, or no status, falls to the body's shape ([`parse_hosted_response`]).
 pub(crate) fn classify_hosted_response(
     status: Option<u16>,
     body: &[u8],
 ) -> std::result::Result<serde_json::Value, HostedCallError> {
     let status = match status {
-        // A 2xx, or no usable status: the body's own shape decides. A
-        // non-JSON 2xx stays charged (the work may have happened).
+        // A non-JSON 2xx stays charged: the work may have happened.
         None | Some(200..=299) => return parse_hosted_response(body),
         Some(s) => s,
     };
     if (300..=399).contains(&status) {
-        // curl does not follow redirects: nothing was processed.
         return Err(HostedCallError::Other(failure(
             HostedFailure::Rejected,
             format!("the endpoint redirected (HTTP {status}); check the base URL"),
@@ -4681,8 +3029,7 @@ pub(crate) fn classify_hosted_response(
     };
     match status {
         429 => Err(HostedCallError::RateLimited(message())),
-        // 529 is the overloaded status a Messages endpoint answers with:
-        // shed load like 503, retried and never charged (#3162 review).
+        // 529 is a Messages endpoint's overloaded status: shed load, retried and never charged (#3162).
         503 | 529 => Err(HostedCallError::ServerShed(message())),
         500..=599 => Err(HostedCallError::Other(failure(
             HostedFailure::ServerError,
@@ -4695,20 +3042,8 @@ pub(crate) fn classify_hosted_response(
     }
 }
 
-/// Classify a hosted endpoint's response body. Pure — unit-testable.
-///
-/// (#1177) curl (no --fail) exits 0 on HTTP 4xx/5xx — the endpoint returns
-/// the error IN the body. Without this check a 401 / 429 / 400 (auth,
-/// rate-limit, prompt-overflow) would parse cleanly and read as an EMPTY
-/// successful review — the #1135 "healthy while broken" trap. The error may
-/// be a top-level `{"error": {...}}` object (Azure/OpenAI) OR the first
-/// element of an ARRAY (`[{"error": {...}}]` — Google's OpenAI-compat layer,
-/// observed live 2026-07-05; the array shape previously fell through to the
-/// confusing "missing choices" message). A 429 / RESOURCE_EXHAUSTED
-/// classifies as retryable; every other error fails loud immediately.
-/// `pub(crate)` (#1222 Phase B packet 2) — `single_shot.rs`'s tests reuse
-/// this classification directly rather than re-deriving the error-shape
-/// corpus (401/429/503/array-shaped/malformed/contentless).
+/// (#1177) curl exits 0 on a 4xx or 5xx, so an error in the body must not read as an empty success (#1135).
+/// The error may be an object or the first element of an array (Google).
 pub(crate) fn parse_hosted_response(
     stdout: &[u8],
 ) -> std::result::Result<serde_json::Value, HostedCallError> {
@@ -4730,11 +3065,7 @@ pub(crate) fn parse_hosted_response(
             .and_then(|f| f.get("error"))
     });
     if let Some(err) = err_obj {
-        // (#3270) A Messages error names its class in `error.type`, with no
-        // `code`; it reaches this body reading inside a stream (HTTP 200), so
-        // it is read as the HTTP status its unstreamed twin carries.
-        // (#3271) A string `code` (OpenRouter's mid-stream `server_error`)
-        // is read the same way, as the status its HTTP twin carries.
+        // (#3270, #3271) A Messages `error.type` or a string `code` reads as the HTTP status its unstreamed twin carries.
         let code = err
             .get("code")
             .and_then(|c| c.as_u64())
@@ -4745,12 +3076,7 @@ pub(crate) fn parse_hosted_response(
             .get("message")
             .and_then(|m| m.as_str())
             .unwrap_or("(no message)");
-        // Retryable = the endpoint SAYS try later: rate limits (429 /
-        // RESOURCE_EXHAUSTED) and transient capacity shedding (503 /
-        // UNAVAILABLE / "high demand ... try again later" — Google sheds
-        // load with that message in a 200-status body, observed live
-        // 2026-07-05 on the paid tier; it killed whole bench runs that a
-        // 30s wait survives).
+        // Retryable means the endpoint says try later: 429, or shed load (Google sends that in a 200 body).
         if code == Some(429) || status == "RESOURCE_EXHAUSTED" {
             return Err(HostedCallError::RateLimited(msg.to_string()));
         }
@@ -4760,13 +3086,8 @@ pub(crate) fn parse_hosted_response(
         let kind = if code.is_some_and(|c| c >= 500) { HostedFailure::ServerError } else { HostedFailure::Rejected };
         return Err(HostedCallError::Other(failure(kind, format!("hosted endpoint returned an error: {msg}"))));
     }
-    // Require the MESSAGE object, not the content field (#1222 packet 2):
-    // some OpenAI-compat reasoning backends omit `content` entirely on
-    // length-truncation, and both consumers already treat missing content
-    // as "" (`dispatch_unmanaged`'s `.unwrap_or("")` extraction; the probe's
-    // documented empty-content-still-proves-routing contract). The #1135
-    // healthy-while-broken guard stays: a body with no choices at all
-    // (an error page, an unexpected shape) is still loud.
+    // (#1222) The message object, not `content`: some backends omit `content` on truncation. A body with no choices
+    // still fails loud (#1135).
     if resp.pointer("/choices/0/message").is_none() {
         return Err(HostedCallError::Other(anyhow!(
             "hosted endpoint response missing choices[0].message (unexpected shape) \
@@ -4777,10 +3098,7 @@ pub(crate) fn parse_hosted_response(
     Ok(resp)
 }
 
-/// (#3271) The HTTP status a known string `error.code` stands for. OpenRouter
-/// sends `server_error` on a mid-stream failure (its streaming guide); OpenAI
-/// and OpenRouter name a rate limit `rate_limit_exceeded`; Azure's 500 carries
-/// `InternalServerError`. An unknown string reads as no code, as before.
+/// (#3271) An unknown string reads as no code.
 fn string_code_status(err: &serde_json::Value) -> Option<u64> {
     match err.get("code")?.as_str()? {
         "server_error" | "InternalServerError" => Some(500),
@@ -4789,8 +3107,6 @@ fn string_code_status(err: &serde_json::Value) -> Option<u64> {
     }
 }
 
-/// The HTTP status a Messages `error.type` is sent with when it is not inside
-/// a stream: `overloaded_error` 529, `rate_limit_error` 429, `api_error` 500.
 fn messages_error_status(err: &serde_json::Value) -> Option<u64> {
     match err.get("type")?.as_str()? {
         "overloaded_error" => Some(529),
@@ -4800,10 +3116,7 @@ fn messages_error_status(err: &serde_json::Value) -> Option<u64> {
     }
 }
 
-/// (#2902 step 1a) Emit one single-shot call's usage record through the
-/// process-wide sink — the same sink the bookends of `dispatch_unmanaged` and
-/// `dispatch_local_single_shot` go through — with the SAME role, session
-/// and phase those bookends carry, so the record joins its run.
+/// (#2902) Same sink, role, session and phase as the bookends, so the record joins its run.
 fn emit_single_shot_usage(
     role_id: &str,
     session: &SessionId,
@@ -4824,13 +3137,8 @@ fn emit_single_shot_usage(
     ));
 }
 
-/// (#2925) A hosted call that was SENT and never answered (a timeout, a dropped
-/// connection, a provider error) still happened, and may have been billed
-/// before it failed, so it is charged like a reply that reported no usage:
-/// an `absent` usage record, which the endpoint's window counts as a call,
-/// and the conservative per-dispatch charge ([`crate::budget::conservative_hosted_spend`],
-/// the granted cap plus the estimated prompt). Charging nothing let an
-/// endpoint whose calls kept timing out run off the meter.
+/// (#2925) A call sent and never answered may have been billed: charged like a reply with no usage. Charging
+/// nothing let a timing-out endpoint run off the meter.
 fn charge_unanswered_hosted_call(
     opts: &DispatchOpts,
     execution: &ExecutionId,
@@ -4871,11 +3179,7 @@ fn charge_unanswered_hosted_call(
     );
 }
 
-/// A one-call dispatch is over: stop the session's liveness beat so the live
-/// view drops it instead of waiting out the TTL (#2344), then write the
-/// terminal record through the bookend guard, which disarms it. One owner of
-/// the order, shared by the hosted and local single-shot paths, so a terminal
-/// is never written while the beat is still running.
+/// (#2344) Stop the beat before the terminal record, so a terminal is never written while it runs.
 fn finish_single_call<S: darkmux_flow::BookendSink + ?Sized>(
     session_emitter: &mut Option<darkmux_flow::session_presence::SessionEmitter>,
     bookend: &mut darkmux_flow::BookendGuard<'_, S>,
@@ -4887,18 +3191,8 @@ fn finish_single_call<S: darkmux_flow::BookendSink + ?Sized>(
     bookend.close("dispatch", terminal);
 }
 
-/// Build a dispatch flow record for a hosted call (#1230 Packet 0: split out
-/// of the former `emit_remote_record` so the bookend guard's `open`/`close`
-/// can emit it instead of this function emitting directly). Same builder +
-/// tier as the container path — a dispatched model is a WORKER regardless
-/// of where it runs, so the tier is NOT changed. A remote endpoint may
-/// serve a frontier model OR an OSS service (opencode, a remote vLLM);
-/// darkmux never infers a capability tier from remoteness. The only remote
-/// signal is the `endpoint` in the payload — location + service live on the
-/// endpoint axis, never in the tier. Always `Level::Info`, matching the
-/// original `emit_remote_record`'s behavior on every action including
-/// `"dispatch error"` — a hosted-call failure surfaces via
-/// `payload.result_class`/`payload.error`, not the record level.
+/// (#1230) Same builder and tier as the container path: darkmux never infers a tier from remoteness. Always
+/// `Level::Info`; a failure shows in `result_class` and `error`.
 fn build_unmanaged_record(
     role_id: &str,
     session: &SessionId,
@@ -4918,11 +3212,7 @@ fn build_unmanaged_record(
     )
 }
 
-/// The `dispatch.complete` payload of one direct model call: one turn, no tools, no
-/// compactions, its own wall clock and reply size, and the five token counts from the same
-/// [`DirectTokens`](crate::dispatch_envelope::DirectTokens) the hosted envelope prints, so every
-/// single-call producer (hosted, local, the `dispatch.single_shot` step kind, a `dispatch.map`
-/// item) agrees on the key set and the total rule. Counts are absent when unreported.
+/// (#1444) Every single-call producer builds its payload here, so they agree on the key set and the total rule.
 pub(crate) fn single_call_complete(tokens: &crate::dispatch_envelope::DirectTokens, wall_ms: u64, reply_chars: u64) -> DispatchEndPayload {
     DispatchEndPayload {
         result_class: Some(ResultClass::Ok),
@@ -4940,21 +3230,8 @@ pub(crate) fn single_call_complete(tokens: &crate::dispatch_envelope::DirectToke
     }
 }
 
-/// The terminal of a single-shot dispatch whose call answered: `complete` as
-/// `dispatch.complete`, unless (#3445) the call stopped at its output `cap`
-/// with no answer
-/// ([`SingleShotReply::hit_cap_with_no_answer`](crate::single_shot::SingleShotReply::hit_cap_with_no_answer)).
-/// That is a failed dispatch, never a clean one whose result is empty: the
-/// terminal is `dispatch.error`, keeping the call's counts, wall time and
-/// endpoint (the tokens were spent), and the error, which names the cap and
-/// how to raise it (the `fails_at_cap` remedy), is returned. `record` builds
-/// the path's record.
-///
-/// `fails_at_cap` is `None` for a lab dispatch (`DispatchOpts::lab_inputs`):
-/// a lab run records the reply as it came, so its grading reads the empty
-/// answer and the `length` finish, and the run keeps its manifest (a lab
-/// dispatch that errors writes none). It is `None` too for radio's answering
-/// seat (`dispatch_local_single_shot`), which refuses an empty answer itself.
+/// (#3445) A call that stopped at its cap with no answer is a `dispatch.error`, never an empty success. `fails_at_cap`
+/// is `None` for a lab dispatch, which records the reply as it came, and for radio's seat.
 fn close_answered_call<S: darkmux_flow::BookendSink + ?Sized>(
     session_emitter: &mut Option<darkmux_flow::session_presence::SessionEmitter>,
     bookend: &mut darkmux_flow::BookendGuard<'_, S>,
@@ -4979,8 +3256,6 @@ fn close_answered_call<S: darkmux_flow::BookendSink + ?Sized>(
     Ok(())
 }
 
-/// (#3445) The error of a direct model call that stopped at its output cap of
-/// `cap` with no answer; `raise` is how this caller's cap is raised.
 pub(crate) fn cap_hit_error(cap: u32, completion_tokens: Option<u64>, raise: &str) -> anyhow::Error {
     let spent = completion_tokens.map(|n| format!(" after {n} completion tokens")).unwrap_or_default();
     anyhow!(
@@ -4989,9 +3264,7 @@ pub(crate) fn cap_hit_error(cap: u32, completion_tokens: Option<u64>, raise: &st
     )
 }
 
-/// (#3445) How a hosted single-shot dispatch's cap is raised. A dispatch run
-/// here for another machine got the default: a cross-machine job carries no
-/// cap (`WorkJob` has no field for it), so the flag cannot help there.
+/// (#3445) A cross-machine job carries no cap (`WorkJob` has no field), so the flag cannot help there.
 fn hosted_cap_remedy(opts: &DispatchOpts) -> &'static str {
     match opts.remote_origin {
         Some(_) => {
@@ -5004,9 +3277,6 @@ fn hosted_cap_remedy(opts: &DispatchOpts) -> &'static str {
     }
 }
 
-/// A direct single-shot dispatch's route label and what serves it: a server
-/// darkmux starts is labeled by where it serves (its loopback port), as
-/// every other path labels it; an unmanaged endpoint by its host.
 fn direct_route(target: &crate::target::Target) -> (String, &'static str) {
     match target.route_label() {
         Some(label) if crate::engine_dispatch::is_engine_server(target) => (label, "engine server"),
@@ -5015,10 +3285,7 @@ fn direct_route(target: &crate::target::Target) -> (String, &'static str) {
     }
 }
 
-/// The direct single-shot dispatch (#1177). Precondition: `target` is one
-/// `try_resolve_unmanaged_target` routes here: an unmanaged endpoint, or a
-/// server darkmux starts (#3448, made resident between `dispatch.start` and
-/// the call).
+/// (#1177, #3448) Precondition: `target` is one `try_resolve_unmanaged_target` routes here.
 fn dispatch_unmanaged(
     opts: &DispatchOpts,
     execution: &ExecutionId,
@@ -5027,8 +3294,7 @@ fn dispatch_unmanaged(
     target: &crate::target::Target,
     fails_at_cap: bool,
 ) -> Result<DispatchResult> {
-    // (#3574) Where the request goes, decided before any record names it:
-    // rec's own server when it serves the model (contract 4).
+    // (#3574) Decided before any record names it: rec's own server when it serves the model (contract 4).
     let own = crate::engine_dispatch::decide_own(target, &opts.session);
     let target = &own.routed(target);
     let ep = &target.endpoint;
@@ -5040,29 +3306,13 @@ fn dispatch_unmanaged(
         pm.id
     );
 
-    // (#1177) Resolve the URL + auth BEFORE emitting `dispatch start` — an auth
-    // failure (missing Keychain item) then bails WITHOUT leaving an orphaned
-    // in-flight session in the viewer.
+    // (#1177) Before `dispatch.start`, so an auth failure leaves no orphaned in-flight session.
     let url = target.chat_url.clone();
     let auth = own.auth(remote_auth_header(ep)?);
     let phase = opts.phase_id.as_deref();
 
-    // (#2902 step 5, #3035) The budgets, BEFORE any bookend is emitted: the
-    // endpoint's rolling-window budget, then this dispatch's own token cap
-    // (`limits.tokens_per_dispatch`). Neither refuses a valid config: a
-    // breach warns, or under an endpoint `wait` this blocks until there is
-    // room (the wait is reported and extends the run's wall-clock bound). A
-    // wait whose run is stopped (Ctrl-C, `mission abort`) returns before
-    // anything was sent.
-    // (#2344) Session-liveness heartbeat, opened BEFORE the budget gate
-    // (#2902 step 5 review): a call held by its endpoint's budget is live
-    // work, so the run shows on live surfaces while it waits, though no
-    // bookend opens until the model call itself (contract 2). The in-process
-    // twin of the container path's emitter (#638), keyed on the SAME
-    // `session_id` the bookends use. Self-disables when Redis is unset.
-    // Stopped explicitly before each terminal record below; for a `?`/panic
-    // in between (a stopped wait included), `SessionEmitter::drop` (#2344)
-    // removes the presence key itself.
+    // (#2902, #3035) The budgets run before any bookend; a stopped wait returns before anything is sent. (#2344) The
+    // heartbeat opens before the gate: a call held by its budget is live work.
     let mut session_emitter = darkmux_flow::session_presence::spawn_session_emitter(
         session,
         Some(opts.role_id.clone()),
@@ -5081,11 +3331,7 @@ fn dispatch_unmanaged(
         crate::dispatch_budget::DispatchBudget::for_endpoint(ep).map_err(|e| anyhow!(e))?,
     );
 
-    // (#1230 Packet 0) `dispatch_unmanaged` previously had NO bookend guard at
-    // all — a panic mid-hosted-call (or any future early return added
-    // between `open` and the terminal records below) could orphan a
-    // `dispatch start` with no terminal. Same shared guard as the container
-    // path (`DispatchBookendGuard`), through the process-wide default sink.
+    // (#1230) The shared bookend guard, so a panic or early return never orphans `dispatch.start` (contract 2).
     let mut remote_flow_sink = |r: darkmux_flow::FlowRecord| {
         let _ = darkmux_flow::record(r);
     };
@@ -5108,33 +3354,24 @@ fn dispatch_unmanaged(
     };
     let mut bookend = darkmux_flow::BookendGuard::new(&mut remote_flow_sink, on_abort);
 
-    // (#1177) Cap the prompt in the record (a brief can be KB-long) — capped
-    // text + full `prompt_chars`, matching the container path.
+    // (#1177) The prompt is capped in the record, with the full `prompt_chars`, as on the container path.
     let mut start = DispatchStartPayload {
         endpoint: Some(label.clone()),
         prompt: Some(crate::dispatch::capped_prompt(&opts.message)),
         prompt_chars: Some(opts.message.chars().count() as u64),
-        // (#2295) Same field, same reason as the container path's
-        // `dispatch_start_payload`: the prompt is capped in the
-        // record, so which records a dispatch was briefed on has to be
-        // its own key on EVERY dispatch path, not just one.
+        // (#2295) The prompt is capped in the record, so the briefed records are their own key on every path.
         brief_refs: Some(opts.brief_refs.clone()),
-        // (#3125) Its emitter (above) published its first beat.
         beats: darkmux_flow::session_presence::beats(session_emitter.as_ref()),
         ..Default::default()
     };
-    // (#3363) What the system prompt was built from, as on every path.
     crate::role_inputs::stamp_prompt_inputs(&mut start, system_prompt, provenance);
     bookend.open(
         "dispatch",
         "dispatch",
         build_unmanaged_record(&opts.role_id, session, execution, &pm.id, phase, darkmux_flow::Payload::DispatchStart(start)),
     );
-    // (#3448) A model on a server darkmux starts is made resident now,
-    // between `dispatch.start` and the call, with its `dispatch.model.*`
-    // records; a refusal is this execution's `dispatch.error`, with its code.
-    // (#3504) A busy model waits as `fleet.busy_policy` says, at most the
-    // call's own timeout.
+    // (#3448) A server darkmux starts makes the model resident here, between `dispatch.start` and the call. (#3504)
+    // A busy model waits as `fleet.busy_policy` says.
     let wait = crate::engine_dispatch::BusyWait::configured(u64::from(opts.timeout_seconds), budget_caller);
     let resident = engine_resident(target, &own, &wait, |p| {
         let _ = darkmux_flow::record(build_unmanaged_record(&opts.role_id, session, execution, &pm.id, phase, p));
@@ -5163,9 +3400,7 @@ fn dispatch_unmanaged(
         }
     };
 
-    // (#3211) The turn's live evidence, as a container turn has it: the
-    // opener now (PROMPT), coalesced heartbeats while a streamed reply
-    // arrives (GEN), and the turn's record when it is in.
+    // (#3211) The turn's live evidence, as a container turn has it.
     let mut evidence = crate::direct_stream::TurnEvidence::open(
         target.dialect,
         (system_prompt.chars().count() + opts.message.chars().count()) as u64,
@@ -5197,10 +3432,7 @@ fn dispatch_unmanaged(
             if call_may_have_spent(&e) {
                 charge_unanswered_hosted_call(opts, execution, target, &label, &req_body, &dispatch_bucket, &budget_caller);
             }
-            // (#2344) The one HTTP call is over — stop the beat before the
-            // terminal record, so the live view drops the session instead of
-            // waiting out the TTL. Same ordering as the container path's own
-            // stop site.
+            // (#2344) Stop the beat before the terminal record, so the live view drops the session.
             finish_single_call(
                 &mut session_emitter,
                 &mut bookend,
@@ -5222,17 +3454,13 @@ fn dispatch_unmanaged(
         }
     };
 
-    // One reading of the reply, through the shared seam: its text and its
-    // counts. The usage record, the budget settle, the completion record and
-    // the envelope all take their numbers from `counts`.
+    // One reading of the reply: every record and the envelope take their numbers from `counts`.
     let reply = crate::single_shot::extract_reply(&resp);
     warn_on_channel_markup(&reply.content, &pm.id);
     let counts = reply.counts.clone();
     evidence.ended(&resp, &counts);
 
-    // (#2902 step 1a) The one usage record for this one model call — before
-    // the terminal, so a reader of the stream sees the call's cost no later
-    // than its completion.
+    // (#2902) Before the terminal, so a stream reader sees the call's cost no later than its completion.
     emit_single_shot_usage(
         &opts.role_id,
         session,
@@ -5258,17 +3486,13 @@ fn dispatch_unmanaged(
         &budget_caller,
     );
 
-    // (#1444) The counts and the one-turn shape are owned by `single_call_complete`,
-    // so this producer, the local one and the step kinds cannot drift apart.
+    // (#1444) Owned by `single_call_complete`, so every single-call producer agrees.
     let complete_payload = DispatchEndPayload {
         endpoint: Some(label.clone()),
         ..single_call_complete(&crate::dispatch_envelope::DirectTokens::of(&counts), wall_ms, reply.content.len() as u64)
     };
 
-    // (#2344) See the error arm above — the call is done, so the session is
-    // no longer running; stop the beat before the terminal record. (#3445)
-    // An empty answer at the cap ends it in `dispatch.error`, after the usage
-    // record and the budget settle above: the call was made, its tokens spent.
+    // (#3445) An empty answer at the cap ends in `dispatch.error`, after the usage and settle: its tokens were spent.
     let answered = close_answered_call(
         &mut session_emitter,
         &mut bookend,
@@ -5316,100 +3540,25 @@ fn dispatch_unmanaged(
     })
 }
 
-/// The system prompt of a LOCAL single-shot dispatch: the caller's override
-/// verbatim, else the role's prompt with the specialist preamble; then the
-/// operator identity, never for a lab dispatch.
 fn local_single_shot_system_prompt(
     opts: &DispatchOpts,
     resolved: &crate::role_inputs::ResolvedRole,
 ) -> Result<(String, crate::role_inputs::PromptProvenance)> {
-    // (#1698 Packet B2) `system_prompt_override` skips BOTH the loader
-    // lookup and the specialist-preamble prepend below — see the field's
-    // own doc on `DispatchOpts` for why an override caller wants the exact
-    // text it built, verbatim.
+    // (#1698) An override skips the loader and the preamble: its caller wants that exact text.
     let (system_prompt, mut provenance) = match &opts.system_prompt_override {
         Some(text) => (text.clone(), crate::role_inputs::PromptProvenance::default()),
         None => resolved.role_and_preamble(" — single-shot dispatch requires one")?,
     };
-    // (#147, fresh-review finding) Operator-identity augmentation — this
-    // path is only reached once the resolved brain is known to be LOCAL (a
-    // remote resolution returns earlier via `dispatch_unmanaged`), so
-    // `identity_augmentation_allowed`'s own remote-vs-local gate is
-    // trivially satisfied here, and it applies even to an override.
-    // Load-bearing, not cosmetic: `radio-router` was TOOL-LESS pre-#1698
-    // Packet B too, so it already rode `dispatch()`'s CONTAINER path (every
-    // tool-less local dispatch is augmented there — `identity_augmentation_
-    // allowed` has no specialist/utility carve-out, only remote-vs-local).
-    // Wiring this LIGHTER path without it would have been a silent
-    // behavior regression for radio-router's live production dispatch, not
-    // just an omission for some hypothetical future caller.
+    // (#147) Identity applies here, override included: radio-router rode the augmented container path before.
     let system_prompt = resolved.with_identity(system_prompt, true, &mut provenance);
     Ok((system_prompt, provenance))
 }
 
-/// (#1698 Packet B carry-list item — the container-path fix named in the
-/// issue's live dogfood comment: "the route rides the FULL internal-runtime
-/// container dispatch (image/workspace/out-dir spin) for a tool-less
-/// single-shot — the routing seat should take a direct single-shot HTTP
-/// path.") Container-free single-shot dispatch to a LOCAL LMStudio-loaded
-/// model — a LOCAL peer of [`dispatch_unmanaged`] above, built to replace
-/// `dispatch::dispatch` as the `local_dispatch` primitive
-/// `darkmux_fleet::routing::dispatch_routed_via` takes (the EXACT
-/// substitution seam #1509 built for `dispatch_as_crew_of_one` — see that
-/// function's own doc: "Every caller ... passes the raw `crew::dispatch::
-/// dispatch` primitive ... the CLI verb passes `dispatch_as_crew_of_one`
-/// ... which runs the SAME primitive wrapped in a ... graph"). Radio's
-/// ANSWERING seat (`src/radio_answer.rs`) is this function's caller;
-/// (#2914) the ROUTING seat, its first caller, moved to the lean utility
-/// path (`crate::utility::run_utility_single_shot`).
-///
-/// Mirrors [`dispatch_unmanaged`]'s shape — bookended `dispatch start`/
-/// `dispatch complete`/`dispatch error` flow records (contract 2, dispatch
-/// liveness), one HTTP call, no agent loop — but resolves + calls a LOCAL
-/// LMStudio model via `crate::single_shot::single_shot_chat` instead of a
-/// remote endpoint's chat-completions URL. Model resolution reuses
-/// [`resolve_dispatch_model_internal`] — the SAME #1135-safe path (loads
-/// the selected model at the profile's DECLARED `n_ctx` before dispatch,
-/// then cross-checks against what's actually resident) the container path
-/// uses, so this lighter path inherits the same JIT-load-at-4096
-/// protection rather than reintroducing that regression class for a
-/// "faster" dispatch.
-///
-/// A resolved profile pointing at a REMOTE endpoint still takes the light
-/// REMOTE path ([`dispatch_unmanaged`]) — this function does not itself speak
-/// to LMStudio unconditionally; it decides local-vs-remote the same way
-/// [`dispatch`] does, just without ever falling through to the container.
-///
-/// **Refuses (`Err`) for a role that grants any tools**
-/// (`role_wants_agentic_remote`) — this primitive has no agent loop and no
-/// container, so a tool-bearing role could never actually use its tools
-/// here; the caller should use the ordinary [`dispatch`] for those.
-/// `radio-host`'s own manifest declares an empty `tool_palette.allow`
-/// (see `src/radio_answer.rs`), so this
-/// refusal is not expected to fire for its own caller in practice — it's a
-/// safety rail for any FUTURE caller of this primitive with a tool-bearing
-/// role, not a live code path today.
-///
-/// `opts.force_container` is deliberately NOT honored here (unlike
-/// [`dispatch`]'s own remote branch) — a caller wanting the bench-
-/// consistent container substrate should call [`dispatch`] directly, not
-/// this container-free primitive.
-///
-/// **`opts.json` is also NOT honored (fresh-review finding, named rather
-/// than silently gapped).** [`dispatch_unmanaged`] builds the `{"result":
-/// "stop", "final_assistant": ..., "metrics": {...}}` envelope when
-/// `opts.json` is set; this function always returns the bare completion
-/// text in `stdout`, regardless of `opts.json`. `radio-router` (this
-/// packet's own caller) sets `json: false`, so this doesn't bite in
-/// practice today — but a FUTURE caller of this general primitive that
-/// sets `json: true` would silently get plain text with no error, not the
-/// envelope it asked for. Wiring the envelope is a small, well-scoped
-/// follow-up when a real second caller needs it; left unbuilt here rather
-/// than adding speculative shape for a consumer that doesn't exist yet.
+/// (#1698) A container-free single-shot dispatch to a local model, resolved through the #1135-safe load path. Refuses
+/// a tool-bearing role; `force_container` and `opts.json` are not honored (bare text always).
 pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> {
-    // One execution: the record of every call below names it.
     let execution = &ExecutionId::mint();
-    // (#2947) Bad enum config refuses before anything, same as `dispatch`.
+    // (#2947) Bad enum config refuses before anything, as in `dispatch`.
     crate::user_files::preflight_with(darkmux_types::config_enum::Scope::Dispatch, opts.config_path.as_deref())?;
     darkmux_flow::daemon_probe::nudge_if_daemon_unreachable("dispatch");
     let resolved =
@@ -5425,24 +3574,10 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
         );
     }
 
-    // A profile pinned to a remote endpoint still takes the light REMOTE
-    // path — never this function's own local HTTP call, and (per this
-    // function's own doc) never the container either, since the tool-less
-    // check above already ruled out the one case `dispatch()` would force
-    // through the container for a remote target.
-    // (#3035) A managed target's endpoint carries limits like any other.
+    // A remote profile takes the light remote path, never the container. (#3035) A managed endpoint carries limits too.
     let (hosted, managed_pm) = split_route(route_dispatch(&opts)?);
     if let Some((_remote_role, system_prompt, pm, provenance)) = hosted {
-        // (#2580 follow-up, same class as `dispatch()`'s own guard a few
-        // hundred lines below) `dispatch_unmanaged` never reads `resume_from`
-        // — no checkpoint, no container, nothing to resume INTO. This
-        // container-free primitive is `dispatch_routed_via`'s
-        // substitutable `local_dispatch` seam (see this function's own
-        // doc), not just radio's private helper, so a future caller that
-        // passes `resume_from` through unexamined would hit the exact
-        // #2561 bypass this refuses before `dispatch_unmanaged` is ever
-        // called: no HTTP request, no `dispatch.start` record, no tokens
-        // spent.
+        // (#2580, #2561) `dispatch_unmanaged` cannot resume, so a `resume_from` is refused before any request or record.
         if opts.resume_from.is_some() {
             bail!(
                 "darkmux dispatch: --resume-from is not supported on the \
@@ -5463,17 +3598,8 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
 
     let (system_prompt, provenance) = local_single_shot_system_prompt(&opts, &resolved)?;
 
-    // (#1135-safe) Resolves the profile's model AND ensures it's loaded at
-    // the profile's declared n_ctx — the same path the container dispatch
-    // uses, so this lighter path can't reintroduce the JIT-load-at-4096
-    // regression. `skip_lmstudio_residency` mirrors `dispatch()`'s OWN call
-    // site exactly (`opts.model_base_url_override.is_some()`): an operator
-    // (or a test — see `mock_dispatch_proof.rs`'s own comment on why this
-    // flag exists) pointing this dispatch at a NON-LMStudio base URL has no
-    // real LMStudio instance to probe residency against in the first
-    // place — skipping is both what makes the mock-model harness usable
-    // here and the genuinely correct behavior (checking residency against
-    // the wrong server would be nonsensical, not just untestable).
+    // (#1135) Loads the model at the profile's declared `n_ctx`. Residency is skipped for a non-LM Studio base URL,
+    // which has nothing to probe.
     let model_id = resolve_dispatch_model_internal(
         role,
         opts.profile_name.as_deref(),
@@ -5485,9 +3611,7 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
     let session = &opts.session;
     let phase = opts.phase_id.as_deref();
 
-    // (#3035) The managed endpoint's limits, before any bookend: its
-    // rolling window (a `wait` holds the call, reported) and this
-    // dispatch's own token cap.
+    // (#3035) The managed endpoint's limits, before any bookend.
     let budget_caller = crate::budget::BudgetCaller {
         role_id: Some(&opts.role_id),
         session,
@@ -5498,21 +3622,13 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
     };
     let dispatch_bucket = admit_local_single_shot(&opts, managed_pm.as_ref(), &model_id, &budget_caller)?;
 
-    // (#2344) Session-liveness heartbeat — see the hosted path above for the
-    // full reasoning. This is the primitive `darkmux acp`'s radio answering
-    // seat runs on (`src/radio_answer.rs` via
-    // `darkmux_fleet::routing::dispatch_routed_via`; #2914 moved the
-    // routing seat to the lean utility path, which beats no presence), so
-    // before this the
-    // ONLY interactive local-AI surface darkmux ships was also the one the
-    // live fleet view could never show as running.
+    // (#2344) The session heartbeat, as on the hosted path: radio's answering seat runs on this primitive.
     let mut session_emitter = darkmux_flow::session_presence::spawn_session_emitter(
         session,
         Some(opts.role_id.clone()),
         Some(model_id.clone()),
     );
-    // (#3125) Spawned before the `dispatch.start` below, which promises the
-    // beat only once it published.
+    // (#3125) Spawned before `dispatch.start`, which promises the beat only once it published.
 
     let mut flow_sink = |r: darkmux_flow::FlowRecord| {
         let _ = darkmux_flow::record(r);
@@ -5548,12 +3664,11 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
                 let mut start = DispatchStartPayload {
                     prompt: Some(crate::dispatch::capped_prompt(&opts.message)),
                     prompt_chars: Some(opts.message.chars().count() as u64),
-                    // (#2295) Same field, same reason — see the hosted path above.
+                    // (#2295) Same field, same reason as the hosted path.
                     brief_refs: Some(opts.brief_refs.clone()),
                     beats: darkmux_flow::session_presence::beats(session_emitter.as_ref()),
                     ..Default::default()
                 };
-                // (#3363) What the system prompt was built from, as on every path.
                 crate::role_inputs::stamp_prompt_inputs(&mut start, &system_prompt, &provenance);
                 start
             }),
@@ -5567,9 +3682,7 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
         model: &model_id,
         system: &system_prompt,
         user: &opts.message,
-        // (#1256 dialect note) local single-shot temperature — a bounded
-        // classification task benefits from a low-variance decision, same
-        // spirit as the review pipeline's own probe/judge seats (0.2).
+        // (#1256) A low-variance decision for a bounded classification task.
         temperature: 0.2,
         max_tokens: opts.max_completion_tokens.unwrap_or(4096),
         timeout_seconds: opts.timeout_seconds,
@@ -5580,12 +3693,8 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
     let reply = match result {
         Ok(r) => r,
         Err(e) => {
-            // (#2240) `model_id` is now darkmux's namespaced IDENTIFIER, which
-            // LMStudio 400s on when the instance is gone instead of silently
-            // JIT-loading a fresh copy the way a bare key did. Say what that
-            // actually means before handing the raw error on.
+            // (#2240) LM Studio 400s on a namespaced identifier whose instance is gone: say what that means.
             let e = with_residency_lost_context(&model_id, e);
-            // (#2344) The call is over — stop the beat before the terminal.
             finish_single_call(
                 &mut session_emitter,
                 &mut bookend,
@@ -5607,9 +3716,7 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
     };
     warn_on_channel_markup(&reply.content, &model_id);
 
-    // (#2902 step 1a) The one usage record for this one model call. The
-    // endpoint is the LMStudio base `single_shot_chat` just called (the
-    // override when set, else the configured `lmstudio_url`).
+    // (#2902) The one usage record for this call; its endpoint is the base `single_shot_chat` called.
     emit_single_shot_usage(
         &opts.role_id,
         session,
@@ -5635,19 +3742,13 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
         &budget_caller,
     );
 
-    // The call's own counts, the ones its usage record carries, through the
-    // same `single_call_complete` as `dispatch_unmanaged`.
     let complete_payload = single_call_complete(
         &crate::dispatch_envelope::DirectTokens::of(&reply.counts),
         wall_ms,
         reply.content.len() as u64,
     );
 
-    // (#2344) See the error arm above — stop the beat before the terminal.
-    // (#3445) Unlike `dispatch_unmanaged`, an empty answer at the cap
-    // completes here: this path's one caller is radio's answering seat (on
-    // this machine, or a peer's `single_shot` job), which refuses an empty
-    // answer itself, naming the setting that raises its cap.
+    // (#3445) Unlike `dispatch_unmanaged`, an empty answer at the cap completes: radio's seat refuses it itself.
     finish_single_call(
         &mut session_emitter,
         &mut bookend,
@@ -5672,19 +3773,8 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
     })
 }
 
-/// (#2131 review round 2, NEW-2) RAII wrapper around one `child_registry`
-/// registration — `Drop` deregisters unconditionally, so an early `?`
-/// return or a panic between registering the container child's pid
-/// (`dispatch`, right after `cmd.spawn()`) and the point its wait normally
-/// completes can no longer leak the registration. A leaked pid is worse
-/// than a missed deregister: once THIS process's child has exited and the
-/// OS recycles the pid number, a later `kill_all` (an armed launcher's
-/// watchdog, or the trajectory tailer's own interrupt check) would signal
-/// an unrelated process that happens to have reused it. Holding the guard
-/// alive for the pid's whole registered lifetime — rather than pairing
-/// explicit `register`/`deregister` calls by hand at every exit path —
-/// makes that structurally impossible instead of a discipline every new
-/// early return has to remember.
+/// (#2131) Drop deregisters on every exit: a leaked pid, once recycled, would have `kill_all` signal an unrelated
+/// process.
 struct PidRegistration(u32);
 
 impl PidRegistration {
@@ -5700,53 +3790,8 @@ impl Drop for PidRegistration {
     }
 }
 
-/// (#2234) RAII backstop for a background dispatch-lifetime thread's "stop"
-/// flag — an `Arc<AtomicBool>` a spawned thread polls to learn the dispatch
-/// is over. `dispatch()` has three of these: the trajectory tailer's
-/// `stop_flag`, the telemetry sampler's `sampler_stop`, and (#2641
-/// follow-up review, MUST FIX 2) the inactivity watchdog's
-/// `watchdog_abandoned` — deliberately NOT `watchdog_done` (see
-/// `run_watchdog`'s own doc for why guarding `watchdog_done` itself was
-/// wrong: it is the ONLY signal that licenses the watchdog to skip its
-/// kill entirely, and a panicked main thread has proven nothing about
-/// whether the container is actually gone). All three follow the
-/// identical broken shape this guard exists to close: every EXPLICIT
-/// `.store(true, …)` call on each flag sits on a normal-return path in
-/// `dispatch()` (the `wait_with_output` error arm, the
-/// interrupt-and-non-success branch, the natural end-of-function success
-/// path — see each thread's own spawn site for its specific set), so a
-/// PANIC unwinding through the lines between a flag's creation and those
-/// stores skips every one of them. The flag stays false, and the thread
-/// it gates — a SEPARATE OS thread that does NOT die with a caught panic
-/// — keeps running forever in any process that survives the panic, which
-/// is the common case, not the rare one: `darkmux_fleet::execute_job` (the
-/// serve daemon's fleet listener runs every submitted job through it — ONE
-/// `catch_unwind`, not two independent ones) wraps a dispatch in `catch_unwind` for
-/// exactly this reason, so one bad dispatch doesn't take the whole
-/// long-lived process down. Catching the panic kills only the panicking
-/// thread; each of these three threads is separate and survives it. Left
-/// unguarded: the tailer keeps polling `trajectory.jsonl` every 250ms
-/// forever; the sampler keeps shelling out to enumerate loaded models,
-/// sampling host telemetry, and running the thermal governor every 2s
-/// forever — against a dead dispatch's session/role/mission, and able to
-/// write `pace.json` or a crawl mission's STOP file for a run that no
-/// longer exists; and (pre-#2641) the watchdog kept polling to its FULL
-/// inactivity deadline — which can be minutes — before firing the
-/// persistent kill, leaving `ContainerKillGuard` (#2233)'s single
-/// fire-and-forget `docker kill` as the only thing actually trying to
-/// stop the container for the whole gap. `watchdog_abandoned` closes that
-/// gap: the watchdog's poll loop checks it every 500ms and, once set,
-/// breaks out of the deadline wait immediately and runs the SAME
-/// persistent, retrying, probe-confirmed kill (`watchdog_finalize_kill`)
-/// a genuine timeout would — no watered-down substitute, just sooner.
-///
-/// Same shape as `PidRegistration` / `ContainerKillGuard` above: Drop fires
-/// unconditionally, including on unwind, so there is no exit path left to
-/// enumerate by hand. Setting an already-true flag (every happy/error path
-/// already does this explicitly) is a harmless idempotent store — this
-/// guard is a backstop for the panic case, not a replacement for the
-/// existing explicit stores, which stay so each flag flips the instant its
-/// deciding branch is known rather than waiting on scope unwind.
+/// (#2234, #2641) Drop sets the flag on any exit, panic included: a caught panic leaves these threads running
+/// forever. The watchdog's is `watchdog_abandoned`, never `watchdog_done` (see `run_watchdog`).
 struct StopFlagGuard(Arc<AtomicBool>);
 
 impl Drop for StopFlagGuard {
@@ -5755,48 +3800,19 @@ impl Drop for StopFlagGuard {
     }
 }
 
-/// Best-effort `docker kill <name>` — the ONE place that knows how darkmux
-/// stops a container by its deterministic name, shared by the inactivity
-/// watchdog, the `wait_with_output()` error teardown, and the interrupt
-/// teardown (#2131 review round 2, NEW-1 — before this, the interrupt
-/// branch killed only the registered `docker run` CLIENT pid, which does
-/// NOT stop the container: `docker run` in attached/foreground mode
-/// cannot forward an unforwardable `SIGKILL` to it, so the container ran
-/// on, orphaned, while the error text falsely claimed it had been killed
-/// — measured live via `docker ps` still showing it `Up`). Fire-and-forget:
-/// a failure (docker not running, the container already gone) is silently
-/// swallowed, matching every call site's prior behavior — there is
-/// nowhere left to report it to at a teardown point, and the caller
-/// (`dispatch`) still returns its own real error either way.
-///
-/// (#3112 review, round 3) `sandbox` is the handle the backend returned at
-/// spawn, so the stop goes to the backend the sandbox was started in, never
-/// to whatever `runtime.sandbox` says at kill time: a `config set` while a
-/// Docker dispatch runs must not send its kill to Seatbelt and leave the
-/// container running. Every stop, probe and watchdog kill in this file takes
-/// that handle.
+/// (#2131) Stops the container itself: killing the `docker run` client pid does not. (#3112) `sandbox` is the handle
+/// from spawn, never `runtime.sandbox` read at kill time.
 fn kill_dispatch_sandbox(sandbox: &darkmux_sandbox::SandboxHandle) {
     let _ = darkmux_sandbox::for_handle(sandbox).kill(sandbox).output();
 }
 
-/// (#2925) A stop that ends ONE dispatch: the budget pacer saw this run's
-/// own mission aborted or finalized, or its own phase abandoned
-/// (`budget::run_stop_reason`). Deliberately NOT `interrupt::mark_interrupted`:
-/// that flag is process-global and sticky, so a mission launch running steps
-/// of other phases concurrently had every dispatch killed when one phase was
-/// abandoned. The global flag stays for Ctrl-C and SIGTERM. The sampler
-/// requests the stop; the tailer kills this dispatch's container and the
-/// teardown after the wait reports it, exactly as an interrupt would, for
-/// this dispatch only.
+/// (#2925) A stop that ends one dispatch, not `interrupt::mark_interrupted`: that flag is process-global, and one
+/// abandoned phase killed every concurrent dispatch.
 #[derive(Clone)]
 struct DispatchStop {
     reason: Arc<Mutex<Option<String>>>,
-    /// (#3112) The sandbox as spawned: see [`kill_dispatch_sandbox`].
     sandbox: darkmux_sandbox::SandboxHandle,
-    /// The watchdog's "main thread is gone, kill now" flag (its retried,
-    /// probe-confirmed kill). Set when this stop's own single `docker kill`
-    /// fails, so a stuck container is never left to the inactivity timeout,
-    /// which is off when the timeout is 0.
+    /// Set when this stop's own kill fails, so a stuck container is never left to an inactivity timeout that may be off.
     watchdog_handoff: Arc<AtomicBool>,
 }
 
@@ -5809,7 +3825,6 @@ impl DispatchStop {
         }
     }
 
-    /// Record why this dispatch must end. The first reason wins.
     fn request(&self, reason: String) {
         let mut slot = self.reason.lock().unwrap_or_else(|p| p.into_inner());
         slot.get_or_insert(reason);
@@ -5823,8 +3838,6 @@ impl DispatchStop {
         self.reason().is_some()
     }
 
-    /// Stop this dispatch's container, and only it. A failed `docker kill`
-    /// hands the container to the watchdog's retried kill at once.
     fn kill_container(&self) {
         let killed = darkmux_sandbox::for_handle(&self.sandbox)
             .kill(&self.sandbox)
@@ -5835,22 +3848,13 @@ impl DispatchStop {
         }
     }
 
-    /// The flag the watchdog is built on, so [`Self::kill_container`] can wake it.
     fn watchdog_handoff(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.watchdog_handoff)
     }
 }
 
-/// (#3559) A sandbox on the host can listen beyond the loopback, which its
-/// kernel sandbox cannot prevent ([`crate::sandbox_listeners`]): while the
-/// dispatch runs, its listeners are read every second, and one past the
-/// loopback (or a listing that cannot be read twice running) requests this
-/// dispatch's own stop with the reason. The tailer then kills the sandbox,
-/// and the stop's teardown closes the run with a `dispatch.error` naming
-/// the address and port, as any stop scoped to a dispatch does. `leader` is
-/// the process the backend's command started (its launcher, which leads
-/// the sandbox's process group). `None` for a container.
-/// `way_back` is the dispatch's own way back to Docker, from its one read.
+/// (#3559) A host sandbox can listen beyond loopback, which its kernel sandbox cannot prevent: a listener past it
+/// stops this dispatch. `None` for a container.
 fn watch_dispatch_listeners(
     sandbox: &darkmux_sandbox::SandboxHandle,
     leader: u32,
@@ -5861,10 +3865,6 @@ fn watch_dispatch_listeners(
     crate::sandbox_listeners::watch(sandbox, leader, "a dispatch", way_back, move |why| stop.request(why))
 }
 
-/// The terminal record's payload and level for a container dispatch: a clean
-/// exit is a `dispatch.complete` at info, any other a `dispatch.error`. The
-/// one rule is `ResultClass::of_exit`, which a `darkmux dispatch` run's own
-/// envelope reads too (`dispatch_as_crew_of_one`).
 fn terminal_payload(exit_code: i32, payload: DispatchEndPayload) -> (darkmux_flow::Payload, darkmux_flow::Level) {
     match ResultClass::of_exit(exit_code) {
         ResultClass::Ok => (darkmux_flow::Payload::DispatchComplete(payload), darkmux_flow::Level::Info),
@@ -5872,19 +3872,12 @@ fn terminal_payload(exit_code: i32, payload: DispatchEndPayload) -> (darkmux_flo
     }
 }
 
-/// Whether a container dispatch that did not exit cleanly was ended by a
-/// signal or by a stop scoped to it. Gated on a failed exit: both signals are
-/// sticky, so one that arrived at any point must not turn a genuinely clean
-/// exit-0 result into a discarded "interrupted" error (#2131 NEW-4).
+/// (#2131) Gated on a failed exit: both signals are sticky and must not turn a clean exit into an interrupt.
 fn run_was_killed(local_stop: &DispatchStop, exited_cleanly: bool) -> bool {
     !exited_cleanly && (darkmux_types::interrupt::is_set() || local_stop.is_requested())
 }
 
-/// The error for a dispatch ended mid-run: by a signal (the launcher reads
-/// [`darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL`] as "the whole run was
-/// interrupted"), or by a stop scoped to this dispatch, which is reported as
-/// itself, because a phase stop is not a run-wide interrupt. It names the
-/// container, or for a sandbox on the host the sandbox (#3567).
+/// A phase stop is reported as itself, not as a run-wide interrupt. (#3567) Names the sandbox on the host.
 fn killed_mid_run_error(sandbox: &darkmux_sandbox::SandboxHandle, local_stop: &DispatchStop) -> anyhow::Error {
     let (what, ended) = if sandbox.backend.on_host() {
         (on_host_named(sandbox), "ended")
@@ -5901,15 +3894,8 @@ fn killed_mid_run_error(sandbox: &darkmux_sandbox::SandboxHandle, local_stop: &D
     }
 }
 
-/// (#3121) The terminal of a container dispatch that ended mid-run, by a
-/// signal or scoped stop ([`killed_mid_run_error`]) or a failed wait: a
-/// `dispatch.error` at `Error` level carrying that error, and what the
-/// execution did before it, read from the same trajectory fold the clean
-/// path's [`build_dispatch_complete_payload`] reads. Without it the bookend
-/// guard's Drop wrote "early return or panic" with 0 turns for a run someone
-/// deliberately stopped. The container did not finish, so there is no exit
-/// code or output to report, and the host window is not read (the sampler
-/// is stopped and its window dropped at teardown).
+/// (#3121) A `dispatch.error` with what the execution did before it, not the guard's "early return or panic" with
+/// 0 turns.
 fn ended_mid_run_terminal(
     error: &str,
     wall_ms: u64,
@@ -5925,8 +3911,7 @@ fn ended_mid_run_terminal(
         stderr_excerpt: None,
         exit_code: None,
         host_window: None,
-        // A non-zero exit code is what makes the builder's `result_class`
-        // `Error`; the code itself is cleared above.
+        // A non-zero exit code is what makes the builder's `result_class` `Error`; the code is cleared above.
         ..build_dispatch_complete_payload(
             wall_ms,
             "",
@@ -5946,8 +3931,6 @@ fn ended_mid_run_terminal(
 
 type SamplerOutcome = (HostStats, HostExtras, crate::thermal_governor::ThermalLadderSummary);
 
-/// (#3074) Join `handle`, giving up after `bound`. `None` means the thread was
-/// still running at the deadline and is detached, never waited on again.
 fn join_within<T>(handle: thread::JoinHandle<T>, bound: Duration) -> Option<thread::Result<T>> {
     let deadline = Instant::now() + bound;
     while !handle.is_finished() {
@@ -5959,39 +3942,25 @@ fn join_within<T>(handle: thread::JoinHandle<T>, bound: Duration) -> Option<thre
     Some(handle.join())
 }
 
-/// How often [`join_within`] checks whether the thread has finished.
 const JOIN_POLL: Duration = Duration::from_millis(10);
 
-/// (#3074) How long dispatch completion waits for the telemetry sampler after
-/// asking it to stop: the longest single tick it can be inside. A tier-5 eject
-/// lists residents (`lms ps`, run twice, each bounded by `DEFAULT_LIST_BOUND`)
-/// and unloads one (bounded by the model-load timeout), so the bound is
-/// `model_load_timeout_seconds() + 2 x DEFAULT_LIST_BOUND + 5s of slack`
-/// (665s by default). Derived from the same knobs those calls read, so raising
-/// the load timeout cannot leave this bound shorter than the call it waits on.
-/// Past it something is hung.
+/// (#3074) The longest single sampler tick: a tier-5 eject's two bounded lists and one bounded unload, plus slack.
+/// Derived from the same knobs, so raising the load timeout cannot outgrow it.
 fn sampler_join_bound() -> Duration {
     darkmux_profiles::gestalt_host::resolved_load_deadline().0
         + 2 * darkmux_profiles::gestalt_host::DEFAULT_LIST_BOUND
         + SAMPLER_JOIN_SLACK
 }
 
-/// (#3074) Slack on top of the calls [`sampler_join_bound`] sums, for the
-/// sampler's own work around them.
 const SAMPLER_JOIN_SLACK: Duration = Duration::from_secs(5);
 
-/// (#3074) The sampler thread as its two exits hand it over: the stop flag
-/// that ends its loop, the handle to join, and how long to wait for it.
 struct SamplerThread<'a> {
     stop: &'a AtomicBool,
     handle: thread::JoinHandle<SamplerOutcome>,
     bound: Duration,
 }
 
-/// (#3074) The sampler's readings once it has stopped. A panicked sampler and
-/// one still running at the deadline both yield `None` for the ladder, not a
-/// zeroed summary (#2774 review C3: `0 episodes / 0 ms` is not a possible live
-/// reading, so zeros would read as "never throttled").
+/// (#3074) A panicked or still-running sampler yields `None`, not zeros: `0 episodes / 0 ms` reads as never throttled.
 fn join_sampler(
     handle: thread::JoinHandle<SamplerOutcome>,
     bound: Duration,
@@ -6002,11 +3971,7 @@ fn join_sampler(
     }
 }
 
-/// (#889, #2131) The teardown both early exits of `dispatch()` share (the
-/// failed wait and the interrupted or stopped run): tell the watchdog the
-/// wait is over, kill the container by name, stop and join the watchdog and
-/// the sampler, then stop and join the tailer. The tailer needs `stop_flag`
-/// on the failed-wait path, where nothing else ends its loop.
+/// (#889, #2131) The tailer needs `stop_flag` on the failed-wait path, where nothing else ends its loop.
 fn teardown_container_threads(
     sandbox: &darkmux_sandbox::SandboxHandle,
     watchdog_done: &AtomicBool,
@@ -6024,77 +3989,26 @@ fn teardown_container_threads(
     tailer_handle.join().unwrap_or_default()
 }
 
-// (#2232) The inactivity watchdog is the UNATTENDED safety net, and its kill
-// used to be one fire-and-forget `docker kill` after which the thread
-// RETURNED. A single transient docker failure (dockerd busy or restarting, an
-// API hiccup) therefore retired the watchdog while the main thread sat in
-// `wait_with_output()` — which has no timeout of its own — so a genuinely hung
-// container hung the dispatch forever: the net failing open in exactly the
-// case it exists for. The constants below make the kill persistent instead.
-/// Total kill attempts before the watchdog admits defeat (loudly). Five with
-/// the backoff below spans ~3.75s of daemon trouble, which covers the
-/// transient class this exists for (a busy or restarting dockerd) while
-/// staying an order of magnitude under the inactivity budget it fires from —
-/// and, since `dispatch` joins this thread, bounding how long any teardown
-/// path can wait on it. A container a healthy daemon cannot remove in five
-/// escalating attempts is not a retry problem; it is an operator problem, and
-/// the warning says so rather than looping forever. (#2232)
+// (#2232) A single fire-and-forget kill could retire the watchdog on one transient docker failure and hang the
+// dispatch forever, so the kill retries.
+/// (#2232) ~3.75s of daemon trouble, well under the inactivity budget; past that it is an operator problem.
 const CONTAINER_KILL_MAX_ATTEMPTS: u32 = 5;
-/// Doubles each attempt (250ms · 500ms · 1s · 2s between the five tries).
-/// Starts short because most kills succeed on the first try and a retry that
-/// waits a full second before its second attempt would add latency to the
-/// common transient case; doubles so the tail of the window is spent waiting
-/// rather than hammering a daemon that is already struggling. (#2232)
+/// (#2232) 250ms, doubling: most kills succeed at once, and the tail waits rather than hammering a struggling daemon.
 const CONTAINER_KILL_BASE_BACKOFF: Duration = Duration::from_millis(250);
-/// Attempts 1..=2 use `docker kill`; the rest escalate to `docker rm -f`.
-/// Two tries of the gentler verb, because a `kill` that failed once on a busy
-/// daemon usually succeeds on the retry; after that, repeating a verb that is
-/// still failing is not a strategy, so escalate to the one that also removes a
-/// container stuck in a state `kill` will not touch. (#2232)
+/// (#2232) Two tries of `docker kill`, then `docker rm -f`, which also removes a container `kill` will not touch.
 const CONTAINER_KILL_ESCALATE_AFTER: u32 = 2;
 
-/// (#2232) What the persistent kill actually established — the distinction
-/// the old fire-and-forget kill could not make, because it discarded the very
-/// exit status that carries it.
 #[derive(Debug, PartialEq, Eq)]
 enum KillOutcome {
-    /// The container was OBSERVED — a successful `docker kill`, a `docker
-    /// rm -f` that really removed something, or a probe that saw it running —
-    /// and is now stopped.
     Confirmed { attempts: u32 },
-    /// docker answered every probe conclusively and NEVER showed the
-    /// container at all: not running, and no attempt ever proved it existed.
-    /// Distinct from `Confirmed` because "never seen" is not "seen stopped" —
-    /// a container being created right now (an `--image` still being pulled)
-    /// looks exactly like this. (#2232, round 2)
-    ///
-    /// **This is the pull window (#2252).** When the inactivity deadline
-    /// fires while `docker run` is still pulling a BYO `--image`, the watchdog
-    /// burns its budget against a container that does not exist yet and
-    /// settles here. It does NOT retire: `rearm_after_absent_kill` re-arms the
-    /// deadline for a full budget and the watchdog keeps watching, so the
-    /// container that eventually starts is still covered. The pull's own time
-    /// is therefore never charged against the dispatch, and a container that
-    /// never appears ends the watchdog when `docker run` returns and the main
-    /// thread sets `watchdog_done`.
-    ///
-    /// Before #2252 the thread returned here, the pull finished, and the
-    /// container ran UNWATCHED with the main thread parked in
-    /// `wait_with_output()` and nothing left that could kill it. The outcome
-    /// used to read `Confirmed { attempts: 1 }` at ~0s and lie (#2232 round 2).
-    ///
-    /// [#2252]: https://github.com/kstrat2001/darkmux/issues/2252
+    /// (#2232, #2252) Never seen is not seen stopped: an image still being pulled looks like this. The watchdog re-arms
+    /// and keeps watching.
     Absent { attempts: u32 },
-    /// Every attempt was exhausted and the container could NEVER be shown to
-    /// be stopped. It may still be running.
     Unconfirmed { attempts: u32, last_error: String },
 }
 
 impl KillOutcome {
-    /// The operator-facing warning for a give-up — `None` when the kill was
-    /// confirmed. Giving up is allowed; giving up QUIETLY is the failure mode
-    /// #2232 is about, so the give-up path carries its own message as a value
-    /// rather than trusting a call site to remember to print one. (#2232)
+    /// (#2232) The give-up path carries its own message, so a give-up is never quiet.
     fn warning(&self, sandbox: &darkmux_sandbox::SandboxHandle) -> Option<String> {
         if sandbox.backend.on_host() {
             self.on_host_warning(sandbox)
@@ -6103,8 +4017,6 @@ impl KillOutcome {
         }
     }
 
-    /// (#3567) [`KillOutcome::warning`] for a sandbox on the host: no
-    /// container and no docker command.
     fn on_host_warning(&self, sandbox: &darkmux_sandbox::SandboxHandle) -> Option<String> {
         let named = on_host_named(sandbox);
         match self {
@@ -6124,15 +4036,10 @@ impl KillOutcome {
         }
     }
 
-    /// [`KillOutcome::warning`] for the container `container_name`.
     fn container_warning(&self, container_name: &str) -> Option<String> {
         match self {
             KillOutcome::Confirmed { .. } => None,
-            // Deliberately NOT the "may still be running and holding its
-            // model load" alarm: docker told us, conclusively and repeatedly,
-            // that there is no such container. What the operator needs to
-            // know is the other thing — the watchdog had nothing to kill, so
-            // whatever the deadline fired against is not accounted for yet.
+            // Not the "may still be running" alarm: docker said conclusively there is no such container.
             KillOutcome::Absent { attempts } => Some(format!(
                 "darkmux dispatch: ⚠ the inactivity watchdog found NO container named \
                  `{container_name}` across {attempts} attempts — nothing was killed. Its \
@@ -6149,8 +4056,6 @@ impl KillOutcome {
         }
     }
 
-    /// The three-state summary the watchdog thread hands to the main thread
-    /// through an atomic. (#2232)
     fn disposition(&self) -> KillDisposition {
         match self {
             KillOutcome::Confirmed { .. } => KillDisposition::Confirmed,
@@ -6160,10 +4065,7 @@ impl KillOutcome {
     }
 }
 
-/// (#2232) What the persistent kill established, in the form the main thread
-/// reads back out of an `AtomicU8` after joining the watchdog. A single
-/// three-state value rather than a pair of bools so the impossible fourth
-/// state ("confirmed AND absent") is unrepresentable.
+/// (#2232) One three-state value, so "confirmed and absent" is unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KillDisposition {
     Confirmed,
@@ -6184,49 +4086,23 @@ impl KillDisposition {
         match code {
             0 => KillDisposition::Confirmed,
             1 => KillDisposition::Absent,
-            // FAIL CLOSED. Every other byte is a state we cannot account for
-            // — an atomic never written because the watchdog panicked before
-            // reaching its store, a future variant an older reader does not
-            // know. `Confirmed` is the only value that licenses the marker to
-            // claim a kill happened, so it must never be something a surprise
-            // byte can decay into; `Unconfirmed` merely tells the operator to
-            // check `docker ps`, which is the safe thing to be wrong about.
-            // Unreachable today (the watchdog writes only 0/1/2) and costless
-            // to keep that way. (#2232, round 3)
+            // (#2232) Fail closed: an unknown byte must never decay into `Confirmed`, the only value that claims a kill.
             _ => KillDisposition::Unconfirmed,
         }
     }
 }
 
-/// (#2232) What one `docker ps` probe established about `container_name`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Liveness {
-    /// A successful `docker ps` listed it — it is running RIGHT NOW.
     Running,
-    /// A successful `docker ps` listed nothing. docker answered, and its
-    /// answer is "there is no running container by that name". Note what this
-    /// does NOT distinguish (measured on docker 29.1.3): a container that ran
-    /// and exited, one still in `created` state, and one that has never been
-    /// created all produce exit 0 + empty stdout. So this is "not running",
-    /// never "was running and stopped" — the caller supplies that half from
-    /// whether it ever observed the container itself. Round 1 of #2232
-    /// collapsed the two and re-opened the fail-open it was fixing.
+    /// Exit 0 with nothing listed: exited, `created` and never-created all look alike, so this is only "not running".
     NotPresent,
-    /// The probe itself failed — a non-zero exit, a docker binary that will
-    /// not spawn. *Absence of evidence*, and reading it as "gone" would
-    /// reintroduce the exact fail-open this issue is about: a dockerd that is
-    /// down fails this probe for the same reason it failed the kill.
+    /// A failed probe is no evidence; reading it as gone reopens the fail-open #2232 fixed.
     Unknown,
 }
 
 fn probe_container_liveness(sandbox: &darkmux_sandbox::SandboxHandle) -> Liveness {
-    // A listing by exact name, running containers only. The backend
-    // anchors the name and escapes it (Docker's `name` filter is a Go
-    // regexp, and the sanitizer upstream lets `.` through), so only this
-    // container matches. Do NOT move this toward `stopped_too` or a prefix
-    // listing: a stopped container would read as alive, and a prefix would
-    // match every container whose name merely STARTS with this one's.
-    // (#2232, #3552)
+    // (#2232, #3552) Exact name, running only: a stopped container would read as alive, and a prefix matches others.
     let backend = darkmux_sandbox::for_handle(sandbox);
     let running = darkmux_sandbox::Query {
         having: darkmux_sandbox::Having::Name(sandbox.id.clone()),
@@ -6241,8 +4117,6 @@ fn probe_container_liveness(sandbox: &darkmux_sandbox::SandboxHandle) -> Livenes
     }
 }
 
-/// (#3567) A step of the watchdog's kill: the kill, or the remove it
-/// escalates to.
 #[derive(Clone, Copy)]
 enum KillStep {
     Kill,
@@ -6250,8 +4124,6 @@ enum KillStep {
 }
 
 impl KillStep {
-    /// How the step is named: `docker`'s own verb for a container, the
-    /// backend's for a sandbox on the host.
     fn name(self, on_host: bool) -> &'static str {
         match (self, on_host) {
             (KillStep::Kill, _) => "kill",
@@ -6260,7 +4132,6 @@ impl KillStep {
         }
     }
 
-    /// The error for a step that failed and said nothing.
     fn exited_silently(self, sandbox: &darkmux_sandbox::SandboxHandle, status: &std::process::ExitStatus) -> String {
         let on_host = sandbox.backend.on_host();
         if on_host {
@@ -6270,7 +4141,6 @@ impl KillStep {
         }
     }
 
-    /// The error for a step whose program could not be run.
     fn could_not_run(self, sandbox: &darkmux_sandbox::SandboxHandle, e: &std::io::Error) -> String {
         if sandbox.backend.on_host() {
             format!("could not run the {} of {}: {e}", self.name(true), on_host_named(sandbox))
@@ -6280,21 +4150,12 @@ impl KillStep {
     }
 }
 
-/// (#3567) A sandbox on the host, as a message names it.
 fn on_host_named(sandbox: &darkmux_sandbox::SandboxHandle) -> String {
     format!("the `{}` sandbox `{}`", darkmux_sandbox::setting_value(sandbox.backend), sandbox.id)
 }
 
-/// One attempt of [`kill_container_persistently`]: the kill, or past the
-/// escalation the remove. `Ok(true)` when it proved the sandbox stopped,
-/// `Ok(false)` when it exited 0 having proved nothing, `Err` with the error
-/// the give-up message reports otherwise.
-///
-/// A successful `docker kill` is itself an observation: it only succeeds
-/// against a RUNNING container. A successful `docker rm -f` is not: it exits
-/// 0 for a container that never existed. What separates the two is stdout,
-/// which carries the removed container's name and is empty in the
-/// no-such-container case.
+/// A successful `docker kill` proves it was running; `docker rm -f` exits 0 for a container that never existed,
+/// so only its stdout proves a removal.
 fn kill_attempt(
     backend: &dyn darkmux_sandbox::SandboxBackend,
     sandbox: &darkmux_sandbox::SandboxHandle,
@@ -6311,65 +4172,24 @@ fn kill_attempt(
     }
 }
 
-/// (#2232) Stop `container_name` and keep trying until it is confirmed
-/// stopped or the attempts run out — the persistent replacement for the
-/// watchdog's single fire-and-forget `docker kill`.
-///
-/// Why a failed kill is not simply retried with the same verb: `docker kill`
-/// fails for two very different reasons that share an exit code — a daemon
-/// problem (retry helps) and "container is not running / no such container"
-/// (retrying is pointless and would end in a false alarm). The liveness probe
-/// after each failure is what separates them, so a container that was seen
-/// running and then exits in the watchdog's final race window settles as soon
-/// as the probe says so instead of burning the whole budget and crying wolf.
-///
-/// Why the loop tracks whether it EVER OBSERVED the container (#2232, round
-/// 2): every "the container is gone" signal docker offers is also emitted for
-/// a container that has never been created, so none of them is proof on its
-/// own. Measured on docker 29.1.3:
-///
-/// - `docker ps --quiet --filter name=^X$` → exit 0, empty stdout, whether X
-///   exited, is still in `created`, or has never existed.
-/// - `docker rm -f X` → **exit 0** for a container that never existed (empty
-///   stdout; the name is echoed on stdout only when something was removed).
-/// - `docker kill X` → exit 1 unless X is genuinely running, which is what
-///   makes ITS success an observation.
-///
-/// Treating any of those as "confirmed stopped" retires the watchdog over a
-/// container that may be seconds from starting — the case where `docker run`
-/// is pulling a BYO `--image` inline while the inactivity deadline is already
-/// armed. So `Confirmed` requires an observation; without one the loop keeps
-/// watching for the whole budget and reports `Absent`.
-///
-/// `base_backoff` is a parameter rather than a read of the constant so tests
-/// pin the retry BEHAVIOR without paying its production CADENCE; the one
-/// production call site passes `CONTAINER_KILL_BASE_BACKOFF`. It is
-/// deliberately not an operator knob — nothing about a transient dockerd
-/// failure is engagement-specific.
+/// (#2232) Retry until a kill is confirmed or attempts run out. `Confirmed` needs an observation: every docker
+/// "gone" signal is also emitted for a container not yet created.
 fn kill_container_persistently(sandbox: &darkmux_sandbox::SandboxHandle, base_backoff: Duration) -> KillOutcome {
     let backend = darkmux_sandbox::for_handle(sandbox);
     let mut last_error = String::new();
-    // Has anything in THIS loop proved the container actually exists?
     let mut observed = false;
-    // Did any probe fail to answer? A `NotPresent` reading only means
-    // "absent" when docker was reachable for every probe; one `Unknown` and
-    // we know nothing, so the outcome must stay `Unconfirmed` (fail closed).
+    // One `Unknown` probe and nothing is known, so the outcome stays `Unconfirmed` (fail closed).
     let mut probe_inconclusive = false;
     for attempt in 1..=CONTAINER_KILL_MAX_ATTEMPTS {
         match kill_attempt(backend, sandbox, attempt <= CONTAINER_KILL_ESCALATE_AFTER) {
             Ok(true) => return KillOutcome::Confirmed { attempts: attempt },
-            // Exit 0 that proved nothing. Not an error, so `last_error` is
-            // left alone; fall through to the probe and keep watching.
             Ok(false) => {}
             Err(e) => last_error = e,
         }
-        // The attempt settled nothing — and "already gone", "not created
-        // yet" and "daemon trouble" all look identical from the exit code
-        // alone. Ask.
+        // "Already gone", "not created yet" and "daemon trouble" share an exit code: ask.
         match probe_container_liveness(sandbox) {
             Liveness::Running => observed = true,
-            // Only meaningful once we have seen the container ourselves:
-            // then, and only then, does "not running" mean "stopped".
+            // Only once the container was seen does "not running" mean "stopped".
             Liveness::NotPresent if observed => {
                 return KillOutcome::Confirmed { attempts: attempt };
             }
@@ -6382,22 +4202,10 @@ fn kill_container_persistently(sandbox: &darkmux_sandbox::SandboxHandle, base_ba
     }
     let attempts = CONTAINER_KILL_MAX_ATTEMPTS;
     if !observed && !probe_inconclusive {
-        // docker answered every probe and never once showed this container.
-        // Honest state, and NOT the "it may still be running" alarm.
         return KillOutcome::Absent { attempts };
     }
     if last_error.is_empty() {
-        // UNREACHABLE with `CONTAINER_KILL_ESCALATE_AFTER >= 1`, and kept
-        // anyway so a future constant change cannot print an empty "Last
-        // docker error:". Attempts 1..=ESCALATE_AFTER run `docker kill`,
-        // which either succeeds (and returns `Confirmed` from inside the
-        // loop) or sets `last_error`; so by the time the loop can fall out
-        // here, `last_error` is always non-empty. Proven, round 3: replacing
-        // this body with `unreachable!()` left the whole crate suite green.
-        // Set `ESCALATE_AFTER` to 0 and it comes alive — every attempt would
-        // be `rm -f`, which exits 0 with empty stdout for a container that
-        // never existed, leaving no error text behind while a mute probe
-        // keeps the outcome `Unconfirmed`. (#2232)
+        // (#2232) Unreachable while `CONTAINER_KILL_ESCALATE_AFTER >= 1`; kept so a change cannot print an empty error.
         last_error =
             "no attempt reported an error, and `docker ps` never answered conclusively"
                 .to_string();
@@ -6405,22 +4213,7 @@ fn kill_container_persistently(sandbox: &darkmux_sandbox::SandboxHandle, base_ba
     KillOutcome::Unconfirmed { attempts, last_error }
 }
 
-/// (#2232) The operator-visible stderr the harness prepends when the
-/// inactivity watchdog fired.
-///
-/// Extracted from the inline `format!` it used to be so the honest/dishonest
-/// branch is unit-testable. The old text asserted flatly that the container
-/// "was killed by the watchdog" — a claim with no evidence behind it, and
-/// false in precisely the case that matters. Only `KillDisposition::Confirmed`
-/// may claim a kill happened; the other two say what actually happened
-/// instead of telling the operator a comforting thing that is not true.
-///
-/// (#2480 review, finding 5) `source` is the same reason: the closing
-/// sentence used to advise `DARKMUX_INACTIVITY_TIMEOUT_SECONDS=<N>`
-/// unconditionally, which on a dispatch whose budget came from
-/// `--timeout 45` pointed the operator at a knob that would NOT have
-/// changed the number they just watched expire — `--timeout` outranks it.
-/// The remedy has to name the mechanism that actually set the value.
+/// (#2232) Only a `Confirmed` kill may say a kill happened. (#2480) The remedy names the knob that set this budget.
 fn inactivity_timeout_stderr(
     sandbox: &darkmux_sandbox::SandboxHandle,
     inactivity_secs: u64,
@@ -6432,8 +4225,6 @@ fn inactivity_timeout_stderr(
     inactivity_marker(inactivity_secs, source, &disposition, stderr)
 }
 
-/// (#3567) What the watchdog's kill of a sandbox on the host came to, named
-/// as that sandbox: no container and no docker command.
 fn on_host_kill_disposition(sandbox: &darkmux_sandbox::SandboxHandle, kill: KillDisposition) -> String {
     let named = on_host_named(sandbox);
     match kill {
@@ -6448,15 +4239,12 @@ fn on_host_kill_disposition(sandbox: &darkmux_sandbox::SandboxHandle, kill: Kill
     }
 }
 
-/// What the watchdog's kill of the container `container_name` came to.
 fn container_kill_disposition(container_name: &str, kill: KillDisposition) -> String {
     match kill {
         KillDisposition::Confirmed => {
             format!("container `{container_name}` was killed by the watchdog")
         }
-        // (#2232, round 2) No kill happened and no alarm is warranted: docker
-        // answered conclusively and never showed the container. Say exactly
-        // that, and name the case that produces it.
+        // (#2232) No kill and no alarm: docker never showed the container.
         KillDisposition::Absent => format!(
             "the watchdog found NO container named `{container_name}` to kill across \
              {CONTAINER_KILL_MAX_ATTEMPTS} attempts — nothing was stopped, and the deadline may \
@@ -6470,12 +4258,8 @@ fn container_kill_disposition(container_name: &str, kill: KillDisposition) -> St
     }
 }
 
-/// The inactivity-timeout marker and its remedy, before the run's own
-/// stderr, given what the kill came to.
 fn inactivity_marker(inactivity_secs: u64, source: InactivityBudgetSource, disposition: &str, stderr: &str) -> String {
-    // (#2480 review, finding 5) Name the knob that set THIS budget, and say
-    // where it came from — an operator told to raise an env var they already
-    // set to 1200 has been sent to the wrong place.
+    // (#2480) Name the knob that set this budget, not one the operator already set.
     let remedy = match source {
         InactivityBudgetSource::Cli => {
             "This dispatch's budget came from `--timeout`; pass a larger \
@@ -6508,25 +4292,7 @@ fn inactivity_marker(inactivity_secs: u64, source: InactivityBudgetSource, dispo
     )
 }
 
-/// (#2232, round 3) The watchdog's entire give-up sequence, as one unit a test
-/// can drive: run the persistent kill, PUBLISH what it established to the main
-/// thread through `kill_disposition`, and RETURN the operator-facing warning
-/// instead of printing it.
-///
-/// Extracted because the previous shape put three consecutive statements
-/// inline in a `thread::spawn` closure, which no unit test can reach — and
-/// those three statements are the whole decision. `KillOutcome::warning` and
-/// `inactivity_timeout_stderr` were already unit-tested as pure functions,
-/// which pinned the BRANCHES while leaving the code that CHOOSES between them
-/// unpinned: two mutations here (storing a hardcoded `Confirmed`, dropping the
-/// `eprintln!`) each re-opened the exact defect this issue exists to fix and
-/// left the whole 1029-test crate suite green. Both die against the two tests
-/// beside this function now.
-///
-/// Returning the warning rather than printing it is deliberate: it makes the
-/// "did we warn, and about what" decision an asserted VALUE, so the test never
-/// has to capture the process's stderr to see it. The one production caller
-/// does the `eprintln!`.
+/// (#2232) The give-up decision as one testable unit: it returns the warning rather than printing it.
 fn watchdog_finalize_kill(
     sandbox: &darkmux_sandbox::SandboxHandle,
     base_backoff: Duration,
@@ -6537,53 +4303,15 @@ fn watchdog_finalize_kill(
     outcome.warning(sandbox)
 }
 
-/// Why `run_watchdog` stopped waiting, and therefore what it did next. The
-/// thread returns it, so the cause of an exit is an asserted value rather
-/// than something inferred from how long the thread took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchdogWake {
-    /// `watchdog_done` was set: the main thread proved the wait is over.
-    /// No kill ran.
     Done,
-    /// `watchdog_abandoned` was set: the scope holding the guard exited
-    /// without proving anything. The persistent kill ran; `timeout_fired`
-    /// was left alone.
     Abandoned,
-    /// The inactivity deadline passed first. `timeout_fired` was set and
-    /// the persistent kill ran.
     DeadlineExpired,
 }
 
-/// (#2641 follow-up review, MUST FIX 2) The inactivity watchdog's poll loop,
-/// extracted to a standalone function so `spawn_guarded_watchdog` can prove
-/// it's wired to a real thread (same reason `run_tailer` is standalone
-/// rather than inline in `spawn_guarded_tailer`'s closure).
-///
-/// Two flags gate the wait (`wait_for_watchdog_wake`), and they are NOT
-/// interchangeable:
-///
-/// - `watchdog_done` — set only by `dispatch()`'s own explicit
-///   `.store(true, …)` calls on a normal-return path, once the main thread
-///   has PROVEN the wait is over (`wait_with_output()` returned, an error
-///   arm ran, an interrupt was handled). Seeing it true means "there is
-///   nothing left to kill, or something else already handled it" — the
-///   watchdog returns WITHOUT running `watchdog_finalize_kill` at all.
-/// - `watchdog_abandoned` — set by `spawn_guarded_watchdog`'s
-///   `StopFlagGuard`, whose Drop fires on ANY exit from the scope that
-///   holds it, panic included. Seeing it true proves nothing about the
-///   container's state (a panicked main thread never got the chance to
-///   prove anything) — it means "the thing that was supposed to prove it is
-///   gone, stop waiting on the deadline and go find out now" via the SAME
-///   persistent, retrying, probe-confirmed kill a genuine timeout runs.
-///
-/// This is why `watchdog_done` itself must NEVER be the flag a panic-only
-/// guard sets (the #2234-follow-up shape this replaces did exactly that):
-/// `watchdog_done = true` on an unproven panic path would make the loop
-/// return at the top with NO kill at all — worse than the pre-#2234
-/// baseline, which at least eventually timed out and killed. Guarding
-/// `watchdog_abandoned` instead can only ever ADD urgency (skip the
-/// deadline wait, kill sooner) and never SUPPRESS the one kill this thread
-/// exists to guarantee.
+/// (#2641) `watchdog_done` (the wait is proven over) skips the kill; `watchdog_abandoned` (a guard's Drop) only
+/// kills sooner. A panic-only guard must never set `watchdog_done`.
 fn run_watchdog(
     sandbox: darkmux_sandbox::SandboxHandle,
     inactivity_deadline: Arc<Mutex<Instant>>,
@@ -6595,60 +4323,19 @@ fn run_watchdog(
 ) -> WatchdogWake {
     loop {
         let wake = wait_for_watchdog_wake(&inactivity_deadline, &watchdog_done, &watchdog_abandoned);
-        // Race window: a natural exit can land in the final 500ms sleep of
-        // the wait. Re-check before firing to avoid stamping a spurious
-        // timeout on a clean exit (QA finding 2026-05-25).
+        // A natural exit can land in the final 500ms sleep: re-check before firing a spurious timeout.
         if watchdog_done.load(Ordering::SeqCst) {
             return WatchdogWake::Done;
         }
         match wake {
             WatchdogWake::Done => return WatchdogWake::Done,
-            // Only a genuine deadline expiry earns the "no proof-of-work
-            // signal" framing that `inactivity_timeout_stderr` builds from
-            // `timeout_fired`. Mark it BEFORE the kill so the post-wait
-            // detection sees the flag.
+            // Marked before the kill, so the post-wait detection sees it.
             WatchdogWake::DeadlineExpired => timeout_fired.store(true, Ordering::SeqCst),
-            // A different cause (the main thread panicked, not that the
-            // dispatch stalled). No in-process reader ever inspects
-            // `timeout_fired` on this path, but this function stays honest
-            // about WHY it is killing regardless of who, if anyone, later
-            // looks.
+            // A different cause, the main thread panicked: `timeout_fired` stays false.
             WatchdogWake::Abandoned => {}
         }
-        // (#2232) PERSISTENT, not fire-and-forget. This thread stays alive
-        // until the container is confirmed stopped or the attempts are
-        // exhausted; it used to fire one swallowed `docker kill` and return, so
-        // a single transient docker failure retired the only thing that could
-        // unblock the main thread's `wait_with_output()` — leaving a hung
-        // dispatch hung forever.
-        //
-        // Deliberately does NOT bail out on `watchdog_done`: the main thread
-        // sets that flag when its WAIT returns, which proves the docker CLI
-        // process ended, not that the container did (#2233's whole finding).
-        // Abandoning the kill there would re-open the orphan. The bound is the
-        // attempt budget instead, which keeps `dispatch`'s
-        // `watchdog_handle.join()` bounded WHENEVER THE DOCKER CLI RETURNS:
-        // ~3.75s of backoff plus however long the subprocesses take, and only
-        // on a dispatch that already timed out or was abandoned (a healthy one
-        // returns from the wait above without ever reaching this line).
-        //
-        // It is NOT a hard ceiling, and the ~3.75s figure covers only the
-        // sleeps. Every attempt is a blocking `Command::output()` and the
-        // docker CLI has no client-side timeout of its own, so a daemon that
-        // ACCEPTS a connection and never answers blocks this join for as long
-        // as the CLI hangs (measured against such a socket: `docker ps` still
-        // blocked at 41s, `docker kill` at 25s). Unchanged from before #2232 —
-        // in that hang class attempt 1 blocks and the retries are never
-        // reached, so the worst case is exactly the single fire-and-forget
-        // kill's. Bounding it means spawn-poll-kill instead of `output()`;
-        // `LmsHost`'s `DARKMUX_MODEL_LOAD_TIMEOUT_SECONDS` handling (#1276)
-        // already does exactly that and is the pattern to copy. (#2232)
-        //
-        // The kill + publish + warn sequence lives in `watchdog_finalize_kill`
-        // rather than inline here, because a `thread::spawn` closure is
-        // unreachable from a unit test and these were the three statements
-        // that decided whether the operator is told the truth. (#2232, round
-        // 3)
+        // (#2232, #2233) Persistent, and not ended by `watchdog_done`: a returned wait proves only the CLI ended. Not a hard
+        // ceiling: the docker CLI has no timeout, so a daemon that never answers blocks this join.
         if let Some(warning) =
             watchdog_finalize_kill(&sandbox, CONTAINER_KILL_BASE_BACKOFF, &kill_disposition)
         {
@@ -6667,20 +4354,8 @@ fn run_watchdog(
     }
 }
 
-/// (#2252) The deadline fired and the kill found NO container: `docker run` is
-/// still creating it (an inline `--image` pull can outlast the budget). Ending
-/// the watchdog there would leave the container, once it starts, with nothing
-/// able to stop it, so the deadline is re-armed for a full budget and the
-/// watchdog keeps watching. Returns whether it did; `false` for every other
-/// outcome (the container was killed, the kill is unconfirmed, the scope was
-/// abandoned) and once the main thread has proved the wait is over, in which
-/// case there is nothing left to watch.
-///
-/// `timeout_fired` is cleared on a re-arm: nothing has timed out yet, so the
-/// dispatch must not report an inactivity kill that never happened. The
-/// persistent kill itself is unchanged (see `run_watchdog`'s comment on why
-/// it must not bail on `watchdog_done`); only the decision to keep going is
-/// new.
+/// (#2252) No container yet (an `--image` pull can outlast the budget): re-arm for a full budget, clearing
+/// `timeout_fired`, so the container that starts is still watched.
 fn rearm_after_absent_kill(
     wake: WatchdogWake,
     kill_disposition: &AtomicU8,
@@ -6698,17 +4373,7 @@ fn rearm_after_absent_kill(
     true
 }
 
-/// `run_watchdog`'s wait: poll every 500ms until the main thread is done,
-/// the guard reports the scope abandoned, or the inactivity deadline passes.
-/// Each iteration reads the CURRENT deadline, which the tailer may have
-/// just reset on a compaction event.
-///
-/// The deadline is read BEFORE the abandonment flag, so an iteration that
-/// sees an expired deadline also sees any abandonment that happened before
-/// the deadline was last written, and abandonment wins the tie. That makes
-/// the returned cause exact rather than a race, which is what lets
-/// `spawn_guarded_watchdog_wiring_survives_a_real_thread_spawn` assert the
-/// cause instead of timing the thread.
+/// The deadline is read before the abandonment flag, so abandonment wins a tie and the returned cause is exact.
 fn wait_for_watchdog_wake(
     inactivity_deadline: &Mutex<Instant>,
     watchdog_done: &AtomicBool,
@@ -6729,21 +4394,7 @@ fn wait_for_watchdog_wake(
     }
 }
 
-/// (#2641 follow-up review, MUST FIX 1) Construct the watchdog's panic-safe
-/// `StopFlagGuard` AND spawn the real `run_watchdog` thread together, as ONE
-/// function — see `spawn_guarded_tailer`'s own doc for why this shape
-/// matters: a test that calls THIS exact function (not a hand-rolled
-/// `StopFlagGuard` stand-in) proves `dispatch()`'s own wiring, that the
-/// guard returned here really wraps the SAME `watchdog_abandoned` flag the
-/// really-spawned thread reads. `dispatch()` calls this one function to get
-/// both; there is no second, guard-less way in this file to obtain a
-/// watchdog thread. See
-/// `spawn_guarded_watchdog_wiring_survives_a_real_thread_spawn` in the test
-/// module for the red-prove: it calls this function with an inactivity
-/// deadline far in the future, panics immediately after, and asserts the
-/// real spawned thread woke because of the abandonment (not the deadline)
-/// and ran the persistent kill — the specific regression MUST FIX 2 found
-/// and this shape closes.
+/// (#2641) The guard and the real thread come from one function, so a test of it proves `dispatch()`'s wiring.
 #[allow(clippy::too_many_arguments)]
 fn spawn_guarded_watchdog(
     watchdog_abandoned: &Arc<AtomicBool>,
@@ -6754,15 +4405,10 @@ fn spawn_guarded_watchdog(
     kill_disposition: Arc<AtomicU8>,
     inactivity_secs: u64,
 ) -> (StopFlagGuard, thread::JoinHandle<WatchdogWake>) {
-    // Armed the moment this function is called — see `StopFlagGuard`'s own
-    // doc. The caller holds the returned guard to the natural end of its
-    // own scope (never dropped early), so it backstops every panic between
-    // this point and the caller's return.
+    // Armed at once; the caller holds it to the end of its scope, so it backstops every panic after this point.
     let guard = StopFlagGuard(Arc::clone(watchdog_abandoned));
     let abandoned = Arc::clone(watchdog_abandoned);
-    // (#2643) Named via `spawn_detached_named` — see its doc comment — so an
-    // env read inside `run_watchdog` attributes back to the spawning
-    // thread's name instead of logging `<unnamed>`.
+    // (#2643) Named, so an env read in `run_watchdog` attributes to the spawning thread.
     let handle = crate::concurrent_dispatch::spawn_detached_named(move || {
         run_watchdog(
             sandbox,
@@ -6777,64 +4423,21 @@ fn spawn_guarded_watchdog(
     (guard, handle)
 }
 
-/// (#2233) RAII backstop for the container itself, over the window between a
-/// successful `cmd.spawn()` and the point `wait_with_output()` takes
-/// responsibility for it. Same shape `DispatchBookendGuard` uses for the
-/// flow records, applied to the process the dispatch just started.
-///
-/// The gap it closes: the remote-auth stdin block runs IMMEDIATELY after
-/// spawn (before the tailer, the watchdog, and the sampler exist) and carries
-/// two `?` early returns — a missing stdin handle, and a failed/partial
-/// `write_remote_auth_header_stdin`. Both used to return an error to the
-/// caller while the container it had just started was still ALIVE, with
-/// nothing scheduled to stop it: `PidRegistration`'s Drop deregisters only
-/// (its own doc, and `dispatch`'s spawn-site comment, both say a `Child` is
-/// not killed on drop), and the inactivity watchdog — the thing that would
-/// eventually `docker kill` it — has not been spawned yet at that point. The
-/// container went on running (blocked on the stdin it never got, or looping
-/// without auth after the dropped pipe delivered EOF) and held its LMStudio
-/// model load the whole time, which the NEXT dispatch's residency planning
-/// assumes is free. Every `?` BEFORE the spawn is clean — the bookend guard
-/// is armed at `bookend.open` and no container exists yet.
-///
-/// `disarm()` at the hand-off is what keeps a HEALTHY dispatch from killing
-/// its own container at scope exit; see the disarm call site's comment for
-/// why that specific point is the hand-off.
-///
-/// Double-kill is a non-issue: the Drop routes through `kill_dispatch_sandbox`,
-/// which is fire-and-forget (`let _ = …output()`), so killing a container the
-/// watchdog already SIGKILLed — or one that exited on its own — is a docker
-/// CLI error nobody reads, exactly as it already is for the watchdog and the
-/// wait-error teardown racing each other today. No liveness/exit check is
-/// added here on purpose: any such check would be a TOCTOU read on state the
-/// container can change between the check and the kill.
-///
-/// Panic paths come free with the shape (Drop runs on unwind), same as the
-/// bookend guard's — no extra machinery for it.
+/// (#2233) Kills the container on any exit between spawn and the hand-off to the wait: the stdin auth write can `?`
+/// before the watchdog exists, leaving a live container holding its model load.
 struct ContainerKillGuard {
-    /// (#3112) The sandbox as spawned: see [`kill_dispatch_sandbox`].
     sandbox: darkmux_sandbox::SandboxHandle,
     armed: bool,
 }
 
 impl ContainerKillGuard {
-    /// Armed on construction — call this the moment the spawn succeeds, so
-    /// there is no window the container exists unguarded.
+    /// Call it the moment the spawn succeeds, so the container is never unguarded.
     fn new(sandbox: darkmux_sandbox::SandboxHandle) -> Self {
         Self { sandbox, armed: true }
     }
 
-    /// Hand the container off — call this ONLY once the container is known
-    /// to have exited, which in practice means a `wait_with_output()` result
-    /// whose `status.success()` is true.
-    ///
-    /// Deliberately NOT "call this when the wait returns": `wait_with_output`
-    /// returning `Ok` proves the docker CLI process ended, not the container.
-    /// A SIGKILL on the CLI pid closes the pipes and returns `Ok` with a
-    /// signal-killed status while the container stays `Up` under dockerd
-    /// (measured — see the NEW-1 comment at the wait site). Disarming on the
-    /// bare `Ok` therefore forfeits exactly the orphan this guard exists to
-    /// catch.
+    /// Only once the container is known to have exited (`status.success()`): an `Ok` wait proves only the CLI ended,
+    /// and a SIGKILLed CLI leaves the container `Up`.
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -6848,31 +4451,8 @@ impl Drop for ContainerKillGuard {
     }
 }
 
-/// (#2614 review, "Also fix" — wrong problem surfaced) A `--resume-from`
-/// aimed at a role that resolves to the bare hosted single-shot path (a
-/// remote profile + a tool-less role, per `container_path_required`) can
-/// NEVER be honored — that path has no container, no workspace, no
-/// checkpoint to resume into (see `dispatch()`'s own copy of this refusal
-/// a few lines down for the full "why not built" reasoning). Before this
-/// existed, `StepKind::resume_precheck`'s scheduler-level gate validated
-/// checkpoint CONTENT first and unconditionally — so an invalid/missing
-/// checkpoint on exactly this role shape surfaced "RESUME CHECKPOINT NOT
-/// FOUND", the operator would go fix the checkpoint, redispatch, and only
-/// THEN hit this refusal. Two rounds of confusion for what is really one,
-/// more fundamental blocker — the same misattribution class #2585 exists
-/// to close, reached from the opposite direction (right problem surfaced
-/// too LATE instead of the wrong problem surfaced too EARLY).
-///
-/// Called from `StepKind::resume_precheck` BEFORE
-/// `validate_resume_checkpoint_content`, so this refusal wins regardless of
-/// whether a checkpoint even exists under `resume_from`. `Ok(())` for every
-/// other case: no `resume_from` set, a local dispatch, or a remote dispatch
-/// that resolves to the agentic-remote CONTAINER path (a tool-granting
-/// role) — all of which either have nothing to check here or go on to the
-/// ordinary checkpoint gate. Role + profile resolution only (`load_roles`,
-/// the profile registry) — no LMStudio call, no residency action, cheap
-/// enough to run ahead of the wave the same way the checkpoint content
-/// check itself is.
+/// (#2614) Called before `validate_resume_checkpoint_content`, so the one fundamental blocker is reported first:
+/// the bare hosted path has nothing to resume into.
 pub(crate) fn refuse_resume_on_bare_hosted_path(opts: &DispatchOpts) -> Result<()> {
     if opts.resume_from.is_none() {
         return Ok(());
@@ -6886,23 +4466,8 @@ pub(crate) fn refuse_resume_on_bare_hosted_path(opts: &DispatchOpts) -> Result<(
     bail!(resume_from_bare_hosted_refusal(&opts.role_id));
 }
 
-/// (#2614 review, Also-fix — duplication) Single source of truth for the
-/// refusal text `refuse_resume_on_bare_hosted_path` above and `dispatch()`'s
-/// own inline `dispatch_unmanaged` guard below both emit — before this, the
-/// two sites carried a byte-identical ten-line message hand-copied twice,
-/// which is exactly the drift risk this same commit's own rationale (for
-/// deleting the CLI wrapper's duplicate resume-checkpoint hoist) argues
-/// against. `dispatch()`'s own call site still duplicates the CALL to this
-/// function (`bail!(resume_from_bare_hosted_refusal(&opts.role_id))`), not
-/// the message text — `every_dispatch_unmanaged_call_site_is_guarded_
-/// against_resume_from`'s textual scanner requires the guard's `if` block
-/// to contain a diverging construct naming the anchor phrase, and
-/// deliberately does not chase that anchor into an ordinary helper
-/// function a block merely calls (see that test's own doc for why); its
-/// escape valve for exactly this case — "extend this test to also scan
-/// the helper" — is what `resume_from_guard_precedes` does for THIS named
-/// function specifically, so both call sites can share one string without
-/// silently defeating that scan.
+/// (#2614) The one refusal text both sites emit; `resume_from_guard_precedes` follows this helper, so the
+/// conformance scan still covers both.
 pub(crate) fn resume_from_bare_hosted_refusal(role_id: &str) -> String {
     format!(
         "darkmux dispatch: --resume-from is not supported on the \
@@ -6918,22 +4483,14 @@ pub(crate) fn resume_from_bare_hosted_refusal(role_id: &str) -> String {
     )
 }
 
-/// (#2902 step 5, #3035) The `endpoints` id a container dispatch's per-turn
-/// usage records carry: the brain's endpoint, when it was named by id (hosted
-/// or managed alike); `None` when the profile model names none. What an
-/// endpoint's window budget sums those turns by.
+/// (#2902, #3035) The id an endpoint's window budget sums a container run's turns by.
 fn tailer_endpoint_id(target: Option<&crate::target::Target>) -> Option<String> {
     target.and_then(|t| t.endpoint.named_id().map(str::to_string))
 }
 
-/// The runtime's built-in per-call completion cap (`loop_runner::
-/// MAX_TOKENS_PER_CALL`), what a container turn that reports no usage is
-/// charged when `runtime.max_tokens_per_call` is unset.
+/// What a container turn with no usage is charged when `runtime.max_tokens_per_call` is unset.
 const RUNTIME_MAX_TOKENS_PER_CALL: u32 = 10_000;
 
-/// (#3035) The bucket for one container dispatch's token cap
-/// (`limits.tokens_per_dispatch` on its brain's endpoint), when the target
-/// has one that counts. The tailer settles each model call into it.
 fn dispatch_cap_for(
     target: Option<&crate::target::Target>,
 ) -> Result<Option<Mutex<crate::dispatch_budget::DispatchBudget>>> {
@@ -6942,8 +4499,7 @@ fn dispatch_cap_for(
     Ok(bucket.counts().then(|| Mutex::new(bucket)))
 }
 
-/// `e` with [`residency_lost_detail`]'s explanation attached when its
-/// message says darkmux's own namespaced instance went away (#2240).
+/// (#2240) Explains a namespaced instance that went away.
 fn with_residency_lost_context(model_id: &str, e: anyhow::Error) -> anyhow::Error {
     match residency_lost_detail(model_id, &format!("{e:#}")) {
         Some(msg) => e.context(msg),
@@ -6951,10 +4507,7 @@ fn with_residency_lost_context(model_id: &str, e: anyhow::Error) -> anyhow::Erro
     }
 }
 
-/// (#3035) A managed endpoint's limits ahead of the container-free local
-/// single-shot: its window gate (behind a heartbeat for the hosted path's
-/// reason: a call the gate holds is live work, and only an endpoint that HAS
-/// a window budget can hold one), then this dispatch's token cap bucket.
+/// (#3035) The heartbeat is only for an endpoint with a window budget, the one case the gate can hold.
 fn admit_local_single_shot(
     opts: &DispatchOpts,
     target: Option<&crate::target::Target>,
@@ -6974,8 +4527,6 @@ fn admit_local_single_shot(
     dispatch_cap_for(target)
 }
 
-/// (#3035) Settle the local single-shot's reply into its dispatch cap, when
-/// the managed endpoint sets one that counts.
 fn settle_local_single_shot(
     bucket: Option<&Mutex<crate::dispatch_budget::DispatchBudget>>,
     charge: u64,
@@ -6987,12 +4538,8 @@ fn settle_local_single_shot(
     }
 }
 
-/// (#2902 step 5, #3035) The in-run half of a container brain's window budget:
-/// a pacer that pauses the runtime BETWEEN turns through the thermal governor's
-/// pace file (reason `budget`), for a managed brain and a hosted one alike. At
-/// the start, and on a single-shot call, the same budget is held by the
-/// polling gate (`crate::budget::admit_endpoint`) instead. `None` when the
-/// endpoint has no counting window.
+/// (#2902, #3035) Between turns the pacer pauses the runtime through the pace file (reason `budget`); at the start
+/// and on a single shot, `crate::budget::admit_endpoint` holds the budget.
 fn pacer_for(
     target: Option<&crate::target::Target>,
     config_path: Option<&str>,
@@ -7003,21 +4550,12 @@ fn pacer_for(
         .map(|b| crate::budget::BudgetPacer::new(b, config_path.map(str::to_string))))
 }
 
-/// A classified route as its two halves: the hosted pieces
-/// (role, system prompt, target) and the managed target.
 type SplitRoute = (Option<HostedRoute>, Option<crate::target::Target>);
 
-/// A hosted route's pieces: the role, its system prompt, the target, and
-/// what the prompt was built from (#3363).
 type HostedRoute = (crate::types::Role, String, crate::target::Target, crate::role_inputs::PromptProvenance);
 
-/// [`DispatchRoute`] as its hosted and managed halves (at most one is set).
-/// (#3448) Make `target`'s model resident when it runs on a server darkmux
-/// starts, recording each `dispatch.model.*` (and `dispatch.queue.*`) step
-/// through `record`; `None` for any other target. (#3504) A busy model
-/// waits as `wait` says. (#3574) Nothing is made resident for a model
-/// rec's own server serves, and a refusal `own` decided is returned, both
-/// as `own` (decided before `dispatch.start`) says.
+/// (#3448) Make `target`'s model resident on a server darkmux starts. (#3504) A busy model waits as `wait` says.
+/// (#3574) Nothing is made resident for a model rec's own server serves.
 fn engine_resident(
     target: &crate::target::Target,
     own: &crate::engine_dispatch::OwnRoute,
@@ -7030,9 +4568,6 @@ fn engine_resident(
     crate::engine_dispatch::prepare(target, own, wait, &mut |n, p| record(model_record(n, p)))
 }
 
-/// (#3448) The `dispatch.error` payload of a container dispatch whose model
-/// could not be made resident, carrying the refusal's code (none for a
-/// queued wait its run's stop ended).
 fn refusal_terminal(
     refusal: &crate::engine_dispatch::NotResident,
     wall_ms: u64,
@@ -7046,10 +4581,7 @@ fn refusal_terminal(
     payload
 }
 
-/// The `dispatch.error` of a container that never started because darkmux
-/// refused a load it needs (its compactor's, for memory), carrying the
-/// refusal's code; `None` for any other launch failure, which the bookend
-/// guard closes.
+/// A refused load the container needs (its compactor's) closes with its code; any other failure is the guard's.
 fn refused_launch_terminal(err: &anyhow::Error, wall_ms: u64, endpoint: Option<&str>, resume_from: Option<&std::path::Path>) -> Option<darkmux_flow::Payload> {
     let code = crate::engine_dispatch::refusal_code(err)?;
     let (mut payload, _) = ended_mid_run_terminal(&format!("{err:#}"), wall_ms, &TrajectorySummary::default(), endpoint, resume_from, None);
@@ -7059,15 +4591,12 @@ fn refused_launch_terminal(err: &anyhow::Error, wall_ms: u64, endpoint: Option<&
     Some(payload)
 }
 
-/// Close `bookend` with `refused`, the terminal of a refused launch; the
-/// guard closes any other.
 fn close_if_refused(bookend: &mut DispatchBookendGuard<'_>, refused: Option<darkmux_flow::FlowRecord>) {
     if let Some(record) = refused {
         bookend.close(record);
     }
 }
 
-/// (#3448) The flow payload of one `engine_dispatch` note.
 fn model_record(note: crate::engine_dispatch::Note, p: darkmux_flow::payload::DispatchModelPayload) -> darkmux_flow::Payload {
     use crate::engine_dispatch::Note;
     match note {
@@ -7080,8 +4609,7 @@ fn model_record(note: crate::engine_dispatch::Note, p: darkmux_flow::payload::Di
 }
 
 fn split_route(route: Option<DispatchRoute>) -> SplitRoute {
-    // (#316) Every dispatch is split here once, so a model on an engine that
-    // loads on request is announced once.
+    // (#316) Split here once, so a model on an engine that loads on request is announced once.
     if let Some(DispatchRoute::Unmanaged { target, .. }) = &route {
         if let Some(notice) = engine_switch_notice(&target.model) {
             eprintln!("{notice}");
@@ -7096,26 +4624,15 @@ fn split_route(route: Option<DispatchRoute>) -> SplitRoute {
     }
 }
 
-/// (#2902 step 5, #3035) A container brain calls its endpoint from inside
-/// the container, turn after turn, whether that endpoint is hosted or a
-/// managed local one: either carries limits. Its window budget is checked
-/// HERE, before the container (or its image) is touched: a `wait` holds the
-/// start, reported, and a stopped run (Ctrl-C, `mission abort`) returns
-/// before anything was sent. Between turns the host sampler's budget pacer
-/// takes over, pausing the runtime through the pace file the way the thermal
-/// governor does.
+/// (#2902, #3035) The window budget is checked before the container or its image is touched; a stopped run
+/// returns before anything is sent. Between turns the budget pacer takes over.
 fn admit_container_start(
     opts: &DispatchOpts,
     execution: &ExecutionId,
     target: Option<&crate::target::Target>,
 ) -> Result<()> {
     let Some(t) = target else { return Ok(()) };
-    // (#2902 step 5 review) A held start is live work: a heartbeat while
-    // the gate may wait (no bookend: contract 2 keeps those around model
-    // work). Only for an endpoint that HAS a budget, the one case the
-    // gate can hold (a heartbeat costs a spawn and a Redis round trip,
-    // ~250 ms, on every hosted start). Dropped when the gate returns;
-    // the container path's own emitter takes over from there.
+    // A held start is live work: a heartbeat only for an endpoint with a budget, since one costs ~250 ms per start.
     let _gate_beat = matches!(crate::budget::EndpointBudget::of(&t.endpoint), Ok(Some(_))).then(|| {
         darkmux_flow::session_presence::spawn_session_emitter(
             &opts.session,
@@ -7136,11 +4653,7 @@ fn admit_container_start(
     )
 }
 
-/// (#3682) Whether `opts`' workspace is mounted read-only: when asked
-/// (`--workspace-read-only`, a step's `workspace_read_only`), or when its
-/// role's palette grants neither `write` nor `edit` ([`palette_is_read_only`]).
-/// A role that doesn't resolve here keeps what was asked; its dispatch
-/// refuses it later, as before.
+/// (#3682) Read-only when asked, or when the role may neither write nor edit. An unresolved role keeps what was asked.
 pub(crate) fn workspace_read_only_for(opts: &DispatchOpts) -> bool {
     opts.workspace_read_only
         || crate::role_inputs::resolve_role(opts)
@@ -7149,54 +4662,28 @@ pub(crate) fn workspace_read_only_for(opts: &DispatchOpts) -> bool {
             .is_some_and(|r| palette_is_read_only(&r.role.tool_palette))
 }
 
-/// (#3682) A palette whose tools the model gets include neither `write` nor
-/// `edit`. An empty palette is the runtime's whole catalog, so it is not.
+/// (#3682) An empty palette is the runtime's whole catalog, so it is not read-only.
 pub(crate) fn palette_is_read_only(palette: &crate::types::ToolPalette) -> bool {
     compute_runtime_allowed_tools(palette).is_some_and(|tools| !tools.iter().any(|t| t == "write" || t == "edit"))
 }
 
-/// A container dispatch end to end: the refusals and the route first, then
-/// everything the container needs before its `dispatch.start`, then the run
-/// itself ([`run_container`]), which owns the bookends.
 pub fn dispatch(mut opts: DispatchOpts) -> Result<DispatchResult> {
-    // A stopped run starts nothing: no container, no model call, and no
-    // record (an execution that never started opens no `dispatch.start`, as
-    // a `dispatch.map` item the stop kept from starting opens none). Every
-    // host-side caller comes through here, so a crawl unit's next draw, a lab
-    // repeat or a mission step that reaches it after the stop is refused
-    // before anything is spawned.
+    // A stopped run starts nothing and opens no `dispatch.start`; every host-side caller comes through here.
     if darkmux_types::interrupt::is_set() {
         bail!("{}: the dispatch of role `{}` did not start", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL, opts.role_id);
     }
-    // (#2947) Bad enum config refuses FIRST: before the daemon nudge, the
-    // ack gate, any session id or flow record. Every host-side dispatch
-    // (radio, acp, mission steps, crawl units, lab providers, the fleet
-    // runner) comes through here or `dispatch_local_single_shot`, so this
-    // is the one place that covers them all. Deliberately NOT gated on
-    // `opts.skip_preflight`: that flag skips the Docker/daemon probe, and a
-    // bad config value is not a probe result that could be stale.
+    // (#2947) Bad enum config refuses first, for every host-side dispatch. Not gated on `skip_preflight`: a bad value
+    // is not a stale probe result.
     crate::user_files::preflight_with(darkmux_types::config_enum::Scope::Dispatch, opts.config_path.as_deref())?;
-    // (#3682) A role that may neither write nor edit runs with its workspace
-    // mounted read-only, so `exec` can't write there either. Decided here,
-    // before anything reads the flag (the resume gate, the mount, the
-    // execution record), for every host-side dispatch.
+    // (#3682) Decided before anything reads the flag, so `exec` cannot write a read-only role's workspace either.
     opts.workspace_read_only = workspace_read_only_for(&opts);
-    // 0. Pre-flight: nudge the operator if the daemon isn't up. The
-    //    dispatch will still write flow records to disk, but they
-    //    won't be observable in the viewer until the daemon comes up.
-    //    Non-blocking; the dispatch proceeds either way (#104 S3).
+    // (#104) Non-blocking: records still reach disk while the daemon is down.
     darkmux_flow::daemon_probe::nudge_if_daemon_unreachable("dispatch");
 
-    // (#2162) A pure `SystemTime::now()` read with no dependency on anything
-    // computed after it. Needed by the resume-checkpoint hoist below (to name
-    // the intended no-`--workdir` workspace path) and (#2902 step 5) by the
-    // agentic-remote budget gate just below, which names the session id.
     let unix_micros = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros())
         .unwrap_or(0);
-    // One execution, whichever way this dispatch runs (hosted single-shot or
-    // container): every record of it below names this id.
     let execution = execution_for(opts.resume_from.as_deref());
     let brain = match route_hosted_or_container(&opts, &execution)? {
         ControlFlow::Break(hosted) => return Ok(hosted),
@@ -7206,76 +4693,34 @@ pub fn dispatch(mut opts: DispatchOpts) -> Result<DispatchResult> {
     run_container(&opts, &execution, run)
 }
 
-/// The brain a container dispatch runs with: a hosted endpoint's model
-/// staffing the container (agentic-remote, #1187), or a managed target
-/// (#3035), or neither (a local LMStudio model resolved later).
 struct ContainerBrain {
-    /// (#1187) The resolved remote model, carried past the route.
     agentic_pm: Option<crate::target::Target>,
     managed_pm: Option<crate::target::Target>,
 }
 
 impl ContainerBrain {
-    /// (#3035) The endpoint whose limits this container run is held to:
-    /// its window gate, its per-dispatch cap and its `endpoint_id` stamp.
     fn limits_pm(&self) -> Option<&crate::target::Target> {
         self.agentic_pm.as_ref().or(self.managed_pm.as_ref())
     }
 }
 
-/// (#1177 / #1187) A resolved model naming a remote OpenAI-compatible
-/// endpoint forks two ways, decided by whether the ROLE grants any tools:
-///
-///   - Tool-less role (e.g. `pr-reviewer`, empty `tool_palette.allow`) →
-///     the light single-shot `dispatch_unmanaged` path: one chat-completions
-///     call, no Docker, no container. Structurally can't use tools
-///     anyway, so the heavier container path would add cost for nothing.
-///   - Tool-granting role (e.g. `code-reviewer`) → falls through to the
-///     SAME container path local dispatches use, just with the remote
-///     endpoint's URL + auth threaded into the container as its "brain"
-///     instead of local LMStudio (#1187 — agentic-remote). `agentic_pm`
-///     carries the resolved remote model forward past this point.
-///
-/// `Break` carries the finished hosted single-shot result; `Continue` the
-/// container path's brain.
+/// (#1177, #1187) A tool-less role takes the single-shot path; a tool-granting one takes the container with the
+/// remote brain threaded in.
 fn route_hosted_or_container(
     opts: &DispatchOpts,
     execution: &ExecutionId,
 ) -> Result<ControlFlow<DispatchResult, ContainerBrain>> {
-    // (#3035) A managed target's endpoint carries limits like any other: its
-    // window gate, its per-dispatch cap and its `endpoint_id` stamp.
+    // (#3035) A managed target's endpoint carries limits like any other.
     let (hosted, managed_pm) = split_route(route_dispatch(opts)?);
     let mut agentic_pm: Option<crate::target::Target> = None;
     if let Some((role, system_prompt, pm, provenance)) = hosted {
-        // (#1199) `force_container` routes even a tool-less role through the
-        // container/agentic path so benches get one consistent substrate
-        // (trajectory + per-turn telemetry) regardless of where the brain is.
+        // (#1199) `force_container` puts even a tool-less role in the container, so benches get one substrate.
         if container_path_required(&role, opts.force_container) {
             agentic_pm = Some(pm);
         } else {
-            // (#2561) `dispatch_unmanaged` never reads `resume_from` — it has
-            // no checkpoint, no container, nothing to resume INTO. Before
-            // #2561 this fell straight through to the HTTP call below,
-            // silently starting a fresh single-shot dispatch (real token
-            // spend, success exit) under a flag that looked like it would
-            // resume. Refuse HERE, before `dispatch_unmanaged` is even
-            // called — no HTTP request goes out, no `dispatch.start`
-            // record is emitted, no tokens spend. This is the same
-            // promise `validate_resume_checkpoint` states for the container
-            // path ("darkmux never silently starts a dispatch fresh under
-            // a name that looked like a resume"); this is what makes it
-            // true here too. Supporting resume on this path is a design
-            // question, not a bug fix — the checkpoint records a
-            // CONTAINER workspace, and this path has none — so it is
-            // deliberately NOT built; the fix is refusal.
+            // (#2561) The single-shot path has nothing to resume into: refuse before any request, record or spend.
             if opts.resume_from.is_some() {
-                // (#2614 review, Also-fix — duplication) The message text
-                // itself lives in ONE place, `resume_from_bare_hosted_
-                // refusal` (see its own doc). This call site still
-                // duplicates the CALL, not the string — see that
-                // function's doc and `resume_from_guard_precedes`'s own
-                // "named helper" chase for why the conformance scan below
-                // still covers this guard.
+                // (#2614) The text lives in `resume_from_bare_hosted_refusal`; the conformance scan follows it.
                 bail!(resume_from_bare_hosted_refusal(&opts.role_id));
             }
             return dispatch_unmanaged(opts, execution, &system_prompt, &provenance, &pm, opts.lab_inputs.is_none())
@@ -7285,64 +4730,38 @@ fn route_hosted_or_container(
     Ok(ControlFlow::Continue(ContainerBrain { agentic_pm, managed_pm }))
 }
 
-/// Everything a container dispatch settles before its `dispatch.start`.
 struct ContainerRun {
-    // Field order is drop order: the workspace cleanup, then the execution
-    // lock, as when both were `dispatch()`'s own locals.
-    /// (#888) Reclaims an auto workspace on an early exit; disarmed once the
-    /// terminal record is written.
+    // Field order is drop order: the workspace cleanup, then the execution lock.
+    /// (#888) Disarmed once the terminal record is written.
     workspace_cleanup: AutoWorkspaceCleanup,
-    /// Held, with this dispatch's own, until the run returns; see
-    /// [`resume_preflight`].
     _execution_lock: ExecutionLock,
     brain: ContainerBrain,
     image: RuntimeImage,
     role: crate::types::Role,
     system_prompt: String,
-    /// (#3363) What `system_prompt` was built from, for `dispatch.start`.
     provenance: crate::role_inputs::PromptProvenance,
     allowed_tools: Option<Vec<String>>,
     model: String,
     resolved_profile: String,
-    /// (#1187 follow-up) The hosted brain's route label, raw.
     unmanaged_endpoint_raw_label: Option<String>,
     workspace: PathBuf,
     host_out: PathBuf,
-    /// (#1187) The hosted brain's auth header, held only here until it is
-    /// piped over the container's stdin.
+    /// (#1187) Held only here until it is piped over the container's stdin.
     remote_auth: Option<(String, String)>,
-    /// (#3574) What rec's own server means for this run, decided before
-    /// its `dispatch.start` ([`container_brain_route`]).
+    /// (#3574) Decided before its `dispatch.start` ([`container_brain_route`]).
     own_route: crate::engine_dispatch::OwnRoute,
-    /// (#3507) Held for the whole run, on the LM Studio job model and then
-    /// the compactor ([`crate::lms_room::hold_dispatch_models`]).
+    /// (#3507) Held for the whole run ([`crate::lms_room::hold_dispatch_models`]).
     lease: darkmux_types::residency_lease::LeaseGuard,
-    /// The job model the lease holds: an LM Studio load darkmux made for
-    /// this dispatch, `None` on any other route.
     leased_job: Option<String>,
-    /// (#3561) The sandbox's managed Node, set once `dispatch.start` is
-    /// written (a first use fetches it, recorded on the run's session);
-    /// empty in a container.
+    /// (#3561) Set once `dispatch.start` is written, since a first use fetches it; empty in a container.
     toolchain: darkmux_sandbox::toolchain::Toolchain,
-    /// The dispatch's one read of `runtime.sandbox` ([`dispatch_sandbox`]),
-    /// for every message after the launch (the listener watch's way back).
     sandbox: darkmux_sandbox::Selection,
-    /// (#3236) The workspace as it was right before the sandbox started,
-    /// read in `run_container`; what the terminal record and the envelope
-    /// describe its changes against.
+    /// (#3236) The workspace right before the sandbox started, what the run's changes are measured against.
     workspace_baseline: Option<crate::workspace_changes::WorkspaceBaseline>,
 }
 
-/// The one read of `runtime.sandbox` for a container dispatch: the read
-/// the caller already made and rendered the message for
-/// (`DispatchOpts::sandbox`, a refusal included), else the setting now.
-/// Everything after it (the resume check, the origin stamp, the prompt, the
-/// runtime image and its Docker remedies, the model URLs, the launch) takes
-/// this value, so they agree by construction. Within one process every read
-/// returns the same value today (`config.json` is cached once per process,
-/// and nothing in darkmux sets `DARKMUX_SANDBOX`), so this is not a race
-/// fix: it keeps the agreement from resting on that cache. A setting that
-/// names no backend this host can run refuses the dispatch here (contract 9).
+/// Every later step takes this one read of `runtime.sandbox`, so they agree by construction. An unknown backend
+/// refuses here (contract 9).
 fn dispatch_sandbox(opts: &DispatchOpts) -> Result<darkmux_sandbox::Selection> {
     match &opts.sandbox {
         Some(read) => read.clone().map_err(|why| anyhow!(why)),
@@ -7350,31 +4769,20 @@ fn dispatch_sandbox(opts: &DispatchOpts) -> Result<darkmux_sandbox::Selection> {
     }
 }
 
-/// The dispatch's sandbox ([`dispatch_sandbox`]), then, for a resume, the
-/// image it runs on and its origin's lock, checked against that sandbox
-/// ([`resume_preflight`]).
 fn sandbox_and_resume(opts: &DispatchOpts) -> Result<(darkmux_sandbox::Selection, Option<String>, ExecutionLock)> {
     let sandbox = dispatch_sandbox(opts)?;
     let (image_arg, lock) = resume_preflight(opts.resume_from.as_deref(), opts.image.as_deref(), sandbox.kind)?;
     Ok((sandbox, image_arg, lock))
 }
 
-/// The container path up to its `dispatch.start`: the resume preflight and
-/// the budget gate, the workdir's git check, the image, the role and its
-/// prompt, the workdir and any resume checkpoint, (#3574) where the hosted
-/// brain sends and its credential, the model, the workspace and the
-/// out-dir. The first refusal wins, and none of them emits a bookend.
+/// The first refusal wins, and none of them emits a bookend.
 fn prepare_container_run(
     opts: &DispatchOpts,
     execution: &ExecutionId,
     unix_micros: u128,
     brain: ContainerBrain,
 ) -> Result<ContainerRun> {
-    // A resume runs on the image its origin recorded and is the only live
-    // execution of that origin; see [`resume_preflight`]. Settled BEFORE the
-    // budget gate: a resume that is going to be refused must not first sit in
-    // a `wait` on the endpoint's window, behind the very run it collides with.
-    // The lock is held, with this dispatch's own, until the run returns.
+    // Settled before the budget gate: a resume that will be refused must not wait behind the run it collides with.
     let (sandbox, image_arg, mut execution_lock) = sandbox_and_resume(opts)?;
     let kind = sandbox.kind;
     admit_container_start(opts, execution, brain.limits_pm())?;
@@ -7388,12 +4796,11 @@ fn prepare_container_run(
         kind,
     )?;
     let workspace_plan = plan_workspace(opts, unix_micros)?;
-    // (#3574) Where the hosted brain sends, decided before anything names it.
+    // (#3574) Decided before anything names it.
     let (brain, own_route, remote_auth) = container_brain_route(opts, brain)?;
     let (model, resolved_profile, unmanaged_endpoint_raw_label, preflight_hold) =
         resolve_container_model(&role, opts, brain.agentic_pm.as_ref())?;
     let (lease, leased_job) = lease_lmstudio_job(opts, &brain, &model)?;
-    // The run's own lease holds the job model now.
     drop(preflight_hold);
     record_split_gitdirs(opts, execution, &model, &workdir_split_gitdirs, kind);
     let (workspace, workspace_cleanup, host_out) = materialize_dirs(
@@ -7430,50 +4837,26 @@ fn prepare_container_run(
     })
 }
 
-/// (contract 6) The system prompt as a `kind` sandbox's runtime sends it:
-/// `/workspace` named as that sandbox's model sees `workspace` (a container:
-/// unchanged; a sandbox on the host: the current directory, #3654, never the
-/// workspace's host path), by the runtime's path-boundary rule. The dispatch
-/// records the hash of this text and passes it as `--system`, which the
-/// runtime sends byte for byte, so `system_sha256` is the hash of the bytes
-/// sent on every backend.
+/// (contract 6) The prompt as this sandbox's runtime sends it byte for byte, so `system_sha256` hashes the bytes
+/// sent on every backend. A host sandbox names the current directory (#3654).
 pub(crate) fn system_prompt_as_sent(prompt: String, kind: Option<darkmux_sandbox::BackendKind>, workspace: &Path) -> String {
     use crate::mission_config::workspace_paths::{model_root, named_as};
     named_as(&prompt, model_root(kind, workspace))
 }
 
-/// (contract 6) [`system_prompt_as_sent`] for the backend `image` was
-/// resolved for, the one that runs the dispatch.
 fn run_system_prompt(prompt: String, image: &RuntimeImage, workspace: &Path) -> String {
     system_prompt_as_sent(prompt, Some(image.kind), workspace)
 }
 
-/// The backend that launches a dispatch on `image`: the one it was resolved
-/// for, never the setting read again (a model load can sit between them).
+/// Never the setting read again: a model load can sit between them.
 fn run_backend(image: &RuntimeImage) -> &'static dyn darkmux_sandbox::SandboxBackend {
     darkmux_sandbox::backend_of(image.kind)
 }
 
-/// The container brain after [`container_brain_route`]: the brain, the route
-/// it was decided on, and the credential for the server it now names.
 type RoutedBrain = (ContainerBrain, crate::engine_dispatch::OwnRoute, Option<(String, String)>);
 
-/// (#3574) The container's hosted brain as the run sends to it, what rec's
-/// own server means for it, and the auth header it sends: decided before the
-/// run's records name the brain, so its route label, its `--chat-url` and
-/// its credential all name the same server.
-///
-/// (#1187) Agentic-remote: resolve the auth header from Keychain (host-side,
-/// same `remote_auth_header` the light single-shot path uses). Deliberately
-/// held ONLY in this local variable, never written to any file or env var
-/// — `bash` has no `/workspace`-escape check (unlike `read`/`write`/`edit`;
-/// it's the deliberate general-purpose escape hatch), so a mounted
-/// secret-bearing file is reachable by a model-issued `cat`, and an env var
-/// is reachable even more trivially (`env`, visible to every process, no
-/// permission gate at all). Instead, once the container spawns, the
-/// secret is piped over its STDIN — a channel the container reads exactly
-/// once at startup, before the agent loop (and any chance of a tool call)
-/// exists, and which leaves no artifact on any filesystem afterward.
+/// (#3574) Decided before the run's records name the brain, so its label, `--chat-url` and credential agree.
+/// (#1187) The secret is held only in memory and piped over stdin, never a file or env var `bash` could read.
 fn container_brain_route(
     opts: &DispatchOpts,
     brain: ContainerBrain,
@@ -7485,9 +4868,7 @@ fn container_brain_route(
     Ok((ContainerBrain { agentic_pm, ..brain }, own, remote_auth))
 }
 
-/// (#3507) The LM Studio route's job model, leased as soon as it is
-/// resident, for the life of the run; on any other route the lease starts
-/// empty (the compactor may join it).
+/// (#3507) Leased as soon as it is resident, for the life of the run.
 fn lease_lmstudio_job(
     opts: &DispatchOpts,
     brain: &ContainerBrain,
@@ -7499,52 +4880,8 @@ fn lease_lmstudio_job(
     Ok((lease, leased_job))
 }
 
-/// (#2294) PREFLIGHT: does this workdir's git directory live outside
-/// what gets bind-mounted? A `.git` that is a POINTER FILE (`gitdir:
-/// <path>`) rather than the ordinary directory means yes — the real git
-/// directory sits somewhere only the host can see, while
-/// `volume_mounts` mounts `workspace` and `host_out` and nothing
-/// else. Every git command the dispatch runs then fails with a
-/// confusing `fatal: not a git repository: <host path>` deep inside the
-/// sandbox, naming a path the operator never typed.
-///
-/// TWO producers of this shape live in this repo, not one:
-///   - `src/coder_phase.rs` creates a git WORKTREE per phase and
-///     dispatches the coder into it via the workdir.
-///   - `crates/darkmux-lab/src/crawl/unit_step.rs` mounts the
-///     materialized snapshot dir `tree/<snapshot>` (#3188; so the container's
-///     `/workspace/<source>/…` paths resolve), and each `<snapshot>/<source>`
-///     under it is a detached worktree of a bare mirror outside the
-///     mount. Hence `find_split_gitdirs`'s one-level child scan — the
-///     mount root itself has no `.git` at all, so a workdir-only check
-///     is structurally blind to the crawl, which is the case that hurts
-///     most: `templates/builtin/roles/crawler.md` INSTRUCTS the model to
-///     run `git log` and `git show`. That scan returns EVERY sibling
-///     checkout, not the first: `crawl::unit_step` passes the shared
-///     `tree/` root for every unit regardless of which source the unit
-///     works on, so naming one arbitrary sibling would describe a
-///     directory this dispatch isn't touching.
-///
-/// Deliberately NOT refused: both producers above are ordinary darkmux
-/// work, so hard-refusing would break the coder and crawl workflows
-/// outright. Also deliberately NOT auto-mounted: making git "just work"
-/// for a worktree needs the WHOLE main repository's `.git` mounted
-/// (git's `commondir` indirection needs objects/refs/HEAD alongside the
-/// worktree's own `worktrees/<name>` subdir), which exposes every
-/// sibling worktree's refs/branches/index to the container — a real
-/// widening of what the sandbox can see, for a capability the role has
-/// a fallback for.
-///
-/// What happens instead, in three places, all fed by this one detection:
-///   1. here — a loud host warning naming the shape and its remedy;
-///   2. the system prompt ([`container_system_prompt`]) — the model is TOLD
-///      git is unavailable, so it stops retrying (the operator-facing
-///      warning alone leaves the model burning turns, and on the
-///      coder-phase/crawl paths the operator has no available action anyway);
-///   3. a `Level::Warn` flow record once the session id exists
-///      ([`record_split_gitdirs`]), so the run record answers "why did this
-///      run spend eight turns on git?" later. Record exhaustively, display
-///      selectively.
+/// (#2294) A `.git` pointer file means git fails in the sandbox. The coder's worktree and the crawl's tree both do
+/// this, so it warns, tells the model and records it rather than refusing or mounting the whole repo.
 fn warn_split_gitdirs(opts: &DispatchOpts, kind: darkmux_sandbox::BackendKind) -> Vec<darkmux_types::workdir::SplitGitdir> {
     let workdir_split_gitdirs = opts
         .workdir
@@ -7553,27 +4890,15 @@ fn warn_split_gitdirs(opts: &DispatchOpts, kind: darkmux_sandbox::BackendKind) -
         .unwrap_or_default();
     if let Some(workdir) = opts.workdir.as_deref() {
         if !workdir_split_gitdirs.is_empty() {
-            // Once per process for an identical message — a crawl grows one
-            // task per unit against the same tree root; see the sink's doc.
+            // Once per process for an identical message: a crawl grows one task per unit.
             emit_preflight_warning_once(&split_gitdir_warning(workdir, &workdir_split_gitdirs, kind));
         }
     }
     workdir_split_gitdirs
 }
 
-/// (#3457, #3461) PREFLIGHT: is the workdir a checkout whose `.git` is a
-/// real directory? Then say how it was mounted. By default (#3461) it is
-/// bound read-only over the writable work tree, so the run can edit files
-/// but not the repository; the note names the opt-in for a role meant to
-/// commit in place. With `--workdir-git-writable` it is read-write, and the
-/// run can write that repository's config and hooks: darkmux's own later
-/// git calls there go through `darkmux_types::host_git` (the settings that
-/// run a command are switched off), but a clean or smudge filter the repo's
-/// own config names still runs under any git that reads the work tree, and
-/// git the operator runs by hand reads all of it, so the note says so. A
-/// worktree workdir (the coder phase's shape) has a pointer file, not a
-/// directory, and is not noted: its git dir is outside the mount, and
-/// darkmux reads it only through the main repository.
+/// (#3457, #3461) A writable `.git` lets the run write the repo's config and hooks, and a filter it names still runs
+/// under any git that reads the work tree, so the note says so. A worktree's pointer file is not noted.
 fn warn_writable_git_dir(opts: &DispatchOpts) {
     let Some(workdir) = opts.workdir.as_deref() else { return };
     let mount = workdir_git_mount(Some(workdir), opts.workspace_read_only, opts.workdir_git_writable);
@@ -7582,13 +4907,7 @@ fn warn_writable_git_dir(opts: &DispatchOpts) {
     }
 }
 
-/// (#3461) How a `--workdir` checkout's own `.git` directory is mounted:
-/// read-only by default, read-write only when the dispatch opted in
-/// (`--workdir-git-writable`, a step's `workdir_git_writable`). `None` when
-/// there is no such directory to decide about: no `--workdir`, no `.git`, a
-/// worktree's or submodule's pointer file (its git dir is outside the mount;
-/// the coder phase's shape), a `.git` that is a symlink, or a workspace
-/// mounted read-only as a whole.
+/// (#3461) `None` for no `--workdir` or `.git`, a pointer file, a symlinked `.git`, or a read-only workspace.
 pub(crate) fn workdir_git_mount(
     workdir: Option<&Path>,
     workspace_read_only: bool,
@@ -7606,8 +4925,6 @@ pub(crate) fn workdir_git_mount(
     })
 }
 
-/// (#3461) The host `.git` directory to bind read-only over the workspace
-/// mount, for a [`WorkdirGitMount::ReadOnly`] workdir.
 pub(crate) fn read_only_git_dir(
     workspace: &Path,
     mount: Option<WorkdirGitMount>,
@@ -7615,24 +4932,17 @@ pub(crate) fn read_only_git_dir(
     (mount == Some(WorkdirGitMount::ReadOnly)).then(|| workspace.join(".git"))
 }
 
-/// (#3461) `dispatch.start`'s `workdir_git`: how the `--workdir`
-/// checkout's own `.git` was mounted, the opt-in named by `read_write`.
 pub(crate) fn stamp_workdir_git(payload: &mut DispatchStartPayload, opts: &DispatchOpts) {
     payload.workdir_git =
         workdir_git_mount(opts.workdir.as_deref(), opts.workspace_read_only, opts.workdir_git_writable);
 }
 
-/// (#3461) Record in this dispatch's host-only resume-origin record whether
-/// its `.git` was writable, so a resume can refuse to escalate it.
+/// (#3461) So a resume can refuse to escalate a read-only `.git`.
 pub(crate) fn record_origin_git_mount(host_out: &Path, git_writable: bool) -> Result<(), String> {
     set_origin_field(host_out, "workdir_git_writable", serde_json::Value::Bool(git_writable))
 }
 
-/// (#3461) A resume may not mount a writable `.git` when the run that wrote
-/// the checkpoint had a read-only one. (review F3) It fails closed: an origin
-/// with no record of the mount (one from before #3461, or whose record could
-/// not be written) reads as read-only, so resuming it read-write needs a
-/// fresh dispatch instead.
+/// (#3461) Fails closed: an origin with no record of the mount reads as read-only.
 pub(crate) fn check_resume_git_mount(resume_from: &Path, git_writable: bool) -> Result<()> {
     let origin: Option<serde_json::Value> =
         read_resume_origin(resume_from).ok().and_then(|text| serde_json::from_str(&text).ok());
@@ -7653,8 +4963,6 @@ pub(crate) fn check_resume_git_mount(resume_from: &Path, git_writable: bool) -> 
     Ok(())
 }
 
-/// The [`warn_writable_git_dir`] note, or `None` when there is nothing to
-/// say (a read-only mount, or no `.git` directory at the workdir).
 pub(crate) fn writable_git_dir_note(
     workdir: &Path,
     mount: Option<WorkdirGitMount>,
@@ -7680,9 +4988,6 @@ pub(crate) fn writable_git_dir_note(
     }
 }
 
-/// (#3461 review) What a read-only `.git` mount cannot cover, said in both
-/// notes: a repository the run creates inside the work tree, and a workdir
-/// whose repository's git dir is not its own `.git` directory.
 const GIT_MOUNT_LIMITS: &str = "Not covered either way: a repository the run creates inside the \
      work tree (a nested or bare one, whose config can run a command when you use git in that \
      folder, while your top-level `git status` shows nothing), and a workdir that is a \
@@ -7690,32 +4995,18 @@ const GIT_MOUNT_LIMITS: &str = "Not covered either way: a repository the run cre
      read-only mount and whose pointer a run can rewrite. Inspect the work tree before running git \
      in it, or dispatch into darkmux's own worktrees.";
 
-/// The image a container dispatch runs, checked before any role-load,
-/// model-probe or workspace work.
+/// Checked before any role-load, model-probe or workspace work.
 struct RuntimeImage {
-    /// (#703) `true` only when the operator named a NON-darkmux image, whose
-    /// container gets darkmux's runtime binary injected.
+    /// (#703) Only for a non-darkmux image, whose container gets darkmux's runtime binary injected.
     inject: bool,
-    /// The darkmux runtime image that was checked: the one that runs, or the
-    /// source of the injected binary.
     darkmux_image: crate::runtime_image::ResolvedImage,
-    /// The human-readable ref, for records and messages.
     image: String,
-    /// What `docker run` is given.
     run_image: String,
-    /// (#3112 step 2) The runtime a Seatbelt or Landlock sandbox runs;
-    /// `None` under Docker.
     host_runtime: Option<HostRuntime>,
-    /// The backend this image was resolved for: the one that launches the
-    /// dispatch ([`run_backend`]), whose workspace path the system prompt
-    /// names ([`run_system_prompt`]) and whose network the model URLs it is
-    /// handed are written for, read once.
+    /// Read once: the backend that launches, whose workspace path the prompt names and whose network the URLs are for.
     kind: darkmux_sandbox::BackendKind,
 }
 
-/// (#3112) The runtime an on-host sandbox runs: a host program, the
-/// arguments it takes before the runtime's own (`run …`), and, for this
-/// executable, which file it must still be when the command is built.
 #[derive(Debug, Clone, PartialEq)]
 struct HostRuntime {
     program: PathBuf,
@@ -7724,10 +5015,7 @@ struct HostRuntime {
 }
 
 impl HostRuntime {
-    /// Refuse unless `program` is still the file this process started from.
-    /// Checked when the runtime is chosen (fails fast) and again where the
-    /// command is built: between them come the role, a model load that can
-    /// wait behind a preflight hold, the lease and the workspace copy.
+    /// Checked when chosen and again where the command is built: a model load and the workspace copy sit between them.
     fn ensure_unreplaced(&self) -> Result<()> {
         let Some(started) = &self.started_as else { return Ok(()) };
         if file_identity(&self.program).ok().as_ref() != Some(started) {
@@ -7742,19 +5030,13 @@ impl HostRuntime {
     }
 }
 
-/// (#3112) The subcommand of the darkmux binary that IS the agent runtime
-/// (`src/multicall.rs` at the repo root hands it to the runtime's entry).
+/// (#3112) `src/multicall.rs` hands this subcommand to the runtime's entry.
 pub const RUNTIME_SUBCOMMAND: &str = "runtime";
 
-/// (#3112 step 2) For development: a standalone `darkmux-runtime` (built with
-/// `cargo build --release --manifest-path runtime/Cargo.toml`, at
-/// `runtime/target/release/darkmux-runtime`) an on-host dispatch runs in
-/// place of this executable's own runtime.
+/// (#3112) For development: a standalone `darkmux-runtime` build an on-host dispatch runs in place of this executable's.
 pub const SANDBOX_RUNTIME_ENV: &str = "DARKMUX_SANDBOX_RUNTIME";
 
-/// (#3112 review) Which file a path names: replacing it (a rename over it,
-/// a reinstall) or deleting it changes this, an edit-free relink of
-/// something else does not.
+/// (#3112) Changed by replacing or deleting the file, not by relinking something else.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct FileIdentity {
     dev: u64,
@@ -7769,16 +5051,11 @@ fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
     Ok(FileIdentity { dev: meta.dev(), ino: meta.ino(), len: meta.len(), modified: meta.modified().ok() })
 }
 
-/// (#3112 review) This executable as the process started from it: its real
-/// path then, and which file was there. An on-host dispatch runs that path,
-/// and only while the same file is still there: a process that was running
-/// when its install was replaced (a `mission launch` dispatching in-process)
-/// must never run a NEWER build's runtime against its own arguments and
-/// parsers, and the runtime's `--version` cannot tell them apart.
+/// (#3112) A process whose install was replaced must never run a newer build's runtime against its own arguments,
+/// and the runtime's `--version` cannot tell them apart.
 #[derive(Debug)]
 pub struct ExecutableAtStart(std::result::Result<(PathBuf, FileIdentity), String>);
 
-/// What `exe` (this process's `current_exe()`) named, resolved now.
 fn executable_at_start(exe: std::io::Result<PathBuf>) -> ExecutableAtStart {
     let found = exe
         .map_err(|e| format!("finding this darkmux executable, whose `runtime` subcommand an on-host sandbox runs: {e}"))
@@ -7792,19 +5069,12 @@ fn executable_at_start(exe: std::io::Result<PathBuf>) -> ExecutableAtStart {
 
 static EXECUTABLE_AT_START: std::sync::OnceLock<ExecutableAtStart> = std::sync::OnceLock::new();
 
-/// (#3112 review) Record this executable as the process starts from it. The
-/// darkmux binary calls this first thing; a process that never did records it
-/// at its first on-host dispatch instead.
+/// (#3112) The darkmux binary calls this first; a process that never did records it at its first on-host dispatch.
 pub fn note_executable_at_start() {
     EXECUTABLE_AT_START.get_or_init(|| executable_at_start(std::env::current_exe()));
 }
 
-/// (#3112) The runtime an on-host dispatch runs: the standalone build
-/// `override_program` names ([`SANDBOX_RUNTIME_ENV`]), else this executable
-/// as the process started from it, whose `runtime` subcommand is the runtime
-/// itself, so nothing is built or downloaded. Each is named by its real path:
-/// an install's link (Homebrew's `bin/darkmux` into its Cellar) or a relative
-/// path is not a path the sandbox's profile allows it to run from.
+/// (#3112) Named by real path: an install's link or a relative path is not one the sandbox profile lets it run from.
 fn host_runtime(override_program: Option<std::ffi::OsString>, at_start: &ExecutableAtStart) -> Result<HostRuntime> {
     if let Some(named) = override_program.filter(|v| !v.is_empty()).map(PathBuf::from) {
         let program = named.canonicalize().ok().filter(|p| is_executable_file(p)).ok_or_else(|| {
@@ -7822,20 +5092,15 @@ fn host_runtime(override_program: Option<std::ffi::OsString>, at_start: &Executa
     Ok(runtime)
 }
 
-/// A regular file someone may execute.
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// (#3112) The runtime program a dispatch's sandbox runs, and the arguments
-/// it takes before the runtime's own: an on-host dispatch's host runtime; the
-/// cached static binary injected into an operator's image; none for a
-/// darkmux image, which has its runtime baked in.
 fn runtime_program(image: &RuntimeImage) -> Result<(Option<PathBuf>, Vec<String>)> {
     match &image.host_runtime {
         Some(host) => {
-            // (#3112 re-review) The last point before the command is built.
+            // (#3112) The last point before the command is built.
             host.ensure_unreplaced()?;
             Ok((Some(host.program.clone()), host.leading_args.clone()))
         }
@@ -7844,11 +5109,8 @@ fn runtime_program(image: &RuntimeImage) -> Result<(Option<PathBuf>, Vec<String>
     }
 }
 
-/// (#3561) The toolchain a dispatch in `kind` gets: in a sandbox on the
-/// host, the verified runtimes (Node, the version the workspace declares;
-/// #3831: each runtime the lab workload declares, at its version), over the backend's own
-/// PATH, fetched on first use (its `toolchain.*` records on `session`, and
-/// a line on stderr); in a container, none (the image's own).
+/// (#3561, #3831) On the host, the verified runtimes the workspace and workload declare, fetched on first use; none in a
+/// container.
 pub(crate) fn dispatch_toolchain(
     kind: darkmux_sandbox::BackendKind,
     workspace: &Path,
@@ -7868,15 +5130,7 @@ pub(crate) fn dispatch_toolchain(
     Ok(darkmux_sandbox::toolchain::with_managed(&crate::managed_toolchain::managed(&installed), base))
 }
 
-/// (#3112 review) The runtime a dispatch on `kind`, a sandbox on the host
-/// (Seatbelt, Landlock), runs ([`host_runtime`]), or a refusal that names
-/// the setting that chose it and the way back: `--image` (such a sandbox
-/// runs this host's own programs and has no image), and any runtime this
-/// process cannot run.
-///
-/// `way_back` is the selection's own way back to Docker
-/// ([`darkmux_sandbox::Selection::way_back_to_docker`]), from the read the
-/// caller made.
+/// (#3112) A host sandbox has no image, so `--image` is refused, naming the setting and the way back.
 fn host_runtime_for(
     kind: darkmux_sandbox::BackendKind,
     image_arg: Option<&str>,
@@ -7890,13 +5144,7 @@ fn host_runtime_for(
     host_runtime(override_program, at_start).map_err(|e| anyhow!("{e:#}\n{way_back}"))
 }
 
-/// (#3112) The runtime a dispatch on `kind` (a sandbox on the host) would
-/// run, as `darkmux doctor` checks it: the same choice and identity check a
-/// dispatch makes ([`host_runtime`]), `Ok` naming the program, `Err` the
-/// refusal.
-///
-/// `way_back` is the caller's way back to Docker, from its own read of the
-/// setting ([`darkmux_sandbox::way_back_to_docker_given`]).
+/// (#3112) The same choice and identity check a dispatch makes, for `darkmux doctor`.
 pub fn host_runtime_status(kind: darkmux_sandbox::BackendKind, way_back: String) -> std::result::Result<String, String> {
     let at_start = EXECUTABLE_AT_START.get_or_init(|| executable_at_start(std::env::current_exe()));
     host_runtime_for(kind, None, std::env::var_os(SANDBOX_RUNTIME_ENV), at_start, way_back)
@@ -7904,9 +5152,6 @@ pub fn host_runtime_status(kind: darkmux_sandbox::BackendKind, way_back: String)
         .map_err(|e| format!("{e:#}"))
 }
 
-/// (#3112 step 2) What a dispatch on `kind`, a sandbox on the host, runs in
-/// place of an image: the [`host_runtime`]. No image is checked or pulled,
-/// and `--image` is refused: there is no image to name.
 fn host_runtime_image(sandbox: darkmux_sandbox::Selection, image_arg: Option<&str>) -> Result<RuntimeImage> {
     let kind = sandbox.kind;
     let at_start = EXECUTABLE_AT_START.get_or_init(|| executable_at_start(std::env::current_exe()));
@@ -7924,37 +5169,16 @@ fn host_runtime_image(sandbox: darkmux_sandbox::Selection, image_arg: Option<&st
     })
 }
 
-/// Resolve and check the runtime image, then say which one runs.
 fn resolve_runtime_image(image_arg: Option<&str>, skip_preflight: bool, sandbox: darkmux_sandbox::Selection) -> Result<RuntimeImage> {
     let kind = sandbox.kind;
     if kind.on_host() {
         return host_runtime_image(sandbox, image_arg);
     }
-    // (#703) `inject` is true only when the operator named a NON-darkmux image
-    // (e.g. `rust:slim`) — then darkmux's static runtime binary is injected
-    // into it (bind-mount + entrypoint override) so the coder runs in the
-    // operator's environment and can compile/test in-sandbox. The default path
-    // runs a darkmux image directly (binary baked in, no injection).
+    // (#703) Only a non-darkmux `--image` gets the runtime binary injected; a darkmux image has it baked in.
     let inject = image_arg.is_some_and(|img| !is_darkmux_runtime_image(img));
 
-    // Pre-flight: Docker reachable + a darkmux runtime image present. That
-    // image is needed either as the image we RUN (default path) or as the
-    // SOURCE of the injected binary (--image path), so it's ensured either way
-    // — pulling the version-pinned GHCR image on demand if no local image
-    // exists (#759), so a `brew install` user with no source checkout can
-    // dispatch. Bails loud + operator-actionable BEFORE the role-load /
-    // model-probe / workspace-setup work.
-    //
-    // (#2923) A darkmux runtime image named with `--image` (e.g.
-    // `darkmux-runtime:4.0-rc`) IS the image that runs, so it is the one
-    // checked against this darkmux's version and refused on mismatch; the
-    // default image is then never resolved or pulled. A non-darkmux `--image`
-    // still resolves the default image, as the source of the injected binary.
-    //
-    // (#2923 review C1) `skip_preflight` skips only the daemon probe. The
-    // image is resolved and version-checked either way: the gate is what
-    // keeps a mismatched runtime from running, and a debug flag (or the
-    // `skip_preflight` mission step key) must not open it.
+    // (#759, #2923) A darkmux image is needed to run or as the injected binary's source, so it is ensured either way.
+    // `skip_preflight` skips only the daemon probe: the version check always runs.
     let explicit_darkmux_image = image_arg.filter(|_| !inject);
     let darkmux_image = if skip_preflight {
         ensure_darkmux_image_present(explicit_darkmux_image)?
@@ -7962,11 +5186,7 @@ fn resolve_runtime_image(image_arg: Option<&str>, skip_preflight: bool, sandbox:
         check_docker_preflight(explicit_darkmux_image, sandbox.docker_remedy())?
     };
 
-    // The image we actually run: the operator's `--image` if given (injected),
-    // else the checked darkmux image. (#2923 review C6) A darkmux image runs
-    // by the content id that was checked, not by its tag, so a tag re-pointed
-    // between the check and `docker run` cannot swap in an unchecked image.
-    // `image` stays the human-readable ref for records and messages.
+    // (#2923) A darkmux image runs by the content id that was checked, so a re-pointed tag cannot swap in another.
     let image = image_arg
         .map(str::to_string)
         .unwrap_or_else(|| darkmux_image.reference.clone());
@@ -7986,8 +5206,6 @@ fn resolve_runtime_image(image_arg: Option<&str>, skip_preflight: bool, sandbox:
     Ok(RuntimeImage { inject, darkmux_image, image, run_image, host_runtime: None, kind })
 }
 
-/// Step 1, load the role manifest + .md prompt: the role, its assembled
-/// system prompt, and the runtime tool catalog its palette allows.
 fn container_role(
     opts: &DispatchOpts,
     leaves_this_machine: bool,
@@ -8000,74 +5218,39 @@ fn container_role(
         container_system_prompt(&resolved, opts, leaves_this_machine, (workdir_split_gitdirs, kind))?;
     let role = resolved.role;
     warn_unknown_role_vocab(&role, &opts.role_id);
-    // Compute the runtime tool catalog from the role's tool_palette
-    // (allow minus deny). When the palette is empty, returns None and
-    // the runtime falls back to its full catalog (back-compat). When
-    // restrictive, denied tools never reach the model — they're not in
-    // the chat-completions `tools[]` field, so the model structurally
-    // cannot call them. This is the runtime-side gate that prevents
-    // a model from ignoring its .md doctrine and calling a denied tool
-    // (the gap that let D call `edit` despite code-reviewer denying it).
+    // Denied tools never reach the model's `tools[]`, so it cannot call them whatever its prompt says.
     let allowed_tools = compute_runtime_allowed_tools(&role.tool_palette);
     Ok((role, system_prompt, allowed_tools, provenance))
 }
 
-/// The container's system prompt, assembled in its fixed order: the role
-/// prompt, the autonomous-dispatch preamble, operator identity, then the
-/// workspace notes. (#3363) A lab dispatch gets neither addition.
+/// (#3363) A lab dispatch gets neither the preamble nor the identity.
 fn container_system_prompt(
     resolved: &crate::role_inputs::ResolvedRole,
     opts: &DispatchOpts,
     leaves_this_machine: bool,
     split_gitdirs: (&[darkmux_types::workdir::SplitGitdir], darkmux_sandbox::BackendKind),
 ) -> Result<(String, crate::role_inputs::PromptProvenance)> {
-    // (#1550 cluster item 3) See the hosted-dispatch call site's comment —
-    // `load_role_prompt_for` honors an explicit `role.prompt_path` first.
-    // (#425) The autonomous-dispatch preamble is prepended for specialist
-    // roles. Utility roles (bounded-I/O transformers like mission-
-    // compiler) skip it — they don't run agent loops and structurally
-    // can't enter the asking-mode failure shape the preamble guards
-    // against. Default (role_family unset) = specialist (preventive
-    // safety: better to prepend an unneeded preamble than to miss
-    // prepending a needed one).
+    // (#1550) `role.prompt_path` wins. (#425) Utility roles skip the preamble; an unset `role_family` is a specialist.
     let (system_prompt, mut provenance) = resolved.role_and_preamble(" — internal runtime requires one")?;
-    // (#147) Operator-identity augmentation (~/.darkmux/identity.md), no-op
-    // when the file is absent. Data-boundary rule: operator identity never
-    // leaves the machine — local dispatches only (data-boundary decision,
-    // #1405 review). `leaves_this_machine` is [`brain_leaves_this_machine`]
-    // for this container's brain (#316): LM Studio and the default engine on
-    // loopback get the identity, any other endpoint does not. The single-shot
-    // unmanaged path applies the same predicate in `route_dispatch`.
+    // (#147, #316) The identity only when the brain stays on this machine (#1405).
     let system_prompt = resolved.with_identity(
         system_prompt,
         identity_augmentation_allowed(leaves_this_machine),
         &mut provenance,
     );
-    // (#2294) Consumer 2 of the preflight detection ([`warn_split_gitdirs`]):
-    // tell the MODEL that git is dead in this workspace. Without it the model
-    // retries git indefinitely — see `no_git_system_prompt_note`'s own doc
-    // for why no existing detector brakes that, and why warning the operator
-    // alone isn't a remedy on the paths that produce this shape.
+    // (#2294) Tell the model git is unavailable, or it retries indefinitely.
     let system_prompt = resolved.with_workspace_notes(
         system_prompt,
         opts.workdir.as_deref(),
         split_gitdirs,
         &mut provenance,
     );
-    // (#2294) A no-op in production; in tests this is the seam
-    // `dispatch_appends_the_no_git_note_at_the_call_site` reads, so deleting
-    // the `with_workspace_notes` line above reds a test instead of building
-    // clean. Placed after the LAST thing that composes the prompt so it
-    // pins what actually reaches the runtime.
+    // (#2294) The test seam for the note's call site; after the last thing that composes the prompt.
     capture_assembled_system_prompt(&system_prompt);
     Ok((system_prompt, provenance))
 }
 
-/// #340 — surface unknown role-vocab tokens loudly. Unknown tokens
-/// (typos like "exce" for "exec", future tokens not yet wired)
-/// get silently dropped by `role_to_runtime`; without this warning
-/// the operator sees `tool_palette filtered to []` and has no
-/// signal about WHY their role got zero tools.
+/// (#340) An unknown token is dropped by `role_to_runtime`; without this the operator sees zero tools and no reason.
 fn warn_unknown_role_vocab(role: &crate::types::Role, role_id: &str) {
     let unknown_tokens = unknown_role_vocab_tokens(&role.tool_palette);
     if !unknown_tokens.is_empty() {
@@ -8082,67 +5265,22 @@ fn warn_unknown_role_vocab(role: &crate::types::Role, role_id: &str) {
     }
 }
 
-/// The workdir and resume checkpoint, validated before model selection.
 struct WorkspacePlan {
-    /// The operator's `--workdir`, canonicalized; reused verbatim when the
-    /// workspace is resolved, so it is validated exactly once.
     validated_workdir: Option<PathBuf>,
-    /// The workspace path the dispatch will mount, named without creating it.
     intended_workspace: PathBuf,
-    /// A resume's already-read, already-validated checkpoint.
     resume_checkpoint_contents: Option<String>,
 }
 
-/// (#510) Validate the operator-provided `--workdir` BEFORE the model-
-/// selection step. Workdir validation is a cheap, deterministic,
-/// network-free guard (symlink check + canonicalize + is_dir); model
-/// selection needs LMStudio. Validating first means a bad workdir
-/// (symlink escape, missing dir) fails fast with the right error
-/// instead of surfacing a confusing "model selection failed" when no
-/// model happens to be loaded. The canonical path is reused at
-/// workspace resolution (step 4) so we validate exactly once.
+/// (#510) Validated before model selection, so a bad workdir fails with its own error.
 fn plan_workspace(opts: &DispatchOpts, unix_micros: u128) -> Result<WorkspacePlan> {
     let validated_workdir = match opts.workdir.as_deref() {
         Some(custom) => Some(darkmux_types::workdir::validate_workdir(custom)?),
         None => None,
     };
 
-    // (#2162) `unix_micros` (the pure `SystemTime::now()` read the
-    // resume-checkpoint hoist just below needs) is taken further up, before
-    // the remote-target resolution: (#2902 step 5) the agentic-remote budget
-    // gate names this dispatch's session id before any Docker work.
 
-    // (#2162) `--resume-from` validation, hoisted ahead of model selection
-    // and workspace/host_out materialization. #2162 found `stage_resume_
-    // checkpoint` ran only after model selection (a full LMStudio residency
-    // reconcile — evict + load) and after the workspace/host_out dirs were
-    // created, so a resume that was always going to be refused paid for a
-    // full residency shuffle first. `validate_resume_checkpoint` is the
-    // validation HALF of that function (everything except the final copy,
-    // which needs `host_out` to exist) — see its own doc. Refusing here
-    // means: no model load, no eviction, no directory materialization, no
-    // `dispatch.start` flow record. It does NOT mean "before anything at
-    // all" — the `dispatch_unmanaged` early
-    // return (#2561) and `check_docker_preflight` both ran above.
-    //
-    // `intended_workspace` mirrors, without creating it, whatever step 4
-    // will actually resolve `workspace` to: the operator's own
-    // `--workdir` (canonicalized above and reused verbatim by step 4, so
-    // this is exact), or the deterministic no-`--workdir` auto-tempdir name
-    // (role_id + this unix_micros).
-    //
-    // The auto-tempdir case carries a known, deliberate wart introduced BY
-    // this hoist: on a same-role/same-microsecond collision, step 4's
-    // `create_dir_exclusive_unique_0700` falls through to a SUFFIXED name,
-    // so the dir mounted is not the one validated here. The pre-#2162 call
-    // site was handed the post-suffix path and REFUSED on that mismatch;
-    // this one is handed the pre-suffix name and ACCEPTS. Erring toward
-    // accepting is the wrong direction for a consent gate, and the hoist
-    // widens the derive-to-create window from microseconds to all of model
-    // selection. Kept anyway because the branch is unreachable: a
-    // no-`--workdir` resume always fails the workspace check regardless,
-    // since the origin file records the PRIOR run's unix_micros. Full
-    // reasoning in `auto_workspace_path`'s own doc.
+    // (#2162) Validated before model selection and any directory, so a refused resume costs no model load. On an
+    // auto-tempdir collision this accepts a path never mounted: unreachable, see `auto_workspace_path`.
     let intended_workspace: PathBuf = match validated_workdir.as_ref() {
         Some(validated) => validated.clone(),
         None => auto_workspace_path(&opts.role_id, unix_micros),
@@ -8165,33 +5303,15 @@ fn plan_workspace(opts: &DispatchOpts, unix_micros: u128) -> Result<WorkspacePla
     Ok(WorkspacePlan { validated_workdir, intended_workspace, resume_checkpoint_contents })
 }
 
-/// Step 2, resolve the model: the wire id, the profile it came from, and
-/// (for a hosted brain) the endpoint's raw route label.
-///
-///    (#450 / #590) `select_model(role, profile,
-///    skill_lookup)` capability-scores the role's requested vector against
-///    the profile's candidate models; with no offer vectors it falls back
-///    to the profile's default model (ModelRole removed in #601).
-///    The profile is the `--profile` override when set (#549), else the
-///    registry's `default_profile`. If no profile is configured (or it
-///    selects no model), the dispatch fails with an error naming the fix.
-///
-///    NOT the long-form probe-then-pin path documented in #408 —
-///    that's phase 2+ scope when the recommendation registry
-///    activates per-hardware tuple selection.
+/// (#450, #590) Capability-scored selection over the profile's models, falling back to its default model.
 fn resolve_container_model(
     role: &crate::types::Role,
     opts: &DispatchOpts,
     agentic_pm: Option<&crate::target::Target>,
 ) -> Result<(String, String, Option<String>, PreflightHold)> {
-    // (#1187) An agentic-remote dispatch already has its model resolved (via
-    // `try_resolve_unmanaged_target`'s profile-based lookup, done up front so
-    // the routing decision could be made before any container work) —
-    // skip the local-probe/pin resolution entirely; there's no LMStudio
-    // instance to probe when the brain is remote.
+    // (#1187) An agentic-remote model was resolved up front for routing; there is no LM Studio to probe.
     let (model, resolved_profile, hold) = if let Some(t) = agentic_pm {
-        // (#3448) The name the server answers to: the id as written on an
-        // endpoint darkmux only sends to, `darkmux:<id>` on a server it starts.
+        // (#3448) The id as written on an endpoint darkmux only sends to, `darkmux:<id>` on a server it starts.
         (t.wire_model(), t.profile_name.clone(), None)
     } else {
         let r = resolve_dispatch_internal(
@@ -8204,17 +5324,7 @@ fn resolve_container_model(
         .context("model selection failed")?;
         (r.wire_id, r.profile_name, r.hold)
     };
-    // (#1187 follow-up) Raw label (no eprintln prefix) — this is also the value
-    // that must land in `dispatch_start_payload`'s `endpoint` field, the
-    // SAME field the light single-shot `dispatch_unmanaged` path already sets
-    // (see its `label` var). Missing this was a real gap: the viewer's route
-    // display (`sp.endpoint` in `ui/src/lenses/session/sessionRun.ts`; the
-    // legacy `viewer.html`'s copy of this logic retired along with that
-    // file, #1806) falls back to rendering "LMStudio · local · this
-    // machine" whenever `endpoint` is absent — so an agentic-remote
-    // dispatch that correctly ran on Azure would still show up in the
-    // viewer as a local dispatch, an operator-sovereignty violation (the
-    // operator has no way to tell where the model actually ran).
+    // (#1187) The raw label that `dispatch.start`'s `endpoint` carries, or the viewer shows a remote run as local.
     let unmanaged_endpoint_raw_label = agentic_pm.and_then(crate::target::Target::route_label);
     darkmux_types::diag_eprintln!(
         "darkmux dispatch: model={model}{}",
@@ -8226,20 +5336,8 @@ fn resolve_container_model(
     Ok((model, resolved_profile, unmanaged_endpoint_raw_label, hold))
 }
 
-/// (#2294) Consumer 3 of the preflight detection: a durable record.
-/// Emitted here rather than at the detection site because this is the
-/// first point a `session_id` exists to hang it on. Without it the
-/// finding lives only in whatever terminal happened to be attached, and
-/// "why did this run burn eight turns on git?" is unanswerable from the
-/// run's own artifacts afterward. Record exhaustively, display
-/// selectively — nothing renders this by default; it is there to be
-/// asked for.
-///
-/// NOT deduplicated the way the console warning is: this record is
-/// session-scoped, and a crawl unit's own session has to carry its own
-/// answer. It is also NOT a liveness bookend, so on a very busy day
-/// `darkmux_serve::read_flow_records_from_file`'s ring can crop it out
-/// of what the daemon serves; the day file itself always has it.
+/// (#2294) Here because this is the first point a session exists. Session-scoped, so not deduplicated like the
+/// console warning.
 fn record_split_gitdirs(
     opts: &DispatchOpts,
     execution: &ExecutionId,
@@ -8247,15 +5345,9 @@ fn record_split_gitdirs(
     workdir_split_gitdirs: &[darkmux_types::workdir::SplitGitdir],
     kind: darkmux_sandbox::BackendKind,
 ) {
-    // 3. The session is the caller's (`opts.session`): it names this
-    // dispatch's run, so every record carries that run with no lookup.
     if let Some(workdir) = opts.workdir.as_deref() {
         if !workdir_split_gitdirs.is_empty() {
             let checkouts: Vec<GitCheckout> = workdir_split_gitdirs.iter().map(|found| git_checkout(workdir, found, kind)).collect();
-            // Dotted, matching this crate's current record vocabulary.
-            // The dispatch-liveness bookends are the only records in
-            // `darkmux-crew` a consumer keys on by spelling; a new record
-            // is not one of them.
             let _ = darkmux_flow::record(crate::dispatch::build_dispatch_record(
                 darkmux_flow::Level::Warn,
                 &opts.role_id,
@@ -8266,8 +5358,7 @@ fn record_split_gitdirs(
                 darkmux_flow::Payload::DispatchWorkdirGitUnavailable(DispatchWorkdirGitUnavailablePayload {
                     issue: 2294,
                     workdir: workdir.display().to_string(),
-                    // EVERY checkout the scan found, not one arbitrary
-                    // sibling — see `find_split_gitdirs`.
+                    // Every checkout the scan found, not one arbitrary sibling.
                     checkouts,
                     step_id: None,
                     context: None,
@@ -8277,46 +5368,18 @@ fn record_split_gitdirs(
     }
 }
 
-/// Step 4, workspace resolution. Two paths (#206):
-///
-///    a) `--workdir <path>` → mount operator's chosen path at
-///    /workspace inside the container. The path must already
-///    exist; container writes persist there post-dispatch.
-///    This is the path real engagement work uses (refactor /
-///    audit / feature dispatches against an existing repo).
-///
-///    b) No `--workdir` → allocate a fresh tempdir. Useful for
-///    toy tests, sanity probes, and one-shot dispatches that
-///    don't need persistent operator workspace state.
-///
-///    NEITHER path auto-cleans the workspace dir — the operator
-///    can inspect trajectory.jsonl + any files the agent wrote
-///    after the container exits. That's half the point of the
-///    workspace model (operator visibility into what the dispatch
-///    did).
+/// (#206) An operator `--workdir`, or a fresh tempdir; neither is auto-cleaned, so the operator can inspect the run.
 fn create_workspace(
     opts: &DispatchOpts,
     validated_workdir: Option<PathBuf>,
     intended_workspace: &Path,
 ) -> Result<PathBuf> {
     let workspace = match validated_workdir {
-        // Already validated (#510) — reuse the canonical path.
-        // Symlink-escape guard via the shared validator (#255 Wave-E.2);
-        // same scope as #227 + #232 — symlink-only, `..`-traversal is
-        // operator-explicit and intentionally out of scope.
+        // (#510) Already validated. `..` traversal is operator-explicit and out of scope (#255).
         Some(validated) => validated,
         None => {
-            // (#2162) Reuses `intended_workspace` computed before model
-            // selection rather than re-deriving the format string
-            // here — one place decides the name, so the resume-checkpoint
-            // hoist's early validation and this actual creation can never
-            // drift apart.
-            //
-            // (#2158) Same predictable-name-under-temp_dir() shape as
-            // `resolve_host_out`'s `None` branch — route through the same
-            // exclusive-create guard rather than `create_dir_all`, which
-            // would silently succeed on (and mount) a pre-planted symlink
-            // or leftover dir.
+            // (#2162) The name decided before model selection. (#2158) An exclusive create, never `create_dir_all`, which
+            // would mount a planted symlink.
             create_dir_exclusive_unique_0700(intended_workspace).with_context(|| {
                 format!("creating dispatch workspace: {}", intended_workspace.display())
             })?
@@ -8335,8 +5398,6 @@ fn create_workspace(
     Ok(workspace)
 }
 
-/// The workspace, the guard that reclaims an auto one, and the out-dir,
-/// made in that order.
 fn materialize_dirs(
     opts: &DispatchOpts,
     unix_micros: u128,
@@ -8348,10 +5409,7 @@ fn materialize_dirs(
     let (image_arg, kind) = image;
     let workspace = create_workspace(opts, workspace_plan.validated_workdir, &workspace_plan.intended_workspace)?;
 
-    // (#888) Reclaim the auto-allocated scratch workspace if the dispatch
-    // `?`-returns or panics before the container runs to completion. Tracks
-    // the tempdir ONLY for the no-`--workdir` case; an operator `--workdir`
-    // is never cleaned. Disarmed at the terminal-record point.
+    // (#888) Only the no-`--workdir` tempdir; disarmed at the terminal record.
     let workspace_cleanup = AutoWorkspaceCleanup {
         workspace: opts.workdir.is_none().then(|| workspace.clone()),
         armed: true,
@@ -8367,27 +5425,7 @@ fn materialize_dirs(
     Ok((workspace, workspace_cleanup, host_out))
 }
 
-/// 4b. Out-of-band bookkeeping dir. The runtime writes its OWN
-/// `.darkmux-runtime/{trajectory.jsonl, compaction-<gen>.json}` here,
-/// SEPARATE from /workspace so a
-/// `--workdir` repo never gets a `.darkmux-runtime` dropping in
-/// the tree it's operating on. Mounted at `/darkmux-out` inside
-/// the container (see the `-v` arg in `build_docker_run_argv`).
-///
-/// Derived from the container_name's unique micros component so
-/// two concurrent dispatches never collide. Like the workspace,
-/// this is NOT auto-cleaned — the operator inspects
-/// trajectory.jsonl after the container exits.
-/// (#2153) `opts.host_out` lets a caller name this dir up front —
-/// see `resolve_host_out`'s own doc.
-///
-/// Then, in order: this dispatch's own origin stamp, any staged resume
-/// checkpoint, and the prompt file.
-/// (#3112 review) The message as the prompt file carries it: a
-/// `${WORKSPACE_ROOT}` still in it (a step with no workdir, whose workspace
-/// is a fresh tempdir; a CLI `dispatch` message: the placeholder is
-/// darkmux's in any dispatch message) names `workspace` where the
-/// dispatch's `kind` sandbox sees it. A message without it is unchanged.
+/// (#3112) A `${WORKSPACE_ROOT}` in the message names `workspace` where the `kind` sandbox sees it.
 fn prompt_file_text(message: &str, workspace: &Path, kind: darkmux_sandbox::BackendKind) -> String {
     crate::step_kinds::builtins::expand_workspace_root(message, Some(kind), Some(workspace))
 }
@@ -8407,10 +5445,7 @@ fn prepare_host_out(
         host_out.display()
     );
 
-    // (Security audit, #2114 resume follow-up) Stamp THIS dispatch's own
-    // workspace path/mount-mode into its own host_out, unconditionally —
-    // the host-held record a LATER --resume-from reads back rather than
-    // guessing. See `write_resume_origin_meta`'s own doc.
+    // (#2114) Every dispatch stamps its own origin, which a later `--resume-from` reads back.
     stamp_own_execution(
         execution_lock,
         &host_out,
@@ -8418,25 +5453,16 @@ fn prepare_host_out(
         execution,
         kind,
     )?;
-    // (#3461) And whether its `.git` was writable, so a resume of it can
-    // neither escalate that nor forget the opt-in. A failure is said: a
-    // resume then reads the mount as read-only (it fails closed).
+    // (#3461) A failure is said: a resume then reads the mount as read-only (it fails closed).
     if let Err(e) = record_origin_git_mount(&host_out, opts.workdir_git_writable) {
         eprintln!("darkmux dispatch: ⚠ {e}");
     }
 
-    // (#2114 follow-up / #2162) `--resume-from <dir>` trigger: the checkpoint
-    // was already validated — see the `validate_resume_checkpoint` call
-    // hoisted before model selection ([`plan_workspace`]) — so all that
-    // remains here is landing the already-read, already-validated contents
-    // into THIS dispatch's fresh `host_out`. A resume that was going to be
-    // refused never reaches this point at all.
+    // (#2162) Already validated before model selection; this only lands the contents.
     if let Some(contents) = resume_checkpoint_contents {
         write_staged_resume_checkpoint(contents, &host_out)
             .context("darkmux dispatch --resume-from")?;
-        // `opts.resume_from` is `Some` whenever `resume_checkpoint_contents`
-        // is (they're set together, in `plan_workspace`) — `.unwrap()` is
-        // safe here.
+        // Set together in `plan_workspace`, so the `unwrap` is safe.
         eprintln!(
             "darkmux dispatch: resuming from checkpoint at {} (staged into {})",
             opts.resume_from.as_deref().unwrap().display(),
@@ -8444,21 +5470,13 @@ fn prepare_host_out(
         );
     }
 
-    // (#386) Write the user message to a file in the (already-mounted) out-dir
-    // and hand the runtime `--prompt-file` instead of `--prompt <text>`, so a
-    // substantial brief never lands on the `docker run` command line — where it
-    // would both hit ARG_MAX (the very case `--message-from-file` exists for)
-    // and be visible in `ps`. The container reads it back from the bind mount.
+    // (#386) The message rides a file in the out-dir, never the `docker run` argv (ARG_MAX, `ps`).
     fs::write(host_out.join(PROMPT_FILE_NAME), prompt_file_text(&opts.message, workspace, kind))
         .with_context(|| format!("writing dispatch prompt file under {}", host_out.display()))?;
     Ok(host_out)
 }
 
-/// (#3448) A model on a server darkmux starts is made resident between the
-/// container dispatch's `dispatch.start` and its container, with its
-/// `dispatch.model.*` records; a refusal closes `bookend` with this
-/// execution's `dispatch.error`, carrying its code, and is returned. No
-/// `brain` target, or one on no engine server, makes nothing resident.
+/// (#3448) A refusal closes `bookend` with its code and is returned.
 fn container_model_resident(
     opts: &DispatchOpts,
     execution: &ExecutionId,
@@ -8471,8 +5489,7 @@ fn container_model_resident(
     let record = |level: darkmux_flow::Level, p: darkmux_flow::Payload| {
         crate::dispatch::build_dispatch_record(level, &opts.role_id, &opts.session, execution, Some(model), opts.phase_id.as_deref(), p)
     };
-    // (#3504) A busy model waits as `fleet.busy_policy` says, at most the
-    // dispatch's inactivity budget, the container path's timeout.
+    // (#3504) At most the dispatch's inactivity budget, the container path's timeout.
     let caller = crate::budget::BudgetCaller {
         session: &opts.session,
         execution,
@@ -8499,9 +5516,6 @@ fn container_model_resident(
     })
 }
 
-/// (#3561) What a dispatch's toolchain is resolved for: the sandbox it
-/// runs in (or why none can run here), its workspace, and for its terminal
-/// record the model and the hosted brain's route label.
 struct ToolchainFor<'a> {
     kind: std::result::Result<darkmux_sandbox::BackendKind, String>,
     workspace: &'a Path,
@@ -8509,10 +5523,7 @@ struct ToolchainFor<'a> {
     endpoint: Option<&'a str>,
 }
 
-/// (#3561) The toolchain the dispatch's sandbox gets ([`dispatch_toolchain`]:
-/// on the host, the workspace's verified Node, fetched on first use), or
-/// `bookend` closed with the refusal's own reason (no sandbox can run, a
-/// fetch failed, a declaration darkmux will not read) and that refusal.
+/// (#3561) A refusal closes `bookend` with its own reason and is returned.
 fn container_toolchain(
     opts: &DispatchOpts,
     execution: &ExecutionId,
@@ -8537,44 +5548,22 @@ fn container_toolchain(
     Err(refused)
 }
 
-/// The container run, from its `dispatch.start` to its terminal record.
-/// It owns the bookend guard (contract 2): `dispatch.start` opens it, and
-/// every exit closes it exactly once, explicitly on a refused toolchain or
-/// launch here and on the two mid-run exits and the clean one in
-/// [`supervise_container`], and through the guard's Drop on any `?` or panic.
+/// Contract 2: `dispatch.start` opens the guard, and every exit closes it exactly once, explicitly or through Drop.
 fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: ContainerRun) -> Result<DispatchResult> {
     let session = opts.session.clone();
     let phase_id = opts.phase_id.clone();
     let model = run.model.clone();
 
-    // (#638) Session liveness heartbeat. (#3125) Spawned before the
-    // `dispatch.start` below, which promises the beat only once it published. While THIS dispatch process lives,
-    // refresh a short-TTL `darkmux:session-presence:<sid>` Redis key so the
-    // live fleet view keys "running" on the key's existence — a crashed /
-    // killed / watchdog-timed-out dispatch (which never emits a clean
-    // dispatch.complete) ages out of the live set instead of showing
-    // "running" forever. Self-disables when DARKMUX_REDIS_URL is unset. The
-    // TTL is the backstop only for the one exit this can't observe (the
-    // whole host process dying before Drop can run); `stop()` after the
-    // container exits DELetes the key for an instant drop on the clean path.
-    // Held to end-of-fn; an early `?`-return drops it, and `SessionEmitter::
-    // drop` (#2344) now removes the key itself the same way `stop()` does,
-    // rather than only halting the thread and leaving the TTL to age it out.
+    // (#638) Session presence keyed on a short-TTL Redis key, so a crashed run ages out. (#3125) Spawned before
+    // `dispatch.start`; (#2344) its Drop removes the key.
     let mut session_emitter = darkmux_flow::session_presence::spawn_session_emitter(
         &session,
         Some(opts.role_id.clone()),
         Some(model.clone()),
     );
 
-    // 5. Emit dispatch.start flow record with runtime metadata in payload
-    //    (#204). Pairs with dispatch.complete below via session_id.
     let dispatch_start_payload = container_dispatch_start_payload(opts, &run, session_emitter.as_ref())?;
-    // (#717, #1230 Packet 0) Emit dispatch.start THROUGH the bookend guard's
-    // `open()` — arms it, so any `?`-return or panic before the clean
-    // `dispatch.complete` below emits a `dispatch.error` terminal so the
-    // start is never left orphaned (and mission-grouped-but-in-flight).
-    // Emits via the process-wide default sink (`darkmux_flow::record`),
-    // same as every other record on this path.
+    // (#717, #1230) Through the guard's `open()`, so any `?` or panic before the clean terminal emits a `dispatch.error`.
     let mut dispatch_flow_sink =
         |r: darkmux_flow::FlowRecord| {
             let _ = darkmux_flow::record(r);
@@ -8598,8 +5587,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
         dispatch_start_payload,
     ));
     let dispatch_start_instant = std::time::Instant::now();
-    // (#3561) A sandbox on the host runs the workspace's verified Node,
-    // settled before its model is made resident.
+    // (#3561) Settled before the model is made resident.
     let ask = ToolchainFor { kind: Ok(run.image.kind), workspace: &run.workspace, model: &run.model, endpoint: run.unmanaged_endpoint_raw_label.as_deref() };
     run.toolchain = container_toolchain(opts, execution, ask, &mut bookend, dispatch_start_instant)?;
     let _engine = container_model_resident(
@@ -8613,9 +5601,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
     )?;
 
     let remote_auth = run.remote_auth.take();
-    // (#3236) Read the workspace as close to the launch as possible: after
-    // the model load (an operator's edits during it are not the run's), and
-    // before anything in the sandbox can write.
+    // (#3236) After the model load, so an operator's edits then are not the run's, and before the sandbox can write.
     run.workspace_baseline = Some(crate::workspace_changes::WorkspaceBaseline::take(
         &run.workspace,
         git_dir_to_measure(opts, &run.workspace).as_deref(),
