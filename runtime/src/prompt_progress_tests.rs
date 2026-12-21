@@ -1,10 +1,5 @@
-//! (#3210) Prefill progress an engine reports in its stream reaches the
-//! trajectory, so the host can carry it on the heartbeat and the scope can
-//! read PROMPT as a percentage instead of a silence.
-//!
-//! The fixture is the issue's capture: `mlx_lm.server` writes one SSE comment
-//! line per prefill step (`: keepalive <processed>/<total>`) before its first
-//! `data:` event.
+//! Prefill progress from the stream (`: keepalive <processed>/<total>`) reaches the
+//! trajectory: #3210.
 
 use super::*;
 use crate::lmstudio::{ChatRequest, LmStudioClient, Message};
@@ -31,14 +26,12 @@ fn events(ws: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// One streamed turn against `script`, with the proof-of-work clock starting
-/// `aged` in the past. Returns the clock after the turn.
+/// The proof-of-work clock starts `aged` in the past; returns it after the turn.
 fn run(script: Vec<(Duration, String)>, ws: &std::path::Path, aged: Duration) -> Instant {
     run_with_warning(script, ws, aged).0
 }
 
-/// [`run`], also returning the soft-warning flag after the turn (it starts
-/// `true`: a warning already fired in this window).
+/// The soft-warning flag starts `true`: a warning already fired in this window.
 fn run_with_warning(
     script: Vec<(Duration, String)>,
     ws: &std::path::Path,
@@ -87,8 +80,6 @@ fn mlx_capture() -> Vec<(Duration, String)> {
     script
 }
 
-/// Every keepalive line becomes one `model.prompt.progress` event, in order,
-/// under the turn, before the first chunk.
 #[test]
 #[serial_test::serial]
 fn each_mlx_keepalive_line_is_written_as_prompt_progress_before_the_first_chunk() {
@@ -137,9 +128,7 @@ fn each_mlx_keepalive_line_is_written_as_prompt_progress_before_the_first_chunk(
     );
 }
 
-/// An advancing prefill is proof of work: the runtime's own inactivity clock
-/// resets, as it does for a chunk. The stream carries no chunk at all, so
-/// only the progress line can have reset it.
+/// The stream carries no chunk, so only the progress line can reset the clock.
 #[test]
 #[serial_test::serial]
 fn an_advancing_prefill_resets_the_runtimes_inactivity_clock() {
@@ -159,8 +148,6 @@ fn an_advancing_prefill_resets_the_runtimes_inactivity_clock() {
     );
 }
 
-/// A report that did not advance proves nothing: a wedged server repeating
-/// itself must still read as silent.
 #[test]
 #[serial_test::serial]
 fn a_progress_report_that_did_not_advance_is_not_proof_of_work() {
@@ -180,7 +167,6 @@ fn a_progress_report_that_did_not_advance_is_not_proof_of_work() {
     );
 }
 
-/// An unknown comment line is ignored, as before: no progress event.
 #[test]
 #[serial_test::serial]
 fn an_unknown_comment_line_writes_no_progress() {
@@ -201,9 +187,7 @@ fn an_unknown_comment_line_writes_no_progress() {
         .any(|e| e["type"] == "model.prompt.progress"));
 }
 
-/// (PR #3286 review) A REAL repeat: 512, then 512 again 300 ms later. The
-/// first report resets the inactivity clock; the repeat must not, so the
-/// clock still reads the first report's moment when the turn ends.
+/// Why: #3286.
 #[test]
 #[serial_test::serial]
 fn a_repeated_count_does_not_reset_the_inactivity_clock() {
@@ -232,8 +216,7 @@ fn a_repeated_count_does_not_reset_the_inactivity_clock() {
     );
 }
 
-/// (PR #3286 review) An advancing report re-arms the soft inactivity warning,
-/// as a chunk does; a report that did not advance leaves it fired.
+/// Why: #3286.
 #[test]
 #[serial_test::serial]
 fn an_advancing_report_re_arms_the_soft_warning_and_a_repeat_does_not() {

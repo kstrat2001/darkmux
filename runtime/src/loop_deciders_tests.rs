@@ -1,13 +1,7 @@
-//! (#3136) Table tests for the loop's deciders, one table per rule.
-//!
-//! Each table is the whole specification of its rule: a change to the rule
-//! should change its rows here and nothing else, while the characterization
-//! traces (`loop_characterization_tests.rs`) confirm the loop still wires the
-//! rule's effect in. Rows name the case they pin, so a failure says which one.
+//! One table per decider rule; the characterization traces check the wiring: #3136.
 
 use super::*;
 
-/// A state with only the fields a table sets; everything else zero.
 fn state() -> LoopState {
     LoopState::default()
 }
@@ -34,7 +28,6 @@ fn assistant(content: Option<&str>, calls: usize) -> Message {
     m
 }
 
-// ─── state folds ─────────────────────────────────────────────────────────
 
 #[test]
 fn seeded_restores_the_counters_and_the_hand_back_latch_only() {
@@ -59,7 +52,6 @@ fn seeded_restores_the_counters_and_the_hand_back_latch_only() {
         pending_head_started: false,
         written_at_unix_ms: 0,
     };
-    // (hand_back, resuming, reasoned)
     for (hand_back, resuming, reasoned) in [(None, false, false), (Some(false), true, false), (Some(true), true, true)] {
         let s = LoopState::seeded(Some(&seed(hand_back)));
         assert_eq!((s.turns, s.total_completion_tokens, s.compactions), (4, 900, 2));
@@ -92,7 +84,6 @@ fn begin_call_opens_a_turn_unless_it_continues_one() {
 
 #[test]
 fn fold_completion_takes_the_reported_count_then_the_estimate() {
-    // (reported, estimate, spent)
     for (reported, estimate, spent) in [(Some(10), Some(99), 10), (None, Some(7), 7), (None, None, 0), (Some(0), Some(5), 0)] {
         let mut s = LoopState { total_completion_tokens: 100, turn_completion_tokens: 1, ..state() };
         s.fold_completion(reported, estimate);
@@ -106,7 +97,6 @@ fn fold_completion_takes_the_reported_count_then_the_estimate() {
 #[test]
 fn fold_prompt_count_tracks_staleness_and_anchors_the_estimate() {
     let mut s = state();
-    // (reported, frozen after)
     for (reported, frozen) in [(500, 0), (500, 1), (500, 2), (650, 0)] {
         s.fold_prompt_count(reported, 2_000);
         assert_eq!(s.frozen_prompt_turns, frozen, "after reporting {reported}");
@@ -117,7 +107,6 @@ fn fold_prompt_count_tracks_staleness_and_anchors_the_estimate() {
 
 #[test]
 fn limits_floor_the_generation_continuations_at_four() {
-    // (answer, generation interval, continuations)
     for (answer, generation, expected) in [(10_000, 4_000, 4), (40_000, 4_000, 10), (10_000, 0, 10_000), (100, 4_000, 4)] {
         let k = Knobs {
             max_tokens_per_call: Some(answer),
@@ -133,11 +122,9 @@ fn limits_floor_the_generation_continuations_at_four() {
     );
 }
 
-// ─── the inactivity clock ────────────────────────────────────────────────
 
 #[test]
 fn reanchors_after_sleep_table() {
-    // (turns, warning already fired, elapsed, budget, re-anchor)
     let rows = [
         (1, false, 1_201, 600, true),
         (1, false, 1_200, 600, false),
@@ -153,7 +140,6 @@ fn reanchors_after_sleep_table() {
 
 #[test]
 fn warns_of_inactivity_table() {
-    // (warning already fired, elapsed, budget, warn)
     let rows = [
         (false, 450, 600, true),
         (false, 449, 600, false),
@@ -168,11 +154,9 @@ fn warns_of_inactivity_table() {
     }
 }
 
-// ─── the turn boundary ───────────────────────────────────────────────────
 
 #[test]
 fn budget_stop_table() {
-    // (turns, tokens, max_turns, max_tokens, stop)
     let rows = [
         (2, 0, Some(2), None, Some(BudgetStop::MaxTurns(2))),
         (1, 0, Some(2), None, None),
@@ -190,7 +174,6 @@ fn budget_stop_table() {
 
 #[test]
 fn rests_before_call_table() {
-    // (turns, resuming, delay, rest)
     for (turns, resuming, delay, expected) in [(1, false, 500, true), (0, false, 500, false), (1, true, 500, false), (1, false, 0, false)] {
         let s = LoopState { turns, resuming_after_checkpoint: resuming, ..state() };
         let l = Limits { turn_delay_ms: delay, ..limits() };
@@ -200,7 +183,6 @@ fn rests_before_call_table() {
 
 #[test]
 fn boundary_checkpoint_and_pace_table() {
-    // (turns, resuming, checkpoint, honors pace)
     let rows = [
         (0, false, BoundaryCheckpoint::Skip, true),
         (0, true, BoundaryCheckpoint::Skip, false),
@@ -216,7 +198,6 @@ fn boundary_checkpoint_and_pace_table() {
 
 #[test]
 fn call_bound_table() {
-    // (in answer region, has reasoned, generation interval, streaming, bound)
     let rows = [
         (false, true, 4_000, false, bound(1_000, 1_000, true, false)),
         (false, false, 4_000, false, bound(4_000, 4_000, false, true)),
@@ -248,11 +229,9 @@ fn request_seq_names_the_turn_the_request_belongs_to() {
     assert_eq!(request_seq(&LoopState { turns: 4, resuming_after_checkpoint: true, ..state() }), 4, "a continuation");
 }
 
-// ─── reading a response ──────────────────────────────────────────────────
 
 #[test]
 fn call_reasoned_table() {
-    // (per-turn reasoning, separate field, content, reasoned)
     let rows: [(&str, Option<&str>, Option<&str>, bool); 9] = [
         ("thought", None, None, true),
         ("  \n", None, None, false),
@@ -271,7 +250,6 @@ fn call_reasoned_table() {
 
 #[test]
 fn message_shape_predicates_table() {
-    // (content, calls, no text, blank assistant, dispatchable)
     let rows = [
         (None, 0, true, true, false),
         (Some("  "), 0, true, true, false),
@@ -293,7 +271,6 @@ fn message_shape_predicates_table() {
 
 #[test]
 fn reports_no_reasoning_region_table() {
-    // (already logged, has reasoned, this call's reasoning, had output, report)
     let rows = [
         (false, false, "", true, true),
         (true, false, "", true, false),
@@ -309,7 +286,6 @@ fn reports_no_reasoning_region_table() {
 
 #[test]
 fn salvage_nudges_only_when_the_answer_budget_ran_out() {
-    // (reasoning bound, generation bound, nudge)
     for (reasoning, generation, expected) in [(false, false, true), (true, false, false), (false, true, false)] {
         assert_eq!(salvage_nudges(&bound(1, 1, reasoning, generation)), expected, "{reasoning}/{generation}");
     }
@@ -317,7 +293,6 @@ fn salvage_nudges_only_when_the_answer_budget_ran_out() {
 
 #[test]
 fn turn_end_table() {
-    // (effective finish, salvaged, end)
     let rows = [
         ("stop", false, TurnEnd::Fold),
         ("tool_calls", false, TurnEnd::Fold),
@@ -330,11 +305,9 @@ fn turn_end_table() {
     }
 }
 
-// ─── tool calls ──────────────────────────────────────────────────────────
 
 #[test]
 fn stall_budget_exhausted_table() {
-    // (used, budget, exhausted)
     for (used, budget, expected) in [(2, 2, true), (1, 2, false), (0, 0, true), (3, 2, true)] {
         let s = LoopState { stall_recoveries_used: used, ..state() };
         let l = Limits { stall_recovery_budget: budget, ..limits() };
@@ -344,7 +317,6 @@ fn stall_budget_exhausted_table() {
 
 #[test]
 fn tally_dispatch_table() {
-    // (malformed before, stall before, dispatched any, opened a turn) -> (malformed, stall, escalate)
     let rows = [
         ((0, 1, false, true), (1, 1, false)),
         ((MAX_CONSECUTIVE_MALFORMED_TURNS - 1, 1, false, true), (MAX_CONSECUTIVE_MALFORMED_TURNS, 1, true)),
@@ -375,7 +347,6 @@ fn cadence_after_call_table() {
         consecutive_same_file_edits: n,
         fired: fired.map(str::to_string),
     };
-    // (state, tool, args, next)
     let rows = [
         (at(None, 0), "edit", edit("a.rs"), cadence(Some("a.rs"), 1, None)),
         (at(Some("a.rs"), 1), "write", edit("./a.rs"), cadence(Some("a.rs"), 2, None)),
@@ -390,7 +361,6 @@ fn cadence_after_call_table() {
     }
 }
 
-// ─── compaction ──────────────────────────────────────────────────────────
 
 #[test]
 fn compaction_bounds_table() {
@@ -403,17 +373,14 @@ fn compaction_bounds_table() {
     for (n, escalate) in [(COMPACTION_REREAD_TURNS, true), (COMPACTION_REREAD_TURNS - 1, false)] {
         assert_eq!(reread_loop_escalates(n), escalate, "reread {n}");
     }
-    // (compactions, bail, reached)
     for (compactions, bail, reached) in [(1, Some(1), true), (0, Some(1), false), (5, None, false), (2, Some(1), true)] {
         assert_eq!(compaction_bound_reached(compactions, bail), reached, "{compactions}/{bail:?}");
     }
 }
 
-// ─── the length arm ──────────────────────────────────────────────────────
 
 #[test]
 fn length_effect_table() {
-    // (stall used, useless stall, cap cliff, produced nothing, effect)
     let rows = [
         (0, false, false, false, LengthEffect::Overflow),
         (2, false, false, false, LengthEffect::Overflow),
@@ -433,7 +400,6 @@ fn length_effect_table() {
 
 #[test]
 fn draw_generation_budget_table() {
-    // (drawn so far, generation-bound call, max) -> (drawn, exhausted)
     let rows = [((0, true, 4), (1, false)), ((4, true, 4), (5, true)), ((3, true, 4), (4, false)), ((9, false, 4), (9, false))];
     for ((drawn, generation, max), expected) in rows {
         let s = LoopState { generation_continuations_this_turn: drawn, ..state() };
@@ -446,7 +412,6 @@ fn draw_generation_budget_table() {
 fn governing_interval_table() {
     let abort = CutSource::RuntimeAbort(crate::stream_gate::AbortReason::Degenerate);
     let server = CutSource::ServerLength { measured_at_cap: Some(true) };
-    // (cut, per-call cap, wire, interval)
     for (cut, cap, wire, expected) in [(abort, 1_000, 10_000, 1_000), (server, 1_000, 1_000, 1_000), (server, 1_000, 10_000, 10_000), (CutSource::None, 4_000, 4_000, 4_000)] {
         assert_eq!(governing_interval(cut, &bound(cap, wire, false, false)), expected, "{cut:?}/{cap}/{wire}");
     }
@@ -455,7 +420,6 @@ fn governing_interval_table() {
 #[test]
 fn checkpoint_remedy_table() {
     use ContinuationLimit::{ContextWindow, GenerationBudget};
-    // (degenerate, writing thought, limit, thought closed, remedy)
     let rows = [
         (true, false, None, true, Remedy::HandOff),
         (true, false, Some(GenerationBudget), true, Remedy::HandOff),

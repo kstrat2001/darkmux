@@ -1,22 +1,5 @@
-//! Contract 6 as the endpoint receives it: the system prompt the host
-//! passes as `--system` is the system prompt sent, byte for byte, under a
-//! container's environment and a host sandbox's (`DARKMUX_RUNTIME_WORKSPACE`
-//! set to the workspace's host path). The host hashes exactly the text it
-//! passes into `dispatch.start`'s `system_sha256`, so equal bytes here are
-//! the proof that the recorded hash is the hash of what was sent. Where a
-//! host sandbox sees the workspace is written into that text by the host
-//! (`darkmux-crew`'s `system_prompt_as_sent`), never rewritten here.
-//!
-//! Every test drives the real `darkmux-runtime` binary against a mock
-//! endpoint that keeps each request body as the bytes it received, never as
-//! parsed JSON: key order is part of what a model is sent.
-//!
-//! A container's first request is pinned in
-//! `runtime/testdata/request-bytes/first_request.json`, and a host sandbox's
-//! in `first_request_host_sandbox.json` (#3654: it names no host path, so it
-//! is the same on every machine). To accept a deliberate change to
-//! model-facing text, rerun with `DARKMUX_BLESS_REQUEST_BYTES=1` and review
-//! the goldens' diff.
+//! Contract 6 as the endpoint receives it, request bodies kept as raw bytes: #3654.
+//! Goldens in `runtime/testdata/request-bytes/`; bless with `DARKMUX_BLESS_REQUEST_BYTES=1`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -29,8 +12,6 @@ use serde_json::{json, Value};
 const SYSTEM: &str = "You are a test. Work in /workspace: run commands with cwd=/workspace and read /workspace/hello.txt.";
 const PROMPT: &str = "Read `/workspace/hello.txt` and say what it holds.";
 
-/// A mock endpoint answering request `n` with `replies[n]`, keeping every
-/// request body as received.
 struct Mock {
     port: u16,
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -41,7 +22,6 @@ impl Mock {
         Mock::scripted(move |n, _| replies.get(n).cloned().unwrap_or_else(|| json!({})))
     }
 
-    /// A mock answering request `n`, whose body is `body`, with `reply(n, body)`.
     fn scripted(reply: impl Fn(usize, &[u8]) -> Value + Send + 'static) -> Mock {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -78,7 +58,6 @@ impl Mock {
     }
 }
 
-/// One request's body, after its head.
 fn read_body(reader: &mut BufReader<std::net::TcpStream>) -> Vec<u8> {
     let mut len = 0usize;
     loop {
@@ -107,13 +86,10 @@ fn answer() -> Value {
     chat(json!({ "role": "assistant", "content": "done" }), "stop")
 }
 
-/// Run the binary against `mock` with `env` (every `DARKMUX_*` of the
-/// runner's removed first). Returns stdout and stderr, for a failure's message.
 fn run(mock: &Mock, env: &[(&str, &Path)]) -> String {
     run_with(mock, env, &[])
 }
 
-/// [`run`] with `extra` arguments after the minimal dispatch's.
 fn run_with(mock: &Mock, env: &[(&str, &Path)], extra: &[&str]) -> String {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_darkmux-runtime"));
     for (k, _) in std::env::vars() {
@@ -151,7 +127,6 @@ fn run_with(mock: &Mock, env: &[(&str, &Path)], extra: &[&str]) -> String {
     )
 }
 
-/// The `messages[i].content` of a request body.
 fn content(body: &[u8], i: usize) -> String {
     let v: Value = serde_json::from_slice(body).unwrap();
     v["messages"][i]["content"]
@@ -166,7 +141,6 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
         .any(|w| w == needle.as_bytes())
 }
 
-/// `content` exactly as it sits in the body: its JSON string literal.
 fn wire(content: &str) -> Vec<u8> {
     serde_json::to_vec(&Value::String(content.to_string())).unwrap()
 }
@@ -175,8 +149,6 @@ fn golden_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/request-bytes/first_request.json")
 }
 
-/// A container's first request is the golden, byte for byte: the system
-/// prompt, the user's message and every tool description.
 #[test]
 fn a_containers_first_request_is_the_golden_bytes() {
     let mock = Mock::start(vec![answer()]);
@@ -196,10 +168,7 @@ fn a_containers_first_request_is_the_golden_bytes() {
     );
 }
 
-/// Under a host sandbox's environment the system prompt is sent as the
-/// host passed it, byte for byte, even where it names `/workspace`: the
-/// recorded `system_sha256` (the hash of `--system`) is the hash of the
-/// bytes sent. Under a container's, the same.
+/// The recorded `system_sha256` is the hash of the bytes sent: #3654.
 #[test]
 fn the_system_prompt_is_sent_as_passed_under_a_host_sandbox_and_a_container() {
     let ws = tempfile::tempdir().unwrap();
@@ -216,11 +185,8 @@ fn the_system_prompt_is_sent_as_passed_under_a_host_sandbox_and_a_container() {
     }
 }
 
-// ─── (#3654) no host path reaches a model under a host sandbox ─────────
 
-/// A workspace the way a host sandbox sees it: at its own host path, under a
-/// folder that stands in for the user's home (inside this build's target
-/// folder, itself under the real home), with a file outside it.
+/// The workspace at its own host path, under a folder standing in for the home.
 struct HostWorkspace {
     home: tempfile::TempDir,
     out: tempfile::TempDir,
@@ -247,9 +213,6 @@ impl HostWorkspace {
         vec![("DARKMUX_RUNTIME_WORKSPACE", self.ws()), ("DARKMUX_RUNTIME_OUT_DIR", self.out.path().to_path_buf())]
     }
 
-    /// Every spelling of a path that would name the user: the workspace as
-    /// given and as resolved, the folder standing in for the home, and the
-    /// real home this test runs under.
     fn private_paths(&self) -> Vec<String> {
         let mut paths = vec![
             self.ws().display().to_string(),
@@ -261,14 +224,12 @@ impl HostWorkspace {
         paths
     }
 
-    /// Run the binary under this workspace's host-sandbox environment.
     fn run(&self, mock: &Mock, extra: &[&str]) -> String {
         let env = self.env();
         let env: Vec<(&str, &Path)> = env.iter().map(|(k, v)| (*k, v.as_path())).collect();
         run_with(mock, &env, extra)
     }
 
-    /// Fail naming the first request body that carries a private path.
     fn assert_no_private_path(&self, bodies: &[Vec<u8>], said: &str) {
         for (i, body) in bodies.iter().enumerate() {
             for private in self.private_paths() {
@@ -290,10 +251,6 @@ fn calls(list: Value) -> Value {
     chat(json!({ "role": "assistant", "content": null, "tool_calls": list }), "tool_calls")
 }
 
-/// Every tool, used the way a model working in its current directory uses
-/// them, and every refusal a file tool can return: a path that escapes, one
-/// that does not exist, a directory, a write whose folder is missing, an
-/// edit that matches nothing, a finding and an attachment outside.
 fn every_tool_and_refusal(n: usize, _: &[u8]) -> Value {
     match n {
         0 => calls(json!([
@@ -321,7 +278,6 @@ fn every_tool_and_refusal(n: usize, _: &[u8]) -> Value {
             call("c18", "create_mod", json!({ "kit": "k", "attach": ["new.txt"] })),
             call("c19", "create_mod", json!({ "kit": "k", "attach": ["../outside.txt"] })),
             call("c20", "create_mod", json!({ "kit": "k", "attach": ["sub"] })),
-            // Arguments of the wrong shape: the refusal teaches the schema back.
             call("c21", "write", json!({ "file": "x.txt" })),
         ])),
         _ => answer(),
@@ -330,11 +286,7 @@ fn every_tool_and_refusal(n: usize, _: &[u8]) -> Value {
 
 const ALL_TOOLS: [&str; 2] = ["--allowed-tools", "search,read,edit,write,bash,create_finding,create_mod"];
 
-/// (#3654) Under a host sandbox no request carries the workspace's host
-/// path, nor the home it sits in: not the tool definitions, not the user's
-/// message, and not a single tool result or refusal the runtime writes.
-/// The model is told the workspace is its current directory, works in it
-/// with relative paths, and its work lands.
+/// Why: #3654.
 #[test]
 fn no_request_under_a_host_sandbox_names_the_workspaces_host_path() {
     let hw = HostWorkspace::new();
@@ -343,12 +295,10 @@ fn no_request_under_a_host_sandbox_names_the_workspaces_host_path() {
     let bodies = mock.bodies();
     assert_eq!(bodies.len(), 4, "{said}");
     hw.assert_no_private_path(&bodies, &said);
-    // Nor does any tool result name a `/workspace` that does not exist here.
     let last: Value = serde_json::from_slice(&bodies[3]).unwrap();
     for m in last["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool") {
         assert!(!m["content"].as_str().unwrap_or_default().contains("/workspace"), "{m}");
     }
-    // It worked in its current directory.
     assert_eq!(std::fs::read_to_string(hw.ws().join("x.txt")).unwrap(), "bye\nworld\n");
     assert_eq!(std::fs::read_to_string(hw.ws().join("new.txt")).unwrap(), "made\n");
     assert!(!hw.home.path().join("escape.txt").exists(), "the escape guard held");
@@ -356,14 +306,12 @@ fn no_request_under_a_host_sandbox_names_the_workspaces_host_path() {
     for shown in ["Wrote 5 bytes to new.txt", "Edited x.txt", "x.txt:1:hello", "made\\nbye\\nworld"] {
         assert!(last.contains(shown), "{shown:?} not in:\n{last}");
     }
-    // The tool definitions and the user's message name it as the current directory.
     let tools = serde_json::from_slice::<Value>(&bodies[0]).unwrap()["tools"].to_string();
     assert!(tools.contains("current directory") && !tools.contains("/workspace"), "{tools}");
     assert!(content(&bodies[0], 1).contains("`./hello.txt`"), "{}", content(&bodies[0], 1));
 }
 
-/// (#3654) The compactor's requests under a host sandbox carry no host path
-/// either: the conversation it summarizes is the one above.
+/// Why: #3654.
 #[test]
 fn no_compaction_request_under_a_host_sandbox_names_the_workspaces_host_path() {
     let hw = HostWorkspace::new();
@@ -392,12 +340,7 @@ fn host_golden_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/request-bytes/first_request_host_sandbox.json")
 }
 
-/// (#3654, contract 6) A host sandbox's first request is pinned byte for
-/// byte too: the tool definitions and the user's message as the runtime
-/// names the workspace there, and the system prompt as passed (the host
-/// names it before it hashes it). It names no path of the host's, so it is
-/// the same on every machine. Bless it with `DARKMUX_BLESS_REQUEST_BYTES=1`,
-/// as the container's.
+/// Why: #3654.
 #[test]
 fn a_host_sandboxs_first_request_is_the_golden_bytes() {
     let hw = HostWorkspace::new();
@@ -417,17 +360,12 @@ fn a_host_sandboxs_first_request_is_the_golden_bytes() {
     );
 }
 
-/// The request after a cut-off turn: the first reply stops at the output
-/// limit mid-thought, so the second request carries that turn back.
 fn cut_off_then_answer() -> Mock {
     let mut cut = chat(json!({ "role": "assistant", "content": "<think>\nThe file holds a greeting, so I" }), "length");
-    // At the runtime's default per-call cap, so the cut is the cap's.
     cut["usage"] = json!({ "prompt_tokens": 50, "completion_tokens": 4000, "total_tokens": 4050 });
     Mock::start(vec![cut, answer()])
 }
 
-/// `body` is the golden `name` under `testdata/request-bytes/`, byte for
-/// byte. Bless it with `DARKMUX_BLESS_REQUEST_BYTES=1`, as the others.
 fn assert_request_golden(name: &str, body: &[u8]) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/request-bytes").join(name);
     if std::env::var_os("DARKMUX_BLESS_REQUEST_BYTES").is_some() {
@@ -437,11 +375,7 @@ fn assert_request_golden(name: &str, body: &[u8]) {
     assert!(body == golden, "the request is not the golden {name}:\n{}", String::from_utf8_lossy(body));
 }
 
-/// (#3833, contract 6) On an endpoint that continues a trailing assistant
-/// message (LM Studio, the runtime's default), a cut-off turn goes back as
-/// that message, last in the request. Pinned byte for byte: this golden was
-/// blessed before #3833 changed anything, so it proves the LM Studio request
-/// is unchanged.
+/// Blessed before #3833 changed anything, so it proves the LM Studio request unchanged.
 #[test]
 fn a_cut_off_turn_goes_back_as_a_trailing_assistant_message_by_default() {
     let mock = cut_off_then_answer();
@@ -454,11 +388,7 @@ fn a_cut_off_turn_goes_back_as_a_trailing_assistant_message_by_default() {
     assert_request_golden("cut_turn_prefill.json", &bodies[1]);
 }
 
-/// (#3833, contract 6) On an endpoint that restarts a trailing assistant
-/// message (`--assistant-prefill restarts`), no request ends on one: the
-/// cut-off turn goes on the wire as a `[darkmux-runtime]` note carrying its
-/// text, and the request is otherwise the LM Studio one. Pinned byte for
-/// byte, which freezes the note's text.
+/// Why: #3833.
 #[test]
 fn a_cut_off_turn_goes_forward_as_a_note_where_the_endpoint_restarts() {
     let mock = cut_off_then_answer();
@@ -476,14 +406,11 @@ fn a_cut_off_turn_goes_forward_as_a_note_where_the_endpoint_restarts() {
             .collect();
         assert_ne!(roles.last(), Some(&json!("assistant")), "{said}");
     }
-    // The note is a user message, merged into the task before it
-    // (`adjacent_user_messages_as_one`): the task, a blank line, the note.
     let note = messages.last().unwrap();
     assert_eq!(note["role"], "user");
     let text = note["content"].as_str().unwrap();
     assert!(text.starts_with(&format!("{PROMPT}\n\n[darkmux-runtime] ")), "{text}");
     assert!(text.contains("<previous_turn>\n<think>\nThe file holds a greeting, so I\n</previous_turn>"), "{text}");
-    // Everything ahead of it is the LM Studio request's.
     let lms: Value = serde_json::from_slice(&std::fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/request-bytes/cut_turn_prefill.json"),
     )

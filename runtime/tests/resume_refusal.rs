@@ -1,22 +1,5 @@
-//! (MUST FIX 2, merge-gate review of e6c99319) Pins `main.rs`'s
-//! `checkpoint::validate_for_resume` call site — a fresh reviewer proved
-//! that deleting the whole `if let Some(checkpoint) = &resume_from { ... }`
-//! block in `main.rs` leaves every OTHER runtime test green, because
-//! nothing spawns the actual binary and exercises `--resume` end to end.
-//!
-//! This does: builds a checkpoint whose system message differs from the
-//! `--system` this invocation supplies by exactly ONE trailing space,
-//! invokes the real `darkmux-runtime` binary with `--resume <path>`, and
-//! asserts it exits 2 with `RESUME CHECKPOINT REFUSED` on stderr — BEFORE
-//! any network call (no LMStudio, no mock server; if the call-site guard
-//! were missing, the process would instead try to dial the default
-//! `http://host.docker.internal:1234/v1` and fail differently — a
-//! connection-refused error, not this exit code + message).
-//!
-//! Plain `std::process::Command` (via `CARGO_BIN_EXE_<name>`), no
-//! `assert_cmd` dependency — matches this crate's small-dep-set doctrine
-//! (see the workspace CLAUDE.md's "Don't add dependencies casually"); the
-//! cargo-provided binary path env var is all a spawn-and-assert needs.
+//! Pins `main.rs`'s `validate_for_resume` call site through the real binary, before
+//! any network call: #2153.
 
 use std::process::Command;
 
@@ -63,10 +46,7 @@ fn write_checkpoint(dir: &std::path::Path, system_message: &str) -> std::path::P
 #[test]
 fn resume_is_refused_when_the_system_message_differs_by_one_trailing_space() {
     let tmp = tempfile::tempdir().unwrap();
-    // The checkpoint's system message is SYSTEM_PROMPT with one trailing
-    // space appended — everything else about this invocation matches
-    // (same --model, same --role-id-equivalent context isn't even needed
-    // runtime-side; only --system is compared).
+    // Only `--system` is compared runtime-side; it differs by one trailing space.
     let checkpoint_path = write_checkpoint(tmp.path(), &format!("{SYSTEM_PROMPT} "));
 
     let bin = env!("CARGO_BIN_EXE_darkmux-runtime");
@@ -104,13 +84,7 @@ fn resume_is_refused_when_the_system_message_differs_by_one_trailing_space() {
 
 #[test]
 fn resume_succeeds_past_validation_when_the_system_message_matches_exactly() {
-    // Sibling of the refusal test above — proves the guard isn't refusing
-    // EVERY resume, only a genuine mismatch. This checkpoint's system
-    // message is byte-identical to --system, so `validate_for_resume`
-    // passes and the process proceeds into the loop, where it WILL then
-    // fail (no LMStudio reachable in this test environment) — but that
-    // failure must be a network/connection error, never the
-    // "RESUME CHECKPOINT REFUSED" this test is distinguishing itself from.
+    // A matching checkpoint fails on the network, never with the refusal.
     let tmp = tempfile::tempdir().unwrap();
     let checkpoint_path = write_checkpoint(tmp.path(), SYSTEM_PROMPT);
 
