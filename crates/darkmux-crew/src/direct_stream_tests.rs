@@ -1,12 +1,10 @@
 use super::*;
 
-/// `body` reassembled, when it is a finished SSE stream.
 fn ok(body: &str) -> Vec<u8> {
     assemble(body.as_bytes(), Shape::Chat).expect("an SSE body").expect("a finished stream")
 }
 
-/// The shape `mlx_lm.server` and LM Studio stream: content deltas, a finish
-/// event, then a usage-only event (`stream_options.include_usage`).
+/// The shape `mlx_lm.server` and LM Studio stream: content deltas, a finish event, then a usage-only event.
 const SSE: &str = "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n\
 data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n\
 data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n\
@@ -22,7 +20,6 @@ fn a_streamed_reply_is_put_back_together_as_the_unstreamed_one() {
     assert_eq!(reply["choices"][0]["finish_reason"], "stop");
     assert_eq!(reply["usage"]["total_tokens"], 10);
     assert_eq!(reply["model"], "m");
-    // The readers of every reply read it as they read an unstreamed one.
     let parsed = crate::dispatch_internal::parse_hosted_response(&ok(SSE)).expect("classifies as Ok");
     let out = crate::single_shot::extract_reply(&parsed);
     assert_eq!((out.content.as_str(), out.counts.total, out.counts.prompt), ("Hello", Some(10), Some(7)));
@@ -75,8 +72,6 @@ fn the_gate_lets_the_first_event_through_then_one_per_interval() {
     assert!(gate.due(t0 + std::time::Duration::from_secs(2)));
 }
 
-/// (#3211 review F1) OpenRouter sends a comment before its events, and a
-/// stream may name its events: both are SSE, read as such.
 #[test]
 fn a_stream_opening_with_a_comment_or_an_event_line_is_read_as_sse() {
     let reply: Value = serde_json::from_slice(&ok(&format!(": OPENROUTER PROCESSING\n\n{SSE}"))).unwrap();
@@ -88,8 +83,6 @@ fn a_stream_opening_with_a_comment_or_an_event_line_is_read_as_sse() {
     ));
 }
 
-/// (#3211 review F2) A stream cut off before `[DONE]` or a finish reason is
-/// never read as a whole reply; either marker alone is enough.
 #[test]
 fn a_stream_cut_off_mid_way_is_not_a_reply() {
     let cut = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n";
@@ -99,8 +92,6 @@ fn a_stream_cut_off_mid_way_is_not_a_reply() {
     assert!(assemble(finish.as_bytes(), Shape::Chat).unwrap().is_ok());
 }
 
-/// (#3211 review F5) A server sending the reasoning under both names sends
-/// one text twice: it is read once.
 #[test]
 fn reasoning_under_both_names_is_counted_once() {
     let both = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"abc\",\"reasoning\":\"abc\"},\"finish_reason\":\"stop\"}]}\n\n";
@@ -109,21 +100,17 @@ fn reasoning_under_both_names_is_counted_once() {
     let mut tail = SseTail::default();
     tail.feed(both.as_bytes());
     assert_eq!(tail.progress.generated_chars, 3);
-    // An empty placeholder under one name never hides the other's text.
     let placeholder = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"reasoning\":\"xy\"},\"finish_reason\":\"stop\"}]}\n\n";
     let reply: Value = serde_json::from_slice(&ok(placeholder)).unwrap();
     assert_eq!(reply["choices"][0]["message"]["reasoning_content"], "xy");
     let mut tail = SseTail::default();
     tail.feed(placeholder.as_bytes());
     assert_eq!(tail.progress.generated_chars, 2);
-    // Sent under `reasoning` alone, it is still read.
     let only = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"xy\"},\"finish_reason\":\"stop\"}]}\n\n";
     let reply: Value = serde_json::from_slice(&ok(only)).unwrap();
     assert_eq!(reply["choices"][0]["message"]["reasoning_content"], "xy");
 }
 
-/// (#3211 review F4) The model time runs from the streaming attempt's send,
-/// so a retried call's backoff is not in it.
 #[test]
 fn the_model_time_starts_at_the_streaming_attempts_send() {
     use std::cell::RefCell;
@@ -135,8 +122,6 @@ fn the_model_time_starts_at_the_streaming_attempts_send() {
         serde_json::json!({ "model": "m" }),
         |_, progress| {
             let on = progress.expect("a streamed call");
-            // An earlier attempt streamed too (then was retried): the last
-            // attempt's send is the model time's start.
             on(&SseProgress { started: Some(earlier), chunks: 1, ..SseProgress::default() });
             on(&SseProgress { started: Some(sent), chunks: 1, ..SseProgress::default() });
             Ok(serde_json::json!({ "choices": [{ "finish_reason": "stop" }] }))
@@ -152,8 +137,6 @@ fn the_model_time_starts_at_the_streaming_attempts_send() {
     assert!(ms.is_some_and(|ms| (5000..6000).contains(&ms)), "{ms:?}");
 }
 
-/// (#3211 review F3) An endpoint refusing the streamed request is asked
-/// once more, unstreamed, and the turn is then not a streamed one.
 #[test]
 fn a_refused_stream_request_is_sent_again_unstreamed() {
     let sent = std::cell::RefCell::new(Vec::new());
@@ -172,9 +155,7 @@ fn a_refused_stream_request_is_sent_again_unstreamed() {
     assert!(!ev.streams);
 }
 
-/// (#316 4.6) The Messages stream: a thinking block, a ping, two text
-/// deltas, the stop reason and output count on `message_delta`, then
-/// `message_stop`. The input and cache counts arrive on `message_start`.
+/// (#316) A thinking block, a ping, two text deltas, `message_delta`, then `message_stop`; usage starts on `message_start`.
 const MSSE: &str = "event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":12,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":30,\"output_tokens\":1}}}\n\n\
 event: content_block_start\n\
@@ -198,7 +179,6 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop
 event: message_stop\n\
 data: {\"type\":\"message_stop\"}\n\n";
 
-/// A Messages SSE body, reassembled and read the way `finish_reply` reads it.
 fn messages_reply(body: &str) -> Result<Value, crate::dispatch_internal::HostedCallError> {
     let bytes = assemble(body.as_bytes(), Shape::Messages).expect("an SSE body").expect("a finished stream");
     crate::dispatch_internal::parse_hosted_response(&crate::messages_wire::reply_bytes_as_chat(true, bytes))
@@ -215,9 +195,6 @@ fn a_streamed_messages_reply_is_put_back_together_as_the_unstreamed_one() {
     assert_eq!((c.prompt, c.completion, c.total, c.cached), (Some(42), Some(5), Some(47), Some(30)));
 }
 
-/// (#3287) A sparse Messages stream: a null id is no id, a null stop reason
-/// never erases a real one, a data line that is not JSON is skipped, and a
-/// stream that reported no usage puts no `usage` block on the reply.
 #[test]
 fn a_sparse_messages_stream_carries_only_the_values_it_sent() {
     let body = "event: message_start\n\
@@ -240,9 +217,6 @@ data: {\"type\":\"message_stop\"}\n\n";
     assert_eq!(reply["content"][0]["text"], "Hi");
 }
 
-/// The first generated text is the time-to-first-token mark. A role chunk
-/// is not one, and neither is a usage-only event. Reasoning counts: the
-/// fold's first output is generated text, which includes it.
 #[test]
 fn the_tail_marks_the_first_generated_text_and_counts_those_chunks() {
     let mut role = SseTail::default();
@@ -253,7 +227,7 @@ fn the_tail_marks_the_first_generated_text_and_counts_those_chunks() {
     let mut tail = SseTail::sent_at(std::time::Instant::now(), Shape::Chat);
     assert!(tail.feed(SSE.as_bytes()));
     assert!(tail.progress.first_output_at.is_some());
-    // reasoning "think", then "Hel", then "lo". The role chunk and the usage event are not output.
+    // Reasoning "think", then "Hel", then "lo". The role chunk and the usage event are not output.
     assert_eq!(tail.progress.output_events, 3);
 }
 
@@ -268,7 +242,6 @@ fn the_tail_counts_messages_text_and_thinking_deltas() {
 fn a_messages_stream_cut_off_mid_way_is_not_a_reply() {
     let cut = &MSSE[..MSSE.find("event: message_delta").unwrap()];
     assert!(matches!(assemble(cut.as_bytes(), Shape::Messages), Some(Err(_))));
-    // The stop reason alone says it finished, before `message_stop` arrives.
     let stopped = &MSSE[..MSSE.find("event: message_stop").unwrap()];
     assert!(assemble(stopped.as_bytes(), Shape::Messages).unwrap().is_ok());
 }
@@ -304,13 +277,9 @@ fn a_messages_turn_streams() {
     assert!(ev.streams);
 }
 
-/// (#3210) The issue's capture: `mlx_lm.server` writes one comment line per
-/// prefill step before its first event.
+/// (#3210) The issue's capture: one comment line per prefill step before the first event.
 const MLX_PREFILL: &str = ": keepalive 512/2516\n\n: keepalive 1024/2516\n\n";
 
-/// (#3210) The tail reads the engine's prefill progress (the same shapes the
-/// runtime's reader recognizes, through one parser), keeps the LATEST
-/// report, and says it read something, so the caller's heartbeat fires.
 #[test]
 fn the_tail_reads_mlx_prefill_progress_and_keeps_the_latest_report() {
     let mut tail = SseTail::new(Shape::Chat);
@@ -326,9 +295,6 @@ fn the_tail_reads_mlx_prefill_progress_and_keeps_the_latest_report() {
     assert_eq!(tail.progress.prompt, sample(1024));
 }
 
-/// (#3210) A heartbeat sent while the engine reads the prompt carries the
-/// neutral fact with nothing generated and no chunk index; once chunks
-/// arrive the turn's latest report still rides along.
 #[test]
 fn a_heartbeat_carries_the_prefill_progress_fact() {
     let mut tail = SseTail::new(Shape::Chat);
@@ -347,17 +313,11 @@ fn a_heartbeat_carries_the_prefill_progress_fact() {
     assert!(plain.get("prompt_processed").is_none(), "absent when the engine reported none: {plain}");
 }
 
-/// (#3210) The progress lines do not change the reply.
 #[test]
 fn a_stream_with_prefill_progress_reassembles_to_the_same_reply() {
     assert_eq!(ok(&format!("{MLX_PREFILL}{SSE}")), ok(SSE));
 }
 
-/// (#3210, PR #3293 review) A tool-call-first reply on mlx: the deltas carry
-/// only tool-call arguments, which `delta_chars` does not count, so every
-/// beat after the prefill says `generated_chars: 0` and carries the turn's
-/// count. None of them is a prompt-phase heartbeat: a beat that read a chunk
-/// never rides the hub. The beat before any chunk, and the opener, still do.
 #[test]
 fn a_tool_call_first_reply_sends_no_prompt_phase_beat_after_the_prefill() {
     let mut tail = SseTail::new(Shape::Chat);
@@ -372,10 +332,7 @@ data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"f
     assert!(!darkmux_flow::is_prompt_phase_heartbeat(&beat), "a beat that read a chunk stays local: {beat:?}");
 }
 
-/// (#3210, PR #3293 live check) The direct path marks a generation beat for
-/// the hub at most once per 20 s: a burst of chunk beats (the 2 s gate set
-/// to zero, all inside one second) marks only the first. The prefill beat
-/// before it travels as a prompt-phase beat and is not marked.
+/// (#3210) The 2 s gate is set to zero so every chunk beat lands inside one second.
 #[test]
 fn the_direct_path_marks_one_generation_beat_per_interval() {
     use std::cell::RefCell;
@@ -408,9 +365,6 @@ fn the_direct_path_marks_one_generation_beat_per_interval() {
     assert_eq!(beats.iter().filter(|b| darkmux_flow::heartbeat_rides_hub(b)).count(), 3);
 }
 
-/// (Matrix review) The direct path relays a stream's first beat past the
-/// stream-open chunk as well as the chunk itself: a peer then has a pair to
-/// read a rate from on a turn shorter than 20 s.
 #[test]
 fn the_direct_path_relays_the_first_output_past_the_stream_open_chunk() {
     use std::cell::RefCell;
@@ -439,9 +393,6 @@ fn the_direct_path_relays_the_first_output_past_the_stream_open_chunk() {
     assert_eq!(marked, [Some(1), Some(2)], "the 3-char chunk and the first beat past it, nothing more inside 20 s");
 }
 
-/// The wait for the first generated text is taken from the progress that
-/// carried it, not from the coalesced heartbeat. A later progress does not
-/// move it. A call that never streamed reports neither.
 #[test]
 fn the_turn_keeps_the_wait_for_the_first_generated_text() {
     let mut ev = TurnEvidence::open(darkmux_types::Dialect::ChatCompletions, 10, std::time::Duration::from_secs(60), |_| {});

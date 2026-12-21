@@ -1,64 +1,20 @@
-//! (#3200) Dispatch containers whose darkmux host died without its handlers
-//! running, and the reaper `darkmux serve` runs over them.
-//!
-//! A caught stop (SIGINT, SIGTERM, the watchdog) kills the dispatch
-//! container itself (`kill_dispatch_sandbox`). A host that dies without its
-//! handlers running (SIGKILL, an OOM kill) cannot: its `docker run` client
-//! is reparented and the `darkmux-dispatch-*` container runs on until its
-//! own limits (turns, tokens, the inactivity bound) end it. Nothing can
-//! collect its result any more, so the reaper ends it sooner.
-//!
-//! **Identity at spawn.** Every dispatch container carries four labels
-//! naming the darkmux process that started it ([`host_labels`]): its
-//! pid, that process's start time (so a reused pid is not mistaken for the
-//! host), this machine's uid (so a docker daemon another machine can also
-//! reach never has this machine judge a container it did not start), and
-//! the host's pid namespace (a Linux machine-id is not unique across
-//! containers and clones, #3278, and a pid means nothing outside its
-//! namespace). A host that cannot read its own start time, machine uid or
-//! namespace labels nothing, and an unlabeled container is never reaped.
-//!
-//! **The rule** ([`orphaned_dispatch_containers`]): reap a container only
-//! when its name is a dispatch container's, all four labels are present,
-//! the machine and namespace labels are the reaper's own (a reaper that
-//! cannot read either reaps nothing), and its host is provably gone: the
-//! pid has no process, or the pid's start time reads and differs from the
-//! label's. A pid whose start time cannot be read is kept (fail safe). The
-//! same pid-plus-start-time test as the residency lease (#2917).
-//!
-//! **What it does to one.** Kills it through the sandbox backend
-//! (`darkmux_sandbox`, #3112), nothing else: the workspace and out-dir are
-//! bind mounts and survive the container. A kill succeeds only against a
-//! running container, so "killed" names only one the reaper ended.
-//!
-//! **Client previews (#3456)** carry the same four labels and are judged by
-//! the same rule under their own name prefix ([`PREVIEW_CONTAINER_PREFIX`],
-//! [`reap_tick_named`]); `darkmux client serve` reaps them as it starts.
-//! Each reaper lists only its own prefix, so neither touches the other's.
+//! (#3200) Reaps dispatch and preview (#3456) containers whose host died without its handlers. Only a fully labeled
+//! container on this machine and pid namespace whose host is provably gone is killed; fail safe otherwise (#3278).
 
 use crate::bounded_command::{run_bounded, Bounded};
 use darkmux_sandbox::{Having, Listed, Query, SandboxHandle};
 use std::time::Duration;
 
-/// The prefix every dispatch container's name carries
-/// (`dispatch_internal::container_name_for`). Contract 4: the reaper touches
-/// only containers darkmux names this way.
+/// Contract 4: the reaper touches only containers darkmux names this way.
 pub const DISPATCH_CONTAINER_PREFIX: &str = "darkmux-dispatch-";
-/// (#3456) The prefix every client preview container's name carries
-/// (`darkmux-serve`'s `client_preview`). Labeled with its host like a
-/// dispatch container, and reaped by the same rule under this prefix.
+/// (#3456) Labeled with its host like a dispatch container, and reaped by the same rule under this prefix.
 pub const PREVIEW_CONTAINER_PREFIX: &str = "darkmux-preview-";
 
-/// The host darkmux process's pid.
 pub const HOST_PID_LABEL: &str = "darkmux.dispatch.host-pid";
-/// That process's start time ([`darkmux_platform::Platform::process_start_stamp`]).
 pub const HOST_START_LABEL: &str = "darkmux.dispatch.host-start";
-/// The machine that process ran on (`darkmux_hardware::machine_uid`).
 pub const HOST_MACHINE_LABEL: &str = "darkmux.dispatch.host-machine";
-/// That process's pid namespace ([`darkmux_platform::Platform::pid_namespace`]).
 pub const HOST_PID_NS_LABEL: &str = "darkmux.dispatch.host-pid-ns";
 
-/// The darkmux process that starts a dispatch container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostIdentity {
     pub pid: u32,
@@ -68,9 +24,7 @@ pub struct HostIdentity {
 }
 
 impl HostIdentity {
-    /// This process, or `None` when its start time, the machine's uid or
-    /// its pid namespace cannot be read (then nothing is labeled and nothing
-    /// is reaped). Read once per process: none of them changes while it runs.
+    /// `None` when any part cannot be read: then nothing is labeled and nothing is reaped. Read once per process.
     pub fn this_process() -> Option<HostIdentity> {
         static THIS: std::sync::OnceLock<Option<HostIdentity>> = std::sync::OnceLock::new();
         THIS.get_or_init(|| {
@@ -86,7 +40,6 @@ impl HostIdentity {
     }
 }
 
-/// The four host labels, each `key=value`, as a sandbox policy carries them.
 pub fn host_labels(host: &HostIdentity) -> Vec<String> {
     vec![
         format!("{HOST_PID_LABEL}={}", host.pid),
@@ -96,8 +49,7 @@ pub fn host_labels(host: &HostIdentity) -> Vec<String> {
     ]
 }
 
-/// Where the reaper itself runs: the machine and pid namespace a
-/// container's labels must name for its host pid to mean anything here.
+/// The machine and pid namespace a container's labels must name for its host pid to mean anything here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalHost {
     pub machine: String,
@@ -105,7 +57,6 @@ pub struct LocalHost {
 }
 
 impl LocalHost {
-    /// This process's machine and namespace, `None` when either is unreadable.
     pub fn this_host() -> Option<LocalHost> {
         Some(LocalHost {
             machine: darkmux_hardware::machine_uid()?.to_string(),
@@ -114,8 +65,7 @@ impl LocalHost {
     }
 }
 
-/// One running container as `docker ps` lists it, with its host labels
-/// (`None` where a label is absent or unparseable).
+/// A label is `None` where absent or unparseable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedContainer {
     pub name: String,
@@ -125,25 +75,20 @@ pub struct ListedContainer {
     pub host_pid_ns: Option<String>,
 }
 
-/// What this machine knows about a host pid right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostLiveness {
-    /// No process has this pid.
     Gone,
-    /// A process has this pid; `start` is its start time, `None` when it
-    /// could not be read.
+    /// `start` is `None` when it could not be read.
     Running { start: Option<u64> },
 }
 
-/// A container the reaper kills, and the dead host pid it is killed for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Orphan {
     pub name: String,
     pub host_pid: u32,
 }
 
-/// The dispatch containers whose host is provably dead. See the module doc
-/// for the rule. `local` `None` (the reaper cannot place itself) reaps nothing.
+/// `local` `None` (the reaper cannot place itself) reaps nothing. Rule: #3200.
 pub fn orphaned_dispatch_containers(
     listed: &[ListedContainer],
     local: Option<&LocalHost>,
@@ -152,8 +97,6 @@ pub fn orphaned_dispatch_containers(
     orphaned_containers_named(listed, DISPATCH_CONTAINER_PREFIX, local, liveness)
 }
 
-/// The containers named `prefix*` whose host is provably dead, by the same
-/// rule (#3456: client previews use [`PREVIEW_CONTAINER_PREFIX`]).
 pub fn orphaned_containers_named(
     listed: &[ListedContainer],
     prefix: &str,
@@ -169,8 +112,6 @@ pub fn orphaned_containers_named(
         .collect()
 }
 
-/// One container's verdict: `Some` only when every guard says its host is
-/// provably gone.
 fn orphan_of(
     c: &ListedContainer,
     prefix: &str,
@@ -184,8 +125,6 @@ fn orphan_of(
     })
 }
 
-/// The container's host pid and start time, when it is named `prefix*`
-/// and fully labeled with this reaper's own machine and namespace.
 fn local_host_of(c: &ListedContainer, prefix: &str, local: &LocalHost) -> Option<(u32, u64)> {
     if !c.name.starts_with(prefix) {
         return None;
@@ -195,8 +134,7 @@ fn local_host_of(c: &ListedContainer, prefix: &str, local: &LocalHost) -> Option
     (machine == local.machine && pid_ns == local.pid_ns).then_some((pid, start))
 }
 
-/// Gone, or a different process now on the pid. An unreadable start time
-/// is not proof, so it keeps.
+/// An unreadable start time is not proof, so it keeps.
 fn host_is_gone(labeled_start: u64, now: HostLiveness) -> bool {
     match now {
         HostLiveness::Gone => true,
@@ -205,8 +143,6 @@ fn host_is_gone(labeled_start: u64, now: HostLiveness) -> bool {
     }
 }
 
-/// The listing a reaper reads: running sandboxes named `prefix*`, with
-/// the four host labels.
 fn host_query(prefix: &str) -> Query {
     Query {
         having: Having::NamePrefix(prefix.to_string()),
@@ -217,8 +153,6 @@ fn host_query(prefix: &str) -> Query {
     }
 }
 
-/// The listed sandboxes as containers with their host labels, a label that
-/// does not parse read as absent.
 pub fn listed_containers(listed: Vec<Listed>) -> Vec<ListedContainer> {
     listed
         .into_iter()
@@ -236,8 +170,7 @@ pub fn listed_containers(listed: Vec<Listed>) -> Vec<ListedContainer> {
         .collect()
 }
 
-/// This machine's answer about `pid`: `kill(pid, 0)` for existence (only
-/// `ESRCH` is gone), then the platform's start-time read.
+/// Only `ESRCH` is gone: `EPERM` is a live process owned by another user.
 pub fn host_liveness(pid: u32) -> HostLiveness {
     if !darkmux_types::residency_lease::process_alive(pid) {
         return HostLiveness::Gone;
@@ -247,36 +180,26 @@ pub fn host_liveness(pid: u32) -> HostLiveness {
     }
 }
 
-/// How long one listing or kill may take before the tick gives up on
-/// it. A wedged Docker Desktop must not wedge the reaper thread.
+/// A wedged Docker Desktop must not wedge the reaper thread.
 const DOCKER_CALL_BOUND: Duration = Duration::from_secs(10);
 
-/// One reaper pass.
 #[derive(Debug)]
 pub enum ReapTick {
-    /// The listing answered; each orphan found, with whether its kill
-    /// succeeded.
     Listed { reaped: Vec<(Orphan, bool)> },
-    /// No backend's listing answered (no docker or a stopped daemon, no
-    /// `sandbox-exec`, a timeout).
     ListingUnavailable,
 }
 
-/// List the dispatch containers, decide, and kill each orphan.
 pub fn reap_tick(local: Option<&LocalHost>, liveness: impl Fn(u32) -> HostLiveness) -> ReapTick {
     reap_tick_named(DISPATCH_CONTAINER_PREFIX, local, liveness)
 }
 
-/// [`reap_tick`] over the containers named `prefix*` (#3456: client
-/// previews whose `client serve` died without stopping them).
 pub fn reap_tick_named(
     prefix: &str,
     local: Option<&LocalHost>,
     liveness: impl Fn(u32) -> HostLiveness,
 ) -> ReapTick {
-    // (#3112 review) Every backend this host runs, not only the configured
-    // one: a sandbox made before `runtime.sandbox` (or its default) changed
-    // is still this host's to reap, in the backend that made it.
+    // (#3112) Every backend this host runs, not only the configured one: a sandbox made before `runtime.sandbox`
+    // changed is still this host's to reap.
     let query = host_query(prefix);
     let mut answered = false;
     let mut reaped = Vec::new();

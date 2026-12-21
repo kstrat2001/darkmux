@@ -1,75 +1,27 @@
-//! (#2869) Reading files out of a directory a container can write.
-//!
-//! A dispatch's out-dir (mounted at `/darkmux-out`) and its workspace
-//! (mounted at `/workspace`, read-write unless the dispatch asks for `:ro`)
-//! are writable by the model's own tools. Whatever the host later reads
-//! from them was placed there by the model, including symlinks. A plain
-//! `fs::copy` / `fs::read_to_string` follows a symlink ON THE HOST, so a
-//! model that plants `metrics.json -> ~/.ssh/id_ed25519` gets the host to
-//! read that file into the run directory. A FIFO or a device node in the
-//! same place hangs the read instead.
-//!
-//! Every host-side read of such a directory goes through [`open_contained`]
-//! instead. It walks the relative path one component at a time from a
-//! directory handle on the root, opening each component with `O_NOFOLLOW`
-//! (`openat`), so:
-//!
-//! - a symlink at ANY component (the file itself, or a directory above it
-//!   swapped for a link) is refused, not followed;
-//! - a relative path with `..`, a root, or a prefix is refused before any
-//!   open, so the path cannot name anything outside the root;
-//! - the file is opened `O_NONBLOCK`, so a FIFO cannot hang the open, and
-//!   then checked with `fstat` on the OPEN descriptor, so a FIFO, directory,
-//!   socket or device is refused without a check-then-open race;
-//! - reads are bounded by a caller-supplied byte cap.
-//!
-//! A hard link cannot reach a host file from inside the container: a link
-//! needs its target visible on the same filesystem, and the container sees
-//! only the two mounts. The root fix for the whole class is running the
-//! container as a different uid than the host reader (named at
-//! `dispatch_internal`'s mount code); this module is the host-side guard
-//! until then, and stays useful after it.
-//!
-//! Absence is not a refusal: [`ContainedFileError::NotFound`] is what a
-//! missing file returns, and callers treat it as they treated a missing
-//! file before. A [`ContainedFileError::Refused`] is always something the
-//! caller must report (warn, and record where the run has a record).
-//!
-//! The write-side sibling is `exclusive_fs` (creating darkmux-owned state
-//! under a directory someone else could have planted a link in); both pin
-//! a directory fd and `openat` relative to it with `O_NOFOLLOW`.
+//! (#2869) Host reads of a directory a container can write: a no-follow `openat` walk from the root, `O_NONBLOCK` plus
+//! `fstat` on the open fd, and a byte cap, so a planted symlink, FIFO or device is refused, never followed.
 
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Component, Path};
 
-/// Default read cap for runtime bookkeeping files (trajectory, metrics,
-/// findings). Generous: a long agentic run's trajectory is tens of MB. The
-/// cap exists so a model cannot make the host buffer an unbounded file,
-/// not to police ordinary sizes.
+/// Generous: the cap exists so a model cannot make the host buffer an unbounded file, not to police sizes.
 pub const DEFAULT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// (#2869) Read cap for small, fixed-shape bookkeeping files the host
-/// parses whole (`metrics.json`, the resume origin file). A real one is a
-/// few hundred bytes.
+/// (#2869) A real one is a few hundred bytes.
 pub const SMALL_FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Why a contained read did not produce a file.
 #[derive(Debug)]
 pub enum ContainedFileError {
-    /// The file (or a directory above it) does not exist. Not a refusal.
+    /// Not a refusal: callers treat it as a missing file.
     NotFound,
-    /// The path was refused on safety grounds. The string names why, and
-    /// always contains one of: `symlink`, `not a regular file`,
-    /// `escapes the directory`, `not a directory`, `exceeds`.
+    /// Always contains one of: `symlink`, `not a regular file`, `escapes the directory`, `not a directory`, `exceeds`.
     Refused(String),
-    /// Any other I/O failure.
     Io(io::Error),
 }
 
 impl ContainedFileError {
-    /// `true` for [`ContainedFileError::Refused`].
     pub fn is_refused(&self) -> bool {
         matches!(self, ContainedFileError::Refused(_))
     }
@@ -97,8 +49,6 @@ impl From<io::Error> for ContainedFileError {
     }
 }
 
-/// Split `rel` into its components, refusing anything that is not a plain
-/// name (`..`, `.`, a root, a Windows prefix) and an empty path.
 fn plain_components(rel: &Path) -> Result<Vec<&std::ffi::OsStr>, ContainedFileError> {
     let mut out = Vec::new();
     for c in rel.components() {
@@ -149,12 +99,8 @@ mod imp {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    /// Map an `openat` failure on component `name` to the module's error.
-    /// `ELOOP` is what `O_NOFOLLOW` returns for a symlink on both Linux and
-    /// macOS (and `EMLINK` on some BSDs).
-    /// macOS reports `ENOTDIR` rather than `ELOOP` for a symlink opened with
-    /// `O_DIRECTORY | O_NOFOLLOW`, so a directory-step `ENOTDIR` is looked at
-    /// with `fstatat(AT_SYMLINK_NOFOLLOW)` to name the real reason.
+    /// `ELOOP` is `O_NOFOLLOW`'s answer for a symlink (`EMLINK` on some BSDs); macOS answers `ENOTDIR` for one opened with
+    /// `O_DIRECTORY`, so that case is looked at with `fstatat(AT_SYMLINK_NOFOLLOW)`.
     fn is_symlink_at(dir: &OwnedFd, name: &OsStr) -> bool {
         let Ok(c) = cstr(name) else { return false };
         // SAFETY: zeroed `stat` is a valid out-parameter; `dir` and `c` are
@@ -185,11 +131,8 @@ mod imp {
         }
     }
 
-    /// The directory holding `parts`' last component, opened one
-    /// component at a time with `O_NOFOLLOW`, and that last component.
     fn open_parent<'a>(root: &Path, parts: &[&'a OsStr]) -> Result<(OwnedFd, &'a OsStr), ContainedFileError> {
-        // The root itself is host-chosen (a temp dir darkmux created, or a
-        // run's sandbox path), so it is opened normally.
+        // The root is host-chosen (a temp dir darkmux created, or a run's sandbox path), so it is opened normally.
         let root_file = File::open(root)?;
         let mut dir: OwnedFd = root_file.into();
         let (last, dirs) = parts.split_last().expect("plain_components refuses empty paths");
@@ -201,8 +144,6 @@ mod imp {
         Ok((dir, last))
     }
 
-    /// The target of the symlink `parts` names, read with `readlinkat` on
-    /// its directory from [`open_parent`].
     pub(super) fn read_link(root: &Path, parts: &[&OsStr]) -> Result<std::path::PathBuf, ContainedFileError> {
         use std::os::unix::ffi::OsStringExt;
         let (dir, last) = open_parent(root, parts)?;
@@ -224,12 +165,11 @@ mod imp {
 
     pub(super) fn open(root: &Path, parts: &[&OsStr]) -> Result<File, ContainedFileError> {
         let (dir, last) = open_parent(root, parts)?;
-        // O_NONBLOCK: opening a FIFO for reading otherwise blocks until a
-        // writer appears. Regular files ignore the flag.
+        // O_NONBLOCK: opening a FIFO for reading otherwise blocks until a writer appears.
         let fd = openat(&dir, last, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .map_err(|e| classify(e, &dir, last, false))?;
         let file = File::from(fd);
-        // fstat on the OPEN descriptor: what we check is what we read.
+        // fstat on the open descriptor: what we check is what we read.
         let meta = file.metadata()?;
         if !meta.file_type().is_file() {
             return Err(ContainedFileError::Refused(format!(
@@ -248,9 +188,8 @@ mod imp {
     use std::fs::File;
     use std::path::Path;
 
-    // darkmux does not support non-Unix hosts (see this crate's Cargo.toml);
-    // this is a best-effort equivalent so the crate still type-checks. It
-    // has the check-then-open race the Unix path avoids.
+    // darkmux does not support non-Unix hosts; this best-effort equivalent has the check-then-open race the Unix path
+    // avoids.
     pub(super) fn open(root: &Path, parts: &[&OsStr]) -> Result<File, ContainedFileError> {
         let mut p = root.to_path_buf();
         for name in parts {
@@ -287,31 +226,19 @@ mod imp {
     }
 }
 
-/// Open `root/rel` for reading, refusing symlinks at every component,
-/// anything that is not a regular file, and any `rel` that is not a plain
-/// relative path. See the module doc.
 pub fn open_contained(root: &Path, rel: &Path) -> Result<File, ContainedFileError> {
     let parts = plain_components(rel)?;
     imp::open(root, &parts)
 }
 
-/// (#3740) The target of the symlink `root/rel`, never followed: every
-/// directory above it is opened by [`open_contained`]'s no-follow walk and
-/// the link is read with `readlinkat` on the last one. Refused (`not a
-/// symlink`) when `rel` is not a symlink, and on a symlink above it.
+/// (#3740) Refused (`not a symlink`) when `rel` is not a symlink, and on a symlink above it.
 pub fn read_link_contained(root: &Path, rel: &Path) -> Result<std::path::PathBuf, ContainedFileError> {
     let parts = plain_components(rel)?;
     imp::read_link(root, &parts)
 }
 
-/// Open `path`, applying the no-follow walk of [`open_contained`] to its
-/// last `n` components; everything above them is the root the caller
-/// trusts and is opened normally, BY PATH. So the prefix above the last
-/// `n` components must be host-owned: with `n = 1` a parent the container
-/// can write would be followed. For a caller that holds a full path rather
-/// than a (root, relative) pair, e.g. the trajectory tailer's
-/// `<out_dir>/.darkmux-runtime/trajectory.jsonl` with `n = 2`, where
-/// `<out_dir>` is the host-created temp dir.
+/// Only the last `n` components get the no-follow walk; the prefix above them is opened by path and must be
+/// host-owned (with `n = 1` a container-writable parent would be followed).
 pub fn open_path_tail(path: &Path, n: usize) -> Result<File, ContainedFileError> {
     let comps: Vec<Component<'_>> = path.components().collect();
     let n = n.clamp(1, comps.len().max(1));
@@ -322,9 +249,7 @@ pub fn open_path_tail(path: &Path, n: usize) -> Result<File, ContainedFileError>
     open_contained(&root, &rel)
 }
 
-/// Read all of `file`, refusing if it is larger than `max_bytes` (checked
-/// against both the size at open and the bytes actually read, since a
-/// running container can still be appending).
+/// Checked against the size at open and the bytes read: a running container can still be appending.
 fn read_bounded(mut file: File, max_bytes: u64, label: &Path) -> Result<Vec<u8>, ContainedFileError> {
     let too_big = || {
         ContainedFileError::Refused(format!(
@@ -343,13 +268,11 @@ fn read_bounded(mut file: File, max_bytes: u64, label: &Path) -> Result<Vec<u8>,
     Ok(buf)
 }
 
-/// [`open_contained`], then read the whole file (bounded by `max_bytes`).
 pub fn read_contained(root: &Path, rel: &Path, max_bytes: u64) -> Result<Vec<u8>, ContainedFileError> {
     read_bounded(open_contained(root, rel)?, max_bytes, rel)
 }
 
-/// [`read_contained`] as UTF-8 text. Invalid UTF-8 is an `Io` error
-/// (`InvalidData`), matching `fs::read_to_string`.
+/// Invalid UTF-8 is an `Io` error (`InvalidData`), matching `fs::read_to_string`.
 pub fn read_contained_to_string(
     root: &Path,
     rel: &Path,
@@ -360,12 +283,8 @@ pub fn read_contained_to_string(
         .map_err(|e| ContainedFileError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))
 }
 
-/// Copy `root/rel` to a NEW file `dst`, bounded by `max_bytes`. `dst` is
-/// created exclusively (`O_CREAT|O_EXCL`): an existing file there is
-/// refused and left untouched, never truncated. Streams rather than
-/// buffering the whole file. When the source is refused, missing, or turns
-/// out larger than the cap mid-copy, nothing this call created is left at
-/// `dst`. Returns the number of bytes copied.
+/// `dst` is created exclusively (`O_CREAT|O_EXCL`), never truncated; on refusal or an over-cap source nothing this
+/// call created is left there.
 pub fn copy_contained(
     root: &Path,
     rel: &Path,
@@ -396,38 +315,20 @@ pub fn copy_contained(
     }
 }
 
-/// (#2869) Deepest directory nesting [`copy_tree_nofollow`] walks. The
-/// walk holds one fd per level; this keeps it well under a 256-fd process
-/// limit (the CLI does not raise its limit the way `darkmux serve` does).
+/// (#2869) One fd per level: well under a 256-fd process limit, which the CLI does not raise as `darkmux serve` does.
 pub const MAX_TREE_DEPTH: usize = 128;
 
-/// What [`copy_tree_nofollow`] did beyond copying regular files.
 #[derive(Debug, Default)]
 pub struct TreeCopyReport {
-    /// Regular files copied.
     pub files: usize,
-    /// Relative, in-tree symlinks recreated (paths relative to the source
-    /// root).
+    /// Paths relative to the source root.
     pub links_recreated: Vec<std::path::PathBuf>,
-    /// Entries not copied, with why: absolute or escaping symlinks, FIFOs,
-    /// sockets, devices, and entries that changed type between listing and
-    /// open.
+    /// Absolute or escaping symlinks, FIFOs, sockets, devices, and entries that changed type between listing and open.
     pub skipped: Vec<(std::path::PathBuf, String)>,
 }
 
-/// Whether a symlink at `link_dir/<name>` (with `link_dir` relative to the
-/// copy root) whose target is `target` is safe to recreate: it resolves
-/// inside the root no matter what the other recreated links are.
-///
-/// (#2869 F1) The target must be a LEADING run of `..` (and `.`), then
-/// plain names only. A `..` after a name is refused, because the kernel
-/// resolves that name first and it may itself be a recreated link:
-/// `sub/up -> ..` is fine alone, but `sub/up/sub/up/../x` climbs one level
-/// per `up/..` pair while cancelling lexically. With `..` only leading, the
-/// climb is taken from the link's own (real, never-symlinked) directory
-/// and bounded by its depth, and every later name descends; by induction
-/// over the other recreated links, which obey the same rule, the result
-/// stays inside the root. Absolute targets are refused.
+/// (#2869) A leading run of `..` (and `.`), then plain names only: a `..` after a name could climb through another
+/// recreated link. Absolute targets are refused.
 fn relative_link_stays_inside(link_dir: &Path, target: &Path) -> bool {
     let depth: usize = link_dir
         .components()
@@ -454,37 +355,8 @@ fn relative_link_stays_inside(link_dir: &Path, target: &Path) -> bool {
     true
 }
 
-/// (#2869) Copy the tree at `src` into `dst` without ever following a
-/// symlink and without ever re-opening a directory by path.
-///
-/// `src` itself is opened `O_DIRECTORY|O_NOFOLLOW` (its parents are the
-/// caller's, trusted, and opened by path). From there the walk carries a
-/// directory fd down the recursion: each directory is listed through a
-/// close-on-exec dup of its own fd (`fdopendir`), each entry's type comes
-/// from `fstatat(..., AT_SYMLINK_NOFOLLOW)` relative to that fd, a
-/// subdirectory is opened with `openat(O_DIRECTORY|O_NOFOLLOW)` and a file
-/// with `openat(O_NOFOLLOW|O_NONBLOCK)` then checked `S_ISREG` on the open
-/// fd. So a directory renamed away and replaced with a link after it was
-/// opened is still read through the fd we hold (its original contents),
-/// and one replaced before it was opened fails the no-follow open and is
-/// skipped, reported as whatever it became.
-///
-/// The destination side is written the same way: through a directory fd
-/// per level (`mkdirat`, `openat(O_CREAT|O_EXCL|O_NOFOLLOW)`, `symlinkat`,
-/// `fclonefileat`), so nothing already sitting in `dst` (a planted link, or
-/// a case-folded name collision on a case-insensitive volume) is ever
-/// followed or overwritten; such a collision fails the copy.
-///
-/// A symlink is recreated verbatim only under
-/// [`relative_link_stays_inside`]'s rule (real checkouts commit these:
-/// `node_modules/.bin/*`, `lib-alias -> lib`); any other link is skipped
-/// and reported.
-///
-/// The walk holds one fd per level and refuses a tree deeper than
-/// [`MAX_TREE_DEPTH`]. Regular files keep their permission bits. On macOS
-/// the bytes are cloned from the verified fd (`fclonefileat`, copy-on-write
-/// on APFS), falling back to a plain copy across volumes; elsewhere
-/// `std::io::copy`, which uses `copy_file_range` on Linux.
+/// (#2869) Never follows a symlink and never re-opens a directory by path, on either side: each level is held as an fd.
+/// A link is recreated only under [`relative_link_stays_inside`]; deeper than [`MAX_TREE_DEPTH`] is refused.
 #[cfg(unix)]
 pub fn copy_tree_nofollow(src: &Path, dst: &Path) -> io::Result<TreeCopyReport> {
     let mut report = TreeCopyReport::default();
@@ -501,8 +373,7 @@ pub fn copy_tree_nofollow(src: &Path, dst: &Path) -> io::Result<TreeCopyReport> 
             ),
             _ => e,
         })?;
-    // `dst` is the caller's fresh, host-owned scratch directory; it is
-    // created by path, then held as an fd like the source.
+    // `dst` is the caller's fresh, host-owned scratch directory; it is created by path, then held as an fd.
     std::fs::create_dir_all(dst)?;
     let dst_fd: std::os::fd::OwnedFd = std::fs::OpenOptions::new()
         .read(true)
@@ -513,8 +384,7 @@ pub fn copy_tree_nofollow(src: &Path, dst: &Path) -> io::Result<TreeCopyReport> 
     Ok(report)
 }
 
-/// Non-Unix hosts are unsupported (see this crate's Cargo.toml); refuse
-/// rather than fall back to a following copy.
+/// Refuse rather than fall back to a following copy.
 #[cfg(not(unix))]
 pub fn copy_tree_nofollow(_src: &Path, _dst: &Path) -> io::Result<TreeCopyReport> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "copy_tree_nofollow needs a Unix host"))
@@ -559,8 +429,7 @@ mod tree {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    /// (#2869 C2) A close-on-exec duplicate, so a concurrent fork+exec
-    /// (another step's shell command) never inherits it.
+    /// (#2869) So a concurrent fork+exec (another step's shell command) never inherits it.
     pub(super) fn dup_cloexec(fd: &OwnedFd) -> io::Result<OwnedFd> {
         // SAFETY: duplicating a live fd.
         let d = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
@@ -581,9 +450,7 @@ mod tree {
         unsafe { libc::__errno_location() }
     }
 
-    /// Entry names of the directory `dir` refers to, read through a dup of
-    /// that fd (never by path). `.` and `..` excluded. A `readdir` error
-    /// (errno set on a NULL return) is an error, not a short listing.
+    /// Read through a dup of that fd, never by path. A `readdir` error is an error, not a short listing.
     fn list(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
         let dupfd = dup_cloexec(dir)?.into_raw_fd();
         // SAFETY: fdopendir takes ownership of the dup on success.
@@ -637,7 +504,6 @@ mod tree {
         }
     }
 
-    /// What `name` is NOW (for the message when it changed under us).
     fn now_is(dir: &OwnedFd, name: &OsStr) -> &'static str {
         lstat_at(dir, name).map(|st| type_name(st.st_mode)).unwrap_or("gone")
     }
@@ -654,8 +520,6 @@ mod tree {
         Ok(PathBuf::from(OsString::from_vec(buf)))
     }
 
-    /// Copy the verified regular file `from` to `dst_dir/name`, created
-    /// exclusively relative to the destination directory's fd.
     fn copy_file(from: File, dst_dir: &OwnedFd, name: &OsStr, mode: u32) -> io::Result<()> {
         let mode = mode & 0o7777;
         #[cfg(all(test, target_os = "macos"))]
@@ -665,8 +529,7 @@ mod tree {
         #[cfg(target_os = "macos")]
         if !force_byte_copy {
             let c = cstr(name)?;
-            // `CLONE_NOFOLLOW` from <sys/clonefile.h>; the libc crate does
-            // not export it. fclonefileat never overwrites (EEXIST).
+            // `CLONE_NOFOLLOW` from <sys/clonefile.h>; the libc crate does not export it. fclonefileat never overwrites (EEXIST).
             const CLONE_NOFOLLOW: u32 = 0x0001;
             // SAFETY: both fds live, valid C string.
             let rc = unsafe { libc::fclonefileat(from.as_raw_fd(), dst_dir.as_raw_fd(), c.as_ptr(), CLONE_NOFOLLOW) };
@@ -796,11 +659,7 @@ mod tree {
     }
 }
 
-// (#2869) Test-only seam: called by a tree walk right after it has listed
-// a directory and before it acts on any entry, with that directory's
-// source path. Lets a test swap an entry (or the directory itself) for a
-// symlink between the listing and the open, which is the race a walk that
-// re-opens parents by path loses.
+// (#2869) Test-only seam: lets a test swap an entry for a symlink between a walk's listing and its open.
 #[cfg(test)]
 pub(crate) type AfterListHook = Box<dyn FnMut(&Path)>;
 
@@ -816,22 +675,18 @@ thread_local! {
     pub(crate) static FORCE_BYTE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// Test-only: files `copy_tree_nofollow` cloned (macOS `fclonefileat`)
-// rather than byte-copied, on this thread.
+// Test-only: files `copy_tree_nofollow` cloned (macOS `fclonefileat`) rather than byte-copied, on this thread.
 #[cfg(test)]
 thread_local! {
     pub(crate) static CLONED_FILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Install the test-only after-listing hook for this thread.
 #[cfg(test)]
 pub(crate) fn set_after_list_hook(f: Option<AfterListHook>) {
     AFTER_LIST_HOOK.with(|h| *h.borrow_mut() = f);
 }
 
-// Test-only seam: called by the tree walk after it has read an entry's
-// type (`fstatat`) and before it opens that entry, with the entry's source
-// path. Lets a test swap the entry between the type check and the open.
+// Test-only seam: lets a test swap an entry between the walk's type check (`fstatat`) and its open.
 #[cfg(test)]
 thread_local! {
     static BEFORE_OPEN_HOOK: std::cell::RefCell<Option<AfterListHook>> =
@@ -961,8 +816,6 @@ mod tests {
         assert!(!dst.exists());
     }
 
-    /// On APFS the tree copy clones file bytes (copy-on-write) from the
-    /// verified fd instead of streaming them, keeping the gate's copy cheap.
     #[cfg(target_os = "macos")]
     #[test]
     fn copy_tree_nofollow_clones_regular_files_on_macos() {
@@ -993,21 +846,14 @@ mod tests {
         assert!(!relative_link_stays_inside(Path::new(""), Path::new("..")));
         assert!(!relative_link_stays_inside(Path::new("a"), Path::new("/etc/hosts")));
         assert!(relative_link_stays_inside(Path::new("a/b"), Path::new("./../../c")));
-        // (#2869 F1) `..` after a Normal component is refused: the kernel
-        // resolves the Normal first, and it may itself be a recreated link.
         assert!(!relative_link_stays_inside(Path::new(""), Path::new("x/..")));
         assert!(!relative_link_stays_inside(Path::new(""), Path::new("sub/up/../s")));
-        // Refused even where the link is deep enough that counting the `..`
-        // against its depth alone would admit it.
+        // Refused even where counting the `..` against the link's depth alone would admit it.
         assert!(!relative_link_stays_inside(Path::new("x"), Path::new("sub/up/../s")));
         assert!(relative_link_stays_inside(Path::new("node_modules/.bin"), Path::new("../pkg/bin.js")));
     }
 
-    /// (#2869 F1, the review's probe) `sub/up -> ..` is a legitimate in-tree
-    /// link, but `esc -> sub/up/sub/up/../HOST-SECRET` climbs through it:
-    /// lexically `up/..` cancels, physically `sub/up` is the root and `..`
-    /// from it is the directory ABOVE the copy. Recreating `esc` would let
-    /// `test_command` read a host file through the scratch checkout.
+    /// (#2869) Lexically `up/..` cancels; physically `sub/up` is the root, and `..` from it is above the copy.
     #[test]
     fn copy_tree_nofollow_does_not_recreate_a_link_that_climbs_through_another_link() {
         let (t, root, _s) = setup();
@@ -1026,9 +872,6 @@ mod tests {
         assert_eq!(fs::read_link(dst.join("sub/up")).unwrap(), Path::new(".."), "the plain in-tree link stays");
     }
 
-    /// The same climb from a link one level down, where the target's single
-    /// `..` is within the link's own depth: `x/sub/up -> ../..` is the root,
-    /// so `x/esc -> sub/up/../HOST-SECRET` is the directory above the copy.
     #[test]
     fn copy_tree_nofollow_does_not_recreate_a_deeper_link_that_climbs_through_another_link() {
         let (t, root, _s) = setup();
@@ -1044,8 +887,6 @@ mod tests {
         assert_eq!(fs::read_link(dst.join("x/sub/up")).unwrap(), Path::new("../.."));
     }
 
-    /// (#2869 C3) One fd is held per directory level; a tree deeper than
-    /// the cap is refused with a clear error instead of hitting EMFILE.
     #[test]
     fn copy_tree_nofollow_refuses_a_tree_deeper_than_the_cap() {
         let (t, root, _s) = setup();
@@ -1058,8 +899,6 @@ mod tests {
         assert!(err.to_string().contains("deeper than"), "{err}");
     }
 
-    /// (#2869 C2) The fd `fdopendir` consumes is a close-on-exec dup, so a
-    /// concurrent fork+exec (a gate's `test_command`) never inherits it.
     #[test]
     fn dup_cloexec_sets_close_on_exec() {
         let f = File::open(".").unwrap();
@@ -1071,9 +910,6 @@ mod tests {
         assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "flags {flags}");
     }
 
-    /// (#2869 C4) Destination writes never follow a link already sitting in
-    /// the destination: a planted `dst/f.txt -> <host file>` is not written
-    /// through, and a planted `dst/sub -> <host dir>` is not written into.
     #[test]
     fn copy_tree_nofollow_does_not_write_through_links_in_the_destination() {
         let (t, root, _s) = setup();
@@ -1105,8 +941,6 @@ mod tests {
         assert!(!host_dir.join("g.txt").exists(), "wrote into a dst directory link");
     }
 
-    /// (#2869 C6) An entry swapped between the type check and the open is
-    /// reported as what it actually became, not always "symlink".
     #[test]
     fn a_swapped_entry_is_reported_as_its_actual_type() {
         let (t, root, _s) = setup();
@@ -1122,7 +956,6 @@ mod tests {
         assert!(why.contains("fifo") && !why.contains("symlink"), "{why}");
     }
 
-    /// (#2869 C5) An over-cap source leaves nothing at the destination.
     #[test]
     fn copy_contained_leaves_nothing_behind_for_an_over_cap_file() {
         let (t, root, _s) = setup();
@@ -1135,8 +968,6 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap().len(), 64);
     }
 
-    /// (#2869 review 3) `dst` is created exclusively: an existing file is
-    /// refused, never truncated, so an over-cap source cannot delete it.
     #[test]
     fn copy_contained_refuses_an_existing_destination_and_leaves_it_intact() {
         let (t, root, _s) = setup();
@@ -1151,8 +982,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&dst).unwrap(), "KEEP", "an over-cap copy removed the existing dst");
     }
 
-    /// Swap `src/<name>` for `with` between the walk's type check and its
-    /// open, run the copy, and return the report.
     fn copy_with_swap_before_open(
         root: &Path,
         name: &'static str,
