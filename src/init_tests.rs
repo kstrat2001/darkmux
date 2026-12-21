@@ -1,35 +1,11 @@
-//! (#3136) Tests for `darkmux init` as a whole: `init::init` end to end, the
-//! IO halves of the model fill (`fill_worker_model`, `fill_utility_model`),
-//! and `cmd_init`'s exit code. The pure helpers keep their own tests in
-//! `init.rs`; these drive the real function against a throwaway machine.
-//!
-//! Every test here runs inside an [`InitEnv`], which points the whole run
-//! somewhere disposable before `init` is called:
-//!
-//! * `IsolatedState` pins `DARKMUX_HOME` (and every other darkmux state
-//!   variable) under a temp root, so `profiles.json` and `config.json` land
-//!   there.
-//! * `HOME` is moved to a separate temp dir, because three of `init`'s
-//!   writes ignore `DARKMUX_HOME` and go through `dirs::home_dir()`: the
-//!   installed skills (`~/.claude/skills`), the SessionStart hook
-//!   (`~/.claude/settings.json`), and `bootstrap_config`'s default-home
-//!   check. `InitEnv::new` asserts `dirs::home_dir()` really resolves to the
-//!   temp dir before anything else runs.
-//! * `DARKMUX_LMS_BIN` names a stub `lms` script that answers `ls --json`
-//!   and `ps --json` from files the test writes, and logs every call, so no
-//!   test can reach a real LM Studio and a test can assert `lms` was never
-//!   asked.
-//!
-//! Because `HOME` is process-global and read by unrelated code, each test
-//! holds `#[serial_test::serial]` AND runs in a process of its own
-//! (`run_in_own_process!`, a no-op under nextest's process-per-test mode).
+//! Each test runs in an [`InitEnv`]: `DARKMUX_HOME`, `HOME` (three writes go through `dirs::home_dir()`) and a stub
+//! `lms` all point somewhere disposable; `HOME` is process-global, so serial and in its own process. Why: #3136.
 
 use super::*;
 use darkmux_types::test_isolation::IsolatedState;
 use std::ffi::OsString;
 use tempfile::TempDir;
 
-/// One model in the stub `lms ls --json` catalog.
 fn model(key: &str, size_bytes: u64, kind: &str) -> Value {
     serde_json::json!({ "modelKey": key, "sizeBytes": size_bytes, "type": kind })
 }
@@ -41,13 +17,11 @@ const TINY: u64 = 1_000_000;
 const COLOSSAL: u64 = 1_000_000_000_000_000;
 const GB: u64 = 1_000_000_000;
 
-/// The utility id the shipped example registry names.
 fn shipped_utility() -> &'static str {
     let (a, b) = utility_value_span(EXAMPLE_PROFILES_JSON).expect("the example has a utility binding");
     &EXAMPLE_PROFILES_JSON[a..b]
 }
 
-/// `cmd_init` with the flags as positional values, as the tests below read.
 fn cmd_init_with(
     with_hook: bool,
     with_claude_md: Option<PathBuf>,
@@ -92,16 +66,11 @@ impl InitEnv {
         let home_path = env.home.path().to_path_buf();
         env.set("HOME", home_path.as_os_str().to_owned());
         env.set("DARKMUX_LMS_BIN", lms.into_os_string());
-        // (#3020) The utility window is sized from the AI headroom doctor
-        // reads off the live host; pin it, so no test depends on how much
-        // memory this machine has free. Plenty, unless a test says otherwise.
+        // Pin the headroom so no test depends on this machine's free memory. Why: #3020.
         env.headroom(Some(1 << 50));
-        // (#316) No server answers unless a test serves one, so a server this
-        // machine runs (on 8080, or at a registry endpoint) cannot answer a test.
+        // No server answers unless a test serves one. Why: #316.
         env.set(crate::init_engine::TEST_SERVERS_HOOK, OsString::new());
-        // (#3569) No engine darkmux starts servers for is installed unless a
-        // test installs one: this machine's own rec or Tensorfold is never
-        // asked.
+        // No rec or Tensorfold is installed unless a test installs one. Why: #3569.
         let (rec, tf) = (env.stub.path().join("no-such-rec"), env.stub.path().join("no-such-tensorfold"));
         env.set("DARKMUX_FLINT_BIN", rec.into_os_string());
         env.set("DARKMUX_TENSORFOLD_BIN", tf.into_os_string());
@@ -131,20 +100,17 @@ impl InitEnv {
         unsafe { std::env::remove_var(var) };
     }
 
-    /// What the stub answers to `lms ls --json` / `lms ps --json`.
     fn lms(&self, catalog: &[Value], loaded: &[&str]) {
         fs::write(self.stub.path().join("ls.json"), Value::Array(catalog.to_vec()).to_string()).unwrap();
         let ps: Vec<Value> = loaded.iter().map(|id| serde_json::json!({ "identifier": id, "modelKey": id })).collect();
         fs::write(self.stub.path().join("ps.json"), Value::Array(ps).to_string()).unwrap();
     }
 
-    /// The AI headroom (bytes) `init` sizes the utility window from;
     /// `None` reads as "could not be measured".
     fn headroom(&self, bytes: Option<u64>) {
         set_ai_headroom_override(Some(bytes));
     }
 
-    /// Point `lms` at a path that does not exist, so spawning it fails.
     fn lms_missing(&mut self) {
         let missing = self.stub.path().join("no-such-lms");
         self.set("DARKMUX_LMS_BIN", missing.into_os_string());
@@ -165,15 +131,12 @@ impl InitEnv {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&rec, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // macOS checks a file on its first exec (measured: about 0.1 to 0.4 s
-        // for a new script, 0.02 s after), and on a loaded machine that check
-        // can outlast init's bounded probe. Run it once here, so the probe
-        // `init` makes times rec, not the first-exec check.
+        // macOS checks a new file on its first exec (0.1 to 0.4 s), which can outlast init's bounded probe:
+        // run it once here.
         assert!(std::process::Command::new(&rec).arg("--version").status().unwrap().success());
         self.set("DARKMUX_FLINT_BIN", rec.into_os_string());
     }
 
-    /// Every `lms` invocation so far, one per line.
     fn lms_calls(&self) -> String {
         fs::read_to_string(self.stub.path().join("calls.log")).unwrap_or_default()
     }
@@ -232,7 +195,6 @@ fn example_without_placeholder() -> String {
     EXAMPLE_PROFILES_JSON.replace(PLACEHOLDER_MODEL_ID, "operator/chosen-model")
 }
 
-/// The utility id currently bound in `text`.
 fn utility_in(text: &str) -> String {
     let (a, b) = utility_value_span(text).expect("utility binding present");
     text[a..b].to_string()
@@ -257,7 +219,6 @@ fn a_first_run_writes_the_registry_config_and_skills_and_fills_the_worker() {
     assert_eq!(reg.matches("tiny-llm").count(), EXAMPLE_PROFILES_JSON.matches(PLACEHOLDER_MODEL_ID).count());
     assert_eq!(r.worker_model_filled.as_deref(), Some("tiny-llm"));
     assert_eq!(r.worker_model_unfilled_reason, None);
-    // The shipped utility id is downloaded under its own key: left alone.
     assert_eq!(r.utility_model_filled, None);
     assert_eq!(r.utility_model_unfilled_reason, None);
     assert_eq!(utility_in(&reg), shipped_utility());
@@ -274,7 +235,6 @@ fn a_first_run_writes_the_registry_config_and_skills_and_fills_the_worker() {
         assert!(env.skills_dir().join(name).join("SKILL.md").is_file(), "{name} installed");
     }
 
-    // Nothing optional was asked for, so nothing optional happened.
     assert_eq!(r.hook_added, None);
     assert!(!env.settings().exists(), "no hook without --with-hook");
     assert_eq!(r.claude_md_path, None);
@@ -305,7 +265,6 @@ fn a_re_run_reports_everything_present_and_changes_neither_file() {
     assert_eq!(r.utility_model_filled, None);
     assert_eq!(env.read_registry(), reg, "registry untouched on a re-run");
     assert_eq!(fs::read_to_string(env.config()).unwrap(), cfg, "config untouched on a re-run");
-    // The unmodified skills refresh in place.
     assert!(r.skills_installed.is_empty());
     let mut refreshed = r.skills_overwritten.clone();
     let mut installed = first.skills_installed.clone();
@@ -345,8 +304,7 @@ fn a_dry_run_reports_intent_writes_nothing_and_asks_lms_only_whether_it_answers(
     for p in [env.registry(), env.config(), env.settings(), env.skills_dir(), claude_md, agents_md] {
         assert!(!p.exists(), "dry run wrote {}", p.display());
     }
-    // (#316) The plan names the engine, so the dry run probes it (`lms ps`);
-    // it never asks for the catalog, which only the model fill reads.
+    // The dry run probes `lms ps`, never the catalog only the model fill reads. Why: #316.
     assert_eq!(env.lms_calls().lines().collect::<Vec<_>>(), vec!["ps --json"], "dry run asks only `lms ps`");
 }
 
@@ -364,13 +322,9 @@ fn a_dry_run_over_an_existing_install_reports_it_present_and_touches_nothing() {
     assert!(r.profile_registry_already_present && !r.profile_registry_created);
     assert!(r.config_already_present && !r.config_created);
     assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON, "placeholder left for a real run");
-    // (#316) No engine was chosen yet (the placeholder is still there), so
-    // the plan probes `lms ps`; it never reads the catalog.
     assert_eq!(env.lms_calls(), "ps --json\n");
 }
 
-/// An operator's own value is never replaced, even with `--force`: a re-run
-/// only adds the defaults the file is missing.
 #[test]
 #[serial_test::serial]
 fn an_existing_configs_values_are_never_overwritten_even_with_force() {
@@ -388,14 +342,7 @@ fn an_existing_configs_values_are_never_overwritten_even_with_force() {
     assert_eq!(cfg["redis"]["enabled"], false, "the block's missing default is added beside it");
 }
 
-/// `config set` before `init` leaves a one-key file. `init` completes it with
-/// every default it lacks, keeping the key the operator set, and says what it
-/// added. It never adds a key whose absence reads differently from its
-/// default: `machine_id` (absent, the machine is named by its hostname, and
-/// seeding another name would rename it on the fleet), `redis.host` (absent,
-/// nothing assembles a Redis URL), and the two directories derived from the
-/// darkmux root (`audit.dir`, `hooks.outbox_dir`), which a literal would
-/// freeze.
+/// Why: #3656.
 #[test]
 #[serial_test::serial]
 fn a_partial_config_is_completed_with_the_defaults_it_lacks() {
@@ -422,15 +369,12 @@ fn a_partial_config_is_completed_with_the_defaults_it_lacks() {
     }
     assert!(cfg.schema_version.is_some());
 
-    // A second run has nothing left to add and writes nothing.
     let before = fs::read_to_string(env.config()).unwrap();
     let again = init(&opts()).unwrap();
     assert!(again.config_completed.is_empty(), "{:?}", again.config_completed);
     assert_eq!(fs::read_to_string(env.config()).unwrap(), before);
 }
 
-/// A dry run says what it would add and writes nothing; a file that is not a
-/// JSON object is left for the operator (doctor names the problem).
 #[test]
 #[serial_test::serial]
 fn a_dry_run_or_an_unreadable_config_is_not_completed() {
@@ -538,14 +482,11 @@ fn an_unreachable_lms_leaves_both_bindings_and_names_the_fix() {
     assert!(reason.contains("darkmux config set lms_bin <path>"), "{reason}");
     assert!(!reason.contains("config.json"), "no hand edit: {reason}");
     assert_eq!(r.worker_model_filled, None);
-    // The utility half stays quiet: the worker already reported lms.
     assert_eq!(r.utility_model_filled, None);
     assert_eq!(r.utility_model_unfilled_reason, None);
     assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON);
 }
 
-/// An `lms_bin` whose file is named `lms` but is missing gets its fix from
-/// the spawn error itself; init's own reason must not say it a second time.
 #[test]
 #[serial_test::serial]
 fn a_missing_lms_binary_names_the_fix_once() {
@@ -576,7 +517,6 @@ fn a_registry_the_operator_already_filled_is_never_rewritten_or_asked_about() {
     assert_eq!(r.worker_model_filled, None);
     assert_eq!(r.worker_model_unfilled_reason, None);
     assert_eq!(env.read_registry(), mine);
-    // (#316) No placeholder, so no engine probe (`may_detect`) and no loaded-model lookup.
     assert!(!env.lms_calls().contains("ps"), "no placeholder, so no loaded-model lookup: {}", env.lms_calls());
 }
 
@@ -612,7 +552,6 @@ fn make_read_only(path: &Path) -> bool {
 #[serial_test::serial]
 fn a_registry_that_cannot_be_written_is_reported_by_both_halves() {
     darkmux_types::run_in_own_process!();
-    // The worker half: a placeholder to fill and a model to fill it with.
     let env = InitEnv::new();
     env.write_registry(EXAMPLE_PROFILES_JSON);
     env.lms(&[model("tiny-llm", TINY, "llm"), model(shipped_utility(), 2 * GB, "llm")], &[]);
@@ -625,7 +564,6 @@ fn a_registry_that_cannot_be_written_is_reported_by_both_halves() {
     assert_eq!(r.worker_model_filled, None);
     drop(env);
 
-    // The utility half: no placeholder, and the shipped utility id is absent.
     let env = InitEnv::new();
     env.write_registry(&example_without_placeholder());
     env.lms(&[model("other-4b", 2 * GB, "llm")], &[]);
@@ -708,7 +646,6 @@ fn the_utility_fill_rewrites_only_the_shipped_binding_and_only_when_it_is_missin
                 assert_eq!(r.utility_model_filled.as_deref(), Some(id.as_str()), "{}", case.name);
                 assert_eq!(r.utility_model_unfilled_reason, None, "{}", case.name);
                 assert_eq!(utility_in(&after), id, "{}", case.name);
-                // Only the binding moved: the rest of the file is byte-identical.
                 assert_eq!(after.replacen(&id, shipped, 1), case.registry, "{}", case.name);
             }
             Ok(None) => {
@@ -727,18 +664,13 @@ fn the_utility_fill_rewrites_only_the_shipped_binding_and_only_when_it_is_missin
     }
 }
 
-/// The registry `text` as darkmux loads it, with every validation applied.
 fn load(env: &InitEnv) -> darkmux_types::ProfileRegistry {
     darkmux_profiles::profiles::load_registry(Some(env.registry().to_str().unwrap()))
         .expect("the registry init wrote must load")
         .registry
 }
 
-/// (#3020) Seen on an 8 GB machine: LM Studio held no usable LLM (a Gemma
-/// still downloading, an embedding model) and doctor reported 0 GB available
-/// for AI. `init` left the shipped `qwen/qwen3-4b-instruct-2507` at 120,000
-/// tokens registered. It must leave the utility unregistered and say why,
-/// naming the fleet route.
+/// Seen on an 8 GB machine with no usable LLM and 0 GB for AI. Why: #3020.
 #[test]
 #[serial_test::serial]
 fn an_8gb_machine_with_no_ai_headroom_registers_no_utility_model() {
@@ -768,8 +700,7 @@ fn an_8gb_machine_with_no_ai_headroom_registers_no_utility_model() {
     }
 }
 
-/// (#3020) With some headroom, the shipped window shrinks to what the machine
-/// can hold beside its worker, and only the window changes.
+/// Why: #3020.
 #[test]
 #[serial_test::serial]
 fn a_tight_machine_gets_the_utility_window_its_headroom_can_hold() {
@@ -790,8 +721,7 @@ fn a_tight_machine_gets_the_utility_window_its_headroom_can_hold() {
     assert_eq!(env.read_registry(), registry.replacen("\"n_ctx\": 120000 }", "\"n_ctx\": 64000 }", 1));
 }
 
-/// (#3020) The floor is the smallest window a worker profile declares (the
-/// shipped `fast` profile's 32000): a smaller utility window is not registered.
+/// Why: #3020.
 #[test]
 #[serial_test::serial]
 fn a_utility_window_below_the_smallest_worker_window_is_not_registered() {
@@ -810,8 +740,7 @@ fn a_utility_window_below_the_smallest_worker_window_is_not_registered() {
     assert_eq!(load(&env).utility_model_id(), None);
 }
 
-/// (#3020) A window the operator set by hand is theirs: never resized, and
-/// the binding never removed for RAM, however little headroom there is.
+/// Why: #3020.
 #[test]
 #[serial_test::serial]
 fn a_hand_set_utility_window_is_never_resized_or_removed() {
@@ -829,8 +758,7 @@ fn a_hand_set_utility_window_is_never_resized_or_removed() {
     assert_eq!(env.read_registry(), registry);
 }
 
-/// (#3020 review) A hand-set window on the shipped id is the operator's
-/// binding: with its model not downloaded, init keeps it and says so.
+/// Why: #3020.
 #[test]
 #[serial_test::serial]
 fn a_hand_set_window_whose_model_is_missing_is_kept_and_reported() {
@@ -890,12 +818,7 @@ fn an_edited_darkmux_skill_is_protected_and_force_overwrites_it() {
     assert_ne!(fs::read_to_string(&skill_md).unwrap(), "my own edit\n");
 }
 
-/// (#3795) `init` run with a cloned repository as the working directory
-/// installs none of that repository's skills, even when the repository
-/// carries the source marker: no new skill name lands in the operator's
-/// global skills folder, and a shipped `darkmux-*` skill an earlier `init`
-/// installed keeps the shipped text. The working directory is never a
-/// skills source; `DARKMUX_SKILLS_DIR` / `dirs.skills` name one explicitly.
+/// Why: #3795.
 #[test]
 #[serial_test::serial]
 fn init_in_a_repo_with_its_own_skills_installs_none_of_them() {
@@ -930,9 +853,7 @@ fn init_in_a_repo_with_its_own_skills_installs_none_of_them() {
     );
 }
 
-/// (#3795) A relative `DARKMUX_SKILLS_DIR` would make the repository `init`
-/// runs in the skills source again, so `init` refuses it before its first
-/// write, naming the setting.
+/// Why: #3795.
 #[test]
 #[serial_test::serial]
 fn init_refuses_a_relative_skills_dir_before_writing_anything() {
@@ -956,9 +877,7 @@ fn init_refuses_a_relative_skills_dir_before_writing_anything() {
     assert!(!env.skills_dir().exists(), "no skill installed");
 }
 
-/// (#3795) The developer path stays open, by name: `DARKMUX_SKILLS_DIR`
-/// pointed at a checkout's `skills/` is the source `init` installs from, and
-/// even then a name outside `darkmux-*` is not installed, only reported.
+/// Why: #3795.
 #[test]
 #[serial_test::serial]
 fn init_installs_from_a_named_skills_dir_but_only_darkmux_names() {
@@ -1028,7 +947,6 @@ fn the_integration_sections_insert_append_stay_put_and_refresh_with_force() {
     env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
     let claude_md = env.doc("CLAUDE.md");
     let agents_md = env.doc("AGENTS.md");
-    // CLAUDE.md does not exist yet; AGENTS.md has the operator's own prose.
     fs::create_dir_all(agents_md.parent().unwrap()).unwrap();
     fs::write(&agents_md, "# My agents\n\nKeep this.\n").unwrap();
     let docs = |force| InitOptions {
@@ -1053,7 +971,6 @@ fn the_integration_sections_insert_append_stay_put_and_refresh_with_force() {
     assert!(r.claude_md_already_present && !r.claude_md_appended);
     assert!(r.agents_md_already_present && !r.agents_md_appended);
 
-    // A stale block, refreshed in place by --force; prose on both sides stays.
     let stale = format!("intro\n\n{CLAUDE_MD_HEADER}\n\nold words\n\n{CLAUDE_MD_FOOTER}\n\noutro\n");
     fs::write(&claude_md, &stale).unwrap();
     let r = init(&docs(true)).unwrap();
@@ -1085,7 +1002,6 @@ fn a_malformed_block_under_force_fails_init_and_leaves_the_doc_alone() {
         let err = init(&o).unwrap_err().to_string();
         assert!(err.contains("end marker"), "{flag}: {err}");
         assert_eq!(fs::read_to_string(&doc).unwrap(), broken, "{flag}");
-        // And `cmd_init` propagates it rather than exiting 0.
         let cmd = if flag == "claude" {
             cmd_init_with(false, Some(doc.clone()), None, true, false)
         } else {
@@ -1097,14 +1013,11 @@ fn a_malformed_block_under_force_fails_init_and_leaves_the_doc_alone() {
 
 // ── cmd_init ──────────────────────────────────────────────────────────────
 
-/// `cmd_init` exits 0 on every outcome `init` reports as a success; its
-/// printed text is asserted by the CLI tests in `tests/cli.rs`, which can
-/// read the child's stdout. Here every reporting branch runs at least once.
+/// The printed text is asserted in `tests/cli.rs`, which can read the child's stdout.
 #[test]
 #[serial_test::serial]
 fn cmd_init_exits_zero_for_every_successful_outcome() {
     darkmux_types::run_in_own_process!();
-    // Dry run, fresh machine, with every option.
     let env = InitEnv::new();
     env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
     let md = env.doc("CLAUDE.md");
@@ -1112,12 +1025,10 @@ fn cmd_init_exits_zero_for_every_successful_outcome() {
     assert_eq!(cmd_init_with(true, Some(md.clone()), Some(ag.clone()), false, true).unwrap(), 0);
     assert!(!env.registry().exists());
 
-    // Real first run with every option, worker and utility both filled.
     env.lms(&[model("only-llm", 2 * GB, "llm")], &[]);
     assert_eq!(cmd_init_with(true, Some(md.clone()), Some(ag.clone()), false, false).unwrap(), 0);
     assert!(env.read_registry().contains("only-llm"));
 
-    // Re-run: everything already present, one skill edited (protected).
     let edited = fs::read_dir(env.skills_dir())
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -1128,19 +1039,16 @@ fn cmd_init_exits_zero_for_every_successful_outcome() {
     assert_eq!(cmd_init_with(true, Some(md.clone()), Some(ag.clone()), false, false).unwrap(), 0);
     assert_eq!(fs::read_to_string(&edited).unwrap(), "edit\n");
 
-    // Forced: the edited skill overwritten.
     assert_eq!(cmd_init_with(false, None, None, true, false).unwrap(), 0);
     assert_ne!(fs::read_to_string(&edited).unwrap(), "edit\n");
     drop(env);
 
-    // A fresh machine where neither model can be set.
     let env = InitEnv::new();
     env.lms(&[model("toy", GB / 2, "embedding")], &[]);
     assert_eq!(cmd_init_with(false, None, None, false, false).unwrap(), 0);
     assert!(env.read_registry().contains(PLACEHOLDER_MODEL_ID));
     drop(env);
 
-    // The utility reason branch.
     let env = InitEnv::new();
     env.write_registry(&example_without_placeholder());
     env.lms(&[model("toy", GB / 2, "llm")], &[]);
@@ -1149,10 +1057,7 @@ fn cmd_init_exits_zero_for_every_successful_outcome() {
 
 // ── #3143: a failing `lms`, and an undetected RAM size ───────────────────
 
-/// (#3143 item 2) An `lms` that runs but fails (`ls` exits non-zero) or
-/// answers with something that is not a JSON list is a failure to ask, not
-/// an empty catalog: the reason must say LM Studio could not be asked, never
-/// that nothing fits.
+/// Why: #3143.
 #[test]
 #[serial_test::serial]
 fn a_failing_lms_ls_reads_as_could_not_ask_not_as_nothing_fits() {
@@ -1163,12 +1068,10 @@ fn a_failing_lms_ls_reads_as_could_not_ask_not_as_nothing_fits() {
     let reason = r.worker_model_unfilled_reason.expect("a reason");
     assert!(reason.starts_with("could not ask LM Studio what is downloaded"), "{reason}");
     assert!(!reason.contains("fits in"), "{reason}");
-    // The utility half stays quiet: the worker line already reported lms.
     assert_eq!(r.utility_model_unfilled_reason, None);
     assert_eq!(r.utility_model_filled, None);
     assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON);
 
-    // `ls` succeeds but prints something that is not JSON.
     fs::write(env.stub.path().join("ls.json"), "LM Studio is updating, try again\n").unwrap();
     let r = init(&opts()).unwrap();
     let reason = r.worker_model_unfilled_reason.expect("a reason");
@@ -1176,15 +1079,13 @@ fn a_failing_lms_ls_reads_as_could_not_ask_not_as_nothing_fits() {
     assert!(reason.contains("not a JSON list"), "{reason}");
     assert_eq!(r.utility_model_unfilled_reason, None);
 
-    // An empty catalog is still an answer: "nothing fits", not "could not ask".
     env.lms(&[], &[]);
     let r = init(&opts()).unwrap();
     let reason = r.worker_model_unfilled_reason.expect("a reason");
     assert!(reason.starts_with("LM Studio has no downloaded LLM that fits in"), "{reason}");
 }
 
-/// (#3143 item 4) When the RAM size could not be detected (0), the reason
-/// says so instead of claiming nothing fits in 0 GB.
+/// Why: #3143.
 #[test]
 fn the_no_worker_reason_names_an_undetected_ram_size() {
     let known = no_worker_model_reason(64);
@@ -1194,10 +1095,7 @@ fn the_no_worker_reason_names_an_undetected_ram_size() {
     assert!(unknown.contains("could not detect this machine's RAM"), "{unknown}");
 }
 
-/// (#3207 review) A shipped utility id the operator moved onto an UNMANAGED
-/// endpoint is not LM Studio's to plan: init leaves the binding as written,
-/// even when LM Studio has nothing that could serve it (which would otherwise
-/// unbind it) and with no headroom (which would otherwise resize it).
+/// Why: #3207.
 #[test]
 #[serial_test::serial]
 fn a_utility_binding_on_an_unmanaged_endpoint_is_left_alone() {
@@ -1220,9 +1118,7 @@ fn a_utility_binding_on_an_unmanaged_endpoint_is_left_alone() {
     assert!(env.read_registry().contains("\"endpoint\": \"mlx-local\""));
 }
 
-/// (#3207 re-review) A registry the loader accepts with one entry quarantined
-/// (#1282) is the same registry to init: a mistyped profile elsewhere must not
-/// switch the guard off and let init unbind an unmanaged utility binding.
+/// Why: #3207, #1282.
 #[test]
 fn a_utility_binding_on_an_unmanaged_endpoint_is_left_alone_beside_a_quarantined_entry() {
     darkmux_types::run_in_own_process!();
@@ -1243,8 +1139,7 @@ fn a_utility_binding_on_an_unmanaged_endpoint_is_left_alone_beside_a_quarantined
     assert!(env.read_registry().contains("\"endpoint\": \"mlx-local\""));
 }
 
-/// (#316) Serve `GET /v1/models` listing `ids` to `requests` connections on a
-/// loopback port, and let the probe reach it. Returns the `/v1` base URL.
+/// Serves `GET /v1/models` on a loopback port the probe may reach. Why: #316.
 fn serve_models(ids: &[&str], requests: usize) -> (String, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1278,10 +1173,7 @@ fn config_engine(env: &InitEnv) -> Option<String> {
     v["default_engine"].as_str().map(str::to_string)
 }
 
-/// (#316, ENGINES.md 9.2) A machine whose only engine is an OpenAI-compatible
-/// server gets it recorded: an endpoint in profiles.json, `default_engine` in
-/// config.json naming it, and the worker filled from the one model it lists.
-/// The result loads, and the setting resolves against it.
+/// Why: #316.
 #[test]
 #[serial_test::serial]
 fn a_fresh_init_records_the_only_answering_server_and_plans_its_one_model() {
@@ -1304,8 +1196,6 @@ fn a_fresh_init_records_the_only_answering_server_and_plans_its_one_model() {
     assert_eq!(r.worker_model_filled.as_deref(), Some("mlx-community/Qwen3-4B-4bit"));
     assert!(!env.read_registry().contains(PLACEHOLDER_MODEL_ID));
     assert_eq!(r.models_engine.as_deref(), Some(id.as_str()));
-    // (#316 finding B) The shipped utility the server does not list is
-    // unbound, on disk, not kept for the server to fetch.
     let utility = r.utility_model_unregistered_reason.unwrap_or_default();
     assert!(utility.contains("does not list") && utility.contains(shipped_utility()), "{utility}");
     assert_eq!(r.utility_model_unfilled_reason, None);
@@ -1330,8 +1220,6 @@ fn a_server_listing_several_models_leaves_the_placeholder_and_names_them() {
     assert!(env.read_registry().contains(PLACEHOLDER_MODEL_ID));
 }
 
-/// Nothing answering writes no engine: the config keeps `lmstudio`, the
-/// registry gains no endpoint, and the report names every address probed.
 #[test]
 #[serial_test::serial]
 fn nothing_answering_records_no_engine_and_names_what_was_probed() {
@@ -1352,8 +1240,6 @@ fn nothing_answering_records_no_engine_and_names_what_was_probed() {
     assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON);
 }
 
-/// A re-run against an existing config keeps its engine and probes no
-/// server: an engine down one morning must not move the machine.
 #[test]
 #[serial_test::serial]
 fn a_rerun_keeps_the_configured_engine_unless_the_operator_names_one() {
@@ -1375,7 +1261,6 @@ fn a_rerun_keeps_the_configured_engine_unless_the_operator_names_one() {
     assert_eq!(config_engine(&env).as_deref(), Some(id.as_str()));
 }
 
-/// The dry run probes and prints the same plan, and writes nothing.
 #[test]
 #[serial_test::serial]
 fn a_dry_run_names_the_server_it_would_record_and_writes_nothing() {
@@ -1393,8 +1278,7 @@ fn a_dry_run_names_the_server_it_would_record_and_writes_nothing() {
     assert!(!env.registry().exists() && !env.config().exists());
 }
 
-/// (#316 review finding 1) `DARKMUX_DEFAULT_ENGINE` chose the engine, so a
-/// fresh init keeps it: no server is recorded and no model planned on one.
+/// Why: #316.
 #[test]
 #[serial_test::serial]
 fn the_variable_keeps_its_engine_and_refuses_an_engine_url() {
@@ -1416,9 +1300,7 @@ fn the_variable_keeps_its_engine_and_refuses_an_engine_url() {
     assert!(!env.read_registry().contains("local-"), "no half record");
 }
 
-/// (#316 review finding 2) A server that cannot be recorded is not planned
-/// on either: here `DARKMUX_PROFILES` points dispatch at another registry,
-/// so nothing is written and the worker comes from the configured engine.
+/// Why: #316.
 #[test]
 #[serial_test::serial]
 fn a_server_that_cannot_be_recorded_writes_nothing_and_plans_nothing_on_it() {
@@ -1433,8 +1315,7 @@ fn a_server_that_cannot_be_recorded_writes_nothing_and_plans_nothing_on_it() {
     server.join().unwrap();
 
     let why = r.engine_unrecorded.clone().unwrap_or_default();
-    // Refused before any write, naming the variable (not found later by
-    // `config set`'s own check, which would leave the registry to put back).
+    // Refused before any write, not later by `config set`, which would leave the registry to put back.
     assert!(why.starts_with("DARKMUX_PROFILES points dispatch at"), "{why}");
     assert!(r.engine.as_ref().unwrap().lines(false)[0].contains("would set"), "{:?}", r.engine);
     assert_eq!(config_engine(&env).as_deref(), Some("lmstudio"));
@@ -1443,8 +1324,7 @@ fn a_server_that_cannot_be_recorded_writes_nothing_and_plans_nothing_on_it() {
     assert_eq!(r.worker_model_filled.as_deref(), Some("tiny-llm"));
 }
 
-/// (#316 review finding 3) A tuned registry with no config.json (deleted, or
-/// from before config.json existed) is not moved to whatever answers.
+/// Why: #316.
 #[test]
 #[serial_test::serial]
 fn a_tuned_registry_without_a_config_is_not_moved() {
@@ -1465,8 +1345,7 @@ fn a_tuned_registry_without_a_config_is_not_moved() {
     assert_eq!(env.read_registry(), mine);
 }
 
-/// (#316 finding B) With the worker already set, unbinding the shipped
-/// utility is the only change, and it still reaches the file.
+/// Why: #316.
 #[test]
 #[serial_test::serial]
 fn an_unlisted_utility_is_unbound_on_disk_when_nothing_else_changes() {
@@ -1485,9 +1364,7 @@ fn an_unlisted_utility_is_unbound_on_disk_when_nothing_else_changes() {
     assert!(reg.internal.as_ref().and_then(|i| i.utility.as_ref()).is_none(), "the utility binding was kept on disk");
 }
 
-/// (#3287) A config.json that `config set` cannot write is found only after
-/// the registry gained the endpoint: the registry is put back as it was, the
-/// reason says so, and the models are planned on the engine still configured.
+/// Why: #3287.
 #[test]
 #[serial_test::serial]
 fn a_config_that_refuses_the_engine_puts_the_registry_back() {
@@ -1508,10 +1385,7 @@ fn a_config_that_refuses_the_engine_puts_the_registry_back() {
     assert_eq!(r.models_engine, None, "an engine not recorded is not planned on");
 }
 
-/// (#3287) On a re-run, the engine config.json names is the one the models
-/// are planned from: its registry endpoint is asked what it serves, and a
-/// name that is no endpoint, or an endpoint that does not answer, is the
-/// reason the worker stays unfilled.
+/// Why: #3287.
 #[test]
 #[serial_test::serial]
 fn the_configured_server_is_the_one_models_are_planned_from() {
@@ -1552,12 +1426,7 @@ fn the_configured_server_is_the_one_models_are_planned_from() {
 
 // ── #3143 item 5: a run that will fail writes nothing first ──────────────
 
-/// (#3143 item 5) Every input `init` can refuse is checked before its first
-/// write: a malformed CLAUDE.md or AGENTS.md block under `--force`, a
-/// settings.json that is not an object (`--with-hook`), and a bad
-/// `--engine-url`. Each refusal leaves the machine as it was: no registry,
-/// no config, no skills, no hook, and the doc untouched. The error names the
-/// file to fix.
+/// Why: #3143.
 #[test]
 #[serial_test::serial]
 fn a_refused_input_fails_init_before_anything_is_written() {
@@ -1604,8 +1473,7 @@ fn a_refused_input_fails_init_before_anything_is_written() {
     assert_eq!(fs::read_to_string(env.settings()).unwrap(), "[]\n");
 }
 
-/// (#3569) `init` lists an installed engine darkmux starts servers for, and
-/// `--add-engine` without a terminal to confirm on writes nothing.
+/// Why: #3569.
 #[test]
 #[serial_test::serial]
 fn init_lists_an_installed_engine_and_adds_it_only_when_confirmed() {
@@ -1638,9 +1506,7 @@ fn init_lists_an_installed_engine_and_adds_it_only_when_confirmed() {
     assert!(init(&InitOptions { add_engine: Some("ollama".into()), ..opts() }).is_err(), "refused before any write");
 }
 
-/// (#3569 review) `init`'s registry writes go through the shared write
-/// path: a symlinked registry stays a link, and the file it names gets the
-/// fill.
+/// Why: #3569.
 #[test]
 #[serial_test::serial]
 fn a_symlinked_registry_stays_a_link_when_init_fills_it() {

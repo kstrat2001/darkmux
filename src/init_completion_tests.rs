@@ -1,18 +1,10 @@
-//! The keys `init`'s completion adds to an existing config.json must read the
-//! same absent as present: a default whose absence darkmux reads differently
-//! (`machine_id`, named by the hostname when absent) belongs in
-//! [`NEVER_COMPLETED`], or completing an established machine's config changes
-//! what it does. Every zero-arg accessor in `darkmux_types::config_access` is
-//! read with each completable leaf removed and with the full default, and
-//! every registered enum setting is resolved the same way; a leaf whose
-//! removal changes any of them, and is not in `NEVER_COMPLETED`, fails naming
-//! the leaf and the accessor.
+//! A key `init` completes must read the same absent as present; one that does not belongs in
+//! [`NEVER_COMPLETED`]. Why: #3656.
 
 use super::*;
 use darkmux_types::config::DarkmuxConfig;
 use darkmux_types::config_access::{self as access, set_config_for_test};
 
-/// Each accessor's resolved value under `cfg`, by name.
 fn resolved(cfg: &DarkmuxConfig) -> Vec<(&'static str, String)> {
     let _guard = set_config_for_test(cfg.clone());
     macro_rules! read { ($($f:ident),* $(,)?) => { vec![$((stringify!($f), format!("{:?}", access::$f()))),*] }; }
@@ -144,10 +136,8 @@ fn resolved(cfg: &DarkmuxConfig) -> Vec<(&'static str, String)> {
     out
 }
 
-/// Accessors left out of [`resolved`], each because its value carries where it
-/// came from (config, env or built-in), which differs absent and present by
-/// construction; the value itself is read through the plain accessor beside
-/// it. Every `*_with_source` accessor is left out for the same reason.
+/// Each carries where its value came from, which differs absent and present by construction;
+/// every `*_with_source` accessor is left out too.
 const UNREAD_ACCESSORS: &[&str] = &["hooks_enabled_provenance", "live_cadence", "serve_client_endpoint"];
 
 /// Every leaf path of a JSON object (an empty object or an array is a leaf).
@@ -176,7 +166,6 @@ fn never_completed(leaf: &str) -> bool {
         .any(|k| leaf == *k || leaf.starts_with(&format!("{k}.")))
 }
 
-/// The accessors whose value differs between `with` and `with` minus `leaf`.
 fn read_differently(defaults: &Value, leaf: &str, present: &[(&'static str, String)]) -> Vec<String> {
     let mut without = defaults.clone();
     remove_dotted(&mut without, leaf);
@@ -189,9 +178,7 @@ fn read_differently(defaults: &Value, leaf: &str, present: &[(&'static str, Stri
         .collect()
 }
 
-/// Every `DARKMUX_*` setting variable cleared (the state-location ones stay
-/// as `IsolatedState` pinned them), so an override in the shell running the
-/// tests cannot mask a key's absence: the env tier outranks config.json.
+/// The env tier outranks config.json, so a shell override would mask a key's absence.
 struct NoSettingEnv(Vec<(String, std::ffi::OsString)>);
 
 impl NoSettingEnv {
@@ -222,10 +209,7 @@ impl Drop for NoSettingEnv {
     }
 }
 
-/// The defaults `init` would complete with, generated under one darkmux root
-/// and read under another: a root-derived directory written as a literal
-/// then reads differently from the absent key, as it would once a machine's
-/// root moves.
+/// Read under a moved root, so a root-derived directory written as a literal reads differently.
 fn defaults_read_under_a_moved_root() -> (
     Value,
     NoSettingEnv,
@@ -265,8 +249,6 @@ fn every_key_completion_adds_reads_the_same_absent_as_present() {
     );
 }
 
-/// The other direction: every NEVER_COMPLETED key does read differently
-/// absent, so the list never keeps a key that completion could add.
 #[test]
 #[serial_test::serial]
 fn every_never_completed_key_reads_differently_absent() {
@@ -280,8 +262,6 @@ fn every_never_completed_key_reads_differently_absent() {
     }
 }
 
-/// [`resolved`] reads every zero-arg accessor `config_access` declares, so a
-/// new setting's accessor is compared the moment it exists.
 #[test]
 #[serial_test::serial]
 fn the_comparison_reads_every_config_accessor() {

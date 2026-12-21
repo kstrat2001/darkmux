@@ -1,35 +1,5 @@
-//! What a `--json` verb prints: one serialized, named type.
-//!
-//! From this release the shape a verb prints under `--json` is a semver
-//! contract, the way the daemon's HTTP responses are. Three things hold it:
-//!
-//! - **The type.** A verb prints through [`emit`] (or [`render`]), which takes
-//!   only a [`CliOutput`]. A hand-built `serde_json::Value` is not one, so it
-//!   cannot reach stdout by that road; `no_verb_serializes_json_outside_emit`
-//!   scans the sources for the others: production code may not call
-//!   `serde_json::to_string*` (or `to_writer*`, `to_vec*`, however imported)
-//!   outside a short, counted, reasoned allowlist of non-output uses.
-//! - **The table.** [`cli_outputs!`] is the one place a type becomes a
-//!   `CliOutput`, and it names the verbs that print it.
-//! - **The golden.** `tests/cli-json.golden` lists every verb and, for every
-//!   type reachable from one, its fields and their types, derived from the
-//!   types themselves. A changed shape fails `cli_json_matches_the_golden`
-//!   until the golden is regenerated on purpose
-//!   (`DARKMUX_REGENERATE_FIXTURES=1 cargo nextest run -p darkmux cli_json`),
-//!   which makes the change a visible line in the diff.
-//!
-//! **Versioning.** The contract's version is darkmux's own: a shape change is
-//! a semver-visible change to the binary and a CHANGELOG line. An output does
-//! NOT carry an in-band `schema_version`, with one kind of exception: a
-//! document that is also written to disk as an artifact (`RunStats`) outlives
-//! the binary that wrote it, so it names the schema it was written under.
-//!
-//! **Vocabulary.** No field spells the internal noun `session` (contract 8 in
-//! CLAUDE.md): a field names the run, the dispatch or the role execution it
-//! belongs to. `no_output_type_names_a_session` checks the golden.
-//!
-//! Fields a producer could not read are `null` (or absent, when marked
-//! `skip_serializing_if`), never a zero or an empty string.
+//! What a `--json` verb prints: one named type, pinned by `tests/cli-json.golden`. The contract, its
+//! versioning and its free-form fields: DESIGN.md's "CLI `--json` is a contract".
 
 use anyhow::Result;
 use darkmux_crew::corrections::Correction;
@@ -38,9 +8,7 @@ use darkmux_types::{LoadedModel, ProfileRegistry};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-/// A type a verb may print under `--json`. Implemented only by
-/// [`cli_outputs!`], so a type that is not in the golden's table cannot be
-/// printed.
+/// Implemented only by [`cli_outputs!`], so a type not in the golden's table cannot be printed.
 pub(crate) trait CliOutput: Serialize + JsonSchema {}
 
 /// The document as printed: pretty JSON and a trailing newline.
@@ -48,7 +16,6 @@ pub(crate) fn render<T: CliOutput + ?Sized>(value: &T) -> Result<String> {
     Ok(format!("{}\n", serde_json::to_string_pretty(value)?))
 }
 
-/// Print one output to stdout.
 pub(crate) fn emit<T: CliOutput + ?Sized>(value: &T) -> Result<()> {
     print!("{}", render(value)?);
     Ok(())
@@ -97,8 +64,6 @@ pub(crate) struct ModelAvailability {
 }
 
 impl ModelAvailability {
-    /// Every profile model in `registry` (read from `profiles_file`), each
-    /// engine asked once.
     pub(crate) fn of(registry: &ProfileRegistry, profiles_file: Option<&str>) -> Vec<Self> {
         use darkmux_types::config_enum::ConfigEnum;
         let rows: Vec<(&String, &darkmux_types::ProfileModel)> =
@@ -149,7 +114,6 @@ pub(crate) struct MachineStatusOutput<'a> {
 }
 
 impl<'a> MachineStatusOutput<'a> {
-    /// The answer when the engine could not be queried.
     pub(crate) fn lms_unreachable(
         machine_id: Option<String>,
         engine: Option<darkmux_serve::wire::MachineEngine>,
@@ -168,30 +132,22 @@ impl<'a> MachineStatusOutput<'a> {
     }
 }
 
-/// The verbs whose `--json` output is a stream of records rather than one
-/// document, and what pins each record. The golden lists them beside the
-/// documents so every `--json` verb is accounted for.
+/// The golden lists the stream verbs beside the documents so every `--json` verb is accounted for.
 #[cfg(test)]
 pub(crate) const STREAMS: &[(&str, &str)] = &[(
     "flow tail",
     "one flow record per line, verbatim; the record is pinned by FLOW_SCHEMA_VERSION, not by this file",
 )];
 
-/// The verbs that print JSON with no `--json` flag: the document is their only
-/// output. The clap walk cannot see them, so this list is the second half of
-/// the agreement: each is a row of [`cli_outputs!`] and a real verb without a
-/// `--json` flag, and every row of the table names a verb that has the flag, is
-/// listed here, or is a stream.
+/// The clap walk cannot see these: each is a row of [`cli_outputs!`] and a real verb without a `--json` flag.
 #[cfg(test)]
 pub(crate) const ALWAYS_JSON: &[&str] = &["profile draft", "memory lesson export"];
 
-/// Declare the output types and the verbs that print each. One row per type;
-/// a verb that can print several types appears in each of their rows.
+/// One row per type; a verb that prints several types appears in each of their rows.
 macro_rules! cli_outputs {
     ($($ty:ty => [$($verb:literal),+ $(,)?]),+ $(,)?) => {
         $(impl CliOutput for $ty {})+
 
-        /// Every verb and the root type it prints, in the order declared.
         #[cfg(test)]
         pub(crate) fn table(generator: &mut schemars::SchemaGenerator) -> Vec<(&'static str, String)> {
             let mut rows = Vec::new();
@@ -285,7 +241,6 @@ mod tests {
         }
     }
 
-    /// One `type` keyword, with the shape its siblings give it.
     fn typed(t: &str, v: &Value) -> String {
         match t {
             "array" => array_expr(v),
@@ -295,9 +250,7 @@ mod tests {
         }
     }
 
-    /// A number by its width and sign: schemars' `format` (`uint64`, `int32`,
-    /// `double`), and a `minimum` when the format does not already say the
-    /// value is unsigned. A `u64` turning into an `i64` changes the golden.
+    /// By width and sign: a `u64` turning into an `i64` changes the golden.
     fn numeric_expr(t: &str, v: &Value) -> String {
         let base = v.get("format").and_then(Value::as_str).unwrap_or(t);
         match v.get("minimum") {
@@ -306,7 +259,6 @@ mod tests {
         }
     }
 
-    /// An array: a tuple as its element types in order, a list as `T[]`.
     fn array_expr(v: &Value) -> String {
         if let Some(elems) = v.get("prefixItems").and_then(Value::as_array) {
             let types = elems.iter().map(type_expr).collect::<Vec<_>>();
@@ -326,7 +278,6 @@ mod tests {
         }
     }
 
-    /// An object node: its properties inline, a map, or a bare `object`.
     fn object_expr(v: &Value) -> String {
         if let Some(props) = v.get("properties").and_then(Value::as_object) {
             return format!("{{ {} }}", fields(v, props).join("; "));
@@ -338,9 +289,7 @@ mod tests {
         }
     }
 
-    /// `name: type` (or `name?: type` when not required), in declaration order
-    /// (schemars keeps it), so reordering a struct's fields changes the golden:
-    /// a script that reads the output positionally would notice.
+    /// In declaration order, so reordering a struct's fields changes the golden.
     fn fields(node: &Value, props: &serde_json::Map<String, Value>) -> Vec<String> {
         let required: Vec<&str> = node
             .get("required")
@@ -356,7 +305,6 @@ mod tests {
             .collect()
     }
 
-    /// One definition: an object as a block of fields, anything else on a line.
     fn definition(name: &str, node: &Value) -> String {
         match node.get("properties").and_then(Value::as_object) {
             Some(props) if node.get("type").and_then(Value::as_str) == Some("object") => {
@@ -370,7 +318,6 @@ mod tests {
         }
     }
 
-    /// The golden: the verb table, then every reachable type, sorted.
     pub(super) fn render_golden() -> String {
         let mut generator = SchemaSettings::draft2020_12().for_serialize().into_generator();
         let mut rows = table(&mut generator);
@@ -402,9 +349,7 @@ mod tests {
         expr.split(|c: char| !c.is_alphanumeric()).any(|word| word == "any")
     }
 
-    /// `Type.field` for every field whose type mentions `any`, and `Type` for a
-    /// definition that is not an object but does. The golden lists them so a
-    /// new free-form field is a visible line, not a silent hole in the pin.
+    /// The golden lists them so a new free-form field is a visible line, not a silent hole in the pin.
     fn untyped(names: &[&String], defs: &Value) -> Vec<String> {
         let mut found = Vec::new();
         for name in names {
@@ -422,8 +367,6 @@ mod tests {
         found
     }
 
-    /// A changed output shape fails here until the golden is regenerated on
-    /// purpose: a visible line in the diff, and a CHANGELOG line.
     #[test]
     fn cli_json_matches_the_golden() {
         let rendered = render_golden();
@@ -441,9 +384,8 @@ mod tests {
         );
     }
 
-    /// A value a verb never prints is not offered to a script. The three payload enums the
-    /// `dispatch` envelope shares with the flow stream each carry an `Unknown` for archives
-    /// a newer build wrote; the verb builds them host-side, so the golden omits it.
+    /// The `dispatch` envelope's payload enums carry an `Unknown` for newer archives; the verb builds
+    /// them host-side, so the golden omits it. Why: #3923.
     #[test]
     fn the_golden_does_not_offer_unknown_for_host_built_enums() {
         let golden = render_golden();
@@ -453,9 +395,6 @@ mod tests {
         }
     }
 
-    /// What the golden can tell apart: an integer's width and sign, a tuple's
-    /// elements, and the order a struct declares its fields in. Each is a shape a
-    /// script would notice, so each must change the rendered text.
     #[test]
     fn the_golden_tells_apart_widths_signs_tuples_and_order() {
         let ty = |json: &str| type_expr(&serde_json::from_str::<Value>(json).unwrap());
@@ -479,9 +418,6 @@ mod tests {
         );
     }
 
-    /// Every field the golden lists as untyped is explained in DESIGN.md's
-    /// "CLI `--json` is a contract" section, by its `Type.field` name in code
-    /// font, so a new free-form field cannot land without a stated reason.
     #[test]
     fn every_untyped_field_is_explained_in_design_md() {
         let design = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("DESIGN.md")).unwrap();
@@ -492,9 +428,6 @@ mod tests {
         assert!(missing.is_empty(), "untyped fields with no reason in DESIGN.md: {missing:?}");
     }
 
-    /// The names the golden holds (fields and type names) never spell the internal
-    /// noun `session` (CLAUDE.md contract 8): a field names the run, the dispatch
-    /// or the role execution it belongs to.
     #[test]
     fn no_output_type_names_a_session() {
         let offenders: Vec<String> = render_golden()
@@ -505,7 +438,6 @@ mod tests {
         assert!(offenders.is_empty(), "an output names a session: {offenders:#?}");
     }
 
-    /// Every `.rs` file under `dir`, recursively.
     fn rust_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
@@ -517,9 +449,7 @@ mod tests {
         }
     }
 
-    /// `text` with comments and string literals blanked (newlines kept), so a
-    /// scan sees only code: a message that quotes `serde_json::to_string` is
-    /// not a call.
+    /// Comments and string literals blanked, newlines kept: a message quoting a serializer is not a call.
     fn code_only(text: &str) -> String {
         let chars: Vec<char> = text.chars().collect();
         let mut out = String::with_capacity(text.len());
@@ -572,18 +502,15 @@ mod tests {
         chars.len()
     }
 
-    /// The serializers that turn a value into JSON text or bytes.
     fn is_json_writer(name: &str) -> bool {
         ["to_string", "to_writer", "to_vec"].iter().any(|p| name.starts_with(p))
     }
 
-    /// The identifier at the start of `code`.
     fn leading_ident(code: &str) -> &str {
         let len = code.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(code.len());
         &code[..len]
     }
 
-    /// The text of each `use` statement in `code` (up to its `;`).
     fn use_statements(code: &str) -> Vec<&str> {
         code.split(';')
             .filter_map(|stmt| {
@@ -594,10 +521,8 @@ mod tests {
             .collect()
     }
 
-    /// Every way `code` reaches a `serde_json` serializer: a path
-    /// `serde_json::to_string*` (whitespace and line breaks allowed), a `use`
-    /// that imports one by name, by glob, or under an alias (so an unqualified
-    /// or renamed call cannot slip past the path check).
+    /// A path (line breaks allowed) or a `use` that imports one by name, glob or alias,
+    /// so an unqualified or renamed call cannot slip past.
     fn json_writer_calls(code: &str) -> Vec<String> {
         let mut found = Vec::new();
         for (at, _) in code.match_indices("serde_json") {
@@ -620,10 +545,8 @@ mod tests {
         found
     }
 
-    /// `code` (already blanked by [`code_only`]) without its `#[cfg(test)]`
-    /// items: each is blanked through its closing brace, or through its `;`
-    /// when that comes first (`mod x;`, a `use`). Code before or after a test
-    /// module stays, so a serializer added below one is still seen.
+    /// Each test item blanked through its closing brace or `;`; code after a test module stays,
+    /// so a serializer added below one is still seen.
     fn without_test_items(code: &str) -> String {
         const MARK: &str = "#[cfg(test)]";
         let mut out = String::new();
@@ -662,10 +585,8 @@ mod tests {
         item.len()
     }
 
-    /// Production code that may serialize JSON outside [`emit`], with the count
-    /// of call sites and why. None of these prints a document to stdout: each
-    /// writes a file, feeds a fingerprint or a prompt, or quotes a free-form
-    /// field inside a text line.
+    /// None of these prints a document to stdout: each writes a file, feeds a fingerprint or a prompt,
+    /// or quotes a free-form field inside a text line.
     const JSON_WRITER_ALLOWLIST: &[(&str, usize, &str)] = &[
         ("src/config_cmd.rs", 2, "writes config.json"),
         ("src/init.rs", 2, "writes config.json"),
@@ -678,7 +599,6 @@ mod tests {
         ("src/lab_cli/submit.rs", 1, "`lab submit`: the evals bundle, written to a file and uploaded, never printed"),
     ];
 
-    /// The production call sites in every source file, as (relative path, calls).
     fn production_writer_calls() -> Vec<(String, Vec<String>)> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
@@ -695,10 +615,7 @@ mod tests {
             .collect()
     }
 
-    /// A verb prints a JSON document only through [`emit`]: production code
-    /// under `src/` never calls `serde_json::to_string*` (or `to_writer*`,
-    /// `to_vec*`, however imported), except the allowlisted non-output uses,
-    /// counted per file so a new call in an allowed file fails too.
+    /// Counted per file, so a new call in an allowed file fails too.
     #[test]
     fn no_verb_serializes_json_outside_emit() {
         let mut offenders = Vec::new();
@@ -717,8 +634,6 @@ mod tests {
         assert!(offenders.is_empty(), "JSON serialized outside cli_json::emit: {offenders:#?}");
     }
 
-    /// The scan can fail: each way a print could have bypassed the old textual
-    /// pattern is seen, and the ways that are not calls are not.
     #[test]
     fn the_writer_scan_sees_every_bypass() {
         let bypasses = [
@@ -780,7 +695,6 @@ mod tests {
             .collect()
     }
 
-    /// Every subcommand path that takes `--json`.
     fn json_flag_paths(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
         if cmd.get_arguments().any(|a| a.get_long() == Some("json")) {
             out.push(prefix.to_string());
@@ -791,8 +705,6 @@ mod tests {
         }
     }
 
-    /// Every verb with a `--json` flag is in the table (so it is in the golden),
-    /// and every row of the table names a verb that exists.
     #[test]
     fn every_json_verb_is_in_the_table_and_every_row_is_a_verb() {
         let root = <crate::cli::Cli as clap::CommandFactory>::command();
@@ -808,12 +720,6 @@ mod tests {
         }
     }
 
-    /// The clap tree and the table agree in both directions for the verbs with
-    /// no `--json` flag: each always-JSON verb is a real verb, has no flag (else
-    /// it is not "always"), and is in the table; and every verb the table names
-    /// either has the flag, is a stream, or is listed as always-JSON. A new
-    /// always-JSON verb is therefore a table row that fails here until it is
-    /// declared.
     #[test]
     fn always_json_verbs_and_the_clap_tree_agree() {
         let root = <crate::cli::Cli as clap::CommandFactory>::command();
@@ -839,9 +745,6 @@ mod tests {
         }
     }
 
-    /// `machine status` answers in one shape: the unreachable answer and the
-    /// ordinary one carry the same keys, so a reader checks `lms_unreachable`
-    /// instead of guessing which document it got.
     #[test]
     fn machine_status_answers_with_the_same_keys_whether_or_not_lms_answered() {
         let keys = |v: &serde_json::Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
