@@ -359,6 +359,7 @@ fn a_real_postgres_runs_in_a_local_server_sandbox() {
     );
     p.entrypoint = Some("/bin/sh".into());
     p.command = vec!["-c".into(), script];
+    let before = shm_ids();
     let said = ran(&p);
     assert!(said.lines().any(|l| l == "42"), "{said}");
     assert!(
@@ -372,7 +373,32 @@ fn a_real_postgres_runs_in_a_local_server_sandbox() {
         .split_whitespace()
         .map(str::to_string)
         .collect();
-    let leaked = segments_of(&pids, true);
+    let listed = Command::new("/usr/bin/ipcs")
+        .args(["-m", "-p"])
+        .output()
+        .unwrap();
+    let alive = |pid: &str| {
+        Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let leaked = leaked_segments(
+        &String::from_utf8_lossy(&listed.stdout),
+        &before,
+        &pids,
+        &alive,
+    );
+    for id in &leaked {
+        let _ = Command::new("/usr/bin/perl")
+            .args([
+                "-e",
+                "use IPC::SysV qw(IPC_RMID); shmctl($ARGV[0], IPC_RMID, 0)",
+                id,
+            ])
+            .status();
+    }
     assert!(
         leaked.is_empty(),
         "a SIGKILLed PostgreSQL left segments beyond its postmaster.pid's: {leaked:?}"
@@ -383,30 +409,53 @@ fn a_real_postgres_runs_in_a_local_server_sandbox() {
 /// (#3865) PostgreSQL's dynamic shared memory in files under its data folder, not System V.
 const DSM: &str = "-c dynamic_shared_memory_type=mmap";
 
-/// (#3865) The segments `pids` created or last attached (`ipcs -m -p`), freed when `free`.
-fn segments_of(pids: &[String], free: bool) -> Vec<String> {
-    let out = Command::new("/usr/bin/ipcs")
-        .args(["-m", "-p"])
-        .output()
-        .unwrap();
-    let found: Vec<String> = String::from_utf8_lossy(&out.stdout)
+/// (#3865) This host's shared memory segment ids, as `ipcs -m` lists them.
+fn shm_ids() -> std::collections::BTreeSet<String> {
+    let out = Command::new("/usr/bin/ipcs").arg("-m").output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| {
             let c: Vec<&str> = l.split_whitespace().collect();
-            (c.len() >= 8 && c[0] == "m" && (pids.iter().any(|p| p == c[6] || p == c[7])))
-                .then(|| c[1].to_string())
+            (c.len() > 1 && c[0] == "m").then(|| c[1].to_string())
         })
-        .collect();
-    for id in found.iter().filter(|_| free) {
-        let _ = Command::new("/usr/bin/perl")
-            .args([
-                "-e",
-                "use IPC::SysV qw(IPC_RMID); shmctl($ARGV[0], IPC_RMID, 0)",
-                id,
-            ])
-            .status();
-    }
-    found
+        .collect()
+}
+
+/// (#3865) The segments in an `ipcs -m -p` table a test's server leaked: new since `before`, not
+/// the host PostgreSQL's keys, and made by a server pid or a process now gone (never by lpid).
+fn leaked_segments(
+    table: &str,
+    before: &std::collections::BTreeSet<String>,
+    server: &[String],
+    alive: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let host = |key: &str| key == "0x0044c93f" || key.starts_with("0x0044c94");
+    table
+        .lines()
+        .filter_map(|l| {
+            let c: Vec<&str> = l.split_whitespace().collect();
+            let ours = c.len() >= 8 && c[0] == "m" && !before.contains(c[1]) && !host(c[2]);
+            (ours && (server.iter().any(|p| p == c[6]) || !alive(c[6]))).then(|| c[1].to_string())
+        })
+        .collect()
+}
+
+/// (#3865) A host segment whose lpid is a server pid is never taken for a leak, nor is one from
+/// before the run; a new one made by a server pid or a gone process is.
+#[test]
+fn only_a_test_servers_new_segments_are_taken_for_leaks() {
+    let table = "Shared Memory:
+m 131072 0x0044c93f --rw------- kain staff 89244 4242
+m 200 0x00000000 --rw------- kain staff 4242 4242
+m 201 0x1f000001 --rw------- kain staff 777 4242
+m 202 0x1f000002 --rw------- kain staff 888 888
+m 203 0x1f000003 --rw------- kain staff 4242 4242
+m 204 0x0044c941 --rw------- kain staff 4242 4242
+";
+    let before: std::collections::BTreeSet<String> = ["203".to_string()].into();
+    let alive = |pid: &str| pid != "888";
+    let got = leaked_segments(table, &before, &["4242".to_string()], &alive);
+    assert_eq!(got, ["200", "202"]);
 }
 
 /// (#3834) A policy `TMPDIR` too long for a socket is refused; only Landlock refuses outright.
