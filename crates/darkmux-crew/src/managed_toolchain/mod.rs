@@ -3,8 +3,9 @@
 //! contained commands and client previews. Required where the project
 //! or the lab workload declares one, best effort where it does not (see
 //! below). Node.js ([`node`]) goes to every such sandbox; Python ([`python`],
-//! #3831) only where a lab workload declares it ([`declared`]). A container
-//! keeps its image's own runtimes and never comes here.
+//! #3831) and PostgreSQL ([`postgres`], #3834) only where a lab workload
+//! declares them ([`declared`]). A container keeps its image's own runtimes
+//! and never comes here.
 //!
 //! A Mux Bot project is a web app, so Node is a dependency of the project,
 //! and darkmux supplies it because darkmux runs the project's code. A fresh
@@ -45,8 +46,9 @@
 //!   runtime and version (`{"node": "24"}`); that pinned build is required
 //!   ([`declared`]'s version rule), and the project's own files are not read
 //!   for that runtime. A runtime with no default ([`Runtime::by_default`]
-//!   off: Python) is supplied only so; undeclared, it is skipped and nothing
-//!   is fetched.
+//!   off: Python, PostgreSQL) is supplied only so; undeclared, it is skipped
+//!   and nothing is fetched.
+//! - **A runtime that runs a server (#3834):** PostgreSQL's makes its sandbox a local server's.
 //! - **Reporting:** a fetch writes `toolchain.fetch`, then `toolchain.ready`
 //!   or `toolchain.error` (error level when it refuses the sandbox, warn
 //!   level when the sandbox goes on without the runtime); a preview also
@@ -57,6 +59,7 @@ mod install;
 pub mod node;
 mod node_version;
 mod pins;
+pub mod postgres;
 pub mod python;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -68,12 +71,16 @@ mod tests;
 #[cfg(test)]
 mod declared_tests;
 
+#[cfg(test)]
+mod postgres_tests;
+
 pub use install::{
     ensure, installed, remove_unpinned, Installed, Note, DOWNLOAD_BOUND, INSTALL_BOUND, MARKER,
     STALE_PARTIAL, UNUSED_FOR, USED, USE_STAMP_EVERY,
 };
 pub use declared::{Declarations, NONE_DECLARED};
 pub use node::NODE;
+pub use postgres::POSTGRES;
 pub use python::PYTHON;
 pub use node_version::{choose, declared_in, unread_package_json, Declared, Request};
 pub use pins::{Pin, Version};
@@ -126,6 +133,10 @@ pub struct Runtime {
     /// line of releases the evals site keeps apart (Node's major, 1;
     /// Python's major and minor, 2).
     pub series_parts: usize,
+    /// (#3834) How many numbers the version `version_command` prints has (PostgreSQL's server: 2).
+    pub printed_parts: usize,
+    /// (#3834) It runs its own server (PostgreSQL): its sandbox is a local server's.
+    pub local_server: bool,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -135,7 +146,7 @@ impl std::fmt::Debug for Runtime {
 }
 
 /// Every runtime darkmux supplies to a sandbox on the host.
-pub const RUNTIMES: &[&Runtime] = &[&NODE, &PYTHON];
+pub const RUNTIMES: &[&Runtime] = &[&NODE, &PYTHON, &POSTGRES];
 
 /// (#3846 review) The variables a managed runtime adds to every sandbox that
 /// runs it ([`Extra::env`]: Node's `NODE_OPTIONS`, which carries its listen

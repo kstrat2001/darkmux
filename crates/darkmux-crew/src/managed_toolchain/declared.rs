@@ -117,6 +117,13 @@ pub fn problems(declared: &Declarations) -> Vec<String> {
         .collect()
 }
 
+/// (#3834) Why `kind` cannot hold a declared runtime that runs its own server, or `None`.
+pub fn local_server_problem(declared: &Declarations, kind: darkmux_sandbox::BackendKind) -> Option<String> {
+    let runtime = declared.keys().filter_map(|n| runtime_named(n)).find(|r| r.local_server)?;
+    darkmux_sandbox::local_server_refusal(kind)
+        .map(|why| format!("the workload declares {}, which runs a server of its own, and {why}", runtime.display))
+}
+
 /// The build of each declared runtime for `platform` (this host's, as
 /// `darkmux_platform::Platform::node_release_platform` names it), or why one
 /// cannot be had there.
@@ -171,20 +178,18 @@ pub fn exact_versions(declared: &Declarations, platform: Option<&str>) -> BTreeM
         .unwrap_or_default()
 }
 
-/// (#3832) The exact release a runtime's `--version` printed (`v24.22.3`,
-/// `Python 3.13.1`): its last word, less a leading `v`, when that is three
-/// dot-separated numbers.
-pub fn version_printed(output: &str) -> Option<String> {
-    let word = output.split_whitespace().last()?;
-    let exact = word.strip_prefix('v').unwrap_or(word);
-    (parts(exact)?.len() == 3).then(|| exact.to_string())
+/// (#3832, #3834) The last word of `output` that is exactly `runtime.printed_parts` numbers.
+pub fn version_printed(runtime: &Runtime, output: &str) -> Option<String> {
+    output.split_whitespace().rev().find_map(|word| {
+        let exact = word.strip_prefix('v').unwrap_or(word);
+        (parts(exact)?.len() == runtime.printed_parts).then(|| exact.to_string())
+    })
 }
 
-/// (#3832) Whether `declared`, a workload's version, names `exact`: the
-/// pin rule, held against a version found rather than a pin.
+/// (#3832, #3834) Whether `declared` names `exact` (two or three numbers) by the pin rule.
 pub fn names_version(declared: &str, exact: &str) -> bool {
     match (parts(declared), parts(exact)) {
-        (Some(d), Some(e)) if e.len() == 3 => starts_with(Version::new(e[0], e[1], e[2]), &d),
+        (Some(d), Some(e)) if e.len() >= 2 => e.starts_with(&d),
         _ => false,
     }
 }

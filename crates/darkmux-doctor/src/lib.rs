@@ -13721,8 +13721,10 @@ mod tests {
         // (#3827) 88: `check_lmstudio_url`, before the `openai endpoint` row.
         //
         // (#3831) 89: a second managed runtime row, `managed python`.
+        //
+        // (#3834) 90: a third, `managed postgres`.
         let expected =
-            89 + darkmux_types::config_enum::ENUM_SETTINGS.len() + darkmux_eureka::all_rules().len();
+            90 + darkmux_types::config_enum::ENUM_SETTINGS.len() + darkmux_eureka::all_rules().len();
         assert_eq!(r.checks.len(), expected);
     }
 

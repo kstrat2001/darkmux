@@ -565,7 +565,7 @@ mod tests {
         assert!(m.contains("no Python build is pinned for this machine") && m.contains("a lab workload that declares Python is refused here"), "{m}");
         assert!(!m.contains("project"), "{m}");
         let names: Vec<String> = managed_runtime_rows(&Ok(BackendKind::Docker), Vec::new, None).into_iter().map(|r| r.name).collect();
-        assert_eq!(names, ["managed node", "managed python"], "one row per runtime under Docker too");
+        assert_eq!(names, ["managed node", "managed python", "managed postgres"], "one row per runtime under Docker too");
     }
 
     /// No undecided sandbox, no row; each one is named in a warning, its

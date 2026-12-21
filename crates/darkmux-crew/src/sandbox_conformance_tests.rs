@@ -168,6 +168,7 @@ fn policy(backend: &dyn SandboxBackend, image: &str, tree: &Path, script: &str) 
         workdir: Some(ws(backend, tree)),
         entrypoint: Some("sh".to_string()),
         command: vec!["-c".to_string(), script.to_string()],
+        local_server: false,
     }
 }
 

@@ -248,6 +248,9 @@ impl LandlockBackend {
     /// limit that is not one, refused as Docker and Seatbelt refuse it
     /// though Landlock holds none; a path that would split a rule in two).
     fn planned(policy: &SandboxPolicy) -> Result<(PathBuf, String), Box<Command>> {
+        if let Some(why) = local_server_refused(policy) {
+            return Err(Box::new(refused_because(&why)));
+        }
         let dir = dir_of(&policy.name).ok_or_else(|| Box::new(refused(&policy.name)))?;
         if let Some(Err(why)) = policy.limits.memory.as_deref().map(crate::memory_bytes) {
             return Err(Box::new(crate::failing(&why)));
@@ -503,6 +506,11 @@ fn refused_because(why: &str) -> Command {
     cmd
 }
 
+/// (#3834) Why `policy` is refused here: Landlock cannot hold a local server.
+fn local_server_refused(policy: &SandboxPolicy) -> Option<String> {
+    policy.local_server.then(|| crate::local_server_refusal(BackendKind::Landlock)).flatten()
+}
+
 /// A command that fails, naming the refused sandbox name.
 fn refused(name: &str) -> Command {
     refused_because(&format!("not a sandbox name: {name}"))
@@ -633,6 +641,7 @@ mod tests {
             workdir: Some("/nx/ws".into()),
             entrypoint: Some("/bin/echo".into()),
             command: vec!["hi".into()],
+            local_server: false,
         }
     }
 
@@ -1057,6 +1066,21 @@ mod tests {
         assert!(theirs.join("src").is_dir(), "a remove deleted a directory it did not write");
         sh(format!("d=$1\n{}", remove_script()), &ours);
         assert!(!ours.exists(), "a remove left its own sandbox");
+    }
+
+    /// (#3834) A local server is refused, run or created, before anything is written.
+    #[test]
+    fn a_local_server_is_refused_before_anything_runs() {
+        let mut p = policy(Vec::new(), Network::None);
+        p.local_server = true;
+        for (cmd, _) in [LandlockBackend.run(&p), LandlockBackend.create(&p)] {
+            let script = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+            assert!(script.contains("cannot run a local server") && !script.contains("mkdir"), "{script}");
+            assert!(script.contains("darkmux config set runtime.sandbox docker"), "{script}");
+        }
+        p.local_server = false;
+        let (cmd, _) = LandlockBackend.run(&p);
+        assert!(cmd.get_args().any(|a| a.to_string_lossy().contains("mkdir")), "a plain policy is planned");
     }
 
     /// A name that could leave the state directory is refused.

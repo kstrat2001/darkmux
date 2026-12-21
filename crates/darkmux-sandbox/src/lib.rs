@@ -133,6 +133,38 @@ pub struct SandboxPolicy {
     pub entrypoint: Option<String>,
     /// Its arguments.
     pub command: Vec<String>,
+    /// (#3834) It runs its own server (PostgreSQL): Seatbelt grants System V IPC and a short TMPDIR,
+    /// Landlock refuses it. The trade-off and what is freed at the end: #3834.
+    pub local_server: bool,
+}
+
+/// (#3834) The bytes a local server's sandbox leaves after its `TMPDIR` for a socket's path.
+pub const SOCKET_ROOM: usize = 40;
+
+/// (#3834) The longest Unix socket path macOS takes: `sun_path` holds 104
+/// bytes, its last the terminating NUL.
+pub const SEATBELT_SOCKET_PATH_MAX: usize = 103;
+
+/// (#3834) Why `tmpdir` leaves no room for a local server's socket, or `None`.
+pub fn socket_room_refusal(tmpdir: &str, max: usize) -> Option<String> {
+    (tmpdir.len() + SOCKET_ROOM > max).then(|| {
+        format!(
+            "the sandbox's TMPDIR {tmpdir} ({} bytes) leaves no room for a Unix socket under it: a socket path is at most \
+             {max} bytes here, and darkmux keeps {SOCKET_ROOM} of them for the socket",
+            tmpdir.len()
+        )
+    })
+}
+
+/// (#3834) Why sandboxes of `kind` cannot run a local server, or `None`.
+pub fn local_server_refusal(kind: BackendKind) -> Option<String> {
+    (kind == BackendKind::Landlock).then(|| {
+        format!(
+            "a Landlock sandbox cannot run a local server (PostgreSQL) yet: its TMPDIR is under its state folder, too long \
+             for a Unix socket's path. To run it in a container instead, `darkmux config set {SANDBOX_KEY} {}`",
+            setting_value(BackendKind::Docker)
+        )
+    })
 }
 
 /// (#3112) `text` as a sandbox memory limit in bytes, or the refusal

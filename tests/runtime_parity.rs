@@ -824,6 +824,7 @@ fn the_runtime_subcommand_runs_inside_a_seatbelt_sandbox() {
             workdir: None,
             entrypoint: Some(entrypoint.display().to_string()),
             command,
+            local_server: false,
         };
         let (mut cmd, _handle) = backend.run(&policy);
         cmd.stdin(Stdio::null()).output().expect("running the sandbox")

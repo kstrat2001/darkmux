@@ -177,4 +177,6 @@ pub const NODE: Runtime = Runtime {
     by_default: true,
     version_command: "node --version",
     series_parts: 1,
+    printed_parts: 3,
+    local_server: false,
 };

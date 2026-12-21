@@ -2776,6 +2776,8 @@ pub(crate) fn dispatch_policy_for(config: &DockerRunConfig, backend: &dyn darkmu
         // (#3112) The runtime's own arguments after any its program takes
         // first (`darkmux runtime run …`).
         command: config.runtime_leading_args.iter().cloned().chain(runtime_args(config, &out_at)).collect(),
+        // (#3834) A managed runtime that runs a server of its own (PostgreSQL).
+        local_server: config.toolchain.local_server,
     }
 }
 

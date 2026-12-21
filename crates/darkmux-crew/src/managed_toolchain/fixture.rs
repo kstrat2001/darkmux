@@ -3,11 +3,13 @@
 //! archive shaped like the official one (`<top>/bin/<program>`; for Node
 //! `bin/npm` a link into `lib/node_modules/npm`, for Python (#3831)
 //! `bin/python3` a link to `python3.<minor>`, as python-build-standalone
-//! ships them), pinned by its own SHA-256 and served from a `file://`
-//! folder. A sandbox start in a test installs it through the same download,
+//! ships them; for PostgreSQL (#3834) `bin/postgres`, `initdb`, `pg_ctl`
+//! and `psql` with `lib/` and `share/`, as theseus-rs ships them), pinned
+//! by its own SHA-256 and served from a `file://` folder. A sandbox start in a test installs it through the same download,
 //! hash check and atomic install production uses, and reaches no network.
 //! Its program is a shell script printing its version: Node's `v<version>`
-//! and then its `NODE_OPTIONS`, Python's `Python <version>`.
+//! and then its `NODE_OPTIONS`, Python's `Python <version>`, PostgreSQL's
+//! `postgres (PostgreSQL) <major>.<minor>`.
 
 use super::{Pin, Runtime, Source};
 use std::path::Path;
@@ -27,6 +29,10 @@ pub fn release_tree(into: &Path, top: &str, runtime: &str, version: &str) {
     let link = |target: &str, at: &str| {
         std::os::unix::fs::symlink(target, root.join("bin").join(at)).unwrap()
     };
+    if runtime == "postgres" {
+        postgres_tree(&root, version, &exe);
+        return;
+    }
     if runtime == "python" {
         let minor = version.split('.').take(2).collect::<Vec<_>>().join(".");
         let program = format!("python{minor}");
@@ -46,6 +52,26 @@ pub fn release_tree(into: &Path, top: &str, runtime: &str, version: &str) {
         "#!/bin/sh\necho 11.0.0\n",
     );
     link("../lib/node_modules/npm/bin/npm-cli.js", "npm");
+}
+
+/// (#3834) A theseus-shaped PostgreSQL release folder: `postgres` prints two numbers like the
+/// real server; `initdb`, `pg_ctl` and `psql` print their names.
+fn postgres_tree(root: &Path, version: &str, exe: &dyn Fn(&Path, &str)) {
+    let server = version.split('.').take(2).collect::<Vec<_>>().join(".");
+    exe(
+        &root.join("bin/postgres"),
+        &format!("#!/bin/sh\necho 'postgres (PostgreSQL) {server}'\n"),
+    );
+    for tool in ["initdb", "pg_ctl", "psql"] {
+        exe(
+            &root.join("bin").join(tool),
+            &format!("#!/bin/sh\necho {tool}\n"),
+        );
+    }
+    for (dir, file) in [("lib", "libpq.5.dylib"), ("share", "postgres.bki")] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join(file), "").unwrap();
+    }
 }
 
 /// The release folder `top` under `staging` packed as `archive`, the way

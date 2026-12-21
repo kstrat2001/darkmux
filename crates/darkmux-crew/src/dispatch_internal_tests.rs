@@ -6977,10 +6977,12 @@ S(("127.0.0.1", port), H).serve_forever()
                 root: node.clone(),
                 bin: node.join("bin"),
                 env: vec![("NODE_OPTIONS".into(), "--require \"/n/preload.cjs\"".into())],
+                local_server: false,
             }],
             "/usr/bin:/bin",
         );
         let seatbelt = dispatch_policy_for(&cfg, &SeatbeltBackend);
+        assert!(!seatbelt.local_server, "Node runs no server of its own");
         let path = seatbelt.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone());
         assert_eq!(path, Some(format!("{}:/usr/bin:/bin", node.join("bin").display())));
         let granted: Vec<_> = seatbelt.mounts.iter().filter(|m| m.host == node).collect();
@@ -6989,6 +6991,10 @@ S(("127.0.0.1", port), H).serve_forever()
         let node_options: Vec<_> = seatbelt.env.iter().filter(|(k, _)| k == "NODE_OPTIONS").collect();
         assert_eq!(node_options, [&("NODE_OPTIONS".to_string(), "--require \"/n/preload.cjs\"".to_string())], "the listen preload");
         assert!(!docker.env.iter().any(|(k, _)| k == "NODE_OPTIONS"), "a container gets no preload");
+        // (#3834) A runtime that runs a server of its own (PostgreSQL) makes
+        // the dispatch's sandbox a local server's.
+        cfg.toolchain.local_server = true;
+        assert!(dispatch_policy_for(&cfg, &SeatbeltBackend).local_server);
     }
 
     /// (#3561) The toolchain a dispatch gets: under a sandbox on the host,

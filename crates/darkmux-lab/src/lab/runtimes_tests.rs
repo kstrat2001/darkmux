@@ -339,3 +339,33 @@ fn a_probes_scratch_holds_an_empty_tree_and_a_failure_names_it() {
     assert!(err.starts_with(&format!("creating {}", file.display())), "{err}");
     assert!(err.contains("/tree: "), "{err}");
 }
+
+/// (#3834) Landlock refuses a declared PostgreSQL at the preflight; Seatbelt installs it.
+#[test]
+fn the_preflight_refuses_a_local_server_where_its_sandbox_cannot_hold_one() {
+    darkmux_types::run_in_own_process!();
+    let pg = loaded(serde_json::json!({"postgres": "17"}));
+    let why = preflight(&pg, &placed(BackendKind::Landlock, false)).unwrap_err().to_string();
+    assert!(why.contains("workload \"w\"") && why.contains("PostgreSQL") && why.contains("runtime.sandbox docker"), "{why}");
+    if let Some(dir) = install_of("postgres", "17.12.0") {
+        assert!(!dir.exists(), "nothing was fetched for a refused run");
+        if darkmux_crew::managed_toolchain::POSTGRES.pins.iter().any(|p| Some(p.platform) == darkmux_platform::current().node_release_platform()) {
+            preflight(&pg, &placed(BackendKind::Seatbelt, false)).unwrap();
+            assert!(dir.join("bin/postgres").is_file(), "installed under Seatbelt");
+        }
+    }
+}
+
+/// (#3834) Under Docker a declared PostgreSQL is read as its server prints it (`17.7`).
+#[test]
+fn a_docker_runs_postgres_is_measured_as_its_server_prints_it() {
+    let image = |pg: &'static str| move |_: &str, command: &str| match command {
+        "postgres --version" => Ok(format!("postgres (PostgreSQL) {pg} (Debian {pg}-1.pgdg120+1)\n")),
+        other => Err(format!("no {other}")),
+    };
+    let workload = pinned(Some("order-migration-eval:local"), serde_json::json!({"postgres": "17"}));
+    let measured = preflight_with(&workload, &placed(BackendKind::Docker, false), &pinned_or_runtime, &image("17.7")).unwrap();
+    assert_eq!(measured, [("postgres".to_string(), "17.7".to_string())].into());
+    let why = preflight_with(&workload, &placed(BackendKind::Docker, false), &pinned_or_runtime, &image("16.4")).unwrap_err().to_string();
+    assert!(why.contains("PostgreSQL 17") && why.contains("PostgreSQL 16.4") && why.contains("postgres --version"), "{why}");
+}
