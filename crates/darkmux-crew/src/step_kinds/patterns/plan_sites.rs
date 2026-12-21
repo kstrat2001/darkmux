@@ -1,48 +1,5 @@
-//! The generalized "prefilter hits over a source, window each hit, pack
-//! windows into sizing-bounded units" procedure (#1352 Tier 2, extracted
-//! for #2310 P4b).
-//!
-//! Extracted from the crawl planner (`darkmux-lab`'s `crawl::plan::
-//! collect_site_units`). Per #1352's own framing: DESIGN.md ("Crawl as a
-//! mission" / "Code review as a second config on the crawl's building
-//! blocks") names the crawl's own control flow as "sources -> files ->
-//! prefilter hits -> sites with a rule window -> units sized by
-//! `max_sites_per_unit`/`max_est_tokens_per_unit`" and says the control flow
-//! stays the same for a code review's diff-scoped planner — only the SOURCE
-//! enumeration (a tree walk vs. a diff's hunks) differs. That is exactly
-//! Tier 2's test: the procedure is new-and-reusable, the algorithm (which
-//! files exist, what their content is, which lines are worth prefiltering)
-//! is a caller-supplied strategy.
-//!
-//! What generalizes and what does not, named explicitly because it is easy
-//! to get backwards: enumerating files, reading their content, and deciding
-//! which lines are candidates worth testing is exactly [`SiteSource`]'s
-//! job, and stays with the caller (`darkmux-lab`'s `crawl::plan::
-//! TreeSource`/`DiffSource` — this crate has no `darkmux-lab` dependency and
-//! never will, so a source impl cannot live here even for the crawl's own
-//! use). Compiling a rule's prefilter into a matcher is ALSO the caller's:
-//! this module takes an `is_hit: &dyn Fn(&str) -> bool` closure rather than
-//! a regex list, so it never needs the `regex` crate as a dependency —
-//! deciding "empty prefilter" behavior (zero units for a tree walk, "match
-//! everything" for a diff rule declaring `prefilter: none`; see DESIGN.md's
-//! "Hunks are natural windows") is therefore the caller's call too, made before
-//! it ever calls [`plan_site_units`].
-//!
-//! What this module owns: merging overlapping/adjacent hit windows into
-//! spans (`merge_windows`, moved here verbatim from `crawl::plan` — same
-//! logic, same doc, unchanged behavior), packing spans into units under a
-//! sites/tokens budget (unchanged from `collect_site_units`), and — new in
-//! #2310 P4b — capping a single merged span's width via `max_span_lines`.
-//! `crawl::plan`'s own `TreeSource` caller passes `None`, so its output is
-//! byte-identical to before this module existed (a tree walk's prefilter
-//! hits are sparse regex matches; a merged run has never needed a width
-//! cap). A diff's "every hunk line is a candidate" mode (`prefilter: none`)
-//! makes one hunk ONE contiguous run of hits by construction — with no cap
-//! that run would always merge into a single, unbounded site, which
-//! contradicts a hunk longer than the window becoming
-//! several sites, so `Some(n)` is what makes that sentence true for a
-//! diff-backed caller. `n` is the caller's choice (`crawl::plan::DiffSource`
-//! documents its own).
+//! (#1352 Tier 2, #2310) Prefilter hits over a source, window each hit, pack windows into sizing-bounded units.
+//! The caller owns enumerating files and compiling the prefilter; this module owns merging, packing and the span cap.
 
 use anyhow::Result;
 use std::rc::Rc;
@@ -51,47 +8,25 @@ use std::rc::Rc;
 /// line numbers within it worth testing as prefilter candidates.
 pub struct SiteSourceFile {
     pub file: String,
-    /// `Rc<String>` rather than an owned `String` so a source backed by an
-    /// already-cached read (`crawl::plan::SourceFiles`, an `Rc<String>` per
-    /// file, shared across every rule pass over that file) hands back a
-    /// cheap handle instead of cloning the file's bytes a second time per
-    /// rule — the module doc's "read once from disk" guarantee said
-    /// nothing about the in-memory copy count, and a clone-per-rule would
-    /// have quietly regressed it. (Not `Rc<str>`: converting an `Rc<String>`
-    /// cache entry to `Rc<str>` would itself require a fresh allocation —
-    /// there is no free unsizing coercion between the two — so this stays
-    /// the type the cache already holds.)
+    /// `Rc<String>`, the type the per-file read cache holds, so rule passes share the bytes (`Rc<str>` would reallocate). Why: #3914.
     pub content: Rc<String>,
-    /// 1-indexed line numbers to test — every line of the file for a tree
-    /// walk, a diff's hunk lines for a diff. Always sorted ascending. A
-    /// file with nothing worth testing is simply absent from
-    /// [`SiteSource::files`]'s result, not present with an empty list.
+    /// 1-indexed lines to test, sorted ascending; a file with none is absent from [`SiteSource::files`], not empty.
     pub candidates: Vec<usize>,
 }
 
-/// Where [`plan_site_units`] gets its files and candidate lines from.
-/// `TreeSource`/`DiffSource` are `darkmux-lab`'s own (`crawl::plan`) — see
-/// the module doc for why an impl cannot live in this crate.
+/// Where [`plan_site_units`] gets its files and candidate lines; the impls are `darkmux-lab`'s (`crawl::plan`).
 pub trait SiteSource {
-    /// `&mut self` because a real source reads through a file-content
-    /// cache it owns (`crawl::plan::SourceFiles`, shared across rule
-    /// passes so a file two rules both match is only ever read from disk
-    /// once) and records read failures as it goes — both are mutations,
-    /// and a `&self` signature would force interior mutability onto every
-    /// impl for no benefit (nothing here runs concurrently).
+    /// `&mut self`: a source reads through a cache it owns and records read failures as it goes.
     fn files(&mut self) -> Result<Vec<SiteSourceFile>>;
 }
 
-/// One packed unit's worth of sites, before the caller assigns an id — ids
-/// interleave across rules/sources in `crawl::plan::plan_with_params`'s own
-/// sequence, which this function has no visibility into and no opinion on.
+/// One packed unit's sites, before the caller assigns an id (ids interleave across rules and sources).
 pub struct PlannedUnit {
     pub sites: Vec<PlannedSite>,
     pub est_tokens: usize,
 }
 
-/// Mirrors `crawl::plan::Site`'s fields exactly (this crate cannot depend
-/// on that type — see the module doc); the caller converts 1:1.
+/// Mirrors `crawl::plan::Site`'s fields; this crate cannot depend on that type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedSite {
     pub file: String,
@@ -106,26 +41,13 @@ pub struct SiteUnitParams {
     pub window: usize,
     pub max_sites_per_unit: usize,
     pub max_est_tokens_per_unit: usize,
-    /// Cap a single merged span at this many lines, splitting a wider one
-    /// into sequential chunks. `None` (the tree-walk default) never splits
-    /// — see the module doc for why that keeps `TreeSource`'s output
-    /// byte-identical to before this module existed.
+    /// Cap a merged span at this many lines; `None` (the tree walk) never splits. A diff hunk is one contiguous run of
+    /// hits, so without a cap it would be one unbounded site (#2310).
     pub max_span_lines: Option<usize>,
 }
 
-/// rules × source → windows → units, over whatever `source` enumerates.
-/// `is_hit` decides which of a file's candidate lines count as a hit — the
-/// caller's own prefilter, already compiled (or `|_| true`, for a rule
-/// declaring no prefilter at all against a source whose empty prefilter
-/// means "match everything"). `est_tokens` is the caller's token-estimate
-/// heuristic (`crawl::plan::estimate_tokens` — kept a callback rather than
-/// moved crates, so the ONE canonical implementation doesn't have to leave
-/// its documented home to be reused here).
-///
-/// Deciding "should I call this at all" (an empty prefilter against a
-/// source that means "zero units", the crawl planner's existing behavior)
-/// is the caller's — this function always runs `is_hit` over every
-/// candidate and does not special-case emptiness.
+/// Rules over a source, to windows, to units: `is_hit` is the caller's compiled prefilter and `est_tokens` its token
+/// heuristic. Whether to call at all for an empty prefilter is the caller's decision.
 pub fn plan_site_units(
     source: &mut dyn SiteSource,
     is_hit: &dyn Fn(&str) -> bool,
@@ -178,18 +100,8 @@ pub fn plan_site_units(
     Ok(out)
 }
 
-/// Merge 1-indexed hit line numbers into `(start, end, first_hit_line,
-/// every_hit_line)` spans using `window` lines of context on each side,
-/// clamped to `[1, total_lines]`. `hits` must be sorted ascending.
-/// Overlapping/adjacent spans merge into one, and every hit line that
-/// merged into a span is carried forward, not just the first.
-///
-/// Same logic, same doc as `crawl::plan::merge_windows` (#2310 P4b), whose
-/// `collect_site_units` caller now goes through this module instead —
-/// `crawl::plan` keeps its OWN copy too, because `collect_edge_import_sites`
-/// (edge-kind rules, out of scope for this packet — see #2310's own P4b
-/// brief) still calls it directly and edge units are not part of the
-/// pattern extracted here.
+/// Merge sorted 1-indexed hits into `(start, end, first_hit, every_hit)` spans with `window` lines of context, clamped.
+/// `crawl::plan` keeps its own copy for edge-kind rules (#2310).
 fn merge_windows(hits: &[usize], window: usize, total_lines: usize) -> Vec<(usize, usize, usize, Vec<usize>)> {
     let clamp_end = total_lines.max(1);
     let mut spans: Vec<(usize, usize, usize, Vec<usize>)> = Vec::new();
@@ -207,13 +119,7 @@ fn merge_windows(hits: &[usize], window: usize, total_lines: usize) -> Vec<(usiz
     spans
 }
 
-/// Split one merged span into sequential chunks of at most `cap` lines each
-/// (#2310 P4b) — `None` returns the span unchanged (one element). A chunk's
-/// `hits` is the subset of the original span's hits that fall inside it; a
-/// chunk with none (possible only when a caller sets a cap narrower than
-/// the gaps between its own hits — not reachable from a diff's "every line
-/// is a hit" mode, where hits are contiguous) is dropped rather than
-/// emitted as a hit-less site.
+/// Split a merged span into chunks of at most `cap` lines (#2310); a chunk with no hit is dropped.
 fn split_span(
     start: usize,
     end: usize,
@@ -285,8 +191,7 @@ mod tests {
 
     #[test]
     fn a_span_wider_than_the_cap_splits_into_several_sites() {
-        // (#2310 P4b — mutation-kill for `split_span`) 10 contiguous hit
-        // lines, cap 4: three chunks (4, 4, 2), never one.
+        // (#2310) 10 contiguous hit lines, cap 4: three chunks (4, 4, 2), never one.
         let content: Rc<String> = Rc::new((1..=10).map(|n| format!("l{n}")).collect::<Vec<_>>().join("\n") + "\n");
         let candidates: Vec<usize> = (1..=10).collect();
         let mut source = FixedSource(vec![SiteSourceFile { file: "f.ts".into(), content, candidates }]);

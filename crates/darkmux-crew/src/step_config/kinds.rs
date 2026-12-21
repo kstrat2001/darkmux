@@ -1,17 +1,5 @@
-//! One config struct per step kind. Each is the ONLY reader of its kind's
-//! `Step.config`: the unknown-key gate derives its schema from the struct
-//! (`schemars`), and the kind loads through [`super::load`], so a key the
-//! gate accepts is a key the load accepts.
-//!
-//! Every struct is closed to the gate (a key it does not name is refused)
-//! but tolerant at load. A task's `grow.config` merges every key into EVERY
-//! step of its copies, and the scheduler stamps `grown_from`, so a step
-//! legitimately carries keys a sibling step's kind reads; `deny_unknown_fields`
-//! would fail those loads. The gate checks each kind against only the grow
-//! keys that kind names (`super::gate`).
-//!
-//! Numbers and flags are [`Count`], [`Decimal`] and [`Flag`]: a `--param`
-//! value reaches a step as text. A field that holds an open value says so in its own doc.
+//! One config struct per step kind, the only reader of its `Step.config`: closed to the gate, tolerant at load,
+//! since `grow.config` merges every key into every step of a copy. Numbers and flags read as text (`--param`).
 
 use super::{require_text, ConfigRules, RuleViolation};
 use crate::brief_refs::{BriefRef, BriefRefKind};
@@ -43,11 +31,8 @@ no_rules!(
     MissionCoderConfig
 );
 
-/// `dispatch.internal`: a full agentic dispatch of one role. The role, profile,
-/// workdir and image come from the owning task first and from these keys only
-/// when the task leaves them unset. The keys after `resume_from` are set by
-/// darkmux's own launchers (the `darkmux dispatch` crew-of-one graph), not
-/// authored.
+/// `dispatch.internal`: a full agentic dispatch of one role; the owning task's role, profile, workdir and image
+/// win. The keys after `resume_from` are set by darkmux's own launchers, not authored.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct DispatchInternalConfig {
     pub role_id: Option<String>,
@@ -111,9 +96,8 @@ pub struct ModelCallConfig {
 }
 
 impl ModelCallConfig {
-    /// (#3833, contract 9) An inline endpoint declaring a per-endpoint enum
-    /// value this darkmux does not know is refused, as a registry entry's is
-    /// at preflight. An endpoint named by id is the registry's to check.
+    /// (#3833, contract 9) An inline endpoint with an unknown per-endpoint enum value is refused; one named by id
+    /// is the registry's to check.
     fn endpoint_rule(&self) -> Result<(), RuleViolation> {
         let Some(EndpointRef::Inline(ep)) = &self.endpoint else { return Ok(()) };
         match ep.unregistered_declaration() {
@@ -146,9 +130,8 @@ pub struct SingleShotConfig {
 /// Where a `dispatch.map` step's items come from.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct MapSource {
-    /// The items, inline. An OPEN list: each item is data (a value, or a
-    /// `{"system", "item"}` object), never config. Absent, the collection
-    /// comes from a dependency's output.
+    /// The items, inline: an open list of data (a value, or a `{"system", "item"}` object), never config.
+    /// Absent, the collection comes from a dependency's output.
     pub collection: Option<Vec<Value>>,
     /// Which dependency input carries the collection.
     pub collection_input: Option<String>,
@@ -186,10 +169,8 @@ pub struct ShellConfig {
     pub cwd: Option<String>,
     /// Where the command runs when the task names none.
     pub workdir: Option<String>,
-    /// Environment variables for the command (#3074). The way to hand it a
-    /// value that came from a launch input or a grown item: the command reads
-    /// `"$NAME"`, so the value is data and never shell text. A number or
-    /// flag a `--input` file supplied is written as its text.
+    /// Environment variables for the command (#3074): the command reads `"$NAME"`, so a launch or grown value
+    /// is data, never shell text.
     pub env: Option<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
@@ -231,9 +212,8 @@ pub struct RecordsGatherConfig {
     pub not_attempted: Option<Vec<String>>,
 }
 
-/// `deliver.github_review`: render a review payload. `findings`, `mods` and
-/// `diff` come embedded here as a group, or from a `records.gather` step's
-/// output; `attribution`, `emit` and `head_sha` are always read from here.
+/// `deliver.github_review`: render a review payload. `findings`, `mods` and `diff` come here or from a
+/// `records.gather` step's output; `attribution`, `emit` and `head_sha` always come from here.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct DeliverGithubReviewConfig {
     pub attribution: Option<String>,
@@ -405,18 +385,8 @@ impl ConfigRules for PlanSitesConfig {
     }
 }
 
-/// The largest `draws` a `dispatch.unit` config may name.
-///
-/// A draw is a WHOLE extra dispatch of the same unit: its own container, its
-/// own turn budget, its own tokens. So `draws` multiplies a run's cost
-/// linearly with nothing else in the pipeline bounding it. A mistyped
-/// `--param draws=80` is not a slightly more expensive run; it is an 80x one
-/// whose first visible symptom is an operator watching the same unit go
-/// round for an hour. Refused when the config is read rather than clamped:
-/// a silently lowered value would make the run's own `draws` a lie.
-///
-/// 8 is the ceiling because the technique this ports (the retired funnel's
-/// k-draw recall) never measured past a handful of draws.
+/// The largest `draws` a `dispatch.unit` config may name: each draw is a whole extra dispatch, so a typo multiplies
+/// the run's cost. Refused, never clamped, so `draws` stays true. Why: #2375.
 pub const MAX_UNIT_DRAWS: usize = 8;
 
 /// `dispatch.unit`: dispatch one planned unit.

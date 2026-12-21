@@ -61,11 +61,7 @@ fn a_kind_that_reads_no_config_refuses_every_key() {
     }
 }
 
-/// Every key a sample names, removed in turn: a kind that cannot load without
-/// the key (or refuses the config by a value rule) is one whose gate refuses
-/// the config too. The required keys are DERIVED from what each kind's own
-/// reader refuses, not listed here. (A rule can name a related key: without
-/// `github`, `plan.sites` names `workspace`.)
+/// The required keys are derived from what each kind's own reader refuses, not listed here.
 #[test]
 fn a_config_the_kind_cannot_load_without_a_key_is_refused_naming_that_key() {
     let mut refused_removals = 0;
@@ -106,9 +102,6 @@ fn a_wrong_type_is_refused_before_anything_runs() {
     }
 }
 
-/// The promise's second half: whatever the gate accepts, the kind's own load
-/// (its value rules included) accepts. Every key of every sample takes each of
-/// several values, and is removed; a config the gate passes must load.
 #[test]
 fn whatever_the_step_gate_passes_the_kinds_load_accepts() {
     let mut disagreements = Vec::new();
@@ -164,12 +157,6 @@ fn a_grown_step_is_checked_with_its_grow_keys() {
     assert!(rendered(&step_config_issues(&missing)).join("\n").contains("missing required key"), "grow does not supply `unit`");
 }
 
-/// (5.0 release gate) `grow.config` is merged into EVERY step of a grown
-/// copy, so a grow key one step reads and a sibling does not is refused at
-/// grow time on the sibling. The gate used to overlay only the keys each
-/// kind names, so it passed this shape at preflight and the run died at the
-/// grow boundary (the shipped `review` config did exactly this). It is now
-/// refused at the grow key, naming the step that does not take it.
 #[test]
 fn a_grow_key_a_sibling_step_does_not_take_is_refused_at_the_grow_key() {
     let doc = json!({"id": "d", "name": "d", "phases": [{"id": "p", "tasks": [{"id": "t",
@@ -181,9 +168,6 @@ fn a_grow_key_a_sibling_step_does_not_take_is_refused_at_the_grow_key() {
     assert!(text.contains("config` of the step"), "says where the key belongs: {text}");
 }
 
-/// The gate and growth agree: a document the gate passes grows copies whose
-/// steps pass the grow-time check, and one growth refuses is refused by the
-/// gate first.
 #[test]
 fn the_gate_refuses_exactly_what_growth_refuses() {
     let cases = [
@@ -216,9 +200,7 @@ fn a_verify_task_naming_a_role_is_refused() {
     assert!(!text.contains("tasks[1]"), "the coder task's role is honored: {text}");
 }
 
-/// `value` with every whole-string `{{param}}` replaced by the text `1`,
-/// which reads as a string, a count and a flag, as a launch's substitution
-/// yields for a `--param` value.
+/// A whole-string `{{param}}` becomes `1`, which reads as a string, a count and a flag.
 fn with_params_filled(value: &Value) -> Value {
     match value {
         Value::String(s) if s.starts_with("{{") && s.ends_with("}}") => json!("1"),
@@ -228,8 +210,6 @@ fn with_params_filled(value: &Value) -> Value {
     }
 }
 
-/// The gate's promise on the shipped documents: every step config the gate
-/// passes (grow keys included) is one its kind loads.
 #[test]
 fn every_shipped_step_config_loads_once_its_params_are_substituted() {
     let mut checked = 0;
@@ -355,8 +335,6 @@ fn a_temperature_reads_its_number_and_its_text() {
         "a reference embedded in text is not a count");
 }
 
-/// The values whose treatment changed when the kinds began reading one typed
-/// struct: each is pinned so a later change to it is deliberate.
 #[test]
 fn values_the_typed_load_now_refuses_or_reads_as_unset() {
     let refused = [
@@ -381,8 +359,6 @@ fn values_the_typed_load_now_refuses_or_reads_as_unset() {
     }
 }
 
-/// A github reference in either accepted spelling, and a rule id that is one
-/// path component or several joined by `+`, are configs the gate accepts.
 #[test]
 fn the_safe_spellings_of_github_and_rule_pass_the_gate() {
     for github in ["o/r", "https://github.com/o/r", "git@github.com:o/r.git", "o/r/"] {
@@ -395,8 +371,6 @@ fn the_safe_spellings_of_github_and_rule_pass_the_gate() {
     assert_eq!(rendered(&ConfigKind::PlanSites.problems(&derived_tree, "config")), Vec::<String>::new());
 }
 
-/// A rule id with a reference embedded in it is a value not known yet, like a
-/// whole-string reference: the launch check judges it once substituted.
 #[test]
 fn an_embedded_reference_in_a_rule_is_left_to_the_launch_check() {
     let doc = json!({"plan": "p", "unit": "u", "rule": "pre-{{tag}}"});
@@ -405,8 +379,6 @@ fn an_embedded_reference_in_a_rule_is_left_to_the_launch_check() {
     assert!(!ConfigKind::DispatchUnit.problems(&resolved, "config").is_empty());
 }
 
-/// After a launch substitutes its params, every refusal names the step and its
-/// kind, whatever the problem: a missing key, a wrong type, or a broken rule.
 #[test]
 fn a_resolved_step_refusal_names_the_step_and_kind_for_every_problem() {
     let cases = [
@@ -430,11 +402,7 @@ fn ids_are_in_declaration_order_and_round_trip() {
     assert_eq!(ConfigKind::IDS.len(), ConfigKind::ALL.len());
 }
 
-/// (#3035) `bucket_group` and `bucket_budget` retired with the per-step
-/// shared allowance: a `dispatch.map` config naming either is refused, at the
-/// gate and at the kind's own load, with a pointer to the endpoint's rolling
-/// `limits.window` (how a whole-run budget is expressed now). Neither is
-/// read as an unknown key's near-miss, and neither is silently ignored.
+/// Why: #3035.
 #[test]
 fn a_retired_bucket_key_is_refused_with_a_pointer_to_the_endpoint_window() {
     for key in ["bucket_group", "bucket_budget"] {

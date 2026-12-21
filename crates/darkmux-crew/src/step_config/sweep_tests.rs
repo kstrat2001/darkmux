@@ -1,8 +1,5 @@
-//! The configs a step kind's readers are tried with: a sample per kind, and
-//! every variation of it the gate accepts. The gate/load agreement test in
-//! this crate and the reader tests of the crates that own kinds share it, so
-//! "whatever the gate accepts, the kind's own reader accepts" is swept the
-//! same way everywhere.
+//! The configs a kind's readers are swept with: a sample per kind and every variation the gate accepts, shared
+//! so "whatever the gate accepts, the kind's reader accepts" is checked the same way in every crate.
 
 use super::ConfigKind;
 use serde_json::{json, Value};
@@ -34,15 +31,11 @@ pub fn substituted(doc: &Value) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// Keys whose value has a shape the text `1` a reference is substituted with
-/// does not have: an open value (a list of records, a scope object, which a
-/// launch may substitute whole), a `github` reference (`owner/repo`) and a
-/// `rule` (a path component).
+/// Keys whose value a substituted text `1` cannot stand in for: open values, `github` (`owner/repo`), `rule` (a path part).
 const SHAPED_VALUE_KEYS: [&str; 5] = ["findings", "mods", "scope", "github", "rule"];
 
-/// Every config the gate accepts that is a sample of `kind` with one key given
-/// each of several values, or removed, with its references substituted as a
-/// launch would. Each comes with what was varied, for a failure message.
+/// Every gate-accepted config: a sample of `kind` with one key varied or removed, references substituted,
+/// each with what was varied for the failure message.
 pub fn gate_accepted(kind: ConfigKind) -> Vec<(String, Value)> {
     let candidates = [
         Some(json!(0)), Some(json!(1)), Some(json!(9)), Some(json!("a")), Some(json!("")), Some(json!("  ")), Some(json!("7")),

@@ -1,10 +1,4 @@
-//! `StepKindRegistry` — an owned, instance-scoped step-kind lookup.
-//!
-//! Mirrors `workloads::registry`'s mechanics (`Mutex<HashMap<String,
-//! ...>>`, `register()` errors on a duplicate id, a not-found error names
-//! what IS registered) but as a value the caller owns and passes by
-//! reference, rather than a process-global `OnceLock` — see the module
-//! doc on `step_kinds` for why.
+//! `StepKindRegistry`: an owned step-kind lookup the caller passes by reference, not a process-global `OnceLock` (#1230).
 
 use super::builtins::{
     DispatchInternalStepKind, DispatchMapStepKind, DispatchSingleShotStepKind,
@@ -20,16 +14,14 @@ pub struct StepKindRegistry {
 }
 
 impl StepKindRegistry {
-    /// An empty registry — no kinds registered. Useful for tests that
-    /// want a tightly-scoped set (e.g. only `procedural.noop`).
+    /// An empty registry, for tests that want a tightly scoped set.
     pub fn new() -> Self {
         Self {
             kinds: Mutex::new(HashMap::new()),
         }
     }
 
-    /// The registry `run_step_graph` uses in production: the four
-    /// built-in kinds from `step_kinds::builtins`.
+    /// The registry `run_step_graph` uses in production: the built-in kinds from `step_kinds::builtins`.
     pub fn with_builtins() -> Self {
         let registry = Self::new();
         registry
@@ -44,17 +36,14 @@ impl StepKindRegistry {
         registry
             .register(Arc::new(ProceduralNoopStepKind))
             .expect("built-in step kind ids are unique by construction");
-        // (#1442) The generic map block — one single-shot per item of a
-        // runtime collection. Tier 1: config-driven, no caller strategy.
+        // (#1442) The generic map block: one single-shot per item of a runtime collection.
         registry
             .register(Arc::new(DispatchMapStepKind))
             .expect("built-in step kind ids are unique by construction");
         registry
     }
 
-    /// Register a step kind. Errors if a kind with the same id is
-    /// already registered (calling-order programming bug — same
-    /// contract as `workloads::registry::register`).
+    /// Register a step kind; a duplicate id is a calling-order bug and errors.
     pub fn register(&self, kind: Arc<dyn StepKind>) -> Result<()> {
         let mut map = self.kinds.lock().expect("step-kind registry poisoned");
         let id = kind.id().to_string();
@@ -65,19 +54,8 @@ impl StepKindRegistry {
         Ok(())
     }
 
-    /// Every registered step-kind id, sorted. (#1284 Packet 1) Lets a
-    /// caller that only has REGISTRY ACCESS — not the registration call
-    /// site — enumerate what's known, e.g. `darkmux doctor`'s mission-config
-    /// check validating `Step.kind`/`StepConfig.kind` references against
-    /// `StepKindRegistry::with_builtins()`'s Tier 1 ids. Deliberately does
-    /// NOT see Tier 2/3 kinds registered ad hoc inside a mission builder
-    /// (`src/mission_launch.rs`'s `register_coder_phase_kinds` is the live
-    /// example today; `build_review_graph` and `default_phase_graph` did
-    /// the same before both were deleted, #2310 P4d) — those register into
-    /// their OWN per-call registry instance, never this shared one; a
-    /// caller that only has `with_builtins()` structurally cannot know
-    /// about them (see the mission-config doctor check's own doc for why
-    /// an unknown Tier 3 id is a warning, not a failure).
+    /// Every registered id, sorted (#1284). Kinds a mission builder registers into its own per-call registry are not
+    /// here, which is why the doctor check warns rather than fails on an unknown Tier 3 id.
     pub fn ids(&self) -> Vec<String> {
         let map = self.kinds.lock().expect("step-kind registry poisoned");
         let mut keys: Vec<String> = map.keys().cloned().collect();
@@ -85,9 +63,7 @@ impl StepKindRegistry {
         keys
     }
 
-    /// Every registered kind's id and DATA ports, for
-    /// `MissionConfig::validate_with` (#2312). Artifact ports are run-scoped
-    /// shared state, not hand-offs between tasks, so they are left out.
+    /// Every registered kind's id and data ports, for `MissionConfig::validate_with` (#2312); artifact ports are run-scoped, so left out.
     pub fn catalog(&self) -> crate::mission_config::KindCatalog {
         let map = self.kinds.lock().expect("step-kind registry poisoned");
         let data = |ports: &[super::Port]| -> Vec<String> {
@@ -104,10 +80,7 @@ impl StepKindRegistry {
         catalog
     }
 
-    /// Look up a step kind by id, returning an owned `Arc` clone —
-    /// `'static` and `Send`, so the caller can move it into a
-    /// `run_bounded` worker closure without holding the registry's
-    /// lock across the thread boundary.
+    /// Look up a kind by id as an owned `Arc`, so a `run_bounded` worker gets it without holding the registry lock.
     pub fn get(&self, id: &str) -> Result<Arc<dyn StepKind>> {
         let map = self.kinds.lock().expect("step-kind registry poisoned");
         map.get(id).cloned().ok_or_else(|| {
@@ -147,10 +120,7 @@ mod tests {
 
     struct StubKind(&'static str);
     impl StepKind for StubKind {
-        /// (#2394) [`SeatClaim::NoModel`] — this kind is a test stub; it
-    /// dispatches nothing. Bounded by `runtime.dispatch_free_concurrency`
-    /// and, per command, by `runtime.step_command_timeout_seconds` — never
-    /// by an endpoint's concurrency limit.
+        /// (#2394) [`SeatClaim::NoModel`]: a test stub that dispatches nothing.
     fn seat(
         &self,
         _step: &Step,
@@ -174,8 +144,7 @@ mod tests {
         }
     }
 
-    /// (#1979) The session scope each registered kind MUST declare, pinned
-    /// by VALUE. `None` in the outer `Option` means the kind has no row.
+    /// (#1979) The session scope each registered kind must declare, pinned by value; `None` means the kind has no row.
     fn expected_scope(kind_id: &str) -> Option<SessionScope> {
         Some(match kind_id {
             // Step-scoped: a solo dispatch owns its own session.
@@ -189,9 +158,7 @@ mod tests {
         })
     }
 
-    /// The scheduling class a kind's seat claim puts it in, for pinning by
-    /// value. Matched exhaustively: a new `SeatClaim` variant is a compile
-    /// error here, not a silently unclassified seat.
+    /// A kind's scheduling class, matched exhaustively so a new `SeatClaim` variant is a compile error here.
     #[derive(Debug, PartialEq, Eq)]
     enum SeatClass {
         Local,
@@ -211,12 +178,8 @@ mod tests {
         }
     }
 
-    /// The seat class each crew-crate step kind MUST claim, with a
-    /// representative step config where the answer depends on it. The kinds
-    /// that run no model (`procedural.*`, `mods.gate`, `records.gather`,
-    /// `deliver.github_review`) must be `NoModel`: claiming `Unmanaged` puts them
-    /// behind the a serial endpoint's one-at-a-time limit, so
-    /// independent shell and gate steps run one at a time (#2394).
+    /// The seat class each crew-crate kind must claim; model-free kinds must be `NoModel`, or they queue behind a serial
+    /// endpoint's one-at-a-time limit (#2394).
     fn expected_seat(kind_id: &str) -> Option<(SeatClass, serde_json::Value)> {
         use serde_json::json;
         let endpoint = json!({ "url": "https://h.example/v1" });
@@ -286,14 +249,8 @@ mod tests {
 
     #[test]
     fn every_registered_kind_declares_the_session_scope_it_emits_under() {
-        // Asserts the VALUE: `session_scope` has a trait DEFAULT (step), so
-        // asserting only that a kind answers would let a task-scoped kind
-        // lose its override and stay green. Iterating the REGISTRY makes a
-        // new kind fail here until it has a row: a new kind states its
-        // convention in both places, and the mismatch is what makes its
-        // author look at what the kind really emits. The kinds build their
-        // sessions from this same declaration (`StepRunCtx::session`), so
-        // a pinned declaration is a pinned emission.
+        // Asserts the value, since `session_scope` has a trait default; iterating the registry makes a new kind fail until
+        // it has a row.
         let registry = StepKindRegistry::with_builtins();
         for id in registry.ids() {
             let kind = registry.get(&id).expect("registry.ids() only yields registered kinds");
@@ -308,28 +265,13 @@ mod tests {
         }
     }
 
-    /// (#2577) The `cwd_policy()` every registered Tier 1 kind MUST
-    /// report, pinned by VALUE — mirrors `expected_scope`'s own
-    /// discipline immediately above (and its own doc's warning: because
-    /// `cwd_policy` has a trait DEFAULT, asserting only "is a value
-    /// present" would prove nothing — every kind already has one, for
-    /// free, whether or not anyone thought about it).
-    ///
-    /// `None` here would mean "a kind is registered with no row" — landing
-    /// there requires forgetting to add a row for a brand new kind, which
-    /// is caught by the panic in the test below rather than silently
-    /// defaulting to "safe".
+    /// (#2577) The `cwd_policy()` every registered Tier 1 kind must report, pinned by value: the trait has a default.
     fn expected_cwd_policy(kind_id: &str) -> Option<super::super::types::CwdPolicy> {
         use super::super::types::CwdPolicy;
         Some(match kind_id {
-            // The one kind allowed to fall back to the process's own
-            // ambient working directory — see `CwdPolicy::
-            // AmbientWithRefusal`'s own doc for why it is safe here (a
-            // documented resolve+refuse chain) and nowhere else.
+            // The one kind allowed the ambient working directory: see `CwdPolicy::AmbientWithRefusal`.
             "procedural.shell" => CwdPolicy::AmbientWithRefusal,
-            // Every other Tier 1 kind either dispatches to a model (never
-            // touching the local filesystem's ambient directory) or, for
-            // `procedural.noop`, spawns no subprocess at all.
+            // The rest dispatch to a model or, for `procedural.noop`, spawn no subprocess.
             "dispatch.internal" | "dispatch.single_shot" | "dispatch.map" | "procedural.noop" => {
                 CwdPolicy::NoAmbientDependency
             }
@@ -339,48 +281,8 @@ mod tests {
 
     #[test]
     fn with_builtins_has_exactly_one_kind_with_ambient_cwd_fallback() {
-        // Iterating the REGISTRY is the point, same as the session test
-        // above: a sixth Tier 1 kind fails HERE, the moment it is
-        // registered, because `expected_cwd_policy` will not have a row
-        // for it — forcing whoever adds it to state, in this table,
-        // whether it is safe to depend on the ambient directory.
-        //
-        // This test does NOT see Tier 2/3 kinds — those are registered by
-        // their own missions in other crates, with no single shared
-        // registry across all of them. An exhaustive sweep of every
-        // non-test `impl StepKind for` in the workspace (a review finding:
-        // the original #2577 sweep undercounted at 19; the reproducible
-        // count is FIFTEEN) finds ten such kinds: `mods.gate`, the two
-        // crawl planners (`crawl.plan`, `plan.sites`), the two crawl unit
-        // kinds (`dispatch.unit`, `dispatch.summary`), the three `mission.*`
-        // kinds (`mission.worktree`, `mission.coder`, `mission.verify`),
-        // `deliver.github_review`, and `records.gather`. Every one of
-        // them now carries its OWN explicit `cwd_policy()` override (a
-        // review finding: three of them — `mission.coder`,
-        // `deliver.github_review`, `records.gather` — previously carried
-        // none at all, silently inheriting the trait default with no row
-        // recording that as a checked audit; `dispatch.unit`/`dispatch.summary`
-        // were absent from this comment's roster entirely). See each
-        // kind's own `cwd_policy` doc for its audit.
-        //
-        // `mods.gate` requires and validates an explicit `config.workdir`
-        // (never falls through to ambient); the crawl planners' only
-        // ambient-adjacent call (`workspace_spec::materialize`'s
-        // first-clone `git clone --bare` with no `.current_dir()` set) was
-        // probed live from a deleted process cwd and reads clean at exit
-        // 0 — but NOT, as first recorded, because "`git` invoked directly
-        // never consults the ambient directory": a repeat probe (a bare
-        // `Command::new("git")`, no shell, matching `run_git` exactly)
-        // shows `git` spawns its own internal shell regardless, and that
-        // shell's `shell-init: error retrieving current directory`
-        // reaches stderr even on a clean exit. The clone is actually safe
-        // because `resolve_one` now REFUSES a relative `path`-origin
-        // unconditionally (see that function's own doc) — structural, not
-        // resting on the shell claim. The `mission.*` kinds in darkmux's
-        // own `coder_phase` module always pass an explicitly-resolved
-        // worktree path (`mission.coder` via `crew::dispatch`'s own
-        // `workdir`); `deliver.github_review` and `records.gather` spawn
-        // no subprocess at all.
+        // Iterating the registry makes a new Tier 1 kind fail here until it has a row. Tier 2/3 kinds in other crates carry
+        // their own explicit `cwd_policy()` override, each with its audit (#2577).
         let registry = StepKindRegistry::with_builtins();
         for id in registry.ids() {
             let kind = registry.get(&id).expect("registry.ids() only yields registered kinds");
@@ -438,9 +340,7 @@ mod tests {
     fn unknown_kind_errors_with_list() {
         let registry = StepKindRegistry::new();
         registry.register(Arc::new(StubKind("known"))).unwrap();
-        // `Arc<dyn StepKind>` (the `Ok` type) isn't `Debug`, so
-        // `unwrap_err()` (which requires `T: Debug`) doesn't apply here —
-        // match it out instead.
+        // `Arc<dyn StepKind>` is not `Debug`, so `unwrap_err()` does not apply; match it out.
         let err = match registry.get("ghost") {
             Ok(_) => panic!("expected an error for an unregistered id"),
             Err(e) => e,
@@ -494,9 +394,7 @@ mod tests {
 
     #[test]
     fn registries_are_independently_scoped() {
-        // Two instances don't share state — unlike a hidden global
-        // registry, registering "dup" in one doesn't collide with the
-        // other. This is the whole point of the instance-scoped design.
+        // Two instances share no state, unlike a global registry.
         let a = StepKindRegistry::new();
         let b = StepKindRegistry::new();
         a.register(Arc::new(StubKind("shared-id"))).unwrap();

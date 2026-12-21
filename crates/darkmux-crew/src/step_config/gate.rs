@@ -1,15 +1,5 @@
-//! The unknown-key gate over mission-config step configs: for every step of
-//! every task, the step's `config` is checked against the struct its `kind`
-//! selects (`ConfigKind`). It runs beside the document walk in the mission
-//! config's preflight (`crate::user_files`), which sees `config` as an open
-//! value.
-//!
-//! A task's `grow.config` is merged into every step of each grown copy, so a
-//! step is checked as its own `config` overlaid with the grow keys ITS kind
-//! names, and a grow key any step's kind does not take is refused at
-//! `grow.config.<key>`, naming that step (growth would refuse it there). A
-//! grow key no step of the task names is refused there too, with the closest
-//! key; a grow key's problems are reported there as well.
+//! The unknown-key gate over step configs: each step's `config` against the struct its `kind` selects (`ConfigKind`),
+//! with its task's `grow.config` keys overlaid; a grow key no step's kind takes is refused at the grow key.
 
 use super::ConfigKind;
 use crate::mission_config::grow::GROWN_FROM_KEY;
@@ -30,12 +20,8 @@ pub fn step_config_issues(doc: &Value) -> Vec<KeyIssue> {
     out
 }
 
-/// Refuse every step, given as `(id, kind, config)` with its `{{param}}`s
-/// already substituted, whose config its kind cannot accept: a wrong type or
-/// unknown key, or a value its own reader refuses. The launch runs this on
-/// the static graph before anything mints (`--dry-run` included) and on each
-/// grown copy before it runs. A kind this crate does not ship is not judged
-/// here (the document walk names it).
+/// Refuse every substituted `(id, kind, config)` its kind cannot accept, before anything mints (`--dry-run` too)
+/// and on each grown copy. A kind this crate does not ship is the document walk's to name.
 pub fn check_resolved<'a>(steps: impl IntoIterator<Item = (&'a str, &'a str, &'a Value)>) -> Result<()> {
     let problems: Vec<String> = steps
         .into_iter()
@@ -100,9 +86,7 @@ fn task_issues(path: &str, task: &Value, out: &mut Vec<KeyIssue>) {
     }
 }
 
-/// The kind a step names, or the issue that it names none darkmux ships. A
-/// step with no `kind` string is the document walk's to report. A RETIRED
-/// kind id (#2430) is refused naming the id that replaced it.
+/// The kind a step names, or the issue that it names none darkmux ships; a retired id names its replacement (#2430).
 fn step_kind(step: &Value, step_path: &str, out: &mut Vec<KeyIssue>) -> Option<ConfigKind> {
     let kind = step.get("kind")?;
     let id = kind.as_str();
@@ -126,9 +110,7 @@ fn step_kind(step: &Value, step_path: &str, out: &mut Vec<KeyIssue>) -> Option<C
     None
 }
 
-/// One step's issues: its `config` overlaid with the grow keys its kind
-/// names, checked against the kind's struct and its value rules. A `config`
-/// that is not an object is checked as it stands (the kind refuses it).
+/// One step's issues: its `config` overlaid with the grow keys its kind names; a non-object `config` is checked as it stands.
 fn step_issues(step_path: &str, step: &Value, kind: ConfigKind, grow: Option<&Map<String, Value>>, task_path: &str) -> Vec<KeyIssue> {
     let config_path = format!("{step_path}.config");
     let named = kind.keys();
@@ -177,11 +159,8 @@ fn relocate(mut issue: KeyIssue, config_path: &str, grow_path: &str, from_grow: 
     issue
 }
 
-/// Growth merges every `grow.config` key into EVERY step of a copy, and the
-/// copy's steps are checked at the grow boundary, so a key one step reads
-/// and another does not is refused there, after a phase has already run.
-/// Refused here instead, at the grow key, naming the step that does not take
-/// it. A key no step takes is [`unnamed_grow_keys`]'s, with its did-you-mean.
+/// Growth merges every grow key into every step of a copy, so a key one step does not take is refused here,
+/// before any phase runs, rather than at the grow boundary. Why: #3914.
 fn grow_keys_a_step_does_not_take(
     path: &str,
     grow: &Map<String, Value>,

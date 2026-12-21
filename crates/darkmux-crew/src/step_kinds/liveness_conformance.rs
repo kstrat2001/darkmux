@@ -1,72 +1,5 @@
-//! (#2344) Dispatch-liveness conformance — the enforcement contract #2
-//! never had.
-//!
-//! CLAUDE.md's cross-system contract #2 ("dispatch liveness") binds EVERY
-//! production code path that performs model work: it emits the
-//! `dispatch.start`/`dispatch.complete` bookends AND, so the live fleet
-//! view can say "running now" rather than only "started and never
-//! finished", refreshes a `darkmux:session-presence:<sid>` beat for as long
-//! as the work is in flight.
-//!
-//! Until this module the contract was enforced by whoever remembered to
-//! grep, and the gap MOVED TWICE while nothing went red: #2344 was filed
-//! against six `review.*` kinds, which were then deleted (#2310); the fix
-//! that followed covered `dispatch.map`, which no shipped mission config
-//! even uses; and three live paths — the radio's local single-shot, the
-//! hosted arm of every `darkmux dispatch`, and the `dispatch.single_shot`
-//! step kind — still had no beat, one of them with no bookends either.
-//! Every one of those states had a green suite.
-//!
-//! **What this proves, stated honestly.** These tests read darkmux's own
-//! source and assert that each model-bearing dispatch site CONTAINS the
-//! emitter spawn. That is a structural check: it proves the call is
-//! written, not that it fires. Proving it FIRES is the job of the
-//! behavioral tests that drive real code against a fake Redis peer
-//! (`step_kinds::builtins`'s `dispatch_map_writes_and_releases_a_session_
-//! presence_beat` and `dispatch_single_shot_writes_a_session_presence_beat`,
-//! and `tests/mock_single_shot_proof.rs` for the entry points). The two
-//! halves are complementary: behavioral tests prove the paths they can
-//! DRIVE, and this one covers every path INCLUDING the container dispatch
-//! that no unit test can drive without Docker.
-//!
-//! **Coverage, and its edge.** The registry walk sees
-//! `StepKindRegistry::with_builtins()`'s five Tier 1 kinds; the roster below
-//! adds the two free-function entry points a registry walk structurally
-//! cannot see. Two DIFFERENT kinds of gap are NOT enumerated here, and
-//! they are not the same gap (corrected #2344 review, CONSIDER 6 — an
-//! earlier version of this paragraph conflated them):
-//!
-//!   1. Genuine Tier 3 kinds in OTHER crates (`darkmux-lab`'s `dispatch.unit`,
-//!      the binary's `mission.coder`) — this crate structurally cannot see
-//!      them at all. Every one of them performs its model work by calling
-//!      `darkmux_crew::dispatch::dispatch` (see `crawl::unit_step::
-//!      UnitDispatchFn`, whose production value is that function), which
-//!      is `dispatch_internal::dispatch`: the `dispatch.internal` row
-//!      below covers the call they all route through.
-//!   2. `mods.gate`, `records.gather`, and `deliver.github_review` — Tier
-//!      1 by classification, physically IN this crate
-//!      (`step_kinds/mods_gate.rs`, `records_gather.rs`,
-//!      `deliver_github_review.rs`) — just not registered via
-//!      `with_builtins()`, so this walk never reaches them. Not a
-//!      visibility gap; a registration-path gap. All three currently
-//!      declare `SeatClaim::NoModel` (`types.rs`'s own doc names them
-//!      there), so nothing is silently uncovered TODAY — but that is this
-//!      module reasoning about their `SeatClaim`, not this module
-//!      enumerating them. A future change to any of their `seat_claim()`
-//!      would not be caught by this sweep. Keying the sweep off
-//!      `StepKind::seat_claim()` directly, rather than this hand-
-//!      maintained `duty_for_kind` table, would close this end-to-end;
-//!      tracked as a follow-up, not done here.
-//!
-//! The remaining model call in this crate, `probe_unmanaged_endpoint`, is
-//! deliberately absent: `doctor --probe` is a 64-token connectivity check
-//! with no session id and no bookends, so there is no session for a beat
-//! to be the liveness of.
-//!
-//! Follows #1511/#1979's registry-conformance shape: the table is keyed off
-//! `StepKindRegistry::ids()`, and a kind with no row PANICS WITH
-//! INSTRUCTIONS. Kind number six has to answer this question before it can
-//! ship.
+//! (#2344) Dispatch-liveness conformance: each model-bearing site's source contains the presence-beat spawn (structural,
+//! not proof it fires). Kinds outside `with_builtins()` are judged by their `SeatClaim`, not swept. Why: #3914.
 
 use super::registry::StepKindRegistry;
 
@@ -79,10 +12,7 @@ struct Site {
     file: &'static str,
     /// The function whose body must contain [`PRESENCE_CALL`].
     func: &'static str,
-    /// A string that MUST appear in the extracted body. Extraction is
-    /// brace-matching over real source; this anchor is what turns a drifted
-    /// extraction into a loud failure instead of a silent pass against the
-    /// wrong text.
+    /// A string that must appear in the extracted body, so a drifted extraction fails loudly.
     anchor: &'static str,
 }
 
@@ -98,13 +28,7 @@ enum Duty {
 /// panics naming the kind, which is the point.
 fn duty_for_kind(kind_id: &str) -> Option<Duty> {
     Some(match kind_id {
-        // Delegates the whole dispatch to `dispatch_internal::dispatch` —
-        // the container path (and, for an endpoint-bearing profile, the
-        // hosted one below). Not unit-drivable: it spawns a real Docker
-        // container, which is why the structural half of this module
-        // exists at all. `dispatch` hands the container run to
-        // `run_container`, which owns the bookends and spawns the beat,
-        // then launches the container it hands to `supervise_container`.
+        // Delegates to `dispatch_internal::dispatch`; not unit-drivable (a real container), which is why this structural check exists.
         "dispatch.internal" => Duty::ModelWork(Site {
             file: "src/dispatch_internal.rs",
             func: "run_container",
@@ -126,11 +50,8 @@ fn duty_for_kind(kind_id: &str) -> Option<Duty> {
     })
 }
 
-/// The model-bearing dispatch functions reachable WITHOUT a step kind —
-/// the CLI verb, the fleet queue, and `darkmux acp`'s radio seats all enter
-/// here. A registry walk cannot see these, and that is exactly how
-/// `dispatch_local_single_shot` and `dispatch_unmanaged` stayed uncovered
-/// through two passes at #2344.
+/// Model-bearing dispatch functions reachable without a step kind (CLI verb, fleet queue, radio seats), which a
+/// registry walk cannot see (#2344).
 const ENTRY_POINTS: &[Site] = &[
     // The radio router + answering seats (`src/radio.rs` via
     // `darkmux_fleet::routing::dispatch_routed_via`).
@@ -154,23 +75,13 @@ pub(super) fn read_src(file: &str) -> String {
         .unwrap_or_else(|e| panic!("reading {} for liveness conformance: {e}", path.display()))
 }
 
-/// Extract `func`'s body from `src` by matching braces from its signature's
-/// opening `{`, skipping over comments, string literals (raw ones included)
-/// and char literals so a `'{'` or a `"}"` inside the body cannot end the
-/// scan early.
-///
-/// Deliberately a small lexer rather than "scan to the next line that is
-/// exactly `}`": the two shapes this module covers sit at different
-/// indentation levels (free functions at column 0, step-kind methods inside
-/// an `impl`), and a line-based rule that handles both is a rule that
-/// handles neither reliably.
+/// Extract `func`'s body by brace matching from its signature, skipping comments, strings and char literals: a lexer,
+/// because free functions and `impl` methods sit at different indents.
 pub(super) fn fn_body(src: &str, func: &str) -> String {
     block_from(src, &format!("fn {func}("))
 }
 
-/// The brace-balanced block that follows the first `decl` in `src` (the
-/// lexer [`fn_body`] uses; also reached by `usage_conformance` to cut a
-/// `mod tests { … }` block out of a file).
+/// The brace-balanced block after the first `decl` in `src`; `usage_conformance` reaches it too.
 pub(super) fn block_from(src: &str, decl: &str) -> String {
     let func = decl;
     let start = src
@@ -198,10 +109,7 @@ pub(super) fn block_from(src: &str, decl: &str) -> String {
                 i += 2;
                 continue;
             }
-            // Raw string: r"..." / r#"..."# / r##"..."##. Its terminator is
-            // `"` + the same number of `#`s, and nothing inside it escapes —
-            // so it has to be skipped whole or a `{` in a JSON fixture ends
-            // the scan in the wrong place.
+            // A raw string is skipped whole: nothing inside escapes, and a `{` in a JSON fixture would end the scan.
             'r' if next == Some('"') || next == Some('#') => {
                 let mut hashes = 0usize;
                 let mut j = i + 1;
@@ -337,10 +245,7 @@ fn every_dispatch_entry_point_spawns_a_session_presence_beat() {
 
 #[test]
 fn the_extractor_discriminates_between_neighboring_functions() {
-    // The load-bearing negative control. Without it, an extractor that
-    // silently ran off the end of a function and swallowed the whole file
-    // would report every site as conformant — a probe that passes without
-    // actually testing anything, which is worse than no probe.
+    // Negative control: an extractor that ran off the end of a function would report every site conformant.
     let src = read_src("src/dispatch_internal.rs");
     let remote = fn_body(&src, "dispatch_unmanaged");
     assert!(
