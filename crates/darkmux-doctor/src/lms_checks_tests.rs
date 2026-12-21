@@ -272,8 +272,10 @@ fn projection_counts_each_unloaded_model_by_its_catalog_size_or_says_unknown() {
         .catalog(r#"[{"modelKey":"helper","type":"llm","sizeBytes":5000000000}]"#)
         .free_gb(64);
     let c = f.projection();
-    assert_eq!(c.status, Status::Pass, "{}", c.message);
+    // (#3780) `extra` has no size, so ~5.0 GB is a lower bound: a Warn, not a Pass.
+    assert_eq!(c.status, Status::Warn, "{}", c.message);
     assert!(c.message.contains("loading rest of profile `p` would consume ~5.0 GB (helper ~5.0 GB, extra (size unknown))"), "{}", c.message);
+    assert!(c.message.contains("could not size 1 model"), "{}", c.message);
 }
 
 #[serial_test::serial]
@@ -281,8 +283,11 @@ fn projection_counts_each_unloaded_model_by_its_catalog_size_or_says_unknown() {
 fn projection_reports_every_size_unknown_when_the_catalog_fails() {
     let f = Fakes::new(Some(PROFILES)).loaded(&ps(&[("darkmux:big", "big")])).free_gb(64);
     let c = f.projection();
-    assert_eq!(c.status, Status::Pass, "a failed catalog is a partial picture, not a missing row: {}", c.message);
+    // A failed catalog is a partial picture, not a missing row; and (#3780)
+    // a ~0.0 GB projection that sized nothing never passes.
+    assert_eq!(c.status, Status::Warn, "{}", c.message);
     assert!(c.message.contains("~0.0 GB (helper (size unknown), extra (size unknown))"), "{}", c.message);
+    assert!(c.message.contains("could not size 2 models"), "{}", c.message);
 }
 
 #[serial_test::serial]
