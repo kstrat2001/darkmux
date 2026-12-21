@@ -785,7 +785,15 @@ mod tests {
         assert!(listing.contains("N\tdarkmux-early-stop\tundecided\n"), "{listing}");
     }
 
-    /// Why: #3853, #3946. The start is read from `/proc`, so a host without one has nothing to check.
+    fn recorded(file: &Path) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::fs::read_to_string(file).is_ok_and(|s| !s.trim().is_empty()) {
+            assert!(std::time::Instant::now() < until, "the launcher never wrote {}", file.display());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Why: #3853, #3946.
     #[test]
     #[serial_test::serial]
     fn an_early_stop_waits_for_the_start_then_stops_the_sandbox() {
@@ -798,9 +806,7 @@ mod tests {
             let (d, handle) = state.sandbox(&format!("darkmux-early-start-{n}"));
             let launch = "d=$1; echo $$ > \"$d/pid\"; sleep 0.5; sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > \"$d/started\"; exec sleep 30";
             let mut launcher = crate::shells::Reaped::new(Command::new(SH).arg("-c").arg(launch).arg("sh").arg(&d).process_group(0).spawn().unwrap());
-            while !std::fs::read_to_string(d.join("pid")).is_ok_and(|p| !p.trim().is_empty()) {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            recorded(&d.join("pid"));
             let _ = crate::shells::under(&shell, &LandlockBackend.stop(&handle, std::time::Duration::ZERO)).status().unwrap();
             assert!(launcher.ends_within(std::time::Duration::from_secs(5)), "the sandbox was left running under {}", shell.display());
             assert!(!d.exists(), "its directory outlived the stop under {}", shell.display());
@@ -829,9 +835,7 @@ mod tests {
                 let (d, handle) = state.sandbox(&format!("darkmux-ending-{verb}-{n}"));
                 let launch = format!("d=$1; echo $$ > \"$d/pid\"; sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > \"$d/started\"; {ignore}exec sleep 30");
                 let mut launcher = crate::shells::Reaped::new(Command::new(SH).arg("-c").arg(launch).arg("sh").arg(&d).process_group(0).spawn().unwrap());
-                while !std::fs::read_to_string(d.join("started")).is_ok_and(|s| !s.trim().is_empty()) {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+                recorded(&d.join("started"));
                 let began = std::time::Instant::now();
                 let status = crate::shells::under(&shell, &plan(&handle)).status().unwrap();
                 let prompt = began.elapsed() < std::time::Duration::from_secs(5);

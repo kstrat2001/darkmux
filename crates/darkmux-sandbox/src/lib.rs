@@ -446,7 +446,7 @@ pub(crate) mod shells {
         cmd
     }
 
-    /// A launcher reaped as it exits, so a signaled one is never a zombie that `kill -0` still finds.
+    /// Why: #3946.
     pub(crate) struct Reaped {
         pub(crate) pid: u32,
         exited: std::sync::mpsc::Receiver<()>,

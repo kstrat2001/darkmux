@@ -510,7 +510,7 @@ fn last_of_each(env: impl IntoIterator<Item = (String, String)>) -> Vec<(String,
 
 /// Leaves alone a directory this backend did not write ([`OURS`]) and one that may still run ([`UNDECIDED`]).
 fn remove_script() -> String {
-    format!("{OURS} || exit 0\n{SETTLE}\nif {ALIVE}; then kill -s KILL -- \"-$pid\" 2>/dev/null; g=$pid\n{DRAIN}elif {UNDECIDED}; then exit 0\nfi\n{RM_DIR}; exit 0")
+    format!("{OURS} || exit 0\n{SETTLE}\nif {ALIVE}; then g=$pid\n{DRAIN}elif {UNDECIDED}; then exit 0\nfi\n{RM_DIR}; exit 0")
 }
 
 /// A sandbox that may still run but cannot be shown to is `undecided`: neither running nor exited (#3645).
@@ -811,7 +811,6 @@ exec /bin/sh "$d/start.sh""#, &[], Self::launcher_script);
 if {ALIVE}; then
   kill -s TERM -- "-$pid" 2>/dev/null
   i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$(($2 * 10))" ]; do sleep 0.1; i=$((i + 1)); done
-  kill -s KILL -- "-$pid" 2>/dev/null
   g=$pid
 {DRAIN}elif {UNDECIDED}; then exit 0
 fi
@@ -1284,6 +1283,42 @@ mod tests {
         let _ = launcher.wait();
         assert!(stopped.success());
         assert!(ended && !d.exists(), "the stop left the starting sandbox to run (ended {ended}, dir left {})", d.exists());
+    }
+
+    /// Why: #3563, #3946.
+    #[test]
+    #[serial_test::serial]
+    fn the_drain_empties_a_group_of_several_under_every_shell() {
+        if !SeatbeltBackend::available() {
+            return;
+        }
+        let mut left = Vec::new();
+        for shell in crate::shells::present() {
+            let mut group = Command::new(SH);
+            group.args(["-c", "/bin/sleep 30 & /bin/sleep 30 & wait"]);
+            std::os::unix::process::CommandExt::process_group(&mut group, 0);
+            let mut leader = crate::shells::Reaped::new(group.spawn().unwrap());
+            let g = leader.pid.to_string();
+            let members = || String::from_utf8_lossy(&Command::new("/bin/ps").args(["-A", "-o", "pgid="]).output().unwrap().stdout).lines().filter(|l| l.trim() == g).count();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while members() < 3 {
+                assert!(std::time::Instant::now() < until, "the group never had its three members");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let drain = Command::new(&shell).arg("-c").arg(format!("g=$1\n{DRAIN}")).arg("sh").arg(&g).status().unwrap();
+            let ended = leader.ends_within(Duration::from_secs(5));
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while members() > 0 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !(drain.success() && ended && members() == 0) {
+                left.push(shell.display().to_string());
+            }
+            if members() > 0 {
+                let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{g}")]).status();
+            }
+        }
+        assert!(left.is_empty(), "the drain left the group running under {left:?}");
     }
 
     /// Why: #3946.
