@@ -1,12 +1,5 @@
-//! `darkmux flow status` health subsystem (#170).
-//!
-//! `darkmux flow status` and the doctor's `flow-sink-health` check both
-//! read from `collect_status()`. The single collector ensures the CLI
-//! surface and the doctor never drift — same probes, same data shape.
-//!
-//! Side effects: opens a Redis connection when Redis is configured (so
-//! the operator gets accurate reachability + XLEN data). Disk probes are
-//! read-only file I/O. No record writes.
+//! `darkmux flow status` and the doctor's `flow-sink-health` check read one collector,
+//! `collect_status()`, so they never drift: #170.
 
 use darkmux_types::url_authority::UrlAuthority;
 use serde::{Deserialize, Serialize};
@@ -47,36 +40,10 @@ pub struct SinkSummary {
     pub composition: String,
 }
 
-/// (#1715) The retention ceiling every KNOWN reader of the flow stream
-/// enforces independently of `redis.maxlen` — darkmux-serve's
-/// `MAX_FLOW_FILE_RECORDS` (the disk-file read cap) and its `XREVRANGE …
-/// COUNT` literal (the Redis read cap) are both matched to this value BY
-/// DESIGN, not derived from it structurally (they live in a different
-/// crate this one can't depend on without inverting the dependency graph
-/// — darkmux-serve depends on darkmux-flow, not the reverse). A stream
-/// whose `maxlen` sits AT or ABOVE this cap can trim forever without
-/// losing a single record any reader could have retrieved — raising
-/// retention further only stores records nothing can read back. See
-/// `compute_near_max_len`'s doc for how this bounds `near_max_len`.
-///
-/// **Do not raise this alone.** The near-maxlen warning's silence on an
-/// untouched machine depends on `darkmux_types::config::DEFAULT_REDIS_MAXLEN`
-/// staying `>=` this value; raising the cap past the shipped default revives
-/// the permanent warning #1715 removed, for every operator who never touched
-/// retention. The const assertion immediately below refuses to COMPILE instead
-/// of letting that happen silently — a live hazard, because
-/// `read_flow_records_from_redis`'s own #2409 note already names a follow-up
-/// that would want a bigger read.
+/// Why this cap, matched by hand to darkmux-serve's read caps, and never raised alone: #1715.
 pub const FLOW_READ_CAP_RECORDS: usize = 10_000;
 
-/// (#1715 review) The near-maxlen warning's precondition, pinned at COMPILE
-/// time rather than left as a convention between two crates: an operator on
-/// the shipped `redis.maxlen` default must never be able to reach the
-/// warning, and that holds only while the default sits at or above this read
-/// cap. Raising `FLOW_READ_CAP_RECORDS` alone now fails the build here rather
-/// than quietly reviving a permanent warning on every default machine.
-/// `shipped_default_maxlen_never_warns` (in `near_max_len_tests`) covers the
-/// BEHAVIOR that relationship buys; this covers the relationship itself.
+/// The near-maxlen warning's precondition, pinned at compile time: #1715.
 const _: () = assert!(
     darkmux_types::config::DEFAULT_REDIS_MAXLEN >= FLOW_READ_CAP_RECORDS,
     "the shipped redis.maxlen default dropped below FLOW_READ_CAP_RECORDS — an operator on the \
@@ -162,10 +129,6 @@ pub enum HealthState {
     Unknown,
 }
 
-/// Build a status snapshot. Cheap: ~10ms when Redis is reachable, sub-ms
-/// when it isn't. Safe to call from CLI + doctor + daemon endpoint without
-/// concern for throughput — the result is meant to be consumed by humans
-/// or by a polling UI (every 30s+).
 pub fn collect_status() -> FlowStatus {
     let info = default_sink_info();
     let (active_kinds, composition) = summarize_sink(&info);
@@ -183,16 +146,8 @@ pub fn collect_status() -> FlowStatus {
     let mut warn_reasons = Vec::new();
     let mut fail_reasons = Vec::new();
 
-    // Skew detection: ONLY Redis-observed schemas count as "live writers".
-    // Disk-header schemas from older day files are historical artifacts of
-    // earlier writer versions and SHOULD NOT trigger skew warnings on every
-    // run — that would mean every operator who's been on darkmux >1 schema
-    // bump sees a permanent warn. The Redis stream, by contrast, reflects
-    // currently-active writers in the fleet.
-    //
-    // The disk-schemas data is still surfaced (in DiskStatus.observed_disk_schemas
-    // and SchemaSkew.observed_versions) for diagnostic transparency, but
-    // doesn't gate the warn_reasons rollup.
+    // Only Redis-observed schemas count as live writers; disk headers are history and never
+    // gate the skew warning: #170.
     let mut all_versions: Vec<String> = disk
         .observed_disk_schemas
         .iter()
@@ -230,13 +185,9 @@ pub fn collect_status() -> FlowStatus {
     }
 
     if !disk.exists {
-        // Disk dir absent isn't fatal — first-write creates it — but the
-        // operator should know they have no flows yet.
         warn_reasons.push("flows_dir_absent".to_string());
     }
 
-    // Total sink unreachability: no active sinks (shouldn't happen — at
-    // minimum LocalFile is always available — but guard anyway).
     if active_kinds.is_empty() {
         fail_reasons.push("no_active_sinks".to_string());
     }
@@ -267,7 +218,6 @@ pub fn collect_status() -> FlowStatus {
     }
 }
 
-/// Flat list of leaf kinds + composition string for a sink tree.
 pub(crate) fn summarize_sink(info: &SinkInfo) -> (Vec<String>, String) {
     fn walk_kinds(info: &SinkInfo, out: &mut Vec<String>) {
         if info.children.is_empty() {
@@ -291,7 +241,6 @@ pub(crate) fn summarize_sink(info: &SinkInfo) -> (Vec<String>, String) {
     (kinds, walk_composition(info))
 }
 
-/// Redis config extracted from a SinkInfo tree.
 #[derive(Debug, Clone)]
 pub(crate) struct RedisCfg {
     pub(crate) url: RawRedisUrl,
@@ -303,10 +252,7 @@ pub(crate) struct RedisCfg {
 
 pub(crate) fn find_redis_cfg(info: &SinkInfo) -> Option<RedisCfg> {
     if info.kind == "Redis" {
-        // The raw URL — needed for `redis::Client::open` in `probe_redis`
-        // — lives on `SinkInfo.raw_url`, NOT `config["url"]`. The latter
-        // is the redacted display form. A Redis sink without a populated
-        // `raw_url` is unusable for probing, so treat it as absent. (#216)
+        // The raw URL lives on `SinkInfo.raw_url`; `config["url"]` is the redacted display form: #216.
         let raw_url = info.raw_url.clone()?;
         return Some(RedisCfg {
             url: RawRedisUrl::new(raw_url),
@@ -325,35 +271,8 @@ pub(crate) fn find_redis_cfg(info: &SinkInfo) -> Option<RedisCfg> {
     info.children.iter().find_map(find_redis_cfg)
 }
 
-/// Redact `:password@` in a Redis URL for diagnostic display. Operators
-/// who put credentials in `DARKMUX_REDIS_URL` shouldn't have those creds
-/// echoed back through `darkmux flow status` (which is exposed via the
-/// daemon's permissive-CORS endpoint and shown in the browser modal).
-/// (#170 QA Q7)
-///
-/// The userinfo/host boundary is the **last** `@` in the URL, which is also
-/// how the `redis`/`url` crates parse the URL they connect with. This
-/// function used to split on the *first* `@` — so a password itself
-/// containing `@` (a real shape: cloud Redis providers generate them, and the
-/// Tier-1 `DARKMUX_REDIS_URL` path is documented verbatim-no-validation) had
-/// everything after its first `@` treated as "host" and echoed in clear:
-///
-/// `redis://:my@secretpw@real.host:6379/0` → `redis://:***@secretpw@real.host:6379/0`
-///
-/// A redactor that disagrees with the connection parser about where the
-/// password ends leaks exactly the disagreement.
-///
-/// (#3074) It then bounded the authority at the first `/`, `?` or `#` before
-/// looking for `@`, which leaked a password holding one of them
-/// (`redis://:p#ssw0rd@h` printed in clear). A redis URL has no path `@`
-/// (the path is the database number), so the only `@` that can follow the
-/// password's own delimiter is the boundary: everything between `://` and the
-/// last `@` is userinfo. The cost of that fail-closed choice is a misread
-/// host in a diagnostic for a URL that carries an `@` after its host;
-/// the alternative is a leaked password. A unix-socket URL has no `@` at all
-/// and carries the password in the query (`redis+unix:///tmp/x.sock?password=`),
-/// so that query value is masked too. Both splits go through [`UrlAuthority`],
-/// the same parser the serve redactor uses for the host.
+/// Why the boundary is the last `@` after `://` (fail-closed), and why the unix-socket query
+/// is masked: #170, #3074.
 pub fn redact_url_creds(url: &str) -> String {
     let Some(parsed) = UrlAuthority::parse(url) else {
         return url.to_string();
@@ -363,7 +282,6 @@ pub fn redact_url_creds(url: &str) -> String {
             let masked = if let Some((user, _pass)) = userinfo.split_once(':') {
                 format!("{user}:***")
             } else {
-                // username only, no password — still keep the username visible.
                 userinfo.to_string()
             };
             format!("{masked}@")
@@ -373,7 +291,6 @@ pub fn redact_url_creds(url: &str) -> String {
     format!("{}://{userinfo}{}", parsed.scheme, mask_query_secrets(parsed.host_and_tail))
 }
 
-/// Mask `password`, `pass`, and `requirepass` query values. Other pairs stay.
 fn mask_query_secrets(tail: &str) -> String {
     let Some((before, rest)) = tail.split_once('?') else {
         return tail.to_string();
@@ -404,24 +321,7 @@ fn mask_query_secrets(tail: &str) -> String {
     }
 }
 
-/// (#1715) Whether the near-maxlen warning is genuinely actionable. Pure
-/// (no I/O) so the precedence logic is testable without a live Redis —
-/// the same split `pick_string`/`pick_parsed` use for their own
-/// precedence math.
-///
-/// Two conditions, both required:
-/// 1. `cap` is below `read_cap` — raising `cap` would actually let a
-///    reader see MORE records than it does today. At or above `read_cap`,
-///    every KNOWN reader is capped at `read_cap` regardless of retention,
-///    so raising `cap` further stores records nothing can read back.
-/// 2. XLEN is within 5% of `cap` — the stream is genuinely close to
-///    trimming records a reader could still have used.
-///
-/// Before #1715 only condition 2 gated the warning, so the OVERWHELMINGLY
-/// common configuration (`cap == read_cap`, the shipped default) warned
-/// PERMANENTLY: a stream at its cap is the steady state of any active
-/// fleet, and the suggested remedy ("raise DARKMUX_REDIS_MAXLEN") bought
-/// nothing in that configuration — the read cap capped it right back down.
+/// Why both conditions, a cap below the read cap and XLEN within 5% of it: #1715.
 pub(crate) fn compute_near_max_len(cap: Option<usize>, xlen: Option<u64>, read_cap: usize) -> bool {
     match (cap, xlen) {
         (Some(cap), Some(len)) if cap > 0 && cap < read_cap => (len as f64) / (cap as f64) >= 0.95,
@@ -429,15 +329,12 @@ pub(crate) fn compute_near_max_len(cap: Option<usize>, xlen: Option<u64>, read_c
     }
 }
 
-/// What one stream's probe read: its length, oldest and newest entry ids, and
-/// the distinct schema strings of its newest entries.
 #[derive(Default)]
 struct StreamProbe {
     xlen: Option<u64>,
     oldest_id: Option<String>,
     newest_id: Option<String>,
     schemas: Vec<String>,
-    /// All three commands answered.
     answered: bool,
 }
 
@@ -447,11 +344,8 @@ fn probe_stream(conn: &mut redis::Connection, stream: &str) -> StreamProbe {
     if xlen.is_none() {
         return probe;
     }
-    // XINFO STREAM <key> would give first-entry / last-entry IDs in one
-    // shot, but parsing its mixed-array response across redis-rs versions
-    // is fragile. XRANGE/XREVRANGE with COUNT 1 is unambiguous. A reply that
-    // does not come (a hub that answered XLEN and then stalled) ends the
-    // probe: it is not asked the remaining commands, each a bounded wait.
+    // XRANGE/XREVRANGE with COUNT 1, not XINFO STREAM, whose reply shape varies across redis-rs:
+    // #170. A reply that never comes ends the probe.
     let Ok(oldest) = redis::cmd("XRANGE")
         .arg(stream)
         .arg("-")
@@ -482,9 +376,6 @@ fn probe_stream(conn: &mut redis::Connection, stream: &str) -> StreamProbe {
     probe
 }
 
-/// Probe Redis: open a connection, run XLEN + XREVRANGE for oldest/newest,
-/// time the round-trip. Returns the status + the list of distinct schema
-/// strings observed in the last 100 entries (for skew detection).
 pub(crate) fn probe_redis(cfg: &RedisCfg) -> (RedisStatus, Vec<String>) {
     let start = std::time::Instant::now();
     let client = match redis::Client::open(cfg.url.expose_for_probe()) {
@@ -513,11 +404,7 @@ pub(crate) fn probe_redis(cfg: &RedisCfg) -> (RedisStatus, Vec<String>) {
         }
     };
 
-    // Bounded by REDIS_CONNECT_TIMEOUT (#278) — a silent-at-TCP-layer
-    // OR accept-but-don't-respond peer must not wedge the doctor.
-    // Uses the wall-clock-bounded wrapper, not just redis-rs's TCP-
-    // connect timeout (which doesn't cover the post-connect handshake
-    // hang the Studio-offline scenario can trigger).
+    // The wall-clock wrapper also bounds the post-connect handshake: #278.
     let mut conn = match open_redis_connection_bounded(&client, REDIS_CONNECT_TIMEOUT) {
         Ok(c) => c,
         Err(e) => {
@@ -544,18 +431,11 @@ pub(crate) fn probe_redis(cfg: &RedisCfg) -> (RedisStatus, Vec<String>) {
         }
     };
 
-    // (#2227) The connect above is bounded; the three commands below were not.
-    // `probe_redis` backs `darkmux flow status` and `darkmux doctor` — the two
-    // verbs an operator reaches for BECAUSE the peer is misbehaving — so "must
-    // not wedge the doctor" has to cover the command phase too, not just the
-    // connect. Bounds each reply individually; all three are COUNT-capped
-    // reads, so none legitimately takes a second.
+    // Each reply is bounded too, so the doctor cannot wedge in the command phase: #2227.
     bound_redis_response(&conn);
 
     let work = probe_stream(&mut conn, &cfg.stream);
-    // A peer that did not answer every command is not asked three more
-    // about the second stream: a wedged hub costs the same bounded wait as
-    // before the telemetry stream existed.
+    // A peer that missed a command is not asked about the second stream: #2101.
     let telemetry = if work.answered {
         probe_stream(&mut conn, &cfg.telemetry_stream)
     } else {
@@ -563,8 +443,7 @@ pub(crate) fn probe_redis(cfg: &RedisCfg) -> (RedisStatus, Vec<String>) {
     };
     let xlen = work.xlen;
 
-    // Schema skew reads both streams: an idle peer that only writes samples
-    // must stay visible.
+    // Skew reads both streams, so an idle peer that only writes samples stays visible: #2101.
     let mut observed = work.schemas;
     observed.extend(telemetry.schemas);
     observed.sort();
@@ -596,8 +475,6 @@ pub(crate) fn probe_redis(cfg: &RedisCfg) -> (RedisStatus, Vec<String>) {
     )
 }
 
-/// Probe disk: count day files in flows_dir, sum sizes, gather header
-/// schema versions for skew detection.
 pub(crate) fn probe_disk() -> DiskStatus {
     let dir = flows_dir();
     let dir_str = dir.display().to_string();
@@ -625,7 +502,6 @@ pub(crate) fn probe_disk() -> DiskStatus {
             Some(n) => n.to_string(),
             None => continue,
         };
-        // YYYY-MM-DD.jsonl naming convention.
         if !name.ends_with(".jsonl") || name.len() < 16 {
             continue;
         }
@@ -633,10 +509,7 @@ pub(crate) fn probe_disk() -> DiskStatus {
         if let Ok(meta) = entry.metadata() {
             total_bytes += meta.len();
         }
-        // Read just the first line (schema header) without slurping the
-        // whole file. Capped at 64 KiB to guard against a corrupted
-        // newline-free file forcing an unbounded read — the actual schema
-        // header is ~80 bytes (#170 QA S3).
+        // First line only, capped at 64 KiB against a newline-free file: #170.
         if let Ok(file) = fs::File::open(&path) {
             use std::io::{BufRead, BufReader, Read};
             let mut reader = BufReader::new(file.take(64 * 1024));
@@ -672,7 +545,6 @@ fn health_marker(state: HealthState) -> &'static str {
     }
 }
 
-/// The telemetry stream, reachability and error lines of the Redis section.
 fn write_stream_health_lines(out: &mut String, r: &RedisStatus) {
     use std::fmt::Write as _;
     let _ = writeln!(out, "  telemetry:    {}", r.telemetry_stream);
@@ -690,8 +562,6 @@ fn write_stream_health_lines(out: &mut String, r: &RedisStatus) {
     }
 }
 
-/// Human-readable rendering of a `FlowStatus`. The CLI's default
-/// (non-`--json`) output.
 pub fn format_status_human(status: &FlowStatus) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -799,95 +669,13 @@ pub fn format_status_human(status: &FlowStatus) -> String {
                 }
             }
             if let Some(err) = &r.last_error {
-                // (#2694) `last_error` is not all darkmux's own voice: the
-                // redirect-refusal producer embeds the `Location` header
-                // chosen by whatever the hooks target redirects to, and a
-                // `.last` sidecar holds that text raw. Rendered inline and unbounded — as this row
-                // was — a long value wraps and the remote party controls
-                // the first character of the continuation, which lands at
-                // column 0 where this renderer's EIGHT FLUSH-LEFT rows
-                // live (`Warnings:` and `Failures:` being the two that
-                // change how everything below them reads). Same fix as
-                // the rejection-reason block below: darkmux owns the
-                // wrap, so at the supported width there is no
-                // continuation line to forge from.
-                //
-                // The wrap is the narrower half. `untrusted_display_lines`
-                // also SANITIZES, and that is what stops the vector that
-                // needs no wrapping and no width assumption at all: a raw
-                // NEWLINE inside the value, which the jq-transform
-                // producer's excerpt bounds in length but never strips.
-                // Unsanitized, one of those puts remote text at column 0
-                // at 200 columns as readily as at 60, and turns a 60 KB
-                // `.last` sidecar into 1,179 rendered lines. Both are
-                // held by tests named in this module.
-                //
-                // Two shapes, both bounded: a value that fits stays on
-                // the familiar one-line row (the common case — every
-                // other producer of this field is darkmux's own short
-                // prose), and only a value too wide for that gets the
-                // label row plus its own indented lines.
-                //
-                // (#2694 fix-round MUST FIX 1 — the corrected version of
-                // a claim the first round got backwards, stated here as
-                // measured rather than as assumed.) The terminal is not
-                // the only consumer of these exact rows: the viewer's
-                // console lens runs `flow status` as a panel. But that
-                // panel does NOT inherit the wrap question. Panel STDOUT,
-                // where this row lives, renders into
-                // `<pre class="panelout">` (`ConsolePanel.tsx`), and
-                // `.panelout` is `white-space: pre` with
-                // `overflow-x: auto` (`ui/src/styles.css`; the only phone
-                // override changes font-size and padding, and the built
-                // `docs/demo/index.html` agrees verbatim) — so a long row
-                // CLIPS and scrolls sideways there, it does not wrap, and
-                // the wrap-based forgery was never reachable through it.
-                // `.panelerr` and `.panelwarn` ARE `pre-wrap`, but they
-                // carry stderr only, and `flow status` never writes this
-                // row to stderr. So the surface owning the wrap protects
-                // is the TERMINAL, which is reason enough on its own; the
-                // console lens simply is not a second one.
-                //
-                // What the console lens DOES inherit is the raw-newline
-                // vector, which needs no wrap at all: an unsanitized
-                // newline in this value puts remote text at column 0
-                // under `white-space: pre` exactly as it does in a
-                // terminal at any width. That is what
-                // `untrusted_display_lines`'s sanitize pass stops, and
-                // `flow_status_last_error_cannot_forge_a_flush_left_row_with_a_raw_newline`
-                // is what holds it. React escapes the text, so there is
-                // no markup injection on either path.
-                //
-                // Below `MIN_SUPPORTED_TERMINAL_WIDTH` the wrap guarantee
-                // lapses for this row exactly as it does for the
-                // rejection block — at that width darkmux's own rows wrap
-                // too, so a forged row stops being distinguishable from
-                // ordinary damage.
+                // Why darkmux sanitizes and wraps the last error itself, and why the console lens is not a
+                // second wrap surface: #2694.
                 const LAST_ERROR_LABEL: &str = "      last error: ";
                 let inline = crate::hooks::untrusted_display_lines(err, LAST_ERROR_LABEL.chars().count());
                 match inline.len() {
-                    // Sanitized away to nothing (an error string made
-                    // only of control characters). The outcome still
-                    // happened, so the row is still printed — darkmux
-                    // describes what it has, and "no printable text" is
-                    // what it has. Deleting this arm would make a rule
-                    // whose last delivery FAILED read as one that never
-                    // failed, the disclosure-destroying shape #2686
-                    // named.
-                    //
-                    // (#2694 fix round 2, CONSIDER C) No darkmux producer
-                    // can reach this arm: an all-stripped `Location`
-                    // still yields `redirect refused: 302 to ""`, and
-                    // every producer prefixes darkmux's own prose, so
-                    // none of them can sanitize to empty. The arm is
-                    // reachable only from a `.last`
-                    // sidecar darkmux did not write — a hand-edit, a
-                    // third-party tool, a restored backup. That is still
-                    // reason to keep and test it, because the sidecar is
-                    // read LENIENTLY, exactly like every other registry
-                    // and config file in this project: what is on disk is
-                    // whatever is on disk. Held by
-                    // `flow_status_still_discloses_a_last_error_that_sanitizes_to_nothing`.
+                    // Kept on purpose: a failed last delivery is still disclosed when its text sanitizes to
+                    // nothing: #2686, #2694.
                     0 => {
                         let _ = writeln!(out, "{LAST_ERROR_LABEL}(no printable text)");
                     }
@@ -911,41 +699,16 @@ pub fn format_status_human(status: &FlowStatus) -> String {
             if r.quarantined_lines > 0 {
                 let _ = writeln!(out, "      quarantined: {} (invalid JSON — never redelivered)", r.quarantined_lines);
             }
-            // (#2273 fix-round finding 3) `flow status` is the natural
-            // verb for "did my hook deliver?" — a rule whose receiver
-            // reported rejecting records must not print clean here.
-            // Cumulative and never reset, same as `dropped:` above.
+            // A rule whose receiver rejected records must not print clean: #2273.
             if r.receiver_rejected_total > 0 {
                 let _ = writeln!(
                     out,
                     "      rejected by receiver: {} (request accepted, content rejected — consumed, not retried)",
                     r.receiver_rejected_total
                 );
-                // (#2196) The receiver's own stated reason(s) for its
-                // MOST RECENT rejection — context alongside the
-                // cumulative count above, not a substitute for it (the
-                // reason is last-value and self-erases on a later clean
-                // delivery, same as `last_receiver_rejected`).
+                // The receiver's reasons for its most recent rejection, beside the cumulative count: #2196.
                 if !r.last_receiver_rejected_reasons.is_empty() {
-                    // (#2196 fix-round MUST FIX 1) Quoted + re-sanitized —
-                    // see `hooks::format_rejection_reasons_for_display`'s
-                    // doc for why this isn't a bare `.join("; ")`.
-                    //
-                    // (#2196 fix-round 3, MUST FIX G) The reason sits on
-                    // its OWN pre-indented continuation line(s) rather
-                    // than inline after the label. Inline, the row was
-                    // long enough to wrap, and a wrapped continuation
-                    // puts receiver-controlled text at column 0 — which
-                    // is exactly where this renderer's EIGHT FLUSH-LEFT
-                    // rows live (`Hooks`, `Disk`, `Redis`, `Schema`,
-                    // `Warnings:`, `Failures:`, the `flow status —
-                    // {state}` header, and the `Redis: not configured`
-                    // line). The whitespace collapse never protected
-                    // those: none of them needs a leading space run to
-                    // look genuine. Owning the wrap here means no
-                    // continuation line exists at the supported width, so
-                    // no receiver text can reach column 0 at all — see
-                    // `hooks::format_rejection_reasons_as_indented_lines`.
+                    // On its own indented lines, so receiver text never reaches column 0: #2196.
                     let _ = writeln!(out, "      last rejection reason(s):");
                     for line in
                         crate::hooks::format_rejection_reasons_as_indented_lines(&r.last_receiver_rejected_reasons)
@@ -1053,9 +816,6 @@ pub struct HooksStatus {
     pub rules: Vec<HookRuleStatus>,
 }
 
-/// Pure builder — takes `rules`/`outbox_dir` as params (rather than
-/// reading `config_access` internally) so it stays unit-testable without
-/// env-var mutation, mirroring `darkmux_crew::rules::resolve`'s shape.
 pub fn build_hooks_status(
     enabled: bool,
     outbox_dir: &std::path::Path,
@@ -1092,7 +852,6 @@ pub fn build_hooks_status(
     }
 }
 
-/// `build_hooks_status` against the real `config_access` tier.
 fn collect_hooks_status() -> HooksStatus {
     let enabled = darkmux_types::config_access::hooks_enabled();
     let rules = darkmux_types::config_access::hooks_rules();
@@ -1106,13 +865,7 @@ mod near_max_len_tests {
 
     use darkmux_types::config::DEFAULT_REDIS_MAXLEN;
 
-    /// (#1715) The exact live scenario reported: `maxlen == read_cap`, XLEN
-    /// sitting right at/above it (the permanent steady state of an active
-    /// fleet). Before this fix, `compute_near_max_len`'s predecessor warned
-    /// here forever; raising `maxlen` buys nothing because every known
-    /// reader is independently capped at `read_cap` — the warning must NOT
-    /// fire. Written against `FLOW_READ_CAP_RECORDS` rather than a bare
-    /// `10_000` so the scenario keeps meaning "at the cap" if the cap moves.
+    /// Why: #1715.
     #[test]
     fn is_quiet_when_maxlen_matches_the_read_cap_even_at_full_saturation() {
         let cap = FLOW_READ_CAP_RECORDS;
@@ -1120,18 +873,7 @@ mod near_max_len_tests {
         assert!(!compute_near_max_len(Some(cap), Some(cap as u64), cap));
     }
 
-    /// (#1715, review) The BEHAVIOR the `DEFAULT_REDIS_MAXLEN >=
-    /// FLOW_READ_CAP_RECORDS` const assertion (beside the cap itself) exists
-    /// to guarantee: a machine on the shipped `redis.maxlen` default, its
-    /// stream fully saturated, stays quiet. The two numbers live in
-    /// different crates and were related only by convention — raise
-    /// `FLOW_READ_CAP_RECORDS` alone (as #2409's documented follow-up would
-    /// want to, to stop a busy stream pushing a `dispatch.start` bookend
-    /// below the read cap) and the permanent warning #1715 removed comes
-    /// straight back for every operator who never touched retention. The
-    /// const assertion catches the relationship at compile time; this
-    /// catches a change to `compute_near_max_len` that breaks the same
-    /// promise while leaving both numbers alone.
+    /// Why: #1715. The const assertion pins the numbers; this pins the behavior.
     #[test]
     fn shipped_default_maxlen_never_warns() {
         assert!(
@@ -1145,19 +887,12 @@ mod near_max_len_tests {
         );
     }
 
-    /// A `maxlen` set ABOVE the read cap is even less actionable — the
-    /// operator already over-provisioned retention beyond what any reader
-    /// can use, so nearing that ceiling still isn't a real problem.
     #[test]
     fn is_quiet_when_maxlen_exceeds_the_read_cap() {
         let cap = FLOW_READ_CAP_RECORDS;
         assert!(!compute_near_max_len(Some(cap * 2), Some(cap as u64 * 2 - 500), cap));
     }
 
-    /// The genuine mismatch: `maxlen` BELOW the read cap means a reader
-    /// actually wants more than retention keeps — raising `maxlen` here
-    /// (up to the read cap) truly buys the operator something, so the
-    /// warning is real and must still fire once XLEN nears that lower cap.
     #[test]
     fn warns_when_maxlen_trails_the_read_cap_and_xlen_is_near_it() {
         let cap = FLOW_READ_CAP_RECORDS;
@@ -1185,14 +920,7 @@ mod near_max_len_tests {
 mod redis_probe_tests {
     use super::*;
 
-    /// (#2227) Per-site bound: `probe_redis`'s `XLEN` / `XRANGE` / `XREVRANGE`.
-    ///
-    /// The site's pre-existing comment already claimed "a silent-at-TCP-layer
-    /// OR accept-but-don't-respond peer must not wedge the doctor" — but the
-    /// bound behind that claim covered the CONNECT phase only, so a peer that
-    /// completed the handshake and then went quiet wedged `darkmux flow status`
-    /// and `darkmux doctor` anyway. Those are the two verbs an operator runs
-    /// BECAUSE the peer is misbehaving.
+    /// Why: #2227.
     #[test]
     fn probe_redis_against_silent_peer_returns_within_bounded_time() {
         let port = crate::spawn_silent_redis_peer(2);
@@ -1208,9 +936,7 @@ mod redis_probe_tests {
         let (status, schemas) = probe_redis(&cfg);
         let elapsed = start.elapsed();
 
-        // The connect SUCCEEDED (the peer completes the handshake) — this is
-        // the command phase, not #278's connect phase. That is exactly why
-        // every field below is empty while `reachable` is true.
+        // The connect succeeded; this is the command phase: #2227.
         assert!(
             status.reachable,
             "the fake peer completes the handshake, so the probe must have \
@@ -1219,12 +945,7 @@ mod redis_probe_tests {
         );
         assert!(status.xlen.is_none(), "XLEN never answered, so it must be None");
         assert!(schemas.is_empty(), "no entries could be read from a silent peer");
-        // The ceiling is deliberately TIGHT (measured ~3.1s: three 1s socket
-        // deadlines plus the connect). A looser one is not conservative here,
-        // it is vacuous: the fake peer eventually CLOSES the socket, so with
-        // the bound removed the first `XLEN` returns at EOF and the other two
-        // fail instantly on the broken connection — a total of ~5.0s, which a
-        // 6s ceiling accepted. Verified by mutation, both directions.
+        // Deliberately tight (~3.1s measured): a looser ceiling accepts the unbounded ~5.0s path: #2227.
         assert!(
             elapsed < std::time::Duration::from_secs(4),
             "probe_redis took {elapsed:?}; expected bounded by 3 x \
@@ -1306,7 +1027,6 @@ mod hooks_status_tests {
         assert!(rendered.contains("undelivered: 0"), "{rendered}");
     }
 
-    /// Render `flow status` for these rules alone.
     fn render_hook_rules(rules: &[HookRule]) -> String {
         let tmp = tempfile::TempDir::new().unwrap();
         let hooks = build_hooks_status(true, tmp.path(), rules);
@@ -1340,9 +1060,6 @@ mod hooks_status_tests {
         }
     }
 
-    /// A `file` rule has no URL to refuse: `flow status` and `doctor` share
-    /// one refusal decision (`HookRuleSummary::is_refused` /
-    /// `destination_problem`), and a valid file rule is not refused by it.
     #[test]
     fn flow_status_does_not_refuse_a_file_rule() {
         let rendered = render_hook_rules(&[hook_rule(None, Some("/tmp/darkmux-hook-sink"))]);
@@ -1363,13 +1080,7 @@ mod hooks_status_tests {
         assert!(!fine.contains("REFUSED"), "{fine}");
     }
 
-    /// (#2273 fix-round finding 3) `flow status` is the natural verb for
-    /// "did my hook deliver?" — before this fix it mapped
-    /// `HookRuleSummary` -> `HookRuleStatus` field by field and dropped
-    /// the receiver-rejection count on the floor, printing a rule clean
-    /// while its receiver had rejected records. Both halves are pinned:
-    /// the serialized field (what `--json` consumers read) and the human
-    /// renderer's line.
+    /// Why: #2273. Pins both the `--json` field and the human line.
     #[test]
     fn flow_status_surfaces_the_receiver_rejection_count() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1412,11 +1123,7 @@ mod hooks_status_tests {
         assert!(rendered.contains("rejected by receiver: 7"), "{rendered}");
     }
 
-    /// (#2196) `flow status` is the natural verb for "did my hook
-    /// deliver?" — the receiver's own stated reason for its last
-    /// rejection must ride alongside the count, both in `--json` and the
-    /// human renderer, so an operator doesn't have to correlate against
-    /// the receiver's own log to learn WHY.
+    /// Why: #2196.
     #[test]
     fn flow_status_surfaces_the_receivers_last_rejection_reason() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1461,29 +1168,12 @@ mod hooks_status_tests {
             hooks,
         };
         let rendered = format_status_human(&status);
-        // (#2196 fix-round 3, MUST FIX G) The label and the reason are on
-        // SEPARATE lines now — the reason rides its own pre-indented
-        // continuation line so the row can never wrap and put
-        // receiver-controlled text at column 0. Both halves are asserted,
-        // and the reason's line is asserted with its indent, so a
-        // regression to the inline form fails here.
+        // The label and the reason on separate lines, the reason with its indent: #2196.
         assert!(rendered.contains("      last rejection reason(s):\n"), "{rendered}");
         assert!(rendered.contains("        \"rule must be a string\"\n"), "{rendered}");
     }
 
-    /// (#2196 fix-round MUST FIX 6) The reason ROW's own gate
-    /// (`!r.last_receiver_rejected_reasons.is_empty()`) has no direct
-    /// test — the existing inverted case above uses
-    /// `receiver_rejected_total == 0`, so the OUTER `if
-    /// r.receiver_rejected_total > 0` block is skipped entirely and the
-    /// inner gate this test targets is never reached; its assertion
-    /// proves nothing about the guard beside it. This is the common case
-    /// by the PR's own description: rejections on record
-    /// (`receiver_rejected_total > 0`) with the reason self-erased by a
-    /// later clean delivery (`last_receiver_rejected_reasons` empty) —
-    /// `doctor` already has a fixture for exactly this shape
-    /// (`hooks_check_still_warns_after_a_later_clean_delivery_erased_the_last_value`);
-    /// `flow status` did not.
+    /// Why: #2196. Reaches the inner reason gate, which the inverted case above never does.
     #[test]
     fn flow_status_omits_the_reason_row_when_the_count_is_nonzero_but_the_reason_is_empty() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1501,9 +1191,6 @@ mod hooks_status_tests {
         }];
         let key = crate::hooks::rule_key(&m, &url);
         std::fs::write(tmp.path().join(format!("{key}.rejected")), "400").unwrap();
-        // What one clean delivery leaves behind after 400 rejected ones —
-        // `last_receiver_rejected`/`last_receiver_rejected_reasons` both
-        // absent, same fixture shape doctor already pins.
         std::fs::write(
             tmp.path().join(format!("{key}.last")),
             r#"{"ts":"2026-01-01T00:00:00Z","ok":true}"#,
@@ -1534,48 +1221,8 @@ mod hooks_status_tests {
         assert!(!rendered.contains("last rejection reason"), "{rendered}");
     }
 
-    /// (#2196 fix-round MUST FIX 1, forgery pin) Before this fix, a
-    /// receiver could pad a rejection reason so that a real terminal
-    /// wrapping the `"      last rejection reason(s): "` row (32 columns)
-    /// at 80 columns landed a SIX-SPACE-INDENTED continuation row
-    /// character-for-character identical to darkmux's own
-    /// `"      cursor-write failures: N (recovered)"` row format — a
-    /// receiver-controlled row indistinguishable from real darkmux
-    /// output, sitting directly under the genuine count.
-    ///
-    /// The fixture writes that exact forged reason straight into the
-    /// `.last` sidecar (bypassing `extract_rejection_reasons`/
-    /// `truncate_reason` entirely — simulating either a sidecar written
-    /// before this fix, or a future producer that forgets to sanitize),
-    /// so this also proves the CONSIDER item: `format_status_human`
-    /// re-sanitizes at render via
-    /// `hooks::format_rejection_reasons_for_display`, not just at the
-    /// producer.
-    ///
-    /// The forged reason is exactly 40 display columns — right AT the
-    /// display-width cap, not over it — deliberately, so it survives
-    /// truncation WHOLE (no ellipsis eats it). A longer padded reason
-    /// (the review's own PoC shape, ~90 bytes) would ALSO be defeated,
-    /// but only because the width bound truncates it away before the
-    /// forged vocabulary is ever reached — that would prove the width
-    /// bound works without ever exercising
-    /// [`crate::hooks::collapse_whitespace_and_trim`] at all. This exact
-    /// size is what makes the test red-provable against a whitespace-
-    /// collapse regression specifically.
-    ///
-    /// Every genuine row in this per-rule block indents with a RUN of
-    /// spaces (never one) — `collapse_whitespace_and_trim` guarantees no
-    /// receiver text can reproduce that run, so no simulated wrap of the
-    /// rendered output, at any column width, can ever produce a
-    /// continuation line starting with darkmux's own multi-space
-    /// indentation.
-    ///
-    /// (#2196 fix-round 3, MUST FIX G) Scope correction: that covers the
-    /// INDENTED rows and nothing else. `format_status_human` also emits
-    /// EIGHT FLUSH-LEFT rows, none of which needs a leading space run to
-    /// look genuine, so the whitespace collapse buys them nothing — see
-    /// `flow_status_reason_cannot_forge_a_flush_left_row` below for the
-    /// separate, render-site defense those required.
+    /// Why: #2196. The forged reason sits exactly at the width cap, so it survives truncation
+    /// whole and only the whitespace collapse can stop it.
     #[test]
     fn flow_status_reason_forgery_cannot_reproduce_darkmuxs_own_row_indentation() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1592,13 +1239,7 @@ mod hooks_status_tests {
             extras: Default::default(),
         }];
         let key = crate::hooks::rule_key(&m, &url);
-        // (#2196 fix-round 2, MUST FIX C) Filler + darkmux's OWN row
-        // text, six-space-indented, sized to sit EXACTLY at
-        // `REJECTION_REASON_RAW_BUDGET` columns (derived from the real
-        // constant, not hardcoded, so this stays exact if the budget is
-        // ever retuned) — so this survives `truncate_reason` WHOLE,
-        // unlike a longer padded attempt that the width bound alone
-        // would already defeat.
+        // Sized from `REJECTION_REASON_RAW_BUDGET` so it survives `truncate_reason` whole: #2196.
         let own_row = "      cursor-write failures: 0";
         let filler_len = crate::hooks::REJECTION_REASON_RAW_BUDGET - own_row.chars().count();
         let filler: String = "1234567890".chars().cycle().take(filler_len).collect();
@@ -1639,17 +1280,9 @@ mod hooks_status_tests {
         };
         let rendered = format_status_human(&status);
 
-        // The rendered reason must never contain the forged run of
-        // spaces — the property that makes the forgery impossible
-        // regardless of where any wrap lands.
         assert!(!rendered.contains(&format!("{filler}      cursor-write")), "{rendered}");
         assert!(!rendered.contains("      cursor-write"), "no 6-space-indented forgery may survive: {rendered}");
 
-        // Simulate wrapping every line at a range of plausible terminal
-        // widths and assert no continuation row can ever begin with
-        // darkmux's own row vocabulary (two or more leading spaces is
-        // darkmux's own indent; a wrapped row starting with it would be
-        // the forgery).
         for width in [40usize, 60, 80, 100, 120] {
             for line in rendered.lines() {
                 let chars: Vec<char> = line.chars().collect();
@@ -1670,22 +1303,7 @@ mod hooks_status_tests {
         }
     }
 
-    /// (#2196 fix-round 2, MUST FIX A + D, re-proof at the widened
-    /// widths) Re-runs the verifier's own row-forgery proof end-to-end
-    /// through `flow status`'s real renderer, at the widths named in the
-    /// fix-round-2 verification brief (60, 72, 80, 100, 120). Covers two
-    /// independent primitives: (1) each of the four blank-glyph
-    /// characters (U+2800, U+3164, U+115F, U+FFA0), used as "an exact
-    /// replica of darkmux's 6-space indent" — none is
-    /// `char::is_whitespace()`, so [`crate::hooks::collapse_whitespace_and_trim`]
-    /// alone would never have caught them, which is exactly why they
-    /// counted as forgeries the first fix-round's whitespace-collapse
-    /// defense didn't reach; and (2) a purely-ASCII quote-heavy reason —
-    /// the escape-expansion path, which needs no exotic Unicode at all
-    /// (this was the padding the verifier's own proof used). The fixture
-    /// writes straight into the `.last` sidecar, bypassing the
-    /// producer's own sanitization, so this also proves the render-time
-    /// re-sanitization catches all of it independently.
+    /// Why: #2196. Covers the four blank-glyph characters and the escape-expansion path.
     #[test]
     fn flow_status_defeats_the_blank_glyph_and_escape_expansion_forgeries() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1769,19 +1387,9 @@ mod hooks_status_tests {
         }
     }
 
-    /// Every row `format_status_human` renders FLUSH LEFT (column 0).
-    /// Derived by enumerating every `writeln!(out, "…")` in that function
-    /// whose literal does not begin with a space; there are exactly
-    /// eight. These are the rows the whitespace-collapse defense never
-    /// protected — none of them needs a leading space run to look
-    /// genuine — and the two that matter most are `Warnings:` and
-    /// `Failures:`, because they change how an operator reads everything
-    /// printed below them.
+    /// The eight rows `format_status_human` renders flush left: #2196.
     const FLUSH_LEFT_ROWS: &[&str] = &[
-        // The header's literal is `"darkmux flow status — {state_marker}"`;
-        // matched without its trailing space, because the sanitizer trims
-        // a reason's ends and a forgery needs no state marker to read as
-        // the header.
+        // Matched without the trailing space: the sanitizer trims a reason's ends.
         "darkmux flow status —",
         "Redis",
         "Redis: not configured (set DARKMUX_REDIS_URL to enable)",
@@ -1792,19 +1400,9 @@ mod hooks_status_tests {
         "Hooks",
     ];
 
-    /// The label `format_status_human` prints the reason under, in
-    /// COLUMNS. The forgery's whole arithmetic keys on it: inline,
-    /// receiver text begins at `LABEL_COLUMNS + 1` (the opening quote),
-    /// so a filler of `width - LABEL_COLUMNS - 2` characters plus one
-    /// space lands the payload on exactly column 0 of the first wrapped
-    /// continuation at that width.
+    /// The forgery's arithmetic keys on this label's width: #2196.
     const LABEL_COLUMNS: usize = "      last rejection reason(s): ".len();
 
-    /// Simulate a terminal `width` columns wide hard-wrapping `rendered`,
-    /// and return every VISUAL line that is a CONTINUATION — a segment
-    /// beginning at column 0 because the logical line overflowed, rather
-    /// than because a new logical line started. Those are the only lines
-    /// receiver text can reach column 0 through.
     fn wrapped_continuations(rendered: &str, width: usize) -> Vec<String> {
         let mut out = Vec::new();
         for line in rendered.lines() {
@@ -1818,29 +1416,8 @@ mod hooks_status_tests {
         out
     }
 
-    /// (#2196 fix-round 3, MUST FIX G) The anti-forgery premise the first
-    /// two fix rounds rested on — "every darkmux status row indents with
-    /// a run of spaces, and the whitespace collapse makes such a run
-    /// unconstructible" — is FALSE, and was stated as an absolute. EIGHT
-    /// rows render flush left (`FLUSH_LEFT_ROWS`), and not one of them
-    /// needs leading whitespace to be plausible.
-    ///
-    /// The proof needed nothing exotic: filler characters, ONE space,
-    /// then the verbatim row text. No whitespace run, no blank glyph, no
-    /// escape expansion, well inside the 118-column budget, surviving
-    /// truncation whole. Rendered INLINE after its label the row wrapped
-    /// and put the forged text at column 0, with the genuine identical
-    /// row a few lines above; the only tell was a trailing quote.
-    ///
-    /// This test is SELF-PROVING rather than mutation-dependent. For
-    /// every (width, row) pair it first asserts the forgery really does
-    /// land in the INLINE rendering — the exact string that shipped
-    /// before this fix, built here from the same
-    /// `format_rejection_reasons_for_display` the old render site called
-    /// — and only then asserts that the real renderer's output contains
-    /// no such continuation at any of the five widths. A future change
-    /// that made the payload stop forging would fail the precondition
-    /// instead of passing vacuously.
+    /// Why: #2196. Self-proving: it asserts the inline form forges before asserting the real
+    /// renderer does not.
     #[test]
     fn flow_status_reason_cannot_forge_a_flush_left_row() {
         let widths = [60usize, 72, 80, 100, 120];
@@ -1849,21 +1426,13 @@ mod hooks_status_tests {
         for payload in FLUSH_LEFT_ROWS {
             let mut exercised_for_payload = 0usize;
             for width in widths {
-                // Filler sized so the payload starts on exactly column 0
-                // of the first wrapped continuation at this width.
                 let filler = width - LABEL_COLUMNS - 2;
                 let reason = format!("{} {payload}", "z".repeat(filler));
-                // Skip only the combinations the width bound would cut
-                // (a long row literal at a wide terminal) — a truncated
-                // payload is not a forgery, and asserting on one would be
-                // asserting on the ellipsis. The counts below keep this
-                // from quietly skipping everything.
+                // Skips only the pairs the width bound cuts; the counts below keep it from skipping all.
                 if reason.chars().count() > crate::hooks::MAX_REJECTION_REASON_DISPLAY_WIDTH {
                     continue;
                 }
 
-                // PRECONDITION — the inline form that shipped before this
-                // fix really does forge the row at this width.
                 let inline = format!(
                     "      last rejection reason(s): {}",
                     crate::hooks::format_rejection_reasons_for_display(std::slice::from_ref(&reason))
@@ -1876,8 +1445,6 @@ mod hooks_status_tests {
                 exercised += 1;
                 exercised_for_payload += 1;
 
-                // And the shipped renderer must produce no such
-                // continuation, for ANY of the eight rows, at ANY width.
                 let rendered = render_with_reasons(&[reason]);
                 for w in widths {
                     for continuation in wrapped_continuations(&rendered, w) {
@@ -1891,10 +1458,7 @@ mod hooks_status_tests {
                     }
                 }
             }
-            // `Warnings:` and `Failures:` are the two that change how an
-            // operator reads everything printed below them, and both are
-            // short enough to fit the budget at every width — so require
-            // the FULL grid for those two, not merely "at least one".
+            // `Warnings:` and `Failures:` must run the full grid: #2196.
             let required = if ["Warnings:", "Failures:"].contains(payload) { widths.len() } else { 1 };
             assert!(
                 exercised_for_payload >= required,
@@ -1903,29 +1467,15 @@ mod hooks_status_tests {
             );
         }
 
-        // Only the longest row literal (the 55-column `Redis: not
-        // configured …` line) is cut by the width bound, and only at the
-        // two widest terminals — everything else runs the full grid.
         assert!(exercised >= 30, "only {exercised} (width, row) pairs were exercised");
     }
 
-    /// (#2694) The label `format_status_human` prints `last_error` behind,
-    /// in COLUMNS, and the darkmux-voice head of the redirect-refusal
-    /// reason that follows it. The forgery's arithmetic keys on their
-    /// sum: inline, remote-chosen text begins at exactly this column, so
-    /// a filler of `width - LAST_ERROR_PREFIX_COLUMNS - 1` characters plus
-    /// one space lands the payload on column 0 of the first wrapped
-    /// continuation at that width.
+    /// The forgery's arithmetic keys on this prefix's width: #2694.
     const LAST_ERROR_LABEL: &str = "      last error: ";
     const REDIRECT_REASON_HEAD: &str = "redirect refused: 302 to ";
     const LAST_ERROR_PREFIX_COLUMNS: usize = LAST_ERROR_LABEL.len() + REDIRECT_REASON_HEAD.len();
 
-    /// Render `format_status_human` for one rule whose last terminal
-    /// outcome was a failure carrying `err` — the `.last` sidecar is
-    /// written DIRECTLY, bypassing `try_post`'s own sanitization, which is
-    /// both the pre-#2694 on-disk case (a sidecar written by an older
-    /// binary holds the raw `Location` text) and the way to prove the
-    /// render site defends independently of the producer.
+    /// Writes the `.last` sidecar directly, bypassing the producer's sanitization: #2694.
     fn render_with_last_error(err: &str) -> String {
         let tmp = tempfile::TempDir::new().unwrap();
         let m = HookMatch { action: Some("crawl.*".to_string()), ..Default::default() };
@@ -1967,23 +1517,7 @@ mod hooks_status_tests {
         format_status_human(&status)
     }
 
-    /// (#2694) The same flush-left row forgery #2196 measured on the
-    /// rejection-reason row, on the `last error:` row — which renders a
-    /// second span of remote-chosen text (the `Location` header of a
-    /// refused redirect, passed through verbatim when it does not parse
-    /// as a URL) and, before this fix, rendered it INLINE and UNBOUNDED.
-    ///
-    /// SELF-PROVING rather than mutation-dependent, the same way
-    /// `flow_status_reason_cannot_forge_a_flush_left_row` is: for every
-    /// (width, row) pair it first asserts the forgery really does land in
-    /// the inline rendering that shipped before this fix — the exact
-    /// `"      last error: {err}"` string — and only then asserts the real
-    /// renderer produces no such continuation at any of the five widths.
-    /// A fixture that stopped forging would fail the precondition instead
-    /// of passing vacuously.
-    ///
-    /// No skip arm is needed here (unlike the rejection version): the
-    /// pre-fix form bounded nothing at all, so every pair forges.
+    /// Why: #2694. Self-proving, like `flow_status_reason_cannot_forge_a_flush_left_row`.
     #[test]
     fn flow_status_last_error_cannot_forge_a_flush_left_row() {
         let widths = [60usize, 72, 80, 100, 120];
@@ -1995,8 +1529,6 @@ mod hooks_status_tests {
                 let location = format!("{} {payload}", "z".repeat(filler));
                 let err = format!("{REDIRECT_REASON_HEAD}{location}");
 
-                // PRECONDITION — the inline, unbounded form that shipped
-                // before this fix really does forge this row at this width.
                 let inline = format!("{LAST_ERROR_LABEL}{err}");
                 assert!(
                     wrapped_continuations(&inline, width).iter().any(|c| c.starts_with(payload)),
@@ -2005,8 +1537,6 @@ mod hooks_status_tests {
                 );
                 exercised += 1;
 
-                // And the shipped renderer must produce no such
-                // continuation, for ANY of the eight rows, at ANY width.
                 let rendered = render_with_last_error(&err);
                 for w in widths {
                     for continuation in wrapped_continuations(&rendered, w) {
@@ -2024,25 +1554,10 @@ mod hooks_status_tests {
         assert_eq!(exercised, FLUSH_LEFT_ROWS.len() * widths.len(), "the full (width, row) grid must be exercised");
     }
 
-    /// (#2694, the mechanism — asserted independently of any forged
-    /// vocabulary) Every line `format_status_human` emits for the `last
-    /// error:` row must stay strictly under the narrowest supported
-    /// terminal width, so no terminal at that width or wider has a
-    /// continuation line for remote-chosen text to reach column 0
-    /// through. That, not the vocabulary check above, is what makes the
-    /// forgery unreachable for rows nobody has thought of yet.
-    ///
-    /// Red-proves by name: restore the inline
-    /// `writeln!(out, "      last error: {err}")` and the width assertion
-    /// fails on the first fixture; delete the `- 1` from
-    /// `untrusted_content_budget` and it fails at exactly 60 columns.
+    /// Why: #2694. The width bound, independent of any forged vocabulary.
     #[test]
     fn every_rendered_last_error_line_is_bounded_under_the_supported_width() {
         let min_width = crate::hooks::MIN_SUPPORTED_TERMINAL_WIDTH;
-        // Four shapes: an unbroken run with no wrap opportunity at all, a
-        // run of wide (2-column) characters, a zero-width run that a
-        // column-only bound would not catch, and the escape-expansion
-        // path (no exotic Unicode needed).
         let fixtures = [
             format!("{REDIRECT_REASON_HEAD}{}", "q".repeat(400)),
             format!("{REDIRECT_REASON_HEAD}{}", "漢".repeat(200)),
@@ -2054,8 +1569,6 @@ mod hooks_status_tests {
             let mut block_lines = 0usize;
             let mut in_block = false;
             for line in rendered.lines() {
-                // The block is either the one-line `last error: …` row, or
-                // a bare `last error:` label followed by indented lines.
                 if line.starts_with("      last error:") {
                     in_block = true;
                 } else if in_block && !line.starts_with(&" ".repeat(crate::hooks::UNTRUSTED_TEXT_LINE_INDENT)) {
@@ -2072,11 +1585,7 @@ mod hooks_status_tests {
         }
     }
 
-    /// (#2694, inverted case) A short error — every OTHER producer of
-    /// `LastStatus.error` writes darkmux's own short prose — still
-    /// renders on the familiar single row, so the test above cannot pass
-    /// because the renderer became unconditionally multi-line, and a
-    /// rule with no terminal failure prints no `last error` row at all.
+    /// Why: #2694 (inverted case).
     #[test]
     fn flow_status_keeps_a_short_last_error_on_one_row_and_omits_it_when_absent() {
         let rendered = render_with_last_error("invalid outbox line");
@@ -2116,29 +1625,8 @@ mod hooks_status_tests {
         assert!(!format_status_human(&status).contains("last error"), "no terminal failure, no row");
     }
 
-    /// (#2694 fix round 2, CONSIDER B) Every non-empty line `rendered`
-    /// emits OUTSIDE the `last error:` block — darkmux's whole structural
-    /// voice, not just the column-zero third of it. The first version of
-    /// this helper filtered `!l.starts_with(' ')`, which watched the
-    /// eight flush-left rows and left the two-space ones (`  schema:`,
-    /// `  composition:`, `  url:`, and the `  - {r}` bullets under
-    /// `Warnings:` / `Failures:`) outside the comparison entirely: a
-    /// fixture carrying `\n  composition:  Compromised` forged a row in
-    /// the genuine row's exact indentation with every guard green. That
-    /// is unreachable on shipped code — the sanitize pass collapses the
-    /// newline, so no extra line of ANY indentation is produced — but the
-    /// guard's stated virtue is holding for rows nobody has enumerated,
-    /// and comparing every line outside the block costs nothing.
-    ///
-    /// Everything here must be a function of the STATUS being described,
-    /// never of the bytes inside one of its values.
-    ///
-    /// One row genuinely varies between two renders of the SAME status:
-    /// `  outbox_dir:` names a fresh `TempDir` per fixture. Its VALUE is
-    /// normalized rather than the row being dropped, so an extra forged
-    /// `  outbox_dir:` line still changes the vector's length and fails.
-    /// (The widened comparison found this on its first run — the
-    /// column-zero-only version never saw the row at all.)
+    /// Every line outside the `last error:` block, `outbox_dir` normalized; covers the
+    /// two-space rows too: #2694.
     fn lines_outside_the_last_error_block(rendered: &str) -> Vec<String> {
         const OUTBOX_DIR_LABEL: &str = "  outbox_dir:   ";
         let indent = " ".repeat(crate::hooks::UNTRUSTED_TEXT_LINE_INDENT);
@@ -2161,9 +1649,6 @@ mod hooks_status_tests {
         out
     }
 
-    /// The lines `format_status_human` emits for the `last error:` block
-    /// — the label row plus, in the multi-line arm, its indented
-    /// continuation lines.
     fn last_error_block_lines(rendered: &str) -> Vec<String> {
         let indent = " ".repeat(crate::hooks::UNTRUSTED_TEXT_LINE_INDENT);
         let mut out = Vec::new();
@@ -2181,36 +1666,10 @@ mod hooks_status_tests {
         out
     }
 
-    /// (#2694 fix-round MUST FIX 2) The WRAP is not the only way remote
-    /// text reaches column zero, and it is not even the live one: a RAW
-    /// NEWLINE does it at ANY width, with no wrapping involved. Producer
-    /// #5 (`hooks.rs`'s jq-transform failure, which writes a "transform
-    /// ... failed: ..." reason into the `.last` sidecar) bounds its
-    /// excerpt to `hook_transform::MAX_ERROR_EXCERPT` characters and
-    /// never strips newlines, and jq writes multi-line diagnostics. Left
-    /// unsanitized, the renderer's own `writeln!` then emits the
-    /// attacker's chosen continuation flush left, under the genuine
-    /// label, in darkmux's own voice — reachable at 200 columns, and
-    /// reachable inside the viewer's console lens too, whose
-    /// `white-space: pre` makes the wrap-based forgery unreachable.
-    ///
-    /// Asserted as a SET EQUALITY against a benign baseline rather than
-    /// as a vocabulary check, so it holds for a row nobody has
-    /// enumerated yet: EVERY line outside the `last error:` block must be
-    /// a function of the status, not of the bytes inside one of its
-    /// values. (#2694 fix round 2, CONSIDER B — the comparison covers
-    /// darkmux's two-space rows as well as its flush-left ones; the
-    /// payload set exercises both.)
-    ///
-    /// Red-proves by name: in `hooks::untrusted_display_lines`, drop the
-    /// sanitize pass — `wrap_to_display_width(&truncate_reason(text), …)`
-    /// → `wrap_to_display_width(text, …)`, leaving the wrap intact — and
-    /// this fails while every other test in the crate stays green.
+    /// Why: #2694. A raw newline reaches column 0 at any width; asserted as a set equality.
     #[test]
     fn flow_status_last_error_cannot_forge_a_flush_left_row_with_a_raw_newline() {
-        // (#2694 fix round 2, CONSIDER B) darkmux's own indented rows,
-        // which the first version of this guard left outside the
-        // comparison. `  composition:` is the one the review forged.
+        // darkmux's own two-space rows: #2694.
         const TWO_SPACE_ROWS: &[&str] =
             &["  composition:  Compromised", "  schema:       0.0", "  - no drainer heartbeat for 9999s"];
 
@@ -2220,9 +1679,6 @@ mod hooks_status_tests {
             let err =
                 format!("transform `/x/a.jq` failed: jq: error at line 1:\n{payload}\n  - deliveries are healthy");
 
-            // PRECONDITION — the fixture really does put the row text at
-            // the start of a raw line, so a renderer that passed it
-            // through unsanitized would print it at that line's start.
             assert!(
                 err.lines().any(|l| l == *payload),
                 "the fixture must actually carry {payload:?} as a whole raw line, or this proves nothing: {err:?}"
@@ -2243,32 +1699,14 @@ mod hooks_status_tests {
         );
     }
 
-    /// (#2694 fix-round MUST FIX 2, the second half of the same guard)
-    /// The sanitize pass also carries the LENGTH bound, and a `.last`
-    /// sidecar is an attacker-sized file on disk, not a header a
-    /// transport capped. Unbounded, one status row becomes a screenful
-    /// and scrolls the rest of the report — including the `Hooks` rows
-    /// above it — off the terminal, which is a disclosure failure of the
-    /// same shape #2686 named even though nothing is forged.
-    ///
-    /// Red-proves by name: the same `truncate_reason` drop as above takes
-    /// this from a 4-line block to 1,178 wrapped lines.
+    /// Why: #2686, #2694. An unbounded `.last` sidecar must not become a screenful.
     #[test]
     fn one_last_error_row_cannot_become_a_screenful() {
-        // 60 KB, the measured payload size `REJECTION_REASON_CHARS_PER_COLUMN`'s
-        // doc records for the reason row, applied to this one.
         let err = format!("{REDIRECT_REASON_HEAD}{}", "z".repeat(60_000));
         let rendered = render_with_last_error(&err);
         let block = last_error_block_lines(&rendered);
 
-        // (#2694 fix round 2, CONSIDER A) PIN THE HELPER FIRST.
-        // `!block.is_empty()` is satisfied by anything PLAUSIBLE, so a
-        // `last_error_block_lines` that quietly stopped reading the real
-        // render — returning a stub, or losing the block to a changed
-        // label — would take this bound and the inline sweep vacuous
-        // TOGETHER, since both consume it. So: the block must start at
-        // the genuine label, and it must carry this fixture's OWN
-        // characters, which no stub can supply.
+        // Pin the helper first, so a stub cannot make this and the inline sweep vacuous: #2694.
         assert!(
             block.first().is_some_and(|l| l.starts_with("      last error:")),
             "the block must begin at the genuine label row: {block:?}"
@@ -2283,14 +1721,7 @@ mod hooks_status_tests {
         );
     }
 
-    /// (#2694 fix-round CONSIDER) The `(no printable text)` disclosure —
-    /// reachable through the `.last` sidecar, which is a file on disk
-    /// whose `error` string darkmux did not write this run. Deleting the
-    /// row would make a rule whose last delivery FAILED read as one that
-    /// never failed, the disclosure-destroying shape #2686 named.
-    ///
-    /// Red-proves by name: replace the `0 =>` arm's body with `{}` and
-    /// this fails.
+    /// Why: #2686, #2694.
     #[test]
     fn flow_status_still_discloses_a_last_error_that_sanitizes_to_nothing() {
         let rendered = render_with_last_error("\u{0007}\u{0000}\u{001b}\u{200b}");
@@ -2300,23 +1731,7 @@ mod hooks_status_tests {
         );
     }
 
-    /// (#2694 fix-round CONSIDER) The INLINE arm's geometry, asserted at
-    /// the CALL SITE that declares the prefix. `untrusted_content_budget`
-    /// is red-proved one level down, but the budget is only correct if
-    /// the caller hands it the true column count of the prefix it then
-    /// prints — and the inline arm is the common case, since every
-    /// producer of this field other than the redirect refusal writes
-    /// darkmux's own short prose.
-    ///
-    /// Sweeps content lengths across the arm boundary so the single-line
-    /// arm is actually exercised (the multi-line bound test ends with
-    /// `block_lines >= 2` and therefore never reaches it).
-    ///
-    /// Red-proves by name: subtract 1 from the prefix argument at the
-    /// call site — `LAST_ERROR_LABEL.chars().count()` → `… - 1` — and the
-    /// 42-character fixture renders an inline row of exactly
-    /// `MIN_SUPPORTED_TERMINAL_WIDTH` columns, the ambiguity the `+ 1`
-    /// inside the budget exists to avoid.
+    /// Why: #2694. Sweeps content lengths across the inline arm's boundary.
     #[test]
     fn the_inline_last_error_row_stays_under_the_supported_width() {
         let min_width = crate::hooks::MIN_SUPPORTED_TERMINAL_WIDTH;
@@ -2326,12 +1741,7 @@ mod hooks_status_tests {
             let rendered = render_with_last_error(&err);
             let block = last_error_block_lines(&rendered);
 
-            // (#2694 fix round 2, CONSIDER A) Pin the helper against this
-            // fixture before measuring geometry with it — see
-            // `one_last_error_row_cannot_become_a_screenful`. Every `z`
-            // the fixture supplied must be present and accounted for, so
-            // a helper returning a plausible stub fails here rather than
-            // reporting a comfortable width for a line nobody rendered.
+            // Pin the helper against this fixture first: #2694.
             assert!(
                 block.first().is_some_and(|l| l.starts_with("      last error:")),
                 "n={n}: the block must begin at the genuine label row: {block:?}"
@@ -2350,8 +1760,6 @@ mod hooks_status_tests {
         assert!(inline_seen > 0, "the sweep must actually exercise the single-row arm");
     }
 
-    /// Render `format_status_human` for one rule carrying `reasons` as
-    /// its last receiver rejection.
     fn render_with_reasons(reasons: &[String]) -> String {
         let tmp = tempfile::TempDir::new().unwrap();
         let m = HookMatch { action: Some("crawl.*".to_string()), ..Default::default() };
@@ -2399,18 +1807,7 @@ mod hooks_status_tests {
         format_status_human(&status)
     }
 
-    /// (#2196 fix-round 3, MUST FIX G — the mechanism, asserted
-    /// independently of any forged vocabulary) Every line
-    /// `format_status_human` emits that carries receiver-controlled text
-    /// must be BOTH indented and strictly narrower than the narrowest
-    /// supported terminal width. That — not the vocabulary check above —
-    /// is what makes the forgery unreachable for rows nobody has thought
-    /// of yet, including ones a future revision adds.
-    ///
-    /// Red-proves by name: delete the `- 1` from
-    /// `format_rejection_reasons_as_indented_lines`'s `content_budget`
-    /// and the strict-inequality assertion fails at exactly 60 columns;
-    /// restore the inline render and the indent assertion fails.
+    /// Why: #2196. The indent and width bound, independent of any forged vocabulary.
     #[test]
     fn every_rendered_reason_line_is_indented_and_narrower_than_the_supported_width() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2428,9 +1825,6 @@ mod hooks_status_tests {
         }];
         let key = crate::hooks::rule_key(&m, &url);
 
-        // Three shapes at once: an unbroken run with no wrap opportunity
-        // at all, a run of wide (2-column) characters, and a realistic
-        // multi-word reason at the top of the budget.
         let reasons = vec![
             "q".repeat(400),
             "漢".repeat(200),
@@ -2472,9 +1866,7 @@ mod hooks_status_tests {
         let indent = " ".repeat(crate::hooks::UNTRUSTED_TEXT_LINE_INDENT);
         let mut reason_lines = 0usize;
         for line in rendered.lines() {
-            // The reason lines are exactly the ones carrying a quote —
-            // `format_rejection_reasons_for_display` always quotes, and
-            // no other row in this renderer emits one.
+            // Only reason lines carry a quote in this renderer.
             if !line.contains('"') {
                 continue;
             }
@@ -2486,10 +1878,7 @@ mod hooks_status_tests {
         assert!(reason_lines >= 3, "the fixture must actually produce wrapped reason lines, saw {reason_lines}");
     }
 
-    /// (#2273 fix-round finding 3, inverted case) A rule that has never
-    /// seen a rejection prints no rejection line at all — so a renderer
-    /// that unconditionally emitted the row could not pass the test above
-    /// by accident.
+    /// Why: #2273 (inverted case).
     #[test]
     fn flow_status_prints_no_rejection_line_when_there_are_none() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2531,8 +1920,7 @@ mod telemetry_stream_probe_tests {
     use super::*;
     use crate::test_redis::{wait_until_redis_answers, REDIS_READY_TIMEOUT};
 
-    /// (#2101) The probe reports the telemetry stream's own length and ids, and
-    /// its schema strings feed the skew sample, against a real redis-server.
+    /// Why: #2101.
     #[test]
     fn probe_redis_reports_the_telemetry_stream_and_its_schemas() {
         let Ok(dir) = tempfile::tempdir() else { return };

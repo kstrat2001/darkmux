@@ -1,6 +1,5 @@
-//! Payloads of the graph and run lifecycle records: `step.*`, `mission.run.*`,
-//! `mission.grow`, `run.*`, `phase.review.verdict`, `radio.route`,
-//! `gh.verb.executed` and the endpoint budget's `budget.*`.
+//! Payloads of the graph and run lifecycle records (`step.*`, `mission.*`, `run.*`,
+//! `phase.review.verdict`, `radio.route`, `gh.verb.executed`, `budget.*`).
 
 use super::dispatch::ResultClass;
 use super::{Attribution, RecordContext};
@@ -84,8 +83,6 @@ const SECRET_QUERY_KEYS: [&str; 10] = [
     "token", "access_token", "api_key", "x_api_key", "apikey", "key", "sig", "signature", "secret", "password",
 ];
 
-/// A query key lowercased, with the percent-encoded `_` and `-` decoded and
-/// `-` folded to `_`, so the spellings of one key compare equal.
 fn normalize_query_key(key: &str) -> String {
     key.trim_start_matches('?')
         .to_ascii_lowercase()
@@ -94,11 +91,8 @@ fn normalize_query_key(key: &str) -> String {
         .replace('-', "_")
 }
 
-/// `text` with URL userinfo (`https://user:token@host`) dropped and the value
-/// of any token-looking query parameter replaced by `<redacted>`. An ssh-style
-/// `git@host:path` has no `://` and is left alone. The one place a step
-/// error's cause is cleaned; the flow's existing `redact_url_creds` keeps the
-/// username, which for `https://token@host` is the secret.
+/// The one place a step error's cause is cleaned; `redact_url_creds` keeps the username, which
+/// for `https://token@host` is the secret: #3038 (finding F9).
 fn redact_credentials(text: &str) -> String {
     let mut out = Vec::new();
     let mut redact_next = false;
@@ -147,14 +141,11 @@ fn redact_word(word: &str) -> String {
 }
 
 impl StepErrorPayload {
-    /// The payload for a step that errored with `message`.
     pub fn from_message(message: &str) -> Self {
         // Line breaks and tabs become spaces first: the sanitizer drops control
         // characters outright, which would glue the words either side together.
         let spaced: String = message.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
-        // Sanitize BEFORE redacting: a zero-width character inside `to\u{200b}ken=`
-        // would otherwise survive the redactor and be stripped afterward,
-        // rejoining the secret's key.
+        // Sanitize before redacting, so a zero-width character cannot rejoin a secret's key: #3038.
         let cause = redact_credentials(&crate::hooks::sanitize_reason_text(&spaced));
         Self { cause: crate::hooks::bound_reason_width(&cause, STEP_ERROR_CAUSE_COLUMNS), stop_reason: None }
     }
@@ -359,7 +350,6 @@ impl Attribution for StepResultPayload {
 
 
 impl StepResultPayload {
-    /// A result of step `step_id`'s `kind`, with nothing else set.
     pub fn new(step_id: &str, kind: &str) -> Self {
         Self {
             step_id: step_id.to_string(),
@@ -515,22 +505,17 @@ impl Attribution for RunPayload {}
 
 
 impl RunPayload {
-    /// The `status` a run that completed but not cleanly writes (a run cut
-    /// off by its own wall-clock bound, a run with a degraded step): the
-    /// mission's outcome status as it renders.
+    /// The status a run that completed but not cleanly writes.
     pub const DEGRADED_STATUS: &'static str = "Degraded";
 
-    /// Whether this run completed degraded ([`RunPayload::DEGRADED_STATUS`]).
     pub fn is_degraded(&self) -> bool {
         self.status.as_deref() == Some(Self::DEGRADED_STATUS)
     }
 
-    /// A run that ended in an error: `result_class: error` and why.
     pub fn failed(error: impl Into<String>) -> Self {
         Self { result_class: Some(ResultClass::Error), error: Some(error.into()), ..Self::default() }
     }
 
-    /// A run that ended, classed by whether it did what it was launched to do.
     pub fn ended(ok: bool) -> Self {
         Self { result_class: Some(if ok { ResultClass::Ok } else { ResultClass::Error }), ..Self::default() }
     }
@@ -560,7 +545,6 @@ pub enum ReviewVerdict {
 
 
 impl ReviewVerdict {
-    /// The wire word.
     pub fn as_str(self) -> &'static str {
         match self {
             ReviewVerdict::Blockers => "blockers",
@@ -839,8 +823,7 @@ impl Attribution for BudgetPayload {
 mod step_error_tests {
     use super::*;
 
-    /// (F9) A cause never records a URL's userinfo or a token-looking query
-    /// value: these records ride the fleet's shared stream.
+    /// Why: #3038 (finding F9).
     #[test]
     fn step_error_cause_redacts_url_credentials() {
         let p = StepErrorPayload::from_message(
@@ -854,9 +837,7 @@ mod step_error_tests {
         assert!(p.cause.contains("git@github.com:o/r.git"), "ssh form untouched: {}", p.cause);
     }
 
-    /// (#3074) A password holding `/`, `?` or `#` must not survive in a cause
-    /// that rides the fleet stream: the userinfo is split by the same parser
-    /// the connection-URL redactors use, not at the first delimiter.
+    /// Why: #3074.
     #[test]
     fn step_error_cause_redacts_a_password_holding_url_delimiters() {
         for pw in ["pa/ss", "pa?ss", "pa#ss", "a#b/c?d"] {
@@ -866,8 +847,7 @@ mod step_error_tests {
         }
     }
 
-    /// (F9) The cause is one line with invisible and control characters gone,
-    /// and a long message is cut to the column bound.
+    /// Why: #3038 (finding F9).
     #[test]
     fn step_error_cause_is_one_clean_bounded_line() {
         let p = StepErrorPayload::from_message("bad\u{202e}\nspec\t\u{1b}[31m  here");
@@ -877,8 +857,7 @@ mod step_error_tests {
         assert!(long.cause.chars().count() <= STEP_ERROR_CAUSE_COLUMNS + 10, "{}", long.cause.chars().count());
     }
 
-    /// (F9) A zero-width character inside a key must not defeat redaction by
-    /// being stripped afterward, which would rejoin the secret's key.
+    /// Why: #3038 (finding F9).
     #[test]
     fn step_error_cause_redacts_a_key_split_by_a_zero_width_char() {
         let p = StepErrorPayload::from_message("GET https://h/v1?to\u{200b}ken=SECRET&x=1");
@@ -886,7 +865,7 @@ mod step_error_tests {
         assert!(p.cause.contains("token=<redacted>&x=1"), "{}", p.cause);
     }
 
-    /// (F9) Hyphenated and percent-encoded spellings of a secret key.
+    /// Why: #3038 (finding F9).
     #[test]
     fn step_error_cause_redacts_hyphenated_and_encoded_keys() {
         let p = StepErrorPayload::from_message(
@@ -898,7 +877,7 @@ mod step_error_tests {
         assert!(p.cause.contains("x=ok"), "{}", p.cause);
     }
 
-    /// (F9) A bearer token or Authorization header value is not recorded.
+    /// Why: #3038 (finding F9).
     #[test]
     fn step_error_cause_redacts_bearer_and_authorization_values() {
         let p = StepErrorPayload::from_message(

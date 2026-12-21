@@ -1,10 +1,5 @@
-//! (#3561) The runtimes darkmux fetches and verifies itself for a sandbox
-//! on the host (a pinned Node.js): `toolchain.fetch`, `toolchain.ready` and
-//! `toolchain.error`. A successful fetch is written once per install (the
-//! first sandbox that needs it), never per use. A failed one is written on
-//! every sandbox start that tries it: a project declaring no Node retries
-//! the default build at each start (each `toolchain.error` at warn level),
-//! and a machine with no pinned build warns at each start.
+//! The runtimes darkmux fetches and verifies itself for a sandbox on the host: #3561. A fetch
+//! is written once per install, a failure at every sandbox start that tries it.
 
 use super::Attribution;
 use serde::{Deserialize, Serialize};
@@ -83,9 +78,7 @@ mod tests {
         }
     }
 
-    /// (#3561) Three actions, one shape, each its own variant: a fetch's
-    /// start, its verified install and its failure, under the `toolchain`
-    /// scope and no execution grain (a machine's state, not a role's work).
+    /// Why: #3561.
     #[test]
     fn a_toolchain_fetch_has_one_wire_spelling_per_event() {
         for (payload, action, wire) in [
@@ -113,8 +106,6 @@ mod tests {
         }
     }
 
-    /// The payload's JSON: the optional fields absent until set, the use in
-    /// snake case, an unknown use read back as `unknown`.
     #[test]
     fn a_toolchain_payload_reads_back_as_written() {
         let mut p = a_fetch();

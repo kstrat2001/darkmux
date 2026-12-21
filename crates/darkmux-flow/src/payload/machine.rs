@@ -1,17 +1,5 @@
-//! Payloads of the machine-scoped records the host samplers write
-//! (`machine.telemetry`, `machine.thermal`, `machine.battery`,
-//! `machine.battery_health`), and the host-reading shapes they
-//! share with `GET /machine/resources`.
-//!
-//! Two surfaces carry a host reading: the `load` block of `/machine/resources`
-//! and the periodic `machine.telemetry` payload. Each was built by hand with
-//! `json!`; here they are one `Serialize` type, and the TypeScript twin is
-//! generated from it.
-//!
-//! A field the probe could not read serializes as JSON `null`, never as a zero:
-//! "not measured" and "measured, and idle" are different claims and the viewer
-//! renders them differently. So the `Option` fields of the reading shapes are
-//! always present on the wire.
+//! Payloads of the machine-scoped host-sampler records and the reading shapes they share with
+//! `GET /machine/resources`. An unread field is JSON `null`, never zero.
 
 use super::Attribution;
 use serde::{Deserialize, Serialize};
@@ -422,8 +410,7 @@ mod charge_state_tests {
 mod power_tests {
     use super::HostSampleNow;
 
-    /// (#3331, 2.5.0) The new keys are absent unless read, so a macOS record
-    /// serializes exactly as before, and a record from before 2.5.0 reads.
+    /// Why: #3331.
     #[test]
     fn package_power_and_sensors_are_absent_unless_read() {
         let old = r#"{"sampled_at_ms":1,"sampler_cost_ms":1,"cpu_pct":null,"cpu_clusters":null,"mem_pct":null,"gpu_pct":null,"gpu_mhz":null,"gpu_mem_bytes":null,"thermal":null,"battery":null,"power_mw":null}"#;

@@ -21,10 +21,7 @@ pub enum ResultClass {
 }
 
 impl ResultClass {
-    /// How an execution ended, by its exit code: the one rule. Its terminal
-    /// (`dispatch.complete` or `dispatch.error`) and, for a `darkmux dispatch`
-    /// run (which is its one execution), the run's own envelope both read it,
-    /// so the row and a view with only the flow give the same answer.
+    /// The one exit-code rule, read by the terminal and by a `darkmux dispatch` run's envelope: #3158.
     pub fn of_exit(exit_code: i32) -> Self {
         if exit_code == 0 {
             ResultClass::Ok
@@ -206,7 +203,6 @@ pub enum KnobValue {
 }
 
 impl KnobValue {
-    /// The value, when it is a string.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             KnobValue::Text(s) => Some(s),
@@ -754,17 +750,11 @@ pub struct WorkspaceChanges {
 impl WorkspaceChanges {
     /// The `excluded` entry the git path writes: files git ignores were not looked at.
     pub const GIT_IGNORED: &'static str = "git-ignored";
-    /// The `excluded` entry the git path writes when it left out a repository
-    /// inside the work tree (one the run made with `git init`). A marker, not
-    /// the path: this record carries no path.
+    /// Left out a repository inside the work tree (one the run made with `git init`): #3236.
     pub const NESTED_REPOSITORIES: &'static str = "nested-repositories";
-    /// The `excluded` entry the git path writes when either tree holds a
-    /// submodule: a tree names one by its commit, so work inside it that is
-    /// not committed there is not counted.
+    /// Either tree holds a submodule; uncommitted work inside it is not counted: #3236.
     pub const SUBMODULES: &'static str = "submodules";
-    /// The `excluded` entry the snapshot writes when it met a file over its
-    /// hashing cap (50 MB): such a file is compared by size and mtime only,
-    /// so an edit that keeps both is not counted.
+    /// A file over the 50 MB hashing cap is compared by size and mtime only: #3236.
     pub const LARGE_FILES: &'static str = "files-over-50mb";
 }
 
@@ -1441,7 +1431,6 @@ impl From<darkmux_types::config_access::Source> for KnobSource {
 }
 
 impl Knob {
-    /// A knob resolved to `value` by `source`.
     pub fn new(value: Option<KnobValue>, source: KnobSource) -> Self {
         Knob { value, source, configured_value: None }
     }
@@ -1458,7 +1447,6 @@ impl BriefRef {
 }
 
 impl BriefRefKind {
-    /// The wire word, used on the step config and the flow record alike.
     pub fn as_str(self) -> &'static str {
         match self {
             BriefRefKind::Finding => "finding",
@@ -1467,8 +1455,6 @@ impl BriefRefKind {
         }
     }
 
-    /// Parse the wire word. `None` for anything else: readers of a step
-    /// config or a flow record stay lenient.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "finding" => Some(BriefRefKind::Finding),
@@ -1479,8 +1465,7 @@ impl BriefRefKind {
 }
 
 impl DispatchEndPayload {
-    /// A terminal that states its turn count and nothing else: the one constructor, so a
-    /// producer cannot leave `total_turns` out. Fill the rest with struct update.
+    /// The one constructor, so a producer cannot leave `total_turns` out.
     pub fn new(total_turns: u64) -> Self {
         Self {
             wall_ms: None,
@@ -1519,9 +1504,7 @@ impl DispatchEndPayload {
         }
     }
 
-    /// The terminal a bookend guard writes when a dispatch ends before it
-    /// completed (an early return or a panic), so its `dispatch.start` is never
-    /// left orphaned.
+    /// Written by a bookend guard, so a `dispatch.start` is never left orphaned.
     pub fn aborted(endpoint: Option<String>) -> Self {
         Self {
             result_class: Some(ResultClass::Error),
@@ -1536,8 +1519,7 @@ impl DispatchEndPayload {
 mod role_source_tests {
     use super::RoleInputSource;
 
-    /// (#3363) The wire spelling of each role source, and what a source this
-    /// build does not name reads as.
+    /// Why: #3363.
     #[test]
     fn role_sources_spell_snake_case_and_an_unknown_one_reads_as_unknown() {
         for (source, wire) in [
@@ -1568,9 +1550,7 @@ mod workspace_changes_tests {
         }
     }
 
-    /// (#3236) The flow stream (and so the fleet relay, which forwards these records as written)
-    /// carries counts and totals only. The wire keys are exactly these, so no file list can ride
-    /// on `dispatch.complete` / `dispatch.error`.
+    /// Why: #3236. Counts and totals only; no file list rides the terminal.
     #[test]
     fn the_terminal_payload_carries_counts_and_never_a_file_list() {
         let payload = DispatchEndPayload { workspace_changes: Some(measured()), ..DispatchEndPayload::new(1) };
@@ -1581,8 +1561,7 @@ mod workspace_changes_tests {
         assert!(!wire.to_string().contains("\"files\""), "{wire}");
     }
 
-    /// (#3236) Not measured is `null`, never `0`, on the wire: every count is written, so a reader
-    /// tells "measured, nothing changed" from "could not be read".
+    /// Why: #3236.
     #[test]
     fn an_unmeasured_count_is_written_as_null() {
         let unread = WorkspaceChanges {
@@ -1596,9 +1575,7 @@ mod workspace_changes_tests {
         assert_eq!(wire["method"], json!("snapshot"));
     }
 
-    /// (#3236, contract 5) A record from before flow 2.10.0 reads with no workspace block; a block
-    /// a newer darkmux wrote with a value this build cannot read costs that block, never the
-    /// record; a method this build does not name reads as `Unknown`.
+    /// Why: #3236 (contract 5).
     #[test]
     fn an_older_or_newer_archive_reads_leniently() {
         let old: DispatchEndPayload = serde_json::from_value(json!({"total_turns": 3, "exit_code": 0})).unwrap();

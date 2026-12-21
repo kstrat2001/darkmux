@@ -1,6 +1,5 @@
-//! Payloads of the `telemetry.*` records an execution's sampler and tailer write
-//! (context occupancy, compaction, runtime turns, model residency, detector
-//! findings). Model-call usage is in [`super::usage`].
+//! Payloads of the `telemetry.*` records an execution's sampler and tailer write. Model-call
+//! usage is in [`super::usage`].
 
 use super::dispatch::BoundRef;
 use super::{Attribution, RecordContext};
@@ -363,13 +362,11 @@ impl Attribution for TelemetryDetectorPayload {
     }
 }
 
-/// (#2887 F5, #2799) Detector kinds about darkmux's own machinery, never a
-/// finding about the code: a dispatch's brief (`mission_cautions`) and the
-/// crew index's `cautions` table both leave them out, through this one list.
+/// Detector kinds about darkmux's own machinery, left out of briefs and the cautions table:
+/// #2887, #2799.
 pub const DARKMUX_INTERNAL_DETECTOR_KINDS: &[&str] = &["repetition", "compaction_skipped"];
 
 impl DetectorKind {
-    /// The wire word.
     pub fn as_str(self) -> &'static str {
         match self {
             DetectorKind::Cycle => "cycle",
@@ -389,7 +386,6 @@ impl DetectorKind {
 }
 
 impl DetectorSeverity {
-    /// The wire word.
     pub fn as_str(self) -> &'static str {
         match self {
             DetectorSeverity::Warn => "warn",
@@ -400,7 +396,6 @@ impl DetectorSeverity {
 }
 
 impl TelemetryDetectorPayload {
-    /// A finding of `kind`, with none of the detector-specific fields set.
     pub fn new(kind: DetectorKind, severity: DetectorSeverity, detail: String) -> Self {
         Self {
             kind,

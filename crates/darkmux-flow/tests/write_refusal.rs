@@ -1,6 +1,5 @@
-//! (4.0) From OUTSIDE darkmux-flow, an unknown or retired action cannot be
-//! minted through serde, and one the lenient reader hands back cannot be
-//! written by any sink.
+//! From outside darkmux-flow: an unknown or retired action cannot be minted through serde,
+//! and none the lenient reader returns can be written.
 
 use darkmux_flow::{reader, FlowAction, FlowRecord, FlowSinkWrite, LocalFileSink};
 
@@ -33,9 +32,6 @@ fn no_sink_writes_an_action_the_reader_could_not_name() {
     unsafe { std::env::remove_var("DARKMUX_FLOWS_DIR") };
 }
 
-/// (4.0) A record OF an execution names it: no sink writes an
-/// execution-grain record without an execution id, however the record was
-/// built. A record of another grain is unaffected.
 #[test]
 #[serial_test::serial]
 fn no_sink_writes_an_execution_record_without_its_execution_id() {

@@ -1,7 +1,5 @@
-//! (4.0) A flow record's payload is its action's own type: a record built from
-//! a payload takes its action from it, no sink writes a payload that is not its
-//! action's or that did not parse, and an archive reads into the type through
-//! the legacy upgrade, leniently.
+//! A flow record's payload is its action's own type: written only when it is its action's,
+//! and read leniently through the legacy upgrade.
 
 use darkmux_flow::payload::{HookDryRunPayload, HookFailedPayload, HookNoticePayload, KnobValue};
 use darkmux_flow::{reader, Category, FlowAction, FlowRecord, FlowSinkWrite, Level, LocalFileSink, Payload, Stage};
@@ -27,8 +25,6 @@ fn a_record_built_from_a_payload_takes_the_payloads_action() {
     assert_eq!(record.payload.as_ref().map(Payload::action), Some(FlowAction::HookDryRun));
 }
 
-/// Every write goes through the flow write check, so a payload that is not its
-/// action's cannot reach a file, however the record was assembled.
 #[test]
 #[serial_test::serial]
 fn no_sink_writes_another_actions_payload_or_an_unread_one() {
@@ -78,8 +74,6 @@ fn an_unread_payload_keeps_its_json_and_serializes_back_to_it() {
     assert_eq!(serde_json::to_value(&unread).unwrap(), raw);
 }
 
-/// One action, two shapes: a failed delivery and a rule-level notice both read
-/// as `hook.failed`, each as its own form.
 #[test]
 fn hook_failed_reads_a_notice_and_a_delivery_as_their_own_forms() {
     let read = |payload: &str| {
@@ -103,9 +97,7 @@ fn hook_failed_reads_a_notice_and_a_delivery_as_their_own_forms() {
     assert!(matches!(delivery, Some(Payload::HookFailed(HookFailedPayload::Delivery(_)))), "{delivery:?}");
 }
 
-/// A producer never builds a payload from JSON: `Payload::settle` is the
-/// reader's step (an archived line into its action's type), and a production
-/// call anywhere else would be the untyped write path this type exists to end.
+/// `Payload::settle` is the reader's step; a production call elsewhere would be an untyped write.
 #[test]
 fn only_the_reader_settles_a_payload_from_json() {
     fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -143,10 +135,7 @@ fn only_the_reader_settles_a_payload_from_json() {
     assert!(offenders.is_empty(), "production code settling a payload from JSON: {offenders:?}");
 }
 
-/// One sanitized line per shape the operator's real archive holds that an earlier
-/// reader of these payloads would have dropped (a field a version never wrote, a
-/// `null` where a count belongs, a role or class spelled by a version this one
-/// does not know). Each must read as its action's typed payload.
+/// One sanitized line per archive shape an earlier reader would have dropped.
 #[test]
 fn every_historical_archive_shape_reads_typed() {
     let path = format!("{}/tests/fixtures/archive_shapes.jsonl", env!("CARGO_MANIFEST_DIR"));
@@ -167,8 +156,7 @@ fn every_historical_archive_shape_reads_typed() {
     assert!(unread.is_empty(), "shapes that read as Unread: {unread:?}");
 }
 
-/// A word no build names reads as `Unknown` and keeps its record: the old `compactor`
-/// role included (#3036), which is no longer read as the utility seat.
+/// Why: #3036.
 #[test]
 fn the_old_compactor_role_and_an_unknown_word_are_unknown() {
     use darkmux_flow::payload::{DetectorKind, LmsRole, ResultClass, SeatClass};
@@ -203,9 +191,6 @@ fn the_old_compactor_role_and_an_unknown_word_are_unknown() {
     assert_eq!(seen, 4);
 }
 
-/// Every terminal states its turn count on the wire: an execution that ended before any model
-/// call says 0. An archived terminal written before the field existed reads it as absent, never
-/// as a fabricated 0.
 #[test]
 fn a_dispatch_terminal_always_carries_its_turn_count() {
     use darkmux_flow::payload::DispatchEndPayload;
@@ -215,10 +200,7 @@ fn a_dispatch_terminal_always_carries_its_turn_count() {
     assert_eq!(archived.total_turns, None);
 }
 
-/// (#3035) The typed `context` and knob values read every shape the archive
-/// holds and write back the JSON they were read from: a `rule` that is a list,
-/// a context key this build does not name, a knob that is a number, a bool, a
-/// string or `null`.
+/// Why: #3035.
 #[test]
 fn a_record_context_and_a_knob_value_reserialize_to_the_json_they_were_read_from() {
     let path = format!("{}/tests/fixtures/archive_shapes.jsonl", env!("CARGO_MANIFEST_DIR"));
@@ -229,8 +211,6 @@ fn a_record_context_and_a_knob_value_reserialize_to_the_json_they_were_read_from
         let record = darkmux_flow::reader::parse_record(line).expect("a flow record");
         let payload = record.payload.expect("a payload");
         assert!(!matches!(payload, Payload::Unread(_)), "{}: read as unread", v["archive_shape"]);
-        // The two fields this change typed; the rest of a payload is pinned elsewhere (a field
-        // a payload type does not name, like `runtime`, is not written back).
         let back = serde_json::to_value(&payload).unwrap();
         for field in ["context", "bounds"] {
             assert_eq!(back.get(field), v["payload"].get(field), "{}: {field}", v["archive_shape"]);
@@ -240,8 +220,6 @@ fn a_record_context_and_a_knob_value_reserialize_to_the_json_they_were_read_from
     assert_eq!(checked, 3, "the three round-trip shapes are in the corpus");
 }
 
-/// A typed context names what the launcher writes, so an old spelling of one
-/// of its keys must not cost the whole record its type.
 #[test]
 fn a_context_with_a_rule_list_reads_as_a_list_and_keeps_an_unknown_key() {
     use darkmux_flow::payload::{RecordContext, RuleRef};
@@ -252,9 +230,8 @@ fn a_context_with_a_rule_list_reads_as_a_list_and_keeps_an_unknown_key() {
     assert_eq!(ctx.rules, None);
 }
 
-/// Operator-run evidence, not CI: `DARKMUX_ROUNDTRIP_FLOWS=~/.darkmux/flows cargo nextest run -p
-/// darkmux-flow --run-ignored only real_archive` reads every record of a real archive and checks
-/// that each typed `context` and `bounds` writes back the JSON it was read from.
+/// Operator-run evidence, not CI: `DARKMUX_ROUNDTRIP_FLOWS=~/.darkmux/flows cargo nextest run
+/// -p darkmux-flow --run-ignored only real_archive`.
 #[test]
 #[ignore = "reads an operator's own archive: set DARKMUX_ROUNDTRIP_FLOWS"]
 fn real_archive_context_and_bounds_round_trip() {
@@ -267,8 +244,7 @@ fn real_archive_context_and_bounds_round_trip() {
             let Some(record) = darkmux_flow::reader::parse_record(line) else { continue };
             let (Some(payload), Some(raw_payload)) = (record.payload, raw.get("payload")) else { continue };
             if matches!(payload, Payload::Unread(_)) {
-                // Unread is only acceptable when `context` and `bounds` are not why: strip them,
-                // re-read, and a record that becomes readable was lost to a field this change typed.
+                // Strip `context` and `bounds` and re-read: a record that becomes readable was lost to them.
                 let mut stripped = raw.clone();
                 if let Some(p) = stripped.get_mut("payload").and_then(|p| p.as_object_mut()) {
                     p.remove("context");
@@ -286,8 +262,6 @@ fn real_archive_context_and_bounds_round_trip() {
             let back = serde_json::to_value(&payload).unwrap();
             for field in ["context", "bounds"] {
                 let Some(was) = raw_payload.get(field).filter(|v| !v.is_null()) else { continue };
-                // A payload type that does not name the field (a machine-telemetry record
-                // stamped with a context) never carried it: that is not this field's concern.
                 let host_sample = raw["action"].as_str().is_some_and(|a| a.starts_with("machine"));
                 if host_sample && field == "context" {
                     continue;
@@ -309,8 +283,7 @@ fn real_archive_context_and_bounds_round_trip() {
     assert!(typed_fields > 0);
 }
 
-/// (#3035, contract 7) Leniency is per FIELD: a wrong-typed `context` key, a wrong-typed
-/// `context`, or a knob value no darkmux wrote costs that field, never the record's type.
+/// Why: #3035 (contract 7).
 #[test]
 fn a_wrong_typed_context_or_knob_costs_that_field_not_the_payload() {
     use darkmux_flow::payload::RecordContext;
@@ -346,8 +319,7 @@ fn a_wrong_typed_context_or_knob_costs_that_field_not_the_payload() {
         Payload::DispatchStart(p) => {
             assert_eq!(p.prompt_chars, Some(4));
             let b = p.bounds.expect("bounds");
-            // A value no darkmux wrote is UNKNOWN, kept verbatim: it never reads as `null`,
-            // which means uncapped.
+            // A value no darkmux wrote is kept verbatim, never read as `null` (uncapped).
             assert_eq!(b.max_turns.value, Some(KnobValue::Unrecognized(serde_json::json!([1]))));
             assert_ne!(b.max_turns.value, None, "a wrong-typed knob must not read as uncapped");
             assert_eq!(b.max_tokens.value, Some(9_u64.into()));
@@ -357,8 +329,7 @@ fn a_wrong_typed_context_or_knob_costs_that_field_not_the_payload() {
     }
 }
 
-/// (#3035, contract 7) A malformed `bounds` block costs the bounds, never the whole
-/// `dispatch.start` payload; a wrong-typed OPTIONAL knob costs that knob, never its siblings.
+/// Why: #3035 (contract 7).
 #[test]
 fn a_malformed_bounds_block_costs_the_bounds_not_the_dispatch_start() {
     let read = |payload: serde_json::Value| {
@@ -390,9 +361,7 @@ fn a_malformed_bounds_block_costs_the_bounds_not_the_dispatch_start() {
     }
 }
 
-/// (#3210, flow 2.3.0) A heartbeat carries the engine's prefill progress as
-/// two neutral token counts, absent (never null) when the engine reported
-/// none, and a heartbeat written before 2.3.0 reads with neither.
+/// Why: #3210.
 #[test]
 fn a_heartbeat_carries_prompt_progress_only_when_the_engine_reported_it() {
     use darkmux_flow::payload::DispatchHeartbeatPayload;
@@ -407,10 +376,7 @@ fn a_heartbeat_carries_prompt_progress_only_when_the_engine_reported_it() {
     assert!(written.get("prompt_processed").is_none() && written.get("prompt_total").is_none(), "{written}");
 }
 
-/// (#2799 follow-up) `DetectorKind::as_str` is the wire word every reader
-/// that does not deserialize (the cautions index, the brief filter) compares
-/// against; it must equal serde's spelling for every kind. Also the only
-/// caller that runs every arm, which keeps the CRAP ratchet honest.
+/// Why: #2799. Also the only caller that runs every arm, for the CRAP ratchet.
 #[test]
 fn detector_kind_as_str_is_serdes_wire_word_for_every_kind() {
     use darkmux_flow::payload::DetectorKind as K;
