@@ -1978,7 +1978,6 @@ fn grow_phase(
     all_known: &[&str],
     declared_inputs: &std::collections::BTreeSet<String>,
     collected: &BTreeMap<String, serde_json::Value>,
-    // The raw `--timeout`: see `stamp_unit_timeout`. Why: #2595.
     timeout_seconds: Option<u32>,
 ) -> Result<Vec<GrowthBatch>> {
     let grow = PhaseGrowth {
