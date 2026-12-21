@@ -1,7 +1,4 @@
-//! (#3363) A lab dispatch's system prompt is built only from pinned inputs:
-//! the eval's own role files (or darkmux's compiled-in role, for a workload
-//! bound to no fixture), darkmux's compiled-in preamble, and nothing from the
-//! home folder. A non-lab dispatch is unchanged.
+//! (#3363) A lab dispatch's system prompt is built only from pinned inputs, never the home folder.
 
 use super::*;
 use crate::dispatch::{LabInputs, RoleLayout};
@@ -9,7 +6,6 @@ use darkmux_flow::payload::RoleInputSource;
 use serial_test::serial;
 use tempfile::TempDir;
 
-/// Sets env vars for one test and puts back what was there.
 struct Env(Vec<(&'static str, Option<String>)>);
 
 impl Env {
@@ -51,8 +47,6 @@ fn role_json(id: &str) -> String {
     .to_string()
 }
 
-/// A home folder holding a stale `roles/web-probe.*`, an identity file and a
-/// preamble override: everything a lab run must not read.
 fn home_with_overrides() -> TempDir {
     let home = TempDir::new().unwrap();
     let roles = home.path().join("roles");
@@ -64,16 +58,12 @@ fn home_with_overrides() -> TempDir {
     home
 }
 
-/// An eval checkout at fixture schema 1.2, carrying `eval/roles/web-probe.json`
-/// and `eval/roles/web-probe.md`.
 fn eval_with_role(md: &str) -> TempDir {
     let eval = TempDir::new().unwrap();
     write_role(&eval.path().join("eval/roles"), md);
     eval
 }
 
-/// A legacy eval checkout (fixture schema 1.1) carrying `roles/web-probe.*`
-/// at its root, as biz-scrape-fixture 1.1 does.
 fn legacy_eval_with_root_role(md: &str) -> TempDir {
     let eval = TempDir::new().unwrap();
     write_role(&eval.path().join("roles"), md);
@@ -86,28 +76,22 @@ fn write_role(roles: &std::path::Path, md: &str) {
     std::fs::write(roles.join(format!("{ROLE}.md")), md).unwrap();
 }
 
-/// Where a schema-1.2 eval keeps its roles.
 fn roles_of(eval: &TempDir) -> std::path::PathBuf {
     eval.path().join("eval/roles")
 }
 
-/// The layout of a fixture at schema 1.2 with `eval_dir: "eval"`.
 fn owned() -> RoleLayout {
     RoleLayout::Eval { eval_dir: "eval".into() }
 }
 
-/// The layout of a fixture at schema 1.1 with `eval_dir: "eval"`, as every
-/// eval published before 1.2 declares.
 fn legacy() -> RoleLayout {
     RoleLayout::Legacy { eval_dir: Some("eval".into()) }
 }
 
-/// Read the role of a schema-1.2 eval, as `lab run` reads it.
 fn load_owned(eval: &TempDir, role: &str) -> anyhow::Result<LabInputs> {
     LabInputs::for_fixture(eval.path(), &owned(), role)
 }
 
-/// A local dispatch with every optional input off.
 fn probe_opts() -> DispatchOpts {
     DispatchOpts {
         declared_runtimes: Default::default(),
@@ -147,13 +131,11 @@ fn probe_opts() -> DispatchOpts {
     }
 }
 
-/// The eval's role, read once as `lab run` reads it.
 fn eval_inputs(eval: &TempDir) -> LabInputs {
     load_owned(eval, ROLE).expect("the eval carries its role")
 }
 
-/// Options that reach prompt assembly and stop at model selection: the
-/// registry file does not exist (see `dispatch_appends_no_note_at_the_call_site_for_a_plain_workdir`).
+/// Reaches prompt assembly and stops at model selection: the registry file does not exist.
 fn opts(home: &TempDir, role: &str, lab_inputs: Option<LabInputs>) -> DispatchOpts {
     let mut o = probe_opts();
     o.role_id = role.to_string();
@@ -162,15 +144,12 @@ fn opts(home: &TempDir, role: &str, lab_inputs: Option<LabInputs>) -> DispatchOp
     o
 }
 
-/// The env every test here runs under: the home folder, and no identity
-/// override from the developer's shell.
 fn env_for(home: &TempDir) -> Env {
     let env = Env::set(&[("DARKMUX_HOME", home.path())]);
     unsafe { std::env::remove_var("DARKMUX_IDENTITY_PATH") };
     env
 }
 
-/// The system prompt `dispatch()` assembled, and the error it then stopped on.
 fn dispatched_prompt(o: DispatchOpts) -> (Option<String>, String) {
     let mut err = String::new();
     let prompts = capture_system_prompts(|| {
@@ -179,10 +158,6 @@ fn dispatched_prompt(o: DispatchOpts) -> (Option<String>, String) {
     (prompts.last().cloned(), err)
 }
 
-/// The 2026-10-24 incident: a stale `~/.darkmux/roles/web-probe.md` replaced
-/// the eval's pinned `web-probe.md` for 19 biz-scrape runs. A lab dispatch of
-/// a workload bound to that eval must send the eval's bytes, and record the
-/// eval's hashes.
 #[test]
 #[serial]
 fn a_lab_dispatch_sends_the_evals_role_not_a_stale_copy_in_the_home_folder() {
@@ -210,9 +185,6 @@ fn a_lab_dispatch_sends_the_evals_role_not_a_stale_copy_in_the_home_folder() {
     );
 }
 
-/// An eval that does not carry the role is refused when the role is read,
-/// naming the missing file; with nothing loaded there is nothing to
-/// dispatch, and the home folder's copy is not a fallback.
 #[test]
 #[serial]
 fn an_eval_that_lacks_the_role_is_refused_naming_the_file() {
@@ -226,8 +198,6 @@ fn an_eval_that_lacks_the_role_is_refused_naming_the_file() {
     assert!(err.contains("the eval must carry its roles"), "says what to do: {err}");
 }
 
-/// The role a lab run loaded is the role its dispatch runs: a dispatch of
-/// another role id with those inputs is refused, not run on either.
 #[test]
 #[serial]
 fn a_lab_dispatch_of_another_role_than_the_loaded_one_is_refused() {
@@ -239,17 +209,10 @@ fn a_lab_dispatch_of_another_role_than_the_loaded_one_is_refused() {
     assert_eq!(prompt, None);
 }
 
-/// (#3363 re-review) The role is read once, before the run writes anything
-/// into its sandbox, and the dispatch uses those bytes. A workload's
-/// `setupContent` writing `roles/coder.md`, a case-folded `Roles/...` (APFS
-/// folds it onto `roles/`), or a path through a `cfg -> roles` link the
-/// fixture carries, lands in the sandbox (the workdir) and changes nothing
-/// the dispatch sends or records.
 #[test]
 #[serial]
 fn writes_into_the_sandbox_after_the_role_is_read_cannot_change_the_prompt() {
     let home = home_with_overrides();
-    // A legacy eval's root `roles/` is the one the sandbox holds.
     let sandbox = legacy_eval_with_root_role(PINNED_EVAL_MD);
     std::os::unix::fs::symlink("roles", sandbox.path().join("cfg")).unwrap();
     let _env = env_for(&home);
@@ -278,8 +241,6 @@ fn writes_into_the_sandbox_after_the_role_is_read_cannot_change_the_prompt() {
     }
 }
 
-/// A role manifest in an eval is a user file: an unknown key refuses it the
-/// way every role manifest is refused (contract 7).
 #[test]
 #[serial]
 fn an_eval_role_with_an_unknown_key_is_refused_like_any_role_manifest() {
@@ -295,8 +256,6 @@ fn an_eval_role_with_an_unknown_key_is_refused_like_any_role_manifest() {
     assert!(err.contains("tool_pallete") && err.contains("tool_palette"), "names the key and the closest one: {err}");
 }
 
-/// A workload bound to no fixture runs on darkmux's compiled-in role: a role
-/// that exists only in the home folder is refused, never read.
 #[test]
 #[serial]
 fn a_builtin_lab_dispatch_refuses_a_role_only_the_home_folder_has() {
@@ -308,9 +267,6 @@ fn a_builtin_lab_dispatch_refuses_a_role_only_the_home_folder_has() {
     crate::dispatch::check_lab_role(&LabInputs::Builtin, "coder").expect("a built-in role is fine");
 }
 
-/// A lab dispatch of a built-in workload gets the compiled-in role and
-/// preamble, and none of the home folder's identity, role override or
-/// preamble override.
 #[test]
 #[serial]
 fn a_builtin_lab_dispatch_leaves_out_identity_and_every_home_override() {
@@ -332,8 +288,6 @@ fn a_builtin_lab_dispatch_leaves_out_identity_and_every_home_override() {
     assert_eq!(prov.role.expect("recorded").source, RoleInputSource::Builtin);
 }
 
-/// A lab dispatch gets no workspace note, even on a workdir that would earn
-/// a non-lab dispatch one.
 #[test]
 #[serial]
 fn a_lab_dispatch_gets_no_workspace_note() {
@@ -358,8 +312,6 @@ fn a_lab_dispatch_gets_no_workspace_note() {
     assert!(prov.additions.workspace_notes, "and records it");
 }
 
-/// A non-lab dispatch is unchanged: the home folder's role, its preamble
-/// override and the operator identity all still apply, and are recorded.
 #[test]
 #[serial]
 fn a_non_lab_dispatch_still_gets_identity_and_the_home_overrides() {
@@ -380,8 +332,6 @@ fn a_non_lab_dispatch_still_gets_identity_and_the_home_overrides() {
     assert_eq!(prov.role, None, "only a lab dispatch records the role block");
 }
 
-/// The hosted one-call path drops identity for a lab dispatch on a brain
-/// that stays on this machine, where a non-lab dispatch gets it.
 #[test]
 #[serial]
 fn the_hosted_path_leaves_identity_out_of_a_lab_prompt() {
@@ -401,7 +351,6 @@ fn the_hosted_path_leaves_identity_out_of_a_lab_prompt() {
     assert!(prov.additions.identity);
 }
 
-/// The local single-shot path drops identity for a lab dispatch too.
 #[test]
 #[serial]
 fn the_local_single_shot_path_leaves_identity_out_of_a_lab_prompt() {
@@ -420,8 +369,6 @@ fn the_local_single_shot_path_leaves_identity_out_of_a_lab_prompt() {
     assert!(prov.additions.identity);
 }
 
-/// The `dispatch.start` stamp: the assembled prompt's hash on every
-/// dispatch, the additions, and the role block when there is one.
 #[test]
 fn the_start_record_carries_the_prompt_hash_the_additions_and_the_role() {
     let mut payload = DispatchStartPayload::default();
@@ -438,8 +385,6 @@ fn the_start_record_carries_the_prompt_hash_the_additions_and_the_role() {
     assert!(v.get("role").is_none(), "a non-lab record carries no role block");
 }
 
-/// An eval's role file is named for its id: a manifest declaring another id
-/// is refused rather than run under the wrong name.
 #[test]
 #[serial]
 fn an_eval_role_whose_id_differs_from_its_file_name_is_refused() {
@@ -452,8 +397,6 @@ fn an_eval_role_whose_id_differs_from_its_file_name_is_refused() {
     assert!(err.contains("declares id `another-role`, but the workload runs `web-probe`"), "{err}");
 }
 
-/// A role that is not a specialist gets no preamble, and its record says so
-/// with a `null` preamble hash rather than leaving the key out.
 #[test]
 #[serial]
 fn a_utility_eval_role_gets_no_preamble_and_records_a_null_hash() {
@@ -476,9 +419,6 @@ fn a_utility_eval_role_gets_no_preamble_and_records_a_null_hash() {
     assert_eq!(v["role"]["source"], "eval");
 }
 
-/// The container path's `dispatch.start` payload is built by
-/// `dispatch_start_payload`: the prompt's hash sits beside its length, and a
-/// lab dispatch's role block rides along.
 #[test]
 #[serial]
 fn the_container_start_payload_carries_the_hash_beside_system_chars() {
@@ -496,8 +436,6 @@ fn the_container_start_payload_carries_the_hash_beside_system_chars() {
     assert_eq!(payload.role.expect("a lab dispatch's role block").md_sha256, darkmux_flow::sha256_hex(PINNED_EVAL_MD.as_bytes()));
 }
 
-/// The hosted one-call path writes the same fields on its `dispatch.start`
-/// record.
 #[test]
 #[serial]
 fn the_hosted_start_record_carries_the_prompt_hash_and_the_role() {
@@ -532,9 +470,6 @@ fn the_hosted_start_record_carries_the_prompt_hash_and_the_role() {
     assert_eq!(p["role"]["source"], "builtin", "{p}");
 }
 
-/// An eval role file that is a symlink is refused: the sandbox clone keeps
-/// links, so a link to the home folder's stale copy would otherwise deliver
-/// exactly the bytes this module keeps out.
 #[test]
 #[serial]
 fn a_symlinked_eval_role_file_is_refused() {
@@ -551,7 +486,6 @@ fn a_symlinked_eval_role_file_is_refused() {
     assert!(err.contains(&format!("roles/{ROLE}.json` is a symlink")), "{err}");
 }
 
-/// A `roles/` folder that is itself a symlink is refused the same way.
 #[test]
 #[serial]
 fn a_symlinked_eval_roles_folder_is_refused() {
@@ -565,10 +499,6 @@ fn a_symlinked_eval_roles_folder_is_refused() {
     assert!(err.contains("roles` is a symlink") && err.contains("real folder"), "{err}");
 }
 
-/// The window a lab run records is the one its dispatch's model selection
-/// makes from the eval's role: here the eval's `web-probe` asks for coding
-/// (the 128k model) while the home folder's asks for nothing (the default
-/// 32k model).
 #[test]
 #[serial]
 fn the_recorded_lab_window_follows_the_evals_role_not_the_home_folders() {
@@ -593,7 +523,6 @@ fn the_recorded_lab_window_follows_the_evals_role_not_the_home_folders() {
     assert_eq!(lab_dispatch_window(&lab, ROLE, Some("mixed"), pf.to_str()).unwrap(), Some(128_000));
 }
 
-/// An eval role file past the role-manifest size cap is refused, not read.
 #[test]
 #[serial]
 fn an_oversized_eval_role_file_is_refused() {
@@ -604,15 +533,10 @@ fn an_oversized_eval_role_file_is_refused() {
     assert!(format!("{err:#}").contains("byte cap for a role file"), "{err:#}");
 }
 
-/// The builtin coder prompt, as darkmux compiles it in.
 fn builtin_md(id: &str) -> &'static str {
     crate::loader::BUILTIN_ROLE_PROMPTS.iter().find(|(r, _)| *r == id).unwrap().1
 }
 
-/// (#3363, fixture schema) darkmux 5.9 still runs pepper-grinder 2.2
-/// unchanged: a schema-1.1 eval with `eval_dir: "eval"` and no roles anywhere
-/// runs darkmux's compiled-in role and records `builtin`. The home folder's
-/// stale `roles/coder.md` is never read.
 #[test]
 #[serial]
 fn a_legacy_eval_with_no_roles_runs_the_builtin_role_and_records_builtin() {
@@ -636,9 +560,6 @@ fn a_legacy_eval_with_no_roles_runs_the_builtin_role_and_records_builtin() {
     assert_eq!(role.md_sha256, darkmux_flow::sha256_hex(builtin_md("coder").as_bytes()));
 }
 
-/// A legacy eval carrying `roles/<id>.*` at its root (biz-scrape-fixture
-/// 1.1's `web-probe`, which darkmux does not compile in) runs on them and
-/// records `legacy_root`, never the home folder's stale copy.
 #[test]
 #[serial]
 fn a_legacy_eval_with_root_roles_uses_them_and_records_legacy_root() {
@@ -660,9 +581,6 @@ fn a_legacy_eval_with_root_roles_uses_them_and_records_legacy_root() {
     assert_eq!(serde_json::to_value(&payload).unwrap()["role"]["source"], "legacy_root");
 }
 
-/// A legacy eval naming a role that is neither at its root nor built in is
-/// refused when `lab run` reads it, before any model loads, naming the role.
-/// The home folder's copy of that role is not a fallback.
 #[test]
 #[serial]
 fn a_legacy_eval_naming_a_role_neither_at_its_root_nor_built_in_is_refused() {
@@ -675,27 +593,20 @@ fn a_legacy_eval_naming_a_role_neither_at_its_root_nor_built_in_is_refused() {
     assert!(err.contains("roles/web-probe.json"), "says where the eval could carry it: {err}");
 }
 
-/// A schema-1.2 eval owns its roles: no `eval/roles/<id>.*` refuses the run,
-/// even when the fixture root carries `roles/<id>.*` and even when darkmux
-/// compiles the role in. There is no fallback.
 #[test]
 #[serial]
 fn a_schema_1_2_eval_without_eval_roles_is_refused_with_no_fallback() {
     let home = home_with_overrides();
     let _env = env_for(&home);
-    // The root carries the role.
     let eval = legacy_eval_with_root_role(PINNED_EVAL_MD);
     std::fs::create_dir_all(eval.path().join("eval")).unwrap();
     let err = format!("{:#}", load_owned(&eval, ROLE).unwrap_err());
     assert!(err.contains(&roles_of(&eval).join(format!("{ROLE}.json")).display().to_string()), "names eval/roles: {err}");
     assert!(err.contains("the eval must carry its roles"), "{err}");
-    // darkmux compiles the role in.
     let err = format!("{:#}", load_owned(&eval, "coder").unwrap_err());
     assert!(err.contains("eval/roles/coder.json is missing"), "the built-in coder is no fallback: {err}");
 }
 
-/// A schema-1.2 eval whose `eval_dir` itself is a symlink is refused: a link
-/// could deliver a role from anywhere.
 #[test]
 #[serial]
 fn a_schema_1_2_eval_whose_eval_dir_is_a_symlink_is_refused() {
@@ -708,8 +619,6 @@ fn a_schema_1_2_eval_whose_eval_dir_is_a_symlink_is_refused() {
     assert!(err.contains("eval` is a symlink") && err.contains("real folder"), "{err}");
 }
 
-/// A legacy eval's root `roles/` that is a symlink is refused, as #3392
-/// refused it: a link could deliver the home folder's bytes.
 #[test]
 #[serial]
 fn a_legacy_eval_whose_root_roles_is_a_symlink_is_refused() {
@@ -721,10 +630,6 @@ fn a_legacy_eval_whose_root_roles_is_a_symlink_is_refused() {
     assert!(err.contains("roles` is a symlink") && err.contains("real folder"), "{err}");
 }
 
-/// A legacy eval that carries `eval/roles/<id>.*` declared the old schema by
-/// mistake: those files would never be read, so the run is refused, naming
-/// the schema to declare, rather than silently running darkmux's built-in
-/// role of the same id.
 #[test]
 #[serial]
 fn a_legacy_eval_carrying_eval_roles_is_refused_naming_schema_1_2() {
@@ -739,7 +644,6 @@ fn a_legacy_eval_carrying_eval_roles_is_refused_naming_schema_1_2() {
     assert!(err.contains("would never read them") && err.contains("\"schema_version\": \"1.2\""), "names the fix: {err}");
 }
 
-/// Write `files` (name, bytes) under `dir`, creating it.
 fn write_files(dir: &std::path::Path, files: &[(&str, &str)]) {
     std::fs::create_dir_all(dir).unwrap();
     for (name, text) in files {
@@ -747,9 +651,6 @@ fn write_files(dir: &std::path::Path, files: &[(&str, &str)]) {
     }
 }
 
-/// (#3396 review) A legacy eval carrying only `roles/coder.md` at its root
-/// meant to carry the role: the run is refused, naming the missing `.json`,
-/// rather than silently running darkmux's built-in coder.
 #[test]
 #[serial]
 fn a_legacy_eval_with_only_a_root_role_md_is_refused_not_run_built_in() {
@@ -761,8 +662,6 @@ fn a_legacy_eval_with_only_a_root_role_md_is_refused_not_run_built_in() {
     assert!(err.contains("roles/coder.json is missing"), "{err}");
 }
 
-/// (#3396 review) A legacy eval carrying only `eval/roles/coder.md` gets the
-/// "declare 1.2" refusal too.
 #[test]
 #[serial]
 fn a_legacy_eval_with_only_an_eval_roles_md_is_refused_naming_schema_1_2() {
@@ -774,10 +673,6 @@ fn a_legacy_eval_with_only_an_eval_roles_md_is_refused_naming_schema_1_2() {
     assert!(err.contains("would never read them"), "{err}");
 }
 
-/// (#3396 review) A legacy eval's root `roles/` that links to a folder
-/// without the role is refused, not resolved to the built-in role: what the
-/// eval runs must depend only on its own checkout, never on what a link's
-/// target happens to hold today.
 #[test]
 #[serial]
 fn a_legacy_eval_whose_root_roles_links_to_a_folder_without_the_role_is_refused() {
@@ -790,10 +685,6 @@ fn a_legacy_eval_whose_root_roles_links_to_a_folder_without_the_role_is_refused(
     assert!(err.contains("roles` is a symlink"), "{err}");
 }
 
-/// (#3396 review) The legacy root lookup is case-exact, so an eval resolves
-/// the same way on every OS: `ROLES/coder.*` is not `roles/`, on a
-/// case-folding filesystem (macOS) as on Linux, and the run takes the
-/// built-in coder.
 #[test]
 #[serial]
 fn a_legacy_root_roles_folder_is_matched_case_exactly() {
@@ -804,9 +695,6 @@ fn a_legacy_root_roles_folder_is_matched_case_exactly() {
     assert_eq!(LabInputs::for_fixture(eval.path(), &legacy(), "coder").unwrap(), LabInputs::Builtin);
 }
 
-/// (#3396 review) A schema-1.2 eval's role is found by exact names only:
-/// `eval/ROLES/`, a differently cased role file, or an `eval_dir` cased
-/// unlike the manifest's are all missing, on every OS.
 #[test]
 #[serial]
 fn a_schema_1_2_evals_role_path_is_matched_case_exactly() {

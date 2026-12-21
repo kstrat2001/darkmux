@@ -1,7 +1,4 @@
-//! The unknown-key gate over the crew-owned user files: for each kind, an
-//! unknown top-level key, an unknown nested key and a near-miss typo are
-//! refused by every preflight that consumes the kind, naming the closest
-//! valid key; the shipped documents pass; loading still works.
+//! The unknown-key gate over the crew-owned user files, at every preflight that consumes each kind.
 
 use super::*;
 use darkmux_types::test_isolation::IsolatedState;
@@ -18,8 +15,7 @@ fn with_key(mut doc: Value, pointer: &str, key: &str) -> Value {
     doc
 }
 
-/// One file kind: where its user files live under the isolated root, a
-/// clean document, and three probes of `(document, key path, closest)`.
+/// Three probes per kind: `(document, key path, closest)`.
 struct KindCase {
     kind: UserFileKind,
     subdir: &'static str,
@@ -138,11 +134,7 @@ fn write_text(state: &IsolatedState, subdir: &str, text: &str) -> std::path::Pat
     path
 }
 
-/// A key written twice, at the top level or nested, is refused for every
-/// kind at every preflight that consumes it and at no other. A
-/// `serde_json::Value` keeps only the last copy, so the gate never saw it,
-/// while the typed load of a role, skill or crew refuses the whole file
-/// over it and the builtin of the same id silently stands in.
+/// A `serde_json::Value` keeps only the last copy of a duplicate key, so the gate never saw it.
 #[test]
 #[serial_test::serial]
 fn each_kind_refuses_a_duplicate_key_at_every_consuming_preflight() {
@@ -177,8 +169,6 @@ fn each_kind_refuses_a_duplicate_key_at_every_consuming_preflight() {
     }
 }
 
-/// The danger the refusal guards: a user role with a key written twice
-/// fails its typed load, and the builtin of the same id runs in its place.
 #[test]
 #[serial_test::serial]
 fn a_role_with_a_duplicate_key_would_be_replaced_by_the_builtin() {
@@ -209,7 +199,6 @@ fn clean_documents_pass_and_nothing_is_refused() {
     }
 }
 
-/// Loading never crashes on an unknown key: the loaders still read the file.
 #[test]
 #[serial_test::serial]
 fn a_file_with_an_unknown_key_still_loads() {
@@ -236,8 +225,6 @@ fn a_syntax_error_is_reported_not_skipped() {
     assert!(preflight(Scope::Dispatch).is_err());
 }
 
-/// What darkmux ships must never be refused: every embedded role, skill,
-/// mission config and rule, as an operator's copy of it would be read.
 #[test]
 fn every_shipped_document_has_no_unknown_keys() {
     fn check<T: schemars::JsonSchema + 'static>(table: &[(&str, &str)]) {
@@ -252,8 +239,6 @@ fn every_shipped_document_has_no_unknown_keys() {
     check::<Rule>(crate::rules::EMBEDDED_RULES);
 }
 
-/// (#3035) Every shipped document declares the data-shape version this
-/// binary reads, so a copy an operator makes carries the marker.
 #[test]
 fn every_shipped_document_declares_its_schema_version() {
     fn check(kind: UserFileKind, table: &[(&str, &str)]) {
@@ -268,10 +253,6 @@ fn every_shipped_document_declares_its_schema_version() {
     check(UserFileKind::Rule, crate::rules::EMBEDDED_RULES);
 }
 
-/// A mission config that sets a `dispatch.internal` step's
-/// `workdir_git_writable` (#3461) declares the schema that names the key, and
-/// the gate passes it. A darkmux that reads an older schema refuses the
-/// document as written by a newer one, not over a typo.
 #[test]
 #[serial_test::serial]
 fn a_mission_config_declaring_the_schema_that_names_workdir_git_writable_passes() {
@@ -295,8 +276,6 @@ fn no_crew_file_object_accepts_keys_it_does_not_name() {
     assert_eq!(open_objects::<crate::workspace_spec::WorkspaceSpec>(), Vec::<String>::new());
 }
 
-/// A mission config's retired keys name what replaced them rather than a
-/// near-miss guess.
 #[test]
 #[serial_test::serial]
 fn a_retired_mission_config_key_names_its_replacement() {
@@ -310,10 +289,6 @@ fn a_retired_mission_config_key_names_its_replacement() {
     assert!(msg.contains("unknown key `phases[0].tasks[0].expand`: REMOVED in schema 2.0"), "{msg}");
 }
 
-/// A user role with one mistyped value fails its typed load, and the loader
-/// skips it, so the BUILTIN role of the same id silently runs in its place.
-/// The gate refuses it at every consuming preflight, naming the path, the
-/// expected type and what it got.
 #[test]
 #[serial_test::serial]
 fn a_mistyped_value_is_refused_where_the_loader_would_fall_back_to_the_builtin() {
@@ -330,8 +305,6 @@ fn a_mistyped_value_is_refused_where_the_loader_would_fall_back_to_the_builtin()
     }
 }
 
-/// A user rule is a partial override: leaving out a required key is how it
-/// keeps the embedded value, so the gate does not report it.
 #[test]
 #[serial_test::serial]
 fn a_partial_rule_override_is_not_missing_keys() {
@@ -340,8 +313,6 @@ fn a_partial_rule_override_is_not_missing_keys() {
     assert_eq!(problems(UserFileKind::Rule, Reach::Every), vec![]);
 }
 
-/// (review C3) Every role key a released darkmux had and this one does not,
-/// from `git log`, is named as retired.
 #[test]
 #[serial_test::serial]
 fn every_historical_role_key_is_named_as_retired() {
@@ -357,9 +328,6 @@ fn every_historical_role_key_is_named_as_retired() {
     assert!(msg.contains("unknown key `escalation_posture`: removed in 5.0, it had no effect"), "{msg}");
 }
 
-/// (review C4) A mission-config copy another tier shadows is never loaded,
-/// so the launch preflight does not refuse over it; the effective copy is
-/// what counts. Doctor still names the shadowed copy, and says so.
 #[test]
 #[serial_test::serial]
 fn a_shadowed_mission_config_does_not_block_a_launch() {
@@ -391,10 +359,7 @@ fn write_named(state: &IsolatedState, subdir: &str, id: &str, doc: &Value) {
     std::fs::write(dir.join(format!("{id}.json")), doc.to_string()).unwrap();
 }
 
-/// A hook rule in a retired action spelling stops nothing (#3036): a
-/// dispatch-scope preflight passes with the stale rule present
-/// (`HOOK_RULE_NO_SCOPE`), and the sink loads it as a rule that matches no
-/// action (it warns at load and `darkmux doctor` names it).
+/// (#3036) A retired action spelling matches no action: it warns at load and doctor names it.
 #[test]
 #[serial_test::serial]
 fn a_stale_hook_rule_stops_neither_the_sink_nor_the_dispatch() {
@@ -414,12 +379,7 @@ fn a_stale_hook_rule_stops_neither_the_sink_nor_the_dispatch() {
     assert!(sink.is_ok(), "the sink loads: the rule just matches nothing");
 }
 
-/// (#3466 review) What a profile listing's availability reads: the preflight
-/// every dispatch runs (this module's [`preflight_with`], roles and skills
-/// included), on one line. Each of these refuses every dispatch, so every
-/// listed model reads `unavailable` with it: an `engine_args` flag darkmux
-/// sets itself, a utility binding on an engine server, and a role file
-/// with a key its schema does not know. Isolated: no host config is read.
+/// (#3466) Isolated: no host config is read.
 #[test]
 #[serial_test::serial]
 fn a_listing_reads_the_preflight_dispatch_runs() {

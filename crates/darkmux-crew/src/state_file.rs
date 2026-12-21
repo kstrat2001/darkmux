@@ -1,9 +1,4 @@
-//! Reading a mission state file (`mission.json`, a phase, a task, a step).
-//!
-//! These are operator state, not append-only archives, so each is read in ONE
-//! shape. A file written by a newer darkmux (its `schema_version` marker is
-//! newer than this binary's) is refused with one message rather than read
-//! with fields it does not know (#3035).
+//! Reading a mission state file, refusing one a newer darkmux wrote. Why: #3035.
 
 use std::path::Path;
 
@@ -11,7 +6,6 @@ use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-/// Which state file a document is, and so which schema version applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateKind {
     Mission,
@@ -21,8 +15,6 @@ pub enum StateKind {
 }
 
 impl StateKind {
-    /// The data-shape version this binary reads and writes for the file
-    /// ([`darkmux_types::data_version`]).
     pub fn schema_version(self) -> &'static str {
         use darkmux_types::data_version as v;
         match self {
@@ -33,7 +25,6 @@ impl StateKind {
         }
     }
 
-    /// How a message names the file.
     fn label(self) -> &'static str {
         match self {
             StateKind::Mission => "mission",
@@ -44,9 +35,7 @@ impl StateKind {
     }
 }
 
-/// Parse a state file, refusing one written by a newer darkmux (#3035: its
-/// marker is newer than [`StateKind::schema_version`]). A file with no marker
-/// predates it and is read. `path` only names the file in the refusal.
+/// A file with no `schema_version` marker predates #3035 and is read; `path` only names the file in the refusal.
 pub fn parse_state<T: DeserializeOwned>(kind: StateKind, path: &Path, text: &str) -> Result<T> {
     let doc: Value = serde_json::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
     if let Some(file_version) = darkmux_types::data_version::newer(&doc, kind.schema_version()) {
@@ -62,8 +51,6 @@ mod tests {
     use crate::types::{Mission, MissionStatus};
     use serde_json::json;
 
-    /// (#3035) A marker newer than the binary's is refused for every kind;
-    /// the same or older loads.
     #[test]
     fn a_newer_marker_is_refused_for_every_state_kind() {
         let path = Path::new("/x/f.json");

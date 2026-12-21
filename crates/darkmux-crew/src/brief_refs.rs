@@ -1,32 +1,12 @@
-//! (#2295) BRIEF REFS: darkmux records addressed by key, rendered as blocks a
-//! model can ground, appended to a dispatch's brief verbatim.
-//!
-//! `dispatch --finding <key>` (#2293) was one instance of a general operation:
-//! resolve a stored record by key, render it for the model, append it after
-//! the user's own message, and stamp what was appended on the `dispatch start`
-//! record. The second instance is a MOD — "here is a proposed change, apply
-//! its kit to this workspace" — and there is no reason for the two to have
-//! separate plumbing.
-//!
-//! This module lives beside `findings` and `mods` rather than inside either,
-//! because it spans both and neither one should have to know the other exists:
-//! `findings.rs` owns the finding record and its block, `mods.rs` owns the mod
-//! record and its block, and the resolution + append order lives HERE. It is
-//! not in `dispatch.rs` for the same reason — that module is about dispatch
-//! mechanics (the ack gate, the opts), not about what a record renders as.
-//!
-//! **Record kinds darkmux owns only.** A ref names a finding or a mod, never
-//! an arbitrary file — the workspace mount is the file channel, and a brief
-//! ref is provenance-bearing by construction (the record it names is stored,
-//! addressable, and reproducible after the fact).
+//! (#2295) Brief refs: darkmux records (a finding or a mod, never an arbitrary file) addressed by key,
+//! rendered as blocks and appended to a dispatch's brief verbatim.
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 pub use darkmux_flow::payload::{BriefRef, BriefRefKind};
 
-/// The two store roots a resolution reads. Grouped so the resolver's callers
-/// cannot pass them in the wrong order (they are both `PathBuf`s).
+/// Grouped so callers cannot pass the two `PathBuf`s in the wrong order.
 #[derive(Debug, Clone)]
 pub struct StoreDirs {
     pub findings: PathBuf,
@@ -34,31 +14,13 @@ pub struct StoreDirs {
 }
 
 impl StoreDirs {
-    /// The operator's resolved stores (`env > config > default` for each).
     pub fn resolved() -> Self {
         StoreDirs { findings: crate::findings::findings_dir(), mods: crate::mods::mods_dir() }
     }
 }
 
-/// Append each named record to a dispatch brief, and return the brief plus the
-/// CANONICAL refs that were appended (the key as the stored record spells it,
-/// not as the caller typed it).
-///
-/// A key that addresses no stored record is an ERROR, not a skip, and the
-/// error names both the kind and the key: dispatching with a silently missing
-/// block would send the role to work on a record it never saw.
-///
-/// **This is the ONE place a brief ref becomes text, and it has ONE caller:**
-/// `DispatchInternalStepKind`, the single point every producer of a
-/// `brief_refs` step config converges on — the crew-of-one graph the
-/// `dispatch` verb builds, and any mission graph that sets the field directly
-/// (#2295 review, CRITICAL 1: the CLI used to append, so a mission graph got
-/// the mount and the provenance stamp and no block at all). The CLI now only
-/// [`check_all`]s, so a bad key still refuses before the ack gate and before
-/// any docker work, and nothing is appended twice.
-///
-/// Blocks are appended in the order the refs are given, each after a blank
-/// line, following the user's own message.
+/// A key that addresses no stored record is an error, never a skip. The one caller is
+/// `DispatchInternalStepKind`; the CLI only [`check_all`]s, so nothing is appended twice (#2295).
 pub fn append_to_brief(
     message: &str,
     refs: &[BriefRef],
@@ -76,26 +38,13 @@ pub fn append_to_brief(
     Ok((brief, appended))
 }
 
-/// Resolve every ref and throw the blocks away — the EXISTENCE check, run
-/// where refusing is cheapest (the CLI, before the ack gate and before any
-/// routing or container work). Returns the canonical refs.
-///
-/// It shares [`resolve`] with [`append_to_brief`] on purpose: a check that
-/// took a different path from the render is a check that can pass for a ref
-/// the render then refuses.
+/// Shares [`resolve`] with [`append_to_brief`] so the check cannot pass a ref the render then refuses.
 pub fn check_all(refs: &[BriefRef], dirs: &StoreDirs) -> Result<Vec<BriefRef>> {
     refs.iter().map(|r| resolve(r, dirs, None).map(|(_, canonical)| canonical)).collect()
 }
 
-/// Render one ref, or refuse naming the kind and the key.
-///
-/// **The single validation point.** Every key that reaches a filesystem join
-/// or a container path is checked HERE — a finding key through
-/// `findings::parse_key` (which validates the dispatch segment), a mod key
-/// through `mods::is_safe_key` — and a bad key is a REFUSAL, never a silent
-/// filter (#2295 review, CRITICAL 2).
-/// `sandbox` is the backend the brief is rendered for: a mod's attachment
-/// mount is named where that sandbox sees it.
+/// The single validation point: every key is checked here before any filesystem join, and a bad key is a
+/// refusal, never a silent filter (#2295).
 fn resolve(r: &BriefRef, dirs: &StoreDirs, sandbox: Option<darkmux_sandbox::BackendKind>) -> Result<(String, BriefRef)> {
     match r.kind {
         BriefRefKind::Finding => {
@@ -142,8 +91,6 @@ fn resolve(r: &BriefRef, dirs: &StoreDirs, sandbox: Option<darkmux_sandbox::Back
     }
 }
 
-/// The refs as the step config and the flow record carry them:
-/// `[{"kind": "finding", "key": "sess-a/1"}, …]`.
 pub fn to_json(refs: &[BriefRef]) -> serde_json::Value {
     serde_json::Value::Array(
         refs.iter()
@@ -152,22 +99,8 @@ pub fn to_json(refs: &[BriefRef]) -> serde_json::Value {
     )
 }
 
-/// The host attachment directories the named mods want bind-mounted into the
-/// container, paired with the container path each is mounted at.
-///
-/// A mod with no attachments contributes NOTHING — mounting an absent host
-/// directory would make docker create an empty one on the host, under the
-/// operator's mod store, for a mod that deliberately has no files.
-///
-/// **Every key is re-validated here and every host path is canonicalized and
-/// proven to be under the mods root before it can reach a `docker run` argv**
-/// (#2295 review, CRITICAL 2). [`resolve`] has already refused a bad key by
-/// the time a dispatch runs, so this is the second lock on the same door
-/// rather than the only one — but it is the lock nearest the mount, and a
-/// key arriving from a hand-written step config reaches this function through
-/// `DispatchOpts` whether or not anything else looked at it. A refusal, not a
-/// filter: silently dropping a mount would hand the model a block naming
-/// files that are not there.
+/// A mod with no attachments mounts nothing: docker would create an empty host directory. Every key is
+/// re-validated and every path proven under the mods root before it reaches an argv (#2295).
 pub fn mod_attachment_mounts(
     refs: &[BriefRef],
     mods_root: &Path,
@@ -185,11 +118,8 @@ pub fn mod_attachment_mounts(
         if !host.is_dir() {
             continue;
         }
-        // `is_safe_key` already refuses a separator, so the join cannot escape
-        // by its own construction; canonicalizing proves it for the path that
-        // ACTUALLY reaches the argv, symlinks included — a symlinked
-        // `attachments/` inside the store would otherwise mount whatever it
-        // points at.
+        // Canonicalizing proves the path that reaches the argv is under the store: a symlinked `attachments/`
+        // would otherwise mount whatever it points at.
         let real = std::fs::canonicalize(&host)
             .with_context(|| format!("resolving mod attachments dir {}", host.display()))?;
         let root = std::fs::canonicalize(mods_root)
@@ -208,11 +138,7 @@ pub fn mod_attachment_mounts(
     Ok(out)
 }
 
-/// (#3112 review, #3654) Where the model reads a mod's attachments: their
-/// mount in a container (`/darkmux-mods/<key>/attachments`, unchanged); in a
-/// sandbox on the host, which sees them at the store's own path under the
-/// user's home, the same place under [`crate::mods::MODS_ENV`], which the
-/// dispatch sets to the store and the sandbox's shell expands.
+/// (#3112, #3654) A host sandbox reads attachments under [`crate::mods::MODS_ENV`], never the store's host path.
 fn attachments_seen(kind: Option<darkmux_sandbox::BackendKind>, mods_root: &Path, key: &str) -> String {
     let container = crate::mods::attachments_container_dir(key);
     let seen = darkmux_sandbox::seen_at(kind, &crate::mods::attachments_dir_at(mods_root, key), &container);
@@ -226,11 +152,6 @@ fn attachments_seen(kind: Option<darkmux_sandbox::BackendKind>, mods_root: &Path
 mod tests {
     use super::*;
 
-    /// (#3112 review, #3654) The brief names a mod's attachments where the
-    /// model reads them: their mount in a container, unchanged; under a
-    /// sandbox on the host, under the store's environment variable, which
-    /// the sandbox's shell expands (`dispatch_policy_for` sets it), never
-    /// the store's host path, which is under the user's home.
     #[test]
     fn a_mods_attachments_are_named_where_the_model_reads_them() {
         use darkmux_sandbox::BackendKind;
@@ -241,10 +162,6 @@ mod tests {
             assert_eq!(attachments_seen(Some(kind), m.path(), "mod-9-zzz"), "$DARKMUX_MODS/mod-9-zzz/attachments", "{kind:?}");
         }
     }
-    /// The brief names a mod's attachments for the backend it is rendered
-    /// for (the one its dispatch runs in), never for `runtime.sandbox` read
-    /// on its own: here the setting says `docker` and the brief is for a
-    /// sandbox on the host.
     #[test]
     #[serial_test::serial]
     fn the_brief_names_a_mods_attachments_for_the_given_sandbox_not_the_setting() {
@@ -346,9 +263,6 @@ mod tests {
         assert_eq!(appended, refs);
     }
 
-    /// (#2295) The mod block, whole. The kit is the product: it goes in
-    /// BYTE-EXACT, never reflowed and never parsed, and the attachments are
-    /// named by the container path they are actually mounted at.
     #[test]
     fn mod_brief_block_carries_the_kit_verbatim_the_for_keys_and_the_mounted_paths() {
         let m = TempDir::new().unwrap();
@@ -358,8 +272,6 @@ mod tests {
         let mount = crate::mods::attachments_container_dir(&record.key);
         let block = crate::mods::brief_block(&record, &mount);
 
-        // The instructions lead; the block follows; the kit is last inside it
-        // (#2295 review, IMPORTANT 3).
         assert!(block.starts_with("The block below is a mod:"), "{block}");
         assert!(block.contains("<mod key=\"mod-9-zzz\">"), "{block}");
         assert!(block.contains("<darkmux-term name=\"mod\">"), "{block}");
@@ -386,7 +298,6 @@ mod tests {
         let block = crate::mods::brief_block(&record, "/darkmux-mods/mod-8-yyy/attachments");
         assert!(block.contains("(no kit text"), "{block}");
         assert!(block.contains("attachments: (none)"), "{block}");
-        // (#2295 review, NIT a) No files ⇒ no sentence about reading them.
         assert!(
             !block.contains("Read any attached file"),
             "the file instruction must not appear when there are no files: {block}"
@@ -433,8 +344,7 @@ mod tests {
             ])
         );
         assert_eq!(serde_json::from_value::<Vec<BriefRef>>(v).unwrap(), refs);
-        // Tolerant on read (an archive may name a kind this build does not), but
-        // never resolved: an unknown kind is refused, never silently dropped.
+        // An archive may name a kind this build does not; an unknown kind is refused, never silently dropped.
         let mixed = serde_json::json!([{"kind": "sandwich", "key": "k"}, {"kind": "mod", "key": "m1"}]);
         let parsed = serde_json::from_value::<Vec<BriefRef>>(mixed).unwrap();
         assert_eq!(parsed[0].kind, BriefRefKind::Unknown);
@@ -463,11 +373,6 @@ mod tests {
         );
     }
 
-    /// (#2295 review, CRITICAL 2) A step config is a FILE — a hand-written or
-    /// generated one can name anything. A key that could address something
-    /// outside the mod store must never reach a `docker run` argv, and it must
-    /// REFUSE rather than be silently dropped: a dropped mount leaves the model
-    /// holding a block that names files which are not there.
     #[test]
     fn a_traversing_key_from_a_step_config_never_reaches_a_mount() {
         let f = TempDir::new().unwrap();
@@ -477,13 +382,11 @@ mod tests {
             let err = mod_attachment_mounts(&refs, m.path())
                 .expect_err("a key that could escape the store must refuse: {key}");
             assert!(format!("{err:#}").contains("is not a key"), "{key}: {err:#}");
-            // And the resolver refuses it first, so it never gets that far.
             let err = append_to_brief("hi", &refs, &dirs(&f, &m), None).expect_err("resolve refuses");
             assert!(format!("{err:#}").contains("is not a mod key"), "{key}: {err:#}");
         }
 
-        // `a b` is a legal single path segment — it cannot escape, so it is
-        // refused for the ordinary reason instead: no mod is stored under it.
+        // `a b` is a legal single path segment, so it is refused only because no mod is stored under it.
         let err = append_to_brief("hi", &[BriefRef::mod_("a b")], &dirs(&f, &m), None)
             .expect_err("a key naming no stored mod must refuse");
         assert!(format!("{err:#}").contains("no mod a b"), "{err:#}");
@@ -493,8 +396,6 @@ mod tests {
         );
     }
 
-    /// (#2295 review, CRITICAL 2) A symlinked `attachments/` inside the store
-    /// would mount whatever it points at, which the key check alone cannot see.
     #[cfg(unix)]
     #[test]
     fn an_attachments_symlink_pointing_outside_the_store_is_refused() {
@@ -510,9 +411,6 @@ mod tests {
         assert!(format!("{err:#}").contains("outside the mod store"), "{err:#}");
     }
 
-    /// (#2295 review, IMPORTANT 3) A kit is arbitrary bytes. One containing
-    /// the block's own closing tags must not be able to end the block early
-    /// and push the instructions or the attachment list outside it.
     #[test]
     fn a_kit_containing_the_closing_tags_still_renders_as_one_block() {
         let m = TempDir::new().unwrap();
@@ -524,10 +422,7 @@ mod tests {
             &crate::mods::attachments_container_dir(&record.key),
         );
 
-        // The kit's own bytes survive untouched.
         assert!(block.contains(hostile), "the kit is byte-exact: {block}");
-        // The instructions and every field precede the kit, so the kit's
-        // counterfeit closers can push nothing load-bearing out of the block.
         let kit_at = block.find(hostile).unwrap();
         for earlier in [
             "Read its kit and do what it asks",
@@ -538,8 +433,6 @@ mod tests {
             let at = block.find(earlier).unwrap_or_else(|| panic!("missing {earlier}: {block}"));
             assert!(at < kit_at, "{earlier:?} must precede the kit: {block}");
         }
-        // And the real fence is a boundary the kit does not contain, named in
-        // the line that opens it.
         let boundary = crate::mods::kit_boundary(hostile);
         assert!(!hostile.contains(&boundary), "the boundary is uncontainable by construction");
         assert!(block.contains(&format!("<kit boundary=\"{boundary}\">")), "{block}");
@@ -547,8 +440,6 @@ mod tests {
         assert!(block.ends_with("</mod>"), "the real closer is last: {block}");
     }
 
-    /// (#2295 review, NIT b) One term, one definition. Two wordings for `mod`
-    /// across the two blocks of one brief is a model-facing defect.
     #[test]
     fn both_blocks_define_mod_with_the_same_words() {
         let f = TempDir::new().unwrap();
