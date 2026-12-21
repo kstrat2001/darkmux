@@ -1,50 +1,5 @@
-//! (#2310 P4c-2 item 0) Generic `{{<input-id>}}` substitution for step
-//! configs, applied at mint from a launch's own collected inputs.
-//!
-//! This is the ONE mechanism that replaces `mission_launch.rs`'s old
-//! `crawl_plan_step_overrides`, which special-cased exactly one step kind
-//! (`crawl.plan`) and therefore reached zero of `review.json`'s
-//! `plan.sites` steps — the P4c-1 BLOCKER (see `P4c-brief-draft.md`'s
-//! "Status" section). A document declares an input in its own `inputs`
-//! list (`MissionConfig::inputs`) and references it anywhere in a step's
-//! `config` as `{{<name>}}`; [`substitute_step_config`] resolves every such
-//! placeholder from the launch's collected values, the SAME namespace
-//! `grow.rs`'s `{{item.<field>}}`/`{{from.output}}` occupies for grown
-//! configs — this module never touches those (grow's own substitution
-//! already resolved them before a grown config reaches here).
-//!
-//! **Absent optional inputs.** A placeholder naming a declared-but-not-
-//! collected input (an optional input the operator left unset) is not an
-//! error ONLY in the whole-value shape: `"workspace": "{{workspace}}"`
-//! (the value is exactly one placeholder and nothing else) has its KEY
-//! OMITTED from the containing object entirely, so a consumer's
-//! `step.config.get("no_fetch")` sees "not present" — identical to what it
-//! saw before the document ever declared the placeholder. An EMBEDDED
-//! placeholder (part of a larger string, e.g. `"/tmp/{{x}}/b"`) is
-//! REFUSED instead when `x` is uncollected (#2310 P4c-2 review item 2) —
-//! there is no key to omit, and silently rendering the empty string would
-//! have produced `"/tmp//b"`, a silently shortened path a step kind reads
-//! as a real value with no signal anything was missing. The same
-//! reasoning applies inside an ARRAY: a whole-value placeholder element
-//! that names an uncollected input is DROPPED from the array (never a
-//! `null` element) — omission, the same rule the object case uses, just
-//! applied to list membership instead of a map key.
-//!
-//! **Unknown placeholders are refused.** A placeholder naming anything
-//! other than a declared input is a document bug: minting must not proceed
-//! with a literal `{{...}}` a step kind would silently mis-parse (or, worse,
-//! silently accept as a literal string). [`substitute_step_config`] errors
-//! loudly, naming the step and the placeholder, before anything mints —
-//! and (#2310 P4c-2 review MUST FIX) [`check_placeholders_declared`] runs
-//! the SAME check over the whole static document (every step's `config`
-//! AND every task's `grow.config`) BEFORE any of that minting starts, so a
-//! typo is refused before the mission directory exists and before a
-//! `grow`-templated phase's real dispatch work ever runs. Without it,
-//! `interpret`'s own per-step check alone caught a static typo only AFTER
-//! the mission was already partially minted on disk, and a `grow.config`
-//! typo only after the ENTIRE producing phase had already run for real
-//! (dispatches and all) — and `--dry-run` caught neither, since it never
-//! calls `interpret` at all.
+//! (#2310) `{{<input-id>}}` substitution into step configs from a launch's collected inputs. An uncollected
+//! optional input omits a whole-value key, refuses an embedded one; an undeclared name is refused before mint.
 
 use super::MissionConfig;
 use anyhow::{bail, Context, Result};
@@ -52,11 +7,7 @@ use darkmux_types::param_scalar::whole_placeholder;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Substitute every declared-input placeholder in one step's `config`,
-/// returning the rendered value. `declared` is the document's own
-/// `MissionConfig::inputs` names (the legal placeholder vocabulary);
-/// `collected` is what the launch actually gathered (`--input`/`--param`).
-/// `what` names the step, for error messages.
+/// `declared` is the legal placeholder vocabulary; `collected` is what the launch gathered (`--input`/`--param`).
 pub fn substitute_step_config(
     config: &Value,
     declared: &BTreeSet<String>,
@@ -66,9 +17,7 @@ pub fn substitute_step_config(
     Ok(substitute_value(config, declared, collected, what)?.unwrap_or(Value::Null))
 }
 
-/// `Ok(None)` means "omit the containing object key / drop this array
-/// element" — only ever produced by a whole-value placeholder naming a
-/// declared-but-uncollected input.
+/// `Ok(None)` means omit the key or drop the element: a whole-value placeholder naming an uncollected input.
 fn substitute_value(
     value: &Value,
     declared: &BTreeSet<String>,
@@ -87,11 +36,7 @@ fn substitute_value(
             }
         }
         Value::Array(items) => {
-            // (#2310 P4c-2 review item 2) A whole-placeholder element
-            // naming an uncollected input is DROPPED, never inserted as
-            // `null` — the same "absent means not there" rule the object
-            // branch below applies to a key, applied here to list
-            // membership instead.
+            // (#2310) Dropped, never `null`: the same "absent means not there" rule the object branch applies to a key.
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 if let Some(substituted) = substitute_value(item, declared, collected, what)? {
@@ -106,9 +51,7 @@ fn substitute_value(
                 if let Some(substituted) = substitute_value(v, declared, collected, what)? {
                     out.insert(k.clone(), substituted);
                 }
-                // else: an unset optional input's whole-placeholder value —
-                // omit the key so a consumer sees "not present", matching
-                // the document's pre-placeholder behavior.
+                // An unset optional input's whole-placeholder value: the key is omitted, so a consumer sees "not present".
             }
             Ok(Some(Value::Object(out)))
         }
@@ -116,14 +59,8 @@ fn substitute_value(
     }
 }
 
-/// Every `{{...}}` occurrence in `s`. Mirrors `grow.rs::render`'s scan
-/// loop; the placeholder namespace here is bare declared-input names
-/// rather than `item.*`/`from.output`. (#2310 P4c-2 review item 2) A
-/// declared-but-uncollected input reached EMBEDDED (part of a larger
-/// string) is a loud refusal, not a silent empty-string render — there is
-/// no key to omit here the way the whole-value case has, and rendering
-/// empty would silently shorten whatever string this placeholder sits
-/// inside (a path, most likely).
+/// (#2310) An uncollected input reached embedded is refused, not rendered empty: that would silently shorten
+/// the string (a path, most likely).
 fn render_embedded(
     s: &str,
     declared: &BTreeSet<String>,
@@ -179,21 +116,11 @@ fn check_declared(name: &str, declared: &BTreeSet<String>, what: &str) -> Result
     Ok(())
 }
 
-/// (#2310 P4c-2 review item 5) A placeholder that SURVIVED `grow.rs`'s own
-/// pass verbatim (item 0's design: `grow::render` only recognizes
-/// `item.*`/`from.output` and passes anything else through unresolved for
-/// THIS module to resolve or refuse) but still starts with `item.` or
-/// `from.` is very likely a mistyped grow-namespace reference
-/// (`{{from.typo}}` meaning `{{from.output}}`), not a genuinely missing
-/// launch input — "declared inputs: workspace, diff_file, ..." is a
-/// misleading answer to that mistake. Named separately so the message
-/// points at the actual namespace instead. Empty string for anything that
-/// isn't grow-namespace-shaped.
+/// (#2310) A placeholder that survived `grow.rs` but starts with `item.` or `from.` is likely a mistyped grow
+/// reference, so the message names that namespace. Empty for anything else.
 pub(crate) fn grow_namespace_hint(name: &str) -> &'static str {
     if name == "from.output" {
-        // Exact match already resolves inside grow.rs and never reaches
-        // here — kept out of the two arms below so this function's
-        // contract stays "only for a MISTYPED grow reference".
+        // An exact match resolves inside grow.rs and never reaches here.
         ""
     } else if name.starts_with("from.") {
         " (this looks like a mistyped grow namespace: the only producer-output placeholder is `{{from.output}}`, valid only inside a grow template: its `grow.config` or one of its steps' `config`)"
@@ -204,10 +131,7 @@ pub(crate) fn grow_namespace_hint(name: &str) -> &'static str {
     }
 }
 
-/// Every literal `{{` still present in `value` — a real launch must leave
-/// none anywhere in a minted step's config (P4c-2 item 0's own test
-/// obligation). Recurses through arrays/objects; used only by tests, here
-/// and in `mission_launch.rs`'s own no-literal-braces proof.
+/// Test-only: a real launch leaves no literal `{{` in a minted step's config (#2310).
 pub fn find_unsubstituted_braces(value: &Value, path: &str, out: &mut Vec<String>) {
     match value {
         Value::String(s) if s.contains("{{") => out.push(format!("{path}: `{s}`")),
@@ -225,17 +149,8 @@ pub fn find_unsubstituted_braces(value: &Value, path: &str, out: &mut Vec<String
     }
 }
 
-/// (#2310 P4c-2 review MUST FIX) Every `{{name}}` occurrence in the
-/// document's STATIC graph — every step's `config` AND every task's
-/// `grow.config` (the two places [`substitute_step_config`] ever runs) —
-/// that names neither grow's own namespace (`item.*`/`from.output`, valid
-/// only inside a grow template, its `grow.config` or a step's `config`, and
-/// resolved by `grow.rs`, never by this module) nor a name in `config.inputs`. One entry per bad
-/// occurrence: `(location, placeholder_name)`. A `grow.id` template string
-/// (e.g. `"{{item.id}}"`) is NOT scanned — it is exclusively `item.*`/
-/// `from.output` by convention and by [`super::GrowSpec`]'s own contract,
-/// so there is nothing this check would ever catch there; scoping to
-/// `config` keeps this function's job identical to what actually mints.
+/// (#2310) Scans every step's `config` and every task's `grow.config`, the places substitution runs; `grow.id`
+/// is grow's own namespace and is not scanned.
 pub fn undeclared_placeholders(config: &MissionConfig) -> Vec<(String, String)> {
     let declared: BTreeSet<String> = config.inputs.iter().map(|i| i.name.clone()).collect();
     let mut out = Vec::new();
@@ -283,10 +198,7 @@ fn collect_undeclared(value: &Value, declared: &BTreeSet<String>, where_: &str, 
     }
 }
 
-/// Every well-formed `{{...}}` name in `s`, in order. An unclosed `{{` is
-/// silently not reported here — [`substitute_step_config`]/`grow.rs`'s own
-/// scan is what refuses a malformed placeholder at mint; this function's
-/// job is only to name what a WELL-FORMED but undeclared one would say.
+/// An unclosed `{{` is not reported here: the mint-time scan refuses a malformed placeholder.
 fn placeholder_names(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = s;
@@ -303,16 +215,8 @@ fn placeholder_names(s: &str) -> Vec<String> {
     out
 }
 
-/// (#2310 P4c-2 review MUST FIX) Refuses (loud `Err`, naming every
-/// offending step/template and placeholder) if [`undeclared_placeholders`]
-/// finds anything in `config`'s static graph. The caller
-/// (`mission_launch.rs::launch`) runs this BEFORE the `--dry-run`
-/// short-circuit and before anything mints, closing the two gaps this
-/// review found: a static-step typo used to mint the mission directory
-/// before failing inside `interpret`; a `grow.config` typo used to run an
-/// entire real phase (dispatch and all) before dying at the NEXT phase's
-/// boundary inside `interpret_grown`; and `--dry-run` caught neither,
-/// since the dry-run path never calls `interpret` at all.
+/// (#2310) Run before `--dry-run` and before anything mints, so a typo is refused before a mission directory
+/// exists or a grow phase's dispatches run.
 pub fn check_placeholders_declared(config: &MissionConfig) -> Result<()> {
     let bad = undeclared_placeholders(config);
     if bad.is_empty() {
@@ -334,14 +238,8 @@ pub fn check_placeholders_declared(config: &MissionConfig) -> Result<()> {
     );
 }
 
-/// (#2310 P4c-2 review round 2, item a) Every EMBEDDED (not whole-value)
-/// placeholder occurrence in the document's static graph — `(location,
-/// placeholder_name)` pairs, skipping `item.*`/`from.output`, UNFILTERED
-/// by declared-ness (the caller decides what to do with a name). Shared by
-/// [`check_embedded_inputs_collected`] (filters to declared-but-
-/// uncollected, at launch time, against one launch's `collected`) and
-/// `MissionConfig::validate`'s own Warning (filters to declared-and-
-/// optional, independent of any particular launch).
+/// (#2310) Unfiltered by declared-ness: [`check_embedded_inputs_collected`] and `MissionConfig::validate` each
+/// filter it their own way.
 pub(crate) fn embedded_placeholders(config: &MissionConfig) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for phase in &config.phases {
@@ -360,10 +258,6 @@ pub(crate) fn embedded_placeholders(config: &MissionConfig) -> Vec<(String, Stri
 fn collect_embedded(value: &Value, where_: &str, out: &mut Vec<(String, String)>) {
     match value {
         Value::String(s) => {
-            // A WHOLE-value placeholder for an uncollected input is the
-            // documented "omit the key" case, never this function's
-            // concern — only an EMBEDDED occurrence (part of a larger
-            // string) is at risk of silently shortening that string.
             if whole_placeholder(s).is_some() {
                 return;
             }
@@ -388,17 +282,8 @@ fn collect_embedded(value: &Value, where_: &str, out: &mut Vec<(String, String)>
     }
 }
 
-/// (#2310 P4c-2 review round 2, item a) Refuses (loud `Err`) if any
-/// EMBEDDED placeholder in the document's static graph names a DECLARED
-/// input this launch's `collected` does not carry. Companion to
-/// [`check_placeholders_declared`] — same call site in
-/// `mission_launch.rs::launch` (before `--dry-run`, before any mint),
-/// closing the SAME "caught too late" shape for an input that IS declared
-/// but happens to be optional-and-unset: before this, only `interpret`'s
-/// own `substitute_step_config` refused it (round-1 item 2), which runs
-/// AFTER `--dry-run`'s short-circuit and AFTER minting — a real launch
-/// minted a mission directory, then failed and abandoned it; `--dry-run`
-/// exited 0, silent.
+/// (#2310) Same call site as [`check_placeholders_declared`], before `--dry-run` and any mint: otherwise only
+/// `interpret` refused it, after a mission directory was minted.
 pub fn check_embedded_inputs_collected(
     config: &MissionConfig,
     collected: &BTreeMap<String, Value>,
@@ -429,11 +314,8 @@ pub fn check_embedded_inputs_collected(
     );
 }
 
-/// Refuse the static graph's step configs a launch could not run: each
-/// step's `config`, with this launch's inputs substituted as a mint does, is
-/// checked against its kind (`step_config::gate::check_resolved`). A task
-/// that grows is skipped: its templates hold references only its items
-/// resolve, and each grown copy is checked when it is minted.
+/// A task that grows is skipped: its templates hold references only its items resolve, and each copy is
+/// checked when it is minted.
 pub fn check_resolved_step_configs(config: &MissionConfig, collected: &BTreeMap<String, Value>) -> Result<()> {
     let declared: BTreeSet<String> = config.inputs.iter().map(|i| i.name.clone()).collect();
     let mut resolved = Vec::new();
@@ -447,11 +329,7 @@ pub fn check_resolved_step_configs(config: &MissionConfig, collected: &BTreeMap<
         .with_context(|| format!("mission config \"{}\"", config.id))
 }
 
-/// (#2384) Every placeholder name the document's static graph REFERENCES —
-/// every step's `config`, every task's `grow.config`, and a `grow.id`
-/// template. The mirror image of [`undeclared_placeholders`], which asks
-/// "does every reference name a declared input"; this asks "does every
-/// declared input have a reference".
+/// (#2384) The mirror of [`undeclared_placeholders`]: does every declared input have a reference.
 pub fn referenced_placeholder_names(config: &MissionConfig) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = BTreeSet::new();
     for phase in &config.phases {
@@ -477,30 +355,8 @@ fn collect_names(value: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
-/// (#2384) Every DECLARED input that nothing in the document references and
-/// that the launcher does not consume itself — an inert knob. The operator
-/// passes `--param <name>=<value>`, the launch accepts it, and the run does
-/// something else with no hint that the knob was ignored (measured on
-/// `review.json` — then named `review-v2.json` — before the #2310 P4d
-/// funnel retirement: its since-deleted `review-probe-high` input, every
-/// unit dispatched on profile `deep` regardless).
-///
-/// **Why `consumed_by_launcher` is a parameter and not derivable here.**
-/// darkmux has TWO consumption paths for a declared input: placeholder
-/// substitution into a step's config (structural, and what this function
-/// scans) and a LAUNCHER reading the collected value by name in Rust
-/// (`dry_run`, `rules`, `workdir`/`branch`/`base`, `mission_id`, …). The
-/// second is invisible to any document scan — measured at HEAD, all four
-/// shipped configs declare at least one such input, so a scan-only rule
-/// would refuse every one of them. The knowledge of which names a launcher
-/// reads belongs to that launcher, so it is passed IN rather than guessed
-/// here. That is also why this is not a [`MissionConfig::validate`]
-/// finding: `validate` has no launcher, and a finding it cannot qualify
-/// would fire on correct documents in `mission config show` and `doctor`.
-///
-/// An `ignored: true` input is exempt by construction — that flag IS the
-/// document saying "declared for CLI-surface parity, consumed by nothing",
-/// and the launcher already warns when the operator supplies one.
+/// (#2384) `consumed_by_launcher` is passed in because a launcher reading an input by name in Rust is invisible
+/// to a document scan, and why this is not a `validate` finding. An `ignored: true` input is exempt.
 pub fn unreferenced_inputs(config: &MissionConfig, consumed_by_launcher: &[&str]) -> Vec<String> {
     let referenced = referenced_placeholder_names(config);
     config
@@ -513,42 +369,8 @@ pub fn unreferenced_inputs(config: &MissionConfig, consumed_by_launcher: &[&str]
         .collect()
 }
 
-/// (#2384) Refuses, pre-mint, when this launch SUPPLIED a value for an
-/// input nothing consumes — the operator passed a knob, and the run would
-/// otherwise do something else with no hint the knob was ignored.
-/// `--param review-probe-high=probe-4b` was accepted and every
-/// `unit-<rule>` dispatch logged `via profile deep`.
-///
-/// **Supplied-only, deliberately, and this is a narrowing of #2384's first
-/// option.** A blanket refusal on any inert declaration would be the
-/// stronger authoring gate, and it is what the issue asks for first — but
-/// when this was measured (on `review-v2.json`, before `mode`/
-/// `envelope_out` picked up their own `ignored: true` (later deleted
-/// entirely — post-#2431 fix loop, once neither one turned out to be
-/// passed by anything) and before the #2310 P4d retirement deleted the
-/// then-unreferenced `review-probe-high` input entirely) it refused
-/// `mission launch review-v2` outright over knobs the operator never
-/// touched. `review.json` today declares no such case — the supplied-only
-/// design this measurement motivated stays the general rule for the next
-/// config that adds an inert input without marking it `ignored`.
-/// Refusing a launch over a
-/// knob the operator never touched trades one silent-wrong-run for a
-/// hard-blocked-run, so the refusal keys on the operator's own action — the
-/// issue's own "or at minimum warns loudly, pre-mint" covers the rest, which
-/// the launcher prints for every inert input on every launch AND dry run
-/// (see [`unreferenced_inputs`]'s call site in `mission_launch.rs`). Tighten
-/// this to the blanket form once no shipped config trips it.
-///
-/// **`operator_supplied` is the PRE-default set, deliberately (#2386 MF3).**
-/// A defaulted-only input (declared with a `default`, never named on the
-/// operator's own `--param`/stdin) must NOT count as "supplied" here — the
-/// caller applies document defaults to its own `collected` map for every
-/// OTHER purpose (placeholder substitution, the dry-run print, the inputs
-/// fingerprint), and passing that post-default map here would make a
-/// defaulted inert input look like the operator's own action and refuse a
-/// config the operator could not have changed. The caller therefore
-/// captures the set of keys BEFORE calling `apply_input_defaults` and
-/// passes that here, not the final `collected`.
+/// (#2384) Supplied-only: a blanket refusal blocked launches over knobs the operator never touched.
+/// `operator_supplied` is the pre-default set, so a defaulted inert input is not the operator's action (#2386).
 pub fn check_supplied_inert_inputs(
     config: &MissionConfig,
     consumed_by_launcher: &[&str],
@@ -608,10 +430,6 @@ mod tests {
         assert_eq!(out, json!({"rule": "x"}), "the key is gone, not an empty string");
     }
 
-    /// (#2310 P4c-2 review item 2 — proven) Was
-    /// `an_embedded_placeholder_renders_empty_string_when_uncollected`: an
-    /// uncollected input reached embedded now REFUSES instead of silently
-    /// shortening the string.
     #[test]
     fn an_embedded_placeholder_is_refused_when_uncollected() {
         let collected = BTreeMap::new();
@@ -633,8 +451,6 @@ mod tests {
         assert_eq!(out, json!({"note": "plan=ws done"}));
     }
 
-    /// (#2310 P4c-2 review item 2 — proven) An uncollected whole-placeholder
-    /// ARRAY element is DROPPED, never a `null` entry.
     #[test]
     fn an_uncollected_whole_placeholder_array_element_is_dropped_not_null() {
         let mut collected = BTreeMap::new();
@@ -656,10 +472,6 @@ mod tests {
         assert!(err.contains("workspace"), "{err}");
     }
 
-    /// (#2310 P4c-2 review item 5 — proven) A `{{from.typo}}` that
-    /// survives `grow.rs`'s own pass verbatim must NOT be told "declared
-    /// inputs: workspace, diff_file" (misleading) — it must be told it
-    /// looks like a mistyped grow namespace.
     #[test]
     fn a_from_dot_typo_names_the_grow_namespace_not_the_declared_inputs() {
         let collected = BTreeMap::new();
@@ -702,7 +514,6 @@ mod tests {
         assert!(found[0].contains("oops"), "{}", found[0]);
     }
 
-    // ─── check_placeholders_declared (MUST FIX) ──────────────────────
 
     fn minimal_config(phases: Vec<PhaseConfig>) -> MissionConfig {
         MissionConfig {
@@ -763,9 +574,6 @@ mod tests {
         assert!(check_placeholders_declared(&cfg).is_ok());
     }
 
-    /// (#2310 P4c-2 review MUST FIX — proven) A STATIC step's typo is
-    /// refused by `check_placeholders_declared` alone, with no `interpret`
-    /// call and no mission ever minted.
     #[test]
     fn a_static_step_typo_is_refused_naming_the_step_and_placeholder() {
         let cfg = minimal_config(vec![PhaseConfig {
@@ -781,9 +589,6 @@ mod tests {
         assert!(err.contains("intent_fle"), "{err}");
     }
 
-    /// (#2310 P4c-2 review MUST FIX — proven) A `grow.config` typo is
-    /// refused the SAME way, without needing the producing phase to run
-    /// first.
     #[test]
     fn a_grow_config_typo_is_refused_before_any_phase_runs() {
         let mut t = task("t", vec![step("s", "k", json!({}))]);
@@ -807,8 +612,6 @@ mod tests {
         assert!(err.contains("intent_fle"), "{err}");
     }
 
-    /// A well-formed `item.*`/`from.output` reference inside `grow.config`
-    /// is grow's own namespace, never refused here.
     #[test]
     fn grow_namespace_placeholders_in_grow_config_are_never_flagged() {
         let mut t = task("t", vec![step("s", "k", json!({}))]);
@@ -830,7 +633,6 @@ mod tests {
         assert!(check_placeholders_declared(&cfg).is_ok());
     }
 
-    // ─── check_embedded_inputs_collected (review round 2, item a) ─────
 
     fn config_with_optional_tag(phases: Vec<PhaseConfig>) -> MissionConfig {
         let mut cfg = minimal_config(phases);
@@ -885,9 +687,6 @@ mod tests {
 
     #[test]
     fn a_whole_value_placeholder_for_an_uncollected_optional_input_is_never_flagged_here() {
-        // `check_embedded_inputs_collected` is specifically about EMBEDDED
-        // occurrences — the whole-value case is the documented "omit the
-        // key" outcome `substitute_step_config` itself already handles.
         let cfg = config_with_optional_tag(vec![PhaseConfig {
             id: "p".to_string(),
             display_name: None,
@@ -925,15 +724,7 @@ mod tests {
         assert!(err.contains("grow.config"), "{err}");
         assert!(err.contains("tag"), "{err}");
     }
-    // ─── (#2384) a declared input nothing references ──────────────────
 
-    /// The `review.json` shape the issue measured (back when the file was
-    /// named `review-v2.json` and still declared `review-probe-high`,
-    /// since deleted with the #2310 P4d funnel retirement): the document
-    /// declares an input, the description documents the override recipe,
-    /// and no step config carries the placeholder — so the operator's
-    /// `--param <name>=<value>` was accepted and every unit dispatched on
-    /// a different seat, silently.
     #[test]
     fn a_declared_input_no_step_references_is_refused_by_name() {
         let mut cfg = minimal_config(vec![PhaseConfig {
@@ -959,9 +750,7 @@ mod tests {
             vec!["review-probe-high".to_string()],
             "the inert knob is named"
         );
-        // Not supplied: the launch proceeds (and warns).
         assert!(check_supplied_inert_inputs(&cfg, &[], &BTreeSet::new()).is_ok());
-        // Supplied: refused before anything mints, naming it.
         let supplied: BTreeSet<String> = ["review-probe-high".to_string()].into_iter().collect();
         let err = check_supplied_inert_inputs(&cfg, &[], &supplied).unwrap_err().to_string();
         assert!(err.contains("review-probe-high"), "{err}");
@@ -969,15 +758,6 @@ mod tests {
         assert!(err.contains("ignored"), "the remedy names the escape hatch: {err}");
     }
 
-    /// `ignored: true` IS the document saying "consumed by nothing, declared
-    /// for CLI-surface parity" — `review.json`'s `mode`/`envelope_out` used
-    /// to be the live example (`bundler` was the historical one before
-    /// them, removed by the #2310 P4d funnel retirement); the post-#2431
-    /// fix loop deleted `mode`/`envelope_out` from `review.json` too, once
-    /// neither one turned out to be passed by anything, so this mechanism
-    /// is now exercised only by the synthetic `bundler` input this test
-    /// plants below. The launcher's existing supplied-an-ignored-input
-    /// warning is what covers it.
     #[test]
     fn an_ignored_input_no_step_references_is_clean() {
         let mut cfg = minimal_config(vec![PhaseConfig {
@@ -1001,10 +781,6 @@ mod tests {
         assert!(unreferenced_inputs(&cfg, &[]).is_empty());
     }
 
-    /// An input the LAUNCHER reads by name in Rust (`dry_run`, `rules`,
-    /// `workdir`) is consumed, just not through a placeholder. Measured at
-    /// HEAD: every shipped config declares at least one, so without this
-    /// parameter the check would refuse all four.
     #[test]
     fn an_input_the_launcher_consumes_itself_is_clean() {
         let mut cfg = minimal_config(vec![PhaseConfig {
@@ -1030,9 +806,6 @@ mod tests {
         assert_eq!(unreferenced_inputs(&cfg, &[]), vec!["dry_run".to_string()], "and it IS caught without the allowance");
     }
 
-    /// A reference from inside a `grow.config` template counts — the grown
-    /// steps are real steps, and `review.json`'s `unit-<rule>` tasks are
-    /// exactly this shape.
     #[test]
     fn a_reference_from_a_grow_template_counts_as_a_reference() {
         let mut t = task("t", vec![step("t-step", "k", json!({}))]);

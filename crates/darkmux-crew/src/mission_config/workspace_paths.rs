@@ -1,26 +1,16 @@
-//! (#3112 review) A user mission config whose step `message` names the
-//! container's `/workspace`, written before `${WORKSPACE_ROOT}` existed.
-//! Under a sandbox on the host the runtime renames it at a path boundary, so
-//! it still works; `darkmux doctor` names it so the operator can move it to
-//! the placeholder, which also names the tree before the runtime does.
+//! (#3112) A user config's step `message` naming the container's `/workspace`, written before `${WORKSPACE_ROOT}`:
+//! the runtime still renames it on a host sandbox, and `darkmux doctor` names it so it can move to the placeholder.
 
 use serde_json::Value;
 
 const CONTAINER_WORKSPACE: &str = "/workspace";
 
-/// (#3654) What model-facing text calls the workspace in a sandbox on the
-/// host: the current directory, where the runtime runs every tool. Such a
-/// sandbox sees the workspace at its own host path, which is under the
-/// user's home and names the user, so that path is never written into a
-/// prompt, a message or a brief.
+/// (#3654) A host sandbox's workspace path is under the user's home and names the user, so model-facing text
+/// calls it the current directory.
 pub const CURRENT_DIR: &str = ".";
 
-/// (#3654) How model-facing text names `workspace` in a `kind` sandbox:
-/// `/workspace` where the sandbox mounts it there (a container, byte for
-/// byte as before), [`CURRENT_DIR`] where it sees it anywhere else (a
-/// sandbox on the host). The runtime makes the same choice for its own text
-/// (`runtime/src/tools/workspace.rs`, `naming_root`), keyed on the same
-/// fact: whether the host had to tell it where the workspace is.
+/// (#3654) `/workspace` where the sandbox mounts it there, else [`CURRENT_DIR`]; the runtime keys its own text on
+/// the same fact (`runtime/src/tools/workspace.rs`, `naming_root`).
 pub fn model_root(kind: Option<darkmux_sandbox::BackendKind>, workspace: &std::path::Path) -> &'static str {
     if darkmux_sandbox::seen_at(kind, workspace, CONTAINER_WORKSPACE) == CONTAINER_WORKSPACE {
         CONTAINER_WORKSPACE
@@ -29,17 +19,13 @@ pub fn model_root(kind: Option<darkmux_sandbox::BackendKind>, workspace: &std::p
     }
 }
 
-/// Whether `text` names `/workspace` as a path: the runtime's rename rule
-/// (`runtime/src/tools/workspace.rs`, `naming`), a boundary on both sides.
+/// The runtime's rename rule (`runtime/src/tools/workspace.rs`, `naming`), a boundary on both sides.
 pub fn names_container_workspace(text: &str) -> bool {
     text.match_indices(CONTAINER_WORKSPACE).any(|(at, _)| is_the_path_at(text, at))
 }
 
-/// (contract 6) `text` with `/workspace` named as `root` (a [`model_root`])
-/// wherever it is the path itself, by the runtime's rule. The host names the
-/// system prompt so before it records its hash and passes it as `--system`,
-/// which the runtime sends byte for byte: the recorded hash is then the hash
-/// of what is sent. Unchanged when `root` is `/workspace`.
+/// (contract 6) The host names the system prompt before it hashes it and passes it as `--system`, so the
+/// recorded hash is the hash of what is sent.
 pub fn named_as(text: &str, root: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
@@ -52,11 +38,8 @@ pub fn named_as(text: &str, root: &str) -> String {
     out
 }
 
-/// Whether the `/workspace` at byte `at` of `text` is the path itself:
-/// preceded by the start or a character that cannot be part of a path, and
-/// followed by the end, `/`, or a character that cannot continue a name. The
-/// boundary is read from the whole text: in `/workspace/workspace` the
-/// second follows an `e`, so it is a directory inside.
+/// The boundary is read from the whole text: in `/workspace/workspace` the second follows an `e`, so it is a
+/// directory inside.
 fn is_the_path_at(text: &str, at: usize) -> bool {
     let name = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
     let path = |c: char| name(c) || c == '/' || c == '.' || c == '~';
@@ -65,8 +48,6 @@ fn is_the_path_at(text: &str, at: usize) -> bool {
     before_ok && after_ok
 }
 
-/// Where in `doc` (a mission config) a `message` string names the
-/// container's `/workspace`, as dotted paths, sorted.
 pub fn container_workspace_messages(doc: &Value) -> Vec<String> {
     let mut out = Vec::new();
     walk(doc, String::new(), &mut out);
@@ -95,9 +76,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Every `message` string anywhere in the document that names
-    /// `/workspace` as a path (never `/workspace2`, `/data/workspace` or the
-    /// placeholder) is reported by where it sits.
     #[test]
     fn a_message_naming_the_container_workspace_is_found_by_its_place() {
         let doc = json!({
@@ -116,10 +94,7 @@ mod tests {
         assert!(!names_container_workspace("/workspaces"));
     }
 
-    /// (contract 6) The runtime's rename rule (`runtime/src/tools/workspace.rs`,
-    /// `workspace_is_renamed_only_at_a_path_boundary`, the same cases), so
-    /// the system prompt the host hashes is the one a host sandbox's model
-    /// is sent. Unchanged under `/workspace`.
+    /// (contract 6) The same cases as the runtime's `workspace_is_renamed_only_at_a_path_boundary`.
     #[test]
     fn workspace_is_named_as_the_root_only_at_a_path_boundary() {
         let renamed = |t: &str| named_as(t, "/Users/op/ws");
