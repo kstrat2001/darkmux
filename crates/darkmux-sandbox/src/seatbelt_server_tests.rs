@@ -255,12 +255,13 @@ fn only_a_local_server_profile_grants_system_v_ipc_and_unix_sockets_in_its_tmp()
         p.network = network;
         let granted = SeatbeltBackend::profile_with(&p, dir, || Some(Vec::new()));
         let tmp = subpath(&canonical(&dir.join("tmp")));
+        let shared = canonical(Path::new("/tmp")).to_string_lossy().into_owned();
         let link = format!(
-            "/private/tmp/{}",
+            "{shared}/{}",
             SeatbeltBackend::short_tmp(dir).trim_start_matches("/tmp/")
         );
         let grant = format!(
-            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata (literal \"/tmp\") (literal \"/private/tmp\") (literal \"{link}\"))\n\
+            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata (literal \"/tmp\") (literal \"{shared}\") (literal \"{link}\"))\n\
              (allow network-bind (local unix-socket {tmp}))\n(allow network-outbound (remote unix-socket {tmp}))\n"
         );
         // Why: #3865 (PostgreSQL runs with mmap dynamic shared memory instead).

@@ -1286,6 +1286,51 @@ mod tests {
         assert!(ended && !d.exists(), "the stop left the starting sandbox to run (ended {ended}, dir left {})", d.exists());
     }
 
+    /// Why: #3946.
+    #[test]
+    #[serial_test::serial]
+    fn every_ending_verb_ends_a_running_sandbox_under_every_shell() {
+        if !SeatbeltBackend::available() {
+            return;
+        }
+        let root = StateRoot::new();
+        type Plan = fn(&SandboxHandle) -> Command;
+        let verbs: [(&str, Plan); 3] = [
+            ("stop", |h| SeatbeltBackend.stop(h, Duration::ZERO)),
+            ("kill", |h| SeatbeltBackend.kill(h)),
+            ("remove", |h| SeatbeltBackend.remove(h)),
+        ];
+        let mut left = Vec::new();
+        for (n, shell) in crate::shells::present().into_iter().enumerate() {
+            for (verb, plan) in verbs {
+                let name = format!("darkmux-ending-{verb}-{n}");
+                let d = canonical(root.0.path()).join(&name);
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("profile.sb"), "(version 1)").unwrap();
+                let mut launcher = Command::new("/bin/sleep");
+                launcher.arg("30");
+                std::os::unix::process::CommandExt::process_group(&mut launcher, 0);
+                let mut launcher = launcher.spawn().unwrap();
+                let pid = launcher.id().to_string();
+                std::fs::write(d.join("pid"), format!("{pid}\n")).unwrap();
+                let record = Command::new(STARTED_READER[0]).args(&STARTED_READER[1..]).args(["-p", &pid]).output().unwrap();
+                std::fs::write(d.join("started"), format!("{STARTED_PREFIX}{}\n", String::from_utf8_lossy(&record.stdout).trim_end_matches('\n'))).unwrap();
+                let handle = SandboxHandle { backend: BackendKind::Seatbelt, id: name };
+                let status = crate::shells::under(&shell, &plan(&handle)).status().unwrap();
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                while launcher.try_wait().unwrap().is_none() && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if launcher.try_wait().unwrap().is_none() || !status.success() || d.exists() {
+                    left.push(format!("{verb} under {}", shell.display()));
+                }
+                let _ = launcher.kill();
+                let _ = launcher.wait();
+            }
+        }
+        assert!(left.is_empty(), "left a running sandbox: {left:?}");
+    }
+
     #[test]
     #[serial_test::serial]
     fn a_policys_environment_cannot_forge_the_launchers_record() {

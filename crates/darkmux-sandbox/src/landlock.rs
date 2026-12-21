@@ -785,7 +785,18 @@ mod tests {
         assert!(listing.contains("N\tdarkmux-early-stop\tundecided\n"), "{listing}");
     }
 
-    /// Why: #3853. The start is read from `/proc`, so a host without one has nothing to check.
+    fn ends_within(child: &mut std::process::Child, limit: std::time::Duration) -> bool {
+        let until = std::time::Instant::now() + limit;
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// Why: #3853, #3946. The start is read from `/proc`, so a host without one has nothing to check.
     #[test]
     #[serial_test::serial]
     fn an_early_stop_waits_for_the_start_then_stops_the_sandbox() {
@@ -794,19 +805,55 @@ mod tests {
             return;
         }
         let state = StateDir::new();
-        let (d, handle) = state.sandbox("darkmux-early-start");
-        let launch = "d=$1; echo $$ > \"$d/pid\"; sleep 0.5; sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > \"$d/started\"; exec sleep 30";
-        let mut launcher = Command::new(SH).arg("-c").arg(launch).arg("sh").arg(&d).process_group(0).spawn().unwrap();
-        while !std::fs::read_to_string(d.join("pid")).is_ok_and(|p| !p.trim().is_empty()) {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        for (n, shell) in crate::shells::present().into_iter().enumerate() {
+            let (d, handle) = state.sandbox(&format!("darkmux-early-start-{n}"));
+            let launch = "d=$1; echo $$ > \"$d/pid\"; sleep 0.5; sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > \"$d/started\"; exec sleep 30";
+            let mut launcher = Command::new(SH).arg("-c").arg(launch).arg("sh").arg(&d).process_group(0).spawn().unwrap();
+            while !std::fs::read_to_string(d.join("pid")).is_ok_and(|p| !p.trim().is_empty()) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = crate::shells::under(&shell, &LandlockBackend.stop(&handle, std::time::Duration::ZERO)).status().unwrap();
+            let ended = ends_within(&mut launcher, std::time::Duration::from_secs(5));
+            let _ = launcher.kill();
+            let _ = launcher.wait();
+            assert!(ended, "the sandbox was left running under {}", shell.display());
+            assert!(!d.exists(), "its directory outlived the stop under {}", shell.display());
         }
-        let _ = LandlockBackend.stop(&handle, std::time::Duration::ZERO).status().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let ended = launcher.try_wait().unwrap().is_some();
-        let _ = launcher.kill();
-        let _ = launcher.wait();
-        assert!(ended, "the sandbox was left running");
-        assert!(!d.exists(), "its directory outlived the stop");
+    }
+
+    /// Why: #3946.
+    #[test]
+    #[serial_test::serial]
+    fn every_ending_verb_ends_a_running_sandbox_under_every_shell() {
+        use std::os::unix::process::CommandExt;
+        if !Path::new("/proc/self/stat").exists() {
+            return;
+        }
+        let state = StateDir::new();
+        type Plan = fn(&SandboxHandle) -> Command;
+        let verbs: [(&str, Plan); 3] = [
+            ("stop", |h| LandlockBackend.stop(h, std::time::Duration::ZERO)),
+            ("kill", |h| LandlockBackend.kill(h)),
+            ("remove", |h| LandlockBackend.remove(h)),
+        ];
+        let mut left = Vec::new();
+        for (n, shell) in crate::shells::present().into_iter().enumerate() {
+            for (verb, plan) in verbs {
+                let (d, handle) = state.sandbox(&format!("darkmux-ending-{verb}-{n}"));
+                let launch = "d=$1; echo $$ > \"$d/pid\"; sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > \"$d/started\"; exec sleep 30";
+                let mut launcher = Command::new(SH).arg("-c").arg(launch).arg("sh").arg(&d).process_group(0).spawn().unwrap();
+                while !std::fs::read_to_string(d.join("started")).is_ok_and(|s| !s.trim().is_empty()) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let status = crate::shells::under(&shell, &plan(&handle)).status().unwrap();
+                if !(ends_within(&mut launcher, std::time::Duration::from_secs(5)) && status.success() && !d.exists()) {
+                    left.push(format!("{verb} under {}", shell.display()));
+                }
+                let _ = launcher.kill();
+                let _ = launcher.wait();
+            }
+        }
+        assert!(left.is_empty(), "left a running sandbox: {left:?}");
     }
 
     /// The check above fails for a reused pid, not for every pid; a host without `/proc` has nothing to check.

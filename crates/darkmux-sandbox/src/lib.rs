@@ -421,6 +421,33 @@ pub trait SandboxBackend: Send + Sync {
 mod setting_reads;
 
 #[cfg(test)]
+pub(crate) mod shells {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Why: #3946.
+    pub(crate) fn present() -> Vec<PathBuf> {
+        let mut seen: Vec<PathBuf> = Vec::new();
+        for sh in ["/bin/sh", "/bin/dash", "/usr/bin/dash"] {
+            if let Ok(real) = Path::new(sh).canonicalize() {
+                if !seen.contains(&real) {
+                    seen.push(real);
+                }
+            }
+        }
+        seen
+    }
+
+    pub(crate) fn under(shell: &Path, planned: &Command) -> Command {
+        let mut cmd = Command::new(shell);
+        cmd.args(planned.get_args()).env_clear();
+        cmd.envs(planned.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        cmd
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
