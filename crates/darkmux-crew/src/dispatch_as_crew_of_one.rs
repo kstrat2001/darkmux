@@ -1,52 +1,5 @@
-//! `darkmux dispatch` as a crew of one (#1509, step 1 of the #1508 run-
-//! unification arc).
-//!
-//! `darkmux dispatch <role> [message]` used to call [`crate::dispatch::dispatch`]
-//! raw — bypassing [`crate::scheduler::run_step_graph`] / `ensure_wave_loaded`
-//! entirely, the same path every mission/coder-phase/review dispatch runs
-//! through. Two consequences: a `dispatch` minted no run record (invisible
-//! to `darkmux mission status`, the future `/runs` aggregator), AND —
-//! load-bearing — it wrote no #1487 residency lease, so a concurrent
-//! mission's `Exclusive` reconcile could see the dispatch's model as
-//! darkmux-owned + not-desired + unprotected and evict it mid-generation.
-//!
-//! This module routes a single dispatch through the SAME engine as a full
-//! Mission → Phase → Task(role) → Step graph, at cardinality ONE — "a crew
-//! of one is still a crew" (#1508). The Step's `kind` is `dispatch.internal`
-//! (`step_kinds::builtins::DispatchInternalStepKind`), the SAME builtin
-//! `mission launch coder-phase`/`review` already run through — no new
-//! StepKind, no new scheduler path. `DispatchInternalStepKind::run` wraps
-//! [`crate::dispatch::dispatch`] — the identical primitive the pre-#1509 CLI
-//! called directly — so the actual AI work is byte-for-byte the same; only
-//! the wrapping (a real Task/Step graph, run through `run_step_graph`, whose
-//! residency now goes through `ensure_wave_loaded`'s lease/reconcile regime)
-//! changes.
-//!
-//! # Preserving the CLI contract
-//!
-//! `darkmux dispatch`'s callers (the qa-review skill, release smoke, ad-hoc
-//! scripts) parse a `DispatchResult`-shaped envelope from stdout and depend
-//! on the exact exit code. `DispatchInternalStepKind::run`'s DEFAULT
-//! behavior collapses a non-zero exit into a step-level `Err` (losing
-//! `stderr` and the numeric exit code — the right contract for a mission
-//! graph, where only Complete/Error matters downstream) — wrong for a CLI
-//! verb whose callers need the exact shape. [`dispatch_as_crew_of_one`] sets
-//! `config.preserve_dispatch_result = true` on its Step, which opts
-//! `DispatchInternalStepKind::run` into packing the full `DispatchResult`
-//! (exit code included, never bailed) as JSON into `StepOutcome.output` —
-//! see that kind's own doc for the full contract. This function unpacks it
-//! back into a real `DispatchResult`, so `fleet::dispatch_routed_via`'s
-//! caller (`cmd_dispatch`) sees an outcome indistinguishable from the
-//! pre-#1509 raw `dispatch()` call.
-//!
-//! The run is the caller's: [`dispatch_session`] mints a crew-of-one
-//! mission id and an ad-hoc session in it BEFORE routing, so the route
-//! record, a fleet submission and the local run all carry one run. This
-//! module mints its mission under that id and pins the session into the
-//! Step's `config.session_id`, rather than letting
-//! `DispatchInternalStepKind`'s own default (the step's session) apply —
-//! that default is right for a mission-graph step, wrong for a top-level
-//! dispatch, whose session the operator can name (`--name`).
+//! (#1509, #1508) `darkmux dispatch` as a crew of one: one dispatch through the same graph and residency lease as a
+//! mission, with the full `DispatchResult` packed into the step output so the CLI contract holds.
 
 use crate::dispatch::{DispatchOpts, DispatchResult};
 use darkmux_types::session_id::{RunId, SessionId};
@@ -61,13 +14,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The step kind every crew-of-one dispatch runs as — see the module doc.
 const STEP_KIND: &str = "dispatch.internal";
 
-/// Route a single `darkmux dispatch` through the engine as a Mission → Phase
-/// → Task(role) → Step graph at cardinality one. Production entry point —
-/// mints a real StepKindRegistry + LMStudio host. See
-/// [`dispatch_as_crew_of_one_with`] for the injectable core tests drive.
 pub fn dispatch_as_crew_of_one(opts: DispatchOpts) -> Result<DispatchResult> {
     dispatch_as_crew_of_one_with(
         opts,
@@ -76,63 +24,24 @@ pub fn dispatch_as_crew_of_one(opts: DispatchOpts) -> Result<DispatchResult> {
     )
 }
 
-/// The step's status as this run reports it: a step an operator's stop ended
-/// is `Abandoned` naming the stop (`Step::end_unfinished`), which reports
-/// the same failed ending as `Error`, with the same error and reason; the
-/// run's envelope names the stop.
+/// (#3158) A step an operator's stop ended reports as a failure, as `Error` does; the run's envelope names the stop.
 fn outcome_status(step: &crate::types::Step) -> NodeStatus {
     if step.ended_as_failure() { NodeStatus::Error } else { step.status }
 }
 
-/// The injectable core of [`dispatch_as_crew_of_one`] — `registry` and
-/// `host_factory` are caller-supplied so tests can substitute a fake
-/// `dispatch.internal` kind (no Docker/LMStudio) and a
-/// `darkmux_gestalt::mock::MockHost` (no real model host) while exercising
-/// the REAL mission-minting + `run_step_graph` + residency-lease plumbing
-/// unchanged. Production always calls the thin wrapper above.
+/// Injectable core of [`dispatch_as_crew_of_one`]: tests pass a fake `dispatch.internal` kind and a mock host.
 pub(crate) fn dispatch_as_crew_of_one_with(
     opts: DispatchOpts,
     registry: &StepKindRegistry,
     host_factory: &(dyn Fn() -> Box<dyn ModelHost> + Sync),
 ) -> Result<DispatchResult> {
-    // (#2947 review M1) Bad enum config refuses before the mission is
-    // minted and before `run_step_graph` reconciles residency.
-    // (#2902 step 5 review C-d) Against the registry THIS dispatch uses
-    // (`--profiles-file`), so a bad budget there refuses before minting.
+    // (#2947, #2902) Bad enum or budget config, in the registry this dispatch uses, refuses before minting.
     crate::user_files::preflight_with(darkmux_types::config_enum::Scope::Dispatch, opts.config_path.as_deref())?;
-    // (#2585 / #2614 review) `--resume-from` checkpoint validation lives in
-    // `StepKind::resume_precheck`, consulted by `scheduler::run_step_graph`
-    // for every ready step of every graph (a mission config's or the
-    // panel's `dispatch.internal` step with `resume_from` included, not just
-    // this CLI path) strictly before `plan_waves`/`ensure_wave_loaded` can
-    // make anything resident.
-    // That covers this call's own `run_step_graph` invocation below, so
-    // duplicating the check here would be pure drift risk (two call sites
-    // that could disagree) for a check that gains nothing by running
-    // twice. See `StepKind::resume_precheck`'s own doc for the full
-    // reasoning, including why it deliberately never validates the
-    // working directory itself.
+    // (#2585, #2614) The `--resume-from` check is `StepKind::resume_precheck`, run by `run_step_graph` before any wave
+    // loads; repeating it here would make a second authority.
 
-    // (#2614 review, "Also fix" — the stranded sibling) An ORDINARY
-    // (non-resume) dispatch's own `--workdir` validation lives inside
-    // `dispatch_internal::dispatch`, which `run_step_graph`'s
-    // `ensure_wave_loaded` (below) only reaches AFTER already loading the
-    // wave's model — so a mistyped `--workdir` on this CLI path pays the
-    // full residency cost (a real reconcile: evict + load, tens of
-    // gigabytes) for what is, here, a pure typo. Unlike the resume-
-    // checkpoint gate above, this hoist stays HERE rather than moving into
-    // the scheduler: on THIS wrapper's path `opts.workdir` is always the
-    // operator's own `--workdir` flag at invocation time — `build_graph`
-    // below stamps it straight onto the Task with no further resolution —
-    // so it is always meant to exist RIGHT NOW, never a path a
-    // still-earlier step in a mission graph is about to materialize (the
-    // case that makes a scheduler-side existence check unsafe in general;
-    // see `StepKind::resume_precheck`'s own doc). Every production path
-    // this wrapper does NOT cover (`mission launch <config>`, the panel)
-    // is exactly that "an earlier step creates the directory" case, and
-    // stays untouched by this hoist. `dispatch_internal::dispatch`'s own
-    // later call re-validates the same path — a harmless second read, not
-    // a second authority, same pattern the resume gate already relies on.
+    // (#2614) A mistyped `--workdir` refuses here, before a wave loads. On this path it is always the operator's flag,
+    // never a directory an earlier step creates, so the check is safe.
     if let Some(workdir) = opts.workdir.as_deref() {
         darkmux_types::workdir::validate_workdir(workdir)?;
     }
@@ -146,16 +55,8 @@ pub(crate) fn dispatch_as_crew_of_one_with(
 
     lifecycle::save_mission(&mission).context("persisting mission.json for the dispatch run")?;
 
-    // (#1504 parity, found live in review) `mission.json` now exists on
-    // disk, so EVERY fallible call from here through `run_step_graph`
-    // starting is a strand window: a bare `?` on any of these would leave an
-    // Active mission with no reconcile (`reconcile_on_error` below only
-    // covers `run_step_graph`'s own `Err`, which fires strictly AFTER this
-    // block). Mirrors `mission_launch.rs`'s identical guarding of its own
-    // post-mint setup calls — route every failure in this window through
-    // `reconcile_mint_failure` (the #1504 helper: closes the mission
-    // terminal, cascading any partially-minted `Planned`/`Running` phase to
-    // `Abandoned`) before propagating.
+    // (#1504) `mission.json` exists now, so every failure before `run_step_graph` starts goes through
+    // `reconcile_mint_failure` rather than stranding an Active mission.
     let setup: Result<()> = (|| {
         lifecycle::save_phase(&phase).context("persisting phase.json for the dispatch run")?;
         lifecycle::mission_start_with_reasoning(&mission_id, Some(&format!("darkmux dispatch {}", opts.role_id)))
@@ -224,15 +125,8 @@ pub(crate) fn dispatch_as_crew_of_one_with(
                 // The packed step output carries the envelope, not the fold.
                 trajectory: None,
             };
-            // This run IS its one execution, so it ended as the execution did,
-            // and the execution's terminal already recorded that from its exit
-            // code (`ResultClass::of_exit`: a non-zero exit is its
-            // `dispatch.error`). The run reads the same rule, so its row and a
-            // view with only the flow give one answer. The step is tallied the
-            // way `mission launch` tallies the same step: a non-zero exit is an
-            // errored step (`DispatchInternalStepKind` bails on it there), which
-            // `decide` reads as `Error`. The exit code itself stays data on the
-            // returned result.
+            // (#3158) The run ends as its one execution did: a non-zero exit is an errored step, as in `mission launch`, so its
+            // row and a flow-only view agree. The exit code stays data on the result.
             let errored = ResultClass::of_exit(result.exit_code) == ResultClass::Error;
             let status = MissionOutcomeStatus::decide(&RunTally {
                 completed: usize::from(!errored),
@@ -242,23 +136,9 @@ pub(crate) fn dispatch_as_crew_of_one_with(
             finalize(&mission_id, &phase_id, status, step_result_reason(result.exit_code));
             Ok(result)
         }
-        // A step an operator's stop ended is `Abandoned` naming the stop
-        // (`Step::end_unfinished`), not `Error`: the same failed ending, the
-        // same error and reason, and the run's envelope names the stop.
         NodeStatus::Error => {
-            // `dispatch()` itself returned an `Err` (preflight/model
-            // resolution/etc — see `DispatchInternalStepKind`'s
-            // `.with_context(...)?`), the one case `preserve_dispatch_result`
-            // doesn't intercept. Matches the pre-#1509 contract: a raw
-            // `dispatch()` `Err` propagated straight through `dispatch_routed`'s
-            // `?` to the CLI. This is a HARD failure — no `RawDispatchOutcome`
-            // was ever produced, so it is `MissionOutcomeStatus::Error` (->
-            // phase `Abandoned`), never `Degraded`/`Clean` (-> phase
-            // `Complete`) — matching `mission_launch.rs::build_envelope`'s
-            // canonical "any errored step -> phase Abandoned, mission Error"
-            // derivation (found live in review: this arm previously mapped to
-            // `Degraded`/`Complete`, writing a dishonest "success" record over
-            // a step that never ran to completion at all).
+            // (#1509) `dispatch()` itself failed, the one case `preserve_dispatch_result` does not catch: a hard failure, so
+            // `Error` (phase Abandoned), never a success-shaped `Degraded`.
             let reason = step.output.clone().unwrap_or_default();
             finalize(&mission_id, &phase_id, MissionOutcomeStatus::Error, Some(reason.clone()));
             Err(step_error(reason, refused))
@@ -288,39 +168,21 @@ fn step_result_reason(exit_code: i32) -> Option<String> {
     }
 }
 
-/// Drive the crew-of-one mission to its terminal status per
-/// `MissionOutcomeStatus::phase_outcome` (Clean/Degraded -> phase Complete;
-/// Degenerate/Error -> phase Abandoned) — see that type's own doc for the
-/// full mapping this function defers to entirely rather than re-deciding.
-///
-/// (#1877 item 4 — stated decision) Builds via `MissionEnvelope::new`
-/// (`status` set directly), never `MissionEnvelope::from_outcome` — a
-/// crew-of-one dispatch is a SINGLE step with a binary
-/// exit-code-zero-or-not result, not a docket of independently-judgeable
-/// items the way review's flags are. There is no partition of work here for
-/// a `RunOutcome::Partial { reasons }` to describe, so `outcome` stays
-/// `None` on every envelope this function produces. If a future crew-of-one
-/// variant genuinely gains a partitioned docket (e.g. a multi-file batch
-/// dispatch), THAT is the point to adopt `RunOutcome` here — not before.
+/// (#1877) Builds via `MissionEnvelope::new`, never `from_outcome`: one step with a binary result has no docket, so
+/// `outcome` stays `None`.
 fn finalize(mission_id: &str, phase_id: &str, status: MissionOutcomeStatus, reason: Option<String>) {
     let mut envelope = MissionEnvelope::new(mission_id, status, &[phase_id]);
     envelope.reason = reason;
     crate::envelope::finalize_mission(&envelope);
 }
 
-/// Best-effort reconcile when `run_step_graph` itself returns an `Err`
-/// (structurally near-unreachable for a single-node acyclic graph, but
-/// every mission driver in this codebase reconciles this window rather than
-/// stranding an Active mission with a Running phase forever — see
-/// `mission_launch::reconcile_and_finalize_on_error`'s identical shape).
+/// Best-effort reconcile if `run_step_graph` errs, as `mission_launch::reconcile_and_finalize_on_error` does (#1504).
 fn reconcile_on_error(mission_id: &str, phase_id: &str, reason: &str) {
     let _ = lifecycle::phase_abandon(phase_id);
     let _ = lifecycle::mission_close_with_reasoning(mission_id, Some(&format!("dispatch run errored: {reason}")));
 }
 
-/// The mission `session`'s run is, which this dispatch is about to mint:
-/// refused when the session is not in a mission run, or when a mission of
-/// that id already exists on disk.
+/// The mission id of `session`'s run: refused outside a mission run, or when that mission already exists.
 fn unminted_mission_id(session: &SessionId) -> Result<String> {
     let mission_id = session
         .mission_id()
@@ -336,10 +198,7 @@ fn unminted_mission_id(session: &SessionId) -> Result<String> {
     Ok(mission_id.to_string())
 }
 
-/// Build the (unsaved) Mission/Phase/Task/Step quadruple for one crew-of-one
-/// dispatch run. Pure — no I/O — so the shape is independently unit-testable.
-/// `mission_id` is the run of `opts.session`, minted by the caller
-/// ([`dispatch_session`]).
+/// The unsaved Mission/Phase/Task/Step for one crew-of-one run; `mission_id` is the run of `opts.session`.
 fn build_graph(opts: &DispatchOpts, mission_id: &str) -> (Mission, Phase, Task, Step) {
     let now = now_unix();
     let phase_id = format!("{mission_id}-phase");
@@ -363,11 +222,7 @@ fn build_graph(opts: &DispatchOpts, mission_id: &str) -> (Mission, Phase, Task, 
     // operator-authored — always a run instance on the board.
     origin: Some(crate::types::MissionSpecOrigin::Builtin),
         }),
-        // (#1810) Stamped once at mint time so `/runs` has a durable
-        // machine to read even after this mission ages out of the
-        // RUNS_FLOW_SCAN_WINDOW_DAYS-bounded flow join. `None` only in the
-        // rare case `resolve_machine_id()` itself can't resolve anything
-        // (no env/config override and no `hostname` binary).
+        // (#1810) Stamped at mint so `/runs` keeps a machine after the mission ages out of the flow scan window.
         machine: darkmux_flow::resolve_machine_id(),
     };
 
@@ -419,13 +274,8 @@ fn build_graph(opts: &DispatchOpts, mission_id: &str) -> (Mission, Phase, Task, 
     (mission, phase, task, step)
 }
 
-/// The step config a crew-of-one dispatch carries `opts` in.
-///
-/// (#3074) The destructure below names EVERY `DispatchOpts` field and has no
-/// `..`, so a field added to `DispatchOpts` fails to compile here until it is
-/// either copied into the config or listed as deliberately not carried. A hop
-/// that copied by hand once dropped `workspace_read_only`, which mounted the
-/// operator's tree read-write under `--workspace-read-only`.
+/// (#3074) The destructure names every `DispatchOpts` field with no `..`, so a new field fails to compile until it is
+/// carried or listed as not carried; a hand copy once dropped `workspace_read_only`.
 fn step_config(opts: &DispatchOpts) -> serde_json::Value {
     let DispatchOpts {
         message,
@@ -444,8 +294,7 @@ fn step_config(opts: &DispatchOpts) -> serde_json::Value {
         profile_name: _,
         workdir: _,
         image: _,
-        // Not set by `darkmux dispatch` (its CLI builds each as a constant),
-        // so there is nothing for this hop to carry.
+        // Not set by `darkmux dispatch`, which builds each as a constant.
         finding_sites: _,
         allow_utility_model: _,
         remote_origin: _,
@@ -481,39 +330,15 @@ fn step_config(opts: &DispatchOpts) -> serde_json::Value {
     if let Some(max_tokens) = max_completion_tokens {
         config["max_completion_tokens"] = serde_json::Value::from(*max_tokens);
     }
-    // (#2114 follow-up) `--resume-from <dir>` — threaded into the step
-    // config the same way as every other optional `DispatchOpts` field
-    // here; read back by `DispatchInternalStepKind::run` in
-    // `step_kinds/builtins.rs`.
-    // (#2295) `--finding <key>` / `--mod <key>` refs, threaded the same way.
-    // This copy used to be field by field with no check, so a field added to
-    // `DispatchOpts` and not added HERE was silently dropped on the ONLY path
-    // a top-level `darkmux dispatch` takes (the flow record's ref list was an
-    // empty list on every real `--finding` dispatch while the brief carried
-    // the blocks; #2265 review,
-    // CRITICAL 8). The step config is the ref list's HOME: a mission graph
-    // sets `brief_refs` on its own steps directly, and the verb flags are only
-    // how the crew-of-one graph gets there.
+    // (#2295) The step config is the brief refs' home; the verb flags are how the crew-of-one graph gets there (#2265).
     if !brief_refs.is_empty() {
         config["brief_refs"] = crate::brief_refs::to_json(brief_refs);
     }
     if let Some(resume_from) = resume_from {
         config["resume_from"] = serde_json::Value::String(resume_from.display().to_string());
     }
-    // (#2480 review, blocker 1) `--timeout <n>`'s inactivity-budget override.
-    // This one hop is what made the whole flag a no-op a second time: #2480
-    // wired `DispatchOpts::timeout_override_seconds` end to end through
-    // `dispatch_internal::dispatch`, but `darkmux dispatch` has not called
-    // that primitive directly since #1509 — it comes through THIS graph, and
-    // the destructure above now refuses to compile past a field nobody placed.
-    // Read back by `step_kinds::builtins::dispatch_opts_for`, and asserted
-    // AGAINST that reader — the real one the step kind runs, not a
-    // test-local re-read — in
-    // `build_graph_step_config_carries_the_cli_flags` below, so the two
-    // halves of the hand-off are pinned to each other, not separately.
-    //
-    // Only set when present, so a step config naming no override reads back
-    // `None` and the standing `env > config > 600` resolution stands.
+    // (#2480) Only set when present, so no override reads back `None` and the standing `env > config > 600` resolution
+    // stands. Read back by `step_kinds::builtins::dispatch_opts_for`.
     if let Some(secs) = timeout_override_seconds {
         config["timeout_override_seconds"] = serde_json::Value::from(*secs);
     }
@@ -529,12 +354,7 @@ fn step_config(opts: &DispatchOpts) -> serde_json::Value {
     config
 }
 
-/// A lightweight, non-cryptographic grouping fingerprint over the dispatch's
-/// role/message/profile — the crew-of-one analog of
-/// `mission_launch::spec_fingerprint`. Not security-sensitive (it's a
-/// `Mission.spec` grouping key, same as every mission's), so `std`'s
-/// `DefaultHasher` is fine here — avoids pulling `blake3` into this crate
-/// just for a non-cryptographic dedup hint.
+/// (#1509) A non-cryptographic `Mission.spec` grouping key, so `std`'s `DefaultHasher` avoids a `blake3` dependency.
 fn spec_fingerprint(opts: &DispatchOpts) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -544,23 +364,14 @@ fn spec_fingerprint(opts: &DispatchOpts) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// The session a top-level `darkmux dispatch <role>` runs under: an ad-hoc
-/// dispatch of `role_id` in a freshly minted crew-of-one run. `nonce` names
-/// it (the CLI's `--name`); `None` mints a fresh one
-/// ([`crate::dispatch::fresh_nonce`]).
+/// `nonce` is the CLI's `--name`; `None` mints a fresh one ([`crate::dispatch::fresh_nonce`]).
 pub fn dispatch_session(role_id: &str, nonce: Option<String>) -> SessionId {
     let run = RunId::mission(mint_dispatch_run_id(role_id)).expect("a minted run id is never empty");
     SessionId::adhoc(run, role_id, nonce.unwrap_or_else(crate::dispatch::fresh_nonce))
 }
 
-/// Mint a fresh, unique run id for one crew-of-one dispatch — never derived
-/// from the message (dispatches are non-deterministic AI work; two
-/// dispatches of the same role with the same message are two DIFFERENT
-/// runs). Shape mirrors `mission_launch::mint_run_id`
-/// (`<prefix>-<unix-secs>-<token>`), minus the `blake3` dependency that
-/// function pulls in at the binary-crate level (see `spec_fingerprint`'s
-/// doc) — a `(nanos, pid, in-process counter)` triple is already unique
-/// without hashing it, so it's used directly as the short token.
+/// (#1509) Unique per dispatch, never derived from the message: two dispatches of one message are two runs. A
+/// `(nanos, pid, counter)` triple is unique without hashing.
 fn mint_dispatch_run_id(role_id: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -568,18 +379,11 @@ fn mint_dispatch_run_id(role_id: &str) -> String {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let secs = nanos / 1_000_000_000;
     let slug = sanitize_role_slug(role_id);
-    // (#1509 review) A `-` separator between the pid and counter hex avoids
-    // digit-boundary aliasing — pid=0x1,n=0xa23 and pid=0x1a,n=0x23 would
-    // otherwise both concatenate to "1a23".
+    // (#1509) The `-` between pid and counter avoids digit-boundary aliasing (`1` + `a23` vs `1a` + `23`).
     format!("dispatch-{slug}-{secs}-{pid:x}-{n:x}")
 }
 
-/// Reduce `role_id` to the `[a-z0-9_-]` charset every persisted id in this
-/// codebase uses (mirrors `fleet::validate_identifier`'s charset without
-/// creating a `darkmux-fleet` -> ... dependency edge just for this check —
-/// `darkmux-crew` has no reason to depend on `darkmux-fleet`, and role ids
-/// are already conventionally kebab-case, so this is a defensive sanitize,
-/// not a real validation gate).
+/// (#1509) Reduces `role_id` to the `[a-z0-9_-]` id charset; a defensive sanitize, not a validation gate.
 fn sanitize_role_slug(role_id: &str) -> String {
     let slug: String = role_id
         .chars()
@@ -606,11 +410,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
-    // ── Test fixtures ───────────────────────────────────────────────────
 
-    /// The run reports a step an operator's stop ended (abandoned, naming the
-    /// stop) through the failure arm, as it reports an error; an abandoned
-    /// step that names no stop, and every other status, report as they are.
     #[test]
     fn a_step_the_operator_stopped_reports_as_a_failure() {
         let (_, _, _, base) = build_graph(&test_opts("coder", "hi"), "dispatch-coder-1-abc");
@@ -661,13 +461,7 @@ mod tests {
         }
     }
 
-    /// Isolates `DARKMUX_HOME` (the root: mission/phase/task/step JSON and the
-    /// #1487 residency-lease registry `ensure_wave_loaded` writes into) and
-    /// `DARKMUX_FLOWS_DIR` (flow records) to tempdirs. This module's tests are
-    /// the first in this crate to assert on a REAL residency lease written by
-    /// a REAL `run_step_graph` run (every other `ensure_wave_loaded` test
-    /// lives in `concurrent_dispatch.rs` directly, one level below
-    /// `run_step_graph`).
+    /// (#1487) Isolates `DARKMUX_HOME` (state and the residency-lease registry) and `DARKMUX_FLOWS_DIR` to tempdirs.
     struct RunGuard {
         _flows: TempDir,
         _home: TempDir,
@@ -709,12 +503,7 @@ mod tests {
         }
     }
 
-    /// A `ModelHost` wrapping a SHARED `Arc<Mutex<MockHost>>` — the plain
-    /// `MockHost` alone can't serve `run_step_graph`'s `host_factory`
-    /// (called fresh per wave, discarding the box afterward), so tests that
-    /// need to inspect `.ops` AFTER the run (the "exactly one load, no
-    /// double-load" assertion) share one `MockHost` behind an `Arc<Mutex<_>>`
-    /// instead.
+    /// `run_step_graph` calls `host_factory` fresh per wave, so tests that inspect `.ops` afterward share one `MockHost`.
     #[derive(Clone)]
     struct SharedMockHost(Arc<Mutex<MockHost>>);
 
@@ -739,24 +528,10 @@ mod tests {
         }
     }
 
-    /// `(message, session_id)` per `FakeDispatchKind::run` invocation —
-    /// factored into a named alias per clippy's `type_complexity`.
     type CallLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
-    /// A fake `"dispatch.internal"` `StepKind` standing in for the real
-    /// `DispatchInternalStepKind` — never touches Docker/LMStudio. Records
-    /// every `(message, session_id)` it was invoked with (so tests can
-    /// assert the graph correctly threaded the CLI's flags through), and
-    /// echoes back a scripted `RawDispatchOutcome` (or an `Err`, scripting
-    /// the "dispatch() itself failed" harness path) — mirroring exactly
-    /// what `DispatchInternalStepKind::run` produces when
-    /// `config.preserve_dispatch_result` is set (which `build_graph` always
-    /// sets). `seat()` returns a FIXED `Placement` (independent of
-    /// role/profile resolution — that machinery is `resolve_local_placement`'s
-    /// own, unit-tested implicitly by every existing mission/coder-phase/
-    /// review caller of the REAL `DispatchInternalStepKind`; this fake
-    /// exists to prove the SCHEDULER's residency/lease plumbing, not to
-    /// re-prove role/profile resolution).
+    /// Stands in for `DispatchInternalStepKind` with no Docker or LM Studio: records each `(message, session_id)` and
+    /// echoes a scripted outcome as if `preserve_dispatch_result` were set.
     struct FakeDispatchKind {
         exit_code: i32,
         stdout: String,
@@ -783,24 +558,8 @@ mod tests {
             let message =
                 step.config.get("message").and_then(|v| v.as_str()).unwrap_or_default().to_string();
             self.calls.lock().unwrap().push((message.clone(), session_id.clone()));
-            // (#2614 review, "the red-prove does not reach the ordering
-            // assertions") A SECOND, redundant `resume_from` check here —
-            // mirroring the real `DispatchInternalStepKind::run`, which
-            // calls `dispatch()`, which carries its OWN #2162 copy of the
-            // checkpoint gate independent of the scheduler's earlier one.
-            // Without this, mutating away (or breaking the wiring of)
-            // `resume_precheck` above makes this fake step simply SUCCEED
-            // — `dispatch_as_crew_of_one_with` would return `Ok`, so the
-            // ordering test's `.expect_err(...)` panics immediately and
-            // the ordering assertions below it (`ops.is_empty()`,
-            // `calls.is_empty()`) never execute at all. That red run
-            // proves only "refusal happens somewhere", not "refusal
-            // happens BEFORE the wave loads" — the actual claim #2585/
-            // #2614 make. With this second check in place, breaking the
-            // early gate still refuses (via THIS check instead) but only
-            // after `ensure_wave_loaded` has already run — so the ordering
-            // assertions execute and go red on `ops`, which is what a
-            // mutation-proof of ORDER, not just refusal, requires.
+            // (#2614) A second `resume_from` check, as the real `dispatch()` has, so a broken early gate still refuses but only
+            // after the wave loads, and the ordering assertions go red.
             if let Some(resume_from) =
                 step.config.get("resume_from").and_then(|v| v.as_str()).map(std::path::PathBuf::from)
             {
@@ -841,9 +600,7 @@ mod tests {
             Ok(StepOutcome { output, flow_records: Vec::new(), degraded: None })
         }
 
-        /// (#2394) A LOCAL model seat, said explicitly — this fixture
-        /// stands in for a real `dispatch.internal` and must be wave-planned
-        /// like one.
+        /// (#2394) A local model seat, so this fixture is wave-planned like a real `dispatch.internal`.
         fn seat(
             &self,
             _step: &crate::types::Step,
@@ -854,16 +611,7 @@ mod tests {
             crate::step_kinds::SeatClaim::LocalModel(self.placement.clone())
         }
 
-        /// (#2614 review) Stands in for the real `DispatchInternalStepKind::
-        /// resume_precheck` the SAME way `dispatch_role` above stands in for
-        /// its real `dispatch_role` — reads `resume_from`/`role_id` off the
-        /// step config exactly as the real kind's `dispatch_opts_for`/
-        /// `task_or_config_str` do, then calls the SAME workdir-independent
-        /// `validate_resume_checkpoint_content` the production kind calls.
-        /// Without this override the scheduler's new resume-precheck filter
-        /// would silently no-op on this fake (the trait default), which
-        /// would prove nothing about ORDER — the whole point of the two
-        /// `#2585`/`#2614` tests below.
+        /// (#2614) Mirrors the real kind's `resume_precheck`; the trait default would no-op and prove nothing about order.
         fn resume_precheck(
             &self,
             step: &crate::types::Step,
@@ -903,13 +651,7 @@ mod tests {
         registry
     }
 
-    // ── Graph-construction tests (no Docker, no model) ───────────────────
-    // Not literally pure: `build_graph` calls `resolve_machine_id()`, which
-    // shells out to `hostname(1)` once per process (OnceLock-cached, #1810)
-    // when no env/config override is set. Harmless and deterministic for
-    // these tests, but "pure" overstated it — these tests need no
-    // container and no model, which is the property that actually matters
-    // here.
+    // Not pure: `build_graph` shells out to `hostname(1)` once per process (#1810). These need no container or model.
 
     #[serial_test::serial]
     #[test]
@@ -942,11 +684,7 @@ mod tests {
         assert_eq!(task.image.as_deref(), Some("rust:slim"));
     }
 
-    /// (#2480 review, blockers 1+2) Run the graph's Step/Task back through
-    /// the REAL reconstruction the `dispatch.internal` step kind uses, so a
-    /// hand-off assertion cannot be satisfied by a test-local re-read of the
-    /// config. Needs no Docker and no model — everything after this function
-    /// is what needs a container.
+    /// (#2480) Rebuilds opts through the real `dispatch.internal` reconstruction, so a test-local re-read cannot satisfy it.
     fn rebuilt_opts(task: &crate::types::Task, step: &crate::types::Step) -> DispatchOpts {
         crate::step_kinds::builtins::dispatch_opts_for(step, task, &BTreeMap::new(), &crate::step_kinds::StepRunCtx::for_test())
             .expect("reconstructing DispatchOpts from the crew-of-one step")
@@ -955,12 +693,7 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn build_graph_step_config_carries_the_cli_flags() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination; without it a crew test run wrote into the operator's real tree.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         let mut opts = test_opts("coder", "hello there");
         opts.timeout_seconds = 120;
@@ -975,22 +708,9 @@ mod tests {
         assert_eq!(step.config["skip_preflight"], true);
         assert_eq!(step.config["json"], false);
         assert_eq!(step.config["max_completion_tokens"], 2048);
-        // (#1509) The load-bearing knob — see `DispatchInternalStepKind`'s
-        // doc — every existing mission/coder-phase/review caller never sets
-        // this key; the crew-of-one graph always does.
+        // (#1509) The load-bearing knob: only the crew-of-one graph sets it.
         assert_eq!(step.config["preserve_dispatch_result"], true);
-        // (#2480 review, blocker 1) `--timeout <n>` — the END-TO-END pin, and
-        // the one this test was missing when #2480 first landed: the field was
-        // added to `test_opts` with no assertion here, so the flag stayed a
-        // no-op on the only path `darkmux dispatch` takes.
-        //
-        // Absent first: an omitted `--timeout` must write NO key, so the step
-        // kind reads `None` and the operator's standing
-        // `DARKMUX_INACTIVITY_TIMEOUT_SECONDS` / `config.runtime.
-        // inactivity_timeout_seconds` budget survives. Writing a literal 600
-        // here would silently clamp every ordinary dispatch back to the old
-        // clap default — the worse bug #2480's `u32` -> `Option<u32>` change
-        // exists to avoid.
+        // (#2480) An omitted `--timeout` writes no key, so the standing inactivity budget survives.
         assert!(
             step.config.get("timeout_override_seconds").is_none(),
             "no key at all, not a null, when `--timeout` wasn't given: {:?}",
@@ -1005,25 +725,12 @@ mod tests {
         opts.timeout_override_seconds = Some(45);
         let (_, _, task, step) = build_graph(&opts, "dispatch-coder-1-abc");
         assert_eq!(step.config["timeout_override_seconds"], 45);
-        // The READER half, asserted against the writer half rather than
-        // separately, and through the SAME function the step kind runs
-        // (`step_kinds::builtins::dispatch_opts_for`) rather than a
-        // test-local re-read. This is the assertion a path that never carries
-        // the value cannot satisfy, which is what makes it a pin on the whole
-        // SEGMENT — `DispatchOpts` -> step config -> `DispatchOpts` — and not
-        // on either end of it. `dispatch_internal::dispatch` takes the field
-        // from here, and its own tests cover everything downstream.
         assert_eq!(
             rebuilt_opts(&task, &step).timeout_override_seconds,
             opts.timeout_override_seconds,
             "`--timeout` must survive the crew-of-one graph round trip — \
              the exact hop that made #2480's fix inert"
         );
-        // (#2295) `--finding` / `--mod` refs ride the config too. A field on
-        // `DispatchOpts` that is not copied HERE is dropped on the only path
-        // `darkmux dispatch` takes, which is what left the flow record's ref
-        // list empty on every real `--finding` run while the brief itself
-        // carried the blocks (#2265 review, CRITICAL 8).
         assert!(
             step.config.get("brief_refs").is_none(),
             "no key at all when no record was named: {:?}",
@@ -1042,17 +749,11 @@ mod tests {
             ]),
             "both kinds, in the order given"
         );
-        // The step kind must read back exactly what was written — the two
-        // halves of the hand-off asserted against each other, not separately.
         let read: crate::step_config::DispatchInternalConfig =
             crate::step_config::load(&step, crate::step_config::ConfigKind::DispatchInternal).unwrap();
         assert_eq!(read.brief_refs.unwrap_or_default(), opts.brief_refs);
     }
 
-    /// (#3074) `--workspace-read-only` must survive the crew-of-one hop. The
-    /// graph copies `DispatchOpts` into the step config field by field, and
-    /// the flag was once dropped there (and hardcoded `false` on the read
-    /// side), so a read-only request mounted the operator's tree read-write.
     #[serial_test::serial]
     #[test]
     fn build_graph_carries_workspace_read_only_to_the_step_kind() {
@@ -1069,8 +770,6 @@ mod tests {
         );
     }
 
-    /// (#3461) `--workdir-git-writable` survives the crew-of-one hop the
-    /// same way.
     #[serial_test::serial]
     #[test]
     fn build_graph_carries_workdir_git_writable_to_the_step_kind() {
@@ -1100,11 +799,6 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn build_graph_step_config_carries_resume_from() {
-        // (#2114 follow-up) The CLI's `--resume-from <dir>` must reach
-        // `DispatchInternalStepKind::run` (`step_kinds/builtins.rs`) through
-        // the step config, the same seam `max_completion_tokens` uses —
-        // `darkmux dispatch` routes through THIS crew-of-one graph, not a
-        // raw `DispatchOpts` handoff (see this fn's own doc).
         let mut opts = test_opts("coder", "hi");
         opts.resume_from = Some(std::path::PathBuf::from("/tmp/darkmux-out-coder-123456"));
         let (_, _, _, step) = build_graph(&opts, "dispatch-coder-1-abc");
@@ -1112,41 +806,12 @@ mod tests {
         assert_eq!(step.config["resume_from"], "/tmp/darkmux-out-coder-123456");
     }
 
-    /// (#2614 review, Also-fix — the untested link) `build_graph_step_
-    /// config_carries_resume_from` above only asserts a RAW value landed
-    /// in `step.config["resume_from"]` — it never confirms anything
-    /// actually reads that key back the way `DispatchInternalStepKind`
-    /// does. `resume_precheck_never_reaches_the_wave_loader_for_a_generic_
-    /// mission_graph_step` (`scheduler.rs`) proves the SCHEDULER's ordering
-    /// generically, but drives it with `RoleLocalModelKind`, a hand-written
-    /// test double that reads `step.config.get("resume_from")` its own
-    /// way and never goes through `dispatch_opts_for`'s real option
-    /// builder. Neither test would notice if the REAL kind's config key
-    /// spelling, or its role resolution, ever drifted from what the REAL
-    /// graph builder writes.
-    ///
-    /// This one closes that gap end to end: `build_graph` (the same
-    /// function `darkmux dispatch` itself calls) mints the step config,
-    /// `StepKindRegistry::with_builtins()` (the same registry
-    /// `dispatch_as_crew_of_one_with` constructs in production) resolves
-    /// `"dispatch.internal"` to the REAL `DispatchInternalStepKind`, and
-    /// `resume_precheck` is called on THAT pairing — no hand-built config,
-    /// no test-double kind, no crew-of-one wrapper. Red-proven (per this
-    /// module's own doc comment): renaming `dispatch_opts_for`'s
-    /// `config_str(step, "resume_from")` key to `"resume_from_x"` makes
-    /// this test fail (no error, i.e. `resume_precheck` reads `None` and
-    /// silently approves) while `build_graph_step_config_carries_resume_
-    /// from` above stays green throughout — proving the two tests check
-    /// genuinely different things.
+    /// (#2614) Through the real graph builder and the real registry, so a drift in the real kind's `resume_from` key or
+    /// role resolution fails here while the raw-value test stays green.
     #[serial_test::serial]
     #[test]
     fn resume_precheck_refuses_through_the_real_graph_builder_and_the_real_registry() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination; without it a crew test run wrote into the operator's real tree.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         let resume_from = tempfile::TempDir::new().unwrap(); // no checkpoint.json written
         let mut opts = test_opts("coder", "resume please");
@@ -1173,8 +838,6 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn build_graph_carries_no_phase_id_key() {
-        // The graph's own phase is the only phase a crew-of-one dispatch
-        // has: `config_str(step, "phase_id")` must read `None`, not `Some("")`.
         let opts = test_opts("coder", "hi");
         let (_, _, _, step) = build_graph(&opts, "dispatch-coder-1-abc");
         assert!(step.config.get("phase_id").is_none());
@@ -1199,20 +862,8 @@ mod tests {
         assert_eq!(sanitize_role_slug(""), "role");
     }
 
-    // ── Integration tests: real mission-dir + real run_step_graph ──────
-    //
-    // These exercise `dispatch_as_crew_of_one_with` end to end (mission
-    // mint -> `run_step_graph` -> residency lease -> finalize) with a FAKE
-    // `dispatch.internal` kind (see `FakeDispatchKind`'s doc) so no Docker /
-    // LMStudio is ever touched — the real `DispatchInternalStepKind` (and
-    // therefore the real `dispatch.start`/`dispatch.complete` liveness
-    // bookends, which live inside `dispatch_internal::dispatch`, unchanged
-    // by this PR) is exercised by the existing docker-gated
-    // `mock_dispatch_proof.rs` harness and by live dogfood, not here.
+    // Fake `dispatch.internal`, so no Docker or LM Studio; `mock_dispatch_proof.rs` covers the real liveness bookends.
 
-    /// The mission a crew-of-one dispatch mints is its session's run: a
-    /// session outside a mission run is refused, and so is a run whose
-    /// mission already exists on disk.
     #[test]
     #[serial_test::serial]
     fn unminted_mission_id_refuses_a_non_mission_run_and_an_existing_mission() {
@@ -1232,8 +883,6 @@ mod tests {
         assert!(format!("{err}").contains("already exists on disk"), "{err}");
     }
 
-    /// (#2947 review M1) A bad enum value refuses before a mission is
-    /// minted, before the step runs, and before any host operation.
     #[test]
     #[serial_test::serial]
     fn a_bad_enum_value_refuses_before_minting_or_touching_the_host() {
@@ -1271,9 +920,6 @@ mod tests {
         assert_eq!(minted, 0, "a mission was minted before the refusal");
     }
 
-    /// (#2902 step 5 review C-d) A bad budget in the dispatch's OWN
-    /// `--profiles-file` refuses before a mission is minted (the default
-    /// registry is clean; only the file the command names is bad).
     #[test]
     #[serial_test::serial]
     fn a_bad_budget_in_the_commands_profiles_file_refuses_before_minting() {
@@ -1314,10 +960,6 @@ mod tests {
         assert_eq!(minted, 0, "a mission was minted before the refusal");
     }
 
-    /// The utility binding at this launcher's own seam: a crew-of-one dispatch
-    /// whose registry names a standing utility model leaves that resident
-    /// loaded, while the same dispatch with no utility registered evicts it as
-    /// an orphan (the inverse, which proves the assertion can fail).
     #[test]
     #[serial_test::serial]
     fn a_crew_of_one_dispatch_holds_the_registrys_standing_utility_resident() {
@@ -1389,8 +1031,6 @@ mod tests {
         assert_eq!(result.exit_code, 0);
         assert_eq!(result.stdout, r#"{"result":"stop"}"#);
 
-        // A first-class Run: exactly one mission dir with one phase, one
-        // task, one step persisted on disk.
         let missions_dir = crate::loader::missions_dir();
         let entries: Vec<_> = std::fs::read_dir(&missions_dir).unwrap().collect();
         assert_eq!(entries.len(), 1, "exactly one mission dir minted");
@@ -1435,25 +1075,8 @@ mod tests {
         let opts = test_opts("coder", "build the thing");
         dispatch_as_crew_of_one_with(opts, &registry, &host_factory).unwrap();
 
-        // (#1487; #2651) The lease this process's `run_step_graph` ->
-        // `ensure_wave_loaded` call wrote for the crew-of-one dispatch's
-        // model — the core correctness win this PR exists for.
-        // `LeaseGuard::write` overwrites this guard's own contribution
-        // (never appends), and `LeaseGuard`'s `Drop` isn't held here
-        // (`ensure_wave_loaded` holds it only for the LOCAL TRACK's
-        // lifetime, inside `run_bounded`), so by the time
-        // `dispatch_as_crew_of_one_with` returns the guard has already
-        // dropped and released the lease file — read it INSIDE
-        // `FakeDispatchKind::run` instead, where the lease is guaranteed
-        // still held (the step is running INSIDE the leased window).
-        // Since that's awkward to thread through a closure here, assert
-        // the STRUCTURAL fact instead: `ensure_wave_loaded` was reached at
-        // all is proven by the host having recorded exactly one `Load` op
-        // for the resolved identifier (below) — `ensure_wave_loaded` is the
-        // ONLY code path that calls `ModelHost::load`, and it ALWAYS calls
-        // the caller's own `LeaseGuard::write` immediately before planning
-        // (see that function's own doc) — so a recorded Load call is only
-        // reachable through a lease write having happened first.
+        // (#1487) The lease drops before this returns; one `Load` op proves `ensure_wave_loaded` ran, and it always writes
+        // the lease first.
         let ops = host.lock().unwrap().ops.clone();
         let loads: Vec<_> = ops
             .iter()
@@ -1491,24 +1114,12 @@ mod tests {
         };
 
         let opts = test_opts("coder", "build the thing");
-        // (#1509) Matches the pre-change CLI contract verbatim: a non-zero
-        // dispatch exit code is DATA on the returned `DispatchResult`, never
-        // a Rust-level `Err` — `cmd_dispatch` still returns
-        // `Ok(result.exit_code)` to the process.
         let result = dispatch_as_crew_of_one_with(opts, &registry, &host_factory).unwrap();
         assert_eq!(result.exit_code, 2);
         assert_eq!(result.stdout, "partial output");
         assert_eq!(result.stderr, "some warning on stderr");
     }
 
-    /// The operator's rule (2026-10-07): a run's status is decided once, and
-    /// every surface renders it. A `darkmux dispatch` run IS its one role
-    /// execution, and the execution's terminal records how it ended from its
-    /// exit code (`ResultClass::of_exit`: non-zero is a `dispatch.error`, which
-    /// the lifecycle rule reads as error). The run's envelope, which its row
-    /// reads, must carry that same outcome. When it said `Degraded`, the runs
-    /// board read "degraded" while a view with only the flow (a peer, a ghost,
-    /// /runs not yet loaded) read the terminal as "error".
     #[test]
     #[serial_test::serial]
     fn a_dispatch_runs_envelope_carries_the_outcome_its_executions_terminal_records() {
@@ -1531,14 +1142,12 @@ mod tests {
             crate::lifecycle::load_envelope(&mission_id.to_string_lossy()).unwrap().expect("envelope persisted").status
         }
         use darkmux_flow::payload::ResultClass;
-        // The execution's terminal says error; so does the run.
         assert_eq!(ResultClass::of_exit(2), ResultClass::Error);
         assert_eq!(
             envelope_after(2),
             MissionOutcomeStatus::Error,
             "the run's envelope reads the outcome its execution's terminal records, not a second decision"
         );
-        // CONTROL: a clean exit is a `dispatch.complete` and a clean run.
         assert_eq!(ResultClass::of_exit(0), ResultClass::Ok);
         assert_eq!(envelope_after(0), MissionOutcomeStatus::Clean);
     }
@@ -1563,17 +1172,10 @@ mod tests {
         };
 
         let opts = test_opts("coder", "build the thing");
-        // A hard `dispatch()`-level failure (preflight/model resolution)
-        // still propagates as a Rust `Err`, matching the pre-#1509
-        // `fleet::dispatch_routed(opts)?` contract.
         let err = dispatch_as_crew_of_one_with(opts, &registry, &host_factory).unwrap_err();
         assert!(err.to_string().contains("fake dispatch() failure"), "{err}");
     }
 
-    /// (#3505) A dispatch refused before its role ran comes back from the
-    /// crew-of-one run carrying its refusal code (the step graph hands back
-    /// only the error's text), with the same text; any other hard error
-    /// carries none, and no code outlives the run that stashed it.
     #[test]
     #[serial_test::serial]
     fn a_refused_crew_of_one_dispatch_carries_its_refusal_code() {
@@ -1602,11 +1204,6 @@ mod tests {
         assert_eq!(crate::engine_dispatch::refusal_code(&plain), None, "{plain:#}");
     }
 
-    /// (#3514) A crew-of-one dispatch whose LM Studio wave is refused never
-    /// reaches its step, yet the run's error carries the wave's code, so the
-    /// `dispatch --json` refusal envelope names it. Here the model is resident
-    /// at too small a context and another dispatch holds it, so the wave is
-    /// `busy` (no machine is read).
     #[test]
     #[serial_test::serial]
     fn a_refused_wave_reaches_the_crew_of_one_run_with_its_code() {
@@ -1636,17 +1233,6 @@ mod tests {
         assert_eq!(crate::engine_dispatch::take_refusal(&session), None, "the run took its code");
     }
 
-    /// (#1509 review — the MUST FIX) A hard `dispatch()`-level `Err` must
-    /// write an HONEST terminal record, not a dishonest "success"-shaped
-    /// one. Before this fix, the `NodeStatus::Error` arm finalized with
-    /// `clean: false` -> `MissionOutcomeStatus::Degraded` ->
-    /// `PhaseOutcomeKind::Complete` — a mission `Finalized`/`Degraded` with
-    /// its phase `Complete`, over a step that actually ended `Error` and
-    /// never produced a `RawDispatchOutcome` at all. `mission status` /
-    /// debrief / the future `/runs` aggregator would have read that as a
-    /// SUCCESS. Asserts the ON-DISK state directly — the returned `Err` alone
-    /// (asserted by the sibling test above) does not catch this, since the
-    /// bug was in what got PERSISTED, not in what got RETURNED.
     #[test]
     #[serial_test::serial]
     fn dispatch_as_crew_of_one_hard_error_writes_an_honest_terminal_record() {
@@ -1696,9 +1282,6 @@ mod tests {
             MissionOutcomeStatus::Error,
             "the envelope must record Error, not Degraded/Clean, for a hard dispatch() failure"
         );
-        // (#1877 item 4 — stated decision, pinned) A crew-of-one dispatch
-        // has no partitioned docket, so `finalize` never adopts `RunOutcome`
-        // — `outcome` stays `None` on every envelope this path produces.
         assert!(
             envelope.outcome.is_none(),
             "crew-of-one has no RunOutcome producer yet; a non-None outcome here would be unintentional"
@@ -1731,15 +1314,8 @@ mod tests {
         assert_eq!(result.session_id, pinned);
     }
 
-    // ── #2585: the checkpoint gate must precede the residency wave ─────
 
-    /// A minimal, structurally-valid checkpoint body for `role_id` — enough
-    /// to pass `validate_resume_checkpoint`'s sanity check (object, numeric
-    /// `schema_version`, array `messages`). Mirrors
-    /// `dispatch_internal_tests::sample_checkpoint_json_for_role`, kept
-    /// separate rather than shared across the module boundary since it's a
-    /// three-field JSON literal, not worth threading a `pub(crate)` test
-    /// helper through for.
+    /// Mirrors `dispatch_internal_tests::sample_checkpoint_json_for_role`; a three-field literal is not worth sharing.
     fn valid_checkpoint_json(role_id: &str) -> String {
         serde_json::json!({
             "schema_version": 3,
@@ -1752,18 +1328,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn dispatch_as_crew_of_one_refuses_a_bad_resume_from_before_the_wave_loads_anything() {
-        // (#2585 / #2614) The mechanism this test proves: on the CLI's
-        // crew-of-one path, a bad `--resume-from` must be refused BEFORE
-        // `run_step_graph`'s `ensure_wave_loaded` ever attempts to load
-        // this dispatch's model — not merely refused eventually. Since
-        // #2614's review, the refusal fires from
-        // `scheduler::run_step_graph`'s new `resume_precheck` filter (see
-        // `StepKind::resume_precheck`'s own doc) rather than a pre-mint
-        // hoist in this function — `FakeDispatchKind::resume_precheck`
-        // stands in for the real `DispatchInternalStepKind`'s copy the
-        // same way its `dispatch_role`/`seat` already stand in for theirs.
-        // No `checkpoint.json` is written under `resume_from`, matching
-        // #2585's own illustrative repro.
         let _guard = RunGuard::new();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let kind = FakeDispatchKind {
@@ -1795,41 +1359,17 @@ mod tests {
             .expect_err("a --resume-from with no checkpoint must refuse");
         let msg = format!("{err:#}");
 
-        // POSITIVE: the checkpoint gate's own greppable text, wrapped in the
-        // context this hoist adds — the same context dispatch_internal's own
-        // #2162 gate uses, so both routes report identically.
         assert!(msg.contains("RESUME CHECKPOINT NOT FOUND"), "{msg}");
         assert!(msg.contains("darkmux dispatch --resume-from"), "{msg}");
-        // NEGATIVE: the error must NOT read as a model-residency failure —
-        // the exact misattribution #2585 was filed over (the wording
-        // `concurrent_dispatch.rs`'s wave-load failures use).
         assert!(!msg.contains("could not load"), "must not read as a model-load failure: {msg}");
         assert!(!msg.contains("for this wave"), "must not read as a model-load failure: {msg}");
 
-        // ORDERING, not just refusal: the wave never touched the host at
-        // all (zero ops of any kind — `ensure_wave_loaded` was never
-        // entered), and the fake `dispatch.internal` step's own `run()`
-        // (standing in for `dispatch_internal::dispatch`, which carries its
-        // OWN #2162 copy of the workspace-dependent half of this same
-        // check) never ran either — the refusal fired inside
-        // `scheduler::run_step_graph`'s pre-wave filter loop, strictly
-        // before `plan_waves`/`ensure_wave_loaded` and strictly before the
-        // step's own body.
+        // (#2585) Ordering, not just refusal: zero host ops, and the step never ran.
         let ops = host.lock().unwrap().ops.clone();
         assert!(ops.is_empty(), "no residency action of any kind before the refusal: {ops:?}");
         assert!(calls.lock().unwrap().is_empty(), "the step's own run() must never be reached");
 
-        // (#2614 review, "make it a decision" finding) RECORDS VISIBILITY,
-        // decided explicitly: #2585's original pre-mint hoist ran BEFORE
-        // `lifecycle::save_mission`, so a refused resume left NOTHING
-        // minted — invisible on the mission board and in the viewer.
-        // Moving the gate into the scheduler (this PR) trades that away on
-        // purpose: minting happens before `run_step_graph` is ever called,
-        // so by the time this scheduler-level filter refuses the step, the
-        // mission/phase/task/step quadruple already exists on disk. The
-        // refusal is therefore VISIBLE — a real mission, Abandoned, naming
-        // the checkpoint failure — the same shape a mission config's own
-        // dispatch.internal step gets when this precheck refuses it.
+        // (#2614) Decided: a refused resume is visible, a minted mission Abandoned naming the checkpoint failure.
         let missions_dir = crate::loader::missions_dir();
         let entries: Vec<_> = std::fs::read_dir(&missions_dir)
             .map(|rd| rd.collect::<Result<Vec<_>, _>>().unwrap())
@@ -1838,14 +1378,7 @@ mod tests {
         let mission_id = entries[0].file_name().to_string_lossy().to_string();
         let mission = crate::lifecycle::load_mission_by_id(&mission_id)
             .expect("the minted mission.json must still be readable");
-        // `finalize` (this module) always drives the MISSION-level terminal
-        // to `Finalized` regardless of outcome (see
-        // `envelope::finalize_mission_with_payload` — the finer clean-vs-
-        // failed signal lives in the PHASE status and the envelope's own
-        // `PhaseOutcome`, not in `mission.json`'s top-level `status`).
-        // `Active` is the one status that would mean this run never
-        // reached ANY terminal — the real "still spending/lingering"
-        // failure mode this assertion guards against.
+        // `finalize` always drives the mission to `Finalized`; `Active` would mean the run never reached a terminal.
         assert_eq!(
             mission.status,
             MissionStatus::Finalized,
@@ -1863,9 +1396,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn dispatch_as_crew_of_one_resumes_normally_when_the_checkpoint_is_valid() {
-        // (#2585) The hoisted gate must not break the legitimate path: a
-        // VALID checkpoint on a loadable model still runs end to end,
-        // exactly as it did before this hoist existed.
         let _guard = RunGuard::new();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let kind = FakeDispatchKind {
@@ -1909,14 +1439,6 @@ mod tests {
         assert_eq!(loads.len(), 1, "the legitimate resume still loads the model exactly once: {ops:?}");
     }
 
-    /// (#2614 review, "Also fix" — the stranded sibling) An ORDINARY
-    /// (non-resume) dispatch with a mistyped `--workdir` must refuse
-    /// BEFORE `run_step_graph`'s `ensure_wave_loaded` ever attempts to
-    /// load a model — not merely refuse eventually, deep inside
-    /// `dispatch_internal::dispatch`, after paying the full residency
-    /// cost for what is, on this path, a pure typo. No `--resume-from`
-    /// here at all: this is the sibling bug the checkpoint-gate hoist
-    /// above does not close on its own.
     #[test]
     #[serial_test::serial]
     fn dispatch_as_crew_of_one_refuses_a_bad_workdir_before_the_wave_loads_anything() {
@@ -1937,8 +1459,6 @@ mod tests {
             Box::new(SharedMockHost(host_for_factory.clone()))
         };
 
-        // A path that does not exist at all — `validate_workdir` bails on
-        // `canonicalize()` before ever reaching the `is_dir` check.
         let missing = TempDir::new().unwrap();
         let workdir_path = missing.path().join("does-not-exist");
 
@@ -1953,18 +1473,11 @@ mod tests {
             "must name the real `validate_workdir` failure: {msg}"
         );
 
-        // ORDERING: the wave never touched the host (zero ops — `ensure_
-        // wave_loaded` was never entered), and the fake step's own run()
-        // was never reached either — the refusal fired before minting and
-        // before `run_step_graph` was ever called.
         let ops = host.lock().unwrap().ops.clone();
         assert!(ops.is_empty(), "no residency action of any kind before the refusal: {ops:?}");
         assert!(calls.lock().unwrap().is_empty(), "the step's own run() must never be reached");
 
-        // Unlike the resume-checkpoint gate (moved into the scheduler,
-        // hence visible-but-Abandoned per the finding above), THIS hoist
-        // stays wrapper-local and pre-mint — a bad `--workdir` here mints
-        // nothing at all, the same shape #2585's original hoist had.
+        // (#2614) Unlike the checkpoint gate, a bad `--workdir` mints nothing at all.
         let missions_dir = crate::loader::missions_dir();
         let entries: Vec<_> =
             std::fs::read_dir(&missions_dir).map(|rd| rd.collect::<Vec<_>>()).unwrap_or_default();

@@ -1,62 +1,5 @@
-//! Phase + Mission lifecycle transitions (#95).
-//!
-//! Phase/Mission state lives in JSON files under `<crew_root>/phases/<id>.json`
-//! and `<crew_root>/missions/<id>.json` respectively. This module transitions
-//! status + timestamps on those entities. The drivers are `mission launch`,
-//! the crew-of-one dispatch path, and the `mission finalize` / `mission abort`
-//! terminals; no verb moves a phase or starts, pauses or resumes a mission by
-//! hand (#2954).
-//!
-//! Each transition does three things in order:
-//!
-//!   1. Loads the entity's JSON; validates the transition is legal per the
-//!      state machine; mutates status + the appropriate `*_ts` timestamp.
-//!   2. Saves the JSON atomically (write-tmp + rename) so a crash mid-write
-//!      can't leave an entity in a half-written state.
-//!   3. Emits a flow record describing the transition so the activity stream
-//!      (consumed by `darkmux serve` + the `/flow` viewer) sees it.
-//!
-//! Flow record emission is non-fatal (`let _ = flow::record(...)`) — losing
-//! a record never blocks the state transition. The JSON source-of-truth is
-//! the authority; the activity stream is observability.
-//!
-//! Nothing auto-transitions a phase to a terminal state behind the driver's
-//! back: a phase stays `Running` until its driver (or a mission terminal)
-//! completes or abandons it.
-//!
-//! State machines:
-//!
-//! Phase:
-//!   | from        | start                | complete                | abandon              |
-//!   |-------------|----------------------|-------------------------|----------------------|
-//!   | `Planned`   | → Running ✓          | error: must start first | → Abandoned ✓        |
-//!   | `Running`   | error: already       | → Complete ✓            | → Abandoned ✓        |
-//!   | `Complete`  | error: terminal      | error: already          | error: complete is   |
-//!   |             |                      |                         |    terminal          |
-//!   | `Abandoned` | → Running ✓ ¹        | error: must start first | error: already       |
-//!
-//! ¹ `Abandoned → Running` clears `abandoned_ts` (the operator changed
-//!   their mind; the prior abandonment isn't part of the new attempt).
-//!   This is the only transition that clears a `*_ts` field.
-//!
-//! Mission:
-//!   | from        | start             | close                |
-//!   |-------------|-------------------|----------------------|
-//!   | `Active`    | error if          | → Finalized ✓        |
-//!   |             | started_ts set    |                      |
-//!   | `Finalized` | error: terminal   | error: already       |
-//!
-//! `Finalized` has no transition back to `Active` today — `mission_reopen`
-//! (#1372) once provided one for `mission_launch`'s implicit relaunch-by-
-//! derived-id path, but that path was removed in #1503 (a mission run's id
-//! is now minted uniquely per launch — see `mission_launch::mint_run_id` —
-//! so relaunching the same config+inputs never revisits an existing id).
-//! Explicit resume of an interrupted run, if ever wanted, is a fresh
-//! human-operator-facing `darkmux mission reopen` verb — out of scope here,
-//! same as before.
-//!
-//! A mission is created without `started_ts`; `mission_start_with_reasoning`
-//! is the explicit "this mission is now being worked on" transition.
+//! (#95) Phase and mission lifecycle transitions: load, check the state machine, save atomically, then emit a flow
+//! record (non-fatal, since the JSON is the authority). No verb moves a phase by hand (#2954).
 
 use crate::loader::load_phases;
 use crate::state_file::{parse_state, StateKind};
@@ -69,55 +12,25 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// ─── Paths ──────────────────────────────────────────────────────────────
-//
-// Per-mission nested layout (#148):
-//   <crew_root>/
-//     missions/
-//       <mission-id>/
-//         mission.json
-//         phases/
-//           <phase-id>.json
-//
-// Loaders + writers go through the helpers below.
-//
-// Test isolation: `user_state_root()` is the darkmux root (see
-// `crew::loader::user_state_root`). Tests should `std::env::set_var(
-// "DARKMUX_HOME", tmp.path())` and mark themselves
-// `#[serial_test::serial]` since env var mutation isn't thread-safe.
 
-/// Directory holding the mission's JSON and its phases/ subdir.
 pub(crate) fn mission_dir(mission_id: &str) -> PathBuf {
     crate::loader::missions_dir().join(mission_id)
 }
 
-/// The mission JSON path under the per-mission directory.
 pub fn mission_path(mission_id: &str) -> PathBuf {
     mission_dir(mission_id).join("mission.json")
 }
 
-/// The `MissionEnvelope` JSON path under the per-mission directory, beside
-/// `mission.json` (#1284 Packet 3). Not versioned per-run — a mission
-/// re-run (e.g. `mission launch review`'s idempotent re-use of the same case
-/// id, see `mission_launch::ensure_mission_and_phases`'s doc) overwrites the prior envelope with
-/// the new run's, matching how `mission.json`/the phase JSONs themselves
-/// already get overwritten by a re-run's own transitions.
+/// (#1284) Not versioned per run: a re-run overwrites the prior envelope, as it does `mission.json`.
 pub fn envelope_path(mission_id: &str) -> PathBuf {
     mission_dir(mission_id).join("envelope.json")
 }
 
-/// Persist a [`crate::envelope::MissionEnvelope`] via the same atomic-rename
-/// `save_json` every other entity in this module uses — makes the envelope
-/// a real on-disk artifact instead of constructed-and-dropped, and is what
-/// makes a future graph-lens viewer (#1284 Packet 5) able to read a
-/// mission's last-run outcome without re-deriving it from flow records.
+/// (#1284) Persisted so a viewer reads a mission's last-run outcome without re-deriving it from flow records.
 pub fn save_envelope(mission_id: &str, envelope: &crate::envelope::MissionEnvelope) -> Result<()> {
     save_json(&envelope_path(mission_id), envelope)
 }
 
-/// Load a mission's persisted [`crate::envelope::MissionEnvelope`], if one
-/// exists (a mission that hasn't finished a run yet, or predates Packet 3,
-/// has none — `Ok(None)`, not an error).
 pub fn load_envelope(mission_id: &str) -> Result<Option<crate::envelope::MissionEnvelope>> {
     let path = envelope_path(mission_id);
     if !path.is_file() {
@@ -130,29 +43,17 @@ pub fn load_envelope(mission_id: &str) -> Result<Option<crate::envelope::Mission
     Ok(Some(envelope))
 }
 
-/// The mission-config SNAPSHOT JSON path under the per-mission directory,
-/// beside `mission.json` (#1284 Packet 4a). A `mission launch`-minted
-/// instance carries a frozen copy of the FULLY-RESOLVED config it was
-/// launched from — the same self-description precedent the review
-/// pipeline's crew-staffing snapshot already established (freeze the
-/// resolved shape into the run's own artifact rather than re-reading a
-/// mutable source live), applied one level up: even if the operator later
-/// edits or deletes the source `~/.darkmux/mission-configs/<id>.json`,
-/// this instance keeps its own record of the graph shape it actually ran.
+/// (#1284) A launched instance's frozen copy of its fully resolved config, so editing or deleting the source config
+/// never changes the record of the graph it ran.
 pub fn config_snapshot_path(mission_id: &str) -> PathBuf {
     mission_dir(mission_id).join("config-snapshot.json")
 }
 
-/// Persist a mission config snapshot via the same atomic-rename
-/// `save_json` every other entity in this module uses.
 pub fn save_config_snapshot(mission_id: &str, config: &crate::mission_config::MissionConfig) -> Result<()> {
     save_json(&config_snapshot_path(mission_id), config)
 }
 
-/// (#2299) The mint's prune report — what the config declared, what was
-/// minted, and every item left out with its reason. Written beside the
-/// config snapshot so `mission status` can say "12 steps in the config, 4
-/// minted" without a graph ever drawing a disabled step.
+/// (#2299) The mint's prune report: what was declared, what was minted, and every item left out with its reason.
 pub fn graph_report_path(mission_id: &str) -> PathBuf {
     mission_dir(mission_id).join("graph-report.json")
 }
@@ -165,8 +66,7 @@ pub fn save_graph_report(mission_id: &str, report: &crate::mission_config::prune
     save_value(&path, &doc)
 }
 
-/// `Ok(None)` when the run predates the report or was minted by a path
-/// that never prunes (a crew-of-one dispatch, the review launcher).
+/// `Ok(None)` when the run predates the report or its minting path never prunes.
 pub fn load_graph_report(mission_id: &str) -> Result<Option<crate::mission_config::prune::PruneReport>> {
     let path = graph_report_path(mission_id);
     if !path.is_file() {
@@ -182,9 +82,6 @@ pub fn load_graph_report(mission_id: &str) -> Result<Option<crate::mission_confi
     Ok(Some(report))
 }
 
-/// Load a mission's persisted config snapshot, if one exists. A
-/// hand-authored pre-Packet-4a instance has none — `Ok(None)`, not an
-/// error.
 pub fn load_config_snapshot(mission_id: &str) -> Result<Option<crate::mission_config::MissionConfig>> {
     let path = config_snapshot_path(mission_id);
     if !path.is_file() {
@@ -197,85 +94,45 @@ pub fn load_config_snapshot(mission_id: &str) -> Result<Option<crate::mission_co
     Ok(Some(config))
 }
 
-/// Persist a freshly-minted [`Mission`] (or overwrite an existing one) via
-/// the same atomic-rename `save_json` every other entity in this module
-/// uses (#1284 Packet 4a) — `mission launch`'s instance-minting path uses
-/// this instead of a raw `std::fs::write`, so a new mission's initial JSON
-/// gets the same crash-safety every subsequent lifecycle transition already
-/// has.
 pub fn save_mission(mission: &Mission) -> Result<()> {
     save_state(StateKind::Mission, &mission_path(&mission.id), mission)
 }
 
-/// Persist a freshly-minted [`Phase`] (or overwrite an existing one) — see
-/// [`save_mission`]'s doc.
 pub fn save_phase(phase: &Phase) -> Result<()> {
     save_state(StateKind::Phase, &phase_path(&phase.mission_id, &phase.id), phase)
 }
 
-/// Directory holding the mission's phase JSONs.
 pub fn phases_dir(mission_id: &str) -> PathBuf {
     mission_dir(mission_id).join("phases")
 }
 
-/// Path to a single phase JSON within a mission.
 pub fn phase_path(mission_id: &str, phase_id: &str) -> PathBuf {
     phases_dir(mission_id).join(format!("{phase_id}.json"))
 }
 
-// ─── Task / Step storage (#1230 Packet 2) ──────────────────────────────
-//
-// Mirrors the phase layout above, nested one level deeper under the
-// owning phase so a Task/Step id only has to be unique WITHIN its
-// phase (matching `Task.phase_id` / `Step.task_id`'s own scoping):
-//
-//   <crew_root>/
-//     missions/
-//       <mission-id>/
-//         mission.json
-//         phases/
-//           <phase-id>.json
-//         tasks/
-//           <phase-id>/
-//             <task-id>.json
-//         steps/
-//           <phase-id>/
-//             <step-id>.json
-//
-// One file per Task and one file per Step — never a combined DAG blob —
-// so a scheduler status flip (`Planned` → `Running` → `Complete`/`Error`)
-// is a small atomic `save_json` write, not a read-modify-write of the
-// whole graph. Uses the same atomic-rename `save_json` every other
-// entity in this module uses.
+// (#1230) One file per Task and per Step, nested under the phase, so a status flip is a small atomic write, never a
+// read-modify-write of the whole graph.
 
-/// Directory holding a phase's Task JSONs.
 pub fn tasks_dir(mission_id: &str, phase_id: &str) -> PathBuf {
     mission_dir(mission_id).join("tasks").join(phase_id)
 }
 
-/// Path to a single Task JSON within a phase.
 pub fn task_path(mission_id: &str, phase_id: &str, task_id: &str) -> PathBuf {
     tasks_dir(mission_id, phase_id).join(format!("{task_id}.json"))
 }
 
-/// Directory holding a phase's Step JSONs.
 pub fn steps_dir(mission_id: &str, phase_id: &str) -> PathBuf {
     mission_dir(mission_id).join("steps").join(phase_id)
 }
 
-/// Path to a single Step JSON within a phase.
 pub fn step_path(mission_id: &str, phase_id: &str, step_id: &str) -> PathBuf {
     steps_dir(mission_id, phase_id).join(format!("{step_id}.json"))
 }
 
-/// Persist a Task via the same atomic-rename `save_json` every other
-/// entity uses.
 pub fn save_task(mission_id: &str, task: &crate::types::Task) -> Result<()> {
     save_state(StateKind::Task, &task_path(mission_id, &task.phase_id, &task.id), task)
 }
 
-/// Load a single Task by its fully-qualified (mission, phase, task)
-/// coordinates.
 pub fn load_task(mission_id: &str, phase_id: &str, task_id: &str) -> Result<crate::types::Task> {
     let path = task_path(mission_id, phase_id, task_id);
     let text = std::fs::read_to_string(&path)
@@ -283,26 +140,15 @@ pub fn load_task(mission_id: &str, phase_id: &str, task_id: &str) -> Result<crat
     parse_state(StateKind::Task, &path, &text)
 }
 
-/// Load every Task under a phase. Missing `tasks/<phase-id>/` dir
-/// (a phase with no Task/Step graph yet) is NOT an error — returns
-/// an empty `Vec`, matching the additive/backward-compatible nature of
-/// the Task/Step schema (a pre-#1230 phase has none).
 pub fn load_tasks_for_phase(mission_id: &str, phase_id: &str) -> Result<Vec<crate::types::Task>> {
     load_json_dir(StateKind::Task, &tasks_dir(mission_id, phase_id))
 }
 
-/// Persist a Step via the same atomic-rename `save_json` every other
-/// entity uses. The caller resolves `phase_id` (a `Step` doesn't carry
-/// its own phase id directly — only `task_id`; callers hold the phase
-/// id from context, e.g. the scheduler loop or the Task the step
-/// belongs to) since `step_path` is scoped by phase, mirroring
-/// `task_path`.
+/// The caller supplies `phase_id`: a `Step` carries only its `task_id`.
 pub fn save_step(mission_id: &str, phase_id: &str, step: &crate::types::Step) -> Result<()> {
     save_state(StateKind::Step, &step_path(mission_id, phase_id, &step.id), step)
 }
 
-/// Load a single Step by its fully-qualified (mission, phase, step)
-/// coordinates.
 pub fn load_step(mission_id: &str, phase_id: &str, step_id: &str) -> Result<crate::types::Step> {
     let path = step_path(mission_id, phase_id, step_id);
     let text = std::fs::read_to_string(&path)
@@ -310,18 +156,11 @@ pub fn load_step(mission_id: &str, phase_id: &str, step_id: &str) -> Result<crat
     parse_state(StateKind::Step, &path, &text)
 }
 
-/// Load every Step under a phase (across all of that phase's Tasks —
-/// `steps_dir` is scoped by phase, not by task). Missing dir → empty
-/// `Vec`, same convention as `load_tasks_for_phase`.
 pub fn load_steps_for_phase(mission_id: &str, phase_id: &str) -> Result<Vec<crate::types::Step>> {
     load_json_dir(StateKind::Step, &steps_dir(mission_id, phase_id))
 }
 
-/// Shared "read every `*.json` file directly in `dir`, deserialize as
-/// `T`" helper backing `load_tasks_for_phase`/`load_steps_for_phase`.
-/// A missing directory is NOT an error (empty `Vec`) — the normal state
-/// for any phase that predates the Task/Step schema or simply has no
-/// graph yet.
+/// (#1230) A missing directory is an empty `Vec`: the normal state for a phase with no graph.
 fn load_json_dir<T: serde::de::DeserializeOwned>(kind: StateKind, dir: &std::path::Path) -> Result<Vec<T>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
@@ -332,9 +171,6 @@ fn load_json_dir<T: serde::de::DeserializeOwned>(kind: StateKind, dir: &std::pat
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
         .collect();
-    // Deterministic order (byte comparison over the path string):
-    // downstream consumers (e.g. cycle-detection error messages) should
-    // not depend on filesystem readdir ordering, which is unspecified.
     entries.sort();
     for path in entries {
         let text = std::fs::read_to_string(&path)
@@ -344,7 +180,6 @@ fn load_json_dir<T: serde::de::DeserializeOwned>(kind: StateKind, dir: &std::pat
     Ok(out)
 }
 
-// ─── Time ───────────────────────────────────────────────────────────────
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -353,20 +188,14 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-// ─── Atomic save ────────────────────────────────────────────────────────
 
-/// Durable atomic-rename save: serialize → write `.json.tmp` with mode
-/// `0o600` + fsync → rename onto target → fsync parent directory. The
-/// fsyncs (Wave-E.13 / PR-B M-2) make the rename durable across power
-/// failure; without them a crash between rename(2) and the next
-/// dirty-page flush could leave the directory entry inconsistent.
+/// Why: #255. The fsyncs of the temp file and the parent directory make the rename survive power failure.
 fn save_json<T: serde::Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
     let doc = serde_json::to_value(value).with_context(|| format!("serializing to {}", path.display()))?;
     save_value(path, &doc)
 }
 
-/// [`save_json`] for a state file, stamped with its data-shape marker
-/// (#3035) on every save, so the file always names the binary that wrote it.
+/// Stamps the data-shape marker on every save, so the file names the binary that wrote it (#3035).
 fn save_state<T: serde::Serialize>(kind: StateKind, path: &std::path::Path, value: &T) -> Result<()> {
     let mut doc = serde_json::to_value(value).with_context(|| format!("serializing to {}", path.display()))?;
     darkmux_types::data_version::stamp(&mut doc, kind.schema_version());
@@ -393,11 +222,7 @@ fn save_value(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-/// Write `bytes` to `path` with mode `0o600` on POSIX (owner read/write
-/// only) AND `fsync(2)` the file before the handle drops. Falls back to
-/// the default umask-respecting write on non-POSIX. Wave-E.11 added the
-/// mode; Wave-E.13 added the sync_all call so the doc claim about
-/// "durable atomic rename" actually holds across power failure.
+/// Why: #255. Mode `0o600` on POSIX, and an fsync before the handle drops so the atomic rename is durable.
 fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
@@ -410,8 +235,7 @@ fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
             .mode(0o600)
             .open(path)
             .with_context(|| format!("opening {} for owner-only write", path.display()))?;
-        // Defensive: enforce mode even on pre-existing files (where
-        // `OpenOptions::mode` is a no-op).
+        // `OpenOptions::mode` is a no-op on a pre-existing file, so the mode is set again. Why: #255.
         let perms = std::fs::Permissions::from_mode(0o600);
         std::fs::set_permissions(path, perms)
             .with_context(|| format!("setting 0o600 on {}", path.display()))?;
@@ -428,10 +252,8 @@ fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-/// Which way an atomic record write ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Committed {
-    /// This call put the record in place.
     Created,
     /// A write-once target already existed; it was left untouched.
     AlreadyPresent,
@@ -439,10 +261,8 @@ pub(crate) enum Committed {
 
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A sibling temp path unique per CALL (pid plus a process-wide counter), so two
-/// writers in one process never share a temp inode (#3074). A crash between the
-/// temp write and the commit leaves a `.<name>.tmp.*` orphan; readers only ever
-/// open the final name, so it is harmless.
+/// (#3074) Unique per call (pid plus a counter), so two writers in one process never share a temp inode. A crash
+/// leaves a harmless `.<name>.tmp.*` orphan; readers open only the final name.
 fn unique_tmp_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
     let name = path
         .file_name()
@@ -452,7 +272,6 @@ fn unique_tmp_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
     Ok(path.with_file_name(format!(".{name}.tmp.{}.{seq}", std::process::id())))
 }
 
-/// Create `path` (which must not exist) with mode `0o600`, write `bytes`, fsync.
 fn write_new_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut opts = fs::OpenOptions::new();
@@ -472,9 +291,8 @@ pub(crate) fn link_unsupported(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied)
 }
 
-/// Write-once, last-resort path for filesystems without hard links: still
-/// `create_new` on the final name (a second writer is refused), and a failed
-/// write removes its partial file rather than leaving a torn record.
+/// (#3074) Write-once fallback for link-less filesystems: still `create_new`, and a failed write removes its partial
+/// file rather than leaving a torn record.
 pub(crate) fn create_new_in_place(path: &std::path::Path, bytes: &[u8]) -> Result<Committed> {
     match write_new_owner_only(path, bytes) {
         Ok(()) => Ok(Committed::Created),
@@ -486,18 +304,8 @@ pub(crate) fn create_new_in_place(path: &std::path::Path, bytes: &[u8]) -> Resul
     }
 }
 
-/// Write a record that must never be overwritten (#3074). The bytes go to a
-/// unique temp file, are fsynced, then hard-linked to `path`: the link fails with
-/// `AlreadyExists` instead of replacing, so a second writer is refused and a
-/// reader never sees a torn file. `before_commit` runs between the temp write
-/// and the link; tests inject a failure there to simulate a crash.
-///
-/// On a filesystem that cannot hard-link (`Unsupported` / `PermissionDenied`)
-/// the commit falls back to `create_new` on the final name. That fallback is
-/// write-once but NOT crash-atomic: a crash mid-write leaves a torn record,
-/// which is why a failed write removes its partial file. It runs on FAT/exFAT,
-/// some network and FUSE mounts, and similar link-less volumes, never on APFS
-/// or ext4.
+/// (#3074) Write-once: temp, fsync, then a hard link, which fails rather than replaces, so no reader sees a torn file.
+/// A link-less volume (FAT, some network or FUSE mounts) falls back to `create_new`, which is not crash-atomic.
 pub(crate) fn commit_write_once(
     path: &std::path::Path,
     bytes: &[u8],
@@ -506,8 +314,7 @@ pub(crate) fn commit_write_once(
     commit_write_once_with(path, bytes, before_commit, |a, b| fs::hard_link(a, b))
 }
 
-/// [`commit_write_once`] with the link call injectable, so tests can force the
-/// link-less fallback arm (#3074). Production passes `fs::hard_link`.
+/// (#3074) [`commit_write_once`] with the link call injectable, so tests can force the link-less fallback.
 pub(crate) fn commit_write_once_with(
     path: &std::path::Path,
     bytes: &[u8],
@@ -531,9 +338,7 @@ pub(crate) fn commit_write_once_with(
     Ok(Committed::AlreadyPresent)
 }
 
-/// Replace an existing record atomically (#3074): unique temp, fsync, rename. A
-/// failure before the rename leaves the previous committed bytes intact.
-/// `before_commit` is the same crash-injection seam as [`commit_write_once`].
+/// (#3074) Unique temp, fsync, rename: a failure before the rename leaves the previous bytes intact.
 pub(crate) fn replace_atomic(
     path: &std::path::Path,
     bytes: &[u8],
@@ -553,8 +358,6 @@ pub(crate) fn replace_atomic(
     fsync_dir(dir).with_context(|| format!("fsync dir {}", dir.display()))
 }
 
-/// `fsync(2)` a directory so a rename(2) that landed inside it reaches
-/// stable storage. POSIX-only — on non-Unix this is a no-op.
 pub(crate) fn fsync_dir(dir: &std::path::Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -571,12 +374,8 @@ pub(crate) fn fsync_dir(dir: &std::path::Path) -> Result<()> {
     }
 }
 
-// ─── Load-by-id ────────────────────────────────────────────────────────
 
-/// Load a phase by its fully-qualified (mission, phase) coordinates. O(1).
-/// Production routes through `load_phase_by_id` (the CLI verbs accept a bare
-/// phase id and discover the mission from the JSON itself); only the tests
-/// have both ids in scope.
+/// Only tests have both ids in scope; production goes through `load_phase_by_id`.
 #[cfg(test)]
 pub(crate) fn load_phase(mission_id: &str, phase_id: &str) -> Result<Phase> {
     let path = phase_path(mission_id, phase_id);
@@ -591,14 +390,8 @@ pub(crate) fn load_phase(mission_id: &str, phase_id: &str) -> Result<Phase> {
     parse_state(StateKind::Phase, &path, &text)
 }
 
-/// Load a phase by phase-id alone — scans every mission's phases dir
-/// and returns the first match. Used by the operator CLI which accepts
-/// `darkmux phase start <id>` without a mission qualifier.
-///
-/// If two missions both contain a phase with this id (possible only
-/// during a partial #148 migration since post-migration the uniqueness
-/// is per-mission), the first match in `(mission_id, phase_id)` sort
-/// order wins and a flow record is emitted.
+/// (#148) Scans every mission for a bare phase id. A duplicate is possible only mid-migration: the first in
+/// `(mission_id, phase_id)` order wins and a flow record says so.
 pub(crate) fn load_phase_by_id(phase_id: &str) -> Result<Phase> {
     let all = load_phases()?;
     let mut matches: Vec<&Phase> = all.iter().filter(|s| s.id == phase_id).collect();
@@ -609,8 +402,6 @@ pub(crate) fn load_phase_by_id(phase_id: &str) -> Result<Phase> {
         ),
         [_one] => Ok(matches.remove(0).clone()),
         _ => {
-            // Multiple matches — should be impossible post-migration. Pick
-            // deterministically and emit a warning flow record.
             matches.sort_by_key(|s| (s.mission_id.as_str(), s.id.as_str()));
             let chosen = matches[0];
             let count = matches.len();
@@ -643,11 +434,7 @@ pub(crate) fn load_phase_by_id(phase_id: &str) -> Result<Phase> {
     }
 }
 
-/// (#1433) Read a mission by id for a caller that needs its current status —
-/// `envelope::finalize_mission` classifies a `mission_close` refusal (benign
-/// already-Finalized vs genuine drift) off this. Thin pub(crate) wrapper over the
-/// private loader; the `Err` (missing file, parse failure) is itself treated
-/// as "unknown status" by the classifier.
+/// (#1433) `envelope::finalize_mission` classifies a `mission_close` refusal off this; an `Err` reads as unknown status.
 pub(crate) fn load_mission_by_id(id: &str) -> Result<Mission> {
     load_mission(id)
 }
@@ -662,11 +449,8 @@ fn load_mission(id: &str) -> Result<Mission> {
     parse_state(StateKind::Mission, &path, &text)
 }
 
-// ─── Flow record emission ──────────────────────────────────────────────
 
-/// The mission's own run session: every lifecycle record of the mission
-/// lands under it. `None` (said on stderr) for an empty id, which names no
-/// run and so has nowhere to record.
+/// The mission's own run session; `None` (said on stderr) for an empty id, which names no run.
 fn mission_session(mission_id: &str) -> Option<SessionId> {
     match RunId::mission(mission_id) {
         Ok(run) => Some(SessionId::run(run)),
@@ -687,14 +471,8 @@ fn emit_phase_transition_record(phase_id: &str, mission_id: &str, action: darkmu
     });
 }
 
-/// (#1959) Payload-carrying variant — lets a caller that mints a mission
-/// with its own numbers (the crawl launcher's `workspace`/`units_in_plan`/
-/// `units_selected`/`est_tokens`/`sources` on start;
-/// `units_completed`/`errored`/`skipped`/`not_run`/`findings`/tokens/
-/// `stopped_by`/`model` on close) put them on the SAME `mission start`/
-/// `mission close` record every other mission emits, instead of a
-/// second, bespoke record beside it. Every existing caller routes through
-/// the 3-arg wrapper above with `payload: None` — behavior unchanged.
+/// (#1959) Puts a launcher's own numbers on the same `mission start`/`close` record every mission emits, never a
+/// second bespoke record.
 fn emit_mission_transition_record_with_reasoning_and_payload(
     mission_id: &str,
     action: darkmux_flow::FlowAction,
@@ -702,9 +480,6 @@ fn emit_mission_transition_record_with_reasoning_and_payload(
     payload: Option<serde_json::Value>,
 ) {
     let Some(session) = mission_session(mission_id) else { return };
-    // The launcher's own outcome document: an object whose keys the mission's
-    // config chose, so the record carries it as an open payload. A value that
-    // is not an object carries none.
     let outcome = match payload {
         Some(serde_json::Value::Object(map)) => Some(OpenPayload(map)),
         _ => None,
@@ -723,43 +498,11 @@ fn emit_mission_transition_record_with_reasoning_and_payload(
     });
 }
 
-// ─── Graph-truth invariant reconcile (#1504) ───────────────────────────
-//
-// The mission graph is only ever drawn correctly when a terminal parent
-// never contains a live child: a `Complete` Phase can't contain a
-// `Running`/`Planned` Step, and a `Finalized` Mission can't contain a
-// `Running`/`Planned` Phase — otherwise the graph draws the impossible
-// (a live node upstream of a complete one, #1504's exact repro: a
-// Finalized review mission's `adjudicate` Phase read Complete while its
-// `review-judge-step` was still persisted `running`).
-//
-// Enforced PHYSICALLY at the two mutation chokepoints every caller in this
-// codebase already routes through (`grep` confirms `phase_complete`/
-// `phase_abandon`/`mission_close_with_reasoning` are the ONLY places a
-// Phase reaches Complete/Abandoned or a Mission reaches Finalized) rather
-// than as a separate helper callers have to remember to invoke — the
-// invariant lives in the write path itself, so no future caller can bypass
-// it by forgetting a reconcile call.
+// (#1504) A terminal parent never holds a live child. Enforced inside `phase_complete`, `phase_abandon` and
+// `mission_close_with_reasoning`, the only writes of those terminals, so no caller can skip it.
 
-/// Roll every non-terminal (`Planned`/`Running`) Step under `phase_id` to
-/// `NodeStatus::Abandoned` — called from [`phase_complete`]/[`phase_abandon`]
-/// so a Phase can never persist a terminal status while a Step it contains
-/// is still live. `Abandoned`, not `Error`: this function has no visibility
-/// into whether a live Step's own work actually failed (that's the
-/// scheduler's call, made via its own Error path before this ever runs) —
-/// `Abandoned` is the honest label for "superseded by the Phase closing
-/// around it," matching `phase_abandon`'s own semantics one level up.
-/// Best-effort throughout (matches `finalize_mission`'s documented
-/// discipline): a load/save hiccup here must never block the Phase
-/// transition that already succeeded — only the Step's own on-disk record
-/// would lag, reconcilable via a future `mission finalize`/`abort` re-run.
-///
-/// This is a DEFENSIVE BACKSTOP for `Running` steps — it should rarely fire
-/// on a healthy run. When it genuinely rolls a `Running` step (never on the
-/// common no-op path), it `eprintln!`s a named warning so the operator sees
-/// the backstop actually caught something, matching the drift-warning
-/// style `finalize_mission` already uses. A `Planned` step reconciled here
-/// is NOT the backstop firing — see the per-case branch below.
+/// (#1504) `Abandoned`, not `Error`: this cannot see whether a live step failed. Best-effort; it warns only for a
+/// `Running` step, a real backstop catch (#1959).
 fn reconcile_phase_steps_terminal(mission_id: &str, phase_id: &str) -> Vec<String> {
     let Ok(steps) = load_steps_for_phase(mission_id, phase_id) else {
         return Vec::new();
@@ -771,21 +514,12 @@ fn reconcile_phase_steps_terminal(mission_id: &str, phase_id: &str) -> Vec<Strin
         }
         let was_running = step.status == NodeStatus::Running;
         step.status = NodeStatus::Abandoned;
-        // Abandoned because an operator stopped the run: named, so the step
-        // reads "aborted" as the run's row does (`Step::stop_reason`).
+        // Named, so the step reads "aborted" as the run's row does (#3158).
         step.stop_reason = darkmux_types::interrupt::stop_reason().map(str::to_string);
         if step.completed_ts.is_none() {
             step.completed_ts = Some(now_unix());
         }
-        // (#1959 merge-gate finding 3 / round-3 CONSIDER 5) Only a
-        // `Running` step reconciled here is a genuine anomaly — it was
-        // picked up and then orphaned, hence the "#1504 defensive
-        // backstop" wording. A `Planned` step never started; a
-        // phase-level stop (kill file / interrupt / an early error)
-        // leaving it Planned is the EXPECTED shape of "we stopped early,"
-        // not a defect the backstop needs to flag — its `output` says so
-        // in plain, neutral terms instead of borrowing the backstop's
-        // language for a case that isn't one.
+        // (#1959) Only an orphaned `Running` step is an anomaly; a `Planned` one left by an early stop gets neutral output.
         if step.output.is_none() {
             step.output = Some(if was_running {
                 format!(
@@ -810,30 +544,8 @@ fn reconcile_phase_steps_terminal(mission_id: &str, phase_id: &str) -> Vec<Strin
     warned
 }
 
-/// (#2310 fix-loop C2 / C2-2) Roll every non-terminal (`Planned`/`Running`)
-/// Step that sits under an ALREADY-TERMINAL phase — or under any phase of
-/// an already-terminal mission — to `Abandoned`. Returns the ids it rolled.
-///
-/// **Why this exists.** The two step-level drift rules (`mission status`'s
-/// `phase-terminal-live-step` / `mission-terminal-live-step`) suggest
-/// `darkmux mission finalize <id>`. But every mission those rules can fire
-/// on is already terminal, and [`mission_terminal_with_reasoning_and_payload`]
-/// bails `"already Finalized"` BEFORE calling
-/// [`reconcile_mission_phases_terminal`] — and that reconcile only routes
-/// through `phase_abandon`, which refuses an already-Complete phase, so
-/// even a first close never reaches a live step under one. The remedy the
-/// board printed therefore changed nothing and the row was permanent.
-///
-/// This closes both gaps from one place, and is what makes the suggestion
-/// honest. Idempotent (a terminal step is skipped) and best-effort
-/// throughout, matching every other reconcile in this module: a load/save
-/// hiccup degrades the board VIEW, never the terminal transition that
-/// already succeeded.
-///
-/// Distinct from [`reconcile_phase_steps_terminal`] on purpose: that one is
-/// the phase state machine's own guard, fired BY a transition and scoped to
-/// the phase making it. This one is the whole-mission reconcile an operator
-/// runs AFTER the fact, over phases whose transitions are long past.
+/// (#2310) Rolls live steps under an already-terminal phase or mission, which `phase_abandon` cannot reach, so the
+/// drift rules' `mission finalize` remedy clears the row. Idempotent and best-effort.
 pub fn reconcile_terminal_steps(mission_id: &str) -> Vec<String> {
     let Ok(mission) = load_mission(mission_id) else {
         return Vec::new();
@@ -861,10 +573,6 @@ pub fn reconcile_terminal_steps(mission_id: &str) -> Vec<String> {
             if step.completed_ts.is_none() {
                 step.completed_ts = Some(now_unix());
             }
-            // Names WHICH invariant was violated — a phase that closed
-            // around this step, or a mission that did — so the operator
-            // reads the cause off the step rather than re-deriving it from
-            // the board row that sent them here.
             let scope = if phase_terminal {
                 format!("phase `{}` already terminal", phase.id)
             } else {
@@ -880,20 +588,8 @@ pub fn reconcile_terminal_steps(mission_id: &str) -> Vec<String> {
     rolled
 }
 
-/// Roll every non-terminal (`Planned`/`Running`) Phase belonging to
-/// `mission_id` to `Abandoned` — called from [`mission_close_with_reasoning`]
-/// so a Mission can never persist `Finalized` while a Phase it contains is
-/// still live. Routes through [`phase_abandon`] itself (not a raw status
-/// write) so the phase-level reconcile above cascades automatically: one
-/// call here closes BOTH invariant gaps (mission→phase and, transitively,
-/// phase→step) from a single entry point. Best-effort — a `phase_abandon`
-/// refusal (should be unreachable; the filter above only ever selects
-/// `Planned`/`Running`, both legal `phase_abandon` sources) is swallowed,
-/// same discipline as every other lifecycle transition in this module.
-///
-/// Same defensive-backstop framing as [`reconcile_phase_steps_terminal`]:
-/// a genuinely rolled phase (never the common no-op path) gets a named
-/// `eprintln!` warning.
+/// (#1504) Routes through [`phase_abandon`] so each phase's step reconcile cascades too. Best-effort; a genuinely
+/// rolled phase gets a named warning.
 fn reconcile_mission_phases_terminal(mission_id: &str) {
     let Ok(phases) = load_phases() else {
         return;
@@ -906,10 +602,7 @@ fn reconcile_mission_phases_terminal(mission_id: &str) {
     }
 }
 
-/// The warning for a phase found live while its mission reached a terminal
-/// state. It says what happened to the phase: "reconciled" only when the
-/// abandon went through; a phase the abandon refused (a status a newer
-/// darkmux wrote, #3035) is said to be left as it is, with the refusal.
+/// (#3035) Says "reconciled" only when the abandon went through; a refused one is reported as left alone.
 fn reconcile_phase_warning(mission_id: &str, phase: &Phase, refused: Option<&anyhow::Error>) -> String {
     match refused {
         None => format!(
@@ -925,48 +618,18 @@ fn reconcile_phase_warning(mission_id: &str, phase: &Phase, refused: Option<&any
     }
 }
 
-/// (#1504) Reconcile a `mission launch` failure that happened AFTER
-/// `mission.json` was written to disk (a partial mint — e.g. a later
-/// `save_phase` call failed, or the mission was minted but a subsequent
-/// post-mint step like `save_config_snapshot` errored before the scheduler
-/// ever ran). Without this, a `?`-propagated error from one of those calls
-/// strands a fresh, permanently-`Active` mission on disk with no envelope —
-/// and since #1503 made every launch mint a UNIQUE run id, a repeated
-/// failing launch no longer converges onto one reused instance the way the
-/// old derive-from-inputs id used to; each failed attempt mints (and, absent
-/// this call, strands) its OWN mission.
-///
-/// A failure BEFORE `mission.json` was ever written (e.g. the pre-mint
-/// collision bail-out) has nothing to reconcile — `mission_path` not
-/// existing is the signal this function uses to no-op cleanly rather than
-/// erroring on a missing mission.
-///
-/// Closes the mission through an `Error` envelope (#3074 review: `Aborted`
-/// means a human tore the run down, which a mint failure is not). The #1504
-/// reconcile rolls any Planned/Running phases — and, transitively, their
-/// steps — to `Abandoned` first, so the mission reaches an honest terminal
-/// state with no live children left behind.
-/// Best-effort: a terminal-transition refusal is swallowed
-/// (mirrors `finalize_mission`'s own discipline) — the caller's original
-/// error is what propagates; this is defensive cleanup, never the primary
-/// failure signal.
+/// (#1504) Closes a partly minted mission through an `Error` envelope (#3074) so a failed launch never strands an
+/// `Active` mission. A no-op when `mission.json` was never written; best-effort, the caller's error propagates.
 pub fn reconcile_mint_failure(mission_id: &str, reason: &str) {
     reconcile_mint_failure_with_payload(mission_id, reason, None);
 }
 
-/// (#1959) Payload-carrying variant — lets a caller that already knows
-/// SOME numbers about the failed run (the crawl launcher's `workspace`/
-/// `units_in_plan`/`units_selected`, all-zero completion counts, a
-/// `stopped_by: "error"`) put them on the mint-failure `mission close`/
-/// `mission abort` record, instead of the bare unpayloaded terminal every
-/// other caller gets. Every existing caller routes through the 2-arg
-/// wrapper above with `payload: None` — behavior unchanged.
+/// (#1959) Puts a launcher's known numbers on the mint-failure terminal record.
 pub fn reconcile_mint_failure_with_payload(mission_id: &str, reason: &str, payload: Option<serde_json::Value>) {
     if !mission_path(mission_id).is_file() {
         return; // never minted — nothing on disk to reconcile
     }
-    // This is the strand-fix helper itself — it must never strand silently.
-    // `finalize_mission_with_payload` reports a refused close loudly itself.
+    // (#1504) This helper must never strand silently; `finalize_mission_with_payload` reports a refused close itself.
     let phase_ids: Vec<String> = load_mission(mission_id)
         .map(|m| m.phase_ids)
         .unwrap_or_default()
@@ -980,62 +643,15 @@ pub fn reconcile_mint_failure_with_payload(mission_id: &str, reason: &str, paylo
     crate::envelope::finalize_mission_with_payload(&envelope, payload);
 }
 
-// ─── Phase transitions ─────────────────────────────────────────────────
 
-/// `phase start <id>` — Planned/Abandoned → Running.
-/// Sets `started_ts = now()`; clears `abandoned_ts` if it was set.
-///
-/// (#1507) Also refuses when the owning mission has already reached a
-/// terminal status (`Finalized`/`Aborted`). Without this, `phase_start`
-/// could re-liven a phase inside a mission #1504 already closed — the
-/// mission↔phase terminality invariant #1504 enforces at the
-/// finalize/abort chokepoint (a mission can't be MADE terminal with a live
-/// phase) was silently reversible from the START side (a terminal
-/// mission's phase could be re-STARTED). The #1463 retirement of the old
-/// "Finalized mission with a non-terminal phase" drift arm assumed that
-/// shape was unreachable once finalize/abort started reconciling their
-/// phases; this guard is what keeps that assumption true for the RE-LIVEN
-/// door specifically (see [`phase_start_for_reconcile`] for the other
-/// door this deliberately leaves open).
-///
-/// Fails open when the owning mission can't be loaded (missing,
-/// unparseable, or an unrecognized-on-this-binary status) — this is a
-/// judgment call, not a guarantee: `classify_mission_close_refusal`
-/// (`envelope.rs`) treats the same "can't be read" shape as loud Drift,
-/// and on paper this guard could too. It doesn't, for two concrete
-/// reasons rather than symmetry with that function (which is a dedicated
-/// close-time anomaly classifier, not a guard on a hot mutating call): a
-/// phase with no `mission.json` at all must stay startable, and a
-/// corrupt/unreadable `mission.json`
-/// blocking every phase under it forever is a worse failure than the one
-/// this guard exists to prevent. So: refused when the mission's
-/// terminality is OBSERVABLE, not exhaustively guaranteed.
+/// (#1507) Refuses when the owning mission is terminal, so a closed mission's phase cannot be re-livened. Fails open
+/// when the mission cannot be loaded: a phase without a readable `mission.json` must stay startable.
 pub fn phase_start(id: &str) -> Result<Phase> {
     phase_start_impl(id, true)
 }
 
-/// The reconcile-only door — used ONLY by the whole-mission terminal's own
-/// teardown (`coder_phase::teardown_and_terminate_phase`,
-/// `mission_launch::close_grown_nothing_phase`), which relies on the
-/// Planned → Running → Complete/Abandoned idiom as a STEPPING STONE to
-/// CLOSE a phase, because `phase_complete`/`phase_abandon` only transition
-/// out of Running.
-///
-/// That idiom has to keep working precisely when the owning mission is
-/// ALREADY terminal — `mission finalize`/`mission abort` re-run against a
-/// mission that's terminal but still holds a stray Planned phase (a real
-/// on-disk shape `terminate_mission` explicitly anticipates in its own
-/// reconcile-steps comment) is the case this exists for. Guarding this
-/// door with [`phase_start`]'s terminal-mission check would refuse the
-/// only path that can still close the phase, stranding it Planned forever
-/// — the #1507 re-liven fix regressing the #1504 invariant it exists to
-/// protect. Everything else `phase_start` checks (the phase-status match:
-/// still errors on `Running`/`Complete`) is unchanged; the mission-terminal
-/// check is intentionally the only thing this variant drops. `pub` (its
-/// two callers live in the `darkmux` binary crate, not here), but not a
-/// CLI-reachable verb — the operator/CLI surface has no standalone `phase
-/// start` (#1463 retired the `phase` family), so there is no door for this
-/// to leak the re-liven guard's refusal through by accident.
+/// (#1507) The reconcile-only door: teardown steps a phase through Running to close it even under a terminal mission.
+/// Drops only the terminal-mission check, and no CLI verb reaches it.
 pub fn phase_start_for_reconcile(id: &str) -> Result<Phase> {
     phase_start_impl(id, false)
 }
@@ -1070,12 +686,7 @@ fn phase_start_impl(id: &str, refuse_terminal_mission: bool) -> Result<Phase> {
     Ok(phase)
 }
 
-/// `phase complete <id>` — Running → Complete (terminal).
-///
-/// (#1504) Reconciles every Step under this Phase to a terminal status as
-/// part of the transition — see [`reconcile_phase_steps_terminal`]. A Phase
-/// can never persist Complete while a Step it contains is still
-/// `Planned`/`Running`.
+/// (#1504) Reconciles the phase's steps first: see [`reconcile_phase_steps_terminal`].
 pub fn phase_complete(id: &str) -> Result<Phase> {
     let mut phase = load_phase_by_id(id)?;
     match phase.status {
@@ -1085,12 +696,7 @@ pub fn phase_complete(id: &str) -> Result<Phase> {
         PhaseStatus::Complete => bail!("phase `{id}` is already Complete"),
         PhaseStatus::Unknown => return Err(unknown_status("phase", id)),
     }
-    // (#1504) Reconcile the phase's own Steps BEFORE writing its terminal
-    // status — a crash between the two writes then leaves disk in the LEGAL
-    // shape (a still-Running phase with its live steps already reconciled to
-    // Abandoned), never the #1504 shape (a Complete phase with a live step).
-    // Mirrors how `mission_close_with_reasoning` already reconciles its
-    // phases before saving its own terminal status.
+    // (#1504) Reconcile before the terminal write, so a crash between the two leaves a legal shape on disk.
     reconcile_phase_steps_terminal(&phase.mission_id, id);
     phase.status = PhaseStatus::Complete;
     phase.completed_ts = Some(now_unix());
@@ -1099,13 +705,7 @@ pub fn phase_complete(id: &str) -> Result<Phase> {
     Ok(phase)
 }
 
-/// `phase abandon <id>` — Planned/Running → Abandoned.
-/// Cannot abandon a `Complete` phase (terminal in the other direction).
-///
-/// (#1504) Reconciles every Step under this Phase to a terminal status as
-/// part of the transition — see [`reconcile_phase_steps_terminal`]. A Phase
-/// can never persist Abandoned while a Step it contains is still
-/// `Planned`/`Running`.
+/// (#1504) Reconciles the phase's steps first: see [`reconcile_phase_steps_terminal`].
 pub fn phase_abandon(id: &str) -> Result<Phase> {
     let mut phase = load_phase_by_id(id)?;
     match phase.status {
@@ -1114,9 +714,7 @@ pub fn phase_abandon(id: &str) -> Result<Phase> {
         PhaseStatus::Complete => bail!("phase `{id}` is Complete — can't abandon a finished phase"),
         PhaseStatus::Unknown => return Err(unknown_status("phase", id)),
     }
-    // (#1504) Reconcile BEFORE writing the phase's own terminal status — see
-    // `phase_complete`'s matching comment for why (a crash mid-write leaves
-    // the legal shape, never the impossible one).
+    // (#1504) Reconcile before the terminal write: see `phase_complete`.
     reconcile_phase_steps_terminal(&phase.mission_id, id);
     phase.status = PhaseStatus::Abandoned;
     phase.abandoned_ts = Some(now_unix());
@@ -1125,26 +723,17 @@ pub fn phase_abandon(id: &str) -> Result<Phase> {
     Ok(phase)
 }
 
-/// (#3035) The refusal for a mission or phase whose status a newer darkmux
-/// wrote and this build cannot place: no verb moves it, since a transition
-/// from a state this build does not know cannot be checked.
+/// (#3035) A transition from a state this build does not know cannot be checked, so no verb moves it.
 fn unknown_status(what: &str, id: &str) -> anyhow::Error {
     anyhow::anyhow!("{what} `{id}` has a status this darkmux does not know (written by a newer darkmux). Upgrade darkmux.")
 }
 
-// ─── Mission transitions ───────────────────────────────────────────────
 
-/// Begin a mission: stamps `started_ts = now()`. NOT idempotent: an already
-/// started or terminal mission errors, so `started_ts` stays the one
-/// ground-truth instant. Callers: `mission launch` and the crew-of-one
-/// dispatch path.
+/// (#2954) Not idempotent: an already started or terminal mission errors, so `started_ts` stays the one ground-truth instant.
 pub fn mission_start_with_reasoning(id: &str, reasoning: Option<&str>) -> Result<Mission> {
     mission_start_with_reasoning_and_payload(id, reasoning, None)
 }
 
-/// (#1959) Payload-carrying variant — see
-/// `emit_mission_transition_record_with_reasoning_and_payload`'s doc. The
-/// crawl launcher's own caller.
 pub fn mission_start_with_reasoning_and_payload(
     id: &str,
     reasoning: Option<&str>,
@@ -1169,16 +758,10 @@ pub fn mission_start_with_reasoning_and_payload(
     Ok(mission)
 }
 
-/// (#3124) The `mission.start` payload key naming the config the run was
-/// launched from (`MissionSpec::config_id`): `dispatch` for a bare
-/// `darkmux dispatch`, the config's own id for a `mission launch`. It is
-/// what lets a machine that holds no `mission.json` for a peer's run decide
-/// its kind the same way the owning machine does (FLOW 2.2.0).
+/// (#3124) Lets a machine without a peer run's `mission.json` decide its kind as the owner does (FLOW 2.2.0).
 pub const MISSION_START_CONFIG_ID_KEY: &str = "config_id";
 
-/// Put the spec's config id on the start payload. The spec is the authority
-/// for it, so it replaces a caller's key of the same name; a mission with no
-/// spec adds nothing, and a payload that is not an object is left as it is.
+/// (#3124) The spec is the authority, so it replaces a caller's key of the same name.
 fn with_config_id(payload: Option<serde_json::Value>, config_id: Option<&str>) -> Option<serde_json::Value> {
     let Some(config_id) = config_id else { return payload };
     let mut payload = payload.unwrap_or_else(|| serde_json::Value::Object(Default::default()));
@@ -1188,26 +771,13 @@ fn with_config_id(payload: Option<serde_json::Value>, config_id: Option<&str>) -
     Some(payload)
 }
 
-/// (#1504) Reconciles every non-terminal Phase belonging to this mission to
-/// `Abandoned` (which itself cascades into each abandoned Phase's own Step
-/// reconcile — see [`reconcile_mission_phases_terminal`]) BEFORE closing —
-/// a Mission can never persist `Finalized` while a Phase it contains is
-/// still `Planned`/`Running`.
+/// (#1504) Abandons every live phase first, cascading into their steps: a Finalized mission never holds a live phase.
 pub fn mission_close_with_reasoning(id: &str, reasoning: Option<&str>) -> Result<Mission> {
     mission_terminal_with_reasoning(id, MissionStatus::Finalized, reasoning)
 }
 
-/// (#1627) Drive a mission to a TERMINAL status — `Finalized` for the success
-/// path, `Aborted` for a teardown.
-///
-/// Both were `Finalized` before this, so a review that completed and a review
-/// someone killed were indistinguishable on disk and on the board. Measured
-/// when this landed: 6 of 51 phase-bearing missions read `FINALIZED` with ZERO
-/// phases complete. A status column that cannot tell success from teardown is
-/// not a status column.
-///
-/// Reconciliation is identical for both — whichever terminal it lands on, no
-/// live phase may survive it (#1504).
+/// (#1627) `Finalized` for success, `Aborted` for a teardown, so the board tells them apart. Both reconcile every live
+/// phase first (#1504).
 pub fn mission_terminal_with_reasoning(
     id: &str,
     terminal: MissionStatus,
@@ -1216,10 +786,6 @@ pub fn mission_terminal_with_reasoning(
     mission_terminal_with_reasoning_and_payload(id, terminal, reasoning, None)
 }
 
-/// (#1959) Payload-carrying variant — see
-/// `emit_mission_transition_record_with_reasoning_and_payload`'s doc. The
-/// crawl launcher's own caller (via `mission_close_with_reasoning`'s
-/// terminal-status-Finalized shape).
 pub fn mission_terminal_with_reasoning_and_payload(
     id: &str,
     terminal: MissionStatus,
@@ -1239,9 +805,7 @@ pub fn mission_terminal_with_reasoning_and_payload(
     }
     reconcile_mission_phases_terminal(id);
     mission.status = terminal;
-    // `finalized_ts` is the one terminal timestamp — the field name predates
-    // the split and stays, because "when did this mission end" is the same
-    // question either way. `status` is what says HOW it ended.
+    // (#1627) `finalized_ts` is the one terminal timestamp for either status; `status` says how it ended.
     mission.finalized_ts = Some(now_unix());
     save_mission(&mission)?;
     let action = if matches!(terminal, MissionStatus::Aborted) {
@@ -1253,42 +817,15 @@ pub fn mission_terminal_with_reasoning_and_payload(
     Ok(mission)
 }
 
-// (#1503) `mission_reopen_with_reasoning` (Finalized → Active, #1372) is
-// removed. Its only caller was `mission_launch::ensure_mission_and_phases_
-// with_provenance`'s Finalized→reopen branch, which existed to service the
-// implicit "relaunch the same derived id" resume path — the exact category
-// error #1503 fixes (AI work is non-deterministic; two launches of the same
-// config+inputs are two DIFFERENT runs, not one to reopen). A mission's id
-// is now minted uniquely per launch, so no launch ever revisits an existing
-// Finalized mission's id, and this function has no remaining caller. An
-// explicit, human-operator-facing `darkmux mission reopen` verb (resuming a
-// NAMED run id on purpose) remains a legitimate future feature — out of
-// scope here — and would reintroduce this same state transition when built.
 
-// ─── Tests ──────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{Mission, MissionStatus, Phase, PhaseStatus};
 
-    /// (#2697) A thin alias over the ONE guard
-    /// ([`darkmux_types::test_isolation::IsolatedState`]), which pins
-    /// EVERY darkmux write destination under a single throwaway root.
-    ///
-    /// It used to pin two variables by hand — `DARKMUX_HOME` and
-    /// `DARKMUX_FLOWS_DIR` — which is the per-variable pattern that
-    /// produced this bug class: each guard knows about the destinations
-    /// whose leak somebody already noticed and is silent about the rest,
-    /// so every newly-added destination leaks until the next incident.
-    /// One list, in one place, kept honest by the resolvers themselves
-    /// (`darkmux-doctor`'s
-    /// `the_guards_variable_list_covers_every_destination_the_resolvers_read`).
-    ///
-    /// The flows dir a test needs to read back is `guard.join("flows")`,
-    /// the subpath `PINNED_STATE_VARS` documents for `DARKMUX_FLOWS_DIR`.
-    ///
-    /// Callers must hold `#[serial_test::serial]`, exactly as before.
+    /// (#2697) An alias over the one isolation guard, which pins every darkmux write destination; callers hold
+    /// `#[serial_test::serial]`.
     type CrewGuard = darkmux_types::test_isolation::IsolatedState;
 
     fn seed_phase(id: &str, status: PhaseStatus) -> Phase {
@@ -1326,7 +863,6 @@ mod tests {
         m
     }
 
-    // ─── Phase state machine ─────────────────────────────────────────
 
     #[serial_test::serial]
     #[test]
@@ -1374,13 +910,7 @@ mod tests {
         assert!(updated.abandoned_ts.is_none(), "restart clears abandoned_ts");
     }
 
-    // (#1507) A terminal mission's phases are frozen — `phase_start` must
-    // refuse to re-liven one, on BOTH terminal statuses, and must still
-    // allow the legitimate recovery path (Abandoned → Running) on any
-    // non-terminal mission status. Four cases below enumerate every arm of
-    // the guard's `match mission.status`; the "mission can't be loaded"
-    // exit is exercised implicitly by every OTHER phase_start test above
-    // and below, none of which seed a mission at all.
+    // (#1507) One case per arm of the guard's `match mission.status`; every other test covers the unloadable-mission arm.
 
     #[serial_test::serial]
     #[test]
@@ -1393,8 +923,6 @@ mod tests {
         assert!(err.to_string().contains("Finalized"), "{err}");
         assert!(err.to_string().contains("terminal"), "{err}");
 
-        // The phase itself must be untouched on disk — a refused
-        // transition is not a partial one.
         let on_disk = load_phase_by_id("s1507-fin").unwrap();
         assert_eq!(on_disk.status, PhaseStatus::Abandoned);
     }
@@ -1413,10 +941,6 @@ mod tests {
         assert_eq!(on_disk.status, PhaseStatus::Abandoned);
     }
 
-    /// INVERTED case: the same Abandoned → Running transition must still
-    /// succeed when the owning mission is Active — a one-directional test
-    /// here would block real recovery work (re-starting an abandoned
-    /// phase inside a mission that is very much still open).
     #[serial_test::serial]
     #[test]
     fn phase_start_succeeds_when_mission_active() {
@@ -1485,7 +1009,6 @@ mod tests {
         assert!(completed > started, "completed_ts ({completed}) > started_ts ({started})");
     }
 
-    // ─── Mission state machine ────────────────────────────────────────
 
     #[serial_test::serial]
     #[test]
@@ -1502,9 +1025,7 @@ mod tests {
     fn mission_start_errors_when_already_started() {
         let _g = CrewGuard::new();
         seed_mission("m2", MissionStatus::Active);
-        // First start sets the timestamp.
         let _ = mission_start_with_reasoning("m2", None).unwrap();
-        // Second start should error (already started — started_ts is set).
         let err = mission_start_with_reasoning("m2", None).unwrap_err();
         assert!(err.to_string().contains("already Active"));
     }
@@ -1528,10 +1049,7 @@ mod tests {
         assert!(err.to_string().contains("already Finalized"));
     }
 
-    // (#1503) `mission_reopen` tests removed alongside `mission_reopen_
-    // with_reasoning` itself — see the function's removal note above.
 
-    // ─── Graph-truth invariant reconcile (#1504) ────────────────────────
 
     fn seed_step(mission_id: &str, phase_id: &str, id: &str, status: crate::types::NodeStatus) -> crate::types::Step {
         let s = crate::types::Step {
@@ -1550,11 +1068,6 @@ mod tests {
         s
     }
 
-    /// The #1504 repro, at the exact mutation chokepoint: a phase completing
-    /// while one of its steps is still `running` (the live review-mission
-    /// evidence — `adjudicate` read `complete`, `review-judge-step` read
-    /// `running`, `completed_ts: null`). `phase_complete` must never persist
-    /// with a live step left behind.
     #[serial_test::serial]
     #[test]
     fn phase_complete_reconciles_a_running_step_to_abandoned() {
@@ -1575,8 +1088,6 @@ mod tests {
         assert!(step.output.is_some(), "the reconcile leaves a named reason on the step");
     }
 
-    /// Same invariant, the `Planned` (never-started) step variant — a phase
-    /// completing must reconcile a step that never even got picked up.
     #[serial_test::serial]
     #[test]
     fn phase_complete_reconciles_a_planned_step_to_abandoned() {
@@ -1590,18 +1101,7 @@ mod tests {
         assert_eq!(step.status, crate::types::NodeStatus::Abandoned);
     }
 
-    /// (#1959 merge-gate finding 3) The #1504 backstop's `eprintln!` warning
-    /// exists to flag a step that WAS running and got orphaned — a real
-    /// anomaly. It should not also fire for every `Planned` step a
-    /// deliberate stop (kill file / interrupt / an early error) leaves
-    /// behind before that step was ever picked up — that's not an anomaly,
-    /// it's the intended shape of "we stopped early." `reconcile_phase_
-    /// steps_terminal` returns the ids it actually warned about (the
-    /// `Running` ones) so this is observable without scraping stderr.
     #[serial_test::serial]
-    /// The steps a run abandons because an operator stopped it name the stop,
-    /// so they read "aborted" as the run's row does; with no stop they name
-    /// none and read "abandoned".
     #[test]
     #[serial_test::serial]
     fn a_step_abandoned_after_an_operator_stop_names_the_stop() {
@@ -1645,10 +1145,6 @@ mod tests {
         let running = load_step("test-mission", "p-warn", "mid-flight-step").unwrap();
         assert_eq!(planned.status, crate::types::NodeStatus::Abandoned, "still reconciled — just quietly");
         assert_eq!(running.status, crate::types::NodeStatus::Abandoned);
-        // (round-3 CONSIDER 5) A quietly-reconciled Planned step gets a
-        // neutral `output`, not the Running case's backstop wording — it
-        // was never picked up, so "defensive backstop" would misdescribe
-        // what happened to it.
         assert_eq!(planned.output.as_deref(), Some("not started: phase stopped early"));
         assert!(
             running.output.as_deref().unwrap_or("").contains("#1504 defensive backstop"),
@@ -1657,10 +1153,6 @@ mod tests {
         );
     }
 
-    /// (#2310 fix-loop C2 / C2-2) The whole-mission reconcile reaches a
-    /// live step under an ALREADY-Complete phase — the one place
-    /// `phase_abandon`'s own guard structurally cannot, because it refuses
-    /// a Complete phase outright.
     #[serial_test::serial]
     #[test]
     fn reconcile_terminal_steps_rolls_a_planned_step_under_a_complete_phase() {
@@ -1681,14 +1173,11 @@ mod tests {
             "{:?}",
             orphan.output
         );
-        // Terminal steps are untouched, and a second run is a no-op.
         let done = load_step("test-mission", "p-closed", "done-step").unwrap();
         assert_eq!(done.status, crate::types::NodeStatus::Complete);
         assert!(reconcile_terminal_steps("test-mission").is_empty(), "must be idempotent");
     }
 
-    /// An ACTIVE mission's still-running phase is live work, not drift —
-    /// the reconcile leaves it entirely alone.
     #[serial_test::serial]
     #[test]
     fn reconcile_terminal_steps_leaves_a_live_phase_of_an_active_mission_alone() {
@@ -1702,8 +1191,6 @@ mod tests {
         assert_eq!(step.status, crate::types::NodeStatus::Running);
     }
 
-    /// `phase_abandon` gets the same treatment as `phase_complete` — an
-    /// Abandoned phase can't leave a live step behind either.
     #[serial_test::serial]
     #[test]
     fn phase_abandon_reconciles_a_running_step_to_abandoned() {
@@ -1717,8 +1204,6 @@ mod tests {
         assert_eq!(step.status, crate::types::NodeStatus::Abandoned);
     }
 
-    /// A step already terminal (Complete/Abandoned/Error) is left completely
-    /// untouched by the reconcile — only live steps get rolled.
     #[serial_test::serial]
     #[test]
     fn phase_complete_leaves_already_terminal_steps_untouched() {
@@ -1726,8 +1211,7 @@ mod tests {
         seed_phase("p-mixed", PhaseStatus::Running);
         seed_step("test-mission", "p-mixed", "done-step", crate::types::NodeStatus::Complete);
         {
-            // Give the Complete step a distinguishing output so we can tell
-            // if the reconcile clobbered it.
+            // A distinguishing output shows whether the reconcile clobbered it.
             let mut s = load_step("test-mission", "p-mixed", "done-step").unwrap();
             s.output = Some("real output".to_string());
             save_step("test-mission", "p-mixed", &s).unwrap();
@@ -1740,20 +1224,6 @@ mod tests {
         assert_eq!(step.output.as_deref(), Some("real output"), "its real output survives untouched");
     }
 
-    /// The mission→phase half of the invariant: `mission_close_with_reasoning`
-    /// must never persist Finalized while a phase it contains is still
-    /// non-terminal — this is the `finalized_mission_with_open_phase` shape
-    /// `mission_status.rs`'s drift detector already knows about (#1463's own
-    /// finding), now prevented structurally at the source instead of merely
-    /// detected after the fact.
-    /// (#1627) A torn-down mission is a DISTINCT terminal from a completed one.
-    ///
-    /// `abort` used to write `Finalized` — the status whose own doc calls it
-    /// the SUCCESS path — so a review that finished and a review someone killed
-    /// were the same value on disk. Measured when this landed: 6 of 51
-    /// phase-bearing missions on the operator's machine read `FINALIZED` with
-    /// ZERO phases complete. Failures wearing the success label, which is the
-    /// one thing a status column must never do.
     #[serial_test::serial]
     #[test]
     fn an_aborted_mission_is_not_a_finalized_one() {
@@ -1774,22 +1244,16 @@ mod tests {
         );
         assert_ne!(m.status, MissionStatus::Finalized);
 
-        // The #1504 invariant is terminal-agnostic: no live phase survives
-        // EITHER terminal. An abort that left a Running phase behind would be
-        // the same strand bug, just under a new name.
         let phase = load_phase("test-mission", "still-running").unwrap();
         assert_eq!(phase.status, PhaseStatus::Abandoned);
 
-        // And it is genuinely terminal — a second teardown is refused, and the
-        // refusal names what it actually is rather than saying "Finalized".
         let err = mission_terminal_with_reasoning("test-mission", MissionStatus::Aborted, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("already Aborted"), "{err}");
     }
 
-    /// The success path is unchanged — this is the other half, and without it
-    /// a fix that made everything `Aborted` would pass the test above.
+    /// Without this half, a fix that made everything `Aborted` would pass the test above.
     #[serial_test::serial]
     #[test]
     fn finalize_still_writes_the_success_terminal() {
@@ -1803,9 +1267,7 @@ mod tests {
     #[test]
     fn mission_close_reconciles_a_non_terminal_phase_to_abandoned() {
         let _g = CrewGuard::new();
-        // `seed_phase` always writes under mission id "test-mission" — seed
-        // the mission under the SAME id so `mission_close_with_reasoning`'s
-        // phase scan (which filters `load_phases()` by `mission_id`) finds it.
+        // `seed_phase` writes under "test-mission", so the mission is seeded under the same id.
         seed_mission("test-mission", MissionStatus::Active);
         seed_phase("still-running", PhaseStatus::Running);
         let mission = mission_close_with_reasoning("test-mission", Some("test close")).unwrap();
@@ -1819,10 +1281,6 @@ mod tests {
         );
     }
 
-    /// The cascade: closing a mission with an open phase that ITSELF has a
-    /// live step reconciles both levels from the single `mission_close_
-    /// with_reasoning` call — `reconcile_mission_phases_terminal` routes
-    /// through `phase_abandon`, which already reconciles its own steps.
     #[serial_test::serial]
     #[test]
     fn mission_close_cascades_through_to_a_grandchild_step() {
@@ -1841,8 +1299,6 @@ mod tests {
         );
     }
 
-    /// A mission whose phases are ALL already terminal closes with zero
-    /// reconcile work — the common case stays a clean no-op.
     #[serial_test::serial]
     #[test]
     fn mission_close_is_a_noop_reconcile_when_every_phase_is_already_terminal() {
@@ -1855,12 +1311,6 @@ mod tests {
         assert_eq!(load_phase("test-mission", "already-done").unwrap().status, PhaseStatus::Complete);
     }
 
-    /// `reconcile_mint_failure`: a mission that made it to disk before the
-    /// launcher errored gets closed out (never left permanently Active) —
-    /// the strand-accumulation gap #1504 also closes (#1503 made every
-    /// launch mint a fresh id, so a repeated failing launch no longer
-    /// converges onto one reused instance; each failure needs its own
-    /// reconcile or it strands a NEW Active mission per attempt).
     #[serial_test::serial]
     #[test]
     fn reconcile_mint_failure_closes_a_minted_mission() {
@@ -1882,18 +1332,14 @@ mod tests {
         assert_eq!(load_phase("test-mission", "p1").unwrap().status, PhaseStatus::Abandoned);
     }
 
-    /// A failure BEFORE `mission.json` was ever written has nothing to
-    /// reconcile — the function must no-op cleanly, never error.
     #[serial_test::serial]
     #[test]
     fn reconcile_mint_failure_is_a_noop_when_nothing_was_ever_minted() {
         let _g = CrewGuard::new();
-        // No mission seeded at all — mission_path("never-minted") doesn't exist.
         reconcile_mint_failure("never-minted", "mint failed before any write");
         assert!(!mission_path("never-minted").is_file(), "still nothing on disk");
     }
 
-    // ─── Error paths ──────────────────────────────────────────────────
 
     #[serial_test::serial]
     #[test]
@@ -1914,7 +1360,6 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn save_json_atomic_via_tmp_rename() {
-        // After a save, the .tmp file should not be left behind.
         let _g = CrewGuard::new();
         seed_phase("s-atomic", PhaseStatus::Planned);
         let _ = phase_start("s-atomic").unwrap();
@@ -1922,10 +1367,7 @@ mod tests {
         assert!(!tmp_path.exists(), "atomic save should rename, leaving no .tmp");
     }
 
-    // ─── (#1959) payload-carrying mission start/close ──────────────────
 
-    /// Read every flow record for `action` off the guard's flows dir,
-    /// parsed as JSON.
     fn records_with_action(guard: &CrewGuard, action: &str) -> Vec<serde_json::Value> {
         let day = darkmux_flow::day_utc_now();
         let path = guard.join("flows").join(format!("{day}.jsonl"));
@@ -1963,8 +1405,6 @@ mod tests {
         assert_eq!(payload["sources"][0]["id"], "app");
     }
 
-    /// The un-payloaded 2-arg wrapper every OTHER caller uses must still
-    /// emit a record with no `payload` key at all — no behavior change.
     #[serial_test::serial]
     #[test]
     fn mission_start_without_payload_emits_no_payload_key() {
@@ -1977,9 +1417,6 @@ mod tests {
         assert!(records[0].as_object().unwrap().get("payload").is_none() || records[0]["payload"].is_null());
     }
 
-    /// (#3124) `mission.start` names the config the run was launched from,
-    /// with or without a caller payload, so a machine without the run's
-    /// `mission.json` can tell a bare dispatch from a launched mission.
     #[serial_test::serial]
     #[test]
     fn mission_start_names_the_specs_config_id() {
@@ -2065,8 +1502,6 @@ mod path_helper_tests {
         });
     }
 
-    /// A mission with no phases dir yet resolves to `phases/`, so a fresh
-    /// write creates it.
     #[test]
     #[serial]
     fn phases_dir_defaults_to_canonical_when_neither_exists() {
@@ -2089,30 +1524,12 @@ mod path_helper_tests {
 
 #[cfg(test)]
 mod task_step_storage_tests {
-    //! (#1230 Packet 2) Round-trip storage tests for the Task/Step
-    //! per-mission-nested JSON layout — one file per Step, atomic-rename
-    //! `save_json`, same conventions as Phase/Mission storage above.
     use super::*;
     use crate::types::{NodeStatus, Step, Task};
     use serial_test::serial;
 
-    /// (#2697) A thin alias over the ONE guard
-    /// ([`darkmux_types::test_isolation::IsolatedState`]), which pins
-    /// EVERY darkmux write destination under a single throwaway root.
-    ///
-    /// It used to pin two variables by hand — `DARKMUX_HOME` and
-    /// `DARKMUX_FLOWS_DIR` — which is the per-variable pattern that
-    /// produced this bug class: each guard knows about the destinations
-    /// whose leak somebody already noticed and is silent about the rest,
-    /// so every newly-added destination leaks until the next incident.
-    /// One list, in one place, kept honest by the resolvers themselves
-    /// (`darkmux-doctor`'s
-    /// `the_guards_variable_list_covers_every_destination_the_resolvers_read`).
-    ///
-    /// The flows dir a test needs to read back is `guard.join("flows")`,
-    /// the subpath `PINNED_STATE_VARS` documents for `DARKMUX_FLOWS_DIR`.
-    ///
-    /// Callers must hold `#[serial_test::serial]`, exactly as before.
+    /// (#2697) An alias over the one isolation guard, which pins every darkmux write destination; callers hold
+    /// `#[serial_test::serial]`.
     type CrewGuard = darkmux_types::test_isolation::IsolatedState;
 
     fn task(id: &str, phase_id: &str) -> Task {
@@ -2175,7 +1592,6 @@ mod task_step_storage_tests {
         let _g = CrewGuard::new();
         save_task("m1", &task("t-b", "s1")).unwrap();
         save_task("m1", &task("t-a", "s1")).unwrap();
-        // A different phase's task must NOT show up in s1's listing.
         save_task("m1", &task("t-other", "s2")).unwrap();
 
         let tasks = load_tasks_for_phase("m1", "s1").unwrap();
@@ -2229,13 +1645,11 @@ mod task_step_storage_tests {
         assert!(!tmp_path.exists());
     }
 
-    // ─── Data-shape markers (#3035) ────────────────────────────────────
 
     fn on_disk(path: &std::path::Path) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    /// Every save of a state file writes the marker for its own kind.
     #[test]
     #[serial]
     fn every_state_save_writes_its_schema_version() {
@@ -2254,8 +1668,6 @@ mod task_step_storage_tests {
         assert_eq!(on_disk(&step_path("m-ver", "p-ver", "st-ver"))["schema_version"], v::STEP_SCHEMA_VERSION);
     }
 
-    /// A file with no marker predates it and loads; one written by a newer
-    /// darkmux is refused, for every state kind a loader reads.
     #[test]
     #[serial]
     fn a_state_file_from_a_newer_darkmux_is_refused_and_an_unmarked_one_loads() {
@@ -2283,10 +1695,6 @@ mod task_step_storage_tests {
         assert!(load_tasks_for_phase("m-new", "p-new").is_err());
     }
 
-    /// A task records the branch and main repository its worktree was made
-    /// from (#3457), under a marker past 1.0, so a darkmux reading task
-    /// schema 1.0 does not read it (it cannot tell what the new fields mean).
-    /// A 1.0 task, with neither field, still loads here.
     #[test]
     #[serial]
     fn a_task_holding_its_launch_branch_is_marked_past_task_schema_1_0() {
@@ -2309,9 +1717,6 @@ mod task_step_storage_tests {
         assert_eq!((old.branch, old.repo_root), (None, None));
     }
 
-    /// (#3035) No verb moves a mission or phase whose status a newer darkmux
-    /// wrote: the transition cannot be checked, so it is refused with the
-    /// upgrade message and the file is left as it was.
     #[test]
     #[serial]
     fn a_mission_or_phase_with_an_unknown_status_is_refused_by_every_transition() {
@@ -2340,7 +1745,6 @@ mod task_step_storage_tests {
         assert_eq!(load_mission("m-unk").unwrap().status, MissionStatus::Unknown, "nothing was rewritten");
     }
 
-    /// (#3035) The graph report is stamped on save, and a newer one is refused.
     #[test]
     #[serial]
     fn the_graph_report_is_stamped_and_a_newer_one_is_refused() {
@@ -2356,9 +1760,6 @@ mod task_step_storage_tests {
         assert!(err.contains("written by a newer darkmux (graph report `999.0`"), "{err}");
     }
 
-    /// (#3035) The reconcile warning is true: an Unknown phase that
-    /// `phase_abandon` refuses is reported as left alone, not "reconciled to
-    /// Abandoned".
     #[test]
     #[serial]
     fn the_reconcile_warning_does_not_claim_a_reconcile_that_was_refused() {

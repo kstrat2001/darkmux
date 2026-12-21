@@ -1,46 +1,24 @@
-//! Schema types for the darkmux crew architecture.
-//!
-//! These are scaffolding types — consumed by downstream phases (crew orchestration,
-//! mission management) but not yet wired into any CLI command.
-//!
-//! User files at `~/.darkmux/<entity-type>/` take precedence over bundled templates.
-//! Bundled templates are starting points, never the source-of-truth.
+//! Schema types for the crew architecture. User files under `~/.darkmux/<entity-type>/` take precedence over
+//! bundled templates, which are starting points only.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-// `Capability` + `CapabilityProfile` moved to the foundation crate
-// (darkmux-types) so the profile/model layer can carry them too — a role
-// requests capabilities, a model offers them, both speak one vocabulary
-// (E14 / #450). Re-exported here so existing `crate::types::Capability`
-// references resolve unchanged.
 pub use darkmux_types::{Capability, CapabilityProfile};
 
-/// A named skill with keyword-based relevance scoring + an intrinsic
-/// capability profile. A role declares which skills it has; the
-/// allocator matches mission keywords against role skills to route
-/// work (the keyword routing); the dispatch's model selection composes
-/// per-skill capability profiles via union-via-max into a per-role
-/// capability vector (the capability routing). Renamed from
-/// `Capability` to free the word for the industry-conventional
-/// model-capability meaning (E14).
+/// A named skill: keyword weights the allocator routes mission work by, and the capability profile model
+/// selection composes per role (union-via-max). Why: #450.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Skill {
     pub id: String,
-    /// (#3035) Data-shape version of this file (`darkmux_types::data_version::SKILL_SCHEMA_VERSION`).
-    /// Absent means written before the marker existed, which is accepted; a
+    /// (#3035) Data-shape version (`darkmux_types::data_version::SKILL_SCHEMA_VERSION`). Absent is accepted; a
     /// newer value is refused by the unknown-key gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<String>,
     pub description: String,
     #[serde(default)]
     pub keywords: Vec<KeywordWeight>,
-    /// Intrinsic capability profile — which AI capabilities this skill
-    /// inherently demands at what relative weights. Phase-1 schema
-    /// addition (E14). Absent in older manifests; defaults to empty
-    /// map (sparse-as-zero — the skill demands nothing). Phase-1
-    /// dispatch routing falls back to `default` regardless, so absence
-    /// is harmless until phase 2 activates scoring.
+    /// (#450) The AI capabilities this skill demands, by relative weight. Absent is empty: the skill demands nothing.
     #[serde(default)]
     #[schemars(with = "darkmux_types::CapabilityProfileSchema")]
     pub capabilities: CapabilityProfile,
@@ -71,7 +49,6 @@ pub enum EscalationContract {
 }
 
 impl EscalationContract {
-    /// Which contract this is, without the hand-off target.
     pub fn kind(&self) -> EscalationKind {
         match self {
             EscalationContract::BailWithExplanation => EscalationKind::BailWithExplanation,
@@ -101,7 +78,6 @@ impl EscalationKind {
         }
     }
 
-    /// The kind an index tag names; `None` for a tag no contract has.
     pub fn from_tag(tag: &str) -> Option<Self> {
         [Self::BailWithExplanation, Self::RetryWithHint, Self::HandOffTo]
             .into_iter()
@@ -113,8 +89,7 @@ impl EscalationKind {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Role {
     pub id: String,
-    /// (#3035) Data-shape version of this file (`darkmux_types::data_version::ROLE_SCHEMA_VERSION`).
-    /// Absent means written before the marker existed, which is accepted; a
+    /// (#3035) Data-shape version (`darkmux_types::data_version::ROLE_SCHEMA_VERSION`). Absent is accepted; a
     /// newer value is refused by the unknown-key gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<String>,
@@ -123,108 +98,34 @@ pub struct Role {
     pub skills: Vec<String>, // skill ids
     pub tool_palette: ToolPalette,
     pub escalation_contract: EscalationContract,
-    /// (#1038) Optional JSON Schema for the role's final output. When set, the
-    /// dispatcher passes it to the runtime (`--response-schema`), which sends it
-    /// to LMStudio as `response_format: json_schema` so the model is
-    /// grammar-constrained to emit exactly this shape — the structural cure for
-    /// local-model JSON malformation (vs post-hoc repair). Absent ⇒ free-form
-    /// output (today's default). Schema-compatible: older manifests omit it.
-    ///
-    /// Intended for **tool-less terminal-output roles** (empty `tool_palette`):
-    /// the model emits one final object and stops. Pairing it with a non-empty
-    /// tool palette is unsupported — a grammar lock to a fixed shape structurally
-    /// precludes emitting `tool_calls`, so mid-loop tool turns can't happen.
-    ///
-    /// A JSON Schema document, handed to the endpoint as written: free-form by
-    /// contract (#3035), since a schema's own keywords are the schema language's,
-    /// not darkmux's.
+    /// (#1038) JSON Schema the endpoint grammar-constrains the final output to, for tool-less roles only: a grammar
+    /// lock precludes `tool_calls`. Free-form by contract (#3035).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<serde_json::Value>,
-    /// Path to the sibling `<role-id>.md` prompt file if present. The loader
-    /// resolves this from the same directory as the role's JSON manifest; it
-    /// does NOT read the prompt content — just stores the resolvable path.
+    /// The sibling `<role-id>.md` prompt file's path; the loader resolves it and never reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_path: Option<PathBuf>,
-    /// (#377) Per-role escalation bound — overrides
-    /// `profile.runtime.compaction.reserve.bail_after_compactions`
-    /// when set. Phase-shaped roles (coder, reviewer) typically pin
-    /// a low value (2-3) for tight bound; long-arc roles (researcher,
-    /// radio-router) may pin higher (5-7) for more local-tier
-    /// runway. Absent ⇒ profile default ⇒ runtime default (unbounded).
-    /// Schema-compatible: older role manifests without the field
-    /// continue to work unchanged.
+    /// (#377) Per-role escalation bound; overrides the profile's `bail_after_compactions` when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bail_after_compactions: Option<u32>,
-    /// (#425) Role family — a **scope** distinction (#590): `"specialist"`
-    /// roles work the mission/phases (the deliverable); `"utility"` roles
-    /// support the runtime outside mission scope (radio-router today; the
-    /// compactor joins the family once #590 lands it). The split also drives
-    /// dispatch shape: specialists run the multi-turn agent loop and get the
-    /// autonomous-dispatch preamble prepended; utility roles are bounded-I/O
-    /// transformers with no agent loop, no asking-mode failure shape, and no
-    /// preamble. Absent ⇒ treat as `"specialist"` (preventive safety: better
-    /// an unneeded preamble than a missing one). Built-in roles all declare
-    /// it explicitly. `validate_role_family` in `loader.rs` enforces the
-    /// two-value axis — any other value is rejected with an
-    /// operator-actionable message.
+    /// (#425, #590) `specialist` (agent loop, autonomous-dispatch preamble) or `utility` (bounded I/O, no preamble).
+    /// Absent is `specialist`; `validate_role_family` in `loader.rs` refuses any other value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_family: Option<String>,
-    /// (#457 Step 2) Per-role overrides for the runtime's feedback-
-    /// injection templates. Keys are signal-kind names matching
-    /// `FeedbackInjector::queue_*` methods today:
-    ///
-    /// - `cycle_suspected` — fired when the cycle detector observes
-    ///   the same tool+args called 3+ times in 10 turns
-    /// - `tool_failure_cascade` — fired when a tool fails 3+ times
-    ///   in a row
-    ///
-    /// Values are template strings with placeholder substitution.
-    /// Supported placeholders depend on the signal kind:
-    ///
-    /// - `cycle_suspected`: `{tool_name}`, `{count}`, `{window_size}`
-    /// - `tool_failure_cascade`: `{tool_name}`, `{count}`
-    ///
-    /// Missing key ⇒ runtime falls back to the hardcoded default
-    /// (the [darkmux-runtime]-prefixed directive shipped in PR #455).
-    /// Absent field entirely ⇒ all defaults apply.
-    ///
-    /// **Per-role nuance the operator named** (Beat 53 roadmap):
-    /// a coder hitting a cycle gets the imperative *"regroup and
-    /// change the strategy"*; a code-reviewer (read-only palette)
-    /// might benefit from *"narrow the scope of your review;
-    /// commit to a verdict"* instead — same signal, different
-    /// actionable next move per the role's tool surface.
+    /// (#457) Per-role overrides of the runtime's feedback-injection templates, keyed by signal kind (`cycle_suspected`,
+    /// `tool_failure_cascade`); a missing key uses the built-in default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback_templates: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl Role {
-    /// (#425) True when this role drives a multi-turn agent loop and
-    /// therefore needs the autonomous-dispatch preamble prepended to
-    /// its system prompt. Default (field absent) = specialist =
-    /// needs preamble. Explicit `"utility"` opts out.
+    /// (#425) Absent `role_family` is a specialist and gets the autonomous-dispatch preamble; only `utility` opts out.
     pub fn is_specialist(&self) -> bool {
         !matches!(self.role_family.as_deref(), Some("utility"))
     }
 
-    /// (#450, E14) Derive this role's effective capability profile from
-    /// the union-via-max composition of its declared skills' profiles.
-    ///
-    /// Composition rule: for each capability dimension, take the
-    /// maximum weight from any of the role's skills. A role with
-    /// `skills: ["coding", "code-reviewing"]` ends up needing whichever
-    /// skill demands MORE on each dimension — the model has to satisfy
-    /// the strongest demand from ANY of the role's skills.
-    ///
-    /// Sparse-as-zero: a skill that doesn't declare a capability is
-    /// treated as weight=0 for that dimension. A capability that no
-    /// skill declares stays absent in the output (also weight=0 for
-    /// the role).
-    ///
-    /// `skill_lookup` returns the `Skill` for a given id, or `None` if
-    /// the id is unknown. Unknown skills are silently skipped (with
-    /// the assumption that the index-rebuild phase already validated
-    /// skill ids exist; future hardening could log a warning).
+    /// (#450) Union-via-max of the skills' profiles: each dimension takes its strongest demand. Unknown skill ids are
+    /// skipped, since the index rebuild validates them.
     pub fn capabilities<'a, F>(&self, skill_lookup: F) -> CapabilityProfile
     where
         F: Fn(&str) -> Option<&'a Skill>,
@@ -235,15 +136,7 @@ impl Role {
                 continue;
             };
             for (cap, weight) in &skill.capabilities {
-                // Defensive guard: skip non-finite (NaN/Infinity) and
-                // negative weights. The docstring promises "non-
-                // negative weights"; this enforces it at composition
-                // time so phase-2 scoring never divides into garbage
-                // values seeded from an operator-edited manifest with
-                // a typo (e.g., `"reasoning": NaN` or `"code": -0.5`).
-                // `NaN > x` is always false in IEEE-754, which would
-                // otherwise silently no-op and seed 0.0; explicit
-                // guard makes the intent visible.
+                // Why: #450. `NaN > x` is always false, so a NaN or negative weight from an edited manifest is skipped explicitly.
                 if !weight.is_finite() || *weight < 0.0 {
                     continue;
                 }
@@ -277,8 +170,7 @@ pub struct CrewMember {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Crew {
     pub id: String,
-    /// (#3035) Data-shape version of this file (`darkmux_types::data_version::CREW_SCHEMA_VERSION`).
-    /// Absent means written before the marker existed, which is accepted; a
+    /// (#3035) Data-shape version (`darkmux_types::data_version::CREW_SCHEMA_VERSION`). Absent is accepted; a
     /// newer value is refused by the unknown-key gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<String>,
@@ -424,60 +316,8 @@ pub struct Mission {
 }
 
 impl Mission {
-    /// (#1562, relocated to this crate in #1717) Whether this mission is a
-    /// machine-minted run instance (a launch of a SHIPPED config, or a
-    /// `dispatch <role>` crew-of-one) rather than the operator's own named
-    /// work.
-    ///
-    /// **Shared predicate, not a per-surface heuristic.** Before #1717 this
-    /// lived twice: once `pub(crate)` in the CLI's `mission_status` module
-    /// (for the named-first board default) and — because that visibility
-    /// made it unreachable from anywhere else — re-derived a second way in
-    /// the radio answering seat's grounding block. That was the THIRD time
-    /// the same "what counts as the operator's own work" judgment call had
-    /// been made independently in one week (board default, grounding
-    /// block, grounding composition); moving the predicate next to the
-    /// `Mission`/`MissionSpecOrigin` types it operates on gives every
-    /// present and future consumer one place to resolve it from instead of
-    /// a fourth reinvention. Current consumers: the CLI board's
-    /// named-first default (`mission_status::board_partition`, hiding
-    /// minted runs behind a summary line — on a real 59-mission board they
-    /// outnumbered named missions 32/59) and the radio answering seat's
-    /// grounding block (`radio_answer::render_board_block_from`, marking
-    /// minted rows `auto` and guaranteeing a named-mission floor so a
-    /// fresh-context model can tell machine exhaust from operator intent).
-    ///
-    /// **The recorded discriminator is `spec.origin`, stamped at mint**
-    /// from the launched config's tier ([`MissionSpecOrigin`]): a
-    /// USER-tier config — an operator-written config persisted to the
-    /// operator's own configs dir, or hand-authored there — is the
-    /// operator's engagement work, and its launches stay on the board. A
-    /// BUILTIN config's launches (`review`, `coder-phase`, `dispatch`) are
-    /// run instances. This matters most on the golden path: `mission
-    /// propose` → `--start` routes through `mission launch`, so its
-    /// missions DO carry `spec: Some` — an earlier draft classified on
-    /// bare `spec.is_some()` and would have hidden the operator's own
-    /// freshly-proposed mission from the board that told them to propose
-    /// it.
-    ///
-    /// Two fallbacks, both for records that predate their signal:
-    /// - `spec` present but `origin` absent (pre-origin mint): every such
-    ///   mission was a launched run — the propose→start flow is newer than
-    ///   the `origin` field — so it classifies as minted.
-    /// - `spec` absent entirely (pre-#1503): fall back to the id shape —
-    ///   every mint pattern of that era embeds a 10-digit unix-seconds
-    ///   segment (`review-1785400940-136e76`,
-    ///   `dispatch-code-reviewer-1785589698-…`). A hand-authored name
-    ///   essentially never contains one. This is deliberately a TIGHTER
-    ///   test than "any ≥4-hex run" (the CLI board's `short_handle`
-    ///   display heuristic): darkmux issue numbers are now 4 digits, so a
-    ///   looser test would misclassify an operator's own issue-prefixed
-    ///   naming convention (`1616-compactor-fix` — must NOT read as
-    ///   minted) the moment its issue number happened to look hex-ish.
-    ///   `short_handle`'s own doc says a wrong guess there "costs a
-    ///   column, never correctness"; here a wrong guess costs board (or
-    ///   grounding) visibility, a different contract, so it gets the
-    ///   tighter test.
+    /// (#1562, #1717) The recorded `spec.origin` decides; a pre-origin `spec` is minted. With no `spec` (pre-#1503), an id
+    /// holding a 10-digit unix segment is minted: tighter than a hex test, so `1616-compactor-fix` stays operator-named.
     pub fn is_minted_run(&self) -> bool {
         match &self.spec {
             Some(spec) => spec.origin != Some(MissionSpecOrigin::UserConfig),
@@ -486,10 +326,6 @@ impl Mission {
     }
 }
 
-/// (#1562) `true` iff a `-`-separated segment of `id` is exactly a 10-digit
-/// number — the unix-seconds stamp every pre-#1503 mint pattern embeds.
-/// Deliberately NOT "any 4+ hex chars" (see [`Mission::is_minted_run`]'s
-/// doc for the `1616-compactor-fix` counterexample).
 fn has_epoch_segment(id: &str) -> bool {
     id.split('-').any(|seg| seg.len() == 10 && seg.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -654,15 +490,7 @@ pub enum NodeStatus {
 }
 
 impl NodeStatus {
-    /// (#2310 swarm F / S2-2) Every variant, so a caller that must handle
-    /// all of them ITERATES rather than re-lists. Kept honest in BOTH
-    /// directions: a new variant breaks [`Self::as_str`] and
-    /// [`Self::next_variant`] at compile time, and a variant DROPPED from
-    /// this array (which the compiler is perfectly happy with once the
-    /// length in the type is shrunk to match) is caught by the
-    /// `ALL.len() == variant_count()` assertion in this module's tests,
-    /// where the expected count is walked off `next_variant`'s exhaustive
-    /// chain rather than re-typed as a literal.
+    /// (#2310) Every variant, so callers iterate rather than re-list; the tests check it against `variant_count`.
     pub const ALL: [NodeStatus; 6] = [
         NodeStatus::Planned,
         NodeStatus::Running,
@@ -672,14 +500,7 @@ impl NodeStatus {
         NodeStatus::Unknown,
     ];
 
-    /// The variant after `self` in declaration order, `None` at the end.
-    ///
-    /// (F2, from #2374's review) This exists so [`Self::variant_count`]
-    /// can be DERIVED from an exhaustive `match` instead of hand-typed.
-    /// The previous completeness test claimed the count assertion caught
-    /// a variant dropped from [`Self::ALL`] and did not: it only iterated
-    /// `ALL` and matched exhaustively over what it found, so shrinking
-    /// `ALL` from five entries to four left every test green.
+    /// (#2374) Exists so [`Self::variant_count`] derives from an exhaustive `match`, never a literal.
     const fn next_variant(self) -> Option<NodeStatus> {
         match self {
             NodeStatus::Planned => Some(NodeStatus::Running),
@@ -691,9 +512,6 @@ impl NodeStatus {
         }
     }
 
-    /// How many variants the enum declares, walked off
-    /// [`Self::next_variant`]'s exhaustive chain — never a literal, so it
-    /// cannot drift from the enum without failing to compile first.
     pub const fn variant_count() -> usize {
         let mut n = 1usize;
         let mut cur = NodeStatus::Planned;
@@ -708,20 +526,7 @@ impl NodeStatus {
         }
     }
 
-    /// The STABLE wire string for this status — byte-identical to what
-    /// `serde` writes for it, and the only form that may leave the
-    /// process.
-    ///
-    /// (#2310 swarm F / S2-2) `mission.grow`'s `producer_status` was
-    /// `format!("{:?}", status)`: a `Debug` rendering used as a wire
-    /// value. That couples the flow stream's contents to a derive no
-    /// schema governs — a variant rename, or swapping the derive for a
-    /// manual impl, changes what every consumer reads with no
-    /// `FLOW_SCHEMA_VERSION` bump to warn them, and it disagrees with the
-    /// persisted `Step.status` (`"error"`) for the same value
-    /// (`"Error"`). This is the explicit mapping instead: exhaustive, and
-    /// pinned variant-by-variant against `serde` in tests, so a record's
-    /// status string and a step record's status string are one vocabulary.
+    /// (#2310) The stable wire string, byte-identical to serde's. Never `Debug`, which no schema governs.
     pub fn as_str(&self) -> &'static str {
         match self {
             NodeStatus::Planned => "planned",
@@ -733,13 +538,7 @@ impl NodeStatus {
         }
     }
 
-    /// (#2594) The one word every surface uses for how a step ended: the
-    /// crawl summary's `result` and the review's scope line read the same
-    /// row the same way. `Abandoned` (an operator's stop) is `interrupted`,
-    /// and so is an `Error` whose persisted output carries
-    /// [`INTERRUPTED_MARKER`] (a failure that coincided with an interrupt);
-    /// any other `Error` is `error`. A step that never settled (`Planned`,
-    /// `Running`, or a newer darkmux's `Unknown`) is `not_run`.
+    /// (#2594) The one word every surface uses for how a step ended, so the crawl summary and the review's scope line agree.
     pub fn outcome_word(&self, output: Option<&str>) -> &'static str {
         match self {
             NodeStatus::Complete => "complete",
@@ -751,113 +550,41 @@ impl NodeStatus {
     }
 }
 
-/// (#2594) The exact JSON key/value a crawl unit's `partial` `UnitOutcome`
-/// serializes when its result is `interrupted`; [`NodeStatus::outcome_word`]
-/// finds it in a step's persisted error TEXT by substring (that text is
-/// free-form prose around the JSON, so it is never parsed).
+/// (#2594) Found in a step's free-form error text by substring, never parsed.
 pub const INTERRUPTED_MARKER: &str = "\"result\":\"interrupted\"";
 
-/// (#1230 Packet 2, revised #1341) The smallest executable unit in the flow
-/// graph — one dispatch, one native function, or one shell command. `kind`
-/// names a registered `step_kinds::StepKind` id (e.g. `"dispatch.internal"`,
-/// `"procedural.shell"`); `config` is kind-specific (flat-extras-bag
-/// pattern, matching `ProfileModel`'s `#[serde(flatten)] extras`).
-///
-/// **No `depends_on` field (#1341).** Step ordering is implied PURELY by
-/// position in the owning `Task.step_ids: Vec<String>` — the step at index
-/// `i` (if any) depends on the step at index `i-1`; index `0` has no
-/// intra-task predecessor. This makes a branching/multi-predecessor Step
-/// structurally UNREPRESENTABLE rather than something a runtime check has
-/// to catch — "can't be written wrong" beats "gets rejected if written
-/// wrong." All cross-Step dependency/concurrency/data-flow lives ONE level
-/// up, on `Task.depends_on` — see that field's doc and
-/// `scheduler::run_step_graph`'s Task-aware readiness.
+/// (#1230, #1341) The smallest executable unit: one dispatch, native function or shell command. No `depends_on`:
+/// order is position in `Task.step_ids`, so a branching step is unrepresentable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Step {
     pub id: String,
     pub task_id: String,
-    /// step-kind registry id, e.g. `"dispatch.internal"` |
-    /// `"dispatch.single_shot"` | `"procedural.shell"` | `"procedural.noop"`.
     pub kind: String,
-    /// (#1684 Packet 2, mission-config schema 2.2) The operator sign-off
-    /// gate — mirrors [`mission_config::StepConfig::gate`](
-    /// crate::mission_config::StepConfig::gate), threaded through verbatim
-    /// by [`mission_config::interpret::interpret`](
-    /// crate::mission_config::interpret::interpret). `None` (every pre-2.2
-    /// document, and every step that doesn't opt in) means the step runs
-    /// exactly as before — `scheduler::run_step_graph` never even glances
-    /// at this field for an ungated step. `Some("operator")` (the only
-    /// recognized value today, `gate::GATE_KIND_OPERATOR`) means the
-    /// scheduler invokes the caller-supplied gate handler before running
-    /// this step; `Some(anything else)` is an unrecognized gate kind and
-    /// FAILS CLOSED (refused, never silently ungated) — see
-    /// `gate::resolve_gate`.
+    /// (#1684) The operator sign-off gate from `StepConfig::gate`. `None` runs ungated; an unknown kind fails closed (`gate::resolve_gate`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
     #[serde(default)]
     pub status: NodeStatus,
-    /// Kind-specific config. `serde_json::Value::Null` (the `Default`) for
-    /// step kinds that need none (e.g. `procedural.noop` with no `output`
-    /// override). Typed per kind by `step_config::kinds` (the unknown-key gate
-    /// checks a document against that struct, and the kind reads it through
-    /// `step_config::load`); it is stored as the document's JSON because a
-    /// `{{param}}` placeholder stands in for any value until a launch
-    /// substitutes it (#3035).
+    /// Kind-specific config, kept as JSON because a `{{param}}` placeholder stands in for any value until launch (#3035).
     #[serde(default)]
     pub config: serde_json::Value,
-    /// The instant this step's own dispatch actually began — the moment
-    /// its `StepKind::run_streaming` call was invoked, not the moment the
-    /// scheduler admitted it into a ready wave and flipped `status` to
-    /// `Running` (`scheduler::run_step_graph`'s wave-admission loop sets
-    /// `status` for every ready step in a wave at once; `started_ts` is
-    /// stamped separately, per step, from inside that step's own job
-    /// closure — see `WaveSignal::StepDispatching`).
-    ///
-    /// **`None` while `status == Running` is a real, honest state** — it
-    /// means the step has been admitted and claimed for this wave but
-    /// hasn't actually started dispatching yet (typically queued behind a
-    /// concurrency cap, an endpoint's or otherwise, alongside other ready
-    /// siblings). It does NOT mean "unknown". Every consumer of this field
-    /// must treat `Running` + `None` as "scheduled, not yet generating",
-    /// never as "unknown start time" or a reason to fall back to `now()`.
-    ///
-    /// Before #2517, every step admitted into the same wave shared ONE
-    /// `now_unix()` stamped before any of them had dispatched — a wave
-    /// with more ready steps than the concurrency cap allows showed
-    /// several/many steps reading identical `started_ts` values while only
-    /// as many as the cap allows were actually generating.
+    /// (#2517) Stamped when this step's own dispatch began, not at wave admission. `None` while `Running` means admitted
+    /// but not yet dispatching, never unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_ts: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_ts: Option<u64>,
-    /// The step kind's own output text on success (or an error summary on
-    /// `NodeStatus::Error`). A downstream Step (same-task successor, or
-    /// ANY step of a Task naming this one's Task in its own
-    /// `Task.depends_on`/`Task.reads` — #2310 P2a widened this from "the
-    /// first step only") reads a completed dependency's `output` as its
-    /// own input (see `scheduler::gather_inputs`) — this is the mechanism
-    /// that carries results between steps.
+    /// (#2310) Output text, or an error summary on `Error`; downstream steps read it as input (`scheduler::gather_inputs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    /// The operator's stop that ended this step, as the one decider names it
-    /// (`darkmux_types::interrupt::stop_reason`: `SIGINT`, `SIGTERM`, `SIGHUP`
-    /// or `interrupted`), set only beside `status: Abandoned`. A step an
-    /// operator's signal cut off, or one the run abandoned unstarted because
-    /// of that stop, is abandoned rather than errored: it did not fail, a
-    /// person stopped it, and every view reads it "aborted" (the `abandoned`
-    /// status plus the `aborted` reason, as a run's row does). Absent for every
-    /// other ending, and for every step file written before this field.
+    /// (#3158) The operator's stop that ended this step (`darkmux_types::interrupt::stop_reason`), set only beside `Abandoned`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
 }
 
 impl Step {
-    /// End this step as one that did not complete: `Abandoned` naming the
-    /// operator's stop when one ended it, otherwise `Error`. The ONE place a
-    /// failed step's status is decided, so the scheduler's terminal and the
-    /// launcher's reconcile cannot disagree. A run's own wall-clock bound is
-    /// not an operator's stop (`stop_reason` names none for it): a step it
-    /// cuts off stays an error.
+    /// (#3158) The one place a failed step's status is decided, so scheduler and reconcile agree. A run's own wall-clock
+    /// bound is not an operator's stop: a step it cuts off stays an error.
     pub fn end_unfinished(&mut self) {
         match darkmux_types::interrupt::stop_reason() {
             Some(stop) => {
@@ -868,155 +595,59 @@ impl Step {
         }
     }
 
-    /// Whether an operator's stop ended this step (see [`Step::stop_reason`]).
     pub fn stopped_by_operator(&self) -> bool {
         self.status == NodeStatus::Abandoned && self.stop_reason.is_some()
     }
 
-    /// Whether the step ended as a failure: an error, or an operator's stop
-    /// (abandoned, naming the stop), which every caller reports the way it
-    /// reports an error.
     pub fn ended_as_failure(&self) -> bool {
         self.status == NodeStatus::Error || self.stopped_by_operator()
     }
 }
 
-/// (#2310 P4) The default `Task::run_on` / `mission_config::TaskConfig::run_on`
-/// value — a Task is ready only once every dependency reaches
-/// `NodeStatus::Complete`, the behavior every config predating this field
-/// already had. Exposed so every `Task { .. }` struct-literal call site
-/// (interpret, step kinds, tests) can name the same default explicitly
-/// rather than re-typing the string literal.
+/// (#2310) Ready once every dependency is `Complete`: the behavior every config predating `run_on` had.
 pub fn default_run_on() -> Vec<String> {
     vec!["complete".to_string()]
 }
 
-/// (#1230 Packet 2, revised #1341) A real (not synthesized) grouping of
-/// Steps within a Phase — operators reference a Task directly (e.g. "the
-/// coder task"), so it's a first-class schema level, not just a derived
-/// view over Step edges. A Task is the ASSIGNABLE unit — like a Jira
-/// ticket assigned to one crew member: `role_id`/`profile_name`/
-/// `workdir`/`image` are properties of the whole job, fixed for its
-/// duration; `depends_on` is the ONLY place dependency/concurrency/
-/// data-flow is declared above the Step level (Steps within one Task are
-/// ordered purely by `step_ids` position — see `Step`'s doc).
+/// (#1230, #1341) The assignable unit: role, profile, workdir and image are fixed for the whole job, and `depends_on`
+/// is the only dependency declared above the Step level.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
-    /// The phase this task belongs to.
     pub phase_id: String,
     pub description: String,
-    /// (#1398) Operator-facing short label — same overload split as
-    /// `Phase::display_name` (this doc's twin), one level down. Threaded
-    /// from `TaskConfig::display_name` through `mission_config::interpret`
-    /// at mint time. `None` falls back to `id` everywhere a Task renders
-    /// (never `description`) — a task card's title in the graph lens
-    /// (#1401) is the primary consumer.
+    /// (#1398) Operator-facing short label; `None` falls back to `id`, never `description`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// Ordered — step at index `i` depends on the step at index `i-1` (see
-    /// `Step`'s doc). A Task with 0 or 1 steps has nothing to order.
     #[serde(default)]
     pub step_ids: Vec<String>,
-    /// (#1341) Task ids this Task depends on — governs BOTH which Tasks
-    /// can run concurrently (unrelated Tasks, no edge between them
-    /// directly or transitively, run concurrently; dependent ones run in
-    /// order) AND the output→input wiring for merge points: when Task B
-    /// depends on Task A, EVERY step of Task B receives Task A's LAST
-    /// step's `output` in its `input` map, keyed by Task A's id (see
-    /// `scheduler::gather_inputs`). **Revised design (#2310 P2a)**: a later
-    /// step in a multi-step Task now receives its Task's
-    /// `depends_on`/`reads` outputs CHAINED ONTO (not replaced by) its
-    /// immediately-previous SAME-TASK step's output — the earlier
-    /// "upstream Task output reaches only the first step" rule forced an
-    /// awkward workaround (the first step re-carrying an upstream value
-    /// forward through its own `output` just so a later step could see it
-    /// again); that workaround is no longer needed. A consumer that used
-    /// to infer "there is exactly one input" from a first step's
-    /// single-dependency shape must account for the extra entries a later
-    /// step now carries — see `step_kinds::builtins::resolve_map_collection`
-    /// for the pattern (prefer the known predecessor-step key over an
-    /// input-count heuristic).
+    /// (#1341, #2310) Orders tasks and wires outputs: every step of a dependent Task receives this Task's last step's output
+    /// keyed by its id, chained onto its own previous step's output (`scheduler::gather_inputs`).
     #[serde(default)]
     pub depends_on: Vec<String>,
-    /// (#1619) The output-ledger reads resolved from `TaskConfig::reads` at
-    /// interpret time (template references already expanded to real task
-    /// ids). Orders execution like `depends_on` and feeds EVERY step of this
-    /// task's input (#2310 P2a — previously only the first step's), but is
-    /// NOT drawn as a graph edge — see `TaskConfig::reads` for the full
-    /// design. Serde-defaulted so missions stored before the field existed
-    /// read cleanly (contract 5).
+    /// (#1619) Orders and feeds input like `depends_on`, but is never drawn as a graph edge; see `TaskConfig::reads`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads: Vec<String>,
-    /// (#2310 P4/P4a) Which TERMINAL statuses of this Task's
-    /// `depends_on`/`reads` dependencies satisfy readiness. Defaults to
-    /// `["complete"]` (`default_run_on()`) — the pre-#2310 behavior:
-    /// every dependency must be `NodeStatus::Complete`. A Task that also
-    /// declares `"error"` becomes ready once every dependency reaches ANY
-    /// terminal status: `Complete`, `Error`, OR `Abandoned` (P4a folds
-    /// `Abandoned` into the same `"error"` acceptance — see
-    /// `scheduler::dependency_satisfies_run_on`) — this is what lets a
-    /// report/close task render a degraded result instead of wedging
-    /// `Planned` forever behind a failed upstream. `Abandoned` itself is
-    /// never something a document names directly; it is the scheduler's
-    /// own doing (`scheduler::cascade_abandon`): the moment ANY task
-    /// reaches `Error`, every task that transitively depends on it and
-    /// does NOT accept `"error"` is rolled to `Abandoned` eagerly, in the
-    /// same pass — so a task several hops downstream of a failure, with
-    /// `run_on: ["complete", "error"]`, sees a resolved dependency this
-    /// same pass rather than waiting on an ancestor that will never
-    /// reach `Complete`. The cascade's domain is OTHER tasks only — an
-    /// errored Task's own later, still-`Planned` steps (a multi-step
-    /// Task whose first step failed) are never touched by it; they stay
-    /// wedged `Planned` until the ordinary close-time reconcile
-    /// (`lifecycle::reconcile_phase_steps_terminal`) sweeps them, same as
-    /// any other stranded step on a stopped run. Never emptied by a
-    /// document — `mission_config::TaskConfig::run_on` is `None` on
-    /// every pre-#2310 config, which resolves to this same default at
-    /// interpret time (contract 5: read-compat, no field ever forces a
-    /// migration).
+    /// (#2310) Dependency statuses that satisfy readiness; `"error"` accepts any terminal one, `Abandoned` included.
+    /// A failed task's non-accepting dependents are abandoned eagerly (`scheduler::cascade_abandon`).
     #[serde(default = "default_run_on")]
     pub run_on: Vec<String>,
-    /// (#1230/#1341) A Task is the ASSIGNABLE unit — like a Jira ticket
-    /// assigned to one crew member, the assignee/environment/profile are
-    /// properties of the whole job, fixed for its duration, not
-    /// re-declared at every Step. `role_id` names the crew role dispatched
-    /// for this Task (e.g. `"coder"`); `None` on purely-procedural Tasks
-    /// (dedup, bundle, synthesis) that carry no crew assignment at all.
-    /// Step-level dispatch kinds (`DispatchInternalStepKind`) source
-    /// `role_id`/`profile_name`/`workdir`/`image` from the OWNING Task
-    /// first, falling back to `Step.config` only when the Task doesn't set
-    /// a field — see `scheduler::run_step_graph`'s Task lookup and
-    /// `StepKind::run`'s `task` parameter.
+    /// (#1341) The crew role dispatched for this Task; `None` on procedural tasks. Dispatch kinds read role, profile,
+    /// workdir and image from the Task first, then `Step.config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_id: Option<String>,
-    /// The swap-profile this Task's dispatch(es) resolve models against.
-    /// `None` ⇒ the default registry (no `--profiles-file` override).
+    /// `None` is the default registry (no `--profiles-file` override).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_name: Option<String>,
-    /// The working directory a dispatch runs in (e.g. a mission phase's
-    /// git worktree). `None` ⇒ no fixed workdir (a role-default dispatch,
-    /// or a Task with no filesystem dependency).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workdir: Option<PathBuf>,
-    /// The container image a dispatch runs in. `None` ⇒ the runtime's
-    /// default image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    /// (#3457) The git branch darkmux created this Task's worktree on (the
-    /// coder phase's `mission.worktree` task). `mission finalize`/`abort`
-    /// force-delete THIS name: never what the worktree's HEAD says, since
-    /// the worktree was mounted read-write and a run can point its `.git`
-    /// anywhere. `None` on every other Task, and on records written before
-    /// the field existed (contract 5: read-compat).
+    /// (#3457) The branch darkmux created this Task's worktree on. Finalize and abort delete this name, never the worktree's
+    /// HEAD, which a run can point anywhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// (#3457) The MAIN repository the coder phase's worktree was created
-    /// from (the `mission.worktree` task). `mission finalize`/`abort` tear
-    /// the worktree down through THIS repo, never one resolved from the
-    /// cwd: run from inside the worktree, the cwd's repository is whatever
-    /// the run left in its `.git`. `None` on every other Task, and on
-    /// records written before the field existed (contract 5: read-compat).
+    /// (#3457) The main repo the worktree came from; teardown goes through it, never the cwd's repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_root: Option<PathBuf>,
 }
@@ -1025,8 +656,6 @@ pub struct Task {
 mod tests {
     use super::*;
 
-    /// (#2594) One word per ending, for every variant: the review's scope
-    /// line and the crawl summary both read a step through this.
     #[test]
     fn outcome_word_names_each_ending_once() {
         let marked = format!("unit failed: {{{INTERRUPTED_MARKER},\"unit\":\"u\"}}");
@@ -1066,8 +695,6 @@ mod tests {
         }
     }
 
-    /// (#450) Capability serde — snake_case round-trip. Verifies the
-    /// AI-industry-conventional naming convention is the wire format.
     #[test]
     fn capability_snake_case_round_trip() {
         let cases = [
@@ -1084,9 +711,6 @@ mod tests {
         }
     }
 
-    /// (#450) Parse-time validation: unknown capability names fail to
-    /// deserialize. This is what guards against silent zero-weight
-    /// bugs from typos in operator-edited skill manifests.
     #[test]
     fn capability_unknown_variant_fails_to_deserialize() {
         let bad_json = "\"coding\""; // not a Capability (it's a Skill id)
@@ -1105,9 +729,6 @@ mod tests {
         );
     }
 
-    /// (#450) Skill capabilities field — JSON round-trip with the new
-    /// schema. Verifies sparse-as-zero by absence (the JSON doesn't
-    /// have to list every capability).
     #[test]
     fn skill_capabilities_field_round_trips() {
         let json = r#"{
@@ -1121,16 +742,10 @@ mod tests {
         assert_eq!(s.capabilities.len(), 2);
         assert_eq!(s.capabilities.get(&Capability::Code).copied(), Some(0.9));
         assert_eq!(s.capabilities.get(&Capability::Reasoning).copied(), Some(0.5));
-        // Sparse-as-zero: absent dimensions are absent in the map.
         assert!(!s.capabilities.contains_key(&Capability::InstructionFollowing));
         assert!(!s.capabilities.contains_key(&Capability::AgenticToolUse));
     }
 
-    /// (#450) Older skill manifests (refactor-0 era) without the
-    /// `capabilities` field continue to parse — the field is
-    /// `#[serde(default)]`, so absence yields empty map (no demands).
-    /// Backward-compat is required for pre-refactor-1 user-edited
-    /// skill manifests under `~/.darkmux/skills/`.
     #[test]
     fn skill_without_capabilities_field_parses_with_empty_profile() {
         let legacy_json = r#"{
@@ -1142,10 +757,6 @@ mod tests {
         assert!(s.capabilities.is_empty());
     }
 
-    /// (#450, E14) Role capability derivation — union-via-max across
-    /// the role's declared skills. The composed profile reflects the
-    /// strongest demand from ANY of the role's skills on each
-    /// dimension. This is the model-selection input.
     #[test]
     fn role_capabilities_union_via_max_composition() {
         let coding = skill_with(
@@ -1170,21 +781,12 @@ mod tests {
         let role = make_role("multi-skill", &["coding", "code-reviewing"]);
         let profile = role.capabilities(lookup);
 
-        // max(0.9, 0.7) = 0.9 — coding demands more code than reviewing
         assert_eq!(profile.get(&Capability::Code).copied(), Some(0.9));
-        // max(0.5, 0.85) = 0.85 — reviewing demands more reasoning
         assert_eq!(profile.get(&Capability::Reasoning).copied(), Some(0.85));
-        // Only reviewing declares it; sparse-as-zero treats coding as 0
         assert_eq!(profile.get(&Capability::InstructionFollowing).copied(), Some(0.7));
-        // Only coding declares it
         assert_eq!(profile.get(&Capability::AgenticToolUse).copied(), Some(0.7));
     }
 
-    /// (#450, E14) Sparse-as-zero semantics — a capability dimension
-    /// that NO skill declares is absent from the role's profile (not
-    /// present-with-zero). Distinguishes "unspecified" from "demanded
-    /// at zero" — same effective behavior under union-via-max but
-    /// cleaner in iteration (no zero-padding entries).
     #[test]
     fn role_capabilities_absent_dimensions_stay_absent() {
         let analyzing = skill_with(
@@ -1200,14 +802,10 @@ mod tests {
         assert_eq!(profile.len(), 2);
         assert!(profile.contains_key(&Capability::Reasoning));
         assert!(profile.contains_key(&Capability::InstructionFollowing));
-        // Code + AgenticToolUse aren't declared by analyzing → absent.
         assert!(!profile.contains_key(&Capability::Code));
         assert!(!profile.contains_key(&Capability::AgenticToolUse));
     }
 
-    /// (#450, E14) Empty-skills role → empty profile. Edge case worth
-    /// pinning since some roles (or in-flight role manifests) may
-    /// declare zero skills.
     #[test]
     fn role_capabilities_empty_skills_yields_empty_profile() {
         let role = make_role("bare", &[]);
@@ -1215,31 +813,19 @@ mod tests {
         assert!(profile.is_empty());
     }
 
-    /// (#450, E14) Unknown skill ids are silently skipped — the
-    /// derivation doesn't fail when a role references a skill that
-    /// doesn't exist in the lookup. Index-rebuild phase is expected
-    /// to validate skill-id references; this layer is defensive only.
     #[test]
     fn role_capabilities_skips_unknown_skill_ids() {
         let coding = skill_with("coding", &[(Capability::Code, 0.9)]);
         let skills = [coding.clone()];
         let lookup = |id: &str| skills.iter().find(|s| s.id == id);
 
-        // Role declares two skills; one doesn't exist in the lookup.
         let role = make_role("partial", &["coding", "ghost-skill"]);
         let profile = role.capabilities(lookup);
 
-        // Only the resolvable skill contributes.
         assert_eq!(profile.len(), 1);
         assert_eq!(profile.get(&Capability::Code).copied(), Some(0.9));
     }
 
-    /// (#450, E14) Same-skill-twice idempotency. A role with
-    /// `skills: ["coding", "coding"]` should produce the same
-    /// effective profile as a role with `skills: ["coding"]`.
-    /// Union-via-max is naturally idempotent (max(x, x) = x), but
-    /// pinning this prevents a future refactor from accidentally
-    /// breaking the invariant via e.g. sum-composition.
     #[test]
     fn role_capabilities_is_idempotent_under_duplicate_skill_ids() {
         let coding = skill_with(
@@ -1256,12 +842,6 @@ mod tests {
         assert_eq!(duplicate.get(&Capability::Code).copied(), Some(0.9));
     }
 
-    /// (#450, E14) Defensive guard against NaN / Infinity / negative
-    /// weights in skill manifests. The docstring promises non-
-    /// negative finite weights; the impl enforces it at composition.
-    /// `NaN > x` is always false in IEEE-754, which would otherwise
-    /// silently no-op and seed 0.0 — phase-2 scoring would then
-    /// divide into garbage. Explicit skip makes the intent visible.
     #[test]
     fn role_capabilities_skips_nan_infinity_and_negative_weights() {
         let bad_skill = Skill {
@@ -1284,7 +864,6 @@ mod tests {
         let role = make_role("defensive", &["bad"]);
         let profile = role.capabilities(lookup);
 
-        // Only the finite non-negative weight survives.
         assert_eq!(profile.len(), 1);
         assert_eq!(profile.get(&Capability::AgenticToolUse).copied(), Some(0.7));
         assert!(!profile.contains_key(&Capability::Code), "NaN must be skipped");
@@ -1292,10 +871,6 @@ mod tests {
         assert!(!profile.contains_key(&Capability::InstructionFollowing), "negative must be skipped");
     }
 
-    /// (#450 follow-up to review note) `BTreeMap` iteration is
-    /// deterministic — verifies the `CapabilityProfile` ordering
-    /// guarantee phase-1b dispatch + `darkmux doctor` display will
-    /// rely on for stable, reproducible-by-flow-record output.
     #[test]
     fn capability_profile_iteration_is_deterministic() {
         let mut profile = CapabilityProfile::new();
@@ -1305,9 +880,6 @@ mod tests {
         profile.insert(Capability::Reasoning, 0.8);
         profile.insert(Capability::InstructionFollowing, 0.5);
 
-        // BTreeMap orders by key (Capability's derived Ord — enum
-        // declaration order: Code, Reasoning, InstructionFollowing,
-        // AgenticToolUse).
         let keys: Vec<Capability> = profile.keys().copied().collect();
         assert_eq!(
             keys,
@@ -1320,10 +892,6 @@ mod tests {
         );
     }
 
-    /// (#1503) A pre-#1503 mission.json — id derived from an input hash,
-    /// no `spec` field at all — must still deserialize. `spec` is lenient
-    /// (`#[serde(default)]`); an absent field reads as `None` (ungrouped),
-    /// never a load failure. No migration.
     #[test]
     fn mission_with_no_spec_field_deserializes_as_ungrouped() {
         let legacy_json = r#"{
@@ -1339,9 +907,6 @@ mod tests {
         assert!(m.spec.is_none(), "an absent `spec` field must read as ungrouped, never fail to load");
     }
 
-    /// (#1503) `spec` round-trips: two missions sharing the same config +
-    /// inputs fingerprint carry EQUAL `MissionSpec`s (so they group), while
-    /// differing on either field makes them distinct groups.
     #[test]
     fn mission_spec_groups_on_config_and_fingerprint_equality() {
         let a = MissionSpec { config_id: "coder-phase".to_string(), inputs_fingerprint: "abc123".to_string(), origin: None };
@@ -1357,9 +922,6 @@ mod tests {
         assert_eq!(a, round_tripped);
     }
 
-    /// The canonical (post-rename) wire shape round-trips, and writing a
-    /// `Finalized` mission always emits the new field/value names —
-    /// self-migration happens the next time the mission is saved.
     #[test]
     fn mission_status_finalized_serializes_to_new_wire_shape() {
         let m = Mission {
@@ -1381,7 +943,6 @@ mod tests {
         assert!(!s.contains("closed"), "old wire names must not appear on write, got {s}");
     }
 
-    // ── (#1562, relocated in #1717) `Mission::is_minted_run` ─────────────
 
     fn mission_fixture(id: &str, status: MissionStatus) -> Mission {
         Mission {
@@ -1405,17 +966,9 @@ mod tests {
 
     #[test]
     fn is_minted_run_trusts_the_recorded_spec_over_id_shape() {
-        // A hand-authored id (no trailing hex discriminator) with spec:None
-        // must read as operator-named — the id-shape check must not
-        // override an absent spec into "minted" on its own.
         let mut m = mission_fixture("doom-loop-m4", MissionStatus::Active);
         assert!(!m.is_minted_run(), "operator-named id with spec:None must not read as minted");
 
-        // spec.origin is the RECORDED discriminator and must win regardless
-        // of what the id looks like. (#1562 QA finding: bare `spec.is_some()`
-        // was wrong — the propose→start golden path ALSO stamps spec, and
-        // classifying on presence hid the operator's own proposed mission
-        // from the board that told them to propose it.)
         m.spec = Some(minted_spec());
         assert!(m.is_minted_run(), "a builtin-origin (or legacy origin-less) spec must classify as minted");
         m.spec.as_mut().unwrap().origin = Some(MissionSpecOrigin::UserConfig);
@@ -1427,28 +980,17 @@ mod tests {
 
     #[test]
     fn is_minted_run_keeps_four_digit_numbered_operator_names_visible() {
-        // (#1562 QA finding) The first draft fell back to the CLI board's
-        // `short_handle` display heuristic, which matches ANY ≥4-hex run —
-        // and darkmux issue numbers are now 4 digits, so the operator's own
-        // issue-prefixed naming convention (`756-live-diff` scaled up)
-        // would silently hide. Same for year-prefixed and pure-hex-word
-        // names.
         for id in ["1616-compactor-fix", "2026-roadmap", "beef-cache-decade"] {
             let m = mission_fixture(id, MissionStatus::Active);
             assert!(m.spec.is_none());
             assert!(!m.is_minted_run(), "`{id}` is an operator-named id and must stay on the default board");
         }
-        // ...while the REAL pre-#1503 mint shapes (10-digit unix segment)
-        // still classify as minted — the fallback got tighter, not weaker.
         let m = mission_fixture("review-1785400940-136e76", MissionStatus::Active);
         assert!(m.is_minted_run(), "an epoch-stamped id must still read as minted");
     }
 
     #[test]
     fn is_minted_run_falls_back_to_id_shape_for_pre_1503_records() {
-        // Real minted shapes written before `spec` existed (#1503) carry
-        // spec:None on disk today but are still run instances, not
-        // something an operator typed.
         let review = mission_fixture("review-1785400940-136e76", MissionStatus::Active);
         assert!(review.spec.is_none(), "precondition: no recorded spec");
         assert!(review.is_minted_run(), "pre-#1503 review-shaped id must still classify as minted");
@@ -1467,12 +1009,6 @@ mod tests {
         }
     }
 
-    /// (#2310 swarm F / S2-2) `NodeStatus::as_str` is a WIRE contract —
-    /// `mission.grow`'s `producer_status` carries it — so it is pinned
-    /// variant by variant against `serde`, over EVERY variant, not a
-    /// sampled one. `NodeStatus::ALL` is asserted complete by the
-    /// exhaustive `match` below: adding a variant fails to compile here
-    /// before it can reach the stream unnamed.
     #[test]
     fn every_node_status_has_the_same_stable_string_serde_writes() {
         for status in NodeStatus::ALL {
@@ -1487,19 +1023,7 @@ mod tests {
         }
     }
 
-    /// The completeness half: `ALL` must hold every variant, in both
-    /// directions.
-    ///
-    /// (F2, from #2374's review) The version this replaces claimed the
-    /// count assertion caught "a variant dropped from `ALL` while the
-    /// enum still declares it" and did not — it iterated `ALL` and
-    /// matched exhaustively over the entries it was handed, which says
-    /// nothing about the ones it was not. Shrinking `ALL` to four entries
-    /// (dropping `Error`) left the whole suite green. The expected count
-    /// now comes from [`NodeStatus::variant_count`], walked off an
-    /// exhaustive `match` chain, so a dropped entry fails HERE and a new
-    /// variant fails to compile in `next_variant` before it can reach
-    /// either surface unnamed.
+    /// (#2374) The expected count comes from `variant_count`, so a variant dropped from `ALL` fails here.
     #[test]
     fn node_status_all_holds_every_variant() {
         assert_eq!(
@@ -1509,9 +1033,7 @@ mod tests {
              is derived from `next_variant`'s exhaustive chain, so this firing means an entry \
              was dropped from `ALL` (a caller that ITERATES it would silently skip that status)",
         );
-        // Every entry is reachable through the chain too, so `ALL` cannot
-        // hold the right NUMBER of the wrong things (a duplicate paired
-        // with an omission).
+        // Every entry is reachable through the chain too, so `ALL` cannot pair a duplicate with an omission.
         let mut chained = std::collections::BTreeSet::new();
         let mut cur = Some(NodeStatus::Planned);
         while let Some(status) = cur {
@@ -1524,9 +1046,6 @@ mod tests {
         assert_eq!(listed.len(), NodeStatus::ALL.len(), "two variants share one wire string");
     }
 
-    /// (#3035) A status a newer darkmux wrote reads as `Unknown`, never an
-    /// error, in every persisted status enum; a known one still reads as
-    /// itself and a retired `paused` reads as `Unknown`.
     #[test]
     fn a_status_from_a_newer_darkmux_reads_as_unknown_not_an_error() {
         let m: MissionStatus = serde_json::from_str("\"suspended\"").unwrap();
@@ -1538,13 +1057,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<MissionStatus>("\"paused\"").unwrap(), MissionStatus::Unknown);
         assert_eq!(serde_json::from_str::<MissionStatus>("\"aborted\"").unwrap(), MissionStatus::Aborted);
         assert_eq!(serde_json::from_str::<NodeStatus>("\"error\"").unwrap(), NodeStatus::Error);
-        // A whole mission file naming one still loads.
         let doc = r#"{"id":"m","description":"d","status":"suspended","created_ts":1}"#;
         assert_eq!(serde_json::from_str::<Mission>(doc).unwrap().status, MissionStatus::Unknown);
     }
 
-    /// (#3035) A value a newer darkmux wrote reads as `Unknown`, not as an
-    /// error that loses the whole record.
     #[test]
     fn an_enum_value_from_a_newer_darkmux_reads_as_unknown() {
         fn read<T: serde::de::DeserializeOwned>() -> T {
