@@ -1,5 +1,4 @@
-//! (#3569) Tests for [`super`]: each engine's verdict from what it said, and
-//! the bounded asking.
+//! Why: #3569.
 
 use super::*;
 use std::os::unix::fs::PermissionsExt;
@@ -27,9 +26,6 @@ fn v(major: u32, minor: u32, patch: u32) -> Version {
     }
 }
 
-/// rec 0.1.0 with a runtime and a pulled revision is usable, names the
-/// revision with the context its manifest states, and can be added while no
-/// endpoint declares it; once one does, it is configured and cannot.
 #[test]
 fn rec_with_a_runtime_and_a_pulled_revision_is_usable_and_addable_until_configured() {
     let facts = || {
@@ -63,8 +59,6 @@ fn rec_with_a_runtime_and_a_pulled_revision_is_usable_and_addable_until_configur
     assert_eq!(configured.endpoints, ["flint"]);
 }
 
-/// rec that is not the verified release, has no runtime, holds no revision,
-/// or did not answer is not usable, says why, and is never addable.
 #[test]
 fn rec_that_cannot_run_a_model_says_why_and_is_not_addable() {
     let cases = [
@@ -111,7 +105,6 @@ fn rec_that_cannot_run_a_model_says_why_and_is_not_addable() {
     }
 }
 
-/// A probe killed at its bound is `unknown`, never `unusable`.
 #[test]
 fn a_probe_that_ran_out_of_time_is_unknown() {
     let timed_out = format!(
@@ -130,8 +123,6 @@ fn a_probe_that_ran_out_of_time_is_unknown() {
     assert!(!found.can_add);
 }
 
-/// Tensorfold 1.2.x that lists a model is usable and addable; another
-/// release, an empty or failed listing is not, naming why.
 #[test]
 fn tensorfold_is_usable_only_at_a_verified_release_listing_a_model() {
     let tf = |version, models| TensorfoldFacts { version, models };
@@ -179,9 +170,6 @@ fn tensorfold_is_usable_only_at_a_verified_release_listing_a_model() {
     }
 }
 
-/// LM Studio needs no endpoint: it is configured as found, usable when it
-/// lists a downloaded model, and never addable. A failed listing is
-/// `unknown` (it is not answering), an empty one `unusable`.
 #[test]
 fn lm_studio_is_configured_as_found_and_usable_with_a_downloaded_model() {
     let found = judge_lmstudio(
@@ -202,8 +190,6 @@ fn lm_studio_is_configured_as_found_and_usable_with_a_downloaded_model() {
     assert!(quiet.reason.unwrap().contains("not running"));
 }
 
-/// The default engine's server is configured (it is an endpoint), usable
-/// when it answers with a model, and unusable when it does not answer.
 #[test]
 fn the_default_engines_server_is_usable_when_it_answers_with_a_model() {
     let up = judge_url("mlx".into(), Ok(vec!["mlx-community/Qwen3.6".into()]));
@@ -224,8 +210,6 @@ fn the_default_engines_server_is_usable_when_it_answers_with_a_model() {
     );
 }
 
-/// `usable` is any engine found being usable: none installed, or only
-/// unusable or unknown ones, is `false`.
 #[test]
 fn usable_means_some_engine_found_is_usable() {
     assert!(!Detected::of(Vec::new()).usable, "nothing installed");
@@ -239,8 +223,6 @@ fn usable_means_some_engine_found_is_usable() {
     assert!(Detected::of(vec![unknown, unusable, good]).usable);
 }
 
-/// The endpoints that declare an engine are read from the registry, and an
-/// endpoint of another kind is not one of them.
 #[test]
 fn configured_means_an_endpoint_declares_the_engine() {
     let registry: ProfileRegistry = crate::profiles::parse_registry_lenient(
@@ -262,8 +244,6 @@ fn configured_means_an_endpoint_declares_the_engine() {
     );
 }
 
-/// A bare name is installed when a `PATH` directory holds it; a path, when
-/// it is a file.
 #[test]
 #[serial_test::serial]
 fn installed_is_a_file_at_the_path_or_on_path() {
@@ -287,9 +267,6 @@ fn installed_is_a_file_at_the_path_or_on_path() {
     assert!(named && !missing);
 }
 
-/// Every question is asked at once and each answer lands in its place; one
-/// that does not answer by its bound and the grace is `unknown`, naming the
-/// bound, and does not hold up the rest.
 #[test]
 fn an_engine_that_does_not_answer_in_time_is_unknown_and_holds_up_nothing() {
     let quick = Question::new(
@@ -328,8 +305,7 @@ fn an_engine_that_does_not_answer_in_time_is_unknown_and_holds_up_nothing() {
         "{:?}",
         answers[1]
     );
-    // (#3569 review) An engine an endpoint declares stays configured when
-    // it does not answer in time, and is never offered to add.
+    // Why: #3569.
     assert_eq!(
         (answers[1].configured, answers[1].can_add),
         (true, false),
@@ -339,15 +315,12 @@ fn an_engine_that_does_not_answer_in_time_is_unknown_and_holds_up_nothing() {
     assert_eq!(answers[1].endpoints, ["fl"]);
 }
 
-/// (#3569 review) Each engine's probes run under its bound: a binary that
-/// hangs is killed there, and its own probe says it timed out (a listing
-/// that only stopped waiting would say "did not answer" instead).
+/// Why: #3569. A listing that only stopped waiting would say "did not answer" instead.
 #[test]
 fn a_hanging_engine_binary_is_killed_at_its_bound() {
     let dir = tempfile::tempdir().unwrap();
     let hang = script(dir.path(), "tensorfold-hang", "exec sleep 30");
-    // Run once before the timed probe, so macOS's first-exec check is not
-    // what is timed (see the init tests' `install_rec`).
+    // Run once first, so macOS's first-exec check is not what is timed: #2976.
     let _ = std::process::Command::new(&hang)
         .arg("--warm")
         .stdin(std::process::Stdio::null())
@@ -371,8 +344,6 @@ fn a_hanging_engine_binary_is_killed_at_its_bound() {
     );
 }
 
-/// The wire shape: snake-case kinds and states, a model's `max_context`
-/// only when stated, and a state a newer darkmux sends read as `unknown`.
 #[test]
 fn the_wire_shape_is_snake_case_and_reads_a_newer_state_as_unknown() {
     let found = judge_flint(
@@ -399,7 +370,6 @@ fn the_wire_shape_is_snake_case_and_reads_a_newer_state_as_unknown() {
     assert_eq!(newer, DetectedState::Unknown);
 }
 
-/// Sets environment variables for one test and puts them back.
 struct Env(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl Env {
@@ -431,10 +401,6 @@ fn script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
     path
 }
 
-/// The whole detection on a machine of fakes: LM Studio with a downloaded
-/// model, Tensorfold 1.2.5 listing one, rec 0.1.0 with a pulled revision
-/// and an endpoint declaring it, and a default engine whose server does not
-/// answer. Each is asked only read-only questions, and lands in order.
 #[test]
 #[serial_test::serial]
 fn every_installed_engine_is_asked_and_listed_in_order() {
@@ -490,9 +456,7 @@ esac"#,
     let loaded =
         crate::profiles::parse_registry_lenient(&std::fs::read_to_string(&registry).unwrap())
             .unwrap();
-    // The bound each engine is waited for is not what this test is about
-    // (`an_engine_that_does_not_answer_in_time_is_unknown_...` is), so a
-    // loaded machine starting freshly written fakes cannot run it out.
+    // The bound is not this test's subject; a loaded machine starting fresh fakes must not run it out.
     let unhurried = |_: ManagedBackend| Duration::from_secs(60);
     let ask = |servers_only| ask_all(questions(Some(&loaded), servers_only, &unhurried));
     let found = Detected::of(ask(false));
@@ -566,9 +530,7 @@ esac"#,
     assert!(detect(Some(&loaded)).detected.is_empty() && detect_servers(None).is_empty());
 }
 
-/// Every `managed` backend darkmux starts servers for is an engine
-/// detection looks for and an add can declare, and no other is: a new one
-/// fails here until detection learns it.
+/// A new `managed` backend fails here until detection learns it.
 #[test]
 fn every_engine_darkmux_starts_servers_for_is_detected_and_addable() {
     use darkmux_types::config_enum::ConfigEnum;

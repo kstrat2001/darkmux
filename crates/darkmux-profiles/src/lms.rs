@@ -6,72 +6,17 @@ use crate::engine::{ModelMeta, ModelProvenance};
 use darkmux_types::LoadedModel;
 use std::process::Command;
 
-// ─── bounded by construction (#1595) ────────────────────────────────────
-//
-// Every call in this file spawns the external `lms` CLI, and every call
-// sits on a path an operator is actively WAITING on — the dispatch
-// preflight (`ensure_model_loaded_at_ctx` calls `list_loaded` + `unload`
-// before every local dispatch), the telemetry sampler, the swap paths. The
-// `lms` CLI blocks on LMStudio's local API socket, so a wedged backend
-// used to hang these calls — and with them the whole dispatch — forever,
-// with no error and no diagnostic.
-//
-// That is the third instance of the unbounded-external-call class this
-// project has paid for (#1570/#1573 removed it for Redis reads/writes,
-// #1276 for the gestalt host port; the #1593 gate caught a fourth being
-// born in `mission status`'s tailscale probe). The fix is the same shape
-// every time, so these calls now route through the SAME bounded runner
-// the gestalt adapter uses (`run_bounded`: spawn + poll + kill-at-deadline)
-// instead of growing a bespoke fourth timeout:
-//
-//   - read-only lists  → `DEFAULT_LIST_BOUND` (30s, shared with `LmsHost`)
-//   - unload / load    → `resolved_load_deadline()` — the operator-tunable
-//                        `DARKMUX_MODEL_LOAD_TIMEOUT_SECONDS` (#1276)
+// Every `lms` call here goes through the bounded `run_bounded`: lists at `DEFAULT_LIST_BOUND`,
+// loads and unloads at `resolved_load_deadline()`. Why: #1595, #1276.
 
-// pub(crate): the gestalt host adapter (`gestalt_host::LmsHost`, #1274
-// packet 2b) resolves its binary through the same single precedence home.
+// Shared with the gestalt host adapter: #1274.
 pub(crate) fn lms_bin() -> String {
-    // env(DARKMUX_LMS_BIN) > config.lms_bin > "lms" (#661 Slice 4).
+    // Why: #661.
     darkmux_types::config_access::lms_bin()
 }
 
-/// Every model LMStudio currently has resident, via `lms ps --json` with a
-/// `lms ps` text fallback.
-///
-/// **"Nothing is loaded" and "I could not tell" are DISTINCT results
-/// (#2774 round-9 MF3).** An `Ok(vec![])` is a positive statement that the
-/// host reported zero residents; anything this function could not
-/// interpret is an `Err`, never an empty success.
-///
-/// It used to collapse the two. Both probes fell through to
-/// `Ok(<text parse of stdout>)`, and that parse yields an empty vec
-/// for unrecognized text exactly as it does for a header with no rows —
-/// with neither call site checking `status.success()`. Proven with a fake
-/// `lms` on `PATH`: garbage stdout at exit 0, and exit 1 with no stdout,
-/// each produced `Ok(vec![])`.
-///
-/// The consumer that makes this a safety defect rather than a cosmetic one
-/// is tier 5. The thermal breaker calls `ownership::eject_all_managed` on a real
-/// `critical` trip, unattended, and that function's only `Err` path is this
-/// listing. A silent empty made it emit
-/// `thermal.tier5_eject { ejected: [], user_loaded_count: 0 }` —
-/// indistinguishable from "genuinely nothing was resident" — while every
-/// managed model stayed loaded and the machine kept cooking, with
-/// `thermal.tier5_eject_failed` never firing.
-///
-/// Fixed HERE rather than inside `eject_all_managed` because every other
-/// consumer (`darkmux doctor`, the serve daemon, the telemetry sampler,
-/// `main.rs`) inherits the same gap; the ones that would rather have an
-/// empty than an error already say so at their own call site with
-/// `unwrap_or_default()`.
-///
-/// **The strictness is narrow on purpose.** A legitimately empty host
-/// still returns `Ok(vec![])` — including on an older `lms` with no
-/// `--json` support, whose text output is empty or a bare column header.
-/// See [`interpret_text_ps`] for exactly which shapes count as a definite
-/// answer; widening this to "no rows parsed ⇒ error" would break that
-/// case, which is the blast radius that made the narrow reading worth
-/// writing down.
+/// "Nothing is loaded" (`Ok(vec![])`) and "could not tell" (`Err`) are distinct, and why it is
+/// fixed here, narrowly: #2774. Which text shapes are definite: [`interpret_text_ps`].
 pub fn list_loaded() -> Result<Vec<LoadedModel>> {
     let mut cmd = Command::new(lms_bin());
     cmd.args(["ps", "--json"]);
@@ -84,20 +29,13 @@ pub fn list_loaded() -> Result<Vec<LoadedModel>> {
             }
         }
     }
-    // fallback to text parsing — bounded the same way (a wedged `lms`
-    // would hang the fallback just as readily as the primary).
+    // Bounded like the primary: a wedged `lms` hangs the fallback as readily.
     let mut cmd = Command::new(lms_bin());
     cmd.args(["ps"]);
     let text_out = run_bounded(cmd, "ps", Deadline(DEFAULT_LIST_BOUND), StdoutMode::Capture)
         .map_err(|e| anyhow::anyhow!("running `lms ps`: {e}"))?;
     if !text_out.status.success() {
-        // (#2774 round-9 review C5) Composed here rather than through
-        // `BoundedRun::exit_detail`, whose `"exited with {}: {}"` leaves a
-        // dangling colon and a double space when stderr is empty — which
-        // is exactly the shape of the `exit 1` case this branch exists
-        // for. The status is also rendered from its CODE: `ExitStatus`'s
-        // own `Display` is already "exit status: 1", so interpolating it
-        // after the word "exited" read "exited with exit status: 1".
+        // Composed here: `exit_detail` leaves a dangling colon on empty stderr: #2774.
         let how = match text_out.status.code() {
             Some(code) => format!("exited with status {code}"),
             None => "was killed by a signal".to_string(),
@@ -127,26 +65,7 @@ pub fn list_loaded() -> Result<Vec<LoadedModel>> {
     })
 }
 
-/// `lms ps` TEXT output → `Some(rows)` when the output is a DEFINITE
-/// answer, `None` when it could not be interpreted at all (#2774 round-9
-/// MF3). The `None` is what [`list_loaded`] turns into an `Err` instead of
-/// an empty success.
-///
-/// Three shapes are a definite empty, and each is here because an older
-/// `lms` with no `--json` support and nothing resident really does produce
-/// one of them:
-///
-/// - no output at all;
-/// - the column header with no rows beneath it — with any PREAMBLE above
-///   that header (a version banner, say) discounted, since it is not
-///   evidence about what is resident (review C4);
-/// - an explicit "no models …" line.
-///
-/// Anything else that parsed to zero rows — a stack trace, an auth prompt,
-/// a truncated response, a future CLI's redesigned table — is `None`. A
-/// header PLUS unparseable rows BELOW it is `None` too: the CLI is
-/// recognizable but this parser did not understand what it said, which is
-/// precisely the "could not tell" case.
+/// `None` when the output is not a definite answer; which shapes are a definite empty: #2774.
 fn interpret_text_ps(stdout: &str) -> Option<Vec<LoadedModel>> {
     let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
     let header_at = lines.iter().position(|l| is_ps_header(l));
@@ -208,10 +127,7 @@ fn model_from_json(v: &serde_json::Value) -> LoadedModel {
         .and_then(|x| x.as_str())
         .unwrap_or_default()
         .to_string();
-    // Real `lms ps --json` reports `sizeBytes` (integer) — the string
-    // `size` field is only present in older / text-shimmed payloads.
-    // Format bytes to decimal GB (LMStudio's text-output convention)
-    // so downstream parsers see a consistent "X.XX GB" representation.
+    // `sizeBytes` formatted as decimal GB, LM Studio's text convention, so every parser sees one shape.
     let size = v
         .get("size")
         .and_then(|x| x.as_str())
@@ -227,8 +143,7 @@ fn model_from_json(v: &serde_json::Value) -> LoadedModel {
         .or_else(|| v.get("context"))
         .and_then(|x| x.as_u64())
         .unwrap_or(0);
-    // (#2917) Requests waiting on the instance. Absent stays `None`: an
-    // older `lms` that does not report a queue has not reported zero.
+    // Absent stays `None`: an older `lms` without a queue has not reported zero: #2917.
     let queued = v.get("queued").and_then(|x| x.as_u64());
     LoadedModel {
         identifier,
@@ -240,17 +155,7 @@ fn model_from_json(v: &serde_json::Value) -> LoadedModel {
     }
 }
 
-/// Whether a trimmed `lms ps` line is the COLUMN HEADER rather than a
-/// model row.
-///
-/// (#2774 round-9 review) Case-INSENSITIVE, and matching the first
-/// whitespace-separated word rather than a prefix. Both halves fix a
-/// pre-existing defect: `starts_with("IDENTIFIER")` let a lowercase
-/// header (`identifier model status size context`) through as a
-/// five-column model row, so the text parser reported one PHANTOM
-/// resident — a model named "identifier" that is not loaded and cannot
-/// be unloaded. Word-matching also stops a real identifier that merely
-/// begins with those letters from being swallowed as a header.
+/// Why case-insensitive and word-matched (a lowercase header read as a phantom resident): #2774.
 fn is_ps_header(trimmed: &str) -> bool {
     trimmed
         .split_whitespace()
@@ -258,24 +163,17 @@ fn is_ps_header(trimmed: &str) -> bool {
         .is_some_and(|word| word.eq_ignore_ascii_case("IDENTIFIER"))
 }
 
-/// Enumerate all models LMStudio has on disk (catalog), via `lms ls --json`.
-/// Errors when `lms` cannot be run, exits non-zero, or prints something that
-/// is not a JSON list: a failed listing is not an empty catalog (#3143).
-/// A caller that wants "nothing listed" on failure says so with
-/// `unwrap_or_default()`.
+/// A failed listing is an error, not an empty catalog: #3143.
 pub fn list_available() -> Result<Vec<ModelMeta>> {
     Ok(ls_json()?.iter().filter_map(meta_from_json).collect())
 }
 
-/// `lms ls --json`'s rows. See [`list_available`] for what is an error.
 fn ls_json() -> Result<Vec<serde_json::Value>> {
     let mut cmd = Command::new(lms_bin());
     cmd.args(["ls", "--json"]);
     let out = run_bounded(cmd, "ls", Deadline(DEFAULT_LIST_BOUND), StdoutMode::Capture)
         .map_err(|e| anyhow::anyhow!("running `lms ls --json`: {e}"))?;
-    // (#3143) A failed listing is an error, never an empty catalog: an empty
-    // list reads downstream as "nothing is downloaded", which a broken or old
-    // `lms` cannot back. Same distinction `list_loaded` draws.
+    // Why: #3143.
     if !out.status.success() {
         let how = match out.status.code() {
             Some(code) => format!("exited with status {code}"),
@@ -291,13 +189,10 @@ fn ls_json() -> Result<Vec<serde_json::Value>> {
         .ok_or_else(|| anyhow::anyhow!("`lms ls --json` printed something that is not a JSON list"))
 }
 
-/// Where a downloaded model's weights are and what runs it: the facts a
-/// shared lab result names (`darkmux lab submit`). `Ok(None)` when LM Studio
-/// does not list the model.
+/// Where a model's weights are and what runs it, for `darkmux lab submit`: #3401.
 pub fn provenance(model_key: &str) -> Result<Option<ModelProvenance>> {
     let rows = ls_json()?;
-    // (#3401) A hub model's row names its hub key, not a folder; its
-    // variants' listing says where each variant's files are.
+    // Why: #3401.
     let variants = variants_if_needed(&rows, model_key, variants_json);
     let models_root = dirs::home_dir().map(|h| h.join(".lmstudio").join("models"));
     let runtimes = {
@@ -313,7 +208,6 @@ pub fn provenance(model_key: &str) -> Result<Option<ModelProvenance>> {
     Ok(provenance_from(&rows, &variants, model_key, models_root.as_deref(), &runtimes, backends.as_deref()))
 }
 
-/// [`provenance`] over what it read: the test seam.
 pub(crate) fn provenance_from(
     rows: &[serde_json::Value],
     variants: &[serde_json::Value],
@@ -358,10 +252,7 @@ pub(crate) fn provenance_from(
     })
 }
 
-/// The key's `lms ls --json` row, and the row of the variant that runs for
-/// it (the one it names, else the selected one) when the listing shows it.
-/// `None` when the key names a variant the listing does not show: the hub
-/// row's quant is the selected variant's, not that one's.
+/// `None` when the key names a variant the listing does not show: the hub row's quant is not its own: #3401.
 fn describing_rows<'a>(
     rows: &'a [serde_json::Value],
     variants: &'a [serde_json::Value],
@@ -375,17 +266,12 @@ fn describing_rows<'a>(
     Some((listed, variant))
 }
 
-/// (#3401 review) A folder LM Studio names, relative to its models root:
-/// plain names only (no `..`, `.`, empty or absolute part), at least
-/// publisher/name deep, as every model LM Studio lists is. Anything else
-/// would hash outside the model's own folder.
+/// Plain names, at least publisher/name deep, so nothing hashes outside the model's folder: #3401.
 fn under_models_root(path: &str) -> bool {
     let plain = |seg: &str| matches!(std::path::Path::new(seg).components().collect::<Vec<_>>()[..], [std::path::Component::Normal(_)]);
     path.split('/').count() >= 2 && path.split('/').all(plain)
 }
 
-/// The `lms ls --json` row a key names: by its key, its path, or one of its
-/// variants' keys (`qwen/qwen3.8-27b@8bit`).
 fn find_row<'a>(rows: &'a [serde_json::Value], model_key: &str) -> Option<&'a serde_json::Value> {
     rows.iter().find(|r| {
         r.get("modelKey").and_then(|v| v.as_str()) == Some(model_key)
@@ -398,14 +284,11 @@ fn variant_keys(row: &serde_json::Value) -> impl Iterator<Item = &str> {
     row.get("variants").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|v| v.as_str())
 }
 
-/// (#3401) Whether the key's row is a hub model with variants, whose files
-/// only `lms ls --variants --json` locates. A plain model needs no second listing.
+/// Why: #3401.
 pub(crate) fn lists_variants(rows: &[serde_json::Value], model_key: &str) -> bool {
     find_row(rows, model_key).is_some_and(|r| variant_keys(r).next().is_some())
 }
 
-/// The variant key that runs for `model_key`: the key itself when it names
-/// one of the row's variants, else the row's selected variant.
 fn chosen_variant<'a>(row: &'a serde_json::Value, model_key: &'a str) -> Option<&'a str> {
     if variant_keys(row).any(|v| v == model_key) {
         return Some(model_key);
@@ -413,7 +296,6 @@ fn chosen_variant<'a>(row: &'a serde_json::Value, model_key: &'a str) -> Option<
     row.get("selectedVariant").and_then(|v| v.as_str())
 }
 
-/// A variant's row in `lms ls --variants --json` (`[{model, variants: [..]}]`).
 fn variant_row<'a>(listing: &'a [serde_json::Value], key: Option<&str>) -> Option<&'a serde_json::Value> {
     let key = key?;
     listing
@@ -423,14 +305,11 @@ fn variant_row<'a>(listing: &'a [serde_json::Value], key: Option<&str>) -> Optio
         .find(|v| v.get("modelKey").and_then(|k| k.as_str()) == Some(key))
 }
 
-/// A variant's folder (or file) under the models root: its
-/// `indexedModelIdentifier` after the `@` (`qwen/qwen3.8-27b@lmstudio-community/Qwen3.8-27B-MLX-4bit`).
 fn variant_folder(variant: &serde_json::Value) -> Option<&str> {
     let (_, folder) = variant.get("indexedModelIdentifier")?.as_str()?.split_once('@')?;
     (!folder.is_empty()).then_some(folder)
 }
 
-/// The variants listing, read only when the key's row has variants.
 pub(crate) fn variants_if_needed(rows: &[serde_json::Value], model_key: &str, list: impl FnOnce() -> Vec<serde_json::Value>) -> Vec<serde_json::Value> {
     if lists_variants(rows, model_key) {
         list()
@@ -439,14 +318,11 @@ pub(crate) fn variants_if_needed(rows: &[serde_json::Value], model_key: &str, li
     }
 }
 
-/// `lms ls --variants --json`'s output as a list; empty when it is not one.
 pub(crate) fn parse_variants(stdout: &str) -> Vec<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(stdout).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
 }
 
-/// `lms ls --variants --json`: every hub model with its variants. A failed
-/// or unreadable listing is empty: the weights then fall back to the row's
-/// path, where `lab submit` finds nothing and refuses naming `--weights-dir`.
+/// Empty on failure: `lab submit` then finds nothing at the row's path and names `--weights-dir`.
 fn variants_json() -> Vec<serde_json::Value> {
     let mut cmd = Command::new(lms_bin());
     cmd.args(["ls", "--variants", "--json"]);
@@ -457,8 +333,7 @@ fn variants_json() -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
-/// The selected runtime for a backend from `lms runtime ls`: the line that
-/// carries a check mark or "selected", read leniently.
+/// Read leniently: a check mark or "selected".
 pub(crate) fn selected_runtime(text: &str, backend: &str) -> Option<String> {
     let family = if backend == "MLX" { "mlx-llm" } else { "llama.cpp" };
     let selected = regex_lite_word(text);
@@ -466,14 +341,12 @@ pub(crate) fn selected_runtime(text: &str, backend: &str) -> Option<String> {
         let at = line.find(family)?;
         let word = line[at..].split_whitespace().next()?;
         let after = word.rsplit_once('@')?.1;
-        // The leading `1.13.1` of `1.13.1-beta`, as the site's reader takes it.
         let end = after.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(after.len());
         let version = after[..end].trim_end_matches('.');
         (version.contains('.') && version.split('.').all(|p| !p.is_empty())).then(|| format!("{family} {version}"))
     })
 }
 
-/// Per line: "selected" as a whole word (not "unselected").
 fn regex_lite_word(text: &str) -> Vec<bool> {
     text.lines()
         .map(|l| {
@@ -487,8 +360,6 @@ fn regex_lite_word(text: &str) -> Vec<bool> {
         .collect()
 }
 
-/// The time of the runtime's folder under LM Studio's backends, found by its
-/// exact family and version (`mlx-llm-mac-arm64-apple-metal-advsimd-1.13.1`).
 fn runtime_installed_at(runtime: &str, backends_dir: &std::path::Path) -> Option<u64> {
     let (family, version) = runtime.split_once(' ')?;
     std::fs::read_dir(backends_dir).ok()?.flatten().find_map(|e| {
@@ -501,8 +372,7 @@ fn runtime_installed_at(runtime: &str, backends_dir: &std::path::Path) -> Option
     })
 }
 
-/// (#3466) The names `lms load` resolves for a `lms ls --json` row besides
-/// its `modelKey`: its `path` and each of its `variants` (`<key>@<variant>`).
+/// Why: #3466.
 fn load_names_of(v: &serde_json::Value) -> Vec<String> {
     let path = v.get("path").and_then(|s| s.as_str()).map(str::to_string);
     let variants = v.get("variants").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string));
@@ -549,22 +419,15 @@ pub(crate) fn meta_from_json(v: &serde_json::Value) -> Option<ModelMeta> {
     })
 }
 
-/// (#3578) LM Studio's local server (the one `lmstudio_url` names), as LM
-/// Studio itself reports it. `lms` loads and lists models through the app
-/// whether or not that server runs, so a model can be resident and every
-/// request to it still refused at connect.
+/// `lms` loads models through the app whether or not this server runs: #3578.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LmStudioServer {
     Running,
     Off,
-    /// No report: `lmstudio_url` is not this machine's (this machine's `lms`
-    /// says nothing about it), or `lms` gave no answer it could read (an
-    /// `lms` without `server status --json`, or a stand-in for one).
+    /// No report: `lmstudio_url` is not this machine's, or `lms` gave no readable answer.
     Unknown,
 }
 
-/// `lms server status --json`'s answer, `{"running":false}` or
-/// `{"running":true,"port":1234}`. Anything else is [`LmStudioServer::Unknown`].
 pub(crate) fn parse_server_status(stdout: &str) -> LmStudioServer {
     let running = serde_json::from_str::<serde_json::Value>(stdout.trim())
         .ok()
@@ -576,9 +439,7 @@ pub(crate) fn parse_server_status(stdout: &str) -> LmStudioServer {
     }
 }
 
-/// What this machine's `lms server status --json` reports. Never a
-/// connection to the server itself: a test's stand-in engine counts every
-/// connection it accepts, and the answer has to come from LM Studio anyway.
+/// Never a connection to the server itself: a test's stand-in counts every connection.
 fn server_status() -> LmStudioServer {
     let mut cmd = Command::new(lms_bin());
     cmd.args(["server", "status", "--json"]);
@@ -588,8 +449,7 @@ fn server_status() -> LmStudioServer {
     }
 }
 
-/// The server at `url` as `status` reports it, asked only when `url` names
-/// this machine: this machine's `lms` knows nothing of a server elsewhere.
+/// Only for a `url` on this machine: its `lms` knows nothing of a server elsewhere.
 pub(crate) fn server_state_at(url: &str, status: &dyn Fn() -> LmStudioServer) -> LmStudioServer {
     if darkmux_types::endpoint::url_names_this_machine(url) {
         status()
@@ -598,12 +458,10 @@ pub(crate) fn server_state_at(url: &str, status: &dyn Fn() -> LmStudioServer) ->
     }
 }
 
-/// LM Studio's local server at the configured `lmstudio_url`.
 pub fn server_state() -> LmStudioServer {
     server_state_at(&darkmux_types::config_access::lmstudio_url(), &server_status)
 }
 
-/// `lms server start`, on the port `url` is dialed on.
 pub(crate) fn server_start_args(url: &str) -> Vec<String> {
     let mut args = vec!["server".to_string(), "start".to_string()];
     if let Some(port) = darkmux_types::endpoint::url_port(url) {
@@ -612,19 +470,14 @@ pub(crate) fn server_start_args(url: &str) -> Vec<String> {
     args
 }
 
-/// (#3578) What [`ensure_server_running`] did.
+/// Why: #3578.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerStart {
-    /// Nothing: LM Studio reports its server running, gives no report, or
-    /// `lmstudio_url` is not this machine's.
     NotNeeded,
-    /// darkmux ran `command` and LM Studio then reported the server running.
     Started { command: String, elapsed_ms: u64 },
 }
 
-/// (#3578) LM Studio reports its server off and darkmux could not start it:
-/// the command it ran (the one the operator runs to fix it) and why it did
-/// not work.
+/// The command run (the operator's fix) and why it did not work: #3578.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerStartFailed {
     pub command: String,
@@ -644,23 +497,14 @@ impl std::fmt::Display for ServerStartFailed {
 
 impl std::error::Error for ServerStartFailed {}
 
-/// The command [`server_start_args`] runs, as the operator types it.
 fn start_command(args: &[String]) -> String {
     format!("lms {}", args.join(" "))
 }
 
-/// A start that failed in this process, by `lmstudio_url`: while LM Studio
-/// still reports that server off, a later check fails with it at once
-/// instead of running the same start again. A server reported running
-/// clears it.
+/// A failed start is remembered by `lmstudio_url` while LM Studio reports it off; a running one clears it.
 static FAILED_START: std::sync::Mutex<Option<(String, ServerStartFailed)>> = std::sync::Mutex::new(None);
 
-/// [`ensure_server_running`] over its effects. Starts the server only when
-/// `url` is this machine's and LM Studio reports it off; an `Unknown` (no
-/// report) starts nothing, as before #3578. `lms server start` returns once
-/// the server is up or the start failed, so LM Studio is asked once more,
-/// right after it returns: a server it still reports off did not start.
-/// Nothing is polled.
+/// Asked once more after `lms server start` returns; nothing is polled: #3578.
 pub(crate) fn ensure_server_running_with(
     url: &str,
     status: &dyn Fn() -> LmStudioServer,
@@ -704,11 +548,7 @@ fn start_server(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// (#3578) Start LM Studio's local server when LM Studio reports it off, so
-/// a dispatch to a model darkmux made resident there can reach it. Only for
-/// a server on this machine (`lmstudio_url` names it), and only on LM
-/// Studio's own report: with no report (a stand-in `lms`) nothing starts.
-/// Callers in one process are serialized (one start, never two at once).
+/// Why: #3578. Callers in one process are serialized.
 pub fn ensure_server_running() -> std::result::Result<ServerStart, ServerStartFailed> {
     ensure_server_running_with(
         &darkmux_types::config_access::lmstudio_url(),
@@ -726,10 +566,7 @@ pub fn unload(identifier: &str) -> Result<()> {
     verify_unload_outcome(out.status.success(), &out.stderr, identifier)
 }
 
-/// Classify `lms unload` through the ONE shared classifier the gestalt host
-/// uses (#3083: two classifiers had diverged on "Model Not Found"). The typed
-/// [`darkmux_gestalt::HostError`] rides the `anyhow` error, so a caller that
-/// treats an already-gone instance as benign asks [`crate::engine::is_not_resident`].
+/// One classifier with the gestalt host: #3083.
 pub(crate) fn verify_unload_outcome(success: bool, stderr: &str, identifier: &str) -> Result<()> {
     let exit_detail = format!("of {identifier} failed: {}", stderr.trim());
     match crate::gestalt_host::lms_host::classify_unload_outcome(success, stderr, identifier, &exit_detail) {
@@ -762,10 +599,7 @@ mod tests {
         assert_eq!(selected_runtime("mlx-llm-x@1.13.1-beta (selected)\n", "MLX").as_deref(), Some("mlx-llm 1.13.1"));
     }
 
-    /// `lms ls --json`'s row for an LM Studio hub model and `lms ls
-    /// --variants --json`'s entry for it, shaped as a live `lms` printed them (#3401):
-    /// the row's `path` is the hub key, not a folder; each variant's
-    /// `indexedModelIdentifier` names its folder (or file) after the `@`.
+    /// Shaped as a live `lms` printed them: #3401.
     fn hub_listing() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
         let hub = serde_json::json!({
             "modelKey": "qwen/qwen3.8-27b", "path": "qwen/qwen3.8-27b", "indexedModelIdentifier": "qwen/qwen3.8-27b",
@@ -796,9 +630,7 @@ mod tests {
         (vec![plain, hub, phi], variants)
     }
 
-    /// (#3401) Every key shape LM Studio reports finds the folder its
-    /// weights are in: a plain key, a hub key (its selected variant's
-    /// folder), a variant key, and a hub model whose one variant is a file.
+    /// Why: #3401.
     #[test]
     fn provenance_finds_the_weights_for_every_key_shape() {
         let (rows, variants) = hub_listing();
@@ -817,10 +649,7 @@ mod tests {
         assert_eq!(phi.backend.as_deref(), Some("llama.cpp"));
     }
 
-    /// (#3401) Without a variants listing (an `lms` that has no `--variants`),
-    /// a hub key keeps the row's own path: no folder is there, so `lab
-    /// submit` refuses naming the model and `--weights-dir`. Only a row with
-    /// variants asks for the listing.
+    /// Why: #3401.
     #[test]
     fn a_hub_key_without_a_variants_listing_keeps_the_rows_path() {
         let (rows, _) = hub_listing();
@@ -830,16 +659,12 @@ mod tests {
         assert!(lists_variants(&rows, "qwen/qwen3.8-27b@8bit"));
         assert!(!lists_variants(&rows, "qwen3-0.6b"), "a plain model needs no second listing");
         assert!(!lists_variants(&rows, "absent"));
-        // A variant naming no folder never resolves to the models root itself.
         let empty = vec![serde_json::json!({"variants": [{"modelKey": "qwen/qwen3.8-27b@4bit", "indexedModelIdentifier": "qwen/qwen3.8-27b@"}]})];
         let p = provenance_from(&rows, &empty, "qwen/qwen3.8-27b", Some(std::path::Path::new("/m")), "", None).unwrap();
         assert_eq!(p.weights_path.unwrap(), std::path::Path::new("/m/qwen/qwen3.8-27b"));
     }
 
-    /// (#3401 review) A key naming a variant the listing does not show is
-    /// not described from the hub row, whose quant is the selected
-    /// variant's: LM Studio's model is then unlisted, as before variants
-    /// were read, and submit says the engine and weights are unknown.
+    /// Why: #3401.
     #[test]
     fn a_variant_key_with_no_variant_row_is_not_described_from_the_hub_row() {
         let (rows, variants) = hub_listing();
@@ -857,10 +682,7 @@ mod tests {
         assert!(provenance_from(&rows, &only_4bit, "qwen/qwen3.8-27b", root, "", None).is_some(), "the selected one still is");
     }
 
-    /// (#3401 review) A folder LM Studio names is used only when it is a
-    /// plain path at least publisher/name deep under the models root; one
-    /// that leaves it, replaces it, is it, or is a whole publisher's folder
-    /// gives no weights path (submit then says the weights are unknown).
+    /// Why: #3401.
     #[test]
     fn a_weights_folder_that_leaves_or_widens_the_models_root_is_not_used() {
         let root = std::path::Path::new("/m");
@@ -882,8 +704,7 @@ mod tests {
         assert_eq!(plain("mlx-community/Qwen3-0.6B-4bit"), Some(root.join("mlx-community/Qwen3-0.6B-4bit")));
     }
 
-    /// (#3401 review) The production wiring: the variants listing is asked
-    /// for only when the key's row has variants, and what it returns is used.
+    /// Why: #3401.
     #[test]
     fn the_variants_listing_is_read_only_for_a_row_with_variants() {
         let (rows, variants) = hub_listing();
@@ -902,9 +723,7 @@ mod tests {
         assert_eq!(p.weights_path.unwrap(), std::path::Path::new("/m/lmstudio-community/Qwen3.8-27B-MLX-4bit"));
     }
 
-    /// (#3401 review) `lms ls --variants --json` as a live `lms` printed it
-    /// (recorded 2026-11-16), parsed and read end to end: its `model` entries
-    /// are the `lms ls --json` rows of the same models.
+    /// Why: #3401 (recorded 2026-11-16).
     #[test]
     fn a_recorded_variants_listing_parses_and_finds_each_models_files() {
         let listing = parse_variants(include_str!("../tests/fixtures/lms-ls-variants.json"));
@@ -941,7 +760,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn lms_bin_default_and_overridable() {
-        // Combined to avoid env-var race between parallel tests.
+        // Combined to avoid an env-var race between parallel tests.
         unsafe { std::env::remove_var("DARKMUX_LMS_BIN") };
         assert_eq!(lms_bin(), "lms");
         unsafe { std::env::set_var("DARKMUX_LMS_BIN", "/usr/local/bin/lms-custom") };
@@ -977,10 +796,7 @@ mod tests {
 
     #[test]
     fn parses_json_size_bytes_to_decimal_gb() {
-        // Real `lms ps --json` payload shape — `sizeBytes` integer, no
-        // `size` string. Verifies the production wire format produces a
-        // populated `size` field that downstream parsers can consume.
-        // 12,104,297,682 bytes is gpt-oss-20b observed live on 2026-05-13.
+        // gpt-oss-20b's `sizeBytes`, observed live on 2026-05-13.
         let v = json!({
             "identifier": "openai/gpt-oss-20b",
             "modelKey": "openai/gpt-oss-20b",
@@ -995,8 +811,7 @@ mod tests {
 
     #[test]
     fn parses_json_prefers_size_string_when_both_present() {
-        // Defensive: if both fields are present, the explicit string wins
-        // so older shim payloads keep their pre-formatted display.
+        // Both present: the explicit string wins, so older shims keep their display.
         let v = json!({
             "identifier": "x",
             "modelKey": "x",
@@ -1009,10 +824,7 @@ mod tests {
         assert_eq!(m.size, "5.00 GB");
     }
 
-    /// (#2917) LM Studio's `queued` (its CLI's `modelProcessingStateSchema
-    /// = {status, queued: number}`) is read through; an absent field stays
-    /// `None` — an older `lms` that reports no queue has not reported zero,
-    /// and radio's busy check words those two cases differently.
+    /// Why: #2917.
     #[test]
     fn parses_json_queued_and_keeps_absent_as_not_reported() {
         let v = json!({"identifier": "darkmux:x", "modelKey": "x", "status": "generating", "queued": 2});
@@ -1051,14 +863,10 @@ mod tests {
     #[test]
     fn text_ps_short_columns_are_could_not_tell() {
         let text = "IDENTIFIER  MODEL\nbroken  row\n";
-        // 2 columns is below the 5-column threshold: "could not tell", not "none".
         assert_eq!(interpret_text_ps(text), None);
     }
 
-    /// (#3083 review) The production parser, mixed rows: one good row beside a
-    /// short one is NOT a partial listing. A silently dropped resident would
-    /// read as "not loaded" to the eject sweep, so the whole listing is
-    /// "could not tell".
+    /// Why: #3083.
     #[test]
     fn a_good_row_beside_a_short_row_is_could_not_tell() {
         let text = "IDENTIFIER  MODEL  STATUS  SIZE  CONTEXT\n\
@@ -1067,14 +875,7 @@ mod tests {
         assert_eq!(interpret_text_ps(text), None);
     }
 
-    // ─── (#2774 round-9 MF3) "nothing loaded" vs "could not tell" ──────
-    //
-    // `interpret_text_ps` on a headed table returns an empty vec for BOTH, which is fine
-    // for a parser and fatal for a safety path — tier 5's unattended
-    // eject had no way to distinguish them. `interpret_text_ps` is where
-    // the distinction lives; these pin both halves, because a guard that
-    // only ever answers "could not tell" would pass the `None` cases and
-    // break every legitimately-empty host.
+    // Why: #2774. Both halves are pinned: a guard that always says "could not tell" breaks empty hosts.
 
     #[test]
     fn a_definite_empty_listing_is_still_a_success() {
@@ -1101,9 +902,7 @@ mod tests {
         assert_eq!(rows[0].identifier, "darkmux:qwen3-4b");
     }
 
-    /// The MODEL column is the model key, read apart from the IDENTIFIER: a
-    /// darkmux load names its instance `darkmux:<key>`, so collapsing the two
-    /// would report the namespaced identifier as the model.
+    /// A darkmux load names its instance `darkmux:<key>`, apart from the model key.
     #[test]
     fn the_model_column_is_read_apart_from_the_identifier() {
         let text = "IDENTIFIER  MODEL  STATUS  SIZE  CONTEXT\ndarkmux:qwen3-4b  qwen3-4b  idle  2.15 GB  68000\n";
@@ -1114,12 +913,7 @@ mod tests {
         );
     }
 
-    /// (#2774 round-9 review C4) The narrow reading must actually cover
-    /// the case it was written for. An old `lms` with no `--json` support
-    /// prints its own version banner above the header; on a host with
-    /// genuinely nothing loaded that read as "could not tell", so
-    /// `machine eject` went rc 0 -> rc 1 on a correct answer — reachable
-    /// only when `--json` also fails, which IS the old-CLI case.
+    /// Why: #2774.
     #[test]
     fn a_preamble_above_the_header_does_not_make_an_empty_listing_unreadable() {
         for (label, text) in [
@@ -1139,8 +933,6 @@ mod tests {
             );
         }
 
-        // …and a preamble does NOT license ignoring a row below the
-        // header this parser could not read.
         assert_eq!(
             interpret_text_ps(
                 "LM Studio CLI v0.3.9\nIDENTIFIER  MODEL  STATUS  SIZE  CONTEXT\nqwen3-4b  qwen\n"
@@ -1150,17 +942,12 @@ mod tests {
         );
     }
 
-    /// (#2774 round-9 review) Pre-existing in the text parser, found while
-    /// fixing the listing: `starts_with("IDENTIFIER")` is case-SENSITIVE,
-    /// so a lowercase header parsed as a five-column model row and the
-    /// listing reported one PHANTOM resident — a model named "identifier"
-    /// that is not loaded and cannot be unloaded.
+    /// Why: #2774.
     #[test]
     fn a_lowercase_header_is_a_header_not_a_phantom_resident() {
         let lower = "identifier  model  status  size  context\n";
         assert_eq!(interpret_text_ps(lower), Some(Vec::new()));
 
-        // A real row under a lowercase header is still a real row.
         let with_row = "identifier  model  status  size  context\ndarkmux:qwen3-4b  qwen3-4b  idle  2.15 GB  68000\n";
         let rows = interpret_text_ps(with_row).expect("a readable listing");
         assert_eq!(rows.len(), 1, "got {rows:?}");
@@ -1183,11 +970,7 @@ mod tests {
         }
     }
 
-    /// Writes a throwaway executable that impersonates `lms`, so the
-    /// subprocess half of [`list_loaded`] is EXECUTED rather than reasoned
-    /// about. Never touches the operator's real LMStudio — the fake is
-    /// reached through `DARKMUX_LMS_BIN`, and nothing here loads or
-    /// unloads anything.
+    /// Reached through `DARKMUX_LMS_BIN`, never the operator's LM Studio.
     fn fake_lms(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
         let path = dir.join("fake-lms");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -1199,23 +982,8 @@ mod tests {
         path
     }
 
-    /// (#2774 round-9 MF3) The two shapes the sweep proved live, executed
-    /// end to end: an `lms` that answers with garbage, and one that fails
-    /// outright. Both used to return `Ok(vec![])` — an artifact reading as
-    /// a clean successful sweep while every managed model stayed resident.
-    ///
-    /// Two notes, so neither reads as a defect in this test:
-    ///
-    /// - The FIRST run on a machine can take ~12s, and that is not a hang.
-    ///   It spawns five real processes, and macOS rescans each
-    ///   newly-written executable the first time it is exec'd; warm, the
-    ///   same test finishes in ~0.3s. `run_bounded`'s own poll interval is
-    ///   25ms, so nothing here waits on a deadline.
-    /// - nextest may mark it `leaky`. That is `run_bounded`'s pipe-drain
-    ///   threads, which it deliberately abandons after `PIPE_GRACE` rather
-    ///   than blocking on — shared by every `lms` call in this crate, just
-    ///   exercised five times here instead of once. Pre-existing, and out
-    ///   of scope for the listing fix.
+    /// Why: #2774. A cold first run can take ~12 s (macOS rescans new executables), and nextest may mark
+    /// it `leaky` (`run_bounded` abandons its pipe-drain threads after `PIPE_GRACE`).
     #[test]
     #[serial_test::serial]
     fn an_lms_that_cannot_be_understood_is_an_error_not_an_empty_listing() {
@@ -1239,10 +1007,7 @@ mod tests {
                 msg.contains("cannot tell whether any models are loaded"),
                 "{label}: the error must say WHICH of the two it is: {msg}"
             );
-            // (#2774 round-9 review C5) …and it must read as a sentence.
-            // `BoundedRun::exit_detail` appends ": {stderr}" with no
-            // stderr to append on the `exit 1` path, which is exactly
-            // this case: "exited with exit status: 1:  — cannot tell".
+            // Why: #2774.
             assert!(
                 !msg.contains(": 1:") && !msg.contains("exit status:"),
                 "{label}: no dangling colon and no doubled \"exit status\": {msg}"
@@ -1253,9 +1018,7 @@ mod tests {
             );
         }
 
-        // The inverse, through the same fake: a working `lms ps --json`
-        // reporting an empty host is still a plain success. Without this
-        // the guard above could be satisfied by erroring unconditionally.
+        // The inverse: without it the guard above could pass by always erroring.
         let bin = fake_lms(tmp.path(), "echo '[]'; exit 0");
         unsafe { std::env::set_var("DARKMUX_LMS_BIN", &bin) };
         assert_eq!(
@@ -1283,9 +1046,7 @@ mod tests {
         assert!(verify_unload_outcome(true, "Error: server disconnected", "darkmux:m").is_err());
     }
 
-    /// (#3083 review) One classifier, not two: the not-found shape is the
-    /// typed `HostError::NotResident` (benign to callers that downcast), the
-    /// same answer `classify_unload_outcome` gives the gestalt host.
+    /// Why: #3083.
     #[test]
     fn verify_unload_outcome_types_not_found_as_not_resident() {
         for stderr in ["Model Not Found", "Cannot find a model with the identifier darkmux:m"] {
@@ -1297,9 +1058,7 @@ mod tests {
         assert!(format!("{stuck:#}").contains("device busy"), "the cause must survive: {stuck:#}");
     }
 
-    /// (#3578) `lms server status --json`'s two answers, and anything else
-    /// (no output from a stand-in, the text an older `lms` prints, a JSON
-    /// with no `running`) as no report at all.
+    /// Why: #3578.
     #[test]
     fn server_status_reads_lms_json_and_nothing_else() {
         use super::{parse_server_status, LmStudioServer::*};
@@ -1310,8 +1069,6 @@ mod tests {
         }
     }
 
-    /// The effects [`super::ensure_server_running_with`] is driven by, with
-    /// what each was asked.
     struct Starts {
         reports: std::cell::RefCell<Vec<super::LmStudioServer>>,
         asked: std::cell::Cell<usize>,
@@ -1320,7 +1077,6 @@ mod tests {
     }
 
     impl Starts {
-        /// LM Studio answers `reports` in turn, then its last one forever.
         fn new(reports: &[super::LmStudioServer]) -> Self {
             Starts {
                 reports: std::cell::RefCell::new(reports.iter().rev().copied().collect()),
@@ -1348,10 +1104,7 @@ mod tests {
         }
     }
 
-    /// (#3578) The server is started only when `lmstudio_url` is this
-    /// machine's AND LM Studio reports it off. Another machine's URL is never
-    /// asked about (this `lms` knows only this machine), and no report, or a
-    /// running server, starts nothing.
+    /// Why: #3578.
     #[test]
     fn a_server_is_started_only_when_lm_studio_reports_it_off_here() {
         use super::{LmStudioServer::*, ServerStart};
@@ -1370,11 +1123,7 @@ mod tests {
         assert_eq!(off.asked.get(), 2, "asked before the start and once after it returned");
     }
 
-    /// (#3578) A start that fails, or after which LM Studio still reports
-    /// the server off, is an error naming the command to run. While LM
-    /// Studio still reports that server off, the next check fails the same
-    /// way without starting again; once it reports it running (the operator
-    /// started it), the failure is forgotten.
+    /// Why: #3578.
     #[test]
     fn a_start_that_fails_names_the_command_and_is_not_repeated() {
         use super::{LmStudioServer::*, ServerStart};
@@ -1394,9 +1143,7 @@ mod tests {
         assert!(matches!(never.run("http://localhost:1234", Ok(())), Ok(ServerStart::Started { .. })), "forgotten once it ran");
     }
 
-    /// (#3578 review) Two checks at once in one process (two tasks of a
-    /// wave, a dispatch and its compactor) start the server once: the
-    /// second waits for the first's start and then reads it running.
+    /// Why: #3578.
     #[test]
     fn concurrent_checks_start_the_server_once() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1409,8 +1156,7 @@ mod tests {
                 &|| if up.load(Ordering::SeqCst) { super::LmStudioServer::Running } else { super::LmStudioServer::Off },
                 &|_| {
                     starts.fetch_add(1, Ordering::SeqCst);
-                    // Long enough that an unserialized second check reads
-                    // the server off while this start is still running.
+                    // Long enough that an unserialized second check reads the server off.
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     up.store(true, Ordering::SeqCst);
                     Ok(())
@@ -1426,7 +1172,6 @@ mod tests {
         assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 
-    /// `lms server start` is sent the port `lmstudio_url` is dialed on.
     #[test]
     fn the_server_starts_on_the_port_the_url_is_dialed_on() {
         assert_eq!(super::server_start_args("http://localhost:4321/v1"), ["server", "start", "--port", "4321"]);

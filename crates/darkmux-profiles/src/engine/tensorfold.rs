@@ -1,22 +1,5 @@
-//! (#3448) Tensorfold, the first engine darkmux starts servers for
-//! (DESIGN.md, "Engine servers darkmux starts").
-//!
-//! `tensorfold-native serve MODEL` holds one model for its whole life and has
-//! no HTTP call that loads or unloads one, so darkmux loads a model by
-//! starting a server and unloads it by stopping the one it started. This
-//! stage reads only what the installed binary says about itself, through its
-//! own read-only commands: `--version`, `capabilities --json` (the `serve`
-//! flags it accepts), `models --json` (the models it has) and `info MODEL`
-//! (a model's weights and memory floor). Starting and stopping servers comes
-//! later.
-//!
-//! darkmux supports the releases it was verified against
-//! ([`VERIFIED_RELEASES`]) and refuses any other, naming the version: a flag
-//! renamed between releases would otherwise start a server darkmux cannot
-//! account for. Every call is bounded ([`PROBE_BOUND`]), so a wedged binary
-//! is reported rather than hanging `doctor`. `capabilities --json` names
-//! the `serve` flags but not which take a value; `serve --help`'s usage line
-//! says that, and is read beside it ([`Tensorfold::serve_flags`]).
+//! Tensorfold, the first engine darkmux starts servers for: one model per server process: #3448.
+//! Only verified releases, every read-only call bounded; arity comes from `serve --help`.
 
 use crate::gestalt_host::lms_host::{run_bounded, StdoutMode};
 use anyhow::{bail, Context, Result};
@@ -25,15 +8,11 @@ use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::Duration;
 
-/// Bound on one read-only call, spawn through exit: the bound the ledger
-/// gives each `lms` metadata call. `models --json` on this machine answers
-/// in well under a second.
+/// The bound the ledger gives each `lms` metadata call.
 pub const PROBE_BOUND: Duration = Duration::from_secs(5);
 
-/// The releases darkmux was verified against, as an operator reads them.
 pub const VERIFIED_RELEASES: &str = "1.2.x";
 
-/// A Tensorfold release, `major.minor.patch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub major: u32,
@@ -48,13 +27,11 @@ impl std::fmt::Display for Version {
 }
 
 impl Version {
-    /// Whether darkmux was verified against this release ([`VERIFIED_RELEASES`]).
     pub fn is_verified(self) -> bool {
         self.major == 1 && self.minor == 2
     }
 }
 
-/// `tensorfold-native 1.2.4` (what `--version` prints) to its version.
 pub fn parse_version(text: &str) -> Result<Version> {
     let line = text.lines().next().unwrap_or_default().trim();
     let raw = line.rsplit(' ').next().unwrap_or_default();
@@ -65,27 +42,20 @@ pub fn parse_version(text: &str) -> Result<Version> {
     }
 }
 
-/// One `serve` flag: the values it takes when the engine lists them, and
-/// whether it takes a value at all when its usage says (`None`: it does not
-/// say, so a following token may be its value or not).
+/// `None` arity: the usage does not say, so a following token may or may not be its value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServeFlag {
     pub values: Option<Vec<String>>,
     pub takes_value: Option<bool>,
 }
 
-/// The flags `tensorfold-native serve` accepts, from `capabilities --json`,
-/// each with what it takes ([`ServeFlag`]); arity from `serve --help`
-/// ([`ServeFlags::with_usage`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServeFlags(BTreeMap<String, ServeFlag>);
 
-/// Where a left-to-right read of `engine_args` stands: the flag the next
-/// token is the value of, and whether it must be.
 enum Pending<'a> {
     Required(&'a str, &'a ServeFlag),
     Optional,
-    /// A switch was just read; a token after it would be a positional.
+    /// A token after a switch would be a positional.
     Switch(&'a str),
 }
 
@@ -94,10 +64,7 @@ impl ServeFlags {
         self.0.contains_key(flag)
     }
 
-    /// The arity each flag has in `serve --help`'s usage line (`[--port
-    /// PORT]` takes a value, `[--slide]` does not). A flag the usage leaves
-    /// out keeps what `capabilities --json` said: a value when it lists
-    /// values, else unknown.
+    /// A flag the usage leaves out keeps what `capabilities --json` said.
     pub fn with_usage(mut self, usage: &str) -> Self {
         for (flag, takes_value) in usage_arity(usage) {
             if let Some(spec) = self.0.get_mut(&flag) {
@@ -107,11 +74,7 @@ impl ServeFlags {
         self
     }
 
-    /// Why `args` (a profile model's `engine_args`) would not start a server,
-    /// or `Ok`: a flag this engine does not accept, a value outside the list
-    /// it declares for that flag, a flag missing the value it takes, a value
-    /// given to a switch, or a token with no flag before it (the engine would
-    /// read it as its model). Never echoes a value (it may be a secret).
+    /// A token with no flag before it would be read as the model. Never echoes a value (it may be a secret).
     pub fn check(&self, args: &[String]) -> std::result::Result<(), String> {
         let mut pending: Option<Pending<'_>> = None;
         for arg in args {
@@ -134,8 +97,6 @@ impl ServeFlags {
         }
     }
 
-    /// A `--flag` or `--flag=value` token (`stripped` of its `--`): what the
-    /// next token must be, or why this one is refused.
     fn flag(&self, stripped: &str) -> std::result::Result<Option<Pending<'_>>, String> {
         let (flag, inline) = match stripped.split_once('=') {
             Some((f, v)) => (format!("--{f}"), Some(v)),
@@ -157,8 +118,6 @@ impl ServeFlags {
     }
 }
 
-/// A token that is not a flag, read after `pending`: the value it takes,
-/// or why it is refused.
 fn value_after(pending: Option<Pending<'_>>, arg: &str) -> std::result::Result<(), String> {
     match pending {
         Some(Pending::Required(flag, spec)) => spec.values.as_deref().map_or(Ok(()), |v| one_of(flag, v, arg)),
@@ -172,9 +131,7 @@ fn missing_value(flag: &str) -> String {
     format!("`{flag}` takes a value, and none follows it")
 }
 
-/// Each `--flag` in a usage line and whether a value follows it inside its
-/// own `[...]` group (a bracket or `|` ends one): `[--port PORT]` and
-/// `[--kv {a,b}]` take one, `[--slide]` and `[--a | --b]` do not.
+/// A bracket or `|` ends a group: `[--port PORT]` takes a value, `[--a | --b]` does not.
 fn usage_arity(usage: &str) -> Vec<(String, bool)> {
     let spaced = usage.replace('[', " [ ").replace(']', " ] ").replace('|', " | ");
     let tokens: Vec<&str> = spaced.split_whitespace().collect();
@@ -189,8 +146,7 @@ fn usage_arity(usage: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// `value` is one of the values `flag` lists, or the refusal naming them
-/// (never the value, which may be a secret).
+/// Never names the value, which may be a secret.
 fn one_of(flag: &str, allowed: &[String], value: &str) -> std::result::Result<(), String> {
     if allowed.iter().any(|a| a == value) {
         Ok(())
@@ -199,8 +155,7 @@ fn one_of(flag: &str, allowed: &[String], value: &str) -> std::result::Result<()
     }
 }
 
-/// `capabilities --json` to the `serve` flags. Refuses a document whose
-/// `schema` is not the one darkmux reads (1), rather than misreading it.
+/// Refuses a `schema` other than 1 rather than misread it.
 pub fn parse_capabilities(json: &str) -> Result<ServeFlags> {
     let doc: serde_json::Value = serde_json::from_str(json).context("`capabilities --json` is not JSON")?;
     expect_schema(&doc, "capabilities --json")?;
@@ -220,15 +175,13 @@ pub fn parse_capabilities(json: &str) -> Result<ServeFlags> {
     Ok(ServeFlags(parsed))
 }
 
-/// One model `models --json` lists: a Hugging Face repo id, which is what a
-/// profile model's `id` names.
+/// A Hugging Face repo id, what a profile model's `id` names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineModel {
     pub repo: String,
     pub family: Option<String>,
 }
 
-/// `models --json` to the models it lists, in its order.
 pub fn parse_models(json: &str) -> Result<Vec<EngineModel>> {
     let doc: serde_json::Value = serde_json::from_str(json).context("`models --json` is not JSON")?;
     expect_schema(&doc, "models --json")?;
@@ -242,20 +195,14 @@ pub fn parse_models(json: &str) -> Result<Vec<EngineModel>> {
         .collect()
 }
 
-/// What `info MODEL` says a model costs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelInfo {
-    /// The weights on disk.
     pub weights_bytes: u64,
-    /// The engine's own floor for serving it: the weights plus its runtime
-    /// margin, before any KV cache. Not what a start commits
-    /// ([`conservative_commitment`]).
+    /// Weights plus the runtime margin, before any KV cache; not what a start commits.
     pub memory_floor_bytes: u64,
 }
 
-/// `info MODEL`'s text to its sizes. The byte counts are read from the
-/// `weights:` line's parenthesized bytes and the floor's GiB, the two forms
-/// 1.2.4 prints.
+/// The two forms 1.2.4 prints.
 pub fn parse_info(text: &str) -> Result<ModelInfo> {
     let line = |key: &str| text.lines().map(str::trim).find_map(|l| l.strip_prefix(key)).map(str::trim);
     let weights = line("weights:").context("`info` printed no `weights:` line")?;
@@ -275,61 +222,21 @@ pub fn parse_info(text: &str) -> Result<ModelInfo> {
     Ok(ModelInfo { weights_bytes, memory_floor_bytes })
 }
 
-/// The weights of the one model Tensorfold's start was measured on,
-/// `TensorFold/Qwen3.8-27B-MLX-4bit` (its `info` line), which the figures
-/// below are scaled from.
-///
-/// These figures stand in for an estimate the engine does not report:
-/// `info`'s floor is the weights plus a margin "before any KV cache", and
-/// `plan` (its pre-start estimate) is CUDA-only, so on Metal nothing says
-/// what a start will commit (https://github.com/ashhart/TensorFold/issues/2761).
-/// They hold until that issue is resolved. Measured on a 128 GB M5 Max with
-/// Tensorfold 1.2, `tensorfold:process_footprint_bytes` at ready after a
-/// 4-token request (darkmux #3538):
-///
-/// | `--context` | drafter | footprint |
-/// |---|---|---|
-/// | 8,192 | yes | 27.6 GB |
-/// | 8,192 | no | 25.8 GB |
-/// | 65,536 | yes | 34.6 GB |
-/// | 65,536 | no | 32.9 GB |
-/// | 262,144 | yes | 67.3 GB |
-///
-/// So Tensorfold reserves its KV cache when it starts, not as the context
-/// fills. The figures are not derived from the model's `config.json`: its
-/// attention geometry (64 layers, 4 key-value heads of 256, full attention
-/// every fourth layer) gives 65 KB a token at bf16 if only the full
-/// attention layers cache and 262 KB if all do, and the engine measured
-/// neither.
+/// The one model a start was measured on; every figure below scales from it, measured at ready
+/// (darkmux #3538) and standing in for an estimate Metal lacks (ashhart/TensorFold#2761).
 pub const MEASURED_WEIGHTS_BYTES: u64 = 16_081_519_429;
 
-/// What the measured model takes at no context: 26 GB, the smallest
-/// measurement (25.8 GB at 8k, no drafter) rounded up. Stands in for an
-/// engine-reported estimate (https://github.com/ashhart/TensorFold/issues/2761).
+/// 25.8 GB (8k, no drafter) rounded up: #3538.
 pub const MEASURED_BASE_BYTES: u64 = 26_000_000_000;
 
-/// The KV cache a context token reserves at start: 166 KB, the steepest
-/// slope between two measurements (64k to 262k with a drafter: 32.7 GB over
-/// 196,608 tokens; 8k to 64k gives 122 KB). Stands in for an
-/// engine-reported estimate (https://github.com/ashhart/TensorFold/issues/2761).
+/// The steepest measured slope, 64k to 262k with a drafter: #3538.
 pub const KV_BYTES_PER_CONTEXT_TOKEN: u64 = 166_000;
 
-/// What `--drafter` adds: 1.8 GB, the difference with and without one at
-/// 8k and at 64k. Stands in for an engine-reported estimate
-/// (https://github.com/ashhart/TensorFold/issues/2761).
+/// With and without a drafter at 8k and 64k: #3538.
 pub const DRAFTER_BYTES: u64 = 1_800_000_000;
 
-/// What a start is priced at before it has ever been measured: never less
-/// than it will commit. The model's weights plus the overhead measured
-/// beyond them ([`MEASURED_BASE_BYTES`] less [`MEASURED_WEIGHTS_BYTES`], the
-/// KV cache at `n_ctx`, the drafter), and never under the engine's own
-/// floor. With base, slope and drafter each taken at their largest, every
-/// measured setup is priced 1.5 to 4.1 GB over what it took.
-///
-/// Only one model was measured, so another model's overhead is a guess
-/// made in the safe direction: a larger model's is scaled up with its
-/// weights, a smaller one's is kept whole (its cache per token is not
-/// smaller in proportion to its weights).
+/// Never less than a start commits: each figure at its largest, a smaller model's overhead kept whole,
+/// and never under the engine's floor: #3538, #3541.
 pub fn conservative_commitment(info: ModelInfo, n_ctx: u32, drafter: bool) -> u64 {
     let overhead = (MEASURED_BASE_BYTES - MEASURED_WEIGHTS_BYTES)
         .saturating_add(KV_BYTES_PER_CONTEXT_TOKEN.saturating_mul(u64::from(n_ctx)))
@@ -342,8 +249,7 @@ pub fn conservative_commitment(info: ModelInfo, n_ctx: u32, drafter: bool) -> u6
     info.weights_bytes.saturating_add(scaled).max(info.memory_floor_bytes)
 }
 
-/// Whether `engine_args` start the server with a drafter: `--drafter` with
-/// a value, as `--drafter VALUE` or `--drafter=VALUE`.
+/// `--drafter VALUE` or `--drafter=VALUE`.
 pub fn has_drafter(engine_args: &[String]) -> bool {
     engine_args.iter().enumerate().any(|(i, arg)| {
         arg.starts_with("--drafter=") || (arg == "--drafter" && engine_args.get(i + 1).is_some_and(|v| !v.starts_with("--")))
@@ -357,15 +263,12 @@ fn expect_schema(doc: &serde_json::Value, what: &str) -> Result<()> {
     }
 }
 
-/// The installed Tensorfold binary, asked only read-only questions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tensorfold {
     bin: String,
 }
 
 impl Tensorfold {
-    /// The binary `engines.tensorfold.bin` names (`tensorfold-native` on
-    /// `PATH` by default), resolved at each call.
     pub fn installed() -> Self {
         Self::at(darkmux_types::config_access::tensorfold_bin())
     }
@@ -378,8 +281,7 @@ impl Tensorfold {
         &self.bin
     }
 
-    /// The binary's file name, for messages that leave this machine (a
-    /// configured path under a home directory must not).
+    /// A configured path under a home directory must not leave the machine.
     pub fn label(&self) -> &str {
         self.bin.rsplit('/').next().unwrap_or(&self.bin)
     }
@@ -391,9 +293,7 @@ impl Tensorfold {
         let run = run_bounded(cmd, "tensorfold probe", Deadline(PROBE_BOUND), StdoutMode::Capture)
             .map_err(|e| anyhow::anyhow!("{shown} failed: {}", e.to_string().replace(&self.bin, self.label())))?;
         if !run.status.success() {
-            // Its first stderr line only, bounded: doctor's row reaches a
-            // remote console viewer, and a path the binary prints is not a
-            // configured location the redaction knows to hide.
+            // First stderr line only: doctor's row reaches a remote viewer, and redaction does not know this path.
             let first = run.stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
             let first: String = first.replace(&self.bin, self.label()).chars().take(160).collect();
             bail!("{shown} exited with {}: {first}", run.status);
@@ -405,7 +305,6 @@ impl Tensorfold {
         parse_version(&self.run(&["--version"])?)
     }
 
-    /// The version, refused unless darkmux was verified against it.
     pub fn verified_version(&self) -> Result<Version> {
         let v = self.version()?;
         if !v.is_verified() {
@@ -417,10 +316,7 @@ impl Tensorfold {
         Ok(v)
     }
 
-    /// The `serve` flags `capabilities --json` lists, with the arity
-    /// `serve --help` gives them. A usage that cannot be read leaves the
-    /// arity unknown: the flags are still checked, and the server refuses a
-    /// missing value itself when it starts.
+    /// Unreadable usage leaves arity unknown; the server refuses a missing value itself.
     pub fn serve_flags(&self) -> Result<ServeFlags> {
         let flags = parse_capabilities(&self.run(&["capabilities", "--json"])?)?;
         Ok(match self.run(&["serve", "--help"]) {
@@ -438,25 +334,18 @@ impl Tensorfold {
     }
 }
 
-/// What the installed binary says about itself, each answer kept apart so
-/// one failed probe does not hide the others. `darkmux doctor`'s Tensorfold
-/// row and a profile listing's availability read the same facts, asked the
-/// same way.
+/// Each answer apart, so one failed probe hides no other; doctor and a listing read the same facts.
 #[derive(Debug, Clone)]
 pub struct TensorfoldProbe {
     pub version: Result<Version, String>,
     pub flags: Result<ServeFlags, String>,
-    /// The repos `models --json` lists.
     pub models: Result<Vec<String>, String>,
 }
 
 impl TensorfoldProbe {
-    /// Ask `tf` its three read-only questions, all at once: each is bounded
-    /// by [`PROBE_BOUND`], so the whole probe is too.
     pub fn probe(tf: &Tensorfold) -> Self {
         let msg = |e: anyhow::Error| format!("{e:#}");
-        // A caller's cap on its probes (a listing's bound) holds on each
-        // probe's own thread too.
+        // A caller's cap (a listing's bound) holds on each probe's thread too: #3466.
         let cap = crate::gestalt_host::lms_host::deadline_cap();
         std::thread::scope(|s| {
             let version = s.spawn(|| crate::gestalt_host::lms_host::with_deadline_cap(cap, || tf.version().map_err(msg)));
@@ -475,8 +364,6 @@ impl TensorfoldProbe {
         })
     }
 
-    /// Whether the engine has `model` (`models --json` lists it); `Err` when
-    /// it could not list its models.
     pub fn has_model(&self, model: &darkmux_types::ProfileModel) -> std::result::Result<bool, String> {
         match &self.models {
             Ok(have) => Ok(have.iter().any(|r| r == &model.id)),
@@ -484,9 +371,6 @@ impl TensorfoldProbe {
         }
     }
 
-    /// Why the engine would not take `model`'s `engine_args` (`None`: it
-    /// takes them, or there are none); `Err` when it could not say which
-    /// flags it accepts.
     pub fn args_problem(&self, model: &darkmux_types::ProfileModel) -> std::result::Result<Option<String>, String> {
         if model.engine_args.is_empty() {
             return Ok(None);
@@ -499,16 +383,8 @@ impl TensorfoldProbe {
 }
 
 impl Tensorfold {
-    /// The command darkmux runs for `model` on `port`, and the name it serves
-    /// the model under: `tensorfold-native serve <id>` with the model's
-    /// `engine_args` first and darkmux's own flags after them (loopback,
-    /// `port`, the model's `n_ctx` as `--context`, its `darkmux:` name,
-    /// `host.docker.internal` allowed as a Host so a dispatch container can
-    /// reach it, no update check), so darkmux's win wherever the engine takes
-    /// the last of a repeated flag. Only the `engine_args` entries
-    /// `ProfileModel::engine_args_problem` names are refused before this is
-    /// reached; any other flag darkmux sets here may also appear among them,
-    /// ahead of darkmux's own.
+    /// `engine_args` first and darkmux's flags after, so darkmux's win where the engine takes the last
+    /// of a repeated flag. Only `ProfileModel::engine_args_problem`'s entries are refused before this.
     pub fn serve_argv(&self, port: u16, model: &darkmux_types::ProfileModel) -> Result<(Vec<String>, String)> {
         let n_ctx = model.require_n_ctx()?;
         let served_name = crate::ownership::namespaced_identifier(model);
@@ -519,9 +395,7 @@ impl Tensorfold {
             ("--port", port.to_string()),
             ("--context", n_ctx.to_string()),
             ("--name", served_name.clone()),
-            // A dispatch container dials the server as `host.docker.internal`
-            // (`loopback_to_docker_host`), and Tensorfold answers 403 to a
-            // Host it does not allow.
+            // A dispatch container dials `host.docker.internal`, and Tensorfold answers 403 to a Host it does not allow.
             ("--allowed-host", "host.docker.internal".to_string()),
         ] {
             argv.push(flag.to_string());
@@ -531,8 +405,6 @@ impl Tensorfold {
         Ok((argv, served_name))
     }
 
-    /// The server darkmux runs for `model` on `endpoint`: [`Self::serve_argv`]
-    /// and what the record says about it.
     pub fn serve_spec(
         &self,
         endpoint: &str,
@@ -559,24 +431,21 @@ impl Tensorfold {
 mod tests {
     use super::*;
 
-    /// `capabilities --json` from 1.2.4 on this machine, cut to a few flags.
+    /// From 1.2.4 on this machine, cut to a few flags.
     const CAPABILITIES: &str = r#"{"schema":1,"engine":"zig","version":"1.2.4","families":{"qwen3_5":["mlx-q4g64"]},
         "serve":{"flags":{"--host":{},"--port":{},"--name":{},"--context":{},"--drafter":{},"--keep-warm":{},
         "--idle-unload":{},"--kv-cache":{"values":["bf16","fp8"]},"--drafter-bits":{"values":["0","4"]}}}}"#;
 
-    /// `models --json` from 1.2.4 on this machine, two rows.
+    /// From 1.2.4 on this machine.
     const MODELS: &str = r#"{"schema":1,"models":[
         {"repo":"TensorFold/Qwen3.8-27B-MLX-4bit","family":"Qwen3.5-2B or Qwen3.8-27B","model_type":"qwen3_5"},
         {"repo":"mlx-community/Qwen3.6-35B-A3B-4bit","family":"Qwen3.5-MoE (Ornith-1.5-122B)","model_type":"qwen3_5_moe"}]}"#;
 
-    /// `info TensorFold/Qwen3.8-27B-MLX-4bit` from 1.2.4 on this machine.
+    /// From 1.2.4 on this machine.
     const INFO: &str = "family: Qwen3.5-2B or Qwen3.8-27B (qwen3_5)\nformat: 4-bit, group 64\n\
         weights: 14.98 GiB (16081519429 bytes)\nmemory floor: 16.98 GiB (weights plus a 2.00 GiB runtime margin)\n";
 
-    /// The setups measured on a clean machine (footprint at ready, after a
-    /// 4-token request): every one is priced at or above what it took, and
-    /// the 262k start that was priced at its 18.2 GB floor is priced near
-    /// the 67.3 GB it committed.
+    /// Why: #3541. The 262k start once priced at its 18.2 GB floor committed 67.3 GB.
     #[test]
     fn a_start_is_priced_at_or_above_every_measured_footprint() {
         let info = parse_info(INFO).unwrap();
@@ -592,9 +461,7 @@ mod tests {
         assert!((67.3..72.0).contains(&long), "a 262k start with a drafter is priced around 67 GB, not its 18.2 GB floor: {long:.1}");
     }
 
-    /// A model that was never measured is never priced below the measured
-    /// one's overhead: a larger model's scales up with its weights, a
-    /// smaller one's is kept whole, and the engine's own floor is a floor.
+    /// Why: #3541.
     #[test]
     fn an_unmeasured_model_is_priced_no_lower_than_the_measured_overhead() {
         let measured = parse_info(INFO).unwrap();
@@ -634,9 +501,6 @@ mod tests {
         assert!(parse_capabilities(r#"{"schema":1}"#).unwrap_err().to_string().contains("serve.flags"));
     }
 
-    /// `engine_args` are checked against the installed engine: an unknown
-    /// flag is refused, a listed flag's value must be one it lists (inline
-    /// or as the next token), and a refusal never repeats a value.
     #[test]
     fn engine_args_are_checked_against_the_engines_own_flags() {
         let flags = parse_capabilities(CAPABILITIES).unwrap();
@@ -670,10 +534,7 @@ mod tests {
         assert!(parse_info("weights: 1 GiB (5 bytes)\n").unwrap_err().to_string().contains("memory floor"));
     }
 
-    /// The command darkmux runs: the model's `engine_args` first, darkmux's
-    /// own flags after them, served under the model's `darkmux:` name, and
-    /// answering a container's `Host: host.docker.internal` (Tensorfold
-    /// answers 403 to a Host it does not allow, measured on 1.2.4).
+    /// Tensorfold answers 403 to a Host it does not allow (measured on 1.2.4).
     #[test]
     fn the_serve_command_puts_darkmuxs_flags_after_the_models_engine_args() {
         let model: darkmux_types::ProfileModel = serde_json::from_value(serde_json::json!({
@@ -696,8 +557,6 @@ mod tests {
         assert!(Tensorfold::at("t").serve_spec("tf", 8091, &no_ctx, v).is_err(), "n_ctx is the server's --context");
     }
 
-    /// A probe of a binary that is not there, or not Tensorfold, is an error
-    /// naming the binary by file name, never a guess and never a full path.
     #[test]
     fn a_missing_binary_is_an_error_naming_only_its_file_name() {
         let tf = Tensorfold::at("/nonexistent/home/someone/tensorfold-native");
@@ -706,7 +565,6 @@ mod tests {
         assert_eq!(tf.label(), "tensorfold-native");
     }
 
-    /// A binary that prints an unverified version is refused by name.
     #[test]
     fn an_unverified_release_is_refused_naming_both_versions() {
         let dir = tempfile::tempdir().unwrap();
@@ -720,12 +578,10 @@ mod tests {
         assert!(err.contains("1.3.0") && err.contains(VERIFIED_RELEASES), "{err}");
     }
 
-    /// `serve --help` from 1.2.5 on this machine, cut to the flags of
-    /// [`CAPABILITIES`].
+    /// From 1.2.5 on this machine, cut to the flags of [`CAPABILITIES`].
     const USAGE: &str = "usage: tensorfold serve [-h] [--host HOST] [--port PORT] [--name NAME] [--context CONTEXT] \
         [--drafter DRAFTER] [--drafter-bits {0,4}] [--keep-warm SECONDS] [--idle-unload SECONDS] [--slide] model";
 
-    /// A stand-in binary answering `capabilities --json` and `serve --help`.
     fn flags_of_fake(dir: &std::path::Path) -> ServeFlags {
         let fake = dir.join("tensorfold-native");
         std::fs::write(
@@ -738,16 +594,11 @@ mod tests {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // A freshly written script's first exec can take seconds on a loaded
-        // Mac; run it once so the bounded probes measure the probe.
+        // A fresh script's first exec can take seconds on a loaded Mac; run it once first: #2976.
         let _ = std::process::Command::new(&fake).arg("x").output();
         Tensorfold::at(fake.to_string_lossy().into_owned()).serve_flags().unwrap()
     }
 
-    /// The flags the installed binary takes carry their arity from its own
-    /// `serve --help` (`capabilities --json` says none): a flag that takes a
-    /// value must have one, a switch must not, and nothing is left over as
-    /// a stray positional argument the engine would read as its model.
     #[test]
     fn engine_args_are_checked_for_arity_from_the_engines_own_usage() {
         let dir = tempfile::tempdir().unwrap();

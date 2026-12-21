@@ -1,65 +1,5 @@
-//! (#3466) Whether darkmux can make a profile's model resident, as a listing
-//! reports it (DESIGN.md, "What an app reads"): `darkmux profile list --json`'s
-//! `availability` list and each profile in `GET /client/profiles`.
-//!
-//! Availability is a question each engine answers for itself, asked through
-//! [`ask`], the one match on [`ManagedBackend`]: a new engine is one arm there
-//! and its own [`EngineAnswer`]. An unmanaged endpoint is `external` (darkmux
-//! only sends it requests and does not vouch that it answers).
-//!
-//! A listing is handed the refusal of the preflight every dispatch runs
-//! (`darkmux_crew::user_files::dispatch_refusal`, which this crate cannot
-//! call: crew depends on it): a config, registry, role or skill file it
-//! refuses refuses every dispatch, so every model reads `unavailable` with
-//! the refusal as its reason, and no engine is asked. Otherwise it asks each
-//! engine once ([`list`]), every engine at the same time, and waits for each
-//! at most its [`listing_bound`]: 10 s for LM Studio (a cold `lms` takes
-//! seconds) and 3 s for a server binary darkmux runs (Tensorfold, rec's
-//! Flint), a local binary's read-only probes. A probe still running then is
-//! killed with its process group and reaped before the listing returns (the
-//! bounded runner's deadline is capped at the engine's), so no child
-//! outlives the caller; the engine's answer, which then comes just past the
-//! bound, keeps what its other probes got (the killed one reads `unknown`
-//! where it matters). An engine with no answer within its bound and the
-//! reap grace reads `unknown`.
-//! It loads and starts nothing: the
-//! only questions are an engine's own read-only ones (LM Studio's residents,
-//! downloaded models and whether its local server runs, the Tensorfold binary's `--version`,
-//! `capabilities --json`, `serve --help` and `models --json`), darkmux's
-//! server records, and whether a port answers.
-//!
-//! A model reads `resident` only when a dispatch would reuse it: what a
-//! dispatch refuses before it looks for a server (`engine_unavailable`,
-//! `engine_in_use`, `engine_args` the engine does not take) is judged first.
-//!
-//! Flint is `startable` only when rec is the verified release with exactly
-//! one runtime and one model directory for the revision (the adapter's own
-//! checks), the port is free, and rec's own server is not running. rec runs
-//! one server per machine, so its own server decides as a dispatch decides
-//! (`flint::own_server_use`, contract 4): `external` when it serves the
-//! model and `rec auth token` gives the key a dispatch sends (asked only
-//! then, the key dropped at once), else `unavailable` with the dispatch's
-//! refusal (`engine_in_use` with the remedy that fits, or
-//! `engine_unavailable` for the key).
-//!
-//! `unknown` is a probe that could not run or ran out of time (LM Studio not
-//! running, a listing that failed once the engine answered). A Tensorfold
-//! binary that is missing, exits non-zero on `--version` or prints no
-//! version it can read is `unavailable`: a dispatch refuses exactly that
-//! with `engine_unavailable`.
-//!
-//! (#3574) An `unavailable` carries the code a dispatch refusing for the same
-//! reason carries ([`Availability::refused`]), so an app branches on it, not
-//! on the reason's wording: `engine_unavailable` (an unverified or missing
-//! engine, an install rec's adapter cannot read, a model LM Studio has not
-//! downloaded), `model_start_failed` (`engine_args` the engine does not take,
-//! a model Tensorfold does not list), `port_in_use`, and `engine_in_use`
-//! (rec's own server, serving another model). A registry problem a
-//! dispatch refuses before any engine is asked (no `n_ctx`, no `port`, an
-//! endpoint that does not resolve, a refused user file) carries none.
-//!
-//! Whether a model FITS in memory right now is not availability: that changes
-//! with every dispatch, and `dispatch --check`'s `fit` answers it.
+//! Whether darkmux can make a profile's model resident, as a listing reports it: #3466. Each engine
+//! answers for itself through [`ask`], all at once, each bounded; codes match a dispatch's (#3574).
 
 use super::server::{self, Dirs};
 use super::tensorfold::{Tensorfold, TensorfoldProbe, VERIFIED_RELEASES};
@@ -68,22 +8,16 @@ use darkmux_types::{EndpointKind, LoadedModel, ManagedBackend, ProfileModel};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// How long a listing waits for `backend`. Every engine is asked at once,
-/// so a listing takes at most about the longest of these. The one match on
-/// the backend besides [`ask`].
+/// Every engine is asked at once, so a listing takes about the longest; the other match is [`ask`].
 pub fn listing_bound(backend: ManagedBackend) -> Duration {
     match backend {
-        // A cold `lms` takes seconds; a timeout reads `unknown`, which an
-        // app treats as not reachable.
+        // A cold `lms` takes seconds; a timeout reads `unknown`.
         ManagedBackend::Lmstudio => Duration::from_secs(10),
         ManagedBackend::Tensorfold | ManagedBackend::Flint => Duration::from_secs(3),
     }
 }
 
-/// How long past an engine's bound a listing waits for its thread to
-/// report: its probes are killed at the bound, so it reports within a poll,
-/// and waiting is what keeps a killed probe from outliving the listing. An
-/// answer within it is kept.
+/// Waiting is what keeps a probe killed at the bound from outliving the listing: #3466.
 const REAP_GRACE: Duration = Duration::from_secs(1);
 
 /// Whether darkmux can make a model resident.
@@ -162,8 +96,7 @@ impl Availability {
     pub fn unknown(reason: impl Into<String>) -> Self {
         Self::because(AvailabilityState::Unknown, reason)
     }
-    /// `unavailable` for `reason`, with the code a dispatch refusing for
-    /// the same reason carries.
+    /// The code a dispatch refusing for the same reason carries: #3574.
     pub fn refused(code: ClientCode, reason: impl Into<String>) -> Self {
         let mut a = Self::unavailable(reason);
         a.code = Some(code.as_str().to_string());
@@ -171,18 +104,15 @@ impl Availability {
     }
 }
 
-/// What one engine said, asked once per listing: judges each of its models.
 pub trait EngineAnswer: Send {
     fn judge(&self, model: &ProfileModel) -> Availability;
-    /// LM Studio's residents as it listed them, for the client listing's
-    /// older `loaded` field; `None` for every other engine.
+    /// For the client listing's older `loaded` field.
     fn residents(&self) -> Option<Vec<LoadedModel>> {
         None
     }
 }
 
-/// Ask `backend` its availability questions, once. The one match on the
-/// backend: a new engine is one arm here.
+/// The one match on the backend: a new engine is one arm here.
 pub fn ask(backend: ManagedBackend) -> Box<dyn EngineAnswer> {
     match backend {
         ManagedBackend::Lmstudio => Box::new(LmStudioAnswer::ask()),
@@ -197,22 +127,17 @@ pub fn ask(backend: ManagedBackend) -> Box<dyn EngineAnswer> {
     }
 }
 
-/// One listing's answers: each model's availability, in the order given,
-/// and LM Studio's residents when it was asked and answered.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listing {
     pub each: Vec<Availability>,
     pub lmstudio_residents: Option<Vec<LoadedModel>>,
 }
 
-/// Every model's availability, each engine asked once ([`ask`]), all at
-/// once, each within its [`listing_bound`]. `refusal` is the dispatch
-/// preflight's (`darkmux_crew::user_files::dispatch_refusal`).
+/// `refusal` is the dispatch preflight's (`darkmux_crew::user_files::dispatch_refusal`).
 pub fn list(models: &[ProfileModel], refusal: Option<String>) -> Listing {
     list_with(models, refusal, ask, listing_bound)
 }
 
-/// [`list`] with the engines and their bounds given, for tests.
 pub fn list_with(
     models: &[ProfileModel],
     refusal: Option<String>,
@@ -244,10 +169,8 @@ pub fn list_with(
         else {
             break;
         };
-        // An answer just past its engine's bound is one whose probe was
-        // killed there: what its other probes got still stands.
+        // Just past the bound its probe was killed; what its other probes got still stands.
         accept(&mut each, &by_engine, backend, judged);
-        // Only LM Studio's answer reports residents (`EngineAnswer::residents`).
         if residents.is_some() {
             lmstudio_residents = residents;
         }
@@ -258,7 +181,6 @@ pub fn list_with(
     }
 }
 
-/// Put `backend`'s verdicts in its models' places.
 fn accept(
     each: &mut [Availability],
     by_engine: &ByEngine,
@@ -274,10 +196,7 @@ fn accept(
     }
 }
 
-/// The models each engine judges, by index, in order; and each model's
-/// answer until its engine gives one: `external` for an unmanaged endpoint
-/// (asked nothing), `unavailable` for one that does not resolve, and for a
-/// managed one, `unknown` because its engine has not answered in time.
+/// Until an engine answers: `external` unmanaged, `unavailable` unresolved, `unknown` managed.
 type ByEngine = Vec<(ManagedBackend, Vec<usize>)>;
 
 fn by_engine(
@@ -307,13 +226,9 @@ fn by_engine(
     (each, by)
 }
 
-/// What one engine sends back: its verdicts, in its models' order, and its
-/// residents (LM Studio's).
 type Answered = (ManagedBackend, Vec<Availability>, Option<Vec<LoadedModel>>);
 
-/// Ask every engine at once, each on its own thread. Detached: an engine
-/// that never answers must not hold the listing, and every question it is
-/// asked is bounded on its own.
+/// Detached: an engine that never answers must not hold the listing; each question is bounded.
 fn ask_each(
     models: &[ProfileModel],
     by_engine: &ByEngine,
@@ -328,8 +243,7 @@ fn ask_each(
             .map(|(_, d)| *d);
         let (backend, tx, ask) = (*backend, tx.clone(), ask.clone());
         let theirs: Vec<ProfileModel> = idx.iter().map(|&i| models[i].clone()).collect();
-        // Every probe the engine runs ends by the listing's deadline, so
-        // none outlives the listing that stopped waiting for it.
+        // Every probe ends by the listing's deadline, so none outlives it: #3466.
         std::thread::spawn(move || {
             crate::gestalt_host::lms_host::with_deadline_cap(deadline, || {
                 let answer = ask(backend);
@@ -341,13 +255,11 @@ fn ask_each(
     rx
 }
 
-/// Whether a probe's error is its call running out of time (killed at the
-/// listing's bound, say): that is `unknown`, never `unavailable`.
+/// Out of time is `unknown`, never `unavailable`.
 fn ran_out_of_time(error: &str) -> bool {
     error.contains(darkmux_gestalt::HostError::TIMED_OUT)
 }
 
-/// The engine, as a reason names it.
 fn engine_label(backend: ManagedBackend) -> &'static str {
     match backend {
         ManagedBackend::Lmstudio => "LM Studio",
@@ -356,27 +268,17 @@ fn engine_label(backend: ManagedBackend) -> &'static str {
     }
 }
 
-// ─── LM Studio ───────────────────────────────────────────────────────────
 
-/// What LM Studio said: its residents and its downloaded models, through the
-/// engine facade ([`super::lmstudio`], the engine a managed model's
-/// lifecycle runs on), never `lms` directly.
+/// Through the engine facade ([`super::lmstudio`]), never `lms` directly: #316.
 #[derive(Debug, Clone)]
 pub struct LmStudioAnswer {
     pub loaded: Result<Vec<LoadedModel>, String>,
-    /// The models it has downloaded, with every name it loads each by.
     pub catalog: Result<Vec<super::ModelMeta>, String>,
-    /// (#3578) Its local server (the one a dispatch sends to), as LM Studio
-    /// reports it. `lms` answers from the app while the server is off, so a
-    /// model can be loaded and still not answer a dispatch; a dispatch then
-    /// starts the server, so the model reads `startable`. Never learned by
-    /// connecting to the server.
+    /// A model can be loaded while LM Studio's server is off; a dispatch starts it, so `startable`: #3578.
     pub server: super::LmStudioServer,
 }
 
 impl LmStudioAnswer {
-    /// Its residents, its downloaded models and its server, asked at the
-    /// same time.
     pub fn ask() -> Self {
         let msg = |e: anyhow::Error| format!("{e:#}");
         let cap = crate::gestalt_host::lms_host::deadline_cap();
@@ -419,8 +321,7 @@ impl EngineAnswer for LmStudioAnswer {
         };
         let key = darkmux_gestalt::bare_model_key(&model.id).to_string();
         if reuses_darkmuxs_instance(loaded, model, &key, n_ctx) {
-            // (#3578) Held, but LM Studio reports its server off: a dispatch
-            // starts the server first.
+            // Why: #3578.
             return if self.server == super::LmStudioServer::Off {
                 Availability::startable()
             } else {
@@ -436,14 +337,12 @@ impl EngineAnswer for LmStudioAnswer {
 }
 
 impl LmStudioAnswer {
-    /// Not resident: `startable` when LM Studio has the model downloaded.
     fn by_catalog(&self, key: &str) -> Availability {
         match &self.catalog {
             Err(e) => {
                 Availability::unknown(format!("LM Studio did not list its downloaded models: {e}"))
             }
             Ok(models) if models.iter().any(|m| m.answers_to(key)) => Availability::startable(),
-            // The wave planner's `UnknownModelKey`: `engine_unavailable`.
             Ok(_) => Availability::refused(
                 ClientCode::EngineUnavailable,
                 format!("LM Studio has no downloaded model `{key}`"),
@@ -452,9 +351,7 @@ impl LmStudioAnswer {
     }
 }
 
-/// The planner's own residency rule: darkmux's instance of the model, at
-/// the profile's context or more, is what a dispatch reuses. A copy
-/// someone else loaded is never one (contract 4).
+/// Only darkmux's own instance at the profile's context or more (contract 4).
 fn reuses_darkmuxs_instance(loaded: &[LoadedModel], model: &ProfileModel, key: &str, n_ctx: u32) -> bool {
     let placement = darkmux_gestalt::Placement {
         model_key: key.to_string(),
@@ -478,10 +375,7 @@ fn reuses_darkmuxs_instance(loaded: &[LoadedModel], model: &ProfileModel, key: &
     )
 }
 
-// ─── Tensorfold ──────────────────────────────────────────────────────────
 
-/// What the Tensorfold binary said about itself (the facts `darkmux doctor`
-/// reads), and where darkmux's server records are.
 #[derive(Debug, Clone)]
 pub struct TensorfoldAnswer {
     pub tf: Tensorfold,
@@ -497,10 +391,7 @@ impl TensorfoldAnswer {
 }
 
 impl TensorfoldAnswer {
-    /// Why a dispatch would refuse `model` before it looks for a server
-    /// (`None`: it would not): an unverified or silent binary, or
-    /// `engine_args` it does not take, `unavailable`; flags it could not
-    /// list, `unknown`.
+    /// What a dispatch refuses before it looks for a server, judged first: #3466.
     fn dispatch_problem(&self, model: &ProfileModel) -> Option<Availability> {
         if let Some(problem) = self.version_problem() {
             return Some(problem);
@@ -515,13 +406,9 @@ impl TensorfoldAnswer {
         }
     }
 
-    /// Why the engine could not start a server for `model` (`None`: it
-    /// could): a model it does not have, `unavailable`; a listing that
-    /// failed once the binary answered, `unknown`.
     fn model_problem(&self, model: &ProfileModel) -> Option<Availability> {
         match self.facts.has_model(model) {
             Err(e) => Some(Availability::unknown(format!("Tensorfold {e}"))),
-            // The start a dispatch makes fails: `model_start_failed`.
             Ok(false) => Some(Availability::refused(
                 ClientCode::ModelStartFailed,
                 format!("`{} models` does not list `{}`", self.tf.label(), model.id),
@@ -532,8 +419,6 @@ impl TensorfoldAnswer {
 }
 
 impl TensorfoldAnswer {
-    /// The binary is missing, silent, or at a release darkmux was not
-    /// verified against: `unavailable`, naming which.
     fn version_problem(&self) -> Option<Availability> {
         match &self.facts.version {
             Err(e) if ran_out_of_time(e) => Some(Availability::unknown(format!(
@@ -553,12 +438,8 @@ impl TensorfoldAnswer {
 }
 
 impl EngineAnswer for TensorfoldAnswer {
-    /// `resident` when a dispatch would reuse darkmux's server on the
-    /// endpoint: the engine is a verified release that takes the model's
-    /// `engine_args` (what a dispatch checks first), and the server runs
-    /// this model's exact command and answers; `startable` when the engine
-    /// also has the model, and the port is free or held by darkmux's own
-    /// server.
+    /// `resident` only when a dispatch would reuse darkmux's server; `startable` when the engine has
+    /// the model and the port is free or darkmux's: #3448, #3466.
     fn judge(&self, model: &ProfileModel) -> Availability {
         let endpoint = model.endpoint.as_ref();
         let id = endpoint.and_then(|e| e.named_id()).unwrap_or_default();
@@ -589,8 +470,6 @@ impl EngineAnswer for TensorfoldAnswer {
     }
 }
 
-/// A port something darkmux did not start holds: the server lifecycle's
-/// `port_in_use`.
 fn foreign_port(port: u16, id: &str) -> Availability {
     Availability::refused(
         ClientCode::PortInUse,
@@ -598,35 +477,24 @@ fn foreign_port(port: u16, id: &str) -> Availability {
     )
 }
 
-/// Whether something darkmux did not start answers on `port`, with no live
-/// server of darkmux's on endpoint `id`: workers darkmux's exited server
-/// left there are darkmux's, which a dispatch clears or reuses.
+/// Workers darkmux's exited server left on the port are darkmux's: #3497.
 fn foreign_on_port(dirs: &Dirs, id: &str, port: u16) -> bool {
     server::port_taken(port) && server::left_behind(dirs, id).is_none()
 }
 
-// ─── Flint (#3453) ───────────────────────────────────────────────────────
 
-/// What rec said (`rec --version`, verified, and `rec status`), with its
-/// install read where the adapter reads it, and darkmux's server records.
 #[derive(Debug, Clone)]
 pub struct FlintAnswer {
     pub rec: super::flint::Rec,
-    /// The verified version, or why not (missing, unreadable, unverified).
     pub version: Result<String, String>,
-    /// What `rec status` says of rec's own server, when it is up or
-    /// starting.
     pub own_server: Result<Option<super::flint::OwnServer>, String>,
-    /// (#3574) Whether `rec auth token` gave a key, asked only while rec's
-    /// own server is up: a dispatch that would use that server needs it.
-    /// The key itself is dropped at once, never kept. `None`: not asked.
+    /// Asked only while rec's own server is up; the key is dropped at once: #3574.
     pub key: Option<Result<(), String>>,
     pub dirs: Dirs,
 }
 
 impl FlintAnswer {
-    /// rec's two read-only probes, asked at the same time, under the
-    /// caller's deadline cap (a listing's bound).
+    /// Under the caller's deadline cap (a listing's bound): #3466.
     pub fn ask(rec: super::flint::Rec, dirs: Dirs) -> Self {
         let msg = |e: anyhow::Error| format!("{e:#}");
         let cap = crate::gestalt_host::lms_host::deadline_cap();
@@ -649,7 +517,6 @@ impl FlintAnswer {
                     .unwrap_or_else(|_| Err("`rec status` panicked".into())),
             )
         });
-        // Asked after `rec status`, and only while rec's own server is up.
         let key = crate::gestalt_host::lms_host::with_deadline_cap(cap, || own_server_key(&rec, &own_server));
         FlintAnswer {
             rec,
@@ -660,10 +527,6 @@ impl FlintAnswer {
         }
     }
 
-    /// What rec itself says of the model before darkmux's own server is
-    /// looked at (`None`: nothing, so darkmux's server decides): an
-    /// unverified or silent rec, then what its own server means for the
-    /// model ([`Self::own_server_verdict`]).
     fn rec_verdict(
         &self,
         model: &ProfileModel,
@@ -673,8 +536,6 @@ impl FlintAnswer {
             .or_else(|| self.own_server_verdict(model, darkmuxs))
     }
 
-    /// An unverified rec (`engine_unavailable`), or one that did not answer
-    /// in time (`unknown`).
     fn version_problem(&self) -> Option<Availability> {
         match &self.version {
             Err(e) if ran_out_of_time(e) => Some(Availability::unknown(format!(
@@ -688,12 +549,7 @@ impl FlintAnswer {
         }
     }
 
-    /// (#3574) rec's own server, judged as a dispatch judges it
-    /// ([`super::flint::own_server_use`]): `external` when it serves the
-    /// model and `rec auth token` gives the key a dispatch sends
-    /// (`engine_unavailable` when it does not), `unavailable`
-    /// (`engine_in_use`) when it is up and does not serve the model,
-    /// `unknown` when `rec status` could not say, `None` when it is not up.
+    /// Judged as a dispatch judges it ([`super::flint::own_server_use`]): #3574.
     fn own_server_verdict(
         &self,
         model: &ProfileModel,
@@ -723,11 +579,7 @@ impl FlintAnswer {
     }
 }
 
-/// (#3574) Whether `rec auth token` gives a key, asked only while rec's own
-/// server is up (`own_server`, what `rec status` said): a dispatch that uses
-/// that server sends the key with every request. The key itself is dropped
-/// at once, never kept. `None`: not asked. A listing and doctor's
-/// `flint engine` row both ask it here.
+/// The key is dropped at once, never kept; a listing and doctor both ask it here: #3574.
 pub fn own_server_key(
     rec: &super::flint::Rec,
     own_server: &Result<Option<super::flint::OwnServer>, String>,
@@ -736,12 +588,7 @@ pub fn own_server_key(
         .then(|| rec.auth_token().map(drop).map_err(|e| format!("{e:#}")))
 }
 
-/// (#3574) What rec's own server means for `model` as a dispatch decides
-/// it: [`super::flint::own_server_use`], with a reuse refused when `rec auth
-/// token` gave no key (`key`, from [`own_server_key`]), since a dispatch
-/// refuses it `engine_unavailable`. `Err` is that refusal's reason. The one
-/// decision a listing and doctor read; a dispatch makes the same one in
-/// `darkmux_crew::engine_dispatch`, which reads the key itself to send it.
+/// The one decision a listing and doctor read; a dispatch makes it in `darkmux_crew::engine_dispatch`: #3574.
 pub fn keyed_own_server_use(
     own: Option<&super::flint::OwnServer>,
     model: &ProfileModel,
@@ -756,13 +603,7 @@ pub fn keyed_own_server_use(
 }
 
 impl EngineAnswer for FlintAnswer {
-    /// `external` when rec's own server serves the model (#3574, judged
-    /// after the install, as a dispatch judges it); `resident` when a
-    /// dispatch would reuse darkmux's server on the endpoint: rec is the
-    /// verified release, its own server is not running, and darkmux's
-    /// server runs this model's command, answers and listens; `startable`
-    /// when rec also has exactly one runtime and one model directory for the
-    /// revision, and the port is free or darkmux's.
+    /// `external`, `resident` and `startable` as a dispatch would decide them: #3453, #3574.
     fn judge(&self, model: &ProfileModel) -> Availability {
         let endpoint = model.endpoint.as_ref();
         let id = endpoint.and_then(|e| e.named_id()).unwrap_or_default();
@@ -773,7 +614,6 @@ impl EngineAnswer for FlintAnswer {
             .version
             .as_deref()
             .unwrap_or(super::flint::VERIFIED_RELEASE);
-        // `Rec::plan` refuses an install it cannot read `engine_unavailable`.
         let spec = match self.rec.serve_spec(id, port, model, version) {
             Ok(spec) => spec,
             Err(e) => {

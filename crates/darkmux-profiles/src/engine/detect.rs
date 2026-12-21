@@ -1,27 +1,5 @@
-//! (#3569) Which engines darkmux can run work on are installed on this
-//! machine, and whether each is usable: what `darkmux init` reports, the
-//! doctor's `installed engines` row reads, and `GET /client/engines` serves.
-//!
-//! darkmux recommends nothing here. It lists what it finds and what each
-//! engine itself states (its version, the models it holds, the context a
-//! model's manifest declares), and says why an engine it found cannot be
-//! used. Which engine or model to suggest is the app's to decide.
-//!
-//! Every question is read-only and bounded: a binary's `--version`, its own
-//! model listing (`lms ls --json`, `tensorfold-native models --json`, the
-//! revision manifests in rec's install), and `GET /models` on the machine's
-//! default engine when that is a server. Nothing is started, loaded or
-//! pulled, and no installer runs. An engine whose binary is not on `PATH`
-//! (or at the configured path) is not installed, and is not listed.
-//!
-//! An engine is `usable` when work could run on it once it is configured:
-//! LM Studio lists a downloaded model; Tensorfold is a verified release
-//! ([`super::tensorfold::VERIFIED_RELEASES`]) that lists a model; rec is the
-//! verified release ([`super::flint::VERIFIED_RELEASE`]) with one runtime and
-//! a pulled revision; the default engine's server answers with a model. An
-//! engine darkmux starts servers for (Tensorfold, rec's Flint) is
-//! `configured` when an endpoint in `profiles.json` declares it, and can be
-//! added ([`super::add`]) when it is usable and not configured.
+//! Which engines are installed here and whether each is usable, for `darkmux init`, doctor and
+//! `GET /client/engines`: #3569. Read-only and bounded; darkmux lists, it recommends nothing.
 
 use super::flint::{Pulled, Rec};
 use super::tensorfold::{Tensorfold, Version};
@@ -45,7 +23,6 @@ pub enum DetectedKind {
 }
 
 impl DetectedKind {
-    /// The engine as a message names it.
     pub fn label(self) -> &'static str {
         match self {
             DetectedKind::Lmstudio => "LM Studio",
@@ -55,8 +32,7 @@ impl DetectedKind {
         }
     }
 
-    /// The `managed` token an endpoint darkmux would add declares, for an
-    /// engine darkmux starts servers for.
+    /// The `managed` token an endpoint darkmux would add declares.
     pub fn startable(self) -> Option<ManagedBackend> {
         match self {
             DetectedKind::Tensorfold => Some(ManagedBackend::Tensorfold),
@@ -129,9 +105,7 @@ pub struct Detected {
 }
 
 impl DetectedEngine {
-    /// The `darkmux init` command that adds this engine, with the flags
-    /// darkmux cannot fill in: the model when it holds several, the context
-    /// when the engine states none.
+    /// With the flags darkmux cannot fill in: the model when it holds several, the context when unstated.
     pub fn add_command(&self) -> String {
         let token = self
             .engine
@@ -148,7 +122,6 @@ impl DetectedEngine {
         cmd
     }
 
-    /// The engine and its version, as a message names it.
     pub fn named(&self) -> String {
         match &self.version {
             Some(v) => format!("{} {v}", self.engine.label()),
@@ -166,12 +139,9 @@ impl Detected {
     }
 }
 
-// ─── What each engine said, and what it means ───────────────────────────────
 
-/// A probe's answer, its error as text.
 pub type Said<T> = Result<T, String>;
 
-/// An entry with the fields every engine fills the same way.
 fn entry(
     engine: DetectedKind,
     version: Option<String>,
@@ -193,14 +163,13 @@ fn entry(
     }
 }
 
-/// A state, its reason, and the models.
 type Verdict = (DetectedState, Option<String>, Vec<DetectedModel>);
 
 fn usable(models: Vec<DetectedModel>) -> Verdict {
     (DetectedState::Usable, None, models)
 }
 
-/// `unknown` when the probe ran out of time, else `unusable`, for `why`.
+/// `unknown` when the probe ran out of time, else `unusable`.
 fn not_usable(why: String) -> Verdict {
     let state = if why.contains(darkmux_gestalt::HostError::TIMED_OUT) {
         DetectedState::Unknown
@@ -210,7 +179,6 @@ fn not_usable(why: String) -> Verdict {
     (state, Some(why), Vec::new())
 }
 
-/// The models, or why an engine that lists none cannot be used.
 fn holding(models: Vec<DetectedModel>, none: &str) -> Verdict {
     if models.is_empty() {
         not_usable(none.to_string())
@@ -228,15 +196,13 @@ fn plain(ids: Vec<String>) -> Vec<DetectedModel> {
         .collect()
 }
 
-/// What rec's install said.
 pub struct FlintFacts {
     pub version: Said<String>,
     pub runtime: Said<()>,
     pub pulled: Said<Vec<Pulled>>,
 }
 
-/// rec's entry: usable when it is the verified release, with one runtime
-/// and a pulled revision.
+/// Usable at the verified release, with one runtime and a pulled revision.
 pub fn judge_flint(facts: FlintFacts, endpoints: Vec<String>) -> DetectedEngine {
     let version = facts.version.as_ref().ok().cloned();
     entry(
@@ -268,14 +234,12 @@ fn flint_verdict(facts: FlintFacts) -> Verdict {
     }
 }
 
-/// What the Tensorfold binary said.
 pub struct TensorfoldFacts {
     pub version: Said<Version>,
     pub models: Said<Vec<String>>,
 }
 
-/// Tensorfold's entry: usable when it is a verified release that lists a
-/// model.
+/// Usable at a verified release that lists a model.
 pub fn judge_tensorfold(facts: TensorfoldFacts, endpoints: Vec<String>) -> DetectedEngine {
     let version = facts.version.as_ref().ok().map(|v| v.to_string());
     entry(
@@ -301,12 +265,11 @@ fn tensorfold_verdict(facts: TensorfoldFacts) -> Verdict {
     }
 }
 
-/// LM Studio's entry: usable when it lists a downloaded language model.
+/// Usable when it lists a downloaded language model.
 pub fn judge_lmstudio(version: Option<String>, catalog: Said<Vec<String>>) -> DetectedEngine {
     let verdict = match catalog {
         Ok(ids) => holding(plain(ids), "LM Studio has no language model downloaded"),
-        // A listing that failed is LM Studio not answering, not an engine
-        // that cannot be used.
+        // A failed listing is LM Studio not answering, not an unusable engine.
         Err(e) => (
             DetectedState::Unknown,
             Some(format!("LM Studio did not list its models: {e}")),
@@ -316,8 +279,6 @@ pub fn judge_lmstudio(version: Option<String>, catalog: Said<Vec<String>>) -> De
     entry(DetectedKind::Lmstudio, version, Vec::new(), verdict)
 }
 
-/// The default engine's entry, when it is a server: usable when it answers
-/// `GET /models` with a model.
 pub fn judge_url(endpoint: String, served: Said<Vec<String>>) -> DetectedEngine {
     let verdict = match served {
         Ok(ids) => holding(
@@ -329,7 +290,6 @@ pub fn judge_url(endpoint: String, served: Said<Vec<String>>) -> DetectedEngine 
     entry(DetectedKind::Url, None, vec![endpoint], verdict)
 }
 
-/// The `profiles.json` endpoints that declare `backend`, sorted.
 pub fn declaring(registry: Option<&ProfileRegistry>, backend: ManagedBackend) -> Vec<String> {
     registry
         .map(|r| {
@@ -342,10 +302,7 @@ pub fn declaring(registry: Option<&ProfileRegistry>, backend: ManagedBackend) ->
         .unwrap_or_default()
 }
 
-// ─── Asking the installed engines ───────────────────────────────────────────
 
-/// Whether `bin` names a file to run: a path that is a file, or a bare name
-/// found in a `PATH` directory.
 pub fn installed(bin: &str) -> bool {
     if bin.contains('/') {
         return std::path::Path::new(bin).is_file();
@@ -397,8 +354,7 @@ fn url_entry() -> DetectedEngine {
     judge_url(local.name(), served)
 }
 
-/// One question to ask: the engine, how long to wait, the endpoints that
-/// declare it (kept when it does not answer in time), and the asking.
+/// The endpoints that declare it are kept when it does not answer in time.
 pub struct Question {
     pub kind: DetectedKind,
     pub bound: Duration,
@@ -422,14 +378,9 @@ impl Question {
     }
 }
 
-/// How long to wait for an engine's answer.
 type Bound<'a> = &'a dyn Fn(ManagedBackend) -> Duration;
 
-/// What to ask on this machine: each installed engine, and the default
-/// engine when it is a server. `servers_only` asks only the engines darkmux
-/// starts servers for (the doctor row). `listing_bound` is how long each
-/// engine is waited for: a listing's bounds
-/// (`super::availability::listing_bound`) in production.
+/// `servers_only` asks only the engines darkmux starts servers for (the doctor row).
 fn questions(
     registry: Option<&ProfileRegistry>,
     servers_only: bool,
@@ -488,12 +439,9 @@ fn default_engine_is_a_server() -> bool {
         .eq_ignore_ascii_case(darkmux_types::default_engine::LMSTUDIO)
 }
 
-/// How long past an engine's bound its answer is waited for: its probes are
-/// killed at the bound, so it reports within a poll.
+/// Its probes are killed at the bound, so it reports within a poll.
 const REAP_GRACE: Duration = Duration::from_secs(1);
 
-/// Ask each question at the same time, each bounded; an engine with no
-/// answer by its bound and the grace is `unknown`.
 pub fn ask_all(questions: Vec<Question>) -> Vec<DetectedEngine> {
     let start = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -502,8 +450,7 @@ pub fn ask_all(questions: Vec<Question>) -> Vec<DetectedEngine> {
         asked.push((q.kind, q.bound, q.endpoints));
         let (tx, deadline, ask) = (tx.clone(), start + q.bound, q.ask);
         std::thread::spawn(move || {
-            // Every probe the engine runs ends by its bound, so none
-            // outlives the listing that stopped waiting for it.
+            // Every probe ends by its bound, so none outlives the listing: #3466.
             let answer = crate::gestalt_host::lms_host::with_deadline_cap(Some(deadline), ask);
             let _ = tx.send((i, answer));
         });
@@ -524,8 +471,6 @@ pub fn ask_all(questions: Vec<Question>) -> Vec<DetectedEngine> {
         .collect()
 }
 
-/// An engine that did not answer in time: `unknown`, still configured when
-/// an endpoint declares it.
 fn timed_out(engine: DetectedKind, bound: Duration, endpoints: Vec<String>) -> DetectedEngine {
     let why = format!(
         "{} did not answer within {} s",
@@ -540,8 +485,6 @@ fn timed_out(engine: DetectedKind, bound: Duration, endpoints: Vec<String>) -> D
     )
 }
 
-/// Every engine installed on this machine, asked read-only and at once.
-/// `registry` says which are configured; without one, none is.
 pub fn detect(registry: Option<&ProfileRegistry>) -> Detected {
     Detected::of(ask_all(questions(
         registry,
@@ -550,9 +493,7 @@ pub fn detect(registry: Option<&ProfileRegistry>) -> Detected {
     )))
 }
 
-/// The engines darkmux starts servers for (Tensorfold, rec's Flint) that
-/// are installed: the doctor row's question, which leaves LM Studio and the
-/// default engine to their own rows.
+/// The doctor row's question; LM Studio and the default engine have their own rows.
 pub fn detect_servers(registry: Option<&ProfileRegistry>) -> Vec<DetectedEngine> {
     ask_all(questions(
         registry,

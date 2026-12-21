@@ -1,21 +1,5 @@
-//! (#3453) rec's Flint, the second engine darkmux starts servers for (DESIGN.md,
-//! "Engine servers darkmux starts"), on the shape Tensorfold set (#3448).
-//!
-//! rec serves one model per server process, so darkmux loads Flint by
-//! starting rec's own server, `<runtime>/rec-mlx serve flint`, and unloads it
-//! by stopping the one it started. It never runs `rec _supervise`, and never
-//! stops or manages a server rec started itself (`rec serve`, `rec launch`);
-//! (#3574) it sends a dispatch to one that already serves the model, as an
-//! external engine ([`own_server_use`], contract 4).
-//!
-//! Every path comes from rec's install, never the profile: rec 0.1.0 keeps its
-//! data in `$XDG_DATA_HOME/rec` (else `~/.local/share/rec`), with each runtime
-//! in `runtimes/<sha256>/` (its `rec-mlx` a wrapper that `exec`s Python, so the
-//! spawned pid is the server) and each model in `models/<hash>/`, beside a
-//! manifest `<revision>.json`. A profile model's `id` names the revision
-//! (`flint-int4`). That layout is rec's own and undocumented, so darkmux reads
-//! it only from the release it was verified against ([`VERIFIED_RELEASE`]) and
-//! refuses any other, naming the version.
+//! rec's Flint, the second engine darkmux starts servers for: #3453, on Tensorfold's shape (#3448).
+//! A server rec started is dispatched to as an external engine (#3574); paths from rec 0.1.0 only.
 
 use super::server::ServerSpec;
 use crate::gestalt_host::lms_host::{run_bounded, StdoutMode};
@@ -25,22 +9,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Bound on one `rec` call (`--version`, `status`), spawn through exit.
 pub const PROBE_BOUND: Duration = Duration::from_secs(5);
 
-/// The rec release darkmux was verified against: the install layout above is
-/// read only from it.
+/// rec's install layout is its own and undocumented, so only this release is read.
 pub const VERIFIED_RELEASE: &str = "0.1.0";
 
-/// The `managed` token, and the engine an [`crate::engine::server`] record names.
 pub const ENGINE: &str = "flint";
 
-/// The model a Flint server answers to. rec has no `--name`, so it is always
-/// `flint` and never `darkmux:<id>`: a server is darkmux's by its record (pid
-/// and start stamp), not by its name.
+/// rec has no `--name`: a server is darkmux's by its record, not its name: #3453.
 pub const SERVED_NAME: &str = "flint";
 
-/// What `rec --version` prints (`rec 0.1.0`) to the version (`0.1.0`).
 pub fn parse_version(text: &str) -> Result<String> {
     let line = text.lines().next().unwrap_or_default().trim();
     match line.split_once(' ') {
@@ -49,19 +27,8 @@ pub fn parse_version(text: &str) -> Result<String> {
     }
 }
 
-/// Whether rec's own server is present, from what `rec status` printed (on a
-/// zero exit), naming its endpoint: when it says `"ready": true`, or when it
-/// names an `endpoint` whose port something listens on (`listening`), a
-/// server still loading. rec prints `ready` on every status (its field has no
-/// `omitempty`), so a stopped rec says `false`; `ready: false` with nothing
-/// on its port is free, as is output that is not a JSON object.
-///
-/// With its server stopped, rec 0.1.0's `rec status` prints nothing on
-/// stdout, says no instance is reachable on stderr and exits 1, which
-/// [`Rec::own_server`] reads as no server before this is reached. Accepted
-/// window: a server so early in its start that it has not
-/// bound its port reads as free, and darkmux may start its own beside it;
-/// the memory check still applies to that start.
+/// `ready: true`, or an `endpoint` something listens on (still loading); a server that has not
+/// bound its port yet reads as free, an accepted window: #3453.
 pub fn parse_status(stdout: &str, listening: &dyn Fn(u16) -> bool) -> Option<OwnServer> {
     let doc: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
     let obj = doc.as_object()?;
@@ -77,63 +44,38 @@ pub fn parse_status(stdout: &str, listening: &dyn Fn(u16) -> bool) -> Option<Own
     })
 }
 
-/// What `rec status` says of rec's own server when it is up or starting
-/// ([`parse_status`]): the fields a reuse is judged on ([`own_server_use`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnServer {
-    /// Where it serves, as a message names it: its `endpoint`, or "an
-    /// endpoint it did not name".
     pub address: String,
-    /// Its `endpoint`, when `rec status` names one.
     pub endpoint: Option<String>,
-    /// `"ready": true`; a server still loading is not.
     pub ready: bool,
-    /// The revision it serves (`flint-int4`), when `rec status` names one.
     pub revision: Option<String>,
-    /// The context it was started with, in tokens.
     pub context: Option<u64>,
 }
 
-/// (#3574, contract 4) What rec's own server means for a dispatch of a
-/// profile's Flint model: the one decision a dispatch
-/// (`darkmux_crew::engine_dispatch`), a listing (`availability`) and doctor
-/// read, so they never disagree.
+/// The one decision a dispatch, a listing and doctor read, so they never disagree: #3574.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnServerUse {
-    /// No server of rec's own is up: none is, or the one `rec status` names
-    /// is darkmux's ([`own_server_is_darkmuxs`]).
     Free,
-    /// rec's own server serves the model: dispatch to `chat_url` as an
-    /// external engine. darkmux never stops, restarts, loads into, evicts or
-    /// budgets it.
+    /// darkmux never stops, restarts, loads into, evicts or budgets it: #3574.
     Reuse { chat_url: String },
-    /// rec's own server is up and does not serve the model, for `why`:
-    /// refused `engine_in_use` ([`own_server_refusal`]), with the remedy
-    /// that fits the why.
     Refuse { address: String, why: String, remedy: Remedy },
 }
 
-/// (#3574) What the operator does about a refusal, following its why.
+/// Why: #3574.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Remedy {
-    /// rec's server serves something else, or something darkmux cannot
-    /// confirm: `rec stop`, then dispatch again.
     StopRec,
-    /// rec's server would serve the model once ready: wait for it.
     WaitReady,
-    /// rec's server came up after the dispatch began: dispatch again.
     DispatchAgain,
 }
 
-/// Why a lab run never reuses rec's own server (#3574): "No blind runs"
-/// (DOCTRINE.md) needs every run's knobs on record.
+/// Why: #3574 ("No blind runs" needs every run's knobs on record).
 pub const LAB_NEVER_REUSES: &str = "a lab run never uses a server darkmux did not start: rec's other launch flags are \
      not in `rec status`, so the run's knob snapshot could not describe what it measured";
 
 impl OwnServerUse {
-    /// (#3574) The decision for a lab run: a server darkmux would reuse is
-    /// refused ([`LAB_NEVER_REUSES`]), since a lab run must describe the
-    /// server it measures.
+    /// Why: #3574.
     pub fn for_lab(self) -> Self {
         match self {
             OwnServerUse::Reuse { chat_url } => OwnServerUse::Refuse {
@@ -146,8 +88,6 @@ impl OwnServerUse {
     }
 }
 
-/// (#3574) [`OwnServerUse`] for `model`, from what `rec status` said and
-/// darkmux's recorded server on the model's endpoint.
 pub fn own_server_use(
     own: Option<&OwnServer>,
     model: &darkmux_types::ProfileModel,
@@ -161,11 +101,8 @@ pub fn own_server_use(
 }
 
 impl OwnServer {
-    /// The chat URL to send `model`'s requests to when this server serves
-    /// it (on this machine's loopback, the model's revision, a context of at
-    /// least its `n_ctx`, no `engine_args` it cannot confirm, and ready);
-    /// otherwise what does not match and its remedy. A server that matches
-    /// in everything but being ready is waited for, not stopped.
+    /// Loopback, the revision, at least `n_ctx`, no unconfirmable `engine_args`, and ready; a server
+    /// matching in all but ready is waited for, not stopped: #3574.
     fn serves(&self, model: &darkmux_types::ProfileModel) -> Result<String, (String, Remedy)> {
         let endpoint = self.local_endpoint().map_err(|why| (why, Remedy::StopRec))?;
         if let Some(why) = self.mismatch(model) {
@@ -177,7 +114,6 @@ impl OwnServer {
         Ok(darkmux_types::endpoint::lmstudio_chat_url(endpoint))
     }
 
-    /// Its endpoint, when it names one on this machine's loopback.
     fn local_endpoint(&self) -> Result<&str, String> {
         let endpoint = self.endpoint.as_deref().ok_or("`rec status` names no endpoint")?;
         if !darkmux_types::endpoint::url_names_this_machine(endpoint) {
@@ -186,8 +122,6 @@ impl OwnServer {
         Ok(endpoint)
     }
 
-    /// How the revision, context or launch flags it serves differ from
-    /// `model`'s, or cannot be confirmed to match.
     fn mismatch(&self, model: &darkmux_types::ProfileModel) -> Option<String> {
         let Some(revision) = self.revision.as_deref() else {
             return Some("`rec status` names no revision".into());
@@ -195,8 +129,7 @@ impl OwnServer {
         if revision != model.id {
             return Some(format!("it serves `{revision}`, not `{}`", model.id));
         }
-        // Contract 1: the model's flags are part of what the profile means,
-        // and `rec status` shows none of rec's.
+        // Contract 1: the model's flags are part of what the profile means, and `rec status` shows none.
         if !model.engine_args.is_empty() {
             return Some(format!(
                 "the profile model's `engine_args` ({}) are flags `rec status` does not show, so darkmux cannot \
@@ -207,7 +140,6 @@ impl OwnServer {
         self.context_mismatch(model)
     }
 
-    /// How its context falls short of `model`'s `n_ctx`, or cannot be read.
     fn context_mismatch(&self, model: &darkmux_types::ProfileModel) -> Option<String> {
         let Some(n_ctx) = model.n_ctx else { return Some("the profile model declares no `n_ctx`".into()) };
         match self.context {
@@ -220,17 +152,11 @@ impl OwnServer {
     }
 }
 
-/// (#3453) Whether the server rec reports at `address` is darkmux's own, not
-/// rec's: darkmux's recorded server on the endpoint has that port and is what
-/// listens there (`server::listens`). A name or a port alone proves nothing.
+/// A name or a port alone proves nothing: #3453.
 pub fn own_server_is_darkmuxs(address: &str, darkmuxs: Option<&darkmux_types::engine_record::EngineRecord>) -> bool {
     darkmuxs.is_some_and(|r| endpoint_port(address) == Some(r.port) && super::server::listens(r))
 }
 
-/// Why darkmux will not serve Flint while rec's own server at `address` is
-/// up and does not serve the model (`why`), ending with the remedy that
-/// fits the why: what a dispatch refuses with (`engine_in_use`), a listing
-/// reads and doctor shows.
 pub fn own_server_refusal(address: &str, why: &str, remedy: Remedy) -> String {
     match remedy {
         Remedy::StopRec => format!(
@@ -246,15 +172,12 @@ pub fn own_server_refusal(address: &str, why: &str, remedy: Remedy) -> String {
     }
 }
 
-/// The port of `http://host:port/...`.
 pub fn endpoint_port(address: &str) -> Option<u16> {
     let rest = address.split_once("://").map_or(address, |(_, r)| r);
     let authority = rest.split('/').next()?;
     authority.rsplit_once(':')?.1.parse().ok()
 }
 
-/// The bytes of a model's weights on disk (its `*.safetensors`): the floor a
-/// Flint server needs in memory, or `None` when the directory lists none.
 pub fn weights_bytes(model_dir: &Path) -> Option<u64> {
     let total: u64 = std::fs::read_dir(model_dir)
         .ok()?
@@ -265,58 +188,27 @@ pub fn weights_bytes(model_dir: &Path) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-/// What a Flint server takes beyond its weights before its context fills:
-/// 2 GB.
-///
-/// rec says nothing of a model's memory, so this and
-/// [`KV_BYTES_PER_CONTEXT_TOKEN`] are measurements standing in for an
-/// engine-reported estimate. Measured on rec 0.1.0, 2026-11-10, on a clean
-/// 128 GB M5 Max, with the command darkmux starts (`--context-limit
-/// 262144`, 22.6 GB of weights), the server's footprint by prompt size:
-///
-/// | prompt tokens | footprint |
-/// |---|---|
-/// | none (ready) | 22 GB |
-/// | 12,007 | 24 GB |
-/// | 48,007 | 24 GB |
-/// | 144,007 | 28 GB |
-///
-/// So Flint grows its KV cache as the context fills (Tensorfold reserves
-/// its at start), and the cache is small: 6 GB at 144,007 tokens. The first
-/// requests took the footprint from 22 to 24 GB, which is this margin.
+/// Why 2 GB, measured on rec 0.1.0 (22 GB ready, 24 GB at 12k and 48k, 28 GB at 144k): #3541.
 pub const START_MARGIN_BYTES: u64 = 2_000_000_000;
 
-/// What a context token grows a Flint server by: 42 KB, the 6 GB between
-/// ready and a 144,007-token prompt (see [`START_MARGIN_BYTES`] for the
-/// measurement).
+/// Why 42 KB: the 6 GB between ready and a 144,007-token prompt: #3541.
 pub const KV_BYTES_PER_CONTEXT_TOKEN: u64 = 42_000;
 
-/// What a Flint start is priced at: its weights, [`START_MARGIN_BYTES`],
-/// and the cache its whole context can grow to
-/// ([`KV_BYTES_PER_CONTEXT_TOKEN`] at `n_ctx`). Flint commits only the
-/// first two at start, but the price is what the reservation and the fit
-/// are judged on, and a server priced at its weights alone is admitted
-/// beside memory its context then grows into. Every measured point is
-/// priced at or above what it took.
+/// Priced at the cache its whole context can grow to, though Flint commits it lazily: #3541.
 pub fn conservative_commitment(weights_bytes: u64, n_ctx: u32) -> u64 {
     weights_bytes.saturating_add(START_MARGIN_BYTES).saturating_add(KV_BYTES_PER_CONTEXT_TOKEN.saturating_mul(u64::from(n_ctx)))
 }
 
-/// rec's install: its command and its data directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rec {
     bin: String,
-    /// `<XDG data home>/rec`; `None` when this machine has no such place.
     data: Option<PathBuf>,
 }
 
-/// How rec's data directory is named in a message: never the full path,
-/// which may leave the machine in a doctor row.
+/// Never the full path, which may leave the machine in a doctor row.
 const DATA_DIR: &str = "rec's data directory ($XDG_DATA_HOME/rec, else ~/.local/share/rec)";
 
 impl Rec {
-    /// The `rec` command `engines.flint.bin` names (`rec` on `PATH` by
-    /// default) and the data directory the platform's XDG layout gives.
     pub fn installed() -> Self {
         let data = darkmux_platform::current().xdg_data_home().map(|d| d.join("rec"));
         Self::at(darkmux_types::config_access::flint_bin(), data)
@@ -326,7 +218,6 @@ impl Rec {
         Self { bin: bin.into(), data }
     }
 
-    /// The command's file name, for messages that leave this machine.
     pub fn label(&self) -> &str {
         self.bin.rsplit('/').next().unwrap_or(&self.bin)
     }
@@ -347,8 +238,6 @@ impl Rec {
         parse_version(&run.stdout)
     }
 
-    /// The version, refused unless it is the one darkmux was verified
-    /// against: the install layout darkmux reads is rec's own, undocumented.
     pub fn verified_version(&self) -> Result<String> {
         let v = self.version()?;
         if v != VERIFIED_RELEASE {
@@ -360,21 +249,16 @@ impl Rec {
         Ok(v)
     }
 
-    /// What `rec status` says of rec's own server, when it is up or
-    /// starting ([`parse_status`]). A non-zero exit reads as no server. An
-    /// error only when `rec status` could not be run at all.
+    /// A non-zero exit is no server; an error only when `rec status` could not run.
     pub fn own_server(&self) -> Result<Option<OwnServer>> {
         let run = self.call(&["status"])?;
         let host = darkmux_platform::current();
-        // A host that cannot say who listens counts as someone listening.
+        // A host that cannot say who listens counts as someone listening: #3453.
         let listening = |port: u16| host.tcp_listeners(port).is_none_or(|pids| !pids.is_empty());
         Ok(if run.status.success() { parse_status(&run.stdout, &listening) } else { None })
     }
 
-    /// (#3574) rec's local API key (`rec auth token`), which rec's own
-    /// server asks of every request. Read when a dispatch reuses that
-    /// server, and never logged, printed or put in an error: a failure
-    /// names the command and its exit, never what it printed.
+    /// Never logged, printed or put in an error: a failure names the command and exit only: #3574.
     pub fn auth_token(&self) -> Result<String> {
         let run = self.call(&["auth", "token"])?;
         let key = run.stdout.trim();
@@ -388,8 +272,6 @@ impl Rec {
         self.data.as_deref().with_context(|| format!("this machine has no home directory for {DATA_DIR}"))
     }
 
-    /// The runtime's `rec-mlx`: the one `runtimes/<sha256>/rec-mlx` the
-    /// install holds. None, or several, is refused naming what was found.
     pub fn runtime(&self) -> Result<PathBuf> {
         let runtimes = self.data()?.join("runtimes");
         let found: Vec<PathBuf> = subdirs(&runtimes).into_iter().map(|d| d.join("rec-mlx")).filter(|p| p.is_file()).collect();
@@ -405,8 +287,6 @@ impl Rec {
         }
     }
 
-    /// The model directory holding `<revision>.json`: exactly one under
-    /// `models/`. None, or several, is refused naming what was found.
     pub fn model_dir(&self, revision: &str) -> Result<PathBuf> {
         if !is_revision_name(revision) {
             bail!(
@@ -437,21 +317,15 @@ impl Rec {
         }
     }
 
-    /// (#1135 class) The `max_context` `revision`'s manifest states, in
-    /// tokens, or `None` when it states none or cannot be read.
+    /// Why: #1135.
     pub fn context_limit(&self, revision: &str) -> Option<u64> {
         let dir = self.model_dir(revision).ok()?;
         let text = std::fs::read_to_string(dir.join(format!("{revision}.json"))).ok()?;
         pulled_revision(revision, &text)?.max_context.map(u64::from)
     }
 
-    /// The server darkmux runs for `model` on `endpoint`: rec's
-    /// `<runtime>/rec-mlx serve flint` with the model's `engine_args` first and
-    /// darkmux's own flags after them (the model directory and its manifest,
-    /// the model's `n_ctx` as `--context-limit`, the endpoint's `port`). No
-    /// `--api-key-file`: the server is loopback only, as Tensorfold's is. The
-    /// flags darkmux sets are refused in `engine_args` before this is reached
-    /// (`ProfileModel::engine_args_problem`).
+    /// No `--api-key-file`: loopback only, as Tensorfold's. darkmux's own flags are refused in
+    /// `engine_args` before this (`ProfileModel::engine_args_problem`).
     pub fn serve_spec(&self, endpoint: &str, port: u16, model: &darkmux_types::ProfileModel, version: &str) -> Result<ServerSpec> {
         let n_ctx = model.require_n_ctx()?;
         let runtime = self.runtime()?;
@@ -480,12 +354,7 @@ impl Rec {
         })
     }
 
-    /// (#3569) The revisions rec's install holds that a dispatch would
-    /// serve: each `models/<hash>/` file that is a revision manifest
-    /// ([`pulled_revision`]) and that [`Rec::model_dir`] accepts (a revision
-    /// name, in exactly one model directory), so detection never offers one
-    /// a dispatch refuses. Sorted. Read-only: a directory listing and the
-    /// manifests' text.
+    /// Only revisions a dispatch would serve, so detection never offers one it refuses: #3569.
     pub fn pulled(&self) -> Result<Vec<Pulled>> {
         let models = self.data()?.join("models");
         let mut out: Vec<Pulled> = subdirs(&models)
@@ -503,21 +372,14 @@ impl Rec {
     }
 }
 
-/// (#3569) A revision rec's install holds, with the context its manifest
-/// states.
+/// Why: #3569.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pulled {
-    /// The manifest's name (`flint-int4`), which a profile model's `id` names.
     pub revision: String,
-    /// The manifest's `max_context`, in tokens, when it states one.
     pub max_context: Option<u32>,
 }
 
-/// The revision a model directory's `<stem>.json` describes, when it is a
-/// revision manifest: a JSON object whose `model_id` is its own file name
-/// (rec 0.1.0 writes `{"model_id": "flint-int4", "max_context": 262144,
-/// ...}` as `flint-int4.json`). The tokenizer and template files beside it
-/// name no `model_id`, so they are not revisions.
+/// A manifest's `model_id` is its own file name; tokenizer and template files name none.
 pub fn pulled_revision(stem: &str, text: &str) -> Option<Pulled> {
     let doc: serde_json::Value = serde_json::from_str(text).ok()?;
     if doc.get("model_id")?.as_str()? != stem {
@@ -527,9 +389,7 @@ pub fn pulled_revision(stem: &str, text: &str) -> Option<Pulled> {
     Some(Pulled { revision: stem.to_string(), max_context })
 }
 
-/// Whether `revision` can name a rec revision: not empty, no path
-/// separator, not hidden, and (#3569 review) no control character, which a
-/// message would otherwise carry to a terminal.
+/// No control character, which a message would carry to a terminal: #3569.
 fn is_revision_name(revision: &str) -> bool {
     !(revision.is_empty()
         || revision.contains('/')
@@ -538,7 +398,6 @@ fn is_revision_name(revision: &str) -> bool {
         || revision.chars().any(char::is_control))
 }
 
-/// The directories directly under `dir`, sorted; none when it is missing.
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> =
         std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
@@ -546,7 +405,6 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The `*.json` manifests directly in a model directory, by file name.
 fn manifests(dir: &Path) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -560,7 +418,6 @@ fn manifests(dir: &Path) -> Vec<String> {
     out
 }
 
-/// `path` relative to `root`, for a message.
 fn short(path: &Path, root: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).display().to_string()
 }
@@ -570,8 +427,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// rec 0.1.0's layout under a temp data directory: one runtime and one
-    /// model `flint-int4`, with a `rec` that prints `version` and `status`.
     pub(crate) fn fake_install(root: &Path, version: &str, status: &str) -> Rec {
         let data = root.join("share").join("rec");
         let runtime = data.join("runtimes").join("0906aa");
@@ -596,9 +451,7 @@ mod tests {
         Rec::at(bin.to_string_lossy().into_owned(), Some(data))
     }
 
-    /// (#1135 class) A revision's maximum context is its manifest's
-    /// `max_context`; a manifest that states none, or a revision rec does
-    /// not hold, states none.
+    /// Why: #1135.
     #[test]
     fn context_limit_is_the_manifests_max_context() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -616,7 +469,6 @@ mod tests {
         serde_json::from_value(serde_json::json!({"id": id, "n_ctx": 262144, "engine_args": args})).unwrap()
     }
 
-    /// Only rec 0.1.0 is verified; another release is refused naming both.
     #[test]
     fn only_rec_0_1_0_is_verified_and_another_is_refused_by_name() {
         assert_eq!(parse_version("rec 0.1.0\n").unwrap(), "0.1.0");
@@ -630,11 +482,7 @@ mod tests {
         assert!(err.contains("rec 0.2.0 is installed") && err.contains("rec 0.1.0"), "{err}");
     }
 
-    /// (#3453 re-review) rec's server is present when `rec status` says
-    /// `ready: true`, or names an endpoint whose port something listens on
-    /// (a server still loading). `ready: false` with nothing on its port is
-    /// free (rec prints `ready` on every status, so a stopped rec says
-    /// `false`); output that is not a JSON object is free.
+    /// Why: #3453.
     #[test]
     fn rec_status_is_ready_true_or_a_listener_on_its_endpoint() {
         let listening = |port: u16| port == 11500;
@@ -656,7 +504,6 @@ mod tests {
             fake_install(dir.path(), "0.1.0", RUNNING).own_server().unwrap().map(|o| o.address).as_deref(),
             Some("http://127.0.0.1:11500/v1")
         );
-        // A non-zero exit is no server, whatever it printed.
         let dir = tempfile::tempdir().unwrap();
         let failing = dir.path().join("rec-failing");
         std::fs::write(&failing, format!("#!/bin/sh\necho '{RUNNING}'\nexit 1\n")).unwrap();
@@ -664,9 +511,6 @@ mod tests {
         assert_eq!(Rec::at(failing.to_string_lossy().into_owned(), None).own_server().unwrap(), None);
     }
 
-    /// The runtime and model directory come from rec's install: exactly one
-    /// of each, and none or several is refused naming what was found and
-    /// suggesting `rec pull`.
     #[test]
     fn the_runtime_and_model_dir_are_the_one_rec_installed() {
         let dir = tempfile::tempdir().unwrap();
@@ -701,9 +545,6 @@ mod tests {
         assert!(Rec::at("rec", None).runtime().unwrap_err().to_string().contains("no home directory"));
     }
 
-    /// The command darkmux runs: rec's own `rec-mlx serve flint`, the
-    /// model's `engine_args` first and darkmux's flags after, no API key,
-    /// and served under `flint`, never a `darkmux:` name.
     #[test]
     fn the_serve_command_is_recs_runtime_with_darkmuxs_flags_after_engine_args() {
         let dir = tempfile::tempdir().unwrap();
@@ -736,8 +577,7 @@ mod tests {
         assert!(rec.serve_spec("fl", 8092, &no_ctx, "0.1.0").is_err(), "n_ctx is the server's --context-limit");
         assert_eq!(weights_bytes(&data.join("models/fdc852")), Some(1024), "the safetensors only");
         assert_eq!(weights_bytes(&data.join("runtimes")), None);
-        // Priced at or over every measured footprint of a 22.6 GB model,
-        // whether the context is the prompt's size or the whole 262,144.
+        // Priced at or over every measured footprint: #3541.
         for (tokens, measured_gb) in [(12_007u32, 24u64), (48_007, 24), (144_007, 28)] {
             for n_ctx in [tokens, 262_144] {
                 let priced = conservative_commitment(22_600_000_000, n_ctx);
@@ -747,19 +587,15 @@ mod tests {
         assert!(conservative_commitment(22_600_000_000, 262_144) < 36_000_000_000, "and not far over");
     }
 
-    /// What `rec status` printed, as [`parse_status`] reads it with nothing
-    /// listening.
     fn status(json: &str) -> OwnServer {
         parse_status(json, &|_| false).unwrap_or_else(|| panic!("a server: {json}"))
     }
 
-    /// The Flint model `flint-int4` at `n_ctx` (none when `None`).
     fn at_ctx(n_ctx: Option<u32>) -> darkmux_types::ProfileModel {
         serde_json::from_value(serde_json::json!({"id": "flint-int4", "n_ctx": n_ctx})).unwrap()
     }
 
-    /// (#3574) `rec status` names the revision rec's own server serves and
-    /// the context it was started with; darkmux reads both.
+    /// Why: #3574.
     #[test]
     fn rec_status_names_the_revision_and_context_its_server_serves() {
         let own = status(RUNNING);
@@ -769,9 +605,7 @@ mod tests {
         assert_eq!((bare.endpoint, bare.revision, bare.context), (None, None, None));
     }
 
-    /// (#3574, contract 4) rec's own server, ready, serving the profile's
-    /// revision at the profile's `n_ctx` or more, is reused: the dispatch
-    /// goes to its endpoint's chat URL.
+    /// Why: #3574, contract 4.
     #[test]
     fn recs_own_server_serving_the_model_at_its_context_is_reused() {
         let chat_url = "http://127.0.0.1:11500/v1/chat/completions".to_string();
@@ -786,14 +620,9 @@ mod tests {
         assert!(matches!(own_server_use(Some(&status(&localhost)), &at_ctx(Some(8192)), None), OwnServerUse::Reuse { .. }));
     }
 
-    /// (#3574, contract 4) rec's own server that does not serve the model as
-    /// the profile declares it is refused, naming what does not match and
-    /// `rec stop`: no revision or another one, a context below `n_ctx` or
-    /// none, `engine_args` it cannot confirm, no endpoint, or one that is not
-    /// this machine's loopback, whether or not it is ready yet.
+    /// Why: #3574, contract 4.
     #[test]
     fn recs_own_server_that_does_not_serve_the_model_is_refused_naming_why() {
-        // Something listens on rec's port, so a server still starting counts.
         let case = |json: &str, model: darkmux_types::ProfileModel| {
             own_server_use(parse_status(json, &|_| true).as_ref(), &model, None)
         };
@@ -817,14 +646,11 @@ mod tests {
         let mut flagged = at(8192);
         flagged.engine_args = vec!["--enforce-tool-schemas".into()];
         refused(RUNNING, flagged, "`engine_args` (--enforce-tool-schemas)");
-        // Still starting, and serving another revision: stopping is the fix.
         let starting_other = RUNNING.replace(r#""ready":true"#, r#""ready":false"#).replace("flint-int4", "flint-int8");
         refused(&starting_other, at(8192), "`flint-int8`");
     }
 
-    /// (#3574) rec's own server that would serve the model but is still
-    /// starting is waited for, not stopped: the remedy is to wait until
-    /// `rec status` says it is ready, and it never names `rec stop`.
+    /// Why: #3574.
     #[test]
     fn recs_own_server_still_starting_on_the_model_says_wait_not_stop() {
         let starting = RUNNING.replace(r#""ready":true"#, r#""ready":false"#);
@@ -840,9 +666,7 @@ mod tests {
         }
     }
 
-    /// (#3574, DOCTRINE "No blind runs") A lab run never reuses rec's own
-    /// server: a reuse becomes a refusal naming why and `rec stop`; every
-    /// other decision stands.
+    /// Why: #3574.
     #[test]
     fn a_lab_run_never_reuses_recs_own_server() {
         let reuse = own_server_use(Some(&status(RUNNING)), &at_ctx(Some(8192)), None);
@@ -857,15 +681,13 @@ mod tests {
         assert_eq!(refused.clone().for_lab(), refused);
     }
 
-    /// (#3574) No server of rec's own is free: nothing to reuse or refuse.
+    /// Why: #3574.
     #[test]
     fn no_server_of_recs_own_is_free() {
         assert_eq!(own_server_use(None, &at_ctx(Some(8192)), None), OwnServerUse::Free);
     }
 
-    /// (#3574) rec's key is what `rec auth token` printed, trimmed; a
-    /// failing or silent `rec auth token` is an error that never carries
-    /// what it printed.
+    /// Why: #3574.
     #[test]
     fn recs_key_is_what_rec_auth_token_prints_and_a_failure_never_carries_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -879,10 +701,7 @@ mod tests {
         }
     }
 
-    /// (#3569) The revisions rec holds are the manifests whose `model_id`
-    /// is their own name, with the context each states; a tokenizer file or
-    /// a manifest naming another id is not one, and a missing data
-    /// directory holds none.
+    /// Why: #3569.
     #[test]
     fn the_revisions_rec_holds_are_manifests_naming_themselves() {
         assert_eq!(
@@ -908,9 +727,7 @@ mod tests {
         std::fs::create_dir_all(&copy).unwrap();
         std::fs::write(copy.join("flint-int4.json"), r#"{"model_id":"flint-int4","max_context":262144}"#).unwrap();
         std::fs::write(copy.join("flint-int8.json"), r#"{"model_id":"flint-int8"}"#).unwrap();
-        // (#3569 review) A revision in two model directories, a hidden name,
-        // and a name with a control character are each refused by
-        // `model_dir`, so a dispatch would refuse them: they are not pulled.
+        // Each is refused by `model_dir`, so a dispatch would refuse it: #3569.
         std::fs::write(copy.join(".flint-hidden.json"), r#"{"model_id":".flint-hidden"}"#).unwrap();
         std::fs::write(copy.join("flint\u{1b}[31m.json"), r#"{"model_id":"flint\u001b[31m"}"#).unwrap();
         let ids: Vec<String> = rec.pulled().unwrap().into_iter().map(|p| p.revision).collect();

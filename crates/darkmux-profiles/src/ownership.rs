@@ -1,96 +1,46 @@
-//! darkmux's LMStudio ownership contract (#52, #1274): which loaded
-//! instances are darkmux's (`darkmux:<model-id>` identifiers), and the one
-//! sweep that unloads them.
-//!
-//! The pure namespace vocabulary lives in `darkmux_gestalt::ownership`;
-//! this module adds the `&ProfileModel` form of [`namespaced_identifier`]
-//! and the `lms`-backed [`eject_all_managed`]. (Named `swap` until 4.0,
-//! after the retired stack-swap verb whose executor it once held.)
+//! darkmux's LM Studio ownership contract: which instances are darkmux's, and the sweep that
+//! unloads them. Why: #52, #1274. The pure vocabulary is `darkmux_gestalt::ownership`.
 
 use darkmux_types::ProfileModel;
 
 pub use darkmux_gestalt::is_darkmux_owned;
 
-/// Compute the darkmux-namespaced LMStudio identifier for a profile model:
-/// the `&ProfileModel` form of `darkmux_gestalt::namespaced_identifier`.
-///
-/// If the profile sets an explicit `identifier`, it passes through as-is
-/// (the documented namespace opt-out). Otherwise the model id is wrapped
-/// under the `darkmux:` namespace so unload-filtering can distinguish
-/// darkmux's loads from user-managed ones.
+/// An explicit `identifier` passes through (the documented opt-out); else `darkmux:<id>`.
 pub fn namespaced_identifier(m: &ProfileModel) -> String {
     darkmux_gestalt::namespaced_identifier(&m.id, m.identifier.as_deref())
 }
 
-/// (#2774 tier 5) One model this sweep ejected (or, under `dry_run`, would
-/// have).
+/// Why: #2774.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EjectedModel {
     pub identifier: String,
     pub context: u64,
 }
 
-/// (#2774 tier 5) Outcome of an [`eject_all_managed`] sweep — everything
-/// `darkmux machine eject`'s own printing needs, and everything the
-/// thermal breaker's tier-5 hard-stop needs to record on its own event,
-/// without either caller re-deriving the managed/user-state split itself.
+/// What `machine eject` prints and the tier-5 stop records, from one split: #2774.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EjectSummary {
     pub ejected: Vec<EjectedModel>,
     pub user_loaded_count: usize,
-    /// (#2774 review C1) Per-model `lms unload` failures — the ones that
-    /// did NOT come out. Empty on a clean eject and on every `dry_run`.
-    /// See [`eject_all_managed`]'s own doc for why a failure no longer
-    /// aborts the rest of the sweep.
+    /// Why: #2774.
     pub failed: Vec<EjectFailure>,
 }
 
-/// (#2774 review C1) One model that refused to unload, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EjectFailure {
     pub identifier: String,
     pub error: String,
 }
 
-/// (#2774 tier 5) Pure split of a `lms ps` listing into darkmux-managed vs
-/// user-loaded, by the namespace contract ([`is_darkmux_owned`]) — pulled
-/// out of [`eject_all_managed`] so the partition itself is testable without
-/// a real `lms` process. `eject_all_managed` and `darkmux machine eject`'s
-/// `cmd_model_eject` both build on this ONE split, per the namespace
-/// contract's "state-mutating operations only touch the namespaced subset"
-/// rule (CLAUDE.md, #1274) — there is exactly one place that decides what
-/// counts as "ours."
+/// The one place that decides what counts as darkmux's (contract 4): #2774, #1274.
 fn partition_by_ownership(loaded: &[darkmux_types::LoadedModel]) -> (Vec<&darkmux_types::LoadedModel>, usize) {
     let managed: Vec<_> = loaded.iter().filter(|m| is_darkmux_owned(&m.identifier)).collect();
     let user_loaded_count = loaded.len().saturating_sub(managed.len());
     (managed, user_loaded_count)
 }
 
-/// (#2774 tier 5) Unload every `darkmux:`-namespaced resident on THIS host
-/// — the SAME mechanism `darkmux machine eject`'s `cmd_model_eject` already
-/// used (this function is that mechanism, factored out so the thermal
-/// breaker's tier-5 hard-stop can call it too, rather than a second
-/// unloader growing beside it). User-loaded models are filtered out by
-/// [`partition_by_ownership`] before anything is touched — structurally
-/// off-limits, per the namespace contract (#1274), not by convention at
-/// each call site.
-///
-/// `dry_run: true` reports what WOULD be ejected without calling
-/// `lms unload` at all — same semantics as `machine eject --dry-run`.
-///
-/// Best-effort per model, and it CONTINUES past a failure (#2774 review
-/// C1). An earlier shape propagated the first `lms unload` error with `?`,
-/// which dropped the partially-filled `ejected` list along with it — so on
-/// the tier-5 safety path (the machine is at `critical`, and this call is
-/// what actually releases the GPU) one stuck resident stopped darkmux
-/// trying on any of the others, and the artifact recorded nothing about
-/// what HAD come out. Every managed resident is now attempted, the
-/// per-model errors are collected into [`EjectSummary::failed`], and the
-/// caller reports both lists. Nothing is swallowed: a caller that needs
-/// "did this fully succeed" asks `summary.failed.is_empty()`.
-///
-/// The one remaining `Err` is a failure to LIST — with no listing there is
-/// no set to act on, and continuing would mean guessing.
+/// Unloads every `darkmux:` resident, continuing past a failure; only a failed listing is an `Err`.
+/// Shared by `machine eject` and the tier-5 thermal stop: #2774.
 pub fn eject_all_managed(dry_run: bool) -> anyhow::Result<EjectSummary> {
     let engine = crate::engine::lmstudio();
     let loaded = engine.loaded()?;
@@ -139,9 +89,7 @@ fn reconcile_still_resident(
     actually_ejected
 }
 
-/// (#2774 review C1) The unload LOOP, with the unloader injected — so the
-/// continue-past-a-failure behavior above is testable without a real `lms`
-/// process. Pure apart from whatever `unload` does.
+/// The loop with the unloader injected, so continuing past a failure is tested: #2774.
 fn eject_each(
     managed: &[&darkmux_types::LoadedModel],
     dry_run: bool,
@@ -167,28 +115,23 @@ fn eject_each(
     (ejected, failed)
 }
 
-/// (#3450) One server darkmux started that an eject stopped, would stop
-/// (`dry_run`), or kept because a running dispatch holds it.
+/// Why: #3450.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EjectedServer {
     pub endpoint: String,
     pub model: String,
     pub pid: u32,
-    /// (#3450) Stopped without the endpoint's lock, which a start in flight
-    /// held: the thermal stop only.
+    /// The thermal stop only: #3450.
     pub without_lock: bool,
 }
 
-/// (#3450) Outcome of an [`eject_servers`] sweep.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerEjectSummary {
     pub stopped: Vec<EjectedServer>,
-    /// Left running: a running dispatch holds it (its residency lease).
     pub held: Vec<EjectedServer>,
-    /// Nothing signaled: by the time the eject reached it, its record no
-    /// longer matched a live process of darkmux's (`StopOutcome::NotRunning`).
+    /// Its record no longer matched a live process of darkmux's (`StopOutcome::NotRunning`).
     pub skipped: Vec<EjectedServer>,
-    /// Would not stop; `identifier` is the endpoint id.
+    /// `identifier` is the endpoint id.
     pub failed: Vec<EjectFailure>,
 }
 
@@ -198,13 +141,7 @@ impl ServerEjectSummary {
     }
 }
 
-/// (#3450) Stop every server darkmux started on this machine (Tensorfold,
-/// rec's Flint), the engine-server half of `darkmux machine eject`. A server
-/// is darkmux's only while its record matches the live process (contract
-/// 4), so a server darkmux did not start is never listed here, let alone
-/// stopped. One a running dispatch holds is kept: each stop asks the
-/// residency leases under the server's endpoint lock, as a dispatch's
-/// eviction does (`server::stop_unless_held`).
+/// Only a server whose record matches the live process (contract 4); a held one is kept: #3450.
 pub fn eject_servers(dry_run: bool) -> ServerEjectSummary {
     let probe = darkmux_types::residency_lease::LeaseGuard::acquire();
     let dirs = crate::engine::server::Dirs::under_home();
@@ -212,10 +149,7 @@ pub fn eject_servers(dry_run: bool) -> ServerEjectSummary {
     eject_servers_in(&dirs, dry_run, crate::engine::server::Bounds::default(), &held)
 }
 
-/// (#3450, operator "Stop all") Stop every server darkmux started, held by a
-/// running dispatch or not: the thermal tier-5 hard stop, after its LM
-/// Studio sweep. Ownership still binds: only a server whose record matches
-/// the live process is signaled ([`crate::engine::server::stop_for_thermal`]).
+/// Held or not, the thermal tier-5 stop; only a process its record matches is signaled: #3450.
 pub fn stop_all_servers() -> ServerEjectSummary {
     stop_all_servers_in(&crate::engine::server::Dirs::under_home(), crate::engine::server::Bounds::default())
 }
@@ -224,10 +158,7 @@ pub(crate) fn stop_all_servers_in(dirs: &crate::engine::server::Dirs, bounds: cr
     eject_servers_with(dirs, false, &|_| false, &|rec| crate::engine::server::stop_for_thermal(dirs, rec, bounds))
 }
 
-/// Whether a running dispatch holds darkmux's server: its served name is in
-/// another live holder's residency lease. `probe` is a guard of this
-/// process's own that leases nothing, so every dispatch's lease counts,
-/// in this process or another.
+/// `probe` leases nothing, so every dispatch's lease counts, in this process or another.
 fn dispatch_holds(probe: &darkmux_types::residency_lease::LeaseGuard) -> impl Fn(&darkmux_types::engine_record::EngineRecord) -> bool + '_ {
     move |rec| probe.all_live_leased_models().contains(&crate::engine::server::served_name(rec))
 }
@@ -245,8 +176,7 @@ type StopOne<'a> = &'a dyn Fn(
     &darkmux_types::engine_record::EngineRecord,
 ) -> Result<crate::engine::server::StopOutcome, crate::engine::server::ServerError>;
 
-/// [`eject_servers_in`] with the stop given, so each outcome's report is
-/// testable without racing a process's exit.
+/// The stop is injected so each outcome's report is tested without racing a process's exit.
 fn eject_servers_with(
     dirs: &crate::engine::server::Dirs,
     dry_run: bool,
@@ -255,8 +185,7 @@ fn eject_servers_with(
 ) -> ServerEjectSummary {
     use crate::engine::server::{self, StopOutcome};
     let mut summary = ServerEjectSummary::default();
-    // darkmux's live servers, and those whose leader exited leaving workers
-    // on the port (still darkmux's, and still holding memory).
+    // Including leaders that exited leaving workers on the port: still darkmux's, still holding memory.
     let ours = darkmux_types::engine_record::list_in(&dirs.records)
         .0
         .into_iter()
@@ -274,7 +203,6 @@ fn eject_servers_with(
 }
 
 impl ServerEjectSummary {
-    /// File one server under what its stop did.
     fn file(
         &mut self,
         entry: EjectedServer,
@@ -295,10 +223,7 @@ impl ServerEjectSummary {
 mod tests {
     use super::*;
 
-    /// (#3674) `DARKMUX_HOME` pointed at a temp dir for one test, restored on
-    /// drop. A residency lease is written under `<DARKMUX_HOME>/residency`, so a
-    /// test that writes one must own its home: otherwise a run that fails
-    /// mid-test can leave `<pid>.lease` in the real (or CI's pinned) state root.
+    /// A lease is written under `<DARKMUX_HOME>/residency`, so the test owns its home: #3674.
     /// Declare it before any `LeaseGuard` so the guards drop first.
     struct TempHome {
         dir: tempfile::TempDir,
@@ -354,7 +279,6 @@ mod tests {
             capabilities: Default::default(),
             identifier: Some("my-custom-alias".into()),
         };
-        // Explicit override wins — operator opted out of the auto-namespace.
         assert_eq!(namespaced_identifier(&m), "my-custom-alias");
     }
 
@@ -362,11 +286,9 @@ mod tests {
     fn is_darkmux_owned_detects_namespace() {
         assert!(is_darkmux_owned("darkmux:qwen3.6-35b-a3b"));
         assert!(is_darkmux_owned("darkmux:anything-after"));
-        // Non-namespaced ids are user state — off-limits.
         assert!(!is_darkmux_owned("qwen3.6-35b-a3b"));
         assert!(!is_darkmux_owned("user-loaded-model"));
         assert!(!is_darkmux_owned("my-custom-alias"));
-        // Partial match isn't enough.
         assert!(!is_darkmux_owned("dark:foo"));
         assert!(!is_darkmux_owned("predarkmux:foo"));
     }
@@ -399,12 +321,7 @@ mod tests {
         assert_eq!(user_loaded_count, 2);
     }
 
-    /// (#2774 review C1) The eject sweep must not stop at the first stuck
-    /// model. This is the tier-5 safety path: the machine is at
-    /// `critical`, and this call is what actually releases the GPU — an
-    /// abort there leaves every model AFTER the failure resident, and
-    /// (before the fix) threw away the record of the ones that had already
-    /// come out.
+    /// Why: #2774.
     #[test]
     fn one_stuck_model_does_not_stop_the_rest_of_the_eject() {
         let rows = vec![loaded("darkmux:a"), loaded("darkmux:stuck"), loaded("darkmux:c")];
@@ -426,9 +343,7 @@ mod tests {
         assert!(failed[0].error.contains("device busy"), "the cause must survive: {:?}", failed[0]);
     }
 
-    /// (#3083 review) `lms unload` of an instance that is already gone
-    /// ("Model Not Found", exit 0) leaves the end state the eject wanted. It
-    /// is not a failure: `machine eject` must not list it as one (and exit 1).
+    /// Why: #3083.
     #[test]
     fn eject_of_an_already_gone_model_is_not_a_failure() {
         let rows = vec![loaded("darkmux:gone")];
@@ -465,7 +380,6 @@ mod tests {
     #[test]
     fn eject_sweep_rechecks_residency_and_fails_still_resident_models() {
         let rows = vec![loaded("darkmux:ghost"), loaded("darkmux:gone")];
-        // ghost is still reported by recheck_loaded
         let recheck = vec![loaded("darkmux:ghost")];
         let summary = eject_managed_inner(
             &rows,
@@ -481,8 +395,6 @@ mod tests {
         assert!(summary.failed[0].error.contains("still resident"));
     }
 
-    /// A dry run unloads nothing, so it has nothing to recheck: the residents
-    /// it WOULD eject are still listed, and must not come back as failures.
     #[test]
     fn a_dry_run_reports_what_would_come_out_without_rechecking_residency() {
         let rows = vec![loaded("darkmux:a"), loaded("user-model")];
@@ -499,10 +411,7 @@ mod tests {
         assert_eq!(summary.user_loaded_count, 1);
     }
 
-    /// Writes a throwaway executable that impersonates `lms` (reached through
-    /// `DARKMUX_LMS_BIN`, never the operator's real LMStudio). `ps --json`
-    /// lists `darkmux:a` until an `unload darkmux:a` is logged, and always
-    /// lists `user-model`; every `unload` argument is appended to the log.
+    /// `ps --json` lists `darkmux:a` until its unload is logged, and always `user-model`.
     fn fake_lms_with_two_residents(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let log = dir.join("unloads.log");
         let bin = dir.join("fake-lms");
@@ -524,10 +433,7 @@ mod tests {
         (bin, log)
     }
 
-    /// (#1274) `eject_all_managed` end to end through a fake `lms`: it unloads
-    /// the `darkmux:` resident and ONLY that one, reports it as ejected, and
-    /// counts the user-loaded model without touching it. A dry run reports the
-    /// same split and unloads nothing.
+    /// Why: #1274.
     #[test]
     #[serial_test::serial]
     fn eject_all_managed_unloads_only_the_darkmux_namespace() {
@@ -558,8 +464,7 @@ mod tests {
         assert_eq!(unloads, "darkmux:a\n", "only the darkmux: resident is unloaded; user state is never touched");
     }
 
-    /// (#3450) A process standing in for a server darkmux started: it leads
-    /// its own group, as `server::ensure` spawns one. Killed when dropped.
+    /// Why: #3450.
     struct Stand(std::process::Child);
 
     impl Drop for Stand {
@@ -576,8 +481,6 @@ mod tests {
         Stand(cmd.spawn().unwrap())
     }
 
-    /// darkmux's record of `pid` on `endpoint`, with the process's real start
-    /// stamp, or `stamp` in its place.
     fn record(dirs: &crate::engine::server::Dirs, endpoint: &str, pid: u32, stamp: Option<u64>) -> darkmux_types::engine_record::EngineRecord {
         use darkmux_types::engine_record::{self, EngineRecord, ENGINE_RECORD_SCHEMA};
         let real = (0..50).find_map(|_| {
@@ -615,9 +518,7 @@ mod tests {
         crate::engine::server::Dirs { records: tmp.path().join("run"), logs: tmp.path().join("logs") }
     }
 
-    /// (#3450) `machine eject` stops the servers darkmux started, keeps one a
-    /// running dispatch holds, and never signals a process its record no
-    /// longer matches (a reused pid is someone else's).
+    /// Why: #3450.
     #[test]
     fn eject_stops_darkmuxs_idle_servers_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
@@ -646,9 +547,7 @@ mod tests {
         assert!(darkmux_types::engine_record::read_in(&dirs.records, "idle").unwrap().is_none(), "its record is gone");
     }
 
-    /// (#3450, operator "Stop all") The thermal tier-5 stop takes every
-    /// server darkmux started, a held one included, and still never a
-    /// process its record no longer matches.
+    /// Why: #3450.
     #[test]
     #[serial_test::serial]
     fn stopping_every_server_takes_held_ones_and_nothing_else() {
@@ -673,8 +572,7 @@ mod tests {
         assert!(alive(&stranger), "a reused pid is never signaled");
     }
 
-    /// (#3450 review) A server the thermal stop took down without its
-    /// endpoint's lock is reported as stopped, and as stopped that way.
+    /// Why: #3450.
     #[test]
     fn a_server_stopped_without_its_lock_says_so() {
         let tmp = tempfile::tempdir().unwrap();
@@ -686,9 +584,7 @@ mod tests {
         assert_eq!(summary.stopped.iter().map(|e| (e.endpoint.as_str(), e.without_lock)).collect::<Vec<_>>(), vec![("tf", true)]);
     }
 
-    /// (#3450 review) A server whose process was gone by the time the eject
-    /// reached it (nothing was signaled) is reported as skipped, never as
-    /// stopped.
+    /// Why: #3450.
     #[test]
     fn eject_reports_a_server_it_found_gone_as_skipped() {
         let tmp = tempfile::tempdir().unwrap();
@@ -701,9 +597,7 @@ mod tests {
         assert_eq!(summary.skipped.iter().map(|e| e.endpoint.as_str()).collect::<Vec<_>>(), vec!["tf"]);
     }
 
-    /// (#3450) What `machine eject` asks before it stops a server is the
-    /// residency leases, as a dispatch's eviction asks them: a server whose
-    /// served name another dispatch leases is held.
+    /// Why: #3450.
     #[test]
     #[serial_test::serial]
     fn a_server_another_dispatch_leases_is_held() {

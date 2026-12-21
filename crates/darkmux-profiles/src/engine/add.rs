@@ -1,30 +1,11 @@
-//! (#3569) Adding a detected engine to `profiles.json`: an endpoint that
-//! declares it and a profile that runs one of its models.
-//!
-//! Only an engine darkmux starts servers for (Tensorfold, rec's Flint) is
-//! added: LM Studio needs no endpoint, and the default engine is one
-//! already. darkmux adds what the request names and nothing it chose: the
-//! model is the one named, or the engine's only one; the context is the one
-//! named, or the one the engine states for the model (a rec revision's
-//! `max_context`). An engine that states none, or holds several models
-//! when none is named, is refused naming what to send.
-//!
-//! The caller writes only after the user confirms ([`plan`] writes nothing;
-//! [`write`] is the one write). The edit is text-level, as every `init` edit
-//! of the operator's file is, so its formatting and comments of layout
-//! survive; it is checked before it is written: the file must pass the
-//! unknown-key check (contract 7) before and after, the result must read
-//! back as the original plus exactly the two new entries, and the new
-//! endpoint must classify as the engine. A file changed since it was read is
-//! never overwritten.
+//! Adding a detected engine to `profiles.json`: an endpoint and a profile, only what the request
+//! names or the engine states, a checked text-level edit, never over a changed file: #3569.
 
 use super::detect::{DetectedEngine, DetectedKind, DetectedState};
 use darkmux_types::config_enum::ConfigEnum;
 use darkmux_types::{EndpointKind, ManagedBackend};
 use std::path::Path;
 
-/// What to add: the engine, and optionally which of its models and at what
-/// context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddRequest {
     pub engine: DetectedKind,
@@ -32,34 +13,26 @@ pub struct AddRequest {
     pub n_ctx: Option<u32>,
 }
 
-/// Where a planned context came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextFrom {
-    /// The request named it.
     Requested,
     /// The engine states it as the model's largest context.
     EngineStated,
 }
 
-/// An add, planned and checked, not yet written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planned {
     pub engine: ManagedBackend,
-    /// The new endpoint's id.
     pub endpoint: String,
-    /// The loopback port darkmux will serve the engine on.
     pub port: u16,
-    /// The new profile's name.
     pub profile: String,
     pub model: String,
     pub n_ctx: u32,
     pub n_ctx_from: ContextFrom,
-    /// The registry with both entries added.
     pub text: String,
 }
 
 impl Planned {
-    /// What the add writes, as one line a confirmation shows.
     pub fn summary(&self) -> String {
         let from = match self.n_ctx_from {
             ContextFrom::Requested => "",
@@ -77,19 +50,13 @@ impl Planned {
     }
 }
 
-/// Why an add was refused, by kind: what an app branches on.
+/// By kind: what an app branches on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// The engine is not installed, or not usable as it is.
     Unavailable(String),
-    /// It is configured already.
     Configured(String),
-    /// The request names something the engine does not have, or leaves out
-    /// what darkmux cannot fill in.
     BadRequest(String),
-    /// `profiles.json` cannot be edited safely.
     Registry(String),
-    /// `profiles.json` changed since it was read.
     Changed(String),
 }
 
@@ -104,18 +71,11 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// The first port darkmux offers an engine it adds; ports are taken upward
-/// from it ([`FIRST_PORT`]..[`LAST_PORT`]), skipping any an endpoint
-/// declares or something listens on. 8091 is the port DESIGN.md's
-/// Tensorfold example uses.
+/// Ports are taken upward to [`LAST_PORT`], skipping declared and listening ones; 8091 is DESIGN.md's example.
 pub const FIRST_PORT: u16 = 8091;
-/// The last port offered.
 pub const LAST_PORT: u16 = 8190;
 
-/// Plan adding the engine `req` names to the registry `text` (the file at
-/// `path`), from what detection found. Writes nothing. `port_free` says
-/// whether a server could listen on a port: nobody's socket holds it
-/// (`darkmux_platform::tcp_port_free`).
+/// Writes nothing. `port_free` is `darkmux_platform::tcp_port_free` in production.
 pub fn plan(
     text: &str,
     path: &Path,
@@ -154,7 +114,6 @@ pub fn plan(
     })
 }
 
-/// The `managed` backend of an engine darkmux can add.
 fn addable_kind(kind: DetectedKind) -> Result<ManagedBackend, Refusal> {
     kind.startable().ok_or_else(|| {
         Refusal::BadRequest(format!(
@@ -165,10 +124,7 @@ fn addable_kind(kind: DetectedKind) -> Result<ManagedBackend, Refusal> {
     })
 }
 
-/// The detected engine of `kind`, when it is usable and not configured.
-/// The detected engine of `kind`, when it is usable and no endpoint of the
-/// registry being edited (`declared`) declares it: the registry, not what
-/// detection read earlier, says whether it is configured, so an add that
+/// The registry being edited, not what detection read, says whether it is configured, so an add
 /// another one beat is refused as configured.
 fn usable_unconfigured<'a>(
     found: &'a [DetectedEngine],
@@ -202,8 +158,6 @@ fn usable_unconfigured<'a>(
     Ok(engine)
 }
 
-/// The model to add and its context: the named one (or the only one), at
-/// the named context (or the one the engine states).
 fn chosen_model(
     engine: &DetectedEngine,
     req: &AddRequest,
@@ -237,8 +191,6 @@ fn chosen_model(
     Ok((model.id.clone(), n_ctx, from))
 }
 
-/// The context to add `id` at: the requested one, within what the engine
-/// states, or the one it states.
 fn context(
     kind: DetectedKind,
     id: &str,
@@ -266,8 +218,7 @@ fn context(
     }
 }
 
-/// The registry's parsed text, when it passes the unknown-key check
-/// (contract 7): a file the loader refuses is never edited.
+/// A file the loader refuses (contract 7) is never edited.
 fn clean_registry(text: &str, path: &Path) -> Result<serde_json::Value, Refusal> {
     if let Some(problem) = crate::profiles::user_file_problem_text(path, text) {
         return Err(Refusal::Registry(format!(
@@ -278,7 +229,6 @@ fn clean_registry(text: &str, path: &Path) -> Result<serde_json::Value, Refusal>
         .map_err(|e| Refusal::Registry(format!("{} is not JSON ({e})", path.display())))
 }
 
-/// `base`, or `base-2`, `base-3`… when it is taken.
 pub fn free_name(base: &str, taken: &[String]) -> String {
     let mut name = base.to_string();
     let mut n = 2;
@@ -289,8 +239,6 @@ pub fn free_name(base: &str, taken: &[String]) -> String {
     name
 }
 
-/// The first port from [`FIRST_PORT`] that no endpoint declares and nothing
-/// listens on.
 fn free_port(
     registry: &darkmux_types::ProfileRegistry,
     port_free: &dyn Fn(u16) -> bool,
@@ -309,8 +257,7 @@ fn free_port(
         })
 }
 
-/// The port an endpoint takes on this machine: a server darkmux starts
-/// (`port`), or a `url` on this machine's loopback.
+/// A server darkmux starts (`port`), or a `url` on this machine's loopback.
 fn endpoint_port_here(e: &darkmux_types::ModelEndpoint) -> Option<u16> {
     let url = e
         .url
@@ -319,7 +266,6 @@ fn endpoint_port_here(e: &darkmux_types::ModelEndpoint) -> Option<u16> {
     e.port.or_else(|| url.and_then(super::flint::endpoint_port))
 }
 
-/// The two entries an add writes.
 struct Entries {
     backend: ManagedBackend,
     endpoint: (String, serde_json::Value),
@@ -366,9 +312,7 @@ impl Entries {
         insert_member(&text, "profiles", &self.profile.0, &self.profile.1)
     }
 
-    /// The edit reads back as `original` plus exactly the two entries,
-    /// passes the unknown-key check, and the endpoint classifies as the
-    /// engine with the profile's model on it.
+    /// Reads back as `original` plus exactly the two entries, passes the key check, and classifies as the engine.
     fn verify(
         &self,
         original: &serde_json::Value,
@@ -429,18 +373,13 @@ impl Entries {
     }
 }
 
-/// Write the planned registry to `path`, when the file still holds
-/// `original` (what the plan was made from), through the one registry
-/// write path (`crate::registry_write`: the shared lock, a file of its own
-/// beside the target renamed over it, a symlink kept).
+/// Through the one registry write path, `crate::registry_write`: #3569.
 pub fn write(path: &Path, original: &str, planned: &Planned) -> Result<(), Refusal> {
     crate::registry_write::replace(path, Some(original), &planned.text)
         .map_err(|e| written(path, e))
 }
 
-/// Plan and write in one hold of the registry's lock: read the file, plan
-/// against it, and write the plan before any other writer can change it.
-/// An engine another add configured first is refused as configured.
+/// One hold of the registry's lock for plan and write; an engine another add configured first is refused.
 pub fn apply(
     path: &Path,
     found: &[DetectedEngine],
@@ -461,7 +400,6 @@ pub fn apply(
     Ok(planned)
 }
 
-/// A registry write that did not happen, as a refusal.
 fn written(path: &Path, e: crate::registry_write::WriteError) -> Refusal {
     match e {
         crate::registry_write::WriteError::Changed => Refusal::Changed(format!(
@@ -472,10 +410,8 @@ fn written(path: &Path, e: crate::registry_write::WriteError) -> Refusal {
     }
 }
 
-// ─── A member added to a top-level map, as text ─────────────────────────────
 
-/// `text` with `"id": value` added first in the top-level object `map`
-/// (made when absent). The rest of the text is kept byte for byte.
+/// The rest of the text is kept byte for byte.
 pub fn insert_member(
     text: &str,
     map: &str,
@@ -508,8 +444,6 @@ pub fn insert_member(
     }
 }
 
-/// `text` with `member` written right after the `{` at `open`, followed by
-/// a comma unless the object was empty.
 fn after_brace(text: &str, open: usize, member: &str) -> String {
     let rest = &text[open + 1..];
     let empty = rest.trim_start().starts_with('}');
@@ -517,7 +451,6 @@ fn after_brace(text: &str, open: usize, member: &str) -> String {
     format!("{}{member}{sep}{rest}", &text[..=open])
 }
 
-/// Where the value of the root object's member `key` starts.
 fn member_value(text: &str, key: &str) -> Option<usize> {
     let b = text.as_bytes();
     let root = skip_ws(b, 0).filter(|&i| b[i] == b'{')?;
@@ -532,8 +465,6 @@ fn member_value(text: &str, key: &str) -> Option<usize> {
     None
 }
 
-/// The member whose key opens at `i`: its key's raw text, and where its
-/// value starts.
 fn member_at(text: &str, i: usize) -> Option<(&str, usize)> {
     let b = text.as_bytes();
     let (name, after) = string_at(text, i)?;
@@ -541,25 +472,20 @@ fn member_at(text: &str, i: usize) -> Option<(&str, usize)> {
     Some((name, skip_ws(b, colon + 1)?))
 }
 
-/// After a member's value: the start of the next member's key, or `None`
-/// at the object's end.
 fn next_member(b: &[u8], after_value: usize) -> Option<usize> {
     let i = skip_ws(b, after_value)?;
     (b[i] == b',').then(|| skip_ws(b, i + 1)).flatten()
 }
 
-/// The first non-whitespace byte at or after `i`.
 fn skip_ws(b: &[u8], i: usize) -> Option<usize> {
     (i..b.len()).find(|&j| !b[j].is_ascii_whitespace())
 }
 
-/// The raw text of the string that opens at `i`, and the index after it.
 fn string_at(text: &str, i: usize) -> Option<(&str, usize)> {
     let end = string_end(text.as_bytes(), i)?;
     Some((&text[i + 1..end - 1], end))
 }
 
-/// The index after the string that opens at `i`.
 fn string_end(b: &[u8], i: usize) -> Option<usize> {
     let mut j = i + 1;
     while j < b.len() {
@@ -572,7 +498,6 @@ fn string_end(b: &[u8], i: usize) -> Option<usize> {
     None
 }
 
-/// The index after the value that starts at `i`.
 fn skip_value(b: &[u8], i: usize) -> Option<usize> {
     match b[i] {
         b'"' => string_end(b, i),
@@ -583,7 +508,6 @@ fn skip_value(b: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// The index after the object or array that opens at `i`.
 fn container_end(b: &[u8], i: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = i;

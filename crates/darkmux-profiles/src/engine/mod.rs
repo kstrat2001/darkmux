@@ -1,22 +1,5 @@
-//! The engine facade (#316 stage 3, `docs/architecture/ENGINES.md` section 8).
-//!
-//! One interface the rest of darkmux asks about a model server, with one
-//! backend per kind of server. LM Studio is the only backend today
-//! ([`LmStudio`]), and it delegates one-to-one to `crate::lms` and
-//! [`crate::gestalt_host::LmsHost`]: same return types, same bounds, same
-//! fallbacks. The duplicate `lms ps` / `lms ls` parsers stay where they are;
-//! merging them would change behavior (ENGINES.md section 8.2).
-//!
-//! The facade sits above the gestalt [`ModelHost`] port rather than widening
-//! it: `ModelHost` is the planner's lifecycle port with planner-minimal facts,
-//! while these questions read the full [`LoadedModel`] and [`ModelMeta`]. A
-//! backend with no lifecycle ([`OpenAiCompatible`], stage 4) answers
-//! [`Engine::host`] with `None` instead of a port full of `Unsupported` stubs,
-//! and a question it cannot answer with [`NotReported`], never an empty answer.
-//!
-//! The facade takes identifiers verbatim and has no ownership method: the
-//! `darkmux:` namespace (contract 4) stays the LM Studio backend's mechanism,
-//! in `crate::ownership`.
+//! The engine facade: one interface the rest of darkmux asks about a model server, one backend
+//! per kind; LM Studio delegates one-to-one to `crate::lms` and `LmsHost`: #316, ENGINES.md section 8.
 
 pub mod add;
 pub mod availability;
@@ -36,13 +19,7 @@ use anyhow::Result;
 use darkmux_gestalt::ModelHost;
 use darkmux_types::LoadedModel;
 
-/// One row from `lms ls --json`: every model the LMStudio catalog knows
-/// about (downloaded), regardless of whether it's currently loaded. Used by
-/// `darkmux scan` to discover models the user could add to their profile
-/// registry.
-///
-/// `publisher` is read from `lms ls --json` (e.g. "Qwen", "google",
-/// "lmstudio-community").
+/// One `lms ls --json` row: every model the catalog has downloaded, loaded or not (`darkmux scan`).
 #[derive(Debug, Clone)]
 pub struct ModelMeta {
     pub model_key: String,
@@ -53,74 +30,52 @@ pub struct ModelMeta {
     pub architecture: Option<String>,
     pub max_context_length: Option<u32>,
     pub trained_for_tool_use: bool,
-    /// Type per LMStudio: "llm", "embedding", etc. We typically filter to
-    /// `"llm"` since profiles are for chat/agentic dispatch.
     pub model_type: String,
-    /// (#3466) Every other name the engine loads this model by: LM Studio's
-    /// `path` and each of its `variants` (`<key>@<variant>`), which `lms
-    /// load` resolves as it resolves the key.
+    /// Names `lms load` resolves as it resolves the key: #3466.
     pub load_names: Vec<String>,
 }
 
 impl ModelMeta {
-    /// Whether the engine loads this model when asked for `name`: its key,
-    /// or another name it gives it ([`ModelMeta::load_names`]).
     pub fn answers_to(&self, name: &str) -> bool {
         self.model_key == name || self.load_names.iter().any(|n| n == name)
     }
 }
 
-/// What [`Engine::provenance`] reports. A fact LM Studio does not say is `None`.
+/// A fact LM Studio does not say is `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelProvenance {
-    /// `MLX` or `llama.cpp`, from the model's format.
     pub backend: Option<String>,
     pub quant: Option<String>,
-    /// The model's folder (or file) on disk.
     pub weights_path: Option<std::path::PathBuf>,
-    /// The selected runtime for that backend, as `mlx-llm 1.13.1`.
     pub runtime: Option<String>,
-    /// When that runtime was installed: its folder's time.
     pub runtime_installed_at_ms: Option<u64>,
 }
 
-/// What an engine can do, declared once by the engine and read by the core,
-/// which picks its behavior from the declaration and never from which engine
-/// it is (ENGINES.md section 3.1). An engine declares only what it really
-/// does; a variant joins an enum when an engine that declares it is built.
+/// Declared once by the engine; the core reads the declaration, never the engine's type (ENGINES.md 3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
     pub residency: Residency,
     pub loading: Loading,
-    /// [`Engine::unload`] works; otherwise it is [`NotReported`].
     pub unload: bool,
-    /// The engine marks an instance as darkmux's (LM Studio's `darkmux:`
-    /// identifier, contract 4); without one, question 3's own record applies.
+    /// Contract 4; without a mark, question 3's own record applies.
     pub ownership_mark: bool,
     pub catalog: CatalogFacts,
 }
 
-/// Whether the engine says which models it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Residency {
-    /// [`Engine::loaded`] lists each resident with its context.
     Reported,
-    /// [`Engine::loaded`] and [`Engine::resident_ids`] are [`NotReported`].
     NotReported,
 }
 
-/// How a model comes to be loaded on the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Loading {
-    /// darkmux loads a model at a context it chooses ([`Engine::host`]).
     Explicit,
-    /// darkmux cannot load or predict what the engine holds; it sends the
-    /// profile's model and says so.
+    /// darkmux cannot load or predict what the engine holds; it sends the profile's model and says so.
     Unknown,
 }
 
-/// Which facts each [`Engine::catalog`] row carries; a fact not carried is
-/// unknown, never zero.
+/// A fact not carried is unknown, never zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogFacts {
     pub size: bool,
@@ -128,84 +83,56 @@ pub struct CatalogFacts {
     pub tool_training: bool,
 }
 
-/// A model server darkmux can ask questions of.
 pub trait Engine {
-    /// What this engine can do. The core reads this, never the engine's type.
+    /// The core reads this, never the engine's type.
     fn capabilities(&self) -> Capabilities;
 
-    /// The engine's name as `default_engine` spells it: `lmstudio`, or the
-    /// endpoint id; for a value that names no usable engine, that value. What
-    /// the machine surfaces call this machine's engine (#316 stage 4.5).
+    /// As `default_engine` spells it; for a value naming no usable engine, that value: #316.
     fn name(&self) -> String;
 
-    /// Whether this is an engine at all: `false` only for a `default_engine`
-    /// value that names no usable engine, which every question refuses.
+    /// `false` only for a `default_engine` value naming no usable engine, which every question refuses.
     fn usable(&self) -> bool {
         true
     }
 
-    /// Every model the engine has resident. `Ok(vec![])` means the engine
-    /// reported none; anything it could not interpret is an `Err`.
+    /// `Ok(vec![])` means the engine reported none; anything it could not interpret is an `Err`.
     fn loaded(&self) -> Result<Vec<LoadedModel>>;
 
-    /// Every model the engine could run here (its downloaded catalog). A
-    /// failed listing is an `Err`, never an empty catalog.
+    /// A failed listing is an `Err`, never an empty catalog.
     fn catalog(&self) -> Result<Vec<ModelMeta>>;
 
-    /// Unload the resident instance named `identifier`, taken verbatim. An
-    /// instance that was already gone is the typed not-resident error
-    /// ([`is_not_resident`]).
+    /// Taken verbatim; an instance already gone is the typed not-resident error ([`is_not_resident`]).
     fn unload(&self, identifier: &str) -> Result<()>;
 
-    /// The engine's load lifecycle as the planner's port, or `None` when the
-    /// engine has none (darkmux cannot load or evict models there).
+    /// `None` when the engine has no lifecycle (darkmux cannot load or evict there).
     fn host(&self) -> Option<Box<dyn ModelHost>>;
 
-    /// The identifiers and model keys of every resident instance, both forms
-    /// a profile id could match. Dispatch's resolution probe; unlike
-    /// [`Engine::loaded`] it is one unbounded spawn with no text fallback,
-    /// moved as it was (ENGINES.md section 8.2).
+    /// One unbounded spawn with no text fallback, moved as it was (ENGINES.md 8.2).
     fn resident_ids(&self) -> Result<Vec<String>>;
 
-    /// The engine's own version line, unparsed, or `None` when it could not
-    /// say. A lab fingerprint field; never an error.
+    /// A lab fingerprint field; never an error.
     fn version(&self) -> Option<String>;
 
-    /// The residency ledger (what is loaded, what it costs, what is free):
-    /// the machine page's `/machine/resources`, `darkmux machine resources`
-    /// and the doctor's unpriceable check. Never errors: every probe degrades
-    /// to a warning in the ledger.
+    /// Never errors: every probe degrades to a warning in the ledger.
     fn ledger(&self) -> crate::model_ledger::ModelLedger;
 
-    /// The local binary darkmux reaches the engine through, and where that
-    /// name came from (env, config or built-in), or `None` when the engine
-    /// is not reached through a local binary. The doctor's binary check.
+    /// The doctor's binary check; `None` when the engine has no local binary.
     fn binary(&self) -> Option<(String, darkmux_types::config_access::Source)>;
 
-    /// Where a model's weights are and what runs it (`darkmux lab submit`).
     /// `Ok(None)`: the engine does not list that model.
     fn provenance(&self, _model_key: &str) -> Result<Option<ModelProvenance>> {
         Err(NotReported { engine: self.name(), question: "where a model's weights are" }.into())
     }
 }
 
-/// LM Studio, the engine a managed model runs on (a managed endpoint,
-/// and a model that names no endpoint). Every step of a managed model's
-/// lifecycle asks it by name: loading, residency, eject of `darkmux:`
-/// instances, the local wave track. Those are LM Studio's whatever this
-/// machine's default engine is; a view of this machine's engine asks
-/// [`local`] instead. Resolves its binary at each call, as [`local`] does.
+/// Every step of a managed model's lifecycle asks LM Studio by name, whatever the default engine;
+/// a view of this machine's engine asks [`local`].
 pub fn lmstudio() -> Box<dyn Engine> {
     Box::new(LmStudio)
 }
 
-/// The engine on this machine, as `default_engine` names it: LM Studio (the
-/// default, resolving its binary at each call as before), or the
-/// OpenAI-compatible server at an endpoint in `profiles.json`. The registry is
-/// read only when the setting names an endpoint, so the default path costs
-/// what it did. A value that names no usable engine is never read as LM
-/// Studio (contract 9): the engine returned answers every question with that
-/// refusal, which every entry point's preflight also gives.
+/// The registry is read only when `default_engine` names an endpoint; a value naming no usable
+/// engine is never LM Studio (contract 9).
 pub fn local() -> Box<dyn Engine> {
     use darkmux_types::default_engine::{self, EngineChoice};
     let (raw, source) = darkmux_types::config_access::default_engine_with_source();
@@ -231,9 +158,7 @@ pub fn local() -> Box<dyn Engine> {
     }
 }
 
-/// Whether an unload error is the typed not-resident outcome (#3083). It reads
-/// gestalt's [`HostError`](darkmux_gestalt::HostError), which every backend's
-/// unload carries, so the check is the same whatever the engine.
+/// Why: #3083.
 pub fn is_not_resident(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<darkmux_gestalt::HostError>(),
@@ -241,14 +166,11 @@ pub fn is_not_resident(err: &anyhow::Error) -> bool {
     )
 }
 
-/// A question an engine cannot answer, such as which models a plain
-/// OpenAI-compatible server holds. Typed so a caller says so plainly instead of
-/// reading it as "none" (ENGINES.md section 3).
+/// Typed so a caller says so plainly instead of reading "none" (ENGINES.md section 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotReported {
-    /// The engine, as the operator named it (an endpoint id).
     pub engine: String,
-    /// What it does not report, worded to follow "does not report".
+    /// Worded to follow "does not report".
     pub question: &'static str,
 }
 
@@ -260,16 +182,11 @@ impl std::fmt::Display for NotReported {
 
 impl std::error::Error for NotReported {}
 
-/// Whether an engine error is [`NotReported`]: the engine cannot answer, as
-/// opposed to failing to.
 pub fn is_not_reported(err: &anyhow::Error) -> bool {
     err.downcast_ref::<NotReported>().is_some()
 }
 
-/// The conformance check every engine's tests run against a live-enough fake:
-/// what [`Engine::capabilities`] declares is what the methods do. A declared
-/// capability whose method says [`NotReported`], or an undeclared one whose
-/// method answers, fails here rather than in the core.
+/// What [`Engine::capabilities`] declares is what the methods do, checked against a fake.
 #[cfg(test)]
 pub(crate) fn assert_declaration_holds(engine: &dyn Engine, unload_probe: &str) {
     let caps = engine.capabilities();
@@ -299,15 +216,12 @@ pub(crate) fn assert_declaration_holds(engine: &dyn Engine, unload_probe: &str) 
 
 pub use crate::lms::{LmStudioServer, ServerStart, ServerStartFailed};
 
-/// (#3578) LM Studio's local server at `lmstudio_url`, as LM Studio reports
-/// it (`lms server status`), asked only when that URL is this machine's.
+/// Asked only when `lmstudio_url` is this machine's: #3578.
 pub fn lmstudio_server() -> LmStudioServer {
     crate::lms::server_state()
 }
 
-/// (#3578) Start LM Studio's local server when LM Studio reports it off and
-/// it is on this machine, so a model darkmux made resident there can answer
-/// a dispatch. A start that failed names the command to run.
+/// Why: #3578.
 pub fn ensure_lmstudio_server() -> std::result::Result<ServerStart, ServerStartFailed> {
     crate::lms::ensure_server_running()
 }
@@ -316,11 +230,7 @@ pub fn ensure_lmstudio_server() -> std::result::Result<ServerStart, ServerStartF
 mod local_engine_tests {
     use super::*;
 
-    /// (#316) A load lifecycle is LM Studio's, asked for by name: no production
-    /// source in the workspace asks [`local`] for one, because once the local
-    /// engine can be a server with no lifecycle, `local().host()` is `None` where
-    /// a managed model needs to load. A view of the machine asks `local()`; a
-    /// managed model's load asks [`lmstudio`].
+    /// Why: #316. A managed model's load asks [`lmstudio`]; a view of the machine asks [`local`].
     #[test]
     fn no_production_code_asks_the_local_engine_for_a_load_lifecycle() {
         fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -336,8 +246,7 @@ mod local_engine_tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut files = Vec::new();
         sources(&root.join("src"), &mut files);
-        // (#3112) A crate with no `src` of its own (`darkmux-runtime-linked`,
-        // whose library is `runtime/src`) has nothing here to scan.
+        // Why: #3112 (`darkmux-runtime-linked` has no `src` of its own).
         for krate in std::fs::read_dir(root.join("crates")).unwrap().flatten() {
             let src = krate.path().join("src");
             if src.is_dir() {
@@ -362,10 +271,7 @@ mod local_engine_tests {
         assert!(offenders.is_empty(), "ask engine::lmstudio() for a managed model's load lifecycle: {offenders:?}");
     }
 
-    /// (#316) `local()` follows `default_engine`: LM Studio by default, the
-    /// endpoint's server when it names one, and never LM Studio for a value that
-    /// names no usable engine. The loader puts every model that names no
-    /// endpoint on that server, and leaves a pinned managed model on LM Studio.
+    /// Why: #316.
     #[test]
     #[serial_test::serial]
     fn the_local_engine_and_endpointless_models_follow_default_engine() {
