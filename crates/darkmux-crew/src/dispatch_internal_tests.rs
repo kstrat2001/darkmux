@@ -5,20 +5,16 @@
     use std::io::Write;
     use tempfile::TempDir;
 
-    /// A trajectory event from a JSON fixture, through the one parser the
-    /// tailer and the lab use. Panics on a fixture that does not parse, so a
-    /// typo in a test cannot pass as "the event was ignored".
+    /// Panics on a fixture that does not parse, so a typo cannot pass as an ignored event.
     fn ev(v: serde_json::Value) -> darkmux_trajectory::TrajectoryEvent {
         darkmux_trajectory::parse_line(&v.to_string()).unwrap_or_else(|| panic!("not a trajectory event: {v}"))
     }
 
-    /// [`ev`] with its `type` set, for fixtures written without one.
     fn ev_as(event_type: &str, mut v: serde_json::Value) -> darkmux_trajectory::TrajectoryEvent {
         v["type"] = serde_json::json!(event_type);
         ev(v)
     }
 
-    /// A `model.completed` fixture.
     fn mc(v: serde_json::Value) -> darkmux_trajectory::ModelCompleted {
         match ev_as("model.completed", v) {
             darkmux_trajectory::TrajectoryEvent::ModelCompleted(m) => m,
@@ -26,8 +22,6 @@
         }
     }
 
-    /// The heartbeat payload of a `model.partial` or `model.tool_call.writing`
-    /// fixture.
     fn hb(v: serde_json::Value) -> serde_json::Value {
         let payload = match ev(v) {
             darkmux_trajectory::TrajectoryEvent::Partial(p) => heartbeat_payload(&Chunk::of_partial(&p)),
@@ -37,12 +31,10 @@
         serde_json::to_value(payload).unwrap()
     }
 
-    /// The `area` a detector fixture's telemetry payload carries.
     fn area_of(event_type: &str, v: serde_json::Value) -> Option<serde_json::Value> {
         detector_telemetry_payload(&ev_as(event_type, v))?.area.map(|a| serde_json::to_value(a).unwrap())
     }
 
-    /// The degeneracy warning a checkpoint or stream-gate fixture calls for.
     fn dw(event_type: &str, v: serde_json::Value) -> Option<DegeneracyWarning> {
         match ev_as(event_type, v) {
             darkmux_trajectory::TrajectoryEvent::Checkpoint(c) => checkpoint_degeneracy_warning(&c),
@@ -51,12 +43,9 @@
         }
     }
 
-    // ─── #2413 M2 (review round 2): telemetry_emission_due honors the knob ─
 
     #[test]
     fn telemetry_emission_due_honors_the_knob_not_the_2s_tick() {
-        // 2s outer-loop tick, 5s host_sampler_interval_ms knob: emission
-        // must land only every 5s, not every 2s tick.
         assert!(telemetry_emission_due(None, 0, 5000), "first tick is always due");
         assert!(!telemetry_emission_due(Some(0), 2000, 5000), "one 2s tick in: not yet 5s");
         assert!(!telemetry_emission_due(Some(0), 4000, 5000), "two 2s ticks in: still not 5s");
@@ -64,19 +53,10 @@
         assert!(telemetry_emission_due(Some(0), 6000, 5000), "past the knob: due");
     }
 
-    // ─── #2413 round 3 MF2: maybe_build_machine_telemetry_record pins the CALL SITE ─
 
     #[serial]
     #[test]
     fn maybe_build_machine_telemetry_record_emits_once_per_5s_across_2s_ticks_and_stamps_the_measured_gap() {
-        // Drives the REAL decision+build function across a fake sequence of
-        // 2s ticks (0, 2000, 4000, ..., 20000) with a 5000ms knob — this is
-        // the exact shape the sampler loop runs at production cadence,
-        // just without a real thread or real sleeps. If the call site's
-        // `if telemetry_emission_due(...)` were ever swapped for
-        // `if true` (the mutation a prior review round found the existing
-        // suite couldn't catch), every one of these 11 ticks would emit
-        // instead of the correct 5 — the count assertion below goes red.
         let sample = crate::host_probe::HostSampleFull::default();
         let mut last_emit_at_ms: Option<u64> = None;
         let mut emitted: Vec<(u64, serde_json::Value)> = Vec::new();
@@ -89,17 +69,10 @@
                 emitted.push((at_ms, rec.payload_json()));
             }
         }
-        // Due at at_ms=0 (first, always), then next due once
-        // at_ms - last_emit_at_ms >= 5000 -> at_ms=6000 (gap=6000),
-        // then next due at_ms - 6000 >= 5000 -> at_ms=12000 (gap=6000),
-        // then at_ms=18000 (gap=6000). Ticks: 0, 6000, 12000, 18000 = 4.
+        // Ticks land every 2000 ms, so the 5000 ms knob is first met at 6000, 12000 and 18000.
         let emitted_ticks: Vec<u64> = emitted.iter().map(|(t, _)| *t).collect();
         assert_eq!(emitted_ticks, vec![0, 6000, 12000, 18000], "emission ticks: {emitted_ticks:?}");
-        // First emission stamps the KNOB (no prior gap to measure).
         assert_eq!(emitted[0].1["interval_ms"], serde_json::json!(5000), "first emission stamps the knob");
-        // Every LATER emission stamps the MEASURED gap since the previous
-        // one (6000ms here, since ticks land on 2s boundaries and 5000
-        // isn't a multiple of 2000) — not the raw 5000ms knob.
         for (at_ms, payload) in emitted.iter().skip(1) {
             assert_eq!(
                 payload["interval_ms"],
@@ -109,13 +82,9 @@
         }
     }
 
-    // ─── #1405 review: operator identity is local-only ────────────────────
 
     #[test]
     fn identity_augmentation_is_local_only() {
-        // Data-boundary pin: identity augmentation applies to locally-served
-        // dispatches only; any remote-brained dispatch (single-shot or
-        // agentic-remote container) skips it.
         assert!(identity_augmentation_allowed(false), "local dispatch augments");
         assert!(
             !identity_augmentation_allowed(true),
@@ -123,22 +92,13 @@
         );
     }
 
-    // ─── #1312: operator-declared key_env override (563 root fix) ────────
 
     #[test]
     #[serial]
     fn resolve_endpoint_secret_prefers_key_env_over_keychain_and_never_spawns_security() {
-        // (#2718) `resolve_endpoint_secret` emits a `credential-read`
-        // liveness heartbeat, which resolves off the darkmux root — so with
-        // nothing pinned it appends to the operator's real
-        // `~/.darkmux/liveness`. Measured: this was the one file still
-        // reaching a pinned sentinel root after every findings/flows/audit
-        // writer in this crate had been isolated.
+        // (#2718) The credential read writes a liveness heartbeat: keep it off the operator's `~/.darkmux`.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
-        // key_env names a set env var → its value is used and `security` is NEVER
-        // spawned (the headless-runner root fix — a locked keychain can't hang
-        // what isn't read). The keychain item is a clearly-fake name that no real
-        // Keychain could satisfy, so a pass proves the env tier resolved.
+        // The keychain item is a fake name no real Keychain holds, so a pass proves the env tier resolved.
         let var = "DARKMUX_TEST_ENDPOINT_KEY_1312";
         let prev = std::env::var(var).ok();
         unsafe { std::env::set_var(var, "env-provided-secret"); }
@@ -163,15 +123,8 @@
     #[test]
     #[serial]
     fn resolve_endpoint_secret_bails_when_no_source_configured() {
-        // (#2718) `resolve_endpoint_secret` emits a `credential-read`
-        // liveness heartbeat, which resolves off the darkmux root — so with
-        // nothing pinned it appends to the operator's real
-        // `~/.darkmux/liveness`. Measured: this was the one file still
-        // reaching a pinned sentinel root after every findings/flows/audit
-        // writer in this crate had been isolated.
+        // (#2718) The credential read writes a liveness heartbeat: keep it off the operator's `~/.darkmux`.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
-        // key_env's var absent AND no keychain → a loud "no credential" error,
-        // naming the declared var so the operator knows what to export.
         let var = "DARKMUX_TEST_ENDPOINT_KEY_ABSENT_1312";
         let prev = std::env::var(var).ok();
         unsafe { std::env::remove_var(var); }
@@ -190,11 +143,9 @@
         }
     }
 
-    // ─── #1177: hosted-dispatch helpers ─────────────────────────────────
 
     #[test]
     fn remote_chat_url_builds_azure_and_openai_forms() {
-        // Azure deployment base + api_version query.
         let az = darkmux_types::ModelEndpoint {
             url: Some(
                 "https://x.cognitiveservices.azure.com/openai/deployments/gpt-4o".into(),
@@ -206,7 +157,6 @@
             az.chat_url().unwrap(),
             "https://x.cognitiveservices.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2025-01-01-preview"
         );
-        // OpenAI-style base, no api_version, trailing slash trimmed (not doubled).
         let oai = darkmux_types::ModelEndpoint {
             url: Some("https://api.openai.com/v1/".into()),
             ..Default::default()
@@ -229,7 +179,6 @@
             crate::target::endpoint_route_label(&az, "gpt-4o"),
             "azure:example-aoai.cognitiveservices.azure.com/gpt-4o"
         );
-        // Non-azure host ⇒ openai kind; label carries host + model, never the path or auth.
         let oai = darkmux_types::ModelEndpoint {
             url: Some("https://api.openai.com/v1".into()),
             ..Default::default()
@@ -242,10 +191,6 @@
 
     #[test]
     fn remote_routing_predicate_local_vs_remote() {
-        // The fork's routing predicate: a model with no endpoint (or a
-        // url-less endpoint) is LOCAL ⇒ container path; a url'd endpoint is
-        // REMOTE ⇒ dispatch_unmanaged. This is the guard that keeps local
-        // dispatches out of the hosted fork.
         let local_no_ep = darkmux_types::ProfileModel {
             id: "qwen".into(),
             n_ctx: Some(40960),
@@ -264,11 +209,10 @@
         assert!(!remote.is_managed());
     }
 
-    // ─── #1199: container-path routing + single-shot cap ───────────────
 
     #[test]
     fn container_path_required_honors_tools_and_force() {
-        // Construct via serde — Role has no Default (loader tests' pattern).
+        // Built through serde: `Role` has no `Default`.
         let tool_less: crate::types::Role = serde_json::from_str(
             r#"{"id":"r","description":"d","tool_palette":{"allow":[],"deny":[]},"escalation_contract":"bail-with-explanation"}"#,
         )
@@ -293,12 +237,8 @@
         assert_eq!(capped["messages"][1]["content"], "msg");
     }
 
-    /// Reasoning-effort contract: the parameter passes through verbatim, is
-    /// OMITTED entirely when unset (the endpoint's own default must apply —
-    /// sending an explicit value would pin what should float), and raises the
-    /// completion-cap default to 16384 because reasoning tokens bill inside
-    /// `max_completion_tokens` (a 4096 cap under high effort returns empty
-    /// content). An explicit cap still wins over the effort-raised default.
+    /// Reasoning tokens bill inside `max_completion_tokens`: a 4096 cap under high effort
+    /// returns empty content. Why: #1204.
     #[test]
     fn single_shot_body_reasoning_effort_contract() {
         let plain = single_shot_body(darkmux_types::Dialect::ChatCompletions, "m", "sys", "msg", None, None);
@@ -317,12 +257,6 @@
         assert_eq!(both["max_completion_tokens"], 8000, "an explicit cap wins");
     }
 
-    /// (#2902 step 5, #3035) A bare hosted `dispatch` passes the endpoint
-    /// budget gate and reserves against its dispatch's token cap before its
-    /// first record, and settles the cap after the call. Checked on the source with
-    /// comments stripped (the full ordering rule is
-    /// `usage_conformance::every_hosted_call_site_passes_the_budget_gates`);
-    /// the gate firing is `the_endpoint_gate_fires_on_dispatch_unmanaged`.
     #[test]
     fn dispatch_unmanaged_passes_both_budget_gates_before_any_record() {
         let src: String = include_str!("dispatch_internal.rs")
@@ -339,16 +273,10 @@
         assert!(endpoint_gate < open, "the window gate runs before the first record");
         assert!(settle > call, "the per-dispatch cap is settled with the call's real spend");
         assert!(!src.contains("fn admit_remote_execution("), "the pre-5.0 zero-refusal gate is gone");
-        // (3rd review #4) A call the gate holds is live work: the presence
-        // heartbeat starts before the gate, the bookend only after it.
         let beat = body.find("session_presence::spawn_session_emitter(").expect("heartbeat");
         assert!(beat < endpoint_gate, "the heartbeat runs through a budget wait");
     }
 
-    /// (#3035) A managed endpoint's limits apply to the container-free local
-    /// single-shot too: the window gate runs before the first record, and the
-    /// dispatch's token cap settles after the call, stamped with the
-    /// endpoint's id.
     #[test]
     fn dispatch_local_single_shot_passes_the_managed_endpoints_limits() {
         let src: String = include_str!("dispatch_internal.rs")
@@ -364,7 +292,6 @@
         let settle = body.find("settle_local_single_shot(").expect("the dispatch cap settle");
         assert!(gate < open, "the gate runs before the first record");
         assert!(settle > call, "the cap settles with the call's real spend");
-        // The gate itself: a heartbeat held across the window gate.
         let helper = &src[src.find("fn admit_local_single_shot(").expect("the gate helper")..];
         let helper = &helper[..helper.find("\n}\n").expect("fn end")];
         let beat = helper.find("let _gate_beat = matches!(crate::budget::EndpointBudget::of(ep), Ok(Some(_))).then(|| {").expect("a heartbeat across the gate");
@@ -374,10 +301,6 @@
         assert!(body.contains("tailer_endpoint_id(managed_pm.as_ref()).as_deref()"), "the usage record names the endpoint");
     }
 
-    /// The live sampler hands the budget pacer what the governor pair holds
-    /// (`GovernorPair::other_pacing`, scenario-tested beside the pacer), never
-    /// a hand-built `OtherPacing` that could drop the battery or duty-cycle
-    /// half.
     #[test]
     fn the_sampler_derives_the_pacers_view_of_the_governors_from_the_pair() {
         let src: String = include_str!("dispatch_internal.rs")
@@ -388,10 +311,6 @@
         assert!(src.contains("pacer.on_tick(thermal_elapsed_ms, &self.host_out, &others, &caller, env)"), "the pacer tick");
         assert!(src.contains("let others = self.governors.other_pacing();"), "derived from the pair");
         assert!(!src.contains("OtherPacing {"), "no second derivation of what the governors hold");
-        // And the other direction: the pair is told whether the pacer holds a
-        // pause, so neither governor writes a release over it (`pace_file`'s
-        // rule). Passing a constant here compiles and leaves every scenario
-        // green, because no scenario reaches the sampler.
         let tick = &src[src.find("self.governors.tick(").expect("the governor tick")..];
         let tick = &tick[..tick.find(");").expect("call end")];
         assert!(
@@ -400,9 +319,6 @@
         );
     }
 
-    /// (3rd review #4) The container pre-start gate (hosted brain or a
-    /// managed one, #3035) holds a start behind a heartbeat, so the held run
-    /// is live on the fleet's presence.
     #[test]
     fn the_agentic_prestart_gate_runs_under_a_heartbeat() {
         let src: String = include_str!("dispatch_internal.rs")
@@ -418,10 +334,6 @@
         assert!(beat < gate, "the heartbeat is held across the gate");
     }
 
-    /// (#2902 step 5 review C1, M1) The endpoint gate FIRES on
-    /// `dispatch_unmanaged`: an endpoint whose window is full under `wait`, on a
-    /// run that was stopped, returns the gate's error, and the endpoint
-    /// never receives a request.
     #[test]
     #[serial]
     fn the_endpoint_gate_fires_on_dispatch_unmanaged() {
@@ -467,11 +379,6 @@
         assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the endpoint received no request");
     }
 
-    /// (#2902 step 5 review C-a) The agentic-remote container path's
-    /// PRE-START gate, driven through the real `dispatch()`: a tool-granting
-    /// role on a budgeted endpoint whose window is full under `wait`, on a
-    /// run that was stopped, returns the gate's error before any Docker work
-    /// (none is available here, so reaching it would fail differently).
     #[test]
     #[serial]
     fn the_agentic_remote_prestart_gate_fires_before_the_container() {
@@ -518,11 +425,6 @@
         );
     }
 
-    /// (#3035) A MANAGED endpoint's window gates its dispatches too. Same
-    /// shape as the hosted gate tests above, on an `lms` endpoint
-    /// (`"managed": "lmstudio"`): a window full under `wait`, on a run that
-    /// was stopped, returns the gate's error and sends nothing, on the
-    /// container path (the pre-start gate) and on the local single-shot.
     #[test]
     #[serial]
     fn a_managed_endpoints_window_gates_the_container_and_the_local_single_shot() {
@@ -576,11 +478,6 @@
         assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the endpoint received no request");
     }
 
-    /// (#3035) A MANAGED brain's window pauses the runtime between turns through
-    /// the pace file, exactly as a hosted brain's does: `pacer_for` builds the
-    /// pacer from the target's endpoint, whatever its kind, and its tick on a
-    /// full window writes `pause` with the reason `budget`. An endpoint with no
-    /// window gets no pacer.
     #[test]
     fn a_managed_brains_window_pauses_the_runtime_between_turns_through_the_pace_file() {
         let model = |limits: serde_json::Value| {
@@ -617,8 +514,6 @@
         assert_eq!((pace["pause"].as_bool(), pace["reason"].as_str()), (Some(true), Some("budget")), "{pace}");
     }
 
-    /// A budget pacer over a full one-token window, so its first tick holds
-    /// the run (and, when the run is stopped, reports the stop).
     fn full_window_pacer() -> crate::budget::BudgetPacer {
         let mut ep: darkmux_types::ModelEndpoint = serde_json::from_str(
             r#"{"url":"http://127.0.0.1:1","limits":{"policy":"wait","window":{"period":"1d","tokens":1}}}"#,
@@ -628,9 +523,6 @@
         crate::budget::BudgetPacer::new(crate::budget::EndpointBudget::of(&ep).unwrap().unwrap(), None)
     }
 
-    /// (#2925) One real `run_telemetry_sampler` for a dispatch of `phase` in
-    /// `mission`, reading stops from disk the way production does. Returns
-    /// its stop flag and join handle; it runs until that flag is set.
     fn spawn_paced_sampler(
         mission: &'static str,
         phase: &'static str,
@@ -663,13 +555,11 @@
         (stop, handle)
     }
 
-    /// Write `status` into the mission or phase JSON `abort`/`abandon` would.
     fn write_status(path: std::path::PathBuf, status: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, format!(r#"{{"status":"{status}"}}"#)).unwrap();
     }
 
-    /// Wait (bounded) until every stop in `stops` has been requested.
     fn wait_requested(stops: &[&DispatchStop]) -> bool {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !stops.iter().all(|s| s.is_requested()) && Instant::now() < deadline {
@@ -678,10 +568,6 @@
         stops.iter().all(|s| s.is_requested())
     }
 
-    /// (#2925) Abandoning ONE phase ends that phase's dispatch and no other:
-    /// the stop lands on the dispatch's own `DispatchStop`, never on the
-    /// process-global interrupt flag that a concurrent dispatch of another
-    /// phase (same mission) also reads. Real sampler threads, real disk read.
     #[test]
     #[serial]
     fn abandoning_one_phase_ends_only_that_phases_dispatch() {
@@ -694,7 +580,7 @@
         let (flag_1, t1) = spawn_paced_sampler("m-ph", "p1", stop_1.clone());
         let (flag_2, t2) = spawn_paced_sampler("m-ph", "p2", stop_2.clone());
         let ended = wait_requested(&[&stop_1]);
-        // Give p2's sampler a few ticks to (wrongly) stop, were it going to.
+        // Give p2's sampler a few ticks to stop wrongly, were it going to.
         thread::sleep(Duration::from_millis(2_500));
         let (global, other) = (darkmux_types::interrupt::is_set(), stop_2.is_requested());
         for f in [&flag_1, &flag_2] {
@@ -709,8 +595,6 @@
         assert!(!other, "the other phase's dispatch keeps running: {:?}", stop_2.reason());
     }
 
-    /// (#2925) The inverse: a mission aborted on disk ends EVERY dispatch of
-    /// that mission, each through its own stop.
     #[test]
     #[serial]
     fn aborting_the_mission_ends_every_dispatch_of_it() {
@@ -735,10 +619,6 @@
         assert!(!global, "still no process-global interrupt");
     }
 
-    /// (#2925) The tailer honors a dispatch-scoped stop like an interrupt:
-    /// it flushes, runs `docker kill <this container>` (a shim on PATH records
-    /// the call) and ends its loop, while its own stop flag is never set. A
-    /// tailer that ignored the stop would hang this test past its bound.
     #[test]
     #[serial]
     fn the_tailer_ends_on_its_dispatchs_own_stop() {
@@ -787,9 +667,7 @@
         assert!(!handoff.load(Ordering::SeqCst), "a kill that worked does not wake the watchdog");
     }
 
-    /// A `docker` shim on PATH that records every call and fails the first
-    /// `kill` it sees (a counter file beside it), then succeeds. `ps` prints a
-    /// container id while a `running` file exists beside the shim.
+    /// Records every call and fails the first `kill`, then succeeds; `ps` prints an id while `running` exists.
     fn install_scripted_docker(dir: &TempDir) -> (std::path::PathBuf, Option<String>) {
         let record = dir.path().join("invoked-with.txt");
         let script = format!(
@@ -812,9 +690,6 @@
         (record, prev)
     }
 
-    /// A failed local-stop `docker kill` hands the container to the
-    /// watchdog's retried kill at once: the watchdog wakes as abandoned (not on
-    /// its 600 s deadline) and kills again, and that second kill lands.
     #[test]
     #[serial]
     fn a_failed_local_stop_kill_hands_off_to_the_watchdogs_retried_kill() {
@@ -843,7 +718,6 @@
         assert_eq!(kills, 2, "the stop's own kill failed once, the watchdog's retried kill landed");
     }
 
-    /// A succeeding local-stop kill leaves the watchdog alone.
     #[test]
     #[serial]
     fn a_successful_local_stop_kill_does_not_wake_the_watchdog() {
@@ -855,9 +729,6 @@
         assert!(!stop.watchdog_handoff().load(Ordering::SeqCst));
     }
 
-    /// The lock outlives nothing: after a SIGKILL of darkmux the lock is gone
-    /// but the container runs on. A resume asks docker, and is refused while
-    /// the origin's recorded container is up.
     #[test]
     #[serial]
     fn a_resume_is_refused_while_the_origins_container_is_still_running() {
@@ -877,10 +748,6 @@
         assert!(ps.contains("name=^darkmux-dispatch-orphan$"), "asked docker about the recorded name: {ps}");
     }
 
-    /// (#3112 review, round 3) The resume's liveness probe asks the sandbox
-    /// the origin RECORDED, not the one configured now: an origin that ran in
-    /// Docker, resumed after `runtime.sandbox` became `seatbelt`, still has
-    /// its container asked about in Docker, and is refused while it runs.
     #[test]
     #[serial]
     fn a_resume_asks_the_origins_own_sandbox_whether_its_container_runs() {
@@ -907,9 +774,6 @@
         assert!(ps.contains("name=^darkmux-dispatch-orphan-3112$"), "asked docker, where it ran: {ps}");
     }
 
-    /// `record_origin_container` writes the dispatch's own container into its
-    /// origin record (the name a later resume asks docker about), and, for a
-    /// resume, appends it to the origin it resumed.
     #[test]
     fn the_containers_are_recorded_on_the_origin_record() {
         let (_ws, origin, _) = origin_dir();
@@ -933,10 +797,6 @@
         );
     }
 
-    /// The exact sequence: resume R1 of O runs container C1, R1's darkmux is
-    /// SIGKILLed (its lock is gone, C1 runs on), and `--resume-from O` finds O's
-    /// lock free and its own container C0 stopped. It must still be refused,
-    /// because O's record names C1.
     #[test]
     #[serial]
     fn a_resume_is_refused_while_a_previous_resumes_container_still_runs() {
@@ -956,9 +816,6 @@
         assert!(allowed, "allowed once C1 is gone");
     }
 
-    /// A redirect means the endpoint processed nothing (curl does not follow
-    /// it): not charged, and the error says what to check. A non-JSON 2xx
-    /// stays charged, since the work may have happened.
     #[test]
     fn a_redirect_is_not_charged_but_a_non_json_success_is() {
         for status in [301, 302, 307, 308] {
@@ -972,9 +829,6 @@
         assert!(call_may_have_spent(&classified_hosted_error(Some(204), "")), "an empty 204");
     }
 
-    /// A dispatch that has stamped its identity holds its out-dir's lock:
-    /// nobody else can take it, and `dispatch()` stamps through this one
-    /// function.
     #[test]
     fn a_running_dispatch_holds_its_out_dir_execution_lock() {
         let out = TempDir::new().unwrap();
@@ -1002,13 +856,6 @@
     }
 
 
-    /// Hosted-response classification (pure): the happy path passes through;
-    /// object-shaped errors (Azure/OpenAI) and ARRAY-shaped errors (Google's
-    /// OpenAI-compat layer, observed live 2026-07-05) both surface their
-    /// message; 429 / RESOURCE_EXHAUSTED classifies as retryable while every
-    /// other error is terminal; a choices-less non-error body stays loud
-    /// (#1135 healthy-while-broken) — but a message object with an ABSENT
-    /// content field is Ok (#1222 packet 2; extraction reads it as "").
     #[test]
     fn parse_hosted_response_classifies_errors_and_rate_limits() {
         let ok = parse_hosted_response(
@@ -1024,7 +871,7 @@
             Err(HostedCallError::RateLimited(m)) => assert!(m.contains("quota")),
             _ => panic!("object-shaped 429 must classify retryable"),
         }
-        // Google's array shape — previously fell through to "missing choices".
+        // Google's OpenAI-compat layer returns its error as an array (observed live 2026-07-05).
         match parse_hosted_response(
             br#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota"}}]"#,
         ) {
@@ -1035,9 +882,7 @@
             Err(HostedCallError::Other(e)) => assert!(e.to_string().contains("bad request")),
             _ => panic!("array-shaped non-429 must be terminal"),
         }
-        // Capacity shedding is retryable in all three observed shapes:
-        // 503 code, UNAVAILABLE status, and Google's "high demand" message
-        // inside an HTTP-200 body (observed live 2026-07-05).
+        // Capacity shedding in its three observed shapes: 503, `UNAVAILABLE`, and Google's HTTP-200 "high demand".
         match parse_hosted_response(br#"{"error":{"code":503,"message":"overloaded"}}"#) {
             Err(HostedCallError::ServerShed(_)) => {}
             _ => panic!("503 must classify retryable"),
@@ -1060,9 +905,7 @@
             }
             _ => panic!("choices-less body must fail loud"),
         }
-        // Absent `content` under a PRESENT message object is Ok (#1222
-        // packet 2) — some OpenAI-compat reasoning backends omit content
-        // entirely on length-truncation; both consumers extract it as "".
+        // (#1222) Some OpenAI-compat reasoning backends omit `content` on length truncation.
         assert!(
             parse_hosted_response(br#"{"choices":[{"message":{"role":"assistant"},"finish_reason":"length"}]}"#).is_ok(),
             "message object without a content field must classify as Ok"
@@ -1073,8 +916,6 @@
         }
     }
 
-    /// The endpoint field round-trips (a hand-written profiles file is the
-    /// operator surface for this knob).
     #[test]
     fn model_endpoint_reasoning_effort_round_trips() {
         let e: darkmux_types::ModelEndpoint = serde_json::from_str(
@@ -1087,13 +928,8 @@
         assert!(none.reasoning_effort.is_none());
     }
 
-    // ─── #1177: doctor --probe (probe_unmanaged_endpoint) ─────────────────
 
-    /// One-shot HTTP mock on a real loopback socket: accepts a single
-    /// connection, reads the full request (head + Content-Length body),
-    /// responds with `body_json`, and hands the captured request back
-    /// through the returned channel. No HTTP-mock dep — the probe path
-    /// shells out to real `curl`, so a real socket is the honest test.
+    /// No HTTP-mock dependency: the probe shells out to real `curl`, so a real socket is the honest test.
     fn one_shot_http_mock(
         body_json: &'static str,
     ) -> (String, std::sync::mpsc::Receiver<String>) {
@@ -1105,7 +941,6 @@
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
-            // Read head, then exactly Content-Length body bytes.
             let (head_end, content_len) = loop {
                 let n = stream.read(&mut chunk).unwrap();
                 buf.extend_from_slice(&chunk[..n]);
@@ -1152,25 +987,17 @@
         let report = probe_unmanaged_endpoint(&ep, "probe-model-x", 15).unwrap();
         assert_eq!(report.served_model.as_deref(), Some("mock-model-v1"));
         assert_eq!(report.total_tokens, Some(7));
-        // Host segment keeps the port (host:port form); model id closes the label.
         assert!(
             report.label.contains("127.0.0.1") && report.label.ends_with("/probe-model-x"),
             "label carries host + model: {}",
             report.label
         );
-        // The probe mirrors dispatch_unmanaged's request form — same parameter
-        // name, the caller's model id, and the POST landing on the same
-        // chat-completions path a real dispatch uses.
         let request = rx.recv().unwrap();
         assert!(request.contains("POST /v1/chat/completions"), "{request}");
         assert!(request.contains("\"max_completion_tokens\":64"), "{request}");
         assert!(request.contains("\"model\":\"probe-model-x\""), "{request}");
     }
 
-    /// (#3067) The probe is a real model call that spends real tokens, so it
-    /// leaves ONE usage record like every other call (the roster's duty), on
-    /// no run: it carries no session, and the breakdown shows it as a call
-    /// that belongs to no run.
     #[test]
     #[serial_test::serial] // mutates DARKMUX_FLOWS_DIR
     fn usage_conformance_probe_unmanaged_endpoint() {
@@ -1204,9 +1031,6 @@
 
     #[test]
     fn probe_unmanaged_endpoint_surfaces_the_endpoint_error_verbatim() {
-        // An HTTP-200-with-error-object body (curl without --fail also maps
-        // real 4xx bodies through this same path) — the endpoint's own
-        // message is the operator's diagnosis, so it must survive verbatim.
         let (base_url, _rx) = one_shot_http_mock(
             r#"{"error":{"message":"Access denied due to invalid subscription key"}}"#,
         );
@@ -1222,12 +1046,9 @@
         );
     }
 
-    // ─── #888: auto-workspace cleanup guard ───────────────────────────
 
     #[test]
     fn auto_workspace_cleanup_removes_dir_when_armed_on_drop() {
-        // Simulates an error/panic exit before the dispatch completed: the
-        // armed guard reclaims the auto-allocated scratch workspace.
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path().join("darkmux-dispatch-coder-123");
         std::fs::create_dir_all(workspace.join("subdir")).unwrap();
@@ -1243,8 +1064,6 @@
 
     #[test]
     fn auto_workspace_cleanup_retains_dir_when_disarmed() {
-        // Simulates a completed dispatch: disarmed → workspace retained for
-        // inspection (status quo).
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path().join("darkmux-dispatch-coder-456");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -1260,8 +1079,6 @@
 
     #[test]
     fn auto_workspace_cleanup_never_touches_operator_workdir() {
-        // The `--workdir` case stores `None`, so an armed drop is a no-op —
-        // an operator-provided path is never reclaimed by construction.
         let tmp = TempDir::new().unwrap();
         let operator_workdir = tmp.path().join("my-repo");
         std::fs::create_dir_all(&operator_workdir).unwrap();
@@ -1274,10 +1091,7 @@
         assert!(operator_workdir.exists(), "operator --workdir must never be cleaned");
     }
 
-    // ─── #680: Docker-runtime preflight status → bail mapping ─────────
 
-    /// The Docker bail names the remedy of the dispatch's own read of the
-    /// sandbox setting, passed in, and nothing when that read is not Docker.
     #[test]
     fn the_docker_bail_names_the_remedy_it_is_given() {
         let with = preflight_result_for(DockerRuntimeStatus::BinaryMissing, Some("`runtime.sandbox` is `docker`, so Docker must run"))
@@ -1300,7 +1114,6 @@
             .to_string();
         assert!(msg.contains("isn't on PATH"), "{msg}");
         assert!(msg.contains("Install Docker Desktop"), "{msg}");
-        // (#3112) It says why Docker was asked for: the sandbox setting.
         assert!(msg.contains("`runtime.sandbox` is `docker`"), "{msg}");
     }
 
@@ -1319,17 +1132,11 @@
 
     #[test]
     fn preflight_image_missing_mentions_pull_then_build_fallback() {
-        // ImageMissing is the fallback mapper message now — the live dispatch
-        // path pulls the GHCR image on demand (#759) rather than bailing. The
-        // message should name the GHCR pull as primary and build-from-source
-        // as the fallback.
         let msg = preflight_result_for(DockerRuntimeStatus::ImageMissing, None)
             .unwrap_err()
             .to_string();
         assert!(msg.contains("GHCR"), "{msg}");
         assert!(msg.contains("ghcr.io/kstrat2001/darkmux-runtime:"), "{msg}");
-        // (#2923) The build fix stamps the version label, or dispatch would
-        // skip the image it just told the operator to build.
         assert!(
             msg.contains(&format!(
                 "docker build --build-arg DARKMUX_VERSION={} -f runtime/Dockerfile -t darkmux-runtime:latest .",
@@ -1341,9 +1148,6 @@
 
     #[test]
     fn a_default_image_plan_dispatch_would_refuse_reads_refused_not_missing() {
-        // (#2923 review C8) Doctor's `docker runtime` row and dispatch must
-        // agree: a present pinned image with a contradicting label is refused
-        // by dispatch, so doctor must not say "will pull".
         use crate::runtime_image::{pinned_runtime_image, plan_default_image, ImageInspection, ImageInspector};
         struct Contradicting;
         impl ImageInspector for Contradicting {
@@ -1377,8 +1181,6 @@
 
     #[test]
     fn ghcr_image_pins_to_the_crate_version() {
-        // Pull-on-demand pins to the darkmux binary version so a `brew upgrade`
-        // fetches the matching image (#759).
         assert_eq!(
             ghcr_runtime_image(),
             format!("ghcr.io/kstrat2001/darkmux-runtime:{}", env!("CARGO_PKG_VERSION"))
@@ -1387,21 +1189,15 @@
 
     #[test]
     fn darkmux_runtime_image_recognized_no_inject() {
-        // Both the local dev tag and any GHCR-published tag are darkmux's own
-        // images (binary baked in → no injection). An operator `--image` is not.
         assert!(is_darkmux_runtime_image(RUNTIME_IMAGE));
         assert!(is_darkmux_runtime_image(&ghcr_runtime_image()));
         assert!(is_darkmux_runtime_image(
             "ghcr.io/kstrat2001/darkmux-runtime:1.2.3"
         ));
-        // (#2923) Any tag of the local repo is darkmux's own image — an
-        // operator's `darkmux-runtime:4.0-rc` runs directly (and is version
-        // checked), never gets a second runtime injected into it.
         assert!(is_darkmux_runtime_image("darkmux-runtime:4.0-rc"));
         assert!(!is_darkmux_runtime_image("darkmux-runtime-bun:local"));
         assert!(!is_darkmux_runtime_image("rust:slim"));
         assert!(!is_darkmux_runtime_image("ubuntu:24.04"));
-        // A lookalike repo prefix without the `:tag` separator must not match.
         assert!(!is_darkmux_runtime_image(
             "ghcr.io/kstrat2001/darkmux-runtime-evil:latest"
         ));
@@ -1409,7 +1205,6 @@
 
     #[test]
     fn preflight_probe_error_bails_with_underlying_error() {
-        // The one arm whose behavior changed (old `.context(...)?` → `anyhow!`).
         let msg = preflight_result_for(DockerRuntimeStatus::ProbeError("boom".to_string()), None)
             .unwrap_err()
             .to_string();
@@ -1417,16 +1212,10 @@
         assert!(msg.contains("boom"), "{msg}");
     }
 
-    // ─── #368: compaction-flag passthrough to runtime CLI ────────────
 
-    // ─── #2094 finding 4: never rest an agentic-REMOTE dispatch ──────────
 
     #[test]
     fn effective_turn_delay_ms_forces_zero_for_agentic_remote_regardless_of_config() {
-        // A remote-agentic dispatch's "brain" is a hosted endpoint, not
-        // local LMStudio — there is no local GPU on this host to rest, so
-        // the configured rest must never reach it even at a large nonzero
-        // value.
         assert_eq!(effective_turn_delay_ms(3000, true), 0);
         assert_eq!(effective_turn_delay_ms(0, true), 0);
     }
@@ -1437,13 +1226,6 @@
         assert_eq!(effective_turn_delay_ms(0, false), 0);
     }
 
-    // ─── MUST FIX 3 (merge-gate review of #2165): pin the two `bounds`
-    //     WIRING sites — deleting either insertion failed no test before
-    //     this. `dispatch_start_payload` below covers the first
-    //     (`dispatch()`'s real construction was un-unit-testable before the
-    //     #2165 review extracted it into this pure fn); the
-    //     `enrich_envelope_with_summary` tests further down cover the
-    //     second (`obj.insert("bounds", …)`).
 
     #[test]
     #[serial]
@@ -1464,30 +1246,16 @@
             &Default::default(),
         ).unwrap()).unwrap();
 
-        // The wiring itself: this key would be ABSENT entirely if the
-        // `"bounds": resolved_runtime_bounds(is_agentic_remote)` line
-        // were ever deleted from `dispatch_start_payload` — proving
-        // this assertion actually exercises the insertion, not just the
-        // helper's own internal logic (already pinned by the
-        // `resolved_runtime_bounds_*` tests below).
         assert!(payload.get("bounds").is_some(), "dispatch_start_payload must carry a bounds key: {payload}");
         assert_eq!(
             payload["bounds"]["max_tokens_per_call"],
             serde_json::json!({"value": null, "source": "built-in"}),
             "bounds must be the SAME shape resolved_runtime_bounds produces: {payload}"
         );
-        // The rest of the payload survives the extraction unchanged —
-        // pinning the refactor didn't silently drop or rename a field.
         assert!(payload.get("runtime").is_none(), "no topology key: {payload}");
         assert_eq!(payload["image"], serde_json::json!("darkmux-runtime:latest"));
         assert_eq!(payload["prompt_chars"], serde_json::json!("read x.txt".chars().count()));
         assert_eq!(payload["workspace"], serde_json::json!("/tmp/ws"));
-        // (#2887 N2) `flow_schema` names the schema version this run's
-        // records were written against, from the ONE shared constant — so
-        // a viewer reading an older run can tell "genuinely predates a
-        // forwarder fix" from "ran clean" instead of guessing. Asserted
-        // against the constant itself, not a literal, so this test can't
-        // silently go stale on the next bump.
         assert_eq!(
             payload["flow_schema"],
             serde_json::json!(darkmux_flow::FLOW_SCHEMA_VERSION),
@@ -1502,10 +1270,6 @@
         }
     }
 
-    /// The agentic-remote half of the same wiring: `is_agentic_remote=true`
-    /// must reach `bounds.turn_delay_ms`'s `forced-agentic-remote` shape
-    /// (MUST FIX 2) through this real call path, not just through
-    /// `resolved_runtime_bounds` called directly.
     #[serial]
     #[test]
     fn dispatch_start_payload_forces_turn_delay_ms_for_agentic_remote() {
@@ -1525,17 +1289,8 @@
         assert_eq!(payload["turn_delay_ms"], serde_json::json!(0), "the top-level stamp is also forced");
     }
 
-    // ─── #2165: resolved_runtime_bounds — the SAME block shared by
-    //     dispatch_start_payload["bounds"] and the envelope's own `bounds` ───
-    //
-    // (#811 test-isolation) darkmux-crew's dev-dependency on
-    // `darkmux-types/test-support` makes `config_access::config()` ALWAYS
-    // return the empty default in this crate's own test builds (see that
-    // feature's own doc) — so the CONFIG tier is structurally unreachable
-    // from here. The two tiers actually exercisable at this layer are ENV
-    // and BUILT-IN; the CONFIG tier's precedence is pinned instead by
-    // `darkmux-types::config_access`'s own `pick_parsed_with_source` /
-    // `*_with_source` tests, which construct it directly.
+    // (#811) `config_access::config()` is the empty default in this crate's tests, so only ENV and BUILT-IN are
+    // reachable here; the CONFIG tier is pinned in `darkmux-types::config_access`.
     #[test]
     #[serial]
     fn resolved_runtime_bounds_names_built_in_when_nothing_is_set() {
@@ -1569,12 +1324,6 @@
         assert_eq!(bounds["feedback_injection"], serde_json::json!({"value": true, "source": "built-in"}));
     }
 
-    // ─── run-page rest-reason cards: `bounds.thermal_pacing_enabled` /
-    //     `bounds.battery_pause_enabled` / `bounds.battery_pause_floor_pct`
-    //     — the SYSTEM section needs to know whether a protection was
-    //     ARMED for this dispatch (not just whether it fired), so a card
-    //     can show "0:00 · 0 rests" for a protection that never tripped
-    //     rather than being silently absent. ──
 
     #[test]
     #[serial]
@@ -1662,8 +1411,6 @@
         }
     }
 
-    // ─── #2193: effective_max_turns / resolved_runtime_bounds's
-    //     max_turns block — operator-explicit vs caller-derived precedence ──
 
     #[test]
     #[serial]
@@ -1677,10 +1424,6 @@
     #[serial]
     fn effective_max_turns_lets_an_operators_explicit_env_setting_win_over_the_override() {
         unsafe { std::env::set_var("DARKMUX_RUNTIME_MAX_TURNS", "5") };
-        // The crawl launcher's own derived ceiling (e.g. a 5-site unit's
-        // 15-turn default) must NOT beat an operator's explicit setting —
-        // #2193's own requirement: "an explicit operator setting must
-        // still win."
         assert_eq!(effective_max_turns(Some(20)), Some(5));
         unsafe { std::env::remove_var("DARKMUX_RUNTIME_MAX_TURNS") };
     }
@@ -1706,12 +1449,6 @@
         unsafe { std::env::remove_var("DARKMUX_RUNTIME_MAX_TURNS") };
     }
 
-    // ─── #2480: effective_inactivity_timeout_seconds /
-    //     resolved_runtime_bounds's inactivity_timeout_seconds block —
-    //     `darkmux dispatch --timeout <n>` wins OUTRIGHT (opposite
-    //     precedence from max_turns above — see the function's own doc for
-    //     why: this override is direct operator input at the point of
-    //     dispatch, not a caller-derived fallback) ──
 
     #[test]
     #[serial]
@@ -1752,12 +1489,6 @@
     #[test]
     #[serial]
     fn effective_inactivity_timeout_seconds_cli_override_wins_over_a_configured_env_value() {
-        // The productive-40-minute-dispatch case from #2480's own brief: an
-        // operator who configured a longer budget, then explicitly asks for
-        // a SHORTER one on this one dispatch, must get the shorter one —
-        // and the reverse (asking for longer than the standing config) must
-        // also win, since this is a genuine per-call override, not a
-        // fallback that only fills a gap (contrast effective_max_turns).
         let prev = std::env::var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS").ok();
         unsafe { std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "1200") };
         assert_eq!(
@@ -1838,17 +1569,6 @@
         }
     }
 
-    /// MUST FIX 2 (merge-gate review): `turn_delay_ms`'s provenance was
-    /// decorative — the row paired the FORCED effective value (`0` for
-    /// agentic-remote) with the CONFIGURED value's source, so a dispatch
-    /// with `config.runtime.turn_delay_ms: 5000` that also happened to be
-    /// agentic-remote rendered `{"value": 0, "source": "config"}` — a
-    /// source that resolved a DIFFERENT number than the one shown. Fixed:
-    /// when forced, `source` becomes the literal `"forced-agentic-remote"`
-    /// tier and `configured_value` carries what the operator's own knob
-    /// actually resolved to (with its real source, nested), so the row
-    /// stays self-explaining instead of silently going quiet about the
-    /// configured value.
     #[test]
     #[serial]
     fn resolved_runtime_bounds_turn_delay_ms_is_self_explaining_when_forced_agentic_remote() {
@@ -1873,9 +1593,6 @@
         }
     }
 
-    /// Even at the built-in default (`0`, no rest configured), an
-    /// agentic-remote dispatch still gets the `forced-agentic-remote`
-    /// shape — the override applies regardless of what it overrode.
     #[test]
     #[serial]
     fn resolved_runtime_bounds_turn_delay_ms_forced_shape_holds_even_at_the_default() {
@@ -1901,14 +1618,6 @@
     #[test]
     #[serial]
     fn config_path_reaches_dispatch_resolvers_not_just_env() {
-        // (#984) Regression: the dispatch's resolvers called `load_registry(None)`,
-        // so a lab `--profiles-file` silently used the default registry's model —
-        // the flag reached lab run's own lookup but never the dispatch. With
-        // `config_path` threaded, a resolver loads from the passed file even with
-        // NO `DARKMUX_PROFILES` env. `resolve_context_window_internal` is the
-        // simplest of the three resolvers to exercise; the model + utility
-        // resolvers thread `config_path` identically. Fails on the old
-        // `load_registry(None)`; passes on `load_registry(config_path)`.
         let tmp = TempDir::new().unwrap();
         let pf = tmp.path().join("profiles.json");
         std::fs::write(
@@ -1916,7 +1625,7 @@
             r#"{"profiles":{"probe":{"models":[{"id":"probe-model","n_ctx":12345,"role":"primary"}],"runtime":{"compaction":{"mode":"default"}}}},"default_profile":"probe"}"#,
         )
         .unwrap();
-        // Clear the env so this proves the FLAG (config_path), not the env workaround.
+        // Clear the env so this proves the flag (`config_path`), not the env.
         let prev = std::env::var("DARKMUX_PROFILES").ok();
         // SAFETY: serialized via #[serial]; restored below.
         unsafe { std::env::remove_var("DARKMUX_PROFILES") };
@@ -1935,13 +1644,9 @@
         );
     }
 
-    // ─── #1269: registry-load blast radius ──────────────────────────
 
     #[test]
     fn resolve_dispatch_model_internal_hard_fails_on_malformed_registry_no_probe_fallback() {
-        // A genuine registry-LOAD failure (malformed JSON, not a bad crew)
-        // must produce ONE clear, named hard error: the load error itself,
-        // not a later one about a missing profile.
         let tmp = TempDir::new().unwrap();
         let pf = tmp.path().join("profiles.json");
         std::fs::write(&pf, "this is not valid json at all").unwrap();
@@ -1962,14 +1667,7 @@
     #[test]
     #[serial]
     fn resolve_context_window_internal_unaffected_by_invalid_sibling_crew() {
-        // (#1269) A registry with one invalid crew (a remote-endpoint seat,
-        // rejected only at `resolve_crew` time) must not budge dispatch-side
-        // resolution of an UNRELATED profile — the exact blast-radius the
-        // Studio hit in production. `resolve_context_window_internal` is the
-        // LMStudio-free half of dispatch resolution (mirrors
-        // `config_path_reaches_dispatch_resolvers_not_just_env` above);
-        // model selection additionally touches `lms` to load the model,
-        // which isn't safe to exercise in a unit test.
+        // Context-window resolution, because model selection runs `lms`, which a unit test must not.
         let tmp = TempDir::new().unwrap();
         let pf = tmp.path().join("profiles.json");
         std::fs::write(
@@ -2003,7 +1701,6 @@
         );
     }
 
-    // ─── #1282: quarantine-aware dispatch resolution ────────────────
 
     fn quarantine_test_role() -> crate::types::Role {
         serde_json::from_str(
@@ -2014,13 +1711,6 @@
 
     #[test]
     fn resolve_dispatch_model_internal_bails_on_quarantined_requested_profile() {
-        // (#1282) A REQUESTED profile whose registry entry was quarantined at
-        // load must hard-fail with the entry's own parse error — pre-fix it
-        // fell into the #1054 "not defined" fallback and dispatched the
-        // default profile's model instead. If this test somehow DID take the
-        // fallback, resolution would proceed toward LMStudio (`lms` load /
-        // probe) and fail in a way unrelated to the assertions below — the
-        // error text alone proves which path was taken.
         let tmp = TempDir::new().unwrap();
         let pf = tmp.path().join("profiles.json");
         std::fs::write(
@@ -2045,9 +1735,6 @@
 
     #[test]
     fn resolve_dispatch_model_internal_bails_on_quarantined_default_profile() {
-        // (#1282) A quarantined `default_profile` must hard-fail with the
-        // entry's own quarantine error, not the generic "no profile
-        // resolves" one: the operator needs to know WHICH entry is broken.
         let tmp = TempDir::new().unwrap();
         let pf = tmp.path().join("profiles.json");
         std::fs::write(
@@ -2069,14 +1756,9 @@
         assert!(!msg.contains("no profile resolves"), "the quarantine error, not the generic one: {msg}");
     }
 
-    // ─── 4.0: no probe of "whatever LMStudio has loaded" ────────────
 
     #[test]
     fn resolve_dispatch_model_internal_hard_fails_when_no_profile_resolves() {
-        // A registry with profiles but no `default_profile`, no `--profile`
-        // and no `role_profiles` binding used to fall back to probing
-        // LMStudio's first loaded model. 4.0 refuses: the dispatch names no
-        // model, so there is nothing to dispatch to.
         let tmp = TempDir::new().unwrap();
         let pf = tmp.path().join("profiles.json");
         std::fs::write(&pf, r#"{"profiles":{"fast":{"models":[{"id":"model-a","n_ctx":32000}]}}}"#).unwrap();
@@ -2090,9 +1772,6 @@
 
     #[test]
     fn resolve_dispatch_model_internal_names_an_undefined_requested_profile() {
-        // `--profile ghost` with ghost undefined falls to default_profile
-        // (#1054); with no default either, the error must say what was
-        // asked for, not claim no --profile was given.
         let tmp = TempDir::new().unwrap();
         let pf = tmp.path().join("profiles.json");
         std::fs::write(&pf, r#"{"profiles":{"fast":{"models":[{"id":"model-a","n_ctx":32000}]}}}"#).unwrap();
@@ -2106,10 +1785,6 @@
 
     #[test]
     fn resolve_target_fails_early_when_no_profile_resolves() {
-        // (4.0) `resolve_target` runs at the top of `dispatch()`, ahead of
-        // the Docker preflight. No-profile is always fatal now, so it fails
-        // there instead of returning Ok(None) for the container path to
-        // discover after the preflight.
         let tmp = TempDir::new().unwrap();
         let pf = tmp.path().join("profiles.json");
         std::fs::write(&pf, r#"{"profiles":{"fast":{"models":[{"id":"model-a","n_ctx":32000}]}}}"#).unwrap();
@@ -2119,10 +1794,6 @@
 
     #[test]
     fn resolve_dispatch_model_internal_hard_fails_when_the_profile_selects_no_model() {
-        // The profile resolves, but its only model is the machine utility
-        // model, which work dispatches set aside (#2914), so `select_model`
-        // finds nothing. Pre-4.0 this also fell back to the loaded-model
-        // probe.
         let tmp = TempDir::new().unwrap();
         let pf = tmp.path().join("profiles.json");
         std::fs::write(
@@ -2141,10 +1812,6 @@
 
     #[test]
     fn resolve_context_window_internal_bails_on_quarantined_profile() {
-        // (#1282) The context-window resolver mirrors model selection: a
-        // quarantined requested profile errs instead of silently sizing the
-        // window from the default profile; a quarantined default errs
-        // instead of reporting "no window" for an entry that IS in the file.
         let tmp = TempDir::new().unwrap();
         let pf = tmp.path().join("profiles.json");
         std::fs::write(
@@ -2160,24 +1827,12 @@
         let msg = format!("{err:#}");
         assert!(msg.contains("quarantined") && msg.contains("\"review\""), "got: {msg}");
 
-        // A healthy requested profile on the same registry still resolves.
         let window = resolve_context_window_internal(None, Some("fast"), pf.to_str()).unwrap();
         assert_eq!(window, Some(32000));
     }
 
-    // ─── #1547: role_profiles map reaches dispatch model resolution ────
-    // `resolve_role_aware_profile` (the impure, config_access-reading
-    // wrapper `resolve_dispatch_model_internal`/`resolve_selected_profile_model`
-    // both chain through) can't be exercised end-to-end here: `config_access`
-    // is hard-empty under `test`/`test-support` builds (#811), so
-    // `config_access::role_profile(role_id)` always returns `None` inside
-    // this crate's own test binary regardless of what a real `config.json`
-    // holds. `resolve_role_aware_profile_with` is the pure core that takes
-    // the mapped binding as an explicit argument instead of reading it live —
-    // these tests exercise every precedence arm through IT, proving the
-    // actual resolution logic #1547 wires in (not just that a config setter
-    // "worked" — the setter already worked before #1547; the bug was that
-    // nothing downstream ever READ the value).
+    // (#811) `config_access` is empty in this crate's tests, so these drive the pure
+    // `resolve_role_aware_profile_with` with the binding passed in.
 
     fn role_profiles_test_registry() -> darkmux_types::ProfileRegistry {
         serde_json::from_str(
@@ -2202,9 +1857,6 @@
 
     #[test]
     fn resolve_role_aware_profile_with_explicit_override_wins_over_the_map() {
-        // (#1054/#1475 precedence) An explicit `--profile fast` on THIS call
-        // wins even when role_profiles maps the role to a different profile —
-        // matching the review launcher's existing precedence for this map.
         let reg = role_profiles_test_registry();
         let resolved = resolve_role_aware_profile_with("coder", Some("fast"), Some("big".to_string()), &reg)
             .unwrap()
@@ -2214,8 +1866,6 @@
 
     #[test]
     fn resolve_role_aware_profile_with_falls_to_default_profile_when_unmapped() {
-        // No override, no mapped binding -> default_profile (the fresh-user
-        // floor), matching `resolve_active(None)`'s existing behavior.
         let reg = role_profiles_test_registry();
         let resolved = resolve_role_aware_profile_with("coder", None, None, &reg)
             .unwrap()
@@ -2225,11 +1875,6 @@
 
     #[test]
     fn resolve_role_aware_profile_with_dangling_mapped_binding_is_a_loud_error() {
-        // (#1547 doc: "a role BOUND to a profile that doesn't exist in the
-        // registry is a LOUD error, config-leniency contract 7") — matches
-        // `resolve_role_profile_with`'s existing posture for the SAME map on
-        // the review launcher path; dispatch must not silently fall through
-        // to default_profile for a typo'd binding.
         let reg = role_profiles_test_registry();
         let err = resolve_role_aware_profile_with("coder", None, Some("ghost-profile".to_string()), &reg)
             .unwrap_err();
@@ -2242,13 +1887,8 @@
         );
     }
 
-    // ─── #2905: the compaction window comes from the role-aware profile ───
-    // Model selection honors `role_profiles.<role>`; the compaction TRIGGER
-    // window must come from that SAME profile, not from `default_profile`.
-    // The registry: `default_profile` = `fast` (primary 32000); `big`
-    // (primary 128000). (#2914) Both profiles still list `util-4b` at a
-    // window of their own, a pre-4.0 leftover: the compactor's window must
-    // come from `internal.utility` (120000) and never from those entries.
+    // (#2914) Both profiles still list `util-4b` with a window of their own; the compactor must read
+    // `internal.utility` (120000) instead.
     fn role_windows_registry(state: &darkmux_types::test_isolation::IsolatedState) -> std::path::PathBuf {
         let pf = state.join("profiles-2905.json");
         std::fs::write(
@@ -2270,8 +1910,6 @@
         pf
     }
 
-    /// A `coder` role requesting the capabilities of `skills` (embedded
-    /// skills, so `coding` asks for `code` first).
     fn windows_role(skills: &[&str]) -> crate::types::Role {
         serde_json::from_value(serde_json::json!({
             "id": "coder",
@@ -2283,9 +1921,6 @@
         .unwrap()
     }
 
-    /// (#2265, 5.0) The profile a mod's `proposer` names is the one the
-    /// dispatch resolved to: `--profile` when it names a defined profile, else
-    /// the role-aware default.
     #[test]
     #[serial]
     fn the_proposer_profile_is_the_one_the_dispatch_resolved() {
@@ -2311,11 +1946,6 @@
         assert_eq!(resolve(Some("alt")), "alt");
     }
 
-    /// (#3207) `dispatch()`'s compaction resolution reads the utility
-    /// binding's endpoint: an unmanaged one is carried as the compactor's
-    /// (with the bare id and its declared window), a managed or absent one is
-    /// not, and one that does not resolve fails the dispatch naming the id
-    /// rather than compacting on LM Studio by a guess.
     #[test]
     #[serial]
     fn dispatch_compaction_reads_the_utility_endpoint() {
@@ -2347,10 +1977,6 @@
         assert!(format!("{err:#}").contains("`nope`"), "{err:#}");
     }
 
-    /// (#3698) A utility binding on a server darkmux starts (Flint,
-    /// Tensorfold) fails the dispatch's compaction setup naming its backend,
-    /// rather than coming back as a managed compactor that `prepare_compactor`
-    /// would load on LM Studio.
     #[test]
     #[serial]
     fn dispatch_compaction_refuses_a_utility_binding_on_an_engine_server() {
@@ -2375,13 +2001,10 @@
         }
     }
 
-    /// (#3207) The compactor's credential comes from the utility endpoint's
-    /// own auth, and only when compaction is on.
     #[test]
     #[serial]
     fn prepare_unmanaged_compactor_reads_the_endpoints_auth() {
-        // The credential read writes a liveness line under the state root:
-        // keep it in this test's own tree, never the operator's ~/.darkmux.
+        // The credential read writes a liveness line: keep it in this test's own tree.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         let mut reg: darkmux_types::ProfileRegistry = serde_json::from_str(
             r#"{"profiles":{},"endpoints":{"mlx":{"url":"http://127.0.0.1:8080/v1",
@@ -2410,11 +2033,6 @@
         assert_eq!(refused.unwrap(), None, "no compaction, no credential read");
     }
 
-    /// (#2902 step 3) The defect the one resolver closes: with several
-    /// models in a profile, the compaction window came from the profile's
-    /// DEFAULT model even when `select_model` picked another. Here the
-    /// default is `generalist` (32000) and a `coding` role selects
-    /// `codestar` (128000); the window must be `codestar`'s own.
     #[test]
     #[serial]
     fn the_window_is_the_selected_models_own_not_the_profile_defaults() {
@@ -2440,18 +2058,12 @@
         let resolved = resolve_dispatch_compaction(&role, &opts).unwrap();
         assert_eq!(resolved.compaction.context_window, Some(128_000), "dispatch() compacts at the same window");
 
-        // (#2902 review M2) The lab providers hand `dispatch()` compaction
-        // args built from the PROFILE (`CompactionDispatchArgs::from_profile`,
-        // for the operator's threshold/strategy settings). That prefill must
-        // not smuggle the default model's window back in.
         let reg = darkmux_profiles::profiles::load_registry(pf.to_str()).unwrap().registry;
         opts.compaction = crate::dispatch::CompactionDispatchArgs::from_profile(&reg.profiles["mixed"]);
         let prefilled = resolve_dispatch_compaction(&role, &opts).unwrap();
         assert_eq!(prefilled.compaction.context_window, Some(128_000), "a profile-prefilled args still compacts at the selected model's window");
-        // An EXPLICIT window (the loop lab's override) still wins.
         opts.compaction.context_window = Some(50_000);
         assert_eq!(resolve_dispatch_compaction(&role, &opts).unwrap().compaction.context_window, Some(50_000));
-        // The lab's artifact key reads the same window the dispatch used.
         assert_eq!(dispatch_window("coder", Some("mixed"), pf.to_str(), true).unwrap(), Some(128_000));
     }
 
@@ -2460,12 +2072,10 @@
     fn dispatch_windows_follow_the_role_profiles_mapping() {
         let state = darkmux_types::test_isolation::IsolatedState::new();
         let pf = role_windows_registry(&state);
-        // The model side: role_profiles.coder=big resolves the `big` profile.
         let reg = darkmux_profiles::profiles::load_registry(pf.to_str()).unwrap().registry;
         let (model_profile, _) =
             resolve_role_aware_profile_with("coder", None, Some("big".to_string()), &reg).unwrap().unwrap();
         assert_eq!(model_profile, "big", "precondition: the model comes from the mapped profile");
-        // The window side must agree: `big`'s 128000, not `fast`'s 32000.
         let window = resolve_dispatch_windows_with(&windows_role(&[]), None, Some("big".to_string()), pf.to_str(), false).unwrap();
         assert_eq!(window, Some(128_000), "a role mapped to `big` must compact at `big`'s window, not default_profile's");
     }
@@ -2488,10 +2098,6 @@
         assert_eq!(window, Some(32_000), "no mapping, no override: default_profile's window");
     }
 
-    /// (#2914) The compactor's OWN window comes from `internal.utility`,
-    /// never from a profile's `models[]` entry for the same model. The
-    /// fixture lists `util-4b` in both profiles at 16000/64000 (a pre-4.0
-    /// leftover): every arm must read 120000, the binding's declaration.
     #[test]
     #[serial]
     fn compactor_window_comes_from_internal_utility_never_from_a_profile_entry() {
@@ -2520,9 +2126,6 @@
         assert_eq!(explicit.compactor_n_ctx, Some(120_000), "switching profiles never changes the compactor's window");
     }
 
-    /// (#2914) A binding with no `n_ctx` declares no window: the compactor's
-    /// n_ctx is `None` (the caller then falls back to the primary's window
-    /// and SAYS so), even when a profile still lists the model with one.
     #[test]
     #[serial]
     fn compactor_window_is_undeclared_for_a_binding_without_n_ctx_even_when_a_profile_lists_the_model() {
@@ -2550,18 +2153,11 @@
         let resolved = resolve_dispatch_compaction(&role, &opts).unwrap();
         assert_eq!(resolved.compaction.context_window, Some(32_000));
         assert_eq!(resolved.compactor_n_ctx, None, "a profile entry is not a source for the compactor's window");
-        // The fallback the caller then applies is the primary's window, reported.
         let mut compaction = resolved.compaction;
         let (window, used_fallback) = apply_compactor_window(&mut compaction, resolved.compactor_n_ctx);
         assert_eq!((window, used_fallback), (Some(32_000), true));
     }
 
-    /// (#2905 review) The CALL-SITE test. Every `resolve_dispatch_windows_with`
-    /// test above supplies the binding by hand, so replacing the live
-    /// `role_profile_binding(..)` read with `None` left the crate green. This
-    /// drives `resolve_dispatch_compaction` — the function `dispatch()` calls
-    /// with its own role and opts — with `role_profiles` set through the
-    /// config tier, the way production reads it.
     #[test]
     #[serial]
     fn dispatch_compaction_reads_role_profiles_from_config() {
@@ -2591,8 +2187,6 @@
         opts.role_id = "coder".to_string();
         opts.config_path = Some(pf.to_str().unwrap().to_string());
 
-        // Unmapped (no config override installed): default_profile's window;
-        // (#2914) the compactor's n_ctx is the binding's, in every arm.
         let unmapped = resolve_dispatch_compaction(&role, &opts).unwrap();
         assert_eq!(unmapped.compaction.context_window, Some(32_000));
         assert_eq!(unmapped.compactor_n_ctx, Some(120_000));
@@ -2612,7 +2206,6 @@
         assert_eq!(mapped.compactor_n_ctx, Some(120_000), "the compactor's n_ctx never follows the profile (#2914)");
         assert_eq!(mapped.utility_model.as_deref(), Some("util-4b"));
 
-        // An explicit --profile still wins over the configured mapping.
         opts.profile_name = Some("fast".to_string());
         let explicit = resolve_dispatch_compaction(&role, &opts).unwrap();
         assert_eq!(explicit.compaction.context_window, Some(32_000));
@@ -2622,23 +2215,13 @@
     #[test]
     #[serial]
     fn dispatch_windows_dangling_role_mapping_is_a_loud_error() {
-        // Same posture as model selection (contract 7): a binding to a profile
-        // the registry lacks errs rather than sizing from default_profile.
         let state = darkmux_types::test_isolation::IsolatedState::new();
         let pf = role_windows_registry(&state);
         let err = resolve_dispatch_windows_with(&windows_role(&[]), None, Some("ghost".to_string()), pf.to_str(), false).unwrap_err();
         assert!(format!("{err:#}").contains("ghost"), "got: {err:#}");
     }
 
-    // ─── #1616: the compactor loads at ITS OWN declared n_ctx ──────────
 
-    /// (#2808 round-2 merge gate) The window RECORDED for the runtime must be
-    /// the compactor's, and this is asserted through the real function rather
-    /// than by sweeping the source for the spelling of an assignment.
-    ///
-    /// The source sweep this replaces caught only its own mutation: rewriting
-    /// what FEEDS `load_window` — the shape #1616 originally had — reverted
-    /// #2808 and #1616 together and left the sweep plus all 1,929 tests green.
     #[test]
     fn apply_compactor_window_records_the_compactors_own_window_not_the_primarys() {
         let mut args = crate::dispatch::CompactionDispatchArgs {
@@ -2660,9 +2243,6 @@
         assert!(!used_fallback, "the compactor declared its own window; no fallback");
     }
 
-    /// (#2808) A compactor that declares no `n_ctx` falls back to the
-    /// primary's, and says so — #1616's named-fallback contract, which the
-    /// recorded value must honor too.
     #[test]
     fn apply_compactor_window_falls_back_to_the_primary_and_reports_it() {
         let mut args = crate::dispatch::CompactionDispatchArgs {
@@ -2679,9 +2259,6 @@
 
     #[test]
     fn resolve_compactor_load_window_prefers_the_compactor_s_own_n_ctx() {
-        // THE bug: a two-model profile (a big-context primary, a
-        // small-context compactor) must load the compactor at ITS OWN
-        // declared size, never the primary's.
         let (window, used_fallback) = resolve_compactor_load_window(Some(120_000), Some(262_144));
         assert_eq!(window, Some(120_000));
         assert!(!used_fallback, "the compactor's own n_ctx must not be reported as a fallback");
@@ -2689,9 +2266,6 @@
 
     #[test]
     fn resolve_compactor_load_window_falls_back_to_the_primary_s_window_when_undeclared() {
-        // A model with NO declaration falls back to the current (pre-#1616)
-        // behavior — the primary's context window — but the fallback is
-        // NAMED so the caller can say so in the load message.
         let (window, used_fallback) = resolve_compactor_load_window(None, Some(262_144));
         assert_eq!(window, Some(262_144));
         assert!(used_fallback, "borrowing the primary's window must be reported as a fallback");
@@ -2704,21 +2278,11 @@
         assert!(used_fallback, "still a fallback attempt, even though it resolved to nothing");
     }
 
-    // (#2914) The three #1616 tests that used to sit here
-    // (`resolve_compactor_n_ctx_internal_*`) asserted that the compactor's
-    // window is read from the resolved profile's own `models[]` entry for it.
-    // That premise is what #2914 removes: the window comes from
-    // `internal.utility` alone. Their replacements are
-    // `compactor_window_comes_from_internal_utility_never_from_a_profile_entry`
-    // and `compactor_window_is_undeclared_for_a_bare_binding_even_when_a_profile_lists_the_model`
-    // above.
 
     #[test]
     fn volume_mounts_are_the_workspace_and_out_dir() {
-        // The runtime's OWN bookkeeping goes to `/darkmux-out`, SEPARATE
-        // from the agent's `/workspace`. This literal MUST stay in sync
-        // with `runtime::trajectory::RUNTIME_OUT_BASE` (the two crates
-        // can't share the const — the runtime is built into the image).
+        // Must match `runtime::trajectory::RUNTIME_OUT_BASE` (#611): the runtime is built into
+        // the image and cannot share the const.
         use darkmux_sandbox::{Access, Mount};
         let args = volume_mounts(Path::new("/host/workspace"), Path::new("/host/out"), false);
         assert_eq!(
@@ -2726,8 +2290,6 @@
             [Mount { host: PathBuf::from("/host/workspace"), at: "/workspace".to_string(), access: Access::ReadWrite }, Mount { host: PathBuf::from("/host/out"), at: "/darkmux-out".to_string(), access: Access::ReadWrite }],
             "both binds present; out-dir mounts at /darkmux-out"
         );
-        // Defensive: the runtime must NOT be told to write its
-        // bookkeeping into the workspace tree.
         assert!(
             !args
                 .iter()
@@ -2736,12 +2298,6 @@
         );
     }
 
-    /// (#1959 packet 2) `read_only=true` appends `:ro` to the WORKSPACE
-    /// bind only — the out-dir mount stays read-write regardless, since the
-    /// runtime always writes its own bookkeeping (trajectory, findings)
-    /// there. The crawl launcher sets `DispatchOpts::workspace_read_only`
-    /// so a role holding only `read`/`exec`/`create_finding` can't write
-    /// into the corpus tree even via a shell escape.
     #[test]
     fn volume_mounts_make_only_the_workspace_read_only_when_asked() {
         use darkmux_sandbox::{Access, Mount};
@@ -2753,17 +2309,8 @@
         );
     }
 
-    // ─── #2294: the workdir split-gitdir preflight ──────────────────────
-    //
-    // A REAL `git worktree add` fixture (via the `git` binary), not a
-    // hand-written `.git` file — the exact bytes git writes into a
-    // worktree's `.git` are the thing this detector parses. Git config is
-    // isolated (`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` → /dev/null, plus
-    // explicit `-c` for the two knobs that would otherwise decide the
-    // fixture's shape) so these assert BEHAVIOR, not the ambient config of
-    // whatever machine runs the suite: `worktree.useRelativePaths` picks
-    // the absolute-vs-relative pointer form, and a global
-    // `commit.gpgsign=true` would fail the fixture's own `git commit`.
+    // Git config is isolated so the fixture's shape never depends on this machine's
+    // `worktree.useRelativePaths` or `commit.gpgsign`.
 
     fn run_git_for_test(args: &[&str], cwd: &Path) {
         let out = std::process::Command::new("git")
@@ -2787,10 +2334,6 @@
         );
     }
 
-    /// Real repo + a real worktree off it. Returns (tempdir-guard,
-    /// worktree-path) — mirrors exactly what the workdir would point at in
-    /// the field (#2294's original report: `mission launch coder-phase`'s
-    /// auto-created phase worktree).
     fn real_worktree_for_test() -> (TempDir, PathBuf) {
         let tmp = TempDir::new().unwrap();
         let main_repo = tmp.path().join("main-repo");
@@ -2807,23 +2350,6 @@
         (tmp, worktree)
     }
 
-    /// **This is the call-site test.** It drives the REAL `dispatch()`
-    /// entry point with a real git-worktree workdir and asserts the warning
-    /// came out of the sink `dispatch()` writes to. The dispatch is aimed at
-    /// a role id that does not exist, so it returns `Err` immediately after
-    /// the preflight — no Docker, no model, no container — which is exactly
-    /// the amount of `dispatch()` needed to prove the preflight is WIRED.
-    ///
-    /// The predecessor of this test called the message builder directly with
-    /// hand-built arguments while its doc comment claimed to pin the call
-    /// site; deleting the whole call-site block from `dispatch()` left the
-    /// suite green. Red-prove THIS one by deleting the
-    /// `emit_preflight_warning(&split_gitdir_warning(...))` block from
-    /// `dispatch()` — not by deleting the builder.
-    ///
-    /// `#[serial]` + `DARKMUX_HOME` because `dispatch()` loads roles (and,
-    /// past this point, would resolve profiles) out of the darkmux root —
-    /// the test must never read the operator's real `~/.darkmux`.
     #[test]
     #[serial]
     fn dispatch_warns_at_the_call_site_for_a_real_worktree_workdir() {
@@ -2835,8 +2361,7 @@
         let mut opts = dispatch_preflight_probe_opts();
         opts.workdir = Some(worktree.clone());
         let captured = capture_preflight_warnings(|| {
-            // Err is expected and irrelevant — the role id is bogus so
-            // `dispatch()` bails right after the preflight.
+            // The role id is bogus, so `dispatch()` bails right after the preflight.
             let _ = dispatch(opts);
         });
 
@@ -2862,10 +2387,6 @@
         );
     }
 
-    /// (#3457, #3461) A workdir whose `.git` is a real directory: `dispatch()`
-    /// says at the call site how that `.git` was mounted (read-only by
-    /// default; read-write, and what that hands the run, with the opt-in),
-    /// and stays quiet when the whole workspace is read-only.
     #[test]
     #[serial]
     fn dispatch_notes_how_a_checkouts_git_dir_was_mounted() {
@@ -2887,8 +2408,7 @@
                 let _ = dispatch(opts);
             })
         };
-        // Read-only FIRST: the note is printed once per message per process,
-        // so asking second would pass whatever the read-only branch did.
+        // Read-only first: the note prints once per message per process.
         let read_only = run(true, true);
         let default = run(false, false);
         let writable = run(false, true);
@@ -2913,10 +2433,6 @@
         assert!(!read_only.iter().any(|m| m.contains("`.git`")), "{read_only:?}");
     }
 
-    /// (#3461) Which mount a workdir's `.git` gets: read-only when it is a
-    /// real directory on a writable workspace, read-write only with the
-    /// opt-in, and none of darkmux's business otherwise (no `--workdir`, no
-    /// `.git`, a worktree's pointer file, a symlink, a read-only workspace).
     #[test]
     fn workdir_git_mount_is_read_only_for_a_real_git_dir_unless_opted_in() {
         use darkmux_flow::payload::WorkdirGitMount as M;
@@ -2940,13 +2456,9 @@
         }
     }
 
-    /// (#3461) The coder phase's own worktrees are unaffected: a real `git
-    /// worktree add` workdir has a pointer file, so it gets no `.git` mount
-    /// and no note, exactly as before.
     #[test]
     fn a_coder_phase_worktree_gets_no_git_mount() {
-        // Its own git calls, with the identity as `-c`: no `GIT_AUTHOR_*`
-        // in the environment for a commit guard to refuse.
+        // Identity as `-c`, so no `GIT_AUTHOR_*` in the environment for a commit guard to refuse.
         let tmp = TempDir::new().unwrap();
         let (main_repo, worktree) = (tmp.path().join("main-repo"), tmp.path().join("the-worktree"));
         std::fs::create_dir(&main_repo).unwrap();
@@ -2969,8 +2481,6 @@
         assert_eq!(writable_git_dir_note(&worktree, mount), None);
     }
 
-    /// (#3461) The note says how `.git` was mounted: read-only by default,
-    /// naming the opt-in; read-write with it, saying what that hands the run.
     #[test]
     fn the_git_dir_note_says_how_it_was_mounted() {
         use darkmux_flow::payload::WorkdirGitMount as M;
@@ -2987,9 +2497,6 @@
         assert!(ro.contains("`git checkout -- <file>`"), "{ro}");
     }
 
-    /// (#3461) A read-only `.git` is a second bind, after the workspace's,
-    /// at the same path inside it, so it shadows that part of the writable
-    /// mount; none is added without one.
     #[test]
     fn a_read_only_git_dir_is_mounted_over_the_workspace() {
         use darkmux_flow::payload::WorkdirGitMount as M;
@@ -3012,8 +2519,6 @@
         assert!(!plain.iter().any(|a| a.contains("/.git")), "{plain:?}");
     }
 
-    /// (#3461 review F3) A failure to record the mount is said, naming the
-    /// file, not swallowed: an origin record that is not there, or not JSON.
     #[test]
     fn a_failed_git_mount_record_names_the_file() {
         let none = TempDir::new().unwrap();
@@ -3025,9 +2530,6 @@
         assert!(err.contains(&resume_origin_path(bad.path()).display().to_string()), "{err}");
     }
 
-    /// (#3461) `dispatch.start` names how the workdir's `.git` was mounted,
-    /// as `read_only` / `read_write` on the wire, and nothing when there was
-    /// no such directory.
     #[test]
     fn dispatch_start_names_the_workdir_git_mount() {
         let tmp = TempDir::new().unwrap();
@@ -3044,9 +2546,6 @@
         assert_eq!(serde_json::to_value(&payload).unwrap()["workdir_git"], "read_write");
     }
 
-    /// (#3461) A resume hint for a run that had a writable `.git` carries the
-    /// opt-in, or the resume would mount it read-only; one that did not,
-    /// does not.
     #[test]
     fn the_resume_hint_carries_the_git_opt_in_when_the_origin_had_it() {
         let ws = TempDir::new().unwrap();
@@ -3061,9 +2560,6 @@
         assert!(parse_hint_args(&hint).iter().any(|a| a == "--workdir-git-writable"), "{hint}");
     }
 
-    /// (#3461) A resume may not grant a writable `.git` the run that wrote
-    /// the checkpoint did not have. (review F3) It fails closed: an origin
-    /// with no record of the mount reads as read-only.
     #[test]
     fn a_resume_never_escalates_the_git_mount() {
         let ws = TempDir::new().unwrap();
@@ -3081,10 +2577,6 @@
         check_resume_git_mount(prior.path(), true).expect("read-write to read-write");
     }
 
-    /// The negative half of the call site: an ordinary directory workdir
-    /// must produce NO warning out of `dispatch()`. Without this, a call
-    /// site mutated to warn unconditionally would still pass the positive
-    /// test above.
     #[test]
     #[serial]
     fn dispatch_does_not_warn_at_the_call_site_for_a_plain_workdir() {
@@ -3113,13 +2605,6 @@
         );
     }
 
-    /// The crawl shape, through the REAL `dispatch()`.
-    /// `darkmux_lab::crawl::unit_step` mounts the materialized workspace's
-    /// `tree/` PARENT, and each `tree/<source>` under it is a detached
-    /// worktree of a bare mirror outside the mount — so the mount root
-    /// itself has no `.git` and a workdir-only check saw nothing, while
-    /// `templates/builtin/roles/crawler.md` INSTRUCTS the model to run
-    /// `git log` and `git show`.
     #[test]
     #[serial]
     fn dispatch_warns_at_the_call_site_for_the_crawl_tree_root_shape() {
@@ -3157,25 +2642,6 @@
         assert!(msg.contains("git is unavailable in /workspace/the-source"), "{msg}");
     }
 
-    /// **This is the NOTE's call-site test** — the second consumer of the
-    /// same detection, and the one the commit argues is the actual remedy
-    /// ("warning the operator alone is not a remedy here"). Before it,
-    /// deleting the `with_workspace_notes(...)` line from `dispatch()`
-    /// built clean and left the whole crate green.
-    ///
-    /// The doc comment it replaces claimed the site "is NOT reachable from
-    /// a unit test: it sits past role loading and model resolution". Half
-    /// of that was false: model resolution runs AFTER the prompt is
-    /// assembled. So this drives the real `dispatch()` with a REAL built-in
-    /// role out of a temp `DARKMUX_HOME`, and a `config_path` naming a
-    /// registry file that does not exist — `try_resolve_unmanaged_target`
-    /// folds that to `Ok(None)` (local container path) while
-    /// `resolve_dispatch_model_internal` hard-stops on it, so the dispatch
-    /// reaches the prompt, the seam captures it, and the run bails at model
-    /// selection without contacting LMStudio or Docker.
-    ///
-    /// Red-prove by deleting the `with_workspace_notes` assignment in
-    /// `dispatch()` — not by touching the builder.
     #[test]
     #[serial]
     fn dispatch_appends_the_no_git_note_at_the_call_site() {
@@ -3185,10 +2651,9 @@
         unsafe { std::env::set_var("DARKMUX_HOME", home.path()) };
 
         let mut opts = dispatch_preflight_probe_opts();
-        // A real built-in role, so role loading + prompt resolution succeed.
+        // A real built-in role, so role loading and prompt resolution succeed.
         opts.role_id = "coder".to_string();
-        // A registry path that does not exist ⇒ the dispatch bails at model
-        // resolution, which is the step AFTER prompt assembly.
+        // A missing registry file: the dispatch bails at model resolution, after prompt assembly.
         opts.config_path = Some(
             home.path()
                 .join("no-such-profiles-2294.json")
@@ -3225,9 +2690,6 @@
         );
     }
 
-    /// The negative half: an ordinary directory workdir must leave the role
-    /// prompt alone. Without it, a call site mutated to append the note
-    /// unconditionally would still pass the positive test above.
     #[test]
     #[serial]
     fn dispatch_appends_no_note_at_the_call_site_for_a_plain_workdir() {
@@ -3267,58 +2729,9 @@
         );
     }
 
-    // ─── #2162: --resume-from validation must run BEFORE model selection ──
 
-    /// **This is the ORDER test, not just a refusal test.** #2162 found
-    /// `dispatch()` validated `--resume-from` only after model selection
-    /// (a real LMStudio residency reconcile) and after workspace/`host_out`
-    /// creation — so a resume that was always going to be refused paid for
-    /// a full model evict+load first. Checking the error TEXT alone can't
-    /// tell the two orderings apart (both orderings eventually return an
-    /// error), so this drives the REAL `dispatch()` with TWO independent,
-    /// distinguishable failure triggers armed at once:
-    ///
-    ///   - `resume_from` names a dir with NO `checkpoint.json` → fails with
-    ///     "RESUME CHECKPOINT NOT FOUND" if the resume gate runs at all.
-    ///   - `config_path` names a profiles registry that does not exist →
-    ///     fails with "model selection failed" if model selection is
-    ///     REACHED (`resolve_dispatch_model_internal` hard-stops on a
-    ///     missing registry file, same trick
-    ///     `dispatch_appends_the_no_git_note_at_the_call_site` above uses —
-    ///     this never touches a real LMStudio instance either way).
-    ///
-    /// Only ONE of these can be the error that surfaces, and which one it
-    /// is says which step ran FIRST. If the resume-checkpoint hoist were
-    /// ever reverted (the call moved back to its pre-#2162 spot, after
-    /// model selection), this test goes red: the error becomes "model
-    /// selection failed" instead, because model selection would run to
-    /// completion (well, failure) before the resume gate ever got a turn.
-    /// A test asserting only "dispatch() returns an error" — or only that
-    /// the error mentions resume — cannot catch that regression; this one
-    /// can, because it names the SPECIFIC error that only the correct
-    /// ordering produces.
-    ///
-    /// **What this test's discriminating power RESTS ON — read before
-    /// touching either.** The whole thing hinges on the nonexistent
-    /// `config_path` being a HARD STOP at model selection. It is today:
-    /// `resolve_selected_profile_model` turns a registry-load failure into
-    /// `Ok(None)`, and the container path's `resolve_dispatch_model_internal`
-    /// then raises the loud #1269 hard stop with the file named. If that
-    /// ever softens into a FALLBACK (probe whatever LMStudio has loaded,
-    /// use a built-in default profile), this test goes SILENTLY VACUOUS —
-    /// model selection would then SUCCEED under either ordering, the second
-    /// assertion could never fire, and a reverted hoist would sail through
-    /// green. It would also start touching the operator's real LMStudio,
-    /// which is the other reason the arming matters. Keep the hard stop, or
-    /// re-arm this test against whatever replaces it.
-    ///
-    /// Both workspace shapes are covered, because they are validated
-    /// against DIFFERENT paths (see `auto_workspace_path`'s doc): the
-    /// no-`--workdir` case passes a derived auto-tempdir name, the
-    /// `--workdir` case passes the canonicalized operator path. Ordering is
-    /// the property under test in both, and `--workdir` is the one that
-    /// matters operationally — a no-`--workdir` resume can never succeed at
-    /// all, so it is the `--workdir` ordering a real operator relies on.
+    /// Rests on a missing `config_path` being a hard stop at model selection: were that a fallback, this
+    /// test would go vacuous and touch the real LM Studio. Why: #2162.
     #[test]
     #[serial]
     fn dispatch_internal_resume_from_validates_before_model_selection() {
@@ -3326,12 +2739,8 @@
         let prev = std::env::var("DARKMUX_HOME").ok();
         unsafe { std::env::set_var("DARKMUX_HOME", home.path()) };
 
-        // No checkpoint.json written in either resume dir — `validate_
-        // resume_checkpoint` refuses with RESUME CHECKPOINT NOT FOUND the
-        // instant it is given the chance to run.
         let resume_from = TempDir::new().unwrap();
-        // Canonicalized so `validate_workdir`'s symlink check has nothing
-        // to object to (macOS puts TempDirs under /var, a firmlink).
+        // Canonicalized so `validate_workdir`'s symlink check passes (macOS TempDirs sit under a firmlink).
         let workdir = TempDir::new().unwrap();
         let workdir_path = workdir.path().canonicalize().unwrap();
 
@@ -3340,9 +2749,6 @@
             opts.role_id = "coder".to_string(); // a real built-in role
             opts.resume_from = Some(resume_from.path().to_path_buf());
             opts.workdir = workdir;
-            // Armed but must never be reached: a registry path that doesn't
-            // exist would fail model selection with "model selection failed"
-            // — the tell that model selection ran before the resume gate did.
             opts.config_path = Some(
                 home.path()
                     .join("no-such-profiles-2162.json")
@@ -3367,10 +2773,6 @@
             ("no --workdir (auto tempdir workspace)", &auto_tempdir_case),
             ("--workdir (operator-named workspace)", &workdir_case),
         ] {
-            // POSITIVE: the error is the checkpoint gate's, named — both
-            // the gate's own greppable text and the context `dispatch()`
-            // wraps that call in, so a same-worded error raised from some
-            // OTHER call site could not satisfy this.
             assert!(
                 msg.contains("RESUME CHECKPOINT NOT FOUND"),
                 "[{case}] the resume gate must be the thing that refuses — it never got a \
@@ -3381,8 +2783,6 @@
                 "[{case}] the refusal must come from dispatch()'s own --resume-from gate, \
                  identified by the context it wraps that call in: {msg}"
             );
-            // NEGATIVE: and the armed model-selection failure never fired,
-            // which is what pins the ORDER rather than merely the refusal.
             assert!(
                 !msg.contains("model selection failed"),
                 "[{case}] model selection must never run for a resume that was always going \
@@ -3392,12 +2792,6 @@
         }
     }
 
-    /// (#2947) Both host-side dispatch primitives refuse an unregistered
-    /// value in every `Dispatch`-scope setting FIRST, with the registry's
-    /// message, even with `skip_preflight` set (that flag skips the Docker
-    /// probe, never the bad-config refusal). Every model-bearing path
-    /// (radio, acp, mission steps, crawl units, lab providers, the fleet
-    /// runner) routes through one of these two.
     #[serial_test::serial]
     #[test]
     fn both_dispatch_primitives_refuse_bad_enum_config_first() {
@@ -3430,14 +2824,11 @@
         assert!(exercised >= 3, "only {exercised} Dispatch-scope settings exercised");
     }
 
-    /// Opts that reach `dispatch()`'s workdir preflight and then bail: a
-    /// role id no manifest declares, and `skip_preflight` so no Docker
-    /// daemon is contacted on the way.
+    /// A role id no manifest declares, and `skip_preflight`, so no Docker daemon is contacted.
     fn dispatch_preflight_probe_opts() -> crate::dispatch::DispatchOpts {
         crate::dispatch::DispatchOpts {
             declared_runtimes: Default::default(),
             finding_sites: None,
-            // (#2914) Work never runs on the utility model.
             allow_utility_model: false,
             remote_origin: None,
             live_channel: true,
@@ -3473,33 +2864,7 @@
         }
     }
 
-    // ─── #2561: --resume-from on the unmanaged-endpoint single-shot path must refuse
-    //     BEFORE the HTTP call, not silently ignore the flag ──────────────
 
-    /// **This is the ORDER test, not just a refusal test** — the same
-    /// discipline as `dispatch_internal_resume_from_validates_before_
-    /// model_selection` above, for a different bypass of the same promise.
-    /// #2561 found that a tool-less role resolving to a remote endpoint
-    /// (the `dispatch_unmanaged` single-shot fork) returned from `dispatch()`
-    /// at the routing `if`/`else` — before EVER reaching the `--resume-from`
-    /// gate a few lines further down the SAME function. `dispatch_unmanaged`'s
-    /// body contains the substring "resume" zero times: no checkpoint
-    /// check, no refusal, just a fresh hosted call that spends real tokens
-    /// and reports success.
-    ///
-    /// Asserting only that `dispatch()` returns an error whose text
-    /// mentions "resume" cannot tell "refused before the call" apart from
-    /// "the mock server itself returned an error body containing that
-    /// word" — both produce an `Err` with matching text. So this proves
-    /// ORDER directly, the same way the #2162 test above proves it for
-    /// model selection: a real loopback HTTP server stands in for the
-    /// remote endpoint (`one_shot_http_mock`, already used by the
-    /// `probe_unmanaged_endpoint` tests below), and its `rx` channel only
-    /// fires once the mock has ACCEPTED A CONNECTION and read a complete
-    /// request. If the refusal check were ever deleted, or moved to run
-    /// only after `dispatch_unmanaged`'s HTTP call, the call would reach the
-    /// mock and `rx.recv_timeout` would return the captured request
-    /// instead of timing out — redding this test.
     #[test]
     #[serial]
     fn dispatch_unmanaged_refuses_resume_from_before_the_http_call() {
@@ -3509,11 +2874,6 @@
         let prev = std::env::var("DARKMUX_HOME").ok();
         unsafe { std::env::set_var("DARKMUX_HOME", home.path()) };
 
-        // A profiles registry whose default (and only) profile resolves to a
-        // REMOTE endpoint pointed at the mock server above — the same shape
-        // `resolve_context_window_internal_unaffected_by_invalid_sibling_crew`
-        // uses for a "cloud" profile, but here it's the DEFAULT so
-        // `try_resolve_unmanaged_target` actually routes onto it.
         let tmp = TempDir::new().unwrap();
         let pf = tmp.path().join("profiles.json");
         std::fs::write(
@@ -3528,8 +2888,6 @@
         )
         .unwrap();
 
-        // No checkpoint.json written in this dir — deliberately irrelevant:
-        // the fix must refuse on the FLAG alone, before ever reading it.
         let resume_from = TempDir::new().unwrap();
 
         let mut opts = dispatch_preflight_probe_opts();
@@ -3549,9 +2907,6 @@
             }
         }
 
-        // POSITIVE: the refusal names the unmanaged-endpoint single-shot path as the
-        // reason, and carries the same promise the container-path gate
-        // states — this makes that promise true here too.
         assert!(
             msg.contains("not supported on the unmanaged-endpoint single-shot dispatch path"),
             "must name the unmanaged-endpoint single-shot path as the reason: {msg}"
@@ -3564,10 +2919,7 @@
             "must carry the same promise the container-path gate states: {msg}"
         );
 
-        // ORDER, not just refusal: the mock must never have been contacted.
-        // A regression that deleted the check (or left it running only
-        // after `dispatch_unmanaged`'s HTTP call) would let this recv succeed
-        // with the captured request instead of timing out.
+        // The mock's channel fires only after it read a request, so a timeout proves no HTTP call went out.
         match rx.recv_timeout(std::time::Duration::from_millis(300)) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Ok(request) => panic!(
@@ -3578,10 +2930,6 @@
         }
     }
 
-    /// `one_call_context` answers from the route `dispatch` takes: a
-    /// tool-less role on an unmanaged endpoint is one call, with the selected
-    /// model's window and the system prompt it would send (the specialist
-    /// preamble included); a forced container or a managed target is not.
     #[test]
     #[serial]
     fn one_call_context_follows_the_dispatch_route() {
@@ -3626,10 +2974,6 @@
         assert_eq!(local.unwrap(), None, "a managed target runs in the container");
     }
 
-    /// (#3448) A model on a Tensorfold endpoint never takes the managed
-    /// (LM Studio) route: a tool-less role on it is one call to the server's
-    /// loopback port, and routing alone starts nothing (the dispatch makes
-    /// the model resident after its `dispatch.start`).
     #[test]
     #[serial]
     fn a_tensorfold_target_takes_the_request_path_and_routing_starts_nothing() {
@@ -3663,12 +3007,6 @@
         );
     }
 
-    /// (#3448) The single-shot path end to end against a stand-in Tensorfold:
-    /// the first dispatch starts the server between `dispatch.start` and its
-    /// call (`dispatch.model.start`, then `.ready`) and sends the model under
-    /// its `darkmux:` name; the second finds it resident and writes no model
-    /// record; an unverified engine release ends the dispatch with a
-    /// `dispatch.error` carrying `code: engine_unavailable`.
     #[test]
     #[serial]
     fn a_tensorfold_dispatch_starts_the_server_then_reuses_it() {
@@ -3796,8 +3134,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(at("dispatch.start") < at("dispatch.model.start"), "{first_actions:?}");
         assert!(at("dispatch.model.start") < at("dispatch.model.ready"), "{first_actions:?}");
         assert!(at("dispatch.model.ready") < at("dispatch.complete"), "{first_actions:?}");
-        // Labeled by where the server darkmux started serves, as every
-        // other path labels it, never as a remote host.
         let start = actions(&first_session).into_iter().find(|r| r["action"] == "dispatch.start").expect("dispatch.start");
         let label = darkmux_flow::unmanaged_route_label(&format!("127.0.0.1:{port}"), "TensorFold/m");
         assert_eq!(start["payload"]["endpoint"], label, "{start}");
@@ -3816,11 +3152,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(names(&refused_recs).contains(&"dispatch.start".to_string()), "the refusal follows its dispatch.start");
     }
 
-    /// (#3448) The container path makes an engine server's model resident
-    /// after its `dispatch.start`: a refusal (here an unverified release)
-    /// closes the dispatch with one `dispatch.error` carrying the refusal's
-    /// code, and a brain on no engine server makes nothing resident and
-    /// closes nothing.
     #[test]
     #[serial]
     fn the_container_path_closes_an_engine_refusal_with_its_code() {
@@ -3898,10 +3229,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(records[1]["level"], "error", "{}", records[1]);
     }
 
-    /// (#3504) The terminal of a dispatch that made no model resident: a
-    /// refusal carries its code (a queued wait that timed out is `busy`),
-    /// and a queued wait its run's stop ended is a `dispatch.error` with no
-    /// code (the stop is named by its own rule), never a refusal.
     #[test]
     fn a_dispatch_whose_wait_was_stopped_ends_in_dispatch_error_with_no_code() {
         use crate::engine_dispatch::{EngineRefusal, NotResident};
@@ -3916,8 +3243,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(crate::engine_dispatch::refusal_code(&stopped.into_error()), None);
     }
 
-    /// (#3448 PR 4 review) The container path names the model the way the
-    /// server answers to it: `darkmux:<id>` on a Tensorfold endpoint.
     #[test]
     fn the_container_path_sends_a_tensorfold_model_under_its_darkmux_name() {
         let pm: darkmux_types::ProfileModel = {
@@ -3936,8 +3261,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!((model.as_str(), profile.as_str()), ("darkmux:TensorFold/m", "p"));
     }
 
-    /// (#3453) A model on a Flint endpoint takes the request path, as a
-    /// Tensorfold one does, and routing alone starts nothing.
     #[test]
     #[serial]
     fn a_flint_target_takes_the_request_path_and_routing_starts_nothing() {
@@ -3971,12 +3294,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#3453) The single-shot path end to end against a stand-in rec
-    /// install (temp `DARKMUX_HOME` and `XDG_DATA_HOME`, a fake `rec` named by
-    /// `DARKMUX_FLINT_BIN`): the first dispatch starts rec's `rec-mlx serve
-    /// flint` between `dispatch.start` and its call and sends the model as
-    /// `flint`; the second reuses it; with rec's own server up, a dispatch
-    /// ends `dispatch.error` with `code: engine_in_use`.
     #[test]
     #[serial]
     fn a_flint_dispatch_starts_recs_server_then_reuses_it_and_refuses_recs_own() {
@@ -4005,8 +3322,7 @@ S(("127.0.0.1", port), H).serve_forever()
             std::env::set_var("XDG_DATA_HOME", root.path().join("share"));
         }
         let _ = rec;
-        /// Every server the dispatch started is killed when the test ends,
-        /// pass or fail.
+        /// Kills every server the dispatch started when the test ends, pass or fail.
         struct Reap(std::path::PathBuf);
         impl Drop for Reap {
             fn drop(&mut self) {
@@ -4079,11 +3395,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(terminal["payload"]["code"], "engine_in_use", "{terminal}");
     }
 
-    /// (#3574, contract 4) The single-shot path end to end with rec's own
-    /// server up and serving the profile's revision at its `n_ctx`: the
-    /// request goes to rec's server, as `flint`, with rec's key; darkmux
-    /// starts nothing and writes no `dispatch.model.*` record, and the key
-    /// is in no flow record.
     #[test]
     #[serial]
     fn a_flint_dispatch_goes_to_recs_own_server_when_it_serves_the_model() {
@@ -4093,7 +3404,6 @@ S(("127.0.0.1", port), H).serve_forever()
         let _rec = crate::engine_dispatch::tests::fake_rec(root.path(), "0.1.0");
         let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let (ours, recs) = (free(), free());
-        // rec's own server, which darkmux did not start.
         let own_requests = root.path().join("own-requests.jsonl");
         let py = crate::engine_dispatch::tests::stable_script("rec_mlx.py", crate::engine_dispatch::tests::REC_MLX_PY);
         let own = std::process::Command::new("python3")
@@ -4178,8 +3488,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(actions.contains(&"dispatch.complete"), "{actions:?}");
         assert!(!actions.iter().any(|a| a.starts_with("dispatch.model.")), "{actions:?}");
         assert!(!records.contains("placeholder-key-for-tests"), "the key is in no flow record");
-        // Both bookends name where the request went: rec's port, never the
-        // profile's.
         for action in ["dispatch.start", "dispatch.complete"] {
             let record = mine.iter().find(|r| r["action"] == action).unwrap_or_else(|| panic!("{action}"));
             let endpoint = record["payload"]["endpoint"].as_str().unwrap_or_default();
@@ -4188,13 +3496,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#3574) The container path sends a model rec's own server serves
-    /// there: `container_brain_route` (run before its `dispatch.start`) moves
-    /// the hosted brain to rec's server, so the container's `--chat-url`
-    /// (`agentic_brain_flags`, the `remote_chat_url` its run config carries)
-    /// and every route label name it, and the auth the container is handed
-    /// (`remote_needs_auth`) is rec's key. On darkmux's own route nothing
-    /// moves.
     #[test]
     #[serial]
     fn the_container_path_routes_its_brain_and_credential_to_recs_own_server() {
@@ -4248,8 +3549,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(mine_auth, None, "darkmux's own server takes no key");
     }
 
-    /// (#3453) The container path names a Flint model `flint`, the name
-    /// rec's server answers to.
     #[test]
     fn the_container_path_sends_a_flint_model_as_flint() {
         let pm: darkmux_types::ProfileModel = {
@@ -4267,10 +3566,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!((model.as_str(), profile.as_str()), ("flint", "p"));
     }
 
-    /// (#3448 PR 4 review) The container path makes a Tensorfold model
-    /// resident before it launches the container. Its body needs Docker to
-    /// run, so this reads the source: `run_container` calls
-    /// `engine_resident`, before `launch_container`.
     #[test]
     fn the_container_path_starts_the_engine_server_before_the_container() {
         let src = include_str!("dispatch_internal.rs");
@@ -4286,21 +3581,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(body_of("container_model_resident").contains("engine_resident("), "through the engine's own start");
     }
 
-    // ─── #1645 fix-pass MUST FIX 1 (fuller fix): dispatch_unmanaged itself ──
 
-    /// (#1645 fix-pass review) `build_unmanaged_record_threads_mission_id_
-    /// through` (above) proves the BUILDER threads `mission_id`; it does
-    /// NOT prove `dispatch_unmanaged` — the arm actually reachable in
-    /// production today — ever calls it with a real resolved mission_id.
-    /// This drives `dispatch_unmanaged` directly (it's accessible here via
-    /// `super::*`, same module tree) through a real loopback HTTP mock
-    /// (`one_shot_http_mock`, the same helper the resume-from test above
-    /// uses), with a real on-disk phase resolving to a real mission, and
-    /// reads back every flow record it actually wrote to disk.
-    ///
-    /// Isolates `DARKMUX_HOME` (config.json / remote-budget resolution and phase
-    /// lookup) and `DARKMUX_FLOWS_DIR` (record
-    /// readback) so this never touches the operator's real `~/.darkmux`.
     #[test]
     #[serial]
     fn dispatch_unmanaged_stamps_mission_id_resolved_from_phase_on_every_record() {
@@ -4386,7 +3667,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(actions.contains(&"dispatch.complete"), "must have emitted dispatch complete: {actions:?}");
     }
 
-    /// (#3125) Run `f` with `DARKMUX_REDIS_URL` pointed at `url`, restoring it.
     fn with_redis_url<T>(url: &str, f: impl FnOnce() -> T) -> T {
         let prev = std::env::var("DARKMUX_REDIS_URL").ok();
         unsafe { std::env::set_var("DARKMUX_REDIS_URL", url) };
@@ -4400,8 +3680,6 @@ S(("127.0.0.1", port), H).serve_forever()
         out
     }
 
-    /// (#3125) A hub that acks every command, and one that refuses every
-    /// connection: the two cases the `beats` promise is decided by.
     fn healthy_and_refused_hubs() -> [(String, bool); 2] {
         let (port, _log) = darkmux_flow::spawn_acking_redis_peer();
         [
@@ -4410,12 +3688,6 @@ S(("127.0.0.1", port), H).serve_forever()
         ]
     }
 
-    /// (#3125) The hosted path's `dispatch.start` promises its session beat
-    /// (`beats: true`) exactly when the emitter's first beat landed, and says
-    /// nothing when the hub refused it: a reader reads a promised beat gone as
-    /// the dispatch having ended, so a path that forgets the promise brings
-    /// the SIGKILL bug back, and one that promises a beat that never landed
-    /// abandons a live run.
     #[test]
     #[serial]
     fn dispatch_unmanaged_promises_its_beat_exactly_when_the_first_beat_landed() {
@@ -4457,7 +3729,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// The `dispatch.start` payload written for `session_id` under `flows_dir`.
     fn start_payload_on_disk(flows_dir: &std::path::Path, session_id: &str) -> serde_json::Value {
         for entry in std::fs::read_dir(flows_dir).unwrap() {
             let path = entry.unwrap().path();
@@ -4474,9 +3745,6 @@ S(("127.0.0.1", port), H).serve_forever()
         panic!("no dispatch.start for {session_id} under {}", flows_dir.display());
     }
 
-    /// (#3125) The container path's start payload, the part of it Docker does
-    /// not decide: it promises the beat exactly when its emitter's first beat
-    /// landed, and keeps the endpoint and resume provenance it always carried.
     #[test]
     #[serial]
     fn the_container_start_promises_its_beat_exactly_when_the_first_beat_landed() {
@@ -4500,9 +3768,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// Two missions launching the SAME config run the same step `s1-1645`
-    /// under two sessions, one per run: `dispatch_unmanaged` runs under its
-    /// caller's session, whichever arm the resolved profile routes to.
     #[test]
     #[serial]
     fn dispatch_unmanaged_scopes_a_config_derived_session_id_by_mission_so_two_missions_diverge() {
@@ -4528,9 +3793,7 @@ S(("127.0.0.1", port), H).serve_forever()
             std::env::set_var("DARKMUX_FLOWS_DIR", flows_dir.path());
         }
 
-        // The SAME config-derived default `dispatch_opts_for` hands an
-        // unconfigured `dispatch.internal` step — literal out of the
-        // mission config document, identical whichever mission launches it.
+        // The default `dispatch_opts_for` hands an unconfigured step, identical whichever mission launches it.
 
         let mut seen_session_ids = std::collections::HashSet::new();
         for (mission_id, phase_id) in [("mission-a-1645", "p1-a-1645"), ("mission-b-1645", "p1-b-1645")] {
@@ -4573,9 +3836,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// The one call's envelope carries the endpoint's finish reason, so a
-    /// reader can tell a reply cut at its cap from one that stopped on its
-    /// own. A reply that names none carries no key.
     #[test]
     #[serial]
     fn the_one_call_envelope_carries_the_finish_reason() {
@@ -4615,9 +3875,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(seen, vec![Some(serde_json::json!("length")), None]);
     }
 
-    /// The error the PRODUCTION mapping raises for a reply with HTTP `status`
-    /// and `body`: [`classify_hosted_response`], then, for a retried class,
-    /// the error [`exhausted_hosted_error`] gives once the retries ran out.
     fn classified_hosted_error(status: Option<u16>, body: &str) -> anyhow::Error {
         match classify_hosted_response(status, body.as_bytes()) {
             Err(HostedCallError::Other(e)) => e,
@@ -4631,19 +3888,13 @@ S(("127.0.0.1", port), H).serve_forever()
     const HTML_404: &str = "<html><body><h1>404 Not Found</h1></body></html>";
     const HTML_502: &str = "<html><body><h1>502 Bad Gateway</h1></body></html>";
 
-    /// (#2925) The one charging policy, class by class, keyed on the HTTP
-    /// STATUS (what curl reports), never the body's `error.code`, which the
-    /// providers disagree on. Charged: a timeout or dropped reply after
-    /// sending, and any 5xx but 503. Not charged: a failure before sending,
-    /// every 4xx, a 429, and a 503 (shed load).
+    /// (#2925) Keyed on the HTTP status curl reports, never the body's `error.code`, which providers disagree on.
     #[test]
     fn call_may_have_spent_charges_only_calls_the_endpoint_may_have_processed() {
-        // Charged, by curl exit.
         for exit in [28, 52, 56, 55, 18] {
             let e = failure(curl_failure_kind(exit), describe_curl_failure("u", exit, ""));
             assert!(call_may_have_spent(&e), "curl exit {exit} came after the request went out");
         }
-        // Charged, by status, whatever the body says (or does not).
         for (status, body, what) in [
             (500, OPENAI_500, "an OpenAI 500 (code null)"),
             (500, AZURE_500, "an Azure 500 (code a string)"),
@@ -4653,12 +3904,10 @@ S(("127.0.0.1", port), H).serve_forever()
         ] {
             assert!(call_may_have_spent(&classified_hosted_error(Some(status), body)), "{what}");
         }
-        // Not charged, by curl exit (nothing was sent).
         for exit in [6, 7, 35, 60, 3] {
             let e = failure(curl_failure_kind(exit), describe_curl_failure("u", exit, ""));
             assert!(!call_may_have_spent(&e), "curl exit {exit} failed before the request went out");
         }
-        // Not charged, by status.
         for (status, body, what) in [
             (404, HTML_404, "an HTML 404"),
             (400, OPENAI_500, "a 400 whose body looks like a 500"),
@@ -4671,7 +3920,6 @@ S(("127.0.0.1", port), H).serve_forever()
         ] {
             assert!(!call_may_have_spent(&classified_hosted_error(Some(status), body)), "{what}");
         }
-        // No status: the body's own shape decides, as before.
         assert!(!call_may_have_spent(&classified_hosted_error(None, r#"{"error":{"code":503,"message":"overloaded"}}"#)), "body 503");
         assert!(!call_may_have_spent(&classified_hosted_error(None, r#"{"error":{"code":429,"message":"slow"}}"#)), "body 429");
         assert!(!call_may_have_spent(&classified_hosted_error(None, r#"{"error":{"code":401,"message":"no"}}"#)), "body 401");
@@ -4682,8 +3930,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(call_may_have_spent(&failure(HostedFailure::Unanswered, "x").context("wrapped")), "context keeps the class");
     }
 
-    /// The exhausted-retries text names what actually ran out: a 503 is not
-    /// "rate-limited (429)", and each maps to its own uncharged class.
     #[test]
     fn exhausted_retries_name_their_own_cause() {
         let shed = classified_hosted_error(Some(503), r#"{"error":{"message":"overloaded"}}"#);
@@ -4695,8 +3941,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!((kind(&shed), kind(&limited)), (Some(HostedFailure::Shed), Some(HostedFailure::RateLimited)));
     }
 
-    /// The charge is the conservative no-usage charge for a possibly
-    /// processed call, and exactly 0 for one that was not.
     #[test]
     fn unanswered_hosted_spend_is_conservative_or_zero() {
         let body = serde_json::json!({"messages": [{"role": "user", "content": "hello"}]});
@@ -4709,13 +3953,9 @@ S(("127.0.0.1", port), H).serve_forever()
 
     use crate::budget::tests::status_http_mock;
 
-    /// End to end through the real curl path: a 500 charges, a 401 does not,
-    /// and a refused connection (nothing listening) does not.
     #[test]
     #[serial]
     fn dispatch_unmanaged_charges_by_http_status_not_by_body_code() {
-        // Charged: provider 500 shapes whose `error.code` a body-keyed policy
-        // misses (null, a string), and an HTML 502.
         for (status, body) in [
             ("500 Internal Server Error", OPENAI_500),
             ("500 Internal Server Error", AZURE_500),
@@ -4727,7 +3967,6 @@ S(("127.0.0.1", port), H).serve_forever()
             assert_eq!(charged, Some(unreported), "{status} {body}: the endpoint may have processed it");
             assert_eq!(sources, vec!["absent"], "{status} {body}");
         }
-        // Not charged: an HTML 404, and a 401 whose body claims a 500.
         for (status, body) in [
             ("404 Not Found", HTML_404),
             ("401 Unauthorized", r#"{"error":{"code":500,"message":"body says 500"}}"#),
@@ -4736,7 +3975,6 @@ S(("127.0.0.1", port), H).serve_forever()
             assert!(result.is_err());
             assert_eq!((charged, sources.len()), (None, 0), "{status}: rejected, not processed");
         }
-        // Not charged: nothing listening, so nothing was sent.
         let dead = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://127.0.0.1:{}/v1/chat/completions", l.local_addr().unwrap().port())
@@ -4746,8 +3984,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!((charged, sources.len()), (None, 0), "a refused connection never sent anything");
     }
 
-    /// A loopback server that takes the request and never answers: the
-    /// hosted call is sent, then times out. Dropping the sender frees it.
+    /// Takes the request and never answers; dropping the sender frees it.
     fn silent_http_mock() -> (String, std::sync::mpsc::Sender<()>) {
         use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4762,18 +3999,11 @@ S(("127.0.0.1", port), H).serve_forever()
         (format!("http://127.0.0.1:{port}/v1/chat/completions"), release)
     }
 
-    /// Run `dispatch_unmanaged` against `base_url` with a per-dispatch cap of
-    /// one token, so ANY charge breaches it and reports what it charged.
-    /// Returns the dispatch's result, the `spent` figure of the cap breach it
-    /// reported, what an unreported call would be charged, and the
-    /// `token_source` of every usage record it wrote.
     fn run_capped_hosted_dispatch(base_url: &str) -> (Result<DispatchResult>, Option<u64>, u64, Vec<String>) {
         let (result, charged, unreported, sources, _) = run_capped_hosted_dispatch_within(base_url, 1);
         (result, charged, unreported, sources)
     }
 
-    /// [`run_capped_hosted_dispatch`] with the dispatch's total timeout
-    /// given, also returning the action of every flow record it wrote.
     fn run_capped_hosted_dispatch_within(
         base_url: &str,
         timeout_seconds: u32,
@@ -4818,7 +4048,6 @@ S(("127.0.0.1", port), H).serve_forever()
         let unreported = crate::budget::conservative_hosted_spend(
             None,
             single_shot_cap(opts.max_completion_tokens, None),
-            // (#3211) The body as sent: a chat-completions call streams.
             &crate::direct_stream::stream_body(
                 &single_shot_body(target.dialect, "gpt-remote", "system prompt", &opts.message, opts.max_completion_tokens, None),
                 crate::direct_stream::Shape::Chat,
@@ -4838,10 +4067,7 @@ S(("127.0.0.1", port), H).serve_forever()
         (result, charged, unreported, sources, actions)
     }
 
-    /// (#3296) A loopback server that answers a streamed call with its
-    /// headers and one event, then goes silent with the connection open: a
-    /// model server whose generate thread died mid-reply. It first sends
-    /// `beats` more keepalive comments, `every` apart. Dropping the sender
+    /// (#3296) Sends its headers and one event, then goes silent with the connection open; dropping the sender
     /// frees it.
     fn stalled_stream_http_mock(beats: u32, every: Duration) -> (String, std::sync::mpsc::Sender<()>) {
         use std::io::{Read, Write as IoWrite};
@@ -4866,10 +4092,6 @@ S(("127.0.0.1", port), H).serve_forever()
         (format!("http://127.0.0.1:{port}/v1/chat/completions"), release)
     }
 
-    /// (#3296) A streamed call whose server goes silent mid-reply ends once
-    /// no byte has arrived for `runtime.inactivity_timeout_seconds`, with an
-    /// error naming the cutoff, long before curl's total timeout; the
-    /// dispatch still ends with its terminal `dispatch.error`.
     #[test]
     #[serial]
     fn a_stream_that_goes_silent_ends_at_the_inactivity_cutoff() {
@@ -4885,9 +4107,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(actions.iter().any(|a| a == "dispatch.error"), "terminal dispatch.error: {actions:?}");
     }
 
-    /// (#3296) A loopback server that sends its headers, holds silent for
-    /// `prefill` (LM Studio sends no body byte while it prefills), then
-    /// streams a whole chat reply and closes.
+    /// (#3296) LM Studio sends no body byte while it prefills: this holds silent for `prefill`, then streams.
     fn slow_prefill_http_mock(prefill: Duration) -> String {
         use std::io::{Read, Write as IoWrite};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4908,8 +4128,6 @@ S(("127.0.0.1", port), H).serve_forever()
         format!("http://127.0.0.1:{port}/v1/chat/completions")
     }
 
-    /// A loopback endpoint that answers every request with a 429, counting
-    /// the requests it took.
     fn rate_limited_http_mock() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{Read, Write as IoWrite};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4934,10 +4152,6 @@ S(("127.0.0.1", port), H).serve_forever()
         (format!("http://127.0.0.1:{port}/v1/chat/completions"), taken)
     }
 
-    /// An operator's stop during the rate-limit backoff (30 s after a 429,
-    /// then 60, then 120) ends the call at once, and nothing more is sent:
-    /// before, the backoff slept its whole length and then sent one more
-    /// request, holding a stopped run for minutes.
     #[test]
     #[serial]
     fn a_stop_during_the_rate_limit_backoff_returns_at_once_and_sends_nothing_more() {
@@ -4970,9 +4184,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1, "no request after the stop");
     }
 
-    /// The cutoff arms at the first body byte: a prefill that sends nothing
-    /// for longer than the cutoff, then streams its reply, is not cut. Before
-    /// the first byte, the call's total timeout is the bound.
     #[test]
     #[serial]
     fn a_silent_prefill_before_the_first_byte_is_not_cut() {
@@ -4984,8 +4195,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(crate::single_shot::extract_reply(&reply).content, "Hello");
     }
 
-    /// The cutoff counts silence, not the call's length: a stream that keeps
-    /// sending keepalive comments past the cutoff is not ended by it.
     #[test]
     #[serial]
     fn a_stream_sending_keepalives_outlives_the_inactivity_cutoff() {
@@ -5000,7 +4209,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!err.contains("runtime.inactivity_timeout_seconds"), "kept alive past 1 s: {err}");
     }
 
-    /// `0` means unbounded, as every darkmux zero-knob does.
     #[test]
     #[serial]
     fn a_zero_inactivity_budget_never_cuts_a_silent_stream() {
@@ -5015,10 +4223,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!err.contains("runtime.inactivity_timeout_seconds"), "no cutoff at 0: {err}");
     }
 
-    /// (#2925) A hosted call that was sent and timed out is charged ONCE, the
-    /// conservative way a reply with no usage is: one `absent` usage record
-    /// (the endpoint's window counts it as a call) and the granted cap plus
-    /// the estimated prompt against the dispatch's cap.
     #[test]
     #[serial]
     fn a_timed_out_hosted_call_is_charged_once() {
@@ -5029,8 +4233,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(sources, vec!["absent"], "one usage record, marked absent");
     }
 
-    /// The per-dispatch cap is settled exactly once for an unanswered call,
-    /// however it is reached: the helper's charge is the whole charge.
     #[test]
     #[serial]
     fn an_unanswered_call_settles_the_dispatch_cap_exactly_once() {
@@ -5060,8 +4262,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(expected >= u64::from(single_shot_cap(opts.max_completion_tokens, None)), "at least the granted cap");
     }
 
-    /// The inverse: a completed call still charges exactly once, by what the
-    /// provider reported, with a `provider` usage record and no second one.
     #[test]
     #[serial]
     fn a_completed_hosted_call_still_charges_exactly_once() {
@@ -5074,20 +4274,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(sources, vec!["provider"], "one usage record");
     }
 
-    // ─── #2580 review finding: the SECOND unguarded route into
-    //     `dispatch_unmanaged` — `dispatch_local_single_shot` ignored
-    //     `resume_from` exactly as `dispatch()`'s pre-fix branch did ───────
 
-    /// `dispatch_local_single_shot` is `dispatch_routed_via`'s substitutable
-    /// `local_dispatch` primitive (see its own doc comment) — not just
-    /// radio's private helper — so an unguarded `resume_from` here is the
-    /// same #2561 bypass reintroduced verbatim for the next caller. Same
-    /// ORDER discipline as `dispatch_unmanaged_refuses_resume_from_before_
-    /// the_http_call` above: a real loopback HTTP mock stands in for the
-    /// remote endpoint, and the assertion is that its `rx` channel NEVER
-    /// receives a request, not merely that the call returns an `Err`
-    /// containing the right words (which a mock error body could also
-    /// produce).
     #[test]
     #[serial]
     fn dispatch_local_single_shot_refuses_resume_from_before_the_http_call() {
@@ -5111,8 +4298,6 @@ S(("127.0.0.1", port), H).serve_forever()
         )
         .unwrap();
 
-        // No checkpoint.json here either — the fix must refuse on the FLAG
-        // alone, before ever reading it.
         let resume_from = TempDir::new().unwrap();
 
         let mut opts = dispatch_preflight_probe_opts();
@@ -5154,108 +4339,8 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// **Sound within a bounded scope, honestly scoped where it isn't.**
-    /// `dispatch_unmanaged` is a module-PRIVATE `fn` (see its own `fn
-    /// dispatch_unmanaged(` declaration, pinned bare/non-`pub` below), so
-    /// Rust's visibility rule — a private item is visible to its defining
-    /// module AND ALL of that module's DESCENDANTS — puts every possible
-    /// call site inside either this file or a module this file declares.
-    /// This file declares exactly one descendant module, its own
-    /// `#[cfg(test)] mod tests` (this very file), pinned below too — so
-    /// "every call site lives in this file" is an ENUMERATION over real,
-    /// asserted invariants, not a hopeful claim.
-    ///
-    /// (#2580 round 2 proved the prior version of this doc claimed more
-    /// than the code delivered: adding `pub mod e6_child;` here with an
-    /// unguarded call inside compiled and passed the pre-pin version of
-    /// this test green, because nothing pinned the descendant-module set;
-    /// flipping `fn` to `pub fn` did too, because `"fn dispatch_unmanaged("`
-    /// is *also* a substring of `"pub fn dispatch_unmanaged("` and nothing
-    /// pinned visibility. Both are pinned now — the two assertions
-    /// immediately after the sanity check below.)
-    ///
-    /// The scan then finds every genuine CALL to `dispatch_unmanaged(` — the
-    /// identifier, not a longer name that merely contains it, at a real
-    /// code position (comments and string literals are lexically skipped
-    /// via `skip_non_code_span`, not just line-matched, so a comment or
-    /// string mentioning the name can't be mistaken for a call), tolerant
-    /// of whitespace between the name and the opening paren — maps each
-    /// one back to its enclosing top-level function by brace-matching, and
-    /// requires an `if` block (found the same lexical way) whose CONDITION
-    /// mentions `resume_from`, whose block closes BEFORE the call, and
-    /// whose block contains a diverging construct (`bail!`/`return
-    /// Err`/`panic!`) AND EITHER the shared refusal anchor directly OR a
-    /// call to the one named helper (`RESUME_FROM_GUARD_ALLOWED_HELPER`,
-    /// see that constant's own doc) whose OWN body — read separately,
-    /// never assumed from the name — carries the anchor (#2614 review
-    /// MUST-FIX 2: this paragraph previously said the anchor had to sit
-    /// inline, which stopped being the only path once that helper-chase
-    /// exception was added) — i.e. the anchor has to sit inside the
-    /// actual guard, or inside that one named helper it calls, not merely
-    /// appear somewhere earlier in the function. A third call site added
-    /// anywhere in this file, in any of these shapes, without a real
-    /// guard fails this test by construction, not by someone remembering
-    /// to extend a list.
-    ///
-    /// **What this cannot see, named plainly:**
-    /// - **A `pub`/`pub(crate)` widening of `dispatch_unmanaged`, or a new
-    ///   descendant module.** Both are pinned by the assertions below, so
-    ///   either fails LOUD (this test breaks) rather than silently — but if
-    ///   `dispatch_unmanaged` genuinely needs wider visibility one day, this
-    ///   scan's whole premise is gone and it needs a real redesign (a
-    ///   crate-or-workspace-wide scan), not a bigger pin.
-    /// - **A reimplementation of the same "hosted single-shot HTTP call"
-    ///   behavior that never calls `dispatch_unmanaged` itself.** That needs
-    ///   its own named guard, not this one.
-    /// - **The third route the #2580 review found** —
-    ///   `darkmux dispatch --machine <peer> --resume-from`, routed through
-    ///   `dispatch_via_queue` in `darkmux-fleet` before this file's
-    ///   `dispatch()` is ever reached — which never calls `dispatch_unmanaged`
-    ///   from here at all. Filed separately as #2584, deliberately out of
-    ///   scope for this enumeration.
-    /// - **A call reached only through an alias** — binding
-    ///   `dispatch_unmanaged` to a `fn` pointer or closure and calling through
-    ///   that binding instead of the name. This scan matches the literal
-    ///   identifier `dispatch_unmanaged` followed by `(`; it does no name
-    ///   resolution or dataflow analysis, so an aliased indirect call is
-    ///   genuinely invisible to it. Not attempted — a real fix needs a
-    ///   Rust-aware analyzer, not a bigger text scan.
-    /// - **A call inside an `impl` block method or a macro body.** The
-    ///   function-span extractor only indexes column-0 `fn`/`pub fn` items,
-    ///   so a call nested inside either shape can't be mapped to an
-    ///   enclosing function — that FAILS THE TEST LOUDLY (a panic naming
-    ///   the shape) rather than silently certifying it, so this is a
-    ///   coverage gap that blocks, not a soundness hole. Extend the
-    ///   extractor if this file ever needs that shape.
-    /// - **A guard whose message text is factored into a helper function
-    ///   OTHER than the one named exception.** (#2614 review MUST-FIX 2:
-    ///   this bullet previously named "a guard whose message is factored
-    ///   into a helper" as a blind spot outright — false as of this same
-    ///   review's Also-fix, which added the one-helper chase:
-    ///   `resume_from_guard_precedes` now also follows
-    ///   `RESUME_FROM_GUARD_ALLOWED_HELPER` and reads ITS body for the
-    ///   anchor, so that specific factoring is exactly what this scan
-    ///   covers, not a blind spot.) The anchor match is still textual
-    ///   against the CALLING function's own body plus that one named
-    ///   helper's body — a call routed through any OTHER, unnamed helper
-    ///   remains genuinely invisible here. Deliberately not chased across
-    ///   an arbitrary call graph — inline the check (matching both
-    ///   existing guards' shape), route it through
-    ///   `resume_from_bare_hosted_refusal`, or extend
-    ///   `RESUME_FROM_GUARD_ALLOWED_HELPER`/this test to also scan the new
-    ///   helper; the failure message says this.
-    ///
-    /// One more honest limit, narrowed by the structural if-block
-    /// requirement above but not eliminated: the anchor match inside a
-    /// qualifying block is still TEXTUAL (does the phrase appear, after
-    /// `\`-continuation collapsing, alongside a diverging keyword), not a
-    /// real control-flow prover. A comment inside a genuinely
-    /// `resume_from`-conditioned, genuinely-diverging block that happened
-    /// to also contain the exact anchor phrase would still satisfy it —
-    /// accepted as vanishingly unlikely given how specific the phrase is,
-    /// same category `step_kinds::liveness_conformance`'s
-    /// `body.contains(site.anchor)` already accepts for that module's own
-    /// conformance checks.
+    /// (#2580, #2614) Sound because `dispatch_unmanaged` is private and this file declares no other module; blind to
+    /// calls through an alias or an unnamed helper, and an `impl` or macro body fails loudly.
     #[test]
     fn every_dispatch_unmanaged_call_site_is_guarded_against_resume_from() {
         const DEFINITION_MARKER: &str = "fn dispatch_unmanaged(";
@@ -5264,11 +4349,6 @@ S(("127.0.0.1", port), H).serve_forever()
         let src = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("reading {} for resume_from conformance: {e}", path.display()));
 
-        // Every top-level (column-0) `fn`/`pub fn` in the file, with its
-        // full body span, via the same brace-matching lexer discipline
-        // `step_kinds::liveness_conformance::fn_body` uses (comments,
-        // strings, raw strings and char literals skipped so a stray `{`/`}`
-        // inside one can't end a body early).
         let functions = top_level_function_spans(&src);
         assert!(
             functions.len() > 10,
@@ -5277,13 +4357,7 @@ S(("127.0.0.1", port), H).serve_forever()
             functions.len()
         );
 
-        // ── pin: `dispatch_unmanaged` stays module-PRIVATE ─────────────────
-        // `"fn dispatch_unmanaged("` matches as a substring of `"pub fn
-        // dispatch_unmanaged("` too, so counting occurrences alone (the
-        // pre-#2580-round-2 check) says nothing about visibility. Confirm
-        // the text on the declaration's own line, before the marker, is
-        // empty — i.e. the declaration is bare `fn dispatch_unmanaged(`, not
-        // `pub fn` / `pub(crate) fn`.
+        // `fn dispatch_unmanaged(` is a substring of `pub fn dispatch_unmanaged(`, so the line's prefix is checked.
         assert_eq!(
             src.matches(DEFINITION_MARKER).count(),
             1,
@@ -5303,12 +4377,7 @@ S(("127.0.0.1", port), H).serve_forever()
              this scan's premise is gone and it needs a real redesign, not a bigger pin."
         );
 
-        // ── pin: this file declares no descendant module other than its
-        //    own `#[cfg(test)] mod tests` ────────────────────────────────
-        // Rust visibility makes a private item visible to every descendant
-        // module, not just the defining file — #2580 round 2 proved this by
-        // adding `pub mod e6_child;` here with an unguarded call inside,
-        // which compiled and passed the pre-pin version of this test green.
+        // (#2580) A private item is visible to every descendant module, so no other module may be declared here.
         let mod_decls = top_level_mod_declarations(&src);
         assert_eq!(
             mod_decls,
@@ -5319,10 +4388,6 @@ S(("127.0.0.1", port), H).serve_forever()
              genuinely needed, this test must grow to also scan that module's file."
         );
 
-        // Every genuine CALL to `dispatch_unmanaged(` — the identifier at a
-        // real code position (comments/strings lexically skipped),
-        // tolerant of whitespace before the paren, excluding the
-        // declaration itself.
         let call_offsets = find_dispatch_unmanaged_calls(&src);
         assert!(
             !call_offsets.is_empty(),
@@ -5370,18 +4435,8 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// Collapse Rust string-literal line continuations: a `\` immediately
-    /// followed by a newline strips the newline AND all of the following
-    /// line's leading whitespace (Rust reference, "String literals" —
-    /// this is how `bail!("...long text... \` / `    more text")` compiles
-    /// down to one unbroken sentence). This repo wraps long operator-facing
-    /// messages that way throughout `dispatch_internal.rs`, so a raw-byte
-    /// substring search for a multi-word anchor would be brittle to
-    /// wherever those messages happen to be line-wrapped; normalizing
-    /// first searches what the literal actually SAYS, not how the source
-    /// happens to be formatted. Deliberately does not attempt to also
-    /// resolve `\"`, `\\`, `\n` etc. escapes — the anchors this test uses
-    /// contain none of those, so that generality isn't needed here.
+    /// Messages wrap with `\` continuations, so the anchor is matched against what the literal says; other
+    /// escapes are not resolved, since no anchor holds one.
     fn collapse_str_continuations(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         let cs: Vec<char> = s.chars().collect();
@@ -5400,18 +4455,7 @@ S(("127.0.0.1", port), H).serve_forever()
         out
     }
 
-    /// If `cs[i]` begins a `//` line comment, `/* */` block comment, raw
-    /// string, ordinary string, or char literal, returns the index just
-    /// past it — i.e. where scanning should resume. Otherwise `None`: this
-    /// index is genuine code. The ONE lexical rule every extractor in this
-    /// test module shares (`top_level_function_spans`,
-    /// `top_level_mod_declarations`, `find_dispatch_unmanaged_calls`,
-    /// `find_if_blocks`) — so a comment or string mentioning
-    /// `dispatch_unmanaged(` or `mod` cannot be treated as code by one pass
-    /// while being correctly skipped by another (the #2580 round 2 "a
-    /// comment mentioning the function name reported as an unguarded call"
-    /// false positive this generalizes away — every extractor now agrees
-    /// on what counts as code).
+    /// The one lexical rule every extractor here shares, so all of them agree on what counts as code.
     fn skip_non_code_span(cs: &[char], i: usize) -> Option<usize> {
         let c = cs[i];
         let next = cs.get(i + 1).copied();
@@ -5486,16 +4530,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// Every top-level (column-0, i.e. no leading whitespace on the `fn`/
-    /// `pub fn` keyword) function in `src`, as `(name, body_start,
-    /// body_end)` byte-offset spans (the span covers from the opening `{`
-    /// through its matching closing `}` inclusive). Shares the exact
-    /// comment/string/raw-string/char-literal skipping discipline
-    /// `step_kinds::liveness_conformance::fn_body` uses (now factored into
-    /// `skip_non_code_span`, shared with every other extractor in this
-    /// module), generalized to walk the WHOLE file once rather than
-    /// searching for one named function — this test needs "which function
-    /// contains offset X", not "give me function Y's body".
     fn top_level_function_spans(src: &str) -> Vec<(String, usize, usize)> {
         let mut spans = Vec::new();
         let cs: Vec<char> = src.chars().collect();
@@ -5506,9 +4540,6 @@ S(("127.0.0.1", port), H).serve_forever()
                 i = skip_to;
                 continue;
             }
-            // A column-0 `fn ` or `pub fn ` — i.e. this char starts a line
-            // (i == 0 or the previous char is '\n') and the line begins
-            // with one of those two keywords.
             let at_line_start = i == 0 || cs[i - 1] == '\n';
             if at_line_start {
                 let rest: String = cs[i..(i + 8).min(cs.len())].iter().collect();
@@ -5526,12 +4557,7 @@ S(("127.0.0.1", port), H).serve_forever()
                         k += 1;
                     }
                     let name: String = cs[name_start..k].iter().collect();
-                    // Scan forward from the name to this fn's opening `{`,
-                    // stepping over the signature (which may itself contain
-                    // strings/comments/nested parens/braces in generics —
-                    // none of that appears in this file's free functions,
-                    // so a plain scan for the first top-level `{` at
-                    // depth-from-signature 0 is sufficient here).
+                    // No free function's signature here holds a `{`, so the first one after the name opens the body.
                     let mut j = k;
                     let mut paren_depth = 0i32;
                     while j < cs.len() {
@@ -5581,15 +4607,6 @@ S(("127.0.0.1", port), H).serve_forever()
         spans
     }
 
-    /// Every top-level (column-0) `mod`/`pub mod`/`pub(crate) mod`
-    /// DECLARATION line in `src`, as trimmed line text — via
-    /// `skip_non_code_span`, so a `mod` appearing only in a comment or
-    /// string (e.g. a path like `runtime/src/tools/mod.rs`, or this very
-    /// doc comment) is not mistaken for a declaration. Every module
-    /// declared here is a DESCENDANT module, and Rust makes this file's
-    /// private items (including `dispatch_unmanaged`) visible to every
-    /// descendant — see `every_dispatch_unmanaged_call_site_is_guarded_
-    /// against_resume_from`'s own doc comment.
     fn top_level_mod_declarations(src: &str) -> Vec<String> {
         let cs: Vec<char> = src.chars().collect();
         let byte_offsets: Vec<usize> = src.char_indices().map(|(b, _)| b).collect();
@@ -5621,19 +4638,6 @@ S(("127.0.0.1", port), H).serve_forever()
         out
     }
 
-    /// Every call-shaped occurrence of `dispatch_unmanaged` in `src`: the
-    /// whole identifier `dispatch_unmanaged` (not a longer identifier that
-    /// merely contains it, e.g. a hypothetical `dispatch_unmanaged_helper`),
-    /// found only at genuine code positions via `skip_non_code_span` (a
-    /// comment or string mentioning the name is invisible here, same
-    /// lexical rule `top_level_function_spans` uses), followed by optional
-    /// whitespace and then `(` — so `dispatch_unmanaged (opts, ...)` (legal
-    /// Rust, invisible to a fixed `"dispatch_unmanaged("` substring search) is
-    /// caught too. Excludes the `fn dispatch_unmanaged(` / `pub fn
-    /// dispatch_unmanaged(` declaration itself (identified the same way the
-    /// visibility pin above does: the four characters immediately before
-    /// the identifier end in `"fn "`). Returns the byte offset of the
-    /// start of `dispatch_unmanaged` for each hit.
     fn find_dispatch_unmanaged_calls(src: &str) -> Vec<usize> {
         const NAME: &str = "dispatch_unmanaged";
         let cs: Vec<char> = src.chars().collect();
@@ -5669,14 +4673,6 @@ S(("127.0.0.1", port), H).serve_forever()
         hits
     }
 
-    /// Every top-level-ish `if` in `body`, as `(cond_start, block_start,
-    /// block_end)` byte offsets INTO `body` — `cond_start` is the `if`
-    /// keyword's own start, `block_start`/`block_end` bound the `{...}`
-    /// block (inclusive of both braces), found via `skip_non_code_span`.
-    /// Used to check that a guard's anchor text sits inside an ACTUAL
-    /// `resume_from`-conditioned block, not merely somewhere earlier in the
-    /// function (the #2580 round 2 "anchor in an unrelated sibling branch"
-    /// exploit).
     fn find_if_blocks(body: &str) -> Vec<(usize, usize, usize)> {
         let cs: Vec<char> = body.chars().collect();
         let byte_offsets: Vec<usize> = body.char_indices().map(|(b, _)| b).collect();
@@ -5749,58 +4745,13 @@ S(("127.0.0.1", port), H).serve_forever()
         out
     }
 
-    /// The refusal message every `dispatch_unmanaged` guard must contain,
-    /// shared by `resume_from_guard_precedes` and the conformance test's
-    /// own failure message.
     const RESUME_FROM_GUARD_ANCHOR: &str = "not supported on the unmanaged-endpoint single-shot dispatch path";
 
-    /// (#2614 review, Also-fix — duplication) The ONE helper function this
-    /// scan chases the anchor into. `dispatch()`'s inline guard and
-    /// `refuse_resume_on_bare_hosted_path` used to hand-copy a byte-
-    /// identical ten-line message; `resume_from_bare_hosted_refusal` is
-    /// now the single place that text lives, and both `bail!` sites just
-    /// call it. See `resume_from_guard_precedes`'s own doc for why this is
-    /// the one named exception to "deliberately does not chase the anchor
-    /// into a helper function" rather than a general loophole.
+    /// (#2614) The one helper the scan chases the anchor into: the single home of the refusal text.
     const RESUME_FROM_GUARD_ALLOWED_HELPER: &str = "resume_from_bare_hosted_refusal";
 
-    /// The source text of `fn <name>(` — any visibility prefix
-    /// (`pub(crate) fn `, `pub fn `, bare `fn `) — from its own opening
-    /// `{` through its matching closing `}`, found anywhere in `src` (not
-    /// just column-0; `resume_from_bare_hosted_refusal` sits as a private
-    /// top-level fn today, but this does not assume that placement).
-    /// `None` if no such function is found — the caller must treat that as
-    /// "cannot vouch for it", never as "assume it's fine".
-    ///
-    /// (#2614 review MUST-FIX 3) Before #2614's own fix, this took the
-    /// FIRST textual occurrence of `fn <name>(` in `src` with no
-    /// code-versus-comment awareness, no top-level requirement, and no
-    /// uniqueness check — so a nested `fn` of the same name planted
-    /// EARLIER in the file (inside some other function's body, a test
-    /// module, anywhere) silently shadowed the real production helper and
-    /// this resolver would vouch for the DECOY's body instead. Proven
-    /// green under that version: breaking the real
-    /// `resume_from_bare_hosted_refusal`'s message so it no longer
-    /// carried `RESUME_FROM_GUARD_ANCHOR`, then adding a same-named
-    /// nested `fn` earlier in `dispatch_internal.rs` whose body DID carry
-    /// the anchor, left `every_dispatch_unmanaged_call_site_is_guarded_
-    /// against_resume_from` passing while the guard an operator actually
-    /// hits emits text this scan never inspected. The same root cause
-    /// covers a path-qualified call to the helper from another module —
-    /// `crate::dispatch_internal::resume_from_bare_hosted_refusal(` still
-    /// contains the literal substring `resume_from_bare_hosted_refusal(`
-    /// (not `fn resume_from_bare_hosted_refusal(`, so this resolver
-    /// itself is unaffected there), but a same-named LOCAL helper in that
-    /// other module would shadow it there the same way.
-    ///
-    /// Fixed the same way this file already pins `dispatch_unmanaged`'s own
-    /// visibility (`DEFINITION_MARKER` above, `assert_eq!(...count(), 1,
-    /// ...)`): require the marker occur EXACTLY ONCE anywhere in `src`
-    /// before trusting the first (only) match's body. Zero occurrences
-    /// returns `None` (unchanged, "cannot vouch for it"); more than one
-    /// panics loudly, naming the count, rather than silently picking
-    /// whichever occurrence happens to sort first — a shadow can no
-    /// longer hide behind "the resolver found *a* body and moved on".
+    /// (#2614) The marker must occur exactly once: a same-named nested `fn` earlier in the file would otherwise
+    /// shadow the real helper.
     fn named_fn_body<'a>(src: &'a str, name: &str) -> Option<&'a str> {
         let marker = format!("fn {name}(");
         let occurrences = src.matches(&marker).count();
@@ -5814,10 +4765,6 @@ S(("127.0.0.1", port), H).serve_forever()
         let decl_at = src.find(&marker)?;
         let cs: Vec<char> = src[decl_at..].chars().collect();
         let byte_offsets: Vec<usize> = src[decl_at..].char_indices().map(|(b, _)| b).collect();
-        // Scan forward past the signature (tracking paren depth so a `{`
-        // inside a generic bound or default-arg-like construct — none
-        // exist here today, but this mirrors `top_level_function_spans`'s
-        // own discipline) to the fn's opening brace.
         let mut j = 0usize;
         let mut paren_depth = 0i32;
         while j < cs.len() {
@@ -5858,26 +4805,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// True iff `body[..call_at_in_body]` contains an `if` block (per
-    /// `find_if_blocks`) whose CONDITION mentions `resume_from`, whose
-    /// block closes at or before `call_at_in_body`, and whose block text
-    /// (after `\`-continuation collapsing) contains a diverging construct
-    /// (`bail!`/`return Err`/`panic!`) AND EITHER `RESUME_FROM_GUARD_ANCHOR`
-    /// directly, OR a call to `RESUME_FROM_GUARD_ALLOWED_HELPER` whose OWN
-    /// body (found in `src`, the whole file — the helper is a sibling
-    /// top-level fn, not nested in this one) contains the anchor.
-    /// Requiring the anchor to sit INSIDE the resume_from-conditioned,
-    /// diverging block (or inside the one named helper it calls) — not
-    /// merely earlier in the function — is what rejects an unrelated
-    /// `bail!` elsewhere that happens to mention the same phrase (the
-    /// #2580 round 2 "anchor in a sibling branch" exploit): that `bail!`'s
-    /// enclosing `if` condition won't mention `resume_from`, so it never
-    /// qualifies. **Still deliberately does NOT chase the anchor into an
-    /// ARBITRARY helper function** — only the one named constant above,
-    /// and only after confirming that helper's OWN text carries the
-    /// anchor (never assumed from the name alone) — so a future guard that
-    /// calls some OTHER, unrelated helper and hopes this scan follows it
-    /// there still fails loud, exactly as before this exception existed.
     fn resume_from_guard_precedes(body: &str, call_at_in_body: usize, src: &str) -> bool {
         for (cond_start, block_start, block_end) in find_if_blocks(body) {
             if block_end > call_at_in_body {
@@ -5899,11 +4826,6 @@ S(("127.0.0.1", port), H).serve_forever()
             let calls_allowed_helper =
                 block_text.contains(&format!("{RESUME_FROM_GUARD_ALLOWED_HELPER}("));
             if calls_allowed_helper {
-                // Same `\`-continuation collapsing `block_text` above
-                // gets — the helper's own message is a multi-line string
-                // literal whose RAW source breaks the anchor phrase across
-                // a `\`-newline-indent continuation, same as every other
-                // message in this file.
                 let helper_carries_anchor = named_fn_body(src, RESUME_FROM_GUARD_ALLOWED_HELPER)
                     .map(collapse_str_continuations)
                     .is_some_and(|helper_body| helper_body.contains(RESUME_FROM_GUARD_ANCHOR));
@@ -5915,7 +4837,6 @@ S(("127.0.0.1", port), H).serve_forever()
         false
     }
 
-    // ── the message itself: three shapes, three remedies ───────────────
 
     #[test]
     fn split_gitdir_warning_names_the_worktree_remedy() {
@@ -5930,11 +4851,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// A SUBMODULE checkout also has a `.git` pointer file, and the
-    /// pre-review message called it a worktree and sent the operator at "a
-    /// plain clone or the main checkout" — which does not fix it. The
-    /// remedy is the superproject root, where the relative pointer resolves
-    /// inside the mount.
     #[test]
     fn split_gitdir_warning_names_the_superproject_for_a_submodule() {
         let tmp = TempDir::new().unwrap();
@@ -5954,9 +4870,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// `--separate-git-dir` writes an absolute pointer with neither
-    /// structural marker. There is no main checkout and no superproject, so
-    /// the message must offer NEITHER of the other two remedies.
     #[test]
     fn split_gitdir_warning_stays_neutral_for_a_separate_git_dir() {
         let tmp = TempDir::new().unwrap();
@@ -5982,10 +4895,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// The crawl shape: the mounted workdir is the tree ROOT and the
-    /// worktree is one level under it, so both the warning and the
-    /// model-facing note have to name `/workspace/<source>`, not
-    /// `/workspace`.
     #[test]
     fn split_gitdir_warning_names_the_nested_checkout_and_its_container_path() {
         let tmp = TempDir::new().unwrap();
@@ -6003,10 +4912,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// A two-source crawl is the ordinary case: both sources materialize as
-    /// siblings under the SHARED `tree/` root that every unit gets as its
-    /// workdir. The warning must describe both — naming one sibling would
-    /// describe a directory the dispatch may not be touching at all.
     #[test]
     fn split_gitdir_warning_describes_every_sibling_checkout() {
         let tmp = TempDir::new().unwrap();
@@ -6033,7 +4938,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    // ── the model-facing note ──────────────────────────────────────────
 
     #[test]
     fn with_workspace_notes_appends_the_no_git_block_only_when_the_detector_fires() {
@@ -6049,8 +4953,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(noted.starts_with("ROLE PROMPT\n\n"), "{noted}");
         assert!(noted.contains("Git is not available in /workspace."), "{noted}");
         assert!(noted.contains("Do not run git"), "{noted}");
-        // AI-convention vocabulary only: no darkmux-internal terms reach a
-        // clean-context model (CLAUDE.md, model-facing prompt construction).
+        // Model-facing text: AI-convention vocabulary only (`templates/builtin/CLAUDE.md`).
         for jargon in ["operator", "workdir", "dispatch", "darkmux", "gitdir"] {
             assert!(
                 !noted[("ROLE PROMPT".len())..].to_lowercase().contains(jargon),
@@ -6065,14 +4968,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(note.contains("Git is not available in /workspace/the-source."), "{note}");
     }
 
-    /// **Every imperative in the note is scoped to the named paths.** The
-    /// first draft opened path-scoped and then went global — "Do not run
-    /// git, do not retry it …, Read and search the files directly with your
-    /// tools" — which is wrong the moment the workspace holds anything but
-    /// the one broken checkout. The live shape it breaks on: a workdir with
-    /// no `.git` holding an ordinary clone next to seven worktrees. git
-    /// works in the clone; the scan fires on a worktree; the model is told
-    /// to stop using git everywhere.
     #[test]
     fn the_no_git_note_scopes_every_imperative_to_the_named_paths() {
         let note = no_git_system_prompt_note(&["/workspace/broken".to_string()]);
@@ -6093,9 +4988,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// A multi-source crawl mounts one root holding several broken
-    /// checkouts; the note names them all, and its imperatives are scoped
-    /// to that set rather than to the workspace.
     #[test]
     fn the_no_git_note_names_every_affected_path() {
         let note = no_git_system_prompt_note(&[
@@ -6113,7 +5005,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ─── #2153: resolve_host_out (caller-named out dir) ────────────────
 
     #[test]
     fn resolve_host_out_none_falls_back_to_a_fresh_tempdir_named_from_role_and_micros() {
@@ -6131,9 +5022,7 @@ S(("127.0.0.1", port), H).serve_forever()
     fn resolve_host_out_some_creates_the_named_dir() {
         let parent = TempDir::new().unwrap();
         let named = parent.path().join("units").join("u-0002").join("out");
-        // `resolve_host_out` uses `create_dir`, not `create_dir_all` — the
-        // PARENT must already exist (the crawl launcher creates it via its
-        // own `create_dir_all` before calling this).
+        // `resolve_host_out` uses `create_dir`, so the parent must already exist.
         std::fs::create_dir_all(named.parent().unwrap()).unwrap();
         assert!(!named.exists(), "sanity: the dir itself must not exist yet");
 
@@ -6156,18 +5045,9 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn resolve_host_out_some_refuses_a_pre_existing_dir_rather_than_reusing_it() {
-        // (#2158) A dir already sitting at the caller-named path — a
-        // leftover from a prior run, or a planted symlink — must never be
-        // silently reused: `create_dir`'s own atomicity (one syscall, no
-        // separate exists-check window) is the TOCTOU fix, and this test
-        // proves the caller sees a named refusal rather than a mount into
-        // whatever was already there.
         let parent = TempDir::new().unwrap();
         let named = parent.path().join("out");
         std::fs::create_dir_all(&named).unwrap();
-        // Prove the pre-existing dir is untouched evidence: drop a sentinel
-        // file that a wrongly-successful `resolve_host_out` call would have
-        // no reason to disturb, then assert it's still there after.
         std::fs::write(named.join("sentinel.txt"), b"pre-existing").unwrap();
 
         let err = resolve_host_out(Some(&named), "crawler", 1).unwrap_err();
@@ -6178,20 +5058,9 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(named.join("sentinel.txt").exists(), "the pre-existing dir must be left untouched");
     }
 
-    // ─── #2158: create_dir_exclusive_0700 (symlink-proof dir creation) ─
 
     #[test]
     fn create_dir_exclusive_0700_refuses_a_preplanted_symlink_rather_than_following_it() {
-        // (#2158) `resolve_host_out`'s `None` branch (and the workspace
-        // auto-tempdir site) name their dir from `role_id` + `unix_micros`
-        // BEFORE creating it, so an attacker who predicts (or races) that
-        // name can plant a symlink at the path first. The fix is
-        // `create_dir` (not `_all`): one atomic mkdir(2) syscall with no
-        // separate exists-check window, so a symlink already sitting at
-        // the path makes the call fail with AlreadyExists rather than
-        // being silently followed. Exercised against the extracted helper
-        // directly, inside a `TempDir`, because the real dispatch path's
-        // name is unpredictable-by-design outside a controlled test.
         let tmp = TempDir::new().unwrap();
         let evil_target = tmp.path().join("evil-target");
         std::fs::create_dir_all(&evil_target).unwrap();
@@ -6218,9 +5087,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn create_dir_exclusive_0700_refuses_a_preexisting_plain_directory_too() {
-        // Not just symlinks — a leftover dir from a prior run (or anything
-        // else already sitting at the path) is refused the same way, never
-        // silently reused.
         let tmp = TempDir::new().unwrap();
         let target = tmp.path().join("out");
         std::fs::create_dir_all(&target).unwrap();
@@ -6245,13 +5111,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn create_dir_exclusive_unique_0700_steps_to_the_next_name_instead_of_reusing_a_leftover() {
-        // (#2158 review) The auto-named sites derive their dir from a WALL
-        // CLOCK (`<role>-<unix_micros>`), and a dispatch's out-dir is never
-        // cleaned — so a leftover at that exact name is reachable (a clock
-        // that steps back, or two same-microsecond siblings). A hard
-        // `AlreadyExists` there would refuse that name forever. It must pick
-        // the next name instead, and must NOT reuse or write into the
-        // leftover.
         let tmp = TempDir::new().unwrap();
         let base = tmp.path().join("darkmux-out-coder-424242");
         std::fs::create_dir(&base).unwrap();
@@ -6275,9 +5134,6 @@ S(("127.0.0.1", port), H).serve_forever()
     #[cfg(unix)]
     #[test]
     fn create_dir_exclusive_unique_0700_never_follows_a_planted_symlink_while_stepping() {
-        // The security property #2158 exists for must survive the retry: a
-        // symlink planted at the derived name is stepped OVER, never
-        // followed, and its target is never written through.
         let tmp = TempDir::new().unwrap();
         let evil_target = tmp.path().join("evil-target");
         std::fs::create_dir(&evil_target).unwrap();
@@ -6305,8 +5161,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn create_dir_exclusive_unique_0700_refuses_loudly_when_every_candidate_is_taken() {
-        // Exhaustion is a LOUD refusal, never a silent fallback to an
-        // unguarded path.
         let tmp = TempDir::new().unwrap();
         let base = tmp.path().join("darkmux-out-coder-1");
         std::fs::create_dir(&base).unwrap();
@@ -6322,9 +5176,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn runtime_injection_mounts_the_binary_read_only_at_the_entrypoint() {
-        // (#703) Injecting into a non-default image: bind the static binary
-        // read-only at /darkmux-runtime and force the entrypoint to it. These
-        // are docker-run OPTIONS (must precede the image arg).
         use darkmux_sandbox::{Access, Mount};
         let mount = runtime_injection_mount(Path::new("/home/op/.darkmux/runtime/darkmux-runtime"));
         assert_eq!(
@@ -6336,9 +5187,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn cache_mount_binds_the_cache_and_points_package_managers_at_it() {
-        // (#703 Slice 3) Shared toolchain cache mounted at /darkmux-cache with
-        // CARGO_HOME / npm / pip env redirected so the inner loop reuses
-        // downloads across dispatches.
         use darkmux_sandbox::{Access, Mount};
         let kv = |k: &str, v: &str| (k.to_string(), v.to_string());
         assert_eq!(
@@ -6355,14 +5203,10 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ─── #839 + #842: full docker-run argv assertion ──────────────
 
     #[test]
     #[serial]
     fn build_docker_run_argv_asserts_complete_vector() {
-        // (#842) Representative dispatch: non-default image (inject=true),
-        // with compaction, allowed tools, and json mode. Asserts the
-        // COMPLETE argv vector including all hardening flags (#839).
         let config = DockerRunConfig {
             host_identity: None,
             output_schema: None,
@@ -6384,17 +5228,11 @@ S(("127.0.0.1", port), H).serve_forever()
             json: true,
             allowed_tools: Some(vec!["exec".to_string(), "edit".to_string()]),
             compaction: crate::dispatch::CompactionDispatchArgs {
-                // (#2808) The compactor's OWN window, distinct from the
-                // primary's 32,000 below — the whole point of the flag.
                 compactor_context_window: Some(16_000),
                 threshold_tokens: Some(4096),
                 compactor_model: Some("util-model".to_string()),
                 threshold_ratio: Some(0.75),
                 context_window: Some(32000),
-                // All six compaction flags set so each emission is pinned —
-                // the regression that shipped a wrong flag name + dropped
-                // three of these (strategy/bail/custom) is exactly what an
-                // all-fields-set assertion catches.
                 strategy: Some(darkmux_types::CompactionStrategy::StructuredSlot),
                 bail_after_compactions: Some(10u32),
                 custom_instructions: Some("Be terse.".to_string()),
@@ -6405,17 +5243,9 @@ S(("127.0.0.1", port), H).serve_forever()
                 "error": "An error occurred."
             }),
             cache_dir: Some(PathBuf::from("/home/op/.darkmux/cache")),
-            // (#1548) true here (vs the other assertion test's false) so the
-            // two tests together pin BOTH string forms the container's
-            // falsy-set reader must distinguish.
             feedback_injection: true,
-            // (#2094) Nonzero here so the complete-vector assertion below
-            // pins the forwarded `-e DARKMUX_TURN_DELAY_MS=<n>` pair too.
             turn_delay_ms: 3000,
             detection_policy: darkmux_types::config::DetectionPolicy::Conclude,
-            // (#2094 finding 1) A distinct, non-default value so the
-            // complete-vector assertion below pins the forwarded
-            // `-e DARKMUX_INACTIVITY_TIMEOUT_SECONDS=<n>` pair too.
             inactivity_timeout_seconds: 900,
             inactivity_timeout_seconds_source: crate::dispatch_internal::InactivityBudgetSource::Resolved(
                 darkmux_types::config_access::Source::Config,
@@ -6437,7 +5267,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
         let argv = build_docker_run_argv(&config);
 
-        // 1. Verify the hardening flags are present (#839)
         assert!(
             argv.contains(&format!("--cap-drop={}", DOCKER_CAP_DROP)),
             "must include --cap-drop ALL"
@@ -6461,13 +5290,6 @@ S(("127.0.0.1", port), H).serve_forever()
              can leave behind, and they zombie for the container's whole lifetime"
         );
 
-        // 2. (#3112) The full options, in the sandbox backend's order: the
-        // program and verb, every sandbox's invariants (removed on exit, an
-        // init: #2481), the name, the hardening (#839), the mounts in order
-        // (workspace and out-dir, the cache, the injected runtime binary
-        // read-only), the environment in order (the cache redirects, then
-        // every forwarded setting: #1548, #2094, #2846, #2165), and the
-        // injected entrypoint.
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
             argv[..36],
@@ -6489,10 +5311,6 @@ S(("127.0.0.1", port), H).serve_forever()
                 "--entrypoint", "/darkmux-runtime",
             ])
         );
-        // (#2846, review finding I2) The policy above is the DEFAULT, so by
-        // itself it cannot tell "forwarded" from "hardcoded": a non-default
-        // value is forwarded too. (#2947) The argv builder forwards the
-        // RESOLVED policy the dispatch hands it in `detection_policy`.
         {
             let observe = DockerRunConfig {
                 detection_policy: darkmux_types::config::DetectionPolicy::Record,
@@ -6510,18 +5328,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(argv[38], "run"); // runtime subcommand
         assert_eq!(argv[39], "--model");
         assert_eq!(argv[40], "llama3-8b");
-        // (Security audit, #2114 resume follow-up) Unconditional, every
-        // dispatch — see `DockerRunConfig::role_id`'s own doc.
         assert_eq!(argv[41], "--role-id");
         assert_eq!(argv[42], "test-role");
-        // (#2386) Unconditional too — the runtime needs its finding-key
-        // namespace on every dispatch. See `DockerRunConfig::execution`.
         assert_eq!(argv[43], "--execution-id");
         assert_eq!(argv[44], "exec-test");
         assert_eq!(argv[45], "--system");
         assert_eq!(argv[46], "You are a coding assistant.");
-        // (#386) The message goes via the out-dir mount, not argv — argv carries
-        // the constant `--prompt-file <container path>`, never the brief itself.
         assert_eq!(argv[47], "--prompt-file");
         assert_eq!(argv[48], "/darkmux-out/.prompt.txt");
         assert!(
@@ -6529,15 +5341,12 @@ S(("127.0.0.1", port), H).serve_forever()
             "the message must NOT appear anywhere in the docker argv (#386): {argv:?}"
         );
 
-        // 8. Verify json flag
         assert_eq!(argv[49], "--json");
 
-        // 9. Verify allowed tools
         assert_eq!(argv[50], "--allowed-tools");
         assert_eq!(argv[51], "exec,edit");
 
-        // 10. Verify compaction flags — flag names must match the runtime's
-        // accepted set verbatim (an unknown flag exits the container with 2).
+        // Flag names must match the runtime's accepted set verbatim: an unknown flag exits the container with 2.
         assert_eq!(argv[52], "--compact-threshold-tokens");
         assert_eq!(argv[53], "4096");
         assert_eq!(argv[54], "--compactor-model");
@@ -6546,12 +5355,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(argv[57], "0.75");
         assert_eq!(argv[58], "--context-window");
         assert_eq!(argv[59], "32000");
-        // (#2808) The COMPACTOR's own window, and it must be DISTINCT from
-        // the primary's 32,000 above — passing the primary's here would be
-        // the defect, not the fix. Without this flag the runtime bounds its
-        // compaction excerpt by nothing and posts a ~30,000-token excerpt to
-        // a 16,000-token model, which LMStudio refuses with HTTP 400 every
-        // time.
         assert_eq!(argv[60], "--compactor-context-window");
         assert_eq!(argv[61], "16000");
         assert_eq!(argv[62], "--compact-strategy");
@@ -6561,26 +5364,14 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(argv[66], "--compactor-custom-instructions");
         assert_eq!(argv[67], "Be terse.");
 
-        // 11. Verify feedback templates JSON
         assert_eq!(argv[68], "--feedback-templates-json");
-        // The JSON value should contain the error template
         assert!(argv[69].contains("error"));
         assert!(argv[69].contains("An error occurred"));
 
-        // Total arg count: 66 (0..=65) — 53 pre-#1548, +2 for
-        // `-e DARKMUX_FEEDBACK_INJECTION=<v>`, +2 for
-        // `-e DARKMUX_TURN_DELAY_MS=<ms>` (#2094), +2 for
-        // `-e DARKMUX_INACTIVITY_TIMEOUT_SECONDS=<n>` (#2094 finding 1),
-        // +2 for `--role-id <id>` (security audit, #2114 resume follow-up), +2 for
-        // `-e DARKMUX_INACTIVITY_TIMEOUT_SECONDS_SOURCE=<tier>` (#2165).
-        // +2 for `--session-id <id>` (#2386). +1 for `--init` (#2481).
-        // +2 for `--compactor-context-window <n>` (#2808).
         assert_eq!(argv.len(), 70);
     }
 
-    // ─── #2904: the container's LMStudio base URL follows the configured one ───
 
-    /// A minimal argv config whose only variable is the container base URL.
     fn argv_config_with_base_url(base_url: Option<String>) -> DockerRunConfig {
         DockerRunConfig {
             host_identity: None,
@@ -6626,10 +5417,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#3112 step 2) Under a backend that sees each mount at its host path
-    /// (Seatbelt), the dispatch tells the runtime where its workspace and
-    /// out-dir are, reads its prompt and runs the injected runtime from
-    /// there, and points the caches there. Under Docker none of it changes.
     #[test]
     fn a_backend_that_cannot_place_mounts_gets_host_paths_everywhere() {
         use darkmux_sandbox::{DockerBackend, SeatbeltBackend};
@@ -6666,11 +5453,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(prompt(&docker).as_deref(), Some("/darkmux-out/.prompt.txt"));
     }
 
-    /// (#3654) A sandbox on the host is told where the mod store is in its
-    /// environment, so a brief can name a mod's attachments under
-    /// `$DARKMUX_MODS` (the sandbox's shell expands it) and never by the
-    /// store's host path. A container mounts them at `/darkmux-mods` and gets
-    /// no such variable.
     #[test]
     fn a_host_sandbox_is_told_where_the_mod_store_is_and_a_container_is_not() {
         use darkmux_sandbox::{DockerBackend, SeatbeltBackend};
@@ -6692,9 +5474,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(env(&dispatch_policy_for(&cfg, &SeatbeltBackend)), None, "no attachments, no variable");
     }
 
-    /// (#3112) `sandbox.memory` reaches a dispatch under either backend:
-    /// the default `4g`, else what the operator set, which Docker passes as
-    /// `--memory` and Seatbelt hands its watch in bytes.
     #[test]
     #[serial]
     fn the_sandbox_memory_setting_reaches_both_backends() {
@@ -6722,15 +5501,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(seatbelt_argv.contains(&(16u64 << 30).to_string()) && seatbelt_argv.contains(&"16 GiB".to_string()), "{seatbelt_argv:?}");
     }
 
-    /// A dispatch is given the port of each endpoint its runtime dials on
-    /// this machine: its model server (`--base-url`, or the runtime's own
-    /// default when none is passed), a brain's `--chat-url` and an unmanaged
-    /// compactor's, each at the port it names or its scheme's. An endpoint
-    /// on another host opens no port of this one (an `https` brain is not
-    /// this machine's :443). (#3855) The model server is dialed only by a
-    /// brain with no `--chat-url` and by a compactor with a model and no
-    /// `--compactor-chat-url`, so a hosted, Flint or Tensorfold brain with
-    /// no LM Studio compactor opens no LM Studio port.
     #[test]
     fn a_dispatch_is_given_the_ports_of_the_endpoints_its_runtime_dials_here() {
         use darkmux_sandbox::SeatbeltBackend;
@@ -6765,16 +5535,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(refused.contains(&darkmux_types::config_access::serve_port()), "{refused:?}");
     }
 
-    /// What names this machine in an endpoint's URL, read as the runtime's
-    /// WHATWG URL parser reads the host: `localhost` (any case, a trailing
-    /// dot), an IPv4 literal in any spelling it accepts (one
-    /// to four parts, hex, octal, a single 32-bit number, a trailing dot)
-    /// that is a loopback or unspecified address, an IPv6 loopback,
-    /// unspecified or IPv4-mapped one, an address of this host's own, and its
-    /// own name, with or without `.local`. Never a multicast or the limited
-    /// broadcast address, whatever `own` says (a subnet's broadcast is
-    /// `is_own_address`'s to refuse); nothing the parser refuses, and no name
-    /// is looked up.
     #[test]
     fn an_endpoint_is_on_this_machine_only_when_its_host_names_it() {
         let own = |ip: std::net::IpAddr| {
@@ -6846,11 +5606,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!host_is_this_machine("http://mac-studio:1", None, own), "no name of its own, no name matches");
     }
 
-    /// Each way a URL's host reads, as the runtime reads it: an IPv6 literal
-    /// (none without its `]`, none with a zone), a name lowercased without
-    /// one trailing dot, an IPv4 address in a spelling WHATWG accepts (none
-    /// in one it refuses), nothing for an empty host, a backslash, a
-    /// character that is not printable ASCII, or no `scheme://`.
     #[test]
     fn a_urls_host_reads_as_the_runtime_reads_it() {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -6869,10 +5624,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// This host's own addresses are its interfaces' unicast ones: the
-    /// loopback, and never a multicast address, the limited broadcast, or
-    /// the broadcast address of a subnet this host is on (which a socket can
-    /// bind, so a bind test would take it for this host).
     #[test]
     fn this_hosts_own_addresses_are_its_interfaces_unicast_ones() {
         use std::net::{IpAddr, Ipv4Addr};
@@ -6894,11 +5645,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (contract 6) The system prompt a dispatch records the hash of is the
-    /// one it passes to the runtime as `--system`, named for where the
-    /// sandbox sees the workspace (the runtime sends `--system` byte for
-    /// byte): under Seatbelt the hash recorded is the hash of the host-path
-    /// text the runtime sends, not of the `/workspace` text the role wrote.
     #[test]
     fn the_recorded_system_hash_is_of_the_system_prompt_the_runtime_is_passed() {
         use darkmux_sandbox::{BackendKind, SeatbeltBackend};
@@ -6918,7 +5664,6 @@ S(("127.0.0.1", port), H).serve_forever()
         let mut payload = DispatchStartPayload::default();
         crate::role_inputs::stamp_prompt_inputs(&mut payload, &cfg.system_prompt, &Default::default());
         assert_eq!(payload.system_sha256, Some(darkmux_flow::sha256_hex(passed.as_bytes())));
-        // The container run names its prompt so before it is recorded or passed.
         let src = include_str!("dispatch_internal.rs");
         assert!(
             src.contains("let system_prompt = run_system_prompt(system_prompt, &image, &workspace);"),
@@ -6926,11 +5671,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (contract 6) The system prompt names the workspace for the backend
-    /// that runs the dispatch: the one its runtime image was resolved for,
-    /// never the selection read again later. A setting switched while a
-    /// model loads (Docker to Seatbelt, or back) changes neither the path the
-    /// prompt names nor the backend that launches.
     #[test]
     #[serial]
     fn the_prompt_names_the_workspace_for_the_backend_that_runs() {
@@ -6960,9 +5700,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(src.contains("spawn_container(&argv_config, run_backend(&run.image), opts.max_turns_override)?"));
     }
 
-    /// (#3561) A dispatch on the host runs with its managed Node: the
-    /// toolchain's PATH, its folder read-only where it is. A container's
-    /// config carries none, so its policy names no PATH (the image's own).
     #[test]
     fn a_dispatch_on_the_host_gets_its_managed_node_on_path_and_read_only() {
         use darkmux_sandbox::{Access, DockerBackend, SeatbeltBackend};
@@ -6991,15 +5728,10 @@ S(("127.0.0.1", port), H).serve_forever()
         let node_options: Vec<_> = seatbelt.env.iter().filter(|(k, _)| k == "NODE_OPTIONS").collect();
         assert_eq!(node_options, [&("NODE_OPTIONS".to_string(), "--require \"/n/preload.cjs\"".to_string())], "the listen preload");
         assert!(!docker.env.iter().any(|(k, _)| k == "NODE_OPTIONS"), "a container gets no preload");
-        // (#3834) A runtime that runs a server of its own (PostgreSQL) makes
-        // the dispatch's sandbox a local server's.
         cfg.toolchain.local_server = true;
         assert!(dispatch_policy_for(&cfg, &SeatbeltBackend).local_server);
     }
 
-    /// (#3561) The toolchain a dispatch gets: under a sandbox on the host,
-    /// the verified Node its workspace declares (the test build's fixture),
-    /// fetched once, over the backend's own PATH; under Docker, none.
     #[test]
     #[serial_test::serial]
     fn a_dispatch_toolchain_is_the_workspaces_managed_node_on_the_host_only() {
@@ -7028,10 +5760,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(got.path.as_deref(), Some(want.as_str()));
     }
 
-    /// (#3831) A lab dispatch's declared runtimes (`DispatchOpts::declared_runtimes`)
-    /// are its sandbox's toolchain on the host: the declared Node over the
-    /// workspace's `.node-version`, and the declared Python, each folder
-    /// read-only and its `bin` first; in a container, none (the image's).
     #[test]
     #[serial_test::serial]
     fn a_dispatch_toolchain_is_the_lab_workloads_declared_runtimes() {
@@ -7055,12 +5783,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(path.starts_with(&format!("{}:{}:", node.join("bin").display(), python.join("bin").display())), "{path}");
     }
 
-    /// (#3831) The model's own sandbox: a dispatch whose opts declare
-    /// `{"node": "24"}` resolves its toolchain (`container_toolchain`, from
-    /// `DispatchOpts::declared_runtimes`) and runs under Seatbelt with the
-    /// policy the dispatch builds (`dispatch_policy_for`, the runtime program
-    /// swapped for `sh`): `node` there is darkmux's Node 24, first on the
-    /// sandbox's PATH, though the workspace's `.nvmrc` names 22.
     #[test]
     #[serial_test::serial]
     fn a_dispatch_sandbox_runs_the_node_its_opts_declare() {
@@ -7111,11 +5833,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(out.lines().last(), node.to_str(), "{out}");
     }
 
-    /// (#3561 review) A dispatch whose toolchain is refused ends in one
-    /// `dispatch.error` carrying the refusal's own reason, never the guard's
-    /// generic early return: when no sandbox can run here, and when the
-    /// workspace declares a Node darkmux will not read (refused before any
-    /// fetch).
     #[test]
     #[serial_test::serial]
     fn a_refused_toolchain_ends_the_dispatch_with_its_own_reason() {
@@ -7158,7 +5875,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(terminals[1].contains("cannot read"), "{terminals:?}");
     }
 
-    /// An executable file (mode 755) at `path`, its directory created.
     fn an_executable(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -7166,12 +5882,6 @@ S(("127.0.0.1", port), H).serve_forever()
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// (#3112) With no override, a Seatbelt dispatch runs THIS executable's
-    /// `runtime` subcommand, by the real path it had when the process
-    /// started: a link into an install (how Homebrew puts `bin/darkmux` on
-    /// PATH, pointing into its Cellar) is followed, so the program the
-    /// sandbox runs is the file its profile allows. An empty override is no
-    /// override.
     #[test]
     fn a_seatbelt_dispatch_runs_this_executables_runtime_subcommand_by_its_real_path() {
         let root = tempfile::TempDir::new().unwrap();
@@ -7193,10 +5903,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(format!("{err:#}").contains("finding this darkmux executable"), "{err:#}");
     }
 
-    /// (#3112 review) A long-lived process (a `darkmux serve`) whose install
-    /// was upgraded keeps running the runtime it was built with while that
-    /// file is still there: a relink of `bin/darkmux` to a new Cellar does
-    /// not change what it runs.
     #[test]
     fn a_relinked_install_keeps_running_the_runtime_this_process_started_from() {
         let root = tempfile::TempDir::new().unwrap();
@@ -7215,11 +5921,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(got.program, old.canonicalize().unwrap(), "the file this process started from, not the new link target");
     }
 
-    /// (#3112 review) Every refusal of a sandbox on the host (Seatbelt,
-    /// Landlock) names the setting that chose it and the way back to Docker,
-    /// never `DARKMUX_SANDBOX=` or a build recipe: `--image` (such a sandbox
-    /// has no images), a runtime this process cannot run, and a bad
-    /// development override.
     #[test]
     fn a_seatbelt_refusal_names_the_setting_and_the_way_back() {
         let root = tempfile::TempDir::new().unwrap();
@@ -7243,10 +5944,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#3112 review) Once the file this process started from is gone or is
-    /// another file (`cargo install` replaces by rename; `brew cleanup`
-    /// deletes the old Cellar), the dispatch is refused with the remedy,
-    /// never run against a runtime that does not match this process.
     #[test]
     fn a_replaced_or_removed_executable_is_refused_with_restart_as_the_remedy() {
         let root = tempfile::TempDir::new().unwrap();
@@ -7254,7 +5951,7 @@ S(("127.0.0.1", port), H).serve_forever()
         an_executable(&exe, "old");
         let at_start = executable_at_start(Ok(exe.clone()));
 
-        // Replaced by rename: same path, another file (same size, too).
+        // Replaced by rename: same path, another file of the same size.
         let staged = root.path().join("bin/.darkmux.new");
         an_executable(&staged, "new");
         std::fs::rename(&staged, &exe).unwrap();
@@ -7266,27 +5963,22 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(err.contains("was replaced since this process started") && err.contains("Restart this darkmux process"), "{err}");
     }
 
-    /// `path`'s (inode, size, mtime).
     fn ino_len_mtime(path: &Path) -> (u64, u64, std::time::SystemTime) {
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::metadata(path).unwrap();
         (m.ino(), m.len(), m.modified().unwrap())
     }
 
-    /// `path`'s modification time set to `when`.
     fn set_mtime(path: &Path, when: std::time::SystemTime) {
         std::fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
     }
 
-    /// A refusal names what happened and the remedy.
     fn assert_replaced(err: anyhow::Error) {
         let err = format!("{err:#}");
         assert!(err.contains("was replaced since this process started") && err.contains("Restart this darkmux process"), "{err}");
     }
 
-    /// (#3112 re-review) Only the inode differs: a reinstall that renames a
-    /// same-size file with the same mtime over it (a Homebrew bottle's files
-    /// keep the bottle's build time).
+    /// (#3112) A Homebrew bottle's files keep the bottle's build time, so a reinstall can differ only in inode.
     #[test]
     fn a_replacement_differing_only_in_inode_is_refused() {
         let root = tempfile::TempDir::new().unwrap();
@@ -7303,9 +5995,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_replaced(host_runtime(None, &at_start).unwrap_err());
     }
 
-    /// (#3112 re-review) Only the size differs: the same inode rewritten in
-    /// place (macOS `cp new dst` keeps the destination's inode), its mtime put
-    /// back.
+    /// (#3112) macOS `cp new dst` keeps the destination's inode.
     #[test]
     fn an_in_place_rewrite_differing_only_in_size_is_refused() {
         let root = tempfile::TempDir::new().unwrap();
@@ -7320,8 +6010,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_replaced(host_runtime(None, &at_start).unwrap_err());
     }
 
-    /// (#3112 re-review) Only the mtime differs: the same inode rewritten in
-    /// place with content of the same length.
     #[test]
     fn an_in_place_rewrite_differing_only_in_mtime_is_refused() {
         let root = tempfile::TempDir::new().unwrap();
@@ -7336,10 +6024,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_replaced(host_runtime(None, &at_start).unwrap_err());
     }
 
-    /// (#3112 re-review) The early check fails a dispatch fast; between it
-    /// and the exec come role load, a model load that can wait behind a
-    /// preflight hold, the lease and the workspace copy. A replacement in that
-    /// window is refused where the command is built.
     #[test]
     fn a_replacement_after_the_early_check_is_refused_where_the_command_is_built() {
         let root = tempfile::TempDir::new().unwrap();
@@ -7362,17 +6046,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_replaced(runtime_program(&image).unwrap_err());
     }
 
-    /// (#3112) `DARKMUX_SANDBOX_RUNTIME`, for development, runs a standalone
-    /// runtime instead, by its real path and with no subcommand. One that is
-    /// not an executable file (missing, a directory, not executable) is
-    /// refused, naming the variable, never silently replaced.
     #[test]
     fn the_sandbox_runtime_override_runs_a_standalone_runtime_or_is_refused() {
         let root = tempfile::TempDir::new().unwrap();
         let standalone = root.path().join("rt/darkmux-runtime");
         an_executable(&standalone, "");
         let at_start = executable_at_start(Ok(root.path().join("darkmux")));
-        // Relative to the working directory (`root/rt/../rt/…`): resolved.
         let relative = standalone.strip_prefix(std::env::current_dir().unwrap()).map(Path::to_path_buf).unwrap_or_else(|_| {
             pathdiff_to(&std::env::current_dir().unwrap(), &standalone)
         });
@@ -7388,7 +6067,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// `to` relative to `from`, by `..` up to their common ancestor.
     fn pathdiff_to(from: &Path, to: &Path) -> PathBuf {
         let from: Vec<_> = from.components().collect();
         let to: Vec<_> = to.components().collect();
@@ -7403,9 +6081,6 @@ S(("127.0.0.1", port), H).serve_forever()
         rel
     }
 
-    /// (#3112) The dispatch's config carries the host runtime's program AND
-    /// its leading arguments; a darkmux image runs its own baked-in runtime
-    /// with neither.
     #[test]
     fn a_host_runtime_reaches_the_config_with_its_leading_arguments() {
         let image = |host_runtime: Option<HostRuntime>| RuntimeImage {
@@ -7424,10 +6099,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(runtime_program(&image(None)).unwrap(), (None, Vec::new()));
     }
 
-    /// (#3112) The Seatbelt policy's entrypoint is the darkmux executable and
-    /// its command is `runtime run …`: the subcommand, then exactly the
-    /// arguments a standalone runtime gets. A runtime with no leading
-    /// arguments (Docker's injected binary, the override) is unchanged.
     #[test]
     fn the_seatbelt_policy_runs_the_runtime_subcommand_then_the_runtimes_own_arguments() {
         use darkmux_sandbox::SeatbeltBackend;
@@ -7452,9 +6123,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(linked.command[1..], standalone.command[..], "after the subcommand, the standalone runtime's arguments");
     }
 
-    /// (#3112 step 2) The dispatch spawns the backend's own command, its
-    /// environment included: a Seatbelt sandbox's runtime is told its
-    /// workspace there, and nothing of the host's comes with it.
     #[test]
     fn the_dispatch_spawns_the_backends_own_command() {
         let root = tempfile::TempDir::new().unwrap();
@@ -7471,8 +6139,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!envs.iter().any(|(k, _)| k == "CARGO_PKG_NAME"), "the host's environment rode along: {envs:?}");
     }
 
-    /// (#3112 step 2) Only a sandbox with its own loopback (a container)
-    /// needs "this machine" rewritten; a Seatbelt sandbox is on the host.
     #[test]
     fn only_a_sandbox_with_its_own_loopback_rewrites_this_machine() {
         use darkmux_sandbox::BackendKind;
@@ -7482,11 +6148,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(url_for(url, BackendKind::Docker), "http://host.docker.internal:1234/v1");
     }
 
-    /// Every model URL a dispatch hands its sandbox (the LM Studio base URL,
-    /// a hosted brain's chat URL, an unmanaged compactor's chat URL) is
-    /// written for the backend the dispatch resolved and launches, never for
-    /// `runtime.sandbox` read again: here the setting says `docker` while the
-    /// dispatch runs on the host, so loopback stays loopback.
     #[test]
     #[serial]
     fn sandbox_urls_follow_the_resolved_backend_not_the_setting() {
@@ -7525,9 +6186,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(compaction.compactor_chat_url.as_deref(), Some("http://127.0.0.1:8081/v1/chat/completions"));
     }
 
-    /// A caller's read of the setting reaches the dispatch as it was, a
-    /// refusal included: the dispatch is refused with that refusal and never
-    /// reads the setting again (here it says `docker`, which would run).
     #[test]
     #[serial]
     fn a_callers_refused_read_is_the_dispatchs_refusal_not_a_second_read() {
@@ -7549,17 +6207,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(carried.unwrap(), darkmux_sandbox::BackendKind::Seatbelt);
     }
 
-    /// A container dispatch launches in the backend it resolved, never one
-    /// read again; where else the workspace may read the setting is the
-    /// workspace guard's (`tests/sandbox_setting_reads.rs`).
     #[test]
     fn a_container_dispatch_launches_in_the_backend_it_resolved() {
         let dispatch = include_str!("dispatch_internal.rs");
         assert!(dispatch.contains("spawn_container(&argv_config, run_backend(&run.image), opts.max_turns_override)?"));
     }
 
-    /// (#2916 review M2) A job another machine submitted never mounts this
-    /// machine's shared, writable toolchain cache; local work still does.
     #[test]
     fn a_remote_origin_dispatch_mounts_no_shared_cache() {
         assert!(crate::dispatch_internal::shared_cache_dir_for(Some("laptop")).is_none());
@@ -7572,11 +6225,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!remote.contains("darkmux-cache"), "{remote}");
     }
 
-    /// (#3275) Docker Engine on Linux does not define `host.docker.internal`
-    /// (Docker Desktop does), so a container dialing the rewritten loopback URL
-    /// cannot resolve its host. When the platform answers `HostGateway` the
-    /// mapping is a docker-run OPTION, before the `--` fence; `Builtin` (what
-    /// macOS answers) leaves the argv exactly as it was.
+    /// (#3275) Docker Engine on Linux does not define `host.docker.internal` (Docker Desktop does).
     #[test]
     fn host_gateway_mapping_follows_the_platforms_answer() {
         use darkmux_platform::{ContainerHostAccess, ContainerUser, FakePlatform, Platform};
@@ -7594,9 +6243,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(at < fence, "must be a docker-run option, not a runtime arg: {argv:?}");
     }
 
-    /// (#3275) A host user runs the container as that user, with a HOME it
-    /// can write (the image's home belongs to its own uid); the image's user
-    /// leaves the argv exactly as it was. Both are docker-run OPTIONS.
+    /// (#3275) The image's home belongs to its own uid, so a host user gets a HOME it can write.
     #[test]
     fn container_user_follows_the_resolved_answer() {
         use darkmux_platform::ContainerUser;
@@ -7614,9 +6261,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(user < fence && home < fence, "docker-run options, not runtime args: {argv:?}");
     }
 
-    /// (#3275) An operator override wins over the platform's answer; with
-    /// none, the platform decides; a value that doesn't parse refuses,
-    /// naming the setting, rather than falling back to anything.
     #[test]
     fn an_override_wins_over_the_platform_and_a_bad_one_refuses() {
         use crate::dispatch_internal::resolve_container_user;
@@ -7633,16 +6277,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(err.contains("runtime.container_user") && err.contains("DARKMUX_CONTAINER_USER"), "{err}");
     }
 
-    /// The value following `--base-url` in `argv`, if the flag is present.
     fn base_url_flag(argv: &[String]) -> Option<String> {
         argv.iter()
             .position(|a| a == "--base-url")
             .and_then(|i| argv.get(i + 1).cloned())
     }
 
-    /// Resolve the container base URL with `DARKMUX_LMSTUDIO_URL` set to
-    /// `configured` (the env tier production reads live), then build the
-    /// argv from it — the same two steps `dispatch()` performs.
     fn container_argv_base_url_for_env(configured: &str, override_url: Option<&str>) -> Option<String> {
         let _state = darkmux_types::test_isolation::IsolatedState::new();
         let prev = std::env::var_os("DARKMUX_LMSTUDIO_URL");
@@ -7713,9 +6353,6 @@ S(("127.0.0.1", port), H).serve_forever()
             ("http://127.0.0.1:1234", "http://host.docker.internal:1234/v1"),
             ("http://[::1]:1234", "http://host.docker.internal:1234/v1"),
             ("http://LOCALHOST", "http://host.docker.internal/v1"),
-            // Review of #2906: each of these worked pre-PR (the container
-            // used its default) and must not regress to dialing the
-            // container's own loopback.
             ("http://0.0.0.0:1234", "http://host.docker.internal:1234/v1"),
             ("http://127.0.0.2:1234", "http://host.docker.internal:1234/v1"),
             ("http://127.255.0.9:4321/v1", "http://host.docker.internal:4321/v1"),
@@ -7737,9 +6374,8 @@ S(("127.0.0.1", port), H).serve_forever()
         for (configured, want) in [
             ("http://user@localhost:4321", "http://user@host.docker.internal:4321/v1"),
             ("http://user:pw@127.0.0.1:4321", "http://user:pw@host.docker.internal:4321/v1"),
-            // Userinfo on a non-loopback host: untouched.
             ("http://user@192.168.1.5:4321", "http://user@192.168.1.5:4321/v1"),
-            // A userinfo that merely LOOKS like a loopback host is not the host.
+            // A userinfo that merely looks like a loopback host is not the host.
             ("http://localhost@192.168.1.5:4321", "http://localhost@192.168.1.5:4321/v1"),
         ] {
             assert_eq!(
@@ -7753,12 +6389,6 @@ S(("127.0.0.1", port), H).serve_forever()
     #[test]
     #[serial]
     fn container_base_url_without_a_scheme_refuses_the_dispatch_naming_the_form() {
-        // (#3827) A scheme-less `lmstudio_url` cannot be dialed as written.
-        // Omitting `--base-url` (the pre-#3827 answer) left the runtime on its
-        // own default, `host.docker.internal`, which a host sandbox (Seatbelt,
-        // Landlock) cannot resolve: every agentic dispatch then failed on its
-        // first model call. So the dispatch is refused instead, naming the
-        // form, under every backend, and nothing speaks of a container.
         use darkmux_sandbox::BackendKind;
         let _state = darkmux_types::test_isolation::IsolatedState::new();
         let prev = std::env::var_os("DARKMUX_LMSTUDIO_URL");
@@ -7789,7 +6419,7 @@ S(("127.0.0.1", port), H).serve_forever()
         for (configured, want) in [
             ("http://192.168.1.5:4321", "http://192.168.1.5:4321/v1"),
             ("https://models.example.com:8443/v1", "https://models.example.com:8443/v1"),
-            // A host that merely CONTAINS a loopback spelling is not loopback.
+            // A host that merely contains a loopback spelling is not loopback.
             ("http://localhost.example.com:1234", "http://localhost.example.com:1234/v1"),
         ] {
             assert_eq!(
@@ -7812,9 +6442,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn build_docker_run_argv_minimal_dispatch_no_injection() {
-        // Minimal dispatch: default darkmux image (inject=false), no
-        // compaction, no allowed tools, no json — asserts that optional
-        // flags are omitted when not set.
         let config = DockerRunConfig {
             host_identity: None,
             output_schema: None,
@@ -7836,22 +6463,7 @@ S(("127.0.0.1", port), H).serve_forever()
             compaction: crate::dispatch::CompactionDispatchArgs::default(),
             feedback_templates: serde_json::Value::Null,
             cache_dir: Some(PathBuf::from("/tmp/cache")),
-            // (#1548 QA finding) FALSE here, deliberately. The sibling
-            // full-argv test uses `true`, and its comment claimed the two
-            // "together pin BOTH string forms" — which was not true: nothing
-            // asserted the false form host-side. A comment claiming coverage
-            // that doesn't exist is the same defect class this PR removes, so
-            // the fix is to make the claim true rather than delete it.
-            //
-            // The forms are load-bearing and the asymmetry is the reason:
-            // the runtime parses `"0"|"off"|"false"|"no"` as falsy and
-            // EVERYTHING ELSE as on (runtime/src/feedback.rs). So the OFF
-            // state is the fragile one — any rendering outside that set
-            // (`False`, `disabled`, a debug-formatted `Some(false)`) reads
-            // as ON, and the opt-out silently stops working while the ON
-            // case keeps looking fine. Pinning `true` alone would not have
-            // caught it, which is exactly why the sibling test's claim to
-            // cover "both string forms" mattered.
+            // (#1548) The runtime reads only `0`, `off`, `false` and `no` as off, so the off form is the fragile one.
             feedback_injection: false,
             turn_delay_ms: 0,
             detection_policy: darkmux_types::config::DetectionPolicy::Conclude,
@@ -7876,33 +6488,22 @@ S(("127.0.0.1", port), H).serve_forever()
 
         let argv = build_docker_run_argv(&config);
 
-        // (#1548) The env var is ALWAYS forwarded — minimal dispatch
-        // included, and in its off state too. An opt-out that silently
-        // stops being transmitted is indistinguishable from the bug.
         assert!(
             argv.contains(&"DARKMUX_FEEDBACK_INJECTION=false".to_string()),
             "the OFF state must be forwarded verbatim: the runtime only honors \
              `0|off|false|no`, so any other rendering silently re-enables it: {argv:?}"
         );
 
-        // (#2094) The turn-delay env var is ALWAYS forwarded too, including
-        // at its unconfigured `0` value — never an absent var the container
-        // has to interpret as "not configured."
         assert!(
             argv.contains(&"DARKMUX_TURN_DELAY_MS=0".to_string()),
             "the unconfigured (0) turn-delay must still be forwarded verbatim: {argv:?}"
         );
 
-        // (#2094 finding 1) The inactivity-timeout env var is ALWAYS
-        // forwarded too — a minimal dispatch still needs the runtime's
-        // soft-warning detector to see the operator's real budget, not
-        // silently fall back to its own 600s literal default.
         assert!(
             argv.contains(&"DARKMUX_INACTIVITY_TIMEOUT_SECONDS=600".to_string()),
             "the resolved inactivity timeout must be forwarded verbatim: {argv:?}"
         );
 
-        // Should NOT contain optional flags
         assert!(
             !argv.contains(&"--json".to_string()),
             "minimal dispatch should NOT have --json"
@@ -7924,27 +6525,21 @@ S(("127.0.0.1", port), H).serve_forever()
             "minimal dispatch should NOT have --context-window"
         );
 
-        // Should still contain hardening flags
         assert!(argv.contains(&format!("--cap-drop={}", DOCKER_CAP_DROP)));
         assert!(argv.contains(&format!("--security-opt={}", DOCKER_SECURITY_OPT)));
         assert!(argv.contains(&format!("--pids-limit={}", DOCKER_PIDS_LIMIT)));
         assert!(argv.contains(&format!("--memory={}", darkmux_types::config_access::SANDBOX_MEMORY_DEFAULT)));
-        // (#2481) --init is unconditional — a minimal dispatch still needs
-        // its orphaned grandchildren reaped.
         assert!(argv.contains(&"--init".to_string()));
 
-        // Should NOT contain injection args (no binary mount/entrypoint)
         assert!(
             !argv.iter().any(|a| a.contains("/darkmux-runtime:ro")),
             "minimal dispatch should NOT have runtime binary mount"
         );
 
-        // Verify image and model are present after --
         let dash_idx = argv.iter().position(|a| *a == "--").unwrap();
         assert_eq!(argv[dash_idx + 1], "darkmux-runtime:latest");
         assert_eq!(argv[dash_idx + 2], "run");
 
-        // (#1038) No output_schema ⇒ no --response-schema flag.
         assert!(
             !argv.iter().any(|a| a == "--response-schema"),
             "absent output_schema must NOT emit --response-schema"
@@ -7953,11 +6548,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn build_docker_run_argv_output_schema_emits_response_schema_flag() {
-        // (#1038) The grammar-constrained-output branch: a Some(output_schema)
-        // must serialize to a `--response-schema <json>` flag pair in the argv.
-        // The whole feature rides on this flag reaching the runtime — exercise
-        // the live branch, not just the absent case (the #975 lesson: assert
-        // the real construction, not only the omit path).
         let schema = serde_json::json!({
             "type": "object",
             "additionalProperties": false,
@@ -8013,28 +6603,15 @@ S(("127.0.0.1", port), H).serve_forever()
             .iter()
             .position(|a| a == "--response-schema")
             .expect("Some(output_schema) must emit --response-schema");
-        // The flag's value is the schema serialized as a single JSON string,
-        // and it must round-trip back to the exact schema (no corruption).
         let value = &argv[idx + 1];
         let parsed: serde_json::Value =
             serde_json::from_str(value).expect("--response-schema value must be valid JSON");
         assert_eq!(parsed, schema, "schema must round-trip through argv intact");
     }
 
-    // ─── #842 edge cases the complete-vector test doesn't exercise ──────
-    // The complete-vector test only ever runs StructuredSlot + a non-empty
-    // allowed-tools vec + a non-empty feedback object. These pin the three
-    // remaining branches: the Narrative→kebab mapping, the
-    // Some(empty)-vs-None allowed-tools fork (block-all vs allow-all), and
-    // the empty-feedback-object guard.
 
-    /// A minimal valid config: no optional flags set. Each test below flips
-    /// exactly one field so the assertion isolates that branch.
-    /// (#3112) A `docker run` line as Docker reads it: its options as a
-    /// sorted set (their order is Docker's business, except mounts and
-    /// environment, kept in order below), its `-v` mounts in order (a later
-    /// one is layered over an earlier), its `-e` environment in order (a
-    /// later key wins), and everything from the image on, in order.
+    /// (#3112) Options as a sorted set (their order is Docker's business); `-v` mounts and `-e` environment
+    /// stay in order, since a later one wins.
     fn as_docker_reads_it(argv: &[String]) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
         assert_eq!(argv[..2], ["docker", "run"]);
         let image_at = argv.iter().position(|a| a == &base_argv_config().image).expect("the image");
@@ -8052,7 +6629,6 @@ S(("127.0.0.1", port), H).serve_forever()
         (options, mounts, env, argv[image_at..].to_vec())
     }
 
-    /// Every option a dispatch can set, on.
     fn every_option_argv_config() -> DockerRunConfig {
         DockerRunConfig {
             host_identity: Some(crate::orphan_reaper::HostIdentity {
@@ -8076,11 +6652,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#3112) The whole `docker run` line of a bare dispatch and of one with
-    /// every option on, as Docker reads it, and the `--` fence right before
-    /// the image (#907). Pinned before dispatch moved onto the sandbox seam,
-    /// so the move adds, drops or changes no option, mount, variable or
-    /// runtime argument.
     #[test]
     fn a_dispatch_container_is_run_with_exactly_these_options() {
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -8197,9 +6768,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#3200) A known host labels its container with pid, start time and
-    /// machine, before the `--` image fence; an unknown host labels nothing,
-    /// so `darkmux serve`'s reaper leaves the container alone.
     #[test]
     fn build_docker_run_argv_labels_the_container_with_its_host() {
         let mut config = base_argv_config();
@@ -8215,13 +6783,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!build_docker_run_argv(&base_argv_config()).iter().any(|a| a == "--label"), "no host, no labels");
     }
 
-    /// (#2480 review, finding 5) `--timeout` reaches the container as a
-    /// value AND a tier, and the tier has to be the one that actually
-    /// decided it. Before this, a `--timeout 45` was forwarded as
-    /// `..._SOURCE=env`, which the runtime rendered into the operator's own
-    /// warning as "the inactivity timeout (env 45)" on a machine whose env
-    /// said 1200. The `"cli"` string here is the exact token
-    /// `runtime/src/bounds.rs`'s `BoundSource::from_cli_str` parses.
+    /// `cli` is the exact token `runtime/src/bounds.rs`'s `BoundSource::from_cli_str` parses. Why: #2480.
     #[test]
     fn build_docker_run_argv_forwards_the_cli_tier_for_a_timeout_override() {
         let mut config = base_argv_config();
@@ -8241,10 +6803,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#1959 packet 2) The full-argv wiring: `workspace_read_only: true`
-    /// on `DockerRunConfig` must reach the actual `docker run` argv as
-    /// `-v /tmp/ws:/workspace:ro`, not just be asserted at the
-    /// `volume_mounts` unit level above.
     #[test]
     fn build_docker_run_argv_appends_ro_to_workspace_mount_when_read_only() {
         let mut config = base_argv_config();
@@ -8256,25 +6814,8 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2481) `--init` must land in the docker-run OPTIONS section — BEFORE
-    /// the `--` separator — not after it.
-    ///
-    /// Deliberately `position()`-based rather than another link in
-    /// `build_docker_run_argv_asserts_complete_vector`'s index chain. That
-    /// chain pins `--init` at `argv[9]`, but every index after an inserted
-    /// flag shifts by one, so the chain is renumbered whenever the argv
-    /// grows — and a renumber is exactly what would ALSO make the chain
-    /// green if `--init` were pushed in the wrong SECTION: move the push
-    /// below `args.push("--")` and the whole tail slides by one, the
-    /// renumbered chain matches again, and the golden echoes the mistake
-    /// instead of catching it. Anchoring on the separator's own position
-    /// can't be satisfied that way.
-    ///
-    /// The production failure it guards: everything after `--` is the
-    /// CONTAINER's argv, so a misplaced `--init` reaches the runtime's clap
-    /// parser as an unknown flag and every dispatch exits 2 — the same class
-    /// as #975's `docker docker run`, where the vector assertions were all
-    /// individually satisfiable by the broken output.
+    /// (#2481) Anchored on the `--` position, not the index chain, which a renumber after a misplaced push
+    /// would also satisfy.
     #[test]
     fn build_docker_run_argv_puts_init_before_the_separator_not_after() {
         let argv = build_docker_run_argv(&base_argv_config());
@@ -8294,7 +6835,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ─── #2114: resume argv emission ──────────────────────────────
 
     #[test]
     fn build_docker_run_argv_omits_resume_flag_by_default() {
@@ -8304,8 +6844,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn build_docker_run_argv_appends_resume_flag_pointing_at_the_out_dir_checkpoint() {
-        // (#2114 finding 3) The checkpoint moved off `/workspace/.darkmux`
-        // onto the always-writable, never-`:ro` `/darkmux-out` mount.
         let mut config = base_argv_config();
         config.resume_checkpoint = true;
         let argv = build_docker_run_argv(&config);
@@ -8315,21 +6853,12 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ─── #2114 follow-up: stage_resume_checkpoint (the --resume-from trigger) ──
 
-    /// A minimal, structurally-valid checkpoint body — just enough to pass
-    /// `stage_resume_checkpoint`'s sanity check (object, numeric
-    /// `schema_version`, array `messages`). Not a real `RunCheckpoint` (this
-    /// crate has no access to that type — see `stage_resume_checkpoint`'s
-    /// own doc); the runtime is the one authority on full schema validity.
+    /// Not a real `RunCheckpoint`: this crate cannot see that type, and the runtime owns full validation.
     fn sample_checkpoint_json() -> String {
         sample_checkpoint_json_for_role("coder")
     }
 
-    /// (Security audit, #2114 resume follow-up) Same shape as
-    /// `sample_checkpoint_json`, with the `role_id` field parameterized so
-    /// role-mismatch tests can name a DIFFERENT role than the resuming
-    /// dispatch. Real checkpoints (schema v3+) always carry this field.
     fn sample_checkpoint_json_for_role(role_id: &str) -> String {
         serde_json::json!({
             "schema_version": 3,
@@ -8349,32 +6878,14 @@ S(("127.0.0.1", port), H).serve_forever()
         .to_string()
     }
 
-    /// Default fixture workspace path/mode used by every test below that
-    /// isn't specifically exercising the workspace-mismatch/escalation
-    /// gate — both the "origin" file and the resuming dispatch's own
-    /// expected values default to this SAME path/mode, so they match by
-    /// construction and the workspace gate is a no-op for those tests.
+    /// Origin and resuming dispatch share this path and mode, so the workspace gate is a no-op for most tests.
     const FIXTURE_WORKSPACE: &str = "/tmp/darkmux-test-ws";
 
-    /// (Security audit, #2114 resume follow-up) Writes the
-    /// host-only origin record `write_resume_origin_meta`
-    /// writes in production, so tests exercising the happy path (or the
-    /// workspace gate specifically) don't have to hand-roll the JSON.
     fn write_origin(dir: &std::path::Path, workspace: &str, read_only: bool) {
         write_resume_origin_meta(dir, std::path::Path::new(workspace), read_only, None, &darkmux_types::execution_id::ExecutionId::mint(), Some(darkmux_sandbox::BackendKind::Docker));
     }
 
-    /// (#2162) Test-only composition mirroring the OLD (pre-#2162)
-    /// single-call `stage_resume_checkpoint` shape: validate, then stage.
-    /// Production `dispatch()` no longer calls the two steps back-to-back
-    /// like this — it calls `validate_resume_checkpoint` early (before
-    /// model selection) and `write_staged_resume_checkpoint` later (once
-    /// `host_out` exists) — see `dispatch_internal.rs`'s #2162 comments on
-    /// the hoist and `dispatch_internal_resume_from_validates_before_model_
-    /// selection` below for the test that pins THAT ordering. This helper
-    /// exists purely so the validation-behavior coverage below (schema,
-    /// role, workspace, mount-mode gates) doesn't have to be duplicated
-    /// into two near-identical assertions per case.
+    /// (#2162) Test-only: validate, then stage, as one call; `dispatch()` runs the two apart.
     fn stage_resume_checkpoint(
         resume_from: &std::path::Path,
         new_host_out: &std::path::Path,
@@ -8409,7 +6920,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
         let staged = std::fs::read_to_string(new_out.path().join(CHECKPOINT_FILENAME)).unwrap();
         assert_eq!(staged, sample_checkpoint_json(), "staged checkpoint must be a byte-identical copy");
-        // The prior dir's own copy is untouched — it stays behind as evidence.
         assert!(prior.path().join(CHECKPOINT_FILENAME).is_file());
     }
 
@@ -8436,16 +6946,9 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ── (#2774 review F2) Tier 4's resume hint must be a command the
-    //    resume gate ACCEPTS ──
 
-    /// Parse a generated hint back into the arguments a shell would hand
-    /// `darkmux dispatch`, so a test can feed them to the REAL gate rather
-    /// than eyeballing the string. Handles the single-quoting
-    /// `shell_quote` emits; deliberately tiny — it only has to understand
-    /// the forms this project's own hint builder produces.
+    /// Deliberately tiny: it understands only the quoting `shell_quote` emits.
     fn parse_hint_args(hint: &str) -> Vec<String> {
-        // Everything up to the trailing parenthetical is the command.
         let cmd = hint.split(" (once conditions").next().unwrap();
         let mut out = Vec::new();
         let mut cur = String::new();
@@ -8476,11 +6979,6 @@ S(("127.0.0.1", port), H).serve_forever()
         args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str)
     }
 
-    /// A resumed dispatch continues the execution its checkpoint dir
-    /// recorded, and writes it into its own dir so a resume of a resume
-    /// continues too. Every other dispatch is a new execution, and so is a
-    /// resume from a dir that recorded none (written before 4.0): a fresh id,
-    /// never a synthesized legacy one.
     #[test]
     fn a_resumed_dispatch_continues_its_checkpoints_execution() {
         let ws = TempDir::new().unwrap();
@@ -8504,9 +7002,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_ne!(execution_for(Some(no_origin.path())), recorded);
     }
 
-    /// (#3035) The origin is stamped with its data-shape version, and a
-    /// resume from a dir whose origin names a newer one is refused with the
-    /// upgrade message instead of being read as if its shape were known.
     #[test]
     fn the_resume_origin_carries_its_schema_version_and_a_newer_one_is_refused() {
         let dir = TempDir::new().unwrap();
@@ -8522,9 +7017,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(err.contains("RESUME ORIGIN NEWER") && err.contains("Upgrade darkmux."), "{err}");
     }
 
-    /// The recorded id is read from a file the model can write, so only the
-    /// minted grammar is believed: a planted `legacy:` id, one with control
-    /// characters and one with a slash each get a fresh execution.
     #[test]
     fn a_planted_execution_id_in_the_resume_origin_is_not_believed() {
         for planted in ["legacy:sess-1:m1", "exec-1-2-3\u{1b}[31m", "exec-1/../../x", "exec-zz-1-2", "someone-elses"] {
@@ -8542,12 +7034,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(execution_for(Some(dir.path())), minted, "a valid minted id is kept");
     }
 
-    /// The F2 regression, end to end: generate tier 4's hint from a real
-    /// `resume_origin.json`, parse the flags back out, and feed them
-    /// through the ACTUAL `validate_resume_checkpoint`. Before the fix the
-    /// hint carried only `--resume-from`, and the resumed dispatch would
-    /// resolve a fresh ephemeral workspace it could never match — refused
-    /// with RESUME WORKSPACE MISMATCH every time, for every dispatch.
     #[test]
     fn the_tier4_resume_hint_is_accepted_by_the_real_resume_gate() {
         let workspace = TempDir::new().unwrap();
@@ -8581,10 +7067,6 @@ S(("127.0.0.1", port), H).serve_forever()
         .expect("the hint darkmux prints must be a command darkmux accepts");
     }
 
-    /// A resume runs on the origin's recorded image: with no `--image` it
-    /// inherits it, the same `--image` passes, and a different one (or one
-    /// named when the origin ran the default image) is refused like the
-    /// workspace gate refuses a different tree.
     #[test]
     fn a_resume_keeps_its_origins_image() {
         let ws = TempDir::new().unwrap();
@@ -8611,12 +7093,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#3112 review, #3654) A `${WORKSPACE_ROOT}` still in the message when
-    /// the dispatch writes its prompt file (a step with no workdir, whose
-    /// workspace is a fresh tempdir; a CLI `dispatch` message) names that
-    /// workspace as the dispatch's model sees it: `/workspace` in a
-    /// container, the current directory on the host, never the tempdir's
-    /// path.
     #[test]
     fn the_prompt_file_names_the_actual_workspace_for_the_placeholder() {
         use darkmux_sandbox::BackendKind;
@@ -8629,9 +7105,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(prompt_file_text(msg, ws.path(), BackendKind::Seatbelt), "look in `./src`");
     }
 
-    /// (#3112 review) A split-gitdir checkout is named where the sandbox
-    /// sees it: `/workspace/<child>` in a container, unchanged; the
-    /// checkout's own host path in a sandbox on the host.
     #[test]
     fn a_split_gitdir_checkout_is_named_where_the_sandbox_sees_it() {
         use darkmux_sandbox::BackendKind;
@@ -8645,9 +7118,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(seen_path_for(Some(BackendKind::Seatbelt), root.path(), root.path()), real.display().to_string());
     }
 
-    /// (#3654) The model-facing note names a split-gitdir checkout as its
-    /// model sees it: `/workspace/<child>` in a container, unchanged; under
-    /// the current directory in a sandbox on the host, never its host path.
     #[test]
     fn the_no_git_note_names_a_checkout_as_its_model_sees_it() {
         use darkmux_sandbox::BackendKind;
@@ -8674,11 +7144,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#3112 review) The origin records the sandbox it ran in, and a resume
-    /// in another sandbox is refused naming both, like a different image:
-    /// across the macOS default's move to Seatbelt, a Docker checkpoint is
-    /// never resumed in Seatbelt. An origin from before the record ran in
-    /// Docker (the only sandbox then).
     #[test]
     fn a_resume_keeps_its_origins_sandbox() {
         use darkmux_sandbox::BackendKind;
@@ -8695,20 +7160,13 @@ S(("127.0.0.1", port), H).serve_forever()
         for part in ["RESUME SANDBOX MISMATCH", "`docker`", "`seatbelt`", "darkmux config set runtime.sandbox docker"] {
             assert!(msg.contains(part), "missing `{part}` in: {msg}");
         }
-        // An origin with no `sandbox` (before 1.1) ran in Docker.
         let mut old = origin.clone();
         old.as_object_mut().unwrap().remove("sandbox");
         std::fs::write(resume_origin_path(prior.path()), serde_json::to_vec(&old).unwrap()).unwrap();
         assert!(resume_sandbox_matches(prior.path(), Some(BackendKind::Seatbelt)).unwrap_err().to_string().contains("`docker`"));
-        // A refused selection is the runtime image's refusal to make, not this one.
         resume_sandbox_matches(prior.path(), None).unwrap();
     }
 
-    /// A resume is checked against the backend the dispatch resolved and
-    /// runs in, and a dispatch stamps that backend on its own origin and
-    /// names its workspace for it in the prompt file: all from the one
-    /// value it was handed, never `runtime.sandbox` read again. Here the
-    /// setting says `docker` while the dispatch runs on the host.
     #[test]
     #[serial]
     fn the_resume_check_origin_stamp_and_prompt_follow_the_resolved_sandbox() {
@@ -8740,8 +7198,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!prompt.contains("/workspace/src"), "named for a container: {prompt}");
     }
 
-    /// An origin that ran the default image refuses a resume naming one, and
-    /// a resume naming none stays on the default (`None`).
     #[test]
     fn a_resume_of_a_default_image_run_refuses_an_explicit_image() {
         let ws = TempDir::new().unwrap();
@@ -8753,8 +7209,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(msg.contains("RESUME IMAGE MISMATCH") && msg.contains("default runtime image"), "{msg}");
     }
 
-    /// With no readable origin the image decision defers to the checkpoint
-    /// gate (RESUME ORIGIN UNKNOWN) rather than refusing twice.
     #[test]
     fn a_resume_without_an_origin_record_defers_the_image_decision() {
         let prior = TempDir::new().unwrap();
@@ -8762,7 +7216,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(resume_effective_image(prior.path(), None).unwrap(), None);
     }
 
-    /// An origin dir with a recorded execution, as a finished dispatch left it.
     fn origin_dir() -> (TempDir, TempDir, ExecutionId) {
         let ws = TempDir::new().unwrap();
         let prior = TempDir::new().unwrap();
@@ -8771,13 +7224,9 @@ S(("127.0.0.1", port), H).serve_forever()
         (ws, prior, minted)
     }
 
-    /// One live execution per origin: while the original dispatch (which
-    /// holds its own out-dir's lock) or another resume runs, a resume is
-    /// refused, naming the live execution.
     #[test]
     fn a_resume_is_refused_while_its_origin_is_live() {
         let (_ws, prior, minted) = origin_dir();
-        // The original dispatch, still running: it holds its own lock.
         let mut original = ExecutionLock { _guards: Vec::new() };
         hold_own_execution_lock(&mut original, prior.path()).unwrap();
         let err = claim_resume_origin(prior.path()).err().expect("refused while the original runs");
@@ -8786,15 +7235,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(msg.contains("RESUME REFUSED") && msg.contains("still running") && msg.contains(minted.as_str()), "{msg}");
         drop(original);
 
-        // A first resume claims the origin; a second one is refused.
         let first = claim_resume_origin(prior.path()).expect("free once the original ended");
         assert!(claim_resume_origin(prior.path()).is_err(), "a second concurrent resume is refused");
         drop(first);
         claim_resume_origin(prior.path()).expect("sequential resumes stay allowed after the first ends");
     }
 
-    /// A resume after an interrupted or failed run (no completion marker) is
-    /// allowed again and again; one after a success is refused.
     #[test]
     fn a_resume_of_a_completed_execution_is_refused() {
         let (_ws, prior, minted) = origin_dir();
@@ -8806,15 +7252,11 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(err.is::<ResumeRefusal>(), "{err:#}");
         let msg = err.to_string();
         assert!(msg.contains("RESUME ALREADY COMPLETED") && msg.contains(minted.as_str()), "{msg}");
-        // The marker rewrites the record in place: everything else survives.
         let origin: serde_json::Value = serde_json::from_str(&read_resume_origin(prior.path()).unwrap()).unwrap();
         assert_eq!(origin["execution_id"].as_str(), Some(minted.as_str()));
         assert!(origin["workspace"].is_string());
     }
 
-    /// An execution completes only on a clean exit: a non-zero exit leaves
-    /// both the dispatch's own out-dir and the origin it resumed resumable;
-    /// exit 0 marks both, so neither can be resumed again.
     #[test]
     fn only_a_clean_exit_completes_an_execution() {
         let (_ws, origin, _) = origin_dir();
@@ -8829,9 +7271,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(claim_resume_origin(own.path()).is_err(), "and its own out-dir");
     }
 
-    /// The lock file is a sibling of the out-dir, never inside it: the
-    /// container mounts the out-dir read-write, and a model must not be able
-    /// to delete the file whose lock keeps a second resume out.
     #[test]
     fn the_execution_lock_file_lives_beside_the_out_dir_not_in_it() {
         let (_ws, prior, _) = origin_dir();
@@ -8842,9 +7281,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(std::fs::read_dir(prior.path()).unwrap().count(), 0, "nothing written inside the out-dir");
     }
 
-    /// `dispatch()` itself, not just the helpers, takes the origin's lock
-    /// and image decision: both refusals fire before any image, model or
-    /// workspace work, named as the resume gate's own.
     #[test]
     #[serial]
     fn dispatch_refuses_a_live_origin_and_a_different_image_before_any_work() {
@@ -8877,22 +7313,8 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(live.contains("RESUME REFUSED") && live.contains("still running"), "{live}");
     }
 
-    /// (#2774 round-3 MF2) The F2 regression the round-2 fix did NOT
-    /// close, proven through the real gate: a dispatch that ran WITHOUT
-    /// `--workdir` gets `auto_workspace_path`, i.e.
-    /// `std::env::temp_dir().join(...)`, raw and un-canonicalized. On
-    /// macOS that is `/var/folders/...`; `/var` is a symlink to
-    /// `/private/var`, and the resume's `--workdir` goes through
-    /// `validate_workdir`, which canonicalizes. The two strings never
-    /// matched, so tier 4's hint was refused with RESUME WORKSPACE
-    /// MISMATCH for every no-`--workdir` dispatch — exactly the error F2
-    /// exists to eliminate.
-    ///
-    /// The round-2 tests miss it because they build the origin from
-    /// `TempDir::new()` and hand the SAME `Path` to both the writer and
-    /// the gate, so canonicalization is never exercised. This one puts the
-    /// workspace under `std::env::temp_dir()` the way production does and
-    /// runs the hint's `--workdir` through `validate_workdir` first.
+    /// (#2774) macOS `/var` is a symlink to `/private/var`: the raw auto-tempdir path never matched the
+    /// canonical `--workdir`.
     #[test]
     fn the_tier4_hint_survives_an_auto_tempdir_workspace_through_validate_workdir() {
         let ws = std::env::temp_dir().join(format!(
@@ -8919,8 +7341,6 @@ S(("127.0.0.1", port), H).serve_forever()
         let args = parse_hint_args(&hint);
         let workdir = flag_value(&args, "--workdir").expect("hint names --workdir").to_string();
 
-        // Production runs every `--workdir` through this before the gate
-        // ever sees it (`dispatch()`'s `validated_workdir`).
         let validated = darkmux_types::workdir::validate_workdir(std::path::Path::new(&workdir))
             .expect("the hint's workdir must validate");
 
@@ -8934,8 +7354,6 @@ S(("127.0.0.1", port), H).serve_forever()
         });
     }
 
-    /// The narrow half of the same fix, so a regression is attributable to
-    /// the WRITER rather than only to the end-to-end round trip.
     #[test]
     fn resume_origin_records_the_canonical_workspace_path() {
         let ws = std::env::temp_dir().join(format!(
@@ -8962,10 +7380,6 @@ S(("127.0.0.1", port), H).serve_forever()
     }
 
 
-    /// The tier-4 hold's dispatch keeps its execution lock while it waits, so
-    /// the printed command is refused until that dispatch is stopped. The hint
-    /// must say to stop it first, and the claim must really hold: the same
-    /// command is refused while the lock is held and accepted once released.
     #[test]
     fn the_tier4_resume_hint_says_to_stop_the_held_dispatch_first() {
         let workspace = TempDir::new().unwrap();
@@ -8974,7 +7388,6 @@ S(("127.0.0.1", port), H).serve_forever()
         let hint = resume_hint_from_origin(prior.path(), "coder");
         assert!(hint.contains("stop this dispatch with Ctrl-C"), "{hint}");
         assert!(hint.contains("holds the execution lock"), "{hint}");
-        // The command part still parses as one command.
         assert_eq!(parse_hint_args(&hint).first().map(String::as_str), Some("darkmux"), "{hint}");
 
         let mut held = ExecutionLock { _guards: Vec::new() };
@@ -8984,9 +7397,6 @@ S(("127.0.0.1", port), H).serve_forever()
         claim_resume_origin(prior.path()).expect("accepted once it was stopped");
     }
 
-    /// The crawl-unit case, which needs BOTH the right `--workdir` and
-    /// `--workspace-read-only`: a read-only origin resumed read-write is
-    /// refused as a mount escalation.
     #[test]
     fn the_tier4_resume_hint_for_a_read_only_unit_is_accepted_too() {
         let workspace = TempDir::new().unwrap();
@@ -9013,9 +7423,6 @@ S(("127.0.0.1", port), H).serve_forever()
         .expect("a read-only unit's hint must also be accepted");
     }
 
-    /// Without `--workspace-read-only` the SAME checkpoint is refused —
-    /// which is why the flag has to be in the hint, and (since #2774's F2)
-    /// has to exist on the CLI at all.
     #[test]
     fn dropping_the_read_only_flag_from_the_hint_is_refused_as_an_escalation() {
         let workspace = TempDir::new().unwrap();
@@ -9023,15 +7430,7 @@ S(("127.0.0.1", port), H).serve_forever()
         std::fs::write(prior.path().join(CHECKPOINT_FILENAME), sample_checkpoint_json()).unwrap();
         write_resume_origin_meta(prior.path(), workspace.path(), true, None, &darkmux_types::execution_id::ExecutionId::mint(), Some(darkmux_sandbox::BackendKind::Docker));
 
-        // (#2774 round-3 MF2) `expected_workspace` is CANONICALIZED here
-        // because that is what production passes — `dispatch()`'s
-        // `validated_workdir` comes out of `validate_workdir`, which
-        // canonicalizes. Handing the gate a raw `TempDir` path (what this
-        // test did before) meant it never exercised the comparison the
-        // real gate performs, which is how MF2 survived F2's own fix. With
-        // the origin now recording the canonical path, a raw expected path
-        // fails on MISMATCH before reaching the escalation check this test
-        // is about.
+        // Canonicalized, as production's `validate_workdir` passes it.
         let expected = workspace.path().canonicalize().unwrap();
         let err = validate_resume_checkpoint(prior.path(), "coder", &expected, false).unwrap_err();
         assert!(
@@ -9040,8 +7439,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// A path with a space must survive the round trip — an unquoted hint
-    /// would silently mean a different workspace.
     #[test]
     fn a_workspace_path_with_a_space_is_quoted_and_still_accepted() {
         let parent = TempDir::new().unwrap();
@@ -9055,19 +7452,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(hint.contains("'"), "a path with a space must be quoted: {hint}");
         let args = parse_hint_args(&hint);
         let workdir = flag_value(&args, "--workdir").unwrap();
-        // (#2774 round-3 MF2) The hint names the CANONICAL path, because
-        // that is what the gate's other side has been through
-        // (`validate_workdir`). The space — the thing this test is about —
-        // survives either way.
         assert_eq!(workdir, workspace.canonicalize().unwrap().display().to_string());
         assert!(workdir.ends_with("My Projects"), "the space must survive: {workdir}");
         validate_resume_checkpoint(prior.path(), "coder", std::path::Path::new(workdir), false)
             .expect("a quoted path must still be the right path");
     }
 
-    /// No provenance file means no valid resume command exists — the gate
-    /// itself would refuse with RESUME ORIGIN UNKNOWN. Say so, rather than
-    /// printing a command that cannot work.
     #[test]
     fn the_hint_says_so_plainly_when_no_resume_is_possible() {
         let prior = TempDir::new().unwrap(); // no host-only origin record
@@ -9099,8 +7489,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn stage_resume_checkpoint_wrong_shape_errors_and_copies_nothing() {
-        // Valid JSON, but missing the checkpoint schema's required keys —
-        // e.g. some unrelated JSON file that happened to be at this path.
         let prior = TempDir::new().unwrap();
         std::fs::write(prior.path().join(CHECKPOINT_FILENAME), r#"{"hello": "world"}"#).unwrap();
         let new_out = TempDir::new().unwrap();
@@ -9120,21 +7508,10 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!new_out.path().join(CHECKPOINT_FILENAME).exists());
     }
 
-    /// End-to-end through `dispatch`'s own construction site: a caller that
-    /// sets `DispatchOpts::resume_from` to a dir with NO checkpoint gets a
-    /// named error and — the mutation-tested guard — the container is never
-    /// spawned for it. Exercised via `stage_resume_checkpoint` directly
-    /// (the same function `dispatch` calls right after allocating its own
-    /// fresh `host_out`, before anything else touches it) rather than a
-    /// live `dispatch()` call, which would require a real docker/LMStudio
-    /// environment this unit test suite doesn't have.
+    /// Through `stage_resume_checkpoint`, since a live `dispatch()` needs Docker and LM Studio.
     #[test]
     fn stage_resume_checkpoint_is_the_only_gate_before_the_copy_lands() {
         let prior = TempDir::new().unwrap();
-        // Deliberately truncated write (simulates a killed writer) — valid
-        // JSON syntax is required by `stage_resume_checkpoint`'s sanity
-        // check, but here the whole file is empty, which fails at the
-        // `serde_json::from_str` step, not the schema-shape step.
         std::fs::write(prior.path().join(CHECKPOINT_FILENAME), "").unwrap();
         let new_out = TempDir::new().unwrap();
 
@@ -9150,7 +7527,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!new_out.path().join(CHECKPOINT_FILENAME).exists());
     }
 
-    // ─── security audit, #2114 resume follow-up: host-side role gate ──────
 
     #[test]
     fn stage_resume_checkpoint_refuses_a_checkpoint_written_for_a_different_role() {
@@ -9183,9 +7559,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn stage_resume_checkpoint_refuses_a_checkpoint_with_no_role_id_at_all() {
-        // A hand-crafted / forged file could easily omit role_id even
-        // though it passes the schema_version + messages shape checks —
-        // absence must refuse, never "match anything".
         let prior = TempDir::new().unwrap();
         let body = serde_json::json!({
             "schema_version": 3,
@@ -9220,9 +7593,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn stage_resume_checkpoint_refuses_a_stale_pre_v3_checkpoint() {
-        // (CONSIDER 6, security audit) A v2 checkpoint has no `role_id` at
-        // all — must read as STALE SCHEMA, never as a role mismatch
-        // (`role_id: "<missing>"` would misreport an honest version gap).
         let prior = TempDir::new().unwrap();
         let body = serde_json::json!({
             "schema_version": 2,
@@ -9283,19 +7653,15 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(new_out.path().join(CHECKPOINT_FILENAME).is_file());
     }
 
-    // ─── security audit, #2114 resume follow-up: host-side workspace gate ─
 
     #[test]
     fn stage_resume_checkpoint_refuses_with_no_origin_record_at_all() {
-        // A checkpoint dir from BEFORE this fix (write_resume_origin_meta
-        // didn't exist yet) has no host-only origin record — refuse, never guess.
         let prior = TempDir::new().unwrap();
         std::fs::write(
             prior.path().join(CHECKPOINT_FILENAME),
             sample_checkpoint_json_for_role("coder"),
         )
         .unwrap();
-        // Deliberately no write_origin() call.
         let new_out = TempDir::new().unwrap();
 
         let err = stage_resume_checkpoint(
@@ -9341,9 +7707,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn stage_resume_checkpoint_refuses_upgrading_a_read_only_origin_to_read_write() {
-        // The escalation the audit named: a crawl-kind unit's workspace was
-        // :ro (the model couldn't write it); resuming read-write would hand
-        // it write access it never had.
         let prior = TempDir::new().unwrap();
         std::fs::write(
             prior.path().join(CHECKPOINT_FILENAME),
@@ -9370,8 +7733,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn stage_resume_checkpoint_allows_downgrading_a_read_write_origin_to_read_only() {
-        // The opposite direction is safe (strictly MORE restrictive than
-        // the original run) and must not be refused.
         let prior = TempDir::new().unwrap();
         std::fs::write(
             prior.path().join(CHECKPOINT_FILENAME),
@@ -9392,13 +7753,9 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(new_out.path().join(CHECKPOINT_FILENAME).is_file());
     }
 
-    // ─── #2114 finding 4: DARKMUX_MAX_PAUSE_MS forwarding ────────
 
     #[test]
     fn build_docker_run_argv_omits_max_pause_ms_by_default() {
-        // base_argv_config() leaves max_pause_ms_env at None (the host
-        // never had DARKMUX_MAX_PAUSE_MS set) — the flag must be omitted
-        // entirely, not forwarded as some literal "None"/0/empty value.
         let argv = build_docker_run_argv(&base_argv_config());
         assert!(
             !argv.iter().any(|a| a.starts_with("DARKMUX_MAX_PAUSE_MS=")),
@@ -9417,9 +7774,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2928 review, MF1) The live cadence is a HOST-side knob: it never
-    /// reaches the container, so the runtime's trajectory (a kept artifact)
-    /// is the same whatever the cadence is.
     #[test]
     #[serial]
     fn build_docker_run_argv_never_forwards_the_live_cadence() {
@@ -9436,7 +7790,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!argv.iter().any(|a| a.contains("LIVE_SAMPLE")), "{argv:?}");
     }
 
-    // ─── N6 (final #2110/#2109 re-check): stale pace.json cleanup ───
 
     #[test]
     fn clear_stale_pace_file_removes_a_leftover_pace_json() {
@@ -9463,8 +7816,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!crate::thermal_governor::pace_file_path(dir.path()).exists());
     }
 
-    // ─── (#2774 tier 5) checkpoint_is_fresh_since — the pure boundary the
-    // eject-wait loop decides on ───
 
     #[test]
     fn a_checkpoint_modified_after_the_trip_is_fresh() {
@@ -9475,16 +7826,12 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn a_checkpoint_modified_exactly_at_the_trip_counts_as_fresh() {
-        // `>=`, not `>` — a checkpoint write racing the breaker's own trip
-        // instant must not be treated as stale by a hair.
         let trip = std::time::SystemTime::now();
         assert!(super::checkpoint_is_fresh_since(Some(trip), trip));
     }
 
     #[test]
     fn a_checkpoint_modified_before_the_trip_is_not_fresh() {
-        // A checkpoint from an EARLIER turn boundary — the runtime has not
-        // reached a fresh one since the breaker tripped.
         let trip = std::time::SystemTime::now();
         let before = trip - std::time::Duration::from_millis(500);
         assert!(!super::checkpoint_is_fresh_since(Some(before), trip));
@@ -9496,7 +7843,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!super::checkpoint_is_fresh_since(None, trip));
     }
 
-    // ─── #1187: agentic-remote argv emission ─────────────────────
 
     #[test]
     fn build_docker_run_argv_omits_remote_flags_when_not_remote() {
@@ -9509,11 +7855,7 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2902) `--dialect` reaches argv only when the endpoint declares one
-    /// that differs from its kind's default; an existing config (no
-    /// `dialect`) has byte-identical argv. The runtime accepts exactly the
-    /// spellings `Dialect::as_str` produces (runtime/src/lmstudio.rs
-    /// `Dialect::parse`, pinned by its own test).
+    /// (#2902) The runtime accepts exactly what `Dialect::as_str` spells (`runtime/src/lmstudio.rs`).
     #[test]
     fn build_docker_run_argv_emits_dialect_only_when_declared() {
         let base = build_docker_run_argv(&base_argv_config());
@@ -9527,10 +7869,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2902) The container's `--dialect` is derived from the resolved
-    /// target only when the endpoint DECLARES a dialect other than its
-    /// kind's default: an agentic-remote dispatch on any existing config
-    /// (no `dialect`) gets no flag.
     #[test]
     fn container_dialect_flag_is_set_only_for_a_declared_non_default_dialect() {
         let target = |ep: serde_json::Value| {
@@ -9551,9 +7889,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2902 review C3) What reaches an agentic HOSTED container's argv
-    /// config: the target's chat URL and its declared dialect; nothing for a
-    /// managed dispatch.
     #[test]
     fn agentic_brain_flags_carry_the_hosted_targets_url_and_dialect() {
         let pm = darkmux_types::ProfileModel::hosted_for_test(
@@ -9572,12 +7907,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(argv.windows(2).any(|w| w[0] == "--dialect" && w[1] == "chat-completions-max-tokens"), "{argv:?}");
     }
 
-    /// (#3833) `--assistant-prefill restarts` reaches argv only for a brain
-    /// whose endpoint does not continue a trailing assistant message, so a
-    /// dispatch on LM Studio has byte-identical argv. The runtime accepts
-    /// exactly the spellings `AssistantPrefill::as_str` produces
-    /// (runtime/src/cut_turn.rs `AssistantPrefill::parse`, pinned by its own
-    /// test).
+    /// (#3833) The runtime accepts exactly what `AssistantPrefill::as_str` spells (`runtime/src/cut_turn.rs`).
     #[test]
     fn build_docker_run_argv_emits_assistant_prefill_only_when_set() {
         let base = build_docker_run_argv(&base_argv_config());
@@ -9588,11 +7918,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(argv.windows(2).any(|w| w[0] == "--assistant-prefill" && w[1] == "restarts"), "{argv:?}");
     }
 
-    /// (#3833) The container's `--assistant-prefill` comes from the target
-    /// that staffs it: none for LM Studio (it continues) or for no target,
-    /// `restarts` for every other kind unless the endpoint declares it
-    /// continues, and none on a `messages` endpoint, whose dialect never
-    /// sends a trailing assistant message.
     #[test]
     fn container_assistant_prefill_flag_is_set_only_where_the_endpoint_restarts() {
         use darkmux_types::AssistantPrefill::Restarts;
@@ -9610,8 +7935,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(flag(serde_json::json!({ "url": "https://api.anthropic.com/v1" })), None);
     }
 
-    /// (#3833) A target whose endpoint declares a value this darkmux does not
-    /// know is refused at resolution, never dispatched on a guess.
     #[test]
     fn a_target_with_an_unknown_assistant_prefill_is_refused() {
         let pm = darkmux_types::ProfileModel::hosted_for_test(
@@ -9623,9 +7946,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(err.contains("resumes"), "{err}");
     }
 
-    /// (#316 re-review) The sampler's LM Studio poll follows the registry the
-    /// dispatch runs on (`--profiles-file`), not the default one: a managed
-    /// model there is polled even when the default registry has none.
     #[test]
     #[serial]
     fn the_lm_studio_poll_follows_the_dispatchs_own_registry() {
@@ -9649,8 +7969,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(super::registry_polls_lmstudio(Some("/nonexistent/profiles.json")), "an unloadable registry polls");
     }
 
-    /// (#316, operator 2026-10-17) The data boundary: only the default engine
-    /// reached on loopback stays on this machine among unmanaged endpoints.
     #[test]
     #[serial]
     fn only_the_default_engine_on_loopback_stays_on_this_machine() {
@@ -9671,9 +7989,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!super::brain_leaves_this_machine(&managed), "LM Studio stays");
     }
 
-    /// (#316) The predicate radio and fleet ask agrees: a profile on the
-    /// loopback default engine stays on this machine; on a remote default
-    /// engine it leaves.
     #[test]
     #[serial]
     fn radio_and_fleet_see_the_loopback_default_engine_as_this_machine() {
@@ -9700,9 +8015,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(remote, "a default engine on another host is not");
     }
 
-    /// (#316, open question 5) On an engine that loads whatever a request
-    /// names, the dispatch says it may replace the model the engine holds; on
-    /// one darkmux loads explicitly, nothing is said.
     #[test]
     fn a_dispatch_to_an_engine_that_loads_on_request_says_it_may_switch() {
         use darkmux_profiles::engine::Loading;
@@ -9716,10 +8028,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(super::switch_notice_for("lms", Loading::Explicit, None, "m"), None);
     }
 
-    /// (#3283) The notice is said only when the engine could be holding a
-    /// model other than the one sent: quiet when the only model it could hold
-    /// is that one (or it holds none), said when another could be held or
-    /// when the engine can't say.
     #[test]
     fn the_switch_notice_is_quiet_when_the_engine_can_hold_only_the_model_sent() {
         use darkmux_profiles::engine::Loading;
@@ -9732,8 +8040,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(notice(None).is_some(), "it can't say what it holds");
     }
 
-    /// An engine that answers only residency and catalog: `resident` and
-    /// `listed` are what it says (`None` fails that probe).
+    /// Answers only residency and catalog; `None` fails that probe.
     struct HoldingEngine {
         residency: darkmux_profiles::engine::Residency,
         resident: Option<Vec<String>>,
@@ -9788,8 +8095,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#3283) What an engine could be holding: its residents when it reports
-    /// them, else every model it lists, and `None` when the probe fails.
     #[test]
     fn what_an_engine_could_hold_is_its_residents_or_else_its_listing() {
         use darkmux_profiles::engine::Residency::{NotReported, Reported};
@@ -9801,8 +8106,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(could_hold(NotReported, ids(&["a"]), None), None);
     }
 
-    /// A loopback `GET /v1/models` that lists `ids`, answering `requests`
-    /// connections; returns the `/v1` base URL.
     fn models_listing_server(ids: &'static [&'static str], requests: usize) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -9820,9 +8123,6 @@ S(("127.0.0.1", port), H).serve_forever()
         format!("http://127.0.0.1:{port}/v1")
     }
 
-    /// (#3283) End to end through this machine's default engine: a server
-    /// that lists only the model sent gets no notice; one that lists another
-    /// model too still does.
     #[test]
     #[serial]
     fn the_switch_notice_reads_what_the_default_engine_lists() {
@@ -9847,8 +8147,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(notice_with(&["m", "other"]).is_some(), "the server could be holding `other`");
     }
 
-    /// (#316) Only a model on the default engine is told: another endpoint,
-    /// or a model with none, says nothing.
     #[test]
     #[serial]
     fn only_a_model_on_the_default_engine_gets_the_switch_notice() {
@@ -9873,10 +8171,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(super::engine_switch_notice(&darkmux_types::ProfileModel::default()), None);
     }
 
-    /// (#3209) An unmanaged endpoint on this machine (`mlx_lm.server` on
-    /// `127.0.0.1`) is dialed from inside the container, where loopback names
-    /// the container: its chat URL gets the same `host.docker.internal`
-    /// rewrite the LM Studio base URL gets. Any other host is left alone.
     #[test]
     fn a_loopback_endpoint_reaches_the_host_from_the_container() {
         let url_for = |endpoint: &str| {
@@ -9889,9 +8183,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(url_for("https://h.example/v1"), "https://h.example/v1/chat/completions");
     }
 
-    /// (#2902 review C3) `mission launch` sizes the coder brief through the
-    /// role branch: with a role, the SELECTED model's window; with none,
-    /// the profile default's.
     #[test]
     #[serial]
     fn the_context_window_with_a_role_is_the_selected_models() {
@@ -9943,15 +8234,12 @@ S(("127.0.0.1", port), H).serve_forever()
             argv.iter().any(|a| a == "--auth-header-stdin"),
             "expected --auth-header-stdin (no value — never a file path): {argv:?}"
         );
-        // The secret NEVER appears on argv at all — it's piped over stdin
-        // post-spawn, not passed as a flag value of any kind.
         assert!(
             !argv.iter().any(|a| a.contains("api-key") || a.contains("Bearer") || a.contains(".auth-header")),
             "argv must never carry the auth header name/value or a file path: {argv:?}"
         );
     }
 
-    // ─── #1187: role_wants_agentic_remote routing ────────────────
 
     #[test]
     fn role_wants_agentic_remote_true_for_nonempty_allow() {
@@ -9997,20 +8285,12 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ─── #1187: remote auth-header stdin write ───────────────────
 
-    /// (#1187) The stdin design's whole point is that NOTHING lands on any
-    /// filesystem — verify by writing to an in-memory pipe (not a temp file)
-    /// and reading the other end back, confirming the exact JSON shape a
-    /// `bash`-capable model would never be able to intercept because it
-    /// never exists as a file.
     #[test]
     fn write_remote_auth_header_stdin_sends_expected_json_over_the_pipe() {
         use std::io::Read;
         use std::process::{Command, Stdio};
-        // `cat` echoes stdin to stdout — a stand-in for the container
-        // reading its own stdin at startup, without needing a real
-        // darkmux-runtime binary in this unit test.
+        // `cat` echoes stdin: a stand-in for the container reading its stdin at startup.
         let mut child = Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -10030,9 +8310,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(v["value"], "super-secret-do-not-log");
     }
 
-    /// (#3207) The brain-only blob is the pre-#3207 bytes exactly; the
-    /// compactor's header rides under `compactor`, with or without the
-    /// brain's.
     #[test]
     fn the_stdin_auth_blob_carries_the_compactor_header_beside_the_brains() {
         let brain = ("api-key".to_string(), "b".to_string());
@@ -10050,9 +8327,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(only["compactor"]["value"], "Bearer c");
     }
 
-    /// (#3207) The compactor's unmanaged endpoint reaches the container as
-    /// its own flags, and its auth keeps stdin open with its own flag;
-    /// without them the argv carries none of it.
     #[test]
     fn build_docker_run_argv_carries_an_unmanaged_compactor_endpoint() {
         let plain = build_docker_run_argv(&base_argv_config());
@@ -10072,9 +8346,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!argv.iter().any(|a| a == "--auth-header-stdin"), "the brain has no header here: {argv:?}");
     }
 
-    /// (#3207) An unmanaged compactor: the bare id, the endpoint's URL and
-    /// dialect, and the binding's window; the primary's window as a named
-    /// fallback; and no window at all refuses compaction, as on LM Studio.
     #[test]
     fn apply_unmanaged_compactor_points_the_compactor_at_its_endpoint() {
         let reg = {
@@ -10104,7 +8375,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(refusal.contains("refusing compaction"), "{refusal}");
         assert_eq!((c.compactor_model, c.compactor_chat_url), (None, None));
 
-        // The tailer's label and id follow the compactor that was set up.
         let set = crate::dispatch::CompactionDispatchArgs { compactor_chat_url: Some("u".into()), ..Default::default() };
         let ce = compactor_endpoint_for(&set, Some(&utility), None);
         assert_eq!(ce.id.as_deref(), Some("mlx"));
@@ -10115,9 +8385,7 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn build_docker_run_argv_compaction_strategy_narrative_is_kebab() {
-        // Only StructuredSlot is exercised by the complete-vector test; a typo
-        // in the Narrative arm (line ~333) would ship green. The runtime
-        // rejects an unknown flag value, so the kebab string must be exact.
+        // The runtime rejects an unknown flag value, so the kebab string must be exact.
         let mut config = base_argv_config();
         config.compaction.strategy = Some(darkmux_types::CompactionStrategy::Narrative);
         let argv = build_docker_run_argv(&config);
@@ -10126,7 +8394,6 @@ S(("127.0.0.1", port), H).serve_forever()
                 .any(|w| w[0] == "--compact-strategy" && w[1] == "narrative"),
             "Narrative must map to the kebab `narrative`, got: {argv:?}"
         );
-        // And NOT the Debug-derived PascalCase, which the runtime would reject.
         assert!(
             !argv.iter().any(|a| a == "Narrative"),
             "must not emit the enum's Debug form: {argv:?}"
@@ -10135,10 +8402,7 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn build_docker_run_argv_empty_allowed_tools_is_block_all_not_omitted() {
-        // Some(vec![]) and None are DIFFERENT contracts: Some(empty) emits
-        // `--allowed-tools ""` (block-all — a sandbox-bounding semantic), None
-        // omits the flag (full catalog). A bug collapsing them is sandbox-
-        // adjacent, so pin that the two configs produce different argv.
+        // `Some(vec![])` emits an empty `--allowed-tools` (block all); `None` omits the flag (full catalog).
         let mut empty = base_argv_config();
         empty.allowed_tools = Some(vec![]);
         let empty_argv = build_docker_run_argv(&empty);
@@ -10161,9 +8425,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn build_docker_run_argv_empty_feedback_object_omits_flag() {
-        // The guard is `as_object().is_some_and(|o| !o.is_empty())`. An empty
-        // object must NOT emit the flag (it would be a useless empty payload);
-        // a non-empty object must. Pin both sides of the guard.
         let mut empty = base_argv_config();
         empty.feedback_templates = serde_json::json!({});
         assert!(
@@ -10185,13 +8446,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn docker_command_from_argv_uses_argv0_as_program_not_an_arg() {
-        // (#975) Regression: the consumer must build the Command as
-        // program=argv[0] + args=argv[1..], NOT push the whole vector. Pushing
-        // argv[0] ("docker") as an argument ran `docker docker run …`, which
-        // docker rejected with exit 125 — the core internal-runtime dispatch was
-        // dead in 1.3.x + 1.4.0. This is the missing test layer #842 named: it
-        // inspects the REAL Command the dispatch executes, not just
-        // build_docker_run_argv's output vector (which the other tests cover).
         let config = DockerRunConfig {
             host_identity: None,
             output_schema: None,
@@ -10237,8 +8491,6 @@ S(("127.0.0.1", port), H).serve_forever()
         let argv = build_docker_run_argv(&config);
         let cmd = docker_command_from_argv(&argv);
 
-        // Program is `docker`, and the arguments start at `run` — never a
-        // spurious leading `docker`.
         assert_eq!(cmd.get_program().to_str().unwrap(), "docker");
         let args: Vec<String> = cmd
             .get_args()
@@ -10256,7 +8508,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ─── #408: strict-selection opt-in parsing ───────────────────────
 
     #[serial]
     #[test]
@@ -10337,10 +8588,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(c.context_window, None);
     }
 
-    // (#632 regression) A `default()` compaction — what bare `dispatch`
-    // and the lab `prompt` provider build — must emit `--context-window`
-    // once the guard fills it, so the runtime can derive its compaction
-    // threshold instead of hard-erroring.
     #[test]
     fn ensure_context_window_then_apply_emits_flag() {
         let mut args: Vec<String> = Vec::new();
@@ -10381,9 +8628,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(args.iter().any(|a| a == "structured-slot"));
     }
 
-    /// (#377) Escalation bound emits `--bail-after-compactions N`
-    /// when set; omitted when None (back-compat with pre-#377 runtime
-    /// + back-compat with operators who haven't configured the bound).
     #[test]
     fn apply_compaction_flags_emits_bail_when_set() {
         let mut args: Vec<String> = Vec::new();
@@ -10411,12 +8655,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#383) Custom instructions emit `--compactor-custom-instructions
-    /// <text>` when set; omitted when None. Schema-isolation contract:
-    /// the typed `profile.runtime.compaction.custom_instructions` is
-    /// the only source the runtime sees — extras["customInstructions"]
-    /// is dead-letter (handled by the `from_profile_ignores_extras_*`
-    /// tests below).
     #[test]
     fn apply_compaction_flags_emits_custom_instructions_when_set() {
         let mut args: Vec<String> = Vec::new();
@@ -10445,10 +8683,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#372 T2-C) Strategy alone (no other overrides) still emits
-    /// just `--compact-strategy <kebab>` so the runtime can pick up
-    /// the operator's tier-2 opt-in without requiring the operator
-    /// to also override threshold/model/etc.
     #[test]
     fn apply_compaction_flags_strategy_only_emits_just_strategy_flag() {
         let mut args: Vec<String> = Vec::new();
@@ -10458,7 +8692,6 @@ S(("127.0.0.1", port), H).serve_forever()
         };
         apply_compaction_flags(&mut args, &compaction);
         assert!(args.windows(2).any(|w| w[0] == "--compact-strategy" && w[1] == "structured-slot"));
-        // Only the strategy flag should be present.
         assert!(!args.iter().any(|a| a == "--compact-threshold-tokens"));
         assert!(!args.iter().any(|a| a == "--context-window"));
     }
@@ -10500,11 +8733,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(args.strategy, Some(CompactionStrategy::StructuredSlot));
     }
 
-    /// (#377) `from_profile` reads `compaction.reserve.bail_after_compactions`
-    /// (typed field that landed in #357) and surfaces it on
-    /// `CompactionDispatchArgs` so apply_compaction_flags can plumb the
-    /// `--bail-after-compactions N` CLI flag to the runtime. Profile-
-    /// level only at this chunk; per-role override comes in chunk 4.
     #[test]
     fn from_profile_derives_bail_after_compactions_from_reserve() {
         use darkmux_types::{
@@ -10545,9 +8773,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(args.bail_after_compactions, Some(3));
     }
 
-    /// (#1282) A default model with NO declared `n_ctx` (endpoint-bearing —
-    /// the provider owns the real window) derives `context_window: None`,
-    /// which keeps the formula trigger OFF rather than inventing a window.
     #[test]
     fn from_profile_endpoint_default_model_without_n_ctx_yields_no_context_window() {
         use darkmux_types::{ModelEndpoint, Profile, ProfileModel};
@@ -10572,10 +8797,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(crate::dispatch::profile_default_window(&profile), None, "no declared n_ctx ⇒ no window");
     }
 
-    /// (#377) Per-role override wins over profile fallback. Operator
-    /// pins `bail_after_compactions = 2` on the coder role; profile
-    /// default is 5. Resolved value must be the role's 2, NOT the
-    /// profile's 5.
     #[test]
     fn apply_role_override_overlays_role_bail_on_top_of_profile() {
         use crate::dispatch::CompactionDispatchArgs;
@@ -10601,11 +8822,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(args.bail_after_compactions, Some(2), "role pin wins");
     }
 
-    /// (#377) When the role's `bail_after_compactions` is None, the
-    /// profile fallback survives. Catches the regression where
-    /// apply_role_override unconditionally writes the field (would
-    /// clobber profile defaults to None for roles that haven't opted
-    /// into per-role escalation pinning).
     #[test]
     fn apply_role_override_preserves_profile_default_when_role_unset() {
         use crate::dispatch::CompactionDispatchArgs;
@@ -10711,17 +8927,10 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn from_profile_derives_typed_threshold_ratio() {
-        // (#368 clean break) `threshold_ratio` reads ONLY from the
-        // typed schema field. `compactor_model` does NOT read from
-        // extras at all (Beat-39 smoke caught HTTP 400 when openclaw's
-        // `lmstudio/<id>` format was passed to LMStudio's direct API
-        // which only knows the bare/namespaced form). Until a typed
-        // `compaction.compactor_model` lands, runtime uses default.
         use darkmux_types::{
             Profile, ProfileModel, ProfileRuntime, RuntimeCompactionConfig,
         };
         let mut extras = serde_json::Map::new();
-        // This openclaw-flavored value must NOT influence the dispatch.
         extras.insert(
             "model".into(),
             serde_json::json!("lmstudio/qwen3-4b-instruct-2507"),
@@ -10764,21 +8973,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(crate::dispatch::profile_default_window(&profile), Some(101_000));
     }
 
-    /// (#368 clean break invariant) When ONLY `extras["maxHistoryShare"]`
-    /// is set — no typed `threshold_ratio` — the host MUST NOT silently
-    /// translate openclaw's history-cap to darkmux's pre-trigger ratio.
-    /// They're different concepts; mapping across would surface in
-    /// methodology citations as "this run tuned to X" when the operator
-    /// never actually expressed X in the darkmux-side surface.
     #[test]
     fn from_profile_ignores_openclaw_maxhistoryshare_extras() {
         use darkmux_types::{
             Profile, ProfileModel, ProfileRuntime, RuntimeCompactionConfig,
         };
         let mut extras = serde_json::Map::new();
-        // Operator carries openclaw's historical config — this should
-        // pass through untouched in extras (for any downstream
-        // openclaw-aware consumer) but NOT influence darkmux's trigger.
         extras.insert("maxHistoryShare".into(), serde_json::json!(0.35));
         let profile = Profile {
             extras: Default::default(),
@@ -10814,9 +9014,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#383) `from_profile` reads the typed `custom_instructions`
-    /// field. Schema-isolation invariant: typed field is the only
-    /// source the internal runtime sees.
     #[test]
     fn from_profile_reads_typed_custom_instructions() {
         use darkmux_types::{
@@ -10858,22 +9055,12 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#383) `from_profile` IGNORES the openclaw-shape
-    /// `extras["customInstructions"]` passthrough — schema-isolation
-    /// doctrine (DESIGN.md "Schema isolation: darkmux owns its
-    /// own config"). Operators on legacy profiles need to migrate to
-    /// the typed `custom_instructions` field; a follow-up under [#380](https://github.com/kstrat2001/darkmux/issues/380) surfaces them via
-    /// doctor warning.
     #[test]
     fn from_profile_ignores_openclaw_custom_instructions_extras() {
         use darkmux_types::{
             Profile, ProfileModel, ProfileRuntime, RuntimeCompactionConfig,
         };
         let mut extras = serde_json::Map::new();
-        // Operator carries an openclaw-era `customInstructions` string
-        // in their profile (the heuristic used to write this; will
-        // stop in a follow-up under #380). The internal runtime MUST NOT pick it up — the
-        // typed field is the only valid source.
         extras.insert(
             "customInstructions".into(),
             serde_json::json!("openclaw-shape passthrough — must be ignored by internal runtime"),
@@ -10934,17 +9121,14 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(args.threshold_tokens.is_none());
         assert!(args.compactor_model.is_none());
         assert!(args.threshold_ratio.is_none());
-        // Primary n_ctx is the profile's default window, not the args'.
         assert_eq!(args.context_window, None);
         assert_eq!(crate::dispatch::profile_default_window(&profile), Some(50_000));
     }
 
-    // ─── #363, #457: inactivity timeout (formerly wall-clock deadline) ─
 
     #[test]
     #[serial]
     fn inactivity_timeout_defaults_when_env_unset() {
-        // Saved + restored — tests share process env, so be polite.
         let prev = std::env::var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS").ok();
         unsafe { std::env::remove_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS") };
         assert_eq!(darkmux_types::config_access::inactivity_timeout_seconds(), 600); // the config_access default
@@ -10977,13 +9161,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#890) The inactivity-deadline mutex guards the hard-kill
-    /// watchdog. If a panic elsewhere (e.g. the tailer, which also holds
-    /// this lock) poisons it, the safety-net consumers must still read
-    /// and write the deadline rather than panic — otherwise the watchdog
-    /// thread dies on its next tick and the hard-kill is silently
-    /// disabled. `lock_deadline` recovers the poison; the old watchdog's
-    /// bare `.lock().unwrap()` would panic here.
     #[test]
     fn lock_deadline_survives_a_poisoned_mutex() {
         use std::sync::{Arc, Mutex};
@@ -10991,8 +9168,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
         let deadline = Arc::new(Mutex::new(Instant::now()));
 
-        // Poison the mutex the way a tailer panic would: panic while
-        // holding the lock.
         let poisoner = Arc::clone(&deadline);
         let _ = std::thread::spawn(move || {
             let _guard = poisoner.lock().unwrap();
@@ -11004,41 +9179,22 @@ S(("127.0.0.1", port), H).serve_forever()
             "precondition: the mutex must be poisoned"
         );
 
-        // The safety-net accessor must recover, not panic — both the
-        // tailer's write and the watchdog's read.
         let want = Instant::now() + Duration::from_secs(60);
         *super::lock_deadline(&deadline) = want;
         assert_eq!(*super::lock_deadline(&deadline), want);
     }
 
-    /// (#457) Compaction-reset: when the tailer processes a `compaction`
-    /// trajectory event, it must push the shared inactivity deadline
-    /// forward by `inactivity_secs`. The watchdog thread reads this
-    /// deadline each tick; without the reset, productive dispatches
-    /// that legitimately need many minutes between compactions get
-    /// killed at the absolute initial deadline.
-    ///
-    /// This test exercises the `TailerState::poll_and_emit` path that
-    /// fires the reset; the watchdog mechanism itself (polling + kill)
-    /// is integration-tested empirically since it requires a real
-    /// docker container.
+    /// (#457) The watchdog's polling and kill need a real container and are not covered here.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); contaminates a #[serial] counting test's DARKMUX_FLOWS_DIR tempdir if run concurrently with it
     fn tailer_compaction_event_resets_inactivity_deadline() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         use std::io::Write;
 
         let tmp = TempDir::new().unwrap();
         let traj_path = tmp.path().join("trajectory.jsonl");
 
-        // Initialize the shared deadline to a value far in the past so
-        // we can observe whether the reset moved it forward.
         let inactivity_secs = 600u64;
         let original_deadline =
             Instant::now() - Duration::from_secs(3600); // 1hr in the past
@@ -11053,7 +9209,6 @@ S(("127.0.0.1", port), H).serve_forever()
             inactivity_secs,
         );
 
-        // Write a compaction event to the trajectory file.
         let mut f = std::fs::File::create(&traj_path).unwrap();
         writeln!(
             f,
@@ -11068,9 +9223,7 @@ S(("127.0.0.1", port), H).serve_forever()
 
         let new_deadline = *shared.lock().unwrap();
 
-        // The new deadline must be at least `inactivity_secs` ahead of
-        // when poll_and_emit ran — confirms the reset fired. Allow a
-        // small slop (1s) so the test isn't brittle on slow CI.
+        // 1 s of slop, so a slow CI does not make it brittle.
         let expected_min =
             before_reset + Duration::from_secs(inactivity_secs) - Duration::from_millis(50);
         let expected_max =
@@ -11085,19 +9238,12 @@ S(("127.0.0.1", port), H).serve_forever()
             "deadline must not advance by more than ~inactivity_secs; \
              saw new_deadline at more than expected_max (off by a multiplier?)"
         );
-        // Also: the new deadline must be strictly later than the
-        // original (1hr-in-the-past) — proves the reset overwrote the
-        // stale value rather than no-oping.
         assert!(
             new_deadline > original_deadline,
             "reset must overwrite the prior stale deadline"
         );
     }
 
-    /// (#2877) The runtime records a rest as it STARTS (so a live viewer can
-    /// show it). The deadline reset must then cover the rest itself: a rest
-    /// longer than `inactivity_secs` would otherwise let the watchdog kill a
-    /// dispatch that is resting by design.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record(), same as its neighbors
     fn tailer_rest_event_extends_the_deadline_past_the_rest_it_starts() {
@@ -11127,21 +9273,10 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#457 → #464) Counter-test: events that don't indicate
-    /// observable progress (model turn completions, reasoning,
-    /// streaming markers) must NOT reset the inactivity deadline.
-    /// Compaction and tool.completed DO reset (covered by their own
-    /// tests). Per-mole-hole detectors guard against pathological
-    /// tool patterns (cycle / cascade / drift / reasoning-loop).
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); contaminates a #[serial] counting test's DARKMUX_FLOWS_DIR tempdir if run concurrently with it
     fn tailer_non_progress_events_do_not_reset_inactivity_deadline() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         use std::io::Write;
 
@@ -11160,9 +9295,6 @@ S(("127.0.0.1", port), H).serve_forever()
             600,
         );
 
-        // Write events that are NOT progress signals — turn boundary,
-        // reasoning, streaming markers. None of these indicate the
-        // model produced verified output.
         let mut f = std::fs::File::create(&traj_path).unwrap();
         writeln!(
             f,
@@ -11192,30 +9324,10 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#464) Tool completion is the second proof-of-work signal
-    /// (alongside compaction). A successful tool call — read, bash,
-    /// edit, write — means the model is actively producing or
-    /// inspecting state. The deadline pushes forward so productive
-    /// dispatches don't get killed by a deadline that was designed
-    /// around compaction frequency.
-    ///
-    /// Per-mole-hole detectors (cycle, cascade, drift, reasoning-loop)
-    /// guard against pathological tool patterns. The deadline trusts
-    /// activity; the detectors catch struggle.
-    ///
-    /// (#469) Resolved: the `tool.completed` schema now carries an `ok`
-    /// discriminator and ONLY a successful tool call resets the deadline
-    /// — see `tailer_failed_tool_completed_does_not_reset_inactivity_deadline`
-    /// for the failure case. This test covers the success path (`ok:true`).
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); contaminates a #[serial] counting test's DARKMUX_FLOWS_DIR tempdir if run concurrently with it
     fn tailer_tool_completed_event_resets_inactivity_deadline() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         use std::io::Write;
 
@@ -11266,21 +9378,10 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#469) A FAILED tool call (`ok:false`) must NOT reset the
-    /// inactivity deadline. This closes the fast-fail loophole: a model
-    /// emitting varying failing tool calls (different args → cycle
-    /// detector misses; failures interleaved with reads → failure-rate
-    /// detector's consecutive count never trips) can no longer keep the
-    /// deadline alive indefinitely.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); contaminates a #[serial] counting test's DARKMUX_FLOWS_DIR tempdir if run concurrently with it
     fn tailer_failed_tool_completed_does_not_reset_inactivity_deadline() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         use std::io::Write;
 
@@ -11317,36 +9418,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2215 diagnosis) Every reset test above drives `TailerState`
-    /// synchronously, in the test's own thread, with a hand-set deadline —
-    /// none of them exercise the REAL production shape: `run_tailer` on its
-    /// own background thread, polling a file on its own cadence, racing
-    /// real wall-clock time against the shared mutex the watchdog thread
-    /// reads independently. This is the piece #2215's field report could
-    /// not directly inspect (the watchdog thread's own liveness), so it is
-    /// worth proving in isolation even though it cannot reproduce a
-    /// multi-machine, multi-hour field incident.
-    ///
-    /// Drives the real `run_tailer` loop for ~1.2s against a real file with
-    /// a 400ms inactivity budget: an initial `tool.completed` primes the
-    /// deadline, then the file goes silent. Asserts (a) once the budget
-    /// elapses with nothing new written, the shared deadline is genuinely in
-    /// the past — the exact condition the watchdog's `now >= deadline` check
-    /// polls for — and stays there (nothing resets it out from under a
-    /// silent dispatch), and (b) a live append afterward still reaches the
-    /// running tailer thread and pushes the deadline forward again, proving
-    /// the mutex handoff works under real concurrency, not just in a
-    /// single-threaded synchronous call.
-    ///
-    /// This test passing does not explain #2215's field occurrence — it
-    /// rules out "the mutex-based reset/expiry mechanism itself is racy or
-    /// wrong," narrowing the search toward the runtime-side stall (a tool
-    /// call blocked past its own bound, `runtime/src/tools/mod.rs`) and/or
-    /// something specific to the live host's environment that a synthetic
-    /// single-process test cannot observe (thread scheduling, App Nap-style
-    /// throttling of a backgrounded process, or a defect in the docker-kill
-    /// leg — already covered separately by the `kill_container_persistently`
-    /// / `watchdog_finalize_kill` fake-docker tests).
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn run_tailer_real_thread_deadline_expires_on_silence_and_still_resets_on_live_activity() {
@@ -11364,8 +9435,7 @@ S(("127.0.0.1", port), H).serve_forever()
         std::fs::create_dir_all(traj_path.parent().unwrap()).unwrap();
 
         let inactivity_secs_equiv = Duration::from_millis(400);
-        // `run_tailer` takes whole seconds; round up so the real deadline
-        // is at least the sub-second budget this test actually waits on.
+        // `run_tailer` takes whole seconds; rounded up past the sub-second budget this test waits on.
         let inactivity_secs = 1u64;
         let deadline = Arc::new(Mutex::new(Instant::now() + inactivity_secs_equiv));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -11373,16 +9443,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let tailer_deadline = Arc::clone(&deadline);
         let tailer_stop = Arc::clone(&stop_flag);
         let out_dir = tmp.path().to_path_buf();
-        // (#2643 fix-round, MUST FIX 3) `spawn_detached_named`, not a bare
-        // `thread::spawn` — this call site (calling `run_tailer` directly,
-        // bypassing the production `spawn_guarded_tailer` wrapper that
-        // already goes through `spawn_detached_named`) was the source of
-        // the "not-yet-located fourth thread" `env_audit.rs`'s Known Gaps
-        // named as an open residual: a backtrace-instrumented audit run
-        // attributed 2 unnamed `DARKMUX_MACHINE_ID` reads + 2 unnamed
-        // `DARKMUX_FLOWS_DIR` reads (via this thread's `emit()` calls) to
-        // exactly this bare spawn. This test already carries `#[serial]`,
-        // so this is a pure attribution fix, not a hazard fix.
+        // (#2643) A named spawn, so the env audit attributes this thread's reads.
         let handle = crate::concurrent_dispatch::spawn_detached_named(move || {
             run_tailer(
                 out_dir,
@@ -11408,8 +9469,6 @@ S(("127.0.0.1", port), H).serve_forever()
             )
         });
 
-        // Prime the deadline with a REAL proof-of-work event, through the
-        // REAL running tailer thread (not a synchronous handle_event call).
         {
             let mut f = std::fs::File::create(&traj_path).unwrap();
             writeln!(
@@ -11418,11 +9477,7 @@ S(("127.0.0.1", port), H).serve_forever()
             )
             .unwrap();
         }
-        // Give the tailer's own poll cadence room to pick the line up
-        // before we start timing the silence window. TAILER_POLL_INTERVAL
-        // is 250ms and the write can land just after a poll began, so the
-        // worst case is ~250ms plus the read+parse — 300ms left a ~50ms
-        // margin on a loaded machine, which is a flake, not a bound.
+        // Room for the 250 ms poll cadence plus read and parse; 300 ms flaked on a loaded machine.
         thread::sleep(Duration::from_millis(600));
         let primed_deadline = *lock_deadline(&deadline);
         assert!(
@@ -11431,9 +9486,6 @@ S(("127.0.0.1", port), H).serve_forever()
              deadline into the future before the silence window starts"
         );
 
-        // Now go silent for longer than the inactivity budget, with NO
-        // further trajectory writes — exactly the field report's "13+
-        // minutes of nothing" shape, compressed to test scale.
         thread::sleep(Duration::from_millis(1200));
 
         let expired_deadline = *lock_deadline(&deadline);
@@ -11446,9 +9498,6 @@ S(("127.0.0.1", port), H).serve_forever()
              would explain #2215's watchdog never firing"
         );
 
-        // A live append AFTER the silence window must still reach the
-        // running thread and push the deadline forward again — proves the
-        // mutex handoff isn't a one-shot fluke of the priming write above.
         {
             let mut f = std::fs::OpenOptions::new().append(true).open(&traj_path).unwrap();
             writeln!(
@@ -11480,18 +9529,10 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#469) Backward-compat: a `tool.completed` event with no `ok`
-    /// field (pre-#469 trajectory) is treated as success and resets the
-    /// deadline, so old data behaves as it did before the field landed.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); contaminates a #[serial] counting test's DARKMUX_FLOWS_DIR tempdir if run concurrently with it
     fn tailer_tool_completed_without_ok_field_resets_deadline() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         use std::io::Write;
 
@@ -11512,7 +9553,7 @@ S(("127.0.0.1", port), H).serve_forever()
         );
 
         let mut f = std::fs::File::create(&traj_path).unwrap();
-        // No `ok` field — pre-#469 shape.
+        // No `ok` field: the shape from before #469.
         writeln!(
             f,
             r#"{{"type":"tool.completed","seq":3,"tool_seq":0,"tool_name":"bash","args_chars":50,"result_chars":1024}}"#
@@ -11529,19 +9570,10 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#464) Multiple proof-of-work events in one poll cycle move
-    /// the deadline to the LATEST reset (not stale to the first).
-    /// Compaction + tool.completed in the same poll → deadline ≈
-    /// now + inactivity_secs, not stale to whichever fired first.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); contaminates a #[serial] counting test's DARKMUX_FLOWS_DIR tempdir if run concurrently with it
     fn tailer_multiple_proof_of_work_events_advance_to_latest() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         use std::io::Write;
 
@@ -11586,22 +9618,10 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#1222 shakedown-3) Streamed chunks are the THIRD proof-of-work
-    /// signal: a `model.partial` event proves the model delivered tokens
-    /// (transport-level liveness), so it must reset the inactivity deadline.
-    /// Two dispatches were watchdog-killed 8+ minutes into legitimate
-    /// reasoning under a raised per-call cap because only tool.completed /
-    /// compaction reset it. A wedged server delivers no chunks → no events
-    /// → true hangs still die.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); contaminates a #[serial] counting test's DARKMUX_FLOWS_DIR tempdir if run concurrently with it
     fn tailer_model_partial_resets_the_inactivity_deadline() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         use std::io::Write;
 
@@ -11642,23 +9662,11 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ─── #2094 finding 2: a rest is host-side proof-of-work too ─────────
 
-    /// A `runtime.rest` trajectory event must reset the host-side
-    /// `inactivity_deadline` exactly like `tool.completed`/`compaction` do
-    /// — the runtime deliberately sleeps between turns (GPU thermal/power
-    /// relief), and without this the host-side hard-kill watchdog would
-    /// tick the deadline down toward a kill during time the dispatch was
-    /// idle BY DESIGN, not stalled.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record()
     fn tailer_runtime_rest_event_resets_inactivity_deadline() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         use std::io::Write;
 
@@ -11699,11 +9707,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// Each `runtime.rest` trajectory event must emit exactly one
-    /// `dispatch.rest` flow record, carrying this rest's own `ms` + `turn`
-    /// alongside the RUNNING cumulative `rest_ms`/`rests` totals — so a
-    /// rested run is visible on the live flow stream turn-by-turn, not
-    /// only summarized at `dispatch.complete`.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn handle_event_runtime_rest_emits_dispatch_rest_with_cumulative_totals() {
@@ -11765,14 +9768,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(records[1]["payload"]["rests"], 2);
     }
 
-    /// (#2947 review M-A, C-a) `warn` warns ONCE per turn, where `conclude`
-    /// would have acted. Under `warn` the turn keeps streaming, so the same
-    /// turn produces more degenerate gate observations and a continuation's
-    /// `would_conclude` checkpoint; the reviewer found two warn-eligible
-    /// events in turn 1 of the runtime's own warn fixture. Fed that real
-    /// sequence (two gate observations then a checkpoint, all `seq` 1): one
-    /// warning line through the sink, one record, count 1. A second turn
-    /// warns again.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn a_warn_policy_turn_warns_once_however_many_findings_it_has() {
@@ -11841,10 +9836,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(records[1]["payload"]["turn_seq"], 2);
     }
 
-    /// (#2947) The tailer turns a `warn`-policy finding into the flow
-    /// surface: one Warn-level `dispatch.degeneracy.warning` record per
-    /// finding (checkpoint AND stream gate), counted for the envelope; a
-    /// `record`-policy finding produces none.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn a_warn_policy_finding_emits_a_warning_record_and_counts_it() {
@@ -11896,13 +9887,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(records[1]["payload"]["source"], "stream_gate");
     }
 
-    /// (2026-08-30 fleet-observability finding) A manual pace pause (a
-    /// paced `runtime.rest` event carrying `reason`/`state`) and a plain
-    /// turn-delay rest were indistinguishable on the flow stream except by
-    /// cadence. This pins that `handle_event` forwards `reason` and `state`
-    /// verbatim onto `dispatch.rest`'s payload, and that ONLY the paced
-    /// event accumulates into `paced_rest_ms` (a plain rest, or a legacy
-    /// event with no `reason` at all, does not).
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn handle_event_runtime_rest_forwards_reason_and_state_and_tracks_paced_rest_ms() {
@@ -11921,16 +9905,13 @@ S(("127.0.0.1", port), H).serve_forever()
             "coder".into(),
             "darkmux:qwen3.6".into(),
         );
-        // 1: a legacy plain rest with no `reason` field at all (an older
-        // runtime image) -> defaults to "turn_delay", not paced.
+        // An older runtime image sends no `reason`: it reads as `turn_delay`, not paced.
         state.handle_event(r#"{"type":"runtime.rest","seq":1,"ts":1,"ms":500}"#);
-        // 2: an explicit plain turn-delay rest.
         state.handle_event(r#"{"type":"runtime.rest","seq":2,"ts":2,"ms":500,"reason":"turn_delay"}"#);
-        // 3: a paced rest with a governor-supplied reason + state.
         state.handle_event(
             r#"{"type":"runtime.rest","seq":3,"ts":3,"ms":2000,"reason":"thermal","state":"critical"}"#,
         );
-        // 4: a paced rest with no state (a hand-written pace.json).
+        // A hand-written `pace.json` carries no state.
         state.handle_event(r#"{"type":"runtime.rest","seq":4,"ts":4,"ms":2000,"reason":"paused"}"#);
 
         assert_eq!(
@@ -11978,14 +9959,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(records[3]["payload"].get("state").is_none(), "no state key on the event -> no state key on the payload");
     }
 
-    // ─── #1959 (revised) record_context rides every tailer record ─────
 
-    /// `DispatchOpts::record_context` (threaded to `TailerState` via
-    /// `with_record_context`) merges under `payload.context` on EVERY
-    /// record the tailer emits for this dispatch — proven here against a
-    /// `dispatch.tool` record for a `create_finding` call, but the merge
-    /// itself (`merge_record_context`) is called from `emit`/`emit_telemetry`
-    /// unconditionally, not gated on tool name.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn record_context_merges_under_payload_context_on_a_tool_completed_record() {
@@ -12045,27 +10019,13 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(record["payload"]["context"]["source"], "acme-core");
         assert_eq!(record["payload"]["context"]["sha"], "abc123");
         assert_eq!(record["payload"]["context"]["unit"], "u-0001");
-        // The record's OWN fields survive alongside the merged context —
-        // the merge adds a key, it never replaces the payload.
         assert_eq!(record["payload"]["tool_name"], "create_finding");
     }
 
-    /// (#2272) A `create_finding` call's arguments ARE the crawl's product, and
-    /// the `dispatch.tool` record's `args` is a 512-char viewer preview (the
-    /// runtime's `MAX_TOOL_ARGS_CHARS`). Nine of nine findings on 2026-09-02
-    /// reached the tracker as a preview cut mid-JSON and were rejected. The
-    /// runtime now puts the model's emission on the event verbatim as
-    /// `emitted` with its ordinal `emit_seq`; this proves the host forwards
-    /// both WHOLE onto the record, beside the preview.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn a_tool_completed_emission_rides_the_dispatch_tool_record_whole() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         let tmp = TempDir::new().unwrap();
         let prev_redis = std::env::var("DARKMUX_REDIS_URL").ok();
@@ -12096,8 +10056,7 @@ S(("127.0.0.1", port), H).serve_forever()
             "ok": true, "emitted": emitted, "emit_seq": 1,
         });
         state.handle_event(&event.to_string());
-        // A runtime that knows the field sends it on EVERY tool.completed:
-        // an explicit null for a non-emitting call.
+        // A runtime that knows the field sends it on every `tool.completed`: null for a non-emitting call.
         state.handle_event(
             r#"{"type":"tool.completed","seq":1,"tool_seq":1,"tool_name":"read","args":"{\"path\":\"/workspace/acme/src/x.ts\"}","result":"line\n","ok":true,"emitted":null,"emit_seq":null}"#,
         );
@@ -12142,14 +10101,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2265) The tailer is the LIVE producer of the finding record. An
-    /// accepted finding call streaming past materializes
-    /// `<findings dir>/<execution>/<seq>/finding.json` with the emission
-    /// verbatim, and only an accepted finding call does.
-    ///
-    /// Write-once is the load-bearing half: a finding is an EVENT, so a second
-    /// arrival of the same key (the tailer racing `finding sync`, a replayed
-    /// trajectory) must leave the bytes already on disk exactly as they are.
     #[test]
     #[serial] // reaches emit() + the findings store; both env dirs are tempdirs
     fn an_accepted_finding_call_materializes_a_write_once_record() {
@@ -12173,10 +10124,7 @@ S(("127.0.0.1", port), H).serve_forever()
             "darkmux:qwen3.6".into(),
         );
         let execution = state.execution.to_string();
-        // A crawl's `context` is the LAUNCHER's blob: workspace / source / sha /
-        // rule / unit. The mission is NOT in it — on the flow record
-        // `mission_id`, `phase_id` and `step_id` are TOP-LEVEL fields, which is
-        // why the finding record has to capture them separately.
+        // A crawl's `context` is the launcher's blob; the mission, phase and step ids are top-level record fields.
         state.record_context = Some(ctx(serde_json::json!({
             "unit": "u7", "rule": "unnamed-predicate",
             "source": "acme", "sha": "deadbeef",
@@ -12219,15 +10167,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
         assert_eq!(rec["phase_id"], "crawl-1788402801-crawl", "got: {rec}");
         assert_eq!(rec["step_id"], "step-7", "got: {rec}");
-        // (#2361) The emission is stored untouched EXCEPT for the one
-        // named host translation: this dispatch's launcher context names
-        // source `acme`, so a `file` in the CONTAINER's coordinates
-        // (`/workspace/acme/src/x.ts`) is mapped to the repo-relative path
-        // every host-side consumer speaks, and the source id it used is
-        // recorded so nothing is lost. Every other field is byte-identical
-        // — asserted field-by-field rather than by exempting the whole
-        // object, so a future writer that reshapes anything else still
-        // fails here.
         assert_eq!(rec["emitted"]["file"], "src/x.ts", "the one mapped field: {rec}");
         assert_eq!(rec["source"], "acme", "the source id the mapping used rides on the record: {rec}");
         for key in ["line", "why", "evidence", "rect"] {
@@ -12239,8 +10178,6 @@ S(("127.0.0.1", port), H).serve_forever()
             "no field is added to or dropped from the emission: {rec}"
         );
 
-        // WRITE-ONCE. Mutate the file, replay the identical event, and the
-        // mutation must survive: the record is an event, not a cache.
         std::fs::write(&path, "{\"key\":\"sentinel\"}").unwrap();
         state.handle_event(&accepted.to_string());
         assert_eq!(
@@ -12249,8 +10186,7 @@ S(("127.0.0.1", port), H).serve_forever()
             "a second arrival of the same key must NOT overwrite the record on disk"
         );
 
-        // The pre-2026-09-03 tool name materializes too — historical records
-        // carry it and the stream is never rewritten.
+        // The tool name from before 2026-09-03: historical records carry it.
         state.handle_event(
             &serde_json::json!({
                 "type": "tool.completed", "seq": 1, "tool_seq": 1, "tool_name": "report_finding",
@@ -12264,10 +10200,6 @@ S(("127.0.0.1", port), H).serve_forever()
             "report_finding (the old name) must materialize the same record"
         );
 
-        // A REJECTED citation is a FAILED tool call (`ok: false`) and must make
-        // NO record. Rejections are a real runtime path — a wrong line number,
-        // an unresolvable path, a spent budget — and write-once would make a
-        // bad record permanent.
         state.handle_event(
             r#"{"type":"tool.completed","seq":1,"tool_seq":8,"tool_name":"create_finding","args":"{}","result":"REJECTED: line 9999 does not exist","ok":false,"emitted":{"file":"r.ts"},"emit_seq":8}"#,
         );
@@ -12276,7 +10208,6 @@ S(("127.0.0.1", port), H).serve_forever()
             "a rejected (ok:false) finding call must NOT become a record"
         );
 
-        // A non-emitting call and a non-finding tool make NO record.
         state.handle_event(
             r#"{"type":"tool.completed","seq":1,"tool_seq":2,"tool_name":"create_finding","args":"{}","result":"r","ok":true,"emitted":null,"emit_seq":6}"#,
         );
@@ -12286,9 +10217,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!store.join(&execution).join("6").exists(), "emitted:null → no record");
         assert!(!store.join(&execution).join("7").exists(), "a read is not a finding");
 
-        // A plain `darkmux dispatch` runs under no mission at all. The fields
-        // must be explicitly null rather than absent, so "no mission" and "an
-        // older writer that did not know the field" stay distinguishable.
         let mut solo = TailerState::new_for_test(
             tmp.path().join("trajectory.jsonl"),
             crate::test_session("sess-solo"),
@@ -12323,8 +10251,6 @@ S(("127.0.0.1", port), H).serve_forever()
     }
 
 
-    /// Point the two record stores (and the flow sink) at tempdirs for a mod
-    /// test, returning what to put back.
     fn mod_test_env(
         flows: &std::path::Path,
         mods: &std::path::Path,
@@ -12348,12 +10274,8 @@ S(("127.0.0.1", port), H).serve_forever()
         prev
     }
 
-    /// (#2386) Put a finding in the store so a mod's `for` key resolves.
-    /// `create_from_emission` DROPS a key naming no stored finding (the
-    /// dangling link that shipped six unusable mods in one live run), so a
-    /// fixture that wants a key to SURVIVE has to store the finding it names
-    /// — the same thing a real dispatch does, in order, before any
-    /// `create_mod` call can reference it.
+    /// (#2386) `create_from_emission` drops a key naming no stored finding, so a surviving key needs its
+    /// finding stored.
     fn seed_finding(findings_root: &std::path::Path, dispatch: &str, seq: u64) {
         let rec = crate::findings::build_record(
             dispatch,
@@ -12383,9 +10305,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#2265, 5.0) The dispatch that ran `create_mod` names itself on the mod:
-    /// role, resolved profile and model, and the planned site the finding it
-    /// answers sat in (traced through the finding's copied `record_context`).
     #[test]
     #[serial]
     fn a_mod_from_a_dispatch_records_its_proposer_and_planned_site() {
@@ -12438,9 +10357,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!((site.file.as_str(), site.start_line, site.end_line), ("src/a.ts", 3, 9));
     }
 
-    /// (#3112 review) A mod proposed in a sandbox on the host (the launcher
-    /// stamped `context.root`) names its files under that root; its kit is
-    /// stored exactly as one proposed under `/workspace` is.
     #[test]
     #[serial]
     fn a_mod_proposed_under_a_host_seen_root_is_stored_like_a_container_one() {
@@ -12478,11 +10394,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(stored(Some("/Users/op/tree"), "/Users/op/tree"), docker);
     }
 
-    /// (#3112 review) A dispatch with no launcher context (the
-    /// `dispatch.internal` create-mod step, a CLI dispatch) under a sandbox
-    /// on the host still tells its tailer where the workspace was seen, so a
-    /// kit it proposes is stored in one form whichever sandbox proposed it.
-    /// A container's context is left exactly as it came.
     #[test]
     fn the_tailer_learns_the_host_seen_root_when_the_launcher_named_none() {
         let host = tailer_record_context(None, "/Users/op/ws").expect("a context naming the root");
@@ -12494,9 +10405,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(src.contains("tailer_record_context(opts.record_context.clone(), &workspace_seen)"));
     }
 
-    /// (#3112 review) Kits from a `dispatch.internal` create-mod step (no
-    /// source) are stored in the same container coordinates whichever
-    /// sandbox proposed them, once the tailer knows the host-seen root.
     #[test]
     #[serial]
     fn a_sourceless_mod_kit_is_stored_alike_from_either_sandbox() {
@@ -12529,11 +10437,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(stored(Some(serde_json::json!({"root": "/Users/op/ws"})), "/Users/op/ws"), docker);
     }
 
-    /// (#2265, 5.0) Through the REAL spawned tailer (the wiring `dispatch()`
-    /// uses): the resolved profile names the proposer, a finding gets the
-    /// planned span holding it as `context.site` and the mod inherits it, and
-    /// the unit's span list reaches NO flow record (it would otherwise ride
-    /// every heartbeat and tool record of the dispatch).
     #[test]
     #[serial]
     fn the_spawned_tailer_stamps_findings_and_proposers_without_leaking_spans_into_flow_records() {
@@ -12613,10 +10516,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!flow_text.contains("unrelated-span-9"), "the span list leaked into a flow record");
     }
 
-    /// `dispatch()` hands the tailer the profile its own model resolution
-    /// settled on and the unit's spans, not a placeholder. The spawn call
-    /// cannot run without Docker, so this pins its source, the way the sibling
-    /// wiring tests here do.
+    /// The spawn call cannot run without Docker, so this pins its source.
     #[test]
     fn dispatch_passes_the_resolved_profile_and_finding_sites_to_the_tailer() {
         let src = include_str!("dispatch_internal.rs");
@@ -12630,13 +10530,7 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2265 review, CRITICAL 1) The host reads the SAME wire shape the
-    /// runtime writes. The fixture is produced-and-asserted on the runtime
-    /// side (`the_emission_carries_resolved_attachments_in_the_shape_the_host_
-    /// reads`) and consumed here: two hand-written fixtures on either side of
-    /// this boundary is exactly how the attachment break hid — the runtime
-    /// emitted the model's path strings, the host read `{path, bytes}`, and
-    /// each side's own test agreed with it.
+    /// (#2265) A fixture shared with the runtime side: two hand-written ones is how the attachment break hid.
     #[test]
     #[serial]
     fn the_host_records_the_wire_shape_the_runtime_actually_emits() {
@@ -12644,9 +10538,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let mods_store = tmp.path().join("mods");
         let findings_store = tmp.path().join("findings");
         let prev = mod_test_env(tmp.path(), &mods_store, &findings_store);
-        // (#2386) The fixture's `for` names `sess-crawl/03`; store the finding
-        // it addresses, so this stays a test of the WIRE SHAPE and not an
-        // accidental test of the dangling-key drop.
+        // (#2386) Store the finding the fixture's `for` names, so the dangling-key drop does not fire.
         seed_finding(&findings_store, "sess-crawl", 3);
 
         let fx: serde_json::Value = serde_json::from_str(
@@ -12691,15 +10583,8 @@ S(("127.0.0.1", port), H).serve_forever()
             fx["attachment"]["content"].as_str().unwrap(),
             "the attachment decodes to the bytes the container read"
         );
-        // (post-#2431 fix loop round 3) `create_mod_wire.json`'s kit is
-        // deliberately a JSON string (proving an oversized integer literal
-        // round-trips byte-exact as a STRING, never re-parsed) — genuinely
-        // not diff-shaped, so `create_from_emission`'s kit-shape check
-        // (mods.rs, post-#2431 fix loop) legitimately warns about it. This
-        // test's own claim is the WIRE SHAPE (kit/attachments/key content
-        // match the shared fixture byte-for-byte), never "warns about
-        // nothing" — that assertion predates the kit-shape warning and was
-        // never this test's actual subject.
+        // The fixture's kit is a JSON string, not a diff, so the kit-shape check warns; this test is about the
+        // wire shape.
         assert_eq!(
             rec.warnings,
             vec![format!(
@@ -12711,9 +10596,6 @@ S(("127.0.0.1", port), H).serve_forever()
         restore_env(prev);
     }
 
-    /// (#2265 review, CRITICAL 3) A bad PART never costs the kit. The kit is
-    /// the product of the dispatch; a malformed attachment or an unaddressable
-    /// `for` key drops that part, says so in the record, and the mod survives.
     #[test]
     #[serial]
     fn a_malformed_part_is_dropped_with_a_warning_and_the_kit_is_still_recorded() {
@@ -12721,9 +10603,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let mods_store = tmp.path().join("mods");
         let findings_store = tmp.path().join("findings");
         let prev = mod_test_env(tmp.path(), &mods_store, &findings_store);
-        // (#2386) `sess-ok/1` is the part this test asserts SURVIVES the cull,
-        // so it has to be a real stored finding — a shape-valid key that
-        // addresses nothing is itself a dropped part now.
+        // (#2386) A key that addresses nothing is itself a dropped part, so this one's finding is stored.
         seed_finding(&findings_store, "sess-ok", 1);
 
         let mut state = TailerState::new_for_test(
@@ -12757,13 +10637,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(rec.kit.as_deref(), Some("the change nobody may lose"));
         assert_eq!(rec.r#for, vec!["sess-ok/1".to_string()], "only the addressable key survives");
         assert_eq!(rec.attachments, vec!["good.txt".to_string()], "only the decodable one");
-        // (post-#2431 fix loop round 3) The fixture's kit ("the change
-        // nobody may lose") is plain prose, not a diff, so
-        // `create_from_emission`'s kit-shape check (mods.rs) ALSO fires —
-        // a 6th warning this test's own claim ("one per dropped part") was
-        // never about. Bumped from 5 to 6; the substring loop below still
-        // only names the 5 dropped-part warnings this test actually cares
-        // about.
+        // The fixture's kit is prose, not a diff: the kit-shape check adds a sixth warning.
         assert_eq!(rec.warnings.len(), 6, "5 dropped parts + 1 kit-shape warning: {:?}", rec.warnings);
         let joined = rec.warnings.join(" | ");
         for expected in ["sess/extra/1", "not a string", "no-bytes.txt", "bad.txt", "dir/good.txt"] {
@@ -12772,7 +10646,6 @@ S(("127.0.0.1", port), H).serve_forever()
         restore_env(prev);
     }
 
-    // ─── (#2386 review, MUST FIX) the version-keyed runtime-binary cache ──
 
     fn seed_cached_binary(dir: &std::path::Path, stamp: Option<&str>) {
         std::fs::create_dir_all(dir).unwrap();
@@ -12786,9 +10659,7 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// A cache extracted for THIS build is used as-is — proven without docker
-    /// by passing an image ref that `validate_image_ref` would refuse: the
-    /// call returns `Ok`, so it never reached the extraction path.
+    /// Docker-free: the image ref is one `validate_image_ref` refuses, so `Ok` means extraction never ran.
     #[test]
     fn a_cached_runtime_binary_stamped_for_this_build_is_reused() {
         let tmp = TempDir::new().unwrap();
@@ -12798,16 +10669,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(got, tmp.path().join("darkmux-runtime"));
     }
 
-    /// The defect this closes: the cache had NO version key and NO
-    /// invalidation (`if dest.exists() { return }`), so a binary extracted
-    /// before an upgrade was reused forever. Once the host began passing
-    /// `--session-id` (#2386), that stale binary exits 2 (`unknown flag`) on
-    /// EVERY `dispatch --image` — and rebuilding or re-pulling the image did
-    /// not help, because nothing re-read the image once the cache was warm.
-    ///
-    /// Docker-free proof of RE-EXTRACTION: with a stale stamp the call must
-    /// get far enough to reject the bogus image ref, which only the
-    /// extraction path does.
+    /// Docker-free: with a stale stamp the call must reach the extraction path, which rejects the bogus ref.
     #[test]
     fn a_cached_runtime_binary_stamped_for_another_build_is_re_extracted() {
         let tmp = TempDir::new().unwrap();
@@ -12820,9 +10682,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// A cache written before the stamp existed is indistinguishable from a
-    /// stale one, so it is treated as stale rather than trusted — the
-    /// upgrade path every existing install takes exactly once.
     #[test]
     fn an_unstamped_cache_from_before_this_change_is_treated_as_stale() {
         let tmp = TempDir::new().unwrap();
@@ -12833,19 +10692,13 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(format!("{err:#}").contains("-not-a-real-image"), "{err:#}");
     }
 
-    /// An empty cache dir reports no version (not an empty-string one).
     #[test]
     fn an_absent_cache_reports_no_version() {
         let tmp = TempDir::new().unwrap();
         assert_eq!(crate::dispatch_internal::cached_runtime_binary_version_at(tmp.path()), None);
     }
 
-    // ─── (#2386 C4) the cache is ALSO keyed on the source image's id ──────
 
-    /// A matching version is not enough on its own once BOTH sides carry an
-    /// image id: a rebuilt image (same darkmux build, different content —
-    /// a local `docker build` between two dispatches) must invalidate the
-    /// cache even though the version did not change.
     #[test]
     fn a_matching_version_but_different_image_id_is_treated_as_stale() {
         let stamp = crate::dispatch_internal::RuntimeBinaryStamp {
@@ -12853,14 +10706,9 @@ S(("127.0.0.1", port), H).serve_forever()
             image_id: Some("sha256:aaa".into()),
         };
         assert!(!stamp_is_current(&stamp, "3.6.0", Some("sha256:bbb")));
-        // Same id: current.
         assert!(stamp_is_current(&stamp, "3.6.0", Some("sha256:aaa")));
     }
 
-    /// Neither side of the id comparison is known to be wrong when EITHER
-    /// side lacks an id — a pre-C4 (single-line) stamp, or a live
-    /// `docker image inspect` that failed — so the pre-C4 version-only rule
-    /// applies rather than treating "unknown" as "different".
     #[test]
     fn a_stamp_or_a_live_lookup_missing_an_image_id_falls_back_to_version_only() {
         let no_id_stamp = crate::dispatch_internal::RuntimeBinaryStamp {
@@ -12873,14 +10721,9 @@ S(("127.0.0.1", port), H).serve_forever()
             image_id: Some("sha256:aaa".into()),
         };
         assert!(stamp_is_current(&with_id_stamp, "3.6.0", None), "a live lookup that failed just now");
-        // A version mismatch is still stale regardless of id availability.
         assert!(!stamp_is_current(&no_id_stamp, "3.7.0", None));
     }
 
-    /// The stamp's own on-disk shape: version then image id, and a written
-    /// "unavailable" round-trips to `None` exactly like an absent second
-    /// line — both mean "we don't know", and the file states it rather
-    /// than leaving an ambiguous blank line.
     #[test]
     fn stamp_contents_round_trips_through_parse_stamp() {
         let with_id = crate::dispatch_internal::stamp_contents("3.6.0", Some("sha256:aaa"));
@@ -12894,28 +10737,20 @@ S(("127.0.0.1", port), H).serve_forever()
             version: "3.6.0".into(),
             image_id: None,
         });
-        // A pre-C4, single-line stamp still parses with no image id.
         assert_eq!(parse_stamp("3.5.0").unwrap(), crate::dispatch_internal::RuntimeBinaryStamp {
             version: "3.5.0".into(),
             image_id: None,
         });
     }
 
-    // ─── (#3410) concurrent first runs share one cache dir ───────────────
 
-    /// The bytes the fake `docker cp` writes, in three appends with a pause
-    /// between each, so two writers sharing one temp file interleave.
+    /// Written in three appends with a pause between, so two writers sharing one temp file interleave.
     const FAKE_RUNTIME_BYTES: &str = "#!/bin/sh\n# fake darkmux-runtime\nexit 0\n";
 
-    /// A fake `docker` on `PATH` that extracts [`FAKE_RUNTIME_BYTES`] slowly
-    /// and logs one line per `docker create` to `<dir>/creates`. Returns the
-    /// creates log and the previous `PATH`.
     fn install_slow_extracting_docker(dir: &TempDir) -> (std::path::PathBuf, Option<String>) {
         install_extracting_docker(dir, "")
     }
 
-    /// [`install_slow_extracting_docker`] with `override_case` (a shell `case`
-    /// arm, or empty) matched first, to make one subcommand fail.
     fn install_extracting_docker(dir: &TempDir, override_case: &str) -> (std::path::PathBuf, Option<String>) {
         let creates = dir.path().join("creates");
         let script = format!(
@@ -12942,8 +10777,6 @@ S(("127.0.0.1", port), H).serve_forever()
         (creates, prev)
     }
 
-    /// Runs `threads` extractions into one empty cache dir at once and
-    /// returns each one's result, rendered.
     fn extract_concurrently(cache: &std::path::Path, threads: usize) -> Vec<std::result::Result<PathBuf, String>> {
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
         let handles: Vec<_> = (0..threads)
@@ -12959,12 +10792,6 @@ S(("127.0.0.1", port), H).serve_forever()
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     }
 
-    /// Three `lab run` queues started at once in a fresh home: one died with
-    /// `chmod extracted runtime binary …partial: No such file or directory`,
-    /// because every extraction wrote the same fixed temp name and one
-    /// renamed it away under another. Every concurrent first run must
-    /// succeed, and what ends up published and stamped must be one whole,
-    /// executable copy, with no temp file left behind.
     #[test]
     #[serial]
     fn concurrent_first_runs_all_get_one_whole_stamped_runtime_binary() {
@@ -13010,10 +10837,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(failures.is_empty(), "{} problem(s):\n{}", failures.len(), failures.join("\n"));
     }
 
-    /// The runs that lose the race wait for the winner and then find a
-    /// current, stamped binary, so they reuse it rather than extract again.
-    /// One extraction per cold cache also means no run ever stamps a binary
-    /// another run published.
     #[test]
     #[serial]
     fn concurrent_first_runs_extract_the_runtime_binary_once() {
@@ -13027,10 +10850,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(n, 1, "six concurrent first runs ran `docker create` {n} times");
     }
 
-    /// A temp name is unique per call, so a crash mid-copy would leave its
-    /// file forever unless the next extraction sweeps it. A file that only
-    /// shares the old fixed name's stem is not ours to remove (a pre-fix
-    /// darkmux may be writing it).
+    /// (#3410) A file sharing only the old fixed name's stem is not ours: an older darkmux may be writing it.
     #[test]
     #[serial]
     fn an_extraction_sweeps_the_temp_files_a_crashed_one_left() {
@@ -13047,8 +10867,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(cache.path().join("darkmux-runtime.partial").exists());
     }
 
-    /// A publish that fails (here: a directory sits at the binary's name)
-    /// removes its own temp file rather than leaving a binary-sized orphan.
     #[test]
     #[serial]
     fn a_failed_publish_leaves_no_temp_file() {
@@ -13068,9 +10886,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(temps.is_empty(), "{temps:?}");
     }
 
-    /// Runs one extraction into a fresh cache dir against a `docker` whose
-    /// `override_case` arm fails, and returns the error plus the dir's
-    /// entries afterward.
     fn failed_extraction(override_case: &str) -> (String, Vec<String>) {
         let shim = TempDir::new().unwrap();
         let (_creates, prev_path) = install_extracting_docker(&shim, override_case);
@@ -13087,8 +10902,6 @@ S(("127.0.0.1", port), H).serve_forever()
         (err, left)
     }
 
-    /// A failed `docker create` names the image and docker's own error, and
-    /// publishes nothing.
     #[test]
     #[serial]
     fn a_failed_docker_create_names_the_image_and_publishes_nothing() {
@@ -13097,7 +10910,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(left.is_empty(), "{left:?}");
     }
 
-    /// An empty container id leaves nothing to `docker rm`, so it is refused.
     #[test]
     #[serial]
     fn an_empty_container_id_is_refused() {
@@ -13106,8 +10918,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(left.is_empty(), "{left:?}");
     }
 
-    /// A `docker cp` that fails partway removes its own partial copy and
-    /// publishes nothing.
     #[test]
     #[serial]
     fn a_failed_docker_cp_leaves_no_partial_copy() {
@@ -13116,7 +10926,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(left.is_empty(), "{left:?}");
     }
 
-    /// Two extractions in one process never share a temp path.
     #[test]
     fn each_extraction_gets_its_own_temp_path() {
         let dir = std::path::Path::new("/cache");
@@ -13126,13 +10935,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(a.parent(), Some(dir), "same directory, so the publish is one rename");
     }
 
-    /// (#2386 C8) `doctor` needs to tell "nothing cached" apart from "a
-    /// binary is cached but predates version stamping" — both currently
-    /// invalidate the same way, but they read very differently to an
-    /// operator. `cached_runtime_binary_stamp_at` returns `None` for both;
-    /// `runtime_binary_file_exists_at` is the other half of the pair
-    /// `check_runtime_binary_cache` (darkmux-doctor) uses to distinguish
-    /// them.
     #[test]
     fn runtime_binary_file_exists_is_independent_of_a_readable_stamp() {
         let tmp = TempDir::new().unwrap();
@@ -13146,11 +10948,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2386 review, item 6) The argv's `--execution-id` value and the id the
-    /// finding tailer stamps into a stored key must be ONE string. Pinning
-    /// only a literal would stay green if the two drifted to different
-    /// fields, and the model would then be handed a key the store files
-    /// elsewhere — worse than handing it no key at all.
     #[test]
     #[serial]
     fn the_argv_execution_id_is_the_id_the_finding_tailer_stamps() {
@@ -13160,15 +10957,12 @@ S(("127.0.0.1", port), H).serve_forever()
 
         let session = crate::test_session("step-review-unit-0007");
 
-        // 2. What the tailer STAMPS, off a real create_finding event.
         let mut state = TailerState::new_for_test(
             tmp.path().join("trajectory.jsonl"),
             session,
             "crawler".into(),
             "m".into(),
         );
-        // 1. What the container is TOLD, off the real argv builder, for the
-        // execution the tailer is tailing.
         let mut config = base_argv_config();
         config.execution = state.execution.clone();
         let argv = build_docker_run_argv(&config);
@@ -13191,11 +10985,6 @@ S(("127.0.0.1", port), H).serve_forever()
         restore_env(prev);
     }
 
-    /// (#2295) `dispatch --finding <key>` / `--mod <key>` records WHICH
-    /// darkmux records the dispatch was briefed on. The brief itself is capped
-    /// on the record, and a key is the address its store answers to — so the
-    /// refs are their own field, not something a reader has to recover from
-    /// `prompt`.
     #[serial]
     #[test]
     fn the_dispatch_start_payload_names_the_records_that_were_briefed() {
@@ -13213,19 +11002,12 @@ S(("127.0.0.1", port), H).serve_forever()
                 {"kind": "mod", "key": "mod-1-aaa"},
             ])
         );
-        // Every other dispatch carries the field EMPTY rather than absent — an
-        // absent key would be indistinguishable from an older writer's record.
         let without = serde_json::to_value(dispatch_start_payload(
             "img", "msg", "sys", std::path::Path::new("/ws"), false, None, None, None, &[], &Default::default(),
         ).unwrap()).unwrap();
         assert_eq!(without["brief_refs"], serde_json::json!([]));
     }
 
-    /// (#2295) The full-argv wiring for a briefed mod's attachments: the host
-    /// directory must reach the actual `docker run` argv as a READ-ONLY bind
-    /// at the SAME container path `mods::brief_block` names in the text handed
-    /// to the model. Asserting one without the other is how a block can point
-    /// at a path nothing mounted while both halves stay green (#975).
     #[test]
     fn build_docker_run_argv_binds_briefed_mod_attachments_read_only() {
         let mut config = base_argv_config();
@@ -13241,14 +11023,11 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(argv[at - 1], "-v", "the bind must be preceded by its -v flag: {argv:?}");
         let image_at = argv.iter().position(|a| a == &config.image).expect("the image arg");
         assert!(at < image_at, "docker-run OPTIONS precede the image arg: {argv:?}");
-        // The block the model reads and the argv the container gets must name
-        // the same path — one constant, both sides.
         assert!(
             bind.contains("/darkmux-mods/mod-7-abc/attachments"),
             "the mount path is `mods::attachments_container_dir`: {bind}"
         );
 
-        // No mod named ⇒ no extra mount at all.
         let plain = build_docker_run_argv(&base_argv_config());
         assert!(
             !plain.iter().any(|a| a.contains("/darkmux-mods")),
@@ -13256,11 +11035,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2265) The mod channel's host half: an accepted `create_mod` call's
-    /// emission becomes a stored mod record, with the dispatch as its
-    /// proposer, canonical `for` keys, the kit byte-exact, each attachment
-    /// decoded back to the bytes the container read, and the named finding's
-    /// provenance copied off the store.
     #[test]
     #[serial] // reaches emit() + both stores; every env dir is a tempdir
     fn an_accepted_create_mod_call_materializes_a_mod_record() {
@@ -13278,8 +11052,6 @@ S(("127.0.0.1", port), H).serve_forever()
             std::env::set_var("DARKMUX_MODS_DIR", &mods_store);
         }
 
-        // A finding already in the store, so the mod has real provenance to
-        // copy — the whole reason a reader of a mod never has to go find one.
         let planted = crate::findings::build_record(
             "sess-crawl",
             3,
@@ -13309,8 +11081,7 @@ S(("127.0.0.1", port), H).serve_forever()
         state.phase_id = Some("crawl-1-fix".into());
         state.step_id = Some("step-2".into());
 
-        // `-a\n+b\n` — the bytes the container read, base64 as the emission
-        // carries them.
+        // `-a\n+b\n`: the bytes the container read, base64 as the emission carries them.
         let emitted = serde_json::json!({
             "for": ["sess-crawl/03"],
             "kit": "{\"n\": 12345678901234567890}",
@@ -13357,8 +11128,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
         assert_eq!(rec.context.findings[0].mission_id.as_deref(), Some("crawl-1"));
 
-        // A REFUSED call (`ok: false`), a non-emitting call, and another
-        // tool's accepted call each make no record.
         state.handle_event(
             r#"{"type":"tool.completed","seq":1,"tool_seq":1,"tool_name":"create_mod","args":"{}","result":"NOT RECORDED — `kit` is required","ok":false,"emitted":{"kit":"x"},"emit_seq":2}"#,
         );
@@ -13389,11 +11158,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#2265 review) The two stores must never hold DIFFERENT bytes for the
-    /// same emission. The flow record gets `bound_emitted`; the finding record
-    /// must get the SAME value, or an over-cap emission is whole-or-clipped
-    /// depending on which producer wrote it (`sync` replays the flow record,
-    /// so it would store the clipped form while the tailer stored the raw one).
     #[test]
     #[serial] // reaches emit() + the findings store
     fn the_finding_record_stores_exactly_what_the_flow_record_stores() {
@@ -13481,11 +11245,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2272) The forward is bounded — a runaway emission cannot blow a flow
-    /// record past what every sink tolerates — but the bound is on the
-    /// serialized WHOLE (darkmux does not know the value's fields) and LOUD:
-    /// over it, the value is replaced by a prefix plus `emitted_truncated`,
-    /// so a reader can tell a whole emission from a clipped one.
     #[test]
     fn an_emission_over_the_bound_is_replaced_by_a_flagged_prefix() {
         let huge = "z".repeat(MAX_EMITTED_BYTES + 10);
@@ -13499,11 +11258,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(bound_emitted(None).is_none());
     }
 
-    /// The other half of the same contract: `record_context: None` (every
-    /// caller that doesn't set `DispatchOpts::record_context`) must leave
-    /// NO `context` key at all — not `null`, not an empty object. A caller
-    /// that never opted in must see byte-identical payloads to before this
-    /// feature existed.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn no_record_context_means_no_context_key_at_all() {
@@ -13516,7 +11270,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
 
         let traj_path = tmp.path().join("trajectory.jsonl");
-        // No `.with_record_context(...)` — the default `None`.
         let mut state = TailerState::new_for_test(
             traj_path,
             crate::test_session("sess-no-context"),
@@ -13560,12 +11313,7 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ─── #557 slice 2 detector telemetry ──────────────────────────────
 
-    /// The pure mapping helper: a `dispatch.cycle.suspected` event →
-    /// `{kind:"cycle", severity:"warn", detail:<non-empty>}`. Pure (no
-    /// flow sink, no IO) so the kind/severity/detail contract is asserted
-    /// deterministically. All five detector kinds route through this fn.
     #[test]
     fn detector_telemetry_payload_maps_cycle_event() {
         let event = serde_json::json!({
@@ -13586,10 +11334,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2887) A CLEAN `dispatch.gate.observation` (`degenerate:false`) must
-    /// NOT map to a flow record — forwarding all of them would flood the
-    /// stream with ~30 clean looks per real finding (#2844's own doc: 34
-    /// observations, 14 degenerate, on the run that surfaced this gap).
     #[test]
     fn detector_telemetry_payload_drops_clean_gate_observation() {
         let event = serde_json::json!({
@@ -13607,10 +11351,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2887) A DEGENERATE `dispatch.gate.observation` maps to
-    /// `{kind:"repetition", severity:"warn"}` — this is the central defect
-    /// the issue names: this event previously had NO forwarder arm at all,
-    /// so a run the gate flagged 14 times could still read CLEAN.
     #[test]
     fn detector_telemetry_payload_maps_degenerate_gate_observation() {
         let event = serde_json::json!({
@@ -13633,9 +11373,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(detail.contains("17") && detail.contains("68000"), "got {detail:?}");
     }
 
-    /// (#2887) `dispatch.gate.abort` always maps — it only ever fires when
-    /// the gate's policy allowed it to act, so there is no clean/noisy case
-    /// to filter the way there is for the observation above.
     #[test]
     fn detector_telemetry_payload_maps_gate_abort() {
         let event = serde_json::json!({
@@ -13656,8 +11393,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(payload["generated_chars"], 8000);
     }
 
-    /// `intra_turn_stall.recovered` with a null `completion_tokens`
-    /// (upstream omitted `usage`) renders "unknown", not a misleading 0.
     #[test]
     fn detector_telemetry_payload_renders_unknown_for_null_completion_tokens() {
         let event = serde_json::json!({
@@ -13678,14 +11413,7 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ─── #2165 bound provenance forwarded onto the flow stream ────────
 
-    /// MUST FIX 1 (merge-gate review): the miss #2165 exists to close
-    /// happened on the flow stream / envelope, not `trajectory.jsonl` — a
-    /// remote reader over the tailnet reads flow records. This pins that
-    /// `detector_telemetry_payload` forwards the runtime's `bound` field
-    /// VERBATIM for `dispatch.per_turn_cap.salvaged`, and that `detail`
-    /// names the kind + provenance in words instead of a bare number.
     #[test]
     fn detector_telemetry_payload_forwards_bound_for_per_turn_cap_salvaged() {
         let event = serde_json::json!({
@@ -13710,17 +11438,7 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ─── #2836 tool calls destroyed by the check-in ────────────────────
 
-    /// The mapping test below proves the payload is right; this proves the
-    /// event is FORWARDED at all.
-    ///
-    /// The two are separate guards and only one of them was caught by
-    /// mutation: deleting the event from the tailer's allowlist left every
-    /// other test green, because the mapping function is reachable
-    /// directly. An event that maps perfectly and is never routed is
-    /// invisible in exactly the way this record exists to fix, so the
-    /// allowlist gets its own assertion against a real emitted record.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn handle_event_forwards_a_discarded_tool_call_onto_the_flow_stream() {
@@ -13783,21 +11501,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
 
 
-    /// `dispatch.tool_call.discarded` → a detector-telemetry record, so the
-    /// loss reaches the flow stream and the viewer rather than stopping at
-    /// the container's own `trajectory.jsonl`.
-    ///
-    /// Without this arm the runtime's new record is written and then
-    /// dropped on the floor by the forwarding allowlist — visible only to
-    /// someone who already knew to open the trajectory file of a run they
-    /// had no reason to suspect. That is the same invisibility the record
-    /// was added to end.
-    ///
-    /// `name`, `arguments_chars` and `cut` ride as explicit payload fields,
-    /// not only as words inside `detail`: `cut` is how a reader tells a
-    /// server-side check-in cut from the `runtime_abort:*` forms Stage 1
-    /// starts emitting, and that distinction should not require parsing a
-    /// sentence.
     #[test]
     fn detector_telemetry_payload_maps_discarded_tool_call_event() {
         let event = serde_json::json!({
@@ -13822,11 +11525,7 @@ S(("127.0.0.1", port), H).serve_forever()
             detail.contains("edit"),
             "detail must name the tool that was lost; got {detail:?}"
         );
-        // The live run is what surfaced this: a swallowed line continuation
-        // in the source literal shipped "of arguments<22 spaces>(cut=..."
-        // straight onto the flow stream. Every assertion above passed on
-        // that string, because `contains` does not care about the gap
-        // between the words it finds.
+        // Exact, because `contains` passed the live run's swallowed line continuation and its run of spaces.
         assert!(
             !detail.contains("  "),
             "operator-facing prose must not carry the source's own indentation; \
@@ -13838,10 +11537,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// The plural arm of the same sentence. Worth its own case because the
-    /// singular is what the proof run actually produced (the model had
-    /// emitted `{` and nothing else), so a fixture built only from the
-    /// observed shape would never exercise the other branch.
     #[test]
     fn a_discarded_tool_call_detail_pluralizes_above_one_character() {
         let event = serde_json::json!({
@@ -13856,18 +11551,10 @@ S(("127.0.0.1", port), H).serve_forever()
         let detail = payload["detail"].as_str().expect("detail is a string");
         assert!(detail.contains("42 characters of"), "got {detail:?}");
         assert!(!detail.contains("  "), "got {detail:?}");
-        // A Stage 1 cut source must read through this path untouched.
         assert_eq!(payload["cut"], "runtime_abort:degenerate");
     }
 
-    // ─── #2169 malformed structured tool-call names ────────────────────
 
-    /// `dispatch.tool.malformed_names` → `{kind:"malformed_tool_names",
-    /// severity:"warn", detail:<non-empty>, count, model,
-    /// sample_name_prefix}` — the issue's own spec names `count`/`model`/
-    /// `sample_name_prefix` as explicit payload fields (not just words
-    /// inside `detail`), so a consumer aggregating or filtering by model
-    /// doesn't have to parse the sentence.
     #[test]
     fn detector_telemetry_payload_maps_malformed_tool_names_event() {
         let event = serde_json::json!({
@@ -13889,10 +11576,6 @@ S(("127.0.0.1", port), H).serve_forever()
             detail.contains('5') && detail.contains("mistralai/devstral-small-2-2512"),
             "detail must weave in count + model; got {detail:?}"
         );
-        // (merge-gate MUST FIX 1) No `reason` field on the event — an
-        // older runtime image predating the split — must default to
-        // "not_a_tool" (the pre-merge-gate meaning of this whole field),
-        // not silently drop or crash.
         assert_eq!(payload["reason"], "not_a_tool");
         assert!(
             !detail.contains("not granted"),
@@ -13900,11 +11583,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (merge-gate MUST FIX 1) Sibling of the test above for the OTHER
-    /// reason — a real darkmux tool this dispatch's role wasn't granted.
-    /// The wording must be DIFFERENT: telling a model "that looks like
-    /// quoted code" when it correctly named `bash` is false, and would
-    /// not correct the actual mistake.
     #[test]
     fn detector_telemetry_payload_maps_real_tool_not_granted_reason() {
         let event = serde_json::json!({
@@ -13930,23 +11608,10 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// The `tool.completed`/`dispatch.tool.malformed_names` event pair
-    /// accumulates into TWO SEPARATE `TrajectorySummary` counters — a
-    /// dispatched-and-failed call increments `tool_calls_failed`; a
-    /// coalesced malformed-names event's `count` increments
-    /// `tool_calls_invalid_name` — and a malformed-name call never
-    /// touches `tool_calls`/`tool_calls_failed` at all (it never
-    /// produces its own `tool.completed` event, by construction — the
-    /// runtime never dispatches it).
     #[test]
     #[serial] // reaches emit_telemetry() -> darkmux_flow::record() via poll_and_emit()
     fn handle_event_malformed_tool_names_and_tool_failure_accumulate_separately() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("trajectory.jsonl");
@@ -13968,30 +11633,16 @@ S(("127.0.0.1", port), H).serve_forever()
             state.summary.fold.tool_calls_invalid_name, 5,
             "the coalesced event's count lands here, not in tool_calls/tool_calls_failed"
         );
-        // Also lands in the envelope's `detections` array via the shared
-        // producer (#1955) — same payload the flow record carries.
         assert!(
             state.summary.detections.iter().any(|d| d.kind == DetectorKind::MalformedToolNames),
             "must also reach the envelope's detections array"
         );
     }
 
-    /// (merge-gate MUST FIX 1) A dispatch that fires BOTH reasons across
-    /// its trajectory — one not-a-tool event, one real-tool-not-granted
-    /// event — must accumulate into TWO SEPARATE `TrajectorySummary`
-    /// counters, never one merged bucket. Also pins the lenient-on-read
-    /// fallback: a THIRD event with no `reason` field at all (an older
-    /// runtime image) must land in `tool_calls_invalid_name`, the
-    /// pre-merge-gate meaning of that field.
     #[test]
     #[serial]
     fn handle_event_ungranted_and_not_a_tool_reasons_accumulate_separately() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("trajectory.jsonl");
@@ -14029,9 +11680,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// Sibling of the test above for `max_tokens_per_call` — proves the
-    /// wording actually discriminates between the two kinds (the exact
-    /// #2165 miss: "hit cap 1000" could have been either).
     #[test]
     fn detector_telemetry_payload_forwards_bound_for_per_turn_cap_salvaged_max_tokens_per_call() {
         let event = serde_json::json!({
@@ -14051,7 +11699,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// Same forwarding for `dispatch.intra_turn_stall.recovered`.
     #[test]
     fn detector_telemetry_payload_forwards_bound_for_intra_turn_stall_recovered() {
         let event = serde_json::json!({
@@ -14075,10 +11722,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// Backward compat: an older runtime image (pre-#2165) never stamps
-    /// `bound` on its trajectory events. `detector_telemetry_payload` must
-    /// degrade to the pre-#2165 generic wording rather than panicking or
-    /// producing a broken sentence — flow records are lenient-on-read.
     #[test]
     fn detector_telemetry_payload_falls_back_to_legacy_wording_when_bound_absent() {
         let event = serde_json::json!({
@@ -14092,25 +11735,13 @@ S(("127.0.0.1", port), H).serve_forever()
             .expect("maps per-turn-cap even without a bound field")).unwrap();
         assert!(payload.get("bound").is_none(), "no bound field on the event -> none on the payload");
         let detail = payload["detail"].as_str().unwrap();
-        // (#2190) Reworded from "salvaged at the per-call cap" to the
-        // non-causal "salvaged; request bound was the per-call cap" — "at"
-        // reads as "cut BY that bound", which this record never claims.
         assert!(
             detail.contains("salvaged; request bound was the per-call cap"),
             "must degrade to the (#2190-reworded) generic wording, got {detail:?}"
         );
     }
 
-    /// (#2190) `bound_label` must recognize EVERY `BoundKind` the runtime
-    /// side (`runtime/src/bounds.rs`) can emit — this is the exact bug the
-    /// issue's live evidence hit: `generation_checkpoint_interval` fell
-    /// through to the `other` arm and rendered "an unrecognized bound
-    /// (generation_checkpoint_interval))" on a dispatch's THIRD escalating
-    /// stall, reading as a broken formatter rather than a named,
-    /// well-understood bound (built-in 4000, and nowhere near the 286-648
-    /// completion tokens the stalled turns actually emitted). Enumerated by
-    /// hand against `runtime/src/bounds.rs::BoundKind` — keep this list in
-    /// sync when a variant is added there.
+    /// (#2190) Enumerated by hand against `runtime/src/bounds.rs`'s `BoundKind`: add each new variant here.
     #[test]
     fn bound_label_names_every_bound_kind() {
         let cases = [
@@ -14131,11 +11762,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#2190) Sibling of `detector_telemetry_payload_forwards_bound_for_
-    /// intra_turn_stall_recovered` above, for the specific bound the live
-    /// evidence hit: `generation_checkpoint_interval`. Pre-fix this rendered
-    /// "an unrecognized bound (generation_checkpoint_interval)" in the
-    /// detail string; post-fix it names the real clause.
     #[test]
     fn detector_telemetry_payload_names_generation_checkpoint_interval_bound() {
         let event = serde_json::json!({
@@ -14157,19 +11783,12 @@ S(("127.0.0.1", port), H).serve_forever()
             !detail.contains("unrecognized"),
             "must never render as an unrecognized bound; got {detail:?}"
         );
-        // (#2190) Non-causal wording: "; request bound was X", never "at X"
-        // (which reads as "cut BY that bound" — false for this record, which
-        // only fires for the genuine runaway-reasoning shape, but the
-        // wording itself must not imply causation either way).
         assert!(
             detail.contains("dropped + recovered; request bound was"),
             "must use the non-causal '; request bound was' phrasing, got {detail:?}"
         );
     }
 
-    /// (#3035) A verdict or malformed reason a newer runtime named is carried
-    /// as unknown: never reported as `continue`, never worded as "not a real
-    /// tool".
     #[test]
     fn an_unknown_verdict_or_reason_is_never_reported_as_a_known_value() {
         let known = |v: &str| {
@@ -14195,10 +11814,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(m("not_a_tool").contains("not a real tool"));
     }
 
-    /// (#2190) The NEW `dispatch.empty_tool_calls.recovered` event type must
-    /// route to its own `kind: "empty_tool_calls"` and name the real shape
-    /// in `detail` — not the runaway-reasoning wording its sibling event
-    /// carries.
     #[test]
     fn detector_telemetry_payload_maps_empty_tool_calls_recovered_event() {
         let event = serde_json::json!({
@@ -14223,13 +11838,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2190) The escalation record's own detector-telemetry mapping:
-    /// `dispatch.escalation.triggered` must route to `kind: "escalation"`
-    /// and carry `model`/`prompt_tokens` as EXPLICIT payload fields (not
-    /// only inside the human-readable `detail` string) — same pattern as
-    /// the malformed-tool-names event's explicit `count`/`model`/
-    /// `sample_name_prefix` fields, so a consumer never has to parse prose
-    /// to get the fact.
     #[test]
     fn detector_telemetry_payload_maps_escalation_triggered_event() {
         let event = serde_json::json!({
@@ -14252,11 +11860,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// MUST FIX 1's other half: the SAME payload `detector_telemetry_payload`
-    /// builds also feeds `self.summary.detections` (pushed at the
-    /// `handle_event` call site), which the finished envelope's
-    /// `detections` array carries verbatim (`enrich_envelope_with_summary`).
-    /// Proves `bound` survives that hop too, not just the live flow record.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn handle_event_per_turn_cap_salvaged_carries_bound_into_the_detections_summary() {
@@ -14302,10 +11905,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// MUST FIX 1's third projection: `dispatch.checkpoint`'s own payload
-    /// (built inline, NOT through `detector_telemetry_payload`) must ALSO
-    /// forward `bound` — checkpoints are not detector firings, so they need
-    /// their own assertion.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn handle_event_dispatch_checkpoint_forwards_bound() {
@@ -14361,12 +11960,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2887) `dispatch.checkpoint`'s payload must carry `policy` and
-    /// `would_conclude` through — both already ride the runtime's own
-    /// trajectory event but were dropped by the forwarder, so an
-    /// observe-policy checkpoint that WOULD have concluded read
-    /// indistinguishably from one that never judged the turn repetitive at
-    /// all.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn handle_event_dispatch_checkpoint_forwards_policy_and_would_conclude() {
@@ -14421,19 +12014,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(record["payload"]["would_conclude"], true);
     }
 
-    /// (#2887 F3/F4) The central defect: a trajectory holding one DEGENERATE
-    /// `dispatch.gate.observation` must reach the flow stream as a
-    /// `telemetry.detector` record with `kind:"repetition"` — before this
-    /// fix there was no forwarder arm at all, so the SIGNALS card read
-    /// CLEAN no matter how many times the gate fired.
-    ///
-    /// The fixture carries `policy`/`acted` on the RAW event, the shape the
-    /// runtime now emits (`trajectory::append_gate_observation`) — the host
-    /// no longer resolves policy from its own env (a fresh reviewer found
-    /// that reading stale or ambient host state, not what the runtime
-    /// actually ran under). Asserts the forward is a verbatim passthrough:
-    /// under `observe`/`acted:false`, the record's own `policy` and `acted`
-    /// survive, and the detail sentence reads as observed-not-enforced.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn handle_event_degenerate_gate_observation_forwards_repetition_stamped_observe() {
@@ -14488,15 +12068,9 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(record["payload"]["policy"], "observe");
         assert_eq!(record["payload"]["acted"], false);
         let detail = record["payload"]["detail"].as_str().unwrap();
-        // (#2947) An archived pre-4.0 `observe` record reads as `record`.
         assert!(detail.contains("recorded, not concluded"), "got {detail:?}");
     }
 
-    /// (#2799) A refused compaction (`compaction.skipped`, #2797) reaches the
-    /// flow stream as a `telemetry.detector` record while the run is live,
-    /// naming the turn, the generation it would have been and the guard's
-    /// reason. Before this it stopped at `trajectory.jsonl`, so an operator
-    /// watching occupancy stay high had no live reason why.
     #[test]
     #[serial]
     fn a_refused_compaction_reaches_the_flow_stream_as_a_detector_record() {
@@ -14539,10 +12113,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#2887 F3/F4) `dispatch.gate.abort` forwards `policy`/`acted`
-    /// verbatim from the runtime-stamped event, same passthrough discipline
-    /// as the observe-mode test above, exercising the enforce/acted:true
-    /// shape.
     #[test]
     #[serial]
     fn handle_event_gate_abort_forwards_repetition_stamped_enforce() {
@@ -14598,12 +12168,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(record["payload"]["acted"], true);
     }
 
-    /// (#2887 F3) An older runtime image that predates policy stamping on
-    /// gate events sends neither `policy` nor `acted` at all. The host must
-    /// NOT fill in a guessed value from its own environment — the whole
-    /// point of moving the stamp into the runtime was that the host's env
-    /// can disagree with (or postdate) what the runtime actually ran under.
-    /// Missing means null, not "assume enforce" or "assume the current env".
     #[test]
     #[serial]
     fn handle_event_gate_observation_from_a_pre_policy_runtime_forwards_policy_as_null() {
@@ -14622,7 +12186,7 @@ S(("127.0.0.1", port), H).serve_forever()
             "coder".into(),
             "darkmux:qwen3.6".into(),
         );
-        // No `policy`/`acted` keys — the pre-#2887-F3 runtime shape.
+        // No `policy` or `acted` keys: a runtime from before #2887.
         state.handle_event(
             r#"{"type":"dispatch.gate.observation","seq":2,"ts":1,"observation":17,
                 "slice_chars":68000,"tail_ratio":0.2423332,"interval_tokens":1000,
@@ -14656,17 +12220,11 @@ S(("127.0.0.1", port), H).serve_forever()
             .expect("a telemetry.detector record must exist for the degenerate observation");
         assert!(record["payload"]["policy"].is_null(), "got {}", record["payload"]);
         assert!(record["payload"]["acted"].is_null(), "got {}", record["payload"]);
-        // Neither acted (unknown) nor definitely-observe, so the wording
-        // must fall back to the base sentence, no "flagged (observed)"
-        // clause and no "and ended the call" clause.
         let detail = record["payload"]["detail"].as_str().unwrap();
         assert!(!detail.contains("observed"), "got {detail:?}");
         assert!(!detail.contains("ended the call"), "got {detail:?}");
     }
 
-    /// (#795) A `model.completed` event with a full `usage` object maps
-    /// to the per-turn `telemetry.tokens` payload: turn_seq carried
-    /// through, total derived as prompt + completion.
     #[test]
     fn turn_tokens_payload_maps_usage_to_per_turn_payload() {
         let event = serde_json::json!({
@@ -14680,16 +12238,10 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(payload["prompt_tokens"], 24000);
         assert_eq!(payload["completion_tokens"], 850);
         assert_eq!(payload["total_tokens"], 24850);
-        // (#1444) This fixture's `usage` carries no reasoning/cached
-        // fields at all (the ordinary LMStudio-local shape) — must render
-        // `null`, never a fabricated `0`.
         assert!(payload["reasoning_tokens"].is_null());
         assert!(payload["cached_tokens"].is_null());
     }
 
-    /// (#3168 review) The runtime writes `cache_write_tokens` into the
-    /// trajectory's `usage` block; the host reads it back through `Usage`'s
-    /// lenient deserializer onto the per-turn usage record.
     #[test]
     fn turn_tokens_payload_carries_cache_writes_read_back_from_the_trajectory() {
         let event = serde_json::json!({
@@ -14700,13 +12252,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!((payload["cached_tokens"].as_u64(), payload["cache_write_tokens"].as_u64()), (Some(900), Some(96)), "{payload}");
     }
 
-    /// (#1444) A turn whose `usage` DOES carry `reasoning_tokens`/
-    /// `cached_tokens` (the shape `trajectory::append_model_completed`
-    /// writes when the provider reported them) maps them through as real
-    /// numbers. On THIS fixture's provider family reasoning is a subset of
-    /// completion — asserted as a property of the fixture, never as a
-    /// universal invariant (see
-    /// `turn_tokens_payload_prefers_the_providers_own_total` below).
     #[test]
     fn turn_tokens_payload_maps_reasoning_and_cached_tokens_when_present() {
         let event = serde_json::json!({
@@ -14723,18 +12268,8 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(payload["reasoning_tokens"].as_u64().unwrap() <= payload["completion_tokens"].as_u64().unwrap());
     }
 
-    /// (#1444 review) `total_tokens` must be the PROVIDER'S number whenever
-    /// the provider sent one — this payload used to compute
-    /// `prompt.saturating_add(completion)` unconditionally and throw the
-    /// reported total away.
-    ///
-    /// The fixture is a verbatim recorded block from this machine's own
-    /// corpus (`~/.darkmux/flows/2026-07-05.jsonl`, `gemini-2.5-flash` via
-    /// `openai:generativelanguage.googleapis.com`): the endpoint billed
-    /// 11,598 tokens while prompt + completion sums to 10,098. Recomputing
-    /// the sum understates that one turn's burn by 1,500 tokens — and 284
-    /// blocks in the corpus have this shape, across `gemini-3.1-pro-preview`,
-    /// `gemini-2.5-flash` and `grok-4.3` (30 of 30 for the last).
+    /// (#1444) A recorded `gemini-2.5-flash` block: the endpoint billed 11,598 tokens where prompt plus
+    /// completion is 10,098.
     #[test]
     fn turn_tokens_payload_prefers_the_providers_own_total() {
         let event = serde_json::json!({
@@ -14751,10 +12286,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(payload["completion_tokens"], 128);
     }
 
-    /// (#1444 review) The fallback survives: a `usage` with no
-    /// `total_tokens` at all still derives one from the split, so older
-    /// trajectories (and any cross-runtime writer that omits it) keep
-    /// emitting a total rather than dropping the key.
     #[test]
     fn turn_tokens_payload_falls_back_to_the_sum_when_no_total_reported() {
         let event = serde_json::json!({
@@ -14766,30 +12297,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(payload["total_tokens"], 345, "no reported total → derive from the split");
     }
 
-    // ─── build_unmanaged_record (#1645 fix-pass MUST FIX 1) ───────────────
 
-    /// (#1645 fix-pass review) `dispatch_unmanaged` performs real HTTP and is
-    /// therefore never executed by the ordinary suite — the SAME class of
-    /// gap `remote_usage_tokens`' own doc (right below) names for the token
-    /// extraction. #1645's only new regression test drove
-    /// `dispatch_local_single_shot`'s LOCAL arm, whose two production
-    /// callers (`src/radio.rs`, `src/radio_answer.rs`) both pass
-    /// `phase_id: None` — so that arm's `mission_id` threading is
-    /// prospective, while `dispatch_unmanaged` is the arm ACTUALLY reachable
-    /// today (`dispatch()` routes any `dispatch.internal` step whose
-    /// resolved profile is remote here, before the container path's own
-    /// resolution ever runs). Proven: reverting `dispatch_unmanaged`'s three
-    /// live `build_unmanaged_record` call sites back to a hardcoded `None`
-    /// (leaving the `on_abort` closure's `mission_id_for_abort` stamped, so
-    /// nothing warns about an unused binding) left `cargo test -p
-    /// darkmux-crew` fully green — 1630 passed, 0 failed.
-    ///
-    /// `build_unmanaged_record` is a pure function (no HTTP, no env, no
-    /// filesystem) — this test calls it directly, so it kills that exact
-    /// mutant in one assertion regardless of which caller reaches it.
-    /// A hosted-endpoint execution's record names who wrote it (darkmux),
-    /// never where the model ran: `tier` once read `local` on every record,
-    /// this one included, which claimed a topology it did not have.
     #[test]
     fn a_hosted_executions_record_claims_no_local_tier() {
         let rec = build_unmanaged_record(
@@ -14822,8 +12330,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
         assert_eq!(rec.phase_id.as_deref(), Some("p1"));
 
-        // Inverted case, same discipline as #1645's own inverted test: no
-        // mission resolved ⇒ no fabricated mission_id.
         let bare = build_unmanaged_record(
             "coder",
             &crate::test_session("sess-2"), &darkmux_types::execution_id::ExecutionId::mint(),
@@ -14834,10 +12340,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(bare.mission_id.is_none(), "a None mission_id must never be fabricated into Some");
     }
 
-    /// A direct completion record quotes the call's counts exactly as its
-    /// usage record does: the provider's own total when it sent one, the
-    /// split's sum when it sent only that. There is no second reading of
-    /// the reply to disagree with.
     #[test]
     fn a_direct_completion_quotes_the_same_counts_as_its_usage_record() {
         let facts = crate::usage::CallFacts {
@@ -14863,10 +12365,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#795, #2902 step 1a) No `usage` (or JSON-null usage — upstream
-    /// omitted it) still emits ONE record per call, `token_source: "absent"`
-    /// with no counts — so records still sum to the runtime's totals (an
-    /// absent record adds nothing) without silently dropping the call.
     #[test]
     fn turn_tokens_payload_marks_absent_or_null_usage_absent() {
         let absent = serde_json::json!({ "type": "model.completed", "seq": 3 });
@@ -14877,9 +12375,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(serde_json::to_value(turn_tokens_payload(&mc(null.clone()), "coder", "m", "ep", None)).unwrap()["token_source"], "absent", "null usage → an absent record, no counts");
     }
 
-    /// (#795) A `usage` object missing a count omits that count from the
-    /// record (unreported, never a fabricated 0), and with no prompt count
-    /// the call's total is unknown, so the record carries none.
     #[test]
     fn turn_tokens_payload_omits_an_unreported_count() {
         let event = serde_json::json!({
@@ -14893,10 +12388,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(payload.get("total_tokens").is_none(), "{payload}");
     }
 
-    /// (#2877) A `model.partial` event carrying the new runtime fields
-    /// (`ts` at ms precision, `generated_chars` including reasoning)
-    /// forwards both, renamed to the flow-facing `sampled_at_ms` /
-    /// `generated_chars`.
     #[test]
     fn heartbeat_payload_forwards_new_fields() {
         let event = serde_json::json!({
@@ -14913,10 +12404,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(payload["sampled_at_ms"], 1_758_700_000_123u64);
     }
 
-    /// (#2889) A partial that names the tool call being written forwards the
-    /// phase and the tool name, so the viewer can read "writing" rather than
-    /// a rate. A partial without them forwards neither key (absent, not
-    /// null): the keys MEAN writing, so their absence is the other reading.
     #[test]
     fn heartbeat_payload_forwards_the_writing_phase_only_when_present() {
         let writing = serde_json::json!({
@@ -14938,8 +12425,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(payload.get("tool_name").is_none(), "no tool_name key without a named call: {payload}");
     }
 
-    /// (#2889) Every `dispatch.turn.heartbeat` the tailer wrote into the
-    /// isolated flows dir, in order.
     fn heartbeats_in(flows: &std::path::Path) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
         if let Ok(entries) = std::fs::read_dir(flows) {
@@ -14955,11 +12440,6 @@ S(("127.0.0.1", port), H).serve_forever()
         out
     }
 
-    /// (#2889) The opening heartbeat. A stream start becomes a heartbeat at
-    /// `generated_chars: 0` carrying the request's size in chars (system +
-    /// everything else, the runtime's `model.streaming.start` split summed),
-    /// so the viewer can say how much the model is reading WHILE it reads.
-    /// Before this the only context size arrived at turn end.
     #[test]
     #[serial]
     fn tailer_stream_start_emits_an_opening_heartbeat_with_the_prompt_size() {
@@ -14993,16 +12473,9 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(p["generated_chars"], 0);
         assert_eq!(p["sampled_at_ms"], 1_758_700_000_000u64);
         assert_eq!(p["prompt_chars"], 144_000, "system + prompt chars: {p}");
-        // A stream start is not a chunk: it proves nothing about the model
-        // producing, so it must not reset the watchdog.
         assert_eq!(*shared.lock().unwrap(), original_deadline);
     }
 
-    /// (#2889) A silent tick while the model writes a tool call becomes a
-    /// heartbeat naming the phase and tool, with its counts unchanged — and
-    /// it is NOT proof of work. A tick shows only that the runtime is
-    /// waiting, which a wedged endpoint produces too, so the deadline stays
-    /// where the last real chunk put it.
     #[test]
     #[serial]
     fn tailer_tool_call_writing_tick_emits_a_writing_heartbeat_without_resetting_the_deadline() {
@@ -15043,9 +12516,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#2928 review, lab decision) A dispatch that opts out of the live
-    /// channel gets no sender at all (so no sampling either), whatever the
-    /// cadence knob says; one that opts in gets one while the knob is on.
     #[test]
     #[serial]
     fn live_sender_for_honors_the_dispatch_opt_out_and_the_knob() {
@@ -15064,9 +12534,7 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#2928 review, lab decision) The one production tailer spawn passes
-    /// the dispatch's own opt-out through. Checked on the source: exercising
-    /// the call site needs a real container, which a unit test does not run.
+    /// Checked on the source: exercising the call site needs a real container.
     #[test]
     fn the_production_tailer_spawn_honors_the_dispatch_opt_out() {
         let src = include_str!("dispatch_internal.rs");
@@ -15076,10 +12544,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(src.matches("spawn_guarded_tailer(").count(), 2, "one definition, one production call");
     }
 
-    /// (#2928) A simulated execution's trajectory: an opener, 1 s of steady
-    /// visible text, a 60 ms think burst, more text, then one compaction
-    /// start and its call. Event times are fixed, so the live sampler's
-    /// output is deterministic.
+    /// Event times are fixed, so the live sampler's output is deterministic.
     fn live_fixture_lines() -> Vec<String> {
         let mut lines = vec![
             r#"{"type":"model.streaming.start","seq":1,"ts":1758700000000,"system_chars":4000,"prompt_chars":9000}"#.to_string(),
@@ -15087,7 +12552,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let (mut gen, mut vis) = (0u64, 0u64);
         for i in 1..=60u64 {
             gen += 12;
-            // chunks 20..=22 are reasoning only: the visible count holds.
+            // Chunks 20..=22 are reasoning only: the visible count holds.
             if !(20..=22).contains(&i) {
                 vis += 12;
             }
@@ -15102,9 +12567,7 @@ S(("127.0.0.1", port), H).serve_forever()
         lines
     }
 
-    /// (#2928) Every record the tailer wrote into the isolated flows dir,
-    /// reduced to its action (never a full record: those carry the host's
-    /// `machine_uid`).
+    /// Actions only: a full record carries the host's `machine_uid`.
     fn record_actions_in(flows: &std::path::Path) -> Vec<String> {
         let mut out = Vec::new();
         if let Ok(entries) = std::fs::read_dir(flows) {
@@ -15139,9 +12602,6 @@ S(("127.0.0.1", port), H).serve_forever()
         (record_actions_in(&isolated.path().join("flows")), state.summary)
     }
 
-    /// (#2928) The live channel forwards samples to the daemon's socket and
-    /// adds NOTHING to the flow log: the same trajectory with and without it
-    /// writes the identical record sequence (same actions, same count).
     #[test]
     #[serial]
     fn tailer_live_channel_forwards_samples_and_writes_no_record() {
@@ -15161,21 +12621,16 @@ S(("127.0.0.1", port), H).serve_forever()
         }
         let model: Vec<_> = samples.iter().filter(|s| s.kind == darkmux_flow::live::LiveKind::Model).collect();
         let utility: Vec<_> = samples.iter().filter(|s| s.kind == darkmux_flow::live::LiveKind::Utility).collect();
-        // 1.2 s of chunks at a 250 ms cadence is ~5 steady samples, plus the
-        // opener and the four edges of the think burst; far below the 61
-        // events the runtime wrote.
+        // 1.2 s at a 250 ms cadence is about 5 steady samples, plus the opener and the burst's four edges.
         assert!((7..=14).contains(&model.len()), "{} model samples", model.len());
         assert!(model[0].fields.contains_key("prompt_chars"), "the opener goes first");
         assert!(model.iter().all(|s| s.session_id.as_deref() == Some(&*crate::test_session("live-sess").wire()) && s.cadence_ms == 250));
         let gens: Vec<u64> = model.iter().filter_map(|s| s.fields["generated_chars"].as_u64()).collect();
-        // Both edges of the burst: the last visible chunk (19) and the first
-        // reasoning one (20), then the burst's last (22) and the first
-        // visible chunk after it (23).
+        // The burst's edges: the last visible chunk (19), the first reasoning one (20), the burst's last (22) and
+        // the first visible chunk after it (23).
         for edge in [19 * 12, 20 * 12, 22 * 12, 23 * 12] {
             assert!(gens.contains(&edge), "burst edge {edge} missing from {gens:?}");
         }
-        // The stream's last state goes out when its window closes (the
-        // post-poll flush), not only when a newer chunk pushes it.
         assert_eq!(gens.last(), Some(&(60 * 12)), "the final chunk was stranded: {gens:?}");
         assert_eq!(utility.len(), 2, "the compaction's start and end");
         assert_eq!(utility[0].fields["event"], "start");
@@ -15189,18 +12644,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!((live.dropped_no_receiver, live.dropped_full), (0, 0));
         assert_eq!((live.enabled, live.cadence_ms), (true, 250));
         assert!(live.bytes > 0);
-        // (#2928 review, C7) The stamped cost covers the sampler's work on
-        // every chunk, not only the sends.
         assert!(live.sampler_us >= live.forward_us, "{live:?}");
         let json = serde_json::to_value(live.to_payload()).unwrap();
         assert_eq!(json["sampler_ms"], live.sampler_us as f64 / 1_000.0, "{json}");
         assert!(json.get("sampler_us").is_none() && json.get("forward_us").is_none(), "milliseconds only: {json}");
     }
 
-    /// The stamped observer cost covers every send the channel makes: a
-    /// utility job's two edges are sends too, so they count in `sampler_us`,
-    /// which therefore never reads below `forward_us` (the sends alone). A
-    /// release-mode run once stamped 170 against 189.
     #[test]
     #[serial]
     fn utility_sends_count_in_the_stamped_sampler_cost() {
@@ -15224,10 +12673,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(live.sampler_us >= live.forward_us, "the utility sends are missing from the stamped cost: {live:?}");
     }
 
-    /// (#2928 review, MF1) Through a silent tool-call write the HOST keeps
-    /// the live view fresh: each post-poll flush past the cadence re-sends
-    /// the writing state stamped with the host's clock, and it stops at the
-    /// stream's end. The runtime wrote one writing line; nothing else.
     #[test]
     #[serial]
     fn tailer_refreshes_a_silent_tool_call_write_on_the_host_clock() {
@@ -15262,16 +12707,11 @@ S(("127.0.0.1", port), H).serve_forever()
                 assert_eq!(s.fields["sampled_at_ms"], t + 50, "a refresh keeps the state's own time");
                 refreshed.push(r - t);
             }
-            // (#2928 re-review, C-6) Every sample is stamped with the host's
-            // clock at send time, whatever the runtime's clock said.
             assert!(s.at_ms > t + 10_000_000, "a host send time, not the fixture's runtime time");
         }
         assert_eq!(refreshed, vec![300, 600, 900, 1_200], "one refresh per cadence, stamped with the host's clock");
-        // (#2928 re-review, MF-A) The final flush never refreshes (it once
-        // emitted a u64::MAX-stamped sample).
         st.live_flush_final();
         assert!(rx.recv(&mut buf).is_err(), "no refresh from the final flush");
-        // The stream ends: no more refreshes.
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().append(true).open(&traj).unwrap();
         writeln!(f, r#"{{"type":"model.streaming.end","seq":1,"partial_count":1,"total_content_chars":0,"tool_calls_count":1,"observations":0,"ts":{}}}"#, t + 1_300).unwrap();
@@ -15281,16 +12721,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(rx.recv(&mut buf).is_err(), "nothing after the stream ended");
     }
 
-    /// (#2928) No daemon listening: the tailer carries on, every sample is a
-    /// counted drop, and the flow log is still untouched.
     #[test]
     #[serial]
     fn tailer_live_channel_with_no_daemon_drops_and_carries_on() {
         let (without, _) = run_live_fixture(None);
         let dir = TempDir::new().unwrap();
         let (off, off_summary) = run_live_fixture(None);
-        // (#2928 re-review, C-5) A dispatch with no channel (the lab) says so,
-        // rather than a cadence it never sampled at.
         assert_eq!((off_summary.live.enabled, off_summary.live.cadence_ms, off_summary.live.samples_sent), (false, 0, 0));
         assert_eq!(serde_json::to_value(off_summary.live.to_payload()).unwrap()["enabled"], false);
         assert_eq!(off, without);
@@ -15301,9 +12737,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(summary.live.dropped_full, 0);
     }
 
-    /// (#2889 review, M2) Two-event helper: write `lines` as one trajectory
-    /// chunk, poll ONCE, and return (heartbeats, deadline) so a test can see
-    /// how one event's gate bookkeeping affects the next.
     fn two_event_poll(lines: &[&str]) -> (Vec<serde_json::Value>, Instant, Instant) {
         let isolated = darkmux_types::test_isolation::IsolatedState::new();
         use std::io::Write;
@@ -15325,8 +12758,7 @@ S(("127.0.0.1", port), H).serve_forever()
         }
         drop(f);
         state.poll_and_emit();
-        // Payloads only: a full record carries the host's `machine_uid`,
-        // which must not reach a failing assertion's output.
+        // Payloads only: a full record carries the host's `machine_uid`.
         let beats = heartbeats_in(&isolated.path().join("flows"))
             .into_iter()
             .map(|r| serde_json::json!({ "payload": r["payload"].clone() }))
@@ -15335,11 +12767,6 @@ S(("127.0.0.1", port), H).serve_forever()
         (beats, deadline, original_deadline)
     }
 
-    /// (#2889 review, M2) The opening heartbeat must not consume the chunk
-    /// rate gate. Before the fix the opener stamped `last_heartbeat_at`, so
-    /// the turn's first real chunk (300 ms later on the runtime's clock, one
-    /// poll here) failed the 2 s gate: no heartbeat, and no deadline reset.
-    /// A turn shorter than 2 s never showed generation at all.
     #[test]
     #[serial]
     fn tailer_first_chunk_after_the_opener_emits_and_resets_the_deadline() {
@@ -15352,9 +12779,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(beats[1]["payload"]["generated_chars"], 12);
         assert!(deadline > original, "the first real chunk must reset the inactivity deadline");
 
-        // The previous turn's last chunk emitted moments before this turn's
-        // opener, so the 2 s window is shut: the new turn's first chunk
-        // still emits, because the opener left it owed.
+        // The previous turn's last chunk emitted moments before this opener, so the 2 s window is shut.
         let (beats, _, _) = two_event_poll(&[
             r#"{"type":"model.partial","seq":2,"partial_index":40,"cumulative_chars":0,"generated_chars":900}"#,
             r#"{"type":"model.streaming.start","seq":3,"ts":1758700000000,"system_chars":4000,"prompt_chars":140000}"#,
@@ -15363,9 +12788,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(beats.len(), 3, "prev chunk, opener, and the new turn's first chunk all emit: {beats:?}");
     }
 
-    /// (#2889 review, M2) A writing tick must not swallow the real chunk
-    /// that follows it: the tick emits (no deadline reset), then the args
-    /// chunk emits AND resets the deadline even inside the 2 s window.
     #[test]
     #[serial]
     fn tailer_real_chunk_after_a_writing_tick_emits_and_resets_the_deadline() {
@@ -15379,9 +12801,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(deadline > original, "the real chunk after a tick must reset the inactivity deadline");
     }
 
-    /// (#2889 review, M2) The coalescing still holds for chunks: two real
-    /// chunks inside the window emit one heartbeat, and back-to-back ticks
-    /// emit one — the fix must not turn the gate into a pass-through.
     #[test]
     #[serial]
     fn tailer_chunks_and_ticks_still_coalesce_inside_the_window() {
@@ -15398,10 +12817,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(deadline, original, "ticks never reset the deadline");
     }
 
-    /// (#3210) The engine's prefill progress (`model.prompt.progress`) is a
-    /// heartbeat carrying the neutral fact, and an advancing report is proof
-    /// of work: the deadline resets, so a long prefill is never read as a
-    /// hang. The opener leaves the first report owed, as it does a chunk.
     #[test]
     #[serial]
     fn tailer_prompt_progress_emits_a_heartbeat_with_the_fact_and_resets_the_deadline() {
@@ -15420,8 +12835,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(deadline > original, "an advancing prefill must reset the inactivity deadline");
     }
 
-    /// (#3210) A report that did not advance proves nothing (a wedged engine
-    /// can repeat itself), so it never resets the deadline.
     #[test]
     #[serial]
     fn tailer_prompt_progress_that_did_not_advance_does_not_reset_the_deadline() {
@@ -15437,10 +12850,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(deadline > original, "the first report advanced");
     }
 
-    /// (#3210, PR #3286 review) A REAL repeat (512, then 512 again): the
-    /// first report resets the deadline; the repeat must not move it, and
-    /// writes no durable heartbeat even with the window open (it carries no
-    /// fact the previous beat did not).
     #[test]
     #[serial]
     fn tailer_a_repeated_progress_report_neither_resets_the_deadline_nor_writes_a_beat() {
@@ -15464,7 +12873,6 @@ S(("127.0.0.1", port), H).serve_forever()
         let after_first = *shared.lock().unwrap();
         let beats_after_first = heartbeats_in(&isolated.path().join("flows")).len();
         std::thread::sleep(Duration::from_millis(30));
-        // The 2 s window has passed: only the repeat itself could hold it back.
         state.last_heartbeat_at = state.last_heartbeat_at.map(|t| t - HEARTBEAT_MIN_INTERVAL);
         append(r#"{"type":"model.prompt.progress","seq":3,"ts":1758700010000,"processed":512,"total":2516}"#);
         state.poll_and_emit();
@@ -15472,11 +12880,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(heartbeats_in(&isolated.path().join("flows")).len(), beats_after_first, "a repeated count wrote a durable heartbeat");
     }
 
-    /// (#3210, PR #3293 review) What the tailer writes after a turn's prefill
-    /// never rides the hub, even while the runtime counts nothing generated
-    /// (a reasoning field it did not read): an opener, the final report, then
-    /// 30 chunks at `generated_chars: 0` carrying the turn's count, each with
-    /// the 2 s window open. Only the opener and the report are prompt-phase.
     #[test]
     #[serial]
     fn tailer_chunks_after_the_prefill_are_never_prompt_phase() {
@@ -15513,11 +12916,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(prompt_phase[1]["payload"]["prompt_processed"], 2516);
     }
 
-    /// (#3210, PR #3293 re-review) A prefill report that arrives after the
-    /// reply's first chunk (an engine that reports late, or out of order)
-    /// writes no durable heartbeat of its own: the prefill is over, so
-    /// "prompt-phase beats are written before the first chunk" holds by
-    /// code. Its count still rides the turn's later beats.
     #[test]
     #[serial]
     fn tailer_a_progress_report_after_the_first_chunk_writes_no_beat() {
@@ -15559,8 +12957,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(prompt_phase, 2, "the opener and the report before the first chunk");
     }
 
-    /// Shared set-up for the tailer's hub-relay tests: a tailer over a fresh
-    /// trajectory, and an appender for its lines.
     fn relay_rig() -> (darkmux_types::test_isolation::IsolatedState, TempDir, TailerState) {
         let isolated = darkmux_types::test_isolation::IsolatedState::new();
         let tmp = TempDir::new().unwrap();
@@ -15582,9 +12978,6 @@ S(("127.0.0.1", port), H).serve_forever()
         state.poll_and_emit();
     }
 
-    /// (#3210, PR #3293 re-review) Every stream's first generation beat
-    /// rides the hub, even when the previous stream's mark was under 20 s
-    /// ago: a short turn still gives a peer a beat to read GEN from.
     #[test]
     #[serial]
     fn tailer_marks_the_first_generation_beat_of_every_stream() {
@@ -15602,9 +12995,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(marked, [(1, 1), (2, 1)], "each stream's first generation beat, 5 s apart");
     }
 
-    /// (#3210, PR #3293 re-review) A new stream on the same turn (a
-    /// continuation) forgets that the previous stream's reply had started:
-    /// its prefill report is a prompt-phase beat again.
     #[test]
     #[serial]
     fn tailer_a_new_stream_on_the_same_turn_reads_its_prefill_again() {
@@ -15619,11 +13009,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(darkmux_flow::is_prompt_phase_heartbeat(&serde_json::from_value(last["payload"].clone()).unwrap()), "{last}");
     }
 
-    /// (#3210, PR #3293 live check) While a turn generates, the tailer marks
-    /// one durable beat every 20 s for the hub, on the beats' own clock (the
-    /// fixture's `ts`), so a peer's card keeps a rate and never reads STALL.
-    /// The opener and the report travel as prompt-phase beats; the rest of
-    /// the 2 s beats stay local.
     #[test]
     #[serial]
     fn tailer_marks_one_generation_beat_per_20_s_for_the_hub() {
@@ -15671,11 +13056,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(to_hub, 6, "the opener, the report and four generation beats");
     }
 
-    /// (Matrix review) A short turn under 20 s: the tailer relays its
-    /// stream-open chunk, its first real output, and the beat entering the
-    /// tool call it writes, so a peer gets a rate about 2 s into generation
-    /// and sees tool gen. Real shape: PG2's turn 8 (2026-10-18; chunk times
-    /// and counts as written, the writing ticks every 2 s).
+    /// Real shape: PG2's turn 8 (2026-10-18), chunk times and counts as written, writing ticks every 2 s.
     #[test]
     #[serial]
     fn tailer_relays_a_short_turns_first_output_and_its_tool_call() {
@@ -15694,10 +13075,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(marked, [1_792_325_898_984, 1_792_325_900_856, 1_792_325_903_460], "chunk, first output, first writing beat");
     }
 
-    /// (#3210) Coalescing keeps the LATEST progress, not the first: reports
-    /// held back by the 2 s window ride on the turn's next heartbeat, and a
-    /// new stream (a new turn, or a continuation of the same one) starts
-    /// with none.
     #[test]
     #[serial]
     fn tailer_coalesced_prompt_progress_keeps_the_latest_report() {
@@ -15724,19 +13101,15 @@ S(("127.0.0.1", port), H).serve_forever()
             writeln!(f, "{l}").unwrap();
         }
         state.poll_and_emit();
-        // The 2 s window has passed on the tailer's clock.
         state.last_heartbeat_at = state.last_heartbeat_at.map(|t| t - HEARTBEAT_MIN_INTERVAL);
         writeln!(f, r#"{{"type":"model.partial","seq":3,"partial_index":1,"cumulative_chars":2,"generated_chars":2,"ts":1758700009700}}"#).unwrap();
         writeln!(f, r#"{{"type":"model.streaming.start","seq":4,"ts":1758700010000,"system_chars":4000,"prompt_chars":9100}}"#).unwrap();
         writeln!(f, r#"{{"type":"model.partial","seq":4,"partial_index":1,"cumulative_chars":2,"generated_chars":2,"ts":1758700010300}}"#).unwrap();
-        // A continuation of turn 4 (same seq, a new stream) starts clean too.
         writeln!(f, r#"{{"type":"model.prompt.progress","seq":4,"ts":1758700010400,"processed":100,"total":200}}"#).unwrap();
         writeln!(f, r#"{{"type":"model.streaming.start","seq":4,"ts":1758700011000,"system_chars":4000,"prompt_chars":9200}}"#).unwrap();
         writeln!(f, r#"{{"type":"model.partial","seq":4,"partial_index":1,"cumulative_chars":2,"generated_chars":2,"ts":1758700011300}}"#).unwrap();
         drop(f);
         state.poll_and_emit();
-        // A later turn's chunk with no opener between (a window open) never
-        // carries an earlier turn's report.
         writeln!(std::fs::OpenOptions::new().append(true).open(&traj_path).unwrap(), r#"{{"type":"model.prompt.progress","seq":4,"ts":1758700011400,"processed":150,"total":200}}"#).unwrap();
         state.poll_and_emit();
         state.last_heartbeat_at = state.last_heartbeat_at.map(|t| t - HEARTBEAT_MIN_INTERVAL);
@@ -15755,7 +13128,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#3210) The heartbeat payload of a progress report, mapped purely.
     #[test]
     fn heartbeat_payload_of_a_progress_report_carries_the_fact() {
         let payload = match ev(serde_json::json!({"type": "model.prompt.progress", "seq": 2, "ts": 7u64, "processed": 3, "total": 4})) {
@@ -15767,38 +13139,8 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(v.get("partial_index").is_none(), "no chunk was read: {v}");
     }
 
-    /// Integration shape: feed a `dispatch.cycle.suspected` trajectory
-    /// line through `handle_event` and assert the emitted FlowRecord is a
-    /// telemetry record (`category:"telemetry"`, `source:"detector"`)
-    /// with a `kind:"cycle"`/`severity:"warn"`/non-empty `detail` payload.
-    ///
-    /// Capture mechanism: `LocalFileSink` resolves `DARKMUX_FLOWS_DIR`
-    /// per write (see the #507 note on the sink), so pointing it at a
-    /// tempdir and reading the day-file back observes exactly the record
-    /// `handle_event` → `emit_telemetry` → `darkmux_flow::record` wrote.
-    /// `#[serial]` guards the shared env var (other flow tests mutate it).
-    /// (#717) Read every flow record the default sink wrote to a tempdir
-    /// day-file. Shared helper for the bookend-guard tests below.
-    /// (#1544) Every record in `dir` that belongs to `session` — the shape
-    /// an assertion should almost always use.
-    ///
-    /// `DARKMUX_FLOWS_DIR` is process-global, and while a `#[serial]` test
-    /// holds it pointed at its own tempdir, EVERY concurrently-running
-    /// non-serial test that emits a flow record writes into that tempdir
-    /// too. (Verified: 31 of the 166 tests in this file emit without setting
-    /// the var or taking the serial lock.) `#[serial]` cannot prevent this —
-    /// it only excludes other serial tests, and the polluters are precisely
-    /// the ones that never opted in.
-    ///
-    /// So an unscoped `drain_flow_records` + an exact-count assertion is a
-    /// race by construction: it passes or fails on test-scheduling luck.
-    /// That is #1544, and it has cost six CI runs. Scoping the read to the
-    /// test's OWN session makes the assertion immune to anything a sibling
-    /// writes, which is the property the test actually wanted all along.
-    ///
-    /// This is a containment fix, not the cure. The cure is injecting a sink
-    /// per dispatch instead of resolving a process-global env var at write
-    /// time — a real refactor, tracked on #1544.
+    /// (#1544) `DARKMUX_FLOWS_DIR` is process-global, so non-serial tests write here too: scope every read to
+    /// the test's own session.
     fn drain_flow_records_for_session(
         dir: &std::path::Path,
         session: &darkmux_types::session_id::SessionId,
@@ -15828,9 +13170,6 @@ S(("127.0.0.1", port), H).serve_forever()
     #[test]
     #[serial]
     fn bookend_guard_armed_emits_dispatch_error_on_drop() {
-        // An armed guard dropped without disarming (the `?`-return / panic
-        // path) emits a `dispatch.error` terminal carrying the same mission
-        // so the orphaned start is bookended + stays grouped (#717/#714).
         let tmp = TempDir::new().unwrap();
         let prev_redis = std::env::var("DARKMUX_REDIS_URL").ok();
         let prev = std::env::var("DARKMUX_FLOWS_DIR").ok();
@@ -15859,7 +13198,7 @@ S(("127.0.0.1", port), H).serve_forever()
                 Some("s694"),
                 darkmux_flow::Payload::DispatchStart(DispatchStartPayload::default()),
             ));
-            // drop here (end of scope) — no close/disarm
+            // Dropped here, at the end of scope, with no close or disarm.
         }
 
         unsafe {
@@ -15886,10 +13225,6 @@ S(("127.0.0.1", port), H).serve_forever()
     #[test]
     #[serial]
     fn bookend_guard_close_is_the_only_terminal() {
-        // The happy path (and container-ran-but-failed path) end through
-        // `close()`, which writes their own terminal record and disarms — the
-        // guard must then stay silent on drop so the dispatch isn't
-        // double-counted.
         let tmp = TempDir::new().unwrap();
         let prev_redis = std::env::var("DARKMUX_REDIS_URL").ok();
         let prev = std::env::var("DARKMUX_FLOWS_DIR").ok();
@@ -15950,9 +13285,6 @@ S(("127.0.0.1", port), H).serve_forever()
     #[test]
     #[serial]
     fn bookend_guard_fires_on_panic_unwind() {
-        // The RAII headline: a panic between start and close still bookends
-        // the start. Rust runs Drop on unwind, so the guard emits its
-        // dispatch.error even when the dispatch panics mid-flight (#717).
         let tmp = TempDir::new().unwrap();
         let prev_redis = std::env::var("DARKMUX_REDIS_URL").ok();
         let prev = std::env::var("DARKMUX_FLOWS_DIR").ok();
@@ -16008,17 +13340,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(rec["mission_id"], "pre-1.0-compat-sweep");
     }
 
-    /// (#1221) A checkpointed thinking turn is ONE turn on every surface.
-    ///
-    /// The runtime deliberately does not spend a turn on a checkpoint
-    /// continuation, so every `model.completed` from one long thought carries
-    /// the SAME `seq`. The host re-derived its own count by incrementing on
-    /// each event, so a thirteen-checkpoint turn read as thirteen turns on the
-    /// seat-card meter, in `dispatch.complete`'s `total_turns`, and in every
-    /// downstream consumer — the exact "one long thought reads as a dozen
-    /// turns" symptom this feature exists to remove, surviving in the surface
-    /// the operator actually reads. The runtime's own envelope had the right
-    /// number the whole time; only this re-derivation was wrong.
     #[test]
     #[serial]
     fn checkpoint_continuations_count_as_one_turn() {
@@ -16038,8 +13359,6 @@ S(("127.0.0.1", port), H).serve_forever()
             "darkmux:qwen3.8".into(),
         );
 
-        // One thinking turn, four API calls: seq stays 1 across the
-        // continuations. Then a genuinely new turn at seq 2.
         for _ in 0..4 {
             state.handle_event(
                 r#"{"type":"model.completed","seq":1,"finish_reason":"length","tool_calls":null,"usage":{"prompt_tokens":100,"completion_tokens":999}}"#,
@@ -16072,11 +13391,7 @@ S(("127.0.0.1", port), H).serve_forever()
     fn handle_event_cycle_emits_telemetry_record() {
         let tmp = TempDir::new().unwrap();
         // SAFETY: serialized via `#[serial]`; no concurrent env reader.
-        // Scrub DARKMUX_REDIS_URL so a stray operator-shell value can't
-        // make the default-sink write block on an unreachable peer
-        // (the 75s/record timeout the flow crate's isolate helper guards
-        // against; we inline the scrub since that helper is test-support
-        // gated and not visible here).
+        // Scrubs DARKMUX_REDIS_URL so a stray shell value cannot block the sink's write on an unreachable peer.
         let prev_redis = std::env::var("DARKMUX_REDIS_URL").ok();
         let prev = std::env::var("DARKMUX_FLOWS_DIR").ok();
         unsafe {
@@ -16095,7 +13410,7 @@ S(("127.0.0.1", port), H).serve_forever()
             r#"{"type":"dispatch.cycle.suspected","seq":9,"tool_name":"read","canonical_args":"{}","count":3,"window_size":10}"#,
         );
 
-        // Restore env BEFORE assertions so a failing assert can't leak it.
+        // Restore the env before the assertions, so a failing one cannot leak it.
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("DARKMUX_FLOWS_DIR", v),
@@ -16107,8 +13422,7 @@ S(("127.0.0.1", port), H).serve_forever()
             }
         }
 
-        // Find the day-file the sink wrote (YYYY-MM-DD.jsonl) without
-        // needing the crate-private day helper — glob the tempdir.
+        // Globbed, since the day-file helper is crate-private.
         let day_file = std::fs::read_dir(tmp.path())
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -16140,10 +13454,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// (#795) A `model.completed` trajectory line with usage → BOTH a
-    /// `dispatch.turn` Work record AND a per-turn `category=telemetry,
-    /// source=tokens` record carrying that turn's billed usage + turn_seq.
-    /// Same capture mechanism + env-scrub as the cycle test above.
     #[test]
     #[serial]
     fn handle_event_model_completed_emits_per_turn_tokens_telemetry() {
@@ -16166,8 +13476,6 @@ S(("127.0.0.1", port), H).serve_forever()
         state.handle_event(
             r#"{"type":"model.completed","seq":5,"finish_reason":"tool_calls","usage":{"prompt_tokens":31000,"completion_tokens":1200}}"#,
         );
-        // (#2902 step 1a) A no-usage turn still made a call: it emits ONE
-        // tokens record marked `token_source: "absent"`, with no counts.
         state.handle_event(r#"{"type":"model.completed","seq":6,"finish_reason":"stop"}"#);
 
         unsafe {
@@ -16198,24 +13506,14 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(rec["payload"]["prompt_tokens"], 31000);
         assert_eq!(rec["payload"]["completion_tokens"], 1200);
         assert_eq!(rec["payload"]["total_tokens"], 32200);
-        // Both turns still produced their dispatch.turn Work records.
         let turns = records.iter().filter(|v| v["action"] == "dispatch.turn").count();
         assert_eq!(turns, 2, "dispatch.turn unaffected by the telemetry emission");
     }
 
-    /// (#2263 review, minor) A usage count beyond `u32::MAX` survives whole:
-    /// counts are `u64` from the trajectory through the fold, so nothing
-    /// narrows (and so nothing can wrap) a value on the way. A narrowing cast
-    /// once read a count 5 over `u32::MAX` back as `4`.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record()
     fn handle_event_model_completed_keeps_a_usage_count_beyond_u32_max_whole() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         let tmp = TempDir::new().unwrap();
         let traj_path = tmp.path().join("trajectory.jsonl");
@@ -16225,7 +13523,7 @@ S(("127.0.0.1", port), H).serve_forever()
             "coder".into(),
             "darkmux:qwen3.6".into(),
         );
-        // u32::MAX == 4_294_967_295; these are each 5 over it.
+        // `u32::MAX` is 4_294_967_295; these are each 5 over it.
         state.handle_event(
             r#"{"type":"model.completed","seq":1,"finish_reason":"stop","usage":{"prompt_tokens":4294967300,"completion_tokens":4294967300,"reasoning_tokens":4294967300,"cached_tokens":4294967300}}"#,
         );
@@ -16237,13 +13535,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(state.summary.fold.tokens.total, 2 * over, "no provider total: prompt + completion");
     }
 
-    /// (#1483) A multi-turn / multi-tool agent loop stamps EVERY live per-event
-    /// flow record (`dispatch.turn`, `dispatch.tool`, `telemetry.tokens`) with
-    /// the graph `step_id` — so the mission-graph viewer can attribute the live
-    /// turn/tool/token climb to the AGENTIC seat card even when the dispatch's
-    /// `session_id` isn't the `step-<id>` default (the coder-phase seat's shared
-    /// `mission-run-<…>` session). Each turn/tool record also carries the
-    /// AUTHORITATIVE monotonic running count the viewer's meter ticks off.
     #[test]
     #[serial]
     fn handle_event_stamps_step_id_and_running_counts_for_agentic_seat() {
@@ -16257,8 +13548,7 @@ S(("127.0.0.1", port), H).serve_forever()
         }
 
         let traj_path = tmp.path().join("trajectory.jsonl");
-        // The coder seat's shared mission-run session — NOT `step-<id>`. Without
-        // the stamped `step_id`, these records would be unattributable.
+        // The coder seat's shared mission-run session, not `step-<id>`.
         let mut state = TailerState::new_for_test(
             traj_path,
             crate::test_session("mission-run-m1-build-abc"),
@@ -16267,7 +13557,6 @@ S(("127.0.0.1", port), H).serve_forever()
         )
         .with_step(Some("coder-1".into()));
 
-        // Two turns, three tool calls interleaved — a real agentic loop shape.
         state.handle_event(
             r#"{"type":"model.completed","seq":1,"finish_reason":"tool_calls","usage":{"prompt_tokens":100,"completion_tokens":20}}"#,
         );
@@ -16289,12 +13578,9 @@ S(("127.0.0.1", port), H).serve_forever()
             }
         }
 
-        // (#1664) Scoped to this execution's session: an unscoped drain
-        // counted a sibling test's records into the exact counts below.
+        // (#1664) Scoped to this session: an unscoped drain counted a sibling test's records.
         let records = drain_flow_records_for_session(tmp.path(), &crate::test_session("mission-run-m1-build-abc"));
 
-        // Every record of the tailed execution (its turns, tool calls and
-        // usage) names it, with no exception.
         let execution = state.execution.as_str();
         let of_the_execution: Vec<&serde_json::Value> = records.iter().filter(|r| r.get("action").is_some()).collect();
         assert!(of_the_execution.len() >= 7, "two turns, three tools, two usage records: {records:?}");
@@ -16302,7 +13588,6 @@ S(("127.0.0.1", port), H).serve_forever()
             assert_eq!(r["execution_id"], execution, "a record of the execution names it: {r}");
         }
 
-        // dispatch.turn — running count 1,2; step_id stamped on each.
         let turn_recs: Vec<&serde_json::Value> = records
             .iter()
             .filter(|v| v["action"] == "dispatch.turn")
@@ -16314,7 +13599,6 @@ S(("127.0.0.1", port), H).serve_forever()
             assert_eq!(r["payload"]["step_id"], "coder-1", "turn record must carry step_id");
         }
 
-        // dispatch.tool — running count 1,2,3; step_id stamped on each.
         let tool_recs: Vec<&serde_json::Value> = records
             .iter()
             .filter(|v| v["action"] == "dispatch.tool")
@@ -16327,7 +13611,6 @@ S(("127.0.0.1", port), H).serve_forever()
             assert_eq!(r["payload"]["step_id"], "coder-1", "tool record must carry step_id");
         }
 
-        // telemetry.tokens also attributes to the seat.
         let tok_recs: Vec<&serde_json::Value> = records
             .iter()
             .filter(|v| v["category"] == "telemetry" && v["source"] == "tokens")
@@ -16338,11 +13621,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// (#2963) `dispatch.turn` forwards the runtime's per-call `path`s as
-    /// `tool_paths`, aligned by index with the turn's calls, `null` for a
-    /// call without one; the key is absent when no call has a path. A path
-    /// over the field bound is `null`, never clipped (a clipped path names a
-    /// different file).
     #[test]
     fn turn_tool_paths_aligns_with_the_calls_and_is_absent_when_none_has_one() {
         let ev = serde_json::json!({ "calls_planned": true, "tool_calls": [
@@ -16362,10 +13640,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(turn_tool_paths(&mc(serde_json::json!({}))), None);
     }
 
-    /// (#2963) `dispatch.turn` forwards each call's tool name as
-    /// `tool_names`, aligned by index with `tool_paths`; unlike the paths
-    /// the key is present whenever the turn made any calls. An over-bound
-    /// name is `null`, never clipped.
     #[test]
     fn turn_tool_names_aligns_with_the_calls_and_is_present_whenever_there_are_calls() {
         let ev = serde_json::json!({ "calls_planned": true, "tool_calls": [
@@ -16373,9 +13647,6 @@ S(("127.0.0.1", port), H).serve_forever()
             { "id": "b", "name": "read", "arguments_chars": 12, "path": "src/b.rs" },
             { "id": "d", "name": "x".repeat(MAX_TRAJ_FIELD_BYTES + 1), "arguments_chars": 1 },
         ]});
-        // (#2963 review, CONSIDER 2) A name that is not a known runtime tool
-        // never rides the flow stream, so the over-long name is `null`; so
-        // would a model-invented one be.
         assert_eq!(turn_tool_names(&mc(ev.clone())).map(|v| serde_json::json!(v)), Some(serde_json::json!(["write", "read", null])));
         let invented = serde_json::json!({ "calls_planned": true, "tool_calls": [{ "id": "a", "name": "rm_rf_everything", "arguments_chars": 2 }] });
         assert_eq!(turn_tool_names(&mc(invented.clone())).map(|v| serde_json::json!(v)), Some(serde_json::json!([null])));
@@ -16386,9 +13657,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(turn_tool_names(&mc(serde_json::json!({}))), None);
     }
 
-    /// (#2963 review) Fail closed on runtime version skew: a record that does
-    /// not say its calls were planned (a runtime older than the `runs`
-    /// marks) gets no lists, rather than reading as "every call runs".
     #[test]
     fn turn_lists_need_the_runtime_to_say_its_calls_were_planned() {
         let unplanned = serde_json::json!({ "tool_calls": [
@@ -16402,12 +13670,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(turn_tool_paths(&mc(planned.clone())).map(|v| serde_json::json!(v)), Some(serde_json::json!(["src/y.rs"])));
     }
 
-    /// (#2963 review, MUST FIX 1) Only the calls that RUN are in the lists.
-    /// The runtime marks a call it will not dispatch (ungranted, not a tool,
-    /// cut off mid-arguments) `runs: false` on its `model.completed` entry;
-    /// the lists skip it, so index k is the k-th call that runs, in order.
-    /// `tool_names` is present (possibly empty) whenever the turn made any
-    /// calls, so its length is the number that will complete.
     #[test]
     fn turn_lists_hold_only_the_calls_that_run() {
         let ev = serde_json::json!({ "calls_planned": true, "tool_calls": [
@@ -16425,8 +13687,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(turn_tool_paths(&mc(none_run.clone())), None);
     }
 
-    /// (#2963) End to end through the tailer: the turn record carries the
-    /// list, and a turn whose calls name no path carries no key.
     #[test]
     #[serial]
     fn handle_event_turn_record_carries_tool_paths() {
@@ -16467,14 +13727,9 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(turns[0]["payload"]["tool_names"], serde_json::json!(["read", "bash"]));
         assert_eq!(turns[0]["payload"]["tool_calls_count"], 2);
         assert!(turns[1]["payload"].get("tool_paths").is_none(), "no key when no call names a path: {:?}", turns[1]);
-        // The names ride whenever the turn made calls, paths or not.
         assert_eq!(turns[1]["payload"]["tool_names"], serde_json::json!(["bash"]));
     }
 
-    /// (#1483) A dispatch that is NOT a graph step (`step_id` unset — the
-    /// one-off `darkmux dispatch` path) emits the SAME records WITHOUT a
-    /// `step_id` payload key, so the field is purely additive and those records
-    /// attribute via `session_id` exactly as before the emit half landed.
     #[test]
     #[serial]
     fn handle_event_omits_step_id_when_not_a_graph_step() {
@@ -16519,15 +13774,9 @@ S(("127.0.0.1", port), H).serve_forever()
             turn["payload"].get("step_id").is_none(),
             "no step_id key when the dispatch isn't a graph step; got {turn:?}"
         );
-        // The running count still rides even without a step id.
         assert_eq!(turn["payload"]["turns_so_far"], 1);
     }
 
-    /// (#557 slice 3) A `dispatch.context` trajectory line → a
-    /// `category=telemetry, source=context` flow record carrying
-    /// `{used, max}`. Same capture mechanism + env-scrub as the cycle
-    /// test above (tempdir DARKMUX_FLOWS_DIR + DARKMUX_REDIS_URL scrub +
-    /// `#[serial]`).
     #[test]
     #[serial]
     fn handle_event_context_emits_telemetry_record() {
@@ -16551,7 +13800,7 @@ S(("127.0.0.1", port), H).serve_forever()
             r#"{"type":"dispatch.context","seq":3,"used":42000,"max":101000}"#,
         );
 
-        // Restore env BEFORE assertions so a failing assert can't leak it.
+        // Restore the env before the assertions, so a failing one cannot leak it.
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("DARKMUX_FLOWS_DIR", v),
@@ -16573,9 +13822,7 @@ S(("127.0.0.1", port), H).serve_forever()
             .expect("a flow day-file should have been written");
 
         let contents = std::fs::read_to_string(&day_file).unwrap();
-        // Scope to THIS test's session_id — the process-global
-        // `DARKMUX_FLOWS_DIR` is shared with concurrent non-serial tailing
-        // tests that also write telemetry records here.
+        // Scoped to this test's session: concurrent non-serial tests write telemetry to the same dir.
         let telemetry = contents
             .lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
@@ -16593,10 +13840,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(telemetry["payload"]["max"], 101000);
     }
 
-    /// (#557 slice 3) A `compaction` trajectory line carrying
-    /// `tokens_before`/`tokens_after` → BOTH the existing
-    /// `dispatch.compaction` Work record (category=work) AND a new
-    /// `source=compaction` telemetry record reading `{from, to}`.
     #[test]
     #[serial]
     fn handle_event_compaction_emits_work_and_telemetry_records() {
@@ -16620,7 +13863,7 @@ S(("127.0.0.1", port), H).serve_forever()
             r#"{"type":"compaction","generation":1,"before_messages":30,"after_messages":6,"summary_chars":1500,"tokens_before":48000,"tokens_after":9000}"#,
         );
 
-        // Restore env BEFORE assertions so a failing assert can't leak it.
+        // Restore the env before the assertions, so a failing one cannot leak it.
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("DARKMUX_FLOWS_DIR", v),
@@ -16647,7 +13890,6 @@ S(("127.0.0.1", port), H).serve_forever()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
             .collect();
 
-        // The existing dispatch.compaction Work record must still fire.
         let work = records
             .iter()
             .find(|v| {
@@ -16659,13 +13901,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(work["payload"]["before_messages"], 30);
         assert_eq!(work["payload"]["after_messages"], 6);
 
-        // The new compaction telemetry record carries {from, to}.
-        // Scope to THIS test's session_id: the process-global
-        // `DARKMUX_FLOWS_DIR` (set above) is also the write target for any
-        // non-serial live-tailing test that runs concurrently and emits
-        // `test-role`/`test-session` records — including compaction lines
-        // without tokens_before/after. Match on our unique session so the
-        // assertion can't latch onto a foreign record.
+        // Scoped to this test's session: concurrent non-serial tests write telemetry to the same dir.
         let telemetry = records
             .iter()
             .find(|v| {
@@ -16679,7 +13915,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(telemetry["payload"]["to"], 9000);
     }
 
-    // ─── role tool_palette → runtime allowed-tools mapping ────────────
 
     fn palette(allow: &[&str], deny: &[&str]) -> crate::types::ToolPalette {
         crate::types::ToolPalette {
@@ -16696,11 +13931,9 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn allowed_tools_coder_palette_exposes_all_runtime_tools() {
-        // coder role: allow [read, edit, write, exec, process], deny []
         let p = palette(&["read", "edit", "write", "exec", "process"], &[]);
         let result = compute_runtime_allowed_tools(&p).expect("non-empty palette → Some");
-        // Expected: read + search (from "read"), edit, write, bash (from "exec").
-        // "process" has no runtime equivalent; silently dropped.
+        // `process` has no runtime equivalent and is dropped.
         let mut sorted = result.clone();
         sorted.sort();
         assert_eq!(sorted, vec!["bash", "edit", "read", "search", "write"]);
@@ -16708,22 +13941,17 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn allowed_tools_code_reviewer_palette_excludes_edit_and_write() {
-        // code-reviewer: allow [read, exec, update_plan], deny [edit, write, process]
         let p = palette(&["read", "exec", "update_plan"], &["edit", "write", "process"]);
         let result = compute_runtime_allowed_tools(&p).expect("non-empty palette → Some");
         let mut sorted = result.clone();
         sorted.sort();
-        // Expected: read + search (from "read"), bash (from "exec").
-        // "update_plan" has no runtime equivalent.
         assert_eq!(sorted, vec!["bash", "read", "search"]);
-        // Hard regression guard: code-reviewer must NEVER see edit/write.
         assert!(!result.contains(&"edit".to_string()));
         assert!(!result.contains(&"write".to_string()));
     }
 
     #[test]
     fn allowed_tools_deny_overrides_allow() {
-        // Pathological: same tool in both lists. Deny wins.
         let p = palette(&["edit"], &["edit"]);
         let result = compute_runtime_allowed_tools(&p).expect("non-empty palette → Some");
         assert!(result.is_empty(), "deny must win over allow; got {result:?}");
@@ -16738,9 +13966,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn allowed_tools_role_read_expands_to_runtime_read_and_search() {
-        // Conceptual contract: role "read" means "the model may read";
-        // runtime "search" is a specialized read (find pattern in tree)
-        // that's implied by the broader "read" allowance.
         let p = palette(&["read"], &[]);
         let result = compute_runtime_allowed_tools(&p).expect("non-empty palette → Some");
         let mut sorted = result.clone();
@@ -16748,7 +13973,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(sorted, vec!["read", "search"]);
     }
 
-    // ─── #340: unknown role-vocab token detection ───────────────────
 
     #[test]
     fn unknown_role_vocab_empty_palette_returns_empty() {
@@ -16762,16 +13986,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(unknown_role_vocab_tokens(&p).is_empty());
     }
 
-    /// Typo in allow list (the canonical failure shape from #340 spec —
-    /// "exce" instead of "exec" silently drops the agent's only exec
-    /// capability).
     #[test]
     fn unknown_role_vocab_typo_in_allow_is_surfaced() {
         let p = palette(&["read", "exce"], &[]);
         assert_eq!(unknown_role_vocab_tokens(&p), vec!["exce".to_string()]);
     }
 
-    /// Typos in both lists are deduplicated + sorted.
     #[test]
     fn unknown_role_vocab_dedupes_and_sorts_across_allow_and_deny() {
         let p = palette(&["fake-tool", "exce"], &["fake-tool", "another-typo"]);
@@ -16786,11 +14006,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// Future tokens (vendor-specific, not yet wired) are flagged as
-    /// unknown — operator-facing signal that the manifest references
-    /// a token darkmux doesn't know how to map yet. NOT a hard error;
-    /// the dispatch can still proceed (the unknown just drops from
-    /// the runtime catalog) but the operator gets warned.
     #[test]
     fn unknown_role_vocab_future_token_is_flagged() {
         let p = palette(&["read", "vendor-specific-tool"], &[]);
@@ -16800,9 +14015,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// Known tokens (including those with no runtime equivalent like
-    /// `process` and `update_plan`) MUST NOT be flagged. They're
-    /// intentionally dropped, not accidentally.
     #[test]
     fn unknown_role_vocab_does_not_flag_known_no_runtime_tokens() {
         let p = palette(&["process", "update_plan"], &[]);
@@ -16830,11 +14042,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(result, vec!["bash".to_string()]);
     }
 
-    /// QA NIT 1 — deny strips ALL of a role-vocab token's runtime
-    /// expansions, not just the literal name. Pins the contract: if a
-    /// future refactor switched deny to "literal-string only," role
-    /// "read" denied would still leak `search` (which expands from
-    /// "read"). Regression guard for the expansion-stripping invariant.
     #[test]
     fn allowed_tools_deny_role_read_strips_both_read_and_search() {
         let p = palette(&["read"], &["read"]);
@@ -16845,9 +14052,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// Sibling: partial overlap. `allow:["read","exec"], deny:["read"]`
-    /// must result in `["bash"]` only — both `read` and `search` removed
-    /// by the deny.
     #[test]
     fn allowed_tools_deny_role_read_alongside_allowed_exec_leaves_only_bash() {
         let p = palette(&["read", "exec"], &["read"]);
@@ -16855,7 +14059,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(result, vec!["bash".to_string()]);
     }
 
-    // ─── reasoning text bound (S6) ────────────────────────────────────
 
     #[test]
     fn reasoning_text_under_the_bound_passes_through() {
@@ -16873,8 +14076,7 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn reasoning_text_is_cut_on_a_utf8_boundary() {
-        // The byte just past the cap is mid-codepoint (a 4-byte emoji starts
-        // one byte before it); the cut must back off to the boundary.
+        // The byte past the cap is mid-codepoint (a 4-byte emoji starts one byte before it).
         let mut s = "a".repeat(MAX_REASONING_TEXT_BYTES - 1);
         s.push('🦀');
         s.push_str(&"b".repeat(50));
@@ -16884,12 +14086,8 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(out.contains("[truncated"));
     }
 
-    // ─── #237: bounding container-written trajectory fields at ingest ──
     #[test]
     fn the_verdict_at_the_tail_survives_result_truncation() {
-        // (#2007) The whole reason a RESULT elides the MIDDLE rather than the
-        // tail: a test run's verdict is its last line. Head-only truncation
-        // keeps the setup noise and discards the one line a diagnosis needs.
         let verdict = "Tests: 2 failed, 86 passed, 88 total";
         let body = format!(
             "exit: 1\n--- stdout ---\n{}\n{verdict}\n",
@@ -16912,8 +14110,7 @@ S(("127.0.0.1", port), H).serve_forever()
             "the marker must carry the TRUE original size"
         );
 
-        // The behaviour this replaces — prove it would have lost the verdict,
-        // so this test cannot pass for the wrong reason.
+        // The behavior this replaces would have lost the verdict, so this test cannot pass for the wrong reason.
         assert!(
             !cap_str(&body, 4096).contains(verdict),
             "guard: if head-only truncation kept the verdict, this test proves nothing"
@@ -16928,8 +14125,7 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn result_elision_never_splits_a_codepoint() {
-        // Multibyte throughout, including caps small enough to hit the
-        // degenerate path where head and tail would otherwise overlap.
+        // Caps small enough to reach the degenerate path where head and tail would overlap.
         let s = "héllo wörld ".repeat(500);
         for cap in [32usize, 64, 128, 512, 4096] {
             let out = cap_result_middle(&s, cap);
@@ -16943,20 +14139,16 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn cap_str_bounds_short_fields() {
-        // A container could write a pathologically large tool_name / finish_reason.
         let huge = "z".repeat(MAX_TRAJ_FIELD_BYTES + 5000);
         let s = cap_str(&huge, MAX_TRAJ_FIELD_BYTES);
         assert!(s.len() <= MAX_TRAJ_FIELD_BYTES + 100, "bounded near the cap (+marker)");
         assert!(s.contains("[truncated"), "carries the marker");
         assert!(s.contains(&huge.len().to_string()), "marker names the original size");
-        // Short values are untouched.
         assert_eq!(cap_str("read", MAX_TRAJ_FIELD_BYTES), "read");
     }
 
     #[test]
     fn detector_detail_is_bounded_against_oversize_tool_name() {
-        // A container-injected cycle event with a giant tool_name must not
-        // produce an unbounded detector `detail` in the telemetry record.
         let huge = "t".repeat(100_000);
         let event = serde_json::json!({
             "type": "dispatch.cycle.suspected",
@@ -16973,11 +14165,7 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(payload["severity"], "warn");
     }
 
-    // ─── #994 engagement-context capture (slice 1): area.files ────────
 
-    /// A cycle on a file-bearing tool (edit/write/read/search) stamps
-    /// `area.files` with the path the runtime canonicalized into the event,
-    /// keying the caution to the file it happened in.
     #[test]
     fn detector_telemetry_payload_stamps_area_files_for_file_cycle() {
         let event = serde_json::json!({
@@ -16996,9 +14184,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// A `bash` cycle carries `{command: …}` — no file — so no `area` is
-    /// stamped (a fileless area would be noise; the firing stays
-    /// engagement-level, not pinned to a file that doesn't exist).
     #[test]
     fn detector_telemetry_payload_omits_area_for_fileless_cycle() {
         let event = serde_json::json!({
@@ -17013,10 +14198,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(payload.area.is_none(), "bash cycle has no file area");
     }
 
-    /// A `search` cycle DOES carry a `path` in its canonical args — but it's
-    /// the search *root directory*, not a target file. The tool allowlist must
-    /// exclude it so a directory is never stamped into `area.files` (the
-    /// category error CONSIDER-1 in the #994-capture QA caught).
     #[test]
     fn detector_telemetry_payload_omits_area_for_search_cycle_directory_path() {
         let event = serde_json::json!({
@@ -17034,8 +14215,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// Malformed `canonical_args` degrade to no `area` rather than dropping the
-    /// firing or panicking — the detail/kind/severity still render.
     #[test]
     fn detector_telemetry_payload_omits_area_on_malformed_canonical_args() {
         let event = serde_json::json!({
@@ -17051,9 +14230,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(payload["kind"], "cycle");
     }
 
-    /// A cycle event with no `canonical_args` at all (the pre-#994 event shape
-    /// the other detector tests use) stamps no `area` — guards those existing
-    /// assertions against this slice.
     #[test]
     fn detector_telemetry_payload_omits_area_when_canonical_args_absent() {
         let event = serde_json::json!({
@@ -17067,8 +14243,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(payload.area.is_none());
     }
 
-    /// Turn-level detectors fire with no single target file, so they never
-    /// stamp `area` (engagement-level cautions in #994 terms).
     #[test]
     fn detector_telemetry_payload_omits_area_for_turn_level_detector() {
         let event = serde_json::json!({
@@ -17081,8 +14255,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(payload.area.is_none());
     }
 
-    /// A pathologically long container-written path is bounded the same way the
-    /// detector `detail` is (#237) — it can't bloat the telemetry record.
     #[test]
     fn detector_area_path_is_bounded() {
         let huge = "p".repeat(100_000);
@@ -17099,8 +14271,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(file.contains("[truncated"), "carries the marker");
     }
 
-    /// (#1001) The firing-time `code_hash` the runtime captures is forwarded
-    /// into `area.code_hash` (for staleness ranking), alongside the file.
     #[test]
     fn detector_area_forwards_code_hash() {
         let event = serde_json::json!({
@@ -17116,8 +14286,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(area["code_hash"], "deadbeef");
     }
 
-    /// (#1001) A cycle on a file tool with no captured hash (non-code target)
-    /// still yields the file area, just without `code_hash`.
     #[test]
     fn detector_area_omits_code_hash_when_absent() {
         let event = serde_json::json!({
@@ -17132,9 +14300,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(area.get("code_hash").is_none(), "no code_hash key when uncaptured");
     }
 
-    /// (#1001) The tool-failure-cascade detector now carries `canonical_args`,
-    /// so a failure on a file-editing tool keys to its file + code_hash like a
-    /// cycle does; a failure on a non-file tool (`bash`) is engagement-level.
     #[test]
     fn detector_area_maps_tool_repeated_failure() {
         let edit_fail = serde_json::json!({
@@ -17160,8 +14325,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// `extract_tool_target_path` mirrors the runtime parser: pulls a string
-    /// `path`; `None` on missing / non-string / malformed.
     #[test]
     fn extract_tool_target_path_pulls_path_and_degrades() {
         assert_eq!(
@@ -17173,7 +14336,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(extract_tool_target_path("not json").is_none());
     }
 
-    // ─── TailerState::poll_and_emit (live tailing) ────────────────────
 
     fn fixture_state(trajectory_path: PathBuf) -> TailerState {
         TailerState::new_for_test(
@@ -17186,9 +14348,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn tailer_state_with_phase_stamps_the_phase() {
-        // (#714) The production tailer chains `.with_phase(...)` so every
-        // per-event flow record it emits carries the dispatch's phase; its
-        // mission comes from its session. Default (test/one-off) is None.
         let tmp = TempDir::new().unwrap();
         let bare = fixture_state(tmp.path().join("t.jsonl"));
         assert!(bare.phase_id.is_none());
@@ -17198,8 +14357,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn tailer_state_handles_missing_file() {
-        // poll_and_emit must be a no-op when the trajectory file doesn't
-        // exist yet (container hasn't written anything).
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("never-written.jsonl");
         let mut state = fixture_state(path);
@@ -17211,21 +14368,12 @@ S(("127.0.0.1", port), H).serve_forever()
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record() via poll_and_emit(); found by a direct sweep beyond the issue's own named seven
     fn tailer_state_carries_partial_line_across_polls() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
-        // Write the first half of a line, poll, write the second half,
-        // poll again — the state's pending buffer must stitch them together
-        // and only dispatch the event once the newline arrives.
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("trajectory.jsonl");
         let mut state = fixture_state(path.clone());
 
-        // First write: incomplete (no newline)
         {
             let mut f = std::fs::File::create(&path).unwrap();
             write!(f, "{{\"type\":\"model.compl").unwrap();
@@ -17234,7 +14382,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(state.summary.fold.turns(), 0, "no complete line yet");
         assert!(!state.pending.is_empty(), "partial line carried");
 
-        // Second write: appends the rest of the line with newline
         {
             let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
             writeln!(f, "eted\",\"seq\":1,\"finish_reason\":\"stop\"}}").unwrap();
@@ -17244,26 +14391,17 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(state.pending.is_empty(), "pending drained after newline");
     }
 
-    /// Regression guard for #329 — multi-byte UTF-8 characters split
-    /// across reads must not corrupt to U+FFFD.
-    ///
-    /// The `drain_complete_lines_from_bytes` helper is the pure-
-    /// function extract that makes the bug directly testable. Before
-    /// the fix: pending was String; each poll did from_utf8_lossy on
-    /// partial bytes; emoji split across the boundary became U+FFFD.
-    /// After the fix: pending is Vec<u8>; decode happens once per
-    /// complete line.
     #[test]
     fn drain_complete_lines_preserves_multibyte_across_extends() {
         let mut pending: Vec<u8> = Vec::new();
 
-        // First chunk: prefix + first 2 bytes of 🦀.
+        // First chunk: the prefix and the first 2 bytes of the crab emoji.
         pending.extend_from_slice(b"{\"reasoning_text\":\"");
         pending.extend_from_slice(b"\xF0\x9F");
         let lines = drain_complete_lines_from_bytes(&mut pending);
         assert!(lines.is_empty(), "no newline yet — nothing drained");
 
-        // Second chunk: last 2 bytes of 🦀, close out, newline.
+        // Second chunk: the emoji's last 2 bytes, the close and the newline.
         pending.extend_from_slice(b"\xA6\x80 reactor\"}\n");
         let lines = drain_complete_lines_from_bytes(&mut pending);
         assert_eq!(lines.len(), 1, "complete line drained");
@@ -17280,9 +14418,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(pending.is_empty(), "pending drained after newline");
     }
 
-    /// Two complete lines in one buffer, plus a partial third line.
-    /// The helper must drain both complete lines and leave the
-    /// partial third in pending.
     #[test]
     fn drain_complete_lines_handles_multiple_lines_per_call() {
         let mut pending: Vec<u8> = b"line one\nline two\npartial".to_vec();
@@ -17291,8 +14426,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(pending, b"partial");
     }
 
-    /// Empty lines (consecutive newlines) are skipped — matches the
-    /// pre-fix behavior of the line-emit loop.
     #[test]
     fn drain_complete_lines_skips_empty_lines() {
         let mut pending: Vec<u8> = b"alpha\n\nbeta\n".to_vec();
@@ -17301,28 +14434,15 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(pending.is_empty());
     }
 
-    /// End-to-end through TailerState: write a line with an emoji
-    /// split across two polls; the tailer's handle_event sees the
-    /// intact line. Verified by writing a model.completed event
-    /// (which the summary DOES track) interleaved with the emoji
-    /// line — the turn count proves the second line was parsed.
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record() via poll_and_emit(); found by a direct sweep beyond the issue's own named seven
     fn tailer_state_dispatches_event_after_multibyte_split() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("trajectory.jsonl");
         let mut state = fixture_state(path.clone());
 
-        // First write: model.completed line intact + start of a
-        // second line containing 🦀 (4-byte UTF-8 seq), broken
-        // mid-codepoint.
         {
             let mut f = std::fs::File::create(&path).unwrap();
             f.write_all(b"{\"type\":\"model.completed\",\"seq\":1,\"finish_reason\":\"stop\"}\n")
@@ -17334,13 +14454,11 @@ S(("127.0.0.1", port), H).serve_forever()
         state.poll_and_emit();
         assert_eq!(state.summary.fold.turns(), 1, "first line dispatched");
 
-        // Second write: completes the 🦀 + closes the JSON.
         {
             let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
             f.write_all(b"\xA6\x80 reactor\"}\n").unwrap();
         }
         state.poll_and_emit();
-        // pending should be empty — both lines now drained.
         assert!(
             state.pending.is_empty(),
             "all lines drained after second poll; got pending={:?}",
@@ -17350,9 +14468,6 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn tailer_state_resets_on_truncation() {
-        // Defensive path: if the file shrinks below our offset, the
-        // tailer must reset its offset to 0 rather than trying to seek
-        // past EOF.
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("trajectory.jsonl");
         let mut state = fixture_state(path.clone());
@@ -17362,26 +14477,16 @@ S(("127.0.0.1", port), H).serve_forever()
         let offset_before = state.offset;
         assert!(offset_before > 0);
 
-        // Truncate to a smaller size.
         std::fs::write(&path, b"").unwrap();
         state.poll_and_emit();
-        // After truncation poll, offset should reset to 0 (file is empty,
-        // so 0 ≤ size = 0 and offset is 0).
         assert_eq!(state.offset, 0);
     }
 
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record() via poll_and_emit(); found by a direct sweep beyond the issue's own named seven
     fn tailer_skips_malformed_lines() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
-        // A non-JSON line in the trajectory must not crash the tailer or
-        // stop later events from being processed.
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("trajectory.jsonl");
         let mut state = fixture_state(path.clone());
@@ -17393,20 +14498,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(state.summary.fold.tool_calls(), 1, "later valid event still processed");
     }
 
-    // ─── Heartbeat rate limiting ──────────────────────────────────────
 
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record() via poll_and_emit(); found by a direct sweep beyond the issue's own named seven
     fn heartbeat_first_partial_emits() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
-        // The very first model.partial should produce a heartbeat (no
-        // prior last_heartbeat_at).
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("trajectory.jsonl");
         let mut state = fixture_state(path.clone());
@@ -17421,15 +14518,8 @@ S(("127.0.0.1", port), H).serve_forever()
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record() via poll_and_emit(); found by a direct sweep beyond the issue's own named seven
     fn heartbeat_rate_limits_consecutive_partials() {
-        // (#2718) Every darkmux write destination, pinned for this test.
-        // Measured before this line existed: a full `-p darkmux-crew --lib`
-        // run with all twelve state variables exported to a fresh root still
-        // wrote a findings file, 29 flow records across 12 (action, source,
-        // session) groups, 214 hash-chained audit records and a liveness log
-        // into that root — the operator's real tree in an ordinary shell.
+        // (#2718) Pins every darkmux write destination for this test.
         let _isolated = darkmux_types::test_isolation::IsolatedState::new();
-        // Two model.partial events back-to-back (under the 2s window)
-        // should produce exactly one heartbeat.
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("trajectory.jsonl");
         let mut state = fixture_state(path.clone());
@@ -17443,20 +14533,9 @@ S(("127.0.0.1", port), H).serve_forever()
     }
 
 
-    // first_user_symlink_in / is_macos_firmlink tests moved to
-    // `darkmux_types::workdir::tests` as part of Wave-E.2 (#255).
 
-    // (#1280) The #590 `utility_preflight_warning` tests were removed with the
-    // warn-only preflight — the utility/compactor model is now ensured resident
-    // at its declared context (namespaced) via `ensure_model_loaded_at_ctx`,
-    // the same guard the dispatch model gets. That guard's load path is covered
-    // by the bounded-`LmsHost` tests in `darkmux-profiles` (#1139/#1276).
 
-    // ─── #1280 utility-residency wiring ────────────────────────────────
 
-    /// The utility model's residency spec is built AT THE COMPACTION CONTEXT
-    /// WINDOW — the window is the payload size compaction sends, so the model
-    /// must load at least that large (the #1135-class hole this closes).
     #[test]
     fn utility_residency_pm_uses_the_compaction_window_as_n_ctx() {
         let pm = super::utility_residency_pm("util-4b", 68_000);
@@ -17464,23 +14543,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(pm.n_ctx, Some(68_000));
     }
 
-    /// The residency spec loads under the `darkmux:` namespace — the same
-    /// `namespaced_identifier` path `ensure_model_loaded_at_ctx` uses, so
-    /// `machine eject` can reclaim the load (the #1280 RAM-leak half).
     #[test]
     fn utility_residency_pm_namespaces_like_the_dispatch_model() {
         let pm = super::utility_residency_pm("util-4b", 68_000);
         assert_eq!(darkmux_profiles::ownership::namespaced_identifier(&pm), "darkmux:util-4b");
     }
 
-    /// Warn, don't abort HERE: a failed utility load yields a warning naming
-    /// the model, the window, and — since #2536 — the real consequence. The
-    /// dispatch still starts, but the wire now carries the namespaced
-    /// identifier this failed load did not create, so compaction gets a 400
-    /// and `runtime/src/loop_runner.rs` propagates it: the run ends at its
-    /// first compaction. The pre-#2536 text promised a JIT-load at the model
-    /// default and truncated summaries, which this fix made impossible — an
-    /// identifier is not a model key, so there is nothing to JIT-load.
     #[test]
     fn ensure_utility_resident_warns_and_does_not_abort_on_load_failure() {
         let warning = super::ensure_utility_resident(Some("util-4b"), Some(68_000), |_pm| {
@@ -17505,10 +14573,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// A compactor load refused for memory (`busy`, `memory_in_use`,
-    /// `wont_fit`) fails the dispatch before its container starts, with the
-    /// code: a run started anyway would die at its first compaction. A load
-    /// that failed any other way is still only a warning.
     #[test]
     fn a_compactor_load_refused_for_memory_fails_the_dispatch_with_its_code() {
         use darkmux_types::client_code::ClientCode;
@@ -17530,8 +14594,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(warning.is_some_and(|w| w.contains("WARNING")), "it warns, as before");
     }
 
-    /// The refused compactor's dispatch ends with a `dispatch.error` carrying
-    /// the code; any other launch failure is left to the bookend guard.
     #[test]
     fn a_launch_refused_for_memory_ends_with_the_refusal_code() {
         let refused = anyhow::Error::new(crate::engine_dispatch::refuse(darkmux_types::client_code::ClientCode::MemoryInUse, "short")).context("compactor");
@@ -17542,9 +14604,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(super::refused_launch_terminal(&anyhow::anyhow!("docker run failed"), 5, None, None).is_none());
     }
 
-    /// Success and not-configured are both silent (no warning): the load ran
-    /// with the window-sized spec on success, and no compactor / no window
-    /// means nothing to ensure.
     #[test]
     fn ensure_utility_resident_silent_on_success_or_unconfigured() {
         let loaded: std::sync::Mutex<Vec<(String, Option<u32>)>> = std::sync::Mutex::new(Vec::new());
@@ -17559,33 +14618,12 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(super::ensure_utility_resident(Some("util-4b"), None, |_| Ok(())).unwrap().is_none());
     }
 
-    // ── (#2536) The compactor's WIRE model id must be the namespaced identifier ──
-    //
-    // Same split #2240 closed for the main dispatch model, one binding over:
-    // `ensure_utility_resident` always LOADS the compactor under
-    // `darkmux:<bare-key>` (`utility_residency_pm` → `ensure_model_loaded_at_ctx`
-    // → `namespaced_identifier`), but pre-#2536 `dispatch()` left
-    // `compaction.compactor_model` — the value that becomes `--compactor-model`
-    // on the container and then `model` on the compactor's own chat-completions
-    // request (`runtime/src/compaction.rs`) — as whatever spelling
-    // `internal.utility` used. #1615 lets an operator write that binding as
-    // either a bare LMStudio key or an already-namespaced identifier, so a bare
-    // spelling produced exactly the split this issue names: loaded under one
-    // identifier, addressed by another.
 
-    /// The regression itself, as a pure computation: a bare `internal.utility`
-    /// key must resolve to the SAME namespaced identifier the residency load
-    /// uses (`utility_residency_pm_namespaces_like_the_dispatch_model`, above).
     #[test]
     fn compactor_wire_model_id_namespaces_a_bare_key() {
         assert_eq!(super::compactor_wire_model_id("qwen3-4b-instruct-2507"), "darkmux:qwen3-4b-instruct-2507");
     }
 
-    /// Trap 2 from this session: the utility binding accepts BOTH spellings
-    /// (#1615). An operator who already wrote `internal.utility` as
-    /// `darkmux:qwen3-4b-instruct-2507` must get the identical wire id back,
-    /// not a double-prefixed `darkmux:darkmux:...` — `bare_model_key` strips
-    /// the prefix before `namespaced_identifier` re-applies it.
     #[test]
     fn compactor_wire_model_id_is_idempotent_over_an_already_namespaced_key() {
         assert_eq!(
@@ -17599,26 +14637,8 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ── (#2536 review, blocker 1) The ASSIGNMENT, not just the pure helper ──
-    //
-    // `compactor_wire_model_id` alone proves nothing about what reaches
-    // `compaction.compactor_model`. The first cut of this fix computed the id
-    // in a helper and STORED it in a bare statement at the `dispatch()` call
-    // site — and replacing that one statement with `let _ = wire_id;` (the
-    // pre-fix behavior verbatim) built clean and left 1559/1559 tests passing,
-    // because the red-prove had mutated the helper's RETURN VALUE, never the
-    // store. That is the same gap #2240's own review found on the main-model
-    // sibling of this bug, one binding over.
-    //
-    // The write therefore moved INTO `apply_compactor_residency`, and these
-    // tests drive that function — so deleting the assignment now reds. What
-    // remains uncovered is disclosed at the call site: deleting the whole call
-    // still compiles and stays green.
+    // (#2536) Known gap: deleting the whole `apply_compactor_residency` call still compiles and stays green.
 
-    /// RED on "delete `compaction.compactor_model = ..` inside
-    /// `apply_compactor_residency`" and on "store the bare id instead of the
-    /// namespaced one": a compactor darkmux ensured resident must be ADDRESSED
-    /// under that same residency.
     #[test]
     fn apply_compactor_residency_writes_the_namespaced_id_onto_the_compaction_args() {
         let ensured: std::sync::Mutex<Vec<(String, Option<u32>)>> = std::sync::Mutex::new(Vec::new());
@@ -17706,10 +14726,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// The same write, followed all the way to the argv the container is
-    /// actually spawned with — the flag whose value the compactor sends as its
-    /// `model` field. Pins the two halves together: if either the store or the
-    /// argv wiring regresses, this reds.
     #[test]
     fn apply_compactor_residency_puts_the_namespaced_id_on_the_container_argv() {
         let mut compaction = crate::dispatch::CompactionDispatchArgs {
@@ -17776,9 +14792,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    /// Trap 2, exercised through the same function: a compactor already
-    /// declared under the namespaced spelling must land on the identical wire
-    /// id a bare spelling would (#1615 accepts both).
     #[test]
     fn apply_compactor_residency_agrees_across_both_utility_binding_spellings() {
         let mut bare = crate::dispatch::CompactionDispatchArgs {
@@ -17798,13 +14811,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(bare.compactor_model.as_deref(), Some("darkmux:util-4b"));
     }
 
-    /// #2240's disclosed trade, inherited here: a load FAILURE still writes the
-    /// namespaced wire id (alongside the warning) — the load was attempted
-    /// under that identifier, and falling back to a bare key would silently
-    /// JIT-load at the wrong context (the #1135 ghost this residency mechanism
-    /// exists to close). What that costs is NOT the same as #2240's version and
-    /// is stated in `ensure_utility_resident`'s doc + warning: the dispatch now
-    /// dies at its first compaction rather than degrading.
     #[test]
     fn apply_compactor_residency_stays_namespaced_on_a_load_failure() {
         let mut compaction = crate::dispatch::CompactionDispatchArgs {
@@ -17822,36 +14828,8 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ── (#2536 / #2537 / #2570) The two derived wire-id computations ────────
-    //
-    // FOUR production sites put a model id on a dispatch WIRE, and as of
-    // #2570 all four DERIVE the darkmux-namespaced identifier rather than
-    // passing a config string through verbatim: `dispatch_wire_model_id`
-    // (the main dispatch model, #2240), `compactor_wire_model_id` (the
-    // compactor, #2536), and `dispatch.single_shot` / `dispatch.map`
-    // (`step_kinds::builtins::local_dispatch_wire_model_id`, #2570 — the
-    // one function both of THOSE kinds' `seat()`s and both kinds' local
-    // dispatch now share, closing the split where `seat()` derived the
-    // namespaced identifier for the LOAD but `run`/`run_map` put the bare
-    // `config.model` string on the wire, unconditionally). This test
-    // speaks only for the two `Profile`-resolved ones below; the
-    // `step_kinds::builtins` pair has its own agreement tests
-    // (`local_dispatch_wire_model_id_matches_what_seat_claims_without_an_override`
-    // and its `_honors_an_explicit_identifier_override` sibling) because
-    // they resolve against a `Step.config` string, not a `Profile.models[]`
-    // lookup — collapsing all four behind one shared helper despite that
-    // shape difference is #2537's concern, not this one's.
-    //
-    // It pins BOTH halves of their relationship, because they are not simply
-    // "in agreement" (#2536 review, finding 2): with no `identifier` opt-out
-    // they must produce the same id, and the moment a profile entry names one
-    // they must DIVERGE — the main path honors the operator's alias, the
-    // compactor path cannot, since `utility_residency_pm` synthesizes its
-    // `ProfileModel` with `identifier: None` and the LOAD therefore never
-    // honors one either. Asserting only the agreeing half would have hidden
-    // the one input where these two genuinely differ. #2537 tracks collapsing
-    // them; whoever does that must decide which side the opt-out lands on, and
-    // this test is what will tell them the choice exists.
+    // (#2536, #2537) They agree without an `identifier` opt-out and diverge with one, since the compactor's load
+    // never honors one: whoever collapses them must pick a side.
     #[test]
     fn wire_model_id_computations_agree_without_an_identifier_opt_out_and_diverge_with_one() {
         use darkmux_types::{Profile, ProfileModel};
@@ -17894,7 +14872,6 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
-    // ─── #1139 map_load_result: bounded-load outcome → actionable error ───
 
     #[test]
     fn map_load_result_ok_is_ok() {
@@ -17913,8 +14890,6 @@ S(("127.0.0.1", port), H).serve_forever()
         )
         .unwrap_err()
         .to_string();
-        // Names the model, the ctx, the RAM cause, and a concrete next action —
-        // never a hang or a silent degrade (#1139).
         assert!(err.contains("insufficient RAM"), "{err}");
         assert!(err.contains("qwen3-35b"), "{err}");
         assert!(err.contains("65536"), "{err}");
@@ -17950,8 +14925,6 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(err.contains("lms ls"), "{err}");
     }
 
-    /// Run the preflight's production load ([`super::load_at_ctx_bounded`])
-    /// against a fake `lms` whose `case "$1"` arms are `arms`.
     #[cfg(unix)]
     fn load_with_fake_lms(arms: &str, n_ctx: u32) -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -17959,8 +14932,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let bin = tmp.path().join("lms");
         std::fs::write(&bin, format!("#!/bin/sh\ncase \"$1\" in\n{arms}\nesac\n")).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // A fresh executable's first exec can be slow on macOS; pay it here,
-        // not inside the load's deadline.
+        // A fresh executable's first exec can be slow on macOS: pay it here, not inside the load's deadline.
         assert!(std::process::Command::new(&bin).status().unwrap().success());
         let prev = std::env::var_os("DARKMUX_LMS_BIN");
         // SAFETY: #[serial] on every caller; restored below.
@@ -17975,9 +14947,6 @@ S(("127.0.0.1", port), H).serve_forever()
         out
     }
 
-    /// (#1135 class) A load LM Studio finishes at less context than asked
-    /// is an error naming the instance, what was asked and what it got,
-    /// never a dispatch that runs truncated.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -17995,8 +14964,6 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-    /// The same load at (or above) the asked context is a success: LM
-    /// Studio reporting more context than asked is no shortfall.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -18013,11 +14980,7 @@ S(("127.0.0.1", port), H).serve_forever()
         }
     }
 
-// ── (#1609) Namespace contract: darkmux never unloads user state ────────────
 
-/// The regression itself. A hand-loaded resident serves the same model key as
-/// the profile wants, but darkmux does not own it — selecting it as a reload
-/// target is what let a dispatch unload the operator's own model mid-run.
 #[test]
 fn a_foreign_resident_is_never_a_reload_target() {
     assert!(
@@ -18026,7 +14989,6 @@ fn a_foreign_resident_is_never_a_reload_target() {
     );
 }
 
-/// The other half: the guard must not break the case it exists to serve.
 #[test]
 fn a_darkmux_owned_resident_of_the_same_model_is_a_reload_target() {
     assert!(super::is_reloadable_target(
@@ -18037,8 +14999,6 @@ fn a_darkmux_owned_resident_of_the_same_model_is_a_reload_target() {
     ));
 }
 
-/// Ownership alone is not enough — a darkmux resident of a DIFFERENT model is
-/// still not a target, or a reload would evict an unrelated seat.
 #[test]
 fn a_darkmux_owned_resident_of_another_model_is_not_a_reload_target() {
     assert!(!super::is_reloadable_target(
@@ -18049,9 +15009,6 @@ fn a_darkmux_owned_resident_of_another_model_is_not_a_reload_target() {
     ));
 }
 
-/// The ForeignDuplicate shape end to end: both copies resident, only ours
-/// selectable. This is the exact list `lms ps` returns when an operator has
-/// hand-loaded a model darkmux also uses.
 #[test]
 fn with_both_copies_resident_only_the_darkmux_one_is_selected() {
     let residents = [
@@ -18070,18 +15027,11 @@ fn with_both_copies_resident_only_the_darkmux_one_is_selected() {
     );
 }
 
-// ── (#1934) `tag_lms_role` — the `telemetry.lms` payload stamper ────────
 
-/// A `telemetry.lms` payload with no role or baseline yet.
 fn lms_payload(event: LmsEvent, model: &str, gb: Option<u64>) -> TelemetryLmsPayload {
     TelemetryLmsPayload { event, model: model.to_string(), gb, role: None, baseline: None, step_id: None, context: None }
 }
 
-/// A load payload gets both `role` (delegated to `role_for_load`, already
-/// unit-tested on its own in `telemetry_sampler.rs`) and, when the caller
-/// says so, `baseline: true` — the field the viewer's jit-model-swap
-/// detector reads to tell "the starting lineup" from "something that
-/// happened during this attempt".
 #[test]
 fn tag_lms_role_stamps_role_and_baseline_on_a_load() {
     let payload = lms_payload(LmsEvent::Load, "primary-35b", Some(20));
@@ -18090,9 +15040,6 @@ fn tag_lms_role_stamps_role_and_baseline_on_a_load() {
     assert_eq!(tagged["baseline"], true);
 }
 
-/// `baseline` is OMITTED (never written as `false`) when the caller says
-/// this load wasn't the seed — so a reader can treat mere PRESENCE of the
-/// field as "was this the seed" without also handling an explicit `false`.
 #[test]
 fn tag_lms_role_omits_baseline_when_not_the_seed() {
     let payload = lms_payload(LmsEvent::Load, "compactor-4b", Some(2));
@@ -18101,9 +15048,6 @@ fn tag_lms_role_omits_baseline_when_not_the_seed() {
     assert!(tagged.get("baseline").is_none(), "baseline must be ABSENT, not `false`: {tagged:?}");
 }
 
-/// An unload gets the SAME role classification as its matching load did —
-/// the seat a model was evicted FROM is exactly as meaningful as the seat
-/// it was loaded INTO.
 #[test]
 fn tag_lms_role_tags_an_unload_by_the_same_rule_as_a_load() {
     let payload = lms_payload(LmsEvent::Unload, "utility-4b", None);
@@ -18111,20 +15055,7 @@ fn tag_lms_role_tags_an_unload_by_the_same_rule_as_a_load() {
     assert_eq!(tagged["role"], "utility");
 }
 
-// ── (#1934, review round 2) `LmsTelemetryTracker` — the PRODUCER seam ────
-//
-// The tests above pin the pure stamper. They do NOT pin that the sampler
-// CALLS it, that `baseline` is confined to the seed tick, or that the seed
-// branch is one-shot — and two mutations proved that gap was real, each
-// building clean and leaving the whole crate green: stamping
-// `baseline: true` on every tick (which permanently silences the viewer's
-// detector — no specialist load can ever fire again), and deleting the
-// `tag_lms_role` calls outright (reverting the producer half of #1934).
-// These drive the tracker across a seed tick and a later tick with both
-// effects injected, and assert the emitted payload SEQUENCE.
 
-/// A capturing `emit` sink plus a scripted `list_loaded`: drive `tick` once
-/// per snapshot in `ticks` and return every payload emitted, in order.
 fn drive_lms_tracker(
     primary: &str,
     utility: &[String],
@@ -18154,11 +15085,6 @@ fn loaded(model: &str, gb: &str) -> darkmux_types::LoadedModel {
     }
 }
 
-/// (#2914 review, C5) The residency load message says WHERE the window
-/// came from: a profile's `n_ctx` for a work model, the `internal.utility`
-/// binding for the utility model, or the named fallback when the binding
-/// declares none. "The profile's declared context" was wrong two ways for
-/// a utility load.
 #[test]
 fn residency_load_message_names_the_window_source() {
     use super::WindowSource;
@@ -18170,12 +15096,6 @@ fn residency_load_message_names_the_window_source() {
     assert!(fallback.contains("fallback") && !fallback.contains("profile"), "{fallback}");
 }
 
-/// (#2914 review, C7) The utility SEAT is one model declared two ways at a
-/// dispatch: the compactor this dispatch bound (normally the binding's own
-/// wire id) and the binding itself. A caller that pinned a DIFFERENT
-/// compactor must not turn a mid-run load of the binding (a radio routing
-/// call landing during the dispatch) into a "resident", which the
-/// jit-model-swap detector would read as a swap. Both ids tag `utility`.
 #[test]
 fn lms_tracker_tags_both_a_pinned_compactor_and_the_binding_as_the_utility_seat() {
     let emitted = drive_lms_tracker(
@@ -18191,8 +15111,6 @@ fn lms_tracker_tags_both_a_pinned_compactor_and_the_binding_as_the_utility_seat(
     assert_eq!(by_model("util-4b")["role"], "utility", "the binding's own load is the utility seat, never a resident");
 }
 
-/// The seed tick emits every already-resident model as a `load`, each tagged
-/// with its seat AND with `baseline: true` — the starting lineup.
 #[test]
 fn lms_tracker_seed_tick_tags_every_resident_as_a_baseline_load() {
     let emitted = drive_lms_tracker(
@@ -18202,18 +15120,12 @@ fn lms_tracker_seed_tick_tags_every_resident_as_a_baseline_load() {
     );
     assert_eq!(emitted.len(), 2, "one payload per resident model: {emitted:?}");
     let by_model = |m: &str| emitted.iter().find(|p| p["model"] == m).unwrap_or_else(|| panic!("no payload for {m}: {emitted:?}"));
-    // The namespaced primary (the #2240 wire id) must still classify as the
-    // primary against `lms ps`'s bare `modelKey`.
     assert_eq!(by_model("primary-35b")["role"], "primary");
     assert_eq!(by_model("primary-35b")["baseline"], true);
     assert_eq!(by_model("compactor-4b")["role"], "utility");
     assert_eq!(by_model("compactor-4b")["baseline"], true);
 }
 
-/// The seed branch is ONE-SHOT. A model that goes resident on a LATER tick is
-/// emitted WITHOUT `baseline` — which is the whole load-bearing distinction
-/// the viewer's detector reads. (Mutation: stamping `baseline: true` on every
-/// tick reds here, and only here.)
 #[test]
 fn lms_tracker_later_loads_are_not_baseline() {
     let emitted = drive_lms_tracker(
@@ -18235,9 +15147,6 @@ fn lms_tracker_later_loads_are_not_baseline() {
     );
 }
 
-/// An unload emitted on a later tick carries the seat it was evicted FROM.
-/// (Mutation: deleting the `tag_lms_role` call reds here — the payload keeps
-/// its `event`/`model` and loses `role`.)
 #[test]
 fn lms_tracker_tags_an_unload_with_its_seat() {
     let emitted = drive_lms_tracker(
@@ -18255,10 +15164,6 @@ fn lms_tracker_tags_an_unload_with_its_seat() {
     assert!(unload.get("baseline").is_none(), "an unload is never the baseline: {unload:?}");
 }
 
-/// A FAILED probe emits nothing and leaves `prev` intact — so a transient
-/// `lms` hiccup can't be read as "everything unloaded, then everything
-/// reloaded". It also must not consume the one-shot seed: the next
-/// successful probe is still the baseline tick.
 #[test]
 fn lms_tracker_skips_a_failed_probe_without_consuming_the_seed() {
     use std::cell::RefCell;
@@ -18273,12 +15178,6 @@ fn lms_tracker_skips_a_failed_probe_without_consuming_the_seed() {
     assert_eq!(out[0]["baseline"], true, "the first SUCCESSFUL probe is still the seed tick: {out:?}");
 }
 
-/// The regression. `internal.utility` accepts a namespaced IDENTIFIER
-/// (`darkmux:qwen3-4b-instruct-2507`) where a model KEY belongs, and `lms ps`
-/// reports the resident as `modelKey=qwen3-4b-instruct-2507`. Comparing the
-/// prefixed string against that key can never match, so darkmux's OWN compactor
-/// read as absent on every dispatch — it reloaded each time, and when the load
-/// itself was handed the same prefixed string it could not resolve at all.
 #[test]
 fn a_namespaced_utility_binding_still_finds_darkmuxs_own_resident() {
     let want = super::bare_model_key("darkmux:qwen3-4b-instruct-2507");
@@ -18291,8 +15190,6 @@ fn a_namespaced_utility_binding_still_finds_darkmuxs_own_resident() {
         ),
         "darkmux's own resident must be recognized however the operator spelled the binding"
     );
-    // And the #1609 guarantee is undamaged by the normalization: a foreign
-    // copy of the same model is still never a target.
     assert!(!super::is_reloadable_target(
         "qwen3-4b-instruct-2507",
         "qwen3-4b-instruct-2507",
@@ -18301,16 +15198,7 @@ fn a_namespaced_utility_binding_still_finds_darkmuxs_own_resident() {
     ));
 }
 
-// ── (#2240) The dispatch WIRE model id must be the namespaced identifier ────
 
-/// The regression itself. Pre-#2240, `resolve_dispatch_model_internal`
-/// loaded the model under `darkmux:<id>` (the residency preflight) but
-/// returned the BARE `id` for the caller to put on the wire — so a
-/// dispatch aimed at "foo" could resolve, under co-residency, to a
-/// foreign `foo` LMStudio also has loaded. `dispatch_wire_model_id` is the
-/// pure computation this function now upgrades the returned id through;
-/// it must match darkmux's own load exactly, for the default (no explicit
-/// `identifier`) case.
 #[test]
 fn dispatch_wire_model_id_namespaces_a_plain_profile_model() {
     use darkmux_types::{Profile, ProfileModel};
@@ -18335,10 +15223,6 @@ fn dispatch_wire_model_id_namespaces_a_plain_profile_model() {
     );
 }
 
-/// The documented opt-out: a profile that declares its own `identifier`
-/// must have THAT string on the wire, unprefixed — matching what
-/// `ensure_model_resident` actually loads it under (`namespaced_identifier`
-/// passes an explicit identifier through verbatim).
 #[test]
 fn dispatch_wire_model_id_passes_through_an_explicit_identifier() {
     use darkmux_types::{Profile, ProfileModel};
@@ -18363,34 +15247,9 @@ fn dispatch_wire_model_id_passes_through_an_explicit_identifier() {
     );
 }
 
-// (#2902 step 3) The "id not found in the profile" fallback test retired with
-// the lookup: `managed_wire_model` takes the selected model itself, carried
-// by the resolver's `Target`, so there is no unmatched id to fall back from.
 
-// ── (#2240 review) The CALL SITE, not just the pure helper ─────────────────
-//
-// The three tests above pin `dispatch_wire_model_id` as a pure function and
-// nothing else. Adversarial review measured what that leaves unguarded: with
-// the call site's `wire_id = dispatch_wire_model_id(&id, profile)` replaced
-// by a discard, the whole crate stayed at 1499 passed / 0 failed; hoisting
-// the same assignment OUT of the `!skip_lmstudio_residency` guard — which
-// would put `darkmux:<mock-id>` on the wire for every mock-server dispatch —
-// also stayed fully green. Nothing in the crate could observe a wire model
-// value at all: the two real-container tests are `#[ignore]`, the single-shot
-// mock asserts only the exit code and that the endpoint was hit (never the
-// request's `model`), and the docker-argv golden hand-builds its config
-// without routing through the resolver.
-//
-// These two tests close that by asserting the RESOLVER'S RETURN VALUE — which
-// IS the wire `model` id, passed to LMStudio's chat body and the container's
-// `--model` flag untransformed. They drive both arms of the guard through
-// `resolve_dispatch_model_with_hosts`, the host-effect seam that follows
-// `ensure_model_resident`'s existing shape, so neither test touches a real
-// `lms`.
 
-/// A registry with ONE healthy local profile, so resolution reaches the
-/// residency/wire branch instead of bailing early on a quarantine or a
-/// load failure.
+/// One healthy local profile, so resolution reaches the residency and wire branch.
 fn wire_id_test_registry(dir: &std::path::Path) -> std::path::PathBuf {
     let pf = dir.join("profiles.json");
     std::fs::write(
@@ -18411,10 +15270,8 @@ fn wire_id_test_role() -> crate::types::Role {
     .unwrap()
 }
 
-/// (#2914) Both dispatch resolvers set the machine's utility model aside,
-/// and only the lab's opt-in leaves it selectable. The registry lists the
-/// utility model FIRST in the default profile (a pre-4.0 leftover), so a
-/// resolver that forgot the set-aside would put a task on it.
+/// (#2914) The utility model is listed first in the default profile, so a resolver that forgot the
+/// set-aside would put a task on it.
 #[test]
 #[serial]
 fn resolvers_set_the_utility_model_aside_unless_the_lab_opts_in() {
@@ -18431,8 +15288,7 @@ fn resolvers_set_the_utility_model_aside_unless_the_lab_opts_in() {
     .unwrap();
     let no_load = |_: &darkmux_types::ProfileModel| Ok(());
     let nothing_loaded = || Ok(Vec::new());
-    // The container/single-shot resolver, residency skipped so the bare
-    // selection is what comes back.
+    // Residency skipped, so the bare selection is what comes back.
     let picked = super::resolve_dispatch_model_with_hosts(&wire_id_test_role(), None, pf.to_str(), true, false, &no_load, &nothing_loaded)
         .unwrap()
         .wire_id;
@@ -18441,20 +15297,12 @@ fn resolvers_set_the_utility_model_aside_unless_the_lab_opts_in() {
         .unwrap()
         .wire_id;
     assert_eq!(lab, "util-4b", "the lab benchmarks a candidate utility model through a profile that lists it");
-    // The remote-target resolver takes the same set-aside.
     let t = super::resolve_target(&wire_id_test_role(), None, pf.to_str(), false).unwrap().unwrap();
     assert_eq!(t.model.id, "worker-35b");
     let t = super::resolve_target(&wire_id_test_role(), None, pf.to_str(), true).unwrap().unwrap();
     assert_eq!(t.model.id, "util-4b");
 }
 
-/// (#2917) The busy check reads the instance a dispatch WOULD send to.
-/// `dispatch_local_target` names it the way the wire does (#2240: the
-/// `darkmux:` identifier, or the profile's explicit `identifier` opt-out)
-/// and answers `None` for a hosted seat — the queue there, if any, is on
-/// the provider's side, and a check against this machine's `lms ps` would
-/// be a claim about the wrong instance. `utility_local_target` names the
-/// utility binding the way `run_utility_single_shot` addresses it.
 #[test]
 #[serial]
 fn local_target_names_the_instance_a_dispatch_would_send_to_and_none_for_a_hosted_seat() {
@@ -18478,8 +15326,6 @@ fn local_target_names_the_instance_a_dispatch_would_send_to_and_none_for_a_hoste
         target,
         super::LocalTarget { identifier: "darkmux:worker-35b".to_string(), model_key: "worker-35b".to_string() }
     );
-    // The explicit `identifier` opt-out is what goes on the wire, so it is
-    // what gets checked; the key is still the bare one (#1615).
     let aliased = super::dispatch_local_target("radio-host", Some("aliased"), pf.to_str()).expect("aliased is local");
     assert_eq!(aliased, super::LocalTarget { identifier: "my-alias".to_string(), model_key: "worker-35b".to_string() });
     assert_eq!(
@@ -18492,33 +15338,21 @@ fn local_target_names_the_instance_a_dispatch_would_send_to_and_none_for_a_hoste
     let util = super::utility_local_target(pf.to_str()).expect("the binding is registered");
     assert_eq!(util, super::LocalTarget { identifier: "darkmux:util-4b".to_string(), model_key: "util-4b".to_string() });
 
-    // A recorded model matches its instance whether an archive wrote the
-    // identifier (#2240) or the bare key; a different instance never does.
     assert!(target.matches_recorded_model("darkmux:worker-35b"));
     assert!(target.matches_recorded_model("worker-35b"));
     assert!(!target.matches_recorded_model("darkmux:util-4b"));
     assert!(!aliased.matches_recorded_model("my-other-alias"));
-    // A custom-identifier target is a DIFFERENT instance from the
-    // namespaced copy of the same key: a run recorded on `darkmux:worker-35b`
-    // is not on `my-alias`, and a bare-key record cannot be told apart, so
-    // neither names it (#2917 review C7).
     assert!(aliased.matches_recorded_model("my-alias"));
     assert!(!aliased.matches_recorded_model("darkmux:worker-35b"), "a different instance of the same key");
     assert!(!aliased.matches_recorded_model("worker-35b"), "an ambiguous bare key says less");
 }
 
-/// RED on the "delete the assignment" mutation. A real LMStudio dispatch
-/// must hand its caller the darkmux-NAMESPACED identifier — the same one
-/// the residency preflight just loaded the model under — because that
-/// return value goes straight onto the HTTP `model` field.
 #[test]
 #[serial]
 fn resolver_returns_the_namespaced_identifier_for_a_real_lmstudio_dispatch() {
     let tmp = TempDir::new().unwrap();
     let pf = wire_id_test_registry(tmp.path());
-    // The residency preflight ran (`lms load` would have been called for
-    // `model-a`) — recorded, not stubbed away, so a regression that stops
-    // loading is visible here too.
+    // Recorded, not stubbed away, so a regression that stops loading shows here too.
     let ensured = std::cell::RefCell::new(Vec::<String>::new());
     let wire = super::resolve_dispatch_model_with_hosts(
         &wire_id_test_role(),
@@ -18530,9 +15364,7 @@ fn resolver_returns_the_namespaced_identifier_for_a_real_lmstudio_dispatch() {
             ensured.borrow_mut().push(pm.id.clone());
             Ok(())
         },
-        // What `lms ps` reports for a darkmux load: BOTH spellings, so the
-        // #408 cross-check (which compares against the bare KEY) finds its
-        // match and this test exercises the wire path, not the warning.
+        // `lms ps` reports both spellings for a darkmux load, so the #408 cross-check finds its match.
         &|| Ok(vec!["model-a".to_string(), "darkmux:model-a".to_string()]),
     )
     .expect("a healthy local profile must resolve")
@@ -18549,11 +15381,6 @@ fn resolver_returns_the_namespaced_identifier_for_a_real_lmstudio_dispatch() {
     );
 }
 
-/// RED on the "hoist the assignment out of the guard" mutation. The
-/// `skip_lmstudio_residency` arm targets a mock / non-LMStudio base URL
-/// where darkmux loaded nothing and there is no instance to namespace
-/// against — namespacing there would send `darkmux:<mock-id>` to a server
-/// that has never heard of it.
 #[test]
 #[serial]
 fn resolver_stays_bare_when_residency_is_skipped_for_a_non_lmstudio_base_url() {
@@ -18565,9 +15392,7 @@ fn resolver_stays_bare_when_residency_is_skipped_for_a_non_lmstudio_base_url() {
         pf.to_str(),
         true,
         false,
-        // Both effects must be UNREACHED on this arm — that is the whole
-        // point of the flag (a real `lms load` of a mock's made-up id fell
-        // into an interactive picker and hung forever).
+        // Both effects must stay unreached: a real `lms load` of a mock's made-up id hangs in an interactive picker.
         &|pm| panic!("residency preflight must not run when it is skipped: {}", pm.id),
         &|| panic!("`lms ps` must not run when residency is skipped"),
     )
@@ -18580,9 +15405,6 @@ fn resolver_stays_bare_when_residency_is_skipped_for_a_non_lmstudio_base_url() {
     );
 }
 
-/// (#2240) The new hard-failure mode this fix introduces, classified.
-/// A bare key always resolved (worst case a JIT load at 4096 — the #1135
-/// ghost); a namespaced identifier 400s once darkmux's instance is gone.
 #[test]
 fn residency_lost_detail_names_the_vanished_instance_but_not_a_typo() {
     let msg = super::residency_lost_detail(
@@ -18594,11 +15416,8 @@ fn residency_lost_detail_names_the_vanished_instance_but_not_a_typo() {
     assert!(msg.contains("darkmux:model-a"), "got: {msg}");
     assert!(msg.contains("lms ps"), "the remedy must be actionable: {msg}");
 
-    // A bare id is NOT ours to explain — that really is "you named a model
-    // that does not exist", and re-wording it would mislead.
     assert!(super::residency_lost_detail("model-a", "Model 'model-a' not found").is_none());
 
-    // And an unrelated failure against our own instance stays untouched.
     assert!(super::residency_lost_detail(
         "darkmux:model-a",
         "curl: (7) Failed to connect to localhost port 1234"
@@ -18606,39 +15425,22 @@ fn residency_lost_detail_names_the_vanished_instance_but_not_a_typo() {
     .is_none());
 }
 
-// ── (#1617 review) The documented `identifier` opt-out is still darkmux's ───
 
-/// The regression the first shape of the #1609 guard introduced.
-///
-/// `ProfileModel.identifier` is a documented namespace opt-out: darkmux loads
-/// under the operator's literal string, which does NOT start with `darkmux:`.
-/// A prefix-only ownership test therefore rejected darkmux's OWN load — so
-/// every dispatch after the first re-announced "loading…", printed the "darkmux
-/// does not own and will not unload" notice about its own instance, and loaded
-/// again under a name already taken.
 #[test]
 fn a_profiles_explicit_identifier_is_still_darkmuxs_own_load() {
     assert!(
         super::is_reloadable_target("qwen3-4b", "myid", "qwen3-4b", Some("myid")),
         "a load made under the profile's declared identifier must be recognized as ours"
     );
-    // ...and the #1609 guarantee survives it: a hand-loaded BARE copy still
-    // cannot be selected, because it cannot carry the declared identifier.
     assert!(
         !super::is_reloadable_target("qwen3-4b", "qwen3-4b", "qwen3-4b", Some("myid")),
         "the operator's own bare copy is never a target, opt-out or not"
     );
-    // Nor can some other profile's opt-out name be mistaken for this one's.
     assert!(!super::is_reloadable_target("qwen3-4b", "otherid", "qwen3-4b", Some("myid")));
-    // And with no opt-out declared, the namespaced form is what counts —
-    // a bare-named resident is user state even though the KEY matches.
     assert!(super::is_reloadable_target("qwen3-4b", "darkmux:qwen3-4b", "qwen3-4b", None));
     assert!(!super::is_reloadable_target("qwen3-4b", "myid", "qwen3-4b", None));
 }
 
-/// The identifier darkmux mints must be byte-identical whichever spelling the
-/// operator used — otherwise normalizing the key would fork ownership, and
-/// `machine eject` would stop recognizing loads made under the other spelling.
 #[test]
 fn normalizing_the_key_does_not_change_the_minted_identifier() {
     let from_bare =
@@ -18650,21 +15452,6 @@ fn normalizing_the_key_does_not_change_the_minted_identifier() {
     assert!(darkmux_profiles::ownership::is_darkmux_owned(&from_namespaced));
 }
 
-// ---------------------------------------------------------------
-// (#1955) The host/container seam.
-//
-// These exist because a real dispatch was run and its output was READ
-// rather than EXERCISED. The envelope carried
-// `trajectory_path: "/darkmux-out/.darkmux-runtime/trajectory.jsonl"` —
-// a path-shaped string that looks entirely correct and does not exist on
-// the host. It survived because both sides were individually right: the
-// runtime reports its own view and has a passing test asserting exactly
-// that container path.
-//
-// The rule this encodes: a value that means something different on the
-// other side of a boundary must be resolved FROM THE CONSUMER'S SIDE
-// before it is called verified.
-// ---------------------------------------------------------------
 
 #[test]
 fn envelope_trajectory_path_is_translated_to_the_host_view() {
@@ -18698,9 +15485,6 @@ fn a_host_shaped_path_is_left_alone() {
 
 #[test]
 fn non_json_stdout_passes_through_untouched() {
-    // The non-`--json` path returns bare completion text. Rewriting must be
-    // a no-op there rather than mangling a model's answer that happens to
-    // start with a brace.
     let host_out = std::path::Path::new("/var/folders/xx/T/out");
     for raw in [
         "just some model output",
@@ -18717,8 +15501,6 @@ fn non_json_stdout_passes_through_untouched() {
 
 #[test]
 fn an_envelope_without_a_trajectory_path_is_unchanged() {
-    // The remote/single-shot envelopes carry no trajectory_path. Absence is
-    // not an error and must not become a null or an empty string.
     let host_out = std::path::Path::new("/var/folders/xx/T/out");
     let remote = r#"{"result":"stop","final_assistant":"hi","metrics":{"turns":1}}"#;
     let out = super::rewrite_container_paths_for_host(remote.to_string(), host_out);
@@ -18729,16 +15511,7 @@ fn an_envelope_without_a_trajectory_path_is_unchanged() {
     );
 }
 
-// ---------------------------------------------------------------
-// (#1955) The envelope carries what darkmux detected.
-//
-// Before this, the four detectors wrote to NO orchestrator-reachable
-// channel — not stdout, not stderr, only a trajectory file in a temp dir.
-// A dispatch that tripped a cycle detector returned an envelope
-// byte-indistinguishable from a clean one.
-// ---------------------------------------------------------------
 
-/// A `RuntimeBounds` whose four required knobs carry distinguishable values.
 fn test_bounds() -> darkmux_flow::payload::RuntimeBounds {
     use darkmux_flow::payload::{Knob, KnobSource};
     let knob = |v: u64| Knob { value: Some(v.into()), source: KnobSource::Config, configured_value: None };
@@ -18772,9 +15545,6 @@ fn summary_with(detections: Vec<TelemetryDetectorPayload>) -> super::TrajectoryS
     }
 }
 
-/// (#2947) The pure mapping behind the `warn` policy: a finding under
-/// `warn` warns, the same finding under `record` / `conclude` / an archived
-/// `observe` does not, and a non-finding never does.
 #[test]
 fn only_a_warn_policy_finding_produces_a_degeneracy_warning() {
     let cp = |policy: &str, would: bool| {
@@ -18798,8 +15568,6 @@ fn only_a_warn_policy_finding_produces_a_degeneracy_warning() {
     assert!(dw("dispatch.turn", cp("warn", true)).is_none());
 }
 
-/// (#2947) The `warn` policy's envelope surface: the count reaches the
-/// caller, and a run with none carries no field.
 #[test]
 fn degeneracy_warnings_reach_the_envelope() {
     let mut summary = summary_with(vec![]);
@@ -18853,9 +15621,6 @@ fn a_detection_reaches_the_envelope() {
 
 #[test]
 fn a_clean_run_reports_an_empty_array_not_an_absent_field() {
-    // Absence is ambiguous between "nothing fired" and "this build does not
-    // report detections". `[]` is a positive statement and the caller can
-    // act on it.
     let out = super::enrich_envelope_with_summary(
         r#"{"result":"stop"}"#.to_string(),
         "m",
@@ -18872,9 +15637,7 @@ fn a_clean_run_reports_an_empty_array_not_an_absent_field() {
     assert_eq!(v["detections"].as_array().unwrap().len(), 0);
 }
 
-/// The caller's `bounds` argument must reach the envelope under `"bounds"`, verbatim. Uses a
-/// distinctive value (never what `resolved_runtime_bounds` would produce) so the assertion can
-/// only pass if the argument itself made it in.
+/// A value `resolved_runtime_bounds` never produces, so only the argument itself can pass.
 #[test]
 fn bounds_argument_survives_into_the_envelope() {
     let mut distinctive_bounds = test_bounds();
@@ -18899,9 +15662,6 @@ fn bounds_argument_survives_into_the_envelope() {
     assert_eq!(v["bounds"]["max_tokens_per_call"]["value"], 4321, "{out}");
 }
 
-/// The three typed fields (`detections`, `bounds`, `host_window`) print the bytes the
-/// flow payloads print: same keys, same order, same nulls. Pinned as one literal so a
-/// reordered field or a dropped `skip_serializing_if` is a failure here.
 #[test]
 fn the_typed_envelope_fields_print_their_pinned_bytes() {
     let mut detection = a_cycle_detection();
@@ -18924,9 +15684,6 @@ fn the_typed_envelope_fields_print_their_pinned_bytes() {
     assert_eq!(field("host_window"), r#"{"thermal_worst_state":null,"above_nominal_ms":null,"min_cpu_speed_limit_pct":null,"thermal_serious_episodes":null,"thermal_duty_delay_ms":null,"simulated_host_source":null,"power_mw_total":null,"energy_mwh":null,"samples":5,"span_ms":8000}"#);
 }
 
-/// The envelope names its keys in one order: the runtime's, then the host's.
-/// A reader diffing two envelopes, and the golden that pins the type, both
-/// lean on it.
 #[test]
 fn the_enriched_envelope_names_the_runtimes_keys_then_the_hosts() {
     let out = super::enrich_envelope_with_summary(
@@ -18945,8 +15702,6 @@ fn the_enriched_envelope_names_the_runtimes_keys_then_the_hosts() {
     assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "keys out of order: {out}");
 }
 
-/// A stdout that is not a JSON object is handed back untouched: the enrichment
-/// never invents an envelope around text, and never fails a dispatch over one.
 #[test]
 fn a_stdout_that_is_not_an_envelope_is_returned_untouched() {
     for text in ["plain text", "[1,2]", "{ not json", ""] {
@@ -18965,9 +15720,6 @@ fn a_stdout_that_is_not_an_envelope_is_returned_untouched() {
     }
 }
 
-/// The hosted-endpoint envelope's token keys are the parity contract both hosted
-/// single-shot producers are held to: `DirectTokens` serializes exactly these five keys, in
-/// order, and an unreported count is `null`.
 #[test]
 fn direct_tokens_carry_exactly_the_direct_token_keys() {
     let none = serde_json::to_value(crate::dispatch_envelope::DirectTokens::of(&darkmux_trajectory::UsageCounts::default())).unwrap();
@@ -18984,9 +15736,7 @@ fn direct_tokens_carry_exactly_the_direct_token_keys() {
 fn summary_over_ratios(ratios: &[f64], concluded: u32) -> super::TrajectorySummary {
     let mut s = super::TrajectorySummary::default();
     for (i, r) in ratios.iter().enumerate() {
-        // Drive the REAL fold. Rebuilding it by hand is what let an earlier
-        // version of these tests pass against a mutation that replaced the
-        // running minimum with the last value.
+        // Drive the real fold: a hand-built one passed against a mutation that kept the last value, not the minimum.
         let verdict = if (i as u32) < concluded { "conclude" } else { "continue" };
         s.fold.apply(&ev(serde_json::json!({
             "type": "dispatch.checkpoint", "seq": i, "tail_ratio": r, "verdict": verdict,
@@ -19012,8 +15762,6 @@ fn checkpoint_block(s: &super::TrajectorySummary) -> serde_json::Value {
 
 #[test]
 fn checkpoints_are_reduced_not_streamed() {
-    // 65 records collapse to the numbers a caller acts on. The full sequence
-    // stays in the trajectory, which `trajectory_path` points at.
     let v = checkpoint_block(&summary_over_ratios(&[0.9, 0.2928, 0.8], 1));
     assert_eq!(v["total"], 3);
     assert_eq!(v["concluded"], 1);
@@ -19023,13 +15771,8 @@ fn checkpoints_are_reduced_not_streamed() {
     );
 }
 
-/// (#1959) The regression this replaced. Measured on two real crawls: the
-/// DEGENERATE one reported a higher `last_tail_ratio` (0.997) than the clean
-/// one (0.976), because it decayed to 0.193, tripped the gate, and recovered.
-/// The field an operator reads first ranked the bad run as the healthier one.
 #[test]
 fn a_run_that_degenerated_and_recovered_does_not_look_healthy() {
-    // The real trajectory, abbreviated: decay, gate fires, clean recovery.
     let bad = summary_over_ratios(
         &[1.0, 0.98, 0.64, 0.46, 0.36, 0.30, 0.25, 0.193, 0.99, 0.99, 0.95, 1.0],
         1,
@@ -19043,10 +15786,6 @@ fn a_run_that_degenerated_and_recovered_does_not_look_healthy() {
         "the degenerate run must not out-rank the clean one: {bmin} vs {gmin}"
     );
     assert!(bmin < 0.25, "its worst checkpoint tripped the gate: {bmin}");
-    // Both runs END clean, which is exactly why the last value could not
-    // separate them and the minimum can. The mean separates them too, by a
-    // wide margin — asserted as a RELATIONSHIP rather than a constant so the
-    // test states the property instead of restating the arithmetic.
     let (bmean, gmean) = (
         b["mean_tail_ratio"].as_f64().unwrap(),
         g["mean_tail_ratio"].as_f64().unwrap(),
@@ -19057,9 +15796,6 @@ fn a_run_that_degenerated_and_recovered_does_not_look_healthy() {
     );
 }
 
-/// min alone collapses "one excursion, recovered" into "chronically
-/// degenerate" — both have the same minimum. The mean is what separates them,
-/// which is why both are carried.
 #[test]
 fn mean_separates_a_brief_excursion_from_a_chronically_bad_run() {
     let brief = checkpoint_block(&summary_over_ratios(&[0.19, 0.99, 0.99, 0.99], 1));
@@ -19078,9 +15814,6 @@ fn mean_separates_a_brief_excursion_from_a_chronically_bad_run() {
 
 #[test]
 fn a_dispatch_that_never_checkpointed_omits_the_block() {
-    // Unlike detections, zero checkpoints is not a finding — most dispatches
-    // never hit the boundary. An always-present `{total: 0}` would be noise
-    // on every envelope.
     let out = super::enrich_envelope_with_summary(
         r#"{"result":"stop"}"#.to_string(),
         "m",
@@ -19096,10 +15829,6 @@ fn a_dispatch_that_never_checkpointed_omits_the_block() {
     assert!(v.get("checkpoints").is_none(), "no boundary hit, no block: {out}");
 }
 
-/// The envelope's `metrics` block is the fold of the trajectory, the same
-/// computation the `dispatch complete` record reads, and it replaces any
-/// block the stdout already carried: there is no second tally beside it.
-/// Only this run's counts: no `cumulative_*` tally rides beside them.
 #[test]
 fn the_envelope_metrics_are_the_fold_of_the_trajectory() {
     let mut s = super::TrajectorySummary::default();
@@ -19159,22 +15888,8 @@ fn non_envelope_stdout_is_untouched_by_enrichment() {
     }
 }
 
-// ---------------------------------------------------------------
-// (#2107) The host reduction: peak/mean/p95/duty, not peak alone.
-//
-// A peak answers "did this ever spike"; it can't say how hard the host was
-// driven ON AVERAGE, which is what `runtime.turn_delay_ms` (#2094) needs.
-// `reduce_metric`/`reduce_host_stats` are pure — a scripted sample list in,
-// exact numbers out — so these are driven directly, not through a live
-// sampler thread.
-// ---------------------------------------------------------------
 
-/// A hand-worked fixture: 5 samples at a steady 2000ms cadence, arithmetic
-/// checked by hand in the PR description. Exercises peak, mean (including a
-/// non-integer mean for `mem`), p95 (nearest-rank), and duty (a value that
-/// stays above 80% for exactly one measured gap, plus a trailing above-80
-/// sample with no successor — which must contribute NOTHING, since there is
-/// no measured interval to attribute to it).
+/// Hand-worked: a steady 2000 ms cadence, and a trailing sample above 80 with no successor, which adds no duty.
 fn worked_samples() -> Vec<super::HostSampleAt> {
     vec![
         super::HostSampleAt { at_ms: 0, cpu: Some(50), mem: Some(60), gpu: Some(70) },
@@ -19192,24 +15907,18 @@ fn the_reduction_yields_the_exact_hand_worked_numbers() {
     assert_eq!(stats.samples, 5);
     assert_eq!(stats.sample_interval_ms, Some(2000), "8000ms span / 4 gaps");
 
-    // cpu: [50, 90, 95, 40, 85] — peak 95, mean 72.0, p95 (nearest-rank of
-    // [40,50,85,90,95]) 95. above_80: the 90→95 gap (2000ms) and the 95→40
-    // gap (2000ms) both start above 80; the trailing 85 has no successor.
+    // cpu [50, 90, 95, 40, 85]: peak 95, mean 72.0, p95 95; two gaps start above 80, the trailing 85 has none.
     assert_eq!(stats.cpu.peak_pct, Some(95));
     assert_eq!(stats.cpu.mean_pct, Some(72.0));
     assert_eq!(stats.cpu.p95_pct, Some(95));
     assert_eq!(stats.cpu.above_80_ms, 4000, "trailing above-80 sample must not count: {stats:?}");
 
-    // mem: [60, 65, 68, 62, 78] — never crosses 80, so above_80_ms is 0 and
-    // the non-integer mean (333/5 = 66.6 exactly) proves the ONE-DECIMAL
-    // rounding, not a truncation to an integer.
+    // mem never crosses 80, and its mean of 66.6 proves one-decimal rounding, not truncation.
     assert_eq!(stats.mem.peak_pct, Some(78));
     assert_eq!(stats.mem.mean_pct, Some(66.6));
     assert_eq!(stats.mem.p95_pct, Some(78));
     assert_eq!(stats.mem.above_80_ms, 0);
 
-    // gpu: [70, 85, 90, 30, 95] — same duty shape as cpu (85→90 and 90→30
-    // gaps), on different underlying values.
     assert_eq!(stats.gpu.peak_pct, Some(95));
     assert_eq!(stats.gpu.mean_pct, Some(74.0));
     assert_eq!(stats.gpu.p95_pct, Some(95));
@@ -19218,17 +15927,13 @@ fn the_reduction_yields_the_exact_hand_worked_numbers() {
 
 #[test]
 fn mean_rounds_to_one_decimal_not_a_truncated_integer() {
-    // 1+1+2 = 4 / 3 = 1.3333… — a truncating or floor'd reduction would read
-    // 1, silently discarding the fractional signal a ~2s cadence can still
-    // carry across even a few samples.
+    // 4 / 3 = 1.333...: a floored reduction would read 1.
     let m = super::reduce_metric(&[(0, 1), (1, 1), (2, 2)]);
     assert_eq!(m.mean_pct, Some(1.3));
 }
 
 #[test]
 fn an_empty_metric_reduces_to_all_none_not_zero() {
-    // Zero is a real value a metric can report; "no reading" is a different
-    // claim and must not collapse into it.
     let m = super::reduce_metric(&[]);
     assert_eq!(m.peak_pct, None);
     assert_eq!(m.mean_pct, None);
@@ -19238,8 +15943,6 @@ fn an_empty_metric_reduces_to_all_none_not_zero() {
 
 #[test]
 fn a_single_sample_has_no_measured_interval() {
-    // One point has no gap to measure — `sample_interval_ms` must say so
-    // rather than assert an interval that was never observed.
     let stats = super::reduce_host_stats(&[super::HostSampleAt {
         at_ms: 0,
         cpu: Some(50),
@@ -19248,8 +15951,6 @@ fn a_single_sample_has_no_measured_interval() {
     }]);
     assert_eq!(stats.samples, 1);
     assert_eq!(stats.sample_interval_ms, None);
-    // A single reading is still its own peak/mean/p95 — one point IS the
-    // whole distribution.
     assert_eq!(stats.cpu.peak_pct, Some(50));
     assert_eq!(stats.cpu.mean_pct, Some(50.0));
     assert_eq!(stats.cpu.p95_pct, Some(50));
@@ -19278,8 +15979,6 @@ fn host_stats_reach_the_envelope_nested_by_metric_only() {
     assert_eq!(v["host"]["gpu"]["peak_pct"], 95);
     assert_eq!(v["host"]["samples"], 5);
     assert_eq!(v["host"]["sample_interval_ms"], 2000);
-    // The peaks live ONLY in the nested blocks: a top-level mirror would be a
-    // second spelling of the same number.
     assert!(v["host"].get("peak_cpu_pct").is_none(), "no top-level alias: {out}");
     assert!(v["host"].get("peak_mem_pct").is_none(), "no top-level alias: {out}");
 }
@@ -19287,9 +15986,6 @@ fn host_stats_reach_the_envelope_nested_by_metric_only() {
 #[test]
 fn power_thermal_and_energy_reach_the_envelope_without_disturbing_the_2107_shape() {
     use crate::host_probe::{HostExtraAt, PowerSample, ThermalSample};
-    // `None`: this test is about envelope SHAPE (the #2107/#2108 additive
-    // contract below), not the sleep-gap cap — that's covered by its own
-    // tests in host_probe::mod.rs and darkmux-serve's host_sampler.rs.
     let extras = crate::host_probe::reduce_host_extras(
         &[
             HostExtraAt {
@@ -19324,13 +16020,10 @@ fn power_thermal_and_energy_reach_the_envelope_without_disturbing_the_2107_shape
     assert_eq!(v["host"]["power"]["total"]["peak_mw"], 3100);
     assert_eq!(v["host"]["thermal"]["worst_state"], "serious");
     assert_eq!(v["host"]["thermal"]["min_cpu_speed_limit_pct"], 62);
-    // 1100 mW held for exactly one hour → 1100 mWh (left-Riemann: the FIRST
-    // sample's power holds until the second).
+    // 1100 mW held for one hour is 1100 mWh (left-Riemann: the first sample's power holds until the second).
     let e = v["host"]["energy_mwh"].as_f64().expect("energy");
     assert!((e - 1100.0).abs() < 0.001, "got {e}: {out}");
 
-    // ADDITIVE only: every #2107 field is byte-identical to what the same
-    // stats produce with no extras at all.
     let without = super::enrich_envelope_with_summary(
         r#"{"result":"stop"}"#.to_string(),
         "m",
@@ -19350,9 +16043,6 @@ fn power_thermal_and_energy_reach_the_envelope_without_disturbing_the_2107_shape
 
 #[test]
 fn a_host_without_power_or_thermal_sources_omits_those_blocks() {
-    // The non-Apple-Silicon case, and the "IOReport unavailable" case: the
-    // cpu/mem/gpu reduction still lands, and the blocks the probe could not
-    // read are ABSENT rather than zeroed.
     let out = super::enrich_envelope_with_summary(
         r#"{"result":"stop"}"#.to_string(),
         "m",
@@ -19376,8 +16066,6 @@ fn a_host_without_power_or_thermal_sources_omits_those_blocks() {
 
 #[test]
 fn an_unsampled_run_omits_the_host_block_rather_than_reporting_zero() {
-    // A dispatch too short to sample, or one where sampling failed, must not
-    // claim it observed an idle machine. Absent means "not measured".
     let out = super::enrich_envelope_with_summary(
         r#"{"result":"stop"}"#.to_string(),
         "m",
@@ -19396,25 +16084,11 @@ fn an_unsampled_run_omits_the_host_block_rather_than_reporting_zero() {
     );
 }
 
-// ---------------------------------------------------------------
-// (#1959) The envelope says what the crawl FOUND.
-//
-// A crawler dispatch converged, wrote its findings to a temp dir, and
-// returned an envelope byte-indistinguishable from one that found nothing.
-// The findings were also never copied into the lab run dir, so the run's
-// durable artifact recorded that work happened and not what it produced.
-// ---------------------------------------------------------------
 
-/// (#2108) The "this host reported no power/thermal source" extras — the
-/// state every pre-#2108 assertion in this file was implicitly written
-/// against, so the #2107 `host` block's shape stays pinned by tests that say
-/// nothing about power. The #2108 fields get their own tests below.
 fn no_extras() -> crate::host_probe::HostExtras {
     crate::host_probe::HostExtras::default()
 }
 
-/// A path with no `findings.jsonl` under it — the shape every non-crawler
-/// dispatch has, and the reason the block must be absent rather than zeroed.
 fn no_findings_dir() -> &'static std::path::Path {
     std::path::Path::new("/nonexistent/darkmux-out-test")
 }
@@ -19456,7 +16130,6 @@ fn the_envelope_reports_how_many_findings_the_crawl_recorded() {
 
 #[test]
 fn a_trailing_newline_is_not_a_finding() {
-    // A count that says 2 when the file holds 1 is worse than no count.
     let td = out_dir_with_findings(&[r#"{"file":"lib.rs","line":147}"#]);
     let out = super::enrich_envelope_with_summary(
         r#"{"result":"stop"}"#.to_string(),
@@ -19475,11 +16148,6 @@ fn a_trailing_newline_is_not_a_finding() {
 
 #[test]
 fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found() {
-    // The distinction is load-bearing and is why this is not a zeroed block:
-    // the runtime creates the file on the first successful `create_finding`,
-    // so for a role HOLDING that tool an absent file is the #1959 failure —
-    // the model decided the tool "is not available in this runtime" and
-    // narrated its findings into prose instead. `count: 0` cannot say that.
     let out = super::enrich_envelope_with_summary(
         r#"{"result":"stop"}"#.to_string(),
         "m",
@@ -19498,7 +16166,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     );
 }
 
-    // ── first-run failure modes (2026-08-28 probes) ──────────────────────
 
     #[test]
     fn placeholder_model_ids_are_recognized() {
@@ -19555,32 +16222,14 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert!(!other.contains("lms server start"), "an HTTP error is not a connection refusal: {other}");
     }
 
-    // ─── #2131 review round 2, MUST-FIX 2 — the container dispatch path ───
-    // is now interruptible: the docker spawn site registers its child pid
-    // (mirroring the hosted-curl path above) and the trajectory tailer's
-    // own poll loop checks `interrupt::is_set()` each tick, killing every
-    // registered child and returning promptly instead of running out the
-    // dispatch's own inactivity timeout.
 
     #[test]
     #[serial]
     fn run_tailer_kills_registered_children_on_interrupt_and_returns_promptly() {
         // (#3100) It raises the process-wide interrupt flag.
         darkmux_types::run_in_own_process!();
-        // A real integration proof of the tailer's own interrupt-check —
-        // the ONE poll point the docker/coder/crawl dispatch path has
-        // between spawning the container and the main thread's blocking
-        // `wait_with_output()` returning (`run_step_graph` gives it none
-        // of its own). No Docker or runtime image needed (unavailable in
-        // this sandbox; the release-gate doctrine reserves real-container
-        // runs for dogfood, not `cargo test`): a real OS child (`sleep
-        // 100` — a fake dispatch, standing in for the docker child the
-        // spawn site would otherwise register) is registered through the
-        // SAME `child_registry::register` call the spawn site now makes,
-        // and `interrupt::simulate_sigterm_for_test()` drives the SAME
-        // flag a real caught SIGTERM would. Asserts the child is actually
-        // dead — reaped, killed by signal — well within 5 seconds, not
-        // just that a flag flipped.
+        // No Docker: a real `sleep 100` child is registered through the same `child_registry::register` the spawn
+        // site calls.
         darkmux_types::interrupt::reset_for_test();
         darkmux_types::child_registry::reset_for_test();
 
@@ -19591,10 +16240,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         let fake_pid = fake_dispatch_child.id();
         darkmux_types::child_registry::register(fake_pid);
 
-        // Fire the SAME flag a real caught SIGTERM would set — BEFORE
-        // starting the tailer, so its first poll iteration already
-        // observes it (mirrors a signal arriving mid-dispatch, well
-        // before the container would exit on its own).
+        // Fired before the tailer starts, so its first poll already sees it.
         darkmux_types::interrupt::simulate_sigterm_for_test();
         assert!(darkmux_types::interrupt::is_set(), "the simulated SIGTERM must set the flag");
 
@@ -19610,10 +16256,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             None, // (#2265) finding_sites
             None,
             None,
-            // stop_flag — deliberately never set. Only the interrupt
-            // check may end this loop; if that check is missing or
-            // broken, this call hangs (well past any sane test timeout)
-            // instead of silently passing.
+            // Never set: only the interrupt check may end this loop, so a broken check hangs rather than passes.
             Arc::new(AtomicBool::new(false)),
             inactivity_deadline,
             600,
@@ -19634,11 +16277,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             "the tailer must observe the interrupt and return well within 5s, took {elapsed:?}"
         );
 
-        // The registered child must actually be dead. `kill_all` sends
-        // SIGKILL by pid; reap it (avoiding a zombie) and check it died
-        // BY SIGNAL, not a normal exit (which would just mean `sleep`
-        // happened to be interruptible some other way, proving nothing
-        // about this code path).
+        // Killed by a signal, not a normal exit, which would prove nothing about this path.
         let status = fake_dispatch_child.wait().expect("the killed child must be reapable");
         assert!(
             !status.success(),
@@ -19660,27 +16299,13 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         darkmux_types::child_registry::reset_for_test();
     }
 
-    // (#2131 review round 2, NEW-1) `kill_dispatch_sandbox` is the ONE place
-    // that stops a container by its deterministic name — shared now by the
-    // inactivity watchdog, the wait-error teardown, and the interrupt
-    // teardown, so a single test covers all three call sites at once.
-    // Before this fix, the interrupt branch killed only the registered
-    // `docker run` CLIENT pid, which does NOT stop the container (measured
-    // live: `docker ps` still showed it `Up` after `kill -9` on the CLI's
-    // pid). No real Docker/`docker ps` is available in this sandbox, so
-    // this is the mocked equivalent: a fake `docker` executable on `PATH`
-    // that records its own argv, standing in for the real `docker`
-    // binary this function shells out to.
+    // (#2131) Killing the `docker run` client's pid does not stop the container (measured live).
     #[test]
     #[serial]
     fn kill_dispatch_sandbox_invokes_docker_kill_with_the_exact_container_name() {
         let dir = TempDir::new().unwrap();
         let record_path = dir.path().join("invoked-with.txt");
         let fake_docker_path = dir.path().join("docker");
-        // A trivial shell script standing in for `docker`: writes its own
-        // argv (space-joined) to `record_path`, then exits 0 — enough to
-        // prove WHAT this function invokes without needing the real
-        // Docker CLI or daemon.
         std::fs::write(
             &fake_docker_path,
             format!("#!/bin/sh\necho \"$@\" > {}\n", record_path.display()),
@@ -19723,21 +16348,12 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    // ─── (#2233) ContainerKillGuard — the container's RAII backstop ───────
 
-    /// (#3112) A dispatch sandbox spawned in Docker, by its name: the handle
-    /// the kill paths take.
     fn docker_sandbox(name: &str) -> darkmux_sandbox::SandboxHandle {
         darkmux_sandbox::SandboxHandle { backend: darkmux_sandbox::BackendKind::Docker, id: name.to_string() }
     }
 
-    /// Drops a fake `docker` executable that records its own argv into
-    /// `<dir>/invoked-with.txt`, and prepends `dir` to `PATH`. Returns the
-    /// record path plus the previous `PATH` so the caller can restore it.
-    /// Same seam `kill_dispatch_sandbox_invokes_docker_kill_with_the_exact_container_name`
-    /// above already uses — no real Docker CLI or daemon exists in this
-    /// sandbox, so a script on `PATH` standing in for the `docker` binary is
-    /// how this file proves WHAT gets shelled out (#2233).
+    /// (#2233) No Docker CLI or daemon here: a script on `PATH` stands in for `docker` and records its argv.
     fn install_fake_docker(dir: &TempDir) -> (std::path::PathBuf, Option<String>) {
         let record_path = dir.path().join("invoked-with.txt");
         let fake_docker_path = dir.path().join("docker");
@@ -19753,11 +16369,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             perms.set_mode(0o755);
             std::fs::set_permissions(&fake_docker_path, perms).unwrap();
         }
-        // (#2976) Exec it once so the call under test does not pay macOS's
-        // first-exec cost for a freshly written executable (measured 2.4s
-        // to 32s on a loaded host; the second exec takes milliseconds). The
-        // warm-up's own record line is removed, so the file holds only what
-        // the code under test ran.
+        // (#2976) Exec once first: macOS's first exec of a fresh executable took 2.4 s to 32 s on a loaded host.
         std::process::Command::new(&fake_docker_path).arg("warm-up").status().unwrap();
         std::fs::remove_file(&record_path).unwrap();
         let prev_path = std::env::var("PATH").ok();
@@ -19781,13 +16393,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         }
     }
 
-    /// (#3112 review, round 3) A dispatch is stopped, probed and reaped in the
-    /// sandbox it was spawned in, never in whatever `runtime.sandbox` says at
-    /// kill time. A `config set runtime.sandbox seatbelt` (or an env change)
-    /// while a Docker dispatch runs must not leave its container running
-    /// while every kill path asks Seatbelt. Each kill path is checked on its
-    /// own, so a mutation of any one of them reverting to the current setting
-    /// fails here.
     #[test]
     #[serial]
     fn a_dispatch_is_stopped_in_the_sandbox_it_started_in() {
@@ -19836,22 +16441,12 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn container_kill_guard_armed_kills_the_container_on_drop() {
-        // (#2233) THE BUG this guard exists for: between `cmd.spawn()` and
-        // the watchdog's own `docker kill`, the remote-auth stdin block has
-        // two `?` early returns (missing stdin handle; a failed/partial
-        // header write). Both used to return with the container ALIVE and
-        // nothing at all scheduled to stop it — `PidRegistration`'s Drop
-        // only deregisters, and the watchdog that would eventually kill it
-        // does not exist yet at that point. The container then held its
-        // LMStudio model load indefinitely. An armed guard dropped without a
-        // disarm must `docker kill <name>`.
         let dir = TempDir::new().unwrap();
         let (record_path, prev_path) = install_fake_docker(&dir);
 
         {
             let _guard = ContainerKillGuard::new(docker_sandbox("darkmux-test-container-2233-armed"));
-            // drop here (end of scope) — no disarm, exactly as an early `?`
-            // return out of the stdin block would leave it.
+            // Dropped here with no disarm, as an early `?` return out of the stdin block would leave it.
         }
 
         restore_path(prev_path);
@@ -19868,11 +16463,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn container_kill_guard_disarmed_does_not_kill_on_drop() {
-        // (#2233) The high-risk direction. The happy path hands the
-        // container off to `wait_with_output()` (and, on its error arm, to
-        // that arm's own `docker kill`), so the guard MUST be disarmed
-        // before that hand-off. A guard that stayed armed there would kill
-        // every healthy dispatch's container mid-run.
         let dir = TempDir::new().unwrap();
         let (record_path, prev_path) = install_fake_docker(&dir);
 
@@ -19894,10 +16484,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn container_kill_guard_fires_on_panic_unwind() {
-        // (#2233) The free side benefit of the RAII shape, same as
-        // `bookend_guard_fires_on_panic_unwind` pins for the bookends: Rust
-        // runs Drop on unwind, so a panic between spawn and the hand-off
-        // also stops the container. No extra machinery — just the guard.
         let dir = TempDir::new().unwrap();
         let (record_path, prev_path) = install_fake_docker(&dir);
 
@@ -19918,20 +16504,9 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(recorded.trim(), "kill darkmux-test-container-2233-panic");
     }
 
-    // ─── (#2234) StopFlagGuard — shared RAII backstop for the tailer's
-    // `stop_flag`, the sampler's `sampler_stop`, and the watchdog's
-    // `watchdog_done` (#2234 follow-up review, MUST FIX 1 widened this
-    // from a tailer-only `TailerStopGuard` to the shared type used by all
-    // three) ────────────────────────────────────────────────────────────
 
     #[test]
     fn stop_flag_guard_sets_the_flag_on_normal_drop() {
-        // Baseline: even without a panic, constructing-then-dropping the
-        // guard must flip the flag — every explicit `.store(true, …)` call
-        // on the happy/error paths already does this by hand for all three
-        // flags this guard backstops, so the guard's own store on ordinary
-        // scope exit must be harmless and consistent with them, not a
-        // surprise second writer.
         let flag = Arc::new(AtomicBool::new(false));
         {
             let _guard = StopFlagGuard(Arc::clone(&flag));
@@ -19945,32 +16520,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn stop_flag_guard_fires_on_panic_unwind() {
-        // (#2641 follow-up review, CONSIDER 5) `#[serial]` matches its
-        // sibling `container_kill_guard_fires_on_panic_unwind` above — both
-        // mutate the process-global panic hook via `take_hook`/`set_hook`,
-        // and without serialization a sibling test can restore the default
-        // hook mid-flight and make this test's simulated-panic output
-        // unreadable at the one moment it needs to be (observed live during
-        // the #2641 review's own mutation run, on the two tests that were
-        // missing this attribute).
-        // (#2234) THE BUG this guard exists for: the tailer's only exits are
-        // catching `stop_flag` or an interrupt signal — see `run_tailer`'s
-        // own doc — and every EXPLICIT `.store(true, …)` call on each of
-        // the three flags this guard backstops (`stop_flag`, `sampler_
-        // stop`, `watchdog_done`) sits on a normal-return path in
-        // `dispatch()`. A panic unwinding through the lines between a
-        // flag's creation and those stores skips all of them, and the
-        // thread each flag gates — a SEPARATE OS thread — survives the
-        // panic in any process that catches it (`darkmux_fleet::execute_job`,
-        // which the serve daemon's fleet listener runs every submitted job
-        // through, does exactly this on purpose, so one bad dispatch can't take the whole long-lived
-        // process down). Left unguarded, the tailer polls `trajectory.jsonl`
-        // every 250ms forever, the sampler keeps sampling + governing
-        // thermals every 2s forever, and the watchdog polls to its full
-        // inactivity deadline before firing a false-alarm kill. Same shape
-        // as `container_kill_guard_fires_on_panic_unwind` above: Rust runs
-        // Drop on unwind, so a bare RAII wrapper closes the gap with no
-        // extra machinery.
+        // `#[serial]`: it swaps the process-global panic hook, which a sibling test could restore mid-flight.
         let flag = Arc::new(AtomicBool::new(false));
 
         // Silence the expected panic backtrace so test output stays clean.
@@ -19992,31 +16542,11 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    // ─── (#2234 follow-up review, MUST FIX 3) spawn_guarded_tailer — the
-    // tailer guard proven at dispatch()'s OWN wiring, not a hand-rolled
-    // stand-in ───────────────────────────────────────────────────────────
 
     #[test]
     #[serial]
     fn spawn_guarded_tailer_wiring_survives_a_real_thread_spawn() {
-        // (#2641 follow-up review, CONSIDER 5) `#[serial]` — process-global
-        // panic hook, same reasoning as `stop_flag_guard_fires_on_panic_unwind`
-        // above.
-        // (#2234 follow-up review) The gap the prior red-prove missed:
-        // `tailer_stop_guard_fires_on_panic_unwind` (above) constructs a
-        // `StopFlagGuard` BY HAND and proves Rust's own Drop semantics —
-        // real, but it says nothing about whether `dispatch()` actually
-        // calls that construction. Deleting `dispatch()`'s call to
-        // `spawn_guarded_tailer` (or deleting the guard construction
-        // *inside* `spawn_guarded_tailer` itself) left the whole crate
-        // suite green, because nothing exercised THAT function. This test
-        // calls the exact production function `dispatch()` calls — no
-        // hand-rolled equivalent — panics immediately after (mirroring the
-        // ~250 lines of real work between the tailer's spawn and
-        // `dispatch()`'s own explicit `stop_flag.store(true, …)` calls),
-        // and then joins the REAL spawned `run_tailer` thread with a
-        // bounded wait. No Docker: `run_tailer` only reads a local
-        // `out_dir`.
+        // `#[serial]`: process-global panic hook. No Docker: `run_tailer` only reads a local `out_dir`.
         let dir = TempDir::new().unwrap();
         let out_dir = dir.path().to_path_buf();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -20063,13 +16593,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             "spawn_guarded_tailer's own guard must fire on unwind and set the flag"
         );
 
-        // Bounded wait, not a bare `.join()` — if the guard construction
-        // INSIDE `spawn_guarded_tailer` were ever deleted, the real tailer
-        // thread would poll `trajectory.jsonl` every 250ms forever and a
-        // bare join would hang this test (and the whole suite) rather than
-        // failing it. Poll `is_finished()` up to 3s (12x the tailer's own
-        // 250ms poll interval) instead, so the mutation is a clean FAILED,
-        // not a hang.
+        // Bounded wait, not a bare `join()`: without the guard the tailer polls forever and a join would hang the suite.
         let handle = handle_holder.lock().unwrap().take().expect("handle was captured before the panic");
         let deadline = Instant::now() + Duration::from_secs(3);
         while !handle.is_finished() && Instant::now() < deadline {
@@ -20085,37 +16609,17 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         let _ = summary; // just proving it returned, not inspecting its contents
     }
 
-    // ─── (#2641 follow-up review, MUST FIX 1) spawn_guarded_sampler — the
-    // sampler's guard proven at dispatch()'s OWN wiring, not asymmetric
-    // `_`-prefixed decoration ─────────────────────────────────────────────
 
     #[test]
     #[serial]
     fn spawn_guarded_sampler_wiring_survives_a_real_thread_spawn() {
-        // `#[serial]` — process-global panic hook (CONSIDER 5's convention).
-        // (#2641 follow-up review, MUST FIX 1, PROVEN) This PR's own
-        // headline production fix — the `_sampler_stop_guard` at the
-        // sampler's spawn site — had ZERO coverage: replacing that line
-        // with a comment left `cargo test -p darkmux-crew --lib` at 1670
-        // passed / 0 failed. `stop_flag_guard_fires_on_panic_unwind` only
-        // proves Rust's Drop semantics on a hand-rolled guard; it says
-        // nothing about whether `dispatch()`'s real sampler spawn site
-        // still constructs one. Same shape as
-        // `spawn_guarded_tailer_wiring_survives_a_real_thread_spawn`: call
-        // the exact production function `dispatch()` calls, panic
-        // immediately after (mirroring the ~150 lines of real work between
-        // the sampler's spawn and `dispatch()`'s own explicit
-        // `sampler_stop.store(true, …)` calls), then join the REAL spawned
-        // `run_telemetry_sampler` thread with a bounded wait. No Docker, no
-        // LMStudio: the sampler's very first `stop_flag` check sits at the
-        // top of its loop, before any `lms`/host-probe work could block it.
+        // `#[serial]`: process-global panic hook. The sampler's first `stop_flag` check precedes any `lms` or
+        // host-probe work, so no Docker or LM Studio is needed.
         let dir = TempDir::new().unwrap();
         let host_out = dir.path().to_path_buf();
         let sampler_stop = Arc::new(AtomicBool::new(false));
 
-        // Local alias so the guard-then-panic-then-capture pattern's
-        // `Arc<Mutex<Option<JoinHandle<...>>>>` scaffolding doesn't trip
-        // clippy's `type_complexity` lint.
+        // A local alias, so clippy's `type_complexity` lint stays quiet.
         type SamplerHandleSlot = Arc<
             Mutex<Option<thread::JoinHandle<(HostStats, HostExtras, crate::thermal_governor::ThermalLadderSummary)>>>,
         >;
@@ -20153,11 +16657,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             "spawn_guarded_sampler's own guard must fire on unwind and set the flag"
         );
 
-        // Bounded wait, not a bare `.join()` — if the guard construction
-        // INSIDE `spawn_guarded_sampler` were ever deleted, the real
-        // sampler thread would keep shelling out + sampling + governing
-        // thermals every 2s forever, and a bare join would hang this test
-        // (and the whole suite) rather than failing it.
+        // Bounded wait, not a bare `join()`: without the guard the sampler runs forever and a join would hang the suite.
         let handle = handle_holder
             .lock()
             .unwrap()
@@ -20176,44 +16676,12 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         let _ = handle.join().expect("the sampler thread itself must not have panicked");
     }
 
-    // ─── (#2641 follow-up review, MUST FIX 1 + MUST FIX 2) spawn_guarded_watchdog
-    // — the watchdog's guard proven at dispatch()'s OWN wiring, AND proven
-    // to still run the persistent kill (not silently suppress it) ─────────
 
     #[test]
     #[serial]
     fn spawn_guarded_watchdog_wiring_survives_a_real_thread_spawn() {
-        // (#2641 follow-up review, MUST FIX 1 + MUST FIX 2, PROVEN) Same
-        // coverage gap as the sampler's test above, but for the watchdog —
-        // and this one doubles as the MUST FIX 2 regression test: a
-        // guard that set `watchdog_done` (the #2234-follow-up shape this PR
-        // replaces) would make the watchdog return with NO kill at all on
-        // a panic, silently trading away the persistent, retrying,
-        // probe-confirmed kill for `ContainerKillGuard`'s single
-        // fire-and-forget `docker kill`. This test proves the OPPOSITE:
-        // with `watchdog_abandoned` guarded instead, a panic makes the real
-        // spawned `run_watchdog` thread wake BECAUSE OF THE ABANDONMENT (not
-        // the far-future inactivity deadline) and run `watchdog_finalize_kill`,
-        // via the exact production function `dispatch()` calls
-        // (`spawn_guarded_watchdog`), no hand-rolled stand-in.
-        //
-        // (#2976) No wall-clock race. The test used to require the thread to
-        // exit within 5s, which failed under host load: exec'ing the freshly
-        // written fake `docker` alone took 2.4s on a loaded machine. Instead,
-        // once the guard has fired, the test moves the inactivity deadline
-        // into the past, so the thread exits whether or not the wiring holds,
-        // and asserts the CAUSE it reports. `wait_for_watchdog_wake` reads the
-        // deadline before the abandonment flag, so the cause is exact: a
-        // thread that cannot see the guard's flag reports `DeadlineExpired`
-        // within one 500ms poll, and the test fails in about a second rather
-        // than at a timeout.
-        //
-        // No real Docker daemon: `install_fake_docker` puts a script on
-        // `PATH` that echoes its argv and exits 0 for anything, so the
-        // watchdog's first `docker kill` attempt reads as an immediate,
-        // confirmed kill (`kill_container_persistently`'s `killing` branch
-        // returns `Confirmed` on any successful "kill" call) — no backoff
-        // sleeps, no liveness probe needed.
+        // (#2976) No wall-clock race: once the guard fired, the deadline is expired, so the thread always exits and
+        // the cause it reports is the claim. The fake `docker` confirms any kill at once.
         let dir = TempDir::new().unwrap();
         let (record_path, prev_path) = install_fake_docker(&dir);
 
@@ -20259,13 +16727,9 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
              the kill', which a panic never proves (MUST FIX 2)"
         );
 
-        // Only now that the guard has fired: expire the deadline, so every
-        // version of the thread exits and the cause it reports is the claim.
         *inactivity_deadline.lock().unwrap() = Instant::now();
 
-        // The bound is a hang guard, not the claim: it only has to outlast
-        // the fake `docker kill` on a loaded host. A thread still running
-        // after it is stuck in its kill, which the assertion names.
+        // The bound is a hang guard, not the claim: it only has to outlast the fake `docker kill` on a loaded host.
         let handle = handle_holder
             .lock()
             .unwrap()
@@ -20307,23 +16771,8 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    // ─── (#2234 follow-up review) the clamp above was REVERTED — see
-    // `effective_inactivity_timeout_seconds`'s own doc for why (invisible,
-    // silently overrode `--timeout`'s deliberately-unbounded parser,
-    // desynced `resolved_runtime_bounds`, and its 315_360_000 figure
-    // was ~29 billion× more aggressive than the panic it cited —
-    // 9_223_372_036_847_700_827, measured by binary search). A future
-    // clamp is tracked in the issue filed alongside this revert (see the
-    // PR body); it does not live in this file until it meets that issue's
-    // three conditions.
 
-    // ─── (#2232) the watchdog's kill must be PERSISTENT, not fire-and-forget ─
 
-    /// Same PATH-shadowing seam as `install_fake_docker`, but the stand-in
-    /// `docker` FAILS every kill/rm (the transient-dockerd case #2232 is
-    /// about) and answers `docker ps` with `ps_stdout` / `ps_exit` so a test
-    /// can say whether the container still looks alive — or whether the
-    /// liveness check itself is unavailable (#2232).
     fn install_failing_docker(
         dir: &TempDir,
         ps_stdout: &str,
@@ -20362,22 +16811,8 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         (record_path, prev_path)
     }
 
-    /// A stand-in `docker` that faithfully reproduces what docker 29.1.3 does
-    /// when the container **does not exist** — measured live, because the
-    /// three verbs disagree in a way no reading of the code would predict and
-    /// the disagreement is load-bearing (#2232):
-    ///
-    /// | verb                    | exit | stdout |
-    /// |-------------------------|------|--------|
-    /// | `ps --quiet --filter …` | 0    | empty  |
-    /// | `kill <name>`           | 1    | empty  |
-    /// | `rm -f <name>`          | **0**| empty  |
-    ///
-    /// `rm -f` exiting **0** for a container that never existed is the trap:
-    /// `install_failing_docker`'s catch-all branch fails `rm` too, so that
-    /// seam alone cannot see the settle-on-attempt-3 fail-open this models.
-    /// (A `rm -f` that really removes something echoes the name on stdout —
-    /// also measured — which is what separates the two.)
+    /// (#2232) Docker 29.1.3 for a container that does not exist, measured live: `ps` exits 0 empty, `kill` exits 1,
+    /// `rm -f` exits 0 empty (a real removal echoes the name).
     fn install_absent_container_docker(dir: &TempDir) -> (std::path::PathBuf, Option<String>) {
         let record_path = dir.path().join("invoked-with.txt");
         let fake_docker_path = dir.path().join("docker");
@@ -20415,11 +16850,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         (record_path, prev_path)
     }
 
-    /// A stand-in `docker` whose `ps` answers `first` on its first call and
-    /// `rest` on every call after — the only way to model the state CHANGE
-    /// the false-alarm guard is about (a container observed running that then
-    /// exits under the watchdog). Every kill/rm fails, so the probe is what
-    /// settles it. (#2232)
     fn install_docker_with_ps_sequence(
         dir: &TempDir,
         first: &str,
@@ -20461,24 +16891,13 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         (record_path, prev_path)
     }
 
-    /// 1ms base backoff — the retry CADENCE is a production tuning choice, the
-    /// retry BEHAVIOR is what these tests pin, so they run at speed.
+    /// 1 ms base backoff: these pin the retry behavior, not the production cadence.
     const TEST_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1);
 
     #[test]
     #[serial]
     fn kill_container_persistently_retries_and_escalates_when_every_kill_fails() {
-        // (#2232) THE BUG. The inactivity watchdog fired exactly one
-        // fire-and-forget `docker kill` and then RETURNED. If that single
-        // kill failed — dockerd busy, restarting, a transient API error —
-        // nothing was left to stop the container, and the main thread was
-        // already blocked in `wait_with_output()` with no timeout of its
-        // own, so a genuinely hung container hung the dispatch FOREVER: the
-        // safety net failing open in exactly the case it exists for.
         let dir = TempDir::new().unwrap();
-        // `docker ps` succeeds and reports the container STILL RUNNING, so
-        // "it was already gone" is ruled out — every failure here is a real
-        // failure to stop a live container.
         let (record_path, prev_path) =
             install_failing_docker(&dir, "darkmux-test-container-2232-hung\n", 0);
 
@@ -20509,9 +16928,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             "the retries must ESCALATE from `docker kill` to `docker rm -f` rather than \
              repeating one verb that is already failing"
         );
-        // (#2232, #3112) The liveness probe lists RUNNING containers only (an
-        // exited one is not alive) by the exact name, anchored both ends (a
-        // container whose name merely contains this one is not it).
         let probes: Vec<&str> = recorded.lines().filter(|l| l.starts_with("ps ")).collect();
         assert!(!probes.is_empty(), "the probe ran: {recorded:?}");
         for probe in probes {
@@ -20531,11 +16947,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn kill_container_persistently_gives_up_loudly_not_silently() {
-        // (#2232) A safety net that gives up QUIETLY is the failure mode this
-        // issue is about. When the retries are exhausted the operator must be
-        // told, by name, that a container may still be running and holding a
-        // model load — and a CONFIRMED kill must stay silent so the warning
-        // means something when it does appear.
         let gave_up = KillOutcome::Unconfirmed {
             attempts: 5,
             last_error: "Error response from daemon: dockerd is busy".to_string(),
@@ -20570,19 +16981,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn kill_container_persistently_stops_once_the_container_is_confirmed_gone() {
-        // (#2232) The false-alarm guard. A container that exited naturally in
-        // the watchdog's final race window makes `docker kill` fail with
-        // "is not running" — indistinguishable from a transient daemon error
-        // by exit code alone. A `docker ps` that saw the container running
-        // and then sees it gone is the evidence that it genuinely stopped,
-        // and it must end the loop rather than burning five attempts and
-        // crying wolf.
-        //
-        // Round 2 rewrote this test: it used to install a `docker ps` that
-        // answered empty from the FIRST call and assert `Confirmed`, which
-        // encoded the fail-open — an empty `ps` alone cannot tell "exited"
-        // from "never created". The observation has to come first, so the
-        // fake now reports the container running on probe 1 and gone after.
         let dir = TempDir::new().unwrap();
         let (record_path, prev_path) =
             install_docker_with_ps_sequence(&dir, "darkmux-test-container-2232-gone\n", "");
@@ -20608,10 +17006,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn kill_container_persistently_fails_closed_when_the_liveness_check_is_unavailable() {
-        // (#2232) The liveness check must never be the new way to fail open.
-        // When dockerd is unreachable, `docker ps` ALSO fails — and a failed
-        // check is not evidence of anything. Only a successful, empty `ps`
-        // proves the container stopped; anything else keeps retrying.
         let dir = TempDir::new().unwrap();
         let (_record_path, prev_path) = install_failing_docker(&dir, "", 1);
 
@@ -20630,8 +17024,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn kill_container_persistently_does_not_retry_a_kill_that_worked() {
-        // (#2232) The cost side: a healthy kill must still be exactly one
-        // `docker kill`, with no liveness probe and no extra subprocesses.
         let dir = TempDir::new().unwrap();
         let (record_path, prev_path) = install_fake_docker(&dir);
 
@@ -20651,27 +17043,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn kill_container_persistently_does_not_confirm_a_container_it_never_saw() {
-        // (#2232, round 2) THE FAIL-OPEN IN THE FIX. `docker ps --quiet
-        // --filter name=^X$` answers "exit 0, empty stdout" for a container
-        // that has never been created, exactly as it does for one that ran
-        // and exited — so the liveness probe read "does not exist yet" as
-        // "stopped" and settled `Confirmed { attempts: 1 }`, silently, after
-        // which the WATCHDOG THREAD RETURNED.
-        //
-        // Reachable path: `darkmux dispatch <role> --image rust:latest` with
-        // that image uncached. Only the darkmux image is pre-pulled, so the
-        // BYO image is pulled inline by `docker run` with no container
-        // existing yet, while `inactivity_deadline` is already armed. A pull
-        // longer than the inactivity budget fires the watchdog against a
-        // container that does not exist — and the watchdog retires. The pull
-        // then finishes and the dispatch ran UNWATCHED, with the main thread
-        // parked in `wait_with_output()` and nothing left that could kill it:
-        // #2232's own fail-open, reached through #2232's own fix. (#2252: the
-        // watchdog now re-arms on an `Absent` kill instead of retiring.)
-        //
-        // `Confirmed` must mean "was observed running, now stopped". NEVER
-        // OBSERVED is a different state, and its correct action is to keep
-        // watching, not to retire.
         let dir = TempDir::new().unwrap();
         let (record_path, prev_path) = install_absent_container_docker(&dir);
 
@@ -20703,10 +17074,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
              container that may still be running"
         );
 
-        // The operator-visible text must not claim a kill that did not
-        // happen, and must not raise the "may still be running and holding
-        // its model load" alarm either — docker said, repeatedly and
-        // conclusively, that there was no such container.
         let marker = inactivity_timeout_stderr(
             &docker_sandbox("darkmux-dispatch-absent-2232"),
             600,
@@ -20725,7 +17092,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
         assert!(marker.contains("boom"), "the original stderr must be preserved: {marker}");
 
-        // Same split on the watchdog's own stderr line.
         let warning = outcome
             .warning(&docker_sandbox("darkmux-dispatch-absent-2232"))
             .expect("a watchdog that found nothing to kill must still say so, never go silent");
@@ -20742,12 +17108,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn kill_container_persistently_stays_alarmed_when_docker_never_answered() {
-        // (#2232, round 2) The boundary of `Absent`. "We never saw it" is
-        // only honest when docker was actually ANSWERING — a probe that
-        // failed tells us nothing, and downgrading that to `Absent` would
-        // suppress the "may still be running" alarm in the very case where
-        // the container most plausibly IS running. `Absent` requires positive
-        // absence evidence; anything less stays `Unconfirmed`.
         let dir = TempDir::new().unwrap();
         let (_record_path, prev_path) = install_failing_docker(&dir, "", 1);
 
@@ -20766,9 +17126,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    /// (#3581 review) Each attempt's error names the step it ran: past the
-    /// escalation the step is the remove, so a silent failure there names
-    /// `docker rm -f`, never the kill.
     #[test]
     #[serial]
     fn a_silent_failure_names_the_step_that_failed() {
@@ -20787,22 +17144,12 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(last_error, "`docker rm -f darkmux-test-container-3581-silent` exited without a message (exit status: 1)");
     }
 
-    /// The un-overridden budget the disposition tests are about — they
-    /// assert WHICH kill story the text tells, not where the number came
-    /// from (that is
-    /// `inactivity_timeout_stderr_names_the_knob_that_set_the_budget`).
     fn builtin_budget_source() -> crate::dispatch_internal::InactivityBudgetSource {
         crate::dispatch_internal::InactivityBudgetSource::Resolved(
             darkmux_types::config_access::Source::BuiltIn,
         )
     }
 
-    /// (#2480 review, finding 5) The remedy sentence has to name the knob
-    /// that actually set THIS dispatch's budget. It used to advise
-    /// `DARKMUX_INACTIVITY_TIMEOUT_SECONDS=<N>` unconditionally — which on a
-    /// `--timeout 45` dispatch points the operator at a setting `--timeout`
-    /// outranks, so following the advice would not have changed the number
-    /// they just watched expire.
     #[test]
     fn inactivity_timeout_stderr_names_the_knob_that_set_the_budget() {
         let from_cli = inactivity_timeout_stderr(
@@ -20853,10 +17200,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
 
     #[test]
     fn inactivity_timeout_stderr_admits_when_the_container_was_not_confirmed_stopped() {
-        // (#2232) The marker used to assert flatly that the container "was
-        // killed by the watchdog" — a claim with no evidence behind it, and
-        // false in exactly the case that matters. When the kill could not be
-        // confirmed the operator-visible text must say so.
         let confirmed = inactivity_timeout_stderr(
             &docker_sandbox("darkmux-test-container-2232-x"),
             600,
@@ -20911,29 +17254,10 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn watchdog_finalize_kill_publishes_absent_and_warns_when_no_container_was_found() {
-        // (#2232, round 3) THE UNCOVERED CALL SITE. `KillOutcome::warning`
-        // and `inactivity_timeout_stderr` were unit-tested as pure functions,
-        // which pinned the BRANCHES and left the code that CHOOSES between
-        // them — three statements inline in a `thread::spawn` closure — with
-        // no test at all. Both of these mutations passed the whole 1029-test
-        // crate suite before this test existed:
-        //
-        //   W1: store a hardcoded `KillDisposition::Confirmed.code()` instead
-        //       of the outcome's own → the operator-visible marker claims
-        //       "was killed by the watchdog" in the Absent AND Unconfirmed
-        //       cases, which is the precise lie #2232 exists to fix.
-        //   W2: drop the `eprintln!` → the watchdog gives up SILENTLY, which
-        //       is #2232's own headline failure mode.
-        //
-        // The absent-container case pins both at once: the disposition it
-        // must publish is not the one W1 hardcodes, and it must return a
-        // warning W2 would swallow.
         let dir = TempDir::new().unwrap();
         let (_record_path, prev_path) = install_absent_container_docker(&dir);
 
-        // Seeded with `Confirmed` — the value W1 would leave standing — so a
-        // pass proves the store actually carried the OUTCOME across, rather
-        // than the atomic merely happening to hold the right byte.
+        // Seeded with `Confirmed`, the value a hardcoded store would leave, so a pass proves the outcome was stored.
         let disposition = super::AtomicU8::new(KillDisposition::Confirmed.code());
         let warning = watchdog_finalize_kill(
             &docker_sandbox("darkmux-dispatch-finalize-absent-2232"),
@@ -20959,9 +17283,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    /// (#3581 review) The watchdog's give-up for a sandbox on the host names
-    /// that sandbox: `watchdog_finalize_kill` hands the warning the dispatch's
-    /// own handle, never a container's.
     #[test]
     #[serial]
     fn watchdog_finalize_kill_warns_about_an_on_host_sandbox_in_its_own_words() {
@@ -20979,16 +17300,10 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     #[test]
     #[serial]
     fn watchdog_finalize_kill_publishes_confirmed_and_stays_quiet_on_a_healthy_kill() {
-        // (#2232, round 3) The other half of the call site, and the reason
-        // the warning means anything: a kill that actually worked must
-        // publish `Confirmed` — so the marker MAY say the container was
-        // killed — and must return `None`, so the operator's stderr stays
-        // clean and a warning that does appear is signal.
         let dir = TempDir::new().unwrap();
         let (record_path, prev_path) = install_fake_docker(&dir);
 
-        // Seeded with `Unconfirmed` — the production initial value (#2232
-        // round 3, fail closed) — so a pass proves the store ran.
+        // Seeded with `Unconfirmed`, the production initial value, so a pass proves the store ran.
         let disposition = super::AtomicU8::new(KillDisposition::Unconfirmed.code());
         let warning =
             watchdog_finalize_kill(&docker_sandbox("darkmux-dispatch-finalize-ok-2232"), TEST_BACKOFF, &disposition);
@@ -21015,23 +17330,13 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
 
     #[test]
     fn kill_disposition_survives_the_atomic_round_trip() {
-        // (#2232, round 2) The disposition crosses from the watchdog thread
-        // to the main thread as a `u8` in an atomic, and it is the only thing
-        // deciding whether the operator-visible marker claims a kill. A
-        // mis-mapped code would make it lie silently, so pin the round trip.
         for d in
             [KillDisposition::Confirmed, KillDisposition::Absent, KillDisposition::Unconfirmed]
         {
             assert_eq!(KillDisposition::from_code(d.code()), d, "round trip for {d:?}");
         }
         assert_eq!(KillDisposition::from_code(0), KillDisposition::Confirmed, "0 is Confirmed");
-        // (#2232, round 3) The catch-all must FAIL CLOSED. `Confirmed` is the
-        // only disposition that licenses the marker to claim a kill happened,
-        // so no unaccounted-for byte may decay into it — not a future variant
-        // an older reader does not know, not an atomic left at some other
-        // value. Unreachable today (the watchdog writes only 0/1/2) and
-        // costless to keep that way; the production initial value is
-        // `Unconfirmed` for the same reason.
+        // (#2232) Fails closed: no unknown byte decays into `Confirmed`, the only disposition that licenses a kill claim.
         assert_eq!(
             KillDisposition::from_code(7),
             KillDisposition::Unconfirmed,
@@ -21039,7 +17344,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    // ─── (#2413) build_machine_scoped_telemetry_record — no session fields ─
 
     #[serial]
     #[test]
@@ -21064,9 +17368,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             thermal: Some(ThermalSample { state: "fair".into(), cpu_speed_limit_pct: 90 }),
             power: Some(PowerSample::rails(800.0, 100.0, 0.0)),
             sensors: None,
-            // (#2705) The charge half of the machine-scoped telemetry
-            // payload — asserted below alongside every other field, so the
-            // record's full shape stays pinned in one place.
             battery: Some(BatterySample {
                 charge_pct: 64,
                 on_ac: false,
@@ -21079,8 +17380,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(rec.action, darkmux_flow::FlowAction::MachineTelemetry);
         assert!(matches!(rec.category, darkmux_flow::Category::Machinery));
         assert_eq!(rec.source, Some(darkmux_flow::FlowSource::Host));
-        // (#2413) The whole point: no dispatch-scoped fields on a
-        // machine-scoped record.
         assert!(rec.mission_id.is_none(), "machine-scoped: no mission context");
         assert!(rec.phase_id.is_none(), "machine-scoped: no phase context");
         assert!(rec.session_id.is_none(), "machine-scoped: no session_id");
@@ -21097,9 +17396,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(payload["thermal"]["cpu_speed_limit_pct"], 90);
         assert_eq!(payload["power_mw"]["total"], 900);
         assert_eq!(payload["cpu_clusters"][0]["name"], "Super");
-        // (#2705) The charge half. HEALTH is deliberately absent from this
-        // record: it moves over weeks and rides its own hourly
-        // `machine.battery_health` record, never the telemetry curve.
+        // (#2705) Health is deliberately absent: it rides its own hourly `machine.battery_health` record.
         assert_eq!(payload["battery"]["charge_pct"], 64);
         assert_eq!(payload["battery"]["on_ac"], false);
         assert_eq!(payload["battery"]["minutes_to_empty"], 121);
@@ -21108,28 +17405,15 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             "health must not ride the 2s telemetry cadence: {payload}"
         );
         assert!(payload.get("context").is_none(), "no record_context merge — this record has no dispatch to key to");
-        // (#2779) A REAL run stamps nothing — the field's absence here is
-        // what makes its presence meaningful on the record below.
         assert!(
             payload.get("simulated_host_source").is_none(),
             "a real-hardware reading must carry no simulation marker at all: {payload}"
         );
     }
 
-    // ─── (#2779) machine.telemetry carries the simulation marker ─────────
 
-    /// The machine-SCOPED telemetry record is the one that leaves this
-    /// machine. A dispatch run under `DARKMUX_HOST_SOURCE_SCRIPT` acquires
-    /// `host_sampler_lock` and becomes the machine's sole `machine.telemetry`
-    /// emitter for its lifetime, and with Redis enabled those records ride
-    /// the fleet stream to another machine's machine lens — which, unstamped,
-    /// would show this laptop hitting `critical` with nothing in the data
-    /// saying otherwise.
-    ///
-    /// Driven through the `_with` split rather than the wrapper for the
-    /// reason that split exists: the process-wide provenance is a `OnceLock`
-    /// read of an env var and resolves `Real` in every test process, so the
-    /// branch that matters would be reachable from no test.
+    /// Through the `_with` split: the process-wide provenance is a `OnceLock` that resolves `Real` in every test
+    /// process.
     #[test]
     fn machine_scoped_telemetry_stamps_the_scenario_when_the_readings_are_scripted() {
         use crate::host_probe::{build_machine_scoped_telemetry_record_with, HostSampleFull, ThermalSample};
@@ -21154,9 +17438,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             "a scripted machine.telemetry record must name the scenario that produced it: {payload}"
         );
 
-        // The real branch, on the SAME builder: absent, never `false`,
-        // never `null`. The flow-record surface's whole contract is that
-        // presence alone answers "were these readings real".
         let real = build_machine_scoped_telemetry_record_with(&sample, 12_345, 5000, &Provenance::Real);
         let real_payload = real.payload_json();
         assert!(
@@ -21164,9 +17445,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             "real readings must be stamped with nothing at all, not with a null: {real_payload}"
         );
 
-        // A NAMED scenario that could not be loaded is reading real
-        // hardware (the safe direction), so it must not be marked either —
-        // stamping there would label real readings as simulated.
         let unavailable = build_machine_scoped_telemetry_record_with(
             &sample,
             12_345,
@@ -21182,9 +17460,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    /// (#3022) A `machine.telemetry` record states the fleet position this
-    /// machine declares, read from the same accessor the card and the
-    /// presence beat read, so an archive says which machine was the hub.
     #[serial_test::serial]
     #[test]
     fn machine_scoped_telemetry_states_the_declared_fleet_mode() {
@@ -21202,12 +17477,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(rec.payload_json()["fleet_mode"], "hub");
     }
 
-    // ─── (#2779) the tailer's dispatch.rest carries the marker ───────────
 
-    /// The record reporting the rest the run ACTUALLY took — the pace
-    /// file's own `reason` and thermal `state` forwarded onto the flow
-    /// stream. The most pacing-ish record in the system, so an unstamped
-    /// one falsifies the contract exactly where it is loudest.
     #[test]
     fn the_tailers_dispatch_rest_stamps_the_scenario_and_still_forwards_reason_and_state() {
         use crate::host_source::Provenance;
@@ -21222,8 +17492,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         };
         let darkmux_trajectory::TrajectoryEvent::Rest(rest) = ev(event) else { panic!("a rest") };
         let p = serde_json::to_value(super::runtime_rest_payload(&rest, 45_000, 3, &scripted)).unwrap();
-        // The forwarding this function already owed, asserted here so the
-        // stamp cannot be added by quietly replacing the payload.
         assert_eq!(p["ms"], 30_000);
         assert_eq!(p["turn"], 4);
         assert_eq!(p["rest_ms"], 45_000);
@@ -21235,8 +17503,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             "a rest taken on scripted readings must say so: {p}"
         );
 
-        // Real readings: absent, and `state` still omitted (not nulled)
-        // when the runtime's event carries none.
         let plain = serde_json::json!({ "type": "runtime.rest", "seq": 1, "ms": 500 });
         let darkmux_trajectory::TrajectoryEvent::Rest(plain) = ev(plain) else { panic!("a rest") };
         let p = serde_json::to_value(super::runtime_rest_payload(&plain, 500, 1, &Provenance::Real)).unwrap();
@@ -21248,14 +17514,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    // ─── (#2779) host-derived records outside the `dispatch.rest` family ──
 
-    /// The stamp for records the sampler thread builds outside the two
-    /// `emit_rest` closures. `emit_rest` stamps inline; these could not,
-    /// and were missed by the #2779 retrofit — `thermal.stop_unresolved`
-    /// carries the thermal `state` verbatim, `battery.pause_unsupported`
-    /// carries `charge_pct`, and BOTH are `Level::Warn`. A scenario file
-    /// made either of them indistinguishable from the real thing.
     #[test]
     fn host_derived_payload_names_the_scenario_and_leaves_a_real_reading_unmarked() {
         use crate::host_source::Provenance;
@@ -21302,11 +17561,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    /// (C3) The `thermal.stop_unresolved` payload, pinned by BEHAVIOR.
-    /// Both emission sites live on the sampler thread of a live dispatch
-    /// where no in-process test reaches them, so the payload was extracted
-    /// the way `runtime_rest_payload` was — and is asserted on the same way:
-    /// the fields it owes, plus the stamp, at each provenance.
     #[test]
     fn thermal_stop_unresolved_carries_the_state_and_names_a_scripted_source() {
         use crate::host_source::Provenance;
@@ -21332,10 +17586,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    /// (C3) The `battery.pause_unsupported` payload, pinned by behavior for
-    /// the same reason. `Level::Warn` at the call site: the operator asked
-    /// for a pause and is not getting one, on numbers that a scenario file
-    /// can fabricate.
     #[test]
     fn battery_pause_unsupported_carries_the_charge_and_names_a_scripted_source() {
         use crate::host_source::Provenance;
@@ -21366,10 +17616,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    /// (#3450, operator "Stop all") The tier-5 records name the engine
-    /// servers the breaker stopped, and the ones it could not, beside the LM
-    /// Studio sweep; when LM Studio could not even be listed, the servers it
-    /// still stopped are named on the failure record.
     #[test]
     fn the_tier5_records_name_the_engine_servers_it_stopped() {
         use darkmux_profiles::ownership::{EjectFailure as Fail, EjectSummary, EjectedServer, ServerEjectSummary};
@@ -21404,17 +17650,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(only[0]["skipped_servers"][0]["endpoint"], "gone", "{}", only[0]);
     }
 
-    /// (C3) The tier-5 eject records, pinned by behavior through the seam
-    /// that made it possible. `tier5_eject_on_critical` itself cannot be
-    /// driven in-process — it shells out to `lms` to unload real residents
-    /// — but its emitter WRAPPER can, with a collecting closure, and that
-    /// is where the stamping lives.
-    ///
-    /// All three of that function's emissions go through one wrapper, so
-    /// one test covers `thermal.tier5_eject` and both
-    /// `thermal.tier5_eject_failed` paths. A token count cannot tell a real
-    /// stamp from a decoy call beside a bare `emit`; reading the payload
-    /// back can.
+    /// `tier5_eject_on_critical` shells out to `lms`, so its emitter wrapper is driven with a collecting closure.
     #[test]
     fn the_tier5_emitter_stamps_every_record_that_passes_through_it() {
         use crate::host_source::Provenance;
@@ -21467,12 +17703,10 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
                  real residents — the record must say the cause was fabricated: {payload}"
             );
         }
-        // …and the record's own fields survive the wrapping.
         assert_eq!(seen[0].1["user_loaded_count"], 0);
         assert_eq!(seen[1].1["error"], "lms unreachable");
         drop(seen);
 
-        // Real hardware: forwarded, unmarked.
         let collected_real: Mutex<Vec<(String, serde_json::Value)>> = Mutex::new(Vec::new());
         let sink_real = |payload: darkmux_flow::Payload| {
             collected_real
@@ -21489,17 +17723,8 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    /// The wiring check that behavior cannot reach: that the five records
-    /// above are built by the stamping builders rather than by an inline
-    /// `json!` beside them. A physical source check, for the same reason
-    /// `the_dispatch_prints_the_simulated_source_warning_at_sampler_start`
-    /// below is one — the call sites are on a live dispatch's sampler
-    /// thread.
-    ///
-    /// Named builders rather than a raw `host_derived_payload` count: a
-    /// count could be satisfied by a decoy call next to a bare emit, while
-    /// these names appear only where the record is actually built, and each
-    /// one's payload is pinned by a behavioral test above.
+    /// A source check: the call sites run on a live dispatch's sampler thread. Builders by name, since a count
+    /// could be met by a decoy call beside a bare emit.
     #[test]
     fn every_host_derived_record_in_this_module_is_built_by_a_stamping_builder() {
         let src = include_str!("dispatch_internal.rs");
@@ -21516,28 +17741,16 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
                  call site."
             );
         }
-        // The tier5 wrapper is a shadowing binding rather than a builder
-        // call, so it is pinned by its exact line instead of by a count.
+        // The tier5 wrapper is a shadowing binding, not a builder call, so it is pinned by its exact line.
         assert!(
             src.contains("let emit = stamping_emitter(emit, crate::host_source::provenance());"),
             "tier5_eject_on_critical must shadow its `emit` parameter with the stamping wrapper —              without it all three of its records emit unstamped, and the behavioral test above              still passes because it drives the wrapper directly"
         );
     }
 
-    // ─── (#2779) the dispatch-start warning is actually wired ────────────
 
-    /// A physical source check, for the reason
-    /// `the_host_probe_advances_the_source_by_its_own_measured_interval`
-    /// and `a_critical_breaker_event_is_what_tier_five_s_eject_keys_on`
-    /// are: the warning prints from the sampler thread of a LIVE dispatch,
-    /// off a process-wide `OnceLock` that resolves `Real` in any test
-    /// process, so no in-process test can reach it.
-    ///
-    /// It is the second of the four "never fake silently" surfaces and the
-    /// only one an operator sees without asking. Deleting it leaves every
-    /// `darkmux-crew` test green while a scripted dispatch starts in
-    /// silence — which is how it came to be the one provenance surface
-    /// pinned by nothing.
+    /// A source check: the warning prints from a live dispatch's sampler thread, off a `OnceLock` that resolves
+    /// `Real` in any test process.
     #[test]
     fn the_dispatch_prints_the_simulated_source_warning_at_sampler_start() {
         let src = include_str!("dispatch_internal.rs");
@@ -21549,16 +17762,9 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    // ─── (#2413) dispatch() emits ZERO retired-emitter records ───────────
 
     #[test]
     fn dispatch_side_sampler_never_builds_telemetry_process_records() {
-        // (#2413 neighbor check) The retired per-dispatch `telemetry.process`
-        // emitter had no standalone builder function to unit-test directly
-        // (it built its payload inline in the sampler loop) — this test
-        // documents the mechanical proof instead: the action string no
-        // longer appears anywhere in this module's source, so it cannot be
-        // emitted by any code path in it.
         let src = include_str!("dispatch_internal.rs");
         assert!(
             !src.contains("\"telemetry.process\""),
@@ -21566,7 +17772,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    // ─── (#2111) host_window — the dispatch-summary flow-record field ─
 
     #[test]
     fn host_window_reaches_the_envelope_with_the_flattened_summary_shape() {
@@ -21601,29 +17806,17 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["host_window"]["thermal_worst_state"], "serious");
         assert_eq!(v["host_window"]["min_cpu_speed_limit_pct"], 62);
-        // above_nominal_ms uses left-Riemann duty: a gap counts only when
-        // the sample that STARTS it is non-nominal. Here sample 0 (at
-        // t=0) IS nominal and sample 1 (at t=8000) is serious, so the
-        // nominal→serious gap contributes 0 — the elevated state hasn't
-        // been observed to persist for any measured interval yet.
+        // Left-Riemann duty: a gap counts only when its starting sample is non-nominal, so nominal to serious adds 0.
         assert_eq!(v["host_window"]["above_nominal_ms"], 0);
         assert_eq!(v["host_window"]["samples"], 5);
         assert_eq!(v["host_window"]["span_ms"], 8000, "2000ms interval * 4 gaps across 5 samples");
         let total = &v["host_window"]["power_mw_total"];
-        // Two readings, 1100mW and 3100mW: mean (1100+3100)/2 = 2100.0;
-        // nearest-rank p95 of a 2-element sorted set is the larger, 3100;
-        // max is 3100.
+        // Mean 2100.0; the nearest-rank p95 of two readings is the larger, 3100.
         assert_eq!(total["mean"], 2100.0);
         assert_eq!(total["p95"], 3100);
         assert_eq!(total["max"], 3100);
     }
 
-    /// (#2774 review F4) The two ladder fields were pinned by NOTHING:
-    /// deleting both lines from `host_window` left the crate green,
-    /// because every call-site test threaded `ThermalLadderSummary::
-    /// default()` and asserted on the other keys. This threads DISTINCT,
-    /// non-default values and asserts both reach the envelope — so a
-    /// deletion, a swap of the two keys, or a wrong field goes red.
     #[test]
     fn the_thermal_ladder_numbers_reach_the_envelope_distinctly() {
         let stats = super::reduce_host_stats(&worked_samples());
@@ -21652,9 +17845,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         );
     }
 
-    /// The same two numbers on the FLOW RECORD path, which is a separate
-    /// builder — #2111's own history says a `host_window` insert deleted
-    /// from one of these two paths left the other's coverage green.
     #[test]
     fn the_thermal_ladder_numbers_reach_the_flow_record_distinctly() {
         let stats = super::reduce_host_stats(&worked_samples());
@@ -21678,10 +17868,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(payload["host_window"]["thermal_duty_delay_ms"], 240_000, "{payload}");
     }
 
-    /// (#2774 review C3) A PANICKED sampler must leave both fields `null`,
-    /// not `0` — `0 episodes / 0 ms` is not a reachable live reading (the
-    /// delay never drops below the configured base), so zeros would read
-    /// as "measured, and never throttled."
     #[test]
     fn a_lost_thermal_ladder_reads_as_null_not_zero() {
         let stats = super::reduce_host_stats(&worked_samples());
@@ -21718,8 +17904,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert!(v.get("host_window").is_none(), "unsampled must omit host_window, never zero it");
     }
 
-    // ─── (#2111 review finding) build_dispatch_complete_payload — host_window
-    //     reaches the FLOW RECORD, not just the envelope ─────────────────────
 
     #[test]
     fn build_dispatch_complete_payload_carries_host_window_on_success() {
@@ -21761,21 +17945,10 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(payload["host_window"]["samples"], 5);
         assert_eq!(payload["wall_ms"], 1000);
         assert_eq!(payload["result_class"], "ok");
-        // (#1444) No call reported reasoning or cached tokens (a local
-        // dispatch): `null`, never a fabricated `0` that would read as
-        // "measured, zero reasoning burn".
         assert!(payload["reasoning_tokens"].is_null());
         assert!(payload["cached_tokens"].is_null());
     }
 
-    /// (#1444) When a call DOES report a reasoning/cached figure (a hosted
-    /// reasoning-family dispatch), the payload surfaces it as a real number,
-    /// never silently dropped. (#2263) The token fields are THIS execution's
-    /// own (the fold of its trajectory); a resumed run's whole-task view is
-    /// the turn and compaction count only, the checkpoint it resumed from
-    /// plus what it recorded. The whole-task token totals are gone: tokens
-    /// are the sum of usage records, which a reader sums over the runs it
-    /// wants.
     #[test]
     fn build_dispatch_complete_payload_carries_reasoning_and_cached_tokens_when_present() {
         let stats = super::reduce_host_stats(&[]);
@@ -21813,11 +17986,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         }
     }
 
-    /// (#3121) A container dispatch that ended mid-run (a signal, a scoped
-    /// stop, a failed wait): its terminal is a `dispatch.error` at `Error`
-    /// level naming that error and counting the turns it finished, from the
-    /// same trajectory fold the clean path reads, instead of the bookend
-    /// guard's "early return or panic" with 0 turns.
     #[test]
     fn a_dispatch_ended_mid_run_closes_as_an_error_naming_it_with_the_turns_it_finished() {
         let mut summary = super::TrajectorySummary::default();
@@ -21843,10 +18011,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         }
     }
 
-    /// (#3121) Both mid-run exits of a container dispatch
-    /// (`supervise_container`) close their bookend through
-    /// that terminal before returning, so the guard's Drop fallback never
-    /// writes one for them. Source-pinned: both need a live container.
+    /// Source-pinned: both exits need a live container.
     #[test]
     fn both_mid_run_exits_close_their_bookend_with_the_ended_terminal() {
         let full = include_str!("dispatch_internal.rs");
@@ -21865,10 +18030,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         }
     }
 
-    /// (#2903) Feed `model.completed` events through the REAL tailer, then
-    /// build the complete payload from the summary it accumulated. Shared by
-    /// the two tests below so both exercise the live accumulation path, not
-    /// a hand-built summary that could encode the answer.
+    /// Through the real tailer, so neither test reads a hand-built summary that could encode the answer.
     fn complete_payload_after_turns(session: &str, events: &[&str]) -> serde_json::Value {
         let tmp = TempDir::new().unwrap();
         let mut state = super::TailerState::new_for_test(
@@ -21897,15 +18059,8 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         .unwrap()
     }
 
-    /// (#2903) The complete record's `total_tokens` takes the SAME
-    /// precedence as the per-turn `telemetry.tokens` records
-    /// (`turn_tokens_payload`): the provider's own total wins, the sum is
-    /// the fallback. The first turn's figures are a real recorded shape
-    /// (#1444's corpus: `prompt=9970 completion=128 total=11598`), a
-    /// provider billing a third token class outside `completion_tokens`;
-    /// the second turn reports no total, so it contributes its sum. The
-    /// complete total must equal the sum of the per-turn totals, never the
-    /// recomputed prompt+completion (10248), which drops 1500 tokens.
+    /// The first turn is a recorded shape (#1444: prompt 9970, completion 128, total 11598); the second reports
+    /// no total.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record()
     fn build_dispatch_complete_payload_total_tokens_prefers_the_provider_total() {
@@ -21924,13 +18079,10 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(per_turn_sum, 11598 + 150);
         assert_eq!(payload["total_tokens"], 11598 + 150, "provider total must win over prompt+completion");
         assert_eq!(payload["total_tokens"].as_u64().unwrap(), per_turn_sum, "complete and per-turn records must agree");
-        // prompt/completion keep their meaning: still the plain sums.
         assert_eq!(payload["prompt_tokens"], 9970 + 100);
         assert_eq!(payload["completion_tokens"], 128 + 50);
     }
 
-    /// (#2903) The fallback half: no turn reports a provider total, so the
-    /// complete record's `total_tokens` is prompt+completion.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record()
     fn build_dispatch_complete_payload_total_tokens_falls_back_to_the_sum() {
@@ -22011,9 +18163,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     
 }
 
-    // (#2268) The requested tool list rides on the dispatch-start record —
-    // `null` when the role declares no palette (full catalog), the names
-    // otherwise — so a request/advertised gap is visible in the artifact.
     #[serial]
     #[test]
     fn dispatch_start_payload_carries_tools_requested_or_null() {
@@ -22046,10 +18195,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(some["tools_requested"], serde_json::json!(["read", "search", "bash", "create_finding"]));
     }
 
-    // (#2268) The host half of the end-to-end claim: the crawler role's
-    // palette must reach the runtime as `read,search,bash,create_finding`.
-    // Pinned here so a palette or mapping change that drops create_finding
-    // fails a host test, not a crawl.
     #[test]
     fn allowed_tools_crawler_palette_names_create_finding_last() {
         let p = palette(&["read", "exec", "create_finding"], &["edit", "write", "process"]);
@@ -22057,14 +18202,8 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(result, vec!["read", "search", "bash", "create_finding"]);
     }
 
-    // (#2268, review rounds 2-3) The REAL builtin crawler manifest, not a
-    // hand-written mirror of it: a change to templates/builtin/roles/
-    // crawler.json that drops create_finding from `allow` (or moves it to
-    // `deny`) must fail here, not surface as a crawl with no output channel.
-    // Read through `loader::builtin_role`, which parses the EMBEDDED JSON and
-    // nothing else — `load_roles()` merges the operator's user tier first,
-    // and review proved a local `crawler.json` override flips a test that
-    // goes through it, in either direction.
+    // (#2268) `loader::builtin_role` reads only the embedded JSON; `load_roles()` would merge
+    // the operator's user tier first.
     #[test]
     fn the_builtin_crawler_manifest_reaches_the_runtime_with_create_finding() {
         let crawler = crate::loader::builtin_role("crawler")
@@ -22076,21 +18215,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
 
 
 
-// ─── #2318: consecutive dispatches on one profile re-issued `lms load` ───
-//
-// Six `dispatch.internal` steps grew in one phase on profile `coder-qwen38`
-// (`qwen/qwen3.8-27b` @ n_ctx 262144). One completed; the other five errored
-// before dispatch with `lms load` refusing:
-//
-//   Error: A model with identifier darkmux:qwen/qwen3.8-27b already exists.
-//
-// The filed hypothesis was that a `/` in the model id defeats the resident
-// match. `slash_bearing_resident_is_recognized` below is that hypothesis
-// written as a test, over the machine's REAL `lms ps` row — it passes, so the
-// hypothesis is false. The mission's own step records name the real cause: all
-// six steps ran as concurrent siblings in one wave, every one of them read
-// residency before any load had landed, and every one of them then minted the
-// same identifier and called `lms load`.
 
 /// The verbatim `lms ps --json` row for the resident in the failing run.
 fn ps_row_2318() -> darkmux_types::LoadedModel {
@@ -22114,8 +18238,6 @@ fn pm_2318() -> darkmux_types::ProfileModel {
 
 #[test]
 fn slash_bearing_resident_is_recognized() {
-    // The CONTROL for the filed hypothesis. A slash-bearing id is owned,
-    // matched and ctx-sufficient exactly like a slash-free one.
     let row = ps_row_2318();
     assert!(darkmux_gestalt::is_darkmux_owned(&row.identifier));
     assert_eq!(
@@ -22128,7 +18250,6 @@ fn slash_bearing_resident_is_recognized() {
         "qwen/qwen3.8-27b",
         None
     ));
-    // The slash-free id the same mission's seven `dispatch.unit` steps used.
     assert!(crate::dispatch_internal::is_reloadable_target(
         "qwen3.6-35b-a3b-turboquant-mlx",
         "darkmux:qwen3.6-35b-a3b-turboquant-mlx",
@@ -22139,8 +18260,6 @@ fn slash_bearing_resident_is_recognized() {
 
 #[test]
 fn planner_reuses_a_slash_bearing_resident() {
-    // Planner-level control: the gestalt residency arbiter reaches Reuse for
-    // the slash-bearing row, no load action.
     let row = ps_row_2318();
     let resident = darkmux_gestalt::ResidentFact {
         identifier: row.identifier.clone(),
@@ -22170,7 +18289,6 @@ fn identifier_already_resident_classifies_the_real_refusal() {
         "`lms load` exited with exit status: 1: Error: A model with identifier \
          darkmux:qwen/qwen3.8-27b already exists."
     ));
-    // Unrelated load failures must NOT take the reuse arm.
     assert!(!crate::dispatch_internal::identifier_already_resident(
         "`lms load` exited with exit status: 1: Error: insufficient memory"
     ));
@@ -22182,10 +18300,6 @@ fn identifier_already_resident_classifies_the_real_refusal() {
 #[test]
 #[serial_test::serial]
 fn concurrent_siblings_issue_exactly_one_load() {
-    // RED before the fix: six sibling steps, model absent, every thread reads
-    // residency before any load lands → six `lms load` calls against the same
-    // identifier, five of which LMStudio refuses. GREEN after: the preflight
-    // serializes, so one loads and five reuse.
     use std::sync::{Arc, Mutex};
     let resident: Arc<Mutex<Vec<darkmux_types::LoadedModel>>> = Arc::new(Mutex::new(Vec::new()));
     let loads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -22201,13 +18315,8 @@ fn concurrent_siblings_issue_exactly_one_load() {
                     &|| resident.lock().unwrap().clone(),
                     &|_| Ok(()),
                     &|_key, identifier, _n_ctx| {
-                        // Every ATTEMPT is recorded, not just the one that
-                        // wins: six siblings each launching a 16 GB `lms load`
-                        // of the same weights is the defect, whether or not the
-                        // losers later recover.
                         loads.lock().unwrap().push(identifier.to_string());
-                        // The host admits the first load of an identifier and
-                        // refuses every later one, exactly as LMStudio did.
+                        // The host admits the first load of an identifier and refuses every later one, as LM Studio did.
                         let mut held = resident.lock().unwrap();
                         if held.iter().any(|m: &darkmux_types::LoadedModel| m.identifier == identifier) {
                             anyhow::bail!(
@@ -22215,8 +18324,7 @@ fn concurrent_siblings_issue_exactly_one_load() {
                                  identifier {identifier} already exists."
                             );
                         }
-                        // A real load is not instantaneous; the window it opens
-                        // is the whole bug.
+                        // A real load is not instantaneous; the window it opens is the whole bug.
                         std::thread::sleep(std::time::Duration::from_millis(50));
                         held.push(ps_row_2318());
                         Ok(())
@@ -22236,10 +18344,6 @@ fn concurrent_siblings_issue_exactly_one_load() {
 #[test]
 #[serial_test::serial]
 fn already_resident_refusal_recovers_by_reusing() {
-    // The cross-process half: another darkmux loaded the model between our read
-    // and our load, so `lms load` is refused. A resident that satisfies the
-    // declared context IS the thing to reuse — the refusal must not fail the
-    // dispatch.
     use std::sync::atomic::{AtomicUsize, Ordering};
     let reads = AtomicUsize::new(0);
     let out = crate::dispatch_internal::ensure_model_resident(
@@ -22266,11 +18370,6 @@ fn already_resident_refusal_recovers_by_reusing() {
 #[test]
 #[serial_test::serial]
 fn reload_tolerates_a_stale_instance_that_vanished_before_the_unload() {
-    // (#3083 review) The stale resident can disappear between `lms ps` and
-    // `lms unload` (a TTL expiry, another shell). `lms unload` answers that
-    // with the not-resident shape; the end state the reload wants (nothing
-    // stale resident) already holds, so the dispatch must go on to LOAD, not
-    // fail where it used to succeed.
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut small = ps_row_2318();
     small.context = 4096;
@@ -22295,7 +18394,6 @@ fn reload_tolerates_a_stale_instance_that_vanished_before_the_unload() {
 #[test]
 #[serial_test::serial]
 fn reload_still_fails_when_the_unload_genuinely_fails() {
-    // The tolerance is for NotResident ONLY; a stuck unload stays loud.
     let mut small = ps_row_2318();
     small.context = 4096;
     let out = crate::dispatch_internal::ensure_model_resident(
@@ -22311,14 +18409,8 @@ fn reload_still_fails_when_the_unload_genuinely_fails() {
 #[test]
 #[serial_test::serial]
 fn already_resident_refusal_at_a_smaller_ctx_still_errors() {
-    // The refusal is only benign when the resident actually satisfies the
-    // declared context. A smaller one is the #1135 class and must stay loud.
-    //
-    // The `list` closure has to mirror the reuse test's: the FIRST read is what
-    // our thread saw (absent, which is why it tried to load at all), and the
-    // re-probe after the refusal is what returns the too-small resident. A
-    // closure that always returns empty takes the `None` arm instead and never
-    // exercises this one at all.
+    // The first read is absent, so the re-probe after the refused load returns the small resident; a closure
+    // that always returns empty would take the `None` arm instead.
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut small = ps_row_2318();
     small.context = 4096;
@@ -22343,8 +18435,7 @@ fn already_resident_refusal_at_a_smaller_ctx_still_errors() {
     let err = format!("{:#}", out.expect_err("a refused load with no usable resident must error"));
     assert!(err.contains("#2318"), "message must name this class, got: {err}");
     assert!(!err.contains("#1139"), "must stop citing #1139 for this case, got: {err}");
-    // Naming BOTH numbers is what proves this arm ran rather than the `None`
-    // one: only the smaller-ctx arm has a resident to report a context for.
+    // Naming both numbers proves this arm ran: only it has a resident whose context it can report.
     assert!(err.contains("4096"), "message must name the resident's context, got: {err}");
     assert!(err.contains("262144"), "message must name the declared n_ctx, got: {err}");
 }
@@ -22356,9 +18447,6 @@ fn refuse_taken(identifier: &str) -> anyhow::Result<()> {
 #[test]
 #[serial_test::serial]
 fn a_variant_id_second_dispatch_reuses_its_own_load() {
-    // The second dispatch of a variant id: darkmux's own load is resident,
-    // listed under the base key. Reuse it; never issue a load the host
-    // refuses as identifier-taken.
     let pm = darkmux_types::ProfileModel {
         id: "qwen/qwen3.8-27b@4bit".to_string(),
         n_ctx: Some(262144),
@@ -22374,8 +18462,6 @@ fn a_variant_id_second_dispatch_reuses_its_own_load() {
     assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 0, "no load for a resident darkmux instance");
 }
 
-/// The identifier-taken message for a profile whose opt-out identifier
-/// `my-qwen` is held by `held`, as the re-probe after the refused load sees it.
 fn taken_opt_out_error(held: darkmux_types::LoadedModel) -> String {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let pm = darkmux_types::ProfileModel {
@@ -22397,10 +18483,6 @@ fn taken_opt_out_error(held: darkmux_types::LoadedModel) -> String {
 #[test]
 #[serial_test::serial]
 fn an_identifier_taken_remedy_never_points_eject_at_a_bare_identifier() {
-    // `darkmux machine eject` unloads only the `darkmux:` namespace, so for
-    // an opt-out identifier it would do nothing: the remedy names the
-    // instance and `lms unload`, in both the undersized and the
-    // other-model arms.
     for held in [resident("my-qwen", "qwen", 4096), resident("my-qwen", "phi-4", 262144)] {
         let err = taken_opt_out_error(held);
         assert!(!err.contains("machine eject"), "eject cannot reach `my-qwen`: {err}");
@@ -22423,26 +18505,10 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
     assert!(hint.contains("darkmux machine eject"), "{hint}");
 }
 
-    /// (#2794) A compaction record must name the model that did the
-    /// compaction, not the specialist the dispatch is for.
-    ///
-    /// Confirmed live on a dogfood run: 44 compaction records all carried
-    /// `handle: "coder"` and the 35B specialist's id, while a 4B utility
-    /// agent did the work — and the compactor's identity appeared in NONE of
-    /// the three artifacts (flow record, `compaction-N.json` metadata,
-    /// trajectory event). CLAUDE.md's work-unit contract names this emitter
-    /// as the violator: a utility invocation inside a role execution is
-    /// "attributed to their OWN role and model, never blended into the
-    /// primary's metrics".
     #[test]
     #[serial_test::serial]
     fn a_compaction_record_names_the_compactor_not_the_specialist() {
-        // Pin BOTH tiers, matching this file's established pattern: the
-        // record path resolves through `DARKMUX_FLOWS_DIR` when set, so
-        // pinning `DARKMUX_HOME` alone leaves the sink wherever an earlier
-        // test (or the CI environment) last pointed it. That difference is
-        // exactly why an earlier revision of this test passed locally and
-        // failed on the workspace run.
+        // Pin both tiers: the record path follows `DARKMUX_FLOWS_DIR` when set, whatever `DARKMUX_HOME` says.
         let home = tempfile::tempdir().unwrap();
         let flows_dir = tempfile::tempdir().unwrap();
         let prev = std::env::var("DARKMUX_HOME").ok();
@@ -22519,12 +18585,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
     }
 
 
-    /// (#2863) A turn record carries the turn's GENERATION time, summed over
-    /// every stream it took. The viewer's turn header shows it; the flow's
-    /// own timestamps are whole seconds, which is guesswork for a 1.3 s turn.
-    /// One logical turn can take several streams (a checkpoint continuation
-    /// resumes the same `seq`), and the record is emitted once, when the
-    /// turn ends, so the time is the SUM, and the next turn starts from zero.
     #[test]
     #[serial]
     fn a_turn_record_carries_the_turns_summed_generation_time() {
@@ -22542,8 +18602,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
             "coder".into(),
             "darkmux:qwen3.6".into(),
         );
-        // Turn 1: an 8.0 s stream cut at the per-call cap (a continuation,
-        // no turn record yet), then a 6.2 s stream that ends the turn.
+        // Turn 1: an 8.0 s stream cut at the per-call cap, then a 6.2 s stream that ends the turn.
         state.handle_event(r#"{"type":"model.streaming.start","seq":1,"ts":1000}"#);
         state.handle_event(r#"{"type":"model.streaming.end","seq":1,"ts":9000}"#);
         state.handle_event(r#"{"type":"model.completed","seq":1,"finish_reason":"length","usage":{"completion_tokens":32000}}"#);
@@ -22554,7 +18613,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         state.handle_event(r#"{"type":"model.streaming.start","seq":2,"ts":20000}"#);
         state.handle_event(r#"{"type":"model.streaming.end","seq":2,"ts":21300}"#);
         state.handle_event(r#"{"type":"model.completed","seq":2,"finish_reason":"stop","usage":{"completion_tokens":64}}"#);
-        // Turn 3: no stream events at all (an older runtime): no field.
+        // Turn 3: no stream events at all (an older runtime), so no field.
         state.handle_event(r#"{"type":"model.completed","seq":3,"finish_reason":"stop","usage":{"completion_tokens":5}}"#);
         unsafe {
             match prev {
@@ -22580,12 +18639,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         );
     }
 
-    /// (#2967) A salvaged turn (#479: a `length` cut whose well-formed calls
-    /// the runtime dispatches anyway) ends there: the next call opens a new
-    /// `seq`. Its `model.completed` keeps the raw `length`, so the turn
-    /// record must key on the calls that RUN, or the viewer never learns the
-    /// running call's name and reads PROMPT while it runs. A `length` cut
-    /// whose calls are all discarded is still a continuation: no record.
     #[test]
     #[serial]
     fn a_salvaged_turn_gets_its_turn_record_naming_the_running_calls() {
@@ -22603,11 +18656,10 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
             "coder".into(),
             "darkmux:qwen3.6".into(),
         );
-        // Turn 1: a continuation whose cut-off call is discarded, then the
-        // salvaged call that dispatches `read` and drops a truncated `edit`.
+        // Turn 1: a continuation whose cut-off call is discarded, then the salvaged call that runs `read` and drops a
+        // truncated `edit`.
         state.handle_event(r#"{"type":"model.completed","seq":1,"finish_reason":"length","calls_planned":true,"tool_calls":[{"name":"read","arguments_chars":9,"path":"a.rs","runs":false}],"usage":{"completion_tokens":32000}}"#);
         state.handle_event(r#"{"type":"model.completed","seq":1,"finish_reason":"length","calls_planned":true,"tool_calls":[{"name":"read","arguments_chars":20,"path":"src/lib.rs"},{"name":"edit","arguments_chars":7,"runs":false}],"usage":{"completion_tokens":8000}}"#);
-        // Turn 2 ends normally.
         state.handle_event(r#"{"type":"model.completed","seq":2,"finish_reason":"stop","usage":{"completion_tokens":64}}"#);
         unsafe {
             match prev {
@@ -22631,15 +18683,9 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(turns[1]["payload"]["turn_seq"], 2);
     }
 
-    /// (#2863) A turn record carries the turn's GENERATION time, summed over
-    /// every stream it took. The viewer's turn header shows it; the flow's
-    /// own timestamps are whole seconds, which is guesswork for a 1.3 s turn.
     #[test]
     #[serial]
     fn a_turns_model_time_never_leaks_into_another_turn() {
-        // (#2863 review) Two guards, each unpinned before: a stream's end only
-        // counts toward the turn its OWN start opened, and a turn's time is
-        // consumed by its record, so a seq seen again never re-reports it.
         let tmp = TempDir::new().unwrap();
         // SAFETY: serialized via `#[serial]`; no concurrent env reader.
         let prev_redis = std::env::var("DARKMUX_REDIS_URL").ok();
@@ -22690,11 +18736,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         );
     }
 
-    // ─── (#2902 step 1a) usage conformance: one record per model call ──
 
-    /// Container path, `"turn"`: one `model.completed` event, one record.
-    /// `reported_model` is ABSENT here until the runtime forwards the served
-    /// model (#2902 step 1b).
     #[test]
     #[serial]
     fn usage_conformance_container_turn() {
@@ -22736,9 +18778,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(p.get("reported_model").is_none(), "the event named no model: {p}");
     }
 
-    /// (#2902 step 5 review, 3rd pass MUST FIX 1) The container path's
-    /// per-turn usage record carries the hosted brain's endpoint id, the key
-    /// an endpoint's window budget sums by.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record(); DARKMUX_FLOWS_DIR tempdir
     fn usage_conformance_container_turn_stamps_the_endpoint_id() {
@@ -22775,12 +18814,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(rec["payload"]["endpoint_id"], "azure", "{rec}");
     }
 
-    /// (#3035) A container dispatch's turns settle into its dispatch cap as they
-    /// land, whichever kind of endpoint the brain is on. A turn that reports
-    /// usage is charged what it reported (6 of 10: no breach); a turn that
-    /// reports NONE is charged the granted per-call cap (#1442 C4: a stream
-    /// that omits usage must still reach its cap), so the second turn warns
-    /// once, at the crossing, with `spent: 6 + 10000`. Later turns stay quiet.
     #[test]
     #[serial]
     fn container_turns_settle_into_the_dispatch_cap_and_warn_once_at_the_crossing() {
@@ -22825,9 +18858,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!((w["spent"].as_u64(), w["limit"].as_u64()), (Some(10_006), Some(10)), "{w}");
     }
 
-    /// (#2902 step 5 review, 3rd pass MUST FIX 1) What `dispatch()` hands
-    /// the tailer as its endpoint id: the hosted brain's registry id when
-    /// named, nothing for an inline endpoint or a local brain.
     #[test]
     fn the_tailer_endpoint_id_is_the_hosted_brains_registry_id() {
         let mut pm = darkmux_types::ProfileModel::hosted_for_test("gpt-remote", None, serde_json::json!({"url": "https://h.example/v1"}));
@@ -22840,8 +18870,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(tailer_endpoint_id(None), None, "a local brain");
     }
 
-    /// Top-level comma-separated arguments of the call that starts at
-    /// `open` (the index of its `(`), comments already stripped.
+    /// Top-level comma-separated arguments of the call whose `(` is at `open`; comments already stripped.
     fn call_args(src: &str, open: usize) -> Vec<String> {
         let (mut depth, mut cur, mut out) = (0i32, String::new(), Vec::new());
         for ch in src[open..].chars() {
@@ -22873,11 +18902,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         out
     }
 
-    /// (5th review C2) The CALL SITE hands the tailer the hosted brain's
-    /// endpoint id, in the `endpoint_id` position: the helper is pinned by
-    /// `the_tailer_endpoint_id_is_the_hosted_brains_registry_id`, this pins
-    /// that `dispatch()` passes it (a `None` there stamps nothing, and the
-    /// endpoint's window never sums a container run's turns).
     #[test]
     fn dispatch_passes_the_endpoint_id_to_the_tailer() {
         let src: String = include_str!("dispatch_internal.rs")
@@ -22896,10 +18920,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(args[at + 1], "dispatch_cap_for(limits_pm)?", "the dispatch cap rides beside the endpoint id: {args:#?}");
     }
 
-    /// (#2902 step 5 review, 3rd pass MUST FIX 1) `dispatch_unmanaged` against
-    /// a NAMED endpoint stamps its id on the usage record and settles the
-    /// REPLY's total into the dispatch's token cap: a 5-token cap and a 9-token
-    /// reply warn with `spent: 9` (settling 0 would stay silent).
     #[test]
     #[serial]
     fn dispatch_unmanaged_stamps_the_endpoint_id_and_settles_the_reply() {
@@ -22952,10 +18972,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!((w["scope"].as_str(), w["spent"].as_u64(), w["limit"].as_u64()), (Some("dispatch"), Some(9), Some(5)), "{w}");
     }
 
-    /// (#3035) A MANAGED endpoint's `limits.tokens_per_dispatch` applies to the
-    /// container-free local single-shot too: the reply's total (9) against a
-    /// 5-token cap warns once with `spent: 9`, and the usage record names the
-    /// endpoint's id, which is what its window sums by.
     #[test]
     #[serial]
     fn dispatch_local_single_shot_settles_a_managed_endpoints_dispatch_cap() {
@@ -23006,9 +19022,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!((w["spent"].as_u64(), w["limit"].as_u64()), (Some(9), Some(5)), "{w}");
     }
 
-    /// (#3035, #1442 C4) A managed local single-shot whose reply reports NO
-    /// usage is charged the granted cap plus its prompt, so it still reaches a
-    /// 5-token `tokens_per_dispatch` (charging 0 would never warn).
     #[test]
     #[serial]
     fn a_managed_single_shot_that_reports_no_usage_is_charged_the_granted_cap() {
@@ -23052,10 +19065,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(w["spent"].as_u64().unwrap() > 300, "the granted cap plus the prompt, never 0: {w}");
     }
 
-    /// A hosted single-shot call the endpoint refuses ends in ONE
-    /// `dispatch.error` that says why: the HTTP failure, the call's wall
-    /// time, and the endpoint label the `dispatch.start` carried. Losing any of
-    /// the three leaves the operator a bare `aborted` terminal.
     #[test]
     #[serial]
     fn dispatch_unmanaged_failure_terminal_carries_error_wall_and_endpoint() {
@@ -23111,13 +19120,10 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(p["endpoint"], start["payload"]["endpoint"], "the terminal names the endpoint the start named");
     }
 
-    /// Which entry point a #3445 case drives.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum CapEntry {
-        /// `dispatch_unmanaged` directly, failing at the cap.
         Unmanaged,
-        /// `dispatch()`, the entry missions, the CLI and the lab share,
-        /// routed to the hosted one-call path.
+        /// `dispatch()`, routed to the hosted one-call path.
         Dispatch,
         /// `dispatch_local_single_shot` (radio's answering seat) on a local model.
         RadioLocal,
@@ -23125,18 +19131,13 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         RadioHosted,
     }
 
-    /// The outcome of one #3445 case: the dispatch's result, the session's
-    /// flow records, and the budget records (`FakeEnv`).
     struct CapRun {
         result: Result<DispatchResult>,
         records: Vec<serde_json::Value>,
         env: std::rc::Rc<crate::budget::tests::FakeEnv>,
     }
 
-    /// One single-shot dispatch through `entry` against a mock answering
-    /// `body`, with `cap` as `max_completion_tokens`, `lab_inputs` set when
-    /// `lab`, and `remote_origin` set when `remote`. Every hosted endpoint
-    /// carries a 5-token `tokens_per_dispatch`, so a settle shows as a warn.
+    /// Every hosted endpoint carries a 5-token `tokens_per_dispatch`, so a settle shows as a warn.
     fn single_shot_against(body: &'static str, entry: CapEntry, cap: Option<u32>, lab: bool, remote: bool) -> CapRun {
         let (base_url, _rx) = one_shot_http_mock(body);
         let home = TempDir::new().unwrap();
@@ -23199,9 +19200,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
 
     const CAP_HIT_EMPTY: &str = r#"{"choices":[{"message":{"content":"","reasoning":"thinking..."},"finish_reason":"length"}],"usage":{"prompt_tokens":900,"completion_tokens":4096,"total_tokens":4996}}"#;
 
-    /// Asserts `run` failed as #3445 says: one `dispatch.error` carrying the
-    /// error the caller got, no `dispatch.complete`, the usage record kept,
-    /// and the budget settled with the reply's real spend. Returns the error.
     fn assert_failed_at_cap(run: CapRun, what: &str) -> String {
         let msg = run.result.expect_err(&format!("{what}: an empty answer at the cap fails the dispatch")).to_string();
         let actions: Vec<&str> = run.records.iter().filter_map(|r| r["action"].as_str()).collect();
@@ -23216,7 +19214,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         msg
     }
 
-    /// Asserts `run` completed: a `dispatch.complete` and no `dispatch.error`.
     fn assert_completed(run: &CapRun, what: &str) {
         if let Err(e) = &run.result {
             panic!("{what}: {e}");
@@ -23225,10 +19222,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(!run.records.iter().any(|r| r["action"] == "dispatch.error"), "{what}");
     }
 
-    /// (#3445) A hosted single-shot that stopped at the output cap with no
-    /// answer is a failed dispatch, named by the cap it hit and how to raise
-    /// it: through `dispatch_unmanaged` and through `dispatch()`, the entry
-    /// a mission step and the CLI take.
     #[test]
     #[serial]
     fn a_hosted_single_shot_that_hits_its_cap_with_no_answer_fails_naming_the_cap() {
@@ -23245,9 +19238,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         }
     }
 
-    /// (#3445) A dispatch run here for another machine got the default cap (a
-    /// cross-machine job carries none), so its error says that instead of
-    /// pointing at knobs that cannot reach it.
     #[test]
     #[serial]
     fn a_cap_hit_on_a_dispatch_for_another_machine_names_the_default_it_ran_at() {
@@ -23256,10 +19246,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(!msg.contains("mission step's config"), "{msg}");
     }
 
-    /// (#3445) A lab dispatch keeps the reply as it came: an empty answer at
-    /// the cap completes, its envelope carrying the `length` finish and the
-    /// empty answer for the lab's grading, since a lab dispatch that errors
-    /// writes no run manifest at all.
     #[test]
     #[serial]
     fn a_lab_single_shot_that_hits_its_cap_still_completes_for_grading() {
@@ -23270,9 +19256,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!((env["metrics"]["finish_reason"].as_str(), env["final_assistant"].as_str()), (Some("length"), Some("")), "{env}");
     }
 
-    /// (#3445) Radio's answering seat (`dispatch_local_single_shot`), on a
-    /// local model or routed hosted, still completes an empty answer at the
-    /// cap: radio refuses it itself, naming the setting that raises its cap.
     #[test]
     #[serial]
     fn radios_single_shot_leaves_an_empty_answer_at_the_cap_to_radio() {
@@ -23281,9 +19264,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         }
     }
 
-    /// (#3445, the inverted case) A reply cut off at the cap that still
-    /// carries an answer, and an empty answer the model ended on its own, are
-    /// both left as they were: completed dispatches.
     #[test]
     #[serial]
     fn a_single_shot_cut_off_with_an_answer_or_empty_by_choice_still_completes() {
@@ -23294,9 +19274,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         }
     }
 
-    /// A reply with no prompt count has an unknown spend: the step settles
-    /// the granted cap plus the prompt it sent, and the usage record carries
-    /// no total.
     #[test]
     #[serial]
     fn dispatch_unmanaged_settles_the_cap_plus_the_prompt_when_the_prompt_count_is_unreported() {
@@ -23346,17 +19323,12 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(rec["payload"].get("total_tokens").is_none(), "{rec}");
         assert_eq!(env.actions(), vec![darkmux_flow::FlowAction::BudgetWarn]);
         let w = env.payload(darkmux_flow::FlowAction::BudgetWarn);
-        // No prompt count: the spend is unknown, so the step is charged the
-        // whole granted cap (4096 by default) plus the prompt it sent, by
-        // estimate: never the 3 it reported, never the cap alone.
         assert_eq!((w["scope"].as_str(), w["limit"].as_u64()), (Some("dispatch"), Some(5)), "{w}");
         let spent = w["spent"].as_u64().unwrap();
         let sent_prompt = darkmux_trajectory::estimate_tokens("system prompt") as u64;
         assert!(spent >= 4096 + sent_prompt, "the cap bounds only the completion; the prompt sent counts too: {w}");
     }
 
-    /// (#2902 step 1b) Drive the tailer with `events` and return its session's
-    /// flow records plus the tailer's own summary afterward.
     fn tail_events_for_usage(
         session: &str,
         events: &[&str],
@@ -23374,8 +19346,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
             "coder".into(),
             "darkmux:qwen3.6".into(),
         )
-        // A hosted brain: the turns' endpoint is the hosted label, while
-        // the compactor always calls LMStudio.
+        // A hosted brain: the turns go to the hosted label, while the compactor always calls LM Studio.
         .with_endpoint(Some("azure:gpt-hosted".into()))
         .with_compactor_endpoint(Some("http://h:1234/v1".into()))
         .with_compactor_model(Some("darkmux:compactor-4b".into()));
@@ -23395,12 +19366,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         (drain_flow_records_for_session(tmp.path(), &crate::test_session(session)), state.summary.clone())
     }
 
-    /// (#2902 step 1b) One compactor call → exactly one `telemetry.tokens`
-    /// with `call_kind: "compaction"`, attributed to the COMPACTOR (record
-    /// `handle` and `model`), never the specialist (contract 8, #1974). Its
-    /// endpoint is the LMStudio base the compactor called, not the hosted
-    /// label the turns went to, and it never enters the specialist's own
-    /// totals (the `dispatch complete` payload is built from the summary).
     #[test]
     #[serial]
     fn usage_conformance_compaction_call() {
@@ -23443,11 +19408,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         );
     }
 
-    /// (#3207) A compactor on the utility binding's UNMANAGED endpoint: the
-    /// tailer `dispatch()` spawns stamps that endpoint's label and
-    /// `endpoints` id on each compaction usage record, so the record names
-    /// the real endpoint and the endpoint's window counts the call. An LM
-    /// Studio compactor's records carry no id (the conformance test above).
     #[test]
     #[serial]
     fn a_compaction_on_an_unmanaged_utility_endpoint_names_it_on_its_usage_record() {
@@ -23508,13 +19468,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(rec["payload"]["requested_model"], "mlx-util", "the bare id: {rec}");
     }
 
-    /// (#2915) The runtime's `compaction.start` (written BEFORE the
-    /// compactor call) becomes one `utility.start`: job `compaction`,
-    /// attributed to the compactor (handle + model), inside the execution it
-    /// serves (its session, and `serves` naming it), bounded by the
-    /// dispatch's inactivity window. No usage record (nothing was called
-    /// yet), no turn, and the specialist's totals are untouched. The later
-    /// `compaction.call`'s usage record then names the same job.
     #[test]
     #[serial]
     fn compaction_start_becomes_one_utility_start_for_the_served_execution() {
@@ -23545,8 +19498,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         let usage_at = records.iter().position(|r| r["action"] == "telemetry.tokens").unwrap();
         assert!(start_at < usage_at, "the start precedes the call's usage record");
         assert_eq!(records[usage_at]["payload"]["job"], "compaction", "the end names the same job");
-        // (#2915 review, MUST 1 / C4) One job id across the start and its
-        // call's usage record, and ms-precision times from the runtime events.
         assert_eq!(p["job_id"], format!("{}:compaction:1", crate::test_session("sess-utility-start")), "{p}");
         assert_eq!(records[usage_at]["payload"]["job_id"], p["job_id"]);
         assert_eq!(p["started_at_ms"], 1_790_000_000_100u64, "{p}");
@@ -23556,11 +19507,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(summary.fold.compactions(), 0, "a start is not an installed compaction");
     }
 
-    /// (#1974, contract 8) A compaction is a sub-execution: a utility role's
-    /// own role execution. Its `utility.start` and its call's usage record
-    /// name ONE execution of their own (never the specialist's), attributed
-    /// to the compactor's role and model; each attempt is its own; and the
-    /// compactor's tokens never enter the specialist's execution.
     #[test]
     #[serial]
     fn a_compaction_is_its_own_execution_apart_from_the_specialists() {
@@ -23607,8 +19553,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(summary.fold.tokens.total, 1050);
     }
 
-    /// (#2915 review, MUST 1) Each compaction attempt in an execution gets
-    /// its own job id, even when a refused attempt repeats a generation.
     #[test]
     #[serial]
     fn each_compaction_attempt_gets_its_own_job_id() {
@@ -23637,8 +19581,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         );
     }
 
-    /// (#2915) A `compaction.start` with no model (an older host that gave
-    /// the runtime none) takes the tailer's own compactor id.
     #[test]
     #[serial]
     fn compaction_start_without_a_model_falls_back_to_the_tailers_compactor() {
@@ -23650,8 +19592,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(records[0]["payload"]["model"], "darkmux:compactor-4b");
     }
 
-    /// (#2902 step 1b) A compactor reply with no usage block is still one
-    /// record, `token_source: "absent"`, no counts.
     #[test]
     #[serial]
     fn usage_conformance_compaction_call_without_usage_is_absent() {
@@ -23670,7 +19610,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(p.get("reported_model").is_none(), "{p}");
     }
 
-    /// (#2902 step 1b) A turn names the model the server says answered it.
     #[test]
     #[serial]
     fn usage_conformance_container_turn_carries_the_reported_model() {
@@ -23688,11 +19627,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(rec["handle"], "coder", "a turn stays the specialist's");
     }
 
-    /// `dispatch_unmanaged` (hosted `darkmux dispatch`), `"single_shot"`.
-    /// (#2902) An unmanaged endpoint that declares
-    /// `chat-completions-max-tokens` is sent `max_tokens`, on both hosted
-    /// single-shot paths: `dispatch_unmanaged` (the target's dialect) and a
-    /// crew seat's `single_shot_chat_hosted` (the endpoint's dialect).
     #[test]
     #[serial]
     fn a_declared_max_tokens_dialect_reaches_the_wire_on_both_hosted_paths() {
@@ -23799,15 +19733,11 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(p["reported_model"], "served-by-mock");
         assert_eq!(p["endpoint"], crate::target::endpoint_route_label(pm.endpoint.as_ref().unwrap(), "gpt-remote"));
         assert_eq!(p["total_tokens"], 9, "provider total wins over 4+2");
-        // The complete record keeps its own counts: the telemetry record is
-        // additive, it does not move them.
         let complete = records.iter().find(|r| r["action"] == "dispatch.complete").unwrap();
         assert_eq!(complete["payload"]["total_tokens"], 9);
         assert_eq!(rec["mission_id"], complete["mission_id"], "same run key as the terminal");
     }
 
-    /// (#3211 review F3) Only a 4xx about streaming itself is sent again
-    /// unstreamed: an older API version rejecting `stream_options`.
     #[test]
     fn only_a_refusal_of_the_stream_request_is_retried_unstreamed() {
         let refusal = |status: u16, body: &str| match classify_hosted_response(Some(status), body.as_bytes()) {
@@ -23822,10 +19752,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(refusal(400, r#"{"error":{"message":"streaming is not supported"}}"#));
     }
 
-    /// (#3270 review F1) A Messages error event inside a stream (HTTP 200)
-    /// is classified as its unstreamed HTTP twin: overloaded as shed (529),
-    /// rate limit as rate-limited (429), api_error as a server error that
-    /// may have spent (500).
     #[test]
     fn a_messages_error_event_in_a_stream_is_classified_as_its_http_twin() {
         let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"par\"}}\n\n";
@@ -23848,11 +19774,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         }
     }
 
-    /// (#3271) A chat-completions error event with a STRING code inside a
-    /// stream (HTTP 200), the shape OpenRouter documents for a mid-stream
-    /// failure, is classified as its unstreamed HTTP twin: `server_error` as a
-    /// server error that may have spent (500), not a rejection. A numeric code
-    /// keeps its own reading.
     #[test]
     fn a_chat_error_event_with_a_string_code_is_classified_as_its_http_twin() {
         let start = "data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"par\"}}]}\n\n";
@@ -23883,8 +19804,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         }
     }
 
-    /// (#3270 review F2) A server error inside a stream that happens to say
-    /// "stream" is not the endpoint refusing to stream: no unstreamed resend.
     #[test]
     fn a_midstream_error_naming_stream_is_not_a_stream_refusal() {
         let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal error while processing the stream\"}}\n\n";
@@ -23894,8 +19813,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         }
     }
 
-    /// (#3211 review F2) A stream cut off mid-way fails as an unanswered call:
-    /// charged as one the endpoint may have processed, never read as a reply.
     #[test]
     fn a_cut_off_stream_is_an_unanswered_call() {
         let cut = b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n".to_vec();
@@ -23910,8 +19827,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(streamed_reply_as_chat(false, crate::direct_stream::Shape::Chat, cut.clone()).ok(), Some(cut), "an unstreamed call reads its body as before");
     }
 
-    /// (#3211 review F6) A streamed reply is written as it arrives (`-N`), so
-    /// heartbeats are not held back by curl's output buffer.
     #[test]
     fn a_streamed_call_asks_curl_not_to_buffer() {
         let cfg = std::path::Path::new("/tmp/x.curl");
@@ -23919,10 +19834,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(!curl_args(30, cfg, false).iter().any(|a| a == "-N"));
     }
 
-    /// (#3211) Run `dispatch_unmanaged` against a one-shot mock answering
-    /// `reply`, at an endpoint described by `endpoint` (its `url` is set
-    /// here). Returns the result, the session's flow records and the request
-    /// the mock received.
     fn run_direct_dispatch(
         reply: &'static str,
         mut endpoint: serde_json::Value,
@@ -23961,11 +19872,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         records.iter().filter_map(|r| r["action"].as_str().map(str::to_string)).collect()
     }
 
-    /// (#3211) A tool-less dispatch on a chat-completions endpoint streams,
-    /// and writes the live evidence a container turn writes: the opener with
-    /// the request's size (PROMPT), a heartbeat with generated text (GEN),
-    /// and one `dispatch.turn` with its usage and model time, between the
-    /// bookends. Its reply is read as before.
     #[test]
     #[serial]
     fn a_direct_dispatch_streams_and_writes_its_turn_evidence() {
@@ -23995,9 +19901,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(complete["total_tokens"], 10, "the reassembled reply's counts reach the terminal record");
     }
 
-    /// (#316 4.6) A Messages dialect dispatch streams like a chat-completions
-    /// one: the request asks to stream (no `stream_options`), the scope gets
-    /// a generating heartbeat, and the turn has its usage and model time.
     #[test]
     #[serial]
     fn a_messages_direct_dispatch_streams_and_writes_its_turn_evidence() {
@@ -24020,8 +19923,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(turn["payload"]["generation_ms"].is_u64(), "{turn}");
     }
 
-    /// (#316 4.6) A Messages endpoint that ignores `stream` and answers with
-    /// the whole message is read as before.
     #[test]
     #[serial]
     fn a_messages_endpoint_that_ignores_stream_is_read_whole() {
@@ -24031,10 +19932,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(records.iter().any(|r| r["action"] == "dispatch.turn"));
     }
 
-    // ── (#2869) host reads of the model-writable out-dir ──────────────
 
-    /// `.darkmux-runtime/<name>` in a fresh out-dir, as a symlink to a host
-    /// file outside it holding `body`.
     fn out_dir_with_symlinked(name: &str, body: &str) -> TempDir {
         let tmp = TempDir::new().unwrap();
         let rt = tmp.path().join("out/.darkmux-runtime");
@@ -24053,7 +19951,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         );
         let out = tmp.path().join("out");
         assert_eq!(out_dir_trajectory(&out).compactions(), 0, "the symlinked host trajectory was folded");
-        // Inverse: the same body as a regular file folds.
         let rt = out.join(".darkmux-runtime/trajectory.jsonl");
         let body = fs::read_to_string(tmp.path().join("host-trajectory.jsonl")).unwrap();
         fs::remove_file(&rt).unwrap();
@@ -24094,9 +19991,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(lines.len(), 1, "one warning, not one per poll: {lines:?}");
         assert!(lines[0].contains("symlink"), "{lines:?}");
 
-        // The directory-swap case: `.darkmux-runtime` itself replaced with a
-        // link to a host directory holding a regular `trajectory.jsonl`.
-        // No-follow on the file alone would read it.
+        // The directory-swap case: no-follow on the file alone would read it.
         let swap = TempDir::new().unwrap();
         let out = swap.path().join("out");
         fs::create_dir_all(&out).unwrap();
@@ -24137,12 +20032,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(format!("{err:#}").contains("symlink"), "{err:#}");
     }
 
-    /// (#2972, B6) The review's proof as a regression test. A model owns the
-    /// out-dir (mounted read-write at `/darkmux-out`), so it can write a
-    /// `resume_origin.json` there claiming `workspace_read_only:false` for a
-    /// run that was `:ro`. The gate must never read that file: the genuine,
-    /// host-only record (beside the out-dir) still says read-only, so the
-    /// read-write resume is refused as an escalation.
     #[test]
     fn a_forged_in_out_dir_origin_is_never_read() {
         let tmp = TempDir::new().unwrap();
@@ -24153,7 +20042,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         let ws_canon = ws.canonicalize().unwrap();
         fs::write(out.join(CHECKPOINT_FILENAME), sample_checkpoint_json_for_role("coder")).unwrap();
         write_resume_origin_meta(&out, &ws_canon, true, None, &darkmux_types::execution_id::ExecutionId::mint(), Some(darkmux_sandbox::BackendKind::Docker));
-        // The model's forgery, in the place it can write.
         fs::write(
             out.join("resume_origin.json"),
             serde_json::json!({ "workspace": ws_canon.display().to_string(), "workspace_read_only": false })
@@ -24163,13 +20051,9 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         let err = validate_resume_checkpoint(&out, "coder", &ws_canon, false)
             .expect_err("a forged read-write origin must not unlock a read-write resume of a :ro run");
         assert!(format!("{err:#}").contains("MOUNT ESCALATION"), "{err:#}");
-        // And the operator-facing hint is built from the real record too.
         assert!(resume_hint_from_origin(&out, "coder").contains("--workspace-read-only"));
     }
 
-    /// (#2972) A checkpoint whose ONLY origin record is the old in-out-dir
-    /// file is refused with a clear "start fresh" message, and the hint
-    /// builder prints no command.
     #[test]
     fn an_old_in_out_dir_origin_alone_is_refused_with_a_start_fresh_message() {
         let tmp = TempDir::new().unwrap();
@@ -24191,7 +20075,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(!resume_hint_from_origin(&out, "coder").contains("darkmux dispatch"));
     }
 
-    /// The host-only record is never inside the out-dir the container mounts.
     #[test]
     fn the_origin_record_lives_beside_the_out_dir_not_in_it() {
         let tmp = TempDir::new().unwrap();
@@ -24204,8 +20087,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "nothing written inside the mounted out-dir");
     }
 
-    /// (#2972) The record sits in a shared parent now, so the writer must not
-    /// write THROUGH a symlink planted at its path, and the record is 0600.
     #[cfg(unix)]
     #[test]
     fn the_origin_writer_replaces_a_planted_symlink_instead_of_following_it() {
@@ -24223,9 +20104,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 
-    /// A record owned by another uid is refused. The owner is injected: a
-    /// test cannot chown a file to another user without privilege, so the
-    /// check is exercised through `read_resume_origin_owned_by`'s seam.
+    /// The owner is injected: a test cannot chown a file to another uid without privilege.
     #[cfg(unix)]
     #[test]
     fn a_record_owned_by_another_uid_is_refused() {
@@ -24239,8 +20118,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(format!("{err}").contains("owned by uid"), "{err}");
     }
 
-    /// (#2972) The structural guarantee: refuse when the record would sit
-    /// inside a mounted directory, naming the record and the mount.
     #[test]
     fn a_dispatch_whose_origin_record_sits_inside_a_mount_is_refused() {
         let tmp = TempDir::new().unwrap();
@@ -24252,16 +20129,11 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         let err = origin_record_exposed_by(&out, &[("workspace", tmp.path())]).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("workspace mount") && msg.contains("resume_origin.json"), "{msg}");
-        // The cache and a mod attachment are checked the same way.
         assert!(origin_record_exposed_by(&out, &[("cache", tmp.path())]).is_err());
     }
 
     #[test]
     fn resume_checkpoint_refuses_a_symlinked_origin_file() {
-        // The origin record is read no-follow, so a symlink planted at its
-        // host-only location is refused rather than read. (A forged record
-        // INSIDE the out-dir is ignored outright: see
-        // `a_forged_in_out_dir_origin_is_never_read`.)
         let tmp = TempDir::new().unwrap();
         let resume_from = tmp.path().join("prior-out");
         let ws = tmp.path().join("ws");
@@ -24286,15 +20158,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(format!("{err:#}").contains("symlink"), "{err:#}");
     }
 
-    /// A trajectory the model made huge and sparse (1 TiB of holes). The
-    /// tailer used to size one buffer from `fstat` and read to the end,
-    /// which aborts the host process on allocation. It must read a bounded
-    /// amount per poll, drop an unterminated line that outgrows its cap
-    /// with ONE warning, and keep the process alive.
-    ///
-    /// 1 TiB, not the 1 PiB this used to use: ext4 (Linux CI runners) caps a
-    /// file at 16 TiB and refuses the larger `set_len` with EFBIG. 1 TiB is
-    /// still far past any buffer the old read-to-end could allocate.
+    /// 1 TiB, not 1 PiB: ext4 (Linux CI) caps a file at 16 TiB and refuses a larger `set_len` with EFBIG.
     #[test]
     fn tailer_survives_a_huge_sparse_trajectory_with_one_warning() {
         let tmp = TempDir::new().unwrap();
@@ -24321,8 +20185,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(lines[0].contains("exceeds"), "{lines:?}");
     }
 
-    /// A legitimate trajectory far longer than one poll's read budget still
-    /// streams completely, across polls, with nothing dropped.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record()
     fn tailer_streams_a_long_trajectory_fully_across_bounded_polls() {
@@ -24356,8 +20218,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(polls > 200, "the per-poll bound was not applied ({polls} polls)");
     }
 
-    /// (#2869) A refused out-dir file is warned on and read as absent; a
-    /// missing one is silent.
     #[test]
     fn read_out_dir_text_warns_on_a_refused_file_not_a_missing_one() {
         let tmp = out_dir_with_symlinked("findings.jsonl", "{}");
@@ -24372,10 +20232,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
     }
 
 
-    /// An oversize line is dropped WHOLE: the part that arrives after the
-    /// cap tripped (here, a well-formed event the model appended to the
-    /// padding) must not be parsed as an event. Two oversize lines give one
-    /// warning, and a legitimate line after them still streams.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record()
     fn tailer_drops_an_oversize_line_whole_and_warns_once() {
@@ -24388,8 +20244,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
                 "{{\"type\":\"compaction\",\"seq\":{seq},\"generation\":{seq},\"before_messages\":40,\"after_messages\":7,\"summary_chars\":1500}}"
             )
         };
-        // 272 = 17 polls of 16 bytes: the cap (256) trips exactly at the
-        // end of the padding, so the forged event starts a fresh poll.
+        // 272 = 17 polls of 16 bytes: the 256 cap trips at the padding's end, so the forged event starts a fresh poll.
         let body = format!(
             "{}{}\n{}\n{}\n",
             "X".repeat(272),
@@ -24420,11 +20275,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(lines.len(), 1, "{lines:?}");
     }
 
-    /// (#2869 C1) The stop path must drain the WHOLE backlog. A container
-    /// that wrote more than two polls' worth (16 MiB) before exiting lost
-    /// the tail: the loop polls once, sees `stop`, and flushed only once
-    /// more. Driven through `run_tailer` with the stop flag already set, the
-    /// production stop sequence.
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record()
     fn run_tailer_final_flush_drains_a_backlog_larger_than_two_polls() {
@@ -24432,7 +20282,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         let tmp = TempDir::new().unwrap();
         let rt = tmp.path().join(".darkmux-runtime");
         fs::create_dir_all(&rt).unwrap();
-        // 20 lines of ~1 MiB: over two polls' worth, few lines to parse.
+        // 20 lines of about 1 MiB: over two polls' worth, with few lines to parse.
         let pad_line = format!("{{\"type\":\"noop.pad\",\"p\":\"{}\"}}\n", "x".repeat(1024 * 1024));
         let mut body = pad_line.repeat(20);
         body.push_str("{\"type\":\"compaction\",\"seq\":1,\"generation\":1,\"before_messages\":40,\"after_messages\":7,\"summary_chars\":1500}\n");
@@ -24463,9 +20313,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert_eq!(summary.fold.compactions(), 1, "the event at the end of a 20 MiB backlog was dropped");
     }
 
-    /// (#2869 C6) A truncation reset clears the discard state too: after an
-    /// oversize line was being skipped, a rewritten (truncated) file's first
-    /// event must be read, not swallowed as "the rest of the oversize line".
     #[test]
     #[serial] // reaches emit() -> darkmux_flow::record()
     fn tailer_truncation_reset_clears_the_discard_state() {
@@ -24516,9 +20363,6 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
     }
 
 
-/// A runtime stdout with a wrongly typed field is not enriched, and the caller
-/// is told once on stderr why the document has no metrics, detections or
-/// bounds: the failure is not silent.
 #[test]
 fn an_envelope_that_does_not_parse_says_so_and_goes_out_as_written() {
     let warnings = std::cell::RefCell::new(Vec::new());
@@ -24543,7 +20387,6 @@ fn an_envelope_that_does_not_parse_says_so_and_goes_out_as_written() {
     assert_eq!(out, stdout, "an envelope this darkmux cannot read goes out unchanged");
 }
 
-/// The inverse: a well-formed envelope raises no warning.
 #[test]
 fn an_envelope_that_parses_raises_no_warning() {
     let warnings = std::cell::RefCell::new(Vec::<String>::new());
@@ -24552,7 +20395,6 @@ fn an_envelope_that_parses_raises_no_warning() {
     assert!(warnings.borrow().is_empty());
 }
 
-/// A partial envelope prints no empty string for what the runtime did not say.
 #[test]
 fn a_partial_runtime_envelope_prints_no_empty_result_or_path() {
     let out = super::enrich_envelope_with_summary(
@@ -24570,8 +20412,6 @@ fn a_partial_runtime_envelope_prints_no_empty_result_or_path() {
     assert!(v.get("result").is_none() && v.get("trajectory_path").is_none(), "{out}");
 }
 
-/// (F7) A resume refusal keeps its own single prefix; any other error still
-/// gains the step's name.
 #[test]
 fn with_step_context_leaves_a_resume_refusal_bare_and_wraps_the_rest() {
     let refusal = resume_refusal!("darkmux dispatch: RESUME WORKSPACE MISMATCH");
@@ -24592,8 +20432,6 @@ fn resident(identifier: &str, model: &str, context: u64) -> darkmux_types::Loade
     }
 }
 
-/// (#2985) The preflight's decision, the single rule the lab's pre-run
-/// warning also reports: exact identifier only, bare key, ctx 0 insufficient.
 #[test]
 fn decide_preflight_reuses_the_exact_identifier_at_sufficient_ctx() {
     let l = [resident("darkmux:qwen", "qwen", 262144)];
@@ -24652,9 +20490,8 @@ fn decide_preflight_a_different_darkmux_instance_cannot_answer() {
     ));
 }
 
-/// A variant (`@4bit`) or path id loads under `darkmux:<id>`, while LM Studio
-/// may report the instance's `modelKey` as the base key (inferred: no recorded
-/// `lms ps` row for such a load). The namespaced identifier alone names it.
+/// A variant or path id loads under `darkmux:<id>`; LM Studio may list it under the base key (inferred: no
+/// recorded `lms ps` row for such a load).
 #[test]
 fn decide_preflight_a_variant_id_reuses_its_own_load() {
     let l = [resident("darkmux:qwen/qwen3.8-27b@4bit", "qwen/qwen3.8-27b", 262144)];
@@ -24683,9 +20520,6 @@ fn decide_preflight_an_opt_out_identifier_on_another_model_is_not_ours() {
     );
 }
 
-/// LM Studio names a load made without an identifier (its app, a bare `lms
-/// load`) by the model key, so an opt-out identifier equal to the key cannot
-/// tell darkmux's instance from the operator's: never reused or unloaded.
 #[test]
 fn decide_preflight_a_load_named_by_its_own_key_is_never_ours() {
     let l = [resident("qwen", "qwen", 1000)];
@@ -24695,11 +20529,6 @@ fn decide_preflight_a_load_named_by_its_own_key_is_never_ours() {
     );
 }
 
-/// The operator changed the model's `id` and kept `identifier:
-/// "darkmux:coder"` while the old model's load is resident: an explicit
-/// identifier also needs the resident's key, so the dispatch loads (and the
-/// taken identifier is refused loudly) rather than being answered by the old
-/// model.
 #[test]
 fn decide_preflight_an_explicit_darkmux_identifier_on_another_model_is_not_reused() {
     let l = [resident("darkmux:coder", "qwen3.6-27b", 262144)];
@@ -24709,9 +20538,6 @@ fn decide_preflight_an_explicit_darkmux_identifier_on_another_model_is_not_reuse
     );
 }
 
-/// An explicit identifier on `q@4bit` never reuses another quantization's
-/// load listed under the base key `q` (the 8bit one the profile ran before
-/// its id changed).
 #[test]
 fn decide_preflight_an_explicit_identifier_never_reuses_another_quantization() {
     let l = [resident("darkmux:coder", "q", 262144)];
@@ -24730,24 +20556,19 @@ fn decide_preflight_normalizes_a_namespaced_profile_id() {
     ));
 }
 
-    // ─── (#2640) the docker CLI child is reaped on every exit path ────────
 
-    /// `ps`'s state letter for `pid`, `None` once the process is gone.
     fn ps_state(pid: u32) -> Option<String> {
         let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().ok()?;
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (!s.is_empty()).then_some(s)
     }
 
-    /// A child that exits by itself is reaped without a kill.
     #[test]
     fn reap_bounded_reaps_a_child_that_exits() {
         let mut child = std::process::Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
         assert_eq!(reap_bounded(&mut child, Duration::from_secs(5), Duration::from_millis(10)), ReapOutcome::Exited);
     }
 
-    /// A child that will not exit is killed at the grace, never waited on
-    /// unbounded.
     #[test]
     fn reap_bounded_kills_a_child_that_outlives_the_grace() {
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
@@ -24756,14 +20577,12 @@ fn decide_preflight_normalizes_a_namespaced_profile_id() {
         assert!(started.elapsed() < Duration::from_secs(5), "bounded: {:?}", started.elapsed());
     }
 
-    /// Dropped un-waited (a panic or an early `?` after the spawn), the
-    /// docker CLI does not stay a zombie under this process.
     #[test]
     fn a_dropped_unwaited_cli_child_is_reaped_not_left_a_zombie() {
         let child = std::process::Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
         let pid = child.id();
         let wrapped = ReapedChild(Some(child));
-        // The probe can fail: exited and not yet waited on, it IS a zombie.
+        // The probe can fail: exited and not yet waited on, it is a zombie.
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ps_state(pid).is_some_and(|s| s.starts_with('Z')) {
             assert!(Instant::now() < deadline, "the child never became a zombie: {:?}", ps_state(pid));
@@ -24777,10 +20596,7 @@ fn decide_preflight_normalizes_a_namespaced_profile_id() {
         }
     }
 
-    // ─── (#3074) an inactivity budget of 0 means unbounded ───────────────
 
-    /// `0` must not read as "expire immediately": the deadline lands far
-    /// beyond any real dispatch, while a real budget stays `now + secs`.
     #[test]
     fn a_zero_inactivity_budget_yields_a_deadline_that_never_expires_in_practice() {
         let now = Instant::now();
@@ -24790,10 +20606,6 @@ fn decide_preflight_normalizes_a_namespaced_profile_id() {
         assert!(bounded > now + Duration::from_secs(599) && bounded < now + Duration::from_secs(700));
     }
 
-    /// (#2639) A budget too large for `now + secs` to represent (an
-    /// operator typing a ~19-digit number) never panics: a deadline past what
-    /// an `Instant` can hold is the same as no deadline, so it reads as
-    /// unbounded. The configured value itself is never clamped or rewritten.
     #[test]
     fn an_unrepresentable_inactivity_budget_reads_as_unbounded_instead_of_panicking() {
         let now = Instant::now();
@@ -24805,8 +20617,6 @@ fn decide_preflight_normalizes_a_namespaced_profile_id() {
         assert!(bounded > now + Duration::from_secs(604) && bounded < now + Duration::from_secs(700));
     }
 
-    /// The watchdog's wake loop, handed the deadline a `0` budget produces,
-    /// does not report an expiry: a done flag is the only thing that wakes it.
     #[test]
     fn the_watchdog_does_not_expire_on_a_zero_budget_deadline() {
         let deadline = Mutex::new(inactivity_deadline_after(0, Duration::ZERO));
@@ -24823,11 +20633,7 @@ fn decide_preflight_normalizes_a_namespaced_profile_id() {
         assert!(matches!(wake, WatchdogWake::Done), "a zero budget must never expire the deadline");
     }
 
-    // ─── (#2252) a late container is never left unwatched ───────────────
 
-    /// A `docker` whose `kill` fails and whose `ps` never lists anything:
-    /// the watchdog's kill finds NO container (`Absent`), which is exactly
-    /// what an inline `--image` pull looks like from outside.
     fn install_docker_that_never_shows_the_container(dir: &TempDir) -> Option<String> {
         let path = dir.path().join("docker");
         std::fs::write(&path, "#!/bin/sh\n[ \"$1\" = kill ] && exit 1\nexit 0\n").unwrap();
@@ -24841,10 +20647,6 @@ fn decide_preflight_normalizes_a_namespaced_profile_id() {
         prev
     }
 
-    /// The deadline fires while `docker run` is still pulling: the kill sees
-    /// no container. The watchdog must NOT return then (the container would
-    /// start unwatched): it re-arms, keeps watching, and ends only when the
-    /// main thread proves the wait is over.
     #[test]
     #[serial]
     fn the_watchdog_keeps_watching_after_its_kill_found_no_container() {
@@ -24862,7 +20664,7 @@ fn decide_preflight_normalizes_a_namespaced_profile_id() {
             Arc::new(AtomicU8::new(KillDisposition::Unconfirmed.code())),
             600,
         );
-        // The kill cycle (five attempts with backoff) takes ~4s; wait past it.
+        // The kill cycle (five attempts with backoff) takes about 4 s; wait past it.
         thread::sleep(Duration::from_secs(6));
         let still_watching = !handle.is_finished();
         let fired_while_waiting = timeout_fired.load(Ordering::SeqCst);
@@ -24877,12 +20679,6 @@ fn decide_preflight_normalizes_a_namespaced_profile_id() {
         assert_eq!(handle.join().unwrap(), WatchdogWake::Done);
     }
 
-    /// The re-arm decision, every combination: it re-arms ONLY when the
-    /// deadline expired, the kill found no container, and the main thread has
-    /// not proved the wait over. Any other outcome ends the watchdog with
-    /// `timeout_fired` and the deadline as they were. Each condition alone must
-    /// be able to stop a re-arm: a killed container needs no more watching, and
-    /// a done wait has nothing left to watch.
     #[test]
     fn the_watchdog_re_arms_only_on_an_expired_deadline_an_absent_kill_and_an_open_wait() {
         let wakes = [WatchdogWake::Done, WatchdogWake::Abandoned, WatchdogWake::DeadlineExpired];
@@ -24916,7 +20712,6 @@ fn decide_preflight_normalizes_a_namespaced_profile_id() {
         }
     }
 
-// (#3074) A hung sampler thread must not wedge dispatch completion.
 #[test]
 fn join_within_gives_up_on_a_thread_that_outlives_the_bound() {
     let (release, parked) = std::sync::mpsc::channel::<()>();
@@ -24952,7 +20747,7 @@ fn the_sampler_join_bound_is_derived_from_the_load_timeout_and_the_list_bound() 
     let prev = std::env::var(k).ok();
     let list = darkmux_profiles::gestalt_host::DEFAULT_LIST_BOUND;
     unsafe { std::env::remove_var(k) };
-    // The default load timeout is 600s: 600 + 2 x 30 + 5 = 665s.
+    // The default load timeout is 600 s: 600 + 2 x 30 + 5 = 665 s.
     assert_eq!(sampler_join_bound(), Duration::from_secs(600) + 2 * list + Duration::from_secs(5));
     unsafe { std::env::set_var(k, "45") };
     assert_eq!(sampler_join_bound(), Duration::from_secs(45) + 2 * list + Duration::from_secs(5));
@@ -24964,8 +20759,6 @@ fn the_sampler_join_bound_is_derived_from_the_load_timeout_and_the_list_bound() 
     }
 }
 
-// (#3074) join_sampler reports a sampler that finished as `Some(ladder)`, and a hung or panicked one
-// as `None`: zeros would read as "never throttled" (#2774 review C3).
 #[test]
 fn join_sampler_gives_a_ladder_only_for_a_sampler_that_finished() {
     let ladder = crate::thermal_governor::ThermalLadderSummary { serious_episodes: 2, current_duty_delay_ms: 500 };
@@ -24986,8 +20779,6 @@ fn join_sampler_gives_a_ladder_only_for_a_sampler_that_finished() {
     drop(release);
 }
 
-// (#3074) The early-exit teardown bounds the sampler join too: a hung sampler must not wedge
-// the failed-wait and interrupted-run exits, and the tailer is still stopped and joined after.
 #[test]
 fn teardown_returns_at_the_sampler_bound_when_the_sampler_hangs() {
     let done = AtomicBool::new(false);
@@ -25015,9 +20806,7 @@ fn teardown_returns_at_the_sampler_bound_when_the_sampler_hangs() {
     assert!(done.load(Ordering::SeqCst) && sampler_stop.load(Ordering::SeqCst) && stop_flag.load(Ordering::SeqCst));
 }
 
-// (#3074) The three joins of the sampler thread all go through the bounded join. `dispatch()`
-// cannot be driven in-process, so reverting its completion join to an unbounded one would
-// leave every behavioral test above green; this pins the call sites physically.
+// (#3074) `dispatch()` cannot be driven in-process, so the sampler's join sites are pinned in its source.
 #[test]
 fn every_sampler_join_in_dispatch_is_the_bounded_one() {
     let src = include_str!("dispatch_internal.rs");
@@ -25040,8 +20829,6 @@ fn every_sampler_join_in_dispatch_is_the_bounded_one() {
 }
 
 
-    /// Runs `probe_docker_daemon` with a fake `docker` (the given shell body)
-    /// first on PATH; returns the result and how long the probe took.
     fn probe_with_fake_docker(body: &str, timeout: Duration) -> (Option<DockerRuntimeStatus>, Duration) {
         let dir = TempDir::new().unwrap();
         let docker = dir.path().join("docker");
@@ -25066,9 +20853,6 @@ fn every_sampler_join_in_dispatch_is_the_bounded_one() {
         (got, took)
     }
 
-    /// A wedged Docker Desktop leaves `docker version` hanging. Doctor and the
-    /// dispatch preflight both ask it first, so an unbounded probe hung doctor
-    /// for good (seen on an 8 GB peer, 2026-10-07). It must give up and say so.
     #[test]
     #[serial]
     fn a_docker_version_that_hangs_is_bounded_and_reads_as_unreachable() {
@@ -25096,10 +20880,6 @@ fn every_sampler_join_in_dispatch_is_the_bounded_one() {
         assert_eq!(got, None);
     }
 
-/// (#3164) A text-mode dispatch asks the runtime for its human summary, not a
-/// JSON envelope, so its stdout is never read as one: no enrichment and no
-/// "not an envelope" warning, which before this fired on every dispatch run
-/// without `--json` while the summary itself printed fine.
 #[test]
 fn a_text_mode_dispatch_never_reads_its_stdout_as_an_envelope() {
     let text = "dispatching to model: m\n\n--- final assistant message ---\nOK\n".to_string();
@@ -25112,20 +20892,14 @@ fn a_text_mode_dispatch_never_reads_its_stdout_as_an_envelope() {
     assert!(!enriched.get(), "text mode never parses stdout as an envelope");
 }
 
-/// The inverse: a `--json` dispatch still enriches its envelope.
 #[test]
 fn a_json_dispatch_still_enriches_its_envelope() {
     let out = super::runtime_stdout_for_caller(true, r#"{"result":"stop"}"#.to_string(), |s| format!("{s}+enriched"));
     assert_eq!(out, r#"{"result":"stop"}+enriched"#);
 }
 
-// (#316 stage 3) The pure pieces `dispatch()` and the telemetry sampler were
-// split into, pinned where they decide something.
 
-/// The container name is the fixed prefix and the session's wire form,
-/// whose escapes (`_XX`) and separators (`.`) docker accepts as they are.
-/// (The `-` substitution for any other character cannot fire for a session
-/// id: the wire form never carries one. The boundary suite pins the same.)
+/// The `-` substitution cannot fire for a session id: the wire form never carries one.
 #[test]
 fn the_container_name_is_the_prefix_and_the_wire_form_unchanged() {
     let session = crate::test_session("a+b/c d_e.f-g");
@@ -25134,8 +20908,6 @@ fn the_container_name_is_the_prefix_and_the_wire_form_unchanged() {
     assert_eq!(super::container_name_for(&session), format!("darkmux-dispatch-{wire}"));
 }
 
-/// A role with no feedback templates, or an empty set, hands the runtime
-/// `null`; a declared set goes over as its JSON object.
 #[test]
 fn the_feedback_templates_are_null_unless_the_role_declares_some() {
     let mut role: crate::types::Role = serde_json::from_str(
@@ -25150,9 +20922,6 @@ fn the_feedback_templates_are_null_unless_the_role_declares_some() {
     assert_eq!(super::feedback_templates_json(&role), serde_json::json!({"k": "v"}), "a declared set");
 }
 
-/// The compaction trigger the viewer draws is the earliest one the runtime
-/// fires at: the smaller of the absolute and the ratio trigger when both are
-/// set, whichever one is set otherwise, then half the window.
 #[test]
 fn the_compaction_threshold_is_the_earliest_trigger_the_runtime_fires_at() {
     let args = |abs: Option<u32>, ratio: Option<f32>, window: Option<u32>| crate::dispatch::CompactionDispatchArgs {
@@ -25171,8 +20940,6 @@ fn the_compaction_threshold_is_the_earliest_trigger_the_runtime_fires_at() {
     assert_eq!(t(&args(None, None, None)), None, "nothing to draw");
 }
 
-/// A reading with any of cpu, mem or gpu joins the utilization series; one
-/// with none of them does not.
 #[test]
 fn a_reading_joins_the_utilization_series_when_any_of_its_three_was_read() {
     let none = crate::host_probe::HostSampleFull::default();
@@ -25184,8 +20951,6 @@ fn a_reading_joins_the_utilization_series_when_any_of_its_three_was_read() {
     }
 }
 
-/// A reading with power or thermal joins the extras series; one with
-/// neither does not.
 #[test]
 fn a_reading_joins_the_extras_series_when_it_read_power_or_thermal() {
     let none = crate::host_probe::HostSampleFull::default();
@@ -25200,8 +20965,6 @@ fn a_reading_joins_the_extras_series_when_it_read_power_or_thermal() {
     assert_eq!((at.power, at.thermal), (None, Some(thermal)));
 }
 
-/// The sampler's nap ends as soon as the stop flag is up, whether it was up
-/// before the nap or went up during it, and says so.
 #[test]
 fn the_sampler_nap_ends_at_the_stop_flag() {
     let stop = Arc::new(AtomicBool::new(true));
@@ -25236,14 +20999,11 @@ fn container_reply_is_the_envelopes_final_assistant_or_the_text_output() {
     assert_eq!(container_reply(true, r#"{"result":"error","final_assistant":null}"#), "");
 }
 
-    // (#3363) The lab-role tests live in their own file, a child of this
-    // module, so `dispatch_internal.rs` keeps exactly one test module (the
-    // `dispatch_unmanaged` scan's premise).
+    // (#3363) A child of this module in its own file, so `dispatch_internal.rs` keeps exactly one test module.
     #[path = "dispatch_lab_role_tests.rs"]
     mod lab_role_tests;
 
-/// (#3559) A process tree in a process group of its own that listens on
-/// `host` (Python, on this host), ended with its group when the test ends.
+/// (#3559) A process tree in its own process group listening on `host`, killed with its group on drop.
 #[cfg(unix)]
 struct Listening {
     child: std::process::Child,
@@ -25277,11 +21037,6 @@ impl Drop for Listening {
     }
 }
 
-/// (#3559) A dispatch in a sandbox on the host whose processes listen on
-/// every address is stopped with a reason naming the address and port (the
-/// `DispatchStop` the tailer kills on and the teardown reports); one that
-/// listens on the loopback only runs on. Read through this host's own
-/// platform, against a real process group.
 #[cfg(unix)]
 #[test]
 fn a_dispatch_on_the_host_listening_beyond_the_loopback_is_stopped() {
@@ -25307,10 +21062,7 @@ fn a_dispatch_on_the_host_listening_beyond_the_loopback_is_stopped() {
     assert!(watch_dispatch_listeners(&docker_sandbox("darkmux-dispatch-b3559"), near.child.id(), &stop, String::new()).is_none(), "a container is not watched");
 }
 
-/// (#3559) `dispatch()` starts the listener watch once the sandbox and its
-/// stop exist, before it waits, and ends it right after the wait, before
-/// the stop's teardown reads the reason. Source-pinned: it needs a live
-/// sandbox.
+/// Source-pinned: it needs a live sandbox.
 #[test]
 fn dispatch_watches_its_listeners_from_spawn_to_the_wait() {
     let full = include_str!("dispatch_internal.rs");
@@ -25324,10 +21076,6 @@ fn dispatch_watches_its_listeners_from_spawn_to_the_wait() {
     assert!(ended < pos("if run_was_killed(&local_stop, output.status.success()) {"));
 }
 
-/// (#3559) A dispatch the listener watch stopped closes as a `dispatch.error`
-/// whose error names the address and port it listened on: the watch's
-/// reason rides the dispatch's own stop into the error the teardown records,
-/// never the signal wording (it is not a run-wide interrupt).
 #[test]
 #[serial]
 fn a_dispatch_the_listener_watch_stopped_closes_as_an_error_naming_the_listener() {
@@ -25346,9 +21094,6 @@ fn a_dispatch_the_listener_watch_stopped_closes_as_an_error_naming_the_listener(
     assert!(!error.contains(darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL), "{error}");
 }
 
-/// (#3567 review) A dispatch in a sandbox on the host that the watchdog
-/// ended names its sandbox, for each way the end went, never a container or
-/// a docker command; a Docker dispatch's text is as it was.
 #[test]
 fn an_on_host_inactivity_timeout_names_its_sandbox_not_a_container() {
     let marker = |sandbox: &darkmux_sandbox::SandboxHandle, kill| inactivity_timeout_stderr(sandbox, 600, builtin_budget_source(), kill, "boom");
@@ -25374,9 +21119,6 @@ fn an_on_host_inactivity_timeout_names_its_sandbox_not_a_container() {
     assert!(marker(&docker, KillDisposition::Unconfirmed).contains("(`docker kill`, then `docker rm -f`) — it may still be running and holding its model load; check `docker ps`"));
 }
 
-/// (#3567 re-review) The watchdog's give-up warning and its step errors
-/// name a sandbox on the host as itself, never a container or docker; a
-/// Docker dispatch's are byte for byte what they were.
 #[test]
 fn an_on_host_watchdog_give_up_names_its_sandbox_not_a_container() {
     use std::os::unix::process::ExitStatusExt;
@@ -25416,7 +21158,6 @@ fn an_on_host_watchdog_give_up_names_its_sandbox_not_a_container() {
     );
 }
 
-/// (#3567 re-review) Docker's three kill dispositions, pinned whole.
 #[test]
 fn a_containers_kill_dispositions_are_as_they_were() {
     assert_eq!(container_kill_disposition("c", KillDisposition::Confirmed), "container `c` was killed by the watchdog");
@@ -25432,9 +21173,6 @@ fn a_containers_kill_dispositions_are_as_they_were() {
     );
 }
 
-/// (#3567) A dispatch in a sandbox on the host that was ended mid-run (a
-/// scoped stop, the listener watch's, or a signal) names its sandbox, never
-/// a container; a Docker dispatch's error is as it was.
 #[test]
 #[serial]
 fn an_on_host_dispatch_ended_mid_run_names_its_sandbox_not_a_container() {
@@ -25471,8 +21209,6 @@ fn an_on_host_dispatch_ended_mid_run_names_its_sandbox_not_a_container() {
     );
 }
 
-/// (#3682) A palette with neither `write` nor `edit` runs read-only; one
-/// with either, or an empty one (the whole catalog), does not.
 #[test]
 fn a_palette_without_write_or_edit_is_read_only() {
     let palette = |allow: &[&str], deny: &[&str]| crate::types::ToolPalette {
@@ -25488,9 +21224,6 @@ fn a_palette_without_write_or_edit_is_read_only() {
     assert!(palette_is_read_only(&palette(&["read", "edit"], &["edit"])), "deny wins");
 }
 
-/// (#3682) The built-in roles that can't write run with the workspace
-/// mounted read-only; the coder and the analyst keep it writable, and an
-/// explicit ask still wins.
 #[test]
 fn a_dispatch_of_a_role_that_cant_write_mounts_the_workspace_read_only() {
     let with_role = |id: &str, asked: bool| {
@@ -25509,15 +21242,10 @@ fn a_dispatch_of_a_role_that_cant_write_mounts_the_workspace_read_only() {
     assert!(!with_role("no-such-role", false));
 }
 
-/// (#3236) What a dispatch's workspace changed reaches its envelope (files
-/// listed), its terminal record (counts only) and a killed run's
-/// `dispatch.error`.
 mod workspace_changes_wiring {
     use crate::workspace_changes::{EnvelopeWorkspaceChanges, WorkspaceBaseline};
     use darkmux_flow::payload::WorkspaceMethod;
 
-    /// A fresh tempdir (the no-`--workdir` workspace, empty when made) into
-    /// which the run wrote one file, measured as the dispatch measures it.
     fn one_file_written() -> EnvelopeWorkspaceChanges {
         let ws = tempfile::TempDir::new().unwrap();
         let baseline = WorkspaceBaseline::take(ws.path(), None);
@@ -25589,8 +21317,6 @@ mod workspace_changes_wiring {
         let wire = serde_json::to_value(&payload).unwrap();
         assert_eq!(wire["workspace_changes"]["files_changed"], 1, "{wire}");
         assert!(!wire.to_string().contains("calc.py"), "no path reaches the flow stream: {wire}");
-        // (#3236 review) Values, not only keys: nothing in the block names a
-        // path, the workspace's own included.
         for value in wire["workspace_changes"].as_object().unwrap().values() {
             let text = value.to_string();
             assert!(!text.contains('/') && !text.contains(".py"), "a path-like value on the stream: {text}");
@@ -25613,10 +21339,7 @@ mod workspace_changes_wiring {
         assert_eq!(p.workspace_changes.map(|w| (w.method, w.files_changed)), Some((WorkspaceMethod::Snapshot, Some(1))));
     }
 
-    /// The container path's three wiring points need a live container, so
-    /// they are source-pinned, as `both_mid_run_exits_close_...` pins its
-    /// own: the baseline is read right before the launch (after the model
-    /// load), the mid-run closure measures it, and the clean close gets it.
+    /// The container path's wiring needs a live container, so it is source-pinned.
     #[test]
     fn the_container_path_reads_the_workspace_before_the_launch_and_at_every_terminal() {
         let full = include_str!("dispatch_internal.rs");
@@ -25632,8 +21355,6 @@ mod workspace_changes_wiring {
         assert!(closure.contains("let workspace = run.workspace_baseline.as_ref().map(|b| b.measure().summary);"), "{closure}");
         assert!(closure.contains("                workspace,\n            );"), "the killed branch passes it: {closure}");
         assert!(src.contains("let workspace = run.workspace_baseline.as_ref().map(crate::workspace_changes::WorkspaceBaseline::measure);\n    close_container_run(opts, execution, run, bookend, outcome, workspace)"));
-        // (#3236 review) The exit between the launch and the watch closes
-        // with a block that says the workspace was not read, never none.
         let unread = &src[src.find("let close_unread =").unwrap()..];
         let unread = &unread[..unread.find("};").unwrap()];
         assert!(unread.contains(".map(|b| b.not_read(\"the dispatch ended before its workspace was read\"))"), "{unread}");
@@ -25642,9 +21363,6 @@ mod workspace_changes_wiring {
         assert!(observers.contains("close_unread(bookend, &err);"), "{observers}");
     }
 
-    /// (#3236 review) A dispatch that ended before its workspace was read
-    /// again says so: a fixed reason, the method it would have used, never
-    /// a count.
     #[test]
     fn a_dispatch_that_ended_before_the_read_records_it_as_not_measured() {
         let ws = tempfile::TempDir::new().unwrap();
@@ -25654,8 +21372,6 @@ mod workspace_changes_wiring {
         assert_eq!(w.not_measured.as_deref(), Some("the dispatch ended before its workspace was read"));
     }
 
-    /// Which workspaces git may read: only a checkout's own `.git`
-    /// directory the run could not write.
     #[test]
     fn only_a_read_only_git_directory_is_measured_with_git() {
         let held = |ws: &std::path::Path, ro: bool, writable: bool| super::super::held_git_dir(ws, ro, writable);
