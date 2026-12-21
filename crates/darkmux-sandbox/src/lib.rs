@@ -133,42 +133,19 @@ pub struct SandboxPolicy {
     pub entrypoint: Option<String>,
     /// Its arguments.
     pub command: Vec<String>,
-    /// (#3834) It runs a server of its own that its programs reach over a
-    /// Unix socket and System V IPC (PostgreSQL, a managed runtime that asks
-    /// for it). Seatbelt then allows System V shared memory and semaphores,
-    /// and Unix sockets in the sandbox's own `tmp` (under either network),
-    /// and sets `TMPDIR` (when the policy names none) to a short link to
-    /// that `tmp`, leaving [`SOCKET_ROOM`] bytes for a socket's path.
-    /// System V IPC has no SBPL filter (accepted by the operator,
-    /// 2026-12-21): the sandbox can read any System V object whose mode lets
-    /// its user in, and remove it (`IPC_RMID`), which crash-restarts a host
-    /// PostgreSQL whose semaphore sets it removes (measured in review on a
-    /// throwaway PostgreSQL 16: it went into recovery). PostgreSQL cannot do
-    /// without it: the managed build uses System V semaphores (its
-    /// `src/template/darwin` sets `USE_SYSV_SEMAPHORES`, which the theseus
-    /// build does not change) and its mmap shared memory still makes a
-    /// System V interlock segment (`sysv_shmem.c`). When the sandbox ends,
-    /// Seatbelt frees only what its own PostgreSQL declares (its
-    /// `postmaster.pid` under the sandbox's `tmp`), never an object that
-    /// existed when it started and never by process id; anything else it
-    /// leaves stays in the kernel (#3867). Landlock
-    /// refuses such a policy ([`local_server_refusal`]); a container has IPC
-    /// of its own and ignores it.
+    /// (#3834) It runs its own server (PostgreSQL): Seatbelt grants System V IPC and a short TMPDIR,
+    /// Landlock refuses it. The trade-off and what is freed at the end: #3834.
     pub local_server: bool,
 }
 
-/// (#3834) The bytes a sandbox that runs a local server
-/// ([`SandboxPolicy::local_server`]) leaves after its `TMPDIR` for a Unix
-/// socket's path: room for `/<a folder>/<another>/.s.PGSQL.<port>`.
+/// (#3834) The bytes a local server's sandbox leaves after its `TMPDIR` for a socket's path.
 pub const SOCKET_ROOM: usize = 40;
 
 /// (#3834) The longest Unix socket path macOS takes: `sun_path` holds 104
 /// bytes, its last the terminating NUL.
 pub const SEATBELT_SOCKET_PATH_MAX: usize = 103;
 
-/// (#3834) Why `tmpdir` cannot hold a local server's socket (its length
-/// and [`SOCKET_ROOM`] are over `max`, the longest socket path the OS
-/// takes), or `None` when it can.
+/// (#3834) Why `tmpdir` leaves no room for a local server's socket, or `None`.
 pub fn socket_room_refusal(tmpdir: &str, max: usize) -> Option<String> {
     (tmpdir.len() + SOCKET_ROOM > max).then(|| {
         format!(
@@ -179,9 +156,7 @@ pub fn socket_room_refusal(tmpdir: &str, max: usize) -> Option<String> {
     })
 }
 
-/// (#3834) Why sandboxes of `kind` cannot run a local server
-/// ([`SandboxPolicy::local_server`]), naming the way out, or `None` when
-/// they can. A lab run's preflight asks this before any model loads.
+/// (#3834) Why sandboxes of `kind` cannot run a local server, or `None`.
 pub fn local_server_refusal(kind: BackendKind) -> Option<String> {
     (kind == BackendKind::Landlock).then(|| {
         format!(

@@ -117,10 +117,7 @@ pub fn problems(declared: &Declarations) -> Vec<String> {
         .collect()
 }
 
-/// (#3834) Why a sandbox of `kind` cannot get a runtime `declared` names
-/// that runs a server of its own ([`Runtime::local_server`]: PostgreSQL),
-/// naming it and the way out, or `None` (none runs one, or `kind` can
-/// hold one).
+/// (#3834) Why `kind` cannot hold a declared runtime that runs its own server, or `None`.
 pub fn local_server_problem(declared: &Declarations, kind: darkmux_sandbox::BackendKind) -> Option<String> {
     let runtime = declared.keys().filter_map(|n| runtime_named(n)).find(|r| r.local_server)?;
     darkmux_sandbox::local_server_refusal(kind)
@@ -181,11 +178,7 @@ pub fn exact_versions(declared: &Declarations, platform: Option<&str>) -> BTreeM
         .unwrap_or_default()
 }
 
-/// (#3832) The exact release `runtime`'s `--version` printed (`v24.22.3`,
-/// `Python 3.13.1`, #3834 `postgres (PostgreSQL) 17.7 (Debian 17.7-1)`):
-/// its last word that, less a leading `v`, is exactly
-/// [`Runtime::printed_parts`] dot-separated numbers (the last, as before
-/// #3834, so a banner printed ahead of the version is never read as it).
+/// (#3832, #3834) The last word of `output` that is exactly `runtime.printed_parts` numbers.
 pub fn version_printed(runtime: &Runtime, output: &str) -> Option<String> {
     output.split_whitespace().rev().find_map(|word| {
         let exact = word.strip_prefix('v').unwrap_or(word);
@@ -193,10 +186,7 @@ pub fn version_printed(runtime: &Runtime, output: &str) -> Option<String> {
     })
 }
 
-/// (#3832) Whether `declared`, a workload's version, names `exact` (two
-/// or three numbers, #3834): the pin rule, held against a version found
-/// rather than a pin. A declaration more precise than what was found names
-/// nothing.
+/// (#3832, #3834) Whether `declared` names `exact` (two or three numbers) by the pin rule.
 pub fn names_version(declared: &str, exact: &str) -> bool {
     match (parts(declared), parts(exact)) {
         (Some(d), Some(e)) if e.len() >= 2 => e.starts_with(&d),

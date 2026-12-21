@@ -55,6 +55,7 @@ fn policy(name: &str, program: &str, args: &[&str], mounts: &[&Path]) -> Sandbox
         workdir: None,
         entrypoint: Some(program.into()),
         command: args.iter().map(|a| a.to_string()).collect(),
+        local_server: false,
     }
 }
 

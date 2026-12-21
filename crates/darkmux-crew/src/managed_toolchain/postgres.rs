@@ -1,39 +1,5 @@
-//! (#3834) PostgreSQL, a managed runtime darkmux supplies only where a lab
-//! workload declares it (`workload.runtimes`, `{"postgres": "17"}`), as
-//! Python is: its pins and nothing else. It has no project-file reader and
-//! no default, so nothing is fetched for a workload that does not declare
-//! it, and it has no extras. A sandbox that gets it gets its release folder
-//! read-only and its `bin` first on PATH, and, because PostgreSQL runs a
-//! server of its own, is a local server's
-//! (`darkmux_sandbox::SandboxPolicy::local_server`): System V IPC, Unix
-//! sockets in its own tmp and a `TMPDIR` short enough to hold one.
-//!
-//! **Which builds.** theseus-rs/postgresql-binaries (github.com/theseus-rs/
-//! postgresql-binaries), relocatable builds of PostgreSQL that carry their
-//! own libraries, ICU and time zone data, release 17.12.0: PostgreSQL 17.12,
-//! the project's build 0 of it (its versions are
-//! `<major>.<minor>.<build>`). One build per platform darkmux pins Python
-//! for: Apple Silicon (`aarch64-apple-darwin`) and glibc Linux on ARM and
-//! x86-64 (`aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`). Intel
-//! Macs have no pin: a workload that declares PostgreSQL is refused there.
-//!
-//! **The layout read, not executed.** Each archive's top folder is
-//! `postgresql-17.12.0-<triple>/`, holding `bin/` (`postgres`, `initdb`,
-//! `pg_ctl`, `psql`), `lib/` and `share/`, as the project's own release test
-//! (`scripts/test-archive.sh`, `scripts/test.sh`) unpacks and runs it. An
-//! archive without `<top>/bin/postgres` as a regular file is refused at
-//! install, naming the path it looked for, and nothing is installed; one
-//! whose `share/` is elsewhere fails at `initdb`, which names the file it
-//! could not find.
-//!
-//! **Where the hashes come from.** The release's own per-archive
-//! `.sha256` files, which match the digests GitHub lists for the assets.
-//! Each archive is installed only when it hashes to its row.
-//!
-//! **Version and series.** A pin's version is the release's
-//! (`17.12.0`); what a Docker image's `postgres --version` prints is the
-//! server's two numbers (`17.7`), so a printed version has two parts. The
-//! series is the major (`17`).
+//! (#3834) PostgreSQL 17 from theseus-rs/postgresql-binaries 17.12.0, supplied only where a lab
+//! workload declares it; layout, hashes and version rules: #3834.
 
 use super::pins::{Pin, Version};
 use super::Runtime;

@@ -48,10 +48,7 @@
 //!   for that runtime. A runtime with no default ([`Runtime::by_default`]
 //!   off: Python, PostgreSQL) is supplied only so; undeclared, it is skipped
 //!   and nothing is fetched.
-//! - **A runtime that runs a server (#3834):** PostgreSQL's
-//!   ([`Runtime::local_server`]) makes the sandbox that gets it a local
-//!   server's, which Seatbelt grants System V IPC, Unix sockets in its own
-//!   tmp and a short `TMPDIR` (`darkmux_sandbox::SandboxPolicy::local_server`).
+//! - **A runtime that runs a server (#3834):** PostgreSQL's makes its sandbox a local server's.
 //! - **Reporting:** a fetch writes `toolchain.fetch`, then `toolchain.ready`
 //!   or `toolchain.error` (error level when it refuses the sandbox, warn
 //!   level when the sandbox goes on without the runtime); a preview also
@@ -136,13 +133,9 @@ pub struct Runtime {
     /// line of releases the evals site keeps apart (Node's major, 1;
     /// Python's major and minor, 2).
     pub series_parts: usize,
-    /// (#3834) How many numbers the exact version its `version_command`
-    /// prints has (Node's and Python's 3; PostgreSQL's server prints 2,
-    /// `17.7`): fewer or more is no version darkmux reads.
+    /// (#3834) How many numbers the version `version_command` prints has (PostgreSQL's server: 2).
     pub printed_parts: usize,
-    /// (#3834) It runs a server of its own that its programs reach over a
-    /// Unix socket and System V IPC (PostgreSQL): a sandbox that gets it is
-    /// a local server's (`darkmux_sandbox::SandboxPolicy::local_server`).
+    /// (#3834) It runs its own server (PostgreSQL): its sandbox is a local server's.
     pub local_server: bool,
 }
 

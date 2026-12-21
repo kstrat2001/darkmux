@@ -257,9 +257,7 @@ fn a_managed_toolchain_goes_over_a_backends_own_path() {
     assert!(!got.local_server, "Node runs no server of its own");
 }
 
-/// (#3834) A toolchain runs a local server when any of its managed
-/// runtimes does (PostgreSQL), over a backend's PATH and in a preview's
-/// resolve alike; with none that does, it does not.
+/// (#3834) A toolchain runs a local server when any of its managed runtimes does.
 #[test]
 fn a_toolchain_runs_a_local_server_when_one_of_its_runtimes_does() {
     let host = a_fake_host();
@@ -465,6 +463,7 @@ fn run_in_seatbelt(toolchain: &Toolchain, script: &str) -> Option<std::process::
         workdir: None,
         entrypoint: Some("/bin/sh".into()),
         command: vec!["-c".into(), script.into()],
+        local_server: false,
     };
     let out = SeatbeltBackend.run(&policy).0.output().unwrap();
     unsafe {

@@ -340,11 +340,7 @@ fn a_probes_scratch_holds_an_empty_tree_and_a_failure_names_it() {
     assert!(err.contains("/tree: "), "{err}");
 }
 
-/// (#3834) A workload that declares a runtime running a server of its own
-/// (PostgreSQL) is refused at the preflight where the run's sandbox cannot
-/// hold one (Landlock today), naming the workload, the runtime and the way
-/// to a container, and nothing is fetched; under Seatbelt its build is
-/// installed (the test build's fixture) as any declared runtime's is.
+/// (#3834) Landlock refuses a declared PostgreSQL at the preflight; Seatbelt installs it.
 #[test]
 fn the_preflight_refuses_a_local_server_where_its_sandbox_cannot_hold_one() {
     darkmux_types::run_in_own_process!();
@@ -360,10 +356,7 @@ fn the_preflight_refuses_a_local_server_where_its_sandbox_cannot_hold_one() {
     }
 }
 
-/// (#3834) Under Docker a declared PostgreSQL is measured in the image as
-/// its server prints it (`postgres (PostgreSQL) 17.7 (Debian ...)`, two
-/// numbers): the order-migration image's 17 is what `"17"` names and what
-/// the manifest records; a 16 image is refused naming both versions.
+/// (#3834) Under Docker a declared PostgreSQL is read as its server prints it (`17.7`).
 #[test]
 fn a_docker_runs_postgres_is_measured_as_its_server_prints_it() {
     let image = |pg: &'static str| move |_: &str, command: &str| match command {

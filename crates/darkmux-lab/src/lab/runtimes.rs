@@ -82,9 +82,7 @@ pub(crate) fn preflight_with(loaded: &LoadedWorkload, placement: &RunPlacement, 
     Ok(measured)
 }
 
-/// (#3834) Refuse a workload whose declared runtime runs a server of its own
-/// (PostgreSQL) when the run's sandbox cannot hold one (Landlock today),
-/// before anything is fetched or any model loads.
+/// (#3834) Refuse a declared local-server runtime where the run's sandbox cannot hold one.
 fn refuse_local_server(loaded: &LoadedWorkload, placement: &RunPlacement) -> Result<()> {
     let workload = &loaded.manifest.workload;
     let Ok(kind) = placement.sandbox else { return Ok(()) };

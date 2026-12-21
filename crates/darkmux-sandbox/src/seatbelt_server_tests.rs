@@ -1,16 +1,10 @@
-//! (#3834) A Seatbelt sandbox that runs a server of its own (PostgreSQL,
-//! [`SandboxPolicy::local_server`]): System V shared memory and semaphores,
-//! a Unix socket in its own tmp, and a `TMPDIR` short enough to hold the
-//! socket's path. Each real run has its inverse (the same program without
-//! the grant is refused), so a profile that allowed everything, or nothing,
-//! fails. Skipped where `sandbox-exec` is missing.
+//! (#3834) A local server's Seatbelt sandbox: System V IPC, a Unix socket in its tmp, a short
+//! TMPDIR, and freeing what its PostgreSQL leaves. Each real run has its inverse.
 
 use super::*;
 use crate::{socket_room_refusal, SEATBELT_SOCKET_PATH_MAX, SOCKET_ROOM};
 
-/// Sets [`STATE_DIR_ENV`] for the test's life, then puts it back. The state
-/// folder is a temporary one, under this process's own (long) `TMPDIR`, so
-/// the sandbox's own `tmp` is too long for a socket.
+/// Sets [`STATE_DIR_ENV`] to a temporary (long) folder for the test's life.
 struct StateDir {
     _root: tempfile::TempDir,
     prev: Option<std::ffi::OsString>,
@@ -36,15 +30,8 @@ impl Drop for StateDir {
     }
 }
 
-/// What a database server and its client do, in the system's perl: print
-/// `TMPDIR`, bind a Unix socket at `$TMPDIR/pg/.s.PGSQL.5432` (PostgreSQL's
-/// name) and connect to it, then write to a System V shared memory segment
-/// and set a System V semaphore (what PostgreSQL's `shmat` and
-/// `semctl(SETVAL)` do at start), each line saying whether it was allowed.
-/// The segment and the set are made outside the sandbox ([`HostIpc`]) and
-/// handed in (`HOST_SHM`, `HOST_SEM`): measured, Seatbelt lets `shmget` and
-/// `semget` through without the grant but not `IPC_RMID`, so objects a
-/// refused sandbox made would stay in the kernel.
+/// (#3834) A database server's moves in perl, on host-made objects (`HOST_SHM`, `HOST_SEM`):
+/// bind and reach a socket under `TMPDIR`, `shmat` and `semctl(SETVAL)`.
 const SERVER: &str = r#"use IO::Socket::UNIX; use IPC::SysV qw(SETVAL);
 print "tmpdir=$ENV{TMPDIR}\n";
 mkdir "$ENV{TMPDIR}/pg"; my $p = "$ENV{TMPDIR}/pg/.s.PGSQL.5432";
@@ -152,11 +139,8 @@ fn tmpdir_in(said: &str) -> String {
         .to_string()
 }
 
-/// The central claim: a sandbox granted a local server binds and reaches
-/// a Unix socket in its own tmp and takes System V shared memory and
-/// semaphores, under no network, with a `TMPDIR` short enough for the
-/// socket's path, which is gone when the sandbox ends. Without the grant
-/// each is refused, and `TMPDIR` is the sandbox's own long `tmp`.
+/// (#3834) The central claim: with the grant, socket, shm and sem work and the short TMPDIR
+/// is gone after; without it each is refused.
 fn a_local_server_sandbox_gets_its_socket_and_system_v_ipc_and_no_other_does() {
     let _state = StateDir::new();
     let host = HostIpc::new();
@@ -238,10 +222,7 @@ fn a_created_local_server_sandbox_gets_its_short_tmpdir_and_remove_clears_it() {
     );
 }
 
-/// A path already at the short `TMPDIR` that is not this sandbox's link (a
-/// directory or a link to somewhere else, which another user of `/tmp`
-/// could have made) refuses the sandbox: its server's socket is never put
-/// where someone else chose.
+/// (#3834) Something else at the short `TMPDIR` path refuses the sandbox.
 #[test]
 #[serial_test::serial]
 fn a_squatted_short_tmpdir_refuses_the_sandbox() {
@@ -267,10 +248,7 @@ fn a_squatted_short_tmpdir_refuses_the_sandbox() {
     );
 }
 
-/// A policy's profile has the grant only when it asks for it, after the
-/// network rules (a later rule wins, and the default network denies every
-/// bind and every Unix socket but the resolver's), and the socket rules
-/// name only the sandbox's own tmp.
+/// (#3834) Only a local server's profile has the grant, last, naming only its own tmp.
 #[test]
 fn only_a_local_server_profile_grants_system_v_ipc_and_unix_sockets_in_its_tmp() {
     let dir = Path::new("/nonexistent-state/darkmux-server-profile");
@@ -284,7 +262,7 @@ fn only_a_local_server_profile_grants_system_v_ipc_and_unix_sockets_in_its_tmp()
             SeatbeltBackend::short_tmp(dir).trim_start_matches("/tmp/")
         );
         let grant = format!(
-            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata (literal \"/tmp\") (literal \"/private/tmp\") (literal \"{link}\"))\n\
+            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow ipc-posix-shm (ipc-posix-name-prefix \"/PostgreSQL.\"))\n(allow file-read-metadata (literal \"/tmp\") (literal \"/private/tmp\") (literal \"{link}\"))\n\
              (allow network-bind (local unix-socket {tmp}))\n(allow network-outbound (remote unix-socket {tmp}))\n"
         );
         assert!(granted.ends_with(&grant), "{granted}");
@@ -349,16 +327,8 @@ fn a_tmpdir_too_long_for_a_socket_is_refused_by_name() {
     );
 }
 
-/// A real PostgreSQL (the host's Homebrew `postgresql@16`, the only one on a
-/// dev Mac without a download) runs in a local server's sandbox with no
-/// network: initdb, a server on a Unix socket under `TMPDIR`, and psql
-/// reaching it. The C locale is set: with none at all, postgres stops at
-/// start on a Mac ("postmaster became multithreaded during startup"). Then
-/// its postmaster (which `pg_ctl` starts in a session of its own) is killed
-/// with SIGKILL, and the System V objects it made are freed with the
-/// sandbox all the same.
-/// Opt-in, since it needs that install:
-/// `cargo nextest run -p darkmux-sandbox a_real_postgres --run-ignored only`.
+/// (#3834) A real PostgreSQL 16 (Homebrew) runs and is SIGKILLed in a local server's sandbox;
+/// its objects are freed. Opt-in: `--run-ignored only`.
 #[test]
 #[ignore = "needs Homebrew postgresql@16 at /opt/homebrew/opt/postgresql@16"]
 #[serial_test::serial]
@@ -375,6 +345,7 @@ fn a_real_postgres_runs_in_a_local_server_sandbox() {
          initdb -D \"$R/data\" -U postgres --auth=trust --encoding=UTF8 --locale=C >/dev/null && \
          pg_ctl -D \"$R/data\" -l \"$R/log\" -w -o \"-c listen_addresses='' -c unix_socket_directories='$R/s' -c fsync=off\" start >/dev/null && \
          psql -X -h \"$R/s\" -U postgres -d postgres -Atc 'select 40 + 2'; cat \"$R/log\" 2>/dev/null | tail -3; \
+         grep '^dynamic_shared_memory_type' \"$R/data/postgresql.conf\"; \
          echo fixture $(/usr/bin/stat -f %i \"$R/data\") $(head -1 \"$R/data/postmaster.pid\"); kill -9 $(head -1 \"$R/data/postmaster.pid\"); true"
     );
     let mut p = server(
@@ -385,15 +356,18 @@ fn a_real_postgres_runs_in_a_local_server_sandbox() {
     p.command = vec!["-c".into(), script];
     let said = ran(&p);
     assert!(said.lines().any(|l| l == "42"), "{said}");
+    // Why: #3834 (System V shared memory would leak per killed server).
+    assert!(
+        said.contains("dynamic_shared_memory_type = posix"),
+        "{said}"
+    );
     assert!(
         fixture_in(&said).is_some_and(|f| freed(&[f])),
         "a SIGKILLed PostgreSQL's System V objects outlived its sandbox: {said}"
     );
 }
 
-/// A local server whose policy names a `TMPDIR` too long for its socket is
-/// refused before anything is written, naming the path and the limit; only
-/// Landlock refuses a local server outright.
+/// (#3834) A policy `TMPDIR` too long for a socket is refused; only Landlock refuses outright.
 #[test]
 fn a_local_server_with_a_tmpdir_too_long_for_its_socket_is_refused() {
     let _state = StateDir::new();
@@ -421,13 +395,8 @@ type Fixture = (u64, u32);
 /// Every fixture the cases made, for [`LeakGuard`].
 static FIXTURES: std::sync::Mutex<Vec<Fixture>> = std::sync::Mutex::new(Vec::new());
 
-/// Perl that prints, one `m<id>` or `s<id>` per line, the objects a
-/// fixture's server (data folder inode key `$ARGV[0]`, postmaster pid
-/// `$ARGV[1]`) made: its segment at the key, created by the pid, and each
-/// set within 1000 keys after it whose last semaphore the pid used last. A
-/// fixed window, not the free step's walk: once a set is freed its key is
-/// free and a walk would stop there and see nothing. Frees them when
-/// `$ARGV[2]` is `free`. Nothing another process made is ever touched.
+/// (#3834) Perl listing (and with `free`, freeing) a fixture's objects: its segment and sets
+/// within 1000 keys last used by its pid.
 const ATTRIBUTE: &str = r#"use IPC::SysV qw(IPC_RMID GETVAL GETPID); use IPC::SharedMem; my ($base, $pid, $free) = @ARGV; my %k;
 for (`/usr/bin/ipcs -m -s`) { my @c = split; $k{$c[0]}{hex($c[2])} = $c[1] if @c > 2 && $c[0] =~ /^[ms]$/ && $c[2] =~ /^0x/ }
 if (defined(my $m = $k{m}{$base})) { my $st = (bless { _id => $m }, "IPC::SharedMem")->stat; if ($st && $st->cpid == $pid) { print "m$m\n"; shmctl($m, IPC_RMID, 0) if $free } }
@@ -454,10 +423,7 @@ fn attributable(fixture: Fixture, free: bool) -> Vec<String> {
         .collect()
 }
 
-/// Whether nothing `fixtures` made is left in the kernel within 5 s (a
-/// segment marked for removal stays listed while a dying process has it
-/// attached). Only these fixtures' objects are looked at: another process
-/// may make and free its own meanwhile.
+/// (#3834) Whether nothing `fixtures` made is left within 5 s; other processes' objects ignored.
 fn freed(fixtures: &[Fixture]) -> bool {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while fixtures.iter().any(|f| !attributable(*f, false).is_empty()) {
@@ -482,15 +448,8 @@ fn fixture_in(said: &str) -> Option<Fixture> {
     Some(fixture)
 }
 
-/// What a PostgreSQL makes, made as `sysv_shmem.c` and `sysv_sema.c` make
-/// it, in the system's perl: a data folder under `TMPDIR`; a segment keyed
-/// by the folder's inode; `$ARGV[1]` (default 2) semaphore sets of 17, each
-/// at the next free key after the inode, its last semaphore set to 536 and
-/// then raised by a `semop` (so the magic 537 is last used by this
-/// process); and a `postmaster.pid` naming its pid and the segment. With
-/// `$ARGV[2]` `gap`, one more set two keys past the last, leaving a free key
-/// between. Then `$ARGV[0]`: `crash` (killed with SIGKILL, freeing nothing)
-/// or `serve` (it waits to be ended).
+/// (#3834) A PostgreSQL's footprint as `sysv_shmem.c` and `sysv_sema.c` make it, then
+/// `crash` (SIGKILL) or `serve`; `gap` adds a set past a free key.
 const FAKE_POSTGRES: &str = r#"use IPC::SysV qw(IPC_CREAT IPC_EXCL SETVAL); $| = 1;
 my ($how, $sets, $gap) = (@ARGV, 2, "")[0 .. 2];
 my $data = "$ENV{TMPDIR}/pg/data"; system("/bin/mkdir", "-p", $data); my $ino = (stat $data)[1] & 0xffffffff;
@@ -503,11 +462,7 @@ print "fixture $ino $$\n";
 if ($how eq "crash") { kill 9, $$ } else { sleep 30 }
 "#;
 
-/// A PostgreSQL-shaped footprint made outside any sandbox, as [`FAKE_POSTGRES`]
-/// makes one but by this test's own perl: a segment at `base` (when asked)
-/// and sets at each key in `keys`, the last semaphore of each raised by a
-/// `semop` of that perl (to the magic value 537, or without `magic` to 1),
-/// all removed when dropped.
+/// (#3834) A PostgreSQL-shaped footprint made by this test's own perl, removed when dropped.
 struct Outside {
     pid: u32,
     shm: Option<String>,
@@ -603,12 +558,7 @@ fn inode_key(dir: &Path) -> u64 {
     std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(dir).unwrap()) & 0xffff_ffff
 }
 
-/// (#3834 review) A PostgreSQL killed with SIGKILL leaves its System V
-/// objects in the kernel, where nothing would ever free them (PostgreSQL
-/// reclaims them only from the same data folder, gone with the sandbox, and
-/// the machine has 32 segments): a local server's sandbox frees what its
-/// own PostgreSQL's `postmaster.pid` declares, every set however many there
-/// are (70 here: `max_connections` 1200 makes 77).
+/// (#3834) A SIGKILLed PostgreSQL's objects are freed, 70 sets as well as 2.
 fn a_killed_postgres_is_freed_by_what_its_pid_file_declares() {
     for sets in ["2", "70"] {
         let _state = StateDir::new();
@@ -628,9 +578,7 @@ fn a_killed_postgres_is_freed_by_what_its_pid_file_declares() {
     }
 }
 
-/// (#3834 review) The walk after the inode ends at the first free key, as
-/// PostgreSQL never leaves one behind its sets: a set past a free key is not
-/// its, even with its pid's magic value.
+/// (#3834) The key walk ends at the first free key.
 fn the_walk_ends_at_the_first_free_key() {
     let _state = StateDir::new();
     let mut p = server("darkmux-server-gap", true);
@@ -662,10 +610,7 @@ fn the_walk_ends_at_the_first_free_key() {
     attributable(fixture, true);
 }
 
-/// (#3834 review) A running local server's sandbox ended by stop (its server
-/// ignoring TERM, so stop kills it), by kill or by remove frees its
-/// PostgreSQL's objects and removes its short `TMPDIR` link and its
-/// directory.
+/// (#3834) Stop, kill and remove each free the server's objects, the link and the folder.
 fn ending_a_running_local_server_frees_its_objects_and_its_link() {
     type End = fn(&SandboxHandle) -> Command;
     let ends: [(&str, End); 3] = [
@@ -694,10 +639,7 @@ fn ending_a_running_local_server_frees_its_objects_and_its_link() {
     }
 }
 
-/// A created and started local server's sandbox running [`FAKE_POSTGRES`]
-/// (ignoring TERM, with `extra` before it in its program), once its
-/// `postmaster.pid` is written: its handle, its directory, its fixture and
-/// its start command's child.
+/// (#3834) A started local server sandbox running [`FAKE_POSTGRES`], once its pid file is written.
 fn serving(name: &str, extra: &[&str]) -> (SandboxHandle, PathBuf, Fixture, std::process::Child) {
     let (handle, dir) = created(name, extra);
     let started = SeatbeltBackend
@@ -724,9 +666,7 @@ fn created(name: &str, extra: &[&str]) -> (SandboxHandle, PathBuf) {
     (handle, dir)
 }
 
-/// The fixture of the [`FAKE_POSTGRES`] running in the sandbox at `dir`,
-/// once its `postmaster.pid` is written (read from outside), registered for
-/// [`LeakGuard`].
+/// (#3834) The running fake's fixture, read from its `postmaster.pid`.
 fn running(dir: &Path, name: &str) -> Fixture {
     let data = canonical(&dir.join("tmp/pg/data"));
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -747,10 +687,7 @@ fn running(dir: &Path, name: &str) -> Fixture {
     }
 }
 
-/// (#3834 review) The reaper's case: a sandbox whose launcher was killed
-/// outright (a crash, a reboot of darkmux) leaves its directory behind with
-/// its server's objects in the kernel; removing that stale directory frees
-/// them, its link and the directory.
+/// (#3834) The reaper's case: removing a stale directory frees its server's objects.
 fn removing_a_stale_local_server_frees_its_objects() {
     let _state = StateDir::new();
     let (handle, dir, fixture, mut started) = serving("darkmux-server-stale", &[]);
@@ -778,15 +715,8 @@ fn removing_a_stale_local_server_frees_its_objects() {
     assert!(!Path::new(&link).is_symlink() && !dir.exists());
 }
 
-/// (#3834 review, the reviewers' probes) Nothing outside the sandbox is
-/// freed, though each is PostgreSQL-shaped (the magic value last):
-/// - a set an outside server made after the sandbox started, at the keys
-///   just after the sandbox's own sets (two data folders made back to back
-///   have neighboring inodes, so another server skips past the sandbox's
-///   keys into its walk);
-/// - a set in its PostgreSQL's key range that existed when it started (and
-///   the walk goes on through it to the sandbox's own set after it);
-/// - a set made in the same second it started that its program only used.
+/// (#3834) The reviewers' probes: an outside server's sets in the walk, a set from before the
+/// start (the walk goes through it), and a set only used inside each stay.
 fn nothing_made_outside_the_sandbox_is_freed() {
     let _state = StateDir::new();
     let used = Outside::make(
@@ -837,10 +767,7 @@ fn nothing_made_outside_the_sandbox_is_freed() {
     assert_ne!(after_start.pid, fixture.1);
 }
 
-/// (#3834 review) A program in the sandbox may write any `postmaster.pid`:
-/// one naming an outside server's pid and objects, made in the same second
-/// the sandbox started (so their times do not tell them apart), frees none
-/// of them, because they were in the launcher's snapshot.
+/// (#3834) A forged `postmaster.pid` frees nothing that existed when the sandbox started.
 fn a_forged_pid_file_frees_nothing_that_existed_when_the_sandbox_started() {
     let _state = StateDir::new();
     let mut p = server("darkmux-server-forged", true);
@@ -882,9 +809,7 @@ fn a_forged_pid_file_frees_nothing_that_existed_when_the_sandbox_started() {
     );
 }
 
-/// (#3834 review) The free step on a sandbox directory made by hand, its
-/// `postmaster.pid` naming a pid and a segment, each case keeping or
-/// freeing what that pid made at the data folder's keys.
+/// (#3834) The free step on hand-made directories, one case per rule.
 fn the_free_step_goes_by_pid_start_time_and_snapshot() {
     let root = tempfile::TempDir::new().unwrap();
     for (case, started_at) in [
@@ -1004,9 +929,7 @@ fn the_free_step_goes_by_pid_start_time_and_snapshot() {
     }
 }
 
-/// (#3834 review) Every way the launcher and the link step give up after
-/// the link is made removes it with the directory: none ends on a bare
-/// `exit 125`. And the link step uses only a link the current user owns.
+/// (#3834) No launcher or link-step exit leaves the link; the link must be the user's own.
 #[test]
 fn no_launcher_exit_leaves_the_short_tmpdir_link() {
     let launch = launcher();
@@ -1025,11 +948,8 @@ fn no_launcher_exit_leaves_the_short_tmpdir_link() {
     );
 }
 
-/// Every case above that makes or counts System V objects, one after
-/// another in one test (nextest runs each test in its own process) and
-/// under [`SystemVLock`]. Each case checks only the objects it made, and a
-/// [`LeakGuard`] frees what a failing case's servers left, by the same
-/// attribution.
+/// (#3834) Every System V case, one after another in one test (nextest runs tests in parallel
+/// processes); each checks only its own objects.
 #[test]
 #[serial_test::serial]
 fn the_system_v_cases_one_at_a_time() {
@@ -1049,10 +969,7 @@ fn the_system_v_cases_one_at_a_time() {
     the_free_step_goes_by_pid_start_time_and_snapshot();
 }
 
-/// Frees, when dropped, what the cases' own servers left ([`FIXTURES`],
-/// by [`ATTRIBUTE`]'s rules): never another process's objects. Objects the
-/// cases made themselves are freed by their own guards ([`HostIpc`],
-/// [`Outside`]).
+/// (#3834) Frees what the cases' own fixtures left, never another process's.
 struct LeakGuard;
 
 impl Drop for LeakGuard {
@@ -1063,10 +980,7 @@ impl Drop for LeakGuard {
     }
 }
 
-/// Held by each test that makes or counts System V objects, so no two run at
-/// once in separate processes (as nextest runs tests): a directory made with
-/// `mkdir`, which only one process can make; one older than 5 minutes is a
-/// killed test's and is taken over.
+/// (#3834) One System V test at a time across processes: a `mkdir` lock, stale after 5 minutes.
 struct SystemVLock(std::path::PathBuf);
 
 impl SystemVLock {

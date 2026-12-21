@@ -506,9 +506,7 @@ fn refused_because(why: &str) -> Command {
     cmd
 }
 
-/// (#3834) Why `policy` is refused here: it runs a local server, which
-/// Landlock cannot give a socket path short enough
-/// ([`crate::local_server_refusal`]).
+/// (#3834) Why `policy` is refused here: Landlock cannot hold a local server.
 fn local_server_refused(policy: &SandboxPolicy) -> Option<String> {
     policy.local_server.then(|| crate::local_server_refusal(BackendKind::Landlock)).flatten()
 }
@@ -1070,9 +1068,7 @@ mod tests {
         assert!(!ours.exists(), "a remove left its own sandbox");
     }
 
-    /// (#3834) A policy that runs a local server is refused, run or created,
-    /// naming why and the way to a container, before anything is written;
-    /// one that runs none is planned as before.
+    /// (#3834) A local server is refused, run or created, before anything is written.
     #[test]
     fn a_local_server_is_refused_before_anything_runs() {
         let mut p = policy(Vec::new(), Network::None);

@@ -54,10 +54,8 @@ pub fn release_tree(into: &Path, top: &str, runtime: &str, version: &str) {
     link("../lib/node_modules/npm/bin/npm-cli.js", "npm");
 }
 
-/// (#3834) A PostgreSQL release folder at `root`, shaped like
-/// theseus-rs/postgresql-binaries' (`bin/`, `lib/`, `share/`): `postgres`
-/// prints what the real server's `--version` does (its two numbers), and
-/// `initdb`, `pg_ctl` and `psql` print their names.
+/// (#3834) A theseus-shaped PostgreSQL release folder: `postgres` prints two numbers like the
+/// real server; `initdb`, `pg_ctl` and `psql` print their names.
 fn postgres_tree(root: &Path, version: &str, exe: &dyn Fn(&Path, &str)) {
     let server = version.split('.').take(2).collect::<Vec<_>>().join(".");
     exe(

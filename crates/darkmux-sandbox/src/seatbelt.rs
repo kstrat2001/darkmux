@@ -340,41 +340,15 @@ const LAUNCHED: &str = r#"{RM}
 exit $rc
 "#;
 
-/// (#3834) Removes `$d`, and first the short `TMPDIR` link it recorded
-/// ([`SeatbeltBackend::short_tmp`]) when that is still its own link.
-/// (#3834 review) Before that, a local server's sandbox frees the System V
-/// objects its own PostgreSQL declares ([`FREE`]).
+/// (#3834) Removes `$d`: first what its own PostgreSQL declares (`FREE`), then its short link.
 const RM_DIR: &str = concat!(
     r#"{ [ ! -f "$d/ipc-before" ] || "#,
     FREE!(),
     r#" "$d"; l=$(cat "$d/link" 2>/dev/null) && [ "$(readlink "$l")" = "$d/tmp" ] && rm -f "$l"; rm -rf "$d"; }"#
 );
 
-/// (#3834 review) Perl that frees, given the sandbox's directory, what each
-/// PostgreSQL whose data folder is under the sandbox's `tmp` declares, and
-/// nothing else. Each `postmaster.pid` names the postmaster (line 1) and its
-/// segment (line 7, `"%9lu %9lu"`: key and id, `sysv_shmem.c`, PG 16 and
-/// 17). The segment is freed by that id when it still has that key and the
-/// postmaster created it (its cpid). The semaphore sets are found as
-/// `sysv_sema.c` makes them: `nextSemaKey` starts at the data folder's inode
-/// and each set takes the next free key after it, skipping keys in use. So
-/// the keys after the inode are walked while one is in use (any owner's; the
-/// first free key ends the walk, since this postmaster never left one
-/// behind it), and a set there is freed only when PostgreSQL's magic value
-/// (537) is in its last semaphore and that semaphore's last `semop` was this
-/// postmaster's: `IpcSemaphoreCreate` sets it and unlocks it itself, and no
-/// other code uses that semaphore. Every object must also be made or changed
-/// no earlier than the sandbox started, and none that existed then (the
-/// launcher's snapshot, `ipc-before`) is ever freed. Nothing at all is freed
-/// for a `postmaster.pid` whose pid runs now as a process that started after
-/// the file was last written: the postmaster died and another process,
-/// perhaps an outside server with a neighboring data folder, has its pid. A
-/// pid reused within the same second as the file's write is not told apart. Never attributed by
-/// process alone: a pid is reused within minutes on a busy Mac (#3834
-/// review). Anything else a sandbox leaves (a program's own objects, a
-/// server whose data folder is elsewhere) stays in the kernel (#3867). It
-/// runs outside the sandbox, as its user. No single quote: it runs inside
-/// one.
+/// (#3834) Perl freeing only what each `postmaster.pid` under the sandbox's `tmp` declares, by its
+/// postmaster's pid, key walk, magic value, start time and the launch snapshot (rules: #3834).
 macro_rules! FREE {
     () => {
         concat!(
@@ -577,8 +551,8 @@ impl SeatbeltBackend {
         format!("{}{}(allow mach-lookup {services})\n", named("ipc-posix-sem", IPC_SEMAPHORE_PREFIXES), named("ipc-posix-shm", IPC_SHARED_MEMORY_PREFIXES))
     }
 
-    /// (#3834) A local server's grants: System V IPC, Unix sockets in its own
-    /// `tmp`, and metadata on the way there from its short `TMPDIR`.
+    /// (#3834) A local server's grants: System V IPC, PostgreSQL's POSIX shared
+    /// memory, Unix sockets in its own `tmp`, and metadata on the way there.
     fn local_server_rules(dir: &Path) -> String {
         let tmp = subpath(&canonical(&dir.join("tmp")));
         let shared = canonical(Path::new("/tmp"));
@@ -586,7 +560,7 @@ impl SeatbeltBackend {
         let link = shared.join(Path::new(&short).file_name().unwrap_or_default());
         let way = ["/tmp".into(), shared, link].map(|p: PathBuf| format!("(literal {})", quote(&p.to_string_lossy())));
         format!(
-            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata {})\n\
+            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow ipc-posix-shm (ipc-posix-name-prefix \"/PostgreSQL.\"))\n(allow file-read-metadata {})\n\
              (allow network-bind (local unix-socket {tmp}))\n(allow network-outbound (remote unix-socket {tmp}))\n",
             way.join(" ")
         )
@@ -1065,13 +1039,7 @@ fn limit_args(limits: &Limits) -> Result<[String; 3], String> {
 }
 
 impl SeatbeltBackend {
-    /// (#3834) The short link to the `tmp` of the sandbox at `dir` that a
-    /// local server's sandbox has as its `TMPDIR` ([`SandboxPolicy::local_server`]):
-    /// `/tmp/dmx-<12 hex>`, from a hash of `dir`, so one sandbox has one link
-    /// and its directory's length never reaches the socket's path. `/tmp` is
-    /// shared by every user of the Mac: the launcher makes the link only
-    /// where nothing is ([`link_step`]), and refuses the sandbox when what
-    /// is there is not its own link.
+    /// (#3834) A local server's short `TMPDIR` link, `/tmp/dmx-<hash of dir>`.
     pub(crate) fn short_tmp(dir: &Path) -> String {
         format!("/tmp/dmx-{:012x}", fnv1a(dir.to_string_lossy().as_bytes()) & 0xffff_ffff_ffff)
     }
@@ -1089,9 +1057,7 @@ impl SeatbeltBackend {
         Ok((dir, limits))
     }
 
-    /// (#3834) Why a local server's sandbox at `dir` cannot hold its socket
-    /// under the `TMPDIR` it gets (one its policy names that is too long),
-    /// or `None`: a sandbox that runs no local server, or whose `TMPDIR` fits.
+    /// (#3834) Why a local server's `TMPDIR` cannot hold its socket, or `None`.
     fn socket_refusal(policy: &SandboxPolicy, dir: &Path) -> Option<String> {
         if !policy.local_server {
             return None;
@@ -1101,13 +1067,8 @@ impl SeatbeltBackend {
         crate::socket_room_refusal(tmpdir, crate::SEATBELT_SOCKET_PATH_MAX)
     }
 
-    /// (#3834) The step after [`PREPARE`] that makes a local server's short
-    /// `TMPDIR` ([`Self::short_tmp`]), a link to the sandbox's `tmp`, and
-    /// records it in `$d/link` for [`RM_DIR`]; empty for any other sandbox.
-    /// `ln` makes it only where nothing is; whatever is there after (an
-    /// earlier sandbox's link of the same name, which is the same link, or
-    /// something another user of `/tmp` put there) is used only when it is
-    /// that link and the current user owns it, else the sandbox is refused.
+    /// (#3834) Makes the short `TMPDIR` link where nothing is, or refuses the sandbox when what is
+    /// there is not its own link; empty for any other sandbox.
     fn link_step(policy: &SandboxPolicy, dir: &Path) -> String {
         if !policy.local_server {
             return String::new();
