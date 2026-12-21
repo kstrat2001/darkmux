@@ -1,62 +1,13 @@
-//! (#2301) `Output<T>` — the envelope every TYPED step output rides in.
-//!
-//! **The rule, stated once.** Every value one step kind hands to another is
-//! a TYPED serde struct with a `schema_version`; required fields are plain,
-//! optional fields carry `#[serde(default)]`. The consumer deserializes
-//! through that struct, and **that deserialize IS the validation**: a
-//! producer that drifted fails at the read, by field name, instead of being
-//! silently summarized as zeros. There is no free-form JSON blob and no
-//! string protocol between kinds.
-//!
-//! This module adds the thin part around the body: WHO produced it, WHEN,
-//! and WHAT it is. `kind` is a content id (`"plan.sites"`,
-//! `"dispatch.unit"`, `"dispatch.summary"`; see [`labels`]) the reader checks against the
-//! value it expects BEFORE deserializing `body` — a mismatch is a refusal
-//! naming both, which is what turns a mis-wired graph into an error message
-//! rather than a confusing parse failure deep inside a body struct.
-//!
-//! **Ports stay labels.** A `Port`'s name says where a value flows, never
-//! what is in it; `kind` here is what says what is in it. The two are
-//! deliberately separate.
-//!
-//! **Reading.** A step's `output` is a STRING, and today the crawl's plan
-//! step outputs a PATH to a file. [`Output::read`] accepts all three shapes
-//! so the transition needs no flag day:
-//!
-//! - inline JSON — an `Output<T>` envelope, or a bare `T` (a pre-wrapper
-//!   producer);
-//! - `{"ref": {"path": "…"}}` — a pointer to a file holding either of the
-//!   above;
-//! - a bare path string — the crawl plan's shape today.
-//!
-//! **Integrity.** Every envelope carries `hash` — blake3 over its own
-//! body in a canonical form ([`body_hash`]: object keys sorted, all the way
-//! down; array order left alone, because it is data) so field order can
-//! never change the digest — and [`Output::read`] recomputes it and refuses
-//! a mismatch. A consumer has to be able to tell a COMPLETE file from a
-//! partial one, and a STALE copy from the current one, whatever moved it
-//! there; a length check cannot, and a timestamp lies. Bodies are written
-//! once (tmp + rename) and never rewritten, so a body whose hash disagrees
-//! is a truncated write or a copy that is not the one this run produced —
-//! either way, not something to read. A synced or shared filesystem
-//! (iCloud, a network share) is NEVER the transport for a `ref`: those
-//! deliver partial files as ordinary reads, which is exactly the case this
-//! check is here to name.
-//!
-//! **Fleet transport comes later.** Once every producer wraps, a `ref` can
-//! name a machine as well as a path and be fetched from the producing
-//! machine's daemon. Nothing here does that yet; the shape is what makes it
-//! possible without changing any body struct.
+//! (#2301) `Output<T>`: the envelope every typed step output rides in; the consumer's deserialize is the validation.
+//! `kind` is checked before `body`, and `hash` refuses a truncated or stale copy: never move a `ref` over a synced filesystem.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// The content ids (`Output::kind`) the shared dispatch kinds' outputs carry
-/// (#2430). The label names WHAT a body is, so it follows the procedure and
-/// not the mission that first used it: a plan of sites, one unit's outcome,
-/// the fold over unit outcomes. A port's name IS its label (#2312).
+/// The content ids (`Output::kind`) of the shared dispatch kinds' outputs (#2430): what a body is, not which mission
+/// used it first. A port's name is its label (#2312).
 pub mod labels {
     /// What an untyped producer (`procedural.shell`, `dispatch.internal`)
     /// hands off: text, with no wrapped body behind it.
@@ -70,8 +21,7 @@ pub mod labels {
     pub const SUMMARY: &str = "dispatch.summary";
 }
 
-/// [`Output`]'s own schema version — the ENVELOPE's, never the body's. A
-/// body carries its own `schema_version` and versions independently.
+/// The envelope's own schema version; a body versions independently.
 pub const OUTPUT_SCHEMA_VERSION: &str = "1.0";
 
 /// Who produced one step output. Every field is best-effort at the
@@ -97,17 +47,8 @@ pub struct Producer {
 }
 
 impl Producer {
-    /// The producer triple for a step, with `machine_id` resolved the SAME
-    /// way every flow record resolves it.
-    ///
-    /// `darkmux_flow::resolve_machine_id`, not
-    /// `config_access::machine_id` — the latter stops at
-    /// `env > config.machine_id` and returns `None` when neither is set,
-    /// which is the ordinary case on a machine that never named itself.
-    /// Flow records fall back to the hostname, so using the narrower
-    /// resolver here left `producer.machine_id` empty while every record
-    /// beside it said `laptop`, and this struct's own doc claims the two
-    /// are the same identity (#2301 review).
+    /// The producer triple for a step, `machine_id` resolved by `darkmux_flow::resolve_machine_id` (hostname fallback)
+    /// so it matches every flow record beside it (#2301).
     pub fn of(mission: &str, task: &str, step: &str) -> Self {
         Self {
             mission: mission.to_string(),
@@ -139,33 +80,15 @@ pub struct Output<T> {
     pub body: T,
 }
 
-/// The digest a body is identified by: blake3 over the body written in a
-/// CANONICAL form — every object's keys emitted in sorted order, all the
-/// way down — so a producer's struct field order and a reader's parse
-/// order can never disagree.
-///
-/// **Why the sort is explicit rather than inherited from `serde_json::Map`.**
-/// `serde_json::Map` is a `BTreeMap` by default (already sorted) but an
-/// `IndexMap` (insertion-ordered) when anything in the build enables
-/// serde_json's `preserve_order` feature — and cargo unifies features
-/// across a build, so whether that happens is a property of WHO ELSE is
-/// being compiled, not of this crate. Before the workspace declared the
-/// feature for every member, `agent-client-protocol` alone turned it on,
-/// which is why this digest was stable under `cargo test -p darkmux-crew`
-/// and unstable under `cargo test --workspace` (#2301 CI). A hash whose
-/// value depends on the feature graph is not a hash, and the runtime,
-/// built outside this workspace, never gets the feature. This function
-/// therefore never relies on the map's own ordering.
+/// Blake3 over the body with every object's keys sorted, all the way down. The sort is explicit because cargo feature
+/// unification can make `serde_json::Map` insertion-ordered (`preserve_order`), depending on the build (#2301).
 pub fn body_hash(body: &serde_json::Value) -> String {
     let mut canonical = String::new();
     write_canonical(body, &mut canonical);
     blake3::hash(canonical.as_bytes()).to_hex().to_string()
 }
 
-/// Write `v` in canonical form: objects with their keys sorted, arrays in
-/// their own (meaningful) order, scalars as serde_json writes them.
-/// Recursive on purpose — a top-level-only sort would leave every nested
-/// object's digest at the mercy of the map type.
+/// Canonical form: object keys sorted recursively, arrays in their own order, scalars as serde_json writes them.
 fn write_canonical(v: &serde_json::Value, out: &mut String) {
     match v {
         serde_json::Value::Object(map) => {
@@ -220,15 +143,8 @@ impl<T: Serialize> Output<T> {
 }
 
 impl<T: DeserializeOwned> Output<T> {
-    /// Read a step's `output` string as an `Output<T>` of `expected_kind`.
-    ///
-    /// Accepts the three shapes this module's doc names (a wrapped
-    /// envelope, a `{"ref": {"path": …}}` pointer, or a bare path to a
-    /// file holding either) plus one transition shape: a bare `T` with no
-    /// envelope at all, which is what a pre-wrapper producer wrote. A bare
-    /// body cannot be kind-checked — there is nothing to check — so it is
-    /// accepted with the expected kind assumed, and every other shape IS
-    /// checked.
+    /// Read a step's `output` as an `Output<T>` of `expected_kind`: an envelope, a `ref` pointer or a bare path,
+    /// plus a bare `T` from a pre-wrapper producer, accepted with the kind assumed.
     pub fn read(raw: &str, expected_kind: &str) -> Result<Self> {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -310,17 +226,7 @@ impl<T: DeserializeOwned> Output<T> {
     }
 }
 
-/// Resolve a step's `output` string to the JSON document it names —
-/// following a `{"ref": {"path": …}}` pointer or a bare path, or parsing
-/// inline JSON. Returns the document and a human name for it (the path
-/// when there was one), for error messages.
-///
-/// This is the untyped half, for the one consumer that legitimately does
-/// not know the body type: the graph's `grow` seam, which only needs an
-/// items ARRAY out of whatever a producer wrote.
-/// What a failed parse of a producing step's inline output says: that the
-/// text was cut, when a bounded command's output cap took its middle (the
-/// likely reason it no longer parses), not only that it is malformed.
+/// What a failed parse of a producing step's inline output says: that the output cap cut it, when it did.
 fn inline_parse_context(raw: &str) -> String {
     let base = "step output: parsing a producing step's output as JSON";
     match crate::bounded_command::carries_cut_note(raw) {
@@ -364,9 +270,7 @@ fn ref_path(doc: &serde_json::Value) -> Option<String> {
     doc.get("ref")?.get("path")?.as_str().map(str::to_string)
 }
 
-/// A `{"ref": {"path": …}}` pointer to `path` — the output string a
-/// producer writes when its body lives in a file. (The crawl's plan step
-/// still writes the bare path; both read.)
+/// The `{"ref": {"path": …}}` pointer a producer writes when its body lives in a file.
 pub fn ref_output_string(path: &Path) -> String {
     serde_json::json!({ "ref": { "path": path.display().to_string() } }).to_string()
 }
@@ -381,8 +285,6 @@ pub fn missing_output(what: &str, expected_kind: &str) -> anyhow::Error {
 mod tests {
     use super::*;
 
-    /// A producing step's JSON that the output cap cut fails to parse with
-    /// a message naming the cut; an ordinary malformed one does not claim it.
     #[test]
     fn a_cut_json_output_says_it_was_cut() {
         let cut = format!("{{\"items\": [1,\n{}2]}}", "\n[darkmux cut 99 bytes from the middle of stdout: ...]\n");
@@ -486,17 +388,7 @@ mod tests {
 
     #[test]
     fn field_order_never_changes_the_digest() {
-        // The canonicalization is what makes the check usable at all: a
-        // producer's struct order and a reader's parse order must agree.
-        //
-        // Parsed from STRINGS with the keys deliberately out of order, so
-        // this holds whether `serde_json::Map` is a sorted `BTreeMap` (the
-        // default) or an insertion-ordered `IndexMap` (what serde_json's
-        // `preserve_order` feature makes it — which `agent-client-protocol`
-        // enables, and cargo unifies across the workspace). This test
-        // failed under `cargo test --workspace` and passed under
-        // `cargo test -p darkmux-crew` before the digest sorted keys
-        // itself (#2301 CI).
+        // (#2301) Keys parsed out of order, so this holds whether `serde_json::Map` is sorted or insertion-ordered.
         let a: serde_json::Value = serde_json::from_str(r#"{"a":1,"b":2}"#).unwrap();
         let b: serde_json::Value = serde_json::from_str(r#"{"b":2,"a":1}"#).unwrap();
         assert_eq!(body_hash(&a), body_hash(&b));
@@ -505,9 +397,7 @@ mod tests {
 
     #[test]
     fn the_digest_sorts_nested_objects_too_and_keeps_array_order() {
-        // Mutation guard for a top-level-only sort: every object below the
-        // root is reordered here, including ones inside an array. A
-        // non-recursive canonicalizer passes the test above and fails this.
+        // Mutation guard: a top-level-only sort passes the test above and fails this.
         let a: serde_json::Value = serde_json::from_str(
             r#"{"z":{"inner_b":2,"inner_a":1},"items":[{"y":2,"x":1},{"n":null,"m":[3,4]}],"a":"s"}"#,
         )
@@ -518,9 +408,7 @@ mod tests {
         .unwrap();
         assert_eq!(body_hash(&a), body_hash(&b), "nested key order must not move the digest");
 
-        // ARRAY order is meaningful and must still change it — a
-        // canonicalizer that sorted arrays would silently accept a
-        // reordered units list as the same plan.
+        // Array order is data: a canonicalizer that sorted arrays would accept a reordered units list.
         let reordered: serde_json::Value =
             serde_json::from_str(r#"{"a":"s","items":[{"m":[3,4],"n":null},{"x":1,"y":2}],"z":{"inner_a":1,"inner_b":2}}"#)
                 .unwrap();
@@ -547,9 +435,7 @@ mod tests {
     #[test]
     #[serial_test::serial] // scopes DARKMUX_HOME + DARKMUX_MACHINE_ID, process-globals
     fn the_producer_names_the_same_machine_a_flow_record_would() {
-        // (#2301 review) With no config and no env, `config_access::
-        // machine_id()` is `None` — the ordinary case. The producer must
-        // still name the machine, because a record written beside it does.
+        // (#2301) With no config and no env, `config_access::machine_id()` is `None`; the producer must still name the machine.
         let home = tempfile::TempDir::new().unwrap();
         let prior_home = std::env::var("DARKMUX_HOME").ok();
         let prior_id = std::env::var("DARKMUX_MACHINE_ID").ok();

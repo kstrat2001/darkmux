@@ -1,35 +1,5 @@
-//! (#2902 step 3) Endpoint conformance: one resolver, one chat-URL builder,
-//! one host extraction, one credential order, one body builder.
-//!
-//! Before #2902 each of these was written two or three times (three
-//! profile→model resolvers, three "is this remote?" tests, two chat-URL
-//! builders, three hosted body builders, three host extractions, the
-//! credential order twice), and a fix to one copy left the others behind
-//! (#2904, #2905). They now live in `darkmux_types::endpoint` (the endpoint
-//! rules) and `crate::target` (the resolver), and every consumer calls them.
-//!
-//! [`no_call_site_decides_an_endpoint_on_its_own`] walks every production
-//! source file of the workspace (`crates/*/src` and the binary's `src`, test
-//! modules and `*_tests.rs` cut out, comment lines dropped) and counts each
-//! [`FORBIDDEN`] idiom per file. A count that is not exactly the one
-//! [`ALLOWED`] names fails, with the instruction: route the new site through
-//! the one function, or, if it genuinely is a new home for the rule, add it
-//! here with the reason.
-//!
-//! What this sweep CANNOT see, stated so a green run is not read as more
-//! than it is: it matches spellings, per line of production text. A chat URL
-//! assembled from pieces split across arguments (`format!("{}/{}", base,
-//! "chat")`), a classification written as a pattern match
-//! (`matches!(&ep.url, Some(_))`, `if let Some(u) = &ep.url`), or a body
-//! built through a renamed helper are not caught. It is a tripwire for the
-//! idioms each duplicated rule was actually written in, not a proof that no
-//! other spelling exists; review still owns the rest.
-//!
-//! Out of scope, by construction: the `runtime/` crate is not a workspace
-//! member and cannot depend on darkmux-types. It receives the chat URL
-//! (`--base-url`/`--chat-url`) and the dialect (`--dialect`) from the host,
-//! which computes both here; its own `{base}/chat/completions` append and
-//! cap-field rename act on those values.
+//! (#2902) Endpoint conformance: each endpoint rule has one home, and this sweep counts its idioms per production file.
+//! A spelling tripwire only: a URL split across arguments or a renamed helper slips past it; review owns the rest.
 
 use super::liveness_conformance::block_from;
 
@@ -142,9 +112,7 @@ fn production_files(root: &std::path::Path) -> Vec<String> {
     out
 }
 
-/// `src` with every `#[cfg(test)] mod … { … }` block cut out (brace-matched
-/// by the liveness lexer, so strings and comments cannot end it early) and
-/// comment lines dropped.
+/// `src` with every `#[cfg(test)] mod … { … }` block cut out (brace-matched by the liveness lexer) and comment lines dropped.
 fn production_text(src: &str) -> String {
     let mut prod = src.to_string();
     while let Some(at) = prod.find("#[cfg(test)]") {
@@ -206,8 +174,6 @@ fn no_call_site_decides_an_endpoint_on_its_own() {
     assert!(failures.is_empty(), "endpoint conformance:\n{}", failures.join("\n"));
 }
 
-/// The sweep can fail: a planted chat URL, `is_remote` test and host split
-/// in otherwise-clean source are each counted, and a test module is not.
 #[test]
 fn the_sweep_counts_production_idioms_and_skips_test_modules() {
     let src = "fn a() -> String { format!(\"{b}/chat/completions\") }\n\
@@ -219,17 +185,13 @@ fn the_sweep_counts_production_idioms_and_skips_test_modules() {
     assert_eq!(text.matches("/chat/completions").count(), 1, "{text}");
     assert_eq!(text.matches(".is_remote()").count(), 1);
     assert_eq!(text.matches("split(\"://\")").count(), 1, "production code after the test module still counts");
-    // (#2902 review C2) The URL split across arguments, and a presence test
-    // on the model's endpoint.
+    // (#2902) The URL split across arguments, and a presence test on the model's endpoint.
     let more = production_text("fn e(b: &str) -> String { format!(\"{b}/{}\", \"chat/completions\") }\nfn f(pm: &P) -> bool { pm.endpoint.is_some() }\n");
     assert_eq!(more.matches("chat/completions").count(), 1);
     assert_eq!(more.matches(".endpoint.is_some()").count(), 1);
 }
 
-/// (#3035 review) The LM Studio guard is a SPELLING tripwire: it catches the
-/// idioms below and nothing cleverer (an alias, a macro, a value built at
-/// run time slips past it). Each known bypass of the qualified spelling is a
-/// FORBIDDEN pattern, and each is counted here in planted production source.
+/// (#3035) A spelling tripwire: each known bypass of the qualified spelling is planted and counted here.
 #[test]
 fn the_lmstudio_guard_catches_each_known_bypass_of_the_qualified_spelling() {
     let bypasses = [

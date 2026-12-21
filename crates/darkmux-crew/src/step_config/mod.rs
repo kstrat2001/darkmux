@@ -1,28 +1,5 @@
-//! Typed config per step kind.
-//!
-//! A mission step's `config` is a JSON object whose keys belong to its
-//! `kind`. Each shipped kind has ONE struct ([`kinds`]) that is both its
-//! schema and its only reader: the unknown-key gate ([`gate`]) checks a
-//! mission config's step configs against the struct its `kind` selects, and
-//! the kind loads its config through [`load`]. A typo, a wrong type or a
-//! missing required key inside a step's config is refused before anything
-//! runs, naming the file, the key path and the closest valid key.
-//!
-//! A struct also owns the kind's VALUE rules ([`ConfigRules`]): the bounds and
-//! required-together keys the kind refuses at run time although the keys have
-//! the right types (a `draws` of 0, a diff plan with no diff file). The kind's
-//! own reader calls the same rule function the gate does, so a launch refuses
-//! such a config before anything runs: on the document itself where no
-//! `{{param}}` is involved (`gate`), and again once a launch's params are
-//! substituted (`gate::check_resolved`). What no config can decide
-//! alone stays a run-time refusal: a role named by neither the task nor the
-//! config, a profile-registry endpoint id, a directory or file that must
-//! exist, and a collection read from a dependency's output.
-//!
-//! [`ConfigKind`] is the closed set of kinds with a config struct. Its ids
-//! are THE ids: each kind's `id()` and its `*_KIND` constant come from
-//! [`ConfigKind::id`], and the registry conformance test proves every
-//! registered kind is here and every one here is registered.
+//! Typed config per step kind: one struct per kind is both its schema and its only reader, so the gate and the
+//! kind refuse the same keys and value rules before anything runs. Retired ids: #2430.
 
 pub mod gate;
 pub mod kinds;
@@ -96,8 +73,7 @@ pub fn require_text(key: &str, value: &str) -> Result<(), RuleViolation> {
     non_blank(Some(value.to_string())).map(|_| ()).ok_or_else(|| RuleViolation::new(key, "must not be blank"))
 }
 
-/// Run `$body` with `$t` bound to the config struct of `$kind`. The one place
-/// that pairs a [`ConfigKind`] with its struct.
+/// Run `$body` with `$t` bound to the config struct of `$kind`: the one place that pairs the two.
 macro_rules! with_config_type {
     ($kind:expr, $t:ident => $body:expr) => {
         match $kind {
@@ -145,9 +121,7 @@ impl ConfigKind {
         Self::IDS[self as usize]
     }
 
-    /// Registry ids in declaration order, so `id` is one index instead of a
-    /// fifteen-arm match. `ids_are_in_declaration_order` pins the order
-    /// against [`Self::ALL`].
+    /// In declaration order, pinned against [`Self::ALL`] by `ids_are_in_declaration_order`.
     const IDS: [&'static str; 15] = [
         "dispatch.internal",
         "dispatch.single_shot",
@@ -166,16 +140,11 @@ impl ConfigKind {
         "mission.verify",
     ];
 
-    /// The kind a registry id names, parsed once here.
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.id() == id)
     }
 
-    /// The kind that replaced a retired registry id (#2430: `crawl.unit` and
-    /// `crawl.summary` became `dispatch.unit` and `dispatch.summary`), or
-    /// `None` for an id that was never retired. The ONE place the old
-    /// spellings live. A config naming one is refused, naming the new id
-    /// (`MissionConfig::validate_with`).
+    /// The kind that replaced a retired id (#2430), or `None`: the one place the old spellings live.
     pub fn replacing(retired_id: &str) -> Option<Self> {
         Self::RETIRED.iter().find(|(old, _)| *old == retired_id).map(|(_, new)| *new)
     }
@@ -191,9 +160,7 @@ impl ConfigKind {
         format!("rename {}", pairs.join(" and "))
     }
 
-    /// The line naming what replaced a retired key of this kind's config, for
-    /// a refusal (#3035: a `dispatch.map` step's `bucket_group` and
-    /// `bucket_budget`). `path` is the key as written under `config`.
+    /// The line naming what replaced a retired key of this kind's config (#3035); `path` is as written under `config`.
     pub fn retired_key(self, path: &str) -> Option<String> {
         match (self, path) {
             (Self::DispatchMap, "bucket_group" | "bucket_budget") => Some(
@@ -206,10 +173,7 @@ impl ConfigKind {
         }
     }
 
-    /// Every schema issue in `config` (`Null` reads as an empty object)
-    /// against this kind's struct, with paths written under `prefix`. A
-    /// config that is neither an object nor null is one wrong-type issue at
-    /// `prefix`.
+    /// Every schema issue in `config` against this kind's struct, under `prefix`; `Null` reads as an empty object.
     pub fn issues(self, config: &Value, prefix: &str) -> Vec<KeyIssue> {
         match object_config(config) {
             Ok(object) => with_config_type!(self, T => key_issues_at::<T>(&object, &|path| self.retired_key(path), prefix)),
@@ -220,14 +184,8 @@ impl ConfigKind {
         }
     }
 
-    /// The value rule `config` breaks, if any: what the kind's own reader
-    /// refuses although the types are right. `None` also for a config that
-    /// does not load at all ([`Self::issues`] names that).
-    ///
-    /// A `{{param}}` still in `config` is a value not known yet: a whole-string
-    /// one is read as one that satisfies its key, and a rule broken AT a key
-    /// whose text holds one (whole or embedded) is not reported. Every other key is checked as written, so a launch's
-    /// `--param` values are checked again once substituted.
+    /// The value rule `config` breaks, if any. A whole-string `{{param}}` reads as satisfying its key and a rule broken
+    /// at a key holding one is not reported; `--param` values are checked again once substituted.
     pub fn violation(self, config: &Value) -> Option<RuleViolation> {
         let assumed = assume_params(config);
         let violation = with_config_type!(self, T => T::deserialize(&*object_config(&assumed).ok()?).ok()?.check().err())?;
@@ -284,9 +242,8 @@ fn assume_params(value: &Value) -> Value {
     }
 }
 
-/// `config` as a JSON object: `Null` reads as an empty one, anything else that
-/// is not an object is refused (a JSON array would otherwise load through
-/// serde's sequence visitor as a struct's fields in order).
+/// `config` as an object, `Null` as an empty one; anything else is refused, since serde would load an array
+/// as a struct's fields in order.
 fn object_config(config: &Value) -> Result<Cow<'_, Value>, String> {
     match config {
         Value::Null => Ok(Cow::Owned(Value::Object(Default::default()))),
@@ -306,14 +263,11 @@ fn json_type(value: &Value) -> &'static str {
     }
 }
 
-/// `step`'s config as `T`, `Null` reading as an empty object. The one way a
-/// step kind reads its config. A load that fails says which keys are wrong or
-/// missing (the gate's own wording, so a run and a preflight name them the
-/// same), else the parse error.
+/// `step`'s config as `T`, `Null` as an empty object: the one way a step kind reads its config. A failed load
+/// names the wrong keys in the gate's own wording.
 pub fn load<T: DeserializeOwned>(step: &Step, kind: ConfigKind) -> Result<T> {
     let config = object_config(&step.config).map_err(|why| anyhow!("step `{}`: `{}` config: {why}", step.id, kind.id()))?;
-    // A retired key never loads as an ignored one: it is refused naming what
-    // replaced it, wherever the config is read (the gate refuses it too).
+    // A retired key is refused naming its replacement, never ignored.
     if let Some(retired) = kind.issues(&config, "config").into_iter().find(|i| matches!(i.issue, Issue::Retired(_))) {
         bail!("step `{}`: `{}` config: {retired}", step.id, kind.id());
     }
@@ -337,9 +291,7 @@ pub fn load_checked<T: DeserializeOwned + ConfigRules>(step: &Step, kind: Config
     Ok(config)
 }
 
-/// `text` without surrounding blanks, `None` when nothing is left: a
-/// `{{param}}` nothing supplied renders as an empty string, which every
-/// optional text key reads as absent.
+/// `text` trimmed, `None` when blank: an unsupplied `{{param}}` renders empty, which optional keys read as absent.
 pub fn non_blank(text: Option<String>) -> Option<String> {
     text.filter(|t| !t.trim().is_empty())
 }
@@ -368,9 +320,7 @@ pub fn model_call(kind: &str, config: &Value) -> Option<ModelCallConfig> {
     }
 }
 
-/// The workspace spec a planning step names. Read tolerantly, because the
-/// launch preflight asks of a document whose other keys still hold
-/// `{{param}}` references.
+/// The workspace spec a planning step names, read tolerantly: the launch preflight asks while `{{param}}`s remain.
 pub fn workspace_of(kind: &str, config: &Value) -> Option<String> {
     #[derive(Deserialize)]
     struct WorkspaceRef {
@@ -382,10 +332,8 @@ pub fn workspace_of(kind: &str, config: &Value) -> Option<String> {
     }
 }
 
-/// The role and profile a `dispatch.internal` step's own config names (a
-/// task's own assignment outranks these). Read tolerantly: a gate that asks
-/// who staffs a step must not stop at a bad value elsewhere in its config,
-/// which the step's own load refuses.
+/// The role and profile a `dispatch.internal` step's config names (a task's own outranks these), read tolerantly
+/// so a bad value elsewhere does not hide who staffs the step.
 pub fn dispatch_staffing(kind: &str, config: &Value) -> (Option<String>, Option<String>) {
     #[derive(Deserialize)]
     struct StaffingRef {
@@ -400,9 +348,8 @@ pub fn dispatch_staffing(kind: &str, config: &Value) -> (Option<String>, Option<
     }
 }
 
-/// What a run's records call a crawl step's work by. Read tolerantly (a bad
-/// value elsewhere in the config does not hide it): it labels a step that
-/// may have failed BECAUSE its config was bad.
+/// What a run's records call a crawl step's work by, read tolerantly: it labels a step that may have failed
+/// because its config was bad.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CrawlIdentity {
     pub rule: Option<String>,
@@ -419,9 +366,7 @@ pub fn crawl_identity(kind: &str, config: &Value) -> CrawlIdentity {
     }
 }
 
-/// Whether a `procedural.shell` step's config names its own directory
-/// (`cwd` or `workdir`, an empty string included: an authored key is an
-/// authored key).
+/// Whether a `procedural.shell` config names its own directory (`cwd` or `workdir`, an empty string included).
 pub fn shell_names_a_directory(config: &Value) -> bool {
     #[derive(Deserialize)]
     struct Directories {

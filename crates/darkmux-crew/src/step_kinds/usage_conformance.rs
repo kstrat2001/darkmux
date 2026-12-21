@@ -1,44 +1,16 @@
-//! (#2902 step 1a) Usage-record conformance: the roster of every host-side
-//! model call path, and the sweep that makes a new one visibly missing.
-//!
-//! The rule: every call darkmux makes to a model endpoint emits EXACTLY ONE
-//! `telemetry.tokens` record (`crate::usage`) when its reply returns.
-//!
-//! Two halves, the same shape as `liveness_conformance`:
-//!
-//! - **Behavioral.** Each path in [`ROSTER`] names the test that DRIVES it
-//!   once against a mock endpoint and asserts exactly one record carrying the
-//!   canonical fields (`usage::assert_one_usage_record`, or its inlined twin
-//!   in the integration test that cannot reach a `#[cfg(test)]` helper).
-//! - **Structural.** [`every_transport_call_site_is_on_the_roster`] walks
-//!   EVERY source file of this crate and counts each production call of the
-//!   transports (and refuses a `use … as` alias that would hide one). A new call site
-//!   changes a count and fails here with instructions, so a path cannot ship
-//!   without deciding its usage record. [`every_roster_path_calls_the_writer`]
-//!   checks each emitting path's body reaches the one writer.
-//!
-//! Scope: host-side only. The runtime's own calls (turns and compaction,
-//! #2902 step 1b) are rostered in `runtime/src/usage_conformance.rs`; their
-//! records are written here by the container tailer (`on_model_completed` and
-//! `on_compaction_call`), driven by
-//! `usage_conformance_container_turn` and `usage_conformance_compaction_call`. No other workspace crate
-//! calls a transport directly: `darkmux-lab` and the binary reach models
-//! through `dispatch::dispatch` / `dispatch_local_single_shot` (checked
-//! with a grep when this roster was written).
+//! (#2902) Usage-record conformance: every host-side model call emits exactly one `telemetry.tokens` record, proven
+//! per path by [`ROSTER`]'s tests and swept per call site. The runtime's own calls: `runtime/src/usage_conformance.rs`.
 
 use super::liveness_conformance::{block_from, fn_body, read_src};
 
 /// What a transport call site owes.
 enum Duty {
-    /// Emits one usage record per call. `writer_in` is the function whose
-    /// body calls the writer (the caller of the transport, or the loop that
-    /// consumes its result); `test` names the behavioral test that drives it.
+    /// Emits one usage record per call: `writer_in` is the function whose body calls the writer, `test` the test that drives it.
     Emits {
         writer_in: (&'static str, &'static str),
         test: &'static str,
     },
-    /// A transport itself (it has no session to attribute a record to; its
-    /// callers emit).
+    /// A transport itself: it has no session to attribute a record to, so its callers emit.
     Transport,
 }
 
@@ -92,9 +64,7 @@ const ROSTER: &[CallSite] = &[
             test: "tests/mock_single_shot_proof.rs::container_free_single_shot_dispatch_round_trips_through_a_real_http_mock_server",
         },
     },
-    // (#2914) The lean utility path: one usage record (`purpose: utility`,
-    // no session), and deliberately no bookends. Its proof also pins that
-    // the usage record is the ONLY record the job leaves.
+    // (#2914) The lean utility path: one usage record and no bookends; its proof pins that the record is the only one.
     CallSite {
         file: "src/utility.rs",
         caller: "utility_call",
@@ -153,10 +123,7 @@ const ROSTER: &[CallSite] = &[
     },
 ];
 
-/// The container path is not a transport call in this crate (the runtime
-/// makes the HTTP call inside Docker); its record is written by the host
-/// tailer from each `model.completed` event, driven by
-/// `dispatch_internal::tests::usage_conformance_container_turn`.
+/// Written by the host tailer from each `model.completed` event: the runtime makes the HTTP call in the container.
 const CONTAINER_TURN: (&str, &str) = ("src/dispatch_internal.rs", "on_model_completed");
 
 const TRANSPORTS: &[&str] = &[
@@ -172,10 +139,7 @@ const TEST_ONLY_FILES: &[&str] = &[
     "src/step_kinds/liveness_conformance.rs",
 ];
 
-/// The production part of a source file: the file with its unit-test module
-/// (`mod tests { … }`, brace-matched, so production code AFTER the module
-/// still counts) cut out, and comment lines dropped. A `#[path]`-included
-/// test file (`*_tests.rs`) is excluded by [`crate_sources`] instead.
+/// The production part of a source file: its `mod tests { … }` cut out (brace-matched) and comment lines dropped.
 fn production_lines(src: &str) -> Vec<String> {
     let mut prod = src.to_string();
     while let Some(at) = prod.find("\nmod tests {") {
@@ -193,9 +157,7 @@ fn production_lines(src: &str) -> Vec<String> {
         .collect()
 }
 
-/// Calls of `transport` on `line`: every occurrence except a declaration
-/// (`fn <transport>`), so a call sharing a line with some OTHER signature
-/// still counts.
+/// Calls of `transport` on `line`, minus a `fn <transport>` declaration.
 fn calls_on_line(line: &str, transport: &str) -> usize {
     line.matches(transport).count() - line.matches(&format!("fn {transport}")).count()
 }
@@ -227,9 +189,6 @@ fn crate_sources() -> Vec<String> {
     out
 }
 
-/// Every transport call in EVERY source file of this crate is on the roster
-/// (a file the roster never names must have none), and no file imports a
-/// transport under another name, which would hide its calls from the count.
 #[test]
 fn every_transport_call_site_is_on_the_roster() {
     let files = crate_sources();
@@ -324,27 +283,8 @@ fn every_roster_path_calls_the_writer() {
     }
 }
 
-/// (#2902 step 5) The budget half of the same roster: every HOSTED call
-/// site (a call darkmux sends to an endpoint it does not manage) passes the
-/// endpoint budget gate and reserves against its dispatch's token cap BEFORE its
-/// call and settles the cap AFTER it, or is named here as exempt with the
-/// reason. Keyed off [`ROSTER`], whose own sweep already fails on any
-/// unrostered transport call, so a new hosted path cannot ship without
-/// deciding its budget too.
-///
-/// (review C1) Matched on PRODUCTION code with comments stripped, and by
-/// ORDER inside the gating function: a gate commented out, or moved after
-/// the call, fails here. Behavioral proof that each gate FIRES lives beside
-/// each path (`the_endpoint_gate_fires_on_a_hosted_map_item`,
-/// `the_endpoint_gate_fires_on_a_hosted_single_shot_step`,
-/// `dispatch_internal::tests::the_endpoint_gate_fires_on_dispatch_unmanaged`,
-/// and for the agentic container the pacer's own tests in `budget_tests`).
-///
-/// The entry points above these primitives need no row of their own: radio's
-/// answering seat, `darkmux acp`, `dispatch.unit`, the lab providers, the fleet
-/// runner and every mission `dispatch.internal` step reach a hosted endpoint
-/// only through `dispatch::dispatch` (-> `dispatch_unmanaged`, or the container
-/// path below) or through the `dispatch.single_shot` / `dispatch.map` kinds.
+/// (#2902) Every hosted call site gates and reserves before its call and settles after, or is named exempt.
+/// Matched on production code by order, so a gate commented out or moved after the call fails.
 #[test]
 fn every_hosted_call_site_passes_the_budget_gates() {
     enum Budget {
@@ -414,9 +354,7 @@ fn every_hosted_call_site_passes_the_budget_gates() {
     let builtins = read_src("src/step_kinds/builtins.rs");
     let map_calls = production_lines(&builtins).iter().map(|l| calls_on_line(l, "map_hosted_dispatch(")).sum::<usize>();
     assert_eq!(map_calls, 1, "map_hosted_dispatch has one caller, the gated map_hosted_item");
-    // The container path: the runtime calls its brain (hosted or managed,
-    // #3035) INSIDE Docker, so the gate runs before the container starts and
-    // the pacer rides the host sampler between turns.
+    // The container path (#3035): the gate runs before the container starts; the pacer rides the host sampler between turns.
     let di = prod("src/dispatch_internal.rs");
     let dispatch = fn_body(&di, "dispatch");
     let prepare = dispatch.find("prepare_container_run(").expect("the container path's preparation");

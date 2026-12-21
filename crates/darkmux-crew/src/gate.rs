@@ -1,58 +1,10 @@
-//! Operator sign-off gate for mission steps (#1684 Packet 2).
-//!
-//! Packet 1 (#1695) built the panel's registry-driven command surface (now
-//! `darkmux acp`'s `/mission launch <config>`, `src/acp_panel.rs`) and its
-//! ephemeral in-process runner. This packet is the mechanism BEHIND a
-//! gated panel verb — `pr-merge`, `pr-approve`, or any future config that
-//! declares `"gate": "operator"` on a step (`mission_config::StepConfig::
-//! gate`, schema 2.2) — the generic operator-confirmation checkpoint the
-//! `#1685` verb spec calls "the gate mechanism".
-//!
-//! # The seam
-//!
-//! `scheduler::run_step_graph` already takes a caller-supplied `persist:
-//! &mut dyn FnMut(&Step)` closure — a durability seam every launcher wires
-//! to its own storage. [`GateHandler`] mirrors that shape: a caller-
-//! supplied `FnMut(&Step, &BTreeMap<String, String>) -> GateDecision`,
-//! invoked by the scheduler ONLY for a step whose `gate` field names a
-//! recognized gate kind. `facts` is the step's composed upstream input map
-//! — the SAME map `scheduler::gather_inputs` would hand the step at run
-//! time — so a surface rendering a confirmation dialog shows the operator
-//! the real facts the step is about to run with, not a re-derived summary.
-//!
-//! Three production handlers exist, one per surface (the #1685 spec,
-//! verbatim: "ACP → native session/request_permission dialog; interactive
-//! CLI → prompt; non-interactive → blocks pending sign-off"):
-//!
-//!   - ACP: `src/acp_panel.rs`'s ephemeral runner wires a handler that
-//!     raises `session/request_permission` to the connected client and
-//!     blocks its worker thread on the response (the ephemeral run already
-//!     executes under `spawn_blocking` — see that module's doc). Lives in
-//!     the `darkmux` binary crate, not here, because it depends on the
-//!     `agent-client-protocol` connection.
-//!   - Interactive CLI: [`tty_prompt_handler`] — a y/N stdin prompt.
-//!   - Non-interactive: [`refusal_handler`] — the DEFAULT when no better
-//!     surface exists, and what a `None` gate argument to
-//!     `scheduler::run_step_graph` falls back to internally (see
-//!     [`resolve_gate`]).
-//!
-//! # Fail-closed, not fail-open
-//!
-//! An operator sign-off gate exists to make a consequential action
-//! (merging a PR, approving a review) require a live human decision. The
-//! ONLY way [`resolve_gate`] returns [`GateDecision::Approved`] is a
-//! handler explicitly saying so for the recognized `"operator"` gate kind.
-//! Every other path — no handler supplied, an unrecognized gate value, a
-//! handler that errors — refuses the step. There is no code path in this
-//! module that lets an unattended run complete a gated step.
+//! (#1684) Operator sign-off gate for mission steps: the scheduler asks a caller-supplied [`GateHandler`] about a step
+//! whose `gate` is `operator`. Fail-closed: only a handler's explicit approval approves (#1685).
 
 use crate::types::Step;
 use std::collections::BTreeMap;
 
-/// The only gate kind this binary recognizes today. A step's `gate` field
-/// (`mission_config::StepConfig::gate` / `crew::types::Step::gate`), when
-/// present, is compared against this constant — see [`resolve_gate`] for
-/// what happens on a mismatch.
+/// The only gate kind this binary recognizes; a step's `gate` is compared against it.
 pub const GATE_KIND_OPERATOR: &str = "operator";
 
 /// The result of evaluating an operator sign-off gate for one step.
@@ -60,39 +12,15 @@ pub const GATE_KIND_OPERATOR: &str = "operator";
 pub enum GateDecision {
     /// The step may run.
     Approved,
-    /// The step must NOT run. `reason` is recorded in the step's own
-    /// terminal `output` (mirroring any other step-level failure — see
-    /// `scheduler::apply_step_terminal`) and surfaces wherever a failed
-    /// step's output surfaces (the mission board, the panel message, the
-    /// envelope).
+    /// The step must not run; `reason` lands in the step's terminal `output` like any step failure.
     Declined { reason: String },
 }
 
-/// Caller-supplied gate handler — see the module doc's "The seam" section.
-/// Invoked ONLY for a step whose `gate` field is `Some(GATE_KIND_OPERATOR)`;
-/// an ungated step (`gate: None`) never reaches this closure, and neither
-/// does a step declaring an unrecognized gate kind (see [`resolve_gate`]).
+/// Invoked only for a step whose `gate` is `Some(GATE_KIND_OPERATOR)`; ungated and unrecognized kinds never reach it.
 pub type GateHandler<'a> = dyn FnMut(&Step, &BTreeMap<String, String>) -> GateDecision + 'a;
 
-/// Evaluate a step's `gate` field against `facts` (its composed upstream
-/// input map), deciding whether [`GateHandler`] gets invoked at all, and
-/// with what fallback when the caller supplied none.
-///
-/// - `gate: None` (the step is ungated) → `None` — the caller runs the
-///   step normally. `handler` is NEVER invoked for an ungated step,
-///   regardless of whether one was supplied.
-/// - `gate: Some("operator")` and a `handler` was supplied → `Some(handler
-///   (step, facts))` — the caller's decision, verbatim.
-/// - `gate: Some("operator")` and NO `handler` was supplied (a caller,
-///   like the review driver or a bare scheduler unit test, that never
-///   expects a gated step in its own graphs) → `Some(Declined { .. })` via
-///   [`refusal_handler`] — fails closed rather than silently approving.
-/// - `gate: Some(other)` (an unrecognized gate kind) → `Some(Declined {
-///   .. })`, WITHOUT ever invoking `handler` — an unrecognized kind is not
-///   the handler's problem to interpret; a surface built for `"operator"`
-///   dialogs has no idea how to render a kind it's never heard of, and
-///   guessing is exactly the silent-fallback failure mode this gate exists
-///   to prevent. See the module doc's "Fail-closed, not fail-open".
+/// `None` for an ungated step; else the handler's decision, or a decline when no handler was supplied or the kind is
+/// unrecognized (never passed to the handler). Fail-closed: no unattended run completes a gated step.
 pub fn resolve_gate(
     step: &Step,
     facts: &BTreeMap<String, String>,
@@ -115,11 +43,7 @@ pub fn resolve_gate(
     }
 }
 
-/// The non-interactive default handler (the #1685 spec: "non-interactive →
-/// blocks pending sign-off"). Always Declines, naming the gated step and
-/// how to actually approve it — never silently completes, never hangs
-/// waiting for input that will never arrive on a non-interactive surface
-/// (CI, a headless dispatch, a subprocess with no controlling terminal).
+/// The non-interactive default (#1685): always declines, naming the step and how to approve it; never hangs.
 pub fn refusal_handler<'a>() -> impl FnMut(&Step, &BTreeMap<String, String>) -> GateDecision + 'a {
     |step: &Step, _facts: &BTreeMap<String, String>| GateDecision::Declined {
         reason: format!(
@@ -130,22 +54,13 @@ pub fn refusal_handler<'a>() -> impl FnMut(&Step, &BTreeMap<String, String>) -> 
     }
 }
 
-/// The interactive-CLI handler (the #1685 spec: "interactive CLI →
-/// prompt"). Prints the step id + its composed input facts, then reads a
-/// y/N line from stdin — `y`/`yes` (case-insensitive) approves, anything
-/// else (including EOF/a read error) declines. Sorted by key for a stable,
-/// diffable rendering across runs of the same step.
-///
-/// Callers decide WHETHER to use this handler by checking
-/// `std::io::IsTerminal` on stdin themselves (see `src/mission_launch.rs`)
-/// — this function does no tty detection of its own, so it stays testable
-/// against an injected reader/writer pair (see [`tty_prompt_handler_with`]).
+/// The interactive-CLI handler (#1685): a y/N stdin prompt over the step's sorted facts; anything but `y`/`yes` declines.
+/// The caller checks `IsTerminal` itself, so this stays testable through [`tty_prompt_handler_with`].
 pub fn tty_prompt_handler<'a>() -> impl FnMut(&Step, &BTreeMap<String, String>) -> GateDecision + 'a {
     tty_prompt_handler_with(std::io::BufReader::new(std::io::stdin()), std::io::stdout())
 }
 
-/// The injectable core of [`tty_prompt_handler`] — `reader`/`writer` are
-/// caller-supplied so a test can drive the prompt without a real tty.
+/// The injectable core of [`tty_prompt_handler`], so a test drives the prompt without a tty.
 pub fn tty_prompt_handler_with<'a, R, W>(
     mut reader: R,
     mut writer: W,
@@ -155,9 +70,8 @@ where
     W: std::io::Write + 'a,
 {
     move |step: &Step, facts: &BTreeMap<String, String>| {
-        // A fact is an upstream step's output, which a model wrote, and the
-        // operator approves it as read: the strict escape shows every escape
-        // sequence, direction mark and joiner as text.
+        // A fact is model-written output the operator approves as read: the strict escape shows every escape sequence,
+        // direction mark and joiner as text.
         let strict = darkmux_types::user_files::escape_text_strict;
         let _ = writeln!(writer, "── operator sign-off required — step `{}` ──", strict(&step.id));
         if facts.is_empty() {
@@ -322,9 +236,7 @@ mod tests {
         assert!(matches!(handler(&step, &BTreeMap::new()), GateDecision::Declined { .. }));
     }
 
-    /// A fact the operator signs off on shows every mark and joiner as text:
-    /// between two RLMs `5 / 500` would display as `500 / 5`, and an ALM
-    /// pair would turn `17, 42` into `42 ,17`.
+    /// Between two RLMs `5 / 500` would display as `500 / 5`.
     #[test]
     fn tty_prompt_handler_shows_direction_marks_in_a_fact_as_text() {
         let step = gated_step(Some(GATE_KIND_OPERATOR));

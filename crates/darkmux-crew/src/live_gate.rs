@@ -1,28 +1,5 @@
-//! (#2928) The live channel's sampler: which of an execution's per-chunk
-//! model events become live samples.
-//!
-//! The runtime writes one `model.partial` trajectory event per streamed
-//! chunk (tens per second), and the host tailer reads every one of them on
-//! its 250 ms poll. The durable path coalesces them to one heartbeat per
-//! 2 s. The live path forwards more, but not all:
-//!
-//! - **At the cadence.** At most one sample per `cadence_ms` of the
-//!   runtime's own event time while the state is steady.
-//! - **Every transition, as it happens.** When the model changes what it
-//!   is doing (reasoning, writing visible text, writing a tool call, a new
-//!   turn opening), the last sample of the old state and the first of the
-//!   new one are both sent at once, whatever the cadence says. A think
-//!   burst shorter than one cadence window is therefore still delimited on
-//!   both sides, rather than being read as generation across the pair.
-//!   No smoothing: nothing is averaged, held back or interpolated.
-//! - **Bounded.** A model that flips state on every chunk would otherwise
-//!   turn "every transition" into "every chunk"; at most
-//!   [`MAX_SENDS_PER_WINDOW`] samples leave per cadence window, and the
-//!   rest are held like steady samples.
-//!
-//! Pure over event timestamps: [`LiveGate::offer`] reads only the sample's
-//! own `ts`, and [`LiveGate::flush_due`] takes the caller's clock as an
-//! argument, so a test drives it with a frozen clock.
+//! (#2928) The live channel's sampler: at most one sample per cadence while steady, both edges of every transition
+//! at once, and at most [`MAX_SENDS_PER_WINDOW`] per window. Pure over event time and the caller's clock.
 
 use serde_json::Value;
 
@@ -55,8 +32,7 @@ pub(crate) struct LiveGate {
     counts: Option<(u64, u64)>,
     /// The newest sample not sent yet, with its event time.
     held: Option<(u64, Value)>,
-    /// (#2928 review, MF1) The latest state while a stream is open, for the
-    /// host-clock refresh through a silence. Cleared at the stream's end.
+    /// (#2928) The latest state while a stream is open, for the host-clock refresh through a silence.
     last: Option<Value>,
 }
 
@@ -100,9 +76,7 @@ impl LiveGate {
         }
     }
 
-    /// Offer one heartbeat-shaped sample observed at event time `ts`.
-    /// Returns the samples to send now, oldest first (zero, one, or two: the
-    /// held last sample of the old state, then this one).
+    /// Offer one sample observed at event time `ts`; returns what to send now, oldest first (the held old state, then this).
     pub(crate) fn offer(&mut self, ts: u64, sample: Value) -> Vec<Value> {
         let turn = sample.get("turn_seq").cloned().unwrap_or(Value::Null);
         let same_turn = self.turn.as_ref() == Some(&turn);
@@ -120,10 +94,7 @@ impl LiveGate {
             .window_start
             .is_none_or(|start| ts >= start.saturating_add(self.cadence_ms));
         if window_over {
-            // A new window: this sample opens it. A held sample from the
-            // closing window is superseded (steady state, same meaning) —
-            // unless this is a transition, where it marks the old state's
-            // last point.
+            // A new window: a held steady sample is superseded, unless this is a transition, where it marks the old state's end.
             let mut out = Vec::with_capacity(2);
             if transition {
                 if let Some((_, held)) = self.held.take() {
@@ -151,18 +122,8 @@ impl LiveGate {
         Vec::new()
     }
 
-    /// (#2928 review, MF1) Through a silence, the current state again, once
-    /// per cadence on the HOST's clock `now_ms` (stamped as `refreshed_at_ms`;
-    /// the state, `sampled_at_ms` included, is unchanged). This is what keeps the
-    /// live view fresh while the endpoint sends nothing, without the runtime
-    /// writing a single extra trajectory line.
-    ///
-    /// Only for the two silent states whose samples never pair into a rate:
-    /// a tool call being written, and a turn's opener (prompt processing). A
-    /// generating state is never repeated: for a slow model whose chunks are
-    /// simply further apart than the cadence, a repeat would read as a 0
-    /// tok/s pair and then a spike. Nothing is refreshed while a sample is
-    /// held (the flush sends that) or after the stream ended.
+    /// (#2928) Through a silence, the current state again once per cadence on the host's clock, only for a tool-call write
+    /// or a turn's opener: a repeated generating state would read as a 0 tok/s pair and then a spike.
     pub(crate) fn refresh_due(&mut self, now_ms: u64) -> Option<Value> {
         if self.held.is_some()
             || !matches!(self.mode, Some(LiveMode::Writing) | Some(LiveMode::Opening))
@@ -174,24 +135,19 @@ impl LiveGate {
             return None;
         }
         let mut again = self.last.clone()?;
-        // (#2928 re-review, MF-A) The state's own `sampled_at_ms` is kept, so
-        // a refresh can never pair into a rate or reorder the stream; the
-        // host's clock rides in `refreshed_at_ms`, read only for freshness.
+        // (#2928) `sampled_at_ms` is kept so a refresh never pairs into a rate; the host clock rides in `refreshed_at_ms`.
         again["refreshed_at_ms"] = Value::from(now_ms);
         self.window_start = Some(now_ms);
         self.window_sends = 1;
         Some(again)
     }
 
-    /// (#2928 review, MF1) The stream ended: nothing more is refreshed. A
-    /// held sample still flushes (it is the stream's real last state).
+    /// (#2928) The stream ended: nothing more is refreshed, but a held sample still flushes.
     pub(crate) fn end_stream(&mut self) {
         self.last = None;
     }
 
-    /// The held sample, once its window has closed on the caller's clock
-    /// `now_ms`. Called after each poll so the last state of a burst is sent
-    /// even when no newer event arrives to push it out.
+    /// The held sample, once its window has closed on the caller's clock `now_ms`, so a burst's last state is sent.
     pub(crate) fn flush_due(&mut self, now_ms: u64) -> Option<Value> {
         let start = self.window_start?;
         if now_ms < start.saturating_add(self.cadence_ms) {
@@ -213,8 +169,6 @@ mod tests {
         json!({ "turn_seq": turn, "generated_chars": gen, "cumulative_chars": vis })
     }
 
-    /// Steady generation, a chunk every 20 ms for 2 s on a frozen clock:
-    /// samples leave at the cadence and never closer together.
     #[test]
     fn steady_state_samples_at_the_cadence() {
         let mut g = LiveGate::new(250);
@@ -242,9 +196,6 @@ mod tests {
         }
     }
 
-    /// A think burst shorter than one window: both edges are sent the moment
-    /// they are seen, so the pair across the burst reads as thinking and the
-    /// pair after it as visible text.
     #[test]
     fn a_short_think_burst_is_delimited_on_both_sides() {
         let mut g = LiveGate::new(250);
@@ -271,7 +222,6 @@ mod tests {
         );
     }
 
-    /// A turn change is a transition even when the counts look alike.
     #[test]
     fn a_new_turn_and_its_opener_send_at_once() {
         let mut g = LiveGate::new(250);
@@ -305,8 +255,6 @@ mod tests {
         );
     }
 
-    /// A model flipping state on every chunk cannot turn the channel into a
-    /// per-chunk stream.
     #[test]
     fn flapping_is_capped_per_window() {
         let mut g = LiveGate::new(250);
@@ -325,8 +273,6 @@ mod tests {
         );
     }
 
-    /// The flush reads the caller's clock: nothing before the window
-    /// closes, the held sample after.
     #[test]
     fn flush_sends_the_held_sample_once_the_window_closes() {
         let mut g = LiveGate::new(250);
@@ -343,9 +289,6 @@ mod tests {
         assert_eq!(g.offer(1_350, chunk(1, 40, 40)).len(), 1);
     }
 
-    /// (#2928 review, MF1) A silence while the model writes a tool call is
-    /// kept fresh on the HOST: the last state is re-sent at the cadence,
-    /// stamped with the host's clock, and the runtime writes nothing extra.
     #[test]
     fn a_silent_tool_call_write_is_refreshed_at_the_cadence_on_the_host_clock() {
         let mut g = LiveGate::new(250);
@@ -356,9 +299,6 @@ mod tests {
         let r = g
             .refresh_due(1_250)
             .expect("refreshed once the window closes");
-        // (#2928 re-review, MF-A) A refresh never looks like a new sample:
-        // the state's own time is kept, and the host's clock rides in a
-        // separate field used only for freshness.
         assert_eq!(
             r["sampled_at_ms"], 1_000,
             "the repeated state keeps its own time"
@@ -376,7 +316,6 @@ mod tests {
         assert!(g.refresh_due(1_500).is_some());
     }
 
-    /// The opener (prompt processing) is refreshed the same way.
     #[test]
     fn prompt_processing_is_refreshed() {
         let mut g = LiveGate::new(250);
@@ -387,9 +326,6 @@ mod tests {
         );
     }
 
-    /// A generating state is NOT refreshed: a repeat with unchanged counts
-    /// would read as a 0 tok/s pair followed by a spike for a slow model
-    /// whose chunks are simply further apart than the cadence.
     #[test]
     fn a_generating_state_is_never_refreshed() {
         let mut g = LiveGate::new(250);
@@ -399,8 +335,6 @@ mod tests {
         assert_eq!(g.refresh_due(9_000), None, "nor while reasoning");
     }
 
-    /// A stream that ended is not refreshed: the next state (tools, rest,
-    /// the next prompt) belongs to the durable markers.
     #[test]
     fn nothing_is_refreshed_after_the_stream_ends() {
         let mut g = LiveGate::new(250);

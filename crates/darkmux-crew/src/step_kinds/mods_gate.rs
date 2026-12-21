@@ -1,138 +1,5 @@
-//! `mods.gate` (#2310 P4c-2b, fixed post-review in PR #2357) — the
-//! create-mods confirmation gate. DESIGN.md "the changed files name the
-//! test targets, which is what makes confirmation cheap enough to do per
-//! finding": APPLY a mod's kit onto a scratch copy of the source checkout,
-//! then run `config.test_command` (when the review declared one) against
-//! THAT patched copy, and record the outcome onto every stored mod naming
-//! `config.for_key` ([`mods::record_gate`]).
-//!
-//! **MUST FIX A (PR #2357 review, proven).** The first shipped version of
-//! this kind ran `test_command` directly in the READ-ONLY source mirror,
-//! never touching the mod's own kit at all — so `gate.passed` measured
-//! "does the baseline tree's test suite pass", the SAME answer for every
-//! mod regardless of what it proposed, and a wrong mod would have shipped
-//! as a confirmed suggestion. [`gate_one_mod`] now: resolves the single
-//! source checkout under `config.workdir` (the crawl's own `tree_root`,
-//! whose only child is the materialized source — `resolve_single_source_dir`),
-//! copies it to a scratch dir ([`copy_dir_recursive`] — never `git
-//! worktree add`, which would need the mirror to be a real git checkout;
-//! a plain copy works for any source and leaves the mirror provably
-//! untouched, asserted by this module's own tests), `git apply --check`
-//! then `git apply`s the mod's kit there, and only THEN runs
-//! `test_command` — inside the PATCHED copy.
-//!
-//! **MUST FIX B (PR #2357 review, proven live).** The pre-fix `workdir`
-//! was `tree_root` itself — one level ABOVE the actual checkout (the
-//! crawl mounts `/workspace/<source>/...`; `tree_root` is the PARENT of
-//! `<source>`) — so a real `npm test` found no `package.json` and every
-//! gate silently measured "this command can't find its project", not
-//! "does the test suite pass". Fixed by construction here: [`gate_one_mod`]
-//! always runs `test_command` inside the RESOLVED source checkout (the
-//! scratch copy's own root once MUST FIX A applies), never `tree_root`.
-//! A genuine INFRASTRUCTURE failure (workdir missing, more than one
-//! source checkout resolved, the scratch copy could not be made, the
-//! command could not even be spawned) is a SKIP (`gate_skipped_reason`),
-//! never `passed: false` — that distinction is the whole point of MUST
-//! FIX B: an operator reading a mod's gate must be able to tell "the
-//! change is bad" from "the gate itself couldn't run" at a glance.
-//!
-//! **Mission-agnostic by construction**, same discipline every other
-//! `step_kinds::` Tier 1 kind in this crate follows: this reads/writes the
-//! SHARED mod store (`crate::mods`) keyed by a finding key handed in
-//! through config, never a review or crawl type.
-//!
-//! **Tier 1 (#1352).** A fixed procedure — apply a kit (or don't), run one
-//! command (or don't), write one fact onto zero or more already-stored
-//! records — config-driven, no caller-supplied strategy, no per-mission
-//! control flow. Physically its own file (not folded into `builtins.rs`,
-//! already ~4200 lines) for the same monolith-avoidance reason
-//! `deliver_github_review.rs` states for itself.
-//!
-//! **Every non-"real gate ran" outcome is a named SKIP, never a fabricated
-//! pass or fail:**
-//! - no `test_command` configured → `"no test_command configured"`
-//! - the mod's kit isn't a unified diff (or has none) → `"no applicable
-//!   kit"` (only a `kit_kind == "unified-diff"` mod can be mechanically
-//!   applied — see `deliver_github_review`'s own doc on why an opaque kit
-//!   is never treated as a patch)
-//! - `config.workdir` missing/unreadable, or it resolves to zero or more
-//!   than one source checkout, or the scratch copy/command could not even
-//!   be spawned → a workdir/infra reason naming what failed
-//!
-//! **(#2532) The sibling kind reading the same key disagrees on purpose.**
-//! `procedural.shell` — which in `review.json`'s `create-mod` task reads the
-//! very same grown `config.workdir` and runs BEFORE this kind — treats a
-//! missing workdir as a step ERROR, not a skip. The two are not drifting:
-//! a SKIP here is DATA about one mod, and exists precisely so a reader can
-//! tell "the change is bad" from "the gate couldn't run"; a shell step
-//! writes no verdict, so it has no honest success to report for a command
-//! that never ran. The consequence is stated where the decision is
-//! recorded (`builtins::resolve_shell_cwd`): that error means this gate
-//! never runs, which is the loud signal, not a silent one.
-//!
-//! **(#3758) What is gated is what is suggested.** The kit is read with the
-//! one parser delivery renders from (`crate::diff::parse_diff`). Each hunk's
-//! old lines must be the checkout's lines at its `-N` (where delivery
-//! anchors the suggestion), and its `+M` must be where `-N` and the earlier
-//! hunks put it (git places a hunk by `+M`). The gate then applies those
-//! parsed hunks re-serialized with their counts from the body
-//! ([`canonical_patch`]), so the tree the test command runs in carries
-//! exactly the change delivery suggests. A kit failing either start check is
-//! refused (`passed: false`, `applied: false`), its reason naming the hunk
-//! and the line to use ([`misplaced_hunk`]). So is a kit whose paths are not
-//! plain and distinct ([`kit_paths_refusal`]), one delivery would map to
-//! other paths ([`delivery_reads_other_paths`]), and, as the backstop for
-//! any way git and the parser ever diverge, one where a file git wrote is
-//! not byte for byte the parsed hunks applied in Rust ([`applied_differs`]).
-//! Delivery checks `-N` again against the PR head before it posts.
-//!
-//! A kit that DOES apply and whose `test_command` DOES run is the only
-//! path that ever produces a real `GateOutcome` — `passed: true` (the
-//! patched checkout's own test run exited 0) or `passed: false` (kit
-//! failed to apply, `reason: "kit did not apply"`; or it applied and the
-//! patched checkout's test run exited nonzero). `deliver_github_review`'s
-//! own render already tells "confirmed"/"failed"/"never gated" apart
-//! (`GatedMod::gate_passed: Some(true)`/`Some(false)`/`None`), so an
-//! honest skip reads correctly downstream with no special-casing there.
-//!
-//! **A nonzero test exit is DATA, not a step failure.** Unlike
-//! `procedural.shell` (which bails the step on a nonzero exit), this kind
-//! never fails the STEP over the command's own exit code, or over a kit
-//! that failed to apply — either is exactly as valid an outcome as a
-//! pass; only a genuine infrastructure problem (an unreadable mod store, a
-//! malformed config) fails the step itself. A `test_command` that exceeds
-//! `runtime.step_command_timeout_seconds` is likewise a named SKIP
-//! (`"test_command exceeded <n>s"`, #2361 / swarm S4-4), never a
-//! fabricated `passed: false`: a suite that hung says nothing about the
-//! kit.
-//!
-//! # Trust boundary — a gate run EXECUTES model-authored code (S5-1)
-//!
-//! This is the one place in darkmux where a MODEL's product is not just
-//! recorded but RUN. The gate applies a mod's kit — written by whatever
-//! model the create-mods seat was staffed with — to a scratch copy and
-//! then runs the operator's `test_command` inside that patched tree, as
-//! the darkmux user, with that user's filesystem and network. A kit is
-//! only a "small unified diff" by convention: one that edits
-//! `package.json`'s `scripts`, a `Makefile`, `conftest.py`, `build.rs`,
-//! `.cargo/config.toml`, or any file the test command loads is model code
-//! that executes the moment the gate runs. `git apply --check` proves a
-//! patch APPLIES; it says nothing about what the patched tree then does.
-//!
-//! What bounds the blast radius (#2973): the patch lands in a throwaway
-//! copy (the source checkout is never patched), kit paths that escape the
-//! checkout are refused before the apply, the command is killed at the
-//! configured deadline, and by default it runs in a CONTAINER
-//! (`gate_image`): the patched copy mounted at `/workspace` and nothing
-//! else, `--network none`, `--cap-drop=ALL`, no new privileges, `sh` as the
-//! entrypoint, removed when it exits (and removed by name if the deadline
-//! kills its client). Running on the host takes an explicit
-//! `gate_on_host: true`, and then nothing bounds the command's own
-//! privileges, its network, or what it writes outside the scratch dir: treat
-//! that on a machine holding credentials as the decision it is. A
-//! `test_command` with neither set is refused, every mod recording why; an
-//! operator who configures no `test_command` never executes anything (the
-//! gate skips with `"no test_command configured"`).
+//! (#2310) `mods.gate`: apply each mod's kit to a scratch copy of its checkout and run `test_command` there; an infra problem
+//! is a named skip, never a fail. It runs model-authored code: in a container by default, on the host only by `gate_on_host` (#2973).
 
 use crate::mods::{self, GateOutcome, ModRecord};
 use crate::step_config::{load_checked, non_blank, ConfigKind, ModsGateConfig};
@@ -148,9 +15,7 @@ use std::sync::Arc;
 
 pub const MODS_GATE_KIND: &str = ConfigKind::ModsGate.id();
 
-/// What one `mods.gate` step reports as its own output — a small summary,
-/// never the gated mods themselves (a reader wanting those reads the mod
-/// store, the same discipline `dispatch.summary` uses for findings).
+/// One `mods.gate` step's own output: a small summary, never the gated mods themselves.
 #[derive(Debug, Clone, Serialize)]
 struct GateSummary {
     for_key: String,
@@ -163,12 +28,7 @@ struct GateSummary {
 pub struct ModsGateStepKind;
 
 impl StepKind for ModsGateStepKind {
-    /// (#2394) [`SeatClaim::NoModel`] — this kind runs an operator-supplied `test_command` per mod; it
-    /// dispatches nothing. Bounded by `runtime.dispatch_free_concurrency`
-    /// and, per command, by `runtime.step_command_timeout_seconds` — never
-    /// by an endpoint's concurrency limit.
-    /// The `test_command` per mod is why the dispatch-free cap is a real
-    /// number and not "unbounded": N of these at once is N test suites.
+    /// (#2394) [`SeatClaim::NoModel`]: runs a `test_command` per mod, so N at once is N test suites.
     fn seat(
         &self,
         _step: &Step,
@@ -187,19 +47,12 @@ impl StepKind for ModsGateStepKind {
         "Gate"
     }
 
-    /// (#1979) No model work, no dispatch session — same opt-out
-    /// `deliver.github_review`/`procedural.shell` use.
+    /// (#1979) No model work, no dispatch session.
     fn session_scope(&self) -> SessionScope {
         SessionScope::None
     }
 
-    /// (#2577 audit) `CwdPolicy::NoAmbientDependency` (the trait default,
-    /// stated explicitly here) — this kind's `git`/`sh -c` calls always
-    /// run against `gate_one_mod`'s resolved `scratch_checkout`, itself
-    /// derived from `config.workdir` (required; see `gate_one_mod`'s own
-    /// doc), never the process's own ambient directory. A missing/
-    /// unresolvable `config.workdir` is a named SKIP before any subprocess
-    /// spawns at all.
+    /// (#2577) Every `git`/`sh -c` runs in the scratch checkout resolved from the required `config.workdir`, never the ambient directory.
     fn cwd_policy(&self) -> CwdPolicy {
         CwdPolicy::NoAmbientDependency
     }
@@ -220,16 +73,10 @@ impl StepKind for ModsGateStepKind {
         let all = mods::load_all_at(&root).context("loading the mod store")?;
         let targets = mods::mods_for(&all, for_key);
 
-        // (#2310 P4c-2b PR #2357 review) The DOCUMENT-level skip reason
-        // (no `test_command` at all) is computed once; a PER-MOD skip
-        // reason (no applicable kit, workdir/infra trouble) is computed
-        // per mod inside `gate_one_mod` instead — the two are different
-        // questions and must not collapse into one summary field.
+        // (#2310) The document-level skip (no `test_command`) is computed once; per-mod skips inside `gate_one_mod`.
         let no_command_reason = document_skip_reason(test_command, &placement);
-        // The source id is the name of the one checkout beneath the workdir —
-        // the same resolution `gate_one_mod` applies the kit in. Recorded on
-        // every mod this step gates that arrived without one, so the deliverer
-        // can map container-coordinate kits the way the gate did.
+        // The one checkout's name beneath the workdir is the source id, recorded on each mod lacking one so delivery maps
+        // its kit the way the gate did.
         let resolved_source: Option<String> = workdir
             .and_then(|w| resolve_single_source_dir(Path::new(w)).ok())
             .and_then(|d| d.file_name().and_then(|n| n.to_str()).map(str::to_string));
@@ -238,12 +85,7 @@ impl StepKind for ModsGateStepKind {
         let tree_seen = gate_tree_seen(workdir, kind);
         let mut mods_gated = 0usize;
         for m in &targets {
-            // A mutation self-check on this line is documented in this
-            // module's own test module (`a_mod_already_gated_is_left_
-            // untouched_on_a_second_pass`'s own doc) — it is a
-            // performance optimization (skip the process spawn entirely),
-            // never the correctness guard; `mods::record_gate`'s own
-            // already-gated check is that guard.
+            // A performance skip only; `mods::record_gate`'s own already-gated check is the correctness guard.
             if m.gate.is_some() || m.gate_skipped_reason.is_some() {
                 continue;
             }
@@ -268,12 +110,8 @@ impl StepKind for ModsGateStepKind {
     }
 }
 
-/// Gate ONE mod against `command`, run inside a scratch copy of its
-/// `for` finding's source checkout with the mod's own kit applied first —
-/// MUST FIX A/B's whole point. Returns `(Some(outcome), None)` for a real
-/// gate run (pass or fail), or `(None, Some(reason))` for an infra-level
-/// skip. NEVER `(Some(outcome), Some(reason))` or `(None, None)` — exactly
-/// one of the two is populated, always.
+/// Gate one mod: apply its kit in a scratch copy of its checkout, then run `command` there. Exactly one of the pair is
+/// set: a real outcome, or an infra skip reason.
 fn gate_one_mod(
     m: &ModRecord,
     command: &str,
@@ -297,36 +135,21 @@ fn gate_one_mod(
             }),
             None,
         ),
-        // (#2310 P4c-2b PR #2357 review MUST FIX B) `test_command` runs
-        // INSIDE the checkout, never `workdir`/`tree_root` — the whole point
-        // of the fix. A command that cannot even be SPAWNED (a missing
-        // interpreter, a workdir that vanished) is an infra skip; a command
-        // that runs and exits nonzero is a real, data `passed: false`.
-        //
-        // (#2361, swarm S4-4) BOUNDED, in its own process group, and
-        // registered with the child registry — see
-        // `crate::bounded_command`'s module doc for the three failures the
-        // unbounded `.output()` here produced live. A command that outruns
-        // `runtime.step_command_timeout_seconds` is a named SKIP, not a
-        // `passed: false`: a suite that hung says nothing about the kit.
+        // (#2310, #2361) `test_command` runs inside the patched checkout, bounded; a spawn failure or timeout is a skip,
+        // a nonzero exit a real `passed: false`.
         Ok((_scratch, scratch_checkout, KitApplied::Yes)) => run_gate_command(placement, command, &scratch_checkout),
     }
 }
 
-/// Whether the mod's kit changed the scratch checkout. A kit that does not
-/// apply is DATA about the mod (`passed: false`, `applied: false`), never
-/// an infra skip; the reason says which way it failed.
+/// Whether the kit changed the scratch checkout; one that does not apply is data about the mod, never an infra skip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KitApplied {
     Yes,
     No(String),
 }
 
-/// [`gate_one_mod`]'s steps up to its `test_command`: the kit and the one
-/// source checkout it applies to, a scratch copy of that checkout, the kit
-/// as a patch file beside it, and the apply. `Err` is an infra-level skip
-/// reason; the scratch dir is returned so it outlives the gate command.
-/// `kind` is the step's read of the sandbox, where the kit's paths were seen.
+/// [`gate_one_mod`]'s steps up to its `test_command`: the checkout, its scratch copy, the kit as a patch, the apply.
+/// `Err` is an infra skip reason; the scratch dir is returned so it outlives the command.
 fn apply_kit_in_scratch(
     m: &ModRecord,
     workdir: Option<&str>,
@@ -342,11 +165,8 @@ fn apply_kit_in_scratch(
     Ok((scratch, scratch_checkout, applied))
 }
 
-/// (#3758) Why the kit is refused when delivery, mapping it by the record's
-/// own source ([`mods::kit_in_repo_coords`], after this gate fills what the
-/// record lacks), would read other file paths than the gate applies from
-/// `patch_path`: the change would be tested on one file and suggested on
-/// another, or nowhere.
+/// (#3758) Why the kit is refused when delivery would read other paths than the gate applies: tested on one file,
+/// suggested on another.
 fn delivery_reads_other_paths(
     m: &ModRecord,
     source_dir: &Path,
@@ -371,11 +191,7 @@ fn delivery_reads_other_paths(
 /// `workdir` it applies to, or why there is nothing to gate.
 fn gate_inputs<'m>(m: &'m ModRecord, workdir: Option<&str>) -> Result<(PathBuf, &'m str), String> {
     if m.kit_kind.as_deref() != Some("unified-diff") {
-        // (#2310 P4c-2b PR #2357 review MUST FIX A) Only a kit DECLARED as
-        // a unified diff can be mechanically applied — same discipline
-        // `deliver_github_review`'s own suggestion-block rendering
-        // follows for the identical reason (an opaque kit is never
-        // guessed at). A kit-less mod (attachments only) falls here too.
+        // (#2310) Only a kit declared as a unified diff is applied; an opaque or missing kit is never guessed at.
         return Err("no applicable kit".to_string());
     }
     let kit = m.kit.as_deref().ok_or("no applicable kit")?;
@@ -390,15 +206,8 @@ fn scratch_copy(source_dir: &Path) -> Result<(tempfile::TempDir, PathBuf), Strin
     let scratch = new_scratch_dir().map_err(|e| format!("could not create a scratch dir: {e}"))?;
     let scratch_checkout = scratch.path().join("checkout");
     copy_dir_recursive(source_dir, &scratch_checkout).map_err(|e| format!("could not copy the source checkout: {e}"))?;
-    // (#2361, swarm S5-6a) The copy must not carry the source's `.git`. A
-    // materialized source is a LINKED WORKTREE, so its `.git` is a small
-    // FILE (`gitdir: …/worktrees/<id>`) pointing back at the shared bare
-    // mirror — copied verbatim, the scratch becomes a second live worktree
-    // of that mirror, and a `test_command` that does any git write (`git
-    // stash`, `git commit`, `git checkout`) mutates the mirror every other
-    // unit in the run is reading from. Nothing here needs a repo: `git
-    // apply` runs as a raw patch tool under `GIT_CEILING_DIRECTORIES`
-    // (below), which is the mode this kind already wants.
+    // (#2361) Strip the copied `.git`: a linked worktree's `.git` file would make the scratch a live worktree of the shared
+    // mirror, so a git write in `test_command` would mutate it.
     strip_git_dir(&scratch_checkout).map_err(|e| format!("could not detach the scratch copy from git: {e}"))?;
     Ok((scratch, scratch_checkout))
 }
@@ -409,9 +218,7 @@ fn gate_tree_seen(workdir: Option<&str>, kind: Option<darkmux_sandbox::BackendKi
     workdir.map(|w| darkmux_sandbox::seen_at(kind, Path::new(w), "/workspace"))
 }
 
-/// `kit` in the coordinates of the checkout `source_dir` (whose directory
-/// name is the source id), its headers mapped off `/workspace/<source>/` or
-/// the host-seen `<tree_seen>/<source>/` (#3112 review).
+/// `kit` in the coordinates of the checkout `source_dir`, its headers mapped off `/workspace/<source>/` or the host-seen root (#3112).
 fn gate_kit_mapped(kit: &str, source_dir: &Path, tree_seen: &str) -> String {
     match source_dir.file_name().and_then(|n| n.to_str()) {
         Some(source_id) if !source_id.trim().is_empty() => mods::strip_kit_source_prefix_under(Some(tree_seen), source_id, kit),
@@ -422,23 +229,13 @@ fn gate_kit_mapped(kit: &str, source_dir: &Path, tree_seen: &str) -> String {
 /// `kit` written as `<scratch>/mod.patch`, in the coordinates of the
 /// checkout copied from `source_dir`, and terminated.
 fn write_kit_patch(scratch: &Path, source_dir: &Path, kit: &str, kind: Option<darkmux_sandbox::BackendKind>) -> Result<PathBuf, String> {
-    // (live proof 2026-09-05) A create-mod dispatch carries no `context.source`,
-    // so its kit reaches the store in container coordinates — `a/<source
-    // id>/src/x.ts` — with nothing having mapped it (`create_from_emission`
-    // maps only when the emission names a source). The gate has just resolved
-    // the one source checkout beneath the workdir, and that directory's name
-    // IS the source id, so map here; a kit already in repo coordinates is a
-    // no-op for the `a/`/`b/`-marked headers (see `strip_kit_source_prefix`).
-    // (#3112 review) Where the proposing sandbox saw the tree: the kit may
-    // name its files under that root instead of `/workspace`.
+    // A create-mod kit can reach the store in container coordinates, unmapped; the checkout's name is the source id,
+    // so map here (#3112: or under the host-seen root).
     let tree_seen = darkmux_sandbox::seen_at(kind, source_dir.parent().unwrap_or(source_dir), "/workspace");
     let mapped_kit = gate_kit_mapped(kit, source_dir, &tree_seen);
     let kit = mapped_kit.as_str();
     let patch_path = scratch.join("mod.patch");
-    // (#2387) Terminate the patch. A kit arrives as a JSON string, which
-    // needs no trailing newline and rarely has one; `git apply` reads an
-    // unterminated last hunk line as "corrupt patch" — three of four kits in
-    // the first live review run failed here byte-for-byte applicable.
+    // (#2387) Terminate the patch: `git apply` reads an unterminated last hunk line as a corrupt patch.
     let kit: std::borrow::Cow<str> = if kit.ends_with('\n') { kit.into() } else { format!("{kit}\n").into() };
     std::fs::write(&patch_path, kit.as_bytes())
         .map_err(|e| format!("could not write the mod's kit to a scratch file: {e}"))?;
@@ -448,24 +245,11 @@ fn write_kit_patch(scratch: &Path, source_dir: &Path, kit: &str, kind: Option<da
 /// Apply `patch_path` to `scratch_checkout` as a raw patch tool, and say
 /// whether the checkout changed. `Err` is an infra-level skip reason.
 fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Result<KitApplied, String> {
-    // (#2310 P4c-2b PR #2357 round-2 review item 2, proven live) Without
-    // `GIT_CEILING_DIRECTORIES`, `git apply` run from `scratch_checkout`
-    // walks UP looking for a `.git` — if the scratch dir happens to sit
-    // under an AMBIENT git repo (a real risk: `tempfile::TempDir::new()`
-    // uses `$TMPDIR`, which is not always outside every repo on disk),
-    // git resolves the patch against that ambient repo's root instead of
-    // `scratch_checkout`, and `git apply`/`--check` reports SUCCESS while
-    // touching nothing in the checkout at all — reproduced manually: the
-    // exact same patch, same cwd, differs ONLY in this env var, and only
-    // the ceiling'd run actually changes the file. Bounding repo discovery
-    // AT `scratch` (one level above the checkout, where nothing
-    // this kind ever writes a `.git`) means `git` finds no repo at all —
-    // exactly the "operate as a raw patch tool" mode this kind needs.
+    // (#2310) `GIT_CEILING_DIRECTORIES` at `scratch`: otherwise `git apply` under an ambient repo resolves against that
+    // repo's root and reports success while touching nothing.
     let ceiling = scratch.to_string_lossy().to_string();
 
-    // `git apply --check` first — a dry run that never touches the
-    // checkout, so a kit that fails to apply, or (#3758) whose hunks do not
-    // sit where their headers say, is refused before anything is mutated.
+    // `git apply --check` first: a kit that fails, or (#3758) whose hunks sit elsewhere, is refused before any mutation.
     check_kit(scratch_checkout, patch_path, &ceiling).and_then(|checked| {
         checked.map_or_else(
             |refused| Ok(KitApplied::No(refused)),
@@ -474,25 +258,15 @@ fn apply_kit(scratch: &Path, scratch_checkout: &Path, patch_path: &Path) -> Resu
     })
 }
 
-/// The real apply of a kit [`check_kit`] passed, between two snapshots of
-/// the checkout, and what it means ([`applied_verdict`]). `Err` is an
-/// infra-level skip (a snapshot could not be taken).
-///
-/// (#2310 P4c-2b PR #2357 round-2 review item 2) The snapshot BEFORE the
-/// real apply is the backstop for the ambient-repo failure even when
-/// `GIT_CEILING_DIRECTORIES` alone doesn't catch it (a future git version, a
-/// different ambient-repo shape): `git apply` reporting exit 0 is not proof
-/// the checkout changed; comparing the tree itself is.
+/// The real apply between two checkout snapshots: exit 0 is not proof the checkout changed, comparing the tree is
+/// (#2310). `Err` is an infra skip.
 fn apply_checked(checkout: &Path, patch_path: &Path, ceiling: &str, expected: &ExpectedFiles) -> Result<KitApplied, String> {
     let snapshot = |when: &str| {
         tree_snapshot(checkout).map_err(|_| format!("could not fingerprint the scratch checkout {when} applying"))
     };
     snapshot("before").and_then(|before| {
         if !git_apply(checkout, patch_path, ceiling) {
-            // `--check` passed but the real apply failed anyway (rare — a
-            // race on the scratch dir, a disk error) — same "kit did not
-            // apply" data outcome, not a skip: the reviewer asked for the
-            // kit's OWN applicability to be the signal, and this IS that.
+            // `--check` passed but the apply failed (a race, a disk error): still "kit did not apply" data, not a skip.
             return Ok(KitApplied::No(KIT_DID_NOT_APPLY.to_string()));
         }
         snapshot("after").map(|after| applied_verdict(checkout, &before, &after, expected))
@@ -513,22 +287,14 @@ fn git_apply(checkout: &Path, patch_path: &Path, ceiling: &str) -> bool {
 /// snapshots `before` and `after` it.
 fn applied_verdict(checkout: &Path, before: &TreeSnapshot, after: &TreeSnapshot, expected: &ExpectedFiles) -> KitApplied {
     if before == after {
-        // (#2310 P4c-2b PR #2357 round-2 review item 2, proven live) The
-        // exact reproduction: `git apply` exited 0 but the tree it
-        // reported applying to is byte-identical to before. Never a
-        // false `applied: true` — this IS "the kit did not apply",
-        // stated with the precise reason a reader can act on.
+        // (#2310) git exited 0 but the tree is byte-identical: the kit did not apply.
         return KitApplied::No("apply reported success but changed nothing".to_string());
     }
     applied_refusal(checkout, before, after, expected).map_or(KitApplied::Yes, KitApplied::No)
 }
 
-/// (#3758) Why what git wrote is refused, or `None`: it must have changed
-/// exactly the files the kit names, nothing else ([`changed_paths_refusal`]),
-/// and each of them must hold, byte for byte, the kit's hunks applied as
-/// delivery reads them ([`applied_differs`]). Any way git and the parser
-/// ever diverge (a file system folding two of the kit's names into one
-/// file, a git version) fails closed here.
+/// (#3758) Why what git wrote is refused: it must change exactly the kit's files, each to the kit's hunks applied as
+/// delivery reads them, so any divergence between git and the parser fails closed.
 fn applied_refusal(checkout: &Path, before: &TreeSnapshot, after: &TreeSnapshot, expected: &ExpectedFiles) -> Option<String> {
     changed_paths_refusal(before, after, expected).or_else(|| applied_differs(checkout, expected))
 }
@@ -546,9 +312,7 @@ fn applied_differs(checkout: &Path, expected: &ExpectedFiles) -> Option<String> 
     })
 }
 
-/// (#3758) Every file `canonical` names, with its bytes in (the unpatched)
-/// `checkout` after its parsed hunks are applied in Rust, or `None` when a
-/// hunk falls outside its file.
+/// (#3758) Each file `canonical` names, with its bytes after the parsed hunks are applied in Rust; `None` when a hunk falls outside its file.
 fn expected_files(checkout: &Path, canonical: &str) -> Option<ExpectedFiles> {
     crate::diff::parse_diff(canonical)
         .into_iter()
@@ -578,13 +342,8 @@ fn expected_after(base: &[u8], hunks: &[crate::diff::Hunk]) -> Option<Vec<u8>> {
 /// A kit git refuses outright.
 const KIT_DID_NOT_APPLY: &str = "kit did not apply";
 
-/// (#3758) The kit at `patch_path`: its paths checked ([`kit_paths_refusal`]),
-/// each hunk's old lines checked at its `-N` ([`misplaced_hunk`]), then
-/// rewritten there as its canonical patch ([`canonical_patch`]), then `git
-/// apply --check`ed in `scratch_checkout`: `Ok(Ok(expected))` when all hold,
-/// with the bytes each file must hold once applied ([`expected_files`]),
-/// `Ok(Err(why))` when the kit is refused, `Err` when git could not run or
-/// the patch file could not be read or written (an infra skip).
+/// (#3758) The kit checked (paths, each hunk at its `-N`), rewritten as its canonical patch and `git apply --check`ed:
+/// `Ok(Ok(expected))` when all hold, `Ok(Err(why))` when refused, `Err` an infra skip.
 fn check_kit(scratch_checkout: &Path, patch_path: &Path, ceiling: &str) -> Result<Result<ExpectedFiles, String>, String> {
     let kit = std::fs::read_to_string(patch_path).map_err(|e| format!("could not read the kit back: {e}"))?;
     if let Some(refused) = kit_paths_refusal(&kit) {
@@ -600,29 +359,21 @@ fn check_kit(scratch_checkout: &Path, patch_path: &Path, ceiling: &str) -> Resul
         Err(refused) => return Ok(Err(refused)),
     };
     std::fs::write(patch_path, &canonical).map_err(|e| format!("could not write the canonical patch: {e}"))?;
-    // No `--recount` (it used to forgive a model's miscounted headers): the
-    // canonical patch's counts ARE its body's, and with `--recount` a line
-    // after the body (a closing fence) made git fall back to the header's
-    // counts and apply less than delivery would suggest.
+    // No `--recount`: with it a line after the body (a closing fence) made git fall back to the header's counts (#3758).
     let out = darkmux_types::host_git::HostGit::trusted(scratch_checkout)
         .command(&["apply", "--check", &patch_path.to_string_lossy()])
         .env("GIT_CEILING_DIRECTORIES", ceiling)
         .output()
         .map_err(|e| format!("could not run `git apply --check`: {e}"))?;
     if !out.status.success() {
-        // (#2310 P4c-2b PR #2357 review MUST FIX A) A kit that does not
-        // apply is DATA about the mod, not an infrastructure failure —
-        // `passed: false`, `applied: false`, never a skip.
+        // (#2310) A kit that does not apply is data about the mod: `passed: false`, `applied: false`, never a skip.
         return Ok(Err(KIT_DID_NOT_APPLY.to_string()));
     }
     Ok(expected_files(scratch_checkout, &canonical).ok_or_else(|| KIT_DID_NOT_APPLY.to_string()))
 }
 
-/// (#3758) Why the kit's file paths are refused: one that is not a plain
-/// relative path (an empty, `.` or `..` part, so a `//`, a leading or
-/// trailing `/`; or a `\`), or two sections naming one file as written or
-/// by letter case, which git chains, or a case-insensitive file system
-/// folds, into one file while each is checked alone.
+/// (#3758) Why the kit's paths are refused: not a plain relative path, or two sections naming one file as written or
+/// by case, which git chains or a case-insensitive file system folds into one.
 fn kit_paths_refusal(kit: &str) -> Option<String> {
     let mut seen = std::collections::BTreeSet::new();
     for (path, _) in crate::diff::parse_diff(kit) {
@@ -643,19 +394,8 @@ fn kit_paths_refusal(kit: &str) -> Option<String> {
     None
 }
 
-/// (#3758) The kit as the gate applies it: every hunk the shared parser
-/// (`crate::diff::parse_diff`, the one delivery renders from) reads, written
-/// back out with its counts taken from its body, so the change git applies
-/// and the test command runs against is exactly the change delivery
-/// suggests. A model's miscounted header is forgiven here, as `--recount`
-/// forgave it, and prose or a fence around the diff is dropped.
-///
-/// The starts are never rewritten. git places a hunk by its `+M`, delivery
-/// anchors the suggestion at its `-N`, so a `+M` other than where `-N` and
-/// the earlier hunks of the same file put it is refused (`Err`, naming both
-/// lines), as is a hunk starting before the previous one ends, or a kit with
-/// no hunk the parser reads. The reason carries numbers only: it is rendered
-/// into the review body.
+/// (#3758) The kit as gated: each hunk the shared parser reads, with counts from its body, so the tested change is the
+/// suggested one. Starts are never rewritten: a `+M` off from where `-N` puts it is refused (numbers only, rendered).
 fn canonical_patch(checkout: &Path, kit: &str) -> Result<String, String> {
     let files = crate::diff::parse_diff(kit);
     if files.is_empty() {
@@ -710,9 +450,7 @@ fn canonical_hunk(h: &crate::diff::Hunk, nth: usize, growth: i64, next_free: u32
     Ok(text)
 }
 
-/// Where a hunk's new lines start in a file no earlier hunk changed: at its
-/// old start, or (unified-diff convention for an empty side) one past it
-/// for a pure insertion and one before it for a pure deletion.
+/// Where a hunk's new lines start in a file no earlier hunk changed (unified-diff convention for an empty side).
 fn canonical_new_start(old_start: i64, old_len: i64, new_len: i64) -> i64 {
     match (old_len, new_len) {
         (0, _) => old_start + 1,
@@ -721,19 +459,8 @@ fn canonical_new_start(old_start: i64, old_len: i64, new_len: i64) -> i64 {
     }
 }
 
-/// (#3758) Why the kit is refused when a hunk's old lines are not at its
-/// header's `-N` in the (still unpatched) checkout, or `None`.
-///
-/// `git apply` places a hunk where its context matches, starting from its
-/// `+N`, so it applies a kit whose `-N` is wrong without a word. Delivery
-/// anchors a gate-passed hunk's one-click suggestion at `-N`
-/// (`deliver_github_review::render_gated_mod`), so such a kit would post a
-/// suggestion over lines it never touches. The check reads the kit through
-/// the same parser delivery uses (`crate::diff`) and compares each hunk's
-/// old side with the file directly. Refusing rather than re-anchoring keeps
-/// the stored kit the one artifact every reader can trust. The reason is
-/// built from numbers only, never the kit's text: it is rendered into the
-/// review body.
+/// (#3758) Why the kit is refused when a hunk's old lines are not at its `-N`: git would apply it elsewhere silently,
+/// while delivery anchors the suggestion at `-N`. Refused, not re-anchored; the reason carries numbers only.
 fn misplaced_hunk(checkout: &Path, kit: &str) -> Option<String> {
     crate::diff::parse_diff(kit)
         .iter()
@@ -800,9 +527,7 @@ fn document_skip_reason(test_command: Option<&str>, placement: &Result<GatePlace
     }
 }
 
-/// Run a gate's `test_command` where `placement` says and read the result:
-/// a finished run is a real outcome (pass or fail); a deadline, an
-/// interrupt or a command that could not start is a named skip.
+/// Run a gate's `test_command` where `placement` says: a finished run is a real outcome; a deadline, interrupt or failed start is a skip.
 fn run_gate_command(placement: &GatePlacement, command: &str, scratch_checkout: &Path) -> (Option<GateOutcome>, Option<String>) {
     let ran = crate::contained_command::run(
         &placement.contained(),
@@ -812,9 +537,7 @@ fn run_gate_command(placement: &GatePlacement, command: &str, scratch_checkout: 
     gate_result(command, scratch_checkout, ran, placement.kind())
 }
 
-/// (#3112) Why the gate never ran test_command, naming the sandbox it was to
-/// run in (`kind`, its placement's; `None` on the host); Docker's likely
-/// causes only under Docker.
+/// (#3112) Why the gate never ran test_command, naming the sandbox it was to run in; Docker's likely causes only under Docker.
 fn not_run_reason(why: &str, kind: Option<darkmux_sandbox::BackendKind>) -> String {
     match kind {
         Some(darkmux_sandbox::BackendKind::Docker) => format!(
@@ -827,11 +550,8 @@ fn not_run_reason(why: &str, kind: Option<darkmux_sandbox::BackendKind>) -> Stri
     }
 }
 
-/// What one gate run means. (#2973 review) A container that never ran the
-/// command (a missing image, a stopped daemon, or the mount check finding
-/// the scratch copy unmounted) is a named skip, never a kit that "applied
-/// and failed its tests". (#3355 review) Once it started, every exit is
-/// the command's own, 125 included.
+/// What one gate run means: a container that never ran the command is a skip (#2973); once started, every exit is
+/// the command's own, 125 included (#3355).
 fn gate_result(
     command: &str,
     scratch_checkout: &Path,
@@ -863,9 +583,7 @@ const GATE_SENTINEL: &str = crate::contained_command::SENTINEL;
 #[cfg(test)]
 const GATE_PID_LABEL: &str = crate::contained_command::PID_LABEL;
 
-/// (#2973) Where a gate's `test_command` runs. It executes model-written
-/// code (a kit can edit `build.rs`, `package.json` scripts, a Makefile), so
-/// it runs in a container unless the operator chose the host explicitly.
+/// (#2973) Where a gate's `test_command` runs: model-written code, so in a container unless the host is chosen explicitly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GatePlacement {
     /// In a sandbox of this backend (the step's one read), on this image
@@ -875,10 +593,8 @@ enum GatePlacement {
     Host,
 }
 
-/// (#2973) The placement a gate config chose, or why it is refused. (#3112)
-/// `sandbox` is the configured one: only Docker needs `gate_image`; a
-/// Seatbelt sandbox runs this machine's toolchain (an image named for it is
-/// not used, and [`gate_image_note`] says so).
+/// (#2973, #3112) The placement a gate config chose, or why it is refused: only Docker needs `gate_image`; Seatbelt
+/// runs this machine's toolchain.
 fn gate_placement(
     image: Option<&str>,
     on_host: bool,
@@ -969,9 +685,7 @@ fn gate_container_args(image: &str, name: &str, checkout: &Path, command: &str) 
     crate::contained_command::container_args(image, name, &gate_run(command, checkout))
 }
 
-/// Remove a copied `.git` — a FILE for a linked worktree, a directory for
-/// a plain clone — so the scratch copy is a plain tree, related to no
-/// repository. Absent is fine (a source that is not a checkout at all).
+/// Remove a copied `.git` (a file for a linked worktree, a directory for a clone) so the copy is a plain tree.
 fn strip_git_dir(checkout: &Path) -> std::io::Result<()> {
     let dot_git = checkout.join(".git");
     match std::fs::symlink_metadata(&dot_git) {
@@ -981,23 +695,13 @@ fn strip_git_dir(checkout: &Path) -> std::io::Result<()> {
     }
 }
 
-// (#2310 P4c-2b PR #2357 round-2 review item 2 self-QA) A THREAD-LOCAL
-// test-only override for where the scratch dir lands — never a process
-// env var (`$TMPDIR`). `cargo test`'s default harness spawns a dedicated
-// OS thread per `#[test]` fn, so a thread-local is scoped to exactly the
-// calling test with zero risk of leaking into a CONCURRENT, unrelated
-// test — which mutating `$TMPDIR` (process-global) does NOT give you:
-// the first version of the ambient-git-repo test below did exactly that
-// and intermittently broke `workspace_spec::materialize`'s own git tests
-// running in parallel, since only `#[serial_test::serial]`-tagged tests
-// serialize against EACH OTHER, never against untagged ones.
+// (#2310) A thread-local test override for the scratch dir, never `$TMPDIR`: a process env var leaks into concurrent,
+// unserialized tests.
 thread_local! {
     static SCRATCH_BASE_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Create the scratch dir `gate_one_mod` copies a source checkout into —
-/// under the test-only per-thread override when one is set, `$TMPDIR`
-/// (`tempfile::TempDir::new()`'s own default) otherwise.
+/// The scratch dir `gate_one_mod` copies into: the per-thread test override when set, else `$TMPDIR`.
 fn new_scratch_dir() -> std::io::Result<tempfile::TempDir> {
     let base = SCRATCH_BASE_OVERRIDE.with(|cell| cell.borrow().clone());
     match base {
@@ -1006,12 +710,7 @@ fn new_scratch_dir() -> std::io::Result<tempfile::TempDir> {
     }
 }
 
-/// The single directory `tree_root` (the crawl's own `tree_root` — the
-/// PARENT of the materialized source, per `FindingRef::tree_root`'s own
-/// doc) holds. A single-source workspace spec (the only shape review
-/// supports today — `plan_diff_rule` itself refuses more than one source)
-/// has exactly one. Zero or more than one is an infra-level refusal, never
-/// a guess at which one is "the" source.
+/// The single directory `tree_root` (the parent of the materialized source) holds; zero or several is an infra refusal.
 fn resolve_single_source_dir(tree_root: &Path) -> Result<PathBuf, String> {
     if !tree_root.is_dir() {
         return Err(format!("workdir {} does not exist", tree_root.display()));
@@ -1019,11 +718,7 @@ fn resolve_single_source_dir(tree_root: &Path) -> Result<PathBuf, String> {
     let entries = std::fs::read_dir(tree_root).map_err(|e| format!("reading {}: {e}", tree_root.display()))?;
     let mut dirs: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
-        // (#2869) The entry's OWN type, not its target's: `Path::is_dir`
-        // follows a link, so `tree_root/src -> <host dir>` (plantable by a
-        // dispatch with a read-write workdir) used to resolve as the source
-        // checkout and get copied. A symlinked candidate is refused
-        // outright rather than skipped, so the refusal is loud.
+        // (#2869) The entry's own type, not its target's: a symlinked candidate is refused outright, loudly.
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() {
             if entry.path().is_dir() {
@@ -1048,37 +743,8 @@ fn resolve_single_source_dir(tree_root: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// A plain recursive file copy (directories, regular files, and in-tree
-/// relative symlinks; nothing is ever followed) — deliberately NOT
-/// `git worktree add` (the reviewer's own alternative): a plain copy works
-/// whether or not the mirror is a real git checkout, and leaves the
-/// mirror's own `.git` (if any) untouched rather than sharing object
-/// storage with a scratch worktree that gets deleted out from under it.
-///
-/// (#2361, swarm S5-6b) **Why a serial per-file copy is cheap enough:**
-/// it is one `fs::copy` per file (~8k files/s measured) and what it copies
-/// is a MATERIALIZED source tree — a worktree checked out by
-/// `workspace_spec::materialize`, which holds tracked files only: no
-/// `target/`, no `node_modules/`, no build output (the spec's own
-/// `DEFAULT_EXCLUDE` names those, and nothing in the run ever builds
-/// inside the mirror). A source whose checkout DID hold a build tree would
-/// make this the gate's dominant cost, and the fix then is a
-/// copy-on-write clone (`clonefile`/`FICLONE`), not more threads.
-///
-/// (#2869) The source checkout is the mission's workdir, which a dispatch
-/// may have mounted read-write, so every entry here could have been placed
-/// by a model. The copy is `contained_file::copy_tree_nofollow`: it walks
-/// by directory fd (no directory is ever re-opened by path), never follows
-/// a symlink, and copies only what `fstat` on the open fd calls a regular
-/// file, keeping permission bits (a test script's executable bit is
-/// load-bearing for `test_command`). Relative symlinks that stay inside the
-/// checkout are recreated, since real repos commit them and `test_command`
-/// should see them; links that could resolve outside the checkout
-/// (absolute, climbing above it, or with any `..` after a name), FIFOs,
-/// sockets and devices are skipped and named in one warning. A copy that
-/// fails partway leaves nothing behind: the scratch directory is a
-/// `TempDir` that `gate_one_mod` drops on its early return. On macOS the
-/// file bytes are a copy-on-write clone, which answers the cost note above.
+/// A plain recursive copy, never `git worktree add`, that follows no link (#2869): only regular files and in-tree relative
+/// symlinks, by directory fd, since a dispatch may have planted any entry. Cheap: a materialized tree has no build output (#2361).
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<crate::contained_file::TreeCopyReport> {
     let report = crate::contained_file::copy_tree_nofollow(src, dst)?;
     if let Some(w) = skipped_entries_warning(src, &report) {
@@ -1109,11 +775,8 @@ fn skipped_entries_warning(src: &Path, report: &crate::contained_file::TreeCopyR
     ))
 }
 
-/// Every non-directory entry under `dir`, by its `/`-joined path relative
-/// to `dir`, with a digest of its kind and contents: a file's mode and
-/// bytes, a link's target. (#2310 P4c-2b PR #2357 round-2 review item 2)
-/// Two snapshots equal means `git apply` changed nothing, whatever its exit
-/// code said; (#3758) where they differ is every path it changed.
+/// Every non-directory entry under `dir`, keyed by relative path, with a digest of its kind and contents: equal
+/// snapshots mean `git apply` changed nothing (#2310); where they differ is every path it changed (#3758).
 fn tree_snapshot(dir: &Path) -> std::io::Result<TreeSnapshot> {
     let mut out = TreeSnapshot::new();
     snapshot_into(dir, dir, &mut out)?;
@@ -1146,9 +809,7 @@ fn snapshot_key(root: &Path, path: &Path) -> String {
     rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
-/// A non-directory entry's kind and contents, hashed: a link's target, a
-/// file's mode and bytes, and for a FIFO or device only its kind (a FIFO
-/// would block a read).
+/// A non-directory entry's kind and contents, hashed; for a FIFO or device only its kind (a read would block).
 fn entry_digest(entry: &std::fs::DirEntry, file_type: std::fs::FileType) -> std::io::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
     if file_type.is_symlink() {
@@ -1174,10 +835,7 @@ fn file_mode(meta: &std::fs::Metadata) -> u32 {
     }
 }
 
-/// (#3758) Why the applied checkout is refused: the paths whose entry
-/// differs between `before` and `after` are not exactly the files the kit
-/// names (`expected`), so git changed a file the kit does not name (or left
-/// one it names untouched). The reason carries counts only.
+/// (#3758) Why the applied checkout is refused: the changed paths are not exactly the kit's files. Counts only.
 fn changed_paths_refusal(before: &TreeSnapshot, after: &TreeSnapshot, expected: &ExpectedFiles) -> Option<String> {
     let changed: BTreeSet<&str> =
         before.keys().chain(after.keys()).filter(|p| before.get(*p) != after.get(*p)).map(String::as_str).collect();
@@ -1193,9 +851,7 @@ fn changed_paths_refusal(before: &TreeSnapshot, after: &TreeSnapshot, expected: 
     })
 }
 
-/// Register `mods.gate` — same opt-in shape
-/// `deliver_github_review::register_deliver_kind`/`records_gather::
-/// register_records_gather_kind` use.
+/// Register `mods.gate`: opt-in, like `register_deliver_kind`.
 pub fn register_mods_gate_kind(registry: &StepKindRegistry) -> Result<()> {
     registry.register(Arc::new(ModsGateStepKind)).context("registering mods.gate")
 }
@@ -1204,10 +860,6 @@ pub fn register_mods_gate_kind(registry: &StepKindRegistry) -> Result<()> {
 mod tests {
     // ── #2973: the gate's test command runs in a container by default ──
 
-    /// A configured `test_command` runs model-written code, so it never
-    /// runs on the host by default: an image puts it in a container, an
-    /// explicit `gate_on_host` is the only way onto the host, and neither
-    /// (or both) is refused with the fix named.
     #[test]
     fn the_gate_runs_in_a_container_unless_the_host_is_chosen_explicitly() {
         let gate_placement = |image, on_host| gate_placement(image, on_host, Ok(darkmux_sandbox::BackendKind::Docker));
@@ -1224,9 +876,6 @@ mod tests {
         }
     }
 
-    /// (#3112 review) Under Seatbelt the gate needs no image: it runs in the
-    /// sandbox on this machine's toolchain. A `gate_image` it cannot use is
-    /// named, never silently dropped. A refused sandbox refuses the gate.
     #[test]
     fn under_seatbelt_the_gate_needs_no_image_and_names_one_it_cannot_use() {
         use darkmux_sandbox::BackendKind;
@@ -1241,8 +890,6 @@ mod tests {
         assert_eq!(gate_placement(None, true, Err("x".into())), Ok(GatePlacement::Host), "the host needs no sandbox");
     }
 
-    /// The container sees the patched scratch copy and nothing else: no
-    /// network, no capabilities, no new privileges, the command last.
     #[test]
     fn the_gate_container_mounts_only_the_scratch_copy_with_no_network() {
         let args = gate_container_args("rust:1-slim", "darkmux-gate-1", Path::new("/tmp/s/checkout"), "cargo test");
@@ -1255,8 +902,7 @@ mod tests {
         assert_eq!(args.iter().filter(|a| *a == "-v").count(), 2, "the copy and the mount check only: {joined}");
         assert!(joined.contains(&format!("-v /tmp/s/{GATE_SENTINEL}-darkmux-gate-1:/darkmux-gate:ro")), "{joined}");
         assert!(joined.contains("--entrypoint sh -- rust:1-slim -c"), "{joined}");
-        // (#2973 review) The coder container's own limits, tini as PID 1, and
-        // the owner pid as a label so an orphan can be reaped.
+        // (#2973) The coder container's own limits, tini as PID 1, and the owner pid as a label so an orphan can be reaped.
         for want in ["--pids-limit=512", "--memory=4g", "--init", &format!("--label darkmux.gate.pid={}", std::process::id())] {
             assert!(joined.contains(want), "missing `{want}` in: {joined}");
         }
@@ -1267,10 +913,7 @@ mod tests {
         assert!(script.ends_with("\ncargo test"), "{script}");
     }
 
-    /// (#3112) The gate's whole `docker run` argv, pinned before isolation
-    /// became a seam: moving it behind the sandbox backend must not change
-    /// one byte. One deliberate change since: the mount check's path is one
-    /// quoted word (#3846).
+    /// (#3112) Pinned before isolation became a seam; one deliberate change since: the mount check's path is one quoted word (#3846).
     #[test]
     fn the_gate_container_argv_is_byte_for_byte_pinned() {
         let args = gate_container_args("rust:1-slim", "darkmux-gate-1", Path::new("/tmp/s/checkout"), "cargo test");
@@ -1284,8 +927,6 @@ mod tests {
         assert_eq!(args, want.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     }
 
-    /// (#3177 review) The step itself, with a `test_command` and no place
-    /// to run it: the summary carries the refusal and every mod records it.
     #[test]
     fn a_step_with_a_test_command_and_no_placement_records_the_refusal_on_every_mod() {
         let mods_dir = TempDir::new().unwrap();
@@ -1313,9 +954,7 @@ mod tests {
         }
     }
 
-    /// (#3177 review) A gate container past the deadline is removed, not
-    /// left running behind its killed client. Needs Docker and a local
-    /// `darkmux-runtime:latest`, so it is ignored in the default run.
+    /// Needs Docker and a local `darkmux-runtime:latest`, so it is ignored in the default run.
     #[test]
     #[ignore = "needs Docker and a local darkmux-runtime:latest image"]
     #[serial_test::serial] // sets DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS
@@ -1337,10 +976,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&ps.stdout).trim().is_empty(), "a gate container outlived its deadline");
     }
 
-    /// (#2973 review, PROVEN) A container that never ran the command (a
-    /// missing image, a stopped daemon, the copy not mounted) is a named
-    /// skip, never "applied, tests failed". (#3355 review) Once the command
-    /// ran, its exit 125 is its own: a failed kit.
     #[test]
     fn a_container_that_never_ran_the_command_is_a_skip_not_a_failed_kit() {
         let never = crate::contained_command::NotRun("Unable to find image".into());
@@ -1352,8 +987,6 @@ mod tests {
         assert!(own.is_some_and(|o| !o.passed && o.exit_code == Some(125)), "the command's own exit 125 fails the kit");
     }
 
-    /// (#3112 review) A refused `runtime.sandbox` (the step's one read) is
-    /// a named skip that says why, never a gate run in Docker by default.
     #[test]
     fn a_refused_sandbox_skips_the_gate_naming_why() {
         // The step's one read refused: no placement, so every mod is skipped
@@ -1364,8 +997,6 @@ mod tests {
         assert!(!reason.contains("Docker may be down"), "{reason}");
     }
 
-    /// (#3112) A gate that never ran names the configured sandbox; Docker's
-    /// causes are named only under Docker.
     #[test]
     fn a_gate_that_never_ran_names_the_configured_sandbox() {
         use darkmux_sandbox::BackendKind;
@@ -1378,8 +1009,6 @@ mod tests {
         assert!(seatbelt.contains("sandbox-exec: no such file"), "{seatbelt}");
     }
 
-    /// (#2973 review) An orphan is a gate container whose owner process is
-    /// gone; a live owner's container is left alone.
     #[test]
     fn only_gate_containers_whose_owner_is_gone_are_reaped() {
         let listed = vec![("darkmux-gate-1-0".to_string(), Some(111)), ("darkmux-gate-2-0".to_string(), Some(222)), ("x".to_string(), None)];
@@ -1387,8 +1016,6 @@ mod tests {
         assert_eq!(orphans, vec!["darkmux-gate-1-0".to_string()]);
     }
 
-    /// A unified-diff mod with no kit text, or with no workdir to find its
-    /// source in, is an infra skip naming why, and nothing is copied or run.
     #[test]
     fn a_mod_with_no_kit_text_or_no_workdir_is_skipped_naming_why() {
         let mut kitless = a_mod_kit("mod-kitless", "kitless/1", "--- a/x\n+++ b/x\n", Some("unified-diff"));
@@ -1402,9 +1029,6 @@ mod tests {
         assert_eq!(reason.as_deref(), Some("no workdir configured"));
     }
 
-    /// The kit is written beside the scratch checkout in the checkout's own
-    /// coordinates (the source id stripped from container paths) and ends
-    /// in a newline, so `git apply` never reads its last line as corrupt.
     #[test]
     fn the_kit_patch_is_mapped_to_the_checkout_and_terminated() {
         let scratch = TempDir::new().unwrap();
@@ -1418,9 +1042,6 @@ mod tests {
         assert!(missing.contains("could not write the mod's kit"), "{missing}");
     }
 
-    /// (#3112 review) A kit proposed in a sandbox on the host names its files
-    /// under the tree's host-seen root; the gate maps it to the checkout just
-    /// as it maps a `/workspace` one.
     #[test]
     fn a_host_seen_kit_is_mapped_to_the_checkout_like_a_container_one() {
         let source = Path::new("/any/tree/src1");
@@ -1430,10 +1051,7 @@ mod tests {
         assert_eq!(host, docker);
     }
 
-    /// (#3112 review) The production wiring, through the step's one read: under
-    /// `DARKMUX_SANDBOX=seatbelt` (on a Mac) the gate maps a kit written
-    /// under the tree's own path and records that path; under Docker (a test
-    /// build's default) it maps `/workspace` and records none.
+    /// (#3112) Under `DARKMUX_SANDBOX=seatbelt` (on a Mac) the kit maps off the tree's own path; under Docker, `/workspace`.
     #[test]
     #[serial_test::serial]
     fn the_gate_follows_the_selected_sandbox() {
@@ -1456,8 +1074,6 @@ mod tests {
         assert_eq!(gate_tree_seen(Some(&w), seatbelt).as_deref(), Some(real.as_str()));
     }
 
-    /// With a `test_command` but no placement chosen, every mod records the
-    /// refusal as its skip reason and nothing is spawned.
     #[test]
     fn a_test_command_with_no_placement_runs_nothing_and_says_why() {
         let m = a_mod_kit("mod-refused", "refused/1", "--- a/x\n+++ b/x\n", Some("unified-diff"));
@@ -1472,11 +1088,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    /// Scopes `DARKMUX_MODS_DIR` for one test and restores the prior value
-    /// on drop — including on panic/assert failure (unlike a manual
-    /// `remove_var` at the end of a test body, which a failed assertion
-    /// skips), the same RAII discipline `records_gather::tests::HomeGuard`
-    /// uses for `DARKMUX_HOME`.
+    /// Scopes `DARKMUX_MODS_DIR` for one test and restores it on drop, a failed assertion included.
     struct ModsDirGuard(Option<String>);
     impl ModsDirGuard {
         fn set(p: &std::path::Path) -> Self {
@@ -1498,8 +1110,7 @@ mod tests {
         a_mod_kit(key, for_key, "kit text", None)
     }
 
-    /// (#2310 P4c-2b PR #2357 review) `kit_kind`-parameterized — MUST FIX
-    /// A only gates a mod whose kit is DECLARED `"unified-diff"`.
+    /// (#2310) Only a kit declared `"unified-diff"` is gated.
     fn a_mod_kit(key: &str, for_key: &str, kit: &str, kit_kind: Option<&str>) -> ModRecord {
         ModRecord {
             key: key.to_string(),
@@ -1535,12 +1146,8 @@ mod tests {
         }
     }
 
-    /// A `tree_root/<source_id>/answer.txt` fixture — the SAME two-level
-    /// shape a real crawl unit's `tree_root` (the PARENT of the source
-    /// checkout) has. `content` is the file's baseline (pre-kit) text.
-    /// Returns `(tree_root_holder, tree_root_path)`; the caller passes
-    /// `tree_root_path` as `config.workdir`, exactly what `review.json`
-    /// wires from `{{item.tree_root}}`.
+    /// A `tree_root/<source_id>/answer.txt` fixture, the two-level shape a real crawl unit's `tree_root` has; pass the
+    /// returned path as `config.workdir`.
     fn fixture_tree(content: &str) -> (TempDir, PathBuf) {
         let tmp = TempDir::new().unwrap();
         let tree_root = tmp.path().join("tree");
@@ -1610,21 +1217,8 @@ mod tests {
         assert_eq!(rec.gate_skipped_reason.as_deref(), Some("no test_command configured"));
     }
 
-    /// (#2310 P4c-2b PR #2357 review MUST FIX A/B, proven) The reviewer's
-    /// live probe, reproduced: a planted FAILING test in `answer.txt`
-    /// (`grep -q right answer.txt` fails against baseline `wrong`), a mod
-    /// whose kit fixes it. Before the fix, `test_command` ran directly in
-    /// `tree_root` (one level above the checkout, MUST FIX B) with no kit
-    /// ever applied (MUST FIX A) — so this would have measured the
-    /// UNPATCHED baseline (a guaranteed fail, or a "no such file" infra
-    /// error) regardless of the kit's content. After the fix: `passed:
-    /// true`, `applied: Some(true)`, and the checkout used is a SCRATCH
-    /// copy — the fixture's own `answer.txt` (the mirror) is unchanged.
-    /// (#2973) The real container path: the patched copy is visible at
-    /// `/workspace`, the network is down, and the host's home is not there.
-    /// Needs Docker and a local `darkmux-runtime:latest`, so it is ignored in
-    /// the default run: `cargo nextest run -p darkmux-crew --run-ignored all
-    /// -E 'test(a_container_gate_sees_the_patched_copy_and_nothing_else)'`.
+    /// (#2973) Needs Docker and a local `darkmux-runtime:latest`, so it is ignored in the default run: `cargo nextest run
+    /// -p darkmux-crew --run-ignored all -E 'test(a_container_gate_sees_the_patched_copy_and_nothing_else)'`.
     #[test]
     #[ignore = "needs Docker and a local darkmux-runtime:latest image"]
     fn a_container_gate_sees_the_patched_copy_and_nothing_else() {
@@ -1682,17 +1276,10 @@ mod tests {
         assert_eq!(gate.applied, Some(true));
         assert!(rec.gate_skipped_reason.is_none());
 
-        // (MUST FIX A) the mirror is provably untouched — the gate ran
-        // against a SCRATCH copy, never the source checkout itself.
+        // (#2310) The mirror is untouched: the gate ran against a scratch copy.
         assert_eq!(std::fs::read_to_string(&mirror_file).unwrap(), before, "the source mirror must never be modified");
     }
 
-    /// (#2361, swarm S4-4, proven live) A `test_command` that never
-    /// returns is BOUNDED. Before the fix this ran `sh -c … .output()`
-    /// with no deadline and no registered child: the step never returned,
-    /// the mission stayed Active, and a SIGTERM did nothing until the
-    /// command did. The bound is data about the RUN, not about the kit —
-    /// a named skip, never a fabricated `passed: false`.
     #[test]
     #[serial_test::serial] // scopes DARKMUX_MODS_DIR + the timeout env var
     fn a_test_command_past_the_deadline_is_killed_and_skipped_with_the_reason() {
@@ -1734,14 +1321,6 @@ mod tests {
         assert_eq!(rec.gate_skipped_reason.as_deref(), Some("test_command exceeded 2s"));
     }
 
-    /// (S5-6a) The scratch copy carries NO `.git`. A materialized source
-    /// is a linked worktree, so its `.git` is a FILE pointing at the
-    /// shared bare mirror's worktree dir — copied verbatim, the scratch
-    /// becomes a live second worktree of that mirror and a `test_command`
-    /// doing any git write (`git stash`, `git commit`) mutates the mirror
-    /// every other unit is reading. `git apply` needs no repo (this kind
-    /// already runs it as a raw patch tool under
-    /// `GIT_CEILING_DIRECTORIES`), so removing it costs nothing.
     #[test]
     #[serial_test::serial] // scopes DARKMUX_MODS_DIR, a process-global
     fn the_scratch_copy_carries_no_git_and_the_kit_still_applies() {
@@ -1775,21 +1354,6 @@ mod tests {
         assert!(tree_root.join("app/.git").exists(), "the source checkout must be left exactly as it was");
     }
 
-    /// (S5-6a, the consequence stated as a test) A `test_command` that
-    /// does a git WRITE must not reach the shared mirror. With the
-    /// worktree's `.git` copied into the scratch, the scratch IS a live
-    /// second worktree of that mirror: a `git commit` inside it moves the
-    /// worktree's HEAD in the mirror's own `.git/worktrees/<id>/` and
-    /// writes objects into the mirror every other unit in the run is
-    /// reading. Asserted against the real thing — a real `git worktree`,
-    /// the real HEAD, the real worktree list.
-    /// (#2387, live proof 2026-09-05) Three of four kits the coder wrote ended
-    /// on the last hunk line with NO trailing newline — a JSON string does
-    /// not need one, and a model does not think to add one. `git apply`
-    /// reports that as "corrupt patch at line N" (N = the last line), which
-    /// the gate recorded as "kit did not apply" — for kits that apply
-    /// byte-for-byte once terminated. The gate owns the one place a kit
-    /// reaches `git apply`, so it terminates the file there.
     #[test]
     #[serial_test::serial] // scopes DARKMUX_MODS_DIR, a process-global
     fn a_kit_without_a_trailing_newline_still_applies() {
@@ -1821,10 +1385,7 @@ mod tests {
         assert!(gate.passed, "{gate:?}");
     }
 
-    /// Runs one kit through the gate against the standard fixture and returns
-    /// the recorded gate outcome. Shared by the kit-shape tests below (live
-    /// proof 2026-09-05): each one is a shape a real coder seat wrote for a
-    /// correct change that `git apply` refused verbatim.
+    /// Runs one kit through the gate against the standard fixture; each caller is a kit shape a real coder seat wrote.
     fn gate_kit(key: &str, kit: &str) -> GateOutcome {
         gate_kit_on(key, kit, "wrong\n")
     }
@@ -1857,10 +1418,8 @@ mod tests {
         (gate, rec)
     }
 
-    /// (#3758) Gate `kit` against `answer.txt` = `base`, keeping the text the
-    /// gate tested, then render the gated record as delivery does, against a
-    /// PR that adds `base`. Returns the gate, the tested text (`None` when
-    /// the test command never ran) and the inline comments.
+    /// (#3758) Gate `kit` against `answer.txt` = `base`, then render the gated record as delivery does: the gate, the
+    /// tested text (`None` when the command never ran) and the inline comments.
     fn gate_then_deliver(key: &str, kit: &str, base: &str) -> (GateOutcome, Option<String>, Vec<crate::step_kinds::deliver_github_review::GithubReviewComment>) {
         use crate::step_kinds::deliver_github_review::{render_github_review, DeliverScope, GatedMod};
         let out = TempDir::new().unwrap();
@@ -1904,10 +1463,6 @@ mod tests {
         lines.iter().map(|l| format!("{l}\n")).collect()
     }
 
-    /// (#3758 re-review, PROVEN) The same three lines at 1-3 and 7-9. git
-    /// places a hunk by its `+M`, so `@@ -7,3 +1,3 @@` was applied (and
-    /// tested) at 1-3 while delivery suggested 7-9. Refused: its `+M` is not
-    /// where its `-N` puts it.
     #[test]
     #[serial_test::serial]
     fn a_kit_whose_new_start_points_at_a_duplicate_block_is_refused_and_never_suggested() {
@@ -1921,8 +1476,6 @@ mod tests {
         assert!(comments.iter().all(|c| !c.body.contains("```suggestion")), "never suggested: {comments:?}");
     }
 
-    /// The control: with both starts at 7 the change tested is lines 7-9,
-    /// and the suggestion committed onto the base IS the tested text.
     #[test]
     #[serial_test::serial]
     fn a_kit_at_the_second_of_two_duplicate_blocks_is_tested_and_suggested_there() {
@@ -1935,10 +1488,6 @@ mod tests {
         assert_eq!(commit_suggestions(base, &comments), tested.unwrap());
     }
 
-    /// (#3758 re-review, PROVEN) Under `--recount`, a fence after the hunk
-    /// made git fall back to the header's counts (3/3) and apply only
-    /// `wrong` -> `right`, while delivery read the body to the fence and
-    /// suggested `z` -> `EVIL` too. What is tested must be what is suggested.
     #[test]
     #[serial_test::serial]
     fn a_fenced_kit_s_whole_body_is_what_is_tested_and_what_is_suggested() {
@@ -1952,9 +1501,6 @@ mod tests {
     }
 
 
-    /// The coder explains the change in prose and puts the diff in a
-    /// ```diff fence — the shape 3 of 3 pass-3 kits had. The kit is stored
-    /// verbatim (the record is the artifact); the gate applies the DIFF.
     #[test]
     #[serial_test::serial]
     fn a_kit_wrapped_in_prose_and_a_diff_fence_applies() {
@@ -1967,10 +1513,6 @@ mod tests {
         assert!(gate.passed, "{gate:?}");
     }
 
-    /// A create-mod dispatch carries no `context.source`, so the kit reaches
-    /// the store in container coordinates (`a/app/answer.txt`, the source id
-    /// as a path prefix) with nothing having mapped it. The gate knows the
-    /// source checkout it resolved, so it maps at apply time.
     #[test]
     #[serial_test::serial]
     fn a_kit_in_container_coordinates_is_mapped_at_the_gate() {
@@ -1981,9 +1523,6 @@ mod tests {
         assert!(gate.passed, "{gate:?}");
     }
 
-    /// Models miscount hunk headers (`@@ -1,7 +1,5 @@` over an 8/9-line body);
-    /// git calls that "corrupt patch". The body is right and the canonical patch
-    /// applies it; a kit whose CONTEXT is wrong still fails honestly.
     #[test]
     #[serial_test::serial]
     fn a_kit_with_miscounted_hunk_headers_still_applies() {
@@ -2002,12 +1541,6 @@ mod tests {
         format!("--- a/answer.txt\n+++ b/answer.txt\n@@ -{old_start},3 +{old_start},3 @@\n x\n-wrong\n+right\n y\n")
     }
 
-    /// (#3758, proven by the 2026-12-07 swarm) git applies a hunk wherever
-    /// its context matches, so a kit whose header names line 2 for lines that
-    /// sit at 4-6 applies ("succeeded at 4 (offset 2 lines)"). Delivery
-    /// anchors the one-click suggestion at the HEADER's line, so a pass here
-    /// posted a suggestion replacing lines 2-4. The gate refuses it, naming
-    /// both lines.
     #[test]
     #[serial_test::serial]
     fn a_kit_whose_hunk_header_is_off_by_a_few_lines_is_refused_naming_where_it_applies() {
@@ -2018,7 +1551,6 @@ mod tests {
         assert!(reason.contains("line 4") && reason.contains("line 2"), "the reason names both lines: {reason}");
     }
 
-    /// The header-too-late direction (git reports a negative offset).
     #[test]
     #[serial_test::serial]
     fn a_kit_whose_hunk_header_is_too_late_is_refused_too() {
@@ -2029,7 +1561,6 @@ mod tests {
         assert!(reason.contains("line 4") && reason.contains("line 6"), "{reason}");
     }
 
-    /// The reason's three shapes, and the paths the gate will not read.
     #[test]
     fn a_misplaced_hunk_s_reason_names_its_lines_and_unsafe_paths_are_refused() {
         assert!(not_at_header(2, 12, &[10]).starts_with("hunk 2 of the kit names old line 12 in its @@ header, but its context and removed lines start at line 10:"));
@@ -2048,9 +1579,6 @@ mod tests {
         assert_eq!(misplaced_hunk(dir.path(), insertion), None);
     }
 
-    /// (#3758 review, PROVEN) git positions a hunk by its NEW-side `+N`, so a
-    /// kit whose `-N` is wrong and `+N` right applies with no offset at all;
-    /// delivery anchors on `-N`. The gate checks `-N` against the file itself.
     #[test]
     #[serial_test::serial]
     fn a_kit_whose_old_start_is_wrong_but_new_start_is_right_is_refused() {
@@ -2062,9 +1590,6 @@ mod tests {
         assert!(reason.contains("line 2") && reason.contains("line 4"), "{reason}");
     }
 
-    /// (#3758 re-review) git places a hunk by its `+M`, so a `+M` that is not
-    /// where the hunk's `-N` puts it is refused, naming both: the change
-    /// tested could otherwise land somewhere other than the suggestion.
     #[test]
     #[serial_test::serial]
     fn a_kit_whose_new_start_disagrees_with_its_old_start_is_refused() {
@@ -2086,9 +1611,6 @@ mod tests {
         )
     }
 
-    /// (#3758 review, PROVEN bypass) A second hunk whose `-N` was moved by
-    /// the first hunk's growth (`-12,3 +12,3`) applies with no offset, since
-    /// git reads `+12`; its old lines really start at 10.
     #[test]
     #[serial_test::serial]
     fn a_later_hunk_whose_old_start_carries_an_earlier_hunk_s_growth_is_refused() {
@@ -2107,8 +1629,6 @@ mod tests {
         assert!(gate.passed, "{gate:?}");
     }
 
-    /// (#3758) A pure insertion replaces nothing and is not checked; the kit
-    /// still applies and passes.
     #[test]
     #[serial_test::serial]
     fn a_pure_insertion_kit_is_not_refused() {
@@ -2118,8 +1638,6 @@ mod tests {
         assert!(gate.passed, "{gate:?}");
     }
 
-    /// (#3758) A kit adding a new file has no old lines and no file to read;
-    /// it is not refused.
     #[test]
     #[serial_test::serial]
     fn a_kit_adding_a_new_file_is_not_refused() {
@@ -2129,9 +1647,6 @@ mod tests {
         assert!(gate.passed, "{gate:?}");
     }
 
-    /// (#3758) The canonical patch: counts from the body, a new file's old
-    /// side as `/dev/null`, and the refusals for a kit with no readable hunk
-    /// or a hunk that starts before the one above it ends.
     #[test]
     fn the_canonical_patch_takes_counts_from_the_body_and_refuses_disorder() {
         let dir = TempDir::new().unwrap();
@@ -2149,8 +1664,6 @@ mod tests {
         assert_eq!((canonical_new_start(5, 0, 2), canonical_new_start(5, 1, 0), canonical_new_start(5, 3, 3)), (6, 4, 5));
     }
 
-    /// (#3758) A pure deletion with no context (git takes one only at the
-    /// end of a file): its `+M` is the line before.
     #[test]
     #[serial_test::serial]
     fn a_pure_deletion_kit_at_the_end_of_a_file_applies() {
@@ -2160,10 +1673,8 @@ mod tests {
         assert!(gate.passed, "{gate:?}");
     }
 
-    /// (#3758, third review) Gate `kit` on `app/<rel>` = `base` for a mod
-    /// whose recorded source is `source`, keep the file the gate tested, then
-    /// render the record as delivery does against a PR adding `base` at `rel`.
-    /// Returns the gate, the tested text and the one-click suggestions.
+    /// (#3758) Gate `kit` on `app/<rel>` = `base` for a mod recorded under `source`, then render it as delivery does:
+    /// the gate, the tested text and the one-click suggestions.
     fn gate_then_deliver_at(
         rel: &str,
         kit: &str,
@@ -2238,9 +1749,6 @@ mod tests {
         assert!(suggestions.is_empty(), "{suggestions:?}");
     }
 
-    /// (#3758 third review, PROVEN) `sub//answer.txt` and `sub/answer.txt`
-    /// are one file to git, which chains both sections onto it, while each
-    /// was checked alone: the tested file was not the suggestion's result.
     #[test]
     #[serial_test::serial]
     fn a_kit_naming_one_file_two_ways_is_refused() {
@@ -2248,10 +1756,6 @@ mod tests {
         assert_refused_unsuggested(gate_then_deliver_at("sub/answer.txt", &kit, R3_BASE, None), "not a plain relative path");
     }
 
-    /// (#3758 third review, PROVEN on APFS) `answer.txt` then `Answer.txt`:
-    /// on a case-insensitive file system git writes the second over the
-    /// first, so the tested file never held `right` while it was suggested.
-    /// Refused on every file system, in either order.
     #[test]
     #[serial_test::serial]
     fn a_kit_naming_one_file_in_two_cases_is_refused() {
@@ -2263,9 +1767,6 @@ mod tests {
         }
     }
 
-    /// (#3758 third review) Delivery maps a kit's paths by the record's own
-    /// source; the gate by the checkout it resolved. A record naming another
-    /// source would be tested on one file and suggested on another (or none).
     #[test]
     #[serial_test::serial]
     fn a_kit_delivery_would_map_differently_from_the_gate_is_refused() {
@@ -2277,13 +1778,8 @@ mod tests {
         assert_eq!(commit_suggestions(R3_BASE, &suggestions), tested.unwrap());
     }
 
-    /// (#3758) The byte-for-byte backstop: two sections naming `café.txt`,
-    /// one NFC and one NFD. They differ by case-folding, so the path check
-    /// passes them, but a normalization-insensitive file system (APFS) makes
-    /// them one file, which git chains: what it writes is not the kit's hunks
-    /// applied as delivery reads them, so the gate refuses it. (Elsewhere the
-    /// NFD file does not exist and the kit is refused earlier.) Never
-    /// suggested either way.
+    /// (#3758) NFC and NFD `café.txt` pass the path check, but APFS makes them one file: the byte check refuses it.
+    /// Elsewhere the NFD file does not exist and the kit is refused earlier.
     #[test]
     #[serial_test::serial]
     fn a_kit_whose_names_one_file_system_folds_together_is_refused() {
@@ -2295,7 +1791,6 @@ mod tests {
         assert!(suggestions.is_empty(), "{suggestions:?}");
     }
 
-    /// (#3758) The paths a kit may name, and the bytes a file must hold.
     #[test]
     fn kit_paths_are_plain_and_distinct_and_expected_bytes_follow_the_hunks() {
         for bad in ["sub//a.txt", "/a.txt", "a.txt/", "./a.txt", "sub/../a.txt", "sub\\a.txt"] {
@@ -2323,9 +1818,6 @@ mod tests {
         assert!(applied_differs(dir.path(), &vec![("gone.txt".to_string(), Vec::new())]).is_some());
     }
 
-    /// (#3758) The files git changed must be exactly the files the kit names:
-    /// a snapshot diff sees an extra file, a deleted one, a mode change and a
-    /// new link, and a named file left unchanged.
     #[test]
     fn the_files_git_changed_must_be_exactly_the_files_the_kit_names() {
         let dir = TempDir::new().unwrap();
@@ -2359,9 +1851,6 @@ mod tests {
         }
     }
 
-    /// [`applied_verdict`]: an apply that changed nothing, one that changed
-    /// exactly the named file as its hunks say, and one that also wrote a file
-    /// the kit does not name.
     #[test]
     fn an_apply_is_judged_by_what_it_changed() {
         let dir = TempDir::new().unwrap();
@@ -2379,9 +1868,7 @@ mod tests {
         assert!(matches!(applied_verdict(root, &before, &tree_snapshot(root).unwrap(), &named), KitApplied::No(_)));
     }
 
-    /// [`apply_checked`]: when the real `git apply` fails after `--check`
-    /// passed (simulated by a patch that does not apply), the kit did not
-    /// apply, and nothing in the checkout changed.
+    /// Simulated by a patch that does not apply after `--check` passed.
     #[test]
     fn a_real_apply_that_fails_is_a_kit_that_did_not_apply() {
         let scratch = TempDir::new().unwrap();
@@ -2398,7 +1885,6 @@ mod tests {
         assert_eq!(apply_checked(&checkout, &patch, &ceiling, &named), Ok(KitApplied::Yes), "the control applies");
     }
 
-    /// The control: the same kit with its header on the right line passes.
     #[test]
     #[serial_test::serial]
     fn a_kit_whose_hunk_header_names_its_lines_still_passes() {
@@ -2416,9 +1902,6 @@ mod tests {
         assert_eq!(gate.reason.as_deref(), Some("kit did not apply"));
     }
 
-    /// The gate resolved the source checkout to apply the kit; a mod that
-    /// arrived with no `source` (every create-mod dispatch) gets that id
-    /// recorded, so the deliverer can map the kit the same way the gate did.
     #[test]
     #[serial_test::serial]
     fn the_gate_records_the_source_id_it_resolved_on_a_sourceless_mod() {
@@ -2497,9 +1980,6 @@ mod tests {
         );
     }
 
-    /// (#2310 P4c-2b PR #2357 review MUST FIX A, proven) The inverse
-    /// probe: baseline PASSES, the mod's kit BREAKS it. A wrong mod must
-    /// not read as confirmed.
     #[test]
     #[serial_test::serial] // scopes DARKMUX_MODS_DIR, a process-global
     fn a_kit_that_breaks_a_planted_passing_test_gates_failed() {
@@ -2529,10 +2009,6 @@ mod tests {
         assert!(gate.reason.is_none(), "an ordinary test-exit failure carries no `reason`: {gate:?}");
     }
 
-    /// (#2310 P4c-2b PR #2357 review MUST FIX A, proven) A kit that does
-    /// not apply at all — `passed: false`, `applied: false`, `reason:
-    /// "kit did not apply"` — a DATA outcome, never a skip and never a
-    /// step error.
     #[test]
     #[serial_test::serial] // scopes DARKMUX_MODS_DIR, a process-global
     fn a_non_applying_kit_gates_failed_with_the_reason() {
@@ -2564,9 +2040,6 @@ mod tests {
         assert!(rec.gate_skipped_reason.is_none(), "a non-applying kit is a GATE outcome, never a skip: {rec:?}");
     }
 
-    /// (#2310 P4c-2b PR #2357 review) A mod whose kit isn't declared a
-    /// unified diff has nothing this kind can mechanically apply — a
-    /// named skip, never a fabricated pass/fail.
     #[test]
     #[serial_test::serial] // scopes DARKMUX_MODS_DIR, a process-global
     fn a_kit_kind_that_is_not_unified_diff_is_skipped_as_no_applicable_kit() {
@@ -2594,9 +2067,6 @@ mod tests {
         assert_eq!(rec.gate_skipped_reason.as_deref(), Some("no applicable kit"));
     }
 
-    /// (#2310 P4c-2b PR #2357 review MUST FIX B, proven) An infra-level
-    /// failure — `workdir` naming a directory that does not exist —
-    /// records a SKIP, never `passed: false`.
     #[test]
     #[serial_test::serial] // scopes DARKMUX_MODS_DIR, a process-global
     fn a_missing_workdir_is_skipped_never_passed_false() {
@@ -2623,13 +2093,7 @@ mod tests {
         assert!(rec.gate_skipped_reason.as_deref().unwrap().contains("does not exist"), "{rec:?}");
     }
 
-    /// Scopes the thread-local `SCRATCH_BASE_OVERRIDE` (never `$TMPDIR` —
-    /// see that thread-local's own doc for why a process env var would
-    /// race an UNRELATED, concurrently-running test) so a test can force
-    /// `gate_one_mod`'s scratch dir to be created inside a throwaway git
-    /// repo. Safe without any `#[serial_test::serial]` at all: each
-    /// `#[test]` fn gets its own OS thread from `cargo test`'s default
-    /// harness, so this thread-local can never leak into another test.
+    /// Scopes the thread-local `SCRATCH_BASE_OVERRIDE`; safe without `#[serial]`, since each test runs on its own thread.
     struct ScratchBaseGuard;
     impl ScratchBaseGuard {
         fn set(p: &std::path::Path) -> Self {
@@ -2643,17 +2107,7 @@ mod tests {
         }
     }
 
-    /// (#2310 P4c-2b PR #2357 round-2 review item 2, proven live) Manual
-    /// repro: the SAME `git apply <patch>` invocation, same cwd, run once
-    /// with no env override and once with `GIT_CEILING_DIRECTORIES` set —
-    /// both exit 0, but ONLY the ceiling'd run actually changes the file.
-    /// Without `GIT_CEILING_DIRECTORIES` (and now the fingerprint
-    /// backstop), a scratch checkout nested inside an ambient git repo
-    /// (a REAL risk: `tempfile::TempDir::new()` uses `$TMPDIR`, not
-    /// guaranteed to sit outside every repo on disk) would report
-    /// `applied: true` while the checkout was never actually patched —
-    /// the exact false-positive this test forces by pointing the scratch
-    /// dir's base at a throwaway `git init`'d directory.
+    /// (#2310) Points the scratch dir's base at a throwaway `git init`'d directory, the ambient-repo false positive.
     #[test]
     #[serial_test::serial] // scopes DARKMUX_MODS_DIR, a process-global
     fn a_scratch_dir_inside_an_ambient_git_repo_still_gates_on_a_real_change() {
@@ -2666,9 +2120,7 @@ mod tests {
             eprintln!("skipping: `git init` unavailable in this environment");
             return;
         }
-        // Force `gate_one_mod`'s own scratch dir to be created INSIDE the
-        // ambient repo for this test only (thread-local — see the guard's
-        // own doc for why this is safe against concurrent tests).
+        // Force the scratch dir inside the ambient repo, for this test's thread only.
         let _scratch_base_guard = ScratchBaseGuard::set(ambient_repo.path());
 
         let (_fixture, tree_root) = fixture_tree("wrong\n");
@@ -2790,9 +2242,7 @@ mod tests {
 
     // ── (#2869 fix pass) directory-level symlinks and mid-walk swaps ──
 
-    /// A tree root whose single "source checkout" is a symlink to a host
-    /// directory. Resolved through the link, the gate would copy the host
-    /// directory into its scratch checkout and run `test_command` over it.
+    /// Resolved through the link, the gate would copy the host directory and run `test_command` over it.
     #[test]
     fn resolve_single_source_dir_refuses_a_symlinked_source_dir() {
         let tmp = TempDir::new().unwrap();
@@ -2825,8 +2275,6 @@ mod tests {
         assert!(std::fs::symlink_metadata(dst.join("sub")).is_err(), "an absolute link is skipped");
     }
 
-    /// `sub` is listed as a real directory, then swapped for a link to a
-    /// host directory before the walk descends into it.
     #[test]
     fn copy_dir_recursive_refuses_a_subdirectory_swapped_after_listing() {
         let tmp = TempDir::new().unwrap();
@@ -2852,10 +2300,7 @@ mod tests {
         assert_ne!(got, "HOST", "the walk followed a directory swapped in after listing");
     }
 
-    /// `sub` is opened and listed, then (while its files are being copied)
-    /// renamed away and replaced with a link to a host directory holding a
-    /// file of the same name. A walk that re-opens `src/sub/f.txt` by path
-    /// reads the host file; one that holds `sub`'s fd reads the original.
+    /// A walk that re-opens `src/sub/f.txt` by path reads the host file; one that holds `sub`'s fd reads the original.
     #[test]
     fn copy_dir_recursive_holds_the_parent_fd_when_it_is_swapped_mid_walk() {
         let tmp = TempDir::new().unwrap();
@@ -2882,9 +2327,6 @@ mod tests {
         assert_eq!(got, "REAL");
     }
 
-    /// Committed relative links that stay inside the checkout (`node_modules
-    /// /.bin/x -> ../x/bin.js`, a docs link) are recreated so `test_command`
-    /// sees them; absolute and escaping links are skipped.
     #[test]
     fn copy_dir_recursive_recreates_relative_in_tree_links_and_skips_escaping_ones() {
         let tmp = TempDir::new().unwrap();
@@ -2929,9 +2371,7 @@ mod tests {
         assert!(w.contains("2 entries") && w.contains("abs") && w.contains("escape"), "{w}");
     }
 
-    /// (#2869 review 3) A scratch copy that fails partway (here, a source
-    /// nested past the tree-copy depth cap) leaves no partial tree behind:
-    /// the gate reports an infra skip and its scratch directory is gone.
+    /// (#2869) A source nested past the tree-copy depth cap makes the copy fail partway.
     #[test]
     fn a_scratch_copy_that_fails_partway_leaves_nothing_behind() {
         let base = TempDir::new().unwrap();
