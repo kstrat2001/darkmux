@@ -1,110 +1,5 @@
-//! darkmux-mock-model — a standalone, deterministic chat-completions mock
-//! server.
-//!
-//! ## What this is for
-//!
-//! darkmux's real dispatch machinery (`crates/darkmux-crew`'s
-//! `dispatch_internal::dispatch`, used by `darkmux dispatch` /
-//! `darkmux mission run` / `darkmux phase review`, and eventually the
-//! review pipeline) talks to "the model" over one narrow seam: an
-//! OpenAI/LMStudio-compatible `POST /v1/chat/completions` call from inside
-//! a real Docker container (see `runtime/src/lmstudio.rs`). This binary
-//! stands in for that seam with a SCRIPTED, DETERMINISTIC fake response —
-//! not a real model, not a smaller local model, not a simulation of model
-//! behavior. It exists to prove the rest of the system's wiring (container
-//! spawn, the agent loop, flow records, scheduler/mission-state
-//! transitions) end-to-end, fast and reproducibly, on any machine —
-//! including ones with zero local-AI capability.
-//!
-//! ## Why a separate process, not an in-process mock
-//!
-//! A container reaches this over the network the exact same way it reaches
-//! real LMStudio on the host (`http://host.docker.internal:<port>/v1`) —
-//! genuine TCP, genuine HTTP, genuine cross-process concurrency, all the
-//! things an in-process closure standing in for a function call cannot
-//! exercise. This binary is intentionally NOT a subcommand of the main
-//! `darkmux` CLI and NOT a library folded into `darkmux-crew` — it is its
-//! own crate with its own `[[bin]]`, in its own workspace-root
-//! `Cargo.toml` (mirrors `runtime/` and `plugins/darkmux-bundler-rust`;
-//! see the root `Cargo.toml`'s `exclude` list), started as a genuinely
-//! separate OS process by whatever is proving the dispatch path (a test
-//! harness today; potentially an operator-facing `--mock` flag on a future
-//! darkmux CLI verb — deliberately NOT built here, see darkmux's CLAUDE.md
-//! "Engagement never enters CLI arg surface" doctrine's sibling principle:
-//! don't build the CLI verb before the underlying mechanism is proven).
-//!
-//! ## How it's built
-//!
-//! `httpmock` (the same crate + version `runtime/`'s own compaction-loop
-//! integration tests already depend on, there used in-process) ships a
-//! genuine "standalone mode": a real server process
-//! (`httpmock::standalone::start_standalone_server`, the same entry point
-//! httpmock's own CLI binary calls) that a REMOTE client
-//! (`httpmock::MockServer::connect_async`) registers mocks against over the
-//! server's own HTTP admin API, after it's already listening. This binary
-//! is a thin wrapper around exactly that flow:
-//!
-//!   1. Start the real standalone server on `--port` (binds `127.0.0.1`,
-//!      the same bind LMStudio itself defaults to — and the one
-//!      `host.docker.internal` on Docker Desktop for Mac is verified to
-//!      reach; see the mock-dispatch proof test for the empirical check).
-//!   2. Connect to it as a client (same crate, `remote` mode) and register
-//!      one mock per scripted turn.
-//!   3. Print a `MOCK-MODEL-READY` line once every turn is registered — the
-//!      proof harness's signal that this process is actually up and
-//!      listening (not a fixed sleep-and-hope).
-//!   4. Block forever (killed by the harness when the dispatch under test
-//!      is done).
-//!
-//! No YAML: httpmock's own static-mock-dir loader reads YAML files, but
-//! darkmux's CLAUDE.md is explicit — "Manifests are JSON... The repo
-//! briefly used YAML; that switch is done. Don't reintroduce YAML." — so
-//! this binary reads its own JSON script format instead (see
-//! [`ScriptedTurn`]) and registers each turn itself via the mock builder
-//! API, rather than handing httpmock a YAML directory.
-//!
-//! ## Script format
-//!
-//! `--script <path>.json` — a JSON array of scripted turns:
-//!
-//! ```json
-//! [
-//!   { "trigger": "some substring", "response": { ...chat-completions response body... } },
-//!   { "response": { ...fallback, matches any request... } }
-//! ]
-//! ```
-//!
-//! `trigger` (optional): when present, this turn's response is only
-//! returned for a request whose JSON body contains the given substring
-//! (httpmock's `body_contains`) — the "map a request-content substring
-//! match to a canned response" scripting mode. Omit it (or pass
-//! `--script`'s default, see below) to match every request unconditionally
-//! — the "always return one fixed response" mode.
-//!
-//! `response`: the FULL, NON-streaming chat-completions response body — the
-//! exact JSON shape `runtime/src/lmstudio.rs::ChatResponse` deserializes
-//! (`choices[0].message.{content,tool_calls}`, `choices[0].finish_reason`,
-//! `usage`). This binary does not know or care what a "tool call" is; the
-//! script author (a test, or an operator hand-authoring a scenario) builds
-//! the exact wire shape they want the runtime to see. On the wire, this
-//! binary always answers as an SSE STREAM (`to_sse_body`) regardless of the
-//! script's non-streaming shape — `runtime`'s agent loop streams by default
-//! (`--no-stream` is the opt-out darkmux dispatch never passes), so a plain
-//! `application/json` response is invalid framing the client's `ChunkStream`
-//! parser silently ingests as zero chunks (see `to_sse_body`'s doc comment
-//! for the empirical failure this was found from). The script format stays
-//! the simpler non-streaming shape; only the wire encoding is streaming.
-//!
-//! With no `--script`, one fixed turn is registered: a plain-text "task
-//! complete, no tool calls" `stop` response for every request — the
-//! simplest possible proof that a dispatch round-trips end-to-end.
-//!
-//! Each turn is matched by its own predicate (`body_contains(trigger)`, or
-//! unconditional when `trigger` is absent) — a no-trigger turn does NOT
-//! preempt a trigger-scoped one just by being registered first, verified
-//! empirically with a two-turn (tool-call → tool-role-triggered stop)
-//! script. Keep triggers distinguishing (a substring genuinely unique to
-//! the turn it should select) rather than relying on registration order.
+//! A scripted chat-completions server that stands in for the model in dispatch proofs. A script is an array of
+//! `{"trigger": "optional substring of the request", "response": {a non-streaming reply body}}`. Why: #1337.
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -142,8 +37,7 @@ struct Args {
     verbose: bool,
 }
 
-/// One scripted turn read from `--script <file>.json`. See the module doc
-/// for the full shape + semantics.
+/// A turn without `trigger` matches any request. Keep triggers distinct: do not rely on their order.
 #[derive(Debug, Deserialize)]
 struct ScriptedTurn {
     #[serde(default)]
@@ -151,11 +45,6 @@ struct ScriptedTurn {
     response: Value,
 }
 
-/// The default (no `--script`) turn: unconditionally returns one fixed
-/// `stop`-finished, tool-call-free assistant message. Wire shape matches
-/// `runtime/src/lmstudio.rs::ChatResponse` — the same helper shape
-/// `runtime/`'s own httpmock-based tests build by hand (see
-/// `loop_runner.rs`'s `chat_response_json` test helper).
 fn default_turns() -> Vec<ScriptedTurn> {
     vec![ScriptedTurn {
         trigger: None,
@@ -201,32 +90,8 @@ fn load_turns(script: Option<&PathBuf>) -> Result<Vec<ScriptedTurn>> {
     Ok(turns)
 }
 
-/// Convert a script turn's `response` — a full, NON-streaming
-/// chat-completions body (`choices[0].message.{content,tool_calls}`,
-/// `choices[0].finish_reason`) — into an SSE-framed streaming response body.
-///
-/// `runtime`'s agent loop streams by default (`runtime/src/lib.rs`'s
-/// `streaming` flag defaults to `true`; `--no-stream` is the opt-out darkmux
-/// dispatch never passes), so it calls `LmStudioClient::chat_streaming`, not
-/// `chat` — a plain `200 application/json` body (this module's first
-/// implementation) is NOT valid SSE framing: `ChunkStream`'s parser only
-/// recognizes `data: <json>\n\n` lines, sees none, and terminates having
-/// ingested zero chunks. `ChunkAccumulator::into_response()` then defaults
-/// silently to an EMPTY `stop` response (documented in
-/// `runtime/src/lmstudio.rs` as the "malformed/incomplete stream" case) —
-/// which is exactly what the mock-dispatch proof test observed empirically
-/// before this fix: `result: "stop"`, `final_assistant: "<empty>"`, and a
-/// suspiciously-fast `wall_ms` (the container never actually parsed a
-/// response, it just hit the stream's default fallback instantly).
-///
-/// The fix: always answer in SSE — one `data:` chunk carrying the FULL
-/// message content/tool_calls as a single streaming delta (no fragmentation
-/// needed; `ChunkAccumulator` ingests a complete-in-one-chunk delta exactly
-/// like a fragmented one), then `data: [DONE]`. Tool-call deltas are passed
-/// through WITHOUT adding a synthetic `index` field — `ChunkAccumulator`
-/// already falls back to routing by `id` when `index` is absent (the
-/// Google-compat path added for #1197), so an `id`-bearing, `index`-less
-/// tool_calls array round-trips correctly.
+/// Always SSE: the runtime streams, and reads a plain JSON body as zero chunks, an empty `stop` reply.
+/// Tool calls go out with no `index`: the runtime then routes them by `id` (#1197). Why: #1337.
 fn to_sse_body(response: &Value) -> String {
     let message = response
         .pointer("/choices/0/message")
@@ -273,10 +138,6 @@ fn to_sse_body(response: &Value) -> String {
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
-/// Register one scripted turn against the (already-listening) standalone
-/// server. `client` is the remote-mode `MockServer` handle from
-/// `MockServer::connect_async` — registration happens over its own real
-/// HTTP admin API, exactly as a cross-machine test harness would do it.
 async fn register_turn(client: &MockServer, turn: &ScriptedTurn) {
     let body = to_sse_body(&turn.response);
     match &turn.trigger {
@@ -306,16 +167,11 @@ async fn register_turn(client: &MockServer, turn: &ScriptedTurn) {
     }
 }
 
-/// Connect to the just-started standalone server, retrying briefly — the
-/// server task above needs a moment to bind its listener before the admin
-/// API answers pings. Bounded (2s / 40 attempts) so a genuinely broken
-/// server fails loud instead of hanging.
+/// The server task needs a moment to bind.
 async fn connect_with_retry(addr: &str) -> Result<MockServer> {
     let mut last_err: Option<String> = None;
     for _ in 0..40 {
-        // `connect_async` panics internally on failure (its `with_retry`
-        // unwraps) rather than returning `Result` — so probe with a plain
-        // TCP connect first, which is a clean `Result` we can retry on.
+        // `connect_async` panics on failure, so probe with a plain TCP connect first.
         if tokio::net::TcpStream::connect(addr).await.is_ok() {
             return Ok(MockServer::connect_async(addr).await);
         }
@@ -334,14 +190,7 @@ async fn main() -> Result<()> {
     let turns = load_turns(args.script.as_ref())?;
     let addr = format!("127.0.0.1:{}", args.port);
 
-    // 1. Start the REAL standalone httpmock server as a background task on
-    //    this process's own tokio runtime — genuinely binds a TCP socket
-    //    and serves over real HTTP (warp/hyper under the hood), the same
-    //    entry point httpmock's own CLI binary calls. `expose = false`:
-    //    127.0.0.1 only, matching LMStudio's own default bind — verified
-    //    (see the mock-dispatch proof test) that Docker Desktop for Mac's
-    //    `host.docker.internal` reaches a host service bound this way, the
-    //    same reachability real LMStudio dispatches already depend on.
+    // Bound to 127.0.0.1, LM Studio's own default, which a container's `host.docker.internal` reaches.
     let port = args.port;
     let verbose = args.verbose;
     let server_task = tokio::spawn(async move {
@@ -356,23 +205,18 @@ async fn main() -> Result<()> {
         .await
     });
 
-    // 2. Connect as a client and register every scripted turn over the
-    //    server's real HTTP admin API.
     let client = connect_with_retry(&addr).await?;
     for turn in &turns {
         register_turn(&client, turn).await;
     }
 
-    // 3. Signal readiness. The proof harness watches stdout for this exact
-    //    prefix rather than sleeping-and-hoping.
+    // The harness waits for this exact prefix.
     println!("MOCK-MODEL-READY port={port} turns={}", turns.len());
     eprintln!(
         "darkmux-mock-model: listening on http://{addr} — chat-completions endpoint: http://{addr}/v1/chat/completions ({} scripted turn(s))",
         turns.len()
     );
 
-    // 4. Run until killed (the harness tears this process down once the
-    //    dispatch under test has completed).
     match server_task.await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => bail!("darkmux-mock-model: server task failed: {e}"),

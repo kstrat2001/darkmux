@@ -1,4 +1,4 @@
-//! Fleet roster — topology/roster data + reachability probes.
+//! The fleet roster and its reachability probes.
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -7,183 +7,74 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Default reachability-probe timeout. Matches `serve::PROBE_TIMEOUT_MS`
-/// so a slow remote machine reads the same in `darkmux machine list` as
-/// it does in the every-dispatch nudge.
+/// Matches `daemon_probe::PROBE_TIMEOUT_MS`, so a slow machine reads the same everywhere.
 const REACHABILITY_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// Default daemon port used when a ROSTER address omits an explicit
-/// `:port`. Matches `darkmux_flow::daemon_probe::DEFAULT_DAEMON_PORT`'s
-/// 8765.
-///
-/// (#2765) **Deliberately still a constant, and this is a boundary, not an
-/// oversight.** #2765 made the LOCAL daemon's address configurable and
-/// routed every client that looks for the LOCAL daemon through
-/// `config_access::serve_port`/`serve_bind`. A roster entry is a different
-/// thing: it names ANOTHER machine's daemon. Defaulting a peer's port to
-/// this machine's `serve.port` would be right only for a homogeneous fleet
-/// and silently wrong for a mixed one — and it would make one machine's
-/// config quietly redirect traffic aimed at another, which is the class of
-/// surprise #2765 exists to remove rather than relocate. The operator names
-/// the port in the address when it differs (`machine add studio --address
-/// 100.64.0.2:9000`), which is explicit input rather than a guess.
-///
-/// The same reasoning covers `peer::split_address` (every CLI peer read
-/// and submission, #2916), which builds peer base URLs from the same
-/// portless form.
-///
-/// (#2924) `machine add` refuses a loopback address unless `--allow-loopback`,
-/// and this machine's own entry is not dialed at its roster address at all:
-/// `machine list`/`status`/`resources` reach it at the local daemon
-/// (`serve_client_addr`). So this constant only fills in the port of an
-/// address that names ANOTHER machine, or a deliberate same-host
-/// `--allow-loopback` entry, which names its port.
+/// For another machine's roster address with no port. Deliberately not this machine's `serve.port`, which
+/// would quietly redirect traffic aimed at a peer. Why: #2765.
 pub(crate) const DEFAULT_DAEMON_PORT: u16 = 8765;
 
-/// Hard cap on DNS resolution time inside `parse_address` (Wave-E.10
-/// #255). `std::net::ToSocketAddrs::to_socket_addrs` blocks on the
-/// system resolver with no timeout — a wedged DNS server can stall it
-/// for seconds-to-minutes, making the 300ms `REACHABILITY_PROBE_TIMEOUT`
-/// claim hollow. 2 seconds is generous for a healthy resolver
-/// (typical lookup ≤ 50ms) and bounds the per-probe pre-flight cost
-/// at a known ceiling. (PR-B review M-1)
+/// The system resolver has no timeout, so a wedged DNS server could stall the probe: #255.
 const DNS_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// One machine in the fleet roster — operator-declared. Hand-edits OK;
-/// fields this binary does not know are kept in `extras` and written back,
-/// so a CLI verb run by an older binary does not drop a newer binary's field
-/// (e.g. `loopback_intended`) or an operator's hand-added one (#2924 C-c).
-/// Unknown fields at the roster's top level are NOT preserved.
+/// Hand-edited. Fields this binary does not know are kept in `extras` and written back. Why: #2924.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MachineEntry {
-    /// Logical machine identifier — what flow records carry as
-    /// `machine_id`. Operator-named (e.g. `"studio"`, `"laptop"`,
-    /// `"mini-1"`). Unique within a roster.
+    /// The key the operator wrote; `current_name` is what the machine goes by now.
     pub id: String,
 
-    /// Tailnet DNS name to reach the daemon on. Examples: `"studio"`,
-    /// `"studio.tailnet.ts.net"`, `"127.0.0.1:8765"`. Prefer the DNS
-    /// name: a peer behind `tailscale serve` routes by Host header and
-    /// will 404 a bare IP. A raw `host:port` works for a daemon bound
-    /// directly to a non-loopback address. If no `:port` suffix is
-    /// given, `DEFAULT_DAEMON_PORT` (8765) is assumed. Empty string is
-    /// rejected at add time.
+    /// Prefer the DNS name: a peer behind `tailscale serve` answers 404 to a bare IP (#1849).
+    /// With no `:port`, 8765 is assumed.
     pub address: String,
 
-    /// Optional human-readable description for `fleet status` and the
-    /// topology view tooltip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
-    /// Unix-millis when this entry was added. Set on first add; preserved
-    /// on subsequent edits. Used by `fleet status` to show fleet age.
+    /// Set on the first add and kept by later edits.
     pub added_unix_ms: u64,
 
-    /// Stable per-machine hardware identity (#2768) —
-    /// `darkmux_hardware::machine_uid()` (the `IOPlatformUUID` on macOS,
-    /// the machine-id on Linux), resolved at
-    /// `machine add` time. This is the FLEET ROSTER's own copy of the same
-    /// identity flow records carry as `machine_uid` (schema 1.11,
-    /// `crates/darkmux-flow/src/schema.rs`) — the field that lets the
-    /// viewer join a roster entry to the flow-derived card for the machine
-    /// it actually describes, instead of the two rendering as separate
-    /// cards the moment the operator's declared `id` and the machine's
-    /// current `machine_id` diverge (a rename, a hostname change, three
-    /// generations of both — the exact shape #2768 was filed from).
-    ///
-    /// `None` means *unknown identity*, never *equal to some name* — same
-    /// rule the flow-record field's own doc states, and for the same
-    /// reason: a consumer joining on this field must never fall back to
-    /// comparing `id` strings when it is absent, which would reintroduce
-    /// the unprovable-name guess the uid exists to replace. A `None` here
-    /// is a legitimate, permanent state for many entries, not a gap to
-    /// paper over — see `add_machine`'s own doc for exactly when a `None`
-    /// stays a `None`.
-    ///
-    /// Absent on every roster entry saved before #2768. Lenient-on-read via
-    /// `#[serde(default)]` (the roster's whole hand-edited-JSON contract,
-    /// `FleetRoster`'s own doc) — an old entry loads exactly like a fresh
-    /// one with no resolved identity, never an error.
+    /// `None` means unknown identity, never equal to some name, and can be permanent: do not fall back to
+    /// comparing ids. Why: #2768.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_uid: Option<String>,
 
-    /// (#2924) True when the operator added this entry with `machine add
-    /// --allow-loopback`: a same-host test fleet, where a loopback address
-    /// really does reach the peer. `darkmux doctor`'s `roster addresses` row
-    /// reports such an entry as intentional instead of warning about it
-    /// forever. Reset by any later `machine add` without the flag.
+    /// Added with `--allow-loopback` (a same-host test fleet), so doctor does not warn about it: #2924.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loopback_intended: bool,
 
-    /// (#2916 review C1) The overlay network's stable id for the node this
-    /// entry's address reached, pinned by `machine add` or by the first
-    /// token-bearing request from the CLI (a work submission, `machine
-    /// status`/`resources <id>`, `machine list`). EVERY token-bearing
-    /// request (`darkmux_fleet::peer`) checks the node at the address is
-    /// this one before anything is sent, and an entry with no pin must at
-    /// least resolve to a tailnet node. The daemon's peer-graph proxy checks
-    /// but never writes a pin. Cleared when `machine add` changes the
-    /// address. Never printed.
+    /// The node this address reached when it was pinned; every token-bearing request checks it before anything
+    /// is sent. Cleared when the address changes. Never printed. Why: #3016.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
 
-    /// (#3028) The `machine_id` the peer's own card stated the last time it
-    /// was read over the verified path (the read that pins `node_id`). A
-    /// machine can rename itself; this is what it goes by now, kept beside
-    /// `id` (the key the operator wrote, never rewritten). `@<name>`
-    /// addresses resolve against either (`resolve_machine`). `None` until a
-    /// card has been read.
+    /// What the peer's own card last said it goes by; `@<name>` resolves against this or `id`. Why: #3028.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_name: Option<String>,
 
-    /// Fields this binary does not know, preserved verbatim on rewrite.
+    /// Fields this binary does not know, kept on every rewrite.
     #[serde(flatten)]
     pub extras: BTreeMap<String, serde_json::Value>,
 }
 
-/// The full roster — operator's declared fleet topology. Lives at
-/// `~/.darkmux/fleet.json` by default; override via `DARKMUX_FLEET_FILE`.
-///
-/// JSON source-of-truth per CLAUDE.md doctrine — operators hand-edit the
-/// file; the CLI just provides convenience verbs. Empty roster is the
-/// default (fresh install) and is operator-correct for single-machine
-/// fleets.
+/// Operator-owned, hand-edited JSON. An empty roster is right for a single machine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FleetRoster {
-    /// Schema-version tag. `"2"` after #590 dropped `MachineEntry.tier`.
-    /// Bumped if the roster format ever changes shape.
-    ///
-    /// **Advisory, not code-gated.** `load_roster` neither reads nor validates
-    /// this tag, and the roster is operator-owned hand-edited JSON without
-    /// `deny_unknown_fields` — so a legacy `"1"` roster still carrying the
-    /// dropped `tier` field loads cleanly; since #2924 C-c the stale field is
-    /// kept in the entry's `extras` and written back unchanged, like any
-    /// other field this binary does not know. The tag is a
-    /// human-facing format marker, not an enforced compat boundary. (Contrast
-    /// `WorkJob`'s `WORK_JOB_SCHEMA_VERSION`, which IS a hard wire break via
-    /// `deny_unknown_fields` because it's an on-the-wire message from a
-    /// possibly-buggy publisher; the roster is local operator state.) (#590)
+    /// Advisory: never read or checked, unlike the wire's `WORK_JOB_SCHEMA_VERSION`. Why: #590.
     #[serde(default = "default_roster_version")]
     pub version: String,
 
-    /// Machines keyed by id. BTreeMap so the on-disk JSON has stable key
-    /// ordering across edits (operator diffs cleanly).
+    /// A `BTreeMap`, so the file's key order is stable across edits.
     #[serde(default)]
     pub machines: BTreeMap<String, MachineEntry>,
 
-    /// (#3035) Top-level fields this binary does not know (a newer binary's,
-    /// or an operator's note), preserved verbatim on every rewrite, as
-    /// `MachineEntry::extras` does one level down. Without it an older binary
-    /// saving the roster dropped what a newer one added.
+    /// As [`MachineEntry::extras`]. Why: #3035.
     #[serde(flatten)]
     pub extras: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for FleetRoster {
     fn default() -> Self {
-        // Hand-written so the in-memory default agrees with what a
-        // freshly-deserialized `{}` would produce via serde — both
-        // paths see version = "2".
+        // Agrees with what serde gives a `{}`.
         Self {
             version: default_roster_version(),
             machines: BTreeMap::new(),
@@ -196,18 +87,12 @@ fn default_roster_version() -> String {
     "2".to_string()
 }
 
-/// Resolve the roster file path. Precedence (#661 Slice 3):
-/// `env(DARKMUX_FLEET_FILE) > config.dirs.fleet_file > <darkmux root>/fleet.json`
-/// (#2450: the root resolution honors `DARKMUX_HOME` and a project-local
-/// `./.darkmux` before falling back to `~/.darkmux`). Delegates to the single
-/// resolver in `darkmux_types::config_access`. Tests bypass via the env override.
+/// `DARKMUX_FLEET_FILE`, else `dirs.fleet_file`, else `<darkmux root>/fleet.json`.
 pub fn roster_path() -> PathBuf {
     darkmux_types::config_access::fleet_file()
 }
 
-/// Load the roster from disk, returning an empty roster when the file
-/// doesn't exist (fresh-install case). Errors only when the file exists
-/// but can't be parsed — those are operator-fixable typos in the JSON.
+/// Empty when there is no file; an error when it does not parse.
 pub fn load_roster() -> Result<FleetRoster> {
     let path = roster_path();
     if !path.exists() {
@@ -220,24 +105,8 @@ pub fn load_roster() -> Result<FleetRoster> {
     Ok(roster)
 }
 
-/// Run `f` against a freshly-loaded roster + persist the result, with
-/// the whole load-modify-save cycle serialized by an exclusive
-/// `flock(2)` on a sentinel file at `<roster_path>.lock`. Wave-E.12
-/// (#255 / PR-B review): concurrent invocations (e.g. two operators
-/// each running `darkmux machine add` on the same machine, or a CLI
-/// session racing with a background daemon update) previously dropped
-/// entries to a last-writer-wins race — load, modify, save with no
-/// serialization meant the second writer's `save_roster` clobbered the
-/// first writer's add. With the flock guard, concurrent calls
-/// serialize and every mutation is preserved.
-///
-/// The sentinel is a separate `.lock` file so the roster file itself
-/// keeps the `0o600` mode set by `write_owner_only` (Wave-E.11) without
-/// having to be opened+truncated by the lock acquisition.
-///
-/// POSIX-only — non-Unix falls through to a plain load-modify-save
-/// (race window remains; tracked alongside the rest of the Windows
-/// portability gaps).
+/// The whole load-modify-save holds a lock on `<roster>.lock`, so concurrent writers drop nothing: #255.
+/// Unix only: elsewhere the race remains.
 pub fn mutate_roster<F, T>(f: F) -> Result<T>
 where
     F: FnOnce(&mut FleetRoster) -> Result<T>,
@@ -250,27 +119,14 @@ where
 
     #[cfg(unix)]
     {
-        // Open-coded rather than routed through
-        // `darkmux_types::flock::with_locked_file`'s closure wrapper
-        // (#1352-adjacent cleanup): that helper releases the lock as
-        // soon as the closure returns, which for a transaction ending
-        // in a plain load→mutate→save would be equivalent timing here
-        // too — but this call site's correctness has been reviewed
-        // specifically for "lock held through the atomic rename," and
-        // keeping the acquire/release explicit keeps that guarantee
-        // visible at the call site rather than implicit in a shared
-        // helper's contract. Still uses the ONE shared `FlockGuard`
-        // type (`darkmux_types::flock`), so the RAII shape itself is
-        // deduplicated — only the acquire/drop orchestration stays
-        // local.
+        // Open-coded, not `with_locked_file`, so it is visible that the lock outlives the atomic rename.
         let lock_path = path.with_extension("json.lock");
         let guard = darkmux_types::flock::lock_exclusive(&lock_path)?;
 
         let mut roster = load_roster()?;
         let result = f(&mut roster)?;
         save_roster(&roster)?;
-        // Explicit drop after save so the lock isn't released until
-        // the atomic rename has completed.
+        // Held until the atomic rename has landed.
         drop(guard);
         Ok(result)
     }
@@ -284,25 +140,8 @@ where
     }
 }
 
-/// Write the roster to disk via durable atomic rename:
-///   1. serialize roster to JSON
-///   2. write to `<roster>.tmp` with mode `0o600` (Wave-E.11)
-///   3. `fsync(2)` the tmp file so contents reach stable storage
-///   4. `rename(2)` the tmp onto the target path (atomic on POSIX)
-///   5. `fsync(2)` the parent directory so the rename itself reaches
-///      stable storage
-///
-/// Steps 3 and 5 are the durability legs the doc comment previously
-/// claimed but the code skipped (PR-B M-2 / Wave-E.13 #255). Without
-/// them, a power failure between the rename and the next dirty-page
-/// flush could leave the directory entry pointing at an old inode or
-/// at no inode at all.
-///
-/// **Cross-process concurrency:** prefer `mutate_roster` for any
-/// load-modify-save cycle. Direct `save_roster` callers must hold their
-/// own external serialization (the existing call sites in tests do
-/// because they're single-threaded). Without a flock-equivalent guard,
-/// two parallel `save_roster` calls race on the shared `.tmp` path.
+/// Temp file, fsync, rename, directory fsync, so a power loss cannot lose the roster (#255). To change a
+/// loaded roster use [`mutate_roster`]: two saves at once race on the temp path.
 pub(crate) fn save_roster(roster: &FleetRoster) -> Result<()> {
     let path = roster_path();
     let parent = path.parent().map(|p| p.to_path_buf());
@@ -324,10 +163,7 @@ pub(crate) fn save_roster(roster: &FleetRoster) -> Result<()> {
     Ok(())
 }
 
-/// Write `bytes` to `path` with mode `0o600` on POSIX (owner read/write
-/// only) AND `fsync(2)` the file before the handle drops, so contents
-/// reach stable storage before the caller's subsequent rename. Wave-E.11
-/// added the mode; Wave-E.13 added the sync_all call (PR-B M-2).
+/// Fsynced before the handle drops, so the caller's rename is durable.
 fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
@@ -340,16 +176,12 @@ fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
             .mode(0o600)
             .open(path)
             .with_context(|| format!("opening {} for owner-only write", path.display()))?;
-        // `OpenOptions::mode` only applies on creation — explicitly
-        // chmod for pre-existing files (e.g. the `.tmp` from a prior
-        // crashed save).
+        // `mode` applies only on creation, and a crashed save can leave the temp file behind.
         let perms = std::fs::Permissions::from_mode(0o600);
         std::fs::set_permissions(path, perms)
             .with_context(|| format!("setting 0o600 on {}", path.display()))?;
         file.write_all(bytes)
             .with_context(|| format!("writing bytes to {}", path.display()))?;
-        // Force data + metadata to disk before the handle drops, so the
-        // caller can rely on the file being durable before its rename.
         file.sync_all()
             .with_context(|| format!("fsync {}", path.display()))?;
         Ok(())
@@ -360,9 +192,7 @@ fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-/// `fsync(2)` a directory so the rename(2) that just landed inside it
-/// reaches stable storage. POSIX-only — on non-Unix this is a no-op
-/// (NTFS journaling provides similar guarantees automatically).
+/// Makes a rename inside it durable. A no-op off Unix.
 fn fsync_dir(dir: &std::path::Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -379,30 +209,8 @@ fn fsync_dir(dir: &std::path::Path) -> Result<()> {
     }
 }
 
-/// Add or replace a machine entry in the roster. Idempotent — calling
-/// twice with the same id updates the existing entry (preserving
-/// `added_unix_ms`) rather than failing.
-///
-/// `uid` (#2768) — the machine's stable hardware identity, when the CALLER
-/// was able to resolve one. There is exactly one case that can:
-/// self-registration, where `cmd_machine_add` sees the entry's id equal this
-/// machine's resolved machine_id (#2924; it used to key on a loopback
-/// address) and reads `darkmux_hardware::machine_uid()` on the SAME host
-/// this process is running on. A remote peer's hardware cannot be probed
-/// from here — `machine add` performs no network call — so that caller
-/// always passes `None`.
-///
-/// The merge rule mirrors `added_unix_ms`'s "don't clobber what a plain
-/// re-add didn't recompute": a `Some` always WINS (self-registration
-/// re-resolves fresh on every call — this host's own identity cannot go
-/// stale between calls, so there is nothing to preserve over). A `None`
-/// PRESERVES whatever this entry already carried, rather than erasing it:
-/// a prior successful resolution, or an operator's hand-edit of the roster
-/// JSON (a documented, supported way to set this file — `FleetRoster`'s
-/// own doc). Without this preservation rule, updating a peer's
-/// `--description` after hand-setting its `machine_uid` would silently
-/// wipe the join back out, reintroducing the exact two-card defect #2768
-/// exists to fix.
+/// Re-adding an id updates it. A `None` uid keeps the one on record for the same address, so a plain re-add
+/// never erases it: a peer's hardware cannot be read from here. Why: #2768.
 pub fn add_machine(
     roster: &mut FleetRoster,
     id: &str,
@@ -413,10 +221,7 @@ pub fn add_machine(
     if id.trim().is_empty() {
         return Err(anyhow!("machine id must be non-empty"));
     }
-    // (5.0 console review) A roster id reaches argv (`machine status <id>`,
-    // `profile list --machine <id>`) from the console, so a flag-shaped id
-    // (`--all`) must never be storable. The one machine-name rule, not a
-    // second one.
+    // An id reaches argv from the console, so a flag-shaped one (`--all`) must never be stored: #3071.
     if let Some(problem) = darkmux_types::profile_address::machine_name_problem(id) {
         return Err(anyhow!("machine id {id:?} is not a legal machine name: {problem}"));
     }
@@ -427,15 +232,13 @@ pub fn add_machine(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or_else(|_| {
-            // (#906) Pre-epoch / NTP-skewed clock: 0 doubles as a sentinel,
-            // so warn rather than silently stamping a bogus added-at time.
+            // 0 doubles as a sentinel, so warn. Why: #906.
             eprintln!("darkmux: system clock is before the Unix epoch — stamping added_unix_ms=0");
             0
         });
     let existing = roster.machines.get(id);
     let existing_added_at = existing.map(|m| m.added_unix_ms);
-    // (#3028) The uid and current name a card taught belong to the address it
-    // was read at, like the pin: repointing the entry forgets them.
+    // What a card taught belongs to the address it was read at: #3028.
     let same_address = existing.filter(|m| m.address == address);
     let existing_uid = same_address.and_then(|m| m.machine_uid.clone());
     let existing_extras = existing.map(|m| m.extras.clone()).unwrap_or_default();
@@ -456,11 +259,8 @@ pub fn add_machine(
     Ok(())
 }
 
-/// (#2916) The roster KEY whose id is `name`: machine names are ASCII
-/// case-insensitive, so an exact key wins, else the one key equal ignoring
-/// case. Two keys differing only in case are ambiguous: an error naming both, never a pick by map order.
-/// Ids only: `machine add`/`remove` edit the key the operator wrote, so a
-/// name a peer learned to go by is not a key here (see [`find_machine`]).
+/// Ids only, never a learned name: `machine add` and `remove` edit the key the operator wrote. Two keys
+/// differing only in case are an error, never a pick. Why: #2916.
 pub fn find_machine_key(roster: &FleetRoster, name: &str) -> Result<Option<String>> {
     if roster.machines.contains_key(name) {
         return Ok(Some(name.to_string()));
@@ -477,13 +277,8 @@ pub fn find_machine_key(roster: &FleetRoster, name: &str) -> Result<Option<Strin
     }
 }
 
-/// (#3028) The roster entry a `@name` address means: the ONE resolver every
-/// address goes through (a dispatch, the radio's answering seat, `check`,
-/// doctor's route probes, `machine status`). A name matches an entry's id or
-/// the current name its peer's card last stated, ASCII case-insensitively.
-/// An entry whose id is exactly `name` wins over case variants of other ids
-/// (the #2916 rule), but two entries that answer to one name any other way
-/// are an error naming both, never a guess.
+/// The one resolver for a `@name` address, by id or learned name. Two entries answering to one name are an
+/// error naming both, never a guess. Why: #3028.
 pub fn find_machine<'a>(roster: &'a FleetRoster, name: &str) -> Result<Option<&'a MachineEntry>> {
     let by_id = find_machine_key(roster, name)?;
     let by_name: Vec<&String> = roster
@@ -512,8 +307,7 @@ pub fn find_machine<'a>(roster: &'a FleetRoster, name: &str) -> Result<Option<&'
     }
 }
 
-/// (#2916 review C1) Resolve a roster address's host to its IP addresses,
-/// bounded like every roster lookup. Empty when it does not resolve.
+/// Bounded like every roster lookup; empty when it does not resolve.
 pub fn resolve_host_addrs(address: &str) -> Vec<std::net::IpAddr> {
     let Some(host) = address_host(address) else { return Vec::new() };
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
@@ -532,16 +326,11 @@ pub fn resolve_host_addrs(address: &str) -> Vec<std::net::IpAddr> {
     ips
 }
 
-/// Remove a machine from the roster. Returns the removed entry (so the
-/// caller can confirm what was dropped) or `None` if not present.
 pub fn remove_machine(roster: &mut FleetRoster, id: &str) -> Option<MachineEntry> {
     roster.machines.remove(id)
 }
 
-/// Reachability check via TCP connect to the daemon port. Same
-/// short-budget shape as `serve::is_addr_reachable` — non-blocking;
-/// degrades to "unreachable" on any error. Returns the elapsed probe
-/// duration for diagnostic purposes (slow tailnet vs ECONNREFUSED).
+/// Any error reads as unreachable.
 pub fn probe_reachability(address: &str) -> ReachabilityResult {
     let parsed = parse_address(address);
     let socket_addr = match parsed {
@@ -574,18 +363,8 @@ pub fn probe_reachability(address: &str) -> ReachabilityResult {
     }
 }
 
-/// True when `address`'s host portion is a bare, non-loopback IP literal
-/// (v4 or v6), with or without an explicit `:port` suffix or a
-/// `scheme://` prefix — as opposed to a DNS name. (#1849) A peer behind
-/// `tailscale serve` routes by Host header and 404s a bare IP even though
-/// the daemon is healthy; this helper lets a 404 handler attach that
-/// context without resolving anything or touching the network itself.
-///
-/// Loopback (`127.0.0.1`, `::1`, …) is excluded on purpose: loopback
-/// traffic never traverses `tailscale serve` — an entry at a loopback
-/// address (a same-host test fleet's `--allow-loopback` entry) hits a local
-/// daemon directly, so a 404 there is never that failure mode and the hint would
-/// be actively wrong.
+/// Behind `tailscale serve` such an address answers 404 though the daemon is healthy, so a 404 can say so.
+/// Loopback never goes through it, so it is excluded. Why: #1849.
 pub fn address_host_is_bare_ip(address: &str) -> bool {
     let trimmed = address.trim();
     let without_scheme = trimmed
@@ -593,17 +372,12 @@ pub fn address_host_is_bare_ip(address: &str) -> bool {
         .map(|(_, rest)| rest)
         .unwrap_or(trimmed);
     let without_scheme = without_scheme.trim_end_matches('/');
-    // A bracketed or bare v6 literal parses whole, before any host:port
-    // split — a bare v6 literal like `fd7a::1234` contains colons that
-    // would otherwise be misread as a port separator (same trick as
-    // `parse_address` below).
+    // Parsed whole first: a bare v6 literal's colons would read as a port separator.
     let unbracketed = without_scheme
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(without_scheme);
-    // A trailing dot is the absolute-FQDN convention; an IP literal
-    // written that way (copy-pasted from somewhere that appends one) still
-    // parses as the same IP once it's stripped.
+    // An IP literal with a trailing dot is still that IP.
     let unbracketed = unbracketed.strip_suffix('.').unwrap_or(unbracketed);
     if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
         return !ip.to_canonical().is_loopback();
@@ -623,28 +397,7 @@ pub fn address_host_is_bare_ip(address: &str) -> bool {
     }
 }
 
-/// True when `address` reaches only the machine that reads it: its host is
-/// a loopback literal (`127.0.0.0/8`, `::1`) or a `localhost` name, with or
-/// without an explicit `:port` suffix or a `scheme://` prefix.
-///
-/// (#2924) This is the question the roster needs answered, because a roster
-/// entry is read by OTHER machines (the daemon serves the roster to every
-/// viewer on the tailnet, and #2916 routes work to it). Such an address in a
-/// roster names whichever machine reads it, never the one the entry
-/// describes. `machine add` refuses one (short of `--allow-loopback` for a
-/// same-host test fleet) and `darkmux doctor`'s `roster addresses` row flags
-/// one already written.
-///
-/// History: #2768 used this predicate to decide SELF-registration (the docs
-/// then said `machine add <me> --address 127.0.0.1:8765`), and excluded
-/// `localhost` because the recipe named the literal IP. #2924 moved "is this
-/// entry me?" to the entry's id matching this machine's machine_id, so the
-/// predicate is free to answer the reachability question fully.
-///
-/// Sibling implementation to `address_host_is_bare_ip` (this file already
-/// carries one other near-duplicate host-parse, `parse_address`'s own
-/// as-is/DNS branches, for the same reason: each predicate answers a
-/// different question about the same string).
+/// Other machines read a roster, and there such an address names the reader, not the entry. Why: #2924.
 pub fn address_host_is_loopback(address: &str) -> bool {
     let trimmed = address.trim();
     let without_scheme = trimmed
@@ -683,10 +436,7 @@ pub fn address_host_is_loopback(address: &str) -> bool {
     }
 }
 
-/// (#2924 C-6) An IP literal that a client on the reading machine would
-/// reach itself through: loopback, the unspecified address (a bind
-/// directive; dialing it reaches the local host), or either one written
-/// v4-mapped in v6 form (`::ffff:127.0.0.1`).
+/// Loopback, the unspecified address (dialed, it reaches the local host), or either one v4-mapped in v6.
 fn ip_reaches_only_reader(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
@@ -698,10 +448,7 @@ fn ip_reaches_only_reader(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// (#2924 C-6) The shortened IPv4 forms the system resolver accepts without
-/// DNS (`127.1`, `127.0.1`, `0`): all-numeric dotted parts, reaching only the
-/// reading machine when the first part is 127 (two or more parts) or every
-/// part is zero. Literal parsing only; no lookup.
+/// The short forms the resolver accepts without DNS (`127.1`, `0`). Literal parsing only.
 fn short_ipv4_reaches_only_reader(host: &str) -> bool {
     let parts: Vec<&str> = host.split('.').collect();
     if parts.len() > 4 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
@@ -713,12 +460,7 @@ fn short_ipv4_reaches_only_reader(host: &str) -> bool {
     (nums.len() >= 2 && nums[0] == 127) || nums.iter().all(|n| *n == 0)
 }
 
-/// (#2916) The HOST a roster address names, without scheme, port, brackets,
-/// path or trailing dot. This is what a roster address MEANS to fleet work
-/// submission: the machine's name on the network (#2924: its tailnet DNS
-/// name). The viewer daemon's port (or the `https://` a `tailscale serve`
-/// front puts on it) is not part of it; the work-submission listener is that
-/// host on `fleet.listener.port`. `None` for an empty address.
+/// The viewer daemon's port and scheme are dropped; the listener is this host on `fleet.listener.port`: #2916.
 pub fn address_host(address: &str) -> Option<String> {
     let trimmed = address.trim();
     let rest = trimmed.split_once("://").map(|(_, r)| r).unwrap_or(trimmed);
@@ -735,25 +477,13 @@ pub fn address_host(address: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
-/// Parse an `address` string into a `SocketAddr`. Accepts:
-/// - bare IPs: `100.64.0.2` (port defaults to `DEFAULT_DAEMON_PORT`)
-/// - host:port: `100.64.0.2:8765` or `studio.tailnet:9999`
-/// - DNS names: `studio.tailnet` (resolved via std)
+/// A bare IP, `host:port` or a DNS name; the port defaults to `DEFAULT_DAEMON_PORT`.
 pub(crate) fn parse_address(address: &str) -> Result<std::net::SocketAddr> {
     let trimmed = address.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("empty address"));
     }
-    // (#swarm-7) A bare IP literal — v4 OR v6 — gets the default port
-    // directly, before any DNS machinery. This is what fixes bare
-    // compressed IPv6: `fd7a::1234` CONTAINS `:`, so the no-colon
-    // append-default-port fallback below never fired for it, and the as-is
-    // resolution can't read it as `host:port` — every tailnet/loopback
-    // peer registered by its bare v6 address was permanently "unreachable"
-    // in `machine list`. (Bonus: bare v4 now skips the DNS-resolver thread
-    // it never needed.) A bracketed literal without a port (`[fd7a::1234]`)
-    // is normalized the same way — brackets are v6's port-delimiter
-    // syntax, meaningless without one.
+    // Before any DNS: a bare v6 literal holds colons, so the default-port fallback below never fires: #1600.
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -761,11 +491,11 @@ pub(crate) fn parse_address(address: &str) -> Result<std::net::SocketAddr> {
     if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
         return Ok(std::net::SocketAddr::new(ip, DEFAULT_DAEMON_PORT));
     }
-    // Try as-is (covers `host:port`, `ip:port`, and `[v6]:port`).
+    // Covers `host:port`, `ip:port` and `[v6]:port`.
     if let Some(a) = resolve_with_timeout(trimmed)? {
         return Ok(a);
     }
-    // Fall back to default port if no `:` in the string (DNS names).
+    // A DNS name with no port.
     if !trimmed.contains(':') {
         let with_port = format!("{trimmed}:{DEFAULT_DAEMON_PORT}");
         if let Some(a) = resolve_with_timeout(&with_port)? {
@@ -775,20 +505,7 @@ pub(crate) fn parse_address(address: &str) -> Result<std::net::SocketAddr> {
     Err(anyhow!("could not resolve address: {address}"))
 }
 
-/// Spawn `to_socket_addrs` in a thread + wait up to
-/// `DNS_RESOLUTION_TIMEOUT` for the first socket address.
-/// Returns:
-/// - `Ok(Some(addr))` — resolution succeeded
-/// - `Ok(None)` — resolution succeeded but returned no addresses
-///   (caller distinguishes from "wrong format" — typically means the
-///   host has no A/AAAA records of the right family)
-/// - `Err` — DNS resolution timed out OR returned an error
-///
-/// Wave-E.10 #255: bounds the DNS leg of address parsing so
-/// `probe_reachability`'s 300ms TCP budget claim isn't undermined
-/// by an unbounded resolver lookup. Costs one thread spawn per
-/// `parse_address` call — acceptable for the per-machine probe
-/// frequency (≤ N per `fleet status`).
+/// `Ok(None)`: no address, or not a `host:port`. On its own thread, since the resolver has no timeout: #255.
 pub(crate) fn resolve_with_timeout(input: &str) -> Result<Option<std::net::SocketAddr>> {
     use std::net::ToSocketAddrs;
     use std::sync::mpsc;
@@ -799,15 +516,13 @@ pub(crate) fn resolve_with_timeout(input: &str) -> Result<Option<std::net::Socke
         .spawn(move || {
             let result: Result<Option<std::net::SocketAddr>, std::io::Error> =
                 owned.to_socket_addrs().map(|mut iter| iter.next());
-            // Ignore send errors — receiver may have already given up
-            // on timeout. The thread cleans up on its own.
+            // The receiver may have timed out already.
             let _ = tx.send(result);
         })
         .map_err(|e| anyhow!("spawning DNS-resolution thread: {e}"))?;
 
     match rx.recv_timeout(DNS_RESOLUTION_TIMEOUT) {
         Ok(Ok(Some(addr))) => {
-            // Best-effort join — thread already done.
             let _ = handle.join();
             Ok(Some(addr))
         }
@@ -816,12 +531,8 @@ pub(crate) fn resolve_with_timeout(input: &str) -> Result<Option<std::net::Socke
             Ok(None)
         }
         Ok(Err(e)) => {
-            // to_socket_addrs surfaced a parse / NXDOMAIN error.
             let _ = handle.join();
-            // For unparseable inputs (not a host:port shape) the OS
-            // typically returns InvalidInput; treat as "no addresses"
-            // so the caller's port-fallback path runs. For real
-            // resolver errors (host not found), bubble up.
+            // Not a `host:port` shape: the caller's default-port fallback runs.
             if e.kind() == std::io::ErrorKind::InvalidInput {
                 Ok(None)
             } else {
@@ -829,10 +540,7 @@ pub(crate) fn resolve_with_timeout(input: &str) -> Result<Option<std::net::Socke
             }
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            // The thread will continue running until the OS resolver
-            // returns; the parent has given up. This is the same
-            // "leak the thread" tradeoff std uses everywhere for
-            // unbounded I/O — better than blocking the caller forever.
+            // The thread is leaked until the OS resolver returns.
             Err(anyhow!(
                 "DNS resolution timed out for {input} after {}ms — \
                  check resolver health (`scutil --dns` on macOS, \
@@ -846,7 +554,6 @@ pub(crate) fn resolve_with_timeout(input: &str) -> Result<Option<std::net::Socke
     }
 }
 
-/// Result of `probe_reachability` — surfaced in `fleet status` table.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReachabilityResult {
     pub reachable: bool,
@@ -859,27 +566,19 @@ pub struct ReachabilityResult {
 mod parse_address_tests {
     use super::*;
 
-    /// (#swarm-7) Bare compressed IPv6 — the case that never resolved. It
-    /// CONTAINS `:`, so the append-default-port fallback was skipped, and
-    /// the as-is resolution can't read it as `host:port`: every peer
-    /// registered by its bare v6 tailnet/loopback address showed as
-    /// permanently unreachable in `machine list`. All IP-literal forms are
-    /// pure (the bare-IP branch returns before any DNS), so these tests
-    /// touch no resolver.
+    /// Why: #1600.
     #[test]
     fn bare_ipv6_gets_the_default_port() {
         let a = parse_address("fd7a:115c:a1e0::1234").unwrap();
         assert_eq!(a.ip().to_string(), "fd7a:115c:a1e0::1234");
         assert_eq!(a.port(), DEFAULT_DAEMON_PORT);
-        // Loopback shorthand — the most compressed form of all.
         let l = parse_address("::1").unwrap();
         assert_eq!(l.port(), DEFAULT_DAEMON_PORT);
     }
 
     #[test]
     fn bracketed_ipv6_without_port_is_normalized() {
-        // Brackets are v6's port-delimiter syntax; without a port they are
-        // noise, not an error.
+        // Brackets without a port are noise, not an error.
         let a = parse_address("[fd7a:115c:a1e0::1234]").unwrap();
         assert_eq!(a.port(), DEFAULT_DAEMON_PORT);
     }
@@ -892,8 +591,6 @@ mod parse_address_tests {
 
     #[test]
     fn bare_ipv4_and_ipv4_with_port_still_work() {
-        // Bare v4 previously resolved through the DNS thread; the bare-IP
-        // branch answers it directly now. Same result, no resolver.
         let a = parse_address("100.64.0.2").unwrap();
         assert_eq!(a.port(), DEFAULT_DAEMON_PORT);
         let b = parse_address("100.64.0.2:8765").unwrap();
@@ -942,9 +639,6 @@ mod address_host_is_bare_ip_tests {
         assert!(address_host_is_bare_ip("http://100.64.0.5:8765"));
     }
 
-    // Inverted case (#1849 red-prove requirement): a DNS name — the form
-    // the corrected help text now recommends — must never read as a bare
-    // IP, with or without a port or scheme.
     #[test]
     fn dns_name_is_not_a_bare_ip() {
         assert!(!address_host_is_bare_ip("studio"));
@@ -954,15 +648,13 @@ mod address_host_is_bare_ip_tests {
         assert!(!address_host_is_bare_ip("http://studio.tailnet.ts.net:8765"));
     }
 
-    // (#1849 MUST FIX 1, red-prove both directions) Loopback is a bare IP
-    // literal by shape, but it never traverses `tailscale serve`, so a 404
-    // from a loopback entry must never carry the tailscale-serve hint.
+    // Why: #1849.
     #[test]
     fn loopback_ipv4_is_not_a_bare_ip() {
         assert!(!address_host_is_bare_ip("127.0.0.1"));
         assert!(!address_host_is_bare_ip("127.0.0.1:8765"));
         assert!(!address_host_is_bare_ip("http://127.0.0.1:8765"));
-        // The whole 127.0.0.0/8 range is loopback, not just 127.0.0.1.
+        // All of 127.0.0.0/8 is loopback.
         assert!(!address_host_is_bare_ip("127.5.5.5:8765"));
     }
 
@@ -972,9 +664,6 @@ mod address_host_is_bare_ip_tests {
         assert!(!address_host_is_bare_ip("[::1]:8765"));
     }
 
-    // The inverse of the two tests above: a real (non-loopback) bare IP
-    // must still get the hint after the loopback exclusion — the guard
-    // narrows, it doesn't disable.
     #[test]
     fn non_loopback_bare_ip_is_still_a_bare_ip_after_the_loopback_exclusion() {
         assert!(address_host_is_bare_ip("100.64.0.5"));
@@ -982,8 +671,6 @@ mod address_host_is_bare_ip_tests {
         assert!(address_host_is_bare_ip("fd7a:115c:a1e0::1234"));
     }
 
-    // (#1849 CONSIDER 9) A trailing dot is the absolute-FQDN convention;
-    // an IP literal written that way still reads as the same IP.
     #[test]
     fn trailing_dot_ip_is_still_a_bare_ip() {
         assert!(address_host_is_bare_ip("100.64.0.2."));
@@ -995,14 +682,11 @@ mod address_host_is_bare_ip_tests {
 mod address_host_is_loopback_tests {
     use super::*;
 
-    // The shape the pre-#2924 self-registration recipe wrote, which
-    // `machine add` now refuses.
     #[test]
     fn bare_loopback_v4_is_loopback() {
         assert!(address_host_is_loopback("127.0.0.1"));
         assert!(address_host_is_loopback("127.0.0.1:8765"));
         assert!(address_host_is_loopback("http://127.0.0.1:8765"));
-        // The whole 127.0.0.0/8 range is loopback, not just 127.0.0.1.
         assert!(address_host_is_loopback("127.5.5.5:8765"));
     }
 
@@ -1012,9 +696,6 @@ mod address_host_is_loopback_tests {
         assert!(address_host_is_loopback("[::1]:8765"));
     }
 
-    // Inverted case (red-prove requirement): a real, non-loopback peer
-    // address — the shape every OTHER `machine add` call uses — must never
-    // read as loopback, with or without a port or scheme.
     #[test]
     fn non_loopback_bare_ip_is_not_loopback() {
         assert!(!address_host_is_loopback("100.64.0.5"));
@@ -1022,7 +703,6 @@ mod address_host_is_loopback_tests {
         assert!(!address_host_is_loopback("fd7a:115c:a1e0::1234"));
     }
 
-    // An ordinary DNS name is not loopback.
     #[test]
     fn a_peer_dns_name_is_not_loopback() {
         assert!(!address_host_is_loopback("studio"));
@@ -1030,11 +710,7 @@ mod address_host_is_loopback_tests {
         assert!(!address_host_is_loopback("mylocalhost.example"));
     }
 
-    // (#2924) `localhost` names the reading machine exactly like 127.0.0.1
-    // does, and this predicate now answers "does this address reach only the
-    // machine that reads it?" (`machine add` refuses such an address; doctor
-    // flags one). It used to exclude `localhost` because it also decided
-    // self-registration, which is now decided by machine_id instead.
+    // Why: #2924.
     #[test]
     fn localhost_names_are_loopback() {
         assert!(address_host_is_loopback("localhost"));
@@ -1044,10 +720,7 @@ mod address_host_is_loopback_tests {
         assert!(address_host_is_loopback("studio.localhost:8765"));
     }
 
-    // (#2924 C-6) Literal forms that reach only the reading machine: the
-    // unspecified address (a bind directive, dialed as loopback), v4-mapped
-    // v6 loopback, and the shortened `127.x` forms the resolver accepts.
-    // Literal parsing only: no DNS lookup.
+    // Why: #2924.
     #[test]
     fn unspecified_mapped_and_short_loopback_literals_are_loopback() {
         for a in [
@@ -1074,8 +747,7 @@ mod address_host_is_loopback_tests {
 mod machine_id_shape_tests {
     use super::*;
 
-    /// A roster id reaches argv from the console (5.0 console review), so a
-    /// flag-shaped or otherwise non-name id is refused at the door.
+    /// Why: #3071.
     #[test]
     fn add_machine_refuses_an_id_that_is_not_a_machine_name() {
         for bad in ["--all", "-x", "a b", "studio.local", "a/b"] {

@@ -1,7 +1,5 @@
-//! (#3448) The doctor rows for the engines darkmux starts servers for:
-//! Tensorfold, and rec's Flint (#3453). It asks the installed binary only read-only questions
-//! (`--version`, `capabilities --json`, `models --json`), and only when the
-//! profile registry declares a Tensorfold endpoint.
+//! The engines darkmux starts servers for: Tensorfold (#3448) and rec's Flint (#3453). Asks the installed
+//! binary read-only questions, and only when the profile registry declares its endpoint.
 
 use crate::{Check, Status};
 use darkmux_profiles::engine::availability;
@@ -12,8 +10,7 @@ use darkmux_types::{EndpointKind, ManagedBackend, ProfileRegistry};
 
 const NAME: &str = "tensorfold engine";
 
-/// What the installed binary said, each answer kept apart so one failed probe
-/// does not hide the others.
+/// Each answer is kept apart, so one failed probe does not hide the others.
 pub(crate) struct TensorfoldFacts {
     pub bin: String,
     pub source: Source,
@@ -25,7 +22,7 @@ pub(crate) struct TensorfoldFacts {
 impl TensorfoldFacts {
     fn probe() -> Self {
         let (bin, source) = darkmux_types::config_access::tensorfold_bin_with_source();
-        // The same facts a profile listing's availability reads (#3466).
+        // What a profile listing's availability reads too: #3466.
         let TensorfoldProbe { version, flags, models } = TensorfoldProbe::probe(&Tensorfold::at(bin.clone()));
         TensorfoldFacts { bin, source, version, flags, models }
     }
@@ -39,7 +36,7 @@ pub(crate) fn check_tensorfold_engine() -> Check {
     }
 }
 
-/// A profile model on a Tensorfold endpoint, with where it is declared.
+/// The profile, the model's index there, and the model.
 type TfModel<'a> = (String, usize, &'a darkmux_types::ProfileModel);
 
 fn is_tf(kind: Result<EndpointKind, darkmux_types::EndpointError>) -> bool {
@@ -54,8 +51,7 @@ fn fail(message: String, hint: String) -> Check {
     Check { name: NAME.into(), status: Status::Fail, message, hint: Some(hint) }
 }
 
-/// The row, from the registry and (only when it declares a Tensorfold
-/// endpoint) what the binary says.
+/// `probe` runs only when the registry declares a Tensorfold endpoint.
 pub(crate) fn tensorfold_engine_status(registry: &ProfileRegistry, probe: impl FnOnce() -> TensorfoldFacts) -> Check {
     let endpoints = registry.endpoints.values().filter(|ep| is_tf(ep.kind())).count();
     if endpoints == 0 {
@@ -94,8 +90,6 @@ pub(crate) fn tensorfold_engine_status(registry: &ProfileRegistry, probe: impl F
     ))
 }
 
-/// The installed version when darkmux was verified against it, else the
-/// failing row.
 fn verified(facts: &TensorfoldFacts, via: &str) -> Result<Version, Check> {
     match &facts.version {
         Err(e) => Err(fail(
@@ -112,9 +106,8 @@ fn verified(facts: &TensorfoldFacts, via: &str) -> Result<Version, Check> {
     }
 }
 
-/// Every Tensorfold model the engine does not have, and every `engine_args`
-/// it does not accept: the per-model checks a listing's availability makes
-/// too ([`TensorfoldProbe::has_model`], [`TensorfoldProbe::args_problem`]).
+/// The per-model checks a listing's availability makes too ([`TensorfoldProbe::has_model`],
+/// [`TensorfoldProbe::args_problem`]).
 fn model_problems(models: &[TfModel], facts: &TensorfoldFacts) -> Vec<String> {
     let shared = TensorfoldProbe { version: facts.version.clone(), flags: facts.flags.clone(), models: facts.models.clone() };
     let mut problems = Vec::new();
@@ -133,27 +126,23 @@ fn model_problems(models: &[TfModel], facts: &TensorfoldFacts) -> Vec<String> {
     problems
 }
 
-// ─── (#3453) rec's Flint ─────────────────────────────────────────────────────
 
 const FLINT_NAME: &str = "flint engine";
 
-/// What rec's install said, each answer kept apart.
+/// Each answer is kept apart, so one failed probe does not hide the others.
 pub(crate) struct FlintFacts {
     pub bin: String,
     pub source: Source,
     pub version: Result<String, String>,
     pub runtime: Result<(), String>,
-    /// For each Flint profile model's `id`, whether rec's install holds it.
+    /// One per Flint profile model: whether rec's install holds its `id`.
     pub models: Vec<Result<(), String>>,
-    /// What `rec status` says of rec's own server, when it is up.
+    /// `None` when rec's own server is not up.
     pub own_server: Result<Option<OwnServer>, String>,
-    /// Whether `rec auth token` gave a key, asked only while rec's own
-    /// server is up, as a listing asks it
-    /// ([`darkmux_profiles::engine::availability::own_server_key`]). `None`:
-    /// not asked.
+    /// Asked as a listing asks it, only while rec's own server is up (`None`: not asked): #3574.
+    /// `Ok`: `rec auth token` gave a key.
     pub key: Option<Result<(), String>>,
-    /// For each Flint profile model, darkmux's own live server on its
-    /// endpoint (which `rec status` may be naming).
+    /// One per Flint profile model: darkmux's own live server on its endpoint, which `rec status` may name.
     pub darkmuxs: Vec<Option<darkmux_types::engine_record::EngineRecord>>,
 }
 
@@ -164,7 +153,6 @@ impl FlintFacts {
         Self::probe_with((bin, source), &Rec::installed(), &dirs, models)
     }
 
-    /// [`Self::probe`] against the `rec` and server records it is given.
     fn probe_with(
         (bin, source): (String, Source),
         rec: &Rec,
@@ -202,9 +190,7 @@ fn flint_row(status: Status, message: String, hint: Option<String>) -> Check {
     Check { name: FLINT_NAME.into(), status, message, hint }
 }
 
-/// The row, from the registry and (only when it declares a Flint endpoint)
-/// what rec's install says. Asks only read-only questions: `rec --version`,
-/// `rec status`, and which runtime and model directories the install holds.
+/// `probe` runs only when the registry declares a Flint endpoint.
 pub(crate) fn flint_engine_status(
     registry: &ProfileRegistry,
     probe: impl FnOnce(&[&darkmux_types::ProfileModel]) -> FlintFacts,
@@ -243,10 +229,9 @@ pub(crate) fn flint_engine_status(
     flint_server_row(&lead, &facts, &models)
 }
 
-/// A Flint profile model: its profile, its index there, and the model.
+/// The profile, the model's index there, and the model.
 type FlintModel<'a> = (String, usize, &'a darkmux_types::ProfileModel);
 
-/// rec's version when it is the verified release, else the failing row.
 fn flint_verified(facts: &FlintFacts, via: &str) -> Result<String, Check> {
     match &facts.version {
         Err(e) => Err(flint_row(
@@ -265,7 +250,6 @@ fn flint_verified(facts: &FlintFacts, via: &str) -> Result<String, Check> {
     }
 }
 
-/// A missing runtime, and every Flint model rec's install does not hold.
 fn flint_install_problems(models: &[FlintModel<'_>], facts: &FlintFacts) -> Vec<String> {
     let mut problems: Vec<String> = facts.runtime.as_ref().err().cloned().into_iter().collect();
     for ((p, i, _), held) in models.iter().zip(&facts.models) {
@@ -276,10 +260,7 @@ fn flint_install_problems(models: &[FlintModel<'_>], facts: &FlintFacts) -> Vec<
     problems
 }
 
-/// The row once rec's install is good: a warning while rec's own server
-/// runs and a dispatch could not use it for every Flint model (#3574: each
-/// judged as a dispatch and a listing judge it,
-/// `availability::keyed_own_server_use`).
+/// Judges rec's own server as a dispatch and a listing do ([`availability::keyed_own_server_use`]): #3574.
 fn flint_server_row(lead: &str, facts: &FlintFacts, models: &[FlintModel<'_>]) -> Check {
     match &facts.own_server {
         Err(e) => flint_row(Status::Warn, format!("{lead}: `rec status` did not answer: {e}"), None),
@@ -287,13 +268,9 @@ fn flint_server_row(lead: &str, facts: &FlintFacts, models: &[FlintModel<'_>]) -
     }
 }
 
-/// One Flint model a dispatch could not send to rec's own server: where it
-/// is declared and why, and the remedy (`None`: `rec auth token` gave no
-/// key, refused `engine_unavailable`).
+/// Where the model is declared and why, and the remedy (`None`: `rec auth token` gave no key).
 type Refused = (String, Option<Remedy>);
 
-/// [`flint_server_row`] once `rec status` answered: each model's decision
-/// ([`availability::keyed_own_server_use`]), read into one row.
 fn own_server_row(lead: &str, own: Option<&OwnServer>, facts: &FlintFacts, models: &[FlintModel<'_>]) -> Check {
     let uses: Vec<(String, Result<OwnServerUse, String>)> = models
         .iter()
@@ -309,8 +286,7 @@ fn own_server_row(lead: &str, own: Option<&OwnServer>, facts: &FlintFacts, model
     flint_own_server_check(lead, address, &refused, reused, models.len())
 }
 
-/// The model at `at` as [`Refused`], when a dispatch could not use rec's own
-/// server for it.
+/// `None` when a dispatch could use rec's own server.
 fn refusal(at: &str, decided: &Result<OwnServerUse, String>) -> Option<Refused> {
     match decided {
         Ok(OwnServerUse::Refuse { why, remedy, .. }) => Some((format!("{at}: {why}"), Some(*remedy))),
@@ -319,9 +295,8 @@ fn refusal(at: &str, decided: &Result<OwnServerUse, String>) -> Option<Refused> 
     }
 }
 
-/// The hint for the models rec's own server does not serve, following
-/// their why (#3574): wait when every one only waits on rec's server being
-/// ready; fix rec's key when every other one only lacks it; else `rec stop`.
+/// Wait when every model only waits on rec's server, fix the key when the rest only lack it,
+/// else `rec stop`: #3574.
 fn own_server_hint(refused: &[Refused]) -> String {
     if refused.iter().all(|(_, r)| *r == Some(Remedy::WaitReady)) {
         return "rec's own server is still starting and will serve them: wait until `rec status` says it is ready"
@@ -338,9 +313,6 @@ fn own_server_hint(refused: &[Refused]) -> String {
         .into()
 }
 
-/// The row from what rec's own server means for the Flint models: any a
-/// dispatch could not use it for warn, naming why; otherwise it passes,
-/// saying which go to rec's own server.
 fn flint_own_server_check(lead: &str, address: &str, refused: &[Refused], reused: usize, models: usize) -> Check {
     if !refused.is_empty() {
         let whys: Vec<&str> = refused.iter().map(|(why, _)| why.as_str()).collect();
@@ -393,7 +365,6 @@ mod flint_tests {
         }
     }
 
-    /// rec's own server, ready, serving `revision` at `context`.
     fn serving(revision: &str, context: u64) -> OwnServer {
         OwnServer {
             address: "http://127.0.0.1:11500/v1".into(),
@@ -404,9 +375,7 @@ mod flint_tests {
         }
     }
 
-    /// (#3574) rec's own server serving a Flint model as its profile
-    /// declares it passes, saying its dispatches go there; serving another
-    /// revision warns, naming the model and why, and `rec stop`.
+    /// Why: #3574.
     #[test]
     fn recs_own_server_serving_the_model_passes_and_serving_another_warns() {
         let mut reused = facts("0.1.0");
@@ -430,10 +399,7 @@ mod flint_tests {
         assert!(hint.contains("wait until `rec status` says it is ready") && !hint.contains("rec stop"), "{hint}");
     }
 
-    /// (#3574) rec's own server serving the model is used only with rec's
-    /// key: when `rec auth token` gives none, a dispatch and a listing
-    /// refuse it (`engine_unavailable`), so the row warns, naming the
-    /// command, rather than passing.
+    /// A dispatch and a listing refuse it without the key: #3574.
     #[test]
     fn recs_own_server_without_its_key_warns_as_a_dispatch_refuses_it() {
         let mut keyless = facts("0.1.0");
@@ -451,9 +417,7 @@ mod flint_tests {
         assert_eq!(c.status, Status::Pass, "{}", c.message);
     }
 
-    /// (#3574) The probe asks rec's key as a listing asks it: from `rec auth
-    /// token`, only while rec's own server is up, keeping whether it gave
-    /// one. A stub `rec` stands in for rec's install.
+    /// A stub `rec` stands in for rec's install. Why: #3574.
     #[test]
     fn the_probe_asks_recs_key_only_while_its_own_server_is_up() {
         use std::os::unix::fs::PermissionsExt;
@@ -477,7 +441,7 @@ mod flint_tests {
         assert_eq!(facts.key, None, "not asked while rec's own server is down");
     }
 
-    /// (#3453) No Flint endpoint: rec is never asked.
+    /// Why: #3453.
     #[test]
     fn with_no_flint_endpoint_rec_is_never_asked() {
         let r = registry(r#"{"profiles":{"p":{"models":[{"id":"m","n_ctx":8}]}}}"#);
@@ -485,8 +449,6 @@ mod flint_tests {
         assert_eq!((c.status, c.message.contains("not checked")), (Status::Pass, true), "{}", c.message);
     }
 
-    /// (#3453) A verified rec holding the runtime and every Flint model
-    /// passes; rec's own server running warns, naming `rec stop`.
     #[test]
     fn a_verified_rec_that_holds_the_model_passes_and_its_own_server_warns() {
         let c = flint_engine_status(&registry(REG), |models| {
@@ -502,8 +464,6 @@ mod flint_tests {
         assert!(c.hint.unwrap().contains("rec stop"));
     }
 
-    /// (#3453) No rec, another release, no runtime or a revision rec does
-    /// not hold fails, naming the model's path.
     #[test]
     fn a_missing_rec_an_unverified_release_or_a_missing_model_fails() {
         let mut gone = facts("0.1.0");

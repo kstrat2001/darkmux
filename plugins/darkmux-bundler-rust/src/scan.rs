@@ -1,50 +1,7 @@
-//! Hand-rolled Rust-syntax function-boundary scanning — brace-matching,
-//! not an AST. Mirrors the established pattern in
-//! `darkmux-lab::lab::bundle::scan` (a hand-rolled byte/char scanner, no
-//! `regex` dependency, measurement-acceptable rather than
-//! parser-perfect): good enough to drive review quality, not a compiler
-//! front end.
-//!
-//! Two lookup modes, because the caller may or may not have a worktree
-//! (darkmux's own self-review workflow runs with NO checkout — see
-//! `--github`/`--head-sha` in `.github/workflows/darkmux-review.yml` —
-//! so this crate's diff-only path is the one that matters in production,
-//! not an afterthought):
-//! - [`find_enclosing_fn`] — full-file lookup (a real worktree is
-//!   available): scan backward from a touched line for the nearest `fn`
-//!   whose brace-matched extent contains it.
-//! - [`find_all_fns_in_lines`] — bounded lookup (diff-only): every `fn`
-//!   signature within a hunk's own line window (context lines included),
-//!   each brace-matched forward within what's available. A hunk can
-//!   legitimately contain several complete functions (a brand-new file
-//!   has no pre-image, so unified diff has no per-function hunk
-//!   boundaries — the whole file lands in one hunk). When a signature's
-//!   closing brace never appears in the window, the caller marks that
-//!   bundle `truncated: true` rather than guessing; when NO signature
-//!   appears in the window at all, the caller falls back to an honest,
-//!   unnamed hunk-level bundle.
+//! Finds function boundaries by matching braces, not by parsing: good enough to pick what a review reads.
 
-/// Strip string/char literal CONTENTS (replaced with a single space each
-/// so identifier boundaries on either side stay intact), block-comment
-/// contents, and everything from a `//` line comment onward. Shared by
-/// [`brace_delta`] (braces inside a format string or a commented-out
-/// code fragment must not count) and `facts::extract_calls` (call-shaped
-/// text inside a string literal must not register as a real call site)
-/// — one sanitizer, so the string/lifetime/comment disambiguation logic
-/// lives in exactly one place.
-///
-/// `in_block_comment` is CALLER-OWNED and threaded across every line of
-/// a scan — a `/* ... */` block comment can span multiple lines, and a
-/// brace inside one (e.g. commented-out code like `/* if x { */`) must
-/// not corrupt the count on ANY of the lines it spans, not just the one
-/// where it opens. Pass `&mut false` for a scan that's known to start
-/// outside any comment (every current caller does).
-///
-/// Distinguishes a char literal (`'x'`, `'\n'`) from a lifetime (`'a`,
-/// `'static`) by lookahead — lifetimes are far more common in real Rust
-/// source, so an ambiguous `'` defaults to "not a literal" (left alone)
-/// rather than the reverse, which would silently eat the rest of the
-/// line on every generic-lifetime signature.
+/// Blanks strings, comments and char literals. `in_block_comment` is the caller's, threaded across every line.
+/// An ambiguous `'` reads as a lifetime: the reverse would eat the rest of the line.
 pub fn sanitize_line(line: &str, in_block_comment: &mut bool) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(chars.len());
@@ -109,10 +66,6 @@ pub fn sanitize_line(line: &str, in_block_comment: &mut bool) -> String {
     out
 }
 
-/// One brace-matched line delta over the sanitized text — a `{`/`}`
-/// inside a format string or a (possibly multi-line) comment never
-/// corrupts the count. `in_block_comment` is threaded exactly like
-/// [`sanitize_line`]'s.
 pub fn brace_delta(line: &str, in_block_comment: &mut bool) -> i32 {
     let mut delta = 0i32;
     for c in sanitize_line(line, in_block_comment).chars() {
@@ -125,23 +78,12 @@ pub fn brace_delta(line: &str, in_block_comment: &mut bool) -> i32 {
     delta
 }
 
-/// Strip leading `fn`-declaration modifiers (`pub`, `pub(crate)`,
-/// `pub(in <path>)`, `const`, `async`, `unsafe`, `extern "C"`, in any
-/// combination/order a real signature can carry) and return what's left.
-/// Loops until no modifier matches, so `pub(crate) async unsafe fn`
-/// strips cleanly.
+/// In any order or combination, so `pub(crate) async unsafe fn` strips whole.
 fn strip_fn_modifiers(line: &str) -> &str {
     let mut rest = line.trim_start();
     loop {
         let mut advanced = false;
-        // `pub(in <path>)` is checked BEFORE the bare "pub" fallback below
-        // — a dynamic-length path, not a fixed keyword, so it needs its
-        // own closing-paren search rather than a fixed-prefix match. If
-        // this weren't tried first, the bare "pub" branch would still
-        // strip (its guard accepts a following `(`), leaving `(in
-        // crate::foo)` unconsumed — which nothing else in this loop
-        // recognizes, so the signature would fail to resolve at all
-        // (previously a silent function drop, not just a mislocation).
+        // Before the bare `pub` branch, which would strip only `pub` and leave a signature nothing resolves.
         if let Some(r) = rest.strip_prefix("pub(in ") {
             if let Some(close_idx) = r.find(')') {
                 rest = r[close_idx + 1..].trim_start();
@@ -194,16 +136,11 @@ fn strip_fn_modifiers(line: &str) -> &str {
     }
 }
 
-/// `true` iff `line` (after stripping known modifiers) is a Rust function
-/// declaration — `fn <name>(` or `fn <name><generics>(`.
 pub fn is_fn_signature(line: &str) -> bool {
     extract_fn_name(line).is_some()
 }
 
-/// The function name from a signature line, or `None` if `line` isn't
-/// one. `fn foo(...)`, `fn foo<T>(...)`, `pub(crate) async fn bar(...)`
-/// all resolve; a bare `fn(...)` closure-type position does not (no name
-/// to key a bundle id on).
+/// `None` for a bare `fn(...)` type, which has no name.
 pub fn extract_fn_name(line: &str) -> Option<String> {
     let rest = strip_fn_modifiers(line);
     let rest = rest.strip_prefix("fn")?;
@@ -218,18 +155,12 @@ pub fn extract_fn_name(line: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// Attribute (`#[...]`) or doc-comment (`///`, `//!`) line immediately
-/// preceding a signature — walked backward so the bundle's code span
-/// includes `#[test]`/`#[tokio::test]`/doc context, not just the bare
-/// `fn` line.
 fn is_attached_prefix_line(line: &str) -> bool {
     let t = line.trim_start();
     t.starts_with("#[") || t.starts_with("///") || t.starts_with("//!")
 }
 
-/// Walk backward from `sig_idx` over any attribute/doc-comment lines,
-/// returning the first line index that belongs to this function's
-/// bundle (inclusive).
+/// Attributes and doc comments above a signature belong to its bundle.
 fn extent_start(lines: &[String], sig_idx: usize) -> usize {
     let mut start = sig_idx;
     while start > 0 && is_attached_prefix_line(&lines[start - 1]) {
@@ -238,10 +169,7 @@ fn extent_start(lines: &[String], sig_idx: usize) -> usize {
     start
 }
 
-/// Brace-match forward from `sig_idx` for this function's closing line.
-/// `None` when the braces never balance within `lines` — the function
-/// extends beyond what's available (the diff-only truncation case; the
-/// caller marks `truncated: true`).
+/// `None` when the braces never balance within `lines`: the function runs past what is visible.
 fn find_fn_extent_end(lines: &[String], sig_idx: usize) -> Option<usize> {
     let mut depth = 0i32;
     let mut seen_open = false;
@@ -259,10 +187,7 @@ fn find_fn_extent_end(lines: &[String], sig_idx: usize) -> Option<usize> {
     None
 }
 
-/// One resolved function span within a line array: `[start, end]`
-/// inclusive 0-indexed positions in `lines`, the function name, and
-/// whether the closing brace was actually found (`truncated` is the
-/// caller's inverse of this).
+/// Inclusive, 0-indexed positions in the scanned lines.
 pub struct FnSpan {
     pub name: String,
     pub start0: usize,
@@ -270,10 +195,6 @@ pub struct FnSpan {
     pub closed: bool,
 }
 
-/// Resolve one `FnSpan` from a KNOWN signature line index — the shared
-/// core [`find_all_fns_in_lines`] (every signature in the window) and
-/// [`find_enclosing_fn`] (full-file, nearest-above-a-point lookup) build
-/// on.
 fn resolve_span_from_signature(lines: &[String], sig_idx: usize) -> Option<FnSpan> {
     let name = extract_fn_name(&lines[sig_idx])?;
     let start0 = extent_start(lines, sig_idx);
@@ -283,34 +204,15 @@ fn resolve_span_from_signature(lines: &[String], sig_idx: usize) -> Option<FnSpa
     }
 }
 
-/// Every function signature within `lines`, each resolved to its own
-/// brace-matched extent — the multi-function-per-hunk case (a large
-/// additive hunk, most commonly a brand-new file, where unified diff
-/// format has no old-side content to anchor per-function hunk
-/// boundaries against, so N functions land in ONE hunk). Signatures that
-/// fall INSIDE an already-resolved earlier function's extent are
-/// skipped (a nested `fn` — a closure-adjacent inner function, or a
-/// function defined inside another for scoping — is part of its
-/// parent's bundle, not a sibling top-level entry).
+/// A `fn` nested inside an earlier function belongs to it and is not listed.
 pub fn find_all_fns_in_lines(lines: &[String]) -> Vec<FnSpan> {
     let mut spans = Vec::new();
     let mut i = 0usize;
     while i < lines.len() {
         if is_fn_signature(&lines[i]) {
             if let Some(span) = resolve_span_from_signature(lines, i) {
-                // Blast-radius containment for a brace miscount (defense
-                // in depth alongside `sanitize_line`'s block-comment
-                // handling above): an unclosed span resumes at `i + 1`,
-                // NOT `end0 + 1`. A genuinely truncated function is
-                // always the last one in a diff-only window — nothing
-                // valid follows it, so resuming at `i + 1` costs
-                // nothing there. But if `closed: false` came from a
-                // brace-counting error rather than a real truncation,
-                // `end0` can run all the way to the end of `lines`,
-                // and jumping there would silently skip every real
-                // sibling that follows. A mislocated span is an
-                // acceptable heuristic error; a silently dropped
-                // function is not.
+                // Unclosed resumes at the next line: `end0` may be the end of the window after a brace miscount,
+                // and jumping there would silently drop every function that follows. Why: #1333.
                 let next = if span.closed { span.end0 + 1 } else { i + 1 };
                 spans.push(span);
                 i = next.max(i + 1);
@@ -322,13 +224,7 @@ pub fn find_all_fns_in_lines(lines: &[String]) -> Vec<FnSpan> {
     spans
 }
 
-/// Full-file lookup (a worktree is available): scan backward from
-/// `touched_idx` for the nearest enclosing `fn`, verifying its
-/// brace-matched extent actually CONTAINS `touched_idx` (the naive
-/// "nearest signature above" guess can be wrong when the touched line
-/// sits between two sibling functions, e.g. in a trailing blank-line
-/// gap) — falls through to the next candidate signature above when it
-/// doesn't.
+/// The nearest `fn` above whose braces contain `touched_idx`, which may sit in a gap between two functions.
 pub fn find_enclosing_fn(lines: &[String], touched_idx: usize) -> Option<FnSpan> {
     let mut search_from = touched_idx.min(lines.len().saturating_sub(1));
     loop {
@@ -339,18 +235,13 @@ pub fn find_enclosing_fn(lines: &[String], touched_idx: usize) -> Option<FnSpan>
             if end0 >= touched_idx {
                 return Some(FnSpan { name, start0, end0, closed: true });
             }
-            // This candidate closed BEFORE the touched line — it's a
-            // sibling above, not the enclosing function. Keep searching
-            // above it.
             if sig_idx == 0 {
                 return None;
             }
             search_from = sig_idx - 1;
             continue;
         }
-        // Never closes within the file at all (shouldn't happen on a
-        // syntactically valid file, but stay honest rather than loop
-        // forever): report it truncated rather than fail.
+        // Never closed in the whole file: report it truncated rather than fail.
         return Some(FnSpan { name, start0, end0: lines.len().saturating_sub(1), closed: false });
     }
 }
@@ -390,9 +281,6 @@ mod tests {
 
     #[test]
     fn brace_delta_threads_block_comment_state_across_lines() {
-        // A multi-line block comment containing an unbalanced brace must
-        // not corrupt the count on ANY line it spans, not just the one
-        // where it opens.
         let mut state = false;
         assert_eq!(brace_delta("/* commented out:", &mut state), 0);
         assert!(state, "still inside the block comment after line 1");
@@ -412,10 +300,6 @@ mod tests {
         assert_eq!(extract_fn_name("fn generic<T: Clone>(x: T) {"), Some("generic".to_string()));
         assert_eq!(extract_fn_name("    let x = 1;"), None);
         assert_eq!(extract_fn_name("struct Foo { field: u32 }"), None);
-        // QA-caught regression: `pub(in <path>)` used to leave `(in
-        // crate::foo)` unconsumed after the bare "pub" branch matched
-        // it too eagerly — the signature never resolved at all (a
-        // silent drop, not just a mislocation).
         assert_eq!(
             extract_fn_name("pub(in crate::foo) fn restricted() {"),
             Some("restricted".to_string())
@@ -451,19 +335,7 @@ mod tests {
         assert_eq!(spans[0].end0, l.len() - 1);
     }
 
-    /// QA-caught regression (PR #1333 review): a commented-out brace used
-    /// to corrupt `brace_delta`'s count, mark the enclosing function
-    /// `closed: false`, and then `find_all_fns_in_lines` jumped past the
-    /// WHOLE window (`end0 + 1`, which for an unclosed span is
-    /// `lines.len()`) — silently dropping every real sibling that
-    /// followed. Two independent fixes now cover this: the root cause
-    /// (`sanitize_line` understands block comments, so the brace never
-    /// miscounts in the first place) and a containment backstop (an
-    /// unclosed span resumes at `i + 1`, not `end0 + 1`, so even a
-    /// hypothetical FUTURE miscount couldn't silently swallow siblings
-    /// again). This test proves the root-cause fix specifically: `first`
-    /// must resolve CLOSED (not truncated) despite its unbalanced-looking
-    /// commented-out brace, and both siblings must still be found.
+    /// Why: #1333.
     #[test]
     fn find_all_fns_in_lines_survives_a_commented_out_brace() {
         let l = lines(
@@ -502,10 +374,6 @@ mod tests {
 
     #[test]
     fn find_all_fns_in_lines_resolves_every_sibling_in_one_window() {
-        // The brand-new-file case: unified diff has no old-side content
-        // to anchor per-function hunk boundaries against, so N functions
-        // land in ONE hunk. A single-anchor lookup would only ever find
-        // the last one; this must find all three.
         let l = lines(
             "fn first() {\n    1\n}\n\nfn second() {\n    2\n}\n\nfn third() {\n    3\n}\n",
         );

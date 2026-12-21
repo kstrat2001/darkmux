@@ -1,77 +1,40 @@
-//! Network identity for fleet work submission (#2916).
-//!
-//! The fleet token proves a request came from darkmux; this module answers
-//! the other half: WHICH machine is on the other end of a connection. The
-//! answer comes from the overlay network the machines share, whose own
-//! daemon binds every node's address to that node's key and can say "the
-//! node at this address is X". darkmux never decides that from anything the
-//! sender writes (not a header, not `published_by_machine`, not a
-//! `machine_uid`, which every flow record carries and any peer can repeat).
-//!
-//! The source is an [`IdentityProvider`], chosen by the VALUE of
-//! `fleet.identity.provider`. No field, type or function here is named for a
-//! vendor (operator rule, #2916): the one implementation today,
-//! [`WhoisCli`], drives the network's command-line tool (`tailscale whois
-//! --json` / `tailscale status --json`), and the provider value `"tailscale"`
-//! is the only place that name is spelled.
-//!
-//! Every answer is three-valued, and the middle one matters: `Ok(Some(node))`
-//! (a node on the overlay is at that address), `Ok(None)` (no node is: the
-//! connection did not arrive over the overlay, e.g. an office LAN), and `Err`
-//! (the provider could not answer: its daemon is down, the tool is missing,
-//! the call timed out). The submission gate refuses on both of the last two.
+//! Which machine is on the other end of a connection, as the overlay network says, never as the sender
+//! writes. "No node there" and "cannot answer" both refuse: #2916.
 
 use crate::overlay::first_line;
 use anyhow::{anyhow, bail, Context, Result};
 use std::net::IpAddr;
 use std::time::Duration;
 
-/// The identity provider values this darkmux knows: the token list of
-/// `darkmux_types::config::IdentityProvider` (#2947), so `config set`, help,
-/// doctor and this factory share one list. A hand-edited unknown value is
-/// refused by the fleet-submission preflight in [`configured_provider`].
+/// One token list for `config set`, help, doctor and this factory: #2947.
 pub const KNOWN_IDENTITY_PROVIDERS: &[&str] =
     <darkmux_types::config::IdentityProvider as darkmux_types::config_enum::ConfigEnum>::TOKENS;
 
-/// How long one provider call may take before it counts as "cannot answer".
-/// Measured 2026-09-27 on the laptop: ~25 ms per call (10 runs, 25-41 ms).
+/// Past this a call counts as "cannot answer"; one measured 25-41 ms.
 const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// One node on the overlay network, as its provider reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeIdentity {
-    /// The provider's STABLE id for the node. This is what an allow-list
-    /// entry stores and matches on. Never printed by darkmux's own surfaces.
+    /// What an allow-list entry matches on. Never printed: #2916.
     pub node_id: String,
-    /// The node's short network name (the first label of its DNS name,
-    /// lowercased), e.g. `macbook-pro`. What refusals and `machine trust`
-    /// name the node by.
+    /// The first label of its DNS name, lowercased.
     pub name: String,
-    /// The full network DNS name without its trailing dot, when reported.
+    /// Without the trailing dot.
     pub dns_name: Option<String>,
-    /// The host name the node's OS reports, when reported.
+    /// The node's own claim, so it never identifies the node: see [`NodeIdentity::answers_to`].
     pub host_name: Option<String>,
-    /// The node's overlay addresses.
     pub addresses: Vec<IpAddr>,
-    /// Whether the provider currently sees the node online (`None` when it
-    /// does not say, as for the local node or a whois answer).
+    /// `None` when the provider does not say (the local node, a whois answer).
     pub online: Option<bool>,
-    /// The account that owns the node on the network, as the provider
-    /// names it (a display name or login), when reported. Shown by
-    /// `machine trust` so the operator can see WHOSE node they trusted.
+    /// Shown by `machine trust`, so the operator sees whose node they trusted.
     pub owner: Option<String>,
-    /// (#3560) The login name of the account that owns the node
-    /// (`UserProfile.LoginName`), exactly as the provider reports it, when it
-    /// names one: what `client serve` checks a tailnet request's user against.
+    /// `UserProfile.LoginName`, as reported. `client serve` checks a tailnet request's user against it: #3560.
     pub login: Option<String>,
 }
 
 impl NodeIdentity {
-    /// Whether `query` names this node: its short network name or its full
-    /// DNS name (with or without a trailing dot), compared
-    /// case-insensitively. Both are assigned by the network. The OS host
-    /// name is deliberately NOT matched (#2916 review): a node reports its
-    /// own host name, so any node could claim another's.
+    /// Only the names the network assigns. The OS host name is left out on purpose: a node reports its own, so
+    /// any node could claim another's. Why: #3952.
     pub fn answers_to(&self, query: &str) -> bool {
         let q = query.trim().trim_end_matches('.').to_ascii_lowercase();
         if q.is_empty() {
@@ -82,48 +45,32 @@ impl NodeIdentity {
 }
 
 impl NodeIdentity {
-    /// Whether `host` (a hostname or address as written in a config or a
-    /// roster) is this node: its network name, or one of its overlay
-    /// addresses.
     pub fn is_host(&self, host: &str) -> bool {
         self.answers_to(host) || host.trim().parse::<IpAddr>().is_ok_and(|ip| self.addresses.contains(&ip))
     }
 }
 
-/// Whether `host`, a `redis.host` as written, reaches THIS machine: a loopback
-/// address, or this machine's own overlay node by name or address. The
-/// machine's node is asked for only when the host is not loopback (a
-/// provider call costs a process spawn), and a provider that cannot answer
-/// is "no": this says a machine hosts it only on evidence.
+/// A provider that cannot answer is "no": a machine hosts it only on evidence. Why: #3022.
 pub fn host_reaches_this_machine(host: &str, local_node: impl FnOnce() -> Option<NodeIdentity>) -> bool {
     crate::roster::address_host_is_loopback(host) || local_node().is_some_and(|node| node.is_host(host))
 }
 
-/// The source of network identity. See the module doc for the three-valued
-/// answer [`IdentityProvider::identify`] gives.
 pub trait IdentityProvider: Send + Sync {
-    /// The provider value this was built from (`"tailscale"`), for messages.
     fn provider_name(&self) -> &str;
-    /// Which node is at `peer`? `Ok(None)`: no node on the overlay has that
-    /// address. `Err`: the provider could not answer.
+    /// `Ok(None)`: no node on the overlay has that address. `Err`: the provider could not answer.
     fn identify(&self, peer: IpAddr) -> Result<Option<NodeIdentity>>;
-    /// This machine's own node (its overlay addresses are what the
-    /// submission listener binds).
+    /// Its overlay addresses are what the submission listener binds.
     fn local_node(&self) -> Result<NodeIdentity>;
-    /// Every node this machine can see, itself included (`machine trust`
-    /// resolves a name through this; doctor reports from it).
+    /// This machine included.
     fn nodes(&self) -> Result<Vec<NodeIdentity>>;
 }
 
-/// Build the provider a config value names. `bin` overrides the tool's
-/// command (`fleet.identity.bin`). An unknown value is an error, and the
-/// caller treats "no provider" as "refuse everything".
+/// `bin` is `fleet.identity.bin`. An unknown value is an error, and with no provider everything is refused.
 pub fn provider_for(value: &str, bin: Option<&str>) -> Result<Box<dyn IdentityProvider>> {
     match value.trim().to_ascii_lowercase().as_str() {
         "tailscale" => {
             let bin = match bin {
                 Some(b) => b.to_string(),
-                // (#3560) Found the way every caller of the tool finds it.
                 None => crate::overlay::tool_path(),
             };
             Ok(Box::new(WhoisCli::new("tailscale", &bin)))
@@ -135,12 +82,7 @@ pub fn provider_for(value: &str, bin: Option<&str>) -> Result<Box<dyn IdentityPr
     }
 }
 
-/// The configured provider: `fleet.identity.provider` + `fleet.identity.bin`.
-///
-/// (#2947) Runs the fleet-submission preflight first: a bad enum value
-/// refuses with the standard message (value, where it was set, valid
-/// values) before any provider is built. Both sides of a submission (the
-/// daemon's listener and the sender) build their provider here.
+/// The preflight runs first, so a bad enum value is refused before any provider is built: #2947.
 pub fn configured_provider() -> Result<Box<dyn IdentityProvider>> {
     darkmux_types::config_enum::preflight(darkmux_types::config_enum::Scope::FleetSubmission)?;
     let value = darkmux_types::config_access::fleet_identity_provider()?;
@@ -148,9 +90,7 @@ pub fn configured_provider() -> Result<Box<dyn IdentityProvider>> {
     provider_for(value.as_str(), bin.as_deref())
 }
 
-/// A provider that asks the overlay network's command-line tool: `whois
-/// --json <addr>` for a connection, `status --json` for the node list. The
-/// JSON field names it reads are the tool's own.
+/// The JSON field names it reads are the tool's own.
 pub struct WhoisCli {
     provider: String,
     bin: String,
@@ -162,8 +102,7 @@ impl WhoisCli {
         Self { provider: provider.to_string(), bin: bin.to_string(), timeout: PROVIDER_CALL_TIMEOUT }
     }
 
-    /// A different per-call bound. Tests use a long one: macOS scans a
-    /// freshly written executable on its first run, which can take seconds.
+    /// For tests: macOS scans a freshly written executable on its first run, which can take seconds.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -193,16 +132,14 @@ impl IdentityProvider for WhoisCli {
         let addr = peer.to_string();
         let (ok, stdout, stderr) = self.run(&["whois", "--json", &addr])?;
         if !ok {
-            // The tool's own wording for "no node has this address". Any
-            // other failure (daemon down, logged out) is an error: the
-            // provider could not answer, which is not the same as "no".
+            // The tool's wording for "no node has this address". Any other failure is "cannot answer", never "no".
             if stderr.to_ascii_lowercase().contains("not found") {
                 return Ok(None);
             }
             bail!("`{} whois` failed: {}", self.bin, first_line(&stderr));
         }
         let node = parse_whois_json(&stdout)?;
-        // Defense in depth: an answer about some other address is no answer.
+        // An answer about some other address is no answer.
         if !node.addresses.contains(&peer) {
             bail!("the provider answered for a node that does not hold {addr}");
         }
@@ -220,12 +157,10 @@ impl IdentityProvider for WhoisCli {
     }
 }
 
-/// (#3560) Run the tool through the one bounded runner every caller shares.
 fn run_with_timeout(bin: &str, args: &[&str], timeout: Duration) -> Result<(bool, Vec<u8>, String)> {
     crate::overlay::run_bounded(bin, args, timeout)
 }
 
-/// The short network name from a DNS name: first label, lowercased.
 fn short_name(dns: &str) -> String {
     dns.trim_end_matches('.').split('.').next().unwrap_or("").to_ascii_lowercase()
 }
@@ -288,9 +223,7 @@ fn status_node(v: &serde_json::Value, users: Option<&serde_json::Value>) -> Opti
     Some(NodeIdentity { node_id, name, dns_name, host_name, addresses, online, owner, login })
 }
 
-/// Parse `status --json`: `{ "BackendState", "Self": {..}, "Peer": { k: {..} } }`,
-/// each node carrying `ID` (the stable id), `DNSName`, `HostName`,
-/// `TailscaleIPs`, `Online`. A backend that is not running is an error.
+/// `{ "BackendState", "Self": {..}, "Peer": { k: {..} } }`. A backend that is not running is an error.
 pub(crate) fn parse_status_json(raw: &[u8]) -> Result<(NodeIdentity, Vec<NodeIdentity>)> {
     let v: serde_json::Value = serde_json::from_slice(raw).context("parsing the provider's status answer")?;
     if let Some(state) = v.get("BackendState").and_then(|s| s.as_str()) {
@@ -312,10 +245,7 @@ pub(crate) fn parse_status_json(raw: &[u8]) -> Result<(NodeIdentity, Vec<NodeIde
     Ok((me, peers))
 }
 
-/// A provider that could not be built (an unknown `fleet.identity.provider`
-/// value): every question is answered with that error, so a caller that
-/// only SOMETIMES needs the provider (loopback targets never do) fails only
-/// when it does.
+/// Answers every question with why it could not be built, so a caller that never asks (loopback) never fails.
 pub struct UnavailableProvider(pub String);
 
 impl IdentityProvider for UnavailableProvider {
@@ -333,18 +263,16 @@ impl IdentityProvider for UnavailableProvider {
     }
 }
 
-/// [`configured_provider`], or an [`UnavailableProvider`] carrying why not.
 pub fn configured_provider_or_unavailable() -> Box<dyn IdentityProvider> {
     configured_provider().unwrap_or_else(|e| Box::new(UnavailableProvider(format!("{e:#}"))))
 }
 
-/// A provider with a fixed answer table, for tests (and only tests: no
-/// config value builds one).
+/// For tests only: no config value builds one.
 #[cfg(any(test, feature = "test-support"))]
 pub struct StaticIdentityProvider {
     pub local: NodeIdentity,
     pub peers: Vec<NodeIdentity>,
-    /// When set, every call fails with this message (a provider that is down).
+    /// The error every call fails with, when set.
     pub down: Option<String>,
 }
 
@@ -377,7 +305,6 @@ impl IdentityProvider for StaticIdentityProvider {
     }
 }
 
-/// A node for tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_node(node_id: &str, name: &str, addr: &str) -> NodeIdentity {
     NodeIdentity {
@@ -394,9 +321,7 @@ pub fn test_node(node_id: &str, name: &str, addr: &str) -> NodeIdentity {
 
 #[cfg(test)]
 mod tests {
-    /// (#3022) A machine hosts the fleet's Redis when its own `redis.host`
-    /// is loopback or names its own node; a host that is another node's
-    /// name or address, or a node that cannot be identified, is not it.
+    /// Why: #3022.
     #[test]
     fn a_redis_host_reaches_this_machine_only_on_evidence() {
         let me = || Some(test_node("n1", "hub", "100.64.0.1"));
@@ -410,10 +335,7 @@ mod tests {
         assert!(host_reaches_this_machine("127.0.0.1", || panic!("loopback never asks the provider")));
     }
 
-    /// (#2947) The fleet-submission preflight: a hand-edited unknown
-    /// `fleet.identity.provider` is refused when either side builds its
-    /// provider, with the registry's message (value, where it was set,
-    /// valid values), before any provider tool is run.
+    /// Why: #2947.
     #[serial_test::serial]
     #[test]
     fn configured_provider_refuses_an_unregistered_provider_value() {
@@ -496,7 +418,6 @@ mod tests {
         assert!(err.to_string().contains("not running"), "{err}");
     }
 
-    // (#3560) Finding the tool is `overlay::find_tool`, tested there.
 
     #[test]
     fn an_unknown_provider_value_builds_nothing() {
@@ -506,7 +427,6 @@ mod tests {
         assert!(provider_for(" Tailscale ", None).is_ok(), "the value is compared trimmed and case-insensitively");
     }
 
-    /// A missing tool is an error ("cannot answer"), never `Ok(None)`.
     #[test]
     fn a_missing_tool_cannot_answer() {
         let p = WhoisCli::new("tailscale", "/nonexistent/darkmux-test-no-such-tool");
@@ -514,7 +434,6 @@ mod tests {
         assert!(p.local_node().is_err());
     }
 
-    /// The tool's "not found" is `Ok(None)`; any other failure is `Err`.
     #[test]
     fn whois_not_found_is_none_and_other_failures_are_errors() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -529,14 +448,12 @@ mod tests {
         assert_eq!(WhoisCli::new("t", &nf).with_timeout(Duration::from_secs(60)).identify("100.64.0.7".parse().unwrap()).unwrap(), None);
         let down = script("down", "echo 'failed to connect to local daemon' >&2; exit 1");
         assert!(WhoisCli::new("t", &down).with_timeout(Duration::from_secs(60)).identify("100.64.0.7".parse().unwrap()).is_err());
-        // An answer for a different address is not an answer.
         let other = script("other", &format!("cat <<'EOF'\n{WHOIS}\nEOF"));
         assert!(WhoisCli::new("t", &other).with_timeout(Duration::from_secs(60)).identify("100.64.0.99".parse().unwrap()).is_err());
         assert_eq!(
             WhoisCli::new("t", &other).with_timeout(Duration::from_secs(60)).identify("100.64.0.7".parse().unwrap()).unwrap().unwrap().node_id,
             "nSTABLE1"
         );
-        // A hung tool is cut off and is an error.
         let hang = script("hang", "sleep 30");
         let start = std::time::Instant::now();
         let r = run_with_timeout(&hang, &[], Duration::from_millis(300));

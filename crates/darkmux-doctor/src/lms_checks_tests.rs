@@ -1,10 +1,5 @@
-//! (#3198) Characterization tests for the two doctor rows that read LM
-//! Studio's state against the profile registry: `check_profile_loaded_match`
-//! and `check_ram_headroom_load_projection`. Ahead of the engine facade
-//! (docs/architecture/ENGINES.md, stage 0) each pins the row an operator sees,
-//! with the registry (`DARKMUX_PROFILES`) and `lms` (`DARKMUX_LMS_BIN`) faked,
-//! and free memory from a `FakePlatform` (#3281), so the rows read the same on
-//! every OS. Nothing here reaches LM Studio.
+//! Pins the rows that read LM Studio's state against the profile registry, with the registry, `lms` and
+//! free memory all faked: nothing here reaches LM Studio: #3198.
 
 use super::*;
 use std::ffi::OsString;
@@ -18,9 +13,7 @@ const PROFILES: &str = r#"{
     "default_profile": "p"
 }"#;
 
-/// One test's fakes. `lms ps --json` prints `ps.json` and `lms ls --json`
-/// prints `ls.json`; either one missing makes that call fail. The platform
-/// reports no reclaimable memory until [`Fakes::free_gb`] sets it.
+/// `lms ps --json` prints `ps.json` and `lms ls --json` prints `ls.json`; a missing file fails that call.
 struct Fakes {
     dir: tempfile::TempDir,
     platform: darkmux_platform::FakePlatform,
@@ -33,10 +26,8 @@ fn exe(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// (#2976, #3444) Runs a no-op at `path` once, so the fake written there
-/// next pays macOS's first-exec scan here, outside every bounded call under
-/// test. Writing over it keeps the file (and its scanned state). It leaves
-/// `<path>.warm` behind as the trace that it ran.
+/// macOS scans a fresh executable on its first exec, for seconds on a loaded host: pay it here, outside every
+/// bounded call. Writing over the file keeps it scanned: #2976, #3444.
 fn warm(path: &Path) {
     exe(path, "#!/bin/sh\n: > \"$0.warm\"\n");
     let ran = std::process::Command::new(path).status().expect("warming the fake lms");
@@ -86,13 +77,12 @@ impl Fakes {
         self
     }
 
-    /// `free_gb` GiB reclaimable, as the platform reports it.
+    /// In GiB, as the platform reports it.
     fn free_gb(mut self, free_gb: u64) -> Self {
         self.platform.reclaimable_memory_bytes = Some(free_gb * 1024 * 1024 * 1024);
         self
     }
 
-    /// The load-projection row against this test's platform.
     fn projection(&self) -> Check {
         check_ram_headroom_load_projection(&self.platform)
     }
@@ -124,7 +114,6 @@ fn ps(rows: &[(&str, &str)]) -> String {
     format!("[{}]", rows.iter().map(|(i, m)| row(i, m)).collect::<Vec<_>>().join(","))
 }
 
-// ─── check_profile_loaded_match ─────────────────────────────────────
 
 #[serial_test::serial]
 #[test]
@@ -163,10 +152,7 @@ fn profile_match_passes_naming_every_profile_whose_default_model_is_loaded() {
     assert!(c.hint.is_none());
 }
 
-/// (Contract 4) A profile matches only on the instance a dispatch would
-/// use: darkmux's own at the profile's window or more. A copy darkmux did
-/// not load never matches, and neither does darkmux's own below the window;
-/// each is named with the window it is loaded at.
+/// Contract 4.
 #[serial_test::serial]
 #[test]
 fn profile_match_never_counts_a_user_copy_or_an_undersized_instance() {
@@ -198,7 +184,6 @@ fn profile_match_warns_when_only_a_non_default_model_is_loaded() {
     assert!(c.hint.as_deref().is_some_and(|h| h.contains("primary model id matches")), "{:?}", c.hint);
 }
 
-// ─── check_ram_headroom_load_projection ─────────────────────────────
 
 const PROJECTION: &str = "RAM headroom (load projection)";
 
@@ -247,10 +232,7 @@ fn projection_passes_when_the_active_profile_is_fully_resident_as_darkmuxs_own_i
     assert_eq!(c.message, "active profile `p` fully resident");
 }
 
-/// (Contract 4) A copy darkmux did not load is not resident for the
-/// projection: a dispatch loads darkmux's own beside it, so it is counted
-/// as still to load, and a profile whose default model is resident only so
-/// is not the active one.
+/// Contract 4: a dispatch loads darkmux's own copy beside the user's, so it is still to load.
 #[serial_test::serial]
 #[test]
 fn projection_counts_a_user_copy_as_still_to_load() {
@@ -272,7 +254,7 @@ fn projection_counts_each_unloaded_model_by_its_catalog_size_or_says_unknown() {
         .catalog(r#"[{"modelKey":"helper","type":"llm","sizeBytes":5000000000}]"#)
         .free_gb(64);
     let c = f.projection();
-    // (#3780) `extra` has no size, so ~5.0 GB is a lower bound: a Warn, not a Pass.
+    // `extra` has no size, so ~5.0 GB is a lower bound: #3780.
     assert_eq!(c.status, Status::Warn, "{}", c.message);
     assert!(c.message.contains("loading rest of profile `p` would consume ~5.0 GB (helper ~5.0 GB, extra (size unknown))"), "{}", c.message);
     assert!(c.message.contains("could not size 1 model"), "{}", c.message);
@@ -283,8 +265,8 @@ fn projection_counts_each_unloaded_model_by_its_catalog_size_or_says_unknown() {
 fn projection_reports_every_size_unknown_when_the_catalog_fails() {
     let f = Fakes::new(Some(PROFILES)).loaded(&ps(&[("darkmux:big", "big")])).free_gb(64);
     let c = f.projection();
-    // A failed catalog is a partial picture, not a missing row; and (#3780)
-    // a ~0.0 GB projection that sized nothing never passes.
+    // A failed catalog is a partial picture, not a missing row, and a ~0.0 GB projection that sized nothing
+    // never passes: #3780.
     assert_eq!(c.status, Status::Warn, "{}", c.message);
     assert!(c.message.contains("~0.0 GB (helper (size unknown), extra (size unknown))"), "{}", c.message);
     assert!(c.message.contains("could not size 2 models"), "{}", c.message);
@@ -302,17 +284,13 @@ fn projection_fails_when_the_rest_of_the_profile_would_not_fit() {
     assert!(c.message.ends_with("— load would swap or OOM"), "{}", c.message);
 }
 
-/// An `lms ps --json` row with the memory the instance holds.
 fn row_holding(identifier: &str, model: &str, context: u64, size_bytes: u64) -> String {
     format!(
         r#"{{"identifier":"{identifier}","modelKey":"{model}","status":"idle","contextLength":{context},"sizeBytes":{size_bytes}}}"#
     )
 }
 
-/// An undersized darkmux instance is reloaded, and a dispatch unloads it
-/// first: the memory it holds comes back before the new load, so it is
-/// credited to what is reclaimable. A reload that does not fit even then
-/// still fails.
+/// A dispatch unloads the undersized instance first, so its memory comes back before the new load.
 #[serial_test::serial]
 #[test]
 fn projection_credits_an_undersized_instance_with_the_memory_its_reload_frees() {
@@ -343,13 +321,8 @@ fn projection_skips_when_free_memory_cannot_be_read() {
     assert_eq!(skipped(&f.projection()), "could not read reclaimable memory on this machine");
 }
 
-// ─── check_unpriceable_residents ────────────────────────────────────
 
-/// (#3444) The fake `lms` has run once before any test reads through it.
-/// macOS scans a freshly written executable on its first exec, which took
-/// 2.4 s to 32 s on a loaded host (#2976); the ledger gives `lms ps` 5 s,
-/// and a first exec inside that bound read as "residents unknown", so a row
-/// that should warn passed.
+/// A first exec inside the ledger's 5 s bound read as "residents unknown", so the row passed: #3444.
 #[serial_test::serial]
 #[test]
 fn the_fake_lms_has_run_once_before_a_test_reads_through_it() {
@@ -357,8 +330,7 @@ fn the_fake_lms_has_run_once_before_a_test_reads_through_it() {
     assert!(f.dir.path().join("bin").join("lms.warm").exists(), "the first exec is left to the bounded call under test");
 }
 
-/// (#316 stage 3.6) The row reads the local engine's ledger: a resident with
-/// no catalog size and no readable weights is named as unpriceable.
+/// Why: #316.
 #[serial_test::serial]
 #[test]
 fn unpriceable_residents_names_a_resident_the_ledger_cannot_price() {

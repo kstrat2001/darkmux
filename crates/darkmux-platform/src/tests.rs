@@ -24,8 +24,6 @@ fn an_os_with_no_strategy_of_its_own_changes_nothing() {
     );
 }
 
-/// `current()` is the one place an OS is named: it must hand back the
-/// strategy for the OS this binary was built for.
 #[test]
 fn current_is_the_strategy_for_the_build_target() {
     let expected = match std::env::consts::OS {
@@ -57,9 +55,7 @@ fn macos_and_other_run_the_container_as_the_images_own_user() {
     assert_eq!(OtherPlatform.container_user(), ContainerUser::Image);
 }
 
-/// On Linux the bind mounts keep the host's ownership, so the container runs
-/// as the host user; off Linux there is no `/proc` to read and the answer
-/// falls back to the image's user rather than guessing.
+/// Off Linux there is no `/proc` to read, so the answer falls back to the image's user.
 #[test]
 fn linux_runs_the_container_as_the_host_user() {
     let answer = LinuxPlatform.container_user();
@@ -151,8 +147,6 @@ fn a_fake_answers_the_container_user_the_test_set() {
     );
 }
 
-/// macOS's identity is the `IOPlatformUUID`, parsed from `ioreg` exactly as
-/// `darkmux-hardware` did before this moved here.
 #[test]
 fn parses_io_platform_uuid_from_sample() {
     let sample = r#"
@@ -171,17 +165,13 @@ fn parse_uuid_none_when_absent() {
         crate::macos::parse_io_platform_uuid("no uuid here\nother stuff"),
         None
     );
-    // An empty value must NOT leak as Some("") — the #640 contract hinges
-    // on None-vs-name, so an empty identity would be a silent downstream
-    // bug (treated as a valid-but-blank machine).
+    // An empty identity would read as a valid machine with a blank name: #640.
     assert_eq!(
         crate::macos::parse_io_platform_uuid("\"IOPlatformUUID\" = \"\"\n"),
         None
     );
 }
 
-/// What would identify a Mac is read from the same `ioreg` output: its
-/// serial as well as its UUID, each only when it has a value.
 #[test]
 fn reads_a_serial_number_beside_the_uuid() {
     let sample = "    \"IOPlatformUUIDExtra\" = \"nope\"\n    \"IOPlatformSerialNumber\" = \"C02XYZ123\"\n";
@@ -191,7 +181,6 @@ fn reads_a_serial_number_beside_the_uuid() {
     assert_eq!(crate::macos::parse_io_platform_value("\"IOPlatformSerialNumber\" without a value", "IOPlatformSerialNumber"), None);
 }
 
-/// A device-tree string ends in NUL; a command's output in a newline. Neither is part of the value.
 #[test]
 fn trimmed_drops_nul_and_whitespace_and_reads_empty_as_nothing() {
     assert_eq!(crate::trimmed("C02XYZ123\0").as_deref(), Some("C02XYZ123"));
@@ -199,21 +188,18 @@ fn trimmed_drops_nul_and_whitespace_and_reads_empty_as_nothing() {
     assert_eq!(crate::trimmed("\0\n"), None);
 }
 
-/// Only a fake that is told what identifies it says so; an OS with no strategy reads nothing.
 #[test]
 fn identifying_strings_come_from_the_platform() {
     let fake = crate::fake::FakePlatform { identifying_strings: vec!["C02XYZ123".into()], ..Default::default() };
     assert_eq!(fake.identifying_strings(), vec!["C02XYZ123".to_string()]);
     assert!(crate::fake::FakePlatform::default().identifying_strings().is_empty());
     assert!(crate::other::OtherPlatform.identifying_strings().is_empty());
-    // Each OS's own reading, wherever the tests run: never a blank or padded value.
+    // Each OS's own reading, wherever the tests run.
     for found in [crate::macos::MacPlatform.identifying_strings(), crate::linux::LinuxPlatform.identifying_strings()] {
         assert!(found.iter().all(|s| crate::trimmed(s).as_deref() == Some(s.as_str())), "{found:?}");
     }
 }
 
-/// Linux's identity is the install's `/etc/machine-id`: 32 lowercase hex
-/// characters. Anything else is no identity, never a guess.
 #[test]
 fn a_linux_machine_id_is_32_hex_characters() {
     let id = "4c6f6d6172636879626f6f6b30303031";
@@ -261,9 +247,6 @@ fn a_fake_answers_the_machine_uid_the_test_set() {
     assert_eq!(fake.machine_uid().as_deref(), Some("uid-1"));
 }
 
-/// Under Asahi the chip comes from the device tree's `compatible`, named the
-/// way macOS's `machdep.cpu.brand_string` names it, so a dual-boot Mac reads
-/// the same on both sides.
 #[test]
 fn an_apple_chip_is_named_from_the_device_tree() {
     let m2 = "apple,j493\0apple,t8112\0apple,arm-platform\0";
@@ -327,9 +310,6 @@ fn this_linux_machine_names_its_chip() {
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// Linux reports usable memory (`MemTotal`), less than what is installed:
-/// firmware and the kernel keep a share. Rounded UP to a whole GiB, it reads
-/// as the machine is sold, the way macOS's `hw.memsize` does.
 #[test]
 fn linux_installed_ram_rounds_memtotal_up_to_a_whole_gib() {
     let m2_8gb = "MemTotal:        7715696 kB\nMemFree:          823140 kB\n";
@@ -364,8 +344,6 @@ fn this_linux_machine_reports_installed_ram() {
     }
 }
 
-/// (#3277 review) Without systemd's `/etc/machine-id`, D-Bus's copy is read;
-/// an invalid first file is skipped, not taken.
 #[test]
 fn the_machine_id_falls_back_to_the_dbus_copy() {
     let dir = tempfile::tempdir().unwrap();
@@ -377,18 +355,17 @@ fn the_machine_id_falls_back_to_the_dbus_copy() {
     assert_eq!(crate::linux::first_machine_id(&[&etc, &dbus]).as_deref(), Some(id), "etc invalid");
     std::fs::write(&etc, "fedcba9876543210fedcba9876543210\n").unwrap();
     assert_eq!(crate::linux::first_machine_id(&[&etc, &dbus]).as_deref(), Some("fedcba9876543210fedcba9876543210"), "etc first");
-    // (#3277 re-review) The real list reads systemd's id first.
+    // The real list reads systemd's id first.
     assert_eq!(crate::linux::MACHINE_ID_PATHS, ["/etc/machine-id", "/var/lib/dbus/machine-id"]);
 }
 
-// ── host readings for the machine lens (observation only) ──
 
 #[test]
 fn per_cpu_ticks_come_from_proc_stat_in_cpu_order() {
     let stat = "cpu  10 1 5 100 2 1 1 0 0 0\ncpu0 4 1 2 50 1 0 0 0 0 0\ncpu1 6 0 3 50 1 1 1 0 0 0\nintr 123\n";
     let ticks = crate::linux::cpu_ticks_from_stat(stat).unwrap();
     assert_eq!(ticks.len(), 2, "the aggregate `cpu` line is not a core");
-    // system folds in irq + softirq; idle folds in iowait.
+    // system folds in irq and softirq; idle folds in iowait.
     assert_eq!(
         ticks[0],
         CpuTicks {
@@ -410,27 +387,24 @@ fn per_cpu_ticks_come_from_proc_stat_in_cpu_order() {
     assert_eq!(crate::linux::cpu_ticks_from_stat("intr 1\n"), None);
 }
 
-/// Tiers, the shape macOS's `hw.perflevelN` reports, read from `cpufreq`
-/// policies (`(online cpus, capacity, kHz)`).
+/// Policies are `(online cpus, capacity, kHz)`.
 fn tiers(policies: Vec<(Vec<usize>, Option<u64>, Option<u64>)>, online: usize) -> Vec<(String, usize, Option<u32>)> {
     let online: Vec<usize> = (0..online).collect();
     crate::linux::tiers_from_policies(policies, &online).into_iter().map(|(c, mhz)| (c.name, c.logical_cpus, mhz)).collect()
 }
 
-/// Each tier's tick positions, for `online` CPU numbers.
 fn positions(policies: Vec<(Vec<usize>, Option<u64>, Option<u64>)>, online: &[usize]) -> Vec<(String, Vec<usize>)> {
     crate::linux::tiers_from_policies(policies, online).into_iter().map(|(c, _)| (c.name, c.tick_positions)).collect()
 }
 
-/// An M1 or M2: E cores first, then P cores, fastest tier first.
+/// An M1 or M2 numbers its E cores first.
 #[test]
 fn asahi_tiers_are_fastest_first_with_their_mhz() {
     let t = tiers(vec![(vec![0, 1, 2, 3], Some(571), Some(600_000)), (vec![4, 5, 6, 7], Some(1024), Some(1_968_000))], 8);
     assert_eq!(t, vec![("Performance".into(), 4, Some(1968)), ("Efficiency".into(), 4, Some(600))]);
 }
 
-/// (#3279 review F2) An M1 Pro's two P-clusters are one Performance tier, so
-/// each tier's busy percent and MHz come from its own CPUs.
+/// An M1 Pro. Why: #3279.
 #[test]
 fn equal_capacity_clusters_are_one_tier() {
     let t = tiers(
@@ -444,16 +418,14 @@ fn equal_capacity_clusters_are_one_tier() {
     assert_eq!(t, vec![("Performance".into(), 8, Some(2500)), ("Efficiency".into(), 2, Some(600))]);
 }
 
-/// (#3279 review F3) x86's one policy per CPU, with no `cpu_capacity`, is
-/// one "CPU" tier, not one cluster per CPU.
+/// x86's `intel_pstate`. Why: #3279.
 #[test]
 fn one_policy_per_cpu_with_no_capacity_is_one_cpu_tier() {
     let t = tiers((0..4).map(|c| (vec![c], None, Some(2_000_000 + c as u64 * 1000))).collect(), 4);
     assert_eq!(t, vec![("CPU".into(), 4, Some(2001))]);
 }
 
-/// (#3279 re-review F1) An M1 Ultra numbers die 0's E and P cores, then
-/// die 1's: each tier names its own CPUs' positions, not a block.
+/// An M1 Ultra numbers die 0's E and P cores, then die 1's. Why: #3279.
 #[test]
 fn a_tier_split_across_dies_names_its_own_cpus() {
     let p = |cpus: std::ops::Range<usize>, cap| (cpus.collect::<Vec<_>>(), Some(cap), None);
@@ -463,8 +435,7 @@ fn a_tier_split_across_dies_names_its_own_cpus() {
     assert_eq!(t, vec![("Performance".into(), perf), ("Efficiency".into(), vec![0, 1, 10, 11])]);
 }
 
-/// An offline CPU has no `/proc/stat` line, so positions skip it: with cpu1
-/// offline, cpu2 is at position 1.
+/// With cpu1 offline, cpu2 is at position 1: `/proc/stat` skips it.
 #[test]
 fn positions_follow_the_online_cpus() {
     let t = positions(vec![(vec![0, 2], Some(512), None), (vec![3, 4], Some(1024), None)], &[0, 2, 3, 4]);
@@ -474,15 +445,13 @@ fn positions_follow_the_online_cpus() {
     assert_eq!(gone, vec![("Efficiency".into(), vec![0])]);
 }
 
-/// `/proc/stat`'s CPU numbers; the aggregate `cpu` line is not one.
 #[test]
 fn online_cpus_come_from_proc_stat() {
     let stat = "cpu  10 1 5 100\ncpu0 4 1 2 50\ncpu2 6 0 3 50\nintr 1\n";
     assert_eq!(crate::linux::online_cpus_from_stat(stat), vec![0, 2]);
 }
 
-/// (#3279 review F1) No `cpufreq` (a VM, a container): one "CPU" tier of
-/// every online CPU, its MHz unknown; nothing when no CPU was read.
+/// A VM or a container.
 #[test]
 fn no_cpufreq_is_one_tier_of_the_online_cpus() {
     assert_eq!(tiers(vec![], 4), vec![("CPU".into(), 4, None)]);
@@ -529,8 +498,7 @@ fn this_linux_machine_reads_its_cpus_and_memory() {
     }
 }
 
-/// macOS reads these through darkmux-crew's mach probe until that moves
-/// here; its strategy answers nothing, so nothing changes on a Mac.
+/// darkmux-crew's probes answer these on a Mac.
 #[test]
 fn macos_and_other_leave_host_readings_to_their_existing_paths() {
     assert!(MacPlatform.cpu_clusters().is_empty() && MacPlatform.cpu_ticks().is_none());
@@ -538,8 +506,6 @@ fn macos_and_other_leave_host_readings_to_their_existing_paths() {
     assert!(OtherPlatform.cpu_ticks().is_none() && OtherPlatform.memory_snapshot().is_none());
 }
 
-/// A battery from `/sys/class/power_supply`: the Battery supply's charge,
-/// status and current, and whether any Mains supply is online.
 #[test]
 fn a_linux_battery_comes_from_power_supply() {
     let full_on_ac = crate::linux::battery_from_supply(
@@ -582,10 +548,7 @@ fn this_linux_machine_reports_a_frequency_per_cluster() {
     assert!(MacPlatform.cpu_cluster_mhz().is_empty() && OtherPlatform.cpu_cluster_mhz().is_empty());
 }
 
-// ── #3281: reclaimable memory, the doctor's RAM headroom figure ──────────
 
-/// macOS: free plus inactive pages from `vm_stat`, times the page size. The
-/// reader doctor ran before, moved.
 #[test]
 fn macos_reclaimable_is_free_plus_inactive_pages() {
     let vm_stat = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
@@ -593,12 +556,11 @@ fn macos_reclaimable_is_free_plus_inactive_pages() {
                    Pages active:                            500000.\n\
                    Pages inactive:                           50000.\n";
     assert_eq!(macos::reclaimable_from_vm_stat(vm_stat, 16_384), Some(150_000 * 16_384));
-    // A field vm_stat printed but that does not parse is no figure at all.
+    // Printed but unparseable.
     assert_eq!(macos::reclaimable_from_vm_stat("Pages free:   .\n", 16_384), None);
 }
 
-/// (#3769) Output without both labeled lines is unknown, never 0 bytes free:
-/// 0 would have `make_room` evict every idle resident and then refuse.
+/// 0 bytes free would have `make_room` evict every idle resident and then refuse: #3769.
 #[test]
 fn macos_reclaimable_is_unknown_without_both_labeled_lines() {
     assert_eq!(macos::reclaimable_from_vm_stat("", 16_384), None);
@@ -615,13 +577,11 @@ fn vm_stat_page_counts_ignore_separators() {
     assert_eq!(macos::parse_pages_field("        ."), None);
 }
 
-/// Linux: `MemAvailable`, the kernel's own estimate of what can be handed
-/// out without swapping, reclaimable cache included.
 #[test]
 fn linux_reclaimable_is_memavailable() {
     let meminfo = "MemTotal:       16000000 kB\nMemFree:         1000000 kB\nMemAvailable:    9000000 kB\n";
     assert_eq!(linux::reclaimable_from_meminfo(meminfo), Some(9_000_000 * 1024));
-    // A kernel too old to report MemAvailable gives no figure, not MemFree.
+    // A kernel too old to report MemAvailable.
     assert_eq!(linux::reclaimable_from_meminfo("MemTotal: 16000000 kB\nMemFree: 1000000 kB\n"), None);
 }
 
@@ -642,8 +602,6 @@ fn this_linux_machine_reports_reclaimable_memory() {
     assert!(LinuxPlatform.reclaimable_memory_bytes().is_some_and(|b| b > 0));
 }
 
-/// (#3200) Field 22 of `/proc/<pid>/stat`, past a `comm` that holds spaces
-/// and a `)`.
 #[test]
 fn linux_start_time_is_field_22_after_the_last_paren() {
     let stat = "4242 (tmux: server) a) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 200";
@@ -651,8 +609,6 @@ fn linux_start_time_is_field_22_after_the_last_paren() {
     assert_eq!(linux::start_ticks_from_proc_stat("garbage"), None);
 }
 
-/// (#3200) The host's own strategy reads this process's start time, stably,
-/// and a pid with no process reads as `None`.
 #[cfg(unix)]
 #[test]
 fn the_current_strategy_reads_a_live_process_start_time_and_none_for_no_process() {
@@ -674,7 +630,6 @@ fn the_fake_answers_only_the_stamps_the_test_set() {
     assert_eq!(fake.process_start_stamp(8), None);
 }
 
-/// (#3200) The pid-namespace link parses to its inode, and only that shape.
 #[test]
 fn linux_pid_namespace_is_the_ns_links_inode() {
     assert_eq!(linux::pid_namespace_from_link("pid:[4026531836]").as_deref(), Some("pid:4026531836"));
@@ -686,14 +641,12 @@ fn linux_pid_namespace_is_the_ns_links_inode() {
     assert_eq!(fake.pid_namespace().as_deref(), Some("ns"));
 }
 
-// ── #3331: power and board sensors from hwmon ───────────────────────────
 
 fn hwmon(chip: &str, sensor: &str, label: Option<&str>, value: i64) -> crate::linux::HwmonInput {
     crate::linux::HwmonInput { chip: chip.into(), sensor: sensor.into(), label: label.map(Into::into), value }
 }
 
-/// What darkbook's hwmon read on 2026-10-22 (13-inch M2 MacBook Pro, on
-/// battery, idle), trimmed to one input of each kind.
+/// A 13-inch M2 MacBook Pro on battery, idle (2026-10-22), trimmed to one input of each kind.
 fn darkbook_hwmon() -> Vec<crate::linux::HwmonInput> {
     vec![
         hwmon("macsmc_battery", "temp1", Some("temp"), 36_800),
@@ -738,8 +691,7 @@ fn a_label_two_chips_share_is_keyed_by_chip() {
     assert!(crate::linux::board_sensors_from_hwmon(&[hwmon("tas2764", "temp1", None, 31_000)]).is_none());
 }
 
-/// (#3621) One host sample reads hwmon once: power and sensors come from
-/// the same read.
+/// Why: #3621.
 #[test]
 fn one_board_reading_reads_hwmon_once_for_power_and_sensors() {
     let reads = std::cell::Cell::new(0);
@@ -752,8 +704,7 @@ fn one_board_reading_reads_hwmon_once_for_power_and_sensors() {
     assert_eq!(r.sensors, crate::linux::board_sensors_from_hwmon(&darkbook_hwmon()));
 }
 
-/// (#3621) The kinds left unread are kinds no answer uses: the same inputs
-/// with every voltage and current dropped give the same board reading.
+/// Why: #3621.
 #[test]
 fn the_hwmon_kinds_left_unread_change_no_board_reading() {
     let mut all = darkbook_hwmon();
@@ -818,10 +769,7 @@ fn only_the_mac_has_a_keychain_to_keep_a_secret_in() {
     }
 }
 
-/// (#3400 review) `security -i` cuts a line at about 4095 bytes and runs
-/// the rest as a new command, so a store's command line must be one short
-/// line: anything else is refused before `security` runs, and the refusal
-/// says nothing of the secret. Pure: no test runs `security`.
+/// `security -i` runs what follows its cut, at about 4095 bytes, as a new command: #3400.
 #[test]
 fn a_keychain_store_is_one_short_command_line() {
     let line = crate::macos::security_store_line("darkmux-evals-token", "kain@http://evals.localhost:3419", "secret-value").unwrap();
@@ -862,8 +810,7 @@ fn an_asahi_machine_is_named_by_the_size_apple_sold() {
     assert_eq!(crate::linux::sold_size_on_apple(63), 64);
 }
 
-/// A Mac's buy-time config as `sysctl` and `ioreg` print it on an M5 Max:
-/// level 0 is its six Super cores, level 1 its twelve Performance cores.
+/// As an M5 Max prints it: six Super cores, then twelve Performance cores.
 #[test]
 fn macos_machine_config_reads_perf_levels_gpu_cores_and_model() {
     let head = "hw.model: Mac17,7\nhw.nperflevels: 2\n";
@@ -872,8 +819,7 @@ fn macos_machine_config_reads_perf_levels_gpu_cores_and_model() {
     assert_eq!(crate::macos::sysctl_value(head, "hw.memsize"), None);
     let levels = "hw.perflevel0.name: Super\nhw.perflevel0.physicalcpu: 6\nhw.perflevel1.name: Performance\nhw.perflevel1.physicalcpu: 12\n";
     assert_eq!(crate::macos::perf_levels_from_sysctl(levels, 2), vec![("Super".to_string(), 6), ("Performance".to_string(), 12)]);
-    // A level with no core count is not reported as zero, and with one level
-    // unread the rest is not reported as the whole machine.
+    // With one level unread, the rest is not reported as the whole machine.
     assert_eq!(crate::macos::perf_levels_from_sysctl("hw.perflevel0.name: Super\n", 1), vec![]);
     assert_eq!(crate::macos::perf_levels_from_sysctl("hw.perflevel0.name: Super\nhw.perflevel0.physicalcpu: 6\n", 2), vec![]);
     let ioreg = "+-o AGXAcceleratorG17X  <class AGXAcceleratorG17X, id 0x1000003a5>\n    {\n      \"gpu-core-count\" = 40\n      \"IOClass\" = \"AGXAcceleratorG17X\"\n    }\n";
@@ -889,11 +835,7 @@ fn other_platforms_report_no_machine_config() {
     assert_eq!(FakePlatform { machine_config: config.clone(), ..FakePlatform::default() }.machine_config(), config);
 }
 
-/// (#3448, moved from the residency ledger) macOS reads a process's
-/// physical footprint (`proc_pid_rusage`'s `ri_phys_footprint`, a frozen
-/// ABI): a plausible figure for this process, `None` for no process. A
-/// wrong field offset would read as 0 or an absurd figure. Every other
-/// strategy reads nothing, as the ledger did off macOS.
+/// A wrong field offset would read as 0 or an absurd figure.
 #[test]
 fn the_current_strategy_reads_this_process_footprint_on_macos_and_nothing_elsewhere() {
     let own = current().process_footprint(std::process::id());
@@ -914,9 +856,6 @@ fn the_fake_answers_only_the_footprints_the_test_set() {
     assert_eq!(fake.process_footprint(8), None);
 }
 
-/// (#3453) Where an XDG-layout tool keeps per-user data: `$XDG_DATA_HOME`
-/// when it is an absolute path, else `~/.local/share`; a relative or empty
-/// `XDG_DATA_HOME` is ignored, as the base-directory spec says.
 #[test]
 fn xdg_data_home_is_the_env_when_absolute_else_local_share() {
     use std::ffi::OsString;
@@ -930,9 +869,7 @@ fn xdg_data_home_is_the_env_when_absolute_else_local_share() {
     assert_eq!(xdg_data_home_from(None, Some("".into())), None);
 }
 
-/// (#3453) macOS and Linux both answer the XDG location from this process's
-/// environment (rec keeps its install there on both); an OS with no strategy
-/// answers none; the fake answers what the test set.
+/// rec keeps its install there on macOS and Linux: #3453.
 #[test]
 fn each_strategy_answers_the_xdg_data_home() {
     let env = xdg_data_home_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"));
@@ -945,8 +882,6 @@ fn each_strategy_answers_the_xdg_data_home() {
     assert_eq!(FakePlatform::default().xdg_data_home(), None);
 }
 
-/// (#3453 review) `lsof -Fp`'s answer is one `p<pid>` line per process
-/// (other field lines ignored); nothing listening is an empty list.
 #[test]
 fn lsof_pid_lines_parse_to_the_listening_pids() {
     assert_eq!(crate::pids_from_lsof_fp("p42854\nf3\np42855\nf7\n"), vec![42854, 42855]);
@@ -954,9 +889,7 @@ fn lsof_pid_lines_parse_to_the_listening_pids() {
     assert_eq!(crate::pids_from_lsof_fp("pnope\nf3\n"), Vec::<u32>::new());
 }
 
-/// (#3453 review) `/proc/net/tcp{,6}`: the inodes of the sockets in LISTEN
-/// (`0A`) on `port`, whatever address they bound; another port or state is
-/// not one. A socket fd's link names its inode.
+/// Why: #3453.
 #[test]
 fn proc_net_tcp_listeners_on_a_port_are_read_by_inode() {
     let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
@@ -970,10 +903,7 @@ fn proc_net_tcp_listeners_on_a_port_are_read_by_inode() {
     assert_eq!(crate::linux::socket_inode("pipe:[41231]"), None);
 }
 
-/// (#3453 review) Who listens on a loopback port, and a process's group,
-/// asked of this host's strategy: this test's own listener is this process,
-/// in this process's group; an unbound port has no listener. An OS with no
-/// strategy cannot say; the fake answers what the test set.
+/// Why: #3453.
 #[test]
 fn the_host_names_a_ports_listener_and_a_process_group() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -991,9 +921,6 @@ fn the_host_names_a_ports_listener_and_a_process_group() {
     assert_eq!((fake.tcp_listeners(port), fake.tcp_listeners(1), fake.process_group(7)), (Some(vec![7]), Some(vec![]), Some(5)));
 }
 
-/// `lsof -Fpn`: every process holding a peer's end of a connection to the
-/// listener, from the name lines that run from a peer to the listener; the
-/// listener's own ends (the reverse direction) and other ports are not.
 #[test]
 fn lsof_names_the_process_at_each_peers_end() {
     let local: std::net::SocketAddr = "127.0.0.1:8767".parse().unwrap();
@@ -1008,10 +935,7 @@ fn lsof_names_the_process_at_each_peers_end() {
     assert!(crate::peers_from_lsof_fpn("", local).is_empty());
 }
 
-/// `/proc/net/tcp{,6}`: every ESTABLISHED socket whose other end is the
-/// listener, by its own end; the listener's own sockets (the reverse), a
-/// LISTEN socket and another port are not. A dual-stack client's socket in
-/// `tcp6` shows its v4-mapped address.
+/// A dual-stack client's socket in `tcp6` shows its v4-mapped address: #3498.
 #[test]
 fn proc_net_tcp_names_the_socket_at_each_peers_end() {
     let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
@@ -1028,9 +952,6 @@ fn proc_net_tcp_names_the_socket_at_each_peers_end() {
     assert_eq!(crate::linux::connected_to(table6, local), vec![(peer, 51233)]);
 }
 
-/// A `/proc/net/tcp{,6}` address reads as IPv4 from 8 hex digits, as IPv6
-/// from 32 (a v4-mapped one as its IPv4 address); anything else, and a row
-/// that is not ESTABLISHED or does not read whole, is no connection.
 #[test]
 fn proc_net_addresses_and_rows_read_whole_or_not_at_all() {
     use crate::linux::{established, proc_net_addr};
@@ -1049,10 +970,7 @@ fn proc_net_addresses_and_rows_read_whole_or_not_at_all() {
     assert_eq!(established("   1: 0100007F:D431"), None, "too short");
 }
 
-/// This host's strategy names the process at the other end of every
-/// loopback connection to a listener at once: here, this test's own process
-/// for both of two connections. An OS with no strategy cannot say; the fake
-/// answers what the test set.
+/// Why: #3498.
 #[test]
 fn the_host_names_the_process_at_each_loopback_connections_other_end() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1069,7 +987,6 @@ fn the_host_names_the_process_at_each_loopback_connections_other_end() {
     assert_eq!(fake.tcp_peers_of(local), Some(vec![(want[0].0, 7)]));
 }
 
-// ── memory pressure: the kernel's level, swap, and the compressor ────────
 
 #[test]
 fn macos_pressure_level_is_the_kernels_one_two_four() {
@@ -1108,9 +1025,7 @@ fn the_compressor_figure_is_the_fuller_of_its_limits() {
     assert_eq!(macos::fuller_pct(&[(Some(30), Some(10))]), Some(100), "capped");
 }
 
-/// The raw sysctl values of the 11-10 panic: the kernel's level still
-/// normal, the compressor at 97% of its segments limit and 60% of its
-/// compressed-pages limit, 24 GiB of swap in use of 45 GiB allocated.
+/// From the 2026-11-10 kernel panic: 97% of the segments limit while the level still read normal: #3541.
 fn panic_sysctls() -> macos::PressureSysctls {
     let swap: Vec<u8> = [45u64 << 30, 21u64 << 30, 24u64 << 30, 0].iter().flat_map(|w| w.to_ne_bytes()).collect();
     macos::PressureSysctls {
@@ -1128,8 +1043,7 @@ fn a_macs_raw_sysctls_become_its_pressure_reading() {
     assert_eq!(p.compressor_segments_pct, Some(97), "the panic's segments figure, on its own");
     assert_eq!(p.compressor_pct, Some(97), "the fuller of segments (97%) and pages (60%)");
     assert_eq!((p.swap_used_bytes, p.swap_free_bytes), (Some(24 << 30), Some(21 << 30)));
-    // Pages fuller than segments: the fuller figure follows the pages, the
-    // segments figure stays the segments'.
+    // Pages fuller than segments.
     let pages = macos::PressureSysctls { segments: (Some(10), Some(100)), pages: (Some(95), Some(100)), ..panic_sysctls() };
     let p = macos::pressure_from_sysctls(&pages).unwrap();
     assert_eq!((p.compressor_pct, p.compressor_segments_pct), (Some(95), Some(10)));
@@ -1139,8 +1053,7 @@ fn a_macs_raw_sysctls_become_its_pressure_reading() {
 fn a_macs_missing_or_unknown_sysctls_are_no_figure_never_a_stand_in() {
     let none = macos::PressureSysctls { level: None, swapusage: None, segments: (None, None), pages: (None, None) };
     assert_eq!(macos::pressure_from_sysctls(&none), None, "nothing read is no reading");
-    // A level the kernel does not define, a zero limit and a short swap
-    // struct each leave their figure out; what was read stays.
+    // Each unusable value leaves only its own figure out.
     let partial = macos::PressureSysctls {
         level: Some(3),
         swapusage: Some(vec![0u8; 20]),
@@ -1152,7 +1065,7 @@ fn a_macs_missing_or_unknown_sysctls_are_no_figure_never_a_stand_in() {
     assert_eq!((p.compressor_pct, p.compressor_segments_pct), (Some(50), None));
     let swap_only = macos::PressureSysctls { swapusage: panic_sysctls().swapusage, ..none };
     assert_eq!(macos::pressure_from_sysctls(&swap_only).and_then(|p| p.swap_used_bytes), Some(24 << 30));
-    // Saturating: a count past its limit is capped at 100%, never wraps.
+    // Capped at 100%, never wraps.
     let over = macos::PressureSysctls { level: None, swapusage: None, segments: (Some(u64::MAX), Some(3)), pages: (None, None) };
     assert_eq!(macos::pressure_from_sysctls(&over).and_then(|p| p.compressor_segments_pct), Some(100));
 }
@@ -1174,22 +1087,18 @@ fn an_os_with_no_strategy_reads_no_pressure_and_a_fake_answers_what_was_set() {
     assert_eq!(fake.memory_pressure(), Some(set));
 }
 
-/// On a Mac the live reading names a level the kernel defines.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_mac_reads_its_own_pressure_level() {
     let p = MacPlatform.memory_pressure().expect("a Mac reads its pressure");
     assert!(p.level.is_some(), "{p:?}");
-    // The segments figure the gate trips early on is read on its own, and
-    // the compressor's fuller figure is never under it.
+    // The start gate reads the segments figure on its own: #3541.
     let segments = p.compressor_segments_pct.expect("the compressor's segments against their limit");
     assert!(p.compressor_pct.is_some_and(|fuller| fuller >= segments), "{p:?}");
 }
 
-// ─── (#3544) Who signed a running app, and the Allow dialog ─────────────
 
-/// `codesign -d --verbose=2 <pid>` for the running Mux Bot, as captured on
-/// this project's Mac (2026-11-11).
+/// `codesign -d --verbose=2 <pid>` for the running Mux Bot, captured 2026-11-11, its signer made up.
 const MUX_BOT_SHOWN: &str = "Executable=/Applications/Mux Bot.app/Contents/MacOS/Mux Bot
 Identifier=com.darklyenergized.darkmuxapp
 Format=app bundle with Mach-O thin (arm64)
@@ -1203,16 +1112,13 @@ TeamIdentifier=5LDXYW8B6T
 Runtime Version=26.2.0
 ";
 
-/// The executable the kernel names for the Mux Bot process above.
 const MUX_EXE: &str = "/Applications/Mux Bot.app/Contents/MacOS/Mux Bot";
 
-/// A `codesign -d` body (the lines after `Executable=`) as it describes
-/// [`MUX_EXE`].
+/// What follows the `Executable=` line, as it describes [`MUX_EXE`].
 fn named(body: &str) -> String {
     format!("Executable={MUX_EXE}\n{body}")
 }
 
-/// [`macos::signed_app_from`] for a process the kernel says runs [`MUX_EXE`].
 fn from_codesign(
     display: Result<String, String>,
     verify: impl FnOnce(&str) -> Result<(), String>,
@@ -1221,15 +1127,12 @@ fn from_codesign(
     macos::signed_app_from(Ok(MUX_EXE.into()), display, verify, icon_of)
 }
 
-/// An icon finder for a test that is not about icons.
 fn no_icon(_exe: &std::path::Path, _requirement: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-/// A verifier standing in for `codesign --verify -R`, with codesign's own
-/// semantics for a signature whose leaf certificate does NOT chain to
-/// Apple but whose fields read like the team's (a self-signed certificate
-/// with the team's OU): only a requirement with Apple's anchor refuses it.
+/// What codesign answers for a self-signed certificate carrying the team's OU: only a requirement with
+/// Apple's anchor refuses it.
 fn self_signed_verify(requirement: &str) -> Result<(), String> {
     match requirement.contains("anchor apple generic") {
         true => Err("test-requirement: code failed to satisfy specified code requirement(s)".into()),
@@ -1260,16 +1163,14 @@ fn a_signed_hardened_app_is_named_by_its_team_bundle_and_signer() {
     );
 }
 
-/// A signature that does not chain to Apple never names an app, however its
-/// team and identifier read: the requirement carries Apple's anchor.
+/// Why: #3547.
 #[test]
 fn a_signature_not_chained_to_apple_is_not_named() {
     let e = from_codesign(Ok(MUX_BOT_SHOWN.into()), self_signed_verify, no_icon).unwrap_err();
     assert!(e.contains("does not hold"), "{e}");
 }
 
-/// `codesign -s -` (ad hoc) as `codesign -d` reports it: no team. Even
-/// with a team line forged in and a verifier that passes, the ad hoc flag refuses it.
+/// Even with a team line forged in and a verifier that passes.
 #[test]
 fn an_ad_hoc_signature_is_never_named() {
     let ad_hoc = "Identifier=org.python.python\nCodeDirectory v=20400 size=298 flags=0x2(adhoc) hashes=3+3 location=embedded\nSignature=adhoc\nTeamIdentifier=not set\n";
@@ -1293,9 +1194,7 @@ fn an_app_without_the_hardened_runtime_is_not_named() {
     assert!(e.contains("hardened runtime"), "{e}");
 }
 
-/// Docker Desktop's processes (team `9BNSXJN65R`, as `codesign -d` names
-/// `com.docker.backend` here) carry every container's connection, so they
-/// are never named as an app, however valid the signature.
+/// Its processes carry every container's connection: #3547.
 #[test]
 fn docker_desktops_forwarder_is_never_named() {
     let docker = "Identifier=com.docker.docker\nCodeDirectory v=20500 size=1527965 flags=0x10000(runtime) hashes=47738+7 location=embedded\nAuthority=Developer ID Application: Docker Inc (9BNSXJN65R)\nTeamIdentifier=9BNSXJN65R\n";
@@ -1303,8 +1202,6 @@ fn docker_desktops_forwarder_is_never_named() {
     assert!(e.contains("container traffic"), "{e}");
 }
 
-/// A team or identifier that could change the requirement's meaning is
-/// refused before a requirement is built from it.
 #[test]
 fn an_identifier_that_could_rewrite_the_requirement_is_refused() {
     let shown = MUX_BOT_SHOWN.replace(
@@ -1340,8 +1237,6 @@ fn linux_never_names_a_signed_app() {
     assert!(OtherPlatform.signed_app(std::process::id()).is_err());
 }
 
-/// The dialog's text never reaches AppleScript as script: the script lines
-/// are fixed, and the message (whatever it holds) is one argument after them.
 #[test]
 fn the_dialog_message_is_an_argument_never_script() {
     let hostile = "Code \" & (do shell script \"touch /tmp/pwned\") & \"\n-e";
@@ -1372,7 +1267,6 @@ fn zenity_shows_the_message_as_plain_text_in_one_argument() {
     }
 }
 
-/// Each answer maps to what the person chose: a button, or none at all.
 #[test]
 fn each_dialog_outcome_is_the_answer_given() {
     assert_eq!(macos::dialog_answer(true, "Allow\n", ""), AllowAnswer::Allow);
@@ -1396,9 +1290,7 @@ fn a_dialog_tool_is_found_only_as_an_executable_on_path() {
     assert_eq!(linux::on_path("zenity", dir.path().as_os_str()), Some(tool));
 }
 
-/// (#3544) The real macOS check against a pid you pass in:
-/// `DARKMUX_SIGNED_APP_PID=<pid> cargo nextest run -p darkmux-platform
-/// signed_app_live --run-ignored only --no-capture`.
+/// Run with `DARKMUX_SIGNED_APP_PID=<pid>` and `--run-ignored only --no-capture`.
 #[test]
 #[ignore = "reads a real process's signature; pass DARKMUX_SIGNED_APP_PID"]
 fn signed_app_live() {
@@ -1409,9 +1301,7 @@ fn signed_app_live() {
     }
 }
 
-/// (#3544) Shows the real Allow dialog once, with a sample code:
-/// `DARKMUX_SHOW_ALLOW_DIALOG=1 cargo nextest run -p darkmux-platform
-/// allow_dialog_live --run-ignored only --no-capture`.
+/// Run with `DARKMUX_SHOW_ALLOW_DIALOG=1` and `--run-ignored only --no-capture`.
 #[test]
 #[ignore = "raises a real dialog on this machine's screen"]
 fn allow_dialog_live() {
@@ -1422,11 +1312,7 @@ fn allow_dialog_live() {
     println!("answer: {:?}", current().ask_allow(&message, icon.as_deref(), secs));
 }
 
-/// (#3547 review) `codesign -d` prints the executable's path raw, so a line
-/// break in a file name would put lines of the file's choosing (a forged
-/// `Authority=`, a `CodeDirectory` with the runtime flag) ahead of the
-/// signature's own. A path holding a control character names no app, and
-/// codesign's text must describe exactly the path the kernel names.
+/// `codesign -d` prints the path raw. Why: #3547.
 #[test]
 fn a_file_name_cannot_add_lines_to_what_codesign_says() {
     let forged_exe = format!("{MUX_EXE}\nAuthority=Apple Development: Forged (5LDXYW8B6T)");
@@ -1439,7 +1325,7 @@ fn a_file_name_cannot_add_lines_to_what_codesign_says() {
     .unwrap_err();
     assert!(e.contains("control character"), "{e}");
     assert!(!verified, "nothing from that text reached a requirement");
-    // The kernel's (clean) path with codesign's text naming a longer one.
+    // The kernel's clean path, with codesign's text naming a longer one.
     let e = macos::signed_app_from(Ok(MUX_EXE.into()), Ok(shown), |_| Ok(()), no_icon).unwrap_err();
     assert!(e.contains("another executable"), "{e}");
     let tab = macos::signed_app_from(Ok(format!("{MUX_EXE}\t").into()), Ok(MUX_BOT_SHOWN.into()), |_| Ok(()), no_icon);
@@ -1449,8 +1335,7 @@ fn a_file_name_cannot_add_lines_to_what_codesign_says() {
     assert!(macos::signed_app_from(Err("gone".into()), Ok(MUX_BOT_SHOWN.into()), |_| Ok(()), no_icon).is_err());
 }
 
-/// A second `Identifier=`, `TeamIdentifier=` or `CodeDirectory` line means
-/// codesign's text is not one signature's description: nothing is named.
+/// Why: #3547.
 #[test]
 fn a_repeated_signature_field_names_no_app() {
     for line in [
@@ -1466,8 +1351,7 @@ fn a_repeated_signature_field_names_no_app() {
     }
 }
 
-/// The real kernel path for this test process, and the real codesign text
-/// for it, agree (so the binding above does not refuse real processes).
+/// So the path check does not refuse real processes.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_kernels_path_is_the_one_codesign_names() {
@@ -1478,9 +1362,7 @@ fn the_kernels_path_is_the_one_codesign_names() {
     assert!(macos::process_path(u32::MAX).is_err());
 }
 
-/// A verified app is shown with its bundle's own icon, looked up from the
-/// executable `codesign` names; an unverified one is never looked up, so
-/// its icon (which an impostor chose) is never shown.
+/// An impostor chose an unverified app's icon: #3547.
 #[test]
 fn only_a_verified_app_gets_its_own_icon() {
     let mut looked = None;
@@ -1502,9 +1384,6 @@ fn only_a_verified_app_gets_its_own_icon() {
     assert!(!asked, "no icon is read for an app whose signature did not hold");
 }
 
-/// The icon is a file inside the bundle's `Contents/Resources`: `.icns` is
-/// added to a bare name, and a name with a path in it, `..`, or a link out
-/// of `Resources` is refused.
 #[test]
 fn an_icon_must_resolve_inside_the_bundles_resources() {
     let dir = tempfile::tempdir().unwrap();
@@ -1531,8 +1410,6 @@ fn an_executable_outside_an_app_bundle_has_no_bundle() {
     assert_eq!(macos::bundle_contents(std::path::Path::new("/tmp/Contents/MacOS/x")), None, "not in a .app");
 }
 
-/// The icon's path is an argument too, after the message; with none, the
-/// script shows the caution icon.
 #[test]
 fn the_icon_path_is_an_argument_and_caution_is_the_fallback() {
     let path = std::path::Path::new("/A \" & (do shell script \"id\") & \"/AppIcon.icns");
@@ -1542,16 +1419,13 @@ fn the_icon_path_is_an_argument_and_caution_is_the_fallback() {
     let script: Vec<&String> = args.iter().zip(args.iter().skip(1)).filter(|(f, _)| *f == "-e").map(|(_, l)| l).collect();
     assert!(script.iter().all(|l| !l.contains("do shell script")));
     assert!(script.iter().any(|l| l.contains("with icon caution")));
-    // Return and Esc both mean Don't Allow: it is the default and the cancel
-    // button, and a cancel (-128) is answered as Don't Allow.
+    // Return and Esc both mean Don't Allow: a cancel is error -128.
     assert!(script.iter().all(|l| !l.contains("default button \"Allow\"")));
     assert!(script.iter().any(|l| l.contains("default button \"Don't Allow\" cancel button \"Don't Allow\"")));
     assert!(script.iter().any(|l| l.as_str() == "if n is -128 then return \"Don't Allow\""));
     assert_eq!(macos::allow_dialog_args("m", None, 15).len(), args.len() - 1, "no icon, no argument");
 }
 
-/// A tool that ends is read to its end; one that runs past the deadline is
-/// killed and reads as none, so a wedged dialog never holds its caller.
 #[test]
 fn a_dialog_tool_is_read_or_killed_at_its_deadline() {
     let mut echo = std::process::Command::new("/bin/sh");
@@ -1566,8 +1440,6 @@ fn a_dialog_tool_is_read_or_killed_at_its_deadline() {
     assert!(crate::output_within(std::process::Command::new("/nonexistent/tool"), std::time::Duration::from_secs(1)).is_none());
 }
 
-/// A command's output is read on a thread of its own, to its end; no pipe
-/// at all reads as no bytes (never a wait on one).
 #[test]
 fn a_drained_pipe_is_read_to_its_end_and_no_pipe_is_no_bytes() {
     let whole = vec![7u8; 200_000];
@@ -1586,8 +1458,6 @@ fn a_dialog_run_that_never_ended_is_no_dialog() {
     assert!(matches!(macos::dialog_run_answer(out), AllowAnswer::NoDialog(_)), "osascript failing is no dialog");
 }
 
-/// A graphical session is a display variable that is set and not empty;
-/// without one, no dialog tool is used.
 #[test]
 fn a_dialog_tool_is_used_only_in_a_graphical_session() {
     use std::os::unix::fs::PermissionsExt;
@@ -1604,9 +1474,7 @@ fn a_dialog_tool_is_used_only_in_a_graphical_session() {
     assert_eq!(linux::graphical_tool_in("zenity", [None, set(":0")], None), None);
 }
 
-/// (macOS) The real `codesign` leaves, against this test's own process:
-/// the test binary is signed ad hoc by the linker, so it is read, never
-/// verified against Apple's anchor, and never named.
+/// The linker signs a test binary ad hoc.
 #[cfg(target_os = "macos")]
 #[test]
 fn codesign_reads_this_ad_hoc_test_process_and_never_verifies_it() {
@@ -1618,14 +1486,10 @@ fn codesign_reads_this_ad_hoc_test_process_and_never_verifies_it() {
     assert!(macos::codesign_display(u32::MAX).is_err(), "no such process");
 }
 
-/// A bundle verifier that passes, for an icon test not about verifying.
 fn ok_bundle(_app: &std::path::Path, _requirement: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Every OS: the icon is looked up only for an executable inside an
-/// `.app` bundle, only when `Info.plist` names one, and only when that file
-/// is inside the bundle's `Resources`.
 #[test]
 fn an_icon_comes_only_from_a_bundle_that_names_one_inside_its_resources() {
     let dir = tempfile::tempdir().unwrap();
@@ -1654,8 +1518,6 @@ fn an_icon_comes_only_from_a_bundle_that_names_one_inside_its_resources() {
     assert_eq!(macos::app_icon_by(&loose, "r", ok_bundle, names("AppIcon")), None, "not inside an .app bundle");
 }
 
-/// (macOS) A bundle's icon is found from its executable through
-/// `Info.plist`, by `plutil`.
 #[cfg(target_os = "macos")]
 #[test]
 fn an_app_bundles_icon_is_found_from_its_executable() {
@@ -1678,9 +1540,7 @@ fn an_app_bundles_icon_is_found_from_its_executable() {
     assert_eq!(macos::app_icon_by(&exe, "r", ok_bundle, macos::plist_icon_name), None, "no icon named");
 }
 
-/// Text shown to someone deciding whether to trust an app keeps its order
-/// and shows all it holds: bidirectional controls, zero-width and other
-/// invisible format characters are dropped, control characters become spaces.
+/// Why: #3547.
 #[test]
 fn display_safe_drops_reordering_and_invisible_characters() {
     for c in ['\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}', '\u{061C}', '\u{200B}', '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{00AD}', '\u{E0041}'] {
@@ -1690,8 +1550,7 @@ fn display_safe_drops_reordering_and_invisible_characters() {
     assert_eq!(crate::display_safe("Mux Bot 4F7-K2Q é 日本"), "Mux Bot 4F7-K2Q é 日本", "ordinary text is kept");
 }
 
-/// Every container engine whose team signs its forwarder is never named as
-/// an app, whatever its signature (the team ids read from each vendor's app).
+/// Why: #3547.
 #[test]
 fn every_listed_container_engine_is_never_named() {
     for (team, engine) in [("HUAQ24HBR6", "OrbStack"), ("2Q6FHJR3H3", "Rancher Desktop"), ("HYSCB8KRL2", "Podman")] {
@@ -1701,9 +1560,7 @@ fn every_listed_container_engine_is_never_named() {
     }
 }
 
-/// (#3112) Which sandbox a host runs when `runtime.sandbox` is unset: a Mac
-/// with `sandbox-exec` runs Seatbelt and needs no Docker; one without it
-/// (never seen, but not assumed away) falls back to Docker.
+/// Why: #3112.
 #[test]
 fn a_mac_with_sandbox_exec_defaults_to_seatbelt() {
     assert_eq!(crate::macos::default_sandbox_given(true), DefaultSandbox::Seatbelt);
@@ -1712,9 +1569,7 @@ fn a_mac_with_sandbox_exec_defaults_to_seatbelt() {
     assert_eq!(MacPlatform.default_sandbox(), crate::macos::default_sandbox_given(present));
 }
 
-/// (#3112) A Linux whose kernel can confine a process (Landlock ABI 6 and
-/// unprivileged user namespaces) runs Landlock and needs no Docker; one that
-/// cannot keeps Docker, as does every other OS.
+/// Why: #3112.
 #[test]
 fn a_linux_that_can_confine_defaults_to_landlock() {
     assert_eq!(crate::linux::default_sandbox_given(true), DefaultSandbox::Landlock);
@@ -1731,16 +1586,8 @@ fn a_fake_answers_the_default_sandbox_the_test_set() {
     assert_eq!(fake.default_sandbox(), DefaultSandbox::Seatbelt);
 }
 
-/// (#3112) `netstat -anv -p tcp`'s LISTEN rows on a port, read from the
-/// kernel's own socket table (no walk over processes, which a fork-hopper
-/// races): every address (`*`, by its family), IPv4 and IPv6 loopback, a
-/// scoped address (`fe80::1%lo0`), and the owner's pid at the end of a
-/// `process:pid` field whose name holds spaces. Another port or state is
-/// not one. A header that is not netstat's, or an IPv4 LISTEN row on the
-/// port that does not read, is no answer at all (`None`), never "nothing
-/// listens". (#3112 review) netstat prints at most 16 characters of an IPv6
-/// address: one that long is never read as an address (it may be cut), so
-/// it is no address at all (`addr: None`), never loopback.
+/// A `process:pid` name can hold spaces, and netstat prints at most 16 characters of an IPv6 address: one
+/// that long may be cut, so it is never read as an address. Why: #3112.
 #[test]
 fn netstat_listen_rows_on_a_port_parse_to_addresses_and_owners() {
     let head = "Active Internet connections (including servers)\nProto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs\n";
@@ -1782,10 +1629,7 @@ fn netstat_listen_rows_on_a_port_parse_to_addresses_and_owners() {
     assert_eq!(crate::port_listeners_from_netstat(&unparsed, 47996), None);
 }
 
-/// Every port a netstat LISTEN row holds, at any address and in either
-/// family, sorted and once each; an ESTABLISHED row is not one. A header
-/// that is not netstat's, or a LISTEN row whose port does not read, is no
-/// answer at all, never "nothing listens".
+/// Unreadable output is no answer, never "nothing listens". Why: #3640.
 #[test]
 fn netstat_listen_rows_parse_to_every_listening_port() {
     let head = "Active Internet connections (including servers)\nProto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs\n";
@@ -1808,9 +1652,6 @@ fn netstat_listen_rows_parse_to_every_listening_port() {
     assert_eq!(crate::listening_ports_from_netstat(&broken), None, "a LISTEN row whose port does not read");
 }
 
-/// This host's listening ports, asked of its strategy, hold a port this
-/// process listens on, on the loopback in either family. An OS with no
-/// strategy cannot say.
 #[test]
 fn the_host_lists_every_port_something_listens_on() {
     if current().id() == "other" {
@@ -1826,8 +1667,6 @@ fn the_host_lists_every_port_something_listens_on() {
     }
 }
 
-/// (#3112 review) Only a netstat that exited 0 answers; any other exit,
-/// or none (killed at the bound), is no answer.
 #[test]
 fn only_a_netstat_that_succeeded_answers() {
     assert_eq!(crate::macos::netstat_answer(Some(0), "x"), Some("x".to_string()));
@@ -1836,11 +1675,7 @@ fn only_a_netstat_that_succeeded_answers() {
     }
 }
 
-/// (#3112) Who listens on a port and at which address, asked of this
-/// host's strategy: a child listening on every address and one on the
-/// loopback, on two ports, each read with its address and owner; a port
-/// with none reads empty. An OS with no strategy cannot say; the fake
-/// answers what was set.
+/// Why: #3112.
 #[test]
 fn the_host_lists_a_ports_listeners_with_their_addresses() {
     let host = current();
@@ -1870,8 +1705,6 @@ fn the_host_lists_a_ports_listeners_with_their_addresses() {
     assert_eq!((fake.tcp_port_listeners(5), fake.tcp_port_listeners(6)), (Some(vec![one]), Some(vec![])));
 }
 
-/// (#3112) `/proc/net/tcp{,6}`'s LISTEN rows as (address, inode), whatever
-/// the port; an ESTABLISHED row is not one.
 #[test]
 fn proc_net_listen_rows_read_with_their_address() {
     let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
@@ -1884,10 +1717,7 @@ fn proc_net_listen_rows_read_with_their_address() {
     );
 }
 
-/// (#3112 review) A bounded command's output is drained while it runs: one
-/// that prints more than a pipe holds (netstat's table on a busy machine)
-/// finishes, whole, instead of blocking on a full pipe until the bound
-/// kills it.
+/// Why: #3112.
 #[test]
 fn a_bounded_command_with_more_output_than_a_pipe_holds_finishes() {
     let mut cmd = std::process::Command::new("/bin/sh");
@@ -1899,9 +1729,7 @@ fn a_bounded_command_with_more_output_than_a_pipe_holds_finishes() {
     assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
 }
 
-/// (#3561) The Node.js build darkmux fetches for a sandbox on the host:
-/// the archive name's platform part for the two Mac and two Linux CPUs
-/// Node publishes, and nothing for a CPU or OS it has no pin for.
+/// Why: #3561.
 #[test]
 fn the_node_release_platform_names_the_official_build_for_the_cpu() {
     assert_eq!(node_release_platform_for(NodeOs::Darwin, "aarch64"), Some("darwin-arm64"));
@@ -1918,12 +1746,7 @@ fn the_node_release_platform_names_the_official_build_for_the_cpu() {
     assert_eq!(LinuxPlatform.node_release_platform(), node_release_platform_for(NodeOs::Linux, arch));
 }
 
-/// (#3559) A sandbox's processes in a process table of (pid, ppid, pgid,
-/// sid): its leader, every process in the leader's group or session (an
-/// orphan the leader left behind among them, one in a group of its own
-/// included), and every descendant of any of those (one that moved to a
-/// session of its own included). Nothing else: not another session's, not
-/// the leader's own parent.
+/// Why: #3559.
 #[test]
 fn a_sandboxs_processes_are_its_group_and_their_descendants() {
     let table = [
@@ -1943,15 +1766,12 @@ fn a_sandboxs_processes_are_its_group_and_their_descendants() {
     // A leader that has exited still has its group and what descends from it.
     let gone: Vec<_> = table.iter().copied().filter(|(p, _, _, _)| *p != 100).collect();
     assert_eq!(crate::sandbox_members(100, &gone), vec![100, 101, 102, 103, 104, 105, 106]);
-    // launchd or init is never a sandbox's leader: nothing would be outside it.
+    // launchd's or init's pid: nothing would be outside its sandbox.
     assert_eq!(crate::sandbox_members(1, &table), Vec::<u32>::new());
     assert_eq!(crate::sandbox_members(0, &table), Vec::<u32>::new());
 }
 
-/// (#3559) The listeners a sandbox holds are each of its members' own
-/// (`sandbox_members` of the process table), gathered in member order;
-/// a process outside it is never asked. No table, or one member whose
-/// listeners cannot be read, is no answer, never a partial one.
+/// Why: #3559.
 #[test]
 fn a_sandboxs_listeners_are_its_members_and_one_unread_member_is_no_answer() {
     let table = vec![(100, 50, 100, 100), (101, 100, 100, 100), (200, 1, 200, 200)];
@@ -1968,27 +1788,21 @@ fn a_sandboxs_listeners_are_its_members_and_one_unread_member_is_no_answer() {
     assert_eq!(one_unread, None, "a member that cannot be read is no answer");
 }
 
-/// (#3559) `/proc/<pid>/stat` as (pid, ppid, pgrp, session): the name, in
-/// parentheses, may hold spaces and parentheses itself.
+/// The name may itself hold spaces and parentheses.
 #[test]
 fn a_proc_stat_line_reads_as_its_pid_parent_and_group() {
     assert_eq!(crate::linux::stat_ids("1234 (my (odd) prog) S 1200 1234 1230 0 -1 4194560"), Some((1234, 1200, 1234, 1230)));
     assert_eq!(crate::linux::stat_ids("7 (sh) R 1 7 7"), Some((7, 1, 7, 7)));
     assert_eq!(crate::linux::stat_ids("7 (sh) R 1 7"), None);
     assert_eq!(crate::linux::stat_ids(""), None);
-    // A zombie holds no files (its `fd` directory is root's, so unreadable).
+    // A zombie's `fd` directory is root's, so unreadable; it holds no files.
     assert!(crate::linux::stat_says_exited("9 (a (Z) b) Z 1 9 9"));
     assert!(crate::linux::stat_says_exited("9 (sh) X 1 9 9"));
     assert!(!crate::linux::stat_says_exited("9 (Z) S 1 9 9"));
     assert!(!crate::linux::stat_says_exited(""));
 }
 
-/// (#3559) One socket's `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` record (a
-/// `struct socket_fdinfo`, read at the offsets `<sys/proc_info.h>` gives
-/// on macOS 26) as a TCP listener: its port (network order), its address
-/// (IPv4 or IPv6, a dual-stack `*` as `::`), a link-local address's scope
-/// (embedded in the address, KAME style, or given as the interface index)
-/// by name. A socket in another TCP state, or not TCP, is no listener.
+/// A link-local scope comes embedded in the address (KAME) or as the interface index. Why: #3559.
 #[test]
 fn a_socket_fdinfo_record_reads_as_a_listener() {
     use crate::macos::libproc::{listener_in_fdinfo, SOCKET_FDINFO_SIZE};
@@ -2013,17 +1827,16 @@ fn a_socket_fdinfo_record_reads_as_a_listener() {
     let lo0 = Some("lo0".to_string());
     assert_eq!(read(&v6("fe80:1::1".parse().unwrap(), 2, 0)), Some((4100, Some("fe80::1".parse().unwrap()), lo0.clone(), Some(42))));
     assert_eq!(read(&v6("fe80::1".parse().unwrap(), 2, 1)), Some((4100, Some("fe80::1".parse().unwrap()), lo0, Some(42))));
-    // A scope with no name stays unnamed (never read as the loopback's).
+    // A scope with no name is never read as the loopback's.
     assert_eq!(read(&v6("fe80:9::1".parse().unwrap(), 2, 0)), Some((4100, Some("fe80::1".parse().unwrap()), None, Some(42))));
-    // ESTABLISHED (4), not TCP (SOCKINFO_IN, 1), no address family flag.
+    // ESTABLISHED (4), not TCP (`SOCKINFO_IN`, 1), no address family flag.
     assert_eq!(read(&record(2, 4, 1, 8080, &[0; 4], 324, 0)), None);
     assert_eq!(read(&record(1, 1, 1, 8080, &[0; 4], 324, 0)), None);
     assert_eq!(read(&record(2, 1, 0, 8080, &[0; 4], 324, 0)), None);
     assert_eq!(read(&[0u8; 100]), None);
 }
 
-/// Kills a fixture's process group and any process that left it, when the
-/// test ends (a panic included), so no listener outlives its test.
+/// Kills the process group and any process that left it, a panic included, so no listener outlives its test.
 #[cfg(unix)]
 struct Fixture {
     group: u32,
@@ -2044,15 +1857,8 @@ impl Drop for Fixture {
     }
 }
 
-/// (#3559) The TCP listeners a sandbox's processes hold, asked of this
-/// host's strategy, against a real process tree in a group of its own: its
-/// leader's on every address, on the loopback and on IPv6's every address;
-/// one a descendant opened after moving to a session of its own; one whose
-/// opener handed it to its own child and exited (the socket table still
-/// names the dead opener; the holder is what is read). The test's own
-/// listener on every address is another process's and never one of them.
-/// A group holding nothing reads empty. An OS with no strategy cannot say;
-/// the fake answers what was set.
+/// One listener's opener handed it to a child and exited: the socket table still names the opener, so the
+/// holder must be read from its own files. Why: #3559.
 #[cfg(unix)]
 #[test]
 fn the_host_lists_the_listeners_a_sandboxs_processes_hold() {
@@ -2140,10 +1946,7 @@ time.sleep(30)
     assert_eq!(reads, [false, true, false, true], "the scripted reads, then answers");
 }
 
-/// (#3559) Whether a listener is on the loopback, and how a message names
-/// it: `127.x`, `::1`, a v4-mapped loopback and an address scoped to the
-/// loopback interface are; every address, a LAN address, and an address
-/// the platform could not read whole are not.
+/// Why: #3559.
 #[test]
 fn a_listener_on_the_loopback_is_told_from_one_beyond_it() {
     let at = |addr: &str, scope: Option<&str>| PortListener {
@@ -2164,10 +1967,7 @@ fn a_listener_on_the_loopback_is_told_from_one_beyond_it() {
     assert_eq!(cut.named_at(4100), "[::1:2:3:4:5:6:7…]:4100 (an IPv6 address netstat cut short; not a loopback one)");
 }
 
-/// (#3559) A libproc read is the whole record (or, sized by the kernel, any
-/// bytes, or none with no error), nothing because what it read is gone
-/// (`ESRCH`, `EBADF`), or no answer: a short record, or any other error
-/// (`EPERM`), never "none".
+/// A short record or any other error is no answer, never "none". Why: #3559.
 #[test]
 fn a_libproc_read_is_whole_gone_or_no_answer() {
     use crate::macos::libproc::{libproc_read, LibprocRead};
@@ -2184,11 +1984,7 @@ fn a_libproc_read_is_whole_gone_or_no_answer() {
     assert_eq!(libproc_read(-1, None, 1), LibprocRead::Unreadable);
 }
 
-/// (#3559) A command started in a session of its own leads it (its
-/// session and group are its own pid), and what it runs cannot move into a
-/// process group of another session (this test's). Set together with
-/// `process_group(0)`, the spawn fails rather than quietly staying in the
-/// caller's session.
+/// Why: #3559.
 #[cfg(unix)]
 #[test]
 fn a_command_in_a_session_of_its_own_cannot_join_another_sessions_group() {
@@ -2201,10 +1997,8 @@ fn a_command_in_a_session_of_its_own_cannot_join_another_sessions_group() {
     crate::in_a_session_of_its_own(&mut cmd);
     let mut child = cmd.spawn().unwrap();
     let pid = child.id() as i32;
-    // Wait for the child's verdict, not a fixed time: under a loaded coverage
-    // run a 200 ms sleep could end before perl printed anything. Both
-    // verdicts are at least six bytes, and the child sleeps after printing,
-    // so it is still alive for the queries below.
+    // Waits for the verdict, not a fixed time: a loaded coverage run outlasted 200 ms: #3588. Both verdicts are
+    // at least six bytes.
     let mut verdict = [0u8; 6];
     std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut verdict).unwrap();
     // SAFETY: queries of the child this test started.
@@ -2219,17 +2013,13 @@ fn a_command_in_a_session_of_its_own_cannot_join_another_sessions_group() {
     assert!(both.spawn().is_err(), "a group leader cannot start a session: the spawn must fail");
 }
 
-/// (#3559) At the call sites, a refused read is no answer, never "none":
-/// macOS's per-socket reads (`proc_pidfdinfo`) and its descriptor list
-/// (`PROC_PIDLISTFDS`), and Linux's `fd` directory. A descriptor or process
-/// that is gone since it was listed (closed, reused for a file, exited, a
-/// zombie) holds nothing.
+/// Why: #3559.
 #[test]
 fn a_refused_read_at_the_call_site_is_no_answer() {
     use crate::macos::libproc::{listeners_in_records, socket_fds_in, SOCKET_FDINFO_SIZE};
     let full = SOCKET_FDINFO_SIZE as i32;
     let names = |_: u32| None;
-    // A listener record: TCP, LISTEN, IPv4 every address, port 80.
+    // TCP, LISTEN, IPv4 every address, port 80.
     let listener = |info: &mut [u8]| {
         info[256..260].copy_from_slice(&2i32.to_ne_bytes());
         info[344..348].copy_from_slice(&1i32.to_ne_bytes());
@@ -2271,9 +2061,7 @@ fn a_refused_read_at_the_call_site_is_no_answer() {
     assert_eq!(socket_inodes_in(Err(std::io::ErrorKind::PermissionDenied), || None), Some(vec![]), "gone by the time its stat is read");
 }
 
-/// (#3559) Live, at the call site: another user's process (launchd's or
-/// init's, pid 1) cannot have its open files read by this one, and that is
-/// no answer. Skipped when the tests run as root.
+/// Pid 1 is another user's, unless the tests run as root.
 #[cfg(unix)]
 #[test]
 fn another_users_open_files_are_no_answer() {
@@ -2289,12 +2077,8 @@ fn another_users_open_files_are_no_answer() {
     }
 }
 
-/// A minimal ELF file shaped like a real one: a header, then program
-/// headers in a real binary's order (`PT_PHDR`, `PT_INTERP` naming `interp`
-/// when given, then a `PT_LOAD` covering the whole file), in 64- or 32-bit
-/// form and either byte order. Only `PT_INTERP` names an interpreter: a
-/// reader that took another header for it would read the table or the ELF
-/// header as a path.
+/// Header, `PT_PHDR`, `PT_INTERP` when `interp` is given, then a `PT_LOAD` over the whole file: a reader
+/// that took another header for `PT_INTERP` would read the table or the ELF header as a path.
 fn an_elf(is64: bool, big: bool, interp: Option<&str>) -> Vec<u8> {
     let (ehsize, phentsize) = if is64 { (64usize, 56usize) } else { (52, 32) };
     let phnum = 2 + usize::from(interp.is_some());
@@ -2318,7 +2102,7 @@ fn an_elf(is64: bool, big: bool, interp: Option<&str>) -> Vec<u8> {
         put(&mut b, 0x2A, phentsize as u64, 2);
         put(&mut b, 0x2C, phnum as u64, 2);
     }
-    // One program header: type, file offset, file size.
+    // Type, file offset, file size.
     let header = |b: &mut Vec<u8>, n: usize, kind: u64, offset: u64, size: u64| {
         let ph = ehsize + n * phentsize;
         put(b, ph, kind, 4);
@@ -2341,11 +2125,7 @@ fn an_elf(is64: bool, big: bool, interp: Option<&str>) -> Vec<u8> {
     b
 }
 
-/// A program header's file offset and size are read at its class's
-/// offsets (64-bit: 8 and 32, eight bytes each; 32-bit: 4 and 16, four
-/// bytes each), in its byte order. An entry cut short before either field,
-/// or one placed where an offset would overflow, names none: it is never
-/// read past its end.
+/// 64-bit: 8 and 32, eight bytes each. 32-bit: 4 and 16, four bytes each.
 #[test]
 fn a_program_headers_offset_and_size_are_its_classs_fields_and_never_read_past_it() {
     let interp = "/lib/ld-musl-x86_64.so.1";
@@ -2363,9 +2143,7 @@ fn a_program_headers_offset_and_size_are_its_classs_fields_and_never_read_past_i
     }
 }
 
-/// (#3568) A `/bin/sh` that is not a regular file reads as glibc without
-/// blocking: a FIFO with no writer would hang a plain open forever (every
-/// sandbox start and `darkmux doctor` with it).
+/// A plain open of a FIFO with no writer never returns. Why: #3568.
 #[cfg(unix)]
 #[test]
 fn a_shell_that_is_a_fifo_reads_as_glibc_without_blocking() {
@@ -2380,8 +2158,7 @@ fn a_shell_that_is_a_fifo_reads_as_glibc_without_blocking() {
     let read = rx.recv_timeout(std::time::Duration::from_secs(5));
     assert_eq!(read, Ok(CLibrary::Glibc), "the read blocked on a FIFO with no writer, or misread it");
 
-    // A FIFO already holding a musl ELF is still no musl shell: it cannot
-    // seek, so nothing is read from it (the bytes stay in the pipe).
+    // A FIFO already holding a musl ELF cannot seek, so nothing is read from it.
     use std::io::{Read, Write};
     let busybox = an_elf(true, false, Some("/lib/ld-musl-x86_64.so.1"));
     let fifo = dir.path().join("sh");
@@ -2398,14 +2175,7 @@ fn a_shell_that_is_a_fifo_reads_as_glibc_without_blocking() {
     assert_eq!(left, busybox, "nothing was taken from the pipe");
 }
 
-/// (#3561 re-review) A Linux machine's C library is its `/bin/sh`'s ELF
-/// interpreter: musl where it is `ld-musl-*` (Alpine's busybox, also with
-/// `gcompat` installed beside it), glibc for any other (Debian with the
-/// `musl` package, NixOS's store path). Read from 64- and 32-bit files in
-/// either byte order; a file with no interpreter, cut short or not ELF
-/// reads as having none, which is glibc. A musl machine has no official
-/// Node build darkmux pins (they link glibc), so it names none; a Mac has
-/// no such question.
+/// Alpine's busybox (with `gcompat` too), Debian with the `musl` package, NixOS's store path. Why: #3561.
 #[test]
 fn a_linux_c_library_is_its_shells_elf_interpreter() {
     let busybox = an_elf(true, false, Some("/lib/ld-musl-x86_64.so.1"));
@@ -2446,9 +2216,7 @@ fn a_linux_c_library_is_its_shells_elf_interpreter() {
     assert_eq!(FakePlatform::default().c_library(), None);
 }
 
-/// `an_elf`, its interpreter's path moved to file offset `at` (past the
-/// program headers, the gap zero-filled), as Fedora's bash has its
-/// `PT_INTERP` about 968 KiB in.
+/// As Fedora's bash has it, about 968 KiB in; the gap is zero-filled.
 fn an_elf_with_interpreter_at(interp: &str, at: usize) -> Vec<u8> {
     let mut b = an_elf(true, false, Some(interp));
     let (ehsize, phentsize) = (64usize, 56usize);
@@ -2462,10 +2230,7 @@ fn an_elf_with_interpreter_at(interp: &str, at: usize) -> Vec<u8> {
     b
 }
 
-/// (#3561 re-review) A program is read where its ELF says, not from a
-/// fixed prefix: the header, then the program header table at `e_phoff`,
-/// then the interpreter's path at its `p_offset`, however far into the
-/// file. A musl shell whose path lies past the first 64 KiB is musl.
+/// Why: #3561.
 #[test]
 fn a_shells_interpreter_is_read_wherever_the_file_puts_it() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -2481,9 +2246,7 @@ fn a_shells_interpreter_is_read_wherever_the_file_puts_it() {
     assert_eq!(c_library_of_program(&dir.path().join("none")), CLibrary::Glibc, "no file: glibc");
 }
 
-/// (#3561 re-review) Whatever a header claims, no read asks for more than
-/// its bound: a table of 65535 entries of 65535 bytes (4 GiB) is refused
-/// unread, and an interpreter claiming 4 GiB of path is read only to 4 KiB.
+/// A 4 GiB table is refused unread; a 4 GiB path is read only to 4 KiB. Why: #3561.
 #[test]
 fn a_header_cannot_make_the_reader_ask_for_more_than_its_bounds() {
     let asks = |bytes: Vec<u8>| {
@@ -2510,28 +2273,22 @@ fn a_header_cannot_make_the_reader_ask_for_more_than_its_bounds() {
     assert_eq!(got.as_deref(), Some("/lib/ld-musl-x86_64.so.1"), "the path ends at its NUL within the bound");
 }
 
-/// (#3561 re-review) Two malformed tables name no interpreter: program
-/// header entries smaller than their class's (entries that would overlap,
-/// one's fields read from the next), and a `PT_INTERP` whose path is empty.
+/// Entries smaller than their class's would overlap, one's fields read from the next. Why: #3561.
 #[test]
 fn a_malformed_program_header_table_names_no_interpreter() {
-    // An ELF64 file whose entries claim 8 bytes: the second "entry" has the
-    // interpreter type, and the bytes 8 and 32 past it point at a path.
+    // Entries claim 8 bytes: the second has the interpreter type, and its fields point at a path.
     let mut small = an_elf(true, false, Some("/lib/ld-musl-x86_64.so.1"));
     let (ehsize, real) = (64usize, 56usize);
     let path_at = (ehsize + 3 * real) as u64;
     small[0x36..0x38].copy_from_slice(&8u16.to_le_bytes());
-    // Six 8-byte entries: a 48-byte table, which holds the second entry's
-    // offset and size fields (8 and 32 bytes past it).
+    // Six 8-byte entries hold the second entry's offset and size fields (8 and 32 bytes past it).
     small[0x38..0x3A].copy_from_slice(&6u16.to_le_bytes());
     let second = ehsize + 8;
     small[second..second + 4].copy_from_slice(&3u32.to_le_bytes());
     small[second + 8..second + 16].copy_from_slice(&path_at.to_le_bytes());
     small[second + 32..second + 40].copy_from_slice(&25u64.to_le_bytes());
     assert_eq!(elf_interpreter(&small), None, "an entry smaller than its class is not read");
-    // The same for ELF32, whose entries are 32 bytes: four 8-byte entries
-    // (a 32-byte table) hold the second entry's offset and size fields (4
-    // and 16 bytes past it).
+    // ELF32 entries are 32 bytes: four 8-byte ones hold the second's offset and size fields (4 and 16 past it).
     let interp = "/lib/ld-musl-mips.so.1";
     let mut small32 = an_elf(false, false, Some(interp));
     let (ehsize32, real32) = (52usize, 32usize);
@@ -2547,10 +2304,7 @@ fn a_malformed_program_header_table_names_no_interpreter() {
     assert_eq!(elf_interpreter(&empty), None, "an empty interpreter path is none");
 }
 
-/// (#3561 re-review) `LinuxPlatform` itself reads its shell (here a temp
-/// file standing in for `/bin/sh`): Alpine's busybox, `gcompat` or not,
-/// is musl and names no build; a glibc shell names the glibc build; a shell
-/// it cannot read is glibc.
+/// A temp file stands in for `/bin/sh`.
 #[test]
 fn the_linux_platform_reads_its_own_shell() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -2568,20 +2322,14 @@ fn the_linux_platform_reads_its_own_shell() {
     assert_eq!(read(None), (Some(CLibrary::Glibc), glibc_build), "no shell to read: glibc");
 }
 
-/// (#3561 re-review) This CI host's real `/bin/sh` (Arch on the Omarchy
-/// runner, glibc) reads as glibc.
+/// CI's Linux hosts are glibc.
 #[cfg(target_os = "linux")]
 #[test]
 fn this_linux_hosts_shell_reads_as_glibc() {
     assert_eq!(LinuxPlatform.c_library(), Some(CLibrary::Glibc));
 }
 
-/// (#3560) Where the overlay network's tool is looked for when `PATH` does
-/// not reach it (a launchd job gets a short `PATH`): on macOS the installs
-/// darkmux has always tried, in order (moved here from darkmux-fleet's
-/// identity provider, unchanged); on Linux none, since its packages install
-/// on every `PATH`; elsewhere what darkmux tried before; a fake answers what
-/// the test sets.
+/// Why: #3560.
 #[test]
 fn the_overlay_tool_is_looked_for_where_each_platform_installs_it() {
     let mac = [
@@ -2597,12 +2345,8 @@ fn the_overlay_tool_is_looked_for_where_each_platform_installs_it() {
     assert!(crate::fake::FakePlatform::default().overlay_tool_locations().is_empty());
 }
 
-// ── whose process a loopback peer is ────────────────────────────────────
 
-/// A process is in a sandbox on the host when it is one of a leader's
-/// members (`sandbox_members`): the leader, its group or session, or a
-/// descendant. A process outside every leader's is not; neither is anything
-/// when no sandbox runs.
+/// Why: #3645.
 #[test]
 fn a_process_is_in_a_host_sandbox_when_it_is_one_of_a_leaders_members() {
     let table = [
@@ -2625,9 +2369,7 @@ fn a_process_is_in_a_host_sandbox_when_it_is_one_of_a_leaders_members() {
     assert_eq!(OtherPlatform.in_sandbox_of(101, &[100]), None);
 }
 
-/// This host's strategy reads its own process table: a child started as
-/// the leader of a session of its own (as a Seatbelt launcher is) is in
-/// that leader's sandbox, and this test's own process is not.
+/// Why: #3645.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_host_tells_a_sandbox_leaders_session_from_this_process() {
@@ -2643,8 +2385,7 @@ fn the_host_tells_a_sandbox_leaders_session_from_this_process() {
     assert_eq!(answers, (Some(true), Some(false)));
 }
 
-/// The container engines' forwarders are named; an ordinary program, or a
-/// name that only contains one, is not.
+/// Why: #3645.
 #[test]
 fn a_container_forwarder_is_known_by_its_executable_name() {
     for name in ["com.docker.backend", "vpnkit", "docker-proxy", "gvproxy", "limactl"] {
@@ -2655,8 +2396,6 @@ fn a_container_forwarder_is_known_by_its_executable_name() {
     }
 }
 
-/// A process's name is its executable link's file name, a deleted binary's
-/// mark dropped; with no link to read (another user's process), its `comm`.
 #[test]
 fn a_linux_process_is_named_by_its_executable_else_its_command_name() {
     use crate::linux::name_from_exe_or_comm as name;
@@ -2667,7 +2406,6 @@ fn a_linux_process_is_named_by_its_executable_else_its_command_name() {
     assert_eq!(name(None, || None), None);
 }
 
-/// This host's strategy names this test's own executable.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_host_names_a_processs_executable() {
@@ -2677,8 +2415,6 @@ fn the_host_names_a_processs_executable() {
     assert_eq!(OtherPlatform.process_name(1), None);
 }
 
-/// A look at a port's connections that hangs is no answer within its
-/// bound, never a wait without end; one that answers is read.
 #[cfg(unix)]
 #[test]
 fn a_hung_connection_listing_is_no_answer_within_its_bound() {
@@ -2690,8 +2426,8 @@ fn a_hung_connection_listing_is_no_answer_within_its_bound() {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
         p
     };
-    // Both written before either runs: a file still open for writing in a
-    // process forked meanwhile cannot be run (ETXTBSY).
+    // Both written before either runs: a file still open for writing in a process forked meanwhile cannot be
+    // run (ETXTBSY).
     let hung = stub("hung", "exec /bin/sleep 30");
     let answers = stub("answers", "printf 'p7\\nn127.0.0.1:5000->127.0.0.1:8767\\n'");
     let started = std::time::Instant::now();
@@ -2702,9 +2438,7 @@ fn a_hung_connection_listing_is_no_answer_within_its_bound() {
     assert_eq!(crate::peers_from_lsof_fpn(&out, "127.0.0.1:8767".parse().unwrap()), vec![("127.0.0.1:5000".parse().unwrap(), 7)]);
 }
 
-/// (#3769) The listener look is bounded like the connection look: a hung
-/// lsof is no answer within its bound; "nothing listens" (exit 1, no output)
-/// is an empty answer; a listener is read.
+/// Why: #3769.
 #[cfg(unix)]
 #[test]
 fn a_hung_listener_listing_is_no_answer_within_its_bound() {
@@ -2728,10 +2462,7 @@ fn a_hung_listener_listing_is_no_answer_within_its_bound() {
     assert_eq!(crate::macos::lsof_listen_with(&answers, 8767, long).as_deref(), Some("p7\n"));
 }
 
-/// What each strategy says a spawned process may be handed: macOS bounds
-/// only the total (`ARG_MAX`), Linux also each string (`MAX_ARG_STRLEN`,
-/// 32 pages: 128 KiB with 4 KiB pages, 512 KiB with Asahi's 16 KiB), an
-/// unknown OS nothing, and a fake what the test set.
+/// Linux's per-string limit is 32 pages: 128 KiB with 4 KiB pages, 512 KiB with Asahi's 16 KiB: #3651.
 #[test]
 fn each_strategy_answers_what_a_spawned_process_may_be_handed() {
     assert_eq!(linux_max_arg_strlen(4096), 128 * 1024);
@@ -2752,10 +2483,7 @@ fn each_strategy_answers_what_a_spawned_process_may_be_handed() {
     assert_eq!(FakePlatform { exec_env_limits: set, ..Default::default() }.exec_env_limits(), set);
 }
 
-/// The port-free decision over what the binds came to and the listeners
-/// this user can see. A bind the host refuses is a held port even when no
-/// listener is visible: another user's or root's, which `lsof` and
-/// `/proc/<pid>/fd` leave out.
+/// A refused bind is a held port even when no listener is visible: another user's or root's. Why: #3659.
 #[test]
 fn a_port_is_free_only_when_darkmux_could_bind_it_and_sees_no_listener() {
     use BindOutcome::{Absent, Bound, Failed, InUse};
@@ -2770,8 +2498,6 @@ fn a_port_is_free_only_when_darkmux_could_bind_it_and_sees_no_listener() {
     assert!(!port_free_from(&[], Some(none)), "nothing tried");
 }
 
-/// A bind's result as an outcome: in use when the host says so; any other
-/// failure is an absent address for IPv6 and no answer for IPv4.
 #[test]
 fn a_binds_result_reads_as_bound_in_use_absent_or_failed() {
     use std::io::{Error, ErrorKind};
@@ -2784,9 +2510,7 @@ fn a_binds_result_reads_as_bound_in_use_absent_or_failed() {
     assert_eq!((bind_outcome(v4, &other()), bind_outcome(v6, &other())), (BindOutcome::Failed, BindOutcome::Absent));
 }
 
-/// A real socket held on the wildcard: the probe's bind of the wildcard is
-/// refused (macOS lets the loopback bind beside it under `SO_REUSEADDR`), and
-/// the port is not free. Released, it is free again.
+/// macOS lets the loopback bind beside the wildcard under `SO_REUSEADDR`. Why: #3659.
 #[test]
 fn a_port_held_on_the_wildcard_is_not_free() {
     let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
@@ -2798,9 +2522,7 @@ fn a_port_held_on_the_wildcard_is_not_free() {
     assert!(tcp_port_free(port), "released, nothing holds it");
 }
 
-/// A real socket held on the IPv6 loopback only: the IPv4 binds go through,
-/// and the probe's IPv6 bind is what refuses it. A host without an IPv6
-/// loopback has nothing to hold.
+/// The IPv4 binds go through; only the IPv6 one refuses it. Why: #3659.
 #[test]
 fn a_port_held_on_the_ipv6_loopback_is_not_free() {
     let Ok(held) = std::net::TcpListener::bind("[::1]:0") else {
@@ -2813,12 +2535,8 @@ fn a_port_held_on_the_ipv6_loopback_is_not_free() {
     assert!(!tcp_port_free(port));
 }
 
-/// The probe binds and never listens: while it holds each address, a
-/// connection to that address (the loopback of its family, for a wildcard)
-/// is not accepted (macOS lets it time out rather than refusing it; a
-/// listener on the loopback accepts within microseconds). A listening probe
-/// would accept one, and on a Mac whose
-/// application firewall is on, listening on the wildcard can prompt.
+/// Listening on the wildcard can raise a Mac's firewall prompt. macOS lets a connection to a socket that only
+/// bound time out rather than refusing it: #3659.
 #[test]
 fn the_port_probe_binds_without_listening() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -2839,9 +2557,7 @@ fn the_port_probe_binds_without_listening() {
     assert_eq!(accepted.into_inner().unwrap(), Vec::<std::net::SocketAddr>::new(), "a connection reached the probe");
 }
 
-/// A port whose last connection closed on this side first is left in
-/// `TIME_WAIT`, holding no listener: the probe sets `SO_REUSEADDR` as a
-/// server does, so the port reads free, as it would bind for one.
+/// Why: #3659.
 #[test]
 fn a_port_left_in_time_wait_is_free() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2854,9 +2570,7 @@ fn a_port_left_in_time_wait_is_free() {
     assert!(tcp_port_free(port));
 }
 
-/// The probe's socket is close-on-exec while it holds each address, as
-/// std's listener was: a child spawned on another thread during the probe
-/// (the daemon spawns them) must not inherit it and hold the port.
+/// Why: #3659.
 #[test]
 fn the_port_probes_socket_is_not_inherited_by_a_child() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -2872,12 +2586,7 @@ fn the_port_probes_socket_is_not_inherited_by_a_child() {
     assert_eq!(inherited.into_inner().unwrap(), Vec::<std::net::SocketAddr>::new(), "a probe socket a child would inherit");
 }
 
-/// (#3660) A socket's `struct socket_fdinfo` reads as a connection's two
-/// ends, own and other, IPv4 and IPv6 alike (the foreign port and address
-/// just before their local forms); a listener, a socket that is not TCP and
-/// one with no address family flag are no connection. A run of descriptors
-/// holds a connection's peer end when one of them is it, however its
-/// address is spelled; a refused read is no answer, a gone one is skipped.
+/// The foreign port and address sit just before their local forms. Why: #3660.
 #[test]
 fn a_socket_fdinfo_record_reads_as_a_connections_two_ends() {
     use crate::macos::libproc::{connection_ends_in_records, connection_in_fdinfo, SOCKET_FDINFO_SIZE};
@@ -2931,17 +2640,13 @@ fn a_socket_fdinfo_record_reads_as_a_connections_two_ends() {
     assert_eq!(dual, vec![own], "a dual-stack listener's own address");
 }
 
-/// (#3660) Linux's `/proc` answer: the ESTABLISHED rows whose other end is
-/// the listener, both ends read the same however they are spelled (a
-/// dual-stack listener's `[::ffff:127.0.0.1]` matches `tcp`'s IPv4 rows and
-/// `tcp6`'s mapped ones), kept when the process's descriptors hold the
-/// inode.
+/// A dual-stack listener's `[::ffff:127.0.0.1]` matches `tcp`'s IPv4 rows and `tcp6`'s mapped ones: #3660.
 #[test]
 fn a_listeners_connection_ends_are_read_from_proc_and_matched_to_a_processs_descriptors() {
     use crate::linux::{ends_held, ends_to};
     let at = |s: &str| -> std::net::SocketAddr { s.parse().unwrap() };
     let row = |own: &str, other: &str, st: &str, inode: u32| format!("   1: {own} {other} {st} 00000000:00000000 00:00000000 00000000  1000        0 {inode} 1\n");
-    // 127.0.0.1:54321 -> 127.0.0.1:8767, a listener's own row, another port's, and tcp6's mapped form.
+    // 127.0.0.1:54321 to 127.0.0.1:8767, a listener's own row, another port's, and tcp6's mapped form.
     let mut table = String::from("  sl  local_address rem_address   st\n");
     table += &row("0100007F:D431", "0100007F:223F", "01", 11);
     table += &row("0100007F:223F", "0100007F:D431", "01", 12);
@@ -2955,10 +2660,7 @@ fn a_listeners_connection_ends_are_read_from_proc_and_matched_to_a_processs_desc
     assert_eq!(ends_held(&want, &[5]), Vec::<std::net::SocketAddr>::new());
 }
 
-/// (#3660) This host's strategy names the own ends of one process's
-/// connections to a listener: this test's own process holds its two
-/// clients', a process with no socket holds none. An OS with no strategy
-/// cannot say; the fake answers what the test set.
+/// Why: #3660.
 #[test]
 fn the_host_names_the_ends_one_process_holds_to_a_listener() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

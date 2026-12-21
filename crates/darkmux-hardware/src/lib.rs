@@ -1,13 +1,4 @@
-//! Detect local hardware spec for heuristics-provider matching.
-//!
-//! Each `HeuristicsProvider` declares which hardware shapes it claims via
-//! `matches(&HardwareSpec)`. The first provider that matches wins. The
-//! `generic` provider matches anything as a fallback.
-//!
-//! v0.x ships providers for Apple Silicon at two RAM tiers (128GB and 64GB).
-//! Other platforms get the generic provider, which prints an
-//! "unvalidated platform" warning rather than pretending to know the right
-//! answer.
+//! This machine's hardware: the spec heuristics providers match on, its identity and its display line.
 
 use std::process::Command;
 
@@ -32,20 +23,13 @@ impl Platform {
     }
 }
 
-/// Coarse RAM tiers used by provider matching. The boundaries roughly map
-/// to common Mac configurations (16/32/64/96/128/256 GB) but are platform-
-/// agnostic enough to apply to non-Mac systems too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum RamTier {
     /// Failed probe or unstated RAM size.
     Unknown,
-    /// < 32 GB — most consumer Macs / commodity laptops.
     Small,
-    /// 32-64 GB — popular MBP Pro tier.
     Medium,
-    /// 64-96 GB — high-end Pro / mid Studios.
     Large,
-    /// 96+ GB — M-series Max / Studio Ultra.
     Xl,
 }
 
@@ -69,9 +53,7 @@ pub struct HardwareSpec {
     pub physical_cores: u32,
     pub performance_cores: Option<u32>,
     pub efficiency_cores: Option<u32>,
-    /// `true` on systems where CPU and GPU share a single memory pool
-    /// (Apple Silicon's hallmark — affects whether compactor-offload
-    /// patterns make sense).
+    /// CPU and GPU share one memory pool, as on Apple Silicon.
     pub has_unified_memory: bool,
 }
 
@@ -146,11 +128,8 @@ fn read_physical_cores(platform: Platform) -> Option<u32> {
         Platform::AppleSilicon | Platform::MacIntel => sysctl_u32("hw.physicalcpu")
             .or_else(|| sysctl_u32("hw.ncpu")),
         Platform::Linux => {
-            // (#906) /proc/cpuinfo lists every LOGICAL cpu. Physical cores are
-            // the unique (physical id, core id) pairs — count those so the
-            // `physical_cores` field is actually physical. Fall back to the
-            // logical "processor" count when those fields are absent (common
-            // on ARM / in containers), which is the best available there.
+            // It lists logical CPUs, so count unique (physical id, core id) pairs; without those fields (ARM, containers)
+            // the logical count is the best there is. Why: #906.
             let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
             let mut physical = std::collections::HashSet::new();
             let (mut phys_id, mut core_id): (Option<u32>, Option<u32>) = (None, None);
@@ -224,34 +203,15 @@ fn read_linux_meminfo_gb() -> Option<u32> {
     None
 }
 
-/// Stable per-install identity (#640: the IDENTITY, distinct from the
-/// operator-set display label), from the platform strategy
-/// (`darkmux_platform::Platform::machine_uid`): the `IOPlatformUUID` on macOS
-/// (survives renames and OS reinstalls; only a logic-board swap resets it),
-/// the machine-id on Linux (`/etc/machine-id`, else D-Bus's copy; new on a reinstall). `None` where the platform
-/// has none to read: callers treat that as *unknown identity* and never fall
-/// back to a name string.
-///
-/// Cached: the probe runs once per process (the uid is immutable for the
-/// process lifetime), so this is cheap to call per record / per heartbeat.
+/// The machine's identity, distinct from the operator's label. `None` is unknown: never fall back to a name.
+/// Why: #640.
 pub fn machine_uid() -> Option<&'static str> {
     static UID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     UID.get_or_init(|| darkmux_platform::current().machine_uid()).as_deref()
 }
 
-/// One-line `"<cpu brand> · <N> GB"` hardware summary for THIS machine —
-/// the same shape `darkmux-serve`'s `/machine/specs` endpoint hands the
-/// viewer (`cpu_brand` + `ram_total_bytes`, formatted client-side in
-/// `specOf()`). Lets a presence beat (`darkmux-flow::presence::PresenceBeat`)
-/// carry the identical string so a REMOTE fleet card can show hardware
-/// without a second per-peer HTTP fetch (#2083, #1855).
-///
-/// Best-effort: `None` when the brand-string probe fails (macOS-only probe;
-/// same leniency every other probe in this crate has) — callers must treat
-/// `None` as "not reported", never synthesize a placeholder.
-///
-/// Cached: hardware doesn't change for the process lifetime, same rationale
-/// as [`machine_uid`]'s `OnceLock`.
+/// `"<cpu brand> · <N> GB"`, carried by presence beats so a remote card can show it. `None` is not reported:
+/// never a placeholder. Why: #2083.
 pub fn spec_summary() -> Option<String> {
     static SUMMARY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     SUMMARY
@@ -262,9 +222,6 @@ pub fn spec_summary() -> Option<String> {
         .clone()
 }
 
-/// Pure formatting half of [`spec_summary`] — testable without shelling out.
-/// Omits the `· N GB` suffix when RAM is unknown (`0`) rather than printing
-/// a misleading `· 0 GB`.
 fn format_spec_summary(cpu_brand: &str, total_ram_gb: u32) -> String {
     if total_ram_gb > 0 {
         format!("{cpu_brand} · {total_ram_gb} GB")
@@ -273,31 +230,21 @@ fn format_spec_summary(cpu_brand: &str, total_ram_gb: u32) -> String {
     }
 }
 
-/// The presence beat's CPU half, owned: [`cpu_brand`].
 fn probe_cpu_brand() -> Option<String> {
     cpu_brand().map(str::to_string)
 }
 
-/// This machine's installed memory in bytes, for DISPLAY: the fleet card's
-/// `· 8 GB` and `/machine/specs`. From the platform strategy
-/// (`hw.memsize` on macOS; on Linux `MemTotal` rounded up to a whole GiB,
-/// since the kernel reports only what it can use). Never a planning budget:
-/// [`detect`]'s `total_ram_gb` stays the usable figure. Cached per process.
+/// For display, never a planning budget: that is [`detect`]'s `total_ram_gb`, the usable figure. Why: #3275.
 pub fn ram_installed_bytes() -> Option<u64> {
     static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *RAM.get_or_init(|| darkmux_platform::current().ram_installed_bytes())
 }
 
-/// [`ram_installed_bytes`] in whole GiB, for the hardware line; `0` unknown.
+/// `0` when unknown.
 fn ram_installed_gb() -> u32 {
     ram_installed_bytes().map_or(0, |b| (b / (1024 * 1024 * 1024)) as u32)
 }
 
-/// This machine's CPU name (`"Apple M2"`), from the platform strategy
-/// (`darkmux_platform::Platform::cpu_brand`): `sysctl` on macOS, the device
-/// tree or `/proc/cpuinfo` on Linux. Cached once per process. The one source
-/// for the presence beat's hardware line and `darkmux-serve`'s
-/// `/machine/specs`.
 pub fn cpu_brand() -> Option<&'static str> {
     static BRAND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BRAND.get_or_init(|| darkmux_platform::current().cpu_brand()).as_deref()
@@ -310,7 +257,7 @@ mod tests {
     #[test]
     #[ignore]
     fn machine_uid_present_on_this_mac() {
-        // Run with `--ignored` on a real Mac to exercise the live ioreg path.
+        // Needs a real Mac: run with `--ignored`.
         let uid = machine_uid().expect("expected IOPlatformUUID on macOS");
         assert!(uid.len() >= 32 && uid.contains('-'), "uuid-shaped: {uid}");
     }
@@ -346,8 +293,7 @@ mod tests {
 
     #[test]
     fn detect_runs_without_panic() {
-        // We can't strongly assert values (depends on the test machine) but
-        // the call should never panic and should produce *some* arch string.
+        // The values depend on the machine.
         let spec = detect();
         assert!(!spec.arch.is_empty());
     }
@@ -399,16 +345,13 @@ mod tests {
 
     #[test]
     fn format_spec_summary_omits_gb_suffix_when_ram_unknown() {
-        // A `0` RAM reading is "unknown", not "zero" — must not print a
-        // misleading "· 0 GB".
         assert_eq!(format_spec_summary("Apple M5 Max", 0), "Apple M5 Max");
     }
 
     #[test]
     #[ignore]
     fn spec_summary_present_on_this_mac() {
-        // Run with `--ignored` on a real Mac to exercise the live sysctl
-        // path end to end (same shape as `machine_uid_present_on_this_mac`).
+        // Needs a real Mac: run with `--ignored`.
         let s = spec_summary().expect("expected a spec summary on macOS");
         assert!(s.contains("GB"), "expected a `· N GB` suffix: {s}");
     }

@@ -1,10 +1,4 @@
-//! Host ports — the seam between the pure core and the world.
-//!
-//! Packet 2 ships the real adapters (`LmsHost` over the `lms` CLI in
-//! darkmux-profiles; a macOS `ResourceProbe` presenting one "unified" pool).
-//! Remote endpoints NEVER get a [`ModelHost`]: they are quarantined at
-//! ingest ([`crate::desired::QuarantineReason::RemoteEndpoint`]), preserving
-//! the #1177 residency-free design instead of a meaningless no-op adapter.
+//! The seam between the pure core and the world. An unmanaged endpoint never gets a [`ModelHost`]. Why: #1177.
 
 use crate::estimator::ArchFacts;
 use crate::facts::{CatalogFact, Pools, ResidentFact};
@@ -13,15 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// Mandatory bounded wait on every mutating host call — the #1276 lesson
-/// (the current `lms load` wrapper blocks indefinitely on a child process;
-/// an unknown model id can hang it forever). A port implementor cannot
-/// forget the bound: it is a required parameter, deliberately NOT
-/// `Option<Duration>` — an unbounded-looking "host default" variant is the
-/// #1276 re-introduction foot-gun. Packet 2 resolves the value from a
-/// visible `runtime.model_load_timeout_seconds` config field (the
-/// visible-defaults doctrine); this type carries the resolved bound, never
-/// reads a clock itself.
+/// Required on every mutating call, never optional: loading an unknown model id can hang forever. Why: #1276.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deadline(pub Duration);
 
@@ -31,41 +17,27 @@ impl Deadline {
     }
 }
 
-/// Typed, `Eq` host errors ⇒ executor failure paths are table-testable too.
-/// Deliberately NOT anyhow: these are data the executor matches on.
+/// Data the executor matches on, so not `anyhow`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostError {
-    /// The #1276 hang, surfaced loud with the phase named.
-    ///
-    /// **Orphan-load contract:** expiry kills the CLIENT process only (the
-    /// spawned CLI call) — the host server may still complete the action
-    /// after the kill and leave a `darkmux:*` resident behind. That orphan
-    /// is reconciled, not leaked: the executor re-verifies preconditions
-    /// from fresh facts at the next plan, observes the resident, and —
-    /// absolute ownership over the darkmux namespace (#1274 contract) — it
-    /// is darkmux's to unload or reuse like any other owned instance.
+    /// Only the client call was killed: the host may still finish and leave a `darkmux:*` resident, which the next
+    /// plan sees, and reuses or unloads. Why: #3952.
     Timeout { phase: &'static str, waited: Duration },
     UnknownModel { model_key: String },
-    /// The #1139 fast-fail shape (insufficient host resources), structured.
+    /// Why: #1139.
     InsufficientResources { detail: String },
-    /// Unload of a non-resident identifier — the #1279 failure shape,
-    /// typed instead of an opaque stderr bail.
+    /// Why: #1279.
     NotResident { identifier: String },
     CommandFailed { detail: String },
-    /// Refused before loading (#1135 class): the model's own maximum
-    /// context, as the host's catalog states it, is below what was asked.
-    /// Nothing was unloaded or loaded.
+    /// Refused before anything was unloaded or loaded. Why: #3639.
     ContextBeyondModel { model_key: String, asked: u32, limit: u64 },
-    /// The load finished, but the host holds the instance at less context
-    /// than was asked (#1135 class): a dispatch on it would run truncated.
-    /// `limit` is the model's maximum when the catalog states one. The
-    /// instance is left loaded.
+    /// Less context than was asked, so a dispatch on it would run truncated. The instance is left loaded.
+    /// Why: #3639.
     ContextShort { model_key: String, identifier: String, asked: u32, got: u64, limit: Option<u64> },
 }
 
 impl HostError {
-    /// How a [`HostError::Timeout`] reads, so a caller that kept only the
-    /// text can still tell a call that ran out of time from one that failed.
+    /// For a caller that kept only the text, to tell a timeout from a failure.
     pub const TIMED_OUT: &'static str = "host call timed out";
 }
 
@@ -100,7 +72,6 @@ impl std::fmt::Display for HostError {
     }
 }
 
-/// Why a load lands below the context asked, as far as the catalog says.
 fn short_cause(model_key: &str, asked: u32, limit: Option<u64>) -> String {
     match limit {
         Some(limit) if limit < u64::from(asked) => format!(": `{model_key}` takes at most {limit}"),
@@ -115,23 +86,16 @@ fn short_cause(model_key: &str, asked: u32, limit: Option<u64>) -> String {
 
 impl std::error::Error for HostError {}
 
-/// Host-reported post-action load configuration (#1257 provenance: resolved
-/// ctx, quant, flash-attention, KV quant, GPU layout as the host exposes
-/// them). Lenient `extras` overflow: `PartialEq` only (`serde_json::Value`
-/// carries floats) — deliberately NOT part of Plan equality.
+/// The load as the host reports it (#1257). `extras` can hold floats, so this is no part of plan equality.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct LoadReport {
     pub resolved_ctx: Option<u64>,
     pub extras: BTreeMap<String, serde_json::Value>,
 }
 
-/// The model-lifecycle port. `unload` accepts only a claim-checked
-/// [`OwnedTarget`] — a foreign identifier cannot reach the host through this
-/// seam (the #1284 namespace contract, structural).
+/// `unload` takes only an [`OwnedTarget`], so a user's model cannot reach the host through it. Why: #1284.
 pub trait ModelHost {
     fn list_resident(&mut self) -> Result<Vec<ResidentFact>, HostError>;
-    /// Catalog facts for the #1276 existence fast-fail + the estimator's
-    /// base term.
     fn list_catalog(&mut self) -> Result<Vec<CatalogFact>, HostError>;
     fn load(
         &mut self,
@@ -141,40 +105,28 @@ pub trait ModelHost {
         deadline: Deadline,
     ) -> Result<LoadReport, HostError>;
     fn unload(&mut self, target: &OwnedTarget, deadline: Deadline) -> Result<(), HostError>;
-    /// The largest context `model_key` takes, as the host's catalog states
-    /// it, or `None` when it states none (#1135 class). Read before a load
-    /// is decided, so a profile asking more is refused before anything is
-    /// unloaded or loaded ([`crate::refuse_beyond_limit`]).
+    /// `None` when the catalog states none. Read before a load is decided ([`crate::refuse_beyond_limit`]).
+    /// Why: #3639.
     fn context_limit(&mut self, model_key: &str) -> Option<u64> {
         let _ = model_key;
         None
     }
-    /// (#3508) Architecture facts for each of `model_keys` the host can
-    /// read (layers, KV heads, head size), the KV-cache term of a load's
-    /// estimate, and which of them pay that cache at load. A host that
-    /// cannot read them answers none, and the estimate falls back to the
-    /// catalog size.
+    /// What a host cannot read it leaves out, and the estimate falls back to the catalog size. Why: #3508.
     fn arch_facts(&mut self, model_keys: &[&str]) -> ModelArch {
         let _ = model_keys;
         ModelArch::default()
     }
-    /// (#3514) Whether the models this host loads take this machine's
-    /// memory, so a load is planned against it. A double answers `false`:
-    /// it is planned with no machine figures, never against the memory of
-    /// the machine its test runs on.
+    /// A double answers `false`, so it is never planned against the test machine's memory. Why: #3514.
     fn on_this_machine(&self) -> bool {
         false
     }
 }
 
-/// (#3508) What a host could read of its models' architecture.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelArch {
     pub facts: BTreeMap<String, ArchFacts>,
-    /// The keys whose facts came from a GGUF file's header. llama.cpp
-    /// allocates a GGUF model's KV cache at load, for the whole context; an
-    /// MLX model (facts from its `config.json`) grows its cache as the
-    /// context fills, so only its weights are committed at load.
+    /// From a GGUF header: llama.cpp allocates the whole KV cache at load, where MLX grows it as the context fills.
+    /// Why: #3508.
     pub kv_at_load: std::collections::BTreeSet<String>,
 }
 
@@ -193,8 +145,7 @@ impl std::fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
-/// Pools-as-data probe (#1274). The core never branches on platform — only
-/// on pool math.
+/// The core branches on pools, never on the platform. Why: #1274.
 pub trait ResourceProbe {
     fn pools(&mut self) -> Result<Pools, ProbeError>;
 }

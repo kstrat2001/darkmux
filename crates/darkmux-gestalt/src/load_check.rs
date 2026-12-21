@@ -1,25 +1,10 @@
-//! A load is checked against the context it was asked for (#1135 class).
-//!
-//! `n_ctx` is a minimum ([`ctx_sufficient`]): the same predicate decides
-//! whether a resident is reused, so a load that passes here is reused by
-//! the next dispatch, and one below it would only be reloaded every time.
-//! A host that reports more context than asked (rounding up) passes; one
-//! that reports less (rounding down, a cap, an ignored flag) fails.
-//!
-//! Two checks, one before and one after:
-//! - [`refuse_beyond_limit`]: the model's own maximum, as the host's catalog
-//!   states it, is below what was asked. Refused before anything is
-//!   unloaded or loaded.
-//! - [`load_verified`]: the host's own report of the context it loaded at
-//!   ([`LoadReport::resolved_ctx`]) is below what was asked. A report that
-//!   cannot say (`None`) is not a shortfall: the next residency read
-//!   (`lms ps`) still compares the resident's context before reusing it.
+//! A load is checked with the predicate that decides reuse ([`ctx_sufficient`]): one that passes here is reused,
+//! and one that falls short is an error, not a truncated dispatch. Why: #3639.
 
 use crate::ownership::ctx_sufficient;
 use crate::ports::{Deadline, HostError, LoadReport, ModelHost};
 
-/// [`HostError::ContextBeyondModel`] when `limit` (the model's maximum
-/// context) is known and below `asked`.
+/// An unknown `limit` refuses nothing.
 pub fn refuse_beyond_limit(model_key: &str, asked: u32, limit: Option<u64>) -> Result<(), HostError> {
     match limit {
         Some(limit) if !ctx_sufficient(limit, asked) => {
@@ -29,15 +14,11 @@ pub fn refuse_beyond_limit(model_key: &str, asked: u32, limit: Option<u64>) -> R
     }
 }
 
-/// [`refuse_beyond_limit`] against `host`'s catalog.
 pub fn check_context_limit(host: &mut dyn ModelHost, model_key: &str, asked: u32) -> Result<(), HostError> {
     refuse_beyond_limit(model_key, asked, host.context_limit(model_key))
 }
 
-/// `host.load`, then the context it reports against `min_ctx`: a load that
-/// landed below it is [`HostError::ContextShort`], naming the model's
-/// maximum when the catalog states one. Every production load goes through
-/// here, never `ModelHost::load` alone.
+/// Every production load goes through here, never `ModelHost::load` alone. Why: #3639.
 pub fn load_verified(
     host: &mut dyn ModelHost,
     model_key: &str,

@@ -1,32 +1,12 @@
-//! `darkmux doctor` — pre-flight diagnostic checks for a darkmux setup.
-//!
-//! Answers the question every new user has after running `darkmux init`:
-//! *"Did I set this up right?"* — without making them run a real lab dispatch
-//! and interpret the output.
-//!
-//! Each check returns a `Check` with one of three statuses:
-//!   - **Pass** — green-light: nothing the user needs to do.
-//!   - **Warn** — non-blocking but worth knowing (e.g. on battery, RAM tight).
-//!   - **Fail** — `darkmux` won't work end-to-end until this is resolved.
-//!
-//! Process exit codes (consumed by main.rs):
-//!   0 — all checks passed (warnings allowed)
-//!   1 — at least one check failed
-//!
-//! Checks are intentionally scoped to what darkmux can verify natively.
+//! `darkmux doctor`: pre-flight checks for a darkmux setup. Any Fail exits 1; a Warn never does.
 
 use anyhow::Result;
-// (#2112) Battery / Low Power Mode / thermal-state / thermal-emergency
-// doctor check — see the module doc for why it shares `power_posture`'s
-// probe with the mission pre-flight rather than re-reading `pmset` itself.
 mod checks_container;
 mod checks_power;
-// (#2093) The flow-record hook sink's rows — see the module doc.
 mod checks_hooks;
 mod checks_engines;
 mod checks_installed;
 mod checks_clients;
-// (#3112) The configured sandbox, and the Docker rows that apply only under it.
 mod checks_sandbox;
 use checks_hooks::check_hooks;
 mod fleet_submission;
@@ -43,8 +23,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Ordered by severity (`Pass < Warn < Fail`), so the worst of several is
-/// their `max`.
+/// Ordered by severity, so the worst of several is their `max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
     Pass,
@@ -65,18 +44,7 @@ pub struct DoctorReport {
     pub checks: Vec<Check>,
 }
 
-/// (#1426) A darkmux skill compiled into the binary, threaded into the doctor
-/// from the root crate (which owns the `include_str!` embed) so this crate
-/// stays a pure evaluator. `content` is the reference `SKILL.md` body; the
-/// freshness check byte-compares it against the installed copy, so there is no
-/// hash-algorithm agreement to keep in sync between the producer (the root
-/// crate) and the evaluator (this crate).
-///
-/// This is the caller-supplied-check-input pattern for doctor: `run()` gathers
-/// everything doctor can read for itself, and a check that needs root-crate
-/// state (which this crate cannot depend on) is invoked separately by `main.rs`
-/// with the state passed in and its result appended to the report. It is the
-/// same shape as `probe_unmanaged_endpoints`, but taking an input.
+/// Passed in by the root crate, which owns the embed and which this crate cannot depend on. Why: #1426.
 #[derive(Debug, Clone)]
 pub struct EmbeddedSkill {
     pub name: String,
@@ -108,22 +76,10 @@ impl DoctorReport {
     }
 }
 
-/// (#1129) Identity line — WHICH build is running + the flow-schema version it
-/// renders. `build_version()` carries the git short SHA (the package version
-/// alone doesn't change between releases, so it can't tell an operator whether
-/// a daemon has their latest code). Always Pass — informational, leads the
-/// report so the answer to "which version is this?" is the first thing shown.
-/// (#1129/#1130) Name of the build identity check — the one Pass row that
-/// always prints (it answers "which version is this?", not a health question),
-/// so it bypasses the issues-only consolidation in `print_report`.
+/// Printed even when it passes: it answers "which build is running?". Why: #1129.
 const BUILD_CHECK_NAME: &str = "build";
 
-/// Name of the daemon-reachability check. Like the build line, a PASSING
-/// daemon-reachable row bypasses the issues-only consolidation — its message
-/// is the viewer's locator (loopback + tailnet URLs), which the operator runs
-/// `doctor` to find; collapsing it into "N more checks passed" would hide the
-/// one thing they came for. A Warn/Fail (daemon down) prints via the normal
-/// problem path regardless.
+/// Printed even when it passes: its message is the viewer's URLs.
 const DAEMON_CHECK_NAME: &str = "daemon reachable";
 
 fn check_build_info() -> Check {
@@ -143,27 +99,17 @@ pub fn run() -> DoctorReport {
     run_with(checks_sandbox::configured())
 }
 
-/// [`run`] under `configured`, the sandbox selection and its tier (a test
-/// runs the whole doctor under Seatbelt this way).
 fn run_with(configured: (Result<darkmux_sandbox::BackendKind, String>, darkmux_types::config_access::Source)) -> DoctorReport {
     run_on(configured, darkmux_platform::current())
 }
 
-/// [`run_with`] with `platform` for the managed-runtime rows (their
-/// builds and this machine's C library), so a test can run the doctor with
-/// a fake one there. Every other row still asks the platform it always
-/// did.
+/// `platform` reaches only the managed-runtime rows.
 fn run_on(
     configured: (Result<darkmux_sandbox::BackendKind, String>, darkmux_types::config_access::Source),
     platform: &dyn darkmux_platform::Platform,
 ) -> DoctorReport {
-    // (#3112) The sandbox every isolated run uses. Docker's rows are asked
-    // only under Docker; the `sandbox` row says whether the one configured
-    // can run here, from the `docker runtime` row's one probe under Docker.
     let (sandbox, sandbox_source) = configured;
     let docker_runtime = checks_sandbox::docker_only(&sandbox, "docker runtime", check_docker_runtime);
-    // (#3112 review) Under a sandbox on the host, the runtime a dispatch
-    // would run, by the dispatch's own choice and identity check.
     let host_runtime = sandbox
         .as_ref()
         .ok()
@@ -182,30 +128,20 @@ fn run_on(
     let mut checks = vec![
         check_build_info(),
         check_profile_registry(),
-        // (#2707) Read-only: counts what darkmux left in the temp root.
         check_temp_residue(),
         check_lms_binary(),
-        // (#3448) Only asks the binary when an endpoint declares Tensorfold.
         checks_engines::check_tensorfold_engine(),
-        // (#3453) Only asks rec when an endpoint declares Flint.
         checks_engines::check_flint_engine(),
-        // (#3569) An installed engine no endpoint declares, and how to add it.
         checks_installed::check_installed_engines(),
         sandbox_row,
         docker_runtime,
         check_models_loaded(),
         check_profile_loaded_match(),
         check_darkmux_version_vs_latest_release(),
-        // (#2765) The CONFIGURED address, before the reachability probe that
-        // uses it — so a reader sees where darkmux is looking, then whether
-        // anything answered there. The pair is what makes a port mismatch
-        // readable in one command instead of by probing ports by hand.
+        // Before the reachability row, so a port mismatch reads in one command. Why: #2765.
         check_serve_address(),
         check_daemon_reachable(),
-        // (#1461) Staleness: what is RUNNING vs what is INSTALLED vs the source.
         check_daemon_freshness(),
-        // (#3423) Does the RUNNING daemon find `docker` on its own PATH?
-        // (#3112 review) Gated by the daemon's own sandbox, inside.
         check_daemon_docker(&sandbox),
         check_daemon_sandbox(),
         check_binary_vs_source(),
@@ -239,31 +175,20 @@ fn run_on(
         check_liveness_retention(),
         check_generation_checkpoint_interval(),
     ];
-    // (#3561) A row per runtime darkmux supplies to every sandbox on the
-    // host, beside the sandbox row.
     let after_sandbox = checks.iter().position(|c| c.name == checks_sandbox::SANDBOX_CHECK_NAME).map_or(checks.len(), |i| i + 1);
     let runtimes: Vec<Check> = checks_sandbox::managed_runtimes_on(&sandbox, platform);
     checks.splice(after_sandbox..after_sandbox, runtimes);
-    // (#3112) What every sandbox may hold (`sandbox.memory`), after the
-    // sandbox's own rows.
     checks.push(checks_sandbox::check_sandbox_memory());
-    // (#2947) `None` when a thermal threshold is bad config; that value's
-    // own enum-settings row reports it.
     checks.extend(check_thermal_governor());
-    // Seatbelt sandboxes darkmux cannot decide on, each with its remedy.
     checks.extend(checks_sandbox::check_undecided_sandboxes());
-    // What `darkmux client serve` reads on every request (`clients.*`).
     checks.extend(checks_clients::check_clients_settings());
-    // (#3560) What `client serve` does on the tailnet (`clients.remote`).
     checks.push(checks_clients::check_clients_remote());
     checks.extend(vec![
         check_host_probe(),
         check_quarantined_mirrors(),
         checks_power::check_power_posture(),
-        // (#3112) Read only by a Docker sandbox: Seatbelt runs as you.
         checks_sandbox::docker_only(&sandbox, checks_container::NAME, checks_container::check_container_user),
         checks_container::check_lab_tests_placement(&sandbox),
-        // (#3112 review) User mission configs naming the container's `/workspace`.
         checks_sandbox::check_mission_config_workspace_paths(),
         check_unmanaged_endpoint_credentials(),
         check_endpoints(),
@@ -294,38 +219,16 @@ fn run_on(
     DoctorReport { checks }
 }
 
-/// Name of the installed-skills freshness check (#1426).
 const SKILLS_FRESHNESS_CHECK_NAME: &str = "darkmux skills freshness"; // drift-guard:allow darkmux skills — noun (the installed skills), the doctor-check name, not the retired verb (#1469)
 
-/// (#1426) Compare the installed `darkmux-*` skill directories against the
-/// binary's embedded copies and warn when they drift, so an operator who
-/// upgraded darkmux but never re-ran `darkmux init` learns their skills are
-/// stale from the structural surface rather than by memory. This closes the
-/// upgrade loop: `brew upgrade` then doctor warns then `darkmux init` then
-/// clean.
-///
-/// Scope is the `darkmux-*` namespace ONLY. A non-darkmux entry in the skills
-/// directory is the operator's own state and is never inspected or reported
-/// (the namespace contract). An installed `darkmux-*` skill whose content
-/// differs from the embedded copy (stale: an older darkmux installed it, or it
-/// was edited) WARNs. An embedded skill that is not installed stays
-/// informational: a minimal install is a legitimate operator choice, not
-/// drift. An installed skill the binary no longer bundles is not inspected
-/// (5.0 dropped the pruning of retired skills, so a leftover is the
-/// operator's to delete).
-///
-/// Pure evaluator: `targets` (the install directories) and `embedded` (the
-/// reference set) are supplied by the caller (`main.rs`, the root crate that
-/// owns the `include_str!` embed), because this crate cannot depend on the root
-/// binary crate where the skills live.
+/// Only `darkmux-*` names are inspected. A skill that is not installed, or that this binary no longer
+/// bundles, is no finding. Why: #1426.
 pub fn check_installed_skills_freshness(targets: &[PathBuf], embedded: &[EmbeddedSkill]) -> Check {
     let mut matched = 0usize;
     let mut stale: Vec<String> = Vec::new();
     let mut not_installed: Vec<String> = Vec::new();
 
     for skill in embedded {
-        // Defense in depth: the embedded set is `darkmux-*` by construction,
-        // but assert the namespace contract at the point of read anyway.
         if !skill.name.starts_with("darkmux-") {
             continue;
         }
@@ -352,11 +255,7 @@ pub fn check_installed_skills_freshness(targets: &[PathBuf], embedded: &[Embedde
     }
     let message = format!("darkmux-* skills: {}", detail.join("; "));
 
-    // A stale skill is only SOMETIMES fixed by `darkmux init` (#1927): the
-    // installer can't tell "stale" (an older bundled version, safe to
-    // refresh) apart from "edited" from content alone, so the hint below
-    // describes what `init` actually does rather than promising a refresh:
-    // describe, don't adjudicate (#1839).
+    // `init` cannot tell stale from edited, so the hint never promises a refresh. Why: #1927.
     if stale.is_empty() {
         Check {
             name: SKILLS_FRESHNESS_CHECK_NAME.into(),
@@ -383,12 +282,7 @@ pub fn check_installed_skills_freshness(targets: &[PathBuf], embedded: &[Embedde
     }
 }
 
-/// Read the installed `SKILL.md` body for a skill named `name`, searching each
-/// install target in order and returning the first hit. `None` = not installed
-/// in any target (or the directory exists but its `SKILL.md` does not).
-/// An existing-but-unreadable `SKILL.md` returns `Some("")`, which will not
-/// match the embedded copy and is therefore reported as stale (a broken or
-/// partial install that `darkmux init` fixes). (#1426)
+/// An unreadable `SKILL.md` reads as empty, so it is reported stale. Why: #1426.
 fn installed_skill_content(targets: &[PathBuf], name: &str) -> Option<String> {
     for target in targets {
         let skill_md = target.join(name).join("SKILL.md");
@@ -399,18 +293,13 @@ fn installed_skill_content(targets: &[PathBuf], name: &str) -> Option<String> {
     None
 }
 
-/// (4.0) State in the working directory that darkmux no longer reads. Earlier
-/// releases adopted a `./.darkmux/` as the darkmux root (splitting flows, lab
-/// runs and profiles from missions) and a `./.darkmux.json` as the profile
-/// registry; 4.0 ignores both. A repo's `.darkmux/` is normal: it holds the
-/// per-repo `lessons.db` and `conventions.json`, which darkmux still reads,
-/// so only what else is in it is stranded. Warn, naming each stranded entry.
+/// A repo's `.darkmux/` may hold `lessons.db` and `conventions.json`; anything else in it is never read.
+/// Why: #2998.
 fn check_ignored_project_darkmux() -> Check {
     ignored_project_status(darkmux_types::paths::ignored_project_state())
 }
 
-/// (#2664) A relative `DARKMUX_HOME` names a different root in every
-/// directory, so every other command refuses to start; doctor reports it.
+/// Every other command refuses to start on one. Why: #2664.
 fn check_relative_home() -> Check {
     relative_home_status(darkmux_types::paths::relative_home_problem())
 }
@@ -423,10 +312,7 @@ fn relative_home_status(problem: Option<String>) -> Check {
     }
 }
 
-/// (#3795) A relative `DARKMUX_SKILLS_DIR` or `dirs.skills` names a
-/// different skills source in every directory, so `init` would install the
-/// skills of the repository it runs in; `init` and `config set` refuse it,
-/// doctor reports it.
+/// `init` and `config set` refuse one too. Why: #3795.
 fn check_relative_skills_dir() -> Check {
     relative_skills_dir_status(darkmux_types::config_access::relative_skills_dir_problem())
 }
@@ -439,9 +325,6 @@ fn relative_skills_dir_status(problem: Option<String>) -> Check {
     }
 }
 
-/// Pure decision for [`check_ignored_project_darkmux`]. The `DARKMUX_HOME`
-/// relocation is offered only when the directory holds a `config.json` or
-/// `profiles.json` to relocate; a leftover registry file is moved into the root.
 fn ignored_project_status(state: Option<darkmux_types::paths::IgnoredProjectState>) -> Check {
     let name = "project-local .darkmux".to_string();
     let Some(state) = state else {
@@ -465,14 +348,7 @@ fn ignored_project_status(state: Option<darkmux_types::paths::IgnoredProjectStat
 
 const RETIRED_ENV_CHECK_NAME: &str = "retired env vars";
 
-/// Warn when any role manifest declares unknown tool-vocab tokens
-/// (typos like "exce" for "exec", future tokens not yet wired).
-///
-/// Without this check, the only operator-visible signal of a typo
-/// was the `darkmux dispatch: tool_palette filtered to []`
-/// line at dispatch time — easy to miss, and only surfaces AFTER
-/// the operator tried to use the role. Doctor walks every role
-/// manifest proactively. (#340)
+/// Why: #340.
 fn check_role_tool_vocab_typos() -> Check {
     let roles = match darkmux_crew::loader::load_roles() {
         Ok(rs) => rs,
@@ -486,8 +362,6 @@ fn check_role_tool_vocab_typos() -> Check {
         }
     };
 
-    // Collect (role_id, [unknown tokens]) pairs for roles with any
-    // unknowns. Sorted by role id for stable output.
     let mut findings: Vec<(String, Vec<String>)> = Vec::new();
     for role in &roles {
         let unknowns =
@@ -529,12 +403,7 @@ fn check_role_tool_vocab_typos() -> Check {
     }
 }
 
-/// Walk the audit directory and roll up the integrity-check results
-/// into a single doctor check. Pass when every file's chain validates.
-/// Warn when no audit files exist (operator hasn't enabled AuditFileSink,
-/// or hasn't written through it yet). Fail when ANY chain is broken —
-/// chain break is the audit substrate's tampering signal, not a
-/// recoverable warning. (#163)
+/// A broken chain is a Fail, never a Warn. Why: #163.
 fn check_audit_integrity() -> Check {
     let reports = match darkmux_flow::integrity_check_all() {
         Ok(r) => r,
@@ -567,14 +436,6 @@ fn check_audit_integrity() -> Check {
     summarize_audit_reports(&reports)
 }
 
-/// Turn a set of `flow integrity-check` reports into one doctor `Check`.
-/// Pure (no I/O), split out of `check_audit_integrity` so the split — a
-/// chain break (including a file not in the byte-hash format), a torn tail,
-/// or a fully verified walk — is unit-testable without touching the filesystem or
-/// `DARKMUX_AUDIT_DIR`.
-///
-/// The statuses map to doctor's own exit code (`main.rs`: `Fail` → 1,
-/// everything else → 0): a break is the only thing that flips it.
 fn summarize_audit_reports(reports: &[darkmux_flow::IntegrityReport]) -> Check {
     let broken: Vec<&darkmux_flow::IntegrityReport> =
         reports.iter().filter(|r| !r.chain_valid).collect();
@@ -605,9 +466,7 @@ fn summarize_audit_reports(reports: &[darkmux_flow::IntegrityReport]) -> Check {
         };
     }
 
-    // A crash mid-append left an incomplete last line; a later append set it
-    // aside in a sidecar. The remaining chain verifies, so this is a caveat
-    // (the cut bytes are not part of the chain), not a break.
+    // Not a break: the set-aside bytes were never in the chain. Why: #3062.
     let torn: Vec<&str> = reports
         .iter()
         .flat_map(|r| r.torn_tails.iter().map(String::as_str))
@@ -621,11 +480,7 @@ fn summarize_audit_reports(reports: &[darkmux_flow::IntegrityReport]) -> Check {
     Check {
         name: "audit integrity".into(),
         status: Status::Pass,
-        // "verified at this check" makes the point-in-time nature
-        // explicit — bare "verified" reads as a stronger claim than
-        // the implementation supports (#189). Verification is per
-        // `flow integrity-check` walk, not a continuous property
-        // of the artifact.
+        // "at this check": verification is a point in time, not a lasting property. Why: #189.
         message: format!(
             "{} file(s), {total_records} record(s), all chains pass the integrity walk at this check",
             reports.len()
@@ -634,11 +489,7 @@ fn summarize_audit_reports(reports: &[darkmux_flow::IntegrityReport]) -> Check {
     }
 }
 
-/// The `audit integrity` warning for a walk whose chains all verify but where
-/// bytes were set aside (`torn`, the sidecars) or a day file's chain started
-/// over (`restarted`, the day files): an emptied or whitespace-only file, or
-/// one whose first line was set aside. `flow integrity-check` exits 3 for a
-/// restart.
+/// A `restarted` day file was emptied, or had its first line set aside.
 fn torn_or_restarted_check(torn: &[&str], restarted: &[&str]) -> Check {
     let restart_note = if restarted.is_empty() {
         String::new()
@@ -662,13 +513,9 @@ fn torn_or_restarted_check(torn: &[&str], restarted: &[&str]) -> Check {
     }
 }
 
-/// How many of the newest day files [`check_unknown_flow_actions`] reads.
 const UNKNOWN_ACTION_SCAN_DAYS: usize = 7;
 
-/// Records in the recent flow archive whose action this darkmux does not
-/// know. They still read (lenient on read, contract 5), and they are never
-/// taken as vocabulary: a newer darkmux wrote them, or something outside
-/// darkmux did. Named here so neither case goes unseen.
+/// Contract 5: an unknown action still reads, and is never taken as vocabulary.
 fn check_unknown_flow_actions() -> Check {
     let dir = darkmux_types::config_access::flows_dir();
     unknown_flow_actions_check(&darkmux_flow::reader::unknown_actions_in(&dir, UNKNOWN_ACTION_SCAN_DAYS))
@@ -703,12 +550,7 @@ fn unknown_flow_actions_check(tally: &darkmux_flow::reader::UnknownActions) -> C
     }
 }
 
-/// (#877) Surface DROPPED audit writes. An `AuditFileSink` write failure leaves
-/// a durable `audit.write_failed` breadcrumb in the local flow sink — the hash
-/// chain itself still validates clean (the next record re-seeds `prev_hash`
-/// from the file tail), so the chain walk cannot see the gap. Every breadcrumb
-/// over the days the audit trail covers is counted, not only today's, so a
-/// dropped write stays visible after UTC midnight.
+/// The chain walk cannot see a dropped write, so its breadcrumbs are counted for every audited day. Why: #877.
 fn check_audit_write_drops() -> Check {
     audit_write_drops_check(&darkmux_flow::dropped_audit_writes())
 }
@@ -743,12 +585,7 @@ fn audit_write_drops_check(dropped: &[darkmux_flow::DroppedAuditWrites]) -> Chec
     }
 }
 
-/// Whether the local sink can write today's day file under the flows dir,
-/// and, when audit is on, the audit sink its own. In the default setup the
-/// local sink is the only sink, and every caller discards a failed write, so
-/// an unwritable flows dir drops every record (the dispatch bookends included)
-/// with one stderr line per process as its only trace. A full disk is not
-/// probed (`day_file_write_problem`).
+/// Callers discard a failed flow write, so an unwritable dir shows here. A full disk is not probed. Why: #3650.
 fn check_flows_dir_writable() -> Check {
     use darkmux_flow::DayFileAccess;
     let today = darkmux_flow::day_utc_now();
@@ -786,29 +623,12 @@ fn flows_dir_writable_check(dir: &std::path::Path, flows: Option<String>, audit:
     }
 }
 
-/// Name of the state-file-permissions check (#2452).
 const STATE_FILE_PERMS_CHECK_NAME: &str = "state file permissions";
 
-/// Total files this check will `stat` across every store it walks, per
-/// `darkmux doctor` invocation. `findings/**` and `mods/**` can hold years
-/// of an operator's history — stat-ing all of it on every run would make
-/// `doctor` slow exactly where it should stay instant. Once the budget is
-/// spent the scan stops and the check SAYS SO, rather than silently
-/// reporting a partial sweep as a clean one.
-///
-/// Measured (#2452 review, warm page cache, M5 Max): 772 files → ~17 ms;
-/// a 4,921-file tree clamped by this budget → ~54 ms, against a ~2.5 s
-/// `doctor` baseline. ~2% — not material, so the budget stays where it is
-/// rather than being tightened or made lazy.
+/// Caps the files checked per run, so years of findings cannot slow `doctor`. Why: #2452.
 #[cfg(unix)]
 const STATE_FILE_SCAN_BUDGET: usize = 2_000;
 
-/// One darkmux-owned state location this check inspects — a human `label`
-/// (the ONLY thing this check ever prints about an offending file, see
-/// [`build_state_file_permissions_check`]), the root (a single file, e.g.
-/// `fleet.json`, or a directory), and whether darkmux nests content in
-/// subdirectories under that root (`findings/**`, `mods/**`) versus keeping
-/// it flat (the hooks outbox, the flow day-files).
 #[cfg(unix)]
 struct ScanRoot {
     label: &'static str,
@@ -816,36 +636,18 @@ struct ScanRoot {
     recursive: bool,
 }
 
-/// What one [`ScanRoot`]'s walk found. Counts and modes only — deliberately
-/// NO paths (see [`build_state_file_permissions_check`] for why a file name
-/// must not reach this check's output).
+/// Never paths: see [`build_state_file_permissions_check`].
 #[cfg(unix)]
 #[derive(Default)]
 struct RootTally {
-    /// Regular files actually stat'd.
     checked: usize,
-    /// Of those, how many were group- or world-readable.
     violations: usize,
-    /// The distinct offending modes, for the report. A mode is darkmux's
-    /// own fact about the file, never operator content.
     modes: std::collections::BTreeSet<u32>,
-    /// Symlinks encountered and deliberately NOT followed (see
-    /// [`check_one_state_file`]). Reported so the blind spot is disclosed
-    /// rather than silent.
     symlinks_skipped: usize,
 }
 
-/// Stat one file and record a violation when the group or other READ bit is
-/// set.
-///
-/// A symlink is COUNTED as skipped and never followed. Two reasons, and the
-/// count exists because neither of them makes the file uninteresting:
-/// following one would let a link planted inside the store aim this check —
-/// and the `chmod` remedy it prints — at an arbitrary path outside it, the
-/// same confused-deputy shape `brief_refs`'s own `attachments/` symlink
-/// refusal exists to stop (#2295); and a symlink's own mode is not the mode
-/// that governs the data. So the target's exposure is real but unreported,
-/// which is exactly why the count is surfaced instead of dropped.
+/// A symlink is counted, never followed: a planted one would aim the printed `chmod` outside the store.
+/// Why: #2295, #2452.
 #[cfg(unix)]
 fn check_one_state_file(path: &std::path::Path, tally: &mut RootTally) {
     use std::os::unix::fs::PermissionsExt;
@@ -859,31 +661,14 @@ fn check_one_state_file(path: &std::path::Path, tally: &mut RootTally) {
     }
     tally.checked += 1;
     let mode = sym_md.permissions().mode() & 0o777;
-    // 0o044 = the group-read and other-read bits. #2259/#2451 create these
-    // files at 0o600, so ANY of these bits is drift from what darkmux
-    // itself would have written: 0o640 (group-read) and 0o604 (other-read)
-    // are both caught, pinned by `state_file_perms_mask_catches_every_read_bit`.
-    // Deliberately NOT 0o077: "group- or world-READABLE" is the literal
-    // criterion #2452 names. A file at 0o620 — group-writable but not
-    // readable — is therefore NOT reported here; see that test's own note.
+    // Readable by group or other is the criterion; a writable-only 0o620 is not reported. Why: #2452.
     if mode & 0o044 != 0 {
         tally.violations += 1;
         tally.modes.insert(mode);
     }
 }
 
-/// Walk one [`ScanRoot`] into `tally`, stat-ing at most `allowance` files.
-/// Returns `true` when that allowance was exhausted mid-walk, so the caller
-/// can say the root's sweep was partial. Iterative (an explicit stack, not
-/// recursion) so a very deep mission/finding tree can't blow the stack.
-///
-/// A root that is ITSELF a symlink is skipped whole, for the same reason a
-/// symlinked entry is — and counted the same way. Before #2452's review this
-/// split incoherently: `Path::is_file()` follows links, so a symlinked
-/// single-file root (`fleet.json` → elsewhere) fell into the file arm and was
-/// then dropped by `check_one_state_file` without a trace, while a symlinked
-/// DIRECTORY root fell into `read_dir`, which follows too, and was walked in
-/// full.
+/// Returns `true` when `allowance` ran out mid-walk. A symlinked root is counted and skipped whole.
 #[cfg(unix)]
 fn scan_state_root(root: &ScanRoot, tally: &mut RootTally, allowance: usize) -> bool {
     let Ok(root_md) = std::fs::symlink_metadata(&root.path) else { return false };
@@ -924,9 +709,6 @@ fn scan_state_root(root: &ScanRoot, tally: &mut RootTally, allowance: usize) -> 
     false
 }
 
-/// Render one root's violations for the message — its LABEL, the count, and
-/// the distinct modes. Never a file name; see
-/// [`build_state_file_permissions_check`].
 #[cfg(unix)]
 fn describe_root_violations(label: &str, tally: &RootTally) -> String {
     let modes: Vec<String> = tally.modes.iter().map(|m| format!("{m:o}")).collect();
@@ -934,35 +716,8 @@ fn describe_root_violations(label: &str, tally: &RootTally) -> String {
     format!("{label} ({}, {word} {})", tally.violations, modes.join(", "))
 }
 
-/// Pure builder — every root is caller-supplied, so this is testable
-/// against synthetic tempdir fixtures with no `config_access` involved at
-/// all (mirrors `build_hooks_check`'s own split). [`check_state_file_permissions`]
-/// is the thin production wrapper that supplies the REAL darkmux-owned
-/// roots, resolved through `config_access`.
-///
-/// **This check never prints a file name, deliberately (#2452 review).** It
-/// would be the more actionable report if it did, and the first draft did.
-/// But `darkmux doctor`'s stdout is not a private surface: `/panel/doctor`
-/// runs this verb and the viewer's console lens renders its output verbatim
-/// in a `<pre>`, and under the documented `tailscale serve` phone-dashboard
-/// pattern every tailnet peer reaches that daemon as loopback — the one case
-/// bearer auth is exempt from (see `panel::PANEL_HEADER`'s own doc). The
-/// names in these stores are operator content, not darkmux's: a mod
-/// attachment keeps its source basename verbatim (#2457 was filed because
-/// that is how a `prod-credentials.diff` gets there), a hooks outbox file is
-/// keyed by its destination host and port, and a crawl mission's plan files
-/// are named for the operator's own rules. A check written to report a
-/// disclosure risk must not become one, so the message carries the ROOT
-/// LABEL, a count and the modes; the hint carries the root PATHS — darkmux's
-/// own directory names, which `check_hooks` and the workspaces check already
-/// print — plus the two commands that enumerate and fix the files locally.
-/// The operator can still act; the names stay on their machine.
-///
-/// (#1839) Describes, never adjudicates: the message states counts and
-/// modes; the hint states the remedy. Neither ever characterizes the
-/// operator's exposure ("safe", "at risk", "for compliance") — see
-/// `serve_token_status`'s own doc for the same rule applied to the
-/// serve-token check.
+/// Never prints a file name: names are operator content, and a tailnet peer can read this output (#2452).
+/// States counts, modes and the fix, never a verdict on exposure (#1839).
 #[cfg(unix)]
 fn build_state_file_permissions_check(roots: &[ScanRoot], budget: usize) -> Check {
     let mut checked = 0usize;
@@ -971,13 +726,8 @@ fn build_state_file_permissions_check(roots: &[ScanRoot], budget: usize) -> Chec
     let mut per_root: Vec<(&'static str, RootTally)> = Vec::new();
     let mut truncated: Vec<&str> = Vec::new();
 
-    // A SHARED budget spent in declaration order starves whatever comes
-    // last: measured on a 4,921-file tree, `findings` alone consumed all
-    // 2,000 stats and `mods` — the store #2457 is actually about — was
-    // never reached, on every run, deterministically. So each root gets an
-    // equal share and any share it doesn't spend rolls forward. The total
-    // stayed bounded by `budget` either way; what changes is that no root
-    // is permanently invisible behind a larger sibling.
+    // An equal share per root, unspent shares rolling forward, so a large store never hides a later one.
+    // Why: #2452.
     let n = roots.len().max(1);
     let share = budget / n;
     let mut carry = budget % n;
@@ -1033,8 +783,6 @@ fn build_state_file_permissions_check(roots: &[ScanRoot], budget: usize) -> Chec
         breakdown.join(", ")
     );
 
-    // Only the roots that actually have violations, so the commands the
-    // operator pastes do exactly what the message just said.
     let offending_paths: Vec<String> = roots
         .iter()
         .filter(|r| per_root.iter().any(|(label, _)| *label == r.label))
@@ -1054,32 +802,8 @@ fn build_state_file_permissions_check(roots: &[ScanRoot], budget: usize) -> Chec
     Check { name: STATE_FILE_PERMS_CHECK_NAME.into(), status: Status::Warn, message, hint }
 }
 
-/// `state file permissions` (#2452): #2259/#2451 made darkmux create its
-/// own state files owner-only (`0o600`), but `.mode()` only applies AT
-/// CREATION — a file already on disk from an older binary, or an operator
-/// who loosened one on purpose, keeps whatever mode it had. Silently
-/// leaving that alone is only defensible if something reports it; this is
-/// that report.
-///
-/// Every root is resolved through `darkmux_types::config_access` (and
-/// `darkmux_crew::loader::missions_dir`, which resolves through the same
-/// `paths::resolve` ladder) — never `DarkmuxConfig::load_resolved()`
-/// directly and never `dirs::home_dir()` — so this check inherits the SAME
-/// env>config>default precedence, and the SAME #811/#994 test-build
-/// isolation, every sibling accessor already has. `check_hooks`'s own doc
-/// names the failure this avoids: a check with its own copy of the config
-/// ladder reads the developer's REAL `~/.darkmux` from inside a unit test.
-///
-/// Two of these six roots have NO test-build isolation of their own, and
-/// that is the reason `run_returns_static_plus_eureka_checks` and
-/// `platform_check_always_present` now pin `DARKMUX_HOME` to a tempdir:
-/// `fleet_file()` is unguarded deliberately (see `fleet_file_default`'s own
-/// doc — the guard broke a `HOME`-relocating CI test) and
-/// `darkmux_crew::loader::missions_dir()` resolves through
-/// `user_state_root()`, whose crate exposes an EMPTY `test-support` feature.
-/// Both resolve to the developer's real `~/.darkmux` in an un-isolated test
-/// build, verified by probe. Every other check in `run()` was already
-/// reading that tree; this one would have WALKED it.
+/// A file keeps the mode it was created with, so one from before #2259 may be readable. Why: #2452.
+/// A test must pin `DARKMUX_HOME`: two of these roots otherwise resolve to the real `~/.darkmux`.
 #[cfg(unix)]
 fn check_state_file_permissions() -> Check {
     let roots = vec![
@@ -1093,20 +817,12 @@ fn check_state_file_permissions() -> Check {
     build_state_file_permissions_check(&roots, STATE_FILE_SCAN_BUDGET)
 }
 
-/// Windows file ACLs are a separate story (same posture as
-/// `tests/state_files_owner_only_mode.rs`'s own `#![cfg(unix)]` gate) — no
-/// POSIX mode bits to read, so there is nothing this check can say.
 #[cfg(not(unix))]
 fn check_state_file_permissions() -> Check {
     not_applicable(STATE_FILE_PERMS_CHECK_NAME, "POSIX file modes only — Windows ACLs are a separate story")
 }
 
-/// Pure decision for the `serve daemon token` row (#881) — split out so both
-/// arms are testable without touching the Keychain/env. Always informational
-/// (never a Warn): a loopback-only daemon with no token is the ordinary
-/// single-machine state, and `serve` refuses the non-loopback bind itself.
-/// The token is the EXECUTION credential (#2988); what reads need is the
-/// separate `serve reads` row.
+/// Never a Warn: a loopback-only daemon needs no token. Why: #881.
 fn serve_token_status(token_present: bool) -> (Status, String, Option<String>) {
     if token_present {
         (
@@ -1130,9 +846,7 @@ fn serve_token_status(token_present: bool) -> (Status, String, Option<String>) {
     }
 }
 
-/// Pure decision for the `serve reads` row (#2988): what a READ from off
-/// this machine needs, independent of whether a token exists. Read auth on
-/// with no token is a `Fail` because `darkmux serve` refuses to start in it.
+/// Read auth with no token fails, since `darkmux serve` refuses to start in it. Why: #2988.
 fn serve_reads_status(read_auth: bool, token_present: bool) -> (Status, String, Option<String>) {
     match (read_auth, token_present) {
         (false, _) => (
@@ -1160,40 +874,26 @@ fn serve_reads_status(read_auth: bool, token_present: bool) -> (Status, String, 
     }
 }
 
-/// `serve daemon token`: reports whether the shared fleet token resolves
-/// (#881). Named for the STATE it reports, not for a posture (#1839): a
-/// check that names a security concern and can only ever pass reads as a
-/// security check that cleared.
+/// Named for the state it reports, not for a posture. Why: #1839.
 fn check_serve_daemon_token() -> Check {
     let (status, message, hint) = serve_token_status(darkmux_flow::serve_token_present());
     Check { name: "serve daemon token".into(), status, message, hint }
 }
 
-/// `serve reads`: the read posture (#2988), beside the token row so doctor
-/// shows both.
 fn check_serve_reads() -> Check {
     let (status, message, hint) =
         serve_reads_status(darkmux_types::config_access::serve_read_auth(), darkmux_flow::serve_token_present());
     Check { name: "serve reads".into(), status, message, hint }
 }
 
-/// `utility model`: surfaces the machine-level `internal.utility` binding
-/// (#590) — the standing support model the runtime summons for compaction
-/// (and future estimation / mission-compile). When it's registered the model
-/// must be LOADED, because compaction fires mid-dispatch and a missing
-/// utility model makes the compactor call fail. This is the operator-facing
-/// half of the silent-eviction guard (the dispatch-time check lands with the
-/// wiring); doctor flags "registered but not loaded" before you dispatch.
 fn check_utility_model_binding() -> Check {
     let registry = darkmux_profiles::profiles::load_registry(None).ok().map(|l| l.registry);
-    // (#3207) A binding that names an endpoint is described from the
-    // endpoint, and an unmanaged one never reads `lms ps`.
+    // An unmanaged endpoint is described from its entry and never reads `lms ps`. Why: #3207.
     if let Some(c) = registry.as_ref().and_then(utility_endpoint_status) {
         return c;
     }
     let registry_util = registry.as_ref().and_then(|r| r.utility_model_id().map(str::to_string));
     let n_ctx = registry.as_ref().and_then(|r| r.utility_model_n_ctx());
-    // Only query LMStudio when there's a binding to check.
     let loaded = if registry_util.is_some() {
         engine::lmstudio().loaded().ok()
     } else {
@@ -1202,23 +902,14 @@ fn check_utility_model_binding() -> Check {
     utility_binding_status(registry_util.as_deref(), n_ctx, loaded.as_deref())
 }
 
-/// (#3207) The `utility model` row for a binding that names an endpoint
-/// (`internal.utility.endpoint`): `None` when it names none, or LM Studio
-/// (the LM Studio row below describes it, as before). A server darkmux starts
-/// (Flint, Tensorfold, #3698) fails: every preflight refuses it. On an UNMANAGED endpoint
-/// it passes and says where its jobs go, since darkmux loads nothing there and
-/// there is nothing to find in `lms ps`. An endpoint that does not resolve, or
-/// cannot be used as written, fails with the reason: every utility job, and
-/// every dispatch that compacts, refuses it.
+/// `None` when the binding names no endpoint, or names LM Studio. Why: #3207.
 fn utility_endpoint_status(registry: &darkmux_types::ProfileRegistry) -> Option<Check> {
     let name = "utility model".to_string();
     let id = registry.utility_model_id()?;
     let ep = registry.utility_endpoint()?;
     let named = ep.named_id().unwrap_or("(unnamed)").to_string();
     match ep.kind() {
-        // (#3698) A server darkmux starts (Flint, Tensorfold): every
-        // dispatching preflight refuses the binding, so it fails here too
-        // rather than being described as an LM Studio load.
+        // Every dispatching preflight refuses this binding. Why: #3698.
         Ok(darkmux_types::EndpointKind::Managed(backend)) if backend.starts_servers() => Some(Check {
             name,
             status: Status::Fail,
@@ -1268,13 +959,7 @@ fn utility_endpoint_status(registry: &darkmux_types::ProfileRegistry) -> Option<
     }
 }
 
-/// Pure decision for `check_utility_model_binding`, split out so every arm is
-/// unit-testable without a live LMStudio. `loaded` is `None` when the binding
-/// is set but `lms ps` couldn't be queried. (#2914) `n_ctx` is the window the
-/// binding declares (`internal.utility.n_ctx`); `None` when none is declared,
-/// which still works but gets nudged to declare one, since that window
-/// is now the ONLY source of the compactor's own context (a profile entry
-/// no longer counts).
+/// `loaded` is `None` when `lms ps` could not be queried.
 fn utility_binding_status(
     registry_util: Option<&str>,
     n_ctx: Option<u32>,
@@ -1284,27 +969,7 @@ fn utility_binding_status(
     let Some(id) = registry_util else {
         return Check {
             name,
-            // (Third review round) Bumped from Pass to Warn. Two reasons,
-            // both about this row's own internal consistency rather than
-            // the underlying fact (which was already accurate): first, the
-            // sibling arm below already uses Warn for the NARROWER problem
-            // of a binding that's registered but not loaded — a fully
-            // unbound machine (compaction off for every dispatch) is at
-            // least as consequential and can't rank below it. Second, a
-            // Pass row's message is invisible in the default view (doctor's
-            // banner collapses passing checks into a bare count; this
-            // sentence only renders under --verbose), so leaving it at Pass
-            // buried the exact fact the MUST FIX 1 disclosures exist to
-            // surface loudly at dispatch time — the two would agree in
-            // wording but disagree in how loudly either was said. Warn
-            // doesn't mean "wrong" — deliberately running without
-            // compaction is a legitimate operator choice (operator
-            // sovereignty) — it means "worth a second look," which a count
-            // of passing checks can't convey. The hint no longer opens with
-            // "Optional:" for the same reason: that word read as downgrading
-            // a message that, two sentences later, says compaction is off
-            // machine-wide. It now says plainly that no action is needed if
-            // this is deliberate, before describing how to change it.
+            // Warn, not Pass: the default view hides a Pass, and here no dispatch compacts. Why: #2604.
             status: Status::Warn,
             message: "no machine utility model registered; compaction is OFF for every \
                       dispatch on this machine (no runtime fallback since #2571)"
@@ -1327,13 +992,7 @@ fn utility_binding_status(
     }
 }
 
-/// (Contract 4) The `utility model` row from what LM Studio holds, as a
-/// utility job's residency preflight decides it
-/// (`darkmux_crew::dispatch_internal::decide_preflight`, the one owner of the
-/// rule): only darkmux's own instance (`darkmux:<id>`) at the binding's
-/// window or more is used, and a copy darkmux did not load never is. With no
-/// window declared, any instance of darkmux's counts, since a job then takes
-/// its window from elsewhere (#2914).
+/// Contract 4: `decide_preflight` owns the rule, and a copy darkmux did not load is never used.
 fn utility_residency_status(id: &str, n_ctx: Option<u32>, models: &[darkmux_types::LoadedModel]) -> Check {
     use darkmux_crew::dispatch_internal::{decide_preflight, PreflightDecision};
     let want = n_ctx.unwrap_or(0);
@@ -1350,30 +1009,22 @@ fn utility_residency_status(id: &str, n_ctx: Option<u32>, models: &[darkmux_type
     }
 }
 
-/// The exact namespaced load of the utility model at `n_ctx` (a placeholder
-/// when the binding declares no window): the instance a utility job uses.
 fn utility_load_command(id: &str, n_ctx: Option<u32>) -> String {
     let window = n_ctx.map_or_else(|| "<window>".to_string(), |n| n.to_string());
     namespaced_load_command(id, &window, &darkmux_gestalt::namespaced_identifier(id, None))
 }
 
-/// (Contract 4) The exact `lms load` of darkmux's own instance of `model_id`
-/// at `window` under `identifier`, the one a dispatch or a utility job
-/// uses. A bare `lms load` makes a copy darkmux never uses.
+/// Contract 4: a bare `lms load` makes a copy darkmux never uses.
 fn namespaced_load_command(model_id: &str, window: &str, identifier: &str) -> String {
     format!("lms load {} --context-length {window} --identifier {identifier}", darkmux_gestalt::bare_model_key(model_id))
 }
 
-/// [`namespaced_load_command`] for a profile model, at its `n_ctx` and under
-/// the identifier it declares (`darkmux:<id>`, or its explicit opt-out).
 fn profile_model_load_command(pm: &darkmux_types::ProfileModel) -> String {
     let window = pm.n_ctx.map_or_else(|| "<n_ctx>".to_string(), |n| n.to_string());
     namespaced_load_command(&pm.id, &window, &darkmux_profiles::ownership::namespaced_identifier(pm))
 }
 
-/// (Contract 4) What a dispatch's residency preflight does about `loaded`
-/// for `pm` (`darkmux_crew::dispatch_internal::decide_preflight`, the one
-/// owner of the rule).
+/// Contract 4: `decide_preflight` is the one owner of the rule.
 fn preflight_for(
     pm: &darkmux_types::ProfileModel,
     loaded: &[darkmux_types::LoadedModel],
@@ -1381,14 +1032,11 @@ fn preflight_for(
     darkmux_crew::dispatch_internal::decide_preflight(&pm.id, pm.identifier.as_deref(), pm.n_ctx.unwrap_or(0), loaded)
 }
 
-/// Whether a dispatch would use a resident instance of `pm` as it is:
-/// darkmux's own, at `pm`'s window or more. A copy darkmux did not load
-/// never counts.
 fn darkmux_reuses(pm: &darkmux_types::ProfileModel, loaded: &[darkmux_types::LoadedModel]) -> bool {
     matches!(preflight_for(pm, loaded), darkmux_crew::dispatch_internal::PreflightDecision::Reuse { .. })
 }
 
-/// A window as `lms ps` reported it: `0` is one it did not report.
+/// `0` is a window `lms ps` did not report.
 fn reported_ctx(ctx: u64) -> String {
     if ctx == 0 {
         "an unreported n_ctx".to_string()
@@ -1397,7 +1045,6 @@ fn reported_ctx(ctx: u64) -> String {
     }
 }
 
-/// darkmux's own instance at the binding's window or more: what a job uses.
 fn utility_loaded(id: &str, identifier: &str, resident_ctx: u64, n_ctx: Option<u32>) -> Check {
     let declared = n_ctx.map_or_else(|| "no window declared".to_string(), |n| format!("the binding declares {n}"));
     Check {
@@ -1411,7 +1058,6 @@ fn utility_loaded(id: &str, identifier: &str, resident_ctx: u64, n_ctx: Option<u
     }
 }
 
-/// darkmux's own instance below the binding's window: the next job reloads it.
 fn utility_undersized(id: &str, stale: &str, stale_ctx: u64, want: u32) -> Check {
     Check {
         name: "utility model".into(),
@@ -1429,8 +1075,6 @@ fn utility_undersized(id: &str, stale: &str, stale_ctx: u64, want: u32) -> Check
     }
 }
 
-/// Only a copy darkmux did not load: never used, so a job loads darkmux's own
-/// beside it.
 fn utility_foreign(id: &str, foreign: &str, ctx: u64, n_ctx: Option<u32>) -> Check {
     let key = darkmux_gestalt::bare_model_key(id);
     Check {
@@ -1451,38 +1095,12 @@ fn utility_foreign(id: &str, foreign: &str, ctx: u64, n_ctx: Option<u32>) -> Che
     }
 }
 
-/// No instance of the utility model at all.
 fn utility_not_loaded(id: &str, n_ctx: Option<u32>) -> Check {
     Check {
         name: "utility model".into(),
         status: Status::Warn,
         message: format!("utility model `{id}` registered but NOT loaded"),
-        // (#1676/#1616) This hint has now been wrong twice, in
-        // opposite directions, so the mechanism is worth stating.
-        //
-        // Originally it claimed compaction would FAIL without a
-        // manual load, and suggested a bare `lms load <id>`. Both
-        // aged badly: #1616 made the internal dispatch path
-        // self-load the compactor at its own declared `n_ctx`
-        // under the `darkmux:` namespace, and a BARE `lms load`
-        // produces the non-namespaced resident the namespace
-        // contract calls the #1135 ghost (unknown load config,
-        // never reused, invisible to `machine eject`) — so
-        // following it could CREATE the problem the namespace
-        // exists to prevent.
-        //
-        // The first correction then drew a contrast that does not
-        // exist: "not needed for dispatch, but needed for the
-        // utility-agent verbs". `utility_model_id()` has exactly
-        // three consumers — this check, a serve-side display read,
-        // and `apply_utility_model`, which sets `compactor_model`.
-        // That is ALL the binding does. Every other verb resolves
-        // its own model from the profile and reaches the SAME
-        // self-loading dispatch path, so no verb needs this
-        // resident first.
-        //
-        // What remains true is only that a hand-load moves the
-        // cost earlier. Say that and nothing more.
+        // A dispatch loads the compactor itself, so a load by hand only moves the cost earlier. Why: #1616.
         hint: Some(format!(
             "No verb needs this loaded first: the binding names the model darkmux's own jobs run on (compaction, and radio/ACP routing since #2914), and every path that uses it self-loads it at the binding's `n_ctx` under the `darkmux:` namespace (#1616). Loading it by hand just pays that cost now instead of during the first dispatch or route; if you do, keep the namespace and the context: `{}`: since a bare `lms load` creates a resident darkmux won't reuse and `machine eject` can't reclaim. (#590, #1616, #1675, #2914)",
             utility_load_command(id, n_ctx)
@@ -1490,11 +1108,7 @@ fn utility_not_loaded(id: &str, n_ctx: Option<u32>) -> Check {
     }
 }
 
-/// (#2914) The nudge for a binding that declares no window: since #2914 the window in
-/// `internal.utility` is the only source of the compactor's own context (a
-/// profile entry no longer counts), so an undeclared window falls back to
-/// the primary's for compaction and to a fixed 16K for radio routing, both
-/// named on stderr when they apply. `None` when a window is declared.
+/// With none, compaction uses the primary's window and radio routing a fixed 16K. Why: #2914.
 fn bare_binding_window_hint(id: &str, n_ctx: Option<u32>) -> Option<String> {
     n_ctx.is_none().then(|| {
         format!(
@@ -1505,13 +1119,7 @@ fn bare_binding_window_hint(id: &str, n_ctx: Option<u32>) -> Option<String> {
     })
 }
 
-/// (#2914) `utility model in profiles`: a profile that still lists the
-/// machine's utility model in its `models[]` is a pre-4.0 leftover. It is
-/// harmless to a task (every selection path sets the utility model aside)
-/// but misleading: the entry looks like a work model, and its `n_ctx` no
-/// longer does anything (the window comes from `internal.utility` alone).
-/// Warn naming each profile and the window it declared, so the operator can
-/// move that number into the binding and drop the entry.
+/// Such an entry looks like a work model, but its `n_ctx` does nothing. Why: #2914.
 fn check_utility_model_in_profiles() -> Check {
     match darkmux_profiles::profiles::load_registry(None) {
         Ok(l) => utility_in_profiles_status(&l.registry),
@@ -1524,22 +1132,18 @@ fn check_utility_model_in_profiles() -> Check {
     }
 }
 
-/// Pure decision for [`check_utility_model_in_profiles`].
 fn utility_in_profiles_status(registry: &darkmux_types::ProfileRegistry) -> Check {
     let name = "utility model in profiles".to_string();
     let Some(utility) = registry.utility_model_id() else {
         return Check { name, status: Status::Pass, message: "no machine utility model registered".into(), hint: None };
     };
-    // Match on the bare model key in either spelling, the same comparison
-    // every utility-model check in darkmux-crew uses.
     let bare = |id: &str| darkmux_gestalt::bare_model_key(id).to_string();
     let utility_key = bare(utility);
     let mut offenders: Vec<(String, Option<u32>)> = registry
         .profiles
         .iter()
         .filter_map(|(profile_name, profile)| {
-            // (C2) A hosted model sharing the id is served elsewhere, never
-            // the local utility instance: not a leftover.
+            // A hosted model sharing the id is served elsewhere, so it is no leftover. Why: #2914.
             profile
                 .models
                 .iter()
@@ -1592,19 +1196,12 @@ fn utility_in_profiles_status(registry: &darkmux_types::ProfileRegistry) -> Chec
     }
 }
 
-/// (#2914, CONFIG 1.28) The removed radio ROUTING-seat staffing that is not a
-/// config key or an env var: `role_profiles.radio-router`, a binding in the
-/// dynamic map. Routing runs on the machine's utility model now, so it is
-/// inert; `Warn` naming it, with the one fix. (A leftover `radio.router_profile`
-/// key is a retired key, refused by the user-file keys row, and
-/// `DARKMUX_RADIO_ROUTER_PROFILE` a retired env var, refused at CLI entry and
-/// failed by the retired-env row: both are `config::RETIRED_SETTINGS`.)
+/// Routing runs on the utility model, so a `role_profiles.radio-router` binding does nothing. Why: #2914.
 fn check_removed_radio_router_staffing() -> Check {
     let role_binding = darkmux_types::config_access::role_profile("radio-router");
     removed_radio_router_staffing_status(role_binding.as_deref())
 }
 
-/// Pure decision for [`check_removed_radio_router_staffing`].
 fn removed_radio_router_staffing_status(role_binding: Option<&str>) -> Check {
     let name = "radio router staffing (removed)".to_string();
     let Some(profile) = role_binding else {
@@ -1630,43 +1227,13 @@ fn removed_radio_router_staffing_status(role_binding: Option<&str>) -> Check {
     }
 }
 
-/// (#1819, narrowed by #1820) Names resident models the memory ledger
-/// genuinely CANNOT price — no readable `config.json` arch facts, no
-/// readable GGUF header either, AND no catalog size for the #1819
-/// size-based fallback to work from. This is the narrower, worse case than
-/// "estimated": an estimated resident still gets a labeled potential; this
-/// check is about the residents that get none at all, and are the reason
-/// `machine.state` stays UNKNOWN forever while they're loaded
-/// (`model_ledger.rs`'s cascade — `unpriced_models > 0` blocks Green even
-/// when the priced sum fits).
-///
-/// The live trace this check originally existed for (#1819's issue body):
-/// `microsoft/phi-4` resolving to a GGUF download
-/// (`lmstudio-community/phi-4-GGUF/phi-4-Q4_K_M.gguf`) with no sidecar
-/// `config.json`. #1820 closed that specific gap — `GgufFactsReader` now
-/// reads the architecture directly out of the GGUF binary's own metadata
-/// header, so a phi-4-shaped GGUF prices as a MEASUREMENT today, not an
-/// estimate and not unpriceable. What still lands here: a corrupt or
-/// truncated GGUF download, an ambiguous multi-file directory the GGUF
-/// reader declines to guess a shard from (see `gguf_facts`'s module docs),
-/// or a weights format neither reader understands. The MLX-build remedy
-/// below still applies whenever one exists.
-///
-/// Reads the SAME `engine::local().ledger()` the machine page's `/machine/
-/// resources` endpoint uses, rather than re-deriving "unpriceable" from
-/// `lms ps`/`lms ls` directly — the ledger's own compute is the one source
-/// of truth for what counts as unpriceable (arch AND size fallback both
-/// failed), so this check can never drift from what the page shows.
+/// While one is resident, `machine.state` stays unknown. Read from the ledger, never re-derived. Why: #1819.
 fn check_unpriceable_residents() -> Check {
     let ledger = darkmux_profiles::engine::local().ledger();
     resident_pricing_status(&ledger.residents_read, &ledger.messages, &ledger.models)
 }
 
-/// (#3616) The pricing row by how the ledger came by its residents. Never
-/// "every resident model is priceable" when it has no list: a failed read
-/// warns naming why; an engine that does not report residents (asked
-/// nothing, so nothing is wrong) is not applicable, whatever else the
-/// machine probes said.
+/// Never "every resident model is priceable" without a list: a failed read warns. Why: #3616.
 fn resident_pricing_status(
     read: &darkmux_profiles::model_ledger::ResidentsRead,
     messages: &[darkmux_profiles::model_ledger::LedgerMessage],
@@ -1680,8 +1247,6 @@ fn resident_pricing_status(
     }
 }
 
-/// The pricing row when reading the residents failed: a warning naming the
-/// ledger's warn and error messages.
 fn residents_unknown_status(messages: &[darkmux_profiles::model_ledger::LedgerMessage]) -> Check {
     use darkmux_profiles::model_ledger::Severity;
     let why: Vec<&str> = messages.iter().filter(|m| m.severity != Severity::Info).map(|m| m.text.as_str()).collect();
@@ -1693,16 +1258,11 @@ fn residents_unknown_status(messages: &[darkmux_profiles::model_ledger::LedgerMe
     }
 }
 
-/// Pure decision for [`check_unpriceable_residents`], split out so every arm
-/// is unit-testable without a live LMStudio / `vm_stat` / `sysctl` round
-/// trip (same split as `utility_binding_status`).
 fn unpriceable_residents_status(models: &[darkmux_profiles::model_ledger::ModelRow]) -> Check {
     let name = "resident pricing".to_string();
     let unpriceable: Vec<&str> = models
         .iter()
-        // (#3450) A server darkmux started is priced by measuring it, not
-        // from its weights: the ledger's own message covers one it could not
-        // measure, and this check's remedy is about weights files.
+        // A server darkmux started is priced by measuring it, and this fix is about weights files. Why: #3450.
         .filter(|m| m.potential_bytes.is_none() && m.server.is_none())
         .map(|m| m.model_key.as_str())
         .collect();
@@ -1728,35 +1288,8 @@ fn unpriceable_residents_status(models: &[darkmux_profiles::model_ledger::ModelR
     }
 }
 
-/// (#1944) Surface — never touch — a `darkmux:`-namespaced resident that no
-/// current profile can address. Reconcile (`AcquireScope::Exclusive`,
-/// `ensure_wave_loaded`) already evicts a darkmux-owned orphan on the NEXT
-/// dispatch that reaches it — but only then. Between the moment a profile
-/// changes (or a review-staffing seat like `qwen38-probe` is retired) and the
-/// next dispatch, that orphan sits resident with nothing telling the operator
-/// it's there; #1944's own report was found by hand-reading `lms ps`, not by
-/// any darkmux surface. This check closes that gap: read-only, never
-/// auto-unloads (operator sovereignty, #44) — it names the stranded
-/// identifier and suggests the single surgical `lms unload`, exactly the move
-/// the issue's operator made by hand.
-///
-/// "Addressable" means the resident's namespaced identifier
-/// (`darkmux_profiles::ownership::namespaced_identifier`) matches either (a) some
-/// model entry in some profile in the registry, or (b) the machine's
-/// `internal.utility` binding (#590) — the ONE darkmux-owned identifier that
-/// is legitimately never listed in any profile's `models[]`. A non-namespaced
-/// resident is user state and is never inspected here — same filter
-/// `is_darkmux_owned` applies everywhere else (`machine status`/`eject`,
-/// dispatch preflight, `plan_acquire`'s own Exclusive pass).
-///
-/// Deliberately OUT OF SCOPE (#1944 CONSIDER 5): matching is identity-only —
-/// a resident whose identifier matches a declared model but whose LOADED
-/// context is smaller than that model's `n_ctx` (so gestalt refuses to
-/// reuse it and would reload rather than dispatch to it — the #1135 shape)
-/// still reads as `Pass` here. That's a real accumulation path, just not
-/// the one #1944 reported; widen this check to compare
-/// `LoadedModel.context` against the declared `n_ctx` if that shape shows
-/// up in practice.
+/// Names a stranded `darkmux:` resident, never unloads it. Matches identity only: one loaded below its
+/// declared `n_ctx` still passes. Why: #1944.
 fn check_unreachable_darkmux_residents() -> Check {
     let (registry, registry_path) = match darkmux_profiles::profiles::load_registry(None) {
         Ok(r) => (r.registry, r.path),
@@ -1769,8 +1302,7 @@ fn check_unreachable_darkmux_residents() -> Check {
             };
         }
     };
-    // (#3207) Nothing here needs LM Studio: no darkmux resident can exist to
-    // be stranded, and a missing LM Studio is the expected state.
+    // No darkmux resident can exist without LM Studio. Why: #3207.
     if !registry.needs_lmstudio() {
         return lmstudio_unneeded_check("unreachable residents");
     }
@@ -1788,9 +1320,6 @@ fn check_unreachable_darkmux_residents() -> Check {
     unreachable_residents_status(&loaded, &registry, &registry_path)
 }
 
-/// Pure decision for [`check_unreachable_darkmux_residents`], split out so
-/// every arm is unit-testable without a live LMStudio / profile file round
-/// trip (same split as `utility_binding_status` / `unpriceable_residents_status`).
 fn unreachable_residents_status(
     loaded: &[darkmux_types::LoadedModel],
     registry: &darkmux_types::ProfileRegistry,
@@ -1805,12 +1334,7 @@ fn unreachable_residents_status(
         }
     }
     if let Some(util_id) = registry.utility_model_id() {
-        // `internal.utility` is a bare id, never an explicit-identifier
-        // override (the schema has no field for one there) — the same
-        // namespaced form `apply_utility_model` loads it under (#590,
-        // #1616). Route through the same `ProfileModel`-shaped helper the
-        // profile loop above uses rather than adding a `darkmux-gestalt`
-        // dependency just for its two-arg twin.
+        // `internal.utility` holds a bare id, but it is loaded under its namespaced form. Why: #590.
         let util_pm = darkmux_types::ProfileModel { id: util_id.to_string(), ..Default::default() };
         addressable.insert(darkmux_profiles::ownership::namespaced_identifier(&util_pm));
     }
@@ -1831,13 +1355,7 @@ fn unreachable_residents_status(
         };
     }
 
-    // (#1944 CONSIDER 4) A profile whose entry failed to parse is
-    // quarantined out of `registry.profiles` entirely (#1282) — invisible
-    // to the `addressable` set above. A resident loaded from a profile
-    // that's currently quarantined by a hand-edit typo would otherwise
-    // read identically to a genuine orphan; name the quarantine explicitly
-    // rather than let the operator draw the wrong conclusion from the
-    // warning alone.
+    // A resident from a quarantined profile would otherwise read as a true orphan. Why: #1944.
     let quarantine_note = if registry.quarantined.is_empty() {
         String::new()
     } else {
@@ -1846,8 +1364,6 @@ fn unreachable_residents_status(
             registry.quarantined.len(),
             if registry.quarantined.len() == 1 { "y" } else { "ies" },
             if registry.quarantined.len() == 1 { "is" } else { "are" },
-            // (#2902 re-review C2) Profiles and endpoints both quarantine;
-            // each is named with its kind.
             registry
                 .quarantined
                 .iter()
@@ -1874,19 +1390,9 @@ fn unreachable_residents_status(
     }
 }
 
-/// (#1475 packet 1, #1547) Coherence of the machine-local role->profile map:
-/// every role BOUND in `role_profiles` (config.json) must name BOTH a real role
-/// id (#1547 — previously only the profile half was checked, so a binding on a
-/// role id that doesn't exist reported Pass) AND a profile the registry
-/// defines. A dangling binding WARNs, naming the offending role->profile pair +
-/// the fix — so the operator learns a seat won't assemble BEFORE a dispatch
-/// resolves it and fails, per the config-leniency contract (semantic
-/// validation at resolution + doctor, never the hot load path — the same
-/// discipline as `resolve_role_profile`'s loud error). An UNMAPPED role is NOT
-/// a finding: it's the fresh-user floor (falls back to `default_profile`).
+/// An unmapped role is no finding: it falls back to `default_profile`. Why: #1475.
 fn check_role_profiles() -> Check {
     let map = darkmux_types::config_access::role_profiles();
-    // Only load the registry/role library when there's a binding to verify.
     if map.is_empty() {
         return role_profiles_status(
             &map,
@@ -1895,11 +1401,7 @@ fn check_role_profiles() -> Check {
             &std::collections::BTreeSet::new(),
         );
     }
-    // (#1547) The role half: every role id darkmux can actually dispatch to
-    // (user-defined + built-in), so a binding on a role id that doesn't exist
-    // — e.g. the pre-#1547 doc examples' bare `judge`/`verify`/`probe-high`,
-    // none of which are real role ids (the real ones are `pr-reviewer`,
-    // `code-reviewer`, `analyst`) — is flagged instead of certified.
+    // A binding on a role id that does not exist is flagged too. Why: #1547.
     let known_roles: std::collections::BTreeSet<String> = match darkmux_crew::loader::load_roles() {
         Ok(roles) => roles.into_iter().map(|r| r.id).collect(),
         Err(e) => {
@@ -1913,11 +1415,7 @@ fn check_role_profiles() -> Check {
     };
     match profiles::load_registry(None) {
         Ok(l) => {
-            // A binding can be off-target for two DIFFERENT reasons that need
-            // different fixes: the profile is genuinely absent (add it), or it
-            // IS in profiles.json but its entry failed to parse and was
-            // quarantined (fix the entry). The full load result holds both, so
-            // pass the quarantined profile names through. (#1475)
+            // A quarantined profile needs its entry fixed; an absent one needs adding. Why: #1475.
             let quarantined: std::collections::BTreeSet<String> = l
                 .registry
                 .quarantined
@@ -1936,11 +1434,6 @@ fn check_role_profiles() -> Check {
     }
 }
 
-/// The check behind `radio_peer_seat_status`: reads the two places radio's
-/// answering seat can be written (`radio.answerer_profile`, then
-/// `role_profiles.radio-host`) and the machines this one can reach: the
-/// roster's ids plus this machine's own id (an address naming this machine
-/// runs here).
 fn check_radio_peer_seat() -> Check {
     let mut seats = Vec::new();
     if let Some(reference) = darkmux_types::config_access::radio_answerer_profile() {
@@ -1949,7 +1442,6 @@ fn check_radio_peer_seat() -> Check {
     if let Some(reference) = darkmux_types::config_access::role_profile("radio-host") {
         seats.push(("role_profiles.radio-host".to_string(), reference));
     }
-    // Only a seat written as `<profile>@<machine>` (or a malformed one) needs the roster.
     let needs_roster = seats.iter().any(|(_, reference)| {
         darkmux_types::profile_address::ProfileAddress::parse(reference).map_or(true, |a| a.machine.is_some())
     });
@@ -1971,11 +1463,7 @@ fn check_radio_peer_seat() -> Check {
     radio_peer_seat_status(&seats, &known)
 }
 
-/// Pure decision for [`check_radio_peer_seat`]. `seats` is each written seat
-/// as (where it is written, its reference); `known_machines` is every
-/// machine an address can name. Only a well-formed `<profile>@<machine>` is
-/// this check's business: a bare name is the registry's and a malformed
-/// address is `role_profiles`'s.
+/// Only a well-formed `<profile>@<machine>` is judged; `role_profiles` reports a malformed one. Why: #3005.
 fn radio_peer_seat_status(seats: &[(String, String)], known_machines: &std::collections::BTreeSet<String>) -> Check {
     let name = "radio peer seat".to_string();
     let unknown: Vec<String> = seats
@@ -2001,8 +1489,6 @@ fn radio_peer_seat_status(seats: &[(String, String)], known_machines: &std::coll
     }
 }
 
-/// One role binding (or the radio seat) written as `<profile>@<machine>`: where
-/// it is written, the role that would run there, and the address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FleetRoute {
     source: String,
@@ -2010,12 +1496,7 @@ struct FleetRoute {
     address: String,
 }
 
-/// The routes to ask a peer about: `radio.answerer_profile` (which runs the
-/// `radio-host` role) and every `role_profiles.<role>` value that is a
-/// well-formed `<profile>@<machine>` naming a machine other than `local`
-/// (an address naming this machine runs here, so there is no peer to ask).
-/// A bare profile name is the registry's, and a malformed address is
-/// `role_profiles`'s.
+/// An address naming `local` runs here, so there is no peer to ask. Why: #3009.
 fn fleet_routes(
     answerer: Option<String>,
     bindings: &std::collections::BTreeMap<String, String>,
@@ -2036,12 +1517,10 @@ fn fleet_routes(
         .collect()
 }
 
-/// A refusal code as its wire word (`not_listed`, `role_not_allowed`).
 fn refusal_word(code: darkmux_fleet::RefusalCode) -> String {
     serde_json::to_value(code).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "unknown".into())
 }
 
-/// What one route's check found, in a clause.
 fn route_finding(route: &FleetRoute, check: &darkmux_fleet::ReadOnlyCheck) -> (bool, String) {
     use darkmux_fleet::{CheckOutcome, EndpointClass, ReadOnlyCheck, SeatOutlook};
     let head = format!("{} = `{}`", route.source, route.address);
@@ -2078,10 +1557,7 @@ fn route_finding(route: &FleetRoute, check: &darkmux_fleet::ReadOnlyCheck) -> (b
     }
 }
 
-/// Pure decision for [`check_fleet_routes`]. A route the receiver refuses, or
-/// that could not be asked (an unreachable peer), is a Warn that says which
-/// and why, never a Fail: doctor reports the route, it does not depend on the
-/// peer being up.
+/// A Warn, never a Fail: doctor does not depend on a peer being up. Why: #3009.
 fn fleet_routes_status(results: &[(FleetRoute, darkmux_fleet::ReadOnlyCheck)]) -> Check {
     let name = "fleet routes".to_string();
     if results.is_empty() {
@@ -2111,10 +1587,6 @@ fn fleet_routes_status(results: &[(FleetRoute, darkmux_fleet::ReadOnlyCheck)]) -
     }
 }
 
-/// The check behind [`fleet_routes_status`]: asks each peer route's receiver
-/// whether it would take the job ([`darkmux_fleet::check_route_read_only`],
-/// which never pins a node or writes the roster), all at
-/// once, each bounded by the fleet client's own timeout.
 fn check_fleet_routes() -> Check {
     let routes = fleet_routes(
         darkmux_types::config_access::radio_answerer_profile(),
@@ -2136,16 +1608,12 @@ fn check_fleet_routes() -> Check {
     fleet_routes_status(&results)
 }
 
-/// A `radio-host` binding written as a well-formed `<profile>@<machine>`
-/// address: radio's answering seat runs on that fleet peer, whose registry
-/// (not this one) defines the profile.
+/// The peer's registry defines the profile, not this one. Why: #3005.
 fn is_peer_binding(role: &str, profile: &str) -> bool {
     role == "radio-host"
         && darkmux_types::profile_address::ProfileAddress::parse(profile).is_ok_and(|a| a.machine.is_some())
 }
 
-/// The role->profile bindings that are off target, sorted by why (see
-/// [`role_profiles_status`]).
 #[derive(Default)]
 struct BindingSort<'a> {
     unknown_role_pairs: Vec<(&'a String, &'a String)>,
@@ -2161,11 +1629,6 @@ fn sort_role_bindings<'a>(
 ) -> BindingSort<'a> {
     let mut sorted = BindingSort::default();
     for (role, profile) in map.iter() {
-        // known_roles is empty only when the caller had no bindings to check
-        // (the empty-map arm above returns before reaching here) — so an
-        // empty set here means the role library itself was unavailable, which
-        // check_role_profiles already turns into its own Warn before calling
-        // this function; a real known_roles is always non-empty in practice.
         if !known_roles.contains(role.as_str()) {
             sorted.unknown_role_pairs.push((role, profile));
             continue;
@@ -2182,17 +1645,7 @@ fn sort_role_bindings<'a>(
     sorted
 }
 
-/// Pure decision for `check_role_profiles`, split out so every arm is
-/// unit-testable without a real config.json / registry. `known_profiles` is the
-/// registry's DEFINED profiles; `quarantined` is the set of profile names whose
-/// entry failed to parse (#1282 — absent from `known_profiles` but present in
-/// profiles.json). `known_roles` is every role id darkmux can dispatch to
-/// (#1547 — the role half of the pair, previously unchecked). A binding is
-/// split by WHY it's off-target: an unknown ROLE (checked first — a binding on
-/// a role id that doesn't exist can't resolve regardless of the profile side);
-/// else a quarantined profile target gets a "fix the entry" hint (the profile
-/// IS there, just broken); else a genuinely absent profile target keeps the
-/// "add it / re-point it" hint. (#1475, #1547)
+/// The role is checked first: when it does not exist, the profile does not matter. Why: #1547.
 fn role_profiles_status(
     map: &std::collections::BTreeMap<String, String>,
     known_profiles: &std::collections::BTreeMap<String, darkmux_types::Profile>,
@@ -2210,10 +1663,6 @@ fn role_profiles_status(
             ),
         };
     }
-    // An off-target binding names a role id that doesn't exist, OR a profile
-    // the registry doesn't DEFINE. Split by why: unknown role (checked first —
-    // no profile-side wording is useful when the role itself can't resolve),
-    // then quarantined (in profiles.json but broken) vs genuinely undefined.
     let BindingSort { unknown_role_pairs, quarantined_pairs, undefined_pairs } =
         sort_role_bindings(map, known_profiles, quarantined, known_roles);
     if unknown_role_pairs.is_empty() && quarantined_pairs.is_empty() && undefined_pairs.is_empty() {
@@ -2235,10 +1684,6 @@ fn role_profiles_status(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    // Compose message + hint over whichever kinds are present. The undefined
-    // wording (and its "add the profile" hint) is preserved verbatim for
-    // genuinely-absent targets; quarantined + unknown-role targets get their
-    // own flavor.
     let mut msg_parts: Vec<String> = Vec::new();
     let mut hint_parts: Vec<String> = Vec::new();
     if !unknown_role_pairs.is_empty() {
@@ -2282,15 +1727,7 @@ fn role_profiles_status(
     }
 }
 
-/// Surface the machine_id that flow records will be tagged with. Always
-/// passes when a value resolves — this is informational. The check names the
-/// tier the value actually came from (`DARKMUX_MACHINE_ID` env >
-/// `config.json` `machine_id` > hostname), so operators can see which layer
-/// is in effect. (#167; #2924 fixed a config value being labeled "from
-/// hostname".)
-///
-/// The machine_id is the ONE name a machine goes by: flow records, presence
-/// beats, and — by #2924 — the fleet roster all key on it.
+/// Flow records, presence and the fleet roster all key on this one name. Why: #2924.
 fn check_machine_id_resolution() -> Check {
     use darkmux_flow::MachineIdSource;
     match darkmux_flow::resolve_machine_id_with_source() {
@@ -2325,10 +1762,7 @@ fn check_machine_id_resolution() -> Check {
     }
 }
 
-/// (5.0) Whether this machine can read its own hardware uid. A job that names
-/// a hardware uid is refused here when it cannot (it never falls back to the
-/// machine name), so an unreadable uid is a warning with its consequence. The
-/// uid itself is never printed.
+/// A job naming a hardware uid never falls back to the machine name. The uid is never printed. Why: #3065.
 fn machine_uid_check(uid: Option<&str>) -> Check {
     match uid {
         Some(_) => Check {
@@ -2348,18 +1782,9 @@ fn machine_uid_check(uid: Option<&str>) -> Check {
     }
 }
 
-/// Name of the user-file keys rows (one Fail row per bad file, suffixed
-/// with its path; one Pass row when every file is clean).
 const USER_FILE_KEYS_CHECK_NAME: &str = "user file keys";
 
-/// (4.0) One Fail row per user file (`darkmux_types::user_files`) that
-/// carries a key its schema does not know or is not JSON, with the same
-/// message the preflight refuses with; one Warn row per retired `config.json`
-/// key still at a value ignoring which changes nothing (#3057, it refuses
-/// nothing); and one Pass row when there is neither.
-/// Loading ignores an unknown key, so this and the preflight are where it
-/// surfaces. The crawl's workspace spec has no fixed location; its launch
-/// refuses it where it is loaded.
+/// Contract 7: loading ignores an unknown key, so only this and the preflight surface it.
 pub fn check_user_file_keys() -> Vec<Check> {
     use darkmux_types::user_files::UserFileKind;
     let problems: Vec<darkmux_types::user_files::FileProblem> =
@@ -2368,13 +1793,11 @@ pub fn check_user_file_keys() -> Vec<Check> {
     user_file_key_rows(&problems, &warnings)
 }
 
-/// Every problem in the files of `kind`, from the crate that owns its type.
 fn user_file_problems(kind: darkmux_types::user_files::UserFileKind) -> Vec<darkmux_types::user_files::FileProblem> {
     use darkmux_types::user_files::UserFileKind;
     match kind {
         UserFileKind::Config => darkmux_types::user_files::config_json_problems(),
-        // The file itself, not the loaded registry: a file the typed load
-        // refuses is the one whose every refused shape must be named.
+        // The file, not the loaded registry: one the typed load refuses must have every refused shape named. Why: #3002.
         UserFileKind::Profiles => darkmux_profiles::profiles::registry_path(None)
             .and_then(|path| darkmux_profiles::profiles::user_file_problem(&path))
             .into_iter()
@@ -2391,9 +1814,6 @@ fn user_file_problems(kind: darkmux_types::user_files::UserFileKind) -> Vec<dark
     }
 }
 
-/// What to do about one bad user file, and what it does meanwhile: an
-/// unknown key does nothing, but broken JSON, a wrong-type value or a
-/// missing required key makes the whole file fail to load.
 fn user_file_hint(p: &darkmux_types::user_files::FileProblem) -> String {
     use darkmux_types::user_files::{Issue, Problem};
     let unloaded = unloaded_words(p.kind);
@@ -2414,7 +1834,6 @@ fn user_file_hint(p: &darkmux_types::user_files::FileProblem) -> String {
     }
 }
 
-/// What a kind's file does while its typed load fails.
 fn unloaded_words(kind: darkmux_types::user_files::UserFileKind) -> &'static str {
     use darkmux_types::user_files::UserFileKind;
     match kind {
@@ -2429,10 +1848,7 @@ fn unloaded_words(kind: darkmux_types::user_files::UserFileKind) -> &'static str
     }
 }
 
-/// The fix for a key written twice, and what it does meanwhile: a repeated
-/// struct field fails the typed load (`unloaded`); a repeated map entry or
-/// unknown key, or any key of a file read through a `serde_json::Value`,
-/// loads with only the last copy used.
+/// A repeated struct field fails the typed load; a repeated map entry loads, keeping the last copy. Why: #3642.
 fn duplicate_key_hint(keys: &[darkmux_types::user_files::KeyIssue], unloaded: &str) -> String {
     use darkmux_types::user_files::{Issue, Repeat};
     let has = |r: Repeat| keys.iter().any(|k| k.issue == Issue::Duplicate(r));
@@ -2444,7 +1860,6 @@ fn duplicate_key_hint(keys: &[darkmux_types::user_files::KeyIssue], unloaded: &s
     format!("delete all but one copy of each duplicate key; until then {meanwhile}")
 }
 
-/// Pure row builder for [`check_user_file_keys`].
 fn user_file_key_rows(
     problems: &[darkmux_types::user_files::FileProblem],
     warnings: &[darkmux_types::user_files::LeftoverWarning],
@@ -2467,8 +1882,6 @@ fn user_file_key_rows(
                 (None, false) => format!(". Refused at preflight by: {}", refused_by.join(", ")),
             };
             Check {
-                // The file name keeps the row's name column narrow; the
-                // message carries the full path.
                 name: format!(
                     "{USER_FILE_KEYS_CHECK_NAME}: {}",
                     darkmux_types::user_files::escape_text(
@@ -2476,8 +1889,7 @@ fn user_file_key_rows(
                     )
                 ),
                 status: Status::Fail,
-                // A refusal sentence already ends in a period (`Upgrade
-                // darkmux.`), and the consequence starts with one.
+                // A refusal sentence already ends in a period, and the consequence starts with one.
                 message: format!("{}{consequence}", p.to_string().trim_end_matches('.')),
                 hint: Some(user_file_hint(p)),
             }
@@ -2486,8 +1898,7 @@ fn user_file_key_rows(
         .collect()
 }
 
-/// A retired `config.json` key at a value ignoring which changes nothing: a
-/// Warn row, since nothing refuses to start over it (#3057).
+/// A Warn, since nothing refuses to start over it. Why: #3057.
 fn leftover_warning_row(w: &darkmux_types::user_files::LeftoverWarning) -> Check {
     Check {
         name: format!("{USER_FILE_KEYS_CHECK_NAME}: config.json"),
@@ -2497,16 +1908,7 @@ fn leftover_warning_row(w: &darkmux_types::user_files::LeftoverWarning) -> Check
     }
 }
 
-/// (#2947) THE doctor check for enum-typed settings: one row per entry of
-/// `darkmux_types::config_enum::ENUM_SETTINGS`, with no per-setting code.
-/// A registered value is Pass, naming the value, its tier and its meaning;
-/// an unregistered one is **Fail**, naming the raw value, where it was set,
-/// every valid value with its meaning, and the fix. Replaces the
-/// hand-written `fleet.mode` (#933/#934) and detection-policy (#2846)
-/// checks, which each reported a typo as a Warn over a silent fallback.
-///
-/// A new enum setting gets this row by being registered: nothing here
-/// changes.
+/// One row per registered setting, with no per-setting code. Why: #2947.
 pub fn check_enum_settings() -> Vec<Check> {
     use darkmux_types::config_enum::ENUM_SETTINGS;
     let mut rows = Vec::new();
@@ -2516,9 +1918,6 @@ pub fn check_enum_settings() -> Vec<Check> {
             rows.push(enum_setting_pass_row(s));
             continue;
         }
-        // One Fail row per bad value. A per-item setting's row is named by
-        // the item's concrete path (`hooks.rules[2].match.level`), a
-        // scalar's by its key.
         for b in bad {
             let name = match &b.set_in {
                 darkmux_types::config_enum::SetIn::Config(path) if s.is_per_item() => path.clone(),
@@ -2527,9 +1926,6 @@ pub fn check_enum_settings() -> Vec<Check> {
             rows.push(Check {
                 name,
                 status: Status::Fail,
-                // (#2947 review C6) Say what actually happens: which entry
-                // points refuse, or, for a setting no work-starting entry
-                // point reads, the registry's own stated reason.
                 message: match s.no_scope_reason {
                     None => format!(
                         "{}. Refused at preflight by: {} (#2947)",
@@ -2545,16 +1941,11 @@ pub fn check_enum_settings() -> Vec<Check> {
     rows
 }
 
-/// One Fail row per numeric env var set to a value that does not read
-/// (`darkmux_types::numeric_env`), with the line every preflight refuses
-/// with; no row otherwise. The accessor reads such a var as unset, so this,
-/// the preflight and the warning every other command prints are where it
-/// surfaces. Names the value's kind, never the value.
+/// The accessor reads such a var as unset. Names the kind of value, never the value. Why: #3655.
 pub fn check_numeric_env() -> Vec<Check> {
     numeric_env_rows(&darkmux_types::numeric_env::bad_values())
 }
 
-/// The rows for `bad` ([`check_numeric_env`]).
 fn numeric_env_rows(bad: &[darkmux_types::config_enum::InvalidSetting]) -> Vec<Check> {
     bad.iter()
         .map(|b| Check {
@@ -2570,7 +1961,6 @@ fn numeric_env_rows(bad: &[darkmux_types::config_enum::InvalidSetting]) -> Vec<C
         .collect()
 }
 
-/// The Pass row for an enum setting with no bad value.
 fn enum_setting_pass_row(s: &darkmux_types::config_enum::EnumSetting) -> Check {
     if s.is_per_item() {
         return Check {
@@ -2586,25 +1976,20 @@ fn enum_setting_pass_row(s: &darkmux_types::config_enum::EnumSetting) -> Check {
     let from = match (source, s.env) {
         (darkmux_types::config_access::Source::Env, Some(var)) => format!("from {var}"),
         (darkmux_types::config_access::Source::Config, _) => "from config.json".to_string(),
-        // (#3112) A default the platform answers is this machine's, not
-        // darkmux's everywhere.
+        // The platform answers this default, so it is this machine's, not darkmux's everywhere. Why: #3112.
         _ if s.shipped_by_host() => "this machine's default".to_string(),
         _ => "default".to_string(),
     };
     Check { name: s.key.into(), status: Status::Pass, message: format!("`{token}` ({from}): {meaning}"), hint: None }
 }
 
-/// Normalize an OpenAI-style base URL for comparison: strip a trailing `/v1`
-/// (clients append it) and any trailing slash, so `http://h:1234/v1` and
-/// `http://h:1234` compare equal.
+/// Clients append `/v1`, so a base with it and one without compare equal.
 fn normalize_openai_base(s: &str) -> String {
     let s = s.trim().trim_end_matches('/');
     let s = s.strip_suffix("/v1").unwrap_or(s);
     s.trim_end_matches('/').to_string()
 }
 
-/// (#5) Decide the `OPENAI_BASE_URL` check outcome from the env value + the
-/// LMStudio base darkmux manages. Pure (no env / IO) so it's unit-testable.
 fn classify_openai_base_url(base: Option<&str>, lms_url: &str) -> (Status, String, Option<String>) {
     match base {
         None => (
@@ -2627,18 +2012,14 @@ fn classify_openai_base_url(base: Option<&str>, lms_url: &str) -> (Status, Strin
     }
 }
 
-/// (#3827) The row's name for `lmstudio_url`.
 const LMSTUDIO_URL_CHECK_NAME: &str = "lmstudio url";
 
-/// (#3827) `lmstudio_url` as every model call reads it: Fail, naming where
-/// it was set and the form, when it has no `scheme://` (every entry point
-/// refuses it).
+/// A value with no `scheme://` fails: every entry point refuses it. Why: #3827.
 fn check_lmstudio_url() -> Check {
     let (value, source) = darkmux_types::config_access::lmstudio_url_with_source();
     lmstudio_url_row(&value, source)
 }
 
-/// The row for `value` from `source`.
 fn lmstudio_url_row(value: &str, source: darkmux_types::config_access::Source) -> Check {
     use darkmux_types::config_access::Source;
     let name = LMSTUDIO_URL_CHECK_NAME.to_string();
@@ -2653,16 +2034,13 @@ fn lmstudio_url_row(value: &str, source: darkmux_types::config_access::Source) -
     Check { name, status: Status::Pass, message: format!("`{}` (from {from}): where darkmux reaches LM Studio", without_userinfo(value)), hint: None }
 }
 
-/// (#3827 review F2) `url` as `scheme://host[:port]`: its userinfo (a
-/// credential) and its path dropped (`endpoint::url_host`), so the row never
-/// prints a secret. A value with no host names nothing.
+/// Drops the userinfo, a credential, and the path, so the row never prints a secret. Why: #3827.
 fn without_userinfo(url: &str) -> String {
     let scheme = url.split_once("://").map_or("", |(s, _)| s);
     darkmux_types::endpoint::url_host(url).map_or_else(String::new, |host| format!("{scheme}://{host}"))
 }
 
-/// (#5) Warn when a shell-exported `OPENAI_BASE_URL` would defeat darkmux's model loading
-/// for downstream OpenAI-compatible agents (they read the env var, not darkmux).
+/// Downstream agents read the exported var, not darkmux, so it bypasses darkmux's model loading. Why: #5.
 fn check_openai_base_url_conflict() -> Check {
     let base = std::env::var("OPENAI_BASE_URL").ok();
     let lms = darkmux_types::config_access::lmstudio_url();
@@ -2675,9 +2053,6 @@ fn check_openai_base_url_conflict() -> Check {
     }
 }
 
-/// The hub's two streams with the retention cap each resolves to (`0` is
-/// unbounded), so an operator sees where work records and machine samples
-/// go and how many each keeps. (#2101)
 fn redis_streams_summary() -> String {
     use darkmux_types::config_access as c;
     let cap = |n: usize| if n == 0 { "unbounded".to_string() } else { n.to_string() };
@@ -2690,12 +2065,7 @@ fn redis_streams_summary() -> String {
     )
 }
 
-/// Surface a config-assembled Redis that would connect WITHOUT a password —
-/// `config.redis.enabled` is set but neither the Keychain item `darkmux-redis`
-/// nor `DARKMUX_REDIS_URL` supplies credentials. Password-less is fine for a
-/// local/Tailnet-trusted Redis but fails against an auth-required one, so this
-/// warns (never fails). The env-URL path (password inline) is self-contained,
-/// and a disabled config Redis is a no-op — both Pass. (#661 Slice 5)
+/// A Warn, never a Fail: a trusted local Redis needs no password. Why: #661.
 fn check_redis_config() -> Check {
     let name = "redis config";
     let env_url = std::env::var("DARKMUX_REDIS_URL")
@@ -2713,7 +2083,6 @@ fn check_redis_config() -> Check {
     if !darkmux_types::config_access::redis_enabled() {
         return Check { name: name.into(), status: Status::Pass, message: "config Redis disabled".into(), hint: None };
     }
-    // enabled + no env URL → the config-assembled (tier-2) path is active.
     match darkmux_types::config_access::redis_host() {
         None => Check {
             name: name.into(),
@@ -2736,12 +2105,6 @@ fn check_redis_config() -> Check {
     }
 }
 
-/// (#1685) Surface the `gh`-verb allowlist gate's resolved state —
-/// `enabled` + the allowed verb list, with provenance (env vs config vs
-/// default), so an operator wondering "why did `pr-merge` refuse to run"
-/// can see the answer from `darkmux doctor` without reading
-/// `~/.darkmux/config.json` by hand. Never touches GitHub or `gh` itself —
-/// this only reads darkmux's OWN config surface (`CmdConfig`'s doc).
 fn check_gh_allowlist() -> Check {
     let name = "gh verb allowlist";
     let env_enabled = std::env::var("DARKMUX_CMD_ENABLED").ok().filter(|s| !s.trim().is_empty()).is_some();
@@ -2773,36 +2136,23 @@ fn check_gh_allowlist() -> Check {
     }
 }
 
-/// The `config.json` that `DarkmuxConfig::load_resolved()` reads — the
-/// file a removed-key hint has to name. Honors `DARKMUX_HOME`, so an
-/// operator whose root is not `~/.darkmux` is told the file that actually
-/// holds the leftover key (#2913 review C4).
+/// Honors `DARKMUX_HOME`: a hint must name the file that holds the key. Why: #2913.
 fn resolved_config_path() -> std::path::PathBuf {
     darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser).config
 }
 
-/// Settings RENAMED or RETIRED with no alias
-/// (`darkmux_types::config::RETIRED_SETTINGS`: the
-/// `remote.*` limits 5.0 moved to each endpoint, `DARKMUX_CREW_DIR`). A
-/// leftover env var is read by nothing; one whose loss would change behavior
-/// is refused by every command but `doctor` and `config` and fails this row,
-/// and one whose loss changes nothing is ignored with a warning and warns
-/// here, each naming the replacement. A leftover old `config.json` key is an
-/// unknown key, which the user-file keys row fails, or a warning there when it
-/// holds its old default (#3057).
+/// A leftover `config.json` key belongs to the user-file rows, not this one. Why: #3057.
 fn check_renamed_budget_settings() -> Check {
     renamed_settings_status(&|k| std::env::var(k).ok())
 }
 
-/// Pure decision for [`check_renamed_budget_settings`].
 fn renamed_settings_status(env: &dyn Fn(&str) -> Option<String>) -> Check {
     let name = RETIRED_ENV_CHECK_NAME;
     let leftovers = darkmux_types::config::retired_env_leftovers(env);
     if leftovers.is_empty() {
         return Check { name: name.into(), status: Status::Pass, message: "none present".into(), hint: None };
     }
-    // Fail only for a leftover darkmux refuses to start with; one it ignores
-    // (nothing reads it, nothing is lost) is a warning, as at CLI entry.
+    // Fails only for a leftover darkmux refuses to start with.
     let refuses = leftovers.iter().any(|l| l.policy == darkmux_types::config::LeftoverPolicy::Refuse);
     Check {
         name: name.into(),
@@ -2819,13 +2169,7 @@ fn renamed_settings_status(env: &dyn Fn(&str) -> Option<String>) -> Check {
     }
 }
 
-/// (#2912 review M1) Every role → skill reference resolves to a skill
-/// manifest. A dangling one is reachable on upgrade: 4.0 deleted the builtin
-/// `mission-compiling` skill, and a pre-4.0 user-tier
-/// `roles/mission-compiler.json` still names it. The crew index skips such a
-/// link (and warns once, on the rebuild) rather than failing — this check is
-/// the persistent surface that names the file, the missing skill, and the
-/// edit (lenient on read, loud in doctor — contract 7).
+/// The crew index skips a dangling link, so this row is where it stays visible. Why: #2912.
 fn check_role_skill_references() -> Check {
     let name = "role skill references";
     let refs = match darkmux_crew::index::dangling_skill_refs() {
@@ -2885,12 +2229,6 @@ fn check_role_skill_references() -> Check {
     }
 }
 
-/// (#2361, swarm S4-4) Informational: the bound on ONE operator-supplied
-/// shell command a step runs — `mods.gate`'s `test_command` and
-/// `procedural.shell`'s `command`. Always `Pass` (a preference, not a
-/// health signal); surfaces the resolved value with provenance so an
-/// operator whose gate reported `test_command exceeded <n>s` can see which
-/// tier set that number without reading `config.json`.
 fn check_step_command_timeout() -> Check {
     let name = "runtime.step_command_timeout_seconds";
     let env_set = std::env::var("DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS")
@@ -2908,11 +2246,6 @@ fn check_step_command_timeout() -> Check {
         "default"
     };
     let seconds = darkmux_types::config_access::step_command_timeout_seconds();
-    // (#2310 fix-loop E2, from the loop-D review) `0` is UNBOUNDED, the same
-    // reading every other darkmux zero-knob has — see
-    // `darkmux_crew::bounded_command::configured_timeout`. Said out loud
-    // here because the previous behavior was the opposite ("kill instantly"),
-    // and an operator who set `0` deserves to see which one they got.
     if seconds == 0 {
         return Check {
             name: name.into(),
@@ -2935,10 +2268,6 @@ fn check_step_command_timeout() -> Check {
     }
 }
 
-/// (#3074) Informational: the per-dispatch inactivity budget, resolved, with
-/// the tier that set it. `0` is UNBOUNDED (no watchdog deadline, no soft
-/// warning), the reading every darkmux zero-knob has; it used to kill the
-/// container on the first poll, so the row says which one the operator got.
 fn check_inactivity_timeout() -> Check {
     let name = "runtime.inactivity_timeout_seconds";
     let (seconds, source) = darkmux_types::config_access::inactivity_timeout_seconds_with_source();
@@ -2961,19 +2290,7 @@ fn check_inactivity_timeout() -> Check {
     Check { name: name.into(), status: Status::Pass, message, hint: None }
 }
 
-/// (#2394) Informational: how many DISPATCH-FREE steps the scheduler runs
-/// at once — every step whose `StepKind::seat` claims `SeatClaim::NoModel`
-/// (`procedural.shell`, `procedural.noop`, `mods.gate`, `records.gather`,
-/// `deliver.github_review`). Always `Pass` (a preference, not a health
-/// signal); surfaces the resolved value with provenance so an operator
-/// watching a wave of shell steps can see which tier set that number
-/// without reading `config.json`. Mirrors `check_step_command_timeout`'s
-/// provenance-display shape exactly.
-///
-/// Said out loud in the message: this is NOT an endpoint's
-/// `limits.concurrent_calls`. The two were the same number before #2394 only
-/// because dispatch-free steps had no seat class of their own, which is the
-/// bug.
+/// Not an endpoint's `limits.concurrent_calls`. Why: #2394.
 fn check_dispatch_free_concurrency() -> Check {
     let name = "runtime.dispatch_free_concurrency";
     let env_set = std::env::var("DARKMUX_DISPATCH_FREE_CONCURRENCY")
@@ -3003,9 +2320,7 @@ fn check_dispatch_free_concurrency() -> Check {
     }
 }
 
-/// (#2928 review, C3) The live socket a running daemon reports on `/health`
-/// (`live.ingest`): a fingerprint, the port it is keyed by, and whether it
-/// is still that daemon's.
+/// What `/health` reports as `live.ingest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DaemonLiveSocket {
     socket_id: String,
@@ -3023,14 +2338,7 @@ fn parse_daemon_live_socket(health_body: &str) -> Option<DaemonLiveSocket> {
     })
 }
 
-/// (#2928) Surface the live channel's resolved cadence with provenance, the
-/// clamp when one applied, and whether this machine's dispatches and its
-/// daemon agree on the socket. Cadence is a recorded knob, never
-/// adaptive-silent: a value outside 100..=1000 is clamped and this row says
-/// so (Warn). (#2928 review, C3) Also names a stale socket (a daemon killed
-/// without cleaning up), a daemon bound to a DIFFERENT socket than the one
-/// dispatches send to (a `--port` that differs from `serve.port`), and a
-/// daemon that lost its socket to another process.
+/// Warns when dispatches and the daemon do not share one socket, or the cadence was clamped. Why: #2928.
 fn check_live_channel() -> Check {
     let c = darkmux_types::config_access::live_cadence();
     let socket = darkmux_flow::live::local_socket_path();
@@ -3041,9 +2349,7 @@ fn check_live_channel() -> Check {
     let daemon = loopback_http_body(&host, port, "/health")
         .as_deref()
         .and_then(parse_daemon_live_socket);
-    // (#2928 re-review, MF-B) A daemon started with `--port X` binds a socket
-    // keyed to X, which `/health` on `serve.port` never sees: list the
-    // home's sockets and probe each.
+    // `/health` on `serve.port` never sees a daemon started on another `--port`. Why: #2928.
     let elsewhere: Vec<u16> = darkmux_flow::live::sockets_for_home(&darkmux_flow::live::live_home())
         .into_iter()
         .filter(|(p, path)| *p != port && darkmux_flow::live::probe_socket(path) == darkmux_flow::live::SocketState::Listening)
@@ -3117,8 +2423,7 @@ fn classify_live_channel(
         }
     }
     if let Some(d) = daemon {
-        // Same port (that is where doctor asked), different socket: the
-        // daemon resolves a different darkmux home than this shell.
+        // Same port, different socket: the daemon resolves another darkmux home than this shell. Why: #2928.
         if d.socket_id != darkmux_flow::live::socket_fingerprint(socket) {
             return warn(
                 format!(
@@ -3149,39 +2454,10 @@ fn classify_live_channel(
     Check { name: name.into(), status: Status::Pass, message: base, hint: None }
 }
 
-/// (#2094) Surface the resolved `runtime.turn_delay_ms` with provenance —
-/// the global inter-turn rest, in milliseconds, the internal runtime
-/// sleeps between inference turns on every local dispatch (GPU thermal /
-/// power relief for sustained runs). Always Pass at `0` (informational —
-/// the pre-existing no-rest behavior, not a defect) and at any value below
-/// the inactivity timeout.
-///
-/// Warns (advice, never a gate — operator sovereignty #44) when the
-/// configured value is AT OR ABOVE HALF the inactivity timeout (#2094
-/// second round, finding 4 — the runtime's own clamp band, widened from
-/// "at the full timeout" so a rest plus a real turn's latency plus the
-/// tailer's polling overhead can never approach the deadline): the
-/// runtime clamps it to half the timeout rather than honoring it verbatim
-/// (see `runtime/src/loop_runner.rs`), so a value the operator actually
-/// meant would otherwise silently become a different number with nothing
-/// here to say so before the first dispatch discovers it via a stderr
-/// line.
-///
-/// No laptop-class hardware signal exists in `darkmux-hardware` today (only
-/// `Platform` + `RamTier`, no chassis/battery detection) — the issue's
-/// "warn on a laptop with 0" clause is deliberately not implemented; the
-/// issue itself names this as conditional ("if the hardware crate exposes
-/// that cheaply"). Showing the resolved value is what's left.
+/// Warns from half the inactivity timeout up, where the runtime clamps the delay. Why: #2094.
 fn check_turn_delay() -> Check {
     let name = "runtime.turn_delay_ms";
-    // (#2094 finding 9) `env_raw` is the RAW string, if the env var is set
-    // to anything non-empty at all — distinct from whether it actually
-    // PARSED. `config_access::turn_delay_ms()` (below) silently falls
-    // through to the config/default tier on a parse failure
-    // (`pick_parsed`'s contract), so a set-but-garbage env var was
-    // previously reported as `"from DARKMUX_TURN_DELAY_MS env"` while the
-    // resolved `ms` value actually came from a LOWER tier — provenance
-    // and value disagreeing with nothing here to say so.
+    // Raw, so a value that did not parse is not credited as the source. Why: #2094.
     let env_raw = std::env::var("DARKMUX_TURN_DELAY_MS")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -3199,8 +2475,7 @@ fn check_turn_delay() -> Check {
     };
     let ms = darkmux_types::config_access::turn_delay_ms();
     let timeout_ms = darkmux_types::config_access::inactivity_timeout_seconds().saturating_mul(1000);
-    // An env var set but unparseable is `check_numeric_env`'s one Fail row
-    // (it never quotes the value); this row reports what resolved.
+    // A var that did not parse is `check_numeric_env`'s row; this one reports what resolved.
     if ms == 0 {
         return Check {
             name: name.into(),
@@ -3209,8 +2484,7 @@ fn check_turn_delay() -> Check {
             hint: None,
         };
     }
-    // (#3074) `timeout_ms == 0` is an unbounded inactivity timeout: there is
-    // no deadline for a rest to approach, and the runtime does not clamp.
+    // `0` is no deadline, so there is nothing for a rest to approach. Why: #3074.
     if timeout_ms != 0 && ms.saturating_mul(2) >= timeout_ms {
         let clamped = timeout_ms / 2;
         return Check {
@@ -3235,33 +2509,13 @@ fn check_turn_delay() -> Check {
     }
 }
 
-/// (#2165) Surface the resolved `runtime.reasoning_checkpoint_interval_tokens`
-/// with provenance — the #1221 mid-turn check-in rate the internal runtime
-/// samples a thought against, distinct from `runtime.max_tokens_per_call`
-/// (which bounds an ANSWER and wants to be LARGE; this one samples a
-/// THOUGHT and wants to be SMALL). Every other runtime knob the container
-/// receives already has a doctor row (`runtime.turn_delay_ms` above,
-/// `runtime.inactivity_timeout_seconds` folded into that check's `timeout_ms`
-/// read, `runtime.host_sampler_interval_ms`, `runtime.thermal.*`) — this one
-/// didn't, so a fresh dispatch's cap-hit stderr line ("hit the reasoning
-/// check-in interval (built-in 1000)", #2165) named a knob `doctor` couldn't
-/// confirm the resolved value or tier for.
-///
-/// Always Pass — informational, like `check_turn_delay`'s `0ms` case. There
-/// is no bad value here (the runtime clamps nothing, unlike the turn-delay/
-/// inactivity-timeout interaction), so this is a "know your own knobs" row,
-/// not a health gate.
 fn check_reasoning_checkpoint_interval() -> Check {
     let name = "runtime.reasoning_checkpoint_interval_tokens";
     let (value, source) =
         darkmux_types::config_access::reasoning_checkpoint_interval_tokens_with_source();
     let (shown, provenance) = match value {
         Some(n) => (n, source.as_str()),
-        // `None` means the runtime's own built-in literal governs (
-        // `REASONING_CHECKPOINT_INTERVAL = 1000`, `runtime/src/loop_runner.rs`)
-        // — darkmux-doctor can't import the runtime crate (it's outside the
-        // workspace, see `runtime/Cargo.toml`'s own doc), so the built-in
-        // value is named here rather than re-derived from a shared constant.
+        // Mirrors the runtime's `REASONING_CHECKPOINT_INTERVAL`; this crate cannot import it.
         None => (1000, "built-in"),
     };
     Check {
@@ -3275,27 +2529,12 @@ fn check_reasoning_checkpoint_interval() -> Check {
     }
 }
 
-/// (#2190) Surface the resolved `runtime.max_stall_recoveries` with
-/// provenance — the budget of intra-turn stall recoveries (empty
-/// `tool_calls`, or a runaway-reasoning cut) the internal runtime spends
-/// before escalating out of local-tier. Live evidence for why this needed a
-/// doctor row: a Devstral dispatch hit the same "finish_reason=tool_calls
-/// with no tool_calls" shape on three consecutive turns at ~19k context and
-/// died with a hard-coded budget of 2 that no config surface could show or
-/// override.
-///
-/// Always Pass — informational, same shape as
-/// `check_reasoning_checkpoint_interval` above.
 fn check_max_stall_recoveries() -> Check {
     let name = "runtime.max_stall_recoveries";
     let (value, source) = darkmux_types::config_access::max_stall_recoveries_with_source();
     let (shown, provenance) = match value {
         Some(n) => (n, source.as_str()),
-        // `None` means the runtime's own built-in literal governs
-        // (`MAX_STALL_RECOVERIES = 2`, `runtime/src/loop_runner.rs`) —
-        // darkmux-doctor can't import the runtime crate (outside the
-        // workspace), so the built-in value is named here rather than
-        // re-derived from a shared constant.
+        // Mirrors the runtime's `MAX_STALL_RECOVERIES`; this crate cannot import it.
         None => (2, "built-in"),
     };
     Check {
@@ -3310,14 +2549,6 @@ fn check_max_stall_recoveries() -> Check {
     }
 }
 
-/// (#2107, #1833) Surface the resolved `runtime.host_sampler_interval_ms`
-/// with provenance — the cadence `darkmux serve`'s daemon-side continuous
-/// host sampler runs at, feeding the machine stats drawer's live
-/// `/machine/resources` `load` block between dispatches. Always Pass: `0`
-/// is an honest opt-out (the sampler simply doesn't start, same convention
-/// as `runtime.turn_delay_ms`'s `0`), not a defect. Mirrors
-/// `check_turn_delay`'s provenance-first shape exactly, minus that check's
-/// clamp-warn branch (this knob isn't clamped against anything else).
 fn check_host_sampler_interval() -> Check {
     let name = "runtime.host_sampler_interval_ms";
     let env_raw = std::env::var("DARKMUX_HOST_SAMPLER_INTERVAL_MS")
@@ -3336,7 +2567,6 @@ fn check_host_sampler_interval() -> Check {
         "default"
     };
     let ms = darkmux_types::config_access::host_sampler_interval_ms();
-    // An env var set but unparseable is `check_numeric_env`'s Fail row.
     if ms == 0 {
         return Check {
             name: name.into(),
@@ -3359,45 +2589,9 @@ fn check_host_sampler_interval() -> Check {
     }
 }
 
-/// (#2413) Surface the singleton host-sampler lock's state —
-/// `<darkmux-home>/liveness/host-sampler.lock` — the coordination file that
-/// keeps exactly one machine.telemetry emitter alive per machine (the
-/// daemon, or a dispatch process when no daemon runs).
-///
-/// Two outcomes, checked in this order:
-/// 1. No lock file at all → Pass: nothing has sampled yet on this machine
-///    (fresh install, or no daemon/dispatch has started one).
-/// 2. Otherwise: stale (heartbeat older than 3x its own declared interval,
-///    or its pid is dead) → Warn; else → Pass, naming the live holder.
-///
-/// (#2413 round 3 MF1) A THIRD outcome — Warn "two live pids", fed by a
-/// contention marker every declined `try_acquire` used to write — is
-/// RETIRED. It measured the wrong thing: a decline against a fresh lock
-/// held by the DESIGNED sole emitter is the correct, healthy steady state,
-/// not contention, and every acquisition attempt (including a caller's
-/// very first one) is exactly that whenever a daemon already runs — so
-/// the Warn fired on every dispatch start under a running daemon, reading
-/// a healthy install as faulty. The file-based lock could only ever show
-/// ONE current holder either way, so the marker never actually proved a
-/// second emitter was active; deleting the channel loses no real signal.
-/// (#2653) Surface `<darkmux-home>/liveness/`'s current heartbeat-file count
-/// and the retention window pruning it. The growth this reports on (10,249
-/// files, 40 MB on one laptop, oldest two months old) was invisible until an
-/// operator went and looked by hand; this makes it visible from `darkmux
-/// doctor` without leaving the machine. Counts only `<pid>.log` files (the
-/// `host-sampler.lock` file living in the same directory is a different
-/// mechanism, see `check_host_sampler` below, and is never counted here).
 fn check_liveness_retention() -> Check {
     let name = "liveness retention";
-    // (#2653 MUST FIX 2) One call resolves BOTH the number and its
-    // provenance, so they can no longer disagree — this replaced two
-    // separate hand-rolled reads (a raw env peek + a strict
-    // `DarkmuxConfig::load_resolved()` field check) that used to go out of
-    // sync the moment an UNRELATED known field elsewhere in `config.json`
-    // was wrong-typed: the strict parse failed the WHOLE document, so this
-    // check printed "(default)" while the actual prune pass — reading the
-    // same file through `dispatch_liveness`'s own raw peek — kept pruning
-    // on the operator's real, correctly-typed value the entire time.
+    // One call for the value and its source, so they cannot disagree. Why: #2653.
     let (hours, source) = darkmux_types::config_access::liveness_retention_hours_with_source();
     let provenance = match source {
         darkmux_types::config_access::Source::Env => "from DARKMUX_LIVENESS_RETENTION_HOURS env",
@@ -3405,19 +2599,12 @@ fn check_liveness_retention() -> Check {
         darkmux_types::config_access::Source::BuiltIn => "default",
     };
     let dir = darkmux_types::config_access::liveness_dir();
-    // (#2653 CONSIDER 10) `is_pid_log_file` is the SAME predicate
-    // `dispatch_liveness`'s own prune pass applies — sharing it here means
-    // this count can never drift from what actually gets pruned the way
-    // MUST FIX 2/3's two resolvers already had.
+    // The prune pass's own predicate, so this count matches what is pruned. Why: #2653.
     let count = std::fs::read_dir(&dir)
         .map(|entries| {
             entries.filter_map(|e| e.ok()).filter(|e| darkmux_types::dispatch_liveness::is_pid_log_file(&e.path())).count()
         })
         .unwrap_or(0);
-    // (#2653 MUST FIX 6) `0` disables pruning entirely (this codebase's own
-    // zero-means-off convention — `runtime.host_sampler_interval_ms`,
-    // `redis.maxlen` — never "retain nothing"); warn loudly rather than
-    // silently letting the directory grow unbounded with a Pass status.
     let (status, hint) = if hours == 0 {
         (
             Status::Warn,
@@ -3483,55 +2670,8 @@ fn check_host_sampler() -> Check {
     }
 }
 
-/// (#2171) Surface the resolved `runtime.generation_checkpoint_interval_tokens`
-/// with provenance — the GENERATION check-in that bounds every dispatch call
-/// that does NOT carry the reasoning bound (`reasoning_checkpoint_interval_tokens`),
-/// not just reasoning ones. Fixes the Devstral inactivity-timeout kill: a
-/// non-thinking model's whole answer/tool-call turn used to carry the raw
-/// 10000-token answer bound with no check-in at all once #2164 gated the
-/// reasoning check-in on the dispatch having proven it reasons.
-///
-/// (merge-gate review, item 1) Unlike its siblings, this knob DOES have real
-/// too-high/too-low hazards, cross-checked against two OTHER resolved
-/// settings:
-///
-/// 1. `0` is not a "disabled" value — the runtime CLI rejects it outright
-///    (`--generation-checkpoint-interval` requires `n > 0`, `std::process::
-///    exit(2)`) — so setting it silently breaks EVERY dispatch rather than
-///    opting out of anything. The real off-switch is setting the interval
-///    at or above `max_tokens_per_call` (case 2), which the cap-selection
-///    logic already treats as "not actually the binding cap."
-/// 2. At or above `max_tokens_per_call` (the answer bound) means the
-///    generation check-in can never be the tighter cap — it's silently
-///    disabled, and the ORIGINAL failure this PR fixes (a non-thinking
-///    model's call outlasting the inactivity budget) is back.
-/// 3. A generation interval large enough that a single call could plausibly
-///    run silently (no streamed chunks — the LMStudio buffering shape
-///    that caused the #2171 incident) longer than the inactivity budget.
-///    `interval_tokens / 10 tok/s` is a CONSERVATIVE (slow) generation-rate
-///    floor — the #2171 incident measured Devstral at ~10-20 tok/s on an
-///    M1 Max, and a dense 70B on the same hardware runs slower still — so
-///    this warns before an operator's own hardware/model choice reproduces
-///    the incident even with the fix merged.
-///
-///    **(#2836) This case is now NARROWER than it reads, and the narrowing
-///    is worth stating rather than leaving the check to imply otherwise.**
-///    On the STREAMING path the interval no longer rides out as
-///    `max_tokens`: it is an observation cadence, and what bounds how long
-///    one call may generate is `max_tokens_per_call`. So on that path this
-///    arithmetic describes the wrong quantity — a call can legitimately run
-///    to the ceiling regardless of the interval, and silence is caught by
-///    the transport's read timeout, which produces an envelope instead of
-///    killing the dispatch.
-///
-///    It is kept, and still computed on the interval, because the case it
-///    was written for is the NON-streaming path (`--no-stream`), where the
-///    interval IS still the wire cap and the #2171 incident is still
-///    reachable exactly as described. A check that warns on the stricter of
-///    the two paths is the safe direction: it can advise lowering an
-///    interval that a streaming operator did not strictly need to lower,
-///    and it cannot stay silent while a non-streaming one reproduces the
-///    incident.
+/// `0` breaks every dispatch, and at `max_tokens_per_call` or above the check-in never binds (#2171).
+/// The silence check describes `--no-stream`, where the interval is still the wire cap (#2836).
 fn check_generation_checkpoint_interval() -> Check {
     let name = "runtime.generation_checkpoint_interval_tokens";
     let env_raw = std::env::var("DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL")
@@ -3549,20 +2689,14 @@ fn check_generation_checkpoint_interval() -> Check {
     } else {
         "default"
     };
-    // (#2171) No runtime built-in constant is reachable from this crate (it
-    // lives in the separate, non-workspace `runtime/` crate) — 4000 is
-    // mirrored from `runtime::loop_runner::GENERATION_CHECKPOINT_INTERVAL`.
-    // Keep the two in sync by hand if that constant ever changes. 10000
-    // mirrors `runtime::loop_runner::MAX_TOKENS_PER_CALL` the same way —
-    // `max_tokens_per_call()` resolves `None` = that same built-in.
+    // Mirrors the runtime's `GENERATION_CHECKPOINT_INTERVAL` (4000) and `MAX_TOKENS_PER_CALL` (10000),
+    // which this crate cannot import: keep them in sync by hand.
     const RUNTIME_BUILTIN_DEFAULT: u32 = 4000;
     const ANSWER_BOUND_BUILTIN_DEFAULT: u32 = 10_000;
-    // (merge-gate review, item 1) The conservative tokens/sec floor this
-    // knob is cross-checked against — see the fn doc's point 3.
+    // A deliberately slow floor: #2171 measured 10 to 20 tok/s on an M1 Max.
     const CONSERVATIVE_TOKENS_PER_SECOND: f64 = 10.0;
     let tokens = darkmux_types::config_access::generation_checkpoint_interval_tokens()
         .unwrap_or(RUNTIME_BUILTIN_DEFAULT);
-    // An env var set but unparseable is `check_numeric_env`'s Fail row.
     if tokens == 0 {
         return Check {
             name: name.into(),
@@ -3603,7 +2737,7 @@ fn check_generation_checkpoint_interval() -> Check {
     }
     let inactivity_timeout_seconds = darkmux_types::config_access::inactivity_timeout_seconds();
     let seconds_to_generate = tokens as f64 / CONSERVATIVE_TOKENS_PER_SECOND;
-    // (#3074) `0` is unbounded: no budget for a generation to outlast.
+    // `0` is unbounded: no budget for a generation to outlast. Why: #3074.
     if inactivity_timeout_seconds != 0 && seconds_to_generate >= inactivity_timeout_seconds as f64 {
         let approx_seconds = seconds_to_generate.round() as u64;
         return Check {
@@ -3635,15 +2769,7 @@ fn check_generation_checkpoint_interval() -> Check {
     }
 }
 
-/// (#2110/#2109) Surface the resolved thermal-governor/breaker knobs with
-/// `enabled`'s provenance. Always Pass — this is informational (what the
-/// governor will do), never a gate; the on-machine state machine that
-/// actually watches thermal samples lives in
-/// `darkmux_crew::thermal_governor` and is exercised by its own tests, not
-/// by doctor.
-/// (#2947) `None` when `pause_at`/`resume_at` is bad config: that value is
-/// reported ONCE, as Fail, by its generic enum-settings row, and there is no
-/// ladder to describe (every run refuses at preflight).
+/// `None` when `pause_at` or `resume_at` is bad config: its enum-settings row reports it. Why: #2947.
 fn check_thermal_governor() -> Option<Check> {
     let name = "runtime.thermal";
     let env_raw = std::env::var("DARKMUX_THERMAL_ENABLED")
@@ -3670,55 +2796,23 @@ fn check_thermal_governor() -> Option<Check> {
             hint: None,
         });
     }
-    // (#2947) A bad `pause_at`/`resume_at` is reported ONCE, as Fail, by
-    // its generic enum-settings row (`check_enum_settings`), which names the
-    // value, where it was set and the valid values. This check describes
-    // the ladder a VALID pair produces; with a bad one there is no ladder
-    // to describe (every run refuses at preflight), so it adds no row.
     let (pause_at, resume_at) = match (
         darkmux_types::config_access::thermal_pause_at(),
         darkmux_types::config_access::thermal_resume_at(),
     ) {
         (Ok(p), Ok(r)) => (p.as_str().to_string(), r.as_str().to_string()),
-        // One row per bad value (review): the enum-settings row is it.
         _ => return None,
     };
     let resume_hold_ms = darkmux_types::config_access::thermal_resume_hold_ms();
     let max_pause_ms = darkmux_types::config_access::thermal_max_pause_ms();
     let min_cpu = darkmux_types::config_access::thermal_min_cpu_speed_limit_pct();
     let speed_limit_hold_samples = darkmux_types::config_access::thermal_speed_limit_hold_samples();
-    // (#2774) The escalation ladder's own three tier-2/3/4 knobs — surfaced
-    // in the Pass message below so `darkmux doctor` answers "what would
-    // actually happen" for the whole ladder, not just the pre-existing
-    // pause/breaker half of it.
     let duty_delay_ms = darkmux_types::config_access::thermal_duty_delay_ms();
     let ratchet_factor = darkmux_types::config_access::thermal_ratchet_factor();
     let episode_threshold = darkmux_types::config_access::thermal_episode_threshold();
     let tier4_enabled = darkmux_types::config_access::thermal_tier4_enabled();
 
-    // (#2774 round-8 MF1) The breaker's two CONFIGURABLE triggers, rendered
-    // by what they DO at their degenerate values rather than by
-    // interpolating the raw number into a sentence that then describes a
-    // trigger which cannot fire.
-    //
-    // Both knobs degenerate, in opposite directions, and both used to be
-    // spelled out raw here:
-    //
-    // - `max_pause_ms = 0` means an UNBOUNDED episode (round-6 MF2 —
-    //   `pause_episode_exhausted` returns `false` forever at `0`), so the
-    //   handoff never happens. Interpolated raw, doctor said "breaker after
-    //   0ms of one pause episode" — the exact opposite, and in the same
-    //   sentence where `episode_threshold = 0` IS correctly spelled out as
-    //   unbounded.
-    // - `min_cpu_speed_limit_pct = 0` disables the floor outright (the
-    //   comparison is `pct < floor` and no reading is below zero — the
-    //   honest reading of "no floor", and why the knob is not clamped; see
-    //   `docs/ENVIRONMENT.md`). Interpolated raw, doctor said "3
-    //   consecutive samples with cpu_speed_limit_pct < 0%".
-    //
-    // An operator who sets either one runs `doctor` to confirm what would
-    // actually happen — that is what this surface is for (#44) — and was
-    // told a false thing about their own config.
+    // Each knob is described by what it does: at `0` its trigger never fires. Why: #2774.
     let episode_handoff_clause = if max_pause_ms == 0 {
         "never from a pause episode (max_pause_ms=0 — unbounded, rest as long as it takes)"
             .to_string()
@@ -3728,17 +2822,7 @@ fn check_thermal_governor() -> Option<Check> {
     let cpu_floor_clause = if min_cpu == 0 {
         "never from the CPU floor (min_cpu_speed_limit_pct=0 — no reading is below 0%)".to_string()
     } else if min_cpu > 100 {
-        // (#2774 round-9 MF1) The third arm of the same family, and the
-        // one whose absence made the DISARMED message below actively
-        // misleading. `100` is the "no cap recorded" reading a HEALTHY
-        // machine produces, so a floor above it makes `pct < floor` true
-        // of every sample: the breaker trips on every dispatch, cold
-        // machine included. Rendering the raw number here produced "and
-        // after 3 consecutive samples with cpu_speed_limit_pct < 150%"
-        // directly after the words "The breaker is unaffected and still
-        // runs" — literally true, and read by an operator as ordinary
-        // hardware protection. Rendered by what it DOES, exactly as the
-        // two arms around it are.
+        // A healthy machine reads 100, so a higher floor trips on every sample. Why: #2774.
         format!(
             "on EVERY dispatch of any machine, cold included, after its first \
              {speed_limit_hold_samples} sample(s) (min_cpu_speed_limit_pct={min_cpu} is above the \
@@ -3752,51 +2836,10 @@ fn check_thermal_governor() -> Option<Check> {
         )
     };
 
-    // (#2774 round-4) EVERY arming verdict comes from the same value the
-    // GOVERNOR runs on: `ThermalBands`, whose only band constructor
-    // refuses a band no reading can satisfy and one that every reading
-    // satisfies. Doctor RENDERS those refusals; it does not re-derive
-    // them. Four verdicts this check used to compute for itself now
-    // arrive from there:
-    //
-    // - an unrecognized token in either slot (review finding 6 — a typo
-    //   that `darkmux config set` rejects going forward but a hand-edited
-    //   config.json can still carry);
-    // - `pause_at` not strictly more severe than `resume_at` (F6);
-    // - `pause_at = "critical"` (round-3 C4), which never fires a soft
-    //   tier because the breaker's own `critical` rule is evaluated FIRST
-    //   on every sample, so the reading that would enter tier 3 has
-    //   already tripped the breaker — and a Pass message saying "tier 4
-    //   enabled after N episodes" under it is affirmatively wrong;
-    // - `resume_at = "nominal"` (round-4 MF1), the mirror image at the
-    //   other end of the enum, whose absence here is what let round 4's
-    //   defect ship.
-    //
-    // This check used to derive its own verdicts from the raw thresholds,
-    // and that is exactly how it came to report **Pass** on `pause_at =
-    // fair, resume_at = nominal` — a config round 4 then proved wedges a
-    // cold machine into a permanent, ratcheting turn delay — with a
-    // committed test asserting the Pass was correct. A second
-    // implementation of the arming rule is a second chance to get it
-    // wrong, and the two cannot be kept in agreement by intention. There
-    // is now one.
-    //
-    // The raw (un-lowercased) comparison the token check used to make
-    // deliberately is preserved: `ThermalBands::resolve` matches
-    // `THERMAL_STATES` exactly, so if `config_access`'s normalization ever
-    // goes away, this warns (loud) instead of passing (silent).
+    // The governor's own `ThermalBands` decides what is armed; doctor never re-derives it. Why: #2774.
     let bands = darkmux_crew::thermal_bands::ThermalBands::resolve(&pause_at, &resume_at);
 
-    // (#2774 round-9, the sweep's third item) Tier 2's own degenerate
-    // value, rendered by what it DOES like every clause above it.
-    // `ThermalGovernor::current_duty_delay_ms` starts at `duty_delay_ms`
-    // and the ratchet only ever MULTIPLIES it, so at `duty_delay_ms = 0`
-    // the whole escalating back-off is a permanent no-op — `0 * factor`
-    // is 0 for the life of the run. "starts at 0ms and ratchets x2 per
-    // `serious` recovery" is literally true and reads as a live,
-    // escalating tier. A note only: the arithmetic is deliberately left
-    // alone (a governor whose duty delay is zero is a governor the
-    // operator turned off at tier 2, which is a legitimate thing to want).
+    // The ratchet only multiplies, so from `0` tier 2 never delays anything. Why: #2774.
     let duty_cycle_clause = if duty_delay_ms == 0 {
         format!(
             "duty-cycle at `{resume_at}` is inert (duty_delay_ms=0 — the ratchet only \
@@ -3810,52 +2853,14 @@ fn check_thermal_governor() -> Option<Check> {
         )
     };
 
-    // (#2774 round-9 MF1) The three BREAKER-ONLY degenerate-knob checks,
-    // collected HERE — ahead of the band-disarm branch — and emitted
-    // together with it below.
-    //
-    // All three used to sit AFTER that branch, each with its own early
-    // `return`, so ANY disarmed band suppressed all three. None of them
-    // reads `pause_at` or `resume_at`: they are breaker concerns, and the
-    // breaker is precisely the thing a band disarm does NOT touch, which
-    // is what the disarm message says in so many words. The worst
-    // combination that produced — a hand-edited `pause_at == resume_at`
-    // plus `min_cpu_speed_limit_pct > 100` — told the operator "The
-    // breaker is unaffected and still runs", which reads as ordinary
-    // hardware protection, while withholding that the breaker had become
-    // a trip-on-every-dispatch. Measured on that pair: the message named
-    // the 150% floor as a live trigger and said nothing about the 100%
-    // ceiling, and a `ThermalGovernor` with the same floor fed three
-    // `nominal`/100 samples really does emit `Breaker { state: "nominal" }`.
-    //
-    // Collected rather than merely re-ordered, so neither verdict hides
-    // the other in the opposite direction: doctor reports every reason
-    // this config is wrong in ONE pass, the way the multi-note hint
-    // already does for multiple band disarms (round-6 C2). This is the
-    // same fix the `max_pause_ms == 0` / `min_cpu == 0` clauses above
-    // already had; the gap was that it had not been applied uniformly
-    // across this function's control flow.
+    // Breaker checks are collected before the band-disarm branch, so neither verdict hides the other.
+    // Why: #2774.
     let speed_limit_hold_samples_raw =
         darkmux_types::config_access::thermal_speed_limit_hold_samples_raw();
     let ratchet_factor_raw = darkmux_types::config_access::thermal_ratchet_factor_raw();
     let mut knob_warnings: Vec<(String, String)> = Vec::new();
 
-    // (#2774 round-8) The one knob whose comparison degenerates UPWARD
-    // rather than downward — which is why the family had a hole here.
-    // `cpu_speed_limit_pct` is a percentage, and `100` is what the probe
-    // reports when no cap is recorded at all, so a floor ABOVE 100 makes
-    // `pct < floor` true of every reading a healthy machine produces: the
-    // breaker trips on the `speed_limit_hold_samples`'th sample of EVERY
-    // dispatch and drops a `thermal-critical` STOP file on a cold machine
-    // — a state word naming something that never happened, the same
-    // failure round-6 MF2 ended at the other end of the range.
-    // Warned rather than clamped, consistent with its siblings and with
-    // `min_cpu = 0`'s own documented "no floor" reading: the operator owns
-    // the value, doctor says what it will do (#44).
-    //
-    // First in the list because it is the only one of the three that
-    // changes what the machine DOES on a cold boot; the other two are
-    // knobs that quietly did not take.
+    // First because it changes a cold machine: a floor above 100 trips on every dispatch. Why: #2774.
     if min_cpu > 100 {
         knob_warnings.push((
             format!(
@@ -3871,12 +2876,6 @@ fn check_thermal_governor() -> Option<Check> {
         ));
     }
 
-    // (N2, final re-check) An explicit `0` doesn't achieve "disable"
-    // semantics — it's silently coerced to `1` by
-    // `thermal_speed_limit_hold_samples`'s own `.max(1)` floor (a naive
-    // `streak >= 0` would trip on EVERY sample instead, the opposite of
-    // disable). Warn so the operator knows their `0` didn't do what it
-    // looked like it would.
     if speed_limit_hold_samples_raw == 0 {
         knob_warnings.push((
             "runtime.thermal.speed_limit_hold_samples is 0 — coerced to 1 (trips on the first \
@@ -3887,12 +2886,6 @@ fn check_thermal_governor() -> Option<Check> {
         ));
     }
 
-    // (#2774) Same shape as the speed-limit-hold-samples check above: a
-    // configured `0` doesn't achieve "no growth" — it's silently coerced to
-    // `1` by `thermal_ratchet_factor`'s own `.max(1)` floor, because a
-    // literal `0` would ZERO the duty-cycle delay on the very first
-    // `serious` recovery, defeating the ratchet's whole purpose (each
-    // recovery should be MORE cautious than the last, never less).
     if ratchet_factor_raw == 0 {
         knob_warnings.push((
             "runtime.thermal.ratchet_factor is 0 — coerced to 1 (the duty-cycle delay holds \
@@ -3906,16 +2899,7 @@ fn check_thermal_governor() -> Option<Check> {
 
     if !bands.disarm_notes().is_empty() || !knob_warnings.is_empty() {
         let mut sentences: Vec<String> = Vec::new();
-        // (#2774 round-6 C2) EVERY note's remedy, not just the first —
-        // and, since round 9, every KNOB's remedy alongside them. The
-        // message already concatenates every `why`; handing back one
-        // remedy for two problems sends the operator round the loop — on
-        // `pause_at = critical, resume_at = nominal` both tiers are
-        // disarmed for different reasons, so fixing the first and
-        // re-running doctor just produces the second warning. Deduped
-        // because two notes can legitimately share a remedy (one `config
-        // set` line resolving both), and printing it twice reads as two
-        // steps.
+        // Every fix, not just the first; two notes can share one, so they are deduplicated. Why: #2774.
         let mut remedies: Vec<String> = Vec::new();
 
         if !bands.disarm_notes().is_empty() {
@@ -3980,39 +2964,7 @@ fn check_thermal_governor() -> Option<Check> {
     })
 }
 
-/// (#2108) Which host-probe SOURCES actually resolved on this machine, and
-/// what one sample costs.
-///
-/// The probe reads four independent sources (mach kernel counters, the
-/// private IOReport framework, the SoC's DVFS frequency tables, the OS
-/// thermal state, and the `IOAccelerator` IORegistry node) and each degrades
-/// to null fields on its own. Without this check an operator looking at a
-/// drawer with no power numbers cannot tell "this Mac does not expose
-/// IOReport" from "darkmux forgot to read it" — the exact
-/// operator-sovereignty failure (#44: never wonder where a decision came
-/// from) that a silent degradation path invites.
-///
-/// **Takes TWO samples, deliberately.** CPU percent and every power rail are
-/// counter DELTAS, so the first sample a probe takes only seeds them; a
-/// one-sample check would report the cost of the seeding read and a null CPU
-/// figure. The reported cost is the SECOND sample's own self-stamp — the
-/// number the operator should compare against the sampler cadence.
-///
-/// Costs ~120 ms total (a one-time probe construction plus two samples);
-/// `doctor` is a diagnostic command, not a hot path.
-/// (#2399) List the mirrors `workspace_spec::materialize` has quarantined
-/// — `<darkmux-root>/workspaces/<name>/mirror/<id>.git.corrupt-<unix-ts>`.
-///
-/// A quarantine happens when an existing mirror fails materialize's
-/// self-check (not bare, or pointing at an origin the spec doesn't name):
-/// the directory is MOVED aside, never deleted, because it is evidence of
-/// whatever wrote into darkmux's own cache — the live 2026-09-05 case was
-/// most likely an external `git` run inside it. Moved-aside is also
-/// invisible: nothing else in darkmux ever mentions those directories
-/// again, and they hold a full clone's worth of bytes. So this check is
-/// informational and always `Pass` — reporting disk that darkmux
-/// deliberately kept is not a defect, and deciding when evidence has
-/// served its purpose is the operator's call (#44), not doctor's.
+/// Always Pass: a quarantined mirror is evidence, and deleting it is the operator's call. Why: #2399.
 fn check_quarantined_mirrors() -> Check {
     let workspaces = darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser)
         .root
@@ -4020,9 +2972,6 @@ fn check_quarantined_mirrors() -> Check {
     quarantined_mirrors_check_at(&workspaces)
 }
 
-/// The body of [`check_quarantined_mirrors`], against an explicit
-/// workspaces root so a test can point it at a fixture instead of the
-/// operator's real darkmux home.
 fn quarantined_mirrors_check_at(workspaces_root: &std::path::Path) -> Check {
     let name = "workspaces.quarantined-mirrors";
     let mut found: Vec<(std::path::PathBuf, u64)> = Vec::new();
@@ -4071,8 +3020,7 @@ fn quarantined_mirrors_check_at(workspaces_root: &std::path::Path) -> Check {
     }
 }
 
-/// Recursive byte total of a directory, symlinks never followed. Only ever
-/// called on a quarantined mirror, which is normally a set of zero.
+/// Symlinks are never followed.
 fn dir_size_bytes(dir: &std::path::Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let mut total = 0u64;
@@ -4109,28 +3057,16 @@ fn check_host_probe() -> Check {
     let _seed = probe.sample();
     std::thread::sleep(std::time::Duration::from_millis(50));
     let s = probe.sample();
-    // (#2779) The provenance is READ here and PASSED IN, not read inside
-    // the renderer — same split, and the same reason, as `src`/`cost_ms`:
-    // it resolves from a process-wide `OnceLock` over an env var, so a
-    // renderer that read it itself could only ever be tested in the variant
-    // the test process happened to resolve (`Real`, always), leaving the
-    // one branch that matters pinned by nothing.
+    // Passed in, not read by the renderer: it comes from a process-wide `OnceLock` no test can vary.
+    // Why: #2779.
     describe_host_probe(probe.sources(), s.cost_ms, darkmux_crew::host_source::provenance().warning())
 }
 
-/// Render [`check_host_probe`]'s verdict from an already-taken reading.
-///
-/// Split out so every degradation combination is testable — most notably
-/// "IOReport did not load", which on a healthy Apple Silicon machine cannot
-/// be produced by running the real probe, and which is precisely the
-/// combination worth pinning: a private framework whose path has already
-/// moved once between macOS releases will move again. Pure.
+/// Split out to test "IOReport did not load", which a healthy Mac cannot produce.
 fn describe_host_probe(
     src: darkmux_crew::host_probe::HostProbeSources,
     cost_ms: u64,
-    // (#2779) `Some` when the thermal + battery readings are NOT this
-    // machine's, or when a scenario was named and could not be loaded —
-    // `host_source::Provenance::warning()` verbatim.
+    // Set when the readings are not this machine's, or a named scenario did not load. Why: #2779.
     simulated_warning: Option<String>,
 ) -> Check {
     let name = "host probe";
@@ -4140,18 +3076,9 @@ fn describe_host_probe(
         ("freq-tables", src.freq_tables),
         ("thermal", src.thermal),
         ("ioreg-gpu", src.ioreg_gpu),
-        // (#2705) Named like every other source, so a desktop's "no
-        // battery" reads as a PROPERTY OF THE HOST rather than as a gap —
-        // the same distinction this check exists to draw for `ioreport`.
         ("battery", src.battery),
     ];
-    // (#2779) `simulated` QUALIFIES the two readings above rather than
-    // being an independent source: on a scripted run `thermal` and
-    // `battery` resolve because a scenario file supplied them, which on a
-    // host that genuinely has neither (a Linux CI box, a desktop with no
-    // battery) would otherwise read as "this machine has a thermal sensor".
-    // Naming them in the list is what stops `sources` being quietly wrong
-    // about the host while the warning below is right about the run.
+    // On a scripted run a scenario file supplies these two, not this host. Why: #2779.
     let all: Vec<(&str, bool)> = all
         .iter()
         .map(|(n, ok)| {
@@ -4187,19 +3114,7 @@ fn describe_host_probe(
     } else {
         format!("{} ({cost}); unavailable: {}", resolved.join(" + "), missing.join(", "))
     };
-    // (#2779) A simulated host source OUTRANKS every other verdict this
-    // check can reach, including the healthy all-sources-resolved Pass. A
-    // machine reporting `nominal` while it actually cooks is strictly worse
-    // than no governor at all, so this is the loudest thing doctor can say
-    // about the probe, and it is said FIRST — before a reader gets as far
-    // as the source list, which on a scripted run describes a fiction.
-    //
-    // The message is `Provenance::warning()` verbatim, the same value the
-    // dispatch prints at sampler start, so the two surfaces cannot
-    // disagree — the shape the thermal ladder's own disarm notes already
-    // use. `ScriptedUnavailable` renders here too (nothing is simulated,
-    // but a named-and-unloadable scenario is not allowed to be silent
-    // either).
+    // Outranks every other verdict: a simulated reading can hide a machine that is overheating. Why: #2779.
     if let Some(warning) = simulated_warning {
         return Check {
             name: name.into(),
@@ -4214,9 +3129,7 @@ fn describe_host_probe(
             ),
         };
     }
-    // Anything short of mach is a real gap worth surfacing — without tick
-    // counters there is no CPU figure at all. A missing IOReport is a
-    // property of the host, reported without alarm but always NAMED.
+    // Without mach tick counters there is no CPU figure; a missing IOReport is a property of the host. Why: #2108.
     let status = if src.mach { Status::Pass } else { Status::Warn };
     Check {
         name: name.into(),
@@ -4232,17 +3145,7 @@ fn describe_host_probe(
     }
 }
 
-/// (#85/#91) Surface profile models declaring a remote endpoint
-/// (`ModelEndpoint`, #1187/#1177) whose auth credential isn't actually
-/// resolvable. Without this check, a missing or misconfigured Keychain item
-/// only surfaces at runtime — the FIRST dispatch using that profile model
-/// bails loud (see `remote_auth_header` in darkmux-crew), which is correct
-/// but late; a new-user setup mistake sits invisible until they happen to
-/// dispatch against it. Read-only: never touches the secret VALUE, only
-/// whether the named Keychain item exists (mirrors `remote_auth_header`'s
-/// own `security find-generic-password -s <keychain>` invocation exactly,
-/// so this validates the SAME lookup the real dispatch path performs, not
-/// an approximation of it — no `-a $USER`, no `-w`).
+/// The same Keychain lookup the dispatch makes, for presence only: never the secret's value. Why: #85.
 fn check_unmanaged_endpoint_credentials() -> Check {
     let name = "unmanaged endpoint credentials";
     let registry = match profiles::load_registry(None) {
@@ -4262,7 +3165,6 @@ fn check_unmanaged_endpoint_credentials() -> Check {
     let mut problems: Vec<String> = Vec::new();
     let mut checked = 0usize;
 
-    // A named endpoint is checked once, under its id.
     let mut seen_named: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for profile in registry.registry.profiles.values() {
         for model in &profile.models {
@@ -4277,10 +3179,7 @@ fn check_unmanaged_endpoint_credentials() -> Check {
             let Some(auth) = ep.auth.as_ref() else {
                 continue;
             };
-            // (#2902 step 3) The order is `EndpointAuth::credential_source`,
-            // the same one the dispatch reads the secret by: a declared env
-            // var PRESENT here satisfies it (the headless runner sets it from
-            // its secret store and the Keychain is never read, #1312).
+            // The same order the dispatch reads the secret in. Why: #2902.
             match auth.credential_source() {
                 darkmux_types::CredentialSource::NoHeader => continue,
                 darkmux_types::CredentialSource::Env(_) => checked += 1,
@@ -4340,12 +3239,7 @@ fn check_unmanaged_endpoint_credentials() -> Check {
     }
 }
 
-/// Read-only Keychain presence check — never reads the secret VALUE (no
-/// `-w`), only whether the named item exists. Deliberately matches
-/// `remote_auth_header`'s exact invocation shape (no `-a $USER`) rather
-/// than the different `-a $USER -s ...` pattern used elsewhere (e.g. the
-/// Redis password check) — this validates what the real dispatch path
-/// will actually find, not a differently-scoped lookup.
+/// Never reads the value. Matches `remote_auth_header`'s lookup, which names no account. Why: #1182.
 fn keychain_item_present(name: &str) -> bool {
     Command::new("security")
         .args(["find-generic-password", "-s", name])
@@ -4354,19 +3248,8 @@ fn keychain_item_present(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// (#2902 steps 4 and 5) `endpoints`: what the registry's `endpoints` map
-/// declares, one line per endpoint (what darkmux does there, the request
-/// dialect, where the credential lives by NAME, its limits and its budget).
-/// For a budget that
-/// counts, the line shows its policy and the spend so far in its rolling
-/// window (this machine's usage records, read through the same window
-/// reader the gate uses). An unregistered budget `policy` or `hardware` is
-/// Fail: every dispatch, mission launch and lab run refuses it at preflight.
-/// An unmanaged endpoint on a host the provider registry does not list that
-/// declares no `hardware` warns (#3397): `lab submit` refuses its runs unless
-/// `--hardware` names the machine. `hardware` on a managed endpoint or a
-/// listed host, and an unmanaged endpoint whose host darkmux cannot read
-/// unambiguously, are Fail: every dispatching preflight refuses them.
+/// Fails on what every dispatching preflight refuses; an unlisted host with no `hardware` only warns.
+/// Why: #2902, #3397.
 fn check_endpoints() -> Check {
     match profiles::load_registry(None) {
         Ok(l) => {
@@ -4375,7 +3258,6 @@ fn check_endpoints() -> Check {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let mut ledger = darkmux_crew::budget::Ledger::new(darkmux_types::config_access::flows_dir());
-            // The hints name the file this check loaded, so an edit is made where it is read.
             let file = format!("`{}`", l.path.display());
             let owners = darkmux_types::config_enum::machine_port_owners();
             endpoints_status(&l.registry, &owners, &mut |b| ledger.window(&b.endpoint_id, now, b.window.period_secs), &file)
@@ -4389,9 +3271,7 @@ fn check_endpoints() -> Check {
     }
 }
 
-/// (#316) `default_engine`: the engine this machine's local models run on.
-/// Checked against the profile registry, which defines its endpoint ids; with
-/// no loadable registry only `lmstudio` passes and the load error is named.
+/// With no loadable registry, only `lmstudio` passes. Why: #316.
 fn check_default_engine() -> Check {
     use darkmux_types::default_engine;
     let (raw, source) = darkmux_types::config_access::default_engine_with_source();
@@ -4399,8 +3279,6 @@ fn check_default_engine() -> Check {
         Ok(l) => default_engine::resolve(&raw, source, &l.registry),
         Err(e) => default_engine::resolve_without_registry(&raw, source, &format!("{e:#}")),
     };
-    // (#316) An endpoint engine is asked once whether it answers: the
-    // bounded `GET /v1/models` its catalog is.
     let answers = match &resolved {
         Ok(default_engine::EngineChoice::Endpoint(_)) => {
             Some(engine::local().catalog().map(|c| c.len()).map_err(|e| format!("{e:#}")))
@@ -4410,7 +3288,6 @@ fn check_default_engine() -> Check {
     default_engine_status(resolved, source, answers)
 }
 
-/// Pure decision for [`check_default_engine`].
 fn default_engine_status(
     resolved: Result<darkmux_types::default_engine::EngineChoice, darkmux_types::config_enum::InvalidSetting>,
     source: darkmux_types::config_access::Source,
@@ -4461,16 +3338,13 @@ fn default_engine_status(
     }
 }
 
-/// The per-dispatch cap half of an endpoint's line (#3035), empty when none.
 fn dispatch_cap_note(limits: Option<&darkmux_types::UsageLimits>) -> String {
     let Some(cap) = limits.and_then(|l| l.dispatch_cap()) else { return String::new() };
     let policy = limits.and_then(|l| l.resolved_policy().ok()).unwrap_or(darkmux_types::BudgetPolicy::Off);
     format!("; per-dispatch cap {cap} tokens ({})", if policy.counts() { "warn" } else { "off" })
 }
 
-/// How many of an endpoint's calls run at once (#3035): the scheduler's call
-/// on a managed endpoint, the declared `concurrent_calls` (one at a time when
-/// absent) on an unmanaged one.
+/// An unmanaged endpoint that declares no `concurrent_calls` runs one at a time. Why: #3035.
 fn concurrency_note(kind: darkmux_types::EndpointKind, limits: Option<&darkmux_types::UsageLimits>) -> String {
     match (kind.is_managed(), limits.and_then(|l| l.concurrent_calls)) {
         (true, _) => "; parallelism is the scheduler's".to_string(),
@@ -4480,8 +3354,6 @@ fn concurrency_note(kind: darkmux_types::EndpointKind, limits: Option<&darkmux_t
     }
 }
 
-/// The limits half of one endpoint's line (#3035): the per-dispatch cap, how
-/// many of its calls run at once, and the window budget with its spend.
 fn endpoint_budget_note(
     id: &str,
     ep: &darkmux_types::ModelEndpoint,
@@ -4505,8 +3377,7 @@ fn endpoint_budget_note(
         Ok(Some(b)) => {
             let entries = spend(&b);
             let tokens: u64 = entries.iter().map(|(_, s)| s.known).sum();
-            // A call with an unknown spend is never read as small: the
-            // figure becomes a floor, and says why.
+            // A call with an unknown spend makes the figure a floor, and the line says so.
             let unmetered = entries.iter().filter(|(_, s)| !s.metered).count();
             let spent = match unmetered {
                 0 => format!("spent {tokens} tokens"),
@@ -4520,10 +3391,7 @@ fn endpoint_budget_note(
     notes
 }
 
-/// Pure decision for [`check_endpoints`]; `owners` are the ports LM Studio
-/// and darkmux's daemon listen on (`config_enum::machine_port_owners`),
-/// `spend` reads one budget's window, and the hints name `file` as the
-/// registry to edit.
+/// `owners` are the ports LM Studio and darkmux's daemon listen on; `spend` reads one budget's window.
 fn endpoints_status(
     registry: &darkmux_types::ProfileRegistry,
     owners: &[darkmux_types::config_enum::PortOwner],
@@ -4541,11 +3409,9 @@ fn endpoints_status(
     invalid.extend(darkmux_types::config_enum::invalid_engine_args(registry));
     // An `identifier` that is LM Studio's name for a load made without one.
     invalid.extend(darkmux_types::config_enum::colliding_identifiers(registry));
-    // Two models with different ids under one `darkmux:` identifier.
     invalid.extend(darkmux_types::config_enum::shared_darkmux_identifiers(registry));
-    // (#3453) rec runs one Flint server per machine.
+    // rec runs one Flint server per machine. Why: #3453.
     invalid.extend(darkmux_types::config_enum::extra_flint_endpoints(registry));
-    // Two servers cannot listen on one port.
     invalid.extend(darkmux_types::config_enum::engine_port_collisions(registry, owners));
     if !bad.is_empty() || !invalid.is_empty() {
         let mut problems: Vec<String> = bad.iter().map(|b| format!("{}; {}", b.summary(), b.valid_line())).collect();
@@ -4554,7 +3420,6 @@ fn endpoints_status(
         if let Some(v) = limits.first() {
             fixes.push(format!("write `limits` in the valid shape, {}", v.valid));
         }
-        // (#3397, #3399 review) A host darkmux cannot read, or `hardware` it already knows.
         fixes.extend(invalid[limits.len()..].iter().map(|v| format!("{}: valid {}", v.set_in, v.valid)));
         return Check {
             name,
@@ -4592,18 +3457,15 @@ fn endpoints_status(
     with_undeclared_hardware(c, registry, file)
 }
 
-/// (#3448) The endpoints row's description of what darkmux does at `ep`.
 fn endpoint_kind_label(ep: &darkmux_types::ModelEndpoint) -> String {
     match ep.kind() {
         Ok(darkmux_types::EndpointKind::Managed(darkmux_types::ManagedBackend::Lmstudio)) => {
             "managed (lmstudio)".to_string()
         }
-        // (#3448) darkmux starts its server when a dispatch needs it.
         Ok(darkmux_types::EndpointKind::Managed(darkmux_types::ManagedBackend::Tensorfold)) => format!(
             "managed (tensorfold, port {}; darkmux starts its server when a dispatch needs it)",
             ep.port.unwrap_or_default()
         ),
-        // (#3453) rec's server, started from rec's own install.
         Ok(darkmux_types::EndpointKind::Managed(darkmux_types::ManagedBackend::Flint)) => format!(
             "managed (flint, port {}; darkmux starts rec's server when a dispatch needs it)",
             ep.port.unwrap_or_default()
@@ -4615,7 +3477,6 @@ fn endpoint_kind_label(ep: &darkmux_types::ModelEndpoint) -> String {
     }
 }
 
-/// (#3397) Which machine serves an unmanaged endpoint, for its line.
 fn hardware_note(ep: &darkmux_types::ModelEndpoint) -> String {
     match ep.hardware_basis() {
         darkmux_types::HardwareBasis::Provider(p) => format!(" ({}, hardware unknown)", p.name),
@@ -4626,10 +3487,7 @@ fn hardware_note(ep: &darkmux_types::ModelEndpoint) -> String {
     }
 }
 
-/// (#3397) The ids of unmanaged endpoints whose host the provider registry
-/// does not list and which declare no `hardware`: a lab run on one cannot be
-/// submitted until it says which machine served it. darkmux never reads the
-/// address as the answer.
+/// darkmux never guesses from the address, and a lab run needs the answer to be submitted. Why: #3397.
 fn undeclared_hardware_endpoints(registry: &darkmux_types::ProfileRegistry) -> Vec<String> {
     registry
         .endpoints
@@ -4639,7 +3497,6 @@ fn undeclared_hardware_endpoints(registry: &darkmux_types::ProfileRegistry) -> V
         .collect()
 }
 
-/// (#3397) The edit for [`undeclared_hardware_endpoints`], made in `registry`.
 fn undeclared_hardware_hint(ids: &[String], registry: &str) -> String {
     let named = ids.iter().map(|id| format!("`endpoints.{id}`")).collect::<Vec<_>>().join(", ");
     format!(
@@ -4647,8 +3504,6 @@ fn undeclared_hardware_hint(ids: &[String], registry: &str) -> String {
     )
 }
 
-/// (#3397) `c` turned to a Warn naming each endpoint that declares no
-/// `hardware`, its hint extended with the edit; unchanged when none.
 fn with_undeclared_hardware(mut c: Check, registry: &darkmux_types::ProfileRegistry, file: &str) -> Check {
     let undeclared = undeclared_hardware_endpoints(registry);
     if undeclared.is_empty() || c.status == Status::Fail {
@@ -4667,8 +3522,6 @@ fn with_undeclared_hardware(mut c: Check, registry: &darkmux_types::ProfileRegis
     c
 }
 
-/// (#3173) The `endpoints` row as a Warn when a Claude endpoint is declared
-/// onto the uncached layer; `None` when none is.
 fn uncached_claude_check(name: &str, listed: &str, registry: &darkmux_types::ProfileRegistry, file: &str) -> Option<Check> {
     let uncached = uncached_claude_endpoints(registry);
     if uncached.is_empty() {
@@ -4686,8 +3539,6 @@ fn uncached_claude_check(name: &str, listed: &str, registry: &darkmux_types::Pro
     })
 }
 
-/// (#3173) The edit for [`uncached_claude_endpoints`], made in `registry`
-/// (the loaded file's path when the caller knows it).
 fn uncached_claude_hint(ids: &[String], registry: &str) -> String {
     let named = ids.iter().map(|id| format!("`endpoints.{id}`")).collect::<Vec<_>>().join(", ");
     format!(
@@ -4695,12 +3546,7 @@ fn uncached_claude_hint(ids: &[String], registry: &str) -> String {
     )
 }
 
-/// (#3173) The ids of `endpoints` entries on a host whose provider (in the
-/// one registry, `darkmux_types::provider`) defaults to `messages`, whose
-/// resolved dialect is not `messages`: the OpenAI-compatible layer at
-/// Anthropic neither caches nor reports caching. One that declares no
-/// dialect resolves to `messages` on its own, so only a declared other
-/// dialect is listed.
+/// Anthropic's OpenAI-compatible layer neither caches nor reports caching. Why: #3173.
 fn uncached_claude_endpoints(registry: &darkmux_types::ProfileRegistry) -> Vec<String> {
     registry
         .endpoints
@@ -4711,16 +3557,7 @@ fn uncached_claude_endpoints(registry: &darkmux_types::ProfileRegistry) -> Vec<S
         .collect()
 }
 
-/// (#1177) Live endpoint probes — NOT part of [`run`]'s offline check set.
-/// Opt-in via `darkmux doctor --probe` because each probe is a real API
-/// call: a paid endpoint bills a few tokens per probe. The offline
-/// `unmanaged endpoint credentials` check proves the Keychain item EXISTS;
-/// this proves the whole chain WORKS — DNS, TLS, credential validity,
-/// deployment routing, api-version — by driving one minimal chat
-/// completion through the exact URL/auth/POST path a real hosted
-/// dispatch uses. One probe per distinct (url, model) pair: profiles
-/// that share an endpoint declaration are probed once, not billed once
-/// per profile.
+/// Opt-in, never part of [`run`]: each probe is a real call that a paid endpoint bills. Why: #1177.
 pub fn probe_unmanaged_endpoints() -> Vec<Check> {
     const PROBE_TIMEOUT_SECONDS: u32 = 30;
     let registry = match profiles::load_registry(None) {
@@ -4746,15 +3583,11 @@ pub fn probe_unmanaged_endpoints() -> Vec<Check> {
             let Some(ep) = model.endpoint.as_ref() else {
                 continue;
             };
-            // (#2902) Only an unmanaged endpoint is probed; an unresolvable
-            // one is the `profile registry` check's finding.
+            // An endpoint that does not resolve is the `profile registry` row's finding. Why: #2902.
             if !matches!(ep.kind(), Ok(darkmux_types::EndpointKind::Unmanaged)) {
                 continue;
             }
-            // Dedup on EVERYTHING that changes what a probe would verify:
-            // url + model + api_version + keychain item. Two profiles hitting
-            // the same deployment with DIFFERENT credentials must both probe —
-            // credential validity is the feature's whole point.
+            // Everything a probe would verify: two credentials on one deployment both probe. Why: #1177.
             let key = (
                 ep.url.clone().unwrap_or_default(),
                 model.id.clone(),
@@ -4820,31 +3653,11 @@ pub fn probe_unmanaged_endpoints() -> Vec<Check> {
     checks
 }
 
-/// (#934) Cross-setting coherence: a `DARKMUX_*` env var set in the shell wins
-/// LIVE over the matching `config.json` field, so a stale export can silently
-/// shadow what the operator configured. We flag ONLY the case with a clean
-/// "the operator intentionally configured this" signal — `DARKMUX_REDIS_URL`
-/// shadowing an **enabled** `config.redis` block (the #932 trap) — to avoid
-/// crying wolf on the common setup (see the rationale on the core below).
 fn check_env_masks_config() -> Check {
     env_masks_config_check(&darkmux_types::config::DarkmuxConfig::load_resolved())
 }
 
-/// Testable core: the env tier is read live, the config tier is the passed
-/// `cfg` — so a serial test drives it with `set_var` + a constructed cfg.
-///
-/// **Why only Redis** (and not machine_id / lmstudio_url / fleet.mode): a
-/// useful masking warning needs a signal that the operator *intentionally*
-/// configured the field, else it fires on every post-`init` machine (init
-/// writes a default for nearly every field, so "config has a value" is
-/// always true). `config.redis.enabled == Some(true)` is that signal —
-/// the operator turned the block ON — and it matches `redis_url()`'s Tier-2
-/// condition exactly (the default `init` config is `enabled:false` + a default
-/// host → assembles NO config Redis → not masked). The other fields lack such a
-/// signal: machine_id is env-PRIMARY by design (the docs recommend setting
-/// it via env — env-over-config is intended, not a trap), and lmstudio_url /
-/// fleet.mode would need default-comparison to tell an operator value from
-/// the init default (a later refinement).
+/// Only Redis: `enabled: true` shows intent, while `init` writes a default for most other fields. Why: #934.
 fn env_masks_config_check(cfg: &darkmux_types::config::DarkmuxConfig) -> Check {
     let name = "env vs config";
     let env_set = std::env::var("DARKMUX_REDIS_URL")
@@ -4871,13 +3684,7 @@ fn env_masks_config_check(cfg: &darkmux_types::config::DarkmuxConfig) -> Check {
     }
 }
 
-/// (#934) Cross-setting coherence: `which -a darkmux` resolving to more than one
-/// binary at DIFFERENT versions is the brew/cargo split-brain — an interactive
-/// shell may run `~/.cargo/bin/darkmux` while a launchd daemon runs
-/// `/opt/homebrew/bin/darkmux`, so the daemon serves a different (often older)
-/// flow-schema than the CLI. Compares the semver token only (a same-version,
-/// different-SHA pair is not a schema split). Best-effort: a probe failure is a
-/// Pass (skipped), never a false alarm.
+/// Compares version numbers only, so two builds of one version pass; so does a failed probe. Why: #934.
 fn check_binary_split_brain() -> Check {
     let name = "darkmux binary";
     let pass = |msg: String| Check {
@@ -4902,7 +3709,6 @@ fn check_binary_split_brain() -> Check {
             uniq.first().map(|p| format!(" ({p})")).unwrap_or_default()
         ));
     }
-    // Probe each binary's semver (the `X.Y.Z` token of `darkmux --version`).
     let semver = |p: &str| -> String {
         std::process::Command::new(p)
             .arg("--version")
@@ -4942,11 +3748,6 @@ fn check_binary_split_brain() -> Check {
     }
 }
 
-/// Roll up `flow::collect_status()` into a single doctor check. Pass when
-/// `overall_state=ok`; warn when warn (with the reasons listed); fail
-/// when fail. The full diagnostic detail lives in `darkmux flow status`;
-/// this check is the operator-glance signal that something needs a
-/// closer look. (#170)
 fn check_flow_sink_health() -> Check {
     let status = darkmux_flow::collect_status();
     let composition = status.sinks.composition.clone();
@@ -4960,7 +3761,7 @@ fn check_flow_sink_health() -> Check {
             ),
             hint: None,
         },
-        // (#3035) A state a newer darkmux wrote: neither a pass nor a failure.
+        // A state a newer darkmux wrote: neither a pass nor a failure. Why: #3035.
         darkmux_flow::HealthState::Unknown => Check {
             name: "flow sink health".into(),
             status: Status::Warn,
@@ -5006,16 +3807,7 @@ fn check_flow_sink_health() -> Check {
     }
 }
 
-/// Verify every embedded crew-role manifest has a sibling `.md` prompt
-/// embedded too. The dispatcher errors at runtime when a manifest exists
-/// without a prompt (`dispatch <role>` fails with *"role X has no
-/// .md system prompt"*); this check surfaces the gap pre-dispatch so
-/// operators don't discover it by failing a dispatch.
-///
-/// Surfaced empirically during the 2026-05-15 100%-local engagement
-/// experiment, when 6 dispatches to `analyst` failed instantly because
-/// the manifest existed but the prompt didn't. See
-/// kstrat2001/darkmux#141 for context.
+/// A dispatch fails when its role has no `.md` prompt; this shows it first. Why: #141.
 fn check_crew_role_prompt_coverage() -> Check {
     use darkmux_crew::loader::{builtin_role_prompt_ids, builtin_roles_ids};
     let manifests = builtin_roles_ids();
@@ -5027,9 +3819,6 @@ fn check_crew_role_prompt_coverage() -> Check {
     role_prompt_coverage_status(&missing)
 }
 
-/// Pure decision for [`check_crew_role_prompt_coverage`], split out so the
-/// missing-prompt arm (and its hint) is testable while every shipped prompt
-/// is present (#3081).
 fn role_prompt_coverage_status(missing: &[&str]) -> Check {
     if missing.is_empty() {
         Check {
@@ -5061,9 +3850,7 @@ fn role_prompt_coverage_status(missing: &[&str]) -> Check {
     }
 }
 
-/// A path for operator-facing text: the home prefix prints as `~` so doctor
-/// output pasted into an issue does not carry the account name (#3081). The
-/// resolved location is unchanged, and a path outside home prints in full.
+/// Keeps the account name out of doctor output pasted into an issue. Why: #3081.
 fn home_display(path: &std::path::Path) -> String {
     match dirs::home_dir().and_then(|h| path.strip_prefix(&h).ok().map(|r| r.to_path_buf())) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
@@ -5072,18 +3859,7 @@ fn home_display(path: &std::path::Path) -> String {
     }
 }
 
-/// (#1959) The rule registry check — mirrors `check_crew_role_prompt_coverage`'s
-/// shape (built-in coverage + provenance, warn-not-fail on a thin config).
-/// Loads every rule (embedded + the `<darkmux root>/rules` user tier),
-/// reports the count and where they came from, and surfaces
-/// `darkmux_crew::rules::load_all`'s own warnings (a malformed user file,
-/// naming it) plus a check over EVERY loaded rule — not just one
-/// manifest's resolved subset, since doctor is asking "is the whole
-/// registry healthy" — for an empty `applies_to` or a `site` rule with no
-/// `prefilter` (either makes the rule inert: `warn_on_thin_rules` in
-/// `crew::rules` only runs over a manifest's resolved ids, so a rule
-/// nobody's manifest currently references would otherwise go unchecked
-/// forever).
+/// Every loaded rule: a manifest's own check never sees a rule no manifest names. Why: #1959.
 fn check_rules_registry() -> Check {
     let user_dir = darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser)
         .root
@@ -5095,10 +3871,6 @@ fn build_rules_check(user_dir: Option<&std::path::Path>) -> Check {
     let (embedded_only, _) = darkmux_crew::rules::load_all(None);
     let (map, mut warnings) = darkmux_crew::rules::load_all(user_dir);
 
-    // (#2310 P4c review round 2, MUST FIX 2) Was a hand-duplicated copy of
-    // `crew::rules::warn_on_thin_rules`'s own four checks — the exact
-    // drift `crew::rules::thin_rule_warnings`'s own doc names as the
-    // reason it exists. Both call sites now share ONE definition.
     for rule in map.values() {
         warnings.extend(darkmux_crew::rules::thin_rule_warnings(rule));
     }
@@ -5141,9 +3913,6 @@ fn build_rules_check(user_dir: Option<&std::path::Path>) -> Check {
     }
 }
 
-/// Run the eureka rule set and map each verdict to a doctor `Check`.
-/// Each rule produces one check row so the user sees which specific
-/// patterns matched/didn't match their setup.
 fn eureka_checks() -> Vec<Check> {
     let ctx = eureka::Context::collect();
     eureka::evaluate_all(&ctx)
@@ -5155,12 +3924,6 @@ fn eureka_checks() -> Vec<Check> {
                 message: def.name.clone(),
                 hint: None,
             },
-            // Pass-tier diagnostic: the rule passed but carries an
-            // informational message the operator should see (e.g. the
-            // JIT-load hint from #101). Renders with a `·` separator so
-            // it visually distinguishes from the harder Fire path — the
-            // operator sees a green checkmark with a follow-on sentence
-            // rather than just the rule name.
             eureka::Verdict::PassWith(message) => Check {
                 name: format!("eureka: {}", def.id),
                 status: Status::Pass,
@@ -5186,24 +3949,9 @@ fn eureka_checks() -> Vec<Check> {
         .collect()
 }
 
-// ─── Individual checks ──────────────────────────────────────────────────
 
-/// Parse `tailscale serve status --json` for the tailnet URL that proxies to
-/// the local daemon on `port` — i.e. where the viewer is reachable from a phone
-/// or other tailnet device. Pure (the JSON is fetched by the caller) so it's
-/// unit-tested against a captured fixture. Returns `None` when nothing on the
-/// tailnet proxies to our port (tailscale not serving, or serving something
-/// else). The serve-status JSON shape: `.Web["<host>:<port>"].Handlers["/"]
-/// .Proxy == "http://127.0.0.1:<our-port>"`; the served port picks the scheme
-/// (443 → https, else http).
-///
-/// (#2782 C4) Three spellings of "us" are accepted, not two: loopback,
-/// `localhost`, and the daemon's own resolved `bind` host. An operator who
-/// bound one specific interface will have written `tailscale serve` against
-/// THAT address, and matching only the loopback spellings would report "no
-/// tailnet URL" for a proxy that is in fact pointed straight at this daemon.
-/// A wildcard bind collapses back to loopback before it gets here
-/// (`format_client_addr`), so it adds no fourth case.
+/// Matches `.Web["<host>:<port>"].Handlers["/"].Proxy`. A proxy to the daemon's own `bind` host counts,
+/// not just one to loopback. Why: #2782.
 fn parse_tailnet_viewer_url(json: &str, bind: &str, port: u16) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let web = v.get("Web")?.as_object()?;
@@ -5233,11 +3981,7 @@ fn parse_tailnet_viewer_url(json: &str, bind: &str, port: u16) -> Option<String>
     None
 }
 
-/// The URL a `tailscale serve` `Web` key (like "laptop.tailnet-example.ts.net:8090")
-/// is reached at (#3779). The scheme comes from `TCP[port].HTTPS` when the
-/// status says, else from whether the port is 443; the port is kept unless it
-/// is the scheme's default. A key with no colon (shouldn't happen, but stay
-/// total) is the bare host on 80.
+/// `TCP[port].HTTPS` gives the scheme when present, else the port does. Why: #3779.
 fn served_url(status: &serde_json::Value, hostport: &str) -> String {
     let (host, port) = hostport.rsplit_once(':').unwrap_or((hostport, "80"));
     let https = status
@@ -5252,36 +3996,15 @@ fn served_url(status: &serde_json::Value, hostport: &str) -> String {
     }
 }
 
-/// Best-effort: run `tailscale serve status --json` and parse for the tailnet
-/// URL proxying to the local daemon on `port`. `None` on any failure (tailscale
-/// absent, not serving, or a non-zero/garbage response) — a missing tailnet URL
-/// is never an error, just an absent line in the doctor message.
+/// `None` on any failure: a missing tailnet URL is never an error.
 fn tailnet_viewer_url(bind: &str, port: u16) -> Option<String> {
     tailnet_viewer_url_bounded(bind, port, TAILNET_PROBE_TIMEOUT)
 }
 
-/// (#1569 packet A gate) How long the `tailscale` probe may take before it is
-/// killed and treated as absent. Short by design: this runs on a path an
-/// operator is WAITING on, and the fallback (loopback) is always correct —
-/// there is nothing to gain by waiting longer for a nicer URL.
+/// Short: someone is waiting, and the loopback fallback is always correct. Why: #1569.
 const TAILNET_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
-/// Bounded `tailscale serve status --json`, killed at `timeout`.
-///
-/// **The deadline is the point.** `.output()` waits forever, and the
-/// `tailscale` CLI blocks on the local API socket — a wedged `tailscaled`
-/// (sleep/wake, mid-upgrade) hangs it indefinitely. That was tolerable while
-/// only `doctor` called this: doctor is a diagnostics verb an operator runs
-/// deliberately. `mission status` is the every-session housekeeping read, so
-/// #1569 packet A put this on a hot path and made the hang reachable — the
-/// same wedged-external-dependency class #1570/#1573 just removed for Redis,
-/// and which `check_daemon_reachable_impl` below already guards against with
-/// explicit socket timeouts.
-///
-/// (#3560) The tool is found and run the way every darkmux caller runs it
-/// (`darkmux_fleet::overlay`: on `PATH`, else the platform's known install
-/// locations; bounded, killed at the deadline so a wedged tailscaled leaves
-/// no orphan behind us).
+/// A wedged `tailscaled` blocks the CLI forever, so it is killed at `timeout`. Why: #1569.
 fn tailnet_viewer_url_bounded(
     bind: &str,
     port: u16,
@@ -5295,54 +4018,8 @@ fn tailnet_viewer_url_bounded(
     parse_tailnet_viewer_url(&String::from_utf8_lossy(&out), bind, port)
 }
 
-/// (#1569 packet A) The base URL that linkified CLI output points at — the
-/// one place THAT choice lives, so every command emitting a link picks the
-/// same target.
-///
-/// **Scope, stated precisely because the first draft of this comment
-/// overclaimed** (#1593 gate): this is the single source for *links*, not for
-/// every URL darkmux prints. `check_daemon_reachable_impl` below deliberately
-/// formats its own line and is the known second formatter — and it is not a
-/// twin, because it answers a different question. Doctor takes an INVENTORY
-/// ("here is the viewer, and here is the phone URL, both labeled"); this makes
-/// a PICK ("the one URL a click should go to"). A standalone machine with
-/// `tailscale serve` running will therefore see doctor advertise a phone URL
-/// while `mission status` links loopback — correct in both cases, and not a
-/// divergence to reconcile.
-///
-/// **Routes on whether the wrong-machine ambiguity exists, not on a
-/// preference between two URLs** (operator call, #1569):
-///
-/// - `standalone` → **loopback**. There is no second daemon a link could open
-///   by mistake, so loopback carries no ambiguity — and a fresh install that
-///   never set up tailscale must still get working links. The docs are the
-///   setup acceptance test; a clean brew-only machine following the guide
-///   cannot be handed a URL it can't resolve.
-/// - `hub` / `peer` → **tailnet when available**, loopback otherwise. Here a
-///   second daemon exists, so a `127.0.0.1` link clicked from an SSH session
-///   opens the WRONG machine's daemon and shows plausible-looking data for
-///   the wrong box. That failure is silent; an unreachable tailnet URL is
-///   loud. Prefer the loud one.
-///
-/// `fleet.mode` is the right input because it is operator-DECLARED, never
-/// detected (#933) — this reads a stated intent rather than sniffing the
-/// environment.
-///
-/// Resolving the tailnet URL spawns `tailscale serve status --json`, so it is
-/// gated on `colorize_enabled()`: piped, redirected, and `--json` output emit
-/// no links at all, and therefore pay no subprocess. A standalone machine
-/// never spawns it regardless.
-///
-/// **The direct fallback honors `serve.bind`, not a hardcoded loopback**
-/// (#2782 C4). #2765 made this take the resolved PORT but left the HOST a
-/// literal `127.0.0.1`, which closed the defect halfway: with a
-/// non-loopback bind, doctor's own `serve address` row named that address
-/// while every link this function produced pointed at loopback, so the two
-/// rows disagreed and the clickable link went somewhere nothing is
-/// listening. `config_access::format_client_addr` is the one place that
-/// answers "what does a client on this machine connect to", wildcard rule
-/// included (`0.0.0.0` is a bind directive, not a destination, so it still
-/// resolves back to loopback here).
+/// `hub` and `peer` prefer the tailnet: a loopback link clicked over SSH opens the wrong machine's daemon.
+/// The direct address honors `serve.bind`. Why: #1569, #2782.
 pub fn viewer_link_base(port: u16) -> String {
     let bind = darkmux_types::config_access::serve_bind();
     let direct = format!(
@@ -5355,10 +4032,7 @@ pub fn viewer_link_base(port: u16) -> String {
     match darkmux_types::config_access::fleet_mode() {
         Ok(darkmux_types::config::FleetMode::Standalone) => direct,
         Ok(_) => tailnet_viewer_url(&bind, port).unwrap_or(direct),
-        // (#2947) Not read as `standalone` silently: this renders links, it
-        // starts no work, so it says what is wrong and uses the direct
-        // address (the one link that is true whatever the fleet position).
-        // `darkmux doctor` reports the same value as Fail.
+        // Said aloud, never silently read as `standalone`. Why: #2947.
         Err(bad) => {
             eprintln!("{}", darkmux_types::style::warn(&format!("{bad} (viewer links use the direct address)")));
             direct
@@ -5366,14 +4040,7 @@ pub fn viewer_link_base(port: u16) -> String {
     }
 }
 
-/// (#2765) Where the RESOLVED daemon address came from, rendered for the
-/// `serve address` row: `env` names the variable, `config.json` names the
-/// key, and the built-in tier says so plainly.
-///
-/// Both halves are resolved independently because they are independent
-/// knobs — an operator with `DARKMUX_SERVE_PORT` exported and `serve.bind`
-/// in their config has two different provenances at once, and a single
-/// blended label would have to lie about one of them.
+/// Port and bind resolve separately, so each names its own source. Why: #2765.
 fn serve_address_provenance() -> String {
     use darkmux_types::config_access::Source;
     let port_src = match darkmux_types::config_access::serve_port_with_source().1 {
@@ -5389,39 +4056,12 @@ fn serve_address_provenance() -> String {
     format!("{port_src}, {bind_src}")
 }
 
-/// (#2765) The resolved daemon listen address, with the tier each half came
-/// from. A pure config read — it never touches the network, so it answers
-/// even when the daemon is down, which is exactly when the question gets
-/// asked.
-///
-/// This row exists because the failure it describes is INVISIBLE from the
-/// host: on 2026-09-16 a daemon was serving happily on the operator's
-/// configured port while every client probed the built-in 8765, and
-/// diagnosing it cost several minutes of probing ports by hand. One line
-/// naming the resolved address and where it came from answers it outright.
-/// Separate from `DAEMON_CHECK_NAME` (reachability) on purpose: "what
-/// address is configured" and "is anything answering there" are different
-/// questions, and collapsing them is what made the first one unanswerable
-/// while the second was failing.
-///
-/// **It prints the LISTEN address, and appends the client-probe address
-/// only when the two differ** (#2782 MF2). The first cut printed
-/// `serve_client_addr()` under a label built from `serve_bind_with_source()`
-/// — fine while the bind was loopback, and inverted the moment it was not:
-/// with `DARKMUX_SERVE_BIND=0.0.0.0` the row rendered
-/// `127.0.0.1:8765 (port default, bind from DARKMUX_SERVE_BIND env)`, so
-/// the value the operator had just set appeared NOWHERE in the output of
-/// the row added specifically so provenance is never in doubt. An operator
-/// debugging "why can't the tailnet reach my daemon" reads that as their
-/// bind not having taken. Both addresses are real and both are wanted; the
-/// row names which is which rather than silently picking one.
+/// Reads config only, so it answers while the daemon is down (#2765).
+/// Prints the listen address, and the client address when it differs (#2782).
 fn check_serve_address() -> Check {
     let listen = darkmux_types::config_access::serve_listen_addr();
     let client = darkmux_types::config_access::serve_client_addr();
     let provenance = serve_address_provenance();
-    // The common case (a specific bind) has one address and says so once.
-    // A wildcard bind has two, and both matter: the first answers "did my
-    // bind take", the second answers "where do checks on this machine go".
     let message = if listen == client {
         format!("{listen} ({provenance})")
     } else {
@@ -5436,18 +4076,7 @@ fn check_serve_address() -> Check {
 }
 
 fn check_daemon_reachable() -> Check {
-    // (#2765) Probe the RESOLVED address, not a hardcoded literal. Probing
-    // 127.0.0.1:8765 while the daemon listens on the operator's configured
-    // port is the exact asymmetry the issue was filed about — doctor would
-    // have reported "daemon not reachable" about a perfectly healthy
-    // daemon, which is worse than not checking.
-    //
-    // `serve_client_addr` resolves a wildcard bind to loopback for us, so a
-    // daemon bound to every interface is probed somewhere it is actually
-    // listening rather than at the unroutable `0.0.0.0`.
-    //
-    // The resolver prefers the running daemon's own record, so a daemon
-    // started with `--port N` is found; the row names which source it used.
+    // The resolved address, preferring the running daemon's own record. Why: #2765.
     let endpoint = darkmux_types::config_access::serve_client_endpoint();
     let host = endpoint.addr.rsplit_once(':').map(|(h, _)| h).unwrap_or("127.0.0.1");
     let mut check = check_daemon_reachable_impl(host, endpoint.port);
@@ -5455,10 +4084,7 @@ fn check_daemon_reachable() -> Check {
     check
 }
 
-/// (#1665) Whether a raw HTTP response's body parses as JSON carrying a
-/// `darkmux_version` key — the one field `darkmux_serve::health` always
-/// emits. Best-effort on purpose: a malformed/oversized body just reads as
-/// "not darkmux" (`false`) rather than panicking the check.
+/// `/health` always carries `darkmux_version`. Why: #1665.
 fn response_names_darkmux(response: &str) -> bool {
     let Some(body_start) = response.find("\r\n\r\n") else { return false };
     let body = &response[body_start + 4..];
@@ -5468,15 +4094,10 @@ fn response_names_darkmux(response: &str) -> bool {
         .is_some()
 }
 
-/// (#1665 review CONSIDER 3) Byte offset just past the header/body
-/// separator (`\r\n\r\n`), or `None` when the headers haven't fully
-/// arrived in `data` yet.
 fn http_header_end(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-/// Parse `Content-Length` out of a header block (case-insensitive header
-/// name, per HTTP/1.1 — real servers vary casing).
 fn http_content_length(headers: &str) -> Option<usize> {
     headers
         .lines()
@@ -5484,21 +4105,7 @@ fn http_content_length(headers: &str) -> Option<usize> {
         .and_then(|(_, v)| v.trim().parse().ok())
 }
 
-/// (#1665 review CONSIDER 3) Read a full HTTP response off `stream`,
-/// looping across multiple TCP reads rather than trusting one 1 KiB read
-/// to have captured everything. A real server that flushes headers and
-/// writes the body moments later (two TCP segments, not one) used to be
-/// mistaken for a "200 with no darkmux identity" port squatter — the
-/// second read that would have carried the body never happened. Stops
-/// when: (a) the peer closes the connection (`Connection: close`, which
-/// this probe's request always sends, makes EOF the normal end-of-response
-/// signal), (b) the headers are in AND a `Content-Length` says the body is
-/// fully buffered, or (c) a total-size/deadline bound is hit — a
-/// misbehaving or hostile responder must not hang `darkmux doctor`
-/// indefinitely. Whatever arrived before any of those is what gets
-/// returned; a read timeout or error is not itself a failure here, since
-/// the per-read socket timeout set by the caller already guards against a
-/// truly silent peer.
+/// Headers and body can arrive in separate reads. Why: #1665.
 fn read_full_http_response(stream: &mut std::net::TcpStream) -> Vec<u8> {
     const MAX_RESPONSE_BYTES: usize = 64 * 1024;
     const TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
@@ -5529,18 +4136,10 @@ fn read_full_http_response(stream: &mut std::net::TcpStream) -> Vec<u8> {
     data
 }
 
-/// Core implementation that takes host/port so tests can inject mock servers.
 fn check_daemon_reachable_impl(host: &str, port: u16) -> Check {
     let addr = format!("{}:{}", host, port);
 
-    // Use a short timeout since this is local loopback.
-    //
-    // (#2765) A literal IP parses directly; a NAME (`localhost`, a
-    // `.tailnet.ts.net` host) needs resolution. Before the bind address
-    // became configurable every caller passed `127.0.0.1`, so the parse
-    // could not fail; now an operator may legitimately write
-    // `serve.bind: "localhost"`, and reporting their own config back as
-    // "invalid address" would be a false Warn about a working daemon.
+    // `serve.bind` may be a name, which `parse` refuses. Why: #2765.
     let addr_parsed = match addr.parse() {
         Ok(a) => a,
         Err(_) => {
@@ -5576,11 +4175,7 @@ fn check_daemon_reachable_impl(host: &str, port: u16) -> Check {
         }
     };
 
-    // Set read/write timeouts for the HTTP exchange. If the OS won't
-    // honor them (rare on macOS/Linux but possible on stripped builds
-    // or unusual sockets), bail with Warn rather than risk a hang in
-    // the subsequent stream.read() — this is the surface area #104
-    // review flagged ("silent error on stream timeout configuration").
+    // Without these the read below could hang. Why: #104.
     let to = std::time::Duration::from_millis(1000);
     if stream.set_read_timeout(Some(to)).is_err() || stream.set_write_timeout(Some(to)).is_err() {
         return Check {
@@ -5597,7 +4192,6 @@ fn check_daemon_reachable_impl(host: &str, port: u16) -> Check {
         };
     }
 
-    // Send minimal HTTP/1.1 request.
     let request = format!(
         "GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
         addr
@@ -5605,9 +4199,6 @@ fn check_daemon_reachable_impl(host: &str, port: u16) -> Check {
     stream.write_all(request.as_bytes()).ok();
     stream.flush().ok(); // Ensure the request is sent
 
-    // (#1665 review CONSIDER 3) Read the FULL response, not just whatever
-    // fit in one TCP segment — see `read_full_http_response`'s doc for the
-    // headers-then-body-later gap this closes.
     let data = read_full_http_response(&mut stream);
     let n = data.len();
     let response = String::from_utf8_lossy(&data);
@@ -5621,9 +4212,6 @@ fn check_daemon_reachable_impl(host: &str, port: u16) -> Check {
     }
 
     if response.starts_with("HTTP/1.1 200") && response_names_darkmux(&response) {
-        // Surface WHERE to open the viewer, not just that the daemon answers:
-        // the loopback URL (this machine) + the tailnet URL (phone / other
-        // tailnet device) when `tailscale serve` is proxying to this daemon.
         let mut message = format!("reachable · viewer http://{addr}/");
         if let Some(tn) = tailnet_viewer_url(host, port) {
             message.push_str(&format!(" · phone {tn}"));
@@ -5635,14 +4223,7 @@ fn check_daemon_reachable_impl(host: &str, port: u16) -> Check {
             hint: None,
         }
     } else if response.starts_with("HTTP/1.1 200") {
-        // (#1665) A 200 alone is not identity: anything answering on this
-        // port with a 200 — a dev server, a stray `python -m http.server`,
-        // another operator's process that happened to grab 8765 — used to
-        // read as "the viewer is reachable" with zero verification that it
-        // was actually darkmux on the other end. `/health`'s body always
-        // carries `darkmux_version` (`darkmux_serve::health`); its absence
-        // means this is a port squatter, not the daemon. Describes what was
-        // observed, not a verdict about what's actually listening there.
+        // A 200 alone is not identity: any server can hold the port. Why: #1665.
         Check {
             name: DAEMON_CHECK_NAME.into(),
             status: Status::Warn,
@@ -5651,17 +4232,12 @@ fn check_daemon_reachable_impl(host: &str, port: u16) -> Check {
                  darkmux's — no `darkmux_version` field. Possibly another process holding \
                  this port."
             ),
-            // (#2765) Name the port that was ACTUALLY probed. A hint telling
-            // the operator to `lsof -i :8765` when the probe went to the port
-            // their config names sends them to look at the wrong port —
-            // the same mismatch this issue is about, one layer down.
             hint: Some(format!(
                 "run `darkmux serve` on a free port, or check what's already listening on \
                  {port} (`lsof -i :{port}`)"
             )),
         }
     } else {
-        // Port is open but not darkmux (or wrong endpoint).
         let first_line = response.lines().next().unwrap_or("");
         Check {
             name: DAEMON_CHECK_NAME.into(),
@@ -5677,40 +4253,15 @@ fn check_daemon_reachable_impl(host: &str, port: u16) -> Check {
     }
 }
 
-// ─── (#1461) staleness checks — running vs installed vs source vs image ───
-//
-// `cargo install --path .` refreshes the binary ON DISK, but a long-running
-// `darkmux serve` daemon keeps its OLD code in memory, and nothing connects the
-// two. The operator (or an agent) then tests against a stale daemon and
-// diagnoses a phantom bug — which is exactly what happened on the 2.0 pre-tag
-// smoke: a pre-2.0 daemon serving post-2.0 data produced a "no mission with id"
-// error that was never a bug at all.
-//
-// The rule already existed and did not fire. This is the structural-over-
-// procedural answer: the system surfaces staleness instead of depending on
-// anyone remembering it. Same shape as the installed-skills freshness check
-// (#1426) — compare what is RUNNING against what is INSTALLED, name both
-// resolved values, hand back a copy-pasteable fix.
-//
-// All three are WARN, never Fail: a deliberately-old daemon is a legitimate
-// operator choice (sovereignty, #44). None of them mutate anything — doctor
-// surfaces and suggests; the operator runs the command.
 
-/// Name of the daemon-freshness check (#1461). Distinct from
-/// `DAEMON_CHECK_NAME` (reachability): a daemon can be perfectly reachable and
-/// still be serving code from three releases ago.
+/// Staleness rows warn, never fail: an old daemon can be the operator's choice. Why: #1461.
 const DAEMON_FRESHNESS_CHECK_NAME: &str = "daemon freshness";
 
-/// Name of the binary-vs-source check (#1461).
 const BINARY_SOURCE_CHECK_NAME: &str = "binary vs source";
 
-/// Name of the runtime-image freshness check (#1461).
 const RUNTIME_IMAGE_CHECK_NAME: &str = "runtime image freshness";
 
-/// A `Pass` row that exists only to say "this check does not apply to you".
-/// Brew users must never see a source-tree warning, and the vast majority of
-/// users never run a daemon — a warning whose fix_hint cannot fix anything is
-/// noise, so those cases resolve to a silent Pass carrying the reason.
+/// A Pass that says why, never a warning whose fix cannot fix anything. Why: #1461.
 pub(crate) fn not_applicable(name: &str, reason: &str) -> Check {
     Check {
         name: name.into(),
@@ -5720,14 +4271,7 @@ pub(crate) fn not_applicable(name: &str, reason: &str) -> Check {
     }
 }
 
-/// Run `cmd` with a hard wall-clock bound, killing the child at expiry.
-/// Returns `None` on spawn failure (binary absent) or timeout — both of which
-/// every caller here treats as "not applicable", never as an error. Doctor must
-/// never hang on a wedged `docker`, so the bound is mandatory rather than
-/// optional (the same reasoning as the bounded host load/unload phase, #1276).
-///
-/// Dep-free by design (CLAUDE.md: "don't add dependencies casually") — poll
-/// `try_wait` on a short tick rather than pulling in an async runtime.
+/// `None` on a failed spawn or at `timeout`, so a wedged tool never hangs doctor. Why: #1276.
 fn bounded_output(cmd: &mut Command, timeout: std::time::Duration) -> Option<std::process::Output> {
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
@@ -5742,8 +4286,6 @@ fn bounded_output(cmd: &mut Command, timeout: std::time::Duration) -> Option<std
             Err(_) => return None,
         }
         if std::time::Instant::now() >= deadline {
-            // Hard-kill and report absence. A hung docker is indistinguishable
-            // from an absent one for our purposes, and both mean "skip".
             let _ = child.kill();
             let _ = child.wait();
             return None;
@@ -5752,21 +4294,13 @@ fn bounded_output(cmd: &mut Command, timeout: std::time::Duration) -> Option<std
     }
 }
 
-// ─── A. daemon freshness ──────────────────────────────────────────────────
 
-/// GET `path` from a loopback HTTP server and return the response BODY.
-/// `None` on any failure (nothing listening, timeout, malformed response) —
-/// a dead socket is "not running", never an error.
-///
-/// Reads to EOF rather than taking a single `read()`: the body is what we came
-/// for, and one read is only guaranteed to deliver the headers.
+/// `None` on any failure: a dead socket means "not running".
 fn loopback_http_body(host: &str, port: u16, path: &str) -> Option<String> {
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse().ok()?;
     let mut stream =
         std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)).ok()?;
     let to = std::time::Duration::from_millis(1000);
-    // Bail rather than risk an unbounded read if the OS won't honor timeouts
-    // on this socket (same defense as `check_daemon_reachable_impl`).
     stream.set_read_timeout(Some(to)).ok()?;
     stream.set_write_timeout(Some(to)).ok()?;
 
@@ -5775,9 +4309,7 @@ fn loopback_http_body(host: &str, port: u16, path: &str) -> Option<String> {
     stream.write_all(request.as_bytes()).ok()?;
     stream.flush().ok()?;
 
-    // `Connection: close` makes the server hang up at the end of the body, so
-    // read_to_end terminates. Cap the buffer: doctor is not obliged to read an
-    // unbounded response from whatever happens to hold the port.
+    // Capped, since anything may hold the port. Why: #1461.
     let mut buf = Vec::new();
     std::io::Read::by_ref(&mut stream)
         .take(64 * 1024)
@@ -5787,25 +4319,17 @@ fn loopback_http_body(host: &str, port: u16, path: &str) -> Option<String> {
     if !response.starts_with("HTTP/1.1 200") {
         return None;
     }
-    // Split headers from body on the blank line.
     response.split_once("\r\n\r\n").map(|(_, b)| b.to_string())
 }
 
-/// What a running daemon told us about itself on `/health` (#1461).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DaemonBuild {
-    /// `build` — package version PLUS git short SHA, so two daemons built
-    /// from different commits at the same package version are
-    /// distinguishable.
+    /// The package version plus the short SHA.
     build: String,
-    /// `binary_mtime` — when the binary the daemon loaded was last written.
-    /// `None` from a daemon that couldn't stat its own exe.
+    /// `None` when the daemon could not stat its own binary.
     binary_mtime: Option<u64>,
 }
 
-/// Pull the running daemon's build identity out of a `/health` body. `None`
-/// when there is none to read, including a pre-#1461 daemon that reports no
-/// `build` field.
 fn parse_daemon_build(health_body: &str) -> Option<DaemonBuild> {
     let v: serde_json::Value = serde_json::from_str(health_body).ok()?;
     let build = v.get("build").and_then(|b| b.as_str())?;
@@ -5815,9 +4339,7 @@ fn parse_daemon_build(health_body: &str) -> Option<DaemonBuild> {
     })
 }
 
-/// Modification time of the darkmux binary doctor is running from, in whole
-/// seconds since the Unix epoch. `None` when the exe can't be resolved or
-/// stat'd — read as "nothing to compare", never as a finding.
+/// Seconds since the Unix epoch.
 fn installed_binary_mtime() -> Option<u64> {
     let path = env::current_exe().ok()?;
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
@@ -5829,9 +4351,7 @@ fn installed_binary_mtime() -> Option<u64> {
     )
 }
 
-/// Render a whole-second span as a short human duration (`"45s"`, `"12m"`,
-/// `"3h 4m"`, `"2d 5h"`). Dep-free — doctor has no time crate, and pulling one
-/// in for this would violate the small-dep-set convention.
+/// As `45s`, `12m`, `3h 4m` or `2d 5h`.
 fn fmt_age(secs: u64) -> String {
     match secs {
         0..=59 => format!("{secs}s"),
@@ -5848,12 +4368,6 @@ fn fmt_age(secs: u64) -> String {
 }
 
 fn check_daemon_freshness() -> Check {
-    // (#2765) Same locator the reachability check uses — and it is now a
-    // RESOLVER, not a literal. The comment this replaces said "there is no
-    // port resolver in the codebase to reuse; both checks hardcode it
-    // identically", which was true and was the bug: identical hardcoding
-    // across every client is exactly how a daemon on a configured port
-    // became invisible to all of them at once.
     let addr = darkmux_types::config_access::serve_client_addr();
     let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or("127.0.0.1").to_string();
     let running = loopback_http_body(&host, darkmux_types::config_access::serve_client_port(), "/health")
@@ -5868,9 +4382,7 @@ fn check_daemon_freshness() -> Check {
 
 const DAEMON_DOCKER_CHECK_NAME: &str = "daemon docker";
 
-/// (#3112 review) The running daemon's own sandbox against the configured
-/// one: they differ after a `config set` until the daemon restarts (it pins
-/// nothing, so the processes it starts already use the new one).
+/// They differ after a `config set` until the daemon restarts. Why: #3112.
 fn check_daemon_sandbox() -> Check {
     let addr = darkmux_types::config_access::serve_client_addr();
     let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or("127.0.0.1").to_string();
@@ -5878,7 +4390,6 @@ fn check_daemon_sandbox() -> Check {
     daemon_sandbox_row(&health.as_deref().map(daemon_reported_sandbox).unwrap_or_default())
 }
 
-/// [`check_daemon_sandbox`]'s row for what the daemon reported.
 fn daemon_sandbox_row(reported: &DaemonSandbox) -> Check {
     let name = "daemon sandbox";
     match (&reported.own, &reported.configured) {
@@ -5896,13 +4407,7 @@ fn daemon_sandbox_row(reported: &DaemonSandbox) -> Check {
     }
 }
 
-/// (#3423) Whether the RUNNING daemon finds `docker` on its own PATH
-/// (`/health`'s `docker_on_path`). Doctor's own shell is not the daemon's: a
-/// brew service once ran with launchd's bare PATH and failed every dispatch
-/// while every shell found docker (#3418). How much it matters depends on the
-/// fleet listener (`/health`'s `fleet_listener`): it is the only way the
-/// daemon runs a dispatch. Inside the viewer's panel (`DARKMUX_PANEL`) doctor
-/// is the daemon's own child, so its PATH is no comparison.
+/// Doctor's shell is not the daemon's: a brew service can run with launchd's bare PATH. Why: #3423.
 fn check_daemon_docker(cli: &Result<darkmux_sandbox::BackendKind, String>) -> Check {
     let addr = darkmux_types::config_access::serve_client_addr();
     let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or("127.0.0.1").to_string();
@@ -5916,10 +4421,7 @@ fn check_daemon_docker(cli: &Result<darkmux_sandbox::BackendKind, String>) -> Ch
     classify_daemon_docker(daemon, darkmux_sandbox::DockerBackend::on_path(), listener_on, in_panel)
 }
 
-/// (#3112) What the running daemon reports about sandboxes (`/health`):
-/// `own`, what its own work runs in (its start-time setting), and
-/// `configured`, what a process started now runs in (its children
-/// included). Each `None` from a daemon older than it, or none.
+/// `own` is its start-time setting; `configured` is what a process it starts now runs in. Why: #3112.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct DaemonSandbox {
     own: Option<String>,
@@ -5932,16 +4434,12 @@ fn daemon_reported_sandbox(health_body: &str) -> DaemonSandbox {
     DaemonSandbox { own: field("sandbox"), configured: field("sandbox_configured") }
 }
 
-/// (#3112) `/health`'s `sandbox` when it names one other than Docker.
 #[cfg(test)]
 fn daemon_sandbox_other_than_docker(health_body: &str) -> Option<String> {
     daemon_reported_sandbox(health_body).own.filter(|s| s != darkmux_types::config::SandboxKind::Docker.as_str())
 }
 
-/// (#3112 review) Why the `daemon docker` row does not apply, or `None`
-/// when it does. The daemon's reports decide: it needs docker when its own
-/// work or a process it starts runs in Docker; this shell's (`cli`) only
-/// when the daemon reports nothing.
+/// The daemon's reports decide; `cli` counts only when it reports nothing. Why: #3112.
 fn daemon_docker_gate(daemon: &DaemonSandbox, cli: &Result<darkmux_sandbox::BackendKind, String>) -> Option<String> {
     let docker = darkmux_types::config::SandboxKind::Docker.as_str();
     let reported: Vec<&str> = [daemon.own.as_deref(), daemon.configured.as_deref()].into_iter().flatten().collect();
@@ -5956,11 +4454,7 @@ fn daemon_docker_gate(daemon: &DaemonSandbox, cli: &Result<darkmux_sandbox::Back
     }
 }
 
-/// `/health`'s `docker_on_path` (`None` when absent: no daemon, one older than
-/// #3423, or a caller it does not count as this machine) and whether its fleet
-/// listener takes dispatches or is about to: `listening`, `starting`, or
-/// `waiting` (it retries until it binds). `off` and `not started` (terminal:
-/// the listener reports its own cause) take none.
+/// A `waiting` listener retries until it binds, so it counts as on; `not started` is final. Why: #3423.
 fn parse_daemon_docker(health_body: &str) -> (Option<bool>, bool) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(health_body) else { return (None, false) };
     let docker = v.get("docker_on_path").and_then(|d| d.as_bool());
@@ -5971,10 +4465,7 @@ fn parse_daemon_docker(health_body: &str) -> (Option<bool>, bool) {
     (docker, listener_on)
 }
 
-/// Pure classifier: `daemon` is what the running daemon reports, `shell`
-/// whether doctor's own PATH finds `docker`, `listener_on` whether the daemon
-/// accepts fleet dispatches, `in_panel` whether doctor runs as the daemon's
-/// child (the viewer's panel), where `shell` says nothing new.
+/// In the viewer's panel doctor is the daemon's child, so `shell` says nothing new. Why: #3423.
 fn classify_daemon_docker(daemon: Option<bool>, shell: bool, listener_on: bool, in_panel: bool) -> Check {
     match daemon {
         None => not_applicable(
@@ -5987,7 +4478,7 @@ fn classify_daemon_docker(daemon: Option<bool>, shell: bool, listener_on: bool, 
             message: "the running darkmux serve daemon finds `docker` on its own PATH".into(),
             hint: None,
         },
-        // No docker anywhere: the `docker runtime` row already says so.
+        // The `docker runtime` row already says so.
         Some(false) if !shell && !in_panel => not_applicable(
             DAEMON_DOCKER_CHECK_NAME,
             "neither this shell nor the daemon finds `docker` (see `docker runtime`)",
@@ -5996,8 +4487,7 @@ fn classify_daemon_docker(daemon: Option<bool>, shell: bool, listener_on: bool, 
     }
 }
 
-/// The row for a daemon whose PATH lacks `docker`: a Fail when its listener
-/// runs fleet dispatches, a Warn when it only loses its orphan cleanup.
+/// Only the listener runs dispatches; without it the daemon loses just its orphan cleanup. Why: #3423.
 fn daemon_without_docker(listener_on: bool, in_panel: bool) -> Check {
     let who = if in_panel {
         "the running darkmux serve daemon cannot find `docker` on its own PATH"
@@ -6027,8 +4517,6 @@ fn daemon_without_docker(listener_on: bool, in_panel: bool) -> Check {
     }
 }
 
-/// The fix for every stale-daemon verdict. Restart is the operator's to run —
-/// doctor never touches a running process (#44).
 fn restart_daemon_hint() -> Option<String> {
     Some(
         "restart it: stop the running `darkmux serve` (Ctrl-C in its terminal, or \
@@ -6037,28 +4525,15 @@ fn restart_daemon_hint() -> Option<String> {
     )
 }
 
-/// Pure classifier — `running` is the daemon's self-reported identity (`None`
-/// when no daemon answered), `installed_build` is this binary's
-/// `build_version()`, `installed_mtime` is when this binary was last written.
-///
-/// Two independent signals, because neither catches the other's case:
-///
-///   * **build tag** — catches a daemon compiled from a different COMMIT.
-///   * **binary mtime** — catches a reinstall at the SAME commit. This is the
-///     one that matters on a dev box: `cargo install --path .` from a tree with
-///     uncommitted edits yields a binary whose build tag is byte-identical to
-///     the running daemon's (same SHA, same `✱` dirty marker), so the build tag
-///     alone silently never fires on the loop the operator actually runs. The
-///     mtime moves on every install regardless of commit.
+/// The build tag misses a reinstall at the same commit from an uncommitted tree; the mtime catches it.
+/// Why: #1461.
 fn classify_daemon_freshness(
     running: Option<DaemonBuild>,
     installed_build: &str,
     installed_mtime: Option<u64>,
 ) -> Check {
     let Some(running) = running else {
-        // No daemon is the common case — most users never run one. Silent.
-        // A pre-#1461 daemon (no build id) lands here too: the reachability
-        // check still reports that it answered.
+        // A daemon too old to report a build lands here too.
         return not_applicable(
             DAEMON_FRESHNESS_CHECK_NAME,
             "no darkmux serve daemon reporting a build id on this machine",
@@ -6076,18 +4551,12 @@ fn classify_daemon_freshness(
              ({installed_build}) — it serves its in-memory code until restarted, so anything you \
              verify against it is testing that build, not this one"
         )),
-        // Same build tag. That is NOT yet a pass: on a dev box the tag is the
-        // same commit-plus-dirty-marker before and after a reinstall from an
-        // uncommitted tree, so the binary can have been replaced underneath a
-        // still-running daemon without the tag moving at all.
         DaemonBuild {
             build,
             binary_mtime: Some(daemon_mtime),
         } if installed_mtime.is_some_and(|installed| installed != daemon_mtime) => {
             let installed = installed_mtime.unwrap_or(daemon_mtime);
             if installed > daemon_mtime {
-                // The on-disk binary was reinstalled AFTER the daemon started —
-                // the case that bit (#1461). Restart is the fix.
                 warn(format!(
                     "a darkmux serve daemon is running the binary as it was {} ago, but the \
                      darkmux on disk was reinstalled since ({build} both times — the build id \
@@ -6097,12 +4566,7 @@ fn classify_daemon_freshness(
                     fmt_age(installed.saturating_sub(daemon_mtime))
                 ))
             } else {
-                // The daemon's binary is NEWER than the one doctor is running:
-                // the daemon was started from a fresher build than the darkmux
-                // on this PATH. A restart would make it load the OLDER on-disk
-                // binary — the wrong direction — so the fix is to refresh THIS
-                // CLI, not restart the daemon. Say what is true and point at the
-                // right action (#44).
+                // A restart would load the older binary on disk, so the fix is to refresh this CLI. Why: #1461.
                 Check {
                     name: DAEMON_FRESHNESS_CHECK_NAME.into(),
                     status: Status::Warn,
@@ -6130,17 +4594,9 @@ fn classify_daemon_freshness(
     }
 }
 
-// ─── B. binary vs source ──────────────────────────────────────────────────
 
-/// The git short SHA this binary was built from, or `None` when that is not a
-/// meaningful question: a packaged release that names no commit (`(release)`)
-/// or a source-tarball build (no tag) has no commit to compare against.
-///
-/// Parses the tag `darkmux_types::build_version()` renders — `"2.0.0 (a1b2c3d)"`,
-/// `"2.0.0 (a1b2c3d✱)"` (`✱` = built from a dirty tree), or a release naming its
-/// commit, `"2.0.0 (release a1b2c3d)"` (#3373, #3420). The dirty marker is
-/// stripped: it says the tree had uncommitted edits at build time, which does
-/// not change WHICH commit the binary came from.
+/// Reads `2.0.0 (a1b2c3d)`, `2.0.0 (a1b2c3d✱)` from a dirty tree, and `2.0.0 (release a1b2c3d)`.
+/// `None` when the build names no commit. Why: #3373, #3420.
 fn built_from_sha(build_version: &str) -> Option<String> {
     let start = build_version.find('(')? + 1;
     let end = build_version.rfind(')')?;
@@ -6152,11 +4608,7 @@ fn built_from_sha(build_version: &str) -> Option<String> {
     Some(tag.trim_end_matches('\u{2731}').to_string())
 }
 
-/// Walk up from `start` looking for the darkmux SOURCE tree root: a directory
-/// holding BOTH a `.git` and a `Cargo.toml` that declares the darkmux
-/// workspace. Both halves are load-bearing — a brew user with some other Rust
-/// checkout as cwd must not get a darkmux staleness warning, and a darkmux
-/// tarball with no `.git` has no HEAD to compare against.
+/// Both halves matter: neither another Rust checkout nor a tarball with no `.git` may warn. Why: #1461.
 fn find_darkmux_source_root(start: &std::path::Path) -> Option<PathBuf> {
     for dir in start.ancestors() {
         let manifest = dir.join("Cargo.toml");
@@ -6173,8 +4625,6 @@ fn find_darkmux_source_root(start: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
-/// `git rev-parse --short HEAD` in `root`. `None` on any failure — an empty or
-/// detached repo is "nothing to compare", not an error.
 fn source_head_sha(root: &std::path::Path) -> Option<String> {
     let out = bounded_output(
         &mut darkmux_types::host_git::HostGit::trusted(root).command(&["rev-parse", "--short", "HEAD"]),
@@ -6197,10 +4647,7 @@ fn check_binary_vs_source() -> Check {
     binary_vs_source(&darkmux_types::build_version(), head.as_deref())
 }
 
-/// The binary-vs-source row for this build's version string (#3778). A
-/// release binary sitting in a source tree is the normal brew + clone setup:
-/// it passes when its commit is HEAD and is not applicable otherwise, never a
-/// warning whose remedy installs a second darkmux.
+/// A release binary beside a source clone is normal: never advise installing a second darkmux. Why: #3778.
 fn binary_vs_source(build_version: &str, head: Option<&str>) -> Check {
     let built = built_from_sha(build_version);
     let release = build_version.contains("(release");
@@ -6212,16 +4659,12 @@ fn binary_vs_source(build_version: &str, head: Option<&str>) -> Check {
     classify_binary_vs_source(built.as_deref(), head)
 }
 
-/// Two short SHAs name the same commit when the shorter is a prefix of the
-/// longer: builds stamp 7 characters, `git rev-parse --short` may give more.
+/// Builds stamp 7 characters; the source tree may give more.
 fn same_commit(a: &str, b: &str) -> bool {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     !short.is_empty() && long.starts_with(short)
 }
 
-/// Pure classifier — `built` is the commit this binary was compiled from,
-/// `head` is the darkmux source tree's current HEAD (`None` = cwd is not a
-/// darkmux source tree, the case for every brew/installed user).
 fn classify_binary_vs_source(built: Option<&str>, head: Option<&str>) -> Check {
     let Some(head) = head else {
         return not_applicable(
@@ -6230,9 +4673,6 @@ fn classify_binary_vs_source(built: Option<&str>, head: Option<&str>) -> Check {
         );
     };
     let Some(built) = built else {
-        // A packaged release or tarball build carries no commit. Nothing to
-        // compare, and a release binary sitting in a source tree is a normal
-        // thing to do (that is what `brew install` + `git clone` looks like).
         return not_applicable(
             BINARY_SOURCE_CHECK_NAME,
             "this binary is a packaged build with no source commit to compare",
@@ -6257,23 +4697,17 @@ fn classify_binary_vs_source(built: Option<&str>, head: Option<&str>) -> Check {
     }
 }
 
-// ─── C. runtime image freshness ───────────────────────────────────────────
 
-/// One local tag of the `darkmux-runtime` repository and its version label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalRuntimeTag {
     tag: String,
     label: Option<String>,
 }
 
-/// What doctor could learn about the local `darkmux-runtime` images.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RuntimeImageProbe {
-    /// Docker absent, wedged, daemon down, or no local `darkmux-runtime` tag.
-    /// Never a warning: docker is not a hard dependency of doctor, and plenty
-    /// of users have none.
+    /// Never a warning: doctor does not require Docker.
     NotApplicable(String),
-    /// Every local `darkmux-runtime:<tag>` with its version label.
     Tags(Vec<LocalRuntimeTag>),
 }
 
@@ -6284,7 +4718,6 @@ fn probe_runtime_image() -> RuntimeImageProbe {
         return RuntimeImageProbe::NotApplicable("`docker` not available".into());
     };
     if !list.status.success() {
-        // Daemon not reachable; `docker runtime` already reports daemon health.
         return RuntimeImageProbe::NotApplicable("the Docker daemon did not answer".into());
     }
     let tags = parse_runtime_image_tags(&String::from_utf8_lossy(&list.stdout));
@@ -6300,22 +4733,18 @@ fn probe_runtime_image() -> RuntimeImageProbe {
     }
 }
 
-/// `docker images` listing the local runtime images as `repo:tag`, the
-/// lines `parse_runtime_image_tags` reads.
 fn runtime_image_list_command() -> std::process::Command {
     darkmux_sandbox::DockerBackend::images(darkmux_crew::runtime_image::RUNTIME_IMAGE_REPO, "{{.Repository}}:{{.Tag}}")
 }
 
-/// One `docker image inspect` for every tag, printing each one's version
-/// label on its own line, in order: what `pair_runtime_image_labels` reads.
+/// One label per line, in the order of `tags`.
 fn runtime_image_labels_command(tags: &[String]) -> std::process::Command {
     let label = darkmux_crew::runtime_image::RUNTIME_IMAGE_VERSION_LABEL;
     let format = format!("{{{{index .Config.Labels \"{label}\"}}}}");
     darkmux_sandbox::DockerBackend::image_inspect(&format, &tags.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
-/// `docker images <repo> --format '{{.Repository}}:{{.Tag}}'` → the tagged refs.
-/// Dangling `<none>` entries have no tag to run and are dropped.
+/// Dangling `<none>` entries have no tag to run.
 fn parse_runtime_image_tags(stdout: &str) -> Vec<String> {
     stdout
         .lines()
@@ -6325,8 +4754,7 @@ fn parse_runtime_image_tags(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-/// Pair each tag with its line of the batched inspect output. `None` when the
-/// line count does not match, so a partial answer is never misattributed.
+/// `None` on a line-count mismatch, so a label never lands on the wrong tag. Why: #2923.
 fn pair_runtime_image_labels(tags: &[String], inspect_stdout: &str) -> Option<Vec<LocalRuntimeTag>> {
     let lines: Vec<&str> = inspect_stdout.lines().collect();
     (lines.len() == tags.len()).then(|| {
@@ -6341,20 +4769,14 @@ fn pair_runtime_image_labels(tags: &[String], inspect_stdout: &str) -> Option<Ve
 }
 
 fn check_runtime_image_freshness() -> Check {
-    // (#2923) Unit tests that run the whole doctor must never reach the
-    // host's Docker; the classifier is tested directly.
+    // Unit tests never reach the host's Docker. Why: #2923.
     if cfg!(test) {
         return not_applicable(RUNTIME_IMAGE_CHECK_NAME, "Docker is not probed from unit tests");
     }
     classify_runtime_image_freshness(probe_runtime_image(), env!("CARGO_PKG_VERSION"))
 }
 
-/// Pure classifier (#1461, #2923). Only `:latest` can be picked without being
-/// named, so only a `:latest` that does not match this binary is a warning:
-/// this darkmux skips it, but a pre-#2923 darkmux on the same machine (a
-/// side-by-side install) still runs it, and naming it is refused. Other
-/// unlabeled tags are listed, not warned about: they run only when named, and
-/// naming one is refused with the fix.
+/// Only a mismatched `:latest` warns: an older darkmux beside this one would still run it. Why: #2923.
 fn classify_runtime_image_freshness(probe: RuntimeImageProbe, installed: &str) -> Check {
     use darkmux_crew::runtime_image::{
         describe_non_match, image_verdict, pinned_runtime_image, rebuild_command, ImageVerdict,
@@ -6420,19 +4842,7 @@ fn classify_runtime_image_freshness(probe: RuntimeImageProbe, installed: &str) -
 
 const RUNTIME_BINARY_CACHE_CHECK_NAME: &str = "runtime binary cache";
 
-/// (#2386 review, MUST FIX) The OTHER direction of the runtime/binary
-/// staleness pair.
-///
-/// `check_runtime_image_freshness` above covers "the IMAGE is older than this
-/// binary". This one covers the cache that `dispatch --image <your image>`
-/// injects: darkmux extracts its static runtime binary out of the darkmux
-/// image once and keeps it at `~/.darkmux/runtime/darkmux-runtime`. That copy
-/// had no version key and no invalidation, so it was reused forever — and the
-/// moment the host starts passing a flag the cached (old) runtime does not
-/// know, the container exits 2 with `unknown flag` on every such dispatch,
-/// with nothing on the host saying why. The cache is version-stamped now and
-/// self-invalidates; this check is the surface that lets an operator SEE a
-/// stale one instead of discovering it as a failed dispatch.
+/// A stale cached runtime fails each `dispatch --image` with an unknown flag. Why: #2386.
 fn check_runtime_binary_cache() -> Check {
     let dir = darkmux_types::config_access::runtime_cache_dir();
     classify_runtime_binary_cache(
@@ -6442,12 +4852,7 @@ fn check_runtime_binary_cache() -> Check {
     )
 }
 
-/// Pure classifier. `binary_exists` and `stamp` are read separately
-/// (#2386 C8) so an operator can tell "nothing cached yet" apart from "a
-/// binary is cached but predates version stamping" — `stamp` alone collapses
-/// both to `None`, and the two read very differently: the first needs no
-/// action, the second is exactly the pre-#2386 upgrade case every existing
-/// install passes through once.
+/// A binary with no stamp predates stamping, which is not "nothing cached". Why: #2386.
 fn classify_runtime_binary_cache(
     binary_exists: bool,
     stamp: Option<darkmux_crew::dispatch_internal::RuntimeBinaryStamp>,
@@ -6460,9 +4865,6 @@ fn classify_runtime_binary_cache(
             message: "no cached runtime binary — the next `dispatch --image` extracts one".into(),
             hint: None,
         },
-        // (#2386 C8) A binary IS there, just unstamped — never say "no
-        // cached runtime binary", which reads as "nothing here" to an
-        // operator who can see the file on disk.
         (true, None) => Check {
             name: RUNTIME_BINARY_CACHE_CHECK_NAME.into(),
             status: Status::Pass,
@@ -6474,7 +4876,6 @@ fn classify_runtime_binary_cache(
         (true, Some(s)) if s.version == installed => Check {
             name: RUNTIME_BINARY_CACHE_CHECK_NAME.into(),
             status: Status::Pass,
-            // (#2386 C4) Report both fields the stamp now carries.
             message: match s.image_id {
                 Some(id) => format!(
                     "cached runtime binary matches this binary ({installed}), extracted from \
@@ -6508,13 +4909,7 @@ fn check_profile_registry() -> Check {
         Ok(loaded) => {
             let n = loaded.registry.profiles.len();
 
-            // (#1282) The loud surface for what the lenient loader tolerated:
-            //   1. entries quarantined at parse (structurally broken — each
-            //      with serde's exact field-level error), and
-            //   2. (#2902 step 4) every error `ProfileRegistry::validate`
-            //      finds — the ONE place the registry's rules live: managed
-            //      models missing `n_ctx`, endpoints that cannot work as
-            //      written, and ids no `endpoints` entry defines.
+            // Quarantined entries (#1282), then every error `ProfileRegistry::validate` finds (#2902).
             let mut findings: Vec<String> = loaded
                 .registry
                 .quarantined
@@ -6553,8 +4948,7 @@ fn check_profile_registry() -> Check {
     }
 }
 
-/// The Fail row for a registry that did not load. The whole cause chain is
-/// the message; `darkmux init` is advised only when there is no file to fix.
+/// Advises `darkmux init` only when there is no file to fix. Why: #3002.
 fn profile_registry_load_failure(e: &anyhow::Error) -> Check {
     let present = profiles::registry_path(None).is_some_and(|p| p.exists());
     let hint = if present {
@@ -6573,48 +4967,22 @@ fn profile_registry_load_failure(e: &anyhow::Error) -> Check {
     }
 }
 
-/// (#2707) The point at which an accumulated temp-root population stops
-/// being background noise and becomes worth naming.
-///
-/// Not tuned against anything — it is a round number chosen so an ordinary
-/// machine with a handful of live dispatch out-dirs stays quiet while the
-/// shape this check exists to describe (thousands, grown one test process
-/// at a time) is impossible to miss. The measured machine that prompted
-/// this carried 9,108.
+/// A round number, not tuned: live out-dirs stay quiet, thousands do not. Why: #2707.
 const TEMP_RESIDUE_WARN_AT: usize = 100;
 
-/// An upper bound on how many entries the scan will read.
-///
-/// A temp root is somebody else's directory and can be arbitrarily large;
-/// `doctor` is not entitled to an unbounded walk of it. On a truncated
-/// scan the check says so rather than reporting a count it knows is
-/// short — an undercount presented as a total is the kind of number an
-/// operator would act on.
+/// The temp root is not darkmux's to walk without bound; a cut-short scan says so. Why: #2707.
 const TEMP_RESIDUE_SCAN_CAP: usize = 50_000;
 
-/// What [`summarize_temp_residue`] found: a total, the per-family
-/// breakdown sorted largest-first, and whether the scan hit its cap.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct TempResidue {
     total: usize,
     families: Vec<(String, usize)>,
     truncated: bool,
-    /// (#2972) Resume-origin records (`<dir>.resume_origin.json`) and
-    /// execution lock files (`<dir>.execution.lock`) whose out-dir is gone:
-    /// the sibling outlived the directory it describes.
+    /// Resume records and execution locks whose out-dir is gone. Why: #2972.
     orphaned_records: usize,
 }
 
-/// The stable part of a temp directory's name — the name with every
-/// all-digit segment dropped.
-///
-/// Every darkmux temp directory is `<something>-<pid>`,
-/// `<something>-<unix_micros>` or `<something>-<pid>-<nanos>-<counter>`,
-/// so dropping the numeric segments collapses a population back to the
-/// call site that produced it: `darkmux-out-pr-reviewer-1725000000000000`
-/// and `darkmux-flow-test-8261` become `darkmux-out-pr-reviewer` and
-/// `darkmux-flow-test`. A name with no numeric segment at all is its own
-/// family, unchanged.
+/// Drops numeric segments, so one call site's directories count as one family. Why: #2707.
 fn temp_residue_family(name: &str) -> String {
     let kept: Vec<&str> = name
         .split('-')
@@ -6627,19 +4995,7 @@ fn temp_residue_family(name: &str) -> String {
     }
 }
 
-/// Count the darkmux-namespaced DIRECTORIES directly under `dir`.
-///
-/// Scope is the namespace contract, and it is the whole of the claim this
-/// check makes. Only entries whose name begins with `darkmux-` or `dmx-`
-/// are looked at: those are the ones darkmux itself created and can
-/// therefore describe. Everything else in the temp root belongs to some
-/// other tool or to the operator, and is neither counted nor mentioned —
-/// reporting on a directory darkmux did not make would be adjudicating
-/// somebody else's tree.
-///
-/// Directories only. The temp-root residue darkmux leaves as FILES (a
-/// hosted dispatch's `curl` config, for instance) is written and removed
-/// within one call and does not accumulate.
+/// Only `darkmux-*` and `dmx-*` directories: the rest of the temp root is not darkmux's. Why: #2707.
 fn summarize_temp_residue(dir: &std::path::Path) -> TempResidue {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return TempResidue::default();
@@ -6660,8 +5016,6 @@ fn summarize_temp_residue(dir: &std::path::Path) -> TempResidue {
         if !name.starts_with("darkmux-") && !name.starts_with("dmx-") {
             continue;
         }
-        // `file_type()` comes straight off the directory entry on the
-        // platforms darkmux runs on, so this is not a stat per entry.
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         if !is_dir {
             if darkmux_types::paths::is_orphaned_resume_origin(dir, name) {
@@ -6673,63 +5027,12 @@ fn summarize_temp_residue(dir: &std::path::Path) -> TempResidue {
         *counts.entry(temp_residue_family(name)).or_default() += 1;
     }
     let mut families: Vec<(String, usize)> = counts.into_iter().collect();
-    // Largest first; ties by name so the report is stable run to run.
     families.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     TempResidue { total, families, truncated, orphaned_records }
 }
 
-/// (#2707) Abandoned darkmux directories in the system temp root.
-///
-/// A describable fact, not a verdict: "there are N of these, here is what
-/// each family is". Read-only — `doctor` never removes anything here, and
-/// two of the three families it can report are not residue at all.
-///
-/// # Why this exists alongside the creation-path fix
-///
-/// #2707's fix made the test-scratch directories self-collecting, which
-/// bounds the population going forward and drains the backlog for the
-/// prefixes that fix owns. It does nothing for two other cases, and those
-/// are the ones this check is actually for:
-///
-/// * A machine carrying a backlog from a family nothing sweeps — chiefly
-///   `darkmux-out-<role>-<micros>` and `darkmux-dispatch-<role>-<micros>`,
-///   a real dispatch's out-dir and workspace. Those are KEPT ON PURPOSE:
-///   the out-dir holds that run's prompt, trajectory and checkpoint, which
-///   is exactly what an operator goes looking for afterward. Deliberate
-///   retention with no expiry still accumulates, and the operator is the
-///   only one who can say which runs they are done with.
-/// * A future call site written the old way. This check keys on the
-///   NAMESPACE rather than on a source pattern, so it sees a directory
-///   nobody has taught it about — which is the property a text scan for
-///   "creates a temp dir and abandons it" could not have.
-///
-/// # (#2777) `darkmux-test-isolated-<pid>` needs no special handling here
-///
-/// Worth stating so nobody "fixes" it later — and worth stating the SHAPE
-/// exactly, because the first draft of this paragraph got it wrong and
-/// then reasoned from the wrong shape (#2782 MF3). #2777 moved the
-/// test-build scratch fallback from a fixed `/tmp/darkmux-test-isolated`
-/// to `<temp>/darkmux-test-isolated-<pid>`: a HYPHEN, so each test process
-/// gets its own SIBLING directory directly under the temp root, not a
-/// `<pid>` subdirectory one level down. `darkmux_types::paths::
-/// test_isolated_root`'s own unit tests pin both halves of that (the
-/// pid-bearing name, and the parent being the temp root itself).
-///
-/// Two consequences, and neither needs code here:
-///
-/// * **The count is per-process, and that is correct.** Three abandoned
-///   roots count 3, not 1 — they ARE three trees, and this row's whole job
-///   is making accumulation visible. Collapsing them would be the row
-///   lying to keep itself quiet.
-/// * **The BREAKDOWN still reads as one line.** [`temp_residue_family`]
-///   strips a trailing all-digits segment, so every `darkmux-test-isolated-
-///   <pid>` reports under the single family `darkmux-test-isolated` no
-///   matter how many processes have run — which is the property that keeps
-///   a warn-threshold breakdown readable.
-///
-/// What this check must NOT grow is recursion: descending into a per-pid
-/// root would start counting live processes' working state as though it
-/// were abandoned residue.
+/// Never removes: a dispatch's out-dir is kept on purpose. Never recurses: a live process's state is not
+/// residue. Why: #2707, #2777.
 fn check_temp_residue() -> Check {
     let tmp = std::env::temp_dir();
     let residue = summarize_temp_residue(&tmp);
@@ -6780,10 +5083,6 @@ fn check_temp_residue() -> Check {
     }
 }
 
-/// Parse a `"MAJOR.MINOR"` schema string into its two components — `None`
-/// for anything that doesn't fit that shape (extra segments beyond the
-/// second are tolerated and ignored, matching `mission_config`'s own
-/// lenient major-parse).
 fn parse_major_minor(v: &str) -> Option<(u32, u32)> {
     let mut parts = v.split('.');
     let major = parts.next()?.parse().ok()?;
@@ -6791,14 +5090,11 @@ fn parse_major_minor(v: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// How a user-tier mission config's declared schema compares with this
-/// binary's.
 enum SchemaDrift {
-    /// Same version, or no parseable version (the validate pass reports that).
+    /// Also for an unparseable version, which the validate pass reports.
     None,
-    /// An older MAJOR: the 4.0 major broke old documents.
     OlderMajor { doc_major: u32 },
-    /// Same major, older minor: the number is stale, the document is fine.
+    /// The number is stale; the document is fine.
     OlderMinor(String),
 }
 
@@ -6814,9 +5110,7 @@ fn user_schema_drift(declared: Option<&str>) -> SchemaDrift {
     if doc_major != bin_major {
         return SchemaDrift::None;
     }
-    // (#3035) A NEWER minor is not judged here: the user-file gate refuses a
-    // document whose schema_version is newer than this binary reads (`mission
-    // launch` fails at preflight), and that check owns the message.
+    // A newer minor is refused by the user-file gate, which owns that message. Why: #3035.
     if doc_minor < bin_minor {
         SchemaDrift::OlderMinor(format!(
             "declares schema {doc_major}.{doc_minor}, older than this binary's \
@@ -6828,9 +5122,6 @@ fn user_schema_drift(declared: Option<&str>) -> SchemaDrift {
     }
 }
 
-/// The informational notes for user-tier configs whose declared schema trails
-/// this binary's: an older MAJOR names the file, a same-major older minor is
-/// only a stale number.
 fn schema_drift_notes(older_major: &[(String, u32)], minor_drift: &[(String, String)]) -> String {
     let mut notes = String::new();
     let bin_major = parse_major_minor(darkmux_crew::mission_config::MISSION_CONFIG_SCHEMA)
@@ -6859,8 +5150,7 @@ fn schema_drift_notes(older_major: &[(String, u32)], minor_drift: &[(String, Str
     notes
 }
 
-/// A user-tier file is the one the operator edits, so a finding about it names
-/// the path; a built-in has no file to point at.
+/// A built-in has no file to name.
 fn naming_user_file(message: String, loaded: &darkmux_crew::mission_config::LoadedMissionConfig) -> String {
     match loaded.source {
         darkmux_crew::mission_config::MissionConfigSource::User => {
@@ -6870,30 +5160,8 @@ fn naming_user_file(message: String, loaded: &darkmux_crew::mission_config::Load
     }
 }
 
-/// (#1284 Packet 1) Registered mission configs — enumerates every
-/// discoverable mission-config document (`darkmux_crew::mission_config::
-/// list_ids()`, unioned user → on-disk → embedded), loads + `validate()`s
-/// each, and reports id / source tier / schema_version for all of them.
-///
-/// Two DISTINCT finding classes surface differently, on purpose:
-///
-/// - **Structural findings** (`FindingSeverity::Error` — dangling
-///   `depends_on`, empty ids, duplicate ids) and **schema_version drift**
-///   (`FindingSeverity::Warning` on the `schema_version` path) are real,
-///   actionable problems — either one flips this check to `Warn` and names
-///   the offending document(s).
-/// - **Step kinds and their wiring** are checked against the `catalog` the
-///   caller supplies (#2312). `main.rs` passes the registry `mission launch`
-///   itself resolves against (`src/mission_launch.rs::all_step_kinds`: Tier 1
-///   plus the coder-phase, crawl and review kinds), which this crate cannot
-///   build (the coder-phase kinds live in the root crate), so this check is
-///   appended after `run()` like the skills freshness check. That catalog
-///   also carries each kind's declared ports, so a config wiring a task to a
-///   producer of the wrong kind is an `Error` finding here, and a retired
-///   kind id (#2430) is one too. A kind the catalog does not know stays
-///   INFORMATIONAL, never blocking: a caller holding only the Tier 1 set sees
-///   Tier 3 ids as unknown, and a permanent Warn for that would teach
-///   operators to ignore this check.
+/// The caller supplies `catalog`: some kinds live in the root crate, which this one cannot depend on.
+/// A kind it does not know stays informational. Why: #2312.
 pub fn check_mission_config_registry(catalog: &darkmux_crew::mission_config::KindCatalog) -> Check {
     use darkmux_crew::mission_config::{self, FindingSeverity};
 
@@ -6909,17 +5177,9 @@ pub fn check_mission_config_registry(catalog: &darkmux_crew::mission_config::Kin
 
 
     let mut summary_lines: Vec<String> = Vec::new();
-    // (#2003) (id, explanation) pairs, so identical explanations can be
-    // grouped at render time instead of repeated once per document.
     let mut blocking: Vec<(String, String)> = Vec::new();
     let mut kind_warning_ids: Vec<String> = Vec::new();
-    // (#2428) (id, note) pairs for a same-major minor/patch schema_version
-    // drift — informational only, never blocking. See the loop body below
-    // for why this is no longer in `blocking`.
     let mut minor_drift: Vec<(String, String)> = Vec::new();
-    // (file name, declared major) for a user-tier config whose schema MAJOR is
-    // older than the binary's: the 4.0 major broke old documents (a refused
-    // `panel` key, checked step config), and this points at the file.
     let mut older_major: Vec<(String, u32)> = Vec::new();
 
     for id in &ids {
@@ -6928,9 +5188,7 @@ pub fn check_mission_config_registry(catalog: &darkmux_crew::mission_config::Kin
                 let findings = loaded.config.validate_with(catalog);
                 let errors: Vec<_> =
                     findings.iter().filter(|f| f.severity == FindingSeverity::Error).collect();
-                // (#3035) A schema NEWER than this binary reads is refused by the
-                // user-file gate and reported by that check, once; this one
-                // keeps only the drift that gate does not own.
+                // The user-file gate refuses these and reports them once. Why: #3035.
                 let is_newer = loaded.config.schema_version.as_deref().is_some_and(|v| {
                     darkmux_types::data_version::is_newer(
                         &serde_json::Value::String(v.to_string()),
@@ -6958,33 +5216,7 @@ pub fn check_mission_config_registry(catalog: &darkmux_crew::mission_config::Kin
                         version_drift.iter().map(|f| f.to_string()).collect::<Vec<_>>().join("; ");
                     blocking.push((id.clone(), joined));
                 }
-                // (#2428) A USER-tier copy whose schema MINOR differs from
-                // the binary's still LOADS and VALIDATES cleanly — the
-                // mission-config schema is deliberately lenient-on-read
-                // (all-`Option` fields + `#[serde(flatten)] extras`). The
-                // two DIRECTIONS of that gap are NOT the same finding,
-                // though, and collapsing them is what #2428's first pass got
-                // wrong:
-                //
-                // TRAILING (`doc_minor < bin_minor`) — the document is OLDER
-                // than the binary. Every field it names is one this build
-                // already understands; the version number is just stale.
-                // #1917/#1648 treated this as blocking and it produced 13
-                // FALSE "issues" on a real machine (#2428): operator-authored
-                // configs with no built-in counterpart and no retired
-                // vocabulary, every one launching clean under `mission launch
-                // <id> --dry-run`, read as doctor failures purely because
-                // their declared number was old. A doctor line the operator
-                // cannot act on is noise (#2425/#2411's same lesson), so this
-                // direction is INFORMATIONAL only.
-                //
-                // LEADING (`doc_minor > bin_minor`) — the document is NEWER
-                // than the binary. Not judged here (#3035): the user-file
-                // gate refuses it ("written by a newer darkmux ... Upgrade
-                // darkmux."), `mission launch` fails at preflight, and the
-                // `user file keys` check carries that one message. This
-                // check used to warn that a run "would still complete
-                // green", which contradicted the refusal.
+                // An older minor still loads, so it is informational, never an issue. Why: #2428.
                 if loaded.source == mission_config::MissionConfigSource::User {
                     match user_schema_drift(loaded.config.schema_version.as_deref()) {
                         SchemaDrift::None => {}
@@ -7007,12 +5239,7 @@ pub fn check_mission_config_registry(catalog: &darkmux_crew::mission_config::Kin
         }
     }
 
-    // The informational notes belong to BOTH outcomes. They used to be
-    // rendered only inside the `blocking.is_empty()` arm, which dropped them
-    // exactly when an operator is most likely reading this check — one
-    // unrelated config with an empty `name` erased every other config's note,
-    // including the drift note whose stated justification is "so an operator
-    // chasing a specific field can still find it".
+    // Notes show whether or not another config has a blocking finding. Why: #2502.
     let mut notes = String::new();
     if !kind_warning_ids.is_empty() {
         notes.push_str(&format!(
@@ -7040,10 +5267,7 @@ pub fn check_mission_config_registry(catalog: &darkmux_crew::mission_config::Kin
         Check {
             name: "mission config registry".into(),
             status: Status::Warn,
-            // `blocking` holds one entry per FINDING GROUP, not per config
-            // (one document can contribute a structural-error entry AND a
-            // schema-drift entry), so the count is worded as issues, never
-            // as a config count (#1284 review round 1).
+            // One entry per finding group, so the count says issues, not configs. Why: #1284.
             message,
             hint: Some(
                 "fix the named document(s) under `~/.darkmux/mission-configs/<id>.json` (or, for \
@@ -7062,9 +5286,6 @@ pub fn check_mission_config_registry(catalog: &darkmux_crew::mission_config::Kin
     }
 }
 
-/// (#3207) The row an LM Studio check reports when the registry declares
-/// nothing that needs LM Studio: every profile model and the utility binding
-/// are on endpoints darkmux does not manage (`ProfileRegistry::needs_lmstudio`).
 fn lmstudio_unneeded_check(name: &str) -> Check {
     Check {
         name: name.into(),
@@ -7076,11 +5297,9 @@ fn lmstudio_unneeded_check(name: &str) -> Check {
     }
 }
 
-/// (#3207) Whether the profile registry loads and declares nothing that needs
-/// LM Studio. A registry that does not load says nothing either way (`false`).
+/// `false` when the registry does not load. Why: #3207.
 fn lmstudio_unneeded() -> bool {
-    // Quiet: the `profile registry` row already announces a quarantine, and
-    // this runs for several rows (#316).
+    // Quiet, since the `profile registry` row already announces a quarantine. Why: #316.
     darkmux_profiles::profiles::load_registry_quiet(None).is_ok_and(|l| !l.registry.needs_lmstudio())
 }
 
@@ -7088,17 +5307,8 @@ fn check_lms_binary() -> Check {
     lms_binary_status(lmstudio_unneeded())
 }
 
-/// [`check_lms_binary`] with the registry's answer supplied: when nothing needs
-/// LM Studio, a missing `lms` is not a failure (#3207).
 fn lms_binary_status(lmstudio_unneeded: bool) -> Check {
-    // (#2149) Resolved through `config_access::lms_bin()` — the ONE place
-    // `env(DARKMUX_LMS_BIN) > config.lms_bin > "lms"` precedence lives.
-    // This check previously read `DARKMUX_LMS_BIN` directly and never saw
-    // `config.lms_bin` at all, so an operator whose config named an
-    // out-of-PATH `lms` (e.g. `~/.lmstudio/bin/lms`) got a false FAIL here
-    // even though the daemon itself reached LMStudio fine.
-    // (#316 stage 3.7) Asked of the engine facade, which resolves it the same
-    // way; every engine is reached through a binary until stage 4.
+    // Through the engine facade, so `config.lms_bin` counts as well as the env var. Why: #2149.
     let (bin, source) = darkmux_profiles::engine::lmstudio()
         .binary()
         .expect("the local engine is reached through a binary until stage 4 of #316");
@@ -7107,10 +5317,7 @@ fn lms_binary_status(lmstudio_unneeded: bool) -> Check {
         darkmux_types::config_access::Source::Config => " (via config.lms_bin)",
         darkmux_types::config_access::Source::BuiltIn => "",
     };
-    // A value containing a path separator is a path, not a PATH-searchable
-    // command name — `which()` searches PATH entries; checking a path
-    // directly against the filesystem is the correct lookup, and doesn't
-    // depend on `PATH` being set at all in the calling process.
+    // A value with a slash is a path, not a name to search PATH for. Why: #2149.
     let (found, how) = if bin.contains('/') {
         let p = std::path::Path::new(&bin);
         (p.is_file() && is_executable(p), "at that path")
@@ -7154,11 +5361,7 @@ fn check_models_loaded() -> Check {
     models_loaded_status(engine::local().loaded(), registry.as_ref())
 }
 
-/// Pure decision for [`check_models_loaded`]. (Contract 4) It passes only
-/// when an instance darkmux loaded is resident: copies the operator loaded
-/// are never dispatched to, so they alone warn. `registry` (when it loads)
-/// names the explicit identifiers profiles declare, which are darkmux's
-/// loads too, and the model the remedy's exact load command names.
+/// Contract 4: copies the operator loaded are never dispatched to, so on their own they warn.
 fn models_loaded_status(
     loaded: anyhow::Result<Vec<darkmux_types::LoadedModel>>,
     registry: Option<&darkmux_types::ProfileRegistry>,
@@ -7194,8 +5397,7 @@ fn models_loaded_status(
             message: "no models loaded in LMStudio".into(),
             hint: Some(models_load_hint(registry)),
         },
-        // (#316) The engine cannot say (a server with no residency report):
-        // not a failure, and never "nothing loaded".
+        // An engine with no residency report is not a failure, and never "nothing loaded". Why: #316.
         Err(e) if engine::is_not_reported(&e) => not_applicable("models loaded", &e.to_string()),
         Err(e) => Check {
             name: "models loaded".into(),
@@ -7206,8 +5408,7 @@ fn models_loaded_status(
     }
 }
 
-/// Whether darkmux loaded `m`: a `darkmux:` identifier, or the explicit
-/// `identifier` a profile model declares (the namespace opt-out).
+/// An explicit `identifier` in a profile is the namespace opt-out, and still darkmux's load. Why: #3648.
 fn darkmux_loaded(m: &darkmux_types::LoadedModel, registry: Option<&darkmux_types::ProfileRegistry>) -> bool {
     darkmux_profiles::ownership::is_darkmux_owned(&m.identifier)
         || registry.is_some_and(|r| {
@@ -7215,9 +5416,6 @@ fn darkmux_loaded(m: &darkmux_types::LoadedModel, registry: Option<&darkmux_type
         })
 }
 
-/// The `models loaded` remedy: a dispatch loads what it needs; by hand, the
-/// exact namespaced load of the default profile's default model when it runs
-/// on LM Studio, else the command's shape.
 fn models_load_hint(registry: Option<&darkmux_types::ProfileRegistry>) -> String {
     let by_hand = default_lmstudio_model(registry).map_or_else(
         || "`lms load <model-key> --context-length <its n_ctx> --identifier darkmux:<model-key>`".to_string(),
@@ -7230,8 +5428,7 @@ fn models_load_hint(registry: Option<&darkmux_types::ProfileRegistry>) -> String
     )
 }
 
-/// The default profile's default model, when it runs on LM Studio: the
-/// remedy names an `lms load`, which only LM Studio runs.
+/// Only LM Studio runs `lms load`. Why: #3648.
 fn default_lmstudio_model(
     registry: Option<&darkmux_types::ProfileRegistry>,
 ) -> Option<(&str, &darkmux_types::ProfileModel)> {
@@ -7241,17 +5438,13 @@ fn default_lmstudio_model(
     (pm.endpoint_kind().ok() == Some(lmstudio)).then_some((name, pm))
 }
 
-/// (#590) A profile's default model (`default_model`, or its first model):
-/// the one doctor's residency rows read for that profile. Not a model
-/// choice for a dispatch, which selects through `target::resolve_in`.
+/// Not a dispatch's model choice, which is `target::resolve_in`. Why: #590.
 fn profile_default_model(profile: &darkmux_types::Profile) -> Option<&darkmux_types::ProfileModel> {
     let id = profile.default_model_id()?;
     profile.models.iter().find(|m| m.id == id)
 }
 
 fn check_profile_loaded_match() -> Check {
-    // (#316) Nothing here runs on LM Studio (every model is on the default
-    // engine or another unmanaged endpoint): not checked, as `lms binary`.
     if lmstudio_unneeded() {
         return lmstudio_unneeded_check("profile match");
     }
@@ -7290,16 +5483,11 @@ fn check_profile_loaded_match() -> Check {
     profile_match_status(&registry.registry, &loaded)
 }
 
-/// Pure decision for [`check_profile_loaded_match`] over a non-empty
-/// `loaded`. (Contract 4) A profile matches only when its default model is
-/// resident as a dispatch would use it ([`darkmux_reuses`]); one resident
-/// only as a copy darkmux did not load, or as darkmux's own below the
-/// profile's window, is named with the exact fix.
+/// Contract 4: a profile matches only when a dispatch would use its resident default model as it is.
 fn profile_match_status(registry: &darkmux_types::ProfileRegistry, loaded: &[darkmux_types::LoadedModel]) -> Check {
     let mut matching: Vec<&str> = Vec::new();
     let mut near: Vec<(String, String)> = Vec::new();
     for (name, profile) in &registry.profiles {
-        // (#590) The profile's default model is the load-bearing match.
         let Some(pm) = profile_default_model(profile) else { continue };
         match standing(name, pm, loaded) {
             Standing::Usable => matching.push(name),
@@ -7318,18 +5506,13 @@ fn profile_match_status(registry: &darkmux_types::ProfileRegistry, loaded: &[dar
     no_profile_match(&near)
 }
 
-/// How a profile's default model stands in what LM Studio holds.
 enum Standing {
     /// A dispatch would use a resident instance as it is.
     Usable,
-    /// No instance of it is resident.
     Absent,
-    /// It is resident, but not as a dispatch would use it: `why`, and the
-    /// exact `fix`.
     Unusable { why: String, fix: String },
 }
 
-/// How `pm` (profile `name`'s default model) stands in `loaded`.
 fn standing(name: &str, pm: &darkmux_types::ProfileModel, loaded: &[darkmux_types::LoadedModel]) -> Standing {
     use darkmux_crew::dispatch_internal::PreflightDecision;
     let load = profile_model_load_command(pm);
@@ -7358,8 +5541,6 @@ fn standing(name: &str, pm: &darkmux_types::ProfileModel, loaded: &[darkmux_type
     }
 }
 
-/// The `profile match` warning when no profile matches, naming each default
-/// model that is resident but not as a dispatch would use it.
 fn no_profile_match(near: &[(String, String)]) -> Check {
     if near.is_empty() {
         return Check {
@@ -7387,25 +5568,15 @@ fn no_profile_match(near: &[(String, String)]) -> Check {
     }
 }
 
-/// (#680) The internal Docker-bounded runtime is the ONLY dispatch path for
-/// `dispatch` and `lab run` (#1405 removed the legacy `openclaw`
-/// shell-out runtime), but nothing else in doctor surfaces it — a fresh
-/// operator otherwise gets an all-green doctor and only learns the Docker
-/// requirement when their first dispatch bails at the dispatch-time preflight.
-/// Reuses that preflight's probe (`dispatch_internal::docker_runtime_status`)
-/// so the image tag + probe logic have one home. Warn (not Fail) so a
-/// `swap`/`status`/`profiles`-only operator (no dispatching yet) isn't
-/// blocked by a doctor check for a capability they haven't used.
+/// A Warn, not a Fail: an operator who has not dispatched yet may not need Docker. Why: #680.
 fn check_docker_runtime() -> Check {
-    // (#2923) See `check_runtime_image_freshness`: no host Docker from unit
-    // tests; `docker_status_to_check` is tested directly.
+    // Unit tests never reach the host's Docker. Why: #2923.
     if cfg!(test) {
         return not_applicable("docker runtime", "Docker is not probed from unit tests");
     }
     docker_status_to_check(darkmux_crew::dispatch_internal::docker_runtime_status())
 }
 
-/// Pure status → Check mapping (unit-testable without Docker on the host).
 fn docker_status_to_check(status: darkmux_crew::dispatch_internal::DockerRuntimeStatus) -> Check {
     use darkmux_crew::dispatch_internal::{
         ghcr_runtime_image, DockerRuntimeStatus as S, RUNTIME_IMAGE,
@@ -7463,8 +5634,7 @@ fn docker_status_to_check(status: darkmux_crew::dispatch_internal::DockerRuntime
             message: format!("couldn't probe the Docker runtime image: {e}"),
             hint: None,
         },
-        // (#2923) Dispatch would refuse this image rather than pull, so doctor
-        // says the same thing dispatch will.
+        // Dispatch refuses this image rather than pull it, so doctor says the same. Why: #2923.
         S::ImageRefused(refusal) => Check {
             name,
             status: Status::Warn,
@@ -7476,25 +5646,13 @@ fn docker_status_to_check(status: darkmux_crew::dispatch_internal::DockerRuntime
     }
 }
 
-// ─── darkmux version vs latest GitHub release (issue #13) ─────────────
 
 const DARKMUX_RELEASES_URL: &str =
     "https://api.github.com/repos/kstrat2001/darkmux/releases/latest";
-/// curl timeout in seconds. Short so the check doesn't stall `darkmux
-/// doctor` on a flaky network — `(skipped: offline)` is the right
-/// outcome here, not a long block.
+/// Short, so a flaky network does not stall doctor.
 const DARKMUX_RELEASE_FETCH_TIMEOUT_SECS: &str = "5";
 
-/// Operator-facing doctor check: is the installed `darkmux` behind the
-/// latest GitHub release? Network-touched; opt-out via
-/// `DARKMUX_CHECK_UPDATES=0` for offline/CI environments.
-///
-/// Verdict tiers (per issue #13's spec):
-///   - Pass — installed == latest, or installed > latest (dev build)
-///   - Warn — installed < latest (minor / patch behind)
-///   - Fail — installed < latest (major behind — schema break possible)
-///   - Pass (skipped) — opt-out, offline, no releases tagged yet, or
-///     the response was unparseable
+/// A major version behind fails, since a schema may have changed; offline or unreadable passes. Why: #13.
 fn check_darkmux_version_vs_latest_release() -> Check {
     const NAME: &str = "darkmux version vs latest release";
     let skip = |reason: &str| Check {
@@ -7505,9 +5663,6 @@ fn check_darkmux_version_vs_latest_release() -> Check {
     };
     let installed = env!("CARGO_PKG_VERSION");
 
-    // Operator-respect: explicit opt-out beats the network call. Resolves
-    // env(DARKMUX_CHECK_UPDATES, opt-out) > config.runtime.check_updates > true
-    // (#661 Slice 4).
     if !darkmux_types::config_access::check_updates() {
         return skip("update check disabled (DARKMUX_CHECK_UPDATES / config)");
     }
@@ -7518,15 +5673,9 @@ fn check_darkmux_version_vs_latest_release() -> Check {
     }
 }
 
-/// (#1603) How long a fetched release tag is reused before doctor asks GitHub
-/// again. Unauthenticated, the API allows 60 requests an hour per IP, and
-/// doctor in a loop or behind a panel would spend them: an hour holds any loop
-/// to one call an hour, and a release (whose tap sync is dispatched at once)
-/// still shows within the hour.
+/// Unauthenticated, GitHub allows 60 requests an hour per IP. Why: #1603.
 const RELEASE_CHECK_CACHE_MS: u64 = 60 * 60 * 1000;
 
-/// Where the last fetched release tag is kept: darkmux's own run state, not
-/// a user file.
 fn release_check_cache_path() -> PathBuf {
     darkmux_types::paths::user_root_guarded().join("run").join("release-check.json")
 }
@@ -7537,10 +5686,7 @@ fn unix_now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The latest release tag: the cached one while it is fresh at `now_ms` and
-/// was fetched by this same `installed` version (an upgrade asks again, so it
-/// never reads an older "latest released"), else `fetch`'s, which is then
-/// cached. A failed fetch is never cached, so the next run asks again.
+/// An upgrade asks again, and a failed fetch is never cached. Why: #1603.
 fn latest_release_tag_cached(
     cache: &std::path::Path,
     now_ms: u64,
@@ -7555,9 +5701,7 @@ fn latest_release_tag_cached(
     Ok(tag)
 }
 
-/// The cached tag in `text` when it was fetched less than
-/// [`RELEASE_CHECK_CACHE_MS`] before `now_ms` by this same `installed`
-/// version. A stamp after `now_ms` (the clock went back) is not fresh.
+/// A stamp after `now_ms` (the clock went back) is not fresh.
 fn fresh_cached_tag(text: &str, now_ms: u64, installed: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     if v.get("installed")?.as_str()? != installed {
@@ -7576,10 +5720,7 @@ fn write_release_check_cache(cache: &std::path::Path, tag: &str, now_ms: u64, in
     std::fs::write(cache, serde_json::json!({"tag": tag, "fetched_at_ms": now_ms, "installed": installed}).to_string())
 }
 
-/// Shell out to `curl` for the GitHub releases API. Avoids adding a
-/// reqwest-class dep for a single GET — `curl` is on every macOS and
-/// most Linux installs by default. CLAUDE.md: "Don't add dependencies
-/// casually."
+/// `curl` rather than an HTTP dependency for one GET.
 fn fetch_latest_release_tag() -> Result<String, String> {
     let output = Command::new("curl")
         .args([
@@ -7603,9 +5744,7 @@ fn fetch_latest_release_tag() -> Result<String, String> {
     }
     let json: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("response parse: {e}"))?;
-    // GitHub returns `{"message": "Not Found"}` for repos that have no
-    // releases tagged. Match it explicitly so the operator sees an
-    // honest "no releases tagged yet" rather than a parse error.
+    // GitHub's reply for a repository with no releases.
     if let Some(msg) = json.get("message").and_then(|v| v.as_str()) {
         if msg.eq_ignore_ascii_case("not found") {
             return Err("no releases tagged yet".into());
@@ -7619,10 +5758,7 @@ fn fetch_latest_release_tag() -> Result<String, String> {
     Ok(tag.trim_start_matches('v').to_string())
 }
 
-/// Pure verdict logic — extracted so tests pin the matrix without a
-/// network round-trip. `installed` and `latest` are the bare semver
-/// strings (no `v` prefix); `name` is the doctor-check label so the
-/// function can build a fully-shaped `Check` directly.
+/// `installed` and `latest` carry no `v` prefix.
 fn classify_version_vs_latest(installed: &str, latest: &str, name: &str) -> Check {
     let (Some(inst), Some(lat)) = (parse_semver(installed), parse_semver(latest)) else {
         return Check {
@@ -7664,16 +5800,13 @@ fn classify_version_vs_latest(installed: &str, latest: &str, name: &str) -> Chec
     }
 }
 
-/// Tolerant semver parser — drops `v` prefix, parses major.minor.patch
-/// as `u32`, ignores any pre-release / build-metadata suffix on the
-/// patch segment. `0.4.0-beta.1` parses as `(0, 4, 0)`.
+/// Drops a `v` prefix and any suffix: `0.4.0-beta.1` reads as `(0, 4, 0)`.
 fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
     let s = s.trim().trim_start_matches('v');
     let mut parts = s.splitn(3, '.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch_seg = parts.next()?;
-    // Strip pre-release / build-metadata so e.g. `0-beta.1` reads as `0`.
     let patch_digits: String = patch_seg
         .chars()
         .take_while(|c| c.is_ascii_digit())
@@ -7682,9 +5815,7 @@ fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-/// Default headroom we reserve outside the AI working set — covers macOS
-/// itself, Finder, lightweight background processes. Empirical: 1–2 GB is
-/// the right shape on Apple Silicon idle.
+/// For macOS and light background processes, which take 1 to 2 GB on an idle Apple Silicon Mac.
 const RAM_SAFETY_MARGIN_GB: u64 = 2;
 const RAM_PASS_THRESHOLD_GB: u64 = 25;
 const RAM_WARN_THRESHOLD_GB: u64 = 10;
@@ -7702,9 +5833,7 @@ fn check_ram_headroom() -> Check {
         }
     };
 
-    // What's already mapped to AI counts toward the real budget — it's
-    // memory the operator has *already chosen* to spend on AI, not a
-    // contention pressure to subtract. See issue #67.
+    // Memory a loaded model holds is already spent on AI, so it counts toward the budget. Why: #67.
     let loaded_models_size_gb = engine::local().loaded()
         .map(|models| {
             models
@@ -7717,12 +5846,6 @@ fn check_ram_headroom() -> Check {
     classify_ram_headroom(reclaimable_gb, loaded_models_size_gb, RAM_SAFETY_MARGIN_GB)
 }
 
-/// Pure verdict logic for the RAM headroom check. Extracted so the
-/// formula can be unit-tested without an `lms` / `vm_stat` round-trip.
-///
-/// `real_headroom = reclaimable + resident − safety_margin` — the budget
-/// available to the operator for AI work, including memory already
-/// committed to a loaded model.
 fn classify_ram_headroom(
     reclaimable_gb: u64,
     loaded_models_size_gb: f64,
@@ -7771,14 +5894,7 @@ fn classify_ram_headroom(
     }
 }
 
-/// Predictive sibling to `check_ram_headroom`: answers *"will loading the
-/// rest of the active profile fit, or will it swap?"* Skips quietly when
-/// there's nothing meaningful to predict (no profile, no match, profile
-/// already fully resident). See issue #70 thread A for the operator-facing
-/// motivation — pre-#68 doctor under-reported drift after a swap-load
-/// sequence; post-#68 we can call it out before the operator hits it.
-/// (#316) [`check_ram_headroom_load_projection`] when something here loads
-/// on LM Studio; as `lms binary`, not checked when nothing does.
+/// Says before a load whether the rest of the active profile fits. Why: #70.
 fn check_load_projection() -> Check {
     if lmstudio_unneeded() {
         return lmstudio_unneeded_check("RAM headroom (load projection)");
@@ -7786,7 +5902,6 @@ fn check_load_projection() -> Check {
     check_ram_headroom_load_projection(darkmux_platform::current())
 }
 
-/// The load-projection row, reading free memory from `platform` (#3281).
 fn check_ram_headroom_load_projection(platform: &dyn darkmux_platform::Platform) -> Check {
     const NAME: &str = "RAM headroom (load projection)";
     let skip = |reason: &str| Check {
@@ -7815,8 +5930,7 @@ fn check_ram_headroom_load_projection(platform: &dyn darkmux_platform::Platform)
     let unloaded: Vec<&darkmux_types::ProfileModel> = profile
         .models
         .iter()
-        // (Contract 4) A copy darkmux did not load, or darkmux's own below
-        // the model's window, is still to load: a dispatch loads its own.
+        // Contract 4: a dispatch loads its own instance, so any other copy is still to load.
         .filter(|pm| !darkmux_reuses(pm, &loaded))
         .collect();
     if unloaded.is_empty() {
@@ -7828,10 +5942,7 @@ fn check_ram_headroom_load_projection(platform: &dyn darkmux_platform::Platform)
         };
     }
 
-    // Catalog lookup for the unloaded models' on-disk sizes. Best-effort:
-    // we don't error if the catalog query fails — the projection just
-    // reports "size unknown" for those entries and the operator sees the
-    // partial picture rather than a missing check.
+    // Best effort: a model with no catalog size is reported as unknown.
     let catalog = engine::lmstudio().catalog().unwrap_or_default();
     let mut total_unloaded_gb = 0.0_f64;
     let mut freed_gb = 0.0_f64;
@@ -7850,15 +5961,11 @@ fn check_ram_headroom_load_projection(platform: &dyn darkmux_platform::Platform)
         None => return skip("could not read reclaimable memory on this machine"),
     };
 
-    // A reload unloads darkmux's undersized instance before it loads the new
-    // one, so what that instance holds is reclaimable for the load.
+    // A reload unloads the undersized instance first, so its memory counts as free. Why: #3648.
     load_projection_verdict(reclaimable_gb + freed_gb, total_unloaded_gb, &pending, profile_name, unsized_count)
 }
 
-/// [`classify_load_projection`], knowing how many pending models the catalog
-/// could not size (#3780). Each counts as 0 GB, so a total with one is only a
-/// lower bound: a Pass on it is not earned and becomes a Warn naming why. A
-/// Fail or Warn on the sized part alone stands.
+/// A model with no known size counts as 0 GB, so a Pass on that total becomes a Warn. Why: #3780.
 fn load_projection_verdict(
     reclaimable_gb: f64,
     total_unloaded_gb: f64,
@@ -7887,9 +5994,7 @@ fn load_projection_verdict(
     }
 }
 
-/// One model the projection still has to load: its catalog size (0 when
-/// unknown), the memory its load frees first (what darkmux's undersized
-/// instance holds, unloaded before a reload), and how the summary names it.
+/// Its size in GB (0 when unknown), the GB its load frees first, and its name in the summary.
 fn pending_load(
     pm: &darkmux_types::ProfileModel,
     catalog: &[darkmux_profiles::engine::ModelMeta],
@@ -7912,14 +6017,7 @@ fn pending_load(
     (size_gb, held, format!("{named}, reloads `{stale_identifier}`, freeing ~{held:.1} GB"))
 }
 
-/// Pure verdict logic for the load-projection check. Extracted so the
-/// formula can be unit-tested without `lms` / `vm_stat` / registry I/O.
-///
-/// Compares `reclaimable_gb` against `total_unloaded_gb + safety_margin`:
-/// - Fail when reclaimable < unloaded total (load *will* swap or OOM)
-/// - Warn when reclaimable - unloaded total < safety margin (load fits
-///   but leaves no breathing room for KV growth)
-/// - Pass otherwise
+/// Inside the margin the load fits but leaves no room for the KV cache to grow, so it warns. Why: #70.
 fn classify_load_projection(
     reclaimable_gb: f64,
     total_unloaded_gb: f64,
@@ -7970,11 +6068,7 @@ fn classify_load_projection(
     }
 }
 
-/// Pick the active profile from a registry given currently-loaded models.
-/// Prefers the registry's `default_profile` when it matches; otherwise the
-/// first profile whose primary model is resident as a dispatch would use it
-/// ([`darkmux_reuses`], the rule [`profile_match_status`] matches on), so
-/// the two checks agree on what "active" means.
+/// [`profile_match_status`] matches by the same rule, so both agree on which profile is active. Why: #3648.
 fn pick_active_profile<'a>(
     registry: &'a darkmux_profiles::profiles::LoadedRegistry,
     loaded: &[darkmux_types::LoadedModel],
@@ -8000,9 +6094,7 @@ fn pick_active_profile<'a>(
 fn platform_and_provider_status(hw: &hardware::HardwareSpec) -> Check {
     let provider = heuristics::active_provider(hw);
     let summary = hw.one_line_summary();
-    // Pass when a non-generic provider claims the hardware (i.e. we have
-    // validated rules for it). Warn when only generic matched — heuristics
-    // will work but suggestions are unvalidated for this platform.
+    // Only the generic provider matched: its suggestions are unvalidated on this hardware.
     if provider.is_generic() {
         Check {
             name: "platform / heuristics".into(),
@@ -8074,57 +6166,14 @@ fn check_power_state() -> Check {
     power_state_status(read_power_source(), cfg!(target_os = "macos"))
 }
 
-/// Name of the mission-envelope readability check (#1881).
 const MISSION_ENVELOPE_READABILITY_CHECK_NAME: &str = "mission envelope readability";
 
-/// (#1881) Every mission dir's `envelope.json`, read the same way
-/// `crates/darkmux-serve/src/runs.rs`'s `mission_run_status` reads it
-/// (`darkmux_crew::lifecycle::load_envelope`), and named LOUDLY when this
-/// binary cannot fully resolve one. This is exactly the contract-registry
-/// item 5 obligation ("complaints are LOUD in `darkmux doctor`") applied to
-/// the specific failure `mission_run_status` used to swallow: an envelope a
-/// NEWER darkmux wrote (a `status`/`outcome` value this binary's enums
-/// don't recognize yet) rendered as a silent, completed, green run on the
-/// dashboard instead of surfacing anywhere. Doctor is where schema drift
-/// between fleet machines (CLAUDE.md's "cross-system contracts" — the
-/// laptop on a `cargo install`ed main, the Studio on brew/stable) is
-/// supposed to be named.
-///
-/// Scope: this scans every directory under `missions_dir()`, regardless of
-/// the owning mission's `MissionStatus` — a mission's `mission.json` isn't
-/// even loaded here, only its sibling `envelope.json`. A mission with no
-/// `envelope.json` at all (`Ok(None)`) is not drift — see `load_envelope`'s
-/// own doc — and is not reported here. In practice this means an envelope
-/// left behind by an Aborted or still-Active mission can also be named
-/// (`mission_run_status` never reads an Aborted mission's envelope at
-/// all — `crates/darkmux-serve/src/runs.rs`'s `MissionStatus::Aborted`
-/// arm — so that specific case warns here without ever affecting the
-/// dashboard); harmless, since this check only ever WARNS, never fails,
-/// but worth knowing before assuming every name here is dashboard-visible.
-///
-/// (#1881, second half) `MissionOutcomeStatus`/`RunOutcome` later gained
-/// `#[serde(other)]` catch-alls so a genuinely NEW variant no longer fails
-/// the whole `serde_json::from_str` — an envelope carrying one now returns
-/// `Ok(Some(envelope))`, not `Err`. That's real progress, but the two
-/// fields mean different things for the dashboard (see
-/// `crates/darkmux-crew/src/envelope.rs`'s own doc on `MissionOutcomeStatus`
-/// vs. `RunOutcome` leniency), so this check reports them as two SEPARATE
-/// buckets rather than folding both into "could not parse":
-///   - `status: Unknown` — `mission_run_status` renders this
-///     `RunStatus::Unparseable`, same severity as a hard `Err`. Reported
-///     alongside hard parse failures.
-///   - `outcome: Some(RunOutcome::Unknown)` with a KNOWN `status` — the
-///     dashboard renders this run correctly (by its real, known status);
-///     only the docket-coverage DETAIL is unrecognized. Reported
-///     separately, so the message never implies a dashboard row is wrong
-///     when it isn't.
+/// Scans every mission directory, so an aborted mission's envelope can be named too. Why: #1881.
 fn check_mission_envelope_readability() -> Check {
     let missions_root = darkmux_crew::loader::missions_dir();
-    // Renders `RunStatus::Unparseable` on the dashboard — a hard parse
-    // `Err`, or an `Ok(Some(_))` whose `status` itself is the catch-all.
+    // Includes an unknown `status`: the dashboard shows both as unparseable.
     let mut unparseable: Vec<String> = Vec::new();
-    // Renders correctly (by its known `status`) but carries an
-    // unrecognized `outcome` detail — narrower drift, no dashboard impact.
+    // The dashboard row is right; only the `outcome` detail is unknown.
     let mut outcome_drift: Vec<String> = Vec::new();
     let mut readable_count = 0u32;
     if let Ok(entries) = std::fs::read_dir(&missions_root) {
@@ -8137,28 +6186,11 @@ fn check_mission_envelope_readability() -> Check {
                 continue;
             };
             match darkmux_crew::lifecycle::load_envelope(mission_id) {
-                // (#1881) `status` itself is now lenient on read
-                // (`MissionOutcomeStatus`'s `#[serde(other)]` catch-all —
-                // see `crates/darkmux-crew/src/envelope.rs`) so a `status`
-                // value this binary doesn't recognize no longer fails this
-                // `Ok(Some(_))` arm the way it did before that leniency
-                // landed. It is still exactly the schema-drift condition
-                // this check exists to name — the JSON parsed, but this
-                // binary genuinely does not understand what the run's
-                // outcome was — so it's reported the same way a hard parse
-                // failure is, not silently folded into "readable."
                 Ok(Some(envelope)) if envelope.status == darkmux_crew::envelope::MissionOutcomeStatus::Unknown => {
                     unparseable.push(format!("{mission_id} (unrecognized status)"));
                 }
                 Ok(Some(envelope)) => {
                     readable_count += 1;
-                    // (#1881, QA-caught) `outcome` has its OWN, separate
-                    // leniency (`RunOutcome::Unknown`) that a known `status`
-                    // does not cover — without this arm, an envelope with a
-                    // real status but an unrecognized outcome DETAIL was
-                    // silently counted as fully clean, the one shape of
-                    // drift this check couldn't name.
-                    // `RunOutcome::is_unknown` exists for exactly this read.
                     if envelope.outcome.as_ref().is_some_and(|o| o.is_unknown()) {
                         outcome_drift.push(mission_id.to_string());
                     }
@@ -8208,7 +6240,6 @@ fn check_mission_envelope_readability() -> Check {
     }
 }
 
-// ─── Helpers ────────────────────────────────────────────────────────────
 
 fn which(cmd: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
@@ -8237,53 +6268,36 @@ fn is_executable(p: &std::path::Path) -> bool {
     }
 }
 
-/// Shim exposing `read_reclaimable_gb` to other modules — kept narrow
-/// (just the GB count, no doctor framing) so `serve` can read RAM
-/// headroom for /machine/specs without depending on the doctor's
-/// classify-into-status flow. (#275)
+/// For `serve`'s /machine/specs. Why: #275.
 pub fn reclaimable_gb_for_specs() -> Option<u64> {
     read_reclaimable_gb()
 }
 
-/// Same shim shape for the safety-margin constant — exposes the
-/// doctor's per-machine reserve so callers compute the same
-/// real-headroom expression. (#275)
+/// Lets callers compute the same headroom. Why: #275.
 pub const RAM_SAFETY_MARGIN_GB_FOR_SPECS: u64 = RAM_SAFETY_MARGIN_GB;
 
-/// The AI-available RAM in bytes: the same `reclaimable + resident −
-/// safety_margin` figure the `RAM headroom` row reports, floored at 0.
-/// `None` when the platform can't read reclaimable memory. One computation for
-/// every caller: `serve`'s /machine/specs and `init`'s utility window (#3020).
+/// Floored at 0; `None` when reclaimable memory cannot be read. `serve` and `init` share it. Why: #3020.
 pub fn ai_headroom_bytes() -> Option<u64> {
     ai_headroom_bytes_with(&engine::local().loaded().unwrap_or_default())
 }
 
-/// [`ai_headroom_bytes`] for residents the caller already read, so a caller
-/// holding a listing doesn't spawn `lms ps` again (#3428). An unknown listing
-/// is passed as empty, as [`ai_headroom_bytes`] treats one.
+/// Spares a caller that holds a listing another `lms ps`; pass an unknown listing as empty. Why: #3428.
 pub fn ai_headroom_bytes_with(resident: &[darkmux_types::LoadedModel]) -> Option<u64> {
     let resident_gb = resident.iter().filter_map(|m| darkmux_types::size::parse_size_gb(&m.size)).sum::<f64>();
     headroom_bytes_from(read_reclaimable_gb(), resident_gb, RAM_SAFETY_MARGIN_GB)
 }
 
-/// The arithmetic of [`ai_headroom_bytes`], pure: `reclaimable + resident −
-/// safety` GiB in bytes, rounded to the nearest byte and clamped at 0.
-/// `None` when the reclaimable figure could not be read.
 fn headroom_bytes_from(reclaimable_gb: Option<u64>, resident_gb: f64, safety_gb: u64) -> Option<u64> {
     let real_gb = (reclaimable_gb? as f64) + resident_gb - (safety_gb as f64);
-    // A float-to-int `as` cast saturates, so a negative figure is 0, never a
-    // wrap; the test pins it.
+    // A float-to-int `as` cast saturates, so a negative figure becomes 0.
     Some((real_gb * 1024.0 * 1024.0 * 1024.0).round() as u64)
 }
 
-/// The host's reclaimable memory in whole GiB, rounded down: the one figure
-/// every memory decision reads (`darkmux_types::residency_lock::reclaimable_bytes`,
-/// #3511), never an OS check here.
+/// In whole GiB. The one figure every memory decision reads, never an OS check here. Why: #3511.
 fn read_reclaimable_gb() -> Option<u64> {
     reclaimable_gb_from(darkmux_platform::current())
 }
 
-/// [`read_reclaimable_gb`] against a given platform, so a test can fake it.
 fn reclaimable_gb_from(platform: &dyn darkmux_platform::Platform) -> Option<u64> {
     darkmux_types::residency_lock::reclaimable_bytes_on(platform).map(|bytes| bytes / (1024 * 1024 * 1024))
 }
@@ -8313,21 +6327,9 @@ fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")
 }
 
-// ─── Result rendering ───────────────────────────────────────────────────
 
-/// (#2003) Render the registry's findings, stating each distinct explanation
-/// ONCE and naming every document it applies to.
-///
-/// Measured on a real machine: 15 mission configs each trailing the binary's
-/// schema by one minor produced 15 copies of the same ~600-character
-/// explanation — a 9,726-character check message that wrapped to roughly
-/// sixty lines of near-identical prose. That is one fact about fifteen
-/// documents, not fifteen facts, and rendering it per-document buries the
-/// single thing the operator has to act on.
-///
-/// The issue COUNT stays per-document (a group of five is still five issues),
-/// because that is what the operator is being told to fix; only the prose is
-/// shared. Groups keep first-seen order so the output is stable between runs.
+/// Prints each distinct explanation once, with every document it covers; the count stays per document.
+/// Why: #2003.
 fn summarize_findings(registered: usize, findings: &[(String, String)]) -> String {
     let mut order: Vec<&str> = Vec::new();
     let mut groups: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
@@ -8344,8 +6346,6 @@ fn summarize_findings(registered: usize, findings: &[(String, String)]) -> Strin
         .map(|text| {
             let ids = &groups[*text];
             match ids.len() {
-                // A lone finding reads better as `"id": explanation` — the
-                // shape this check has always used, kept for the common case.
                 1 => format!("\"{}\": {text}", ids[0]),
                 n => format!("{text} — affects {n} config(s): {}", ids.join(", ")),
             }
@@ -8359,18 +6359,8 @@ fn summarize_findings(registered: usize, findings: &[(String, String)]) -> Strin
     )
 }
 
-/// The width `doctor` renders to (#1995).
-///
-/// `COLUMNS` is what `crates/darkmux-serve/src/panel.rs` sets from the
-/// client's OWN measured panel width, and every other panel verb already
-/// honors it — `run list` went from a 60-char longest line at `COLUMNS=56` to
-/// 159 at `COLUMNS=200` while doctor emitted 2031 characters at both. That is
-/// why doctor was the one panel whose output ran off the screen: not a CSS
-/// problem, a verb that never answered the question it was asked.
-///
-/// Clamped rather than trusted: the band matches the daemon's own
-/// `clamp_cols`, with a 40 floor because this renderer reserves 27 columns
-/// for the marker and the name before the message even starts.
+/// The serve panel sets `COLUMNS` to the client's width. The floor is 40 because the marker and name
+/// take 27. Why: #1995.
 fn output_width() -> usize {
     std::env::var("COLUMNS")
         .ok()
@@ -8379,27 +6369,13 @@ fn output_width() -> usize {
         .unwrap_or(100)
 }
 
-/// Word-wrap `text` to `width`, indenting every line AFTER the first by
-/// `indent` spaces — a hanging indent, so a wrapped message stays visually
-/// attached to the check that owns it instead of running back to column zero.
-///
-/// Hand-rolled rather than pulling in `textwrap`: the dep set here is
-/// deliberately small (see CLAUDE.md), and this is the whole requirement.
-/// Operates on whitespace-separated words, so it is safe to run on raw text
-/// only — never on a string that already carries ANSI escapes, whose bytes
-/// would count toward the width. Every caller below styles AFTER wrapping.
-///
-/// A word longer than the budget is emitted on its own line and allowed to
-/// exceed it. Breaking mid-token would corrupt the paths, model ids and
-/// commands doctor prints, and dropping it would be worse; the loop must
-/// simply terminate, which it does because each iteration consumes a word.
+/// For raw text only: ANSI escapes would count toward the width. A word too long is never broken. Why: #1995.
 fn wrap_hanging(text: &str, width: usize, indent: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
 
     for word in text.split_whitespace() {
-        // The first line is laid out after a prefix the caller has already
-        // accounted for; continuations pay the hanging indent instead.
+        // The caller has already paid for the first line's prefix.
         let budget = if out.is_empty() { width } else { width.saturating_sub(indent) };
         if cur.is_empty() {
             cur.push_str(word);
@@ -8425,10 +6401,6 @@ fn wrap_hanging(text: &str, width: usize, indent: usize) -> Vec<String> {
         .collect()
 }
 
-/// Render one check as the lines that will be printed, wrapped to `width`.
-///
-/// Split out from [`print_check_line`] so the WRAP is testable without
-/// capturing stdout — the behavior under test is the geometry, not the IO.
 fn render_check_block(c: &Check, width: usize) -> Vec<String> {
     const NAME_COL: usize = 22;
     let marker = match c.status {
@@ -8436,9 +6408,7 @@ fn render_check_block(c: &Check, width: usize) -> Vec<String> {
         Status::Warn => darkmux_types::style::warn("⚠"),
         Status::Fail => darkmux_types::style::error("✗"),
     };
-    // "  " + marker + " " + name + " ". Measured from the NAME's real length
-    // so an over-long name pushes the wrap column right rather than silently
-    // overflowing the budget it was never charged for.
+    // The name's real length, so a long one moves the wrap column instead of overflowing.
     let head = 2 + 1 + 1 + c.name.chars().count().max(NAME_COL) + 1;
     let body = width.saturating_sub(head).max(20);
 
@@ -8455,18 +6425,12 @@ fn render_check_block(c: &Check, width: usize) -> Vec<String> {
     lines
 }
 
-/// The line that opens a paste block in a hint: a `bash` heredoc whose
-/// terminator is the delimiter it names. The block is a script the user pastes
-/// out of the terminal, so it renders verbatim.
+/// The user pastes the block out of the terminal, so it renders verbatim.
 const PASTE_BLOCK_OPEN: &str = "bash <<'";
 
-/// Render `hint` under its check: word-wrapped behind the `→` gutter, except a
-/// paste block (from a line opening with [`PASTE_BLOCK_OPEN`] through its
-/// terminator), which is emitted verbatim at column zero. Wrapping would split
-/// a long quoted path across lines, and the gutter would put the terminator off
-/// column zero: either breaks the paste.
+/// A paste block stays verbatim at column zero: wrapping or the gutter would break the paste. Why: #3003.
 fn push_hint_lines(lines: &mut Vec<String>, hint: &str, width: usize) {
-    // "        → " — 8 spaces, the arrow, a space.
+    // Eight spaces, the arrow, a space.
     const HINT_HEAD: usize = 10;
     let mut terminator: Option<String> = None;
     for raw in hint.lines() {
@@ -8491,57 +6455,28 @@ fn push_hint_lines(lines: &mut Vec<String>, hint: &str, width: usize) {
     }
 }
 
-/// Print one check line + its hint lines. Shared by the verbose and
-/// issues-only render paths so they format identically.
 fn print_check_line(c: &Check) {
     for line in render_check_block(c, output_width()) {
         println!("{line}");
     }
 }
 
-/// (#934) The at-a-glance verdict banner: maps `worst_status()` → a
-/// plain-language headline (`ok` / `needs attention` / `broken`) so the operator
-/// reads one line instead of scanning ~35 rows. The headline names the
-/// highest-severity finding — the first Fail, else the first Warn — i.e. the
-/// thing to act on. (Tie-break by blast radius is a future refinement; first-of-
-/// severity is the shippable L1.) Plain-language verdict words by operator lean
-/// (#932 Q1); the per-check markers stay ✓/⚠/✗.
+/// Quotes the first Fail, else the first Warn. Why: #934.
 fn verdict_banner(r: &DoctorReport) -> String {
     verdict_banner_at(r, output_width())
 }
 
-/// (#1995) The banner, wrapped to `width`.
-///
-/// The banner quotes the highest-severity check's whole message, so it is the
-/// LONGEST line doctor emits — 276 characters against the real
-/// daemon-freshness finding. Wrapping the per-check lines alone left this one
-/// running off the screen by itself, which is why the width is threaded here
-/// rather than read at the print site.
-///
-/// The text is wrapped BEFORE styling: `style::warn` and friends wrap the
-/// string in ANSI escapes, and those bytes would otherwise be counted against
-/// the width, silently over-wrapping every colored line.
+/// Wrapped before styling: ANSI escapes would count toward the width. Why: #1995.
 fn verdict_banner_at(r: &DoctorReport, width: usize) -> String {
     let headline =
         |s: Status| r.checks.iter().find(|c| c.status == s).map(|c| format!("{}: {}", c.name, c.message));
-    // ONE LINE, always — a banner is a headline, not a transcript.
-    //
-    // It quotes the worst check's whole message, and those are not bounded:
-    // the real `mission config registry` finding concatenates one full
-    // explanation per affected config, measured at 9,726 characters (the same
-    // ~600-char paragraph 15 times). Wrapping that faithfully filled fifty
-    // lines with a restatement of the check line printed directly below it.
-    // Truncation is not information loss here — the full message is always
-    // rendered in that check's own block.
+    // One line only: messages are unbounded, and the check's own block prints this one in full. Why: #2002.
     let render = |text: String| {
-        // Collapse any internal newlines first: a multi-line message must not
-        // be able to smuggle a second line past the one-line guarantee.
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if flat.chars().count() <= width {
             return flat;
         }
-        // Wrap to width-1 and keep the first line, so there is room for the
-        // ellipsis that tells the operator something was cut.
+        // One column short, to leave room for the ellipsis.
         let first = wrap_hanging(&flat, width.saturating_sub(1).max(20), 0)
             .into_iter()
             .next()
@@ -8561,11 +6496,8 @@ fn verdict_banner_at(r: &DoctorReport, width: usize) -> String {
     }
 }
 
-/// Where the one-time `darkmux-upgrade` skill lives.
 const UPGRADE_SKILL_URL: &str = "https://github.com/kstrat2001/darkmux/blob/main/docs/upgrade/darkmux-upgrade/SKILL.md";
 
-/// The line doctor prints under its summary when any retired-state row is
-/// not passing; `None` when every such row passes.
 fn upgrade_skill_pointer(r: &DoctorReport) -> Option<String> {
     let found = r.checks.iter().any(|c| {
         c.status != Status::Pass
@@ -8580,15 +6512,8 @@ fn upgrade_skill_pointer(r: &DoctorReport) -> Option<String> {
     })
 }
 
-/// (5.0) The report as a viewer that is not this machine reads it in the
-/// console's doctor panel. Every check has already run; this shapes only what
-/// is printed, before the renderer wraps and colors it (so no withheld value
-/// can be split across a line). Each row keeps its name, its status and its
-/// remedy. The rows whose detail is the fleet's execution surface
-/// ([`fleet_submission::EXECUTION_SURFACE_ROWS`]) withhold that detail whole;
-/// every other row, and every remedy, loses each value in `w` (this machine's
-/// configured addresses, paths, endpoint URLs and credential pointers). A
-/// withheld part reads `panel_audience::WITHHELD`.
+/// Shaped before the renderer wraps, so no withheld value is split across a line. Execution-surface rows
+/// lose their detail whole; every other row loses only the values in `w`. Why: #3157.
 pub fn shape_for_remote(r: &mut DoctorReport, w: &darkmux_types::panel_audience::Withheld) {
     use darkmux_types::panel_audience::WITHHELD;
     for c in &mut r.checks {
@@ -8601,17 +6526,10 @@ pub fn shape_for_remote(r: &mut DoctorReport, w: &darkmux_types::panel_audience:
     }
 }
 
-/// Render the doctor report.
-///
-/// (#1130) Default (`verbose=false`) is **issues-only**: the build identity
-/// line + every Warn/Fail (with hints), and the passing checks collapsed to a
-/// count — in most runs the operator only cares about problems. `verbose=true`
-/// (`darkmux doctor -v`) prints every check, the old behavior.
+/// Prints only problems unless `verbose`; passing checks collapse to a count. Why: #1130.
 pub fn print_report(r: &DoctorReport, verbose: bool) -> Result<()> {
     println!("{}", darkmux_types::style::header(&format!("darkmux doctor — {} checks", r.checks.len())));
     println!();
-    // (#934) Lead with the verdict so the operator gets the answer before the
-    // detail — the L1 "isn't drowned in flat checks" goal.
     println!("{}", verdict_banner(r));
     println!();
     if verbose {
@@ -8619,18 +6537,13 @@ pub fn print_report(r: &DoctorReport, verbose: bool) -> Result<()> {
             print_check_line(c);
         }
     } else {
-        // The build identity line always shows (it answers "which version?",
-        // not a health question), and a PASSING daemon-reachable row always
-        // shows too (its message is the viewer's locator URLs — the thing the
-        // operator ran `doctor` to find). Both bypass pass-consolidation. A
-        // daemon that's down is a Warn and prints via the problem path below.
+        // Shown even when passing: which build this is, and where the viewer is.
         let always_show = |c: &&Check| {
             c.name == BUILD_CHECK_NAME || (c.name == DAEMON_CHECK_NAME && c.status == Status::Pass)
         };
         for c in r.checks.iter().filter(always_show) {
             print_check_line(c);
         }
-        // The remaining passing checks collapse to a count — `-v` for the full list.
         let collapsed = r
             .checks
             .iter()
@@ -8643,8 +6556,6 @@ pub fn print_report(r: &DoctorReport, verbose: bool) -> Result<()> {
                 darkmux_types::style::dim(&format!("{collapsed} more checks passed — `-v` for detail")),
             );
         }
-        // Warnings + failures in full — the part the operator acts on, placed
-        // last so they sit right above the summary line.
         for c in r.checks.iter().filter(|c| c.status != Status::Pass) {
             print_check_line(c);
         }
@@ -8682,7 +6593,6 @@ pub fn print_report(r: &DoctorReport, verbose: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
 
-    // ── #1603: the release check reuses a fresh tag instead of asking GitHub ──
 
     const T0: u64 = 1_800_000_000_000;
 
@@ -8707,8 +6617,7 @@ mod tests {
         assert_eq!(back.as_deref(), Ok("5.12.1"), "a clock that went back refetches");
     }
 
-    /// (#3701 review) After an upgrade past the cached tag, the cache cannot
-    /// say what the latest release is, so it asks again.
+    /// Why: #3701.
     #[test]
     fn a_cached_tag_older_than_the_installed_version_is_fetched_again() {
         let tmp = tempfile::tempdir().unwrap();
@@ -8720,9 +6629,7 @@ mod tests {
         assert_eq!(same.as_deref(), Ok("5.13.0"));
     }
 
-    /// (#3701 review) A build ahead of the latest release (a release being
-    /// dogfooded before it is published) still asks GitHub once an hour, not
-    /// on every run.
+    /// Why: #3701.
     #[test]
     fn a_build_ahead_of_the_latest_release_fetches_once_an_hour() {
         let tmp = tempfile::tempdir().unwrap();
@@ -8749,43 +6656,34 @@ mod tests {
         assert_eq!(fetched.as_deref(), Ok("5.12.0"));
     }
 
-    // ── #3020: ai_headroom_bytes's arithmetic ─────────────────────────────
 
     #[test]
     fn ai_headroom_is_reclaimable_plus_resident_minus_safety_in_bytes() {
         const GIB: u64 = 1024 * 1024 * 1024;
-        // Reclaimable unreadable: no figure at all, never a 0 that reads as "full".
+        // Never a 0, which would read as "full".
         assert_eq!(headroom_bytes_from(None, 4.0, 2), None);
-        // Below the safety margin clamps at 0, never wraps.
         assert_eq!(headroom_bytes_from(Some(1), 0.0, 2), Some(0));
         assert_eq!(headroom_bytes_from(Some(0), 0.0, 2), Some(0));
-        // Fractional resident GB converts to exact bytes.
         assert_eq!(headroom_bytes_from(Some(3), 0.5, 2), Some(GIB + GIB / 2));
         assert_eq!(headroom_bytes_from(Some(60), 17.25, 2), Some(75 * GIB + GIB / 4));
-        // Rounds to the nearest byte rather than truncating.
+        // Rounds rather than truncates.
         assert_eq!(headroom_bytes_from(Some(2), 1.0 / (GIB as f64) * 0.6, 2), Some(1));
     }
 
-    // ── #3281: the reclaimable figure is the platform's answer ───────────
 
     #[test]
     fn reclaimable_gb_is_the_platforms_answer_in_whole_gib() {
         use darkmux_platform::FakePlatform;
         const GIB: u64 = 1024 * 1024 * 1024;
         let platform = |bytes| FakePlatform { reclaimable_memory_bytes: bytes, ..FakePlatform::default() };
-        // Whole GiB, rounded down, the way the vm_stat reader reported it.
         assert_eq!(reclaimable_gb_from(&platform(Some(40 * GIB + GIB / 2))), Some(40));
-        // A platform that can't read it (any OS without a strategy) gives no
-        // figure, so headroom stays None rather than reading as "full".
         assert_eq!(reclaimable_gb_from(&platform(None)), None);
-        // The same figure feeds the headroom arithmetic.
         assert_eq!(
             headroom_bytes_from(reclaimable_gb_from(&platform(Some(40 * GIB))), 4.0, 2),
             Some(42 * GIB)
         );
     }
-    /// Visible text only — the marker and hint carry ANSI escapes whose bytes
-    /// must not count toward a width assertion.
+    /// ANSI escapes would count toward a width assertion.
     pub(crate) fn strip_ansi(s: &str) -> String {
         let mut out = String::new();
         let mut chars = s.chars();
@@ -8803,13 +6701,7 @@ mod tests {
         out
     }
 
-    // ─── (5.0) the doctor panel for a viewer that is not this machine ──
 
-    /// Every check ran and every row stays, with its name, its status and its
-    /// remedy. The execution-surface rows' detail (the listener's address,
-    /// port and busy policy; this machine's node; what each trusted machine
-    /// may run here) is withheld whole; every other row and remedy loses the
-    /// configured values only.
     #[test]
     fn a_remote_viewer_keeps_every_row_and_remedy_and_loses_the_execution_surface() {
         use darkmux_types::panel_audience::{Withheld, WITHHELD};
@@ -8842,11 +6734,7 @@ mod tests {
         assert_eq!(summary(&shown), summary(&full), "every row and status stays");
     }
 
-    // ─── (#2707) temp residue ─────────────────────────────────────────
 
-    /// Build a temp root with a known population, so the counting is
-    /// asserted against something the test controls rather than against
-    /// whatever the machine happens to have.
     fn temp_root_with(dirs: &[&str], files: &[&str]) -> tempfile::TempDir {
         let root = tempfile::TempDir::new().unwrap();
         for d in dirs {
@@ -8858,8 +6746,7 @@ mod tests {
         root
     }
 
-    /// (#2972) A resume-origin record whose out-dir is gone is counted; one
-    /// with its dir is not, and the dir stays the only thing in `total`.
+    /// Why: #2972.
     #[test]
     fn the_scan_counts_an_orphaned_resume_record() {
         let root = temp_root_with(
@@ -8871,9 +6758,6 @@ mod tests {
         assert_eq!(residue.orphaned_records, 1, "only the record whose dir is gone is an orphan");
     }
 
-    /// The namespace contract, which is the whole of this check's claim:
-    /// darkmux's own directories are counted, and nothing else in the
-    /// temp root is looked at.
     #[test]
     fn the_scan_counts_only_darkmux_namespaced_directories() {
         let root = temp_root_with(
@@ -8881,13 +6765,12 @@ mod tests {
                 "darkmux-flow-test-1",
                 "darkmux-flow-test-2",
                 "dmx-dialectic-test-3",
-                // Not ours: another tool's, and the operator's own.
+                // Another tool's, and the operator's own.
                 "tmp.AbCdEf",
                 "com.apple.something",
                 "my-darkmux-notes",
             ],
-            // A FILE in the namespace is not residue — darkmux's temp
-            // files are written and removed inside one call.
+            // darkmux's temp files do not outlive one call.
             &["darkmux-remote-1-0.curl"],
         );
 
@@ -8902,8 +6785,6 @@ mod tests {
         assert!(!residue.truncated);
     }
 
-    /// Family collapsing, against the real name shapes in the tree: a
-    /// pid, a unix-micros timestamp, and a pid+nanos+counter triple.
     #[test]
     fn a_family_is_the_name_with_its_numeric_segments_dropped() {
         assert_eq!(temp_residue_family("darkmux-flow-test-8261"), "darkmux-flow-test");
@@ -8928,9 +6809,6 @@ mod tests {
         );
     }
 
-    /// The threshold, both sides. A handful of live dispatch out-dirs is
-    /// an ordinary machine and must stay quiet; the shape this check
-    /// exists to describe must not.
     #[test]
     fn the_check_stays_quiet_below_the_threshold_and_names_the_families_above_it() {
         let quiet: Vec<String> =
@@ -8953,16 +6831,7 @@ mod tests {
         assert_eq!(residue.families, vec![("darkmux-flow-test".to_string(), TEMP_RESIDUE_WARN_AT)]);
     }
 
-    /// (#2782 MF3) The `darkmux-test-isolated-<pid>` shape, asserted so the
-    /// paragraph above this check cannot drift away from it again.
-    ///
-    /// That paragraph used to describe a nested `<temp>/darkmux-test-
-    /// isolated/<pid>` and conclude the tree "reads as exactly one
-    /// directory no matter how many test processes have run". The shipped
-    /// shape is a HYPHEN — per-pid SIBLINGS directly under the temp root —
-    /// so the count is per-process, which is correct (three abandoned trees
-    /// are three trees) and the opposite of what the comment claimed. Only
-    /// the FAMILY collapses, via the trailing-digits strip.
+    /// One sibling directory per pid, not a shared parent. Why: #2782.
     #[test]
     fn per_pid_test_isolated_roots_count_separately_and_share_one_family() {
         let names = [
@@ -8984,18 +6853,12 @@ mod tests {
         );
     }
 
-    /// An unreadable or absent temp root reports nothing rather than
-    /// failing the whole doctor run — and reports a real zero, not a
-    /// count it could not take.
     #[test]
     fn an_unreadable_temp_root_reports_nothing() {
         let residue = summarize_temp_residue(std::path::Path::new("/nonexistent-temp-root-2707"));
         assert_eq!(residue, TempResidue::default());
     }
 
-    /// The live check, against the real temp root. It must never Fail
-    /// (this is a description, not a health verdict) and must always name
-    /// the directory it looked at, so the number is attributable.
     #[test]
     fn the_live_check_describes_rather_than_adjudicates() {
         let check = check_temp_residue();
@@ -9009,12 +6872,6 @@ mod tests {
 
     #[test]
     fn the_verdict_banner_is_one_line_however_long_the_worst_message_is() {
-        // The banner quotes the highest-severity check's message. The real
-        // `mission config registry` finding concatenates one full explanation
-        // per affected config — measured at 9,726 characters, the same ~600
-        // char paragraph 15 times. Wrapping it faithfully filled fifty lines
-        // of the operator's screen with a restatement of what the check line
-        // below already says. A banner is a HEADLINE: one line, always.
         let huge = std::iter::repeat_n("some very wordy finding text about a config", 200)
             .collect::<Vec<_>>()
             .join(" | ");
@@ -9053,15 +6910,10 @@ mod tests {
         assert!(!banner.ends_with('…'), "nothing was cut, so nothing may claim it was");
     }
 
-    // ── (#2003) Grouped registry findings ───────────────────────────────
 
     #[test]
     fn identical_findings_state_their_explanation_once() {
-        // Measured on a real machine: 15 configs each trailing the binary's
-        // mission-config schema by one minor produced 15 copies of the SAME
-        // ~600-character explanation — a 9,726-character check message that
-        // wrapped to roughly sixty lines. The finding is one fact about
-        // fifteen documents, not fifteen facts.
+        // Why: #2003.
         let text = "user-tier copy declares schema 2.2, but this binary's is 2.3 — \
                     a long shared explanation that is identical for every document";
         let findings: Vec<(String, String)> = ["p5-gate-coder", "pr-approve", "pr-list"]
@@ -9111,14 +6963,6 @@ mod tests {
         }
     }
 
-    // ── (#1995) Output width ────────────────────────────────────────────
-    //
-    // `doctor` was the only panel verb that ignored the width the caller
-    // asked for. `crates/darkmux-serve/src/panel.rs` sets `COLUMNS` from the
-    // client's own measurement, and `run list`/`flow status`/`config list`
-    // all honor it; doctor emitted a 2031-character line at every width, so
-    // the console panel overflowed its scroller by 533px at a 1440 viewport
-    // and 1419px on a phone. These pin the wrap, not the prose.
 
     #[test]
     fn wrap_hanging_leaves_a_short_line_alone() {
@@ -9164,8 +7008,7 @@ mod tests {
 
     #[test]
     fn wrap_hanging_emits_an_overlong_word_rather_than_looping() {
-        // A path or model id with no break opportunity must still terminate
-        // and still appear. It may exceed the width; it may not vanish.
+        // It may exceed the width; it may not vanish.
         let word = "darkmux:qwen3.6-35b-a3b-turboquant-mlx-with-a-very-long-suffix";
         let out = wrap_hanging(&format!("see {word} now"), 20, 2);
         assert!(out.iter().any(|l| l.contains(word)), "the long word must survive: {out:?}");
@@ -9194,8 +7037,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn a_doctor_message_the_length_of_the_real_one_is_wrapped() {
-        // The regression: the daemon-freshness check's real message. Before
-        // the fix this rendered as ONE line regardless of COLUMNS.
+        // Why: #1995.
         let prev = std::env::var("COLUMNS").ok();
         std::env::set_var("COLUMNS", "100");
         let c = Check {
@@ -9223,7 +7065,6 @@ mod tests {
 
     use super::*;
 
-    // ─── (#1685) check_gh_allowlist — resolved state + provenance ─────────
 
     #[serial_test::serial]
     #[test]
@@ -9300,15 +7141,9 @@ mod tests {
         }
     }
 
-    // ─── (#2094) check_turn_delay — resolved state + provenance + clamp warn ─
 
     #[serial_test::serial]
-    /// (#2947) Conformance: for EVERY registered enum setting, an unknown
-    /// value set through the env tier (when the setting has one) and
-    /// through the config tier is a **Fail** row naming the raw value,
-    /// where it was set, and every valid value; a valid value is Pass.
-    /// Iterates the registry, so a new setting is covered by registering
-    /// it, with no test of its own.
+    /// A new setting is covered by registering it. Why: #2947.
     #[serial_test::serial]
     #[test]
     fn every_registered_enum_setting_fails_doctor_on_an_unknown_value() {
@@ -9318,14 +7153,12 @@ mod tests {
         };
         assert_eq!(check_enum_settings().len(), ENUM_SETTINGS.len());
         for s in ENUM_SETTINGS {
-            // Clean: the shipped value, Pass.
             let prev = s.env.map(|v| (v, std::env::var(v).ok()));
             if let Some(v) = s.env {
                 unsafe { std::env::remove_var(v) };
             }
             assert_eq!(row(s.key).status, Status::Pass, "{}: {:?}", s.key, row(s.key));
 
-            // Config tier.
             {
                 let _g = darkmux_types::config_access::set_config_for_test(
                     darkmux_types::config_enum::config_with_value(s, "zz-unknown"),
@@ -9337,8 +7170,7 @@ mod tests {
                 let c = fails.into_iter().next().unwrap();
                 assert!(c.message.contains("`zz-unknown`") && c.message.contains(&path), "{c:?}");
                 assert!(c.message.contains("config.json"), "names where it was set: {c:?}");
-                // (#2947 review C6) The row's claim matches the registry:
-                // the entry points that refuse, or the stated reason none do.
+                // The row names the entry points that refuse, or the registry's reason none do: #2947.
                 match s.no_scope_reason {
                     None => {
                         for sc in s.scopes {
@@ -9355,7 +7187,6 @@ mod tests {
                     assert!(hint.contains(t), "{}: valid value `{t}` missing from {hint}", s.key);
                 }
             }
-            // Env tier.
             if let Some(v) = s.env {
                 unsafe { std::env::set_var(v, "zz-unknown-env") };
                 let c = row(s.key);
@@ -9370,12 +7201,6 @@ mod tests {
     }
 
 
-    // (#2846) Was missing `serial` while every sibling had it. It REMOVES
-    // DARKMUX_TURN_DELAY_MS, so unserialized it raced
-    // `check_turn_delay_below_timeout_is_pass_and_names_provenance` and wiped
-    // the 3000 that test had just set — surfacing as `0ms (from
-    // DARKMUX_TURN_DELAY_MS env)`. Latent before this branch; adding a check
-    // to `run()` changed the scheduling enough to expose it.
     #[serial_test::serial]
     #[test]
     fn check_turn_delay_zero_by_default_is_pass() {
@@ -9417,12 +7242,7 @@ mod tests {
         }
     }
 
-    /// (#2094 finding 9) An env var set to garbage must not be reported as
-    /// `"from ... env"`: the accessor falls through to a lower tier. The
-    /// unparseable value is reported once, by the numeric-env Fail row
-    /// (`check_numeric_env`), which never quotes it; each knob's own row shows
-    /// the value that resolved, from the tier that resolved it, and does not
-    /// quote the value either.
+    /// Only the numeric-env row reports it, and never quotes the value. Why: #2094.
     #[serial_test::serial]
     #[test]
     fn an_unparseable_knob_env_var_gets_one_fail_row_and_its_value_is_never_quoted() {
@@ -9450,7 +7270,6 @@ mod tests {
         let prev_d = std::env::var("DARKMUX_TURN_DELAY_MS").ok();
         let prev_t = std::env::var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS").ok();
         unsafe {
-            // 10s timeout (10000ms); a 10000ms delay is AT the timeout.
             std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "10");
             std::env::set_var("DARKMUX_TURN_DELAY_MS", "10000");
         }
@@ -9471,19 +7290,14 @@ mod tests {
         }
     }
 
-    /// (#2094 second round, finding 4) The runtime's clamp band widened
-    /// from "at or above the full timeout" to "at or above HALF the
-    /// timeout" — doctor's own gate must track the same band, or it tells
-    /// the operator a value is fine when the runtime is actually about to
-    /// clamp it.
+    /// The runtime's clamp band, which doctor must match. Why: #2094.
     #[serial_test::serial]
     #[test]
     fn check_turn_delay_at_half_the_timeout_warns_though_well_below_the_full_timeout() {
         let prev_d = std::env::var("DARKMUX_TURN_DELAY_MS").ok();
         let prev_t = std::env::var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS").ok();
         unsafe {
-            // 10s timeout (10000ms); a 6000ms delay is well BELOW the full
-            // timeout but AT/ABOVE half of it — the widened band warns.
+            // 6000 ms is over half of the 10 s timeout and well below all of it.
             std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "10");
             std::env::set_var("DARKMUX_TURN_DELAY_MS", "6000");
         }
@@ -9504,7 +7318,6 @@ mod tests {
         }
     }
 
-    // ─── (#2165) check_reasoning_checkpoint_interval — resolved value + provenance ─
 
     #[serial_test::serial]
     #[test]
@@ -9540,7 +7353,6 @@ mod tests {
         }
     }
 
-    // ─── (#2190) check_max_stall_recoveries — resolved value + provenance ──
 
     #[serial_test::serial]
     #[test]
@@ -9576,21 +7388,8 @@ mod tests {
         }
     }
 
-    // ─── (#2108) check_host_probe — which sources resolved + the cost ──────
 
-    /// Runs the REAL probe. macOS/aarch64-gated for the same reason the
-    /// probe's own live test is: on any other platform every source is
-    /// legitimately unavailable and these assertions would be vacuous.
-    /// `#[serial]` because it measures the machine.
-    ///
-    /// The IOReport-dependent assertions (`ioreport`/`freq-tables`/
-    /// `ioreg-gpu` named as resolved, no `"unavailable"` clause) are gated
-    /// behind `DARKMUX_EXPECT_IOREPORT=1` — a GitHub-hosted macOS runner's
-    /// VM genuinely has no IOReport channels / `pmgr` IORegistry node (a
-    /// fact about the VM, not a regression), which panicked this test on
-    /// every macOS CI run (#2108). `mach`/`thermal` stay unconditional: both
-    /// resolve fine in that VM. Documented as a test-only knob in
-    /// docs/ENVIRONMENT.md.
+    /// The IOReport asserts need `DARKMUX_EXPECT_IOREPORT=1`: a hosted runner's VM has none. Why: #2108.
     #[test]
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[serial_test::serial]
@@ -9619,17 +7418,8 @@ mod tests {
             check.message
         );
         if std::env::var("DARKMUX_EXPECT_IOREPORT").as_deref() == Ok("1") {
-            // Apple Silicon + IOReport is the configuration darkmux is
-            // marketed for, so a build where the IOReport half silently
-            // stopped resolving must FAIL here rather than quietly
-            // reporting null power forever. If this fires on a future
-            // macOS, the framework moved again — see
-            // `host_probe::ioreport::IOREPORT_PATHS`.
-            // Substring-matching `"ioreport"` alone would ALSO match the
-            // "unavailable: ioreport" clause, so assert on the clause
-            // itself: on Apple Silicon every source is expected to
-            // resolve, and a build where one silently stopped must fail
-            // here rather than reporting null power forever.
+            // A source that silently stops resolving must fail here; a bare name match would also hit the
+            // `unavailable:` clause. If this fires, see `host_probe::ioreport::IOREPORT_PATHS`: #2108.
             assert!(
                 !check.message.contains("unavailable"),
                 "every host source is expected to resolve on Apple Silicon: {}",
@@ -9645,16 +7435,10 @@ mod tests {
         }
     }
 
-    // (#2779) A SIMULATED host source outranks every other verdict this
-    // check can reach. The two tests below are the doctor half of the
-    // facade's "never fake silently" contract; the three other surfaces
-    // (the dispatch's warning line, the flow-record stamp, the run
-    // artifact's field) are pinned in `darkmux-crew`.
+    // A simulated source is never silent. Why: #2779.
     #[test]
     fn describe_host_probe_warns_loudly_when_the_readings_are_simulated() {
-        // A perfectly healthy probe — every source resolved, fast. Without
-        // the simulated branch this is an unqualified Pass, and an operator
-        // reading it would believe the governor was watching THIS machine.
+        // Otherwise healthy, so only the simulated branch can make this warn.
         let src = darkmux_crew::host_probe::HostProbeSources {
             simulated: true,
             mach: true,
@@ -9706,11 +7490,7 @@ mod tests {
 
     #[test]
     fn describe_host_probe_reports_a_scenario_that_could_not_be_loaded() {
-        // Nothing is simulated here — the process fell back to real
-        // hardware, which is the safe direction. It still must not be
-        // silent: an operator who believes a scenario is driving the run
-        // and is actually watching real readings will misread everything
-        // that follows.
+        // Real readings are in use, which an operator expecting a scenario must be told: #2779.
         let src = darkmux_crew::host_probe::HostProbeSources {
             simulated: false,
             mach: true,
@@ -9735,10 +7515,6 @@ mod tests {
         );
     }
 
-    /// The degradation combinations the live probe cannot produce on a
-    /// healthy Mac — and the ones most worth pinning, since a private
-    /// framework whose path has already moved once will move again. Pure, so
-    /// they run on every platform.
     #[test]
     fn describe_host_probe_names_a_missing_ioreport_rather_than_hiding_it() {
         let src = darkmux_crew::host_probe::HostProbeSources { simulated: false,
@@ -9767,11 +7543,7 @@ mod tests {
 
     #[test]
     fn describe_host_probe_names_a_desktops_absent_battery_without_calling_it_a_fault() {
-        // (#2705/#2706) A Mac Studio/mini/Pro has no battery, and that is a
-        // PROPERTY OF THE HOST, not a gap. It must be NAMED (so an operator
-        // can tell "this Mac has no battery" from "darkmux forgot to read
-        // it" — the exact distinction #2706's inert gate turns on) and it
-        // must not downgrade the check.
+        // No battery is a property of the host, not a gap: named, never a downgrade. Why: #2705.
         let src = darkmux_crew::host_probe::HostProbeSources { simulated: false,
             mach: true,
             ioreport: true,
@@ -9798,8 +7570,7 @@ mod tests {
 
     #[test]
     fn describe_host_probe_warns_when_mach_itself_is_missing() {
-        // Without tick counters there is no CPU figure at all — a real gap
-        // even when every other source is fine.
+        // Without tick counters there is no CPU figure.
         let src = darkmux_crew::host_probe::HostProbeSources { simulated: false,
             mach: false,
             ioreport: true,
@@ -9830,7 +7601,6 @@ mod tests {
         assert!(check.hint.is_none(), "nothing missing ⇒ nothing to explain");
     }
 
-    // ─── (#2107, #1833) check_host_sampler_interval — resolved state + provenance ─
 
     #[serial_test::serial]
     #[test]
@@ -9881,11 +7651,7 @@ mod tests {
         }
     }
 
-    // ─── (#2361, #2310 fix-loop E2) check_step_command_timeout — resolved state + provenance ─
 
-    /// Scopes `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` for one check and
-    /// restores the prior value — the same shape the
-    /// `check_host_sampler_interval` siblings above use.
     fn step_command_timeout_check_with(env: Option<&str>) -> Check {
         let k = "DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS";
         let prev = std::env::var(k).ok();
@@ -9923,10 +7689,7 @@ mod tests {
         assert!(check.message.contains("env"), "provenance named: {}", check.message);
     }
 
-    /// (#2310 fix-loop E2, from the loop-D review) `0` is UNBOUNDED, and
-    /// doctor says so — the knob's meaning INVERTED in this fix (it used to
-    /// kill instantly), so the one surface that reports resolved values has
-    /// to report the new reading, not the number alone.
+    /// `0` is unbounded. Why: #2310.
     #[serial_test::serial]
     #[test]
     fn check_step_command_timeout_zero_is_pass_and_says_unbounded() {
@@ -9936,10 +7699,7 @@ mod tests {
         assert!(!check.message.contains("killed at this bound"), "the old reading must be gone: {}", check.message);
     }
 
-    // ─── (#3074) inactivity timeout: 0 is unbounded, and doctor says so ───
 
-    /// Scopes `DARKMUX_INACTIVITY_TIMEOUT_SECONDS` (and optionally another
-    /// variable) around one closure, restoring both afterward.
     fn with_inactivity_env<T>(inactivity: Option<&str>, other: Option<(&str, &str)>, f: impl FnOnce() -> T) -> T {
         let k = "DARKMUX_INACTIVITY_TIMEOUT_SECONDS";
         let prev = std::env::var(k).ok();
@@ -9986,8 +7746,6 @@ mod tests {
         assert!(env.message.contains("45s") && env.message.contains("env"), "{}", env.message);
     }
 
-    /// With no deadline there is nothing for a rest to approach, so the
-    /// "at or above half the inactivity timeout" warning must stay quiet.
     #[serial_test::serial]
     #[test]
     fn check_turn_delay_does_not_warn_against_an_unbounded_inactivity_timeout() {
@@ -10008,18 +7766,7 @@ mod tests {
         assert_ne!(check.status, Status::Warn, "{}", check.message);
     }
 
-    /// The middle tier the siblings above have no test for: the check sees
-    /// `config.json` and SAYS so, with the env tier absent.
-    ///
-    /// Only the PROVENANCE is asserted, not the resolved value, and that is
-    /// a structural limit rather than an omission: `config_access::config()`
-    /// is EMPTY by construction in every test build (#811 — a process-wide
-    /// `OnceLock` a test could never reliably control, and a populated real
-    /// config silently flaked default assertions), so a test build's
-    /// resolved value is always the built-in default no matter what file
-    /// exists. The value half of this tier is covered where it CAN be —
-    /// `config_access`'s own `pick_parsed` tier tests, which take the config
-    /// value as an explicit argument.
+    /// Provenance only: an unseeded test build reads an empty config, so the value is the default. Why: #811.
     #[serial_test::serial]
     #[test]
     fn check_step_command_timeout_reads_config_json_when_env_is_unset() {
@@ -10043,7 +7790,6 @@ mod tests {
         assert!(!check.message.contains("env"), "the env tier is absent here: {}", check.message);
     }
 
-    // ─── (#2928) check_live_channel — cadence, provenance, clamp, off ─
 
     fn live_channel_check_with(env: Option<&str>) -> Check {
         let k = "DARKMUX_LIVE_SAMPLE_MS";
@@ -10082,8 +7828,6 @@ mod tests {
         assert!(off.message.starts_with("off (from DARKMUX_LIVE_SAMPLE_MS env)"), "{}", off.message);
     }
 
-    /// (#2928 review, C3) The socket agreement cases, through the pure
-    /// classifier.
     #[test]
     fn classify_live_channel_names_stale_mismatch_and_loss() {
         use darkmux_flow::live::{socket_fingerprint, SocketState};
@@ -10097,8 +7841,7 @@ mod tests {
         let stale = classify_live_channel(c, Some(sock), Some(SocketState::Stale), None, 8765, &[]);
         assert_eq!(stale.status, Status::Warn);
         assert!(stale.message.contains("killed without removing its socket"), "{}", stale.message);
-        // (#2928 re-review, MF-B) A daemon started with `--port 19491` while
-        // serve.port is 8765: found by listing the home's sockets.
+        // The daemon runs with `--port 19491`; it is found by listing the home's sockets: #2928.
         let port = classify_live_channel(c, Some(sock), Some(SocketState::Absent), None, 8765, &[19491]);
         assert_eq!(port.status, Status::Warn);
         assert!(port.message.contains("port 19491") && port.message.contains("port 8765"), "{}", port.message);
@@ -10120,11 +7863,7 @@ mod tests {
         assert_eq!(parse_daemon_live_socket(r#"{"live":{"ingest":null}}"#), None, "an older daemon says nothing");
     }
 
-    // ─── (#2394) check_dispatch_free_concurrency — resolved state + provenance ─
 
-    /// Scopes `DARKMUX_DISPATCH_FREE_CONCURRENCY` for one check and restores
-    /// the prior value — the same shape `step_command_timeout_check_with`
-    /// above uses.
     fn dispatch_free_concurrency_check_with(env: Option<&str>) -> Check {
         let k = "DARKMUX_DISPATCH_FREE_CONCURRENCY";
         let prev = std::env::var(k).ok();
@@ -10168,9 +7907,7 @@ mod tests {
         assert!(check.message.contains("env"), "provenance named: {}", check.message);
     }
 
-    /// The middle tier — see `check_step_command_timeout_reads_config_json_
-    /// when_env_is_unset`'s own doc for why only the PROVENANCE is asserted
-    /// here and not the resolved value.
+    /// Provenance only: an unseeded test build reads an empty config, so the value is the default. Why: #811.
     #[serial_test::serial]
     #[test]
     fn check_dispatch_free_concurrency_reads_config_json_when_env_is_unset() {
@@ -10194,13 +7931,8 @@ mod tests {
         assert!(!check.message.contains("env"), "the env tier is absent here: {}", check.message);
     }
 
-    // ─── (#2765) check_serve_address / the resolved daemon locator ────────
 
-    /// The row exists because the failure is INVISIBLE from the host: a
-    /// daemon serving happily on a configured port while every client
-    /// probes the built-in one. It must name the RESOLVED address and where
-    /// each half came from, and — being a pure config read — must answer
-    /// even with no daemon running, which is exactly when it is asked.
+    /// A pure config read: it must answer with no daemon running. Why: #2765.
     #[serial_test::serial]
     #[test]
     fn check_serve_address_names_the_resolved_address_and_its_provenance() {
@@ -10233,15 +7965,7 @@ mod tests {
         }
     }
 
-    /// (#2782 MF2) The row prints the address its own LABEL describes.
-    ///
-    /// The first cut printed `serve_client_addr()` under a provenance
-    /// string built from `serve_bind_with_source()`, so with
-    /// `DARKMUX_SERVE_BIND=0.0.0.0` it rendered `127.0.0.1:8765 (port
-    /// default, bind from DARKMUX_SERVE_BIND env)` — the value the operator
-    /// had just set appeared nowhere, on the row added specifically so
-    /// provenance is never in doubt. Someone debugging "why can't the
-    /// tailnet reach my daemon" reads that as their bind not having taken.
+    /// The row prints the address its label describes. Why: #2782.
     #[serial_test::serial]
     #[test]
     fn check_serve_address_prints_the_bind_it_names_and_the_probe_address_too() {
@@ -10271,8 +7995,7 @@ mod tests {
             check.message
         );
 
-        // A SPECIFIC bind has one address, and the row must not pad it with a
-        // redundant second copy of the same string.
+        // A specific bind has one address, so no second copy of it.
         unsafe { std::env::set_var("DARKMUX_SERVE_BIND", "127.0.0.1") };
         let check = check_serve_address();
         assert!(
@@ -10293,11 +8016,7 @@ mod tests {
         }
     }
 
-    /// The reachability probe must follow the SAME resolution. Probing
-    /// 127.0.0.1:8765 while the daemon listens elsewhere would report
-    /// "not reachable" about a healthy daemon — worse than not checking.
-    /// Proved against a real listener on an ephemeral port, so the
-    /// assertion is about the probe's destination and not about a string.
+    /// Why: #2765.
     #[serial_test::serial]
     #[test]
     fn check_daemon_reachable_probes_the_configured_port() {
@@ -10307,9 +8026,7 @@ mod tests {
         unsafe { std::env::set_var("DARKMUX_SERVE_PORT", port.to_string()) };
 
         let check = check_daemon_reachable();
-        // Nothing speaks HTTP on that listener, so the verdict is a Warn —
-        // but the ADDRESS in the message is the point: it proves the probe
-        // went where the config said, not to the built-in literal.
+        // Nothing speaks HTTP there; the address in the message shows where the probe went.
         assert!(
             check.message.contains(&format!("127.0.0.1:{port}")),
             "the probe must target the resolved address: {}",
@@ -10332,8 +8049,7 @@ mod tests {
 
     #[test]
     fn a_host_default_enum_row_says_it_is_this_machines() {
-        // (#3112) `runtime.sandbox`'s default is the platform's answer, so
-        // its Pass row says so rather than "default".
+        // The default is the platform's own answer, so the row says so: #3112.
         let s = darkmux_types::config_enum::setting("runtime.sandbox").unwrap();
         let row = enum_setting_pass_row(s);
         assert!(row.message.contains("(this machine's default)"), "{}", row.message);
@@ -10343,9 +8059,7 @@ mod tests {
 
     #[test]
     fn the_daemon_docker_row_follows_the_daemons_own_sandbox() {
-        // (#3112 review) The daemon's reported sandboxes decide (its own
-        // work's and the one a process it starts now runs in); this shell's
-        // only when the daemon reports none.
+        // The daemon's sandboxes decide; this shell's only when the daemon reports none: #3112.
         use darkmux_sandbox::BackendKind;
         let gate = |own: Option<&str>, configured: Option<&str>, cli| daemon_docker_gate(&DaemonSandbox { own: own.map(String::from), configured: configured.map(String::from) }, &cli);
         assert!(gate(Some("seatbelt"), Some("seatbelt"), Ok(BackendKind::Docker)).unwrap().contains("daemon's sandbox is `seatbelt`"));
@@ -10355,9 +8069,7 @@ mod tests {
         assert_eq!(gate(None, None, Ok(BackendKind::Docker)), None);
     }
 
-    /// (#3112 review) A daemon whose own sandbox (its start-time setting)
-    /// differs from the configured one is named, with the restart that
-    /// brings it in line; equal, or unreported, passes.
+    /// Why: #3112.
     #[test]
     fn a_daemon_running_a_different_sandbox_than_configured_is_named() {
         let row = |own: Option<&str>, configured: Option<&str>| {
@@ -10371,9 +8083,7 @@ mod tests {
         assert_eq!(row(None, None).status, Status::Pass);
     }
 
-    /// (#3561 re-review) The whole doctor reads the managed runtimes'
-    /// rows from the platform it runs on: a Linux machine using musl, with
-    /// no pinned build, warns naming its C library.
+    /// Why: #3561.
     #[test]
     fn the_whole_doctor_names_a_musl_machines_c_library() {
         use darkmux_sandbox::BackendKind;
@@ -10388,9 +8098,7 @@ mod tests {
         assert!(row.message.contains("C library (musl"), "{}", row.message);
     }
 
-    /// (#3112 review) The whole doctor under Seatbelt: the `sandbox` row
-    /// passes, and every Docker row says Docker is not needed, its probe
-    /// never run.
+    /// Why: #3112.
     #[test]
     fn the_whole_doctor_under_seatbelt_asks_nothing_of_docker() {
         use darkmux_sandbox::BackendKind;
@@ -10399,10 +8107,7 @@ mod tests {
         let sandbox = row("sandbox");
         assert_eq!(sandbox.status, Status::Pass);
         assert!(sandbox.message.contains("`seatbelt`"), "{}", sandbox.message);
-        // (#3112 review) It names the runtime a darkmux started now would
-        // run, by the dispatch's own choice and identity check over this
-        // process's executable (here, this test binary). A long-running
-        // process whose binary was replaced is not seen, and the row says so.
+        // The runtime a darkmux started now would run, here this test binary: #3112.
         let this = std::env::current_exe().unwrap().canonicalize().unwrap();
         assert!(
             sandbox.message.contains(&format!("a darkmux started now runs its runtime as `{} runtime`", this.display())),
@@ -10418,7 +8123,6 @@ mod tests {
 
     #[test]
     fn a_daemon_whose_sandbox_is_not_docker_needs_no_docker() {
-        // (#3112) The daemon's own sandbox, from `/health`.
         assert_eq!(daemon_sandbox_other_than_docker(r#"{"docker_on_path":null,"sandbox":"seatbelt"}"#), Some("seatbelt".into()));
         assert_eq!(daemon_sandbox_other_than_docker(r#"{"docker_on_path":true,"sandbox":"docker"}"#), None);
         assert_eq!(daemon_sandbox_other_than_docker(r#"{"docker_on_path":true}"#), None);
@@ -10436,16 +8140,13 @@ mod tests {
         assert_eq!(parse_daemon_docker(r#"{"build":"5.9.1","docker_on_path":null}"#), (None, false));
         assert_eq!(parse_daemon_docker(r#"{"build":"5.9.1"}"#), (None, false));
         assert_eq!(parse_daemon_docker("not json"), (None, false));
-        // (#3425 re-review) "not started" is terminal: the listener accepts
-        // nothing, so it is off; "waiting" retries until it binds, so it is on.
+        // "not started" is terminal; "waiting" retries until it binds: #3425.
         assert_eq!(parse_daemon_docker(r#"{"docker_on_path":false,"fleet_listener":"not started: no fleet token"}"#), (Some(false), false));
         assert_eq!(parse_daemon_docker(r#"{"docker_on_path":false,"fleet_listener":"waiting for the tailscale network to answer"}"#), (Some(false), true));
         assert_eq!(parse_daemon_docker(r#"{"docker_on_path":false,"fleet_listener":"starting"}"#), (Some(false), true));
     }
 
-    /// (#3423) The #3418 shape: the shell finds docker, the daemon does not.
-    /// With its fleet listener on, the daemon runs dispatches, so that fails,
-    /// naming the restart that fixes a brew service.
+    /// Why: #3423.
     #[test]
     fn a_daemon_that_cannot_find_docker_fails_when_its_listener_runs_dispatches() {
         let c = classify_daemon_docker(Some(false), true, true, false);
@@ -10454,17 +8155,14 @@ mod tests {
         assert!(c.hint.as_deref().unwrap_or("").contains("brew services restart darkmux"), "{c:?}");
         let ok = classify_daemon_docker(Some(true), true, true, false);
         assert!(matches!(ok.status, Status::Pass) && !ok.message.contains("not applicable"), "{ok:?}");
-        // No daemon report, or no docker anywhere (the docker runtime row says
-        // that): nothing to add.
+        // The `docker runtime` row reports no docker at all, so there is nothing to add.
         for (d, sh) in [(None, true), (None, false), (Some(false), false)] {
             let n = classify_daemon_docker(d, sh, true, false);
             assert!(n.message.contains("not applicable"), "{d:?}/{sh}: {n:?}");
         }
     }
 
-    /// (#3425 review) With its listener off the daemon runs no dispatches; a
-    /// missing docker only stops its orphaned-container cleanup. A warning,
-    /// like the `docker runtime` row for an unused capability.
+    /// With no listener, docker only does orphaned-container cleanup. Why: #3425.
     #[test]
     fn a_daemon_without_docker_only_warns_when_its_listener_is_off() {
         let c = classify_daemon_docker(Some(false), true, false, false);
@@ -10473,10 +8171,7 @@ mod tests {
         assert!(!c.message.contains("every dispatch"), "{}", c.message);
     }
 
-    /// (#3425 review) Inside the viewer's panel doctor runs as the daemon's
-    /// child, so "this shell" IS the daemon: no comparison is possible, and
-    /// "neither finds docker" would be wrong advice. The row says what the
-    /// daemon reports and how to tell.
+    /// There doctor is the daemon's child, so its shell is the daemon's. Why: #3425.
     #[test]
     fn in_the_viewer_panel_the_row_reports_the_daemon_without_comparing_shells() {
         let c = classify_daemon_docker(Some(false), false, true, true);
@@ -10485,12 +8180,7 @@ mod tests {
         assert!(c.hint.as_deref().unwrap_or("").contains("command -v docker"), "{c:?}");
     }
 
-    /// (#3425 review) The row's own probe, end to end: a fake daemon on a
-    /// CONFIGURED port answers `docker_on_path: false` with its listener on,
-    /// and the shell's PATH holds an executable docker, so the row fails;
-    /// with no docker on the shell's PATH it has nothing to add. Pins the
-    /// port (the freshness probe once survived a revert to 8765, #2782 C5)
-    /// and the shell side (a hard-wired `true` would false-Fail).
+    /// Why: #3425, #2782.
     #[serial_test::serial]
     #[test]
     fn check_daemon_docker_asks_the_configured_port_and_reads_the_shell_path() {
@@ -10525,8 +8215,7 @@ mod tests {
         let fails = run_with(body, with_docker.path(), false);
         let quiet = run_with(body, without.path(), false);
         let warns = run_with(off_body, with_docker.path(), false);
-        // In the panel doctor's PATH is the daemon's: no docker on it is
-        // still the daemon's problem, never "neither finds docker".
+        // In the panel, doctor's `PATH` is the daemon's.
         let in_panel = run_with(body, without.path(), true);
         unsafe {
             match prev_port {
@@ -10547,8 +8236,7 @@ mod tests {
         assert!(matches!(in_panel.status, Status::Fail) && !in_panel.message.contains("not applicable"), "{in_panel:?}");
     }
 
-    /// One `/health` answer on an ephemeral port, deadlined so a probe that
-    /// goes elsewhere fails fast instead of hanging (see the freshness test).
+    /// Deadlined, so a probe that goes elsewhere fails fast instead of hanging.
     fn serve_health_once(body: &'static str) -> (u16, std::thread::JoinHandle<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -10583,33 +8271,15 @@ mod tests {
         (port, server)
     }
 
-    /// (#2782 C5) The FRESHNESS check probes too, and it was unpinned:
-    /// reverting it to the literal `loopback_http_body("127.0.0.1", 8765,
-    /// "/health")` left all 294 tests in this crate green. A surviving
-    /// mutation is not a guard.
-    ///
-    /// Same ephemeral-listener shape as the reachability test above, but
-    /// this one has to ANSWER, because a probe that connects to nothing
-    /// yields `not_applicable` ("no daemon running") — which is also what
-    /// the mutated code produces when nothing happens to hold 8765. So the
-    /// fake daemon returns a legacy `/health` body carrying a sentinel
-    /// version, and the assertion is that the sentinel came back. That
-    /// stays red under the mutation in BOTH worlds: nothing on 8765 (no
-    /// daemon ⇒ `not_applicable`), or the operator's REAL daemon on 8765
-    /// (a modern build ⇒ some other message).
+    /// The fake answers with a sentinel version, so neither an absent daemon nor the operator's own
+    /// on the default port can pass. Why: #2782.
     #[serial_test::serial]
     #[test]
     fn check_daemon_freshness_probes_the_configured_port() {
         const SENTINEL: &str = "0.0.0-freshness-port-probe";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        // The accept is DEADLINED, not blocking. Under the mutation this
-        // test exists to catch, the probe goes to 8765 and never connects
-        // here — a bare `accept()` would then block forever and the join
-        // below would turn a clean RED into a hang, which is the worst
-        // shape a guard can have (`.config/nextest.toml`'s whole reason for
-        // existing). Non-blocking poll + a deadline makes the mutated run
-        // FAIL in a couple of seconds instead.
+        // Deadlined: a probe that goes elsewhere must fail here, not hang in `accept`.
         listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -10620,10 +8290,7 @@ mod tests {
                         stream
                             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                             .ok();
-                        // Read the request line so the client's write
-                        // completes, then answer and hang up (`Connection:
-                        // close` is what makes `loopback_http_body`'s
-                        // read_to_end terminate).
+                        // Read the request, then answer and close: the client reads to the end.
                         let mut scratch = [0u8; 1024];
                         let _ = std::io::Read::read(&mut stream, &mut scratch);
                         let body = format!("{{\"darkmux_version\":\"0.0.0\",\"build\":\"{SENTINEL}\"}}");
@@ -10671,7 +8338,6 @@ mod tests {
         );
     }
 
-    // ─── (#2653) check_liveness_retention ───
 
     #[serial_test::serial]
     #[test]
@@ -10723,16 +8389,7 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn check_liveness_retention_survives_a_wrong_typed_sibling_field() {
-        // (#2653 MUST FIX 2) `max_turns: "oops"` is a KNOWN field with the
-        // wrong JSON type — nothing to do with liveness at all. Before the
-        // fix, `DarkmuxConfig::load_from`'s whole-document strict
-        // `serde_json::from_str` failed on THIS field and fell back to an
-        // all-`None` default, silently discarding the correctly-typed
-        // `liveness_retention_hours: 1` sitting right next to it. This
-        // check then printed "168h ... (default)" while the real prune
-        // pass (reading the same file through `dispatch_liveness`'s own
-        // raw peek) kept pruning on `1`. Reproduces the reviewer's exact
-        // config shape.
+        // A mistyped unrelated field must not hide `liveness_retention_hours`. Why: #2653.
         with_isolated_liveness_dir(|| {
             let home = std::env::var("DARKMUX_HOME").expect("set by with_isolated_liveness_dir");
             std::fs::write(
@@ -10741,8 +8398,7 @@ mod tests {
             )
             .unwrap();
 
-            // Sanity: the strict-typed struct really does drop the field —
-            // proves this test exercises the drift, not a no-op.
+            // The strict-typed struct drops the field, so this does exercise the drift.
             let strict =
                 darkmux_types::config::DarkmuxConfig::load_from(&std::path::PathBuf::from(&home).join("config.json"));
             assert!(
@@ -10760,11 +8416,7 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn check_liveness_retention_zero_hours_warns_instead_of_silently_wiping() {
-        // (#2653 MUST FIX 6) `0` means "pruning disabled" (this codebase's
-        // own zero-means-off convention), not "retain nothing" — and an
-        // operator who writes `0` expecting the former deserves a loud
-        // Warn, not a Pass that hides the fact their directory is about to
-        // grow unbounded.
+        // `0` disables pruning, so the directory grows unbounded and doctor warns. Why: #2653.
         with_isolated_liveness_dir(|| {
             let k = "DARKMUX_LIVENESS_RETENTION_HOURS";
             let prev = std::env::var(k).ok();
@@ -10786,11 +8438,7 @@ mod tests {
         });
     }
 
-    // ─── (#2413) check_host_sampler — singleton lock Pass/Warn/Warn ───
 
-    /// Isolate `host_sampler_lock_path()` to a fresh tempdir for the
-    /// duration of `f`, restoring `DARKMUX_HOME` afterward. Serialized
-    /// (env mutation) like every other doctor env test in this file.
     fn with_isolated_liveness_dir(f: impl FnOnce()) {
         let tmp = tempfile::tempdir().unwrap();
         let prev = std::env::var("DARKMUX_HOME").ok();
@@ -10833,9 +8481,7 @@ mod tests {
     #[test]
     fn check_host_sampler_stale_heartbeat_is_warn() {
         with_isolated_liveness_dir(|| {
-            // A lock whose heartbeat is far older than 3x its own interval,
-            // owned by OUR OWN (alive) pid — so this specifically exercises
-            // the heartbeat-staleness branch, not the dead-pid branch.
+            // Our own live pid, so only the stale heartbeat can decide.
             darkmux_crew::host_sampler_lock::write_lock_state_for_test(
                 &darkmux_crew::host_sampler_lock::LockState {
                     pid: std::process::id(),
@@ -10856,9 +8502,7 @@ mod tests {
     #[test]
     fn check_host_sampler_dead_pid_is_warn() {
         with_isolated_liveness_dir(|| {
-            // A pid that (almost certainly) does not exist, with a FRESH
-            // heartbeat — isolates the dead-pid branch from the staleness
-            // branch above.
+            // A dead pid with a fresh heartbeat, so only the pid can decide.
             let now = darkmux_crew::host_sampler_lock::epoch_ms_now();
             darkmux_crew::host_sampler_lock::write_lock_state_for_test(
                 &darkmux_crew::host_sampler_lock::LockState {
@@ -10879,19 +8523,11 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn check_host_sampler_a_declined_dispatch_first_attempt_against_a_daemon_held_lock_is_pass() {
-        // (#2413 round 3 MF1) A daemon-owned fresh lock, then a dispatch's
-        // FIRST acquisition attempt against it — the exact scenario that
-        // used to warn "two live pids" for the healthy steady state (every
-        // dispatch start under a running daemon). The contention channel
-        // is retired; this must read Pass, naming the daemon as the live
-        // holder, not Warn.
+        // A dispatch starting under a running daemon is the healthy steady state. Why: #2413.
         with_isolated_liveness_dir(|| {
             let guard = darkmux_crew::host_sampler_lock::try_acquire("daemon", 5000)
                 .expect("nothing else holds the lock");
-            // A distinct (simulated) pid is required — one test binary is
-            // one real OS process, so two `try_acquire` calls here would
-            // otherwise share a pid and never exercise the "a DIFFERENT
-            // process holds it" branch.
+            // Both acquires share this process's pid, so a different holder is simulated.
             let other_pid = std::process::id().wrapping_add(1);
             let declined = darkmux_crew::host_sampler_lock::try_acquire_as_for_test(other_pid, "dispatch", 5000);
             assert!(declined.is_none(), "a fresh daemon-held lock is not stealable by a live dispatch");
@@ -10903,7 +8539,6 @@ mod tests {
         });
     }
 
-    // ─── (#2171 test e) check_generation_checkpoint_interval — resolved state ─
 
     #[serial_test::serial]
     #[test]
@@ -10913,10 +8548,7 @@ mod tests {
         let prev_timeout = std::env::var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS").ok();
         unsafe {
             std::env::remove_var("DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL");
-            // (merge-gate review, item 1) Determinism: this test asserts
-            // Pass, which now also depends on the answer-bound + inactivity
-            // cross-checks — pin both to their built-in defaults so a
-            // machine with a custom config.json can't flip this Warn.
+            // Pass also depends on these two, so both stay at their defaults.
             std::env::remove_var("DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL");
             std::env::remove_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS");
         }
@@ -10971,8 +8603,7 @@ mod tests {
         }
     }
 
-    /// (merge-gate review, item 1) `0` is not an off-switch — the runtime
-    /// CLI rejects it and every dispatch that reaches it exits with code 2.
+    /// `0` is not an off-switch: the runtime refuses it. Why: #2171.
     #[serial_test::serial]
     #[test]
     fn check_generation_checkpoint_interval_zero_warns_and_names_the_real_off_switch() {
@@ -11012,9 +8643,7 @@ mod tests {
         }
     }
 
-    /// (merge-gate review, item 1) At or above `max_tokens_per_call`, the
-    /// generation check-in can never be the tighter cap — silently
-    /// disabled, reproducing the #2171 incident even with the fix merged.
+    /// The check-in could then never be the tighter cap. Why: #2171.
     #[serial_test::serial]
     #[test]
     fn check_generation_checkpoint_interval_at_or_above_max_tokens_per_call_warns_disabled() {
@@ -11022,7 +8651,7 @@ mod tests {
         let prev_max = std::env::var("DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL").ok();
         let prev_timeout = std::env::var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS").ok();
         unsafe {
-            // Equal, the boundary case (>=) — must still warn, not just >.
+            // Equal is the boundary, and also warns.
             std::env::set_var("DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL", "5000");
             std::env::set_var("DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL", "5000");
             std::env::remove_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS");
@@ -11050,10 +8679,7 @@ mod tests {
         }
     }
 
-    /// (merge-gate review, item 1) A generation interval that could plausibly
-    /// take longer than the inactivity budget to generate, at a conservative
-    /// 10 tok/s floor, must warn — this is the actual #2171 incident
-    /// reproduced with a slower model even after the fix ships.
+    /// At a conservative floor of 10 tokens per second. Why: #2171.
     #[serial_test::serial]
     #[test]
     fn check_generation_checkpoint_interval_close_to_inactivity_timeout_warns() {
@@ -11090,12 +8716,6 @@ mod tests {
         }
     }
 
-    // ─── (#1769) summarize_audit_reports — Fail / Warn / Pass split ────────
-    //
-    // Pure-function tests: no filesystem, no `DARKMUX_AUDIT_DIR`. Each test
-    // constructs the `IntegrityReport`(s) `flow integrity-check` would have
-    // produced and checks which doctor `Status` (and therefore which exit
-    // code, per `main.rs`'s `Fail => 1, _ => 0`) they map to.
 
     fn mk_clean_report(records_checked: u64) -> darkmux_flow::IntegrityReport {
         darkmux_flow::IntegrityReport {
@@ -11126,8 +8746,6 @@ mod tests {
         );
     }
 
-    /// Unknown actions in the archive warn with their count and names, a
-    /// spelling 4.0 retired among them; none passes.
     #[test]
     fn unknown_flow_actions_warn_with_count_and_names_and_none_pass() {
         let mut tally = darkmux_flow::reader::UnknownActions::default();
@@ -11188,8 +8806,7 @@ mod tests {
         assert!(check.message.contains("BROKEN"));
     }
 
-    /// A day file that restarted its chain with nothing set aside (it was
-    /// emptied) still warns, naming the day file: it is not a clean walk.
+    /// Emptied with nothing set aside, so not a clean walk.
     #[test]
     fn summarize_audit_reports_restart_without_a_sidecar_warns_naming_the_file() {
         let emptied = darkmux_flow::IntegrityReport { chain_restarted: true, ..mk_clean_report(0) };
@@ -11198,8 +8815,6 @@ mod tests {
         assert!(check.message.contains("restarted") && check.message.contains("2026-08-11.jsonl"), "{}", check.message);
     }
 
-    /// Dropped audit writes warn with their days and counts, whatever day
-    /// they fell on; none passes.
     #[test]
     fn audit_write_drops_name_each_day_and_none_pass() {
         assert_eq!(audit_write_drops_check(&[]).status, Status::Pass);
@@ -11210,9 +8825,6 @@ mod tests {
         assert!(check.hint.unwrap().contains("exits 3"));
     }
 
-    /// An unwritable flows dir fails doctor, naming the dir and why, and so
-    /// does an audit day file the audit sink cannot open; a writable setup
-    /// passes.
     #[test]
     fn an_unwritable_flows_dir_fails_naming_it() {
         use darkmux_flow::DayFileAccess;
@@ -11239,28 +8851,15 @@ mod tests {
         assert!(check.message.contains("10 record"));
     }
 
-    // ─── (#1569 packet A) viewer_link_base routing ─────────────────────────
-    //
-    // The routing IS the feature — this function exists to make one choice —
-    // so both non-spawning branches are pinned. The tailnet branch spawns a
-    // real subprocess and stays untested here; its parser has its own tests
-    // against a captured fixture, and its DEADLINE is the part that matters,
-    // covered separately below.
-    //
-    // `#[serial]`: mutates the process-global colorize override and env.
 
     #[test]
     #[serial_test::serial]
     fn an_unrecognized_pause_at_is_one_fail_row_not_two() {
-        // (#2110/#2109 review finding 6) A typo'd pause_at silently
-        // inverted the governor's intent. (#2947) It is now bad config:
-        // the thermal row does not describe a ladder that no run will get
-        // (every entry point refuses), it says so as a Fail.
+        // No run gets a ladder from a bad value, so the row must not describe one: #2947.
         let prev = std::env::var("DARKMUX_THERMAL_PAUSE_AT").ok();
         unsafe { std::env::set_var("DARKMUX_THERMAL_PAUSE_AT", "seroius") };
 
-        // (#2947) One row per bad value: the thermal row steps aside and
-        // the generic `runtime.thermal.pause_at` row is the Fail.
+        // The generic `runtime.thermal.pause_at` row is the Fail: #2947.
         assert!(check_thermal_governor().is_none(), "a second row for the same bad value");
         let generic = check_enum_settings().into_iter().find(|c| c.name == "runtime.thermal.pause_at").unwrap();
         assert_eq!(generic.status, Status::Fail);
@@ -11277,10 +8876,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn thermal_governor_warns_on_zero_speed_limit_hold_samples() {
-        // (N2, final re-check) An explicit 0 is silently coerced to 1 by
-        // the accessor (see thermal_speed_limit_hold_samples's own doc) —
-        // this must surface as a Warn so the operator knows their 0
-        // didn't achieve "disable" semantics.
+        // An explicit `0` is read as 1, so it does not disable anything. Why: #2110.
         let prev = std::env::var("DARKMUX_THERMAL_SPEED_LIMIT_HOLD_SAMPLES").ok();
         unsafe { std::env::set_var("DARKMUX_THERMAL_SPEED_LIMIT_HOLD_SAMPLES", "0") };
 
@@ -11300,10 +8896,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn thermal_governor_warns_when_pause_at_is_not_strictly_more_severe_than_resume_at() {
-        // (#2774 review F6) `pause_at == resume_at` reaches a terminal
-        // OperatorHold in about a minute from a machine that never
-        // actually changed temperature — see this check's own doc for the
-        // exact mechanism. Must surface as a loud Warn.
+        // Why: #2774.
         let prev_pause = std::env::var("DARKMUX_THERMAL_PAUSE_AT").ok();
         let prev_resume = std::env::var("DARKMUX_THERMAL_RESUME_AT").ok();
         unsafe {
@@ -11316,20 +8909,7 @@ mod tests {
         assert!(check.message.contains("pause_at"), "{}", check.message);
         assert!(check.message.contains("resume_at"), "{}", check.message);
 
-        // (#2774 round-4 MF1) **This assertion used to read `Status::Pass`
-        // for `fair`/`nominal`, with the message "a real gap (fair
-        // pause_at, nominal resume_at) must not warn". It was wrong, and
-        // it is CHANGED rather than worked around.** A gap between the two
-        // thresholds is necessary and not sufficient: `resume_at = nominal`
-        // makes tier 2's duty band cover every reading below `pause_at`, so
-        // the duty cycle can be entered and never exited. Measured, on this
-        // exact config: 900 samples x 2000ms of `nominal` yielded
-        // `DutyCycleEntered { delay_ms: 15000 }` and a pace file still
-        // pacing at the end, ratcheting 15s -> 300s per turn across a
-        // mission, on a machine that was cold throughout. Doctor reporting
-        // **Pass** on it was the second half of the defect — and the remedy
-        // text of the check right above this one recommends `nominal` as
-        // one of its two answers.
+        // A gap is not enough: `resume_at = nominal` can enter the duty cycle and never exit it. Why: #2774.
         unsafe {
             std::env::set_var("DARKMUX_THERMAL_PAUSE_AT", "fair");
             std::env::set_var("DARKMUX_THERMAL_RESUME_AT", "nominal");
@@ -11347,7 +8927,7 @@ mod tests {
             nominal_resume.message
         );
 
-        // The shipped default pair IS a real gap, and still passes.
+        // The shipped default pair.
         unsafe {
             std::env::set_var("DARKMUX_THERMAL_PAUSE_AT", "serious");
             std::env::set_var("DARKMUX_THERMAL_RESUME_AT", "fair");
@@ -11360,7 +8940,7 @@ mod tests {
             ok_check.message
         );
 
-        // Inverted (pause_at MILDER than resume_at) must also warn.
+        // `pause_at` milder than `resume_at`.
         unsafe {
             std::env::set_var("DARKMUX_THERMAL_PAUSE_AT", "fair");
             std::env::set_var("DARKMUX_THERMAL_RESUME_AT", "serious");
@@ -11380,9 +8960,7 @@ mod tests {
         }
     }
 
-    /// (#2774 round-3 C5) The touching/inverted remedy must describe what
-    /// NOW happens (the soft tiers are disarmed), not the pre-guard
-    /// cycling-to-a-terminal-hold behavior the guard already falsified.
+    /// Why: #2774.
     #[test]
     #[serial_test::serial]
     fn the_touching_threshold_warning_describes_the_disarm_not_the_old_cycling() {
@@ -11425,12 +9003,7 @@ mod tests {
         }
     }
 
-    /// (#2774 round-3 C4, first half) A mixed-case token must not reach a
-    /// Pass that claims tier 4 is enabled while the governor scores it as
-    /// an unknown state. Normalizing at resolution
-    /// (`config_access::thermal_pause_at`) is what closes it — this pins
-    /// the OUTCOME, so removing the normalization turns the silent Pass
-    /// into either a red test here or a Warn in the field, never a Pass.
+    /// Why: #2774.
     #[test]
     #[serial_test::serial]
     fn a_mixed_case_pause_at_resolves_to_a_real_state_rather_than_passing_inert() {
@@ -11459,10 +9032,7 @@ mod tests {
         }
     }
 
-    /// (#2774 round-3 C4, second half) `pause_at = "critical"` passed with
-    /// a message affirmatively claiming tier 4 was enabled, while the
-    /// breaker's own rule fires first on every such reading so tiers 2/3/4
-    /// could never run.
+    /// The breaker fires first, so the soft tiers could never run. Why: #2774.
     #[test]
     #[serial_test::serial]
     fn pause_at_critical_warns_that_the_breaker_preempts_the_soft_tiers() {
@@ -11481,9 +9051,7 @@ mod tests {
             "and must not still claim tier 4 is enabled after N episodes: {}",
             check.message
         );
-        // (#2774 round-4) …and must name which tiers those are. The old
-        // assertion here only checked that the string "tier 4" was ABSENT,
-        // which a message saying nothing at all would also satisfy.
+        // The tiers by name: a message that says nothing would pass an absence check.
         assert!(
             check.message.contains("tiers 3 and 4") && check.message.contains("DISARMED"),
             "the operator must be told exactly what will not run: {}",
@@ -11498,12 +9066,7 @@ mod tests {
         }
     }
 
-    /// (#2774 round-4 MF1) The exact mirror image of the check above, at
-    /// the other end of the enum — and the gap that let round 4's defect
-    /// ship. `pause_at = critical` was warned about; `resume_at = nominal`
-    /// reported **Pass**, with a committed test asserting the Pass was
-    /// correct, while it wedged a cold machine into a permanent ratcheting
-    /// duty cycle. Both ends are now one refusal in `ThermalBands`.
+    /// Why: #2774.
     #[test]
     #[serial_test::serial]
     fn resume_at_nominal_warns_that_tier_2_could_never_be_exited() {
@@ -11551,13 +9114,7 @@ mod tests {
         }
     }
 
-    /// (#2774 round-6 C2) When TWO things are wrong, the hint names both.
-    ///
-    /// The message already concatenates every disarm note's `why`; the
-    /// hint took only `disarm_notes().first()`. On `pause_at = critical,
-    /// resume_at = nominal` that sends the operator round the loop —
-    /// fix the one remedy shown, re-run doctor, get a second warning about
-    /// a knob that was already wrong when they ran it the first time.
+    /// Why: #2774.
     #[test]
     #[serial_test::serial]
     fn a_doubly_broken_pair_gets_a_remedy_for_every_reason_it_is_broken() {
@@ -11568,9 +9125,7 @@ mod tests {
             std::env::set_var("DARKMUX_THERMAL_RESUME_AT", "nominal");
         }
 
-        // Pre-check: this pair really does produce more than one note, so
-        // the assertion below is not vacuously satisfied by a single-note
-        // config that happens to mention both knobs.
+        // Not vacuous: this pair gives more than one note.
         let notes = darkmux_crew::thermal_bands::ThermalBands::resolve("critical", "nominal");
         assert!(
             notes.disarm_notes().len() > 1,
@@ -11602,10 +9157,7 @@ mod tests {
         }
     }
 
-    /// Restores one env var to its prior value on drop — the #2774
-    /// round-8 tests below each mutate two or three of them and every
-    /// early `assert!` between the set and the restore would otherwise
-    /// leak the mutation into the next `#[serial]` test in this module.
+    /// Restores on drop, so a failed assert cannot leak the value into the next serial test.
     struct EnvGuard {
         key: &'static str,
         prev: Option<String>,
@@ -11632,10 +9184,7 @@ mod tests {
         }
     }
 
-    /// A numeric env var set to a value that does not read (the accessor
-    /// reads it as unset: `50k` meant no token cap) is a Fail row in the
-    /// whole doctor, naming the variable, the value's kind and the accepted
-    /// form, never the value.
+    /// The accessor reads such a value as unset, so `50k` meant no token cap. Why: #3655.
     #[test]
     #[serial_test::serial]
     fn the_whole_doctor_fails_a_numeric_env_var_that_does_not_read() {
@@ -11653,13 +9202,7 @@ mod tests {
         assert!(check_numeric_env().is_empty(), "no row when every var reads");
     }
 
-    /// (#2774 round-8 MF1, first half) `max_pause_ms = 0` means an
-    /// UNBOUNDED episode — `pause_episode_exhausted` returns `false`
-    /// forever at `0`, so the breaker never takes the handoff. Doctor
-    /// interpolated the raw number and told the operator the opposite:
-    /// "breaker after 0ms of one pause episode", in the same sentence
-    /// where `episode_threshold = 0` was correctly spelled out as
-    /// unbounded.
+    /// `0` is an unbounded episode. Why: #2774.
     #[test]
     #[serial_test::serial]
     fn a_zero_max_pause_ms_reads_as_unbounded_not_as_an_instant_handoff() {
@@ -11684,11 +9227,7 @@ mod tests {
         );
     }
 
-    /// (#2774 round-8 MF1, second half) `min_cpu_speed_limit_pct = 0`
-    /// disables the CPU-floor trigger outright — the comparison is
-    /// `pct < floor` and no reading is below zero. Doctor rendered it as
-    /// "3 consecutive samples with cpu_speed_limit_pct < 0%", a condition
-    /// no sample can satisfy, described as a live trigger.
+    /// `0` disables the floor: no reading is below zero. Why: #2774.
     #[test]
     #[serial_test::serial]
     fn a_zero_cpu_floor_reads_as_disabled_not_as_a_live_sub_zero_trigger() {
@@ -11710,9 +9249,7 @@ mod tests {
             "…it must say the floor is off, and name the knob that decided it: {}",
             check.message
         );
-        // …and must still say what DOES run, or "never / never" reads as
-        // "no breaker at all" — which is false: the `critical`-state check
-        // is unconditional.
+        // The `critical`-state check is unconditional; "never" alone would read as no breaker.
         assert!(
             check.message.contains("`critical` state (immediate, always)"),
             "the one unconditional breaker trigger must survive both disables: {}",
@@ -11720,10 +9257,6 @@ mod tests {
         );
     }
 
-    /// (#2774 round-8 MF1) The NON-degenerate rendering, pinned so the
-    /// branch above cannot be "fixed" by making every config read as
-    /// disabled. A shipped-default pair must still name both live
-    /// triggers with their actual numbers.
     #[test]
     #[serial_test::serial]
     fn ordinary_breaker_values_still_render_as_live_triggers_with_their_numbers() {
@@ -11753,13 +9286,7 @@ mod tests {
         );
     }
 
-    /// (#2774 round-8) The one knob that degenerates UPWARD.
-    /// `cpu_speed_limit_pct` is a percentage whose "no cap recorded"
-    /// reading is 100, so a floor above 100 makes `pct < floor` true of
-    /// every sample: the breaker trips on the `speed_limit_hold_samples`th
-    /// sample of EVERY dispatch and drops a `thermal-critical` STOP file
-    /// on a cold machine. `darkmux config set … 500` accepted it silently
-    /// and doctor reported **Pass**.
+    /// 100 is the no-cap reading, so a floor above it trips on every sample. Why: #2774.
     #[test]
     #[serial_test::serial]
     fn a_cpu_floor_above_100_warns_that_every_sample_trips_the_breaker() {
@@ -11788,10 +9315,7 @@ mod tests {
             );
         }
 
-        // 100 is the TOP legal value, not a degenerate one: `pct < 100` is
-        // satisfiable (a throttled machine reads below 100) and a machine
-        // with no cap recorded reads exactly 100, which is NOT below it.
-        // Pinned so the guard above cannot drift down onto a real setting.
+        // 100 is the top legal value: an uncapped machine reads exactly 100, which is not below it.
         let _floor = EnvGuard::set("DARKMUX_THERMAL_MIN_CPU_SPEED_LIMIT_PCT", "100");
         let check = check_thermal_governor().expect("a thermal row");
         assert_eq!(check.status, Status::Pass, "floor=100: {}", check.message);
@@ -11802,32 +9326,16 @@ mod tests {
         );
     }
 
-    /// (#2774 round-9 MF1) A DISARMED band must not suppress the
-    /// breaker-side warnings.
-    ///
-    /// The three breaker-only checks (`min_cpu_speed_limit_pct > 100`,
-    /// `speed_limit_hold_samples = 0`, `ratchet_factor = 0`) each used to
-    /// sit behind their own early `return` AFTER the band-disarm branch,
-    /// so any disarm note reached the operator INSTEAD of all three. On
-    /// `pause_at == resume_at` plus a 150% floor, doctor said "The breaker
-    /// is unaffected and still runs: … after 3 consecutive samples with
-    /// cpu_speed_limit_pct < 150%" — reading as ordinary hardware
-    /// protection while withholding that every sample of a cold machine
-    /// satisfies that comparison. None of the three reads `pause_at` or
-    /// `resume_at`; the breaker is what a band disarm leaves alone.
+    /// A band disarm leaves the breaker running, so its warnings must show too. Why: #2774.
     #[test]
     #[serial_test::serial]
     fn a_band_disarm_does_not_hide_a_breaker_that_trips_on_every_dispatch() {
         let _enabled = EnvGuard::set("DARKMUX_THERMAL_ENABLED", "true");
-        // A plausible hand-edit: the two thresholds touching, which
-        // `ThermalBands` refuses and reports as a disarm note.
         let _pause = EnvGuard::set("DARKMUX_THERMAL_PAUSE_AT", "fair");
         let _resume = EnvGuard::set("DARKMUX_THERMAL_RESUME_AT", "fair");
         let _floor = EnvGuard::set("DARKMUX_THERMAL_MIN_CPU_SPEED_LIMIT_PCT", "150");
 
-        // Pre-check: this really is the suppressing case — the band is
-        // disarmed, so the assertion below is not vacuously satisfied by a
-        // config that simply never reached the disarm branch.
+        // Not vacuous: this config really is disarmed.
         assert!(
             !darkmux_crew::thermal_bands::ThermalBands::resolve("fair", "fair")
                 .disarm_notes()
@@ -11837,7 +9345,6 @@ mod tests {
 
         let check = check_thermal_governor().expect("a thermal row");
         assert_eq!(check.status, Status::Warn, "{}", check.message);
-        // Both verdicts, in one pass — neither hides the other.
         assert!(
             check.message.contains("DISARMED"),
             "the band disarm must still be reported: {}",
@@ -11850,9 +9357,6 @@ mod tests {
             "…and so must the breaker that now trips on every dispatch: {}",
             check.message
         );
-        // The "still runs" sentence itself must stop reading as ordinary
-        // protection: the floor clause inside it may not render as a
-        // plain sub-threshold trigger.
         assert!(
             !check.message.contains("consecutive samples with cpu_speed_limit_pct < 150%"),
             "the disarm sentence must not describe a trip-on-every-sample floor as an ordinary \
@@ -11869,10 +9373,7 @@ mod tests {
         );
     }
 
-    /// (#2774 round-9 MF1, the other two hoisted checks) The same
-    /// suppression, at the two knobs that were silently coerced rather
-    /// than mis-triggering. Both are breaker/ratchet concerns that a band
-    /// disarm does not touch, and both used to vanish behind it.
+    /// Why: #2774.
     #[test]
     #[serial_test::serial]
     fn a_band_disarm_does_not_hide_the_silently_coerced_knobs() {
@@ -11904,10 +9405,7 @@ mod tests {
         }
     }
 
-    /// (#2774 round-9 MF1) The mangled-whitespace half of the same
-    /// message. The hold-samples warning was a plain string literal split
-    /// across source lines WITHOUT a `\` continuation, so its indentation
-    /// shipped as a 24-space run in the middle of the operator's sentence.
+    /// Why: #2774.
     #[test]
     #[serial_test::serial]
     fn the_coerced_hold_samples_warning_is_not_mangled_by_source_indentation() {
@@ -11930,13 +9428,7 @@ mod tests {
         );
     }
 
-    /// (#2774 round-9, the sweep's third item) `duty_delay_ms = 0` makes
-    /// tier 3's ratchet a permanent no-op — `current_duty_delay_ms` starts
-    /// at `duty_delay_ms` and the ratchet only ever multiplies, so
-    /// `0 * factor` is 0 for the life of the run. "starts at 0ms and
-    /// ratchets x2 per `serious` recovery" is literally true and reads as
-    /// a live escalating tier. A note, not an arithmetic change: a zero
-    /// duty delay is a legitimate "tier 2 tracks but adds no rest".
+    /// The ratchet only multiplies, so 0 stays 0. Why: #2774.
     #[test]
     #[serial_test::serial]
     fn a_zero_duty_delay_reads_as_inert_not_as_a_ratcheting_tier() {
@@ -11960,8 +9452,6 @@ mod tests {
             check.message
         );
 
-        // The non-degenerate rendering is pinned too, so the branch above
-        // cannot be "fixed" by calling every duty delay inert.
         let _live = EnvGuard::set("DARKMUX_THERMAL_DUTY_DELAY_MS", "15000");
         let live = check_thermal_governor().expect("a thermal row");
         assert_eq!(live.status, Status::Pass, "{}", live.message);
@@ -11975,9 +9465,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn viewer_link_base_returns_loopback_without_a_tty() {
-        // No TTY -> no links are emitted at all, so there is nothing to
-        // resolve and (critically) no `tailscale` subprocess to spawn. This
-        // is what keeps `| grep` and `--json` free of both escapes and cost.
+        // No TTY means no links, so piped and `--json` output never spawns `tailscale`: #1569.
         let prev = std::env::var("DARKMUX_FLEET_MODE").ok();
         unsafe { std::env::set_var("DARKMUX_FLEET_MODE", "hub") };
         darkmux_types::style::set_colorize_override(Some(false));
@@ -11993,10 +9481,6 @@ mod tests {
         }
     }
 
-    /// `fleet.mode` changes one thing today: which address a viewer link
-    /// names (`viewer_link_base`). Its doctor row says that, and never says a
-    /// machine on it "coordinates nothing": a standalone-mode machine can run
-    /// a fleet listener and have peers in its roster.
     #[test]
     #[serial_test::serial]
     fn the_fleet_mode_row_says_what_the_mode_drives() {
@@ -12017,12 +9501,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn viewer_link_base_standalone_is_loopback_even_at_a_tty() {
-        // The operator-agreed rule (#1569): a single-machine install has no
-        // second daemon a link could open by mistake, so loopback carries no
-        // ambiguity — and a fresh install that never set up tailscale must
-        // still get working links. Also proves the standalone path never
-        // spawns `tailscale`, since a machine without it installed must not
-        // pay for a failed spawn on every board render.
+        // Loopback is unambiguous here, and a machine without `tailscale` must not pay for a spawn: #1569.
         let prev = std::env::var("DARKMUX_FLEET_MODE").ok();
         unsafe { std::env::set_var("DARKMUX_FLEET_MODE", "standalone") };
         darkmux_types::style::set_colorize_override(Some(true));
@@ -12039,11 +9518,7 @@ mod tests {
         }
     }
 
-    /// (#2947) A bad `fleet.mode` is not read as `standalone` silently:
-    /// link rendering starts no work, so it keeps the direct address (the
-    /// one link true whatever the position) and says what is wrong on
-    /// stderr. Pinned here so a regression to a tailnet spawn on a typo, or
-    /// a panic, is red.
+    /// Why: #2947.
     #[test]
     #[serial_test::serial]
     fn viewer_link_base_on_a_bad_fleet_mode_uses_the_direct_link() {
@@ -12060,19 +9535,7 @@ mod tests {
         }
     }
 
-    /// (#2782 C4) The link's HOST follows `serve.bind`, the same as its
-    /// port follows `serve.port`.
-    ///
-    /// #2765 closed this halfway: it threaded the resolved port through and
-    /// left `127.0.0.1` hardcoded, so on a non-loopback bind doctor's own
-    /// `serve address` row named one address while every link this function
-    /// produced named another — two rows of the same output disagreeing,
-    /// and the clickable one pointing where nothing is listening.
-    ///
-    /// The wildcard half is the other direction and is equally required: a
-    /// bind of `0.0.0.0` is a directive, not a destination, so a LINK must
-    /// still resolve back to loopback. Both cases in one test because
-    /// "honors the bind" and "does not honor a wildcard" are the same rule.
+    /// A wildcard bind is not a destination, so a link falls back to loopback. Why: #2782.
     #[test]
     #[serial_test::serial]
     fn viewer_link_base_honors_the_bind_host_but_not_a_wildcard() {
@@ -12081,8 +9544,7 @@ mod tests {
         unsafe { std::env::set_var("DARKMUX_FLEET_MODE", "standalone") };
         darkmux_types::style::set_colorize_override(Some(true));
 
-        // A documentation-range address (RFC 5737 TEST-NET-1), so nothing in
-        // this repo's committed text names a real host.
+        // TEST-NET-1 (RFC 5737), never a real host.
         unsafe { std::env::set_var("DARKMUX_SERVE_BIND", "192.0.2.10") };
         assert_eq!(
             viewer_link_base(8765),
@@ -12114,14 +9576,9 @@ mod tests {
         }
     }
 
-    /// (#1593 gate, MUST FIX) The probe must not outlive its deadline. A
-    /// wedged `tailscaled` used to hang `mission status` forever — the same
-    /// unbounded-external-dependency class #1570/#1573 removed for Redis.
-    /// `sleep 30` stands in for the wedge; the call must return promptly and
-    /// degrade to `None` rather than wait.
+    /// A wedged `tailscaled` must not hang the caller; `sleep 30` stands in for it. Why: #1593.
     #[test]
     fn tailnet_probe_is_bounded_and_degrades_to_none() {
-        // Shadow `tailscale` with a script that never answers.
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("tailscale");
         std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
@@ -12146,13 +9603,7 @@ mod tests {
         );
     }
 
-    // ─── (#1461) staleness: daemon / binary-vs-source / runtime image ───────
-    //
-    // Every check is exercised as a pure function over injected inputs — no
-    // live daemon, no docker, no git. The probes that gather those inputs are
-    // thin and deliberately total (every failure resolves to "not applicable").
 
-    /// A daemon reporting `build` and the mtime of the binary it loaded.
     fn modern(build: &str, mtime: u64) -> Option<DaemonBuild> {
         Some(DaemonBuild {
             build: build.into(),
@@ -12175,8 +9626,6 @@ mod tests {
             Some(2000),
         );
         assert_eq!(c.status, Status::Warn, "{}", c.message);
-        // Provenance: the operator must see BOTH resolved values, not just that
-        // "something is stale" (#44 — never wonder where a decision came from).
         assert!(c.message.contains("1.18.5 (0ldc0de)"), "{}", c.message);
         assert!(c.message.contains("2.0.0 (a1b2c3d)"), "{}", c.message);
         let hint = c.hint.as_deref().unwrap();
@@ -12185,11 +9634,7 @@ mod tests {
 
     #[test]
     fn daemon_freshness_warns_on_a_reinstall_at_the_same_commit() {
-        // THE case that bit (#1461). `cargo install --path .` from a tree with
-        // uncommitted edits produces a binary whose build tag is byte-identical
-        // to the running daemon's — same SHA, same dirty marker. Only the mtime
-        // moved. A build-string comparison alone would report this as fresh and
-        // the operator would go on testing the previous build.
+        // Same build tag, newer file: a reinstall from an uncommitted tree moves only the mtime. Why: #1461.
         let c = classify_daemon_freshness(
             modern("2.0.0 (a1b2c3d\u{2731})", 1_000_000),
             "2.0.0 (a1b2c3d\u{2731})",
@@ -12208,9 +9653,7 @@ mod tests {
 
     #[test]
     fn daemon_freshness_warns_when_the_daemon_binary_is_newer_than_this_cli() {
-        // The reverse skew: the daemon was started from a fresher build than the
-        // darkmux on this PATH. A restart is not the fix, so the message says
-        // what is true rather than prescribing the wrong action (#44).
+        // A restart would load the older binary, so it is not the fix: #1461.
         let c = classify_daemon_freshness(
             modern("2.0.0 (a1b2c3d)", 5_000),
             "2.0.0 (a1b2c3d)",
@@ -12219,8 +9662,6 @@ mod tests {
         assert_eq!(c.status, Status::Warn, "{}", c.message);
         assert!(c.message.contains("AFTER"), "{}", c.message);
         assert!(c.message.contains("50m"), "names the skew: {}", c.message);
-        // Restart is the WRONG primary fix here (it would load the older on-disk
-        // binary) — the hint must lead with refreshing this CLI instead.
         let hint = c.hint.as_deref().unwrap();
         assert!(hint.contains("cargo install --path ."), "{hint}");
         assert!(
@@ -12231,9 +9672,7 @@ mod tests {
 
     #[test]
     fn daemon_freshness_passes_when_mtimes_are_unknowable() {
-        // A daemon that couldn't stat its own exe, or a doctor that can't stat
-        // its own: fall back to the build tag alone rather than inventing a
-        // finding out of a missing input.
+        // With an mtime missing, only the build tags are compared.
         let c = classify_daemon_freshness(
             Some(DaemonBuild {
                 build: "2.0.0 (a1b2c3d)".into(),
@@ -12250,7 +9689,6 @@ mod tests {
 
     #[test]
     fn daemon_freshness_not_applicable_when_no_daemon_running() {
-        // The common case — most users never run a daemon. Never a warning.
         let c = classify_daemon_freshness(None, "2.0.0 (a1b2c3d)", Some(1000));
         assert_eq!(c.status, Status::Pass, "{}", c.message);
         assert!(c.message.contains("not applicable"), "{}", c.message);
@@ -12281,8 +9719,7 @@ mod tests {
 
     #[test]
     fn daemon_build_tolerates_a_daemon_that_could_not_stat_its_own_exe() {
-        // `binary_mtime: null` is a real shape the daemon emits — it must parse
-        // as a build without an mtime, not as no build at all.
+        // `null` is a real shape the daemon emits.
         let body = r#"{"darkmux_version":"2.0.0","build":"2.0.0 (a1b2c3d)","binary_mtime":null}"#;
         assert_eq!(
             parse_daemon_build(body),
@@ -12295,9 +9732,7 @@ mod tests {
 
     #[test]
     fn daemon_build_is_none_without_a_build_field() {
-        // (4.0) A daemon older than #1461 reports no `build` field. There is
-        // no Legacy classification any more: without a build id there is
-        // nothing to compare, the same as no daemon at all.
+        // Without a build id there is nothing to compare.
         let body = r#"{"darkmux_version":"1.18.5","flow_schema_version":"1.4"}"#;
         assert!(parse_daemon_build(body).is_none());
     }
@@ -12311,8 +9746,7 @@ mod tests {
     #[test]
     fn built_from_sha_extracts_git_tag_and_strips_the_dirty_marker() {
         assert_eq!(built_from_sha("2.0.0 (a1b2c3d)").as_deref(), Some("a1b2c3d"));
-        // `✱` means the tree was dirty at build time — it does not change WHICH
-        // commit the binary came from, so it must not defeat the comparison.
+        // `✱` marks a dirty tree, not a different commit.
         assert_eq!(
             built_from_sha("2.0.0 (a1b2c3d\u{2731})").as_deref(),
             Some("a1b2c3d")
@@ -12321,16 +9755,13 @@ mod tests {
 
     #[test]
     fn built_from_sha_is_none_for_release_and_tarball_builds() {
-        // A packaged release has no commit to compare against...
         assert!(built_from_sha("2.0.0 (release)").is_none());
-        // ...and neither does a bare source-tarball build.
         assert!(built_from_sha("2.0.0").is_none());
     }
 
     #[test]
     fn built_from_sha_reads_the_commit_a_release_build_names() {
-        // (#3420) Since #3373 a release names its commit (`release d85aab9`);
-        // that commit, not the whole tag, is what the binary was built from.
+        // A release tag names its commit since #3373. Why: #3420.
         assert_eq!(built_from_sha("5.9.1 (release d85aab9)").as_deref(), Some("d85aab9"));
     }
 
@@ -12356,7 +9787,7 @@ mod tests {
 
     #[test]
     fn binary_vs_source_not_applicable_without_a_source_tree() {
-        // A brew user must NEVER see this check fire. No source tree = silent.
+        // Homebrew users have no source tree, so this must stay silent.
         let c = classify_binary_vs_source(Some("a1b2c3d"), None);
         assert_eq!(c.status, Status::Pass, "{}", c.message);
         assert!(c.message.contains("not applicable"), "{}", c.message);
@@ -12364,16 +9795,13 @@ mod tests {
 
     #[test]
     fn binary_vs_source_not_applicable_for_a_release_binary_in_a_source_tree() {
-        // `brew install darkmux` + `git clone darkmux` is a normal thing to do.
+        // A Homebrew install beside a clone is normal.
         let c = classify_binary_vs_source(None, Some("a1b2c3d"));
         assert_eq!(c.status, Status::Pass, "{}", c.message);
         assert!(c.message.contains("not applicable"), "{}", c.message);
     }
 
-    /// (#3778) The real Homebrew release tag: a 7-character short SHA, while
-    /// `git rev-parse --short HEAD` in this repo gives 9. At the release
-    /// commit the row passes; anywhere else a release binary in a source tree
-    /// is the normal brew + clone setup and never warns.
+    /// The tag holds a 7-character SHA and this repo's short form is 9. Why: #3778.
     #[test]
     fn binary_vs_source_for_a_release_tag_never_warns() {
         let at_tag = binary_vs_source("5.12.0 (release 063ce7f)", Some("063ce7f94"));
@@ -12384,8 +9812,7 @@ mod tests {
         assert!(elsewhere.message.contains("not applicable"), "{}", elsewhere.message);
     }
 
-    /// (#3778) A dev build compares by prefix, so a 7- and a 9-character short
-    /// SHA of the same commit match, and a different commit still warns.
+    /// Why: #3778.
     #[test]
     fn binary_vs_source_for_a_dev_build_compares_short_shas_by_prefix() {
         let same = binary_vs_source("5.12.0 (063ce7f)", Some("063ce7f94"));
@@ -12406,14 +9833,12 @@ mod tests {
         .unwrap();
         let nested = root.join("crates").join("darkmux-doctor");
         std::fs::create_dir_all(&nested).unwrap();
-        // Found from the root and from anywhere beneath it.
         assert_eq!(find_darkmux_source_root(root).as_deref(), Some(root));
         assert_eq!(find_darkmux_source_root(&nested).as_deref(), Some(root));
     }
 
     #[test]
     fn source_root_rejects_a_foreign_rust_checkout() {
-        // Someone else's Cargo workspace is not a darkmux source tree.
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -12423,7 +9848,6 @@ mod tests {
 
     #[test]
     fn source_root_rejects_a_darkmux_tarball_with_no_git() {
-        // No `.git` = no HEAD to compare against.
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
         std::fs::write(
@@ -12467,14 +9891,12 @@ mod tests {
         assert!(c.message.contains("2.0.0"), "{}", c.message);
         let hint = c.hint.as_deref().unwrap();
         assert!(hint.contains("docker build"), "build fix: {hint}");
-        // The hint must name a version the operator can paste, not a placeholder.
         assert!(hint.contains("DARKMUX_VERSION=2.0.0"), "{hint}");
         assert!(hint.contains("docker rmi darkmux-runtime:latest"), "{hint}");
     }
 
     #[test]
     fn runtime_image_not_applicable_when_docker_or_the_image_is_absent() {
-        // Docker is NOT a hard dependency of doctor — many users have none.
         let c = classify_runtime_image_freshness(
             RuntimeImageProbe::NotApplicable("`docker` not available".into()),
             "2.0.0",
@@ -12486,9 +9908,7 @@ mod tests {
 
     #[test]
     fn runtime_image_unlabeled_latest_warns_with_the_fix() {
-        // (#2923) The Studio's shape: a weeks-old `docker build` with no
-        // build-arg. It used to read "nothing to compare" and pass, while
-        // every dispatch ran it. Unknown is not "fine".
+        // An unlabeled image is unknown, which is not fine. Why: #2923.
         let c = classify_runtime_image_freshness(
             tags(&[("darkmux-runtime:latest", None)]),
             "3.13.0",
@@ -12511,8 +9931,7 @@ mod tests {
 
     #[test]
     fn runtime_image_other_unlabeled_tags_are_listed_not_warned() {
-        // A renamed stale image (`:stale-pre-3.13`) runs only when named, and
-        // naming it is refused — so it is reported, not a warning.
+        // A renamed stale image runs only when named, and naming it is refused.
         let c = classify_runtime_image_freshness(
             tags(&[
                 ("darkmux-runtime:stale-pre-3.13", None),
@@ -12538,12 +9957,10 @@ mod tests {
         let paired = pair_runtime_image_labels(&tags, "\n3.13.0\n").unwrap();
         assert_eq!(paired[0].label, None);
         assert_eq!(paired[1].label.as_deref(), Some("3.13.0"));
-        // A short answer is never misattributed.
         assert!(pair_runtime_image_labels(&tags, "3.13.0\n").is_none());
     }
 
-    /// (#3552 review) The listing prints `repo:tag` lines and the inspect
-    /// one version label per tag, in order: what the two parsers above read.
+    /// Why: #3552.
     #[test]
     fn runtime_image_probe_commands_print_what_the_parsers_read() {
         let args = |cmd: std::process::Command| -> Vec<String> {
@@ -12568,7 +9985,6 @@ mod tests {
         );
     }
 
-    // ─── (#2386 review) the injected runtime binary's own cache ─────────
 
     fn cache_stamp(version: &str, image_id: Option<&str>) -> darkmux_crew::dispatch_internal::RuntimeBinaryStamp {
         darkmux_crew::dispatch_internal::RuntimeBinaryStamp {
@@ -12596,9 +10012,7 @@ mod tests {
         assert!(none.message.contains("no cached runtime binary"), "{}", none.message);
     }
 
-    /// (#2386 C4) The matching-version Pass names the image id when the
-    /// stamp carries one — the surface the operator uses to confirm which
-    /// image build a cached binary was actually extracted from.
+    /// Why: #2386.
     #[test]
     fn a_matching_runtime_binary_cache_names_its_image_id_when_known() {
         let c = classify_runtime_binary_cache(true, Some(cache_stamp("3.6.0", Some("sha256:aaa"))), "3.6.0");
@@ -12606,11 +10020,7 @@ mod tests {
         assert!(c.message.contains("sha256:aaa"), "{}", c.message);
     }
 
-    /// (#2386 C8) An UNSTAMPED cached binary (the file is there, but there is
-    /// no readable version line) must not read as "no cached runtime
-    /// binary" — that wording is reserved for the case where the file is
-    /// genuinely absent, and an operator who can see the file on disk would
-    /// otherwise read the check as contradicting reality.
+    /// The file is there but unstamped, so "no binary" would contradict the disk. Why: #2386.
     #[test]
     fn an_unstamped_cached_binary_is_worded_differently_from_no_binary_at_all() {
         let absent = classify_runtime_binary_cache(false, None, "3.6.0");
@@ -12629,11 +10039,9 @@ mod tests {
 
     #[test]
     fn staleness_checks_never_fail_only_warn() {
-        // Sovereignty (#44): a deliberately-old daemon/image is a legitimate
-        // operator choice. These checks surface; they never block.
+        // An older daemon or image can be a deliberate choice, so these never fail.
         let all = [
             classify_daemon_freshness(modern("old", 1000), "new", Some(2000)),
-            // Same build tag, reinstalled binary — the dev-box case.
             classify_daemon_freshness(modern("same", 1000), "same", Some(2000)),
             classify_binary_vs_source(Some("0ldc0de"), Some("a1b2c3d")),
             classify_runtime_image_freshness(tags(&[("darkmux-runtime:latest", Some("1.0.0"))]), "2.0.0"),
@@ -12644,9 +10052,7 @@ mod tests {
         }
     }
 
-    // ─── (#1426) installed darkmux-* skills freshness ───────────────────────
 
-    /// Write an installed `SKILL.md` for `name` under `target/<name>/`.
     fn write_installed_skill(target: &std::path::Path, name: &str, body: &str) {
         let dir = target.join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -12679,7 +10085,6 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let target = tmp.path().to_path_buf();
         write_installed_skill(&target, "darkmux-alpha", "body-a");
-        // Stale copy of beta — content drifted from the embedded reference.
         write_installed_skill(&target, "darkmux-beta", "OLD-body-b");
         let embedded_set = vec![embedded("darkmux-alpha", "body-a"), embedded("darkmux-beta", "body-b")];
 
@@ -12698,9 +10103,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let target = tmp.path().to_path_buf();
         write_installed_skill(&target, "darkmux-alpha", "body-a");
-        // A decoy operator-owned skill that DIFFERS from nothing darkmux ships —
-        // and whose content would look "stale" if it were ever compared. It must
-        // be invisible to the check.
+        // Not one darkmux ships, so the check must not see it.
         write_installed_skill(&target, "my-personal-skill", "user-owned content");
         let embedded_set = vec![embedded("darkmux-alpha", "body-a")];
 
@@ -12718,7 +10121,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let target = tmp.path().to_path_buf();
         write_installed_skill(&target, "darkmux-alpha", "body-a");
-        // beta is embedded but not installed — a minimal install, not drift.
+        // Not installed is a minimal install, not drift.
         let embedded_set = vec![embedded("darkmux-alpha", "body-a"), embedded("darkmux-beta", "body-b")];
 
         let c = check_installed_skills_freshness(&[target], &embedded_set);
@@ -12734,22 +10137,17 @@ mod tests {
     #[test]
     fn openai_base_url_classify_covers_unset_match_and_divergence() {
         let lms = "http://localhost:1234";
-        // Unset → Pass, no hint.
         let (s, _, h) = classify_openai_base_url(None, lms);
         assert_eq!(s, Status::Pass);
         assert!(h.is_none());
-        // Set + points at darkmux's LMStudio (with the /v1 clients append) → Pass.
         let (s, _, h) = classify_openai_base_url(Some("http://localhost:1234/v1"), lms);
         assert_eq!(s, Status::Pass, "matching endpoint (modulo /v1) must pass");
         assert!(h.is_none());
-        // Trailing slash also normalizes equal.
         let (s, _, _) = classify_openai_base_url(Some("http://localhost:1234/"), lms);
         assert_eq!(s, Status::Pass);
-        // A trailing slash AFTER /v1 must also normalize equal (exercises the
-        // second trim).
+        // Exercises the second trim.
         let (s, _, _) = classify_openai_base_url(Some("http://localhost:1234/v1/"), lms);
         assert_eq!(s, Status::Pass);
-        // Set + diverges → Warn with an actionable hint naming the conflict.
         let (s, msg, h) = classify_openai_base_url(Some("https://api.openai.com/v1"), lms);
         assert_eq!(s, Status::Warn, "a non-darkmux endpoint must warn (#5)");
         assert!(msg.contains("api.openai.com"));
@@ -12765,7 +10163,6 @@ mod tests {
         }
     }
 
-    // ─── #680: docker runtime status → Check mapping ───────────────────
 
     #[test]
     fn docker_status_ready_passes_no_hint() {
@@ -12778,16 +10175,13 @@ mod tests {
 
     #[test]
     fn docker_status_binary_missing_warns_not_fails() {
-        // Warn, never Fail — swap-only operators (profile multiplexing, no
-        // dispatches) legitimately have no Docker.
+        // Never Fail: an operator who runs no dispatches needs no Docker.
         use darkmux_crew::dispatch_internal::DockerRuntimeStatus;
         let c = docker_status_to_check(DockerRuntimeStatus::BinaryMissing);
         assert_eq!(c.status, Status::Warn);
         let hint = c.hint.unwrap();
         assert!(hint.contains("Install Docker Desktop"));
-        // (#3112 review) The `docker runtime` row names no other sandbox: on
-        // Linux there is none, and the `sandbox` row names the way to need
-        // no Docker only where one runs.
+        // The `sandbox` row names the way without Docker, and only where one runs: #3112.
         assert!(!hint.contains("another sandbox") && !hint.contains("seatbelt"), "{hint}");
     }
 
@@ -12796,7 +10190,7 @@ mod tests {
         use darkmux_crew::dispatch_internal::DockerRuntimeStatus;
         let c = docker_status_to_check(DockerRuntimeStatus::ImageMissing);
         assert_eq!(c.status, Status::Warn);
-        // (#2923) The build fix stamps the label, or dispatch skips the image.
+        // Dispatch skips an unlabeled image, so the build fix stamps it: #2923.
         assert!(c.hint.unwrap().contains(&format!(
             "docker build --build-arg DARKMUX_VERSION={} -f runtime/Dockerfile -t darkmux-runtime:latest .",
             env!("CARGO_PKG_VERSION")
@@ -12805,8 +10199,7 @@ mod tests {
 
     #[test]
     fn docker_status_refused_image_says_refused_not_will_pull() {
-        // (#2923 review C8) A present pinned image whose label contradicts its
-        // tag is refused by dispatch; doctor must not promise a pull.
+        // Dispatch refuses it, so doctor must not promise a pull: #2923.
         use darkmux_crew::dispatch_internal::DockerRuntimeStatus;
         let c = docker_status_to_check(DockerRuntimeStatus::ImageRefused(
             "refusing to dispatch: runtime image `x` was built for darkmux 1.0.0".into(),
@@ -12834,14 +10227,10 @@ mod tests {
         assert!(c.hint.is_none());
     }
 
-    // ─── classify_ram_headroom ─────────────────────────────────────────
-    // Verdicts must follow `real_headroom = reclaimable + resident − safety`,
-    // not raw reclaimable. Calibrated against the issue #67 table.
 
     #[test]
     fn ram_headroom_pass_when_real_budget_at_or_above_pass_threshold() {
-        // 64 GB tier, 12 GB model resident, 25 GB reclaimable, 2 safety
-        //   → 25 + 12 − 2 = 35 GB → Pass
+        // 25 + 12 - 2 = 35 GB of real headroom (reclaimable + resident - safety): #67.
         let c = classify_ram_headroom(25, 12.0, 2);
         assert_eq!(c.status, Status::Pass);
         assert!(c.message.contains("35 GB available"));
@@ -12850,9 +10239,7 @@ mod tests {
 
     #[test]
     fn ram_headroom_warn_on_32gb_tier_with_20b_resident() {
-        // Issue #67 regression case: 32 GB Apple Silicon, gpt-oss-20b (12 GB)
-        // loaded, 7 GB reclaimable, 2 safety → 7 + 12 − 2 = 17 GB → Warn
-        // (was Fail under the old absolute-reclaimable formula).
+        // 7 + 12 - 2 = 17 GB: the loaded model counts as headroom. Why: #67.
         let c = classify_ram_headroom(7, 12.0, 2);
         assert_eq!(c.status, Status::Warn);
         assert!(c.message.contains("17 GB available"));
@@ -12861,8 +10248,7 @@ mod tests {
 
     #[test]
     fn ram_headroom_fail_when_real_budget_below_warn_threshold() {
-        // 32 GB tier, no model loaded, 8 GB reclaimable, 2 safety
-        //   → 8 − 2 = 6 GB → Fail
+        // 8 - 2 = 6 GB.
         let c = classify_ram_headroom(8, 0.0, 2);
         assert_eq!(c.status, Status::Fail);
         assert!(c.message.contains("may swap"));
@@ -12871,8 +10257,7 @@ mod tests {
 
     #[test]
     fn ram_headroom_no_negative_real_budget() {
-        // Pathological: safety margin exceeds available memory. Real budget
-        // floors at 0 rather than wrapping/panicking.
+        // Floors at 0 rather than wrapping.
         let c = classify_ram_headroom(0, 0.0, 2);
         assert_eq!(c.status, Status::Fail);
         assert!(c.message.contains("0 GB available"));
@@ -12880,9 +10265,7 @@ mod tests {
 
     #[test]
     fn ram_headroom_treats_already_loaded_model_as_part_of_budget() {
-        // Same reclaimable, different residency: the resident-aware verdict
-        // should be *more permissive* than a model-blind one. Demonstrates
-        // the asymmetry that #67 fixes.
+        // Why: #67.
         let with_model = classify_ram_headroom(7, 12.0, 2);
         let no_model = classify_ram_headroom(7, 0.0, 2);
         // 7 + 12 − 2 = 17 (Warn) vs 7 − 2 = 5 (Fail)
@@ -12890,16 +10273,12 @@ mod tests {
         assert_eq!(no_model.status, Status::Fail);
     }
 
-    // ─── classify_load_projection (issue #70 thread A) ─────────────────────
 
     fn pending(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
     }
 
-    /// (#3780) A model the catalog could not size counts as 0 GB, so a
-    /// projection with one would pass on a figure that is only a lower bound.
-    /// It warns instead, naming why; a sized projection is unchanged, and one
-    /// that already fails on its sized part still fails.
+    /// An unsized model counts as 0 GB, so a passing figure is only a lower bound. Why: #3780.
     #[test]
     fn load_projection_warns_when_a_model_could_not_be_sized() {
         let unsized_one = pending(&["some-model (size unknown)"]);
@@ -12915,8 +10294,7 @@ mod tests {
 
     #[test]
     fn load_projection_pass_when_reclaimable_covers_unloaded_plus_safety() {
-        // 32 GB tier, 8 GB free, 3 GB compactor pending. 8 − 3 = 5 GB
-        // remaining, > 2 GB safety → Pass.
+        // 8 - 3 = 5 GB left, over the 2 GB safety.
         let c = classify_load_projection(
             8.0,
             3.0,
@@ -12930,8 +10308,7 @@ mod tests {
 
     #[test]
     fn load_projection_warn_when_load_eats_into_safety_margin() {
-        // 8 GB free, 7 GB pending. 8 − 7 = 1 GB < 2 GB safety → Warn (load
-        // fits but leaves no headroom for KV cache growth mid-dispatch).
+        // 8 - 7 = 1 GB left, under the 2 GB safety.
         let c = classify_load_projection(8.0, 7.0, &pending(&["big/model ~7.0 GB"]), "deep");
         assert_eq!(c.status, Status::Warn);
         assert!(c.message.contains("safety margin"));
@@ -12939,13 +10316,9 @@ mod tests {
 
     #[test]
     fn load_projection_fail_when_load_exceeds_reclaimable() {
-        // 4 GB free, 8 GB compactor pending. Can't fit; would swap or OOM.
         let c = classify_load_projection(4.0, 8.0, &pending(&["compactor ~8.0 GB"]), "balanced");
         assert_eq!(c.status, Status::Fail);
         assert!(c.message.contains("swap or OOM"));
-        // Surfaces the actionable fix (close apps / smaller compactor /
-        // lower n_ctx) so the operator can recover without consulting the
-        // issue tracker.
         assert!(c
             .hint
             .as_deref()
@@ -12955,9 +10328,6 @@ mod tests {
 
     #[test]
     fn load_projection_includes_unknown_size_models_in_summary() {
-        // A profile model that doesn't appear in the lms catalog (yet)
-        // shouldn't poison the verdict — but its presence should still
-        // surface in the summary so the operator knows it'll load too.
         let c = classify_load_projection(
             10.0,
             3.0,
@@ -13014,7 +10384,6 @@ mod tests {
 
     #[test]
     fn which_finds_real_binary() {
-        // sh exists on every unix system we'll be tested on.
         assert!(which("sh").is_some());
     }
 
@@ -13023,20 +10392,7 @@ mod tests {
         assert!(which("definitely-not-a-real-binary-zzzz").is_none());
     }
 
-    /// (#2452 review) Both `run()` tests below pin `DARKMUX_HOME` to an empty
-    /// tempdir, and must keep doing so. `run()` calls
-    /// `check_state_file_permissions`, which WALKS six state roots — and two
-    /// of the six carry no test-build isolation of their own:
-    /// `config_access::fleet_file()` is deliberately unguarded
-    /// (`fleet_file_default`'s doc explains which CI test the guard broke)
-    /// and `darkmux_crew::loader::missions_dir()` resolves through
-    /// `user_state_root()`, whose crate's `test-support` feature is empty.
-    /// Un-isolated, this test recursively stats the DEVELOPER's real
-    /// `~/.darkmux/missions` — up to the whole scan budget — which is the
-    /// #2411/#2450 failure class one directory over, and makes the test's
-    /// runtime a function of the machine's own history.
-    /// `every_state_root_resolves_under_an_isolated_darkmux_home` pins that
-    /// `DARKMUX_HOME` is sufficient to cover all six.
+    /// `run()` walks the state roots, so an unpinned `DARKMUX_HOME` would scan the developer's own: #2452.
     fn with_isolated_darkmux_home<T>(f: impl FnOnce() -> T) -> T {
         let tmp = tempfile::tempdir().unwrap();
         let prev = std::env::var("DARKMUX_HOME").ok();
@@ -13057,11 +10413,7 @@ mod tests {
         r
     }
 
-    /// (#3397) A `url` endpoint on a host the provider registry does not list
-    /// that declares no `hardware` warns, naming it and the edit: a lab run on
-    /// it cannot be submitted. A listed host, a declared one and a managed
-    /// one are silent; each line says which machine serves the endpoint; an
-    /// unregistered value is Fail.
+    /// Why: #3397.
     #[test]
     fn an_endpoint_that_does_not_say_which_machine_serves_it_warns() {
         let r = materialized(
@@ -13097,7 +10449,7 @@ mod tests {
         let c = endpoints_status(&typo, &[], &mut no_spend, REGISTRY);
         assert_eq!(c.status, Status::Fail, "{}", c.message);
         assert!(c.message.contains("`another-machine`") && c.message.contains("endpoints.studio.hardware"), "{}", c.message);
-        // (#3833, contract 9) An unregistered `assistant_prefill` fails the same row.
+        // Why: #3833 (contract 9).
         let prefill = materialized(
             r#"{"profiles":{"p":{"models":[{"id":"flint","endpoint":"studio"}]}},
                 "endpoints":{"studio":{"url":"http://studio.local:8080/v1","hardware":"unknown","assistant_prefill":"resumes"}}}"#,
@@ -13107,9 +10459,7 @@ mod tests {
         assert!(c.message.contains("`resumes`") && c.message.contains("endpoints.studio.assistant_prefill"), "{}", c.message);
     }
 
-    /// (#3448) A Tensorfold endpoint reads as one darkmux cannot start yet, and
-    /// a model's `engine_args` that every preflight refuses is Fail here too,
-    /// naming the path.
+    /// Why: #3448.
     #[test]
     fn a_tensorfold_endpoint_is_labeled_and_bad_engine_args_fail() {
         let ok = materialized(
@@ -13128,8 +10478,6 @@ mod tests {
         assert!(c.message.contains("profiles.p.models[0].engine_args") && c.message.contains("--host"), "{}", c.message);
     }
 
-    /// An LM Studio model's `identifier` equal to its model key, which every
-    /// preflight refuses, is Fail here too, naming its path.
     #[test]
     fn an_identifier_equal_to_the_model_key_fails() {
         let bad = materialized(r#"{"profiles":{"p":{"models":[{"id":"phi-4","n_ctx":8,"identifier":"phi-4"}]}}}"#);
@@ -13145,8 +10493,6 @@ mod tests {
         assert!(c.message.contains("profiles.p.models[0].identifier") && c.message.contains("Drop the identifier"), "{}", c.message);
     }
 
-    /// Two models with different ids under one `darkmux:` identifier, which
-    /// every preflight refuses, are Fail here too, naming the path.
     #[test]
     fn a_darkmux_identifier_shared_by_two_models_fails() {
         let bad = materialized(
@@ -13157,9 +10503,7 @@ mod tests {
         assert!(c.message.contains("profiles.p.models[1].identifier") && c.message.contains("`darkmux:coder`"), "{}", c.message);
     }
 
-    /// (#3453) A Flint endpoint is labeled as a server darkmux starts, and a
-    /// second Flint endpoint, which every preflight refuses, is Fail here
-    /// too, naming its path.
+    /// Why: #3453.
     #[test]
     fn a_flint_endpoint_is_labeled_and_a_second_one_fails() {
         let one = materialized(
@@ -13178,8 +10522,6 @@ mod tests {
         assert!(c.message.contains("endpoints.fl2.managed") && c.message.contains("single-instance"), "{}", c.message);
     }
 
-    /// Two engine endpoints on one port, which every preflight refuses, are
-    /// Fail here too, naming both.
     #[test]
     fn two_engine_endpoints_on_one_port_fail_naming_both() {
         let r = materialized(
@@ -13199,10 +10541,7 @@ mod tests {
         assert!(c.message.contains("endpoints.tf.port") && c.message.contains("LM Studio"), "{}", c.message);
     }
 
-    /// (#3397, #3399 review) `hardware` where darkmux already knows the
-    /// answer, and an endpoint whose host it cannot read unambiguously, are
-    /// Fail: every dispatching preflight refuses them. The URL (it may carry
-    /// a credential) is never echoed.
+    /// The URL may carry a credential, so it is never echoed. Why: #3397, #3399.
     #[test]
     fn misplaced_hardware_and_an_unreadable_host_fail() {
         let r = materialized(
@@ -13220,11 +10559,7 @@ mod tests {
         assert!(c.hint.unwrap_or_default().contains("`endpoints.spoof.url`: valid"), "the fix names the key");
     }
 
-    /// (#3173) A Claude endpoint declared onto the OpenAI-compatible layer
-    /// pays full input price for the whole conversation every turn: that
-    /// layer neither caches nor reports caching. Doctor warns and gives the
-    /// edit. One with no dialect speaks `messages` on its own, so it is
-    /// silent, as are one on `messages` and any other host.
+    /// That layer neither caches nor reports caching, so every turn pays full input price. Why: #3173.
     #[test]
     fn an_uncached_claude_endpoint_warns_with_the_edit() {
         let mut no_spend = |_: &darkmux_crew::budget::EndpointBudget| Vec::new();
@@ -13252,8 +10587,7 @@ mod tests {
         assert_eq!((c.status, c.hint), (Status::Pass, None), "{}", c.message);
     }
 
-    /// (#316) An engine that does not report what it holds is not a failure
-    /// and never "nothing loaded"; any other error still warns.
+    /// Why: #316.
     #[test]
     fn models_loaded_is_not_applicable_on_an_engine_that_does_not_report_it() {
         let unreported: anyhow::Error =
@@ -13267,8 +10601,6 @@ mod tests {
         assert_eq!(c.status, Status::Warn, "{}", c.message);
     }
 
-    /// (#3287) Loaded models pass and are named in order; an empty listing
-    /// warns that nothing is loaded and says a dispatch loads what it needs.
     #[test]
     fn models_loaded_names_each_loaded_model_and_warns_when_none_are() {
         let c = models_loaded_status(Ok(vec![lm("darkmux:qwen", "qwen"), lm("gemma", "gemma")]), None);
@@ -13281,10 +10613,7 @@ mod tests {
         assert!(c.hint.as_deref().is_some_and(|h| h.contains("darkmux dispatch")), "{:?}", c.hint);
     }
 
-    /// (Contract 4) Only copies darkmux did not load is not a pass: darkmux
-    /// never dispatches to one. Each remedy is the namespaced load of the
-    /// default profile's default model at its window, never a bare
-    /// `lms load`, which makes another copy darkmux never uses.
+    /// darkmux never dispatches to a copy it did not load (contract 4).
     #[test]
     fn models_loaded_does_not_pass_on_user_copies_and_gives_the_namespaced_load() {
         let reg = materialized(r#"{"profiles":{"p":{"models":[{"id":"qwen","n_ctx":32768}]}},"default_profile":"p"}"#);
@@ -13311,9 +10640,6 @@ mod tests {
         assert_eq!(c.status, Status::Pass, "{}", c.message);
     }
 
-    /// (#316) `default_engine`: LM Studio passes with its tier; an endpoint
-    /// passes when it answers and fails, naming it, when it does not; a value
-    /// naming no usable engine fails with the fix for the tier that set it.
     #[test]
     fn the_default_engine_row_passes_or_fails_with_the_fix() {
         use darkmux_types::config_access::Source;
@@ -13342,8 +10668,6 @@ mod tests {
         assert!(c.hint.unwrap_or_default().contains("unset DARKMUX_DEFAULT_ENGINE"));
     }
 
-    /// (#3173 review) The hint names the registry file `check_endpoints`
-    /// actually loaded, so the edit can be made where it is read.
     #[test]
     #[serial_test::serial]
     fn the_uncached_claude_hint_names_the_loaded_registry_file() {
@@ -13360,12 +10684,7 @@ mod tests {
         assert!(hint.contains(&format!("`{}`", path.display())), "{hint}");
     }
 
-    /// (#3035) A leftover `remote.*` env var names the `endpoints.<id>.limits`
-    /// field that replaced it. The two spend-cap vars FAIL (the command is
-    /// refused: ignoring a cap removes it); the concurrency and policy vars
-    /// only warn (ignoring them is slower or quieter, never unsafe). Nothing
-    /// set passes. (A leftover old `config.json` key is
-    /// an unknown key, failed by the user-file keys row.)
+    /// Ignoring a spend cap removes it, so those two fail; the others only warn. Why: #3035.
     #[test]
     fn retired_remote_env_vars_warn_naming_the_endpoint_limit() {
         for (var, field, status, verdict) in [
@@ -13383,7 +10702,6 @@ mod tests {
         assert_eq!(renamed_settings_status(&|_| None).status, Status::Pass);
     }
 
-    /// A set `DARKMUX_CREW_DIR` (retired) fails, naming `DARKMUX_HOME`.
     #[test]
     fn a_set_crew_dir_fails_naming_darkmux_home() {
         let env = |k: &str| (k == "DARKMUX_CREW_DIR").then(|| "/somewhere".to_string());
@@ -13392,8 +10710,6 @@ mod tests {
         assert!(c.message.contains("DARKMUX_CREW_DIR") && c.message.contains("DARKMUX_HOME"), "{}", c.message);
     }
 
-    /// (operator, 2026-10-01) A leftover darkmux only ignores warns here, as
-    /// at CLI entry; mixed with one it refuses, the row still fails.
     #[test]
     fn an_ignored_leftover_warns_and_a_refused_one_still_fails() {
         let notebook = |k: &str| (k == "DARKMUX_NOTEBOOK_DIR").then(|| "/n".to_string());
@@ -13404,17 +10720,12 @@ mod tests {
         assert_eq!(renamed_settings_status(&both).status, Status::Fail);
     }
 
-    /// How an endpoints hint names the registry when no file was loaded.
     const REGISTRY: &str = "the profile registry";
 
     fn no_spend(_: &darkmux_crew::budget::EndpointBudget) -> darkmux_crew::budget::WindowEntries {
         Vec::new()
     }
 
-    /// (#2902 steps 4 and 5) `endpoints` lists what each declared endpoint
-    /// is, by name only (never a secret), with its budget policy and the
-    /// spend in its rolling window, its per-dispatch cap, and how many of its
-    /// calls run at once (#3035).
     #[test]
     fn endpoints_check_lists_each_endpoint_with_its_budget_and_window_spend() {
         let r = materialized(
@@ -13457,10 +10768,7 @@ mod tests {
         );
     }
 
-    /// (#3035) A managed endpoint's window and cap are enforced like any
-    /// other, and a declared `concurrent_calls` is shown as how many calls run
-    /// at once; `concurrent_calls` on a managed endpoint is a Fail naming the
-    /// scheduler.
+    /// Why: #3035.
     #[test]
     fn endpoints_check_shows_limits_on_a_managed_endpoint_and_declared_concurrency() {
         let r = materialized(
@@ -13488,8 +10796,6 @@ mod tests {
         assert!(c.message.contains("endpoints.lms.limits") && c.message.contains("scheduler"), "{}", c.message);
     }
 
-    /// (#2902 step 5) An unregistered budget policy is Fail, naming the raw
-    /// value, where it was set and the valid values; `off` reads nothing.
     #[test]
     fn endpoints_check_fails_on_an_unregistered_policy_and_off_reads_nothing() {
         let bad = materialized(
@@ -13508,7 +10814,7 @@ mod tests {
         );
         let c = endpoints_status(&off, &[], &mut |_| panic!("an `off` budget must not read the window"), REGISTRY);
         assert!(c.message.contains("window budget off (nothing is counted)"), "{}", c.message);
-        // (review M2) Unreadable limits are Fail too, by path, never "no budget".
+        // Unreadable limits must never read as "no budget".
         let typo = materialized(
             r#"{"profiles":{"p":{"models":[{"id":"m","endpoint":"e"}]}},
                 "endpoints":{"e":{"url":"https://h.example/v1","limits":{"window":{"period":"1d","tokens":"2M"}}}}}"#,
@@ -13516,8 +10822,7 @@ mod tests {
         let c = endpoints_status(&typo, &[], &mut no_spend, REGISTRY);
         assert_eq!(c.status, Status::Fail, "{}", c.message);
         assert!(c.message.contains("endpoints.e.limits") && c.message.contains("2M"), "{}", c.message);
-        // (zero doctrine) A zero window is not a budget: Fail, naming the
-        // field and `policy off` as the way to turn one off.
+        // A zero window is not a budget; `policy off` is the way to turn one off.
         let zero = materialized(
             r#"{"profiles":{"p":{"models":[{"id":"m","endpoint":"e"}]}},
                 "endpoints":{"e":{"url":"https://h.example/v1","limits":{"window":{"period":"1d","tokens":0}}}}}"#,
@@ -13531,205 +10836,13 @@ mod tests {
     #[serial_test::serial]
     fn run_returns_static_plus_eureka_checks() {
         let r = with_isolated_darkmux_home(run);
-        // 55 static checks via run() (#1405 removed the 4 openclaw-gated
-        // checks; #1426 removed recommendation-drift +
-        // recommended-profile-not-shadowed with the retired recommendations
-        // family; #1758 removed orchestrator-declared, a write-only field's
-        // check), incl. build-identity [#1129] + docker-runtime [#680] +
-        // load projection + daemon reachable +
-        // darkmux-version-vs-latest-release [#13] +
-        // crew-role-prompt-coverage [#141] + flow-sink-health [#170] +
-        // machine_id [#167] + openai-base-url-conflict [#5] +
-        // audit-integrity [#163] + utility-model-binding
-        // [#590] + role-tool-vocab [#340] +
-        // redis-config [#661] +
-        // remote-endpoint-credentials [#85/#91] + audit-write-drops [#877] +
-        // serve-daemon-auth [#881] + fleet.mode [#933] + env-masks-config
-        // [#934] + binary-split-brain [#934] + crew-validation [#1269] +
-        // mission-config-registry [#1284] + daemon-freshness +
-        // binary-vs-source + runtime-image-freshness [#1461] + role-profiles
-        // [#1475] + cmd-gate-allowlist [#1685] + unpriceable-residents
-        // [#1819] + unreachable-residents [#1944] +
-        // turn-delay [#2094] + reasoning-checkpoint-interval [#2165] +
-        // host-sampler-interval [#2107, #1833] +
-        // generation-checkpoint-interval [#2171] +
-        // thermal-governor [#2110/#2109] +
-        // mission-envelope-readability [#1881] + hooks [#2093] +
-        // rules [#1959] + host-probe [#2107] + power-posture [#2112,
-        // battery/Low-Power-Mode/thermal-state/thermal-emergency] +
-        // max-stall-recoveries [#2190] +
-        // step-command-timeout [#2361] +
-        // dispatch-free-concurrency [#2394] +
-        // quarantined-mirrors [#2399] +
-        // runtime-binary-cache [#2386 — the injected runtime binary's own
-        // version-keyed cache, the mirror of runtime-image-freshness]) +
-        // hooks [#2093, ALWAYS exactly 1 check — the overview row; per-rule
-        // hooks checks are a different, disabled-by-default surface] + one
-        // per active eureka rule.
-        //
-        // (#2653 MUST FIX 5) The constant here is 58, not 57: this branch's
-        // own `check_liveness_retention` (added to the static array above,
-        // alongside `check_host_sampler`) landed without this literal being
-        // bumped alongside it — a plain CI red (`left: 59, right: 58`),
-        // fixed by recounting rather than guessing. Re-derive it the same
-        // way every prior bump here did: `grep -c` inside the `let checks =
-        // vec![...]` block for the static count, `darkmux_eureka::all_rules().len()`
-        // for the dynamic half (one entry today — `memory-headroom-tight`).
-        //
-        // (round-3 merge fix, historical) The constant was 57, not 56:
-        // #1944 added `check_unreachable_darkmux_residents` to the static
-        // array, `check_hooks()` always contributes exactly 1 more
-        // (disabled by default → the single overview check), and only THEN
-        // does `eureka_checks()` add one per active rule. A prior rebase
-        // kept an origin/main-side "53" that predated this branch's own
-        // `check_runtime_binary_cache` addition to the static array,
-        // silently undercounting by exactly the one check the OTHER side of
-        // that same merge conflict had just added — proof that a
-        // colliding-file rebase needs its literal counts re-derived, not
-        // just its prose reconciled. Same lesson, same fix, one more time.
-        //
-        // (#2707) 59, not 58: `check_temp_residue` joined the static array
-        // above. Re-derived the same way the note above prescribes rather
-        // than incremented on faith — `grep -c '^        check_' ` inside
-        // the `let checks = vec![...]` block returns 58, plus the one
-        // `check_hooks()` always contributes.
-        //
-        // (#2765/#2775) 61, not 59: `check_serve_address` and
-        // `check_machine_rollup` joined the static array. Re-derived, not
-        // incremented on faith — and the re-derivation caught that the
-        // grep recipe the note above prescribes UNDERCOUNTS BY ONE: it
-        // anchors on `^        check_`, which misses
-        // `checks_power::check_power_posture()` (module-qualified, so the
-        // line starts with `checks_power::`). The honest count of entries
-        // in the `vec![...]` block is 61 (#2846 added
-        // `check_detection_policy`), plus the one `check_hooks()` always
-        // contributes = 62. Use
-        // `grep -cE '^        (checks_[a-z_]+::)?check_'` instead, or just
-        // count the non-comment lines in the block.
-        //
-        // (#2914) 64, not 62: `check_utility_model_in_profiles` and
-        // `check_removed_radio_router_staffing` joined the static array.
-        //
-        // (#2902 step 4) 65, not 64: `check_endpoints` joined the static
-        // array.
-        //
-        // Every check should appear regardless of environment — even if the
-        // underlying probe couldn't read state.
-        // 65 with #2902's endpoints check, plus three 4.0 retirement checks:
-        // (#2913) the notebook env-var check (since folded into the retired-env
-        // row), and (#2912/#2913 review)
-        // `check_retired_role_leftovers` and `check_role_skill_references`.
-        // (#2928) 69: `check_live_channel` joined the static array.
-        //
-        // (#2947) 67 static rows now: `check_fleet_mode` and
-        // `check_detection_policy` left the array for the generic
-        // `check_enum_settings`, which contributes one row per registered
-        // enum setting.
-        //
-        // (4.0 cleanup) 63: `check_mission_state_files` (then `check_flat_mission_files`) joined (the Fail
-        // that replaced the `mission migrate` pointer). Before it, 62:
-        // `check_legacy_mission_layout` left with the
-        // `mission migrate` verb it pointed at,
-        // `check_legacy_compaction_extras` with the openclaw passthrough it
-        // warned about, and three residue checks for pre-3.x removals
-        // (`check_crews_residue`, `check_removed_review_config_block`,
-        // `check_removed_telemetry_record_every_samples`).
-        //
-        // (4.0 integration) 64: the cleanup's 63 plus
-        // `check_renamed_budget_settings` (#2902 step 5).
-        //
-        // (4.0 flow vocabulary) 65: `check_unknown_flow_actions` joined.
-        //
-        // (4.0 unknown-key gate) 66: `check_user_file_keys` contributes one
-        // Pass row when every user file is clean, as it is here.
-        //
-        // (#2988) 67: `check_serve_reads` joined beside the token row, so
-        // doctor shows the read posture and the execution posture.
-        //
-        // (4.0 one run noun) 68: `check_lab_dir_location` joined.
-        //
-        // (4.0 project-local) `check_ignored_project_darkmux` joined and
-        // `check_removed_notebook_settings` left (its env var is a
-        // `RETIRED_SETTINGS` entry the retired-env row reports): net zero.
-        //
-        // (radio on a peer) 69: `check_radio_peer_seat` joined beside the
-        // role-profiles row.
-        //
-        // (fleet route check) 70: `check_fleet_routes` joined beside it.
-        //
-        // (5.0) Four rows left (-4): `check_beat33_legacy_crew_dir`, `check_mission_state_files`,
-        // `check_lab_dir_location` and `check_retired_role_leftovers` left
-        // with the readers of the pre-5.0 layouts they reported.
-        //
-        // (5.0, #3036) `check_machine_rollup` left with the `machine_rollup`
-        // block, and (#2312) `check_mission_config_registry` moved out of
-        // `run()`: the root crate appends it with the full step-kind catalog.
-        //
-        // (5.0) 69: `machine_uid_check` joined beside the machine_id row.
-        //
-        // (#3074) 66: `check_inactivity_timeout` joined beside the step-command row.
-        //
-        // (#316) 67: `check_default_engine` joined beside the endpoints row.
-        //
-        // (#3275) 68: `checks_container::check_container_user` joined beside the
-        // power-posture row.
-        //
-        // (#2664) 69: `check_relative_home` joined beside the project-local row.
-        //
-        // (#906) 70: `checks_container::check_lab_tests_placement` joined
-        // beside the container-user row.
-        //
-        // (#3423) 71: `check_daemon_docker` joined beside the daemon
-        // freshness row.
-        //
-        // (#3448) 72: `checks_engines::check_tensorfold_engine` joined beside
-        // the lms binary row.
-        //
-        // (#3453) 73: `checks_engines::check_flint_engine` joined beside it.
-        //
-        // 76: `checks_clients::check_clients_settings` adds one row per
-        // `clients.*` setting (three), after the thermal rows.
-        //
-        // (#3544) 78: two more `clients.*` rows, `clients.pairing.verified_teams`
-        // and `clients.pairing.dialog`.
-        //
-        // (#3112 review) 81: `checks_sandbox::check_mission_config_workspace_paths`
-        // and `check_daemon_sandbox`.
-        //
-        // (#3112) 79: `checks_sandbox::sandbox_row` joined before the
-        // `docker runtime` row (the `runtime.sandbox` enum row is counted by
-        // `ENUM_SETTINGS.len()`).
-        //
-        // (#3561) 82: `checks_sandbox::managed_runtime_rows` joined beside the
-        // sandbox row, one row per managed runtime (Node, the one darkmux
-        // ships).
-        //
-        // (#3560) 83: `checks_clients::check_clients_remote`, the
-        // `clients.remote` row (what `client serve` does on the tailnet).
-        //
-        // (#3569) 84: `checks_installed::check_installed_engines` joined
-        // beside the Flint row.
-        //
-        // (#3112) 85: `checks_sandbox::check_sandbox_memory` joined after
-        // the sandbox's own rows.
-        //
-        // 86: `check_flows_dir_writable`, before the audit rows.
-        //
-        // (#3795) 87: `check_relative_skills_dir` joined beside the
-        // DARKMUX_HOME row.
-        //
-        // (#3827) 88: `check_lmstudio_url`, before the `openai endpoint` row.
-        //
-        // (#3831) 89: a second managed runtime row, `managed python`.
-        //
-        // (#3834) 90: a third, `managed postgres`.
+        // One row per check whatever the environment: a check that adds a row bumps this number.
         let expected =
             90 + darkmux_types::config_enum::ENUM_SETTINGS.len() + darkmux_eureka::all_rules().len();
         assert_eq!(r.checks.len(), expected);
     }
 
-    /// (#2101) `doctor` shows where work records and machine samples go and how
-    /// many each stream keeps; `0` reads as unbounded, never as "none".
+    /// `0` reads as unbounded, never as none: #2101.
     #[serial_test::serial]
     #[test]
     fn the_redis_check_names_both_streams_and_both_caps() {
@@ -13749,27 +10862,21 @@ mod tests {
         );
     }
 
-    // ─── #934 doctor L1 ───────────────────────────────────────────────
     #[serial_test::serial]
     #[test]
     fn env_masks_config_flags_redis_url_over_enabled_block() {
         use darkmux_types::config::{DarkmuxConfig, RedisConfig};
         unsafe { std::env::remove_var("DARKMUX_REDIS_URL") };
-        // An ENABLED config.redis block — the operator intentionally turned it on.
         let enabled = DarkmuxConfig {
             redis: Some(RedisConfig { enabled: Some(true), host: Some("h".into()), ..Default::default() }),
             ..Default::default()
         };
-        // No env → nothing masked.
         assert_eq!(env_masks_config_check(&enabled).status, Status::Pass);
-        // A stale DARKMUX_REDIS_URL over the enabled block → Warn naming config.redis.
         unsafe { std::env::set_var("DARKMUX_REDIS_URL", "redis://other:6379") };
         let c = env_masks_config_check(&enabled);
         assert_eq!(c.status, Status::Warn);
         assert!(c.message.contains("config.redis"), "{}", c.message);
-        // The DEFAULT init shape (enabled:false + a host) must NOT warn even with
-        // the env set — it assembles no config Redis, so nothing is masked. This
-        // pins the false-positive-on-fresh-install regression out.
+        // `init`'s own shape assembles no Redis from config, so nothing is masked.
         let init_default = DarkmuxConfig {
             redis: Some(RedisConfig { enabled: Some(false), host: Some("127.0.0.1".into()), ..Default::default() }),
             ..Default::default()
@@ -13795,31 +10902,24 @@ mod tests {
         assert!(b.contains("broken") && b.contains("daemon"), "highest severity wins: {b}");
     }
 
-    // ─── tailnet viewer URL (doctor surfaces where to open the viewer) ───
     #[test]
     fn parse_tailnet_viewer_url_matches_the_proxy_to_our_port() {
-        // The real `tailscale serve status --json` shape (captured live).
+        // Captured from a real `tailscale serve status --json`.
         let json = r#"{"TCP":{"80":{"HTTP":true}},"Web":{"laptop.tailnet-example.ts.net:80":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}"#;
         assert_eq!(
             parse_tailnet_viewer_url(json, "127.0.0.1", 8765).as_deref(),
             Some("http://laptop.tailnet-example.ts.net/")
         );
-        // A different daemon port → not our proxy → None.
         assert_eq!(parse_tailnet_viewer_url(json, "127.0.0.1", 9000), None);
-        // Served on 443 → https scheme.
         let j443 = r#"{"Web":{"tailnet-example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}"#;
         assert_eq!(parse_tailnet_viewer_url(j443, "127.0.0.1", 8765).as_deref(), Some("https://tailnet-example.ts.net/"));
-        // localhost proxy target is accepted too.
         let jlocal = r#"{"Web":{"example.ts.net:80":{"Handlers":{"/":{"Proxy":"http://localhost:8765"}}}}}"#;
         assert_eq!(parse_tailnet_viewer_url(jlocal, "127.0.0.1", 8765).as_deref(), Some("http://example.ts.net/"));
-        // Not serving / empty / garbage → None (best-effort, never an error).
         assert_eq!(parse_tailnet_viewer_url("{}", "127.0.0.1", 8765), None);
         assert_eq!(parse_tailnet_viewer_url("not json", "127.0.0.1", 8765), None);
     }
 
-    /// (#3779) The scheme comes from `TCP[port].HTTPS` and a port that is not
-    /// the scheme's default is kept: `tailscale serve --https=8090` is
-    /// `https://<host>:8090/`, never `http://<host>/`.
+    /// Why: #3779.
     #[test]
     fn parse_tailnet_viewer_url_keeps_a_non_default_port_and_its_scheme() {
         let https = r#"{"TCP":{"8090":{"HTTPS":true}},"Web":{"hub.tailnet-example.ts.net:8090":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8799"}}}}}"#;
@@ -13832,7 +10932,6 @@ mod tests {
             parse_tailnet_viewer_url(http, "127.0.0.1", 8799).as_deref(),
             Some("http://hub.tailnet-example.ts.net:8090/")
         );
-        // An HTTPS serve on 443 drops its default port.
         let https443 = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"hub.tailnet-example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8799"}}}}}"#;
         assert_eq!(
             parse_tailnet_viewer_url(https443, "127.0.0.1", 8799).as_deref(),
@@ -13840,32 +10939,19 @@ mod tests {
         );
     }
 
-    /// (#2782 C3) The THIRD accepted spelling — the daemon's own resolved
-    /// bind host — has no other pin. `parse_tailnet_viewer_url` is private,
-    /// so no consumer test can reach it: deleting `|| p == want_bind` left
-    /// every other test in this crate green.
-    ///
-    /// The operator this matters to bound one specific interface and wrote
-    /// `tailscale serve` against THAT address. Matching only the two
-    /// loopback spellings reports "no tailnet URL" for a proxy pointed
-    /// straight at this daemon.
+    /// No consumer test reaches this private fn, so this alone pins the bind arm. Why: #2782.
     #[test]
     fn parse_tailnet_viewer_url_accepts_a_proxy_written_at_the_configured_bind() {
-        // A proxy target at a non-loopback bind, matching NEITHER loopback
-        // spelling — so only the `want_bind` arm can accept it.
+        // Matches neither loopback spelling, so only the `want_bind` arm can accept it.
         let j = r#"{"Web":{"hub.tailnet-example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://192.0.2.10:8799"}}}}}"#;
         assert_eq!(
             parse_tailnet_viewer_url(j, "192.0.2.10", 8799).as_deref(),
             Some("https://hub.tailnet-example.ts.net/"),
             "a proxy target written at the configured bind must match"
         );
-        // Same JSON, a DIFFERENT bind → no longer ours. Pins that the arm
-        // compares the resolved bind rather than accepting any host.
         assert_eq!(parse_tailnet_viewer_url(j, "192.0.2.11", 8799), None);
-        // The bind's PORT is not a free pass either.
         assert_eq!(parse_tailnet_viewer_url(j, "192.0.2.10", 9000), None);
-        // A wildcard bind collapses to loopback before it gets here, so it
-        // adds no fourth case — it matches the loopback target, not `0.0.0.0`.
+        // A wildcard bind arrives here already collapsed to loopback.
         let jloop = r#"{"Web":{"hub.tailnet-example.ts.net:80":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8799"}}}}}"#;
         assert_eq!(
             parse_tailnet_viewer_url(jloop, "0.0.0.0", 8799).as_deref(),
@@ -13879,26 +10965,20 @@ mod tests {
         );
     }
 
-    // ─── serve token + serve reads (#881, #2988) ───────────────────────
     #[test]
     fn serve_token_status_arms() {
-        // Token set → Pass, no hint; it is the execution credential.
         let (s, msg, hint) = serve_token_status(true);
         assert_eq!(s, Status::Pass);
         assert!(msg.contains("fleet work"), "says what the token is for: {msg}");
         assert!(hint.is_none());
-        // No token → still Pass (loopback-only is the ordinary single-machine
-        // state; the bind gate enforces it), with an actionable hint.
+        // Loopback-only is an ordinary single-machine state, so still a Pass.
         let (s, _msg, hint) = serve_token_status(false);
         assert_eq!(s, Status::Pass, "no-token is not a Warn — don't cry wolf on the safe default");
         let h = hint.expect("the no-token arm gives an enabling hint");
         assert!(h.contains("darkmux-serve-token") && h.contains("serve.token_keychain"), "{h}");
     }
 
-    /// (#2988 follow-up) The read posture is its own row, independent of the
-    /// token: off → reads open; on → a request not from this machine
-    /// (proxied included) needs the token; on without a token → `serve`
-    /// refuses to start, which doctor reports as the failure it is.
+    /// Why: #2988.
     #[test]
     fn serve_reads_status_reports_each_posture() {
         for token in [false, true] {
@@ -13916,16 +10996,7 @@ mod tests {
         assert!(hint.unwrap().contains("darkmux-serve-token"));
     }
 
-    /// (#1839) darkmux describes its own state; it does not adjudicate the
-    /// operator's posture. Every string here is printed by `doctor`, and
-    /// `doctor` output is republished verbatim by the viewer's console lens —
-    /// two surfaces, one source, so the rule is enforced at the source.
-    ///
-    /// The specific regression this pins: the no-token hint opened with
-    /// "Safe as-is for a single machine." Conditionally true, and false for
-    /// the setup the project actually recommends — a loopback daemon behind a
-    /// Tailscale reverse proxy, where the same daemon is reachable by the
-    /// whole tailnet.
+    /// doctor describes its state and never judges the operator's posture. Why: #1839.
     #[test]
     fn serve_auth_hints_state_facts_without_rendering_a_verdict() {
         let verdicts = ["safe as-is", "is fine", "secure", "protected", "no risk", "for compliance"];
@@ -13948,28 +11019,6 @@ mod tests {
         assert!(msg.contains("loopback-only"), "still reports the actual state: {msg}");
     }
 
-    // ─── check_state_file_permissions (#2452) ──────────────────────────
-    //
-    // #2259/#2451 made darkmux CREATE its own state files owner-only
-    // (0o600). `.mode()` only applies at creation, so a file already on
-    // disk from an older binary — or loosened by hand — keeps whatever
-    // mode it had. Nothing reported that until now.
-    //
-    // (#2452 review) There is deliberately NO umask "anti-vacuity control"
-    // in this block, and the first draft's was removed rather than fixed.
-    // It was lifted from `tests/state_files_owner_only_mode.rs`, where the
-    // fixture files are created by PRODUCTION code whose `.mode()` call is
-    // the thing under test — there, a strict umask really can hide a
-    // deleted `.mode()` and the control is load-bearing. Here every fixture
-    // sets its mode EXPLICITLY via `chmod_for_test`, so the umask cannot
-    // reach these assertions at all; the control asserted a premise that is
-    // false in this file, and it turned the suite red under
-    // `zsh -c 'umask 0077; cargo test'` for a reason that had nothing to do
-    // with the code. Non-vacuity is proven the way it should be — by
-    // mutation (`mode & 0o044 != 0` → `false` reds
-    // `state_file_perms_reports_violations_by_root_count_and_mode`) and by
-    // `state_file_perms_mask_catches_every_read_bit`, which pins the
-    // predicate against a table of modes, umask-independently.
 
     #[cfg(unix)]
     fn chmod_for_test(path: &std::path::Path, mode: u32) {
@@ -13986,18 +11035,7 @@ mod tests {
         p
     }
 
-    /// The mask is the whole predicate, so it gets a table rather than one
-    /// example: every mode that sets EITHER read bit must be caught, and
-    /// 0o600 — what #2259/#2451 actually create — must not be.
-    ///
-    /// 0o620 is in the table as a deliberate NON-catch: it is group-WRITABLE
-    /// with no read bit, which `mode & 0o044` cannot see. That is the
-    /// literal reading of #2452 ("group- or world-readable"), and it is
-    /// recorded here rather than left to be re-derived, because widening to
-    /// `mode & 0o077` is a real (and defensible) follow-up: a mod kit is
-    /// briefed to a model and its attachments are bind-mounted into a
-    /// dispatch container, so a writable one is a tampering surface, not
-    /// just a disclosure one.
+    /// 0o620 is a deliberate non-catch: only the read bits are checked. Why: #2452.
     #[cfg(unix)]
     #[test]
     fn state_file_perms_mask_catches_every_read_bit() {
@@ -14027,10 +11065,6 @@ mod tests {
         }
     }
 
-    /// The report names the ROOT, the count and the modes — and the remedy
-    /// is runnable. See `build_state_file_permissions_check`'s doc for why
-    /// no file name may appear; `state_file_perms_never_prints_a_file_name`
-    /// is the guard on that.
     #[cfg(unix)]
     #[test]
     fn state_file_perms_reports_violations_by_root_count_and_mode() {
@@ -14068,15 +11102,7 @@ mod tests {
         );
     }
 
-    /// (#2452 review, the disclosure guard) `darkmux doctor`'s stdout is
-    /// republished verbatim by the viewer's console lens over the same
-    /// daemon a tailnet peer reaches as loopback, and these stores hold
-    /// operator-named files — a mod attachment keeps its source basename
-    /// (#2457), a hooks outbox file is keyed by destination host:port, a
-    /// crawl plan file by the operator's rule name. So NO leaf name may
-    /// appear in either the message or the hint, however tempting the
-    /// actionability. The remedy is the `find` command, which runs on the
-    /// operator's own machine.
+    /// doctor output is republished to tailnet viewers, and file names can hold operator data. Why: #2452.
     #[cfg(unix)]
     #[test]
     fn state_file_perms_never_prints_a_file_name() {
@@ -14100,7 +11126,6 @@ mod tests {
                  console lens republishes verbatim: {text}"
             );
         }
-        // ...while still naming the stores and the counts.
         assert!(check.message.contains("mods (1, mode 644)"), "{}", check.message);
         assert!(check.message.contains("hooks outbox (1, mode 644)"), "{}", check.message);
     }
@@ -14118,9 +11143,7 @@ mod tests {
         assert!(check.hint.is_none());
     }
 
-    /// (#1839) Same bar as `daemon_auth_and_redis_hints_state_facts_without_rendering_a_verdict`:
-    /// this check states the mode and the remedy, never a verdict on whether
-    /// the operator's machine is safe.
+    /// Why: #1839.
     #[cfg(unix)]
     #[test]
     fn state_file_perms_states_facts_without_rendering_a_verdict() {
@@ -14130,8 +11153,7 @@ mod tests {
 
         let roots = vec![ScanRoot { label: "findings", path: dir, recursive: true }];
         let check = build_state_file_permissions_check(&roots, 100);
-        // Pin the arm under test: without this the whole assertion below is
-        // satisfied by a Pass, whose text has no verdict to render.
+        // A Pass has no verdict text, so it would satisfy the rest vacuously.
         assert_eq!(check.status, Status::Warn, "{}", check.message);
 
         let verdicts =
@@ -14151,8 +11173,6 @@ mod tests {
             write_at_mode(&dir, &format!("f{i}.json"), 0o600);
         }
         let roots = vec![ScanRoot { label: "findings", path: dir, recursive: true }];
-        // Budget smaller than the file count — the scan must stop early and
-        // say it did not finish, rather than silently claiming a clean sweep.
         let check = build_state_file_permissions_check(&roots, 3);
         assert_eq!(check.status, Status::Warn, "truncated scan must report Warn, not Pass");
         assert!(
@@ -14162,12 +11182,7 @@ mod tests {
         );
     }
 
-    /// (#2452 review) The budget is shared, so spending it in declaration
-    /// order lets one large store starve every later one — permanently, on
-    /// every run, not randomly. Measured on a 4,921-file tree, `findings`
-    /// consumed all 2,000 stats and `mods` (the store #2457 is about) was
-    /// never reached at all. Each root gets its own share; unspent share
-    /// rolls forward.
+    /// Why: #2452.
     #[cfg(unix)]
     #[test]
     fn state_file_perms_budget_is_shared_fairly_so_a_big_store_cannot_starve_a_later_one() {
@@ -14183,8 +11198,6 @@ mod tests {
             ScanRoot { label: "findings", path: big, recursive: true },
             ScanRoot { label: "mods", path: small, recursive: true },
         ];
-        // 10 files of budget against a 50-file first root: under a single
-        // shared cursor the second root is never opened.
         let check = build_state_file_permissions_check(&roots, 10);
         assert_eq!(
             check.status,
@@ -14200,15 +11213,7 @@ mod tests {
         );
     }
 
-    /// (#2452 review) Symlinks are skipped — following one would let a link
-    /// planted in the store aim the printed `chmod` at an arbitrary path
-    /// (the confused-deputy shape `brief_refs` refuses for `attachments/`,
-    /// #2295). But skipped must not mean SILENT: a symlinked state file
-    /// whose target is world-readable is a real exposure this check cannot
-    /// see, so it says how many it passed over. Before this fix the count
-    /// did not exist and the two root shapes disagreed — `Path::is_file()`
-    /// follows a link, so a symlinked FILE root vanished without a trace
-    /// while a symlinked DIRECTORY root was walked in full.
+    /// A skipped link's target may be readable by others, which this cannot see, so it is counted: #2452.
     #[cfg(unix)]
     #[test]
     fn state_file_perms_discloses_the_symlinks_it_skipped() {
@@ -14220,8 +11225,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink(&target, dir.join("link.json")).unwrap();
 
-        // A single-FILE root that is itself a symlink — the shape that used
-        // to disappear entirely.
+        // A single-file root that is itself a link.
         let roster_link = tmp.path().join("fleet.json");
         std::os::unix::fs::symlink(&target, &roster_link).unwrap();
 
@@ -14275,27 +11279,7 @@ mod tests {
         assert!(check.message.contains("generic"), "got: {}", check.message);
     }
 
-    /// (#2411/#2450-class regression guard) The production check must
-    /// resolve every path through `darkmux_types::config_access` — never
-    /// `DarkmuxConfig::load_resolved()` and never `dirs::home_dir()`
-    /// directly — so it inherits the SAME env>config>default ladder AND the
-    /// SAME test-build isolation every sibling accessor already has. This
-    /// drives `check_state_file_permissions()` itself (not the pure
-    /// builder), and proves a file planted at the resolved
-    /// `findings_dir()` is the one the check finds.
-    ///
-    /// (#2695) Isolated with the shared
-    /// [`IsolatedState`](darkmux_types::test_isolation::IsolatedState)
-    /// rather than a hand-rolled `DARKMUX_HOME` pin. It had the SAME
-    /// defect the keystone test below was filed for, one test over:
-    /// `findings_dir()` resolves `env(DARKMUX_FINDINGS_DIR) >
-    /// config.dirs.findings > <root>/findings`, so pinning only the root
-    /// left the higher-precedence override in charge. Measured: with
-    /// `DARKMUX_FINDINGS_DIR` exported, this test failed on its own setup
-    /// sanity assertion ("must resolve under our isolated DARKMUX_HOME,
-    /// got /tmp/…"). Found by sweeping this crate's suite with the whole
-    /// override set exported — not by reading, which had already passed
-    /// over it twice.
+    /// Why: #2411, #2695.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -14321,55 +11305,14 @@ mod tests {
         );
     }
 
-    /// The keystone isolation test (#2695).
-    ///
-    /// **What it asserts.** Not "`DARKMUX_HOME` works" — the *property*:
-    /// with [`IsolatedState`](darkmux_types::test_isolation::IsolatedState)
-    /// held, EVERY destination darkmux can write resolves under that one
-    /// throwaway root, and none of them resolves into the operator's real
-    /// `~/.darkmux`. Stated that way it is the thing that goes red when a
-    /// FUTURE destination is added without a guard, which is the only
-    /// durable defense against this bug class. Proven to do so: adding a
-    /// probe destination that resolves outside the isolated root fails
-    /// this test with that destination named.
-    ///
-    /// **Why it holds an `IsolatedState`.** Setting only `DARKMUX_HOME` and
-    /// asserting `missions_dir()` landed under it is correct for the root but
-    /// silent about every override that outranks it. Neutralizing those,
-    /// enumerated from the resolvers rather than from memory, is exactly
-    /// what `IsolatedState` is, so this test simply holds one.
-    ///
-    /// **The residual it also measures.** Six destinations have no env
-    /// tier at all — `hooks_outbox_dir()` and `hooks_adapters_dir()` are
-    /// config-only by design, and `liveness_dir()`,
-    /// `host_sampler_lock_path()`, `cache_dir()` and
-    /// `lessons::global_db_path()` derive straight off the root. They are
-    /// asserted here too, so if a config-tier relocation ever lets one
-    /// escape a root pin, the escape is a red test rather than a silent
-    /// write.
-    ///
-    /// **And the list itself is held, not just its contents.** The
-    /// membership test below
-    /// (`the_guards_variable_list_covers_every_destination_the_resolvers_read`)
-    /// is keyed on env-var READS, so it is structurally blind to exactly
-    /// those six: an entry with no variable to read can be deleted from
-    /// `resolved` and nothing anywhere goes red — the list just quietly
-    /// stops checking it, which is the erosion this whole change exists to
-    /// stop. [`NO_ENV_TIER_DESTINATIONS`] and
-    /// [`RESOLVED_DESTINATION_COUNT`] are what hold them. Red-proven by
-    /// deleting all six entries (6 applied lines): EXIT=101 naming each
-    /// missing label, where before the assertion the same deletion left
-    /// `-p darkmux-doctor --lib` at EXIT=0, 273 passed.
+    /// Every destination darkmux can write, a future one included, stays under the isolated root. Why: #2695.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
     fn every_state_root_resolves_under_an_isolated_darkmux_home() {
         use darkmux_types::config_access as ca;
 
-        /// The destinations with NO env tier of their own, named so that
-        /// their membership in `resolved` is held by an assertion rather
-        /// than by memory. The membership test below keys on env-var
-        /// reads and is therefore blind to every one of these.
+        /// The membership test below keys on env-var reads, so it cannot see these: #2695.
         const NO_ENV_TIER_DESTINATIONS: &[&str] = &[
             "hooks outbox",
             "hooks adapters",
@@ -14379,58 +11322,42 @@ mod tests {
             "global lessons db",
         ];
 
-        /// How many destinations `resolved` must carry. A bare count is
-        /// crude, but it is the only thing that goes red when an entry
-        /// the membership test cannot see is dropped. Bump it — in the
-        /// same commit as the entry — when a real destination is added.
+        /// Goes red when an entry the membership test cannot see is dropped: #2695.
         const RESOLVED_DESTINATION_COUNT: usize = 19;
 
         let state = darkmux_types::test_isolation::IsolatedState::new();
 
-        // Every write destination the resolvers name. Derived from
-        // `config_access`'s path accessors + `darkmux_crew`'s own roots,
-        // NOT from the incidents that produced this test — the whole
-        // point is that the list outlives any one incident.
+        // Every write destination the resolvers name, not only the ones that once leaked: #2695.
         let resolved = vec![
-            // ── config-only / root-derived (no env tier of their own) ──
             ("hooks outbox", ca::hooks_outbox_dir()),
             ("hooks adapters", ca::hooks_adapters_dir()),
             ("liveness heartbeats", ca::liveness_dir()),
             ("host-sampler lock", ca::host_sampler_lock_path()),
             ("cache", ca::cache_dir()),
-            // ── crew/user state: the root itself ──
             ("crew user-state root", darkmux_crew::loader::user_state_root()),
             ("mission/phase state", darkmux_crew::loader::missions_dir()),
             ("phase state", darkmux_crew::loader::phases_dir()),
             ("global lessons db", darkmux_crew::lessons::global_db_path()),
-            // ── three-tier dirs (env > config > root-derived default) ──
             ("fleet roster", ca::fleet_file()),
             ("findings", ca::findings_dir()),
             ("mods", ca::mods_dir()),
             ("flow records", ca::flows_dir()),
             ("lab runs", ca::lab_dir()),
-            // ── override-or-caller-default accessors ──
             (
                 "audit chain",
                 ca::audit_dir_override().unwrap_or_else(|| state.join("audit")),
             ),
             (
                 "identity",
-                // `.md` — production's default is `<root>/identity.md`
-                // (`crew::dispatch::identity_path`). The fallback here
-                // must match it, or this test self-confirms whatever
-                // `PINNED_STATE_VARS` happens to say.
+                // Must match production's default (`crew::dispatch::identity_path`), or this test confirms itself.
                 ca::identity_path_override().unwrap_or_else(|| state.join("identity.md")),
             ),
-            // ── the root's own files ──
             ("config.json", darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser).config),
             ("profiles.json", darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser).profiles),
             ("sandboxes", darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser).sandboxes),
         ];
 
-        // Hold the LIST before iterating it. A loop over `resolved` can
-        // only speak about entries that are still in `resolved`; these two
-        // assertions are what make a deletion red.
+        // A loop over `resolved` cannot notice a deleted entry; these two assertions do.
         let labels: Vec<&str> = resolved.iter().map(|(label, _)| *label).collect();
         for want in NO_ENV_TIER_DESTINATIONS {
             assert!(
@@ -14473,18 +11400,7 @@ mod tests {
         }
     }
 
-    /// The guard's own restore, asserted (#2698 finding 1). A restore that
-    /// is never asserted can be deleted with the suite fully green — which
-    /// is exactly what was measured: making a restore a no-op left 100
-    /// passed, EXIT=0, harmless only by the accident that another guard
-    /// happened to overwrite the leaked path first.
-    ///
-    /// Both shapes matter and only one of them is obvious: a variable that
-    /// HAD a value must get that value back, and a variable that was UNSET
-    /// must be removed again rather than left behind pointing at the
-    /// guard's now-deleted tempdir — a leftover of the second shape is how
-    /// a later, unguarded test silently resolves into a path that no
-    /// longer exists.
+    /// A variable that was unset must come back unset, not left on the deleted tempdir. Why: #2698.
     #[test]
     #[serial_test::serial]
     fn the_isolation_guard_restores_every_variable_it_displaced() {
@@ -14514,63 +11430,8 @@ mod tests {
         }
     }
 
-    /// The guard's variable list, kept honest by the RESOLVERS rather than
-    /// by anyone's memory (#2695: "enumerate the overrides from the
-    /// resolver, since the list is the part that will drift").
-    ///
-    /// A list-iterating test cannot notice an entry that was DELETED — it
-    /// simply stops checking it. Measured during the fix: deleting the
-    /// `DARKMUX_FLOWS_DIR` entry left the per-entry contract test green,
-    /// because the loop no longer had anything to say about it. So this
-    /// test works the other direction: it turns on `env_audit`'s existing
-    /// read instrumentation, drives every destination resolver, and reads
-    /// back the set of `DARKMUX_*` keys those resolvers ACTUALLY consulted.
-    /// Every such key that names a location must appear in
-    /// `PINNED_STATE_VARS` or `CLEARED_STATE_VARS`.
-    ///
-    /// **What that is, stated exactly, because the obvious summary of it
-    /// is false.** This test is self-maintaining for **deletions of
-    /// env-keyed entries whose resolver is already in the driver list
-    /// below**: remove `DARKMUX_FLOWS_DIR` from `PINNED_STATE_VARS` and
-    /// this goes red naming the key, because `flows_dir()` still reads it.
-    /// That is the erosion direction, and it is genuinely covered.
-    ///
-    /// It is **hand-maintained in the other direction.** Adding a new
-    /// write destination goes red here only when BOTH of these hold, and
-    /// neither is automatic:
-    ///
-    /// 1. someone adds its resolver to the ~20-call driver list below.
-    ///    There is no registry of destination accessors to enumerate, so
-    ///    this is a manual step — the same convention this change
-    ///    replaces, moved one file over. Stated plainly rather than sold
-    ///    as automation.
-    /// 2. the read goes through `config_access`'s instrumented `env_str`
-    ///    chokepoint rather than a bare `std::env::var`.
-    ///
-    /// And a destination with **no env var at all** is structurally
-    /// invisible to this test in both directions — there is no read to
-    /// record. Those are held instead by the keystone's
-    /// `NO_ENV_TIER_DESTINATIONS` and `RESOLVED_DESTINATION_COUNT`, which
-    /// a future author adding such a destination must extend.
-    ///
-    /// Measured (2026-09-12 review). Three probe destinations appended to
-    /// `config_access` — one reading `DARKMUX_PROBE_A_DIR`, one with no
-    /// env tier resolving outside the root, one reading
-    /// `DARKMUX_PROBE_ROOT` — left this test and the keystone at EXIT=0,
-    /// 3 passed. With only their driver calls added it went EXIT=101
-    /// naming `DARKMUX_PROBE_A_DIR` **and nothing else**: the no-env-tier
-    /// probe had nothing to record, and `DARKMUX_PROBE_ROOT` was dropped
-    /// by what used to be a third condition — **the variable's NAME**, an
-    /// inclusion filter on the `_DIR` / `_FILE` / `_PATH` convention.
-    ///
-    /// That third condition is gone. The filter is now deny-by-default
-    /// (`NOT_A_DESTINATION`, below), so a destination whose name does not
-    /// follow the convention is caught rather than silently dropped.
-    /// Safe to widen because it was measured rather than assumed: the
-    /// driven resolvers read 13 keys and all 13 are destinations, so the
-    /// exclusion list is empty. A behavior knob that a destination
-    /// resolver reads in future belongs in that list — never in
-    /// `PINNED_STATE_VARS`, which would pin a knob to a path.
+    /// Reads back the env keys each resolver consulted. A new destination's resolver must be added to the
+    /// driver list by hand, and one with no env var is not seen here. Why: #2695.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -14589,8 +11450,6 @@ mod tests {
 
         {
             let _state = IsolatedState::new();
-            // Drive every destination resolver. The audit sink records
-            // which env keys each one consults, however indirectly.
             let _ = ca::hooks_outbox_dir();
             let _ = ca::hooks_adapters_dir();
             let _ = ca::liveness_dir();
@@ -14604,16 +11463,7 @@ mod tests {
             let _ = ca::identity_path_override();
             let _ = ca::templates_override_dirs();
             let _ = ca::skills_override_dirs();
-            // (#2704 fix-pass, CONSIDER B) `DARKMUX_PROFILES` was the one
-            // list entry whose deletion NOTHING caught: no `config_access`
-            // accessor reads it, so without this line the key never
-            // reached the audit log and removing it from
-            // `CLEARED_STATE_VARS` was EXIT=0 in darkmux-types,
-            // darkmux-doctor AND tests/cli.rs. `load_registry` is its one
-            // instrumented chokepoint. The `Result` is discarded on
-            // purpose — under the guard there is no registry to find, and
-            // this call is here for the env READ it performs, not its
-            // outcome.
+            // Only for its env read (`DARKMUX_PROFILES`); the result does not matter: #2704.
             let _ = darkmux_profiles::profiles::load_registry(None);
             let _ = darkmux_crew::loader::user_state_root();
             let _ = darkmux_crew::loader::missions_dir();
@@ -14630,21 +11480,7 @@ mod tests {
             }
         }
 
-        // Keys these resolvers read that are NOT write destinations.
-        //
-        // This is deny-by-default on purpose. The previous cut was an
-        // INCLUSION filter on the project's naming convention (`_DIR` /
-        // `_FILE` / `_PATH`, plus two names), and a destination variable
-        // that did not happen to obey it escaped silently — measured in
-        // review with a probe accessor reading `DARKMUX_PROBE_ROOT`, which
-        // this test did not notice even with its driver call added. An
-        // exclusion list inverts that: a new key is guarded unless someone
-        // writes it down here, and writing it down is a reviewable act.
-        //
-        // Measured 2026-09-12: the resolvers driven below read 13 keys and
-        // all 13 are destinations, so this list is empty. A behavior knob
-        // read by a destination resolver belongs here — NOT in
-        // `PINNED_STATE_VARS`, which would pin a knob to a path.
+        // Deny by default: a key that is not a destination is listed here, never pinned to a path: #2695.
         const NOT_A_DESTINATION: &[&str] = &[];
 
         let raw = std::fs::read_to_string(&log_path).unwrap_or_default();
@@ -14692,11 +11528,8 @@ mod tests {
         );
     }
 
-    // ─── #2914: the machine utility model ─────────────────────────────
 
-    /// (#2914) A profile that still lists the utility model as a work model
-    /// is flagged, naming the profile(s), the window each declared, and the
-    /// fix (declare the window in `internal.utility`, drop the entry).
+    /// Why: #2914.
     #[test]
     fn utility_in_profiles_warns_naming_each_profile_and_the_fix() {
         let registry: darkmux_types::ProfileRegistry = serde_json::from_value(serde_json::json!({
@@ -14728,9 +11561,7 @@ mod tests {
         assert_eq!(super::utility_in_profiles_status(&unbound).status, Status::Pass, "no binding, nothing to compare");
     }
 
-    /// (#2914 review, C2) A hosted model sharing the utility id is not a
-    /// leftover: it is served elsewhere, never the local utility instance,
-    /// so the check does not name it.
+    /// A hosted model is served elsewhere, so it is never the local utility instance. Why: #2914.
     #[test]
     fn utility_in_profiles_ignores_a_hosted_model_sharing_the_id() {
         let registry: darkmux_types::ProfileRegistry = serde_json::from_value(serde_json::json!({
@@ -14745,9 +11576,7 @@ mod tests {
         assert_eq!(c.status, Status::Pass, "{}", c.message);
     }
 
-    /// (#2914 review, C6) There is no CLI removal for a `role_profiles`
-    /// binding, so the leftover message says to edit config.json by hand
-    /// and names the path, the way every other removed key's check does.
+    /// No CLI verb removes a binding. Why: #2914.
     #[test]
     fn removed_radio_router_binding_says_to_edit_config_json_by_hand() {
         let c = super::removed_radio_router_staffing_status(Some("radio"));
@@ -14771,8 +11600,7 @@ mod tests {
         assert_eq!(super::role_prompt_coverage_status(&[]).status, Status::Pass);
     }
 
-    /// (#3081) Doctor output gets pasted into issues: the home prefix prints
-    /// as `~`, a path outside home prints in full.
+    /// Doctor output gets pasted into issues. Why: #3081.
     #[test]
     fn home_display_prints_the_home_prefix_as_a_tilde() {
         let home = dirs::home_dir().expect("home dir");
@@ -14781,8 +11609,7 @@ mod tests {
         assert_eq!(super::home_display(std::path::Path::new("/srv/darkmux/profiles.json")), "/srv/darkmux/profiles.json");
     }
 
-    /// (#3081) The unreachable-residents hint names the registry that was
-    /// actually loaded, not the default user location.
+    /// Why: #3081.
     #[test]
     fn unreachable_residents_hint_names_the_loaded_registry_path() {
         let registry = registry_with(&[("balanced", &[("qwen/qwen3.8-27b", None)])]);
@@ -14792,8 +11619,6 @@ mod tests {
         assert!(hint.contains("/srv/alt/profiles.json"), "{hint}");
     }
 
-    /// (#2914) The removed routing-seat binding `role_profiles.radio-router` is
-    /// named with the fix; nothing set is a Pass.
     #[test]
     fn removed_radio_router_staffing_names_the_leftover_binding() {
         let c = super::removed_radio_router_staffing_status(None);
@@ -14806,9 +11631,7 @@ mod tests {
         assert!(hint.contains("internal.utility"), "the fix: {hint}");
     }
 
-    /// (#3207) A utility binding on an UNMANAGED endpoint passes and says
-    /// where its jobs go; a managed or absent endpoint leaves the LM Studio
-    /// row in charge; an endpoint that does not resolve fails, naming it.
+    /// Why: #3207.
     #[test]
     fn the_utility_row_describes_an_endpoint_binding() {
         let unmanaged = materialized(
@@ -14837,10 +11660,7 @@ mod tests {
         assert!(c.message.contains("`nope`"), "{}", c.message);
     }
 
-    /// (#3698) A utility binding on a server darkmux starts (Flint,
-    /// Tensorfold) fails, naming the binding and its backend: every
-    /// dispatching preflight refuses it, so the LM Studio row must not
-    /// describe it as an LM Studio load.
+    /// Every dispatching preflight refuses such a binding. Why: #3698.
     #[test]
     fn the_utility_row_fails_a_binding_on_an_engine_server() {
         for (endpoint, backend) in [("fl", "flint"), ("tf", "tensorfold")] {
@@ -14855,9 +11675,7 @@ mod tests {
         }
     }
 
-    /// (#3207) The live rows read the registry: with every model and the
-    /// utility binding on an unmanaged endpoint, a missing `lms` passes and
-    /// the residents check is not run (the fake `lms` path does not exist).
+    /// The fake `lms` path does not exist. Why: #3207.
     #[serial_test::serial]
     #[test]
     fn the_lm_studio_rows_stand_down_when_nothing_needs_lm_studio() {
@@ -14893,8 +11711,7 @@ mod tests {
         assert!(utility.message.contains("does not manage"), "{}", utility.message);
     }
 
-    /// (#3207) A missing `lms` is not a failure when nothing in the registry
-    /// needs LM Studio, and still is when something does.
+    /// Why: #3207.
     #[serial_test::serial]
     #[test]
     fn a_missing_lms_passes_only_when_nothing_needs_lm_studio() {
@@ -14913,8 +11730,6 @@ mod tests {
         assert_eq!(needed.status, Status::Fail, "{}", needed.message);
     }
 
-    /// (#2914) The binding check reports the loaded window beside the
-    /// declared one, and points a binding with no window at declaring one.
     #[test]
     fn utility_binding_reports_its_window_and_nudges_one_with_no_window() {
         let loaded = vec![darkmux_types::LoadedModel { context: 131_072, ..lm("darkmux:util-4b", "util-4b") }];
@@ -14930,11 +11745,7 @@ mod tests {
         );
     }
 
-    /// (Contract 4) The row passes only on the instance a utility job would
-    /// use: darkmux's own (`darkmux:<id>`) at the binding's window or more.
-    /// A copy darkmux did not load is never used, at any window, and an
-    /// instance of darkmux's below the window is reloaded; each warns with
-    /// the window it is loaded at and the exact command.
+    /// A utility job uses only darkmux's own instance, at the binding's window or more (contract 4).
     #[test]
     fn utility_binding_passes_only_on_darkmuxs_own_instance_at_its_window() {
         let at = |identifier: &str, context: u64| vec![darkmux_types::LoadedModel { context, ..lm(identifier, "qwen3-4b") }];
@@ -14954,7 +11765,6 @@ mod tests {
         assert!(c.message.contains("`darkmux:qwen3-4b`") && c.message.contains("65536"), "{}", c.message);
     }
 
-    // ─── check_utility_model_binding (#590) ───────────────────────────
     fn lm(identifier: &str, model: &str) -> darkmux_types::LoadedModel {
         darkmux_types::LoadedModel {
             identifier: identifier.into(),
@@ -14966,11 +11776,7 @@ mod tests {
         }
     }
 
-    /// (Third review round) Bumped from Pass to Warn — see the comment on
-    /// `utility_binding_status`'s `None` arm for why. The hint must not
-    /// open with "Optional:" any more (that read as downgrading a message
-    /// that says compaction is off machine-wide); it says plainly that no
-    /// action is needed if the operator is doing this deliberately.
+    /// Compaction is off machine-wide, so this is a Warn. Why: #2571.
     #[test]
     fn utility_binding_unregistered_warns_with_setup_hint() {
         let c = super::utility_binding_status(None, None, None);
@@ -14989,14 +11795,7 @@ mod tests {
         );
     }
 
-    /// (Second review round, #2571) Pins the corrected message — the
-    /// pre-fix text said "compaction uses the runtime default", which
-    /// became false the moment #2571 removed `DEFAULT_COMPACTOR_MODEL`
-    /// from production. (Third review round: this check is now a Warn, not
-    /// a Pass — see `utility_binding_status`'s `None` arm — but the wording
-    /// must still agree with the disclosure messages
-    /// (`compactor_disclosure_message` / `unset_compactor_warning`), which
-    /// is what this test pins.)
+    /// Must agree with `compactor_disclosure_message` and `unset_compactor_warning`. Why: #2571.
     #[test]
     fn utility_binding_unregistered_message_says_compaction_is_off_not_defaulted() {
         let c = super::utility_binding_status(None, None, None);
@@ -15021,27 +11820,15 @@ mod tests {
 
     #[test]
     fn utility_binding_registered_and_loaded_passes() {
-        // Match by modelKey...
         let loaded = vec![lm("darkmux:util-4b", "util-4b"), lm("worker", "worker-35b")];
         let c = super::utility_binding_status(Some("util-4b"), None, Some(&loaded));
         assert_eq!(c.status, Status::Pass);
         assert!(c.message.contains("registered and loaded"));
-        // ...or by the namespaced identifier.
         let c2 = super::utility_binding_status(Some("darkmux:util-4b"), None, Some(&loaded));
         assert_eq!(c2.status, Status::Pass);
     }
 
-    /// (#1676) The warning stands — an unloaded utility model still matters
-    /// for the verbs that read the global `internal.utility` binding — but its
-    /// REMEDY must not describe the pre-#1616 world.
-    ///
-    /// Two claims were wrong and one was actively harmful. Wrong: that
-    /// compaction fails without a manual load (`dispatch_internal` self-loads
-    /// the compactor at its declared `n_ctx`). Harmful: suggesting a bare `lms
-    /// load <id>`, which creates the non-namespaced resident the namespace
-    /// contract calls the #1135 ghost — unknown load config, never reused by
-    /// darkmux, unreachable by `machine eject`. Following the hint could cause
-    /// the thing the namespace exists to prevent.
+    /// A bare load makes a copy darkmux never uses. Why: #1676, #1135.
     #[test]
     fn utility_binding_not_loaded_hint_does_not_prescribe_a_bare_manual_load() {
         let loaded = vec![lm("worker", "worker-35b")];
@@ -15057,11 +11844,7 @@ mod tests {
             !hint.contains("Load it before dispatching"),
             "dispatch needs nothing done first: {hint}"
         );
-        // (#1675 gate finding) Pin the COMMAND, not the prose. A bare
-        // `contains("darkmux:")` was satisfied by the sentence "under the
-        // `darkmux:` namespace" even if the suggested invocation regressed to
-        // a namespace-dropping `lms load <id>` — i.e. the assertion whose
-        // comment promised the namespace didn't actually check it.
+        // The whole command: `darkmux:` alone also appears in the prose. Why: #1675.
         assert!(
             hint.contains("--identifier darkmux:"),
             "a suggested manual load must carry the namespace flag, or it makes a #1135 ghost: {hint}"
@@ -15073,16 +11856,9 @@ mod tests {
         let c = super::utility_binding_status(Some("util-4b"), Some(32_768), Some(&loaded));
         let hint = c.hint.unwrap_or_default();
         assert!(hint.contains("`lms load util-4b --context-length 32768 --identifier darkmux:util-4b`"), "{hint}");
-        // (#2912/#2913) A third assertion used to pin that the hint named no
-        // verb as needing this resident first; the two verbs it named are
-        // gone, and `utility_model_id()` still only ever names the compactor.
     }
 
-    // ─── check_unpriceable_residents (#1819) ──────────────────────────────
 
-    /// Minimal `ModelRow` builder for these tests — every field but the two
-    /// this check reads (`model_key`, `potential_bytes`) is filler, matching
-    /// the fixture-construction style already used for `ArchFacts` above.
     fn row(model_key: &str, potential_bytes: Option<u64>) -> darkmux_profiles::model_ledger::ModelRow {
         use darkmux_profiles::model_ledger::{LedgerState, ModelRow, Owner};
         ModelRow {
@@ -15103,8 +11879,7 @@ mod tests {
         }
     }
 
-    /// (#3450) A server darkmux started that could not be measured is the
-    /// ledger's to report: this check's remedy (a weights file) is not its.
+    /// Why: #3450.
     #[test]
     fn an_unmeasured_engine_server_is_not_an_unpriceable_weights_file() {
         let server = darkmux_profiles::engine::server::EngineServer {
@@ -15129,8 +11904,7 @@ mod tests {
         assert!(c.message.contains("priceable"));
     }
 
-    /// (#3616) When the resident list could not be read, the row says so
-    /// instead of claiming every resident is priceable.
+    /// Why: #3616.
     #[test]
     fn unknown_residents_warn_naming_why() {
         use darkmux_profiles::model_ledger::{LedgerMessage, ResidentsRead};
@@ -15140,9 +11914,7 @@ mod tests {
         assert!(!c.message.contains("every resident model is priceable"), "{}", c.message);
     }
 
-    /// (#3616 review) An engine that does not report what it holds was never
-    /// asked: not applicable, naming its own reason, even when a machine
-    /// probe failed beside it.
+    /// Why: #3616.
     #[test]
     fn residents_an_engine_does_not_report_are_not_applicable() {
         use darkmux_profiles::model_ledger::{LedgerMessage, ResidentsRead};
@@ -15168,9 +11940,7 @@ mod tests {
         assert_eq!(c.status, Status::Pass);
     }
 
-    /// The live #1819 trace: `microsoft/phi-4` has no `potential_bytes` at
-    /// all (neither arch facts nor a resolvable catalog size) — WARN, name
-    /// it, and hint the MLX-build remedy.
+    /// Why: #1819.
     #[test]
     fn unpriceable_residents_names_the_gguf_case_and_hints_the_mlx_remedy() {
         let rows = [row("qwen3.6-35b-a3b", Some(24_000_000_000)), row("microsoft/phi-4-Q4_K_M", None)];
@@ -15195,12 +11965,8 @@ mod tests {
         assert!(c.message.contains('a') && c.message.contains('c'));
     }
 
-    // ─── check_unreachable_darkmux_residents (#1944) ───────────────────────
 
-    /// `models` pairs are `(id, explicit_identifier)` — a `None` explicit
-    /// identifier means the namespaced default (`namespaced_identifier`'s
-    /// documented opt-out shape).
-    /// One profile fixture: its name, and the models it declares.
+    /// A profile's name and its models, each `(id, explicit identifier)`; `None` is the namespaced default.
     type ProfileSpec<'a> = (&'a str, &'a [(&'a str, Option<&'a str>)]);
 
     fn registry_with(profiles: &[ProfileSpec<'_>]) -> darkmux_types::ProfileRegistry {
@@ -15237,10 +12003,7 @@ mod tests {
         assert_eq!(c.status, Status::Pass, "message: {}", c.message);
     }
 
-    /// The live #1944 trace: a superseded review-staffing seat's identifier
-    /// (`qwen38-probe`) is no longer declared by ANY profile — WARN, name
-    /// it, and hint the surgical `lms unload` the issue's operator ran by
-    /// hand.
+    /// Why: #1944.
     #[test]
     fn unreachable_residents_names_the_orphan_and_hints_lms_unload() {
         let registry = registry_with(&[("balanced", &[("qwen/qwen3.8-27b", None)])]);
@@ -15263,28 +12026,8 @@ mod tests {
         );
     }
 
-    /// Operator sovereignty's inverted-case test: a NON-namespaced resident
-    /// — user state darkmux never brought up — must NEVER be flagged here,
-    /// no matter how far it is from anything a profile declares. This pins
-    /// the namespace convention's absolute half: user state is visible to
-    /// the planner as pool consumption only and is structurally off-limits
-    /// to any darkmux suggestion, this check included. A one-directional
-    /// test (only proving orphans get flagged) would risk shipping a
-    /// doctor check that also — wrongly — nudges the operator to `lms
-    /// unload` their own state.
-    ///
-    /// The fixtures are deliberate NEAR-MISSES of the `darkmux:` namespace
-    /// prefix, not just any foreign string — `is_darkmux_owned` is a pure
-    /// `starts_with(DARKMUX_NAMESPACE)` check
-    /// (`darkmux_gestalt::ownership::is_darkmux_owned`), and a plain
-    /// `some-user-loaded-model` fixture can't tell that implementation
-    /// apart from a weaker `.contains("darkmux:")` one — both would
-    /// correctly ignore it. `my-darkmux:orphan` / `predarkmux:orphan`
-    /// contain the namespace as a substring without starting with it (a
-    /// `.contains` implementation would wrongly flag either — e.g. a user
-    /// model the operator happened to alias `my-darkmux:foo` would get an
-    /// unload suggestion for their own state); `DARKMUX:orphan` pins the
-    /// case-sensitivity half of the same prefix check.
+    /// User state is never flagged. These names are near-misses that a `contains` or case-blind check
+    /// would flag. Why: #1944.
     #[test]
     fn unreachable_residents_never_flags_a_foreign_resident() {
         let registry = registry_with(&[("balanced", &[("qwen/qwen3.8-27b", None)])]);
@@ -15309,10 +12052,7 @@ mod tests {
         }
     }
 
-    /// The machine utility (compactor) binding (#590) is the one darkmux-
-    /// owned identifier legitimately absent from every profile's
-    /// `models[]` — it must count as addressable, or every machine with a
-    /// utility model registered gets a permanent false-positive Warn.
+    /// The one darkmux identifier legitimately absent from every profile. Why: #590.
     #[test]
     fn unreachable_residents_utility_binding_counts_as_addressable() {
         let mut registry = registry_with(&[("balanced", &[("qwen/qwen3.8-27b", None)])]);
@@ -15325,10 +12065,7 @@ mod tests {
         assert_eq!(c.status, Status::Pass, "the utility binding is addressable, not orphaned: {}", c.message);
     }
 
-    /// An explicit-identifier override (the namespace opt-out, #52) is
-    /// honored: a profile model that sets `identifier` explicitly makes
-    /// THAT string the addressable form, not the namespaced default —
-    /// matching `namespaced_identifier`'s own documented pass-through.
+    /// Why: #52.
     #[test]
     fn unreachable_residents_honors_an_explicit_identifier_override() {
         let registry = registry_with(&[("balanced", &[("qwen/qwen3.8-27b", Some("darkmux:my-alias"))])]);
@@ -15342,12 +12079,7 @@ mod tests {
         );
     }
 
-    /// (#1944 CONSIDER 4) A resident that's actually unreachable for an
-    /// unrelated reason (its declaring profile is quarantined, not that it
-    /// was never declared at all) still WARNs — the check can't tell those
-    /// two cases apart from `LoadedModel` alone — but the hint names the
-    /// quarantine so the operator doesn't draw "genuinely orphaned" from a
-    /// warning that's actually "waiting on a typo fix".
+    /// A quarantined profile and an undeclared one look the same from the loaded list alone. Why: #1944.
     #[test]
     fn unreachable_residents_hint_names_a_quarantined_profile() {
         let mut registry = registry_with(&[("balanced", &[("qwen/qwen3.8-27b", None)])]);
@@ -15366,8 +12098,7 @@ mod tests {
         );
     }
 
-    /// (#2902 re-review C2) An endpoint quarantine is named as one, never
-    /// counted as a "profile entry".
+    /// Why: #2902.
     #[test]
     fn unreachable_residents_hint_names_each_quarantine_by_kind() {
         let mut registry = registry_with(&[("balanced", &[("qwen/qwen3.8-27b", None)])]);
@@ -15384,20 +12115,6 @@ mod tests {
         assert!(!hint.contains("profile entr"), "{hint}");
     }
 
-    // ─── role_profiles coherence (#1475 packet 1, #1547) ─────────────────
-    // The pure `role_profiles_status` takes the config map + the registry's
-    // defined profiles + the role library's known ids explicitly, so every arm
-    // is testable with no config.json / registry / role library on disk. A
-    // dangling binding (role -> undefined profile, or an unknown role id)
-    // WARNs; an all-resolving map (and the empty map) Pass. Bindings use REAL
-    // role ids (`pr-reviewer`, `code-reviewer`, `analyst`, `crawler`) —
-    // the bare `judge`/`verify`/`probe-high` this suite used pre-#1547 are
-    // not real role ids and were themselves an instance of the trap #1547
-    // fixes (a doc/test example that reads as live but no-ops). (#2418: the
-    // suite previously used the review funnel's own `review-judge`/
-    // `review-verify`/`review-probe-high`/`review-probe-low` role ids —
-    // those roles were retired along with the funnel, #2310 P4d, so this
-    // suite now names roles that still exist.)
     fn known(names: &[&str]) -> std::collections::BTreeMap<String, darkmux_types::Profile> {
         names
             .iter()
@@ -15441,15 +12158,13 @@ mod tests {
         let ok = bindings(&[("radio-host", "deep@studio")]);
         let c = super::role_profiles_status(&ok, &known(&["qwen35b"]), &quarantined(&[]), &roles);
         assert_eq!(c.status, Status::Pass, "the profile lives on the peer: {}", c.message);
-        // Only the answering seat runs on a peer; another role's address, and a
-        // malformed one, still cannot resolve here.
+        // Only the answering seat runs on a peer.
         let other = bindings(&[("analyst", "deep@studio")]);
         assert_eq!(super::role_profiles_status(&other, &known(&[]), &quarantined(&[]), &roles).status, Status::Warn);
         let bad = bindings(&[("radio-host", "a@b@c")]);
         assert_eq!(super::role_profiles_status(&bad, &known(&[]), &quarantined(&[]), &roles).status, Status::Warn);
     }
 
-    // ─── radio answering seat on a peer: the machine must be known ───────
 
     fn machines(names: &[&str]) -> std::collections::BTreeSet<String> {
         names.iter().map(|n| n.to_string()).collect()
@@ -15473,9 +12188,6 @@ mod tests {
         })
     }
 
-    /// Only a well-formed address naming ANOTHER machine is a route to check:
-    /// the answerer runs `radio-host`, each binding its own role; a bare
-    /// profile, a malformed address and this machine's own name are not.
     #[test]
     fn only_addresses_naming_another_machine_are_routes() {
         let bindings: std::collections::BTreeMap<String, String> = [
@@ -15498,10 +12210,6 @@ mod tests {
         assert!(super::fleet_routes(None, &Default::default(), None).is_empty());
     }
 
-    /// A routable route passes and says what would run. A refusal is a Warn
-    /// carrying the receiver's typed code and sentence; an unreachable peer is
-    /// a Warn with the reason, never a Fail. One bad route among good ones
-    /// still warns.
     #[test]
     fn a_route_is_ok_or_the_receivers_typed_refusal_and_never_a_fail() {
         use darkmux_fleet::{CheckOutcome, RefusalCode};
@@ -15525,8 +12233,6 @@ mod tests {
         assert_eq!(super::fleet_routes_status(&[]).status, Status::Pass);
     }
 
-    /// A peer whose node is not pinned yet is a Warn that names the fix, never
-    /// a Fail, and never claims the route works.
     #[test]
     fn an_unpinned_peer_warns_and_says_doctor_pinned_nothing() {
         let r = route("radio.answerer_profile", "radio-host", "deep@studio");
@@ -15539,10 +12245,6 @@ mod tests {
         pairs.iter().map(|(source, reference)| (source.to_string(), reference.to_string())).collect()
     }
 
-    /// A seat written `<profile>@<machine>` sends the answering seat to that
-    /// machine, so a machine that is not in this machine's roster (and is not
-    /// this machine) can never be reached: the dispatch would fail at the
-    /// first question. The warning names the seat, the machine, and the fix.
     #[test]
     fn radio_peer_seat_naming_an_unknown_machine_warns_naming_it() {
         let c = super::radio_peer_seat_status(
@@ -15559,11 +12261,10 @@ mod tests {
     #[test]
     fn radio_peer_seat_passes_for_known_machines_local_names_and_no_address() {
         let known = machines(&["studio"]);
-        // Roster names match case-insensitively, as everywhere else.
+        // Roster names match case-insensitively.
         let c = super::radio_peer_seat_status(&seats(&[("radio.answerer_profile", "deep@STUDIO")]), &known);
         assert_eq!(c.status, Status::Pass, "{}", c.message);
-        // A bare profile name, and a malformed address (a different check's
-        // finding), are not this check's business.
+        // A malformed address is another check's finding.
         assert_eq!(super::radio_peer_seat_status(&seats(&[("radio.answerer_profile", "deep")]), &known).status, Status::Pass);
         assert_eq!(super::radio_peer_seat_status(&seats(&[("radio.answerer_profile", "a@b@c")]), &known).status, Status::Pass);
         assert_eq!(super::radio_peer_seat_status(&[], &known).status, Status::Pass);
@@ -15584,10 +12285,7 @@ mod tests {
 
     #[test]
     fn role_profiles_quarantined_binding_warns_with_quarantine_hint() {
-        // (#1475) A binding to a QUARANTINED profile (present in profiles.json but
-        // its entry failed to parse) must NOT read as "undefined — add it": the
-        // profile IS there. Doctor names it quarantined and points at fixing the
-        // entry, not adding a new profile.
+        // The profile is there, so "add it" would be wrong. Why: #1475.
         let map = bindings(&[("pr-reviewer", "qwen35b"), ("code-reviewer", "broken")]);
         let c = super::role_profiles_status(
             &map,
@@ -15608,7 +12306,6 @@ mod tests {
 
     #[test]
     fn role_profiles_mixed_undefined_and_quarantined_names_both() {
-        // Both kinds present: each gets its own message segment + hint.
         let map = bindings(&[("pr-reviewer", "ghost27b"), ("code-reviewer", "broken")]);
         let c = super::role_profiles_status(
             &map,
@@ -15626,13 +12323,7 @@ mod tests {
         assert!(hint.contains("fix the profile entry"), "quarantined hint present: {hint}");
     }
 
-    /// (#1547) The trap this issue is named for: doctor's + config_cmd's own
-    /// worked examples (and this very test file, pre-#1547) bound bare
-    /// `judge`/`verify`/`probe-high` — none of which are real role ids (the
-    /// real ones are `pr-reviewer`/`code-reviewer`/`analyst`) — and
-    /// `role_profiles_status` reported Pass because it never checked the role
-    /// half. This is the RED case: an unknown role id must WARN even when the
-    /// profile side resolves cleanly.
+    /// The profile half resolves; the role half must still be checked. Why: #1547.
     #[test]
     fn role_profiles_unknown_role_id_warns_even_with_a_defined_profile() {
         let map = bindings(&[("judge", "qwen35b")]);
@@ -15655,7 +12346,6 @@ mod tests {
         assert!(c.message.contains("analyst -> ghost27b"), "names the undefined-profile pair: {}", c.message);
     }
 
-    // ─── parse_semver / classify_version_vs_latest (issue #13) ───────────
     const VERSION_CHECK_NAME: &str = "darkmux version vs latest release";
 
     #[test]
@@ -15663,12 +12353,9 @@ mod tests {
         assert_eq!(parse_semver("0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_semver("v0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_semver("v1.2.3"), Some((1, 2, 3)));
-        // Pre-release suffix on patch is stripped to the leading digits.
         assert_eq!(parse_semver("0.4.0-beta.1"), Some((0, 4, 0)));
         assert_eq!(parse_semver("1.0.5-rc1+build.42"), Some((1, 0, 5)));
-        // Trim whitespace, tolerate "v" + spaces.
         assert_eq!(parse_semver("  v0.4.0\n"), Some((0, 4, 0)));
-        // Malformed inputs → None (caller renders a skipped check).
         assert_eq!(parse_semver("not-a-version"), None);
         assert_eq!(parse_semver("0.4"), None);
         assert_eq!(parse_semver(""), None);
@@ -15685,7 +12372,7 @@ mod tests {
 
     #[test]
     fn version_vs_latest_passes_when_installed_is_ahead() {
-        // Dev build ahead of last release — Pass (no upgrade nag).
+        // Ahead of the last release: a dev build gets no upgrade nag.
         let c = classify_version_vs_latest("0.5.0", "0.4.0", VERSION_CHECK_NAME);
         assert_eq!(c.status, Status::Pass);
     }
@@ -15729,7 +12416,6 @@ mod tests {
         assert!(r.checks.iter().any(|c| c.name.contains("platform")));
     }
 
-    // ─── check_daemon_reachable tests ──────────────────────────────────────
 
     #[test]
     fn daemon_reachable_check_passes_when_health_returns_200() {
@@ -15738,21 +12424,15 @@ mod tests {
         use std::thread;
         use std::time::Duration;
 
-        // Start a simple blocking TCP server that returns HTTP 200 on /health
         let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind test server");
         let port = listener.local_addr().unwrap().port();
 
         let server_handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                // Read the request (we don't really need to parse it)
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf);
 
-                // Send HTTP 200 response with a body shaped like the real
-                // `/health` handler's (#1665 — a 200 with no
-                // `darkmux_version` field no longer counts as identity, see
-                // `daemon_reachable_check_warns_on_a_200_with_no_darkmux_identity`
-                // below).
+                // A 200 without `darkmux_version` does not count as darkmux: #1665.
                 let body = r#"{"darkmux_version":"9.9.9"}"#;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -15762,13 +12442,10 @@ mod tests {
             }
         });
 
-        // Give the server a moment to start
         thread::sleep(Duration::from_millis(50));
 
-        // Run the check against our mock server
         let check = check_daemon_reachable_impl("127.0.0.1", port);
 
-        // Assert Pass status
         assert_eq!(
             check.status,
             Status::Pass,
@@ -15776,26 +12453,16 @@ mod tests {
              body shape. Got message: {}",
             check.message
         );
-        // (viewer-url) Pass message now surfaces the loopback viewer URL; the
-        // tailnet/phone URL is absent here (nothing proxies to this random test
-        // port).
         assert!(
             check.message.contains(&format!("viewer http://127.0.0.1:{port}/")),
             "Pass message should surface the loopback viewer URL. Got: {}",
             check.message
         );
 
-        // Shutdown the server by dropping the listener (via a separate scope)
         drop(server_handle);
     }
 
-    /// (#1665) The "port squatter" gap named in the issue: `check_daemon_reachable_impl`
-    /// used to Pass on ANY 200 at `/health`, so a stray process holding
-    /// 8765 (a dev server, `python -m http.server`, another operator's
-    /// tool) read as "the darkmux viewer is reachable" with zero identity
-    /// verification. A 200 with a body that doesn't carry `darkmux_version`
-    /// must now Warn, naming the observation rather than asserting a
-    /// verdict about what's actually listening there.
+    /// Any process can answer 200 on that port. Why: #1665.
     #[test]
     fn daemon_reachable_check_warns_on_a_200_with_no_darkmux_identity() {
         use std::io::{Read, Write};
@@ -15810,9 +12477,6 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf);
-                // A generic 200 body a port squatter (an unrelated dev
-                // server, a stray static file server) would plausibly send —
-                // no `darkmux_version` field anywhere in it.
                 let body = "<html><body>hello</body></html>";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -15841,13 +12505,7 @@ mod tests {
         drop(server_handle);
     }
 
-    /// (#1665 review CONSIDER 3) A real daemon whose headers and body
-    /// arrive in TWO separate TCP segments — a flush right after the
-    /// status line + headers, then the JSON body ~120ms later — must
-    /// still read as reachable. Before `read_full_http_response`, ONE 1
-    /// KiB read captured only the headers, so `response_names_darkmux`
-    /// (which looks for `darkmux_version` in the body) came back `false`
-    /// and this exact healthy daemon read as a "port squatter" warning.
+    /// Why: #1665.
     #[test]
     fn daemon_reachable_check_survives_a_response_split_across_two_tcp_segments() {
         use std::io::{Read, Write};
@@ -15868,11 +12526,9 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                // Segment 1: headers only, flushed immediately.
                 let _ = stream.write_all(headers.as_bytes());
                 let _ = stream.flush();
-                // Segment 2: the body, well after the first read a
-                // single-read probe would have already returned from.
+                // Past where a single read would have returned.
                 thread::sleep(Duration::from_millis(120));
                 let _ = stream.write_all(body.as_bytes());
                 let _ = stream.flush();
@@ -15899,10 +12555,9 @@ mod tests {
 
     #[test]
     fn daemon_reachable_check_warns_when_unreachable() {
-        // Point at a high ephemeral port where nothing will be listening
+        // Nothing listens on this port.
         let check = check_daemon_reachable_impl("127.0.0.1", 59999);
 
-        // Assert Warn status with appropriate message
         assert_eq!(check.status, Status::Warn);
         assert!(check.message.contains("connection refused"));
         assert!(check
@@ -15912,11 +12567,7 @@ mod tests {
             .contains("darkmux serve"));
     }
 
-    /// Runs `check_ignored_project_darkmux` from a fresh cwd holding `files`
-    /// (paths relative to it; a trailing `/` makes a directory), with
-    /// `DARKMUX_HOME` set to `home_rel` under it when given.
-    /// (#3795) doctor reports a relative skills-source override as a failure
-    /// (`init` and `config set` refuse it), and passes otherwise.
+    /// Why: #3795.
     #[test]
     fn a_relative_skills_dir_fails_the_skills_source_check() {
         let fail = relative_skills_dir_status(Some("dirs.skills is a relative path (skills) ...".into()));
@@ -15925,8 +12576,7 @@ mod tests {
         assert_eq!(relative_skills_dir_status(None).status, Status::Pass);
     }
 
-    /// (#2664) doctor reports a relative `DARKMUX_HOME` as a failure (every
-    /// other command refuses to start on it), and passes otherwise.
+    /// Why: #2664.
     #[test]
     fn a_relative_home_fails_the_darkmux_home_check() {
         let fail = relative_home_status(Some("DARKMUX_HOME is a relative path (.dmrel) ...".into()));
@@ -15966,8 +12616,6 @@ mod tests {
         check
     }
 
-    /// A repo's `.darkmux/` holding only what darkmux still reads there
-    /// (`lessons.db`, `conventions.json`) is a normal state, not a warning.
     #[serial_test::serial]
     #[test]
     fn a_repo_darkmux_dir_holding_only_per_repo_files_is_a_pass() {
@@ -15975,9 +12623,6 @@ mod tests {
         assert_eq!(c.status, Status::Pass, "{}", c.message);
     }
 
-    /// Anything else in a cwd `.darkmux/` is stranded: the warning names it,
-    /// and offers the `DARKMUX_HOME` relocation only when it holds a
-    /// `config.json` or `profiles.json` to relocate.
     #[serial_test::serial]
     #[test]
     fn stranded_project_contents_are_named_and_relocation_is_offered_only_for_root_files() {
@@ -15992,8 +12637,6 @@ mod tests {
         assert!(c.hint.as_deref().is_some_and(|h| h.contains("DARKMUX_HOME=")), "{:?}", c.hint);
     }
 
-    /// A cwd `./.darkmux.json` (the old project-local registry) is ignored
-    /// too, and named.
     #[serial_test::serial]
     #[test]
     fn a_cwd_dot_darkmux_json_registry_is_named_as_ignored() {
@@ -16003,8 +12646,6 @@ mod tests {
         assert!(c.hint.as_deref().is_some_and(|h| h.contains("profiles.json")), "{:?}", c.hint);
     }
 
-    /// `DARKMUX_HOME` pointing at the cwd's `.darkmux` makes it the root, so
-    /// nothing in it is stranded; no directory at all is a Pass too.
     #[serial_test::serial]
     #[test]
     fn a_project_dir_adopted_via_darkmux_home_or_absent_is_a_pass() {
@@ -16014,12 +12655,8 @@ mod tests {
         assert_eq!(absent.status, Status::Pass, "{}", absent.message);
     }
 
-    // ─── CrewRootGuard ────────────────────────────────────────────────
-    //
-    // Tests using it run serially because they mutate DARKMUX_HOME — the env
-    // var is process-global.
 
-    /// RAII: redirect the darkmux root (DARKMUX_HOME) to a TempDir for the test's duration.
+    /// Points `DARKMUX_HOME` at a tempdir until dropped.
     struct CrewRootGuard {
         prev: Option<String>,
         _tmp: tempfile::TempDir,
@@ -16055,11 +12692,8 @@ mod tests {
         }
     }
 
-    // ─── (#2912 review M1) role skill references ──
 
-    /// The pre-4.0 builtin `mission-compiler` manifest, byte-for-byte the
-    /// shape an upgrading operator's user tier can hold (it names the
-    /// `mission-compiling` skill 4.0 deleted).
+    /// The shape a pre-4.0 user tier can hold; the skill it names is gone: #2912.
     const LEFTOVER_MISSION_COMPILER: &str = r#"{
       "id": "mission-compiler",
       "description": "Utility-family role that takes unstructured intent.",
@@ -16106,8 +12740,6 @@ mod tests {
         Check { name: name.into(), status, message: "m".into(), hint: None }
     }
 
-    /// Doctor names the `darkmux-upgrade` skill once, when a retired-key
-    /// row is failing; a clean report and an unrelated failure do not.
     #[test]
     fn doctor_points_at_the_upgrade_skill_only_when_a_retired_key_is_found() {
         for name in [
@@ -16122,10 +12754,8 @@ mod tests {
         assert!(upgrade_skill_pointer(&clean).is_none(), "an unrelated failure is not an upgrade finding");
     }
 
-    // ─── ConfigPathGuard ─────────────────────────────────────────
 
-    /// Helper that points `DARKMUX_PROFILES` at a tempdir for the test's
-    /// duration so `load_registry()` reads from a controlled path.
+    /// Points `DARKMUX_PROFILES` at a tempdir until dropped.
     struct ConfigPathGuard {
         prev: Option<String>,
         _tmp: tempfile::TempDir,
@@ -16135,7 +12765,6 @@ mod tests {
         fn at_tempfile(filename: &str) -> (Self, std::path::PathBuf) {
             let tmp = tempfile::TempDir::new().expect("tempdir");
             let path = tmp.path().join(filename);
-            // Ensure parent dir exists
             std::fs::create_dir_all(tmp.path()).unwrap();
             let prev = std::env::var("DARKMUX_PROFILES").ok();
             // SAFETY: tests using this guard MUST be #[serial].
@@ -16158,9 +12787,8 @@ mod tests {
         }
     }
 
-    // ─── #1284 Packet 1: check_mission_config_registry ───────────────
 
-    /// The Tier 1 kinds only: what a caller with no wider registry has.
+    /// What a caller with no wider registry has.
     fn tier1_catalog() -> darkmux_crew::mission_config::KindCatalog {
         darkmux_crew::step_kinds::StepKindRegistry::with_builtins().catalog()
     }
@@ -16168,18 +12796,13 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn check_mission_config_registry_passes_on_embedded_builtins_only() {
-        // Empty user dir — only the two embedded built-ins (`review`,
-        // `coder-phase`) resolve. Both reference exclusively Tier 3 step
-        // kinds, so the check must still PASS (unknown-kind warnings are
-        // informational, never blocking — see the check's own doc).
+        // The embedded configs use kinds a Tier 1 catalog does not know: a note, never blocking.
         let _guard = CrewRootGuard::new();
         let check = check_mission_config_registry(&tier1_catalog());
         assert_eq!(check.status, Status::Pass, "{}", check.message);
         assert!(check.message.contains("review"), "{}", check.message);
         assert!(check.message.contains("coder-phase"), "{}", check.message);
         assert!(check.message.contains("embedded"), "{}", check.message);
-        // The Tier-3-kind caveat is still surfaced for visibility, even
-        // though it doesn't flip status.
         assert!(check.message.contains("Tier 3"), "{}", check.message);
     }
 
@@ -16211,8 +12834,7 @@ mod tests {
         assert!(check.hint.is_some());
     }
 
-    /// (#2312, #2430) The wiring and retired-id findings reach the doctor row
-    /// when the caller supplies a catalog that knows the kinds' ports.
+    /// Why: #2312, #2430.
     #[serial_test::serial]
     #[test]
     fn check_mission_config_registry_flags_a_miswired_task_and_a_retired_kind_id() {
@@ -16283,30 +12905,12 @@ mod tests {
         assert!(check.message.contains("\"bad\""), "{}", check.message);
     }
 
-    /// (#1284 review round 2, consider 7 / #1550 cluster item 2) A USER-tier
-    /// copy of a built-in authored against an OLDER schema is not silently
-    /// accepted. This test originally pinned the SAME-MAJOR-lower-minor path
-    /// (`doc_major == bin_major && doc_minor < bin_minor`) with a concrete
-    /// hazard: a 1.0-era "review" copy had no typed `expand` block, so its
-    /// probe stage interpreted to ZERO probe tasks. `expand` itself retired
-    /// in schema 2.0 (a MAJOR bump — see `MISSION_CONFIG_SCHEMA`'s doc), and
-    /// 2.0 is the new major's floor, so there is currently no real
-    /// SAME-MAJOR-lower-minor schema to fixture (nothing parses below
-    /// "2.0"). A user's genuinely stale "1.0" copy now takes the GENERIC
-    /// major-mismatch path instead (`validate()`'s own schema_version
-    /// check) — still a loud Warn, just the generic message rather than the
-    /// specific "predates additive fields" one. This test now pins THAT
-    /// behavior (the operator must still be warned); the specific
-    /// same-major-lower-minor message becomes reachable — and worth
-    /// re-testing directly — again once a real 2.1 exists.
+    /// A stale user copy is never silently accepted. Why: #1284.
     #[serial_test::serial]
     #[test]
     fn check_mission_config_registry_warns_when_user_tier_copy_is_on_an_older_major() {
         let guard = CrewRootGuard::new();
         std::fs::create_dir_all(guard.path().join("mission-configs")).unwrap();
-        // A stale pre-2.0 user override of the "review" built-in — same
-        // scenario the original 1.0-era fixture modeled, now a MAJOR
-        // mismatch rather than a same-major minor trail (see the doc above).
         std::fs::write(
             guard.path().join("mission-configs").join("review.json"),
             r#"{"id":"review","name":"PR Review (stale user copy)","schema_version":"1.0"}"#,
@@ -16316,15 +12920,7 @@ mod tests {
         let check = check_mission_config_registry(&tier1_catalog());
         assert_eq!(check.status, Status::Warn, "{}", check.message);
         assert!(check.message.contains("schema_version \"1.0\" (major 1)"), "{}", check.message);
-        // (#1684) Asserted against the CONSTANT rather than a hardcoded
-        // "2.0" literal — the schema bumped to 2.1 in the same change that
-        // added this comment's own "once a real 2.1 exists" callout below,
-        // and a literal here would have gone stale exactly the way this
-        // one did.
-        // (#2004) The MAJOR is derived too. The previous version pinned the
-        // string against the constant but wrote "(major 2)" as a literal —
-        // which is the same staleness the comment above warns about, one
-        // field to the right. It went red on the 3.0 bump.
+        // Derived from the constant, so a major bump cannot make it stale: #2004.
         let bin_major = darkmux_crew::mission_config::MISSION_CONFIG_SCHEMA
             .split('.')
             .next()
@@ -16340,10 +12936,6 @@ mod tests {
         assert!(check.message.contains("major-version mismatch"), "{}", check.message);
     }
 
-    /// The 3.x to 4.0 major bump made two changes that break old documents
-    /// (the `panel` key is refused, step config is checked). The gates name
-    /// the real key problems; this note points an operator at the file whose
-    /// declared major is older than this darkmux's.
     #[serial_test::serial]
     #[test]
     fn check_mission_config_registry_notes_a_user_tier_config_on_an_older_major() {
@@ -16364,7 +12956,6 @@ mod tests {
         );
     }
 
-    /// Inverse: a user-tier config AT the current major draws no such note.
     #[serial_test::serial]
     #[test]
     fn check_mission_config_registry_has_no_older_major_note_at_the_current_major() {
@@ -16383,16 +12974,7 @@ mod tests {
         assert!(!check.message.contains("is older than this darkmux's"), "{}", check.message);
     }
 
-    /// (#2428) The direct reproduction of the reported bug: a user-tier
-    /// config trailing the binary's schema by one minor validates cleanly
-    /// (it's the same "review" fixture the neighboring — now historical —
-    /// `_blocks_a_user_tier_copy_trailing_the_current_minor` test builds)
-    /// and yet, before this fix, reads as a blocking doctor "issue" purely
-    /// because its declared `schema_version` number is old. On the
-    /// reporting operator's real machine this hit 13 live, working configs
-    /// at once. A minor/patch difference is not a validation failure —
-    /// darkmux's mission-config schema is explicitly lenient-on-read — so
-    /// this must PASS, and must not count toward "N issue(s)".
+    /// An older minor is not a validation failure, so it must not count as an issue. Why: #2428.
     #[serial_test::serial]
     #[test]
     fn check_mission_config_registry_passes_when_user_tier_trails_by_a_minor() {
@@ -16404,9 +12986,7 @@ mod tests {
             )
         };
         if bin_minor == 0 {
-            // No same-major lower minor exists at a `.0` schema — nothing
-            // to fixture yet (mirrors the neighboring historical test's
-            // own early-return for the same reason).
+            // At `x.0` there is no trailing minor to build.
             return;
         }
         let doc_version = format!("{bin_major}.{}", bin_minor - 1);
@@ -16435,38 +13015,12 @@ mod tests {
         );
     }
 
-    /// (#1684) The same-major-lower-minor trail this file's own
-    /// `check_mission_config_registry_warns_when_user_tier_copy_is_on_an_older_major`
-    /// doc comment named as "worth re-testing directly again once a real
-    /// 2.1 exists" — #1684's additive field was the first reachable
-    /// same-major-minor-trail case since the 2.0 major bump (a same-major
-    /// minor-trail finding was a loud `Status::Warn`, same tier as every
-    /// other entry `check_mission_config_registry`'s `blocking` vec
-    /// collects — see that function's own `if blocking.is_empty()` branch).
-    ///
-    /// (#2428 UPDATE, 2026-09) This hazard turned out to over-fire in
-    /// practice — 13 live, working operator configs on a real machine, none
-    /// of which use anything the trailing minors added — so the finding was
-    /// downgraded from blocking to informational; see
-    /// `check_mission_config_registry_passes_when_user_tier_trails_by_a_minor`
-    /// above, which is now the test pinning this path's real behavior. This
-    /// test is kept (updated) to confirm the SAME fixture no longer blocks.
+    /// Why: #1684, #2428.
     #[serial_test::serial]
     #[test]
     fn check_mission_config_registry_is_quiet_for_a_user_tier_copy_trailing_the_current_minor() {
-        // (#2004) The fixture is DERIVED from the constant: one minor behind
-        // the binary, within the same major. A literal "2.0" here meant this
-        // test silently changed which BRANCH it exercised when the schema
-        // bumped to 3.0 — 2.0 stopped being "trailing by a minor" and became
-        // "an older major", a different code path with a different message,
-        // so the test failed on an assertion that was no longer even about
-        // the case its name claims.
-        //
-        // At a `.0` schema there is no same-major lower minor, so the case is
-        // genuinely unconstructable and this test asserts the neighbouring
-        // truth instead: a document AT the current schema draws no drift
-        // finding at all. It starts exercising the trailing-minor branch
-        // again, without an edit, the moment a 3.1 exists.
+        // Derived from the constant, so a schema bump cannot change which branch this tests: #2004.
+        // At `x.0` there is no trailing minor, so it checks the current schema instead.
         let (bin_major, bin_minor) = {
             let mut it = darkmux_crew::mission_config::MISSION_CONFIG_SCHEMA.split('.');
             (
@@ -16498,10 +13052,6 @@ mod tests {
             return;
         }
 
-        // (#2428) A same-major minor trail is no longer blocking — see
-        // `check_mission_config_registry_passes_when_user_tier_trails_by_a_minor`,
-        // which now pins this path directly. Still surfaced, just as an
-        // informational note on the Pass message rather than an "issue".
         assert_eq!(check.status, Status::Pass, "{}", check.message);
         assert!(
             check.message.contains(&format!("declares schema {doc_version}")),
@@ -16516,16 +13066,7 @@ mod tests {
     }
 
 
-    /// #1917 originally differentiated the remedy text by whether `id` had a
-    /// fallback tier — meaningful when a minor trail was a blocking finding
-    /// asking the operator to act. #2428 downgraded a same-major minor trail
-    /// to informational (see
-    /// `check_mission_config_registry_passes_when_user_tier_trails_by_a_minor`),
-    /// so there is no remedy left to differentiate; this test is kept
-    /// (updated) to confirm both an embedded-fallback id ("review") and a
-    /// user-only id ("totally-custom-1917") trailing by the SAME one minor
-    /// both simply Pass — neither is treated as an issue anymore, and
-    /// neither is told to delete anything.
+    /// An id with an embedded fallback and a user-only id read the same. Why: #1917, #2428.
     #[serial_test::serial]
     #[test]
     fn check_mission_config_registry_is_quiet_for_a_minor_trail_regardless_of_fallback() {
@@ -16533,10 +13074,7 @@ mod tests {
         std::fs::create_dir_all(guard.path().join("mission-configs")).unwrap();
         let (major, minor) =
             parse_major_minor(darkmux_crew::mission_config::MISSION_CONFIG_SCHEMA).expect("valid constant");
-        // (#1919 review) `minor - 1` underflows and panics in debug at the
-        // next MAJOR bump, when minor resets to 0. Saturate: at x.0 there is
-        // no one-minor-trailing document to fixture, so the test has nothing
-        // to say and skips rather than lying about a gap it cannot build.
+        // At `x.0` there is no trailing minor to build, and `minor - 1` would underflow: #1919.
         if minor == 0 {
             return;
         }
@@ -16563,11 +13101,7 @@ mod tests {
         );
     }
 
-    /// (#3035) A user-tier copy on a NEWER schema than the binary is refused
-    /// by the user-file gate, and that is the ONE message: the registry check
-    /// no longer claims the file parses cleanly and a run would complete
-    /// green (it is refused at preflight), for a newer minor or a newer
-    /// major alike.
+    /// Preflight refuses it, so this check must not call it clean. Why: #3035.
     #[serial_test::serial]
     #[test]
     fn a_newer_mission_config_is_refused_once_and_the_registry_check_does_not_contradict_it() {
@@ -16598,9 +13132,7 @@ mod tests {
         }
     }
 
-    /// (#3035) The remedy for a newer file says what actually happens: the
-    /// entry points refuse it. It does not claim the file fails to load or
-    /// that settings fall back to their defaults.
+    /// Why: #3035.
     #[test]
     fn the_hint_for_a_newer_file_does_not_claim_a_fallback_to_defaults() {
         use darkmux_types::user_files::{FileProblem, Problem, UserFileKind};
@@ -16617,14 +13149,7 @@ mod tests {
         }
     }
 
-    /// The informational notes (the trailing-minor drift and the Tier 1
-    /// step-kind note) must survive a run in which SOME OTHER config blocks.
-    /// They were rendered only inside the `blocking.is_empty()` arm, so the
-    /// drift note — whose whole justification is "an operator chasing a
-    /// specific field can still find it" — vanished exactly when an operator
-    /// is most likely reading this check: when doctor is already warning
-    /// about something. One config with an empty `name` is enough to erase
-    /// every other config's note.
+    /// An operator reads these notes most when doctor already warns about something else. Why: #2428.
     #[serial_test::serial]
     #[test]
     fn check_mission_config_registry_keeps_informational_notes_when_another_config_blocks() {
@@ -16632,21 +13157,17 @@ mod tests {
         std::fs::create_dir_all(guard.path().join("mission-configs")).unwrap();
         let (major, minor) =
             parse_major_minor(darkmux_crew::mission_config::MISSION_CONFIG_SCHEMA).expect("valid constant");
-        // At x.0 there is no one-minor-trailing document to fixture (see
-        // `..._is_quiet_for_a_minor_trail_...` for the same guard).
+        // At `x.0` there is no trailing minor to build.
         if minor == 0 {
             return;
         }
         let trailing = format!("{major}.{}", minor - 1);
-        // A config that blocks entirely on its own account — empty `name` is
-        // an Error-tier finding in `MissionConfig::validate()`.
+        // An empty `name` blocks on its own.
         std::fs::write(
             guard.path().join("mission-configs").join("nameless.json"),
             r#"{"id":"nameless","name":"","schema_version":"4.0"}"#,
         )
         .unwrap();
-        // ... and an unrelated one whose only remark is the informational
-        // trailing-minor drift.
         std::fs::write(
             guard.path().join("mission-configs").join("trailer.json"),
             format!(
@@ -16674,10 +13195,7 @@ mod tests {
         );
     }
 
-    /// (#1648) A copy on the SAME minor as the binary must not trip either
-    /// direction. Without this, a fix for the leading case could trivially
-    /// fire on every well-formed user copy and train the operator to ignore
-    /// doctor.
+    /// Why: #1648.
     #[serial_test::serial]
     #[test]
     fn check_mission_config_registry_is_quiet_when_user_tier_minor_matches() {
@@ -16700,17 +13218,8 @@ mod tests {
         );
     }
 
-    // ─── (#2149) check_lms_binary ───────────────────────────────────────
 
-    /// (#2149) The direct mechanism behind the reported false FAIL: a
-    /// `lms_bin` value that is a PATH (contains `/`, e.g. the real operator
-    /// value `~/.lmstudio/bin/lms`) must be checked directly against the
-    /// filesystem, not searched for on `PATH` — the OLD code called
-    /// `which(&bin)` unconditionally, which returns `None` immediately
-    /// whenever the `PATH` env var itself is unset in the calling process,
-    /// even for an otherwise-valid absolute path. Clearing `PATH` here
-    /// makes that distinction directly observable: the fix must still find
-    /// the binary; the old code could not have.
+    /// A value with a `/` is checked on disk, so an unset `PATH` cannot hide it. Why: #2149.
     #[serial_test::serial]
     #[test]
     fn check_lms_binary_checks_a_path_bearing_value_directly_without_needing_path() {
@@ -16756,17 +13265,12 @@ mod tests {
         );
     }
 
-    /// (#2149) The remedy must name the durable, config-file mechanism
-    /// first — `darkmux config set lms_bin <path>` — and the env var
-    /// second, as an override. The ORIGINAL text told the operator to "set
-    /// DARKMUX_LMS_BIN to override", i.e. abandon the config file the rest
-    /// of the docs prefer as the durable mechanism.
+    /// The config file is the durable fix; the env var is an override. Why: #2149.
     #[serial_test::serial]
     #[test]
     fn check_lms_binary_fail_names_config_set_as_the_durable_remedy() {
         let prev = std::env::var("DARKMUX_LMS_BIN").ok();
-        // No `/` in this name — takes the PATH-search branch, and is
-        // certain not to exist on any real PATH.
+        // No `/`, so this takes the `PATH` search.
         unsafe { std::env::set_var("DARKMUX_LMS_BIN", "darkmux-doctor-test-nonexistent-lms-2149") };
 
         let check = check_lms_binary();
@@ -16790,26 +13294,7 @@ mod tests {
         );
     }
 
-    /// (#2498) The gap this fix closes: `check_lms_binary` must consult
-    /// `config.lms_bin`, not just the env tier. Before the #2498 test seam
-    /// (`config_access::set_config_for_test`) existed, this exact assertion
-    /// was UNWRITABLE — `config_access::config()` was always `EMPTY_CONFIG`
-    /// in every test build (#811), so no test anywhere in the workspace
-    /// could ever see the config tier win. That is precisely why
-    /// reintroducing #2149's regression (swapping the real
-    /// `config_access::lms_bin_with_source()` call for a raw
-    /// `std::env::var("DARKMUX_LMS_BIN")`) left the suite green: both of
-    /// `check_lms_binary`'s existing tests above drive the ENV tier only.
-    ///
-    /// Red-proved by hand for #2498: with the call in `check_lms_binary`
-    /// (line ~4862) swapped back to
-    /// `std::env::var("DARKMUX_LMS_BIN").unwrap_or_else(|_| "lms".into())`,
-    /// `cargo test -p darkmux-doctor --lib -- lms_binary` goes RED on THIS
-    /// test (config.lms_bin is never consulted, so the fake binary this
-    /// test points `config.lms_bin` at is never found, and the "via
-    /// config.lms_bin" provenance string never appears) while the other two
-    /// `check_lms_binary` tests above stay green throughout, exactly as the
-    /// issue predicted. Restored afterward.
+    /// Why: #2498.
     #[serial_test::serial]
     #[test]
     fn check_lms_binary_resolves_from_config_tier_and_names_it() {
@@ -16824,8 +13309,6 @@ mod tests {
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        // No env override in play — the value under test must come from
-        // the CONFIG tier alone.
         let prev_lms_bin = std::env::var("DARKMUX_LMS_BIN").ok();
         unsafe { std::env::remove_var("DARKMUX_LMS_BIN") };
 
@@ -16857,14 +13340,7 @@ mod tests {
         );
     }
 
-    /// (#2533) Doctor and the spawn must agree on a RELATIVE `lms_bin`.
-    /// Every `lms` spawn pins its cwd to `/` (#1863), and `std::process`
-    /// does `chdir` before `exec`, so a relative program path resolved
-    /// against `/` and every dispatch failed with "not found", while this
-    /// check resolved the same string against the process cwd and said
-    /// PASS. The fix resolves a relative path-bearing value once, in the
-    /// accessor both sides read, so this test runs BOTH from one cwd: the
-    /// doctor row and a real `lms ps --json` spawn through the fake.
+    /// Every `lms` spawn runs from `/`, so both sides need the path resolved once. Why: #2533.
     #[serial_test::serial]
     #[test]
     fn check_lms_binary_and_the_spawn_agree_on_a_relative_lms_bin() {
@@ -16911,11 +13387,8 @@ mod tests {
         assert_eq!(parse_major_minor("not-a-version"), None);
     }
 
-    // ─── #1282: check_profile_registry quarantine + n_ctx surface ───
 
-    /// The exact #1282 scenario: one profile entry missing a required field
-    /// (`id`) is quarantined at parse — doctor names the entry and serde's
-    /// field-level error while the sibling profile stays healthy.
+    /// Why: #1282.
     #[serial_test::serial]
     #[test]
     fn check_profile_registry_warns_and_names_quarantined_entry() {
@@ -16937,8 +13410,7 @@ mod tests {
         assert!(check.hint.is_some());
     }
 
-    /// (#1282) A LOCAL model without `n_ctx` parses (lenient) but doctor
-    /// flags it — the resolution error waiting to happen, surfaced loud.
+    /// Why: #1282.
     #[serial_test::serial]
     #[test]
     fn check_profile_registry_warns_on_local_model_without_n_ctx() {
@@ -16956,8 +13428,7 @@ mod tests {
         assert!(check.message.contains("n_ctx"), "{}", check.message);
     }
 
-    /// (#1282) An endpoint-bearing model without `n_ctx` is fully valid —
-    /// no warning: hosted models have no local context to declare.
+    /// A hosted model has no local context to declare. Why: #1282.
     #[serial_test::serial]
     #[test]
     fn check_profile_registry_passes_on_endpoint_model_without_n_ctx() {
@@ -16975,10 +13446,7 @@ mod tests {
         assert_eq!(check.status, Status::Pass, "{}", check.message);
     }
 
-    // ─── a registry that fails to load: the cause, not `init` ───
 
-    /// A file that EXISTS and fails to load gets the whole cause chain and
-    /// the cause's own fix; `darkmux init` is never suggested for it.
     #[serial_test::serial]
     #[test]
     fn a_present_registry_that_fails_to_load_shows_its_cause_and_not_init() {
@@ -16997,7 +13465,6 @@ mod tests {
         assert!(hint.contains("user file keys"), "points at the row listing every problem: {hint}");
     }
 
-    /// The inverse: no file at all is the one case that suggests `init`.
     #[serial_test::serial]
     #[test]
     fn an_absent_registry_suggests_init() {
@@ -17007,7 +13474,6 @@ mod tests {
         assert!(check.hint.as_deref().is_some_and(|h| h.contains("darkmux init")), "{:?}", check.hint);
     }
 
-    /// One run names every refused shape in a registry that does not load.
     #[serial_test::serial]
     #[test]
     fn every_refused_shape_in_an_unloadable_registry_is_named_in_one_run() {
@@ -17031,7 +13497,6 @@ mod tests {
         assert!(text.contains("profiles.p.models[1].endpoint"), "{text}");
     }
 
-    // ─── #85/#91: check_unmanaged_endpoint_credentials tests ───────
 
     #[serial_test::serial]
     #[test]
@@ -17054,9 +13519,7 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn check_unmanaged_endpoint_credentials_passes_when_endpoint_has_no_auth() {
-        // A remote endpoint with no auth block at all (e.g. an
-        // unauthenticated proxy) is valid and must not be flagged —
-        // `auth_type.is_none()` skips it entirely (not even counted).
+        // No auth block is valid: an unauthenticated proxy has none.
         let (_guard, config_path) = ConfigPathGuard::at_tempfile("profiles.json");
         let registry_json = r#"{
             "profiles": {
@@ -17101,8 +13564,6 @@ mod tests {
         let check = check_unmanaged_endpoint_credentials();
         assert_eq!(check.status, Status::Warn);
         assert!(check.message.contains("endpoint `azure`"), "{}", check.message);
-        // (#1312) The message now names BOTH credential sources (keychain OR
-        // key_env), since either satisfies the auth.
         assert!(check.message.contains("no credential source resolved"), "{}", check.message);
         assert!(check.message.contains("endpoint.auth.keychain"), "{}", check.message);
         assert!(check.message.contains("key_env"), "{}", check.message);
@@ -17142,8 +13603,7 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn check_unmanaged_endpoint_credentials_satisfied_by_present_key_env() {
-        // (#1312) A declared `key_env` var that is PRESENT in the environment
-        // satisfies the credential — even with a bogus/absent keychain item.
+        // A present env var is enough, whatever the keychain holds: #1312.
         let var = "DARKMUX_DOCTOR_TEST_KEY_ENV_1312";
         let prev = std::env::var(var).ok();
         unsafe { std::env::set_var(var, "present-value"); }
@@ -17190,7 +13650,6 @@ mod tests {
         ));
     }
 
-    // ─── #1177: doctor --probe (probe_unmanaged_endpoints) ─────────────
 
     #[serial_test::serial]
     #[test]
@@ -17218,9 +13677,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        // Mock accepting up to 2 connections, counting them — if the dedup
-        // ever regresses, the second profile's identical declaration would
-        // land a SECOND billed call; the counter catches it.
+        // Counts connections, so a dedup regression shows as a second billed call: #1177.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -17242,8 +13699,7 @@ mod tests {
         });
 
         let (_guard, config_path) = ConfigPathGuard::at_tempfile("profiles.json");
-        // TWO profiles declaring the SAME endpoint + model (no auth ⇒
-        // Keychain untouched; the probe still exercises URL + round-trip).
+        // The same endpoint and model twice; no auth, so the Keychain is untouched.
         let registry_json = format!(
             r#"{{
             "profiles": {{
@@ -17276,7 +13732,6 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1, "exactly one billed call");
     }
 
-    // ─── check_mission_envelope_readability (#1881) ────────────────────
 
     #[serial_test::serial]
     #[test]
@@ -17309,19 +13764,11 @@ mod tests {
         .unwrap();
         let check = check_mission_envelope_readability();
         assert_eq!(check.status, Status::Pass, "{}", check.message);
-        // (#1881, QA-caught) `contains('1')` would also pass on "10", "11",
-        // "21"… — pin the exact string so the count is actually verified.
+        // Exact, since `contains('1')` would also pass on 10 or 21.
         assert_eq!(check.message, "1 mission envelope(s) parsed cleanly");
     }
 
-    /// (#1881 RED proof) A malformed `envelope.json` — no leniency of any
-    /// kind can rescue this, so it is exactly the case `mission_run_status`
-    /// resolves to `RunStatus::Unparseable`. This is the doctor-side half of
-    /// the same fix: the operator must be told WHICH mission, not just see
-    /// a silently-green dashboard row. Proven failing first by temporarily
-    /// treating `Err` the way the pre-#1881 `.ok().flatten()` bug did (fold
-    /// it into "nothing to report") — restored immediately below; see the
-    /// git history on this test for the red run.
+    /// Why: #1881.
     #[serial_test::serial]
     #[test]
     fn mission_envelope_readability_warns_and_names_the_mission_on_a_malformed_envelope() {
@@ -17336,11 +13783,7 @@ mod tests {
         assert!(check.hint.is_some());
     }
 
-    /// (#1881 second half) `MissionOutcomeStatus`'s `#[serde(other)]`
-    /// leniency means an envelope with a `status` value this binary
-    /// doesn't recognize NOW parses successfully (`Ok(Some(_))`, not the
-    /// `Err` the previous test exercises) — but it is still exactly the
-    /// schema drift `darkmux doctor` exists to name, so it must still warn.
+    /// It parses, but is still drift to name. Why: #1881.
     #[serial_test::serial]
     #[test]
     fn mission_envelope_readability_warns_on_an_envelope_that_parses_with_an_unrecognized_status() {
@@ -17353,9 +13796,6 @@ mod tests {
         )
         .unwrap();
 
-        // Confirm the fixture really does parse (not an Err) — this test's
-        // whole point is the leniency path, not the malformed-JSON path
-        // the sibling test above already covers.
         let loaded = darkmux_crew::lifecycle::load_envelope("m-future-status");
         assert!(matches!(loaded, Ok(Some(_))), "fixture must parse leniently, got {loaded:?}");
 
@@ -17364,12 +13804,7 @@ mod tests {
         assert!(check.message.contains("m-future-status"), "{}", check.message);
     }
 
-    /// (#1881, QA-caught) An envelope whose `status` is fully known (renders
-    /// correctly on the dashboard) but whose `outcome` detail carries a
-    /// `#[serde(other)]`-caught `state` this binary doesn't recognize. This
-    /// used to be counted as "fully clean" — `RunOutcome::is_unknown` has no
-    /// production caller without this arm — even though it is real,
-    /// narrower schema drift the check exists to name.
+    /// Why: #1881.
     #[serial_test::serial]
     #[test]
     fn mission_envelope_readability_warns_on_a_known_status_with_an_unrecognized_outcome_detail() {
@@ -17382,8 +13817,6 @@ mod tests {
         )
         .unwrap();
 
-        // Confirm the fixture's status really is known (this test is about
-        // the OUTCOME leniency specifically, not the status one).
         let loaded = darkmux_crew::lifecycle::load_envelope("m-outcome-drift").unwrap().unwrap();
         assert_eq!(loaded.status, darkmux_crew::envelope::MissionOutcomeStatus::Degraded, "fixture's status must be known");
         assert!(loaded.outcome.as_ref().unwrap().is_unknown(), "fixture's outcome must be unrecognized");
@@ -17418,14 +13851,8 @@ mod tests {
         );
     }
 
-    // ─── (#1959) check_rules_registry / build_rules_check ───────────────
 
-    // (#2206) The builtin count is READ from the registry, never pinned as a
-    // literal: the old form (`contains('3')`) broke the moment a fourth rule
-    // registered, and its sibling below passed only because "5 rule(s) loaded
-    // (4 built-in" happens to contain the digit it looked for. What these
-    // tests own is the message SHAPE and its internal consistency — total ==
-    // built-in when there is no user tier — not how many rules ship.
+    // The shipped rule count is read from the registry, never a literal: #2206.
     #[test]
     fn rules_check_passes_with_only_the_builtins_and_no_user_tier() {
         let n = darkmux_crew::rules::load_all(None).0.len();
@@ -17480,24 +13907,7 @@ mod tests {
         assert!(check.message.contains("prefilter"), "{}", check.message);
     }
 
-    /// (#2310 P4c) A `confirm: "search"` rule with no `search` recipe and a
-    /// `confirm: "question"` rule with no `compare` question both surface
-    /// through `darkmux doctor` — over the WHOLE registry, not just a
-    /// manifest's resolved subset (same reasoning `rules_check_warns_on_
-    /// empty_applies_to_and_site_with_no_prefilter` above already
-    /// establishes for the pre-existing thin checks).
-    ///
-    /// (#2310 swarm G, S1-9) The fixture is deliberately named `thin-alpha`,
-    /// NOT `thin-search`: the rule id lands verbatim in every warning that
-    /// names the rule, so a `contains("search")` assertion against a
-    /// `thin-search` fixture was satisfied by the id itself and could not
-    /// tell the search-recipe check firing from any other warning about the
-    /// same rule. With a name sharing no substring with the check, the
-    /// assertion has to be carried by the warning's OWN words — `recipe`,
-    /// which appears only in the search-confirm warning. Same fix, same
-    /// reason, as the `darkmux-crew` twin
-    /// (`rules::tests::search_confirm_with_no_recipe_warns_and_question_
-    /// confirm_with_no_compare_warns`).
+    /// `thin-alpha` shares no text with the check, so the id cannot satisfy the assertion. Why: #2310.
     #[test]
     fn rules_check_warns_on_a_search_rule_with_no_recipe() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -17517,11 +13927,7 @@ mod tests {
         assert!(check.message.contains("recipe"), "{}", check.message);
     }
 
-    /// (#2310 P4c) An invalid `confirm` value (not `mod`/`search`/
-    /// `question`) never reaches the thin-rule loop at all — it fails
-    /// `Rule::Deserialize` first, and `load_all` folds that parse failure
-    /// into the SAME warnings vector this check reports, so it still
-    /// surfaces here, named, without a second code path.
+    /// A bad value fails the parse, which `load_all` folds into these same warnings: #2310.
     #[test]
     fn rules_check_warns_on_an_unrecognized_confirm_value() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -17537,7 +13943,6 @@ mod tests {
         assert!(check.message.contains("failed to parse"), "{}", check.message);
     }
 
-    // ─── (#2399) check_quarantined_mirrors ───
 
     #[test]
     fn quarantined_mirrors_reports_none_on_a_clean_workspaces_root() {
@@ -17557,7 +13962,7 @@ mod tests {
         let quarantined = workspaces.join("review-v2-live").join("mirror").join("app.git.corrupt-1788610000");
         std::fs::create_dir_all(quarantined.join("objects")).unwrap();
         std::fs::write(quarantined.join("objects").join("blob"), vec![7u8; 4096]).unwrap();
-        // A healthy sibling in the same mirror dir must NOT be listed.
+        // A healthy mirror, which must not be listed.
         std::fs::create_dir_all(workspaces.join("review-v2-live").join("mirror").join("app.git")).unwrap();
 
         let check = quarantined_mirrors_check_at(&workspaces);
@@ -17571,66 +13976,42 @@ mod tests {
 
 }
 
-// ─── (#2796, #2924) roster identity ──────────────────────────────────────
 
-/// One roster row, reduced to what the roster checks need. A view rather
-/// than `darkmux_fleet::MachineEntry` so this crate stays a pure evaluator
-/// with no dependency on the fleet crate; the caller computes
-/// `address_is_loopback` with `darkmux_fleet::address_host_is_loopback`.
 #[derive(Debug, Clone)]
 pub struct RosterEntryView {
     pub id: String,
-    /// The hardware uid the entry declares, when it has one. `machine add`
-    /// records one only for this machine's own entry, so an ordinary peer
-    /// entry has none.
+    /// `machine add` records one only for this machine's own entry, so an ordinary peer has none.
     pub machine_uid: Option<String>,
-    /// (#3028) The `machine_id` the peer's own card last stated, when this
-    /// roster has read it. `@name` addresses resolve against it as well as
-    /// the id, so a differing value is a note on the label, not a break.
+    /// What the peer's own card last stated; `@name` addresses resolve against it too: #3028.
     pub current_name: Option<String>,
-    /// The address as written in the roster.
     pub address: String,
-    /// True when `address` reaches only the machine that reads it (a
-    /// loopback, unspecified or `localhost` host).
+    /// `address` reaches only the machine that reads it: `darkmux_fleet::address_host_is_loopback`.
     pub address_is_loopback: bool,
-    /// True when the operator added the entry with `--allow-loopback` (a
-    /// same-host test fleet): its loopback address is intentional.
+    /// Added with `--allow-loopback` (a same-host test fleet).
     pub loopback_intended: bool,
 }
 
-/// (#2916 stage 2) Fleet identity knowledge moved to `darkmux-fleet`, where
-/// routing and the daemon can use it too; re-exported so doctor keeps its
-/// names.
 pub use darkmux_fleet::{FleetIdentityKnowledge, PresenceState};
 
-/// How strong the link is between a roster entry and the machine it is
-/// traced to. Only `DeclaredLive` licenses repairs that reuse the entry's
-/// address or rename a machine.
+/// Only `DeclaredLive` licenses a repair that reuses the entry's address or renames a machine: #2924.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Evidence {
-    /// The entry's own declared uid, and that machine's current name comes
-    /// from a live source (this machine, a presence beat).
+    /// The current name comes from a live source: this machine, or a presence beat.
     DeclaredLive,
-    /// The entry's own declared uid, but the current name is only the last
-    /// one flow history saw.
+    /// The current name is only the last one flow history saw.
     DeclaredHistory,
     /// No declared uid: flow history links the name to exactly one machine.
     History,
 }
 
-/// How one roster entry fails to join the fleet's canonical names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RosterNameIssue {
-    /// The entry names a machine that now goes by `current`.
-    /// `name_held_by_other`: another machine currently goes by the entry's id
-    /// (a replaced machine), so the id must not be handed back to `current`.
+    /// `name_held_by_other`: the entry's id now names another machine, so it must not go back to `current`.
     Renamed { current: String, evidence: Evidence, name_held_by_other: bool },
-    /// The entry's declared uid is a machine that already has its own entry
-    /// under its current name: this one is a duplicate.
+    /// The declared machine already has its own entry under its current name.
     Duplicate { current: String },
-    /// History links the name only to a machine that already has its own
-    /// entry, or only to THIS machine (where session names collect) while the
-    /// entry points elsewhere. A note: not evidence against the entry.
+    /// A note, not evidence: history links the name to a machine with its own entry, or to this one
+    /// (where session names collect) while the entry points elsewhere.
     WeakTrace { current: String, to_self: bool },
     /// Flow history saw this name on several machines; nothing says which.
     Ambiguous { machines: usize },
@@ -17638,26 +14019,20 @@ enum RosterNameIssue {
     Unknown,
 }
 
-/// Classify one entry against the canonical-name rule (#2924): a roster
-/// entry's id must be the machine_id of the machine it describes, because
-/// that one name is what flow records, presence beats and (in 4.0)
-/// `profile@machine` addresses all join on. `roster_ids` is every id in the
-/// roster, so a repair never re-adds over an entry that already exists.
+/// An entry's id must be its machine's `machine_id`, the name records and addresses join on: #2924.
+/// `roster_ids` keeps a repair from re-adding over an existing entry.
 fn roster_name_issue(
     e: &RosterEntryView,
     known: &FleetIdentityKnowledge,
     roster_ids: &std::collections::BTreeSet<&str>,
 ) -> Option<RosterNameIssue> {
-    // A declared uid is the strongest evidence: if that machine is known and
-    // goes by another name now, the entry is stale. An unknown uid is a peer
-    // this machine has not seen, which is not evidence against the entry.
+    // An unknown uid is a peer not seen yet, not evidence against the entry.
     if let Some(uid) = &e.machine_uid {
         let current = known.current_name_by_uid.get(uid)?;
         if *current == e.id {
             return None;
         }
-        // (#2924 C-b) This machine's name from a per-shell override is not
-        // its name for the roster: never ask to rename its entry to it.
+        // A name from a per-shell override is never this machine's roster name: #2924.
         if known.local_name_from_env && known.local_uid.as_deref() == Some(uid.as_str()) {
             return None;
         }
@@ -17681,9 +14056,7 @@ fn roster_name_issue(
             let uid = known.uids_by_name[&e.id].iter().next().expect("len 1");
             if let Some(current) = known.current_name_by_uid.get(uid) {
                 let to_self = known.local_uid.as_deref() == Some(uid.as_str());
-                // (#2924 C-a) Only this machine's own loopback entry is
-                // provably this machine; any other entry traced to it may be a
-                // session name that a real peer happens to share.
+                // Only this machine's own loopback entry is provably it; a peer may share a session name: #2924.
                 if (to_self && !e.address_is_loopback) || roster_ids.contains(current.as_str()) {
                     return Some(RosterNameIssue::WeakTrace { current: current.clone(), to_self });
                 }
@@ -17699,17 +14072,12 @@ fn roster_name_issue(
     Some(RosterNameIssue::Unknown)
 }
 
-/// (#3028) The name an entry's machine goes by now, when its own card said so
-/// and it differs from the roster id (any case): `Some(that name)`.
+/// What the machine's own card calls it, when that differs from the roster id: #3028.
 fn learned_name(e: &RosterEntryView) -> Option<&str> {
     e.current_name.as_deref().filter(|n| !n.eq_ignore_ascii_case(&e.id))
 }
 
-/// (#3028) The warnings and repair hints for entries whose machine went by
-/// another name when this roster last read its card. Both names address the
-/// one entry, so this is a note on the label: unless another entry already
-/// holds the machine's name, when `@name` would be ambiguous and the stale
-/// entry is to be removed.
+/// Both names address the one entry, so this is a note unless another entry holds the name: #3028.
 fn relabeled_findings(
     entries: &[&RosterEntryView],
     roster_ids: &std::collections::BTreeSet<&str>,
@@ -17737,33 +14105,8 @@ fn relabeled_findings(
     (warns, hints)
 }
 
-/// (#2796, #2924) Find roster entries whose name is not the machine_id of
-/// the machine they describe, and say which name to use.
-///
-/// **The canonical name is the machine's own `machine_id`** (the env var
-/// `DARKMUX_MACHINE_ID`, else `config.json`'s `machine_id`, else hostname).
-/// Flow records carry it, presence beats carry it as `display_name`, the
-/// viewer titles cards with it (#2802), and #2916's `profile@machine`
-/// addresses will name it. The roster is the one surface keyed by a string
-/// the operator typed at `machine add` time, so it is the one that drifts:
-/// the live case is a laptop rostered as `laptop` whose machine_id became
-/// `MacBook-Pro`.
-///
-/// **Only evidence warns.** An entry is a warning when its declared uid, or
-/// flow history naming exactly one machine, says the machine it means now
-/// goes by another name. An entry nothing is known about is reported as a
-/// note, never a warning: `machine add` records no uid for a peer, and this
-/// machine's history rarely holds a peer's records, so "unknown" is the
-/// ordinary state of a peer that is switched off.
-///
-/// **Repairs never corrupt the fleet.** The address is reused in a rename
-/// command only when the entry's own uid is the evidence (history is not:
-/// throwaway session names land there). `config set machine_id <id>` is
-/// offered only on declared-uid evidence and never when another machine
-/// currently goes by `<id>`.
-///
-/// Surface and suggest only: the operator's roster and config are never
-/// rewritten here (#44).
+/// The canonical name is the machine's own `machine_id`. Only evidence warns: an unknown peer is a note.
+/// Never rewrites anything, and never suggests reusing an address on history alone. Why: #2924.
 pub fn check_roster_identity(
     entries: &[RosterEntryView],
     known: &FleetIdentityKnowledge,
@@ -17901,20 +14244,7 @@ pub fn check_roster_identity(
     }
 }
 
-/// (#2924) Flag roster entries whose address is loopback.
-///
-/// A roster entry is read by other machines: the daemon serves the roster at
-/// `GET /fleet/roster` to every viewer on the tailnet, and #2916 routes work
-/// to it. `127.0.0.1` there means "whichever machine is reading", which is
-/// never the machine the entry describes. The old self-registration recipe
-/// (`machine add <me> --address 127.0.0.1:8765`) wrote exactly this.
-/// `machine add` now refuses it; this check finds the ones already written.
-/// An entry added with `--allow-loopback` (a same-host test fleet) is
-/// reported as intentional, not warned about.
-///
-/// When the entry is also renamed (see [`check_roster_identity`]) and its
-/// own uid is the evidence, the re-add command uses the machine's current
-/// name, so the two rows agree on one command.
+/// Other machines read the roster, and loopback there means whichever one is reading. Why: #2924.
 pub fn check_roster_addresses(entries: &[RosterEntryView], known: &FleetIdentityKnowledge) -> Check {
     let roster_ids: std::collections::BTreeSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     let loopback: Vec<&RosterEntryView> =
@@ -17949,8 +14279,7 @@ pub fn check_roster_addresses(entries: &[RosterEntryView], known: &FleetIdentity
     let fixes: Vec<String> = loopback
         .iter()
         .map(|e| match roster_name_issue(e, known, &roster_ids) {
-            // Agree with the identity row: a machine whose own uid says it has
-            // a new name is re-added under that name; a duplicate is removed.
+            // Must agree with the identity row's repair: #2924.
             Some(RosterNameIssue::Renamed { current, evidence: Evidence::DeclaredLive, name_held_by_other: false }) => format!(
                 "`darkmux machine remove {}` then `darkmux machine add {current} --address <tailnet-dns-name>`",
                 e.id
@@ -18023,9 +14352,7 @@ mod roster_identity_tests {
         e
     }
 
-    /// (#3028) The peer's own card told this roster the name it goes by now:
-    /// the entry's id is a label that differs. A warning that names both and
-    /// says addresses using either name work, never a failure.
+    /// Why: #3028.
     #[test]
     fn an_entry_whose_machine_goes_by_a_learned_name_warns_and_says_either_name_works() {
         let mut e = entry("m1-max-32gb-studio", Some("UID-S"));
@@ -18038,8 +14365,6 @@ mod roster_identity_tests {
         assert!(hint.contains("darkmux machine remove m1-max-32gb-studio"), "the optional tidy-up is offered: {hint}");
     }
 
-    /// (#3028) A learned name equal to the id (any case) is no difference; an
-    /// entry that learned none is judged as before.
     #[test]
     fn a_learned_name_equal_to_the_id_is_not_a_warning() {
         let mut e = entry("Studio", Some("UID-S"));
@@ -18048,8 +14373,7 @@ mod roster_identity_tests {
         assert_eq!(check.status, Status::Pass, "{}", check.message);
     }
 
-    /// (#3028) Another entry already goes by that name: the address would be
-    /// ambiguous, so it is the duplicate repair, not the either-name note.
+    /// `@name` would be ambiguous. Why: #3028.
     #[test]
     fn a_learned_name_another_entry_already_holds_is_a_duplicate() {
         let mut old = entry("old-studio", Some("UID-S"));
@@ -18059,8 +14383,6 @@ mod roster_identity_tests {
         assert!(check.hint.unwrap().contains("darkmux machine remove old-studio"));
     }
 
-    /// Strong evidence: the entry's own uid now goes by another name. Both
-    /// repairs, with the entry's address, and the restart the name needs.
     #[test]
     fn an_entry_whose_declared_uid_now_goes_by_another_name_gets_both_repairs() {
         let mut k = known(&[("UID-A", "MacBook-Pro")], &[]);
@@ -18075,8 +14397,7 @@ mod roster_identity_tests {
         assert!(hint.contains("restart"), "the new name reaches presence only after a restart: {hint}");
     }
 
-    /// The live laptop shape: no uid, traced through history to exactly one
-    /// machine. Reported, but conservatively.
+    /// Why: #2924.
     #[test]
     fn a_uidless_entry_traced_by_history_to_one_machine_is_reported_without_risky_repairs() {
         let check = check_roster_identity(
@@ -18091,9 +14412,7 @@ mod roster_identity_tests {
         assert!(!hint.contains("config set machine_id"), "history never licenses renaming a machine: {hint}");
     }
 
-    /// MF-1 probe: the laptop carried throwaway session names. A roster entry
-    /// under one of them, at another machine's address, must not be told to
-    /// point that address at the laptop's name or rename the laptop.
+    /// Why: #2924.
     #[test]
     fn a_throwaway_session_name_never_yields_a_corrupting_repair() {
         let check = check_roster_identity(
@@ -18107,8 +14426,7 @@ mod roster_identity_tests {
         assert!(!hint.contains("config set machine_id m5-ultra-256gb"), "{hint}");
     }
 
-    /// Two machines once shared a hostname-derived id: history cannot say
-    /// which one an entry under that name means. A note, not a trace.
+    /// Two machines can share a hostname-derived id.
     #[test]
     fn a_name_two_machines_have_used_is_ambiguous_not_traced() {
         let check = check_roster_identity(
@@ -18122,9 +14440,7 @@ mod roster_identity_tests {
         assert!(!check.message.contains("now called"), "{}", check.message);
     }
 
-    /// A replaced machine: the entry declares the retired machine's uid, and a
-    /// different live machine now goes by the entry's name. Never offer to
-    /// give that name to the retired machine too.
+    /// The retired machine's uid, under a name a live machine now uses.
     #[test]
     fn a_replaced_machines_entry_never_offers_a_duplicate_machine_id() {
         let mut k = known(&[("UID-OLD", "studio-retired"), ("UID-NEW", "studio")], &[]);
@@ -18137,9 +14453,7 @@ mod roster_identity_tests {
         assert!(hint.contains("darkmux machine add studio --address studio.tailnet.example:8765"), "{hint}");
     }
 
-    /// MF-2: the ordinary peer shape (`machine add` records no uid for a
-    /// peer), switched off, and absent from this machine's history. Nothing
-    /// is known against it, so it is a note, never a warning.
+    /// The ordinary peer shape: `machine add` records no uid for a peer.
     #[test]
     fn a_uidless_offline_peer_is_a_note_not_a_warning() {
         let check = check_roster_identity(&[entry("studio", None)], &known(&[("UID-A", "MacBook-Pro")], &[]));
@@ -18148,7 +14462,6 @@ mod roster_identity_tests {
         assert!(!check.hint.unwrap_or_default().contains("machine remove"), "no removal advice without evidence");
     }
 
-    /// MF-2: the row says when presence was not read.
     #[test]
     fn the_row_says_when_presence_was_not_read() {
         let mut k = known(&[], &[]);
@@ -18163,7 +14476,6 @@ mod roster_identity_tests {
         assert!(!check.message.contains("presence not read"), "{}", check.message);
     }
 
-    /// C-3: this machine's own entry passes even when its uid is unreadable.
     #[test]
     fn this_machines_entry_passes_without_a_readable_uid() {
         let mut k = known(&[], &[]);
@@ -18193,7 +14505,6 @@ mod roster_identity_tests {
         assert!(!check.message.contains("Note:"), "{}", check.message);
     }
 
-    /// A declared uid nobody has seen: no evidence against the entry.
     #[test]
     fn a_declared_uid_nobody_has_seen_is_not_a_warning() {
         let check = check_roster_identity(&[entry("studio", Some("UID-B"))], &known(&[("UID-A", "MacBook-Pro")], &[]));
@@ -18206,7 +14517,6 @@ mod roster_identity_tests {
         assert_eq!(check.status, Status::Pass);
     }
 
-    // ── #2924 re-review C-a, C-b, C-e ──
 
     fn with_local(mut k: FleetIdentityKnowledge, uid: &str, name: &str) -> FleetIdentityKnowledge {
         k.local_uid = Some(uid.into());
@@ -18216,10 +14526,7 @@ mod roster_identity_tests {
         k
     }
 
-    /// C-a: a throwaway session name this machine once used, on an entry at
-    /// another machine's address, is a note: nothing links it to another
-    /// machine, and a real peer with that name must not warn whenever it is
-    /// off.
+    /// A real peer with that name must not warn whenever it is off. Why: #2924.
     #[test]
     fn a_history_trace_to_this_machines_own_uid_is_a_note() {
         let k = with_local(known(&[], &[("review-scratch", "UID-SELF")]), "UID-SELF", "MacBook-Pro");
@@ -18229,8 +14536,7 @@ mod roster_identity_tests {
         assert!(!check.hint.unwrap_or_default().contains("machine add MacBook-Pro"));
     }
 
-    /// ...but this machine's own stale entry at a loopback address IS this
-    /// machine (loopback reaches only here), so it still warns.
+    /// Loopback reaches only this machine.
     #[test]
     fn a_loopback_entry_traced_to_this_machine_still_warns() {
         let k = with_local(known(&[], &[("laptop", "UID-SELF")]), "UID-SELF", "MacBook-Pro");
@@ -18239,8 +14545,7 @@ mod roster_identity_tests {
         assert!(check.message.contains("now called `MacBook-Pro`"), "{}", check.message);
     }
 
-    /// C-a: the traced machine's current name already has its own entry.
-    /// Following "add MacBook-Pro" would overwrite that correct entry.
+    /// Adding the current name again would overwrite its correct entry.
     #[test]
     fn a_history_trace_to_an_already_rostered_name_is_a_note() {
         let k = known(&[("UID-A", "MacBook-Pro")], &[("laptop", "UID-A")]);
@@ -18250,9 +14555,6 @@ mod roster_identity_tests {
         assert!(!check.hint.unwrap_or_default().contains("machine add MacBook-Pro"));
     }
 
-    /// With declared-uid proof, a second entry for an already-rostered
-    /// machine is a duplicate: the repair removes it, never re-adds over the
-    /// correct entry.
     #[test]
     fn a_declared_uid_duplicate_of_a_rostered_machine_is_removed_not_re_added() {
         let mut k = known(&[("UID-A", "MacBook-Pro")], &[]);
@@ -18265,8 +14567,7 @@ mod roster_identity_tests {
         assert!(!hint.contains("config set machine_id"), "{hint}");
     }
 
-    /// C-b: the current name for a declared uid came from HISTORY (the
-    /// machine is not live): same conservative repair as a history trace.
+    /// Not live, so the evidence is as weak as a history trace.
     #[test]
     fn a_declared_uid_whose_current_name_is_only_historical_gets_the_conservative_repair() {
         let check = check_roster_identity(
@@ -18279,8 +14580,6 @@ mod roster_identity_tests {
         assert!(hint.contains("--address <its-tailnet-dns-name>"), "{hint}");
     }
 
-    /// C-b: a `DARKMUX_MACHINE_ID` session override is not this machine's
-    /// name for the roster; the row names that provenance.
     #[test]
     fn the_row_names_a_session_machine_id_override() {
         let mut k = known(&[], &[]);
@@ -18290,8 +14589,6 @@ mod roster_identity_tests {
         assert!(check.message.contains("DARKMUX_MACHINE_ID"), "{}", check.message);
     }
 
-    /// C-b: under a session override, this machine's correct entry (its own
-    /// declared uid) is never told to take the session name.
     #[test]
     fn a_session_override_never_renames_this_machines_entry() {
         let mut k = with_local(known(&[], &[]), "UID-SELF", "review-scratch");
@@ -18301,8 +14598,6 @@ mod roster_identity_tests {
         assert!(!check.hint.unwrap_or_default().contains("review-scratch --address"));
     }
 
-    /// C-e: when older flow files were not read, an unknown name's note says
-    /// so.
     #[test]
     fn an_unknown_names_note_mentions_a_truncated_history_window() {
         let mut k = known(&[], &[]);
@@ -18314,7 +14609,6 @@ mod roster_identity_tests {
         assert!(!check.message.contains("flow files"), "{}", check.message);
     }
 
-    // ── roster addresses (#2924) ──
 
     #[test]
     fn a_loopback_roster_address_is_reported_with_the_re_add_command() {
@@ -18326,8 +14620,7 @@ mod roster_identity_tests {
         assert!(hint.contains("darkmux machine add studio --address <tailnet-dns-name>"), "{hint}");
     }
 
-    /// C-1: a loopback entry that is ALSO renamed (by its own uid) gets the
-    /// re-add under the machine's current name, agreeing with the identity row.
+    /// The two rows must agree on one command: #2924.
     #[test]
     fn a_renamed_loopback_entrys_re_add_uses_the_current_name() {
         let mut k = known(&[("UID-A", "MacBook-Pro")], &[]);
@@ -18340,9 +14633,7 @@ mod roster_identity_tests {
         assert!(!hint.contains("machine add laptop"), "{hint}");
     }
 
-    /// C-1, history-only rename: the address hint must not contradict the
-    /// identity row either. It keeps the entry's name but names the rename
-    /// as the alternative.
+    /// The hint must not contradict the identity row: #2924.
     #[test]
     fn a_history_renamed_loopback_entrys_hint_names_the_rename_too() {
         let k = known(&[("UID-A", "MacBook-Pro")], &[("laptop", "UID-A")]);
@@ -18352,8 +14643,6 @@ mod roster_identity_tests {
         assert!(hint.contains("darkmux machine add MacBook-Pro --address <tailnet-dns-name>"), "{hint}");
     }
 
-    /// C-6: a same-host test fleet entry added with `--allow-loopback` is
-    /// intentional: reported as such, not warned about.
     #[test]
     fn an_intended_loopback_entry_is_not_a_warning() {
         let mut e = loopback(entry("peer-a", None));
@@ -18379,9 +14668,7 @@ mod lmstudio_url_row_tests {
     use super::*;
     use darkmux_types::config_access::Source;
 
-    /// (#3827) A scheme-less `lmstudio_url` fails, naming where it was set
-    /// and the form, as every entry point refuses it; one with a scheme
-    /// passes, naming the tier it came from.
+    /// Why: #3827.
     #[test]
     fn a_scheme_less_lmstudio_url_fails_naming_the_form_and_one_with_a_scheme_passes() {
         let bad = lmstudio_url_row("localhost:1234", Source::Config);
@@ -18396,9 +14683,7 @@ mod lmstudio_url_row_tests {
         assert_eq!(lmstudio_url_row("http://h:1", Source::Config).status, Status::Pass);
     }
 
-    /// (#3827 review F2) A credential in `lmstudio_url`'s userinfo never
-    /// reaches the row, in any branch: the pass row names the address
-    /// without it, a failing one never quotes the value.
+    /// Why: #3827.
     #[test]
     fn a_credential_in_lmstudio_url_never_appears_in_the_row() {
         for (value, source, status) in [
@@ -18434,16 +14719,10 @@ mod machine_uid_row_tests {
 
 #[cfg(test)]
 mod machine_id_provenance_tests {
-    //! (#2924) The `machine_id` row must name the tier the value actually came
-    //! from. It used to print `(from hostname)` whenever the env var was unset,
-    //! so a value written to `config.json` (the Studio's
-    //! `m1-max-32gb-studio`, hostname `Kains-Mac-Studio.local`) was labeled as
-    //! the hostname.
+    //! Why: #2924.
     use super::*;
     use darkmux_types::config::DarkmuxConfig;
 
-    /// Run `check_machine_id_resolution` with the env tier pinned to `env`
-    /// and the config tier to `cfg_id`, restoring the env afterward.
     fn run_with(env: Option<&str>, cfg_id: Option<&str>) -> Check {
         let prev = std::env::var("DARKMUX_MACHINE_ID").ok();
         unsafe {
@@ -18465,7 +14744,6 @@ mod machine_id_provenance_tests {
         check
     }
 
-    /// The live defect: config set, env unset. The label must say config.
     #[serial_test::serial]
     #[test]
     fn a_config_json_machine_id_is_labeled_as_config_not_hostname() {
@@ -18477,7 +14755,6 @@ mod machine_id_provenance_tests {
         assert!(check.hint.is_none(), "a named id needs no nudge: {:?}", check.hint);
     }
 
-    /// Env outranks config, and says so.
     #[serial_test::serial]
     #[test]
     fn the_env_tier_wins_over_config_and_is_labeled_env() {
@@ -18487,8 +14764,6 @@ mod machine_id_provenance_tests {
         assert!(!check.message.contains("config.json"), "{}", check.message);
     }
 
-    /// Neither tier set: the value is the hostname, and the hint names the
-    /// visible config field as the way to set a logical name.
     #[serial_test::serial]
     #[test]
     fn with_neither_tier_set_the_value_is_labeled_hostname() {
@@ -18522,9 +14797,6 @@ mod user_file_key_tests {
         assert_eq!(rows[0].status, Status::Pass);
     }
 
-    /// A `config.json` with an unknown key and one that is not JSON each get
-    /// a Fail row naming the file and what is wrong, with the entry points
-    /// that refuse it.
     #[test]
     fn a_bad_config_json_is_a_fail_row_naming_the_key_and_the_closest() {
         let dir = tempfile::tempdir().unwrap();
@@ -18550,9 +14822,7 @@ mod user_file_key_tests {
         assert!(rows[1].message.contains("not valid JSON"), "{}", rows[1].message);
     }
 
-    /// (#3057) darkbook's real config: every retired key `init` wrote, at
-    /// the value it wrote. Doctor shows each as a Warn row (never a Fail),
-    /// and no Pass row claims every key is known.
+    /// Every retired key `init` wrote, at the value it wrote. Why: #3057.
     #[test]
     fn retired_keys_at_their_old_defaults_are_warn_rows_not_fail_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -18573,7 +14843,7 @@ mod user_file_key_tests {
         assert!(rows.iter().all(|r| r.hint.as_deref().is_some_and(|h| h.contains("safe to remove"))), "{rows:?}");
     }
 
-    /// (#3057) A cap that was set is still a Fail row.
+    /// Why: #3057.
     #[test]
     fn a_retired_key_holding_a_set_value_is_still_a_fail_row() {
         let dir = tempfile::tempdir().unwrap();
@@ -18584,9 +14854,6 @@ mod user_file_key_tests {
         assert_eq!(rows[0].status, Status::Fail);
     }
 
-    /// A `config.json` value of the wrong type (one of which drops every
-    /// setting to its default on load) is a Fail row with the preflight's
-    /// message.
     #[test]
     fn a_mistyped_config_value_is_a_fail_row() {
         let dir = tempfile::tempdir().unwrap();
@@ -18598,9 +14865,7 @@ mod user_file_key_tests {
         assert!(rows[0].message.contains("`redis.port` must be an integer from 0 to 65535, got a string"), "{}", rows[0].message);
     }
 
-    /// A key written twice is a Fail row, and its fix says the file fails to
-    /// load until one copy is deleted: `config.json` drops every setting to
-    /// its default over it, so "it does nothing" would be false.
+    /// `config.json` drops every setting to its default over one. Why: #3642.
     #[test]
     fn a_duplicate_config_key_is_a_fail_row_whose_fix_says_the_file_fails_to_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -18615,8 +14880,6 @@ mod user_file_key_tests {
         assert!(!hint.contains("it does nothing"), "{hint}");
     }
 
-    /// A repeated map entry loads with only the last copy used, so its fix
-    /// says that, never that the file fails to load.
     #[test]
     fn a_duplicate_map_entry_is_a_fail_row_whose_fix_says_the_last_copy_is_used() {
         let dir = tempfile::tempdir().unwrap();
@@ -18631,8 +14894,6 @@ mod user_file_key_tests {
         assert!(!hint.contains("falls back") && !hint.contains("fails to load"), "{hint}");
     }
 
-    /// Past the trial cap a repeat is not judged, so with no repeated field
-    /// among the judged ones the fix says the file MAY fail to load.
     #[test]
     fn past_the_trial_cap_the_fix_says_the_file_may_fail_to_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -18645,7 +14906,6 @@ mod user_file_key_tests {
         assert!(hint.contains("may fail to load, or load with only the last copy"), "{hint}");
     }
 
-    /// (review C2) A file name cannot forge a doctor line either.
     #[test]
     fn a_file_name_cannot_forge_a_doctor_line() {
         let dir = tempfile::tempdir().unwrap();
@@ -18658,8 +14918,6 @@ mod user_file_key_tests {
         }
     }
 
-    /// A profile model's inline `endpoint` object is a Fail row naming the
-    /// exact rewrite and that every dispatching entry point refuses to start.
     #[test]
     fn an_inline_endpoint_object_is_a_fail_row_naming_the_rewrite() {
         let dir = tempfile::tempdir().unwrap();
@@ -18678,8 +14936,6 @@ mod user_file_key_tests {
         assert!(row.hint.as_deref().is_some_and(|h| h.contains("rewrite")), "{:?}", row.hint);
     }
 
-    /// Doctor runs to completion against a user file with a syntax error and
-    /// one with an unknown key, and reports each as its own Fail row.
     #[serial_test::serial]
     #[test]
     fn doctor_runs_to_completion_against_broken_user_files() {
@@ -18711,10 +14967,6 @@ mod user_file_hint_tests {
         user_file_key_rows(&[problem], &[]).remove(0)
     }
 
-    /// (review minor) Each kind of problem says its own consequence: an
-    /// unknown key does nothing, but a wrong value or broken JSON makes the
-    /// whole file fail to load; "loading ignores it" is only true of the
-    /// first.
     #[test]
     fn each_problem_kind_names_its_own_consequence() {
         let unknown = row_for(r#"{"redis": {"hots": "h"}}"#).hint.unwrap();

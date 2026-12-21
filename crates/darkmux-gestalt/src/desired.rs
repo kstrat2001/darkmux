@@ -1,53 +1,27 @@
-//! Desired-state ingestion — the lenient layer between operator config and
-//! the planner (#1282 direction).
-//!
-//! [`ingest`] NEVER fails the batch: structurally unusable or unmanaged entries
-//! come back quarantined with a named reason; valid local entries become
-//! [`Placement`]s the planner reasons about.
-//!
-//! Scope (#1282): the registry layer is now lenient too —
-//! `ProfileModel.n_ctx` is `Option<u32>` (endpoint-bearing models declare
-//! none) and a structurally-broken registry entry is quarantined per-entry
-//! at parse instead of blasting the whole file. So the Option on
-//! [`DesiredEntry::n_ctx`] flows straight through from `ProfileModel`: a
-//! local entry that lacks `n_ctx` reaches THIS layer and [`ingest`]
-//! quarantines it with a named reason ([`QuarantineReason::MissingNCtx`])
-//! unless the entry is unmanaged.
+//! Desired state, read leniently: [`ingest`] never fails the batch, it quarantines an entry with a reason.
+//! Why: #1282.
 
 use crate::ownership::namespaced_identifier;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Lenient pre-ingestion desired-state entry. Mirrors `ProfileModel`'s
-/// lenient schema (#1282 — see module docs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesiredEntry {
     pub model_key: String,
-    /// n_ctx-as-MINIMUM (#600). `None` ⇒ quarantine unless unmanaged.
+    /// A minimum (#600). `None` is quarantined unless the entry is unmanaged.
     pub n_ctx: Option<u32>,
-    /// Explicit identifier alias (the namespace opt-out — see
-    /// [`crate::ownership::namespaced_identifier`]).
+    /// An explicit alias, the opt-out from the `darkmux:` namespace.
     pub identifier: Option<String>,
-    /// Endpoint-bearing ⇒ no local residency concept (#1177): unmanaged seats
-    /// consume zero local pool (#1260) and never reach a
-    /// [`crate::ports::ModelHost`].
+    /// Served by an endpoint darkmux does not load for: no local memory, never a [`crate::ports::ModelHost`].
+    /// Why: #1177, #1260.
     pub unmanaged: bool,
-    /// Provenance label ("primary", "utility", "probe:security", …). Never
-    /// decision-bearing (#1280: no seat is exempt from the residency path);
-    /// feeds reasons + the #1279 refcount report.
+    /// A label for reasons and reports. Never decides anything: no seat is exempt from residency. Why: #1280.
     pub seat: String,
 }
 
 impl DesiredEntry {
-    /// `darkmux_types::ProfileModel` → lenient entry. Since #1282 the
-    /// registry schema itself is lenient — `ProfileModel.n_ctx` is
-    /// `Option<u32>` (endpoint-bearing models declare none) — so the Option
-    /// flows straight through; [`ingest`] quarantines a LOCAL entry that
-    /// lacks one. `unmanaged` is `!ProfileModel::is_managed()` (#2902: the one
-    /// endpoint classification the dispatch path routes on), so gestalt and
-    /// dispatch can never disagree about which models darkmux loads. An
-    /// endpoint named by an undefined id is not managed, so it is never
-    /// loaded on a guess.
+    /// `unmanaged` is `!is_managed()`, which dispatch routes on too, so both agree on what darkmux loads.
+    /// Why: #2902.
     pub fn from_profile_model(pm: &darkmux_types::ProfileModel, seat: &str) -> Self {
         DesiredEntry {
             model_key: pm.id.clone(),
@@ -59,13 +33,10 @@ impl DesiredEntry {
     }
 }
 
-/// A validated local placement — what the planner actually reasons about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placement {
     pub model_key: String,
-    /// Pre-resolved once, at ingest, via
-    /// [`crate::ownership::namespaced_identifier`] (explicit alias
-    /// passthrough or `darkmux:<model_key>`).
+    /// Resolved once, at ingest.
     pub identifier: String,
     pub min_ctx: u32,
     pub seat: String,
@@ -79,29 +50,13 @@ pub struct Quarantined {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuarantineReason {
-    /// Structurally unusable locally (#1282 direction) — named, batch
-    /// survives.
     MissingNCtx,
-    /// Deliberate: unmanaged placements never reach a ModelHost (#1177/#1260);
-    /// quarantine here beats a meaningless no-op adapter.
+    /// Deliberate: it never reaches a [`crate::ports::ModelHost`]. Why: #1177, #1260.
     RemoteEndpoint,
 }
 
-/// Lenient ingestion: NEVER fails the batch. Unmanaged / structurally unusable
-/// entries come back quarantined with a named reason; valid local entries
-/// become [`Placement`]s, identifiers resolved here, once.
-///
-/// Collision rule (swap's utility-append dedup, GENERALIZED to all
-/// entries): entries are deduped by resolved identifier and the FIRST entry
-/// wins the slot, keeping its model key and ctx. swap's `desired_loads`
-/// only ever dedups the appended standing utility model against the
-/// declared list; this dedup also collapses two DECLARED entries resolving
-/// to the same identifier — a deliberate divergence (swap would emit both
-/// as competing loads of one identifier), not a byte-semantic port. Callers
-/// list declared profile models before appended standing seats (e.g. the
-/// utility model) so a duplicate utility never overrides a declared model's
-/// context, and a colliding explicit alias never produces two competing
-/// loads of the same identifier.
+/// One placement per resolved identifier, and the first entry wins it with its key and context. So list declared
+/// models before standing seats: a duplicate utility must not change a declared model's context.
 pub fn ingest(entries: &[DesiredEntry]) -> (Vec<Placement>, Vec<Quarantined>) {
     let mut placements: Vec<Placement> = Vec::new();
     let mut quarantined: Vec<Quarantined> = Vec::new();
@@ -151,8 +106,7 @@ mod tests {
 
     #[test]
     fn ingest_dedup_declared_wins() {
-        // Declared m@32k first, utility m@68k second — one Placement at the
-        // declared 32k (the swap desired_loads tie rule).
+        // Declared at 32k first, then the utility at 68k.
         let entries = vec![
             entry("m", Some(32_000), None, "declared"),
             entry("m", Some(68_000), None, "utility"),
@@ -172,11 +126,7 @@ mod tests {
 
     #[test]
     fn ingest_dedup_identifier_collision_model_entry_wins() {
-        // The identifier-collision fixture: a declared model whose explicit
-        // `identifier` equals the utility model's namespaced identifier
-        // dedups to ONE placement (by identifier), and the declared entry
-        // wins — the `darkmux:util-4b` slot carries the declared model's
-        // key, never two competing loads of the same identifier.
+        // The declared model's alias is the utility's namespaced identifier.
         let entries = vec![
             entry("worker-35b", Some(100_000), Some("darkmux:util-4b"), "declared"),
             entry("util-4b", Some(68_000), None, "utility"),
@@ -191,7 +141,7 @@ mod tests {
 
     #[test]
     fn ingest_quarantines_missing_n_ctx() {
-        // (#1282 direction) The batch survives; the bad entry is named.
+        // Why: #1282.
         let entries = vec![
             entry("m1", Some(8_000), None, "a"),
             entry("m2", None, None, "b"),
@@ -210,10 +160,7 @@ mod tests {
 
     #[test]
     fn ingest_quarantines_unmanaged_endpoint() {
-        // (#1177/#1260) Endpoint-bearing entries never become placements —
-        // zero local pool consumption, and plan_acquire never sees them.
-        // Unmanaged takes precedence over the missing-n_ctx check: an unmanaged
-        // seat legitimately has no local load context.
+        // Unmanaged comes before the missing-`n_ctx` check: such a seat has no local context. Why: #1177, #1260.
         let mut e = entry("gpt-4o", None, None, "judge");
         e.unmanaged = true;
         let (placements, quarantined) = ingest(&[e.clone()]);
@@ -242,9 +189,7 @@ mod tests {
         assert_eq!(e.seat, "primary");
     }
 
-    /// (#1282) `ProfileModel.n_ctx` is `Option<u32>` at the schema layer now;
-    /// a local model missing it flows through as `None` and lands in the
-    /// MissingNCtx quarantine at ingest — the batch survives.
+    /// Why: #1282.
     #[test]
     fn from_profile_model_passes_missing_n_ctx_through_to_ingest_quarantine() {
         let pm = darkmux_types::ProfileModel { max_output_tokens: None, engine_args: Vec::new(),

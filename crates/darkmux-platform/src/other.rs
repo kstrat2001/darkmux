@@ -1,5 +1,4 @@
-//! Any OS with no strategy of its own: every answer is what darkmux did
-//! before platform strategies existed, so nothing changes there.
+//! An OS with no strategy of its own: every answer is what darkmux did before strategies, so nothing changes.
 
 use crate::{ContainerHostAccess, ContainerUser, DefaultSandbox, Platform};
 
@@ -18,7 +17,6 @@ impl Platform for OtherPlatform {
         ContainerUser::Image
     }
 
-    /// Docker, what darkmux ran before it had a choice.
     fn default_sandbox(&self) -> DefaultSandbox {
         DefaultSandbox::Docker
     }
@@ -79,7 +77,6 @@ impl Platform for OtherPlatform {
         None
     }
 
-    /// No namespaces or Landlock here.
     fn confine_support(&self) -> crate::confine::ConfineSupport {
         crate::confine::ConfineSupport::default()
     }
@@ -96,7 +93,6 @@ impl Platform for OtherPlatform {
         None
     }
 
-    /// No limit darkmux knows of, which is how it treated every OS before.
     fn exec_env_limits(&self) -> crate::ExecEnvLimits {
         crate::ExecEnvLimits::default()
     }
@@ -153,7 +149,6 @@ impl Platform for OtherPlatform {
         crate::SecretStore::PrivateFile
     }
 
-    /// What darkmux tried here before the question existed (#3560).
     fn overlay_tool_locations(&self) -> Vec<String> {
         crate::MAC_OVERLAY_TOOL_LOCATIONS.iter().map(|p| p.to_string()).collect()
     }

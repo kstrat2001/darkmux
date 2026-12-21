@@ -1,11 +1,9 @@
-//! Paired client apps' settings (`clients.*`, read by `darkmux client
-//! serve` on every request): each resolved, with the tier that set it.
-//! Informational, so always `Pass`.
+//! The `clients.*` settings `darkmux client serve` reads on every request. Informational, so always `Pass`;
+//! only the tailnet row can warn: #3560.
 
 use crate::{Check, Status};
 use darkmux_types::config_access::{self as ca, Source};
 
-/// Where a value came from, as a doctor row says it.
 fn tier(source: Source, env: &str) -> String {
     match source {
         Source::Env => format!("from {env} env"),
@@ -18,9 +16,6 @@ fn row(name: &str, message: String) -> Check {
     Check { name: name.into(), status: Status::Pass, message, hint: None }
 }
 
-/// The `clients.*` rows: `clients.profiles`, `clients.preview.enabled`,
-/// `clients.preview.idle_minutes`, `clients.pairing.verified_teams`,
-/// `clients.pairing.dialog`, against this process's config tier.
 pub(crate) fn check_clients_settings() -> Vec<Check> {
     let (profiles, ps) = ca::clients_profiles_with_source();
     let (enabled, es) = ca::clients_preview_enabled_with_source();
@@ -36,40 +31,32 @@ pub(crate) fn check_clients_settings() -> Vec<Check> {
     ]
 }
 
-/// (#3560) The name of the row that says what `client serve` does on the
-/// tailnet (`clients.remote`'s own enum row says the value).
+/// `clients.remote`'s own enum row says the value; this one says what `client serve` does with it: #3560.
 pub(crate) const REMOTE_CHECK_NAME: &str = "client serve on the tailnet";
 
-/// What the remote row looks at when `clients.remote` is `tailscale`: this
-/// machine on the network, and each entry darkmux's records say it
-/// published, with what the network shows for it.
 pub(crate) struct RemoteLook {
     pub net: darkmux_fleet::overlay::LocalNetwork,
     pub published: Vec<(darkmux_fleet::overlay::ServeEntry, Shown)>,
 }
 
-/// What the network shows for a recorded entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Shown {
     /// Exactly as darkmux published it.
     Exactly,
-    /// Not so: gone, or changed.
+    /// Gone, or changed.
     Not,
     /// `serve status` could not be read: why.
     Unreadable(String),
 }
 
-/// (#3560) The remote row against this process's config tier. Off reads
-/// darkmux's own records only (a file read); on, read-only `tailscale`
-/// calls.
+/// Off reads only darkmux's own records, a file read; on makes read-only `tailscale` calls: #3560.
 pub(crate) fn check_clients_remote() -> Check {
     use darkmux_fleet::overlay;
     let root = darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser).root;
     remote_check(ca::clients_remote_with_source(), overlay::records(&root.join(overlay::PUBLISHED_DIR)), look_here)
 }
 
-/// The tailnet as it is now: `version` and `status`, then, when there are
-/// records, `serve status` (read-only, never a change).
+/// Read-only, never a change.
 fn look_here(recs: &[darkmux_fleet::overlay::PublishedRecord]) -> RemoteLook {
     use darkmux_fleet::overlay;
     let bin = overlay::tool_path();
@@ -80,7 +67,7 @@ fn look_here(recs: &[darkmux_fleet::overlay::PublishedRecord]) -> RemoteLook {
     RemoteLook { net, published }
 }
 
-/// What `status` (a `serve status` read, or why it failed) shows for `e`.
+/// `status` is a `serve status` read, or why it failed.
 pub(crate) fn shown_in(status: &Result<Vec<u8>, String>, e: &darkmux_fleet::overlay::ServeEntry) -> Shown {
     use darkmux_fleet::overlay;
     match status.as_deref().map(|st| overlay::at_port(st, e)) {
@@ -91,8 +78,7 @@ pub(crate) fn shown_in(status: &Result<Vec<u8>, String>, e: &darkmux_fleet::over
     }
 }
 
-/// The remote row from the resolved setting, darkmux's records (`recs`),
-/// and, only when the setting is on, what `look` sees.
+/// `look` runs only when the setting is on.
 pub(crate) fn remote_check(
     setting: Result<(darkmux_types::config::ClientsRemote, Source), darkmux_types::config_enum::BadEnumValue>,
     recs: Vec<darkmux_fleet::overlay::PublishedRecord>,
@@ -120,10 +106,8 @@ fn remote_row(status: Status, message: String, hint: Option<String>) -> Check {
     Check { name: REMOTE_CHECK_NAME.into(), status, message, hint }
 }
 
-/// The row with `clients.remote` off: Pass with no record (no tool runs),
-/// else a Warn for the entry a record says an earlier `client serve` left,
-/// rename-aware: `current` (one read-only `status --json`) is asked only
-/// when there is a record.
+/// No tool runs without a record; `current` asks for this machine's name only when there is one, since a
+/// renamed machine needs another remedy: #3560.
 pub(crate) fn off_check(
     from: &str,
     recs: &[darkmux_fleet::overlay::PublishedRecord],
@@ -158,7 +142,6 @@ pub(crate) fn off_check(
     remote_row(Status::Warn, format!("off ({from}): {message}"), hint)
 }
 
-/// The remote row once the network can carry the entry.
 fn tailnet_ready_check(from: &str, seen: &RemoteLook) -> Check {
     const NOT_ACCESS: &str =
         "a request through it is answered only for a paired device, with its token, as the tailnet user and from the \
@@ -180,8 +163,7 @@ fn tailnet_ready_check(from: &str, seen: &RemoteLook) -> Check {
     remote_row(Status::Pass, message, None)
 }
 
-/// The Warn a recorded entry calls for, when it is not simply live under
-/// this machine's current name `dns`.
+/// `None` when the entry is live under this machine's current name, `dns`.
 fn record_problem(from: &str, dns: &str, e: &darkmux_fleet::overlay::ServeEntry, shown: &Shown) -> Option<Check> {
     use darkmux_fleet::overlay;
     let status_hint = Some(format!("`{} serve status` shows what is there", overlay::TOOL));
@@ -268,8 +250,7 @@ mod tests {
         "DARKMUX_CLIENTS_PAIRING_DIALOG",
     ];
 
-    /// The `clients.*` rows under `env` (each key set or cleared) and `cfg`,
-    /// the environment restored after.
+    /// Sets or clears each key of `env`, and restores the environment after.
     fn rows_with(env: [Option<&str>; 5], cfg: darkmux_types::config::DarkmuxConfig) -> Vec<Check> {
         let prev: Vec<Option<String>> = KEYS.iter().map(|k| std::env::var(k).ok()).collect();
         for (k, v) in KEYS.iter().zip(env) {
@@ -297,10 +278,6 @@ mod tests {
         &rows.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no {name} row: {rows:?}")).message
     }
 
-    /// `darkmux doctor` reports a row for each `clients.*` setting, the
-    /// rows `config get` points at for their resolved values; (#3560) then
-    /// the tailnet row, and `clients.remote`'s own enum row among the enum
-    /// settings.
     #[serial_test::serial]
     #[test]
     fn doctor_reports_a_row_for_each_clients_setting() {
@@ -319,12 +296,7 @@ mod tests {
         net
     }
 
-    /// (#3560) `clients.remote`'s row: off looks only at darkmux's own
-    /// records (a file read, never the tool) and warns when one is there;
-    /// on and usable names the URL (published now, or what `client serve`
-    /// publishes); a record whose entry is gone, under an old name, or
-    /// unreadable says which; on and unusable warns with the reason and the
-    /// fix; a bad value is not checked.
+    /// Why: #3560.
     #[test]
     fn the_remote_row_says_off_working_or_why_not() {
         use darkmux_fleet::overlay::{LocalNetwork, PublishedRecord, ServeEntry};
@@ -343,8 +315,7 @@ mod tests {
         assert_eq!(left.status, Status::Warn, "{left:?}");
         assert!(left.message.contains("https://laptop.example.ts.net:8767/") && left.message.contains("next `client serve` removes"), "{left:?}");
         assert!(left.hint.as_deref().is_some_and(|h| h.contains("tailscale serve --https=8767 --set-path=/ off")), "{left:?}");
-        // (#3560 re-review) Under an old name: the renamed remedy, never the
-        // removal that cannot work.
+        // Under an old name: never the removal that cannot work.
         let renamed_off = off_on(rec.clone(), &named("box.example.ts.net"));
         assert_eq!(renamed_off.status, Status::Warn, "{renamed_off:?}");
         assert!(renamed_off.message.contains("renamed") && renamed_off.message.contains("tailscale serve reset"), "{renamed_off:?}");
@@ -391,8 +362,7 @@ mod tests {
         assert!(bad.message.contains("`funnel`") && bad.message.contains("not checked"), "{bad:?}");
     }
 
-    /// (#3560 review) A `serve status` that could not be read, or is not
-    /// JSON, is said as such, never as an entry the tailnet no longer shows.
+    /// Why: #3560.
     #[test]
     fn an_unreadable_serve_status_is_not_read_as_a_missing_entry() {
         use darkmux_fleet::overlay::ServeEntry;
@@ -404,7 +374,6 @@ mod tests {
         assert_eq!(shown_in(&Ok(ours.to_vec()), &e), Shown::Exactly);
     }
 
-    /// Each row says the resolved value and the tier that set it.
     #[serial_test::serial]
     #[test]
     fn each_clients_row_says_its_value_and_where_it_came_from() {

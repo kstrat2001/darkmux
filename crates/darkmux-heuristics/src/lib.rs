@@ -1,28 +1,4 @@
-//! Empirical model→profile heuristics, dispatched through a pluggable
-//! provider registry.
-//!
-//! Each `HeuristicsProvider` claims a subset of hardware shapes (e.g. Apple
-//! Silicon at 128 GB unified memory) and supplies its own rules table. The
-//! first provider that `matches(&HardwareSpec)` wins. The `generic` provider
-//! at the end of the list matches everything as a fallback — it warns
-//! honestly that the heuristics aren't validated for the user's platform.
-//!
-//! The rules here encode empirical knowledge from PERFORMANCE.md and the
-//! lab notebook — model size + architecture + task class → recommended
-//! n_ctx, compactor pairing, runtime knob settings. These are *defaults*,
-//! not laws. The expectation is that a user generates a draft profile via
-//! these rules, then tunes from there.
-//!
-//! ## Adding a new provider
-//!
-//! 1. Add a file under this crate's `src/` (e.g. `nvidia_24gb_vram.rs`)
-//! 2. Implement the `HeuristicsProvider` trait: `id`, `matches`, and a
-//!    `RulesTable` of data returned from `rules`
-//! 3. Add `pub mod <new>;` below
-//! 4. Append `&<new>::PROVIDER` to the `PROVIDERS` static array
-//!
-//! The provider's `matches` function decides what hardware it claims; ordering
-//! in the array is matching priority (most-specific first, generic last).
+//! Model to profile defaults, by hardware: the first provider that matches wins. A starting point to tune.
 
 use darkmux_hardware::HardwareSpec;
 use darkmux_profiles::engine::ModelMeta;
@@ -36,15 +12,11 @@ pub mod generic;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskClass {
-    /// Single-turn, slim ctx, no compactor. Fastest dispatch, lowest RAM.
-    /// Right for: code review, audits, single-Q&A, classification, short summaries.
+    /// Single turn: a review, a classification, a short summary.
     Fast,
-    /// Mid-range tasks with the v15.5 stack (companion compactor, tuned
-    /// compaction knobs). Predictable across mixed workloads.
-    /// Right for: TODO fills, focused refactors, file-scoped feature work.
+    /// File-scoped work: a focused refactor or feature.
     Mid,
-    /// Maximum primary context with companion compactor for safety.
-    /// Right for: open-ended audit, multi-file refactor, exploratory work.
+    /// Open-ended work: an audit, a multi-file refactor.
     Long,
 }
 
@@ -66,7 +38,6 @@ impl TaskClass {
         }
     }
 
-    /// Column of this task class in a [`RulesTable`].
     const fn column(self) -> usize {
         match self {
             TaskClass::Fast => 0,
@@ -75,7 +46,6 @@ impl TaskClass {
         }
     }
 
-    /// The phrase a drafted profile's description uses for this class.
     fn description_label(self) -> &'static str {
         match self {
             TaskClass::Fast => "single-turn / fast tasks",
@@ -87,13 +57,9 @@ impl TaskClass {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Architecture {
-    /// MoE — only a fraction of params active per token; lower per-token
-    /// compute but full weights still need to be loaded into memory.
+    /// Few parameters are active per token, but all the weights are loaded.
     Moe,
-    /// Dense — all parameters active per token; throughput is fully a
-    /// function of total params on Apple Silicon's bandwidth-limited regime.
     Dense,
-    /// Unknown — fall back to dense assumptions (more conservative).
     Unknown,
 }
 
@@ -118,7 +84,6 @@ pub enum SizeBucket {
 }
 
 impl SizeBucket {
-    /// Row of this bucket in a [`RulesTable`].
     const fn row(self) -> usize {
         match self {
             SizeBucket::Unknown => 0,
@@ -142,8 +107,6 @@ impl SizeBucket {
     }
 }
 
-/// Compactor pairing recommendation. `None` means no compactor — single-turn
-/// or small-model workloads don't benefit from offload.
 #[derive(Debug, Clone)]
 pub struct CompactorChoice {
     pub model_id: String,
@@ -154,42 +117,16 @@ pub struct CompactorChoice {
 pub struct ProfileSuggestion {
     pub primary_n_ctx: u32,
     pub context_tokens: u64,
-    /// The paired compactor, if any. A paired compactor is also what puts
-    /// a `runtime.compaction` block in the drafted profile.
+    /// Also what puts a `runtime.compaction` block in the drafted profile.
     pub compactor: Option<CompactorChoice>,
     pub description: String,
-    /// Notes worth surfacing to the user about why this shape was picked
-    /// (e.g., "context cut to 64K because RAM headroom on this model is
-    /// tight at native 262K"). Renders as the profile entry's `_comment`.
+    /// Becomes the profile entry's `_comment`.
     pub notes: Vec<String>,
 }
 
-/// The canonical compactor model used in the article series. Small (4B),
-/// MLX-quantized, and validated to handle compaction summaries cleanly.
-/// Public so providers in submodules can reference it.
 pub const DEFAULT_COMPACTOR_ID: &str = "qwen3-4b-instruct-2507";
 
-/// Default value for the typed `custom_instructions` darkmux field on
-/// the tier-2 structured-slot compactor. V4 of the compactor-prompt
-/// iteration (#402) — empirically validated via path-1 synthetic
-/// harness (#239) + path-2 long-agentic pepper-test dispatch (issue
-/// #402 PR body has the numbers).
-///
-/// Three guidance blocks, all generic across task shapes (works for
-/// coder, code-reviewer, analyst, crawler, radio-router, etc.):
-/// 1. Per-slot framing for `active_files` — agent's working knowledge
-///    of files/artifacts; prevents post-compaction re-read rampage
-/// 2. Per-slot framing for `verify_criteria` — operator-actionable
-///    verification step rather than hallucinated tests-as-written
-/// 3. Universal reality-discipline anchor — "every slot must reflect
-///    what the excerpt SHOWS"; suppresses the optimistic-completion
-///    hallucination V0-V3 baseline produced
-///
-/// Previous value was the v15.5-era openclaw-compatible string
-/// ("Preserve verbatim: numeric SLAs..."); migrated 2026-05-26 after
-/// Beat 41/45's retrace pattern surfaced the need for per-slot
-/// reality-discipline framing. See PR #402 + Beat 45 lab notebook
-/// for the empirical comparison.
+/// V4 of the compactor prompt, the best of six measured variants. Why: #402.
 pub const DEFAULT_COMPACTION_INSTRUCTIONS: &str = "In `current_truth.active_files`, list each file or artifact the agent has read or modified, with one line per item naming WHAT was learned, decided, or changed about it. Format: `<path or URL>: <what was learned/decided/changed>`. Use a newline between items. This is the agent's working knowledge; the agent must NOT re-read these after compaction.
 
 In `verify_criteria`, describe what an observer would RUN or LOOK AT to verify the agent's work is correct. Be specific about the verification ACTION (a command, an inspection step, a comparison) — NOT the expected outcome. Do NOT assume the work is done or correct; describe how someone would CHECK whether it is.
@@ -202,19 +139,17 @@ pub fn classify_size_from_meta(meta: &ModelMeta) -> SizeBucket {
             return b;
         }
     }
-    // Fall back to size-on-disk as a proxy if paramsString is missing.
     classify_size_from_bytes(meta.size_bytes)
 }
 
 pub fn parse_param_bucket(params: &str) -> Option<SizeBucket> {
     let params = params.trim();
     let lower = params.to_ascii_lowercase();
-    // Strip trailing "B" / "b" then parse as float
     let stripped = lower.trim_end_matches('b').trim();
     if let Ok(parsed) = stripped.parse::<f32>() {
         return Some(bucket_from_billions(parsed));
     }
-    // Handle MoE or compound formats like "35B-A3B", "35b-a3b"
+    // `35B-A3B` and other compound names.
     if let Some((first, _)) = stripped.split_once('-') {
         let first = first.trim().trim_end_matches('b').trim();
         if let Ok(parsed) = first.parse::<f32>() {
@@ -238,9 +173,7 @@ fn bucket_from_billions(b: f32) -> SizeBucket {
     }
 }
 
-/// Rough disk-size → bucket fallback. Quants vary widely; this is a coarse
-/// approximation only. ~1 byte per param at 4-bit quantization is the
-/// rule of thumb; double for 8-bit.
+/// Coarse: quantization varies widely.
 fn classify_size_from_bytes(bytes: u64) -> SizeBucket {
     if bytes == 0 {
         return SizeBucket::Unknown;
@@ -264,7 +197,6 @@ pub fn classify_architecture(meta: &ModelMeta) -> Architecture {
         return Architecture::Unknown;
     };
     let lower = arch.to_ascii_lowercase();
-    // Known MoE substrings / exact matches. Add new ones here as families ship.
     const MOE_NEEDLES: &[&str] = &[
         "moe",      // generic suffix (qwen3_5_moe, etc.)
         "a3b",      // Qwen 3.6 35B-A3B family
@@ -279,17 +211,13 @@ pub fn classify_architecture(meta: &ModelMeta) -> Architecture {
     }
 }
 
-/// The looked-up cell of a provider's rules table, with the primary
-/// already capped at the model's max context. `suggest_profile_for` turns
-/// it into a `ProfileSuggestion` (compactor clamp, notes, description).
+/// The compactor is not capped here: `suggest_profile_for` clamps it to the primary.
 pub struct RuleResult {
     pub primary_n_ctx: u32,
     pub compactor: Option<CompactorChoice>,
 }
 
-/// One cell of a rules table: the primary's n_ctx before the model's
-/// max-context cap, and the paired compactor's n_ctx (`None` = no
-/// compactor).
+/// `primary_n_ctx` is before the model's own cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rule {
     pub primary_n_ctx: u32,
@@ -297,27 +225,19 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// A primary with no compactor.
     pub const fn solo(primary_n_ctx: u32) -> Self {
         Rule { primary_n_ctx, compactor_n_ctx: None }
     }
 
-    /// A primary paired with a `DEFAULT_COMPACTOR_ID` compactor.
     pub const fn paired(primary_n_ctx: u32, compactor_n_ctx: u32) -> Self {
         Rule { primary_n_ctx, compactor_n_ctx: Some(compactor_n_ctx) }
     }
 }
 
-/// A provider's whole rules table as data: one row per [`SizeBucket`]
-/// (Tiny, Small, Medium, Large, Xl), one column per [`TaskClass`] (Fast,
-/// Mid, Long). Every provider is looked up through [`RulesTable::lookup`],
-/// the one implementation of the cap and the compactor pairing.
+/// One row per [`SizeBucket`], Tiny to Xl; one column per [`TaskClass`]: Fast, Mid, Long.
 pub struct RulesTable(pub [[Rule; 3]; 5]);
 
 impl RulesTable {
-    /// The `(bucket, task)` cell with the primary capped at `max_ctx`. The
-    /// compactor is NOT capped here — `suggest_profile_for` clamps it
-    /// against the capped primary.
     pub fn lookup(&self, bucket: SizeBucket, task: TaskClass, max_ctx: u32) -> RuleResult {
         let cell = self.0[bucket.row()][task.column()];
         RuleResult {
@@ -330,35 +250,21 @@ impl RulesTable {
     }
 }
 
-/// A pluggable rules table for a specific hardware shape. Providers are
-/// registered statically below and matched in order (first match wins);
-/// `generic` matches everything as a fallback. Each provider implements
-/// `matches` (claim a hardware shape) and `rules` (its table, as data).
 pub trait HeuristicsProvider: Sync {
-    /// Stable identifier used in `_notes` and doctor output.
     fn id(&self) -> &'static str;
-    /// `true` only for the catch-all fallback, whose rules are not derived
-    /// from any measured tier (doctor warns when it is the active provider).
+    /// True only for the fallback, which no measurement backs; doctor warns when it is active.
     fn is_generic(&self) -> bool;
-    /// Return `true` if this provider's rules apply to the given hardware.
     fn matches(&self, hw: &HardwareSpec) -> bool;
-    /// This provider's rules table.
     fn rules(&self) -> &'static RulesTable;
-    /// Look up the `(bucket, task)` cell, primary capped at `max_ctx`. The
-    /// compactor clamp and contextTokens are `suggest_profile_for`'s job.
     fn suggest(&self, bucket: SizeBucket, task: TaskClass, max_ctx: u32) -> RuleResult {
         self.rules().lookup(bucket, task, max_ctx)
     }
-    /// Optional extra notes to include in the suggestion's `_notes` field
-    /// (e.g. "this provider's rules are extrapolated, not validated").
     fn extra_notes(&self) -> &[&'static str] {
         &[]
     }
 }
 
-/// The provider registry. Order matters — first-match-wins. Add specific
-/// providers above `generic`. To register a new provider, see the module
-/// docs at the top of this file.
+/// First match wins: specific providers go above `generic`.
 static PROVIDERS: &[&dyn HeuristicsProvider] = &[
     &m_series_128::PROVIDER,
     &m_series_64::PROVIDER,
@@ -366,31 +272,21 @@ static PROVIDERS: &[&dyn HeuristicsProvider] = &[
     &generic::PROVIDER,
 ];
 
-/// Pick the provider that claims the given hardware. Walks `PROVIDERS` in
-/// order and returns the first match. Always returns *some* provider —
-/// `generic` is the last entry and matches everything.
 pub fn active_provider(hw: &HardwareSpec) -> &'static dyn HeuristicsProvider {
     for p in PROVIDERS {
         if p.matches(hw) {
             return *p;
         }
     }
-    // Unreachable in practice — generic matches anything — but be defensive.
+    // `generic` matches everything.
     &generic::PROVIDER
 }
 
-/// Generate a profile suggestion for a model + task class. The suggestion
-/// is a starting point — emit it as JSON, let the user tune. The `notes`
-/// vec captures reasoning about non-obvious choices (e.g., RAM-driven ctx
-/// cuts) so the user understands what they can change vs what's load-bearing.
 pub fn suggest_profile(meta: &ModelMeta, task: TaskClass) -> ProfileSuggestion {
     let hw = darkmux_hardware::detect();
     suggest_profile_for(meta, task, &hw)
 }
 
-/// Same as `suggest_profile` but with an explicit `HardwareSpec` — useful
-/// for testing and for tools (e.g. `darkmux doctor`) that have already
-/// detected hardware once.
 pub fn suggest_profile_for(
     meta: &ModelMeta,
     task: TaskClass,
@@ -407,18 +303,13 @@ pub fn suggest_profile_for(
     let RuleResult { primary_n_ctx, compactor: compactor_raw } =
         provider.suggest(bucket, task, max_ctx);
 
-    // Clamp the compactor's n_ctx so it never exceeds the (capped) primary.
-    // This matters when max_ctx forces the primary down — e.g., a Medium
-    // model with maxContextLength=40K gets a primary capped at 40K but the
-    // canonical Mid compactor n_ctx is 68K. Without this clamp the compactor
-    // would be larger than the primary, which is nonsensical.
+    // A model's own cap can put the primary below the table's compactor.
     let compactor = compactor_raw.map(|c| CompactorChoice {
         model_id: c.model_id,
         n_ctx: c.n_ctx.min(primary_n_ctx),
     });
 
-    // Set contextTokens to ~90% of primary loaded ctx, leaving headroom
-    // for the runtime's reserve / per-turn overhead.
+    // 90% of the window, leaving room for the runtime's per-turn overhead.
     let context_tokens = ((primary_n_ctx as f32) * 0.9).round() as u64;
 
     let mut notes = Vec::new();
@@ -485,16 +376,12 @@ fn format_description(
     )
 }
 
-/// A profile suggestion in the registry's current schema: one `profiles` entry
-/// keyed by the profile's name, so it passes the unknown-key gate when pasted
-/// in (`darkmux_types::user_files`). What `darkmux profile draft` prints.
+/// Keyed by the profile's name, so it pastes into `profiles.json` and passes its unknown-key check.
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct ProfileDraft(pub std::collections::BTreeMap<String, DraftProfile>);
 
-/// One drafted profile.
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct DraftProfile {
-    /// The suggestion's notes, and where the paired compactor goes.
     #[serde(rename = "_comment")]
     pub comment: Vec<String>,
     pub description: String,
@@ -502,34 +389,27 @@ pub struct DraftProfile {
     pub runtime: DraftRuntime,
 }
 
-/// The drafted profile's one model.
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct DraftModel {
     pub id: String,
     pub n_ctx: u32,
 }
 
-/// The drafted profile's runtime block.
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct DraftRuntime {
     pub context_tokens: u64,
-    /// Present only when the suggestion paired a compactor.
+    /// Only when the suggestion paired a compactor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<DraftCompaction>,
 }
 
-/// The compaction block a paired compactor puts in the drafted runtime.
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct DraftCompaction {
     pub custom_instructions: String,
 }
 
-/// Draft a profile named `name` around `model_id`. Used by `darkmux profile
-/// draft`.
-///
-/// A paired compactor is not a profile model: the compactor is the
-/// registry's `internal.utility` binding (#590, #2914), so the entry names
-/// it in its `_comment` instead, next to the suggestion's notes.
+/// The compactor is the registry's `internal.utility` model, not a profile model, so `_comment` names it.
+/// Why: #590, #2914.
 pub fn draft_profile(name: &str, model_id: &str, suggestion: &ProfileSuggestion) -> ProfileDraft {
     let mut comment = suggestion.notes.clone();
     let mut compaction = None;
@@ -555,10 +435,7 @@ mod tests {
     use super::*;
     use darkmux_hardware::{HardwareSpec, Platform};
 
-    /// Synthesized M5 Max 128 GB fixture — falls into the `Xl` RAM tier
-    /// so `active_provider` returns `m_series_128`. Used by tests that pin
-    /// the M5-class rules table (262K bigctx, v15-5 shape, etc.) to assert
-    /// against the right provider regardless of where the test runs.
+    /// In the `Xl` tier, which `m_series_128` claims.
     fn apple_silicon_128gb() -> HardwareSpec {
         HardwareSpec {
             platform: Platform::AppleSilicon,
@@ -571,8 +448,7 @@ mod tests {
         }
     }
 
-    /// Synthesized M1 Max 32 GB fixture — falls into the `Small` RAM tier
-    /// so `active_provider` returns `m_series_32`.
+    /// In the `Small` tier, which `m_series_32` claims.
     fn apple_silicon_32gb() -> HardwareSpec {
         HardwareSpec {
             platform: Platform::AppleSilicon,
@@ -600,11 +476,7 @@ mod tests {
         }
     }
 
-    /// Every provider's full rules table, pinned cell by cell as literal
-    /// data written independently of the tables themselves: `(primary
-    /// n_ctx, compactor n_ctx)` per `[bucket][task]`, buckets Tiny..Xl,
-    /// tasks Fast/Mid/Long. A compactor, when present, is always
-    /// `DEFAULT_COMPACTOR_ID`.
+    /// `(primary n_ctx, compactor n_ctx)` per `[bucket][task]`, written independently of the tables.
     type Golden = [[(u32, Option<u32>); 3]; 5];
     const GOLDEN_128: Golden = [
         [(32_000, None), (64_000, None), (131_072, None)],
@@ -653,8 +525,7 @@ mod tests {
             for (b, bucket) in BUCKETS.iter().enumerate() {
                 for (t, task) in TASKS.iter().enumerate() {
                     let (want_ctx, want_compactor) = golden[b][t];
-                    // The architecture is not an input to any table today:
-                    // every arch must read the same cell.
+                    // No table reads the architecture.
                     let r = provider.suggest(*bucket, *task, u32::MAX);
                     let at = format!("{} {bucket:?}/{task:?}", provider.id());
                     assert_eq!(r.primary_n_ctx, want_ctx, "{at}: primary n_ctx");
@@ -669,9 +540,6 @@ mod tests {
 
     #[test]
     fn every_provider_caps_the_primary_at_max_ctx_but_not_the_compactor() {
-        // The provider caps only the PRIMARY at the model's max context;
-        // the compactor clamp against the capped primary is
-        // `suggest_profile_for`'s job, not the table's.
         for (provider, golden) in goldens() {
             for (b, bucket) in BUCKETS.iter().enumerate() {
                 for (t, task) in TASKS.iter().enumerate() {
@@ -797,16 +665,9 @@ mod tests {
         assert_eq!(classify_architecture(&m), Architecture::Unknown);
     }
 
-    // These tests pin the M5 Max 128 GB-class rules table (262K bigctx,
-    // v15-5 shape, paired-compactor numbers). Previously `#[ignore]`d
-    // because they called `suggest_profile` which detects from the running
-    // host's hardware — fine on the dev rig, but CI's macos-latest runner
-    // lands on `generic` with different numbers. Switching to
-    // `suggest_profile_for` with the synthesized 128 GB fixture above
-    // makes them hardware-agnostic without losing the M5-class coverage.
+    // The 128 GB fixture, not this host: CI runs on another tier.
     #[test]
     fn medium_long_picks_bigctx_shape() {
-        // Article 2 reference: 35B-A3B at long → 262K + 120K compactor
         let m = meta("qwen3.6-35b-a3b", Some("35B"), Some("qwen3_5_moe"), 262_144, 0);
         let s = suggest_profile_for(&m, TaskClass::Long, &apple_silicon_128gb());
         assert_eq!(s.primary_n_ctx, 262_144);
@@ -833,9 +694,7 @@ mod tests {
 
     #[test]
     fn ctx_capped_at_max_context_length() {
-        // Model claims maxCtx=40K but the 128 GB-tier Mid rule suggests
-        // 101K → should cap at 40K. Pin to the 128 GB fixture so the cap
-        // behavior is exercised against the highest-ctx provider.
+        // The 128 GB Mid rule says 101K.
         let m = meta("x", Some("35B"), Some("qwen3_5_moe"), 40_000, 0);
         let s = suggest_profile_for(&m, TaskClass::Mid, &apple_silicon_128gb());
         assert_eq!(s.primary_n_ctx, 40_000);
@@ -850,9 +709,7 @@ mod tests {
 
     #[test]
     fn draft_profile_emits_compaction_block_when_paired() {
-        // 128 GB-tier Long task pairs a compactor → JSON should carry a
-        // `runtime.compaction` block. Pin the fixture so the test doesn't
-        // depend on whether the local rig's tier pairs a compactor.
+        // The 128 GB Long rule pairs a compactor.
         let m = meta("qwen3.6-35b-a3b", Some("35B"), Some("qwen3_5_moe"), 262_144, 0);
         let s = suggest_profile_for(&m, TaskClass::Long, &apple_silicon_128gb());
         let json = serde_json::to_value(draft_profile("test", "qwen3.6-35b-a3b", &s)).unwrap();
@@ -866,8 +723,6 @@ mod tests {
         assert!(comment.contains("internal") && comment.contains("utility"), "names where the compactor goes: {comment}");
     }
 
-    /// What `darkmux profile draft` prints is pasted into profiles.json, so
-    /// it must pass the unknown-key gate, paired compactor or not.
     #[test]
     fn a_drafted_profile_has_no_unknown_keys() {
         for (m, task) in [
@@ -884,8 +739,6 @@ mod tests {
         }
     }
 
-    /// (review minor) Round trip: what `profile draft` prints, pasted into a
-    /// profiles.json, passes the registry's own gate.
     #[test]
     fn a_drafted_profile_passes_the_registry_gate() {
         let m = meta("qwen3.6-35b-a3b", Some("35B"), Some("qwen3_5_moe"), 262_144, 0);
@@ -920,19 +773,13 @@ mod tests {
         assert_eq!(classify_architecture(&m), Architecture::Moe);
     }
 
-    /// Regression for code review #7: when max_ctx caps the primary down
-    /// below the canonical compactor n_ctx, the compactor must clamp too —
-    /// otherwise we'd ship "compactor bigger than primary" which is broken.
-    /// Pin to the 128 GB fixture to exercise the canonical 101K/68K shape
-    /// being capped down to 40K.
     #[test]
     fn compactor_n_ctx_clamps_to_capped_primary() {
         let m = meta("constrained-medium", Some("35B"), Some("qwen3_5_moe"), 40_000, 0);
         let s = suggest_profile_for(&m, TaskClass::Mid, &apple_silicon_128gb());
         assert_eq!(s.primary_n_ctx, 40_000); // capped from canonical 101K
         let c = s.compactor.expect("Mid medium pairs a compactor");
-        // Canonical Mid medium compactor is 68K, but primary capped at 40K
-        // so the compactor must clamp to ≤ 40K.
+        // The 128 GB Mid compactor is 68K before the clamp.
         assert!(
             c.n_ctx <= s.primary_n_ctx,
             "compactor n_ctx {} larger than primary {}",
@@ -953,25 +800,11 @@ mod tests {
         );
     }
 
-    /// (#402) Pin the content of `DEFAULT_COMPACTION_INSTRUCTIONS` so a
-    /// future silent edit of the constant fails CI. V4 was empirically
-    /// validated (path-1 synthetic harness + path-2 long-agentic pepper
-    /// test produced 100/100 tests pass with rich slot fills); the
-    /// invariants below capture the load-bearing content that the
-    /// empirical wins depended on:
-    ///   1. Per-slot framing for `active_files` (prevents read-rampage)
-    ///   2. Per-slot framing for `verify_criteria` (action-focused)
-    ///   3. Universal reality-discipline anchor (suppresses optimistic
-    ///      completion hallucinations)
-    ///
-    /// If you intentionally evolve the value, update the invariants
-    /// here to match — or replace with an exact string snapshot if a
-    /// more stringent pin is needed.
+    /// Why: #402.
     #[test]
     fn default_compaction_instructions_carries_v4_invariants() {
         let v = DEFAULT_COMPACTION_INSTRUCTIONS;
 
-        // Invariant 1: per-slot framing for active_files
         assert!(
             v.contains("`current_truth.active_files`"),
             "DEFAULT_COMPACTION_INSTRUCTIONS must include per-slot framing for active_files"
@@ -981,7 +814,6 @@ mod tests {
             "DEFAULT_COMPACTION_INSTRUCTIONS must instruct against post-compaction re-reading (the Beat 41 retrace lever)"
         );
 
-        // Invariant 2: per-slot framing for verify_criteria
         assert!(
             v.contains("`verify_criteria`"),
             "DEFAULT_COMPACTION_INSTRUCTIONS must include per-slot framing for verify_criteria"
@@ -991,7 +823,6 @@ mod tests {
             "DEFAULT_COMPACTION_INSTRUCTIONS verify_criteria framing must be action-focused"
         );
 
-        // Invariant 3: universal reality-discipline anchor
         assert!(
             v.contains("Reality-discipline") || v.contains("reality-discipline"),
             "DEFAULT_COMPACTION_INSTRUCTIONS must include a reality-discipline anchor"

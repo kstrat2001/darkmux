@@ -1,22 +1,15 @@
-//! (#3112) The sandbox every isolated run uses (`runtime.sandbox`), and
-//! whether it can run here. Docker's own rows (its daemon, its image, the
-//! daemon's PATH, the runtime binary cache) are asked only when the sandbox
-//! is Docker; under any other sandbox each says Docker is not needed.
+//! The sandbox every isolated run uses (`runtime.sandbox`), and whether it can run here. Docker's own rows
+//! are asked only when the sandbox is Docker: #3112.
 
 use crate::{not_applicable, Check, Status};
 use darkmux_sandbox::BackendKind;
 use darkmux_types::config_access::Source;
 
-/// The row's name in doctor's output and `--json`.
 pub(crate) const SANDBOX_CHECK_NAME: &str = "sandbox";
 
-/// The row naming Seatbelt sandboxes darkmux cannot decide on.
 pub(crate) const UNDECIDED_CHECK_NAME: &str = "undecided sandboxes";
 
-/// A warning row for this host's Seatbelt sandboxes that may still run but
-/// whose launcher darkmux cannot show is its own
-/// ([`darkmux_sandbox::seatbelt::Undecided`]), each with its remedy; no row
-/// when there is none, or this host runs no Seatbelt.
+/// Sandboxes that may still run but whose launcher darkmux cannot show is its own; `None` without any.
 pub(crate) fn check_undecided_sandboxes() -> Option<Check> {
     if !darkmux_sandbox::SeatbeltBackend::available() {
         return None;
@@ -24,7 +17,6 @@ pub(crate) fn check_undecided_sandboxes() -> Option<Check> {
     undecided_row(&darkmux_sandbox::seatbelt::undecided_sandboxes())
 }
 
-/// [`check_undecided_sandboxes`]'s row for `found`.
 pub(crate) fn undecided_row(found: &[darkmux_sandbox::seatbelt::Undecided]) -> Option<Check> {
     if found.is_empty() {
         return None;
@@ -38,29 +30,23 @@ pub(crate) fn undecided_row(found: &[darkmux_sandbox::seatbelt::Undecided]) -> O
     })
 }
 
-/// The sandbox `runtime.sandbox` resolves to here, as every entry point
-/// that starts one resolves it, and the tier that decided.
+/// As every entry point that starts a sandbox resolves it.
 pub(crate) fn configured() -> (Result<BackendKind, String>, Source) {
-    // One read: the backend and its tier together. A refused value still
-    // names its tier (from the types crate's accessor), for the remedy.
+    // One read, so the backend and its tier agree. A refused value still names its tier, for the remedy.
     match darkmux_sandbox::selection() {
         Ok(s) => (Ok(s.kind), s.source),
         Err(why) => (Err(why), darkmux_types::config_access::sandbox_with_source().map_or(Source::BuiltIn, |(_, s)| s)),
     }
 }
 
-/// (#3112) The row's name for `sandbox.memory`.
 pub(crate) const SANDBOX_MEMORY_CHECK_NAME: &str = "sandbox memory";
 
-/// (#3112) `sandbox.memory` as every sandbox reads it: the resolved value,
-/// in bytes for a person, and the tier that decided; Fail, naming the form,
-/// when it is not a size every backend takes (every entry point refuses it).
+/// Fails a size some backend cannot take: every entry point refuses it: #3112.
 pub(crate) fn check_sandbox_memory() -> Check {
     let (value, source) = darkmux_types::config_access::sandbox_memory_with_source();
     sandbox_memory_row(&value, source)
 }
 
-/// The row for `value` from `source`.
 pub(crate) fn sandbox_memory_row(value: &str, source: Source) -> Check {
     let name = SANDBOX_MEMORY_CHECK_NAME.to_string();
     if let Some(problem) = darkmux_types::config_access::sandbox_memory_problem_of(value, source) {
@@ -85,19 +71,14 @@ pub(crate) fn sandbox_memory_row(value: &str, source: Source) -> Check {
     }
 }
 
-/// What this host could run besides the configured sandbox, for the row.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Here {
-    /// The sandbox on the host this host can run (Seatbelt on a Mac,
-    /// Landlock on a Linux whose kernel has what it needs), so a Docker
-    /// problem can name the way to need no Docker.
+    /// So a Docker problem can name the way to need no Docker.
     pub(crate) on_host: Option<BackendKind>,
-    /// This kernel's Landlock ABI, which the Landlock row names.
     pub(crate) landlock_abi: Option<u32>,
 }
 
 impl Here {
-    /// This host, asked.
     pub(crate) fn now() -> Here {
         let on_host = if darkmux_sandbox::SeatbeltBackend::available() {
             Some(BackendKind::Seatbelt)
@@ -108,13 +89,8 @@ impl Here {
     }
 }
 
-/// One row: whether the configured sandbox can run here. Seatbelt passes
-/// where `sandbox-exec` is, Landlock where the kernel has what it needs (the
-/// selection already refused each where not); Docker is as ready as the
-/// `docker runtime` row (`docker`) says, never probed twice. `here`: what
-/// else this host could run. `host_runtime`: for a sandbox on the host, the
-/// runtime it would run, as a dispatch chooses and identity-checks it
-/// (#3112 review); `None` reads as not checked.
+/// `docker` is the `docker runtime` row, so Docker is never probed twice. `host_runtime` is the runtime a
+/// dispatch would choose and identity-check; `None` reads as not checked: #3112.
 pub(crate) fn sandbox_row(
     selected: &Result<BackendKind, String>,
     source: Source,
@@ -152,9 +128,7 @@ pub(crate) fn sandbox_row(
     }
 }
 
-/// A sandbox on the host (`what`: Seatbelt, Landlock): present (the
-/// selection already refused it where not), so the row is whether its
-/// runtime can run.
+/// The selection already refused a sandbox this host lacks, so only its runtime is judged.
 fn host_row(named: &str, what: &str, kind: BackendKind, host_runtime: Option<&Result<String, String>>, source: Source) -> Check {
     let check = |status, message: String, hint: Option<String>| Check { name: SANDBOX_CHECK_NAME.into(), status, message, hint };
     match host_runtime {
@@ -179,14 +153,8 @@ fn host_row(named: &str, what: &str, kind: BackendKind, host_runtime: Option<&Re
     }
 }
 
-/// (#3561) Each runtime darkmux supplies to every sandbox it starts on the
-/// host (Node), one row each, named `managed <runtime>`, as `statuses`
-/// (from [`darkmux_crew::managed_toolchain::statuses_on`]) reads it: the
-/// default build for a project that declares no version, installed and
-/// verified (its version and path), or fetched on first use. A machine with
-/// no pinned build warns: a sandbox for a project that declares the
-/// runtime is refused there, one that declares none runs without it. Under
-/// Docker the rows are not asked (the image carries its own runtimes).
+/// A machine with no pinned build warns: a sandbox for a project that declares the runtime is refused there.
+/// Under Docker nothing is asked, since the image has its own runtimes: #3561.
 pub(crate) fn managed_runtime_rows(
     selected: &Result<BackendKind, String>,
     statuses: impl FnOnce() -> Vec<(&'static darkmux_crew::managed_toolchain::Runtime, darkmux_crew::managed_toolchain::Status)>,
@@ -200,15 +168,11 @@ pub(crate) fn managed_runtime_rows(
     }
 }
 
-/// [`managed_runtime_rows`] read from `platform`: its runtimes' statuses
-/// and its C library.
 pub(crate) fn managed_runtimes_on(selected: &Result<BackendKind, String>, platform: &dyn darkmux_platform::Platform) -> Vec<Check> {
     managed_runtime_rows(selected, || darkmux_crew::managed_toolchain::statuses_on(platform), platform.c_library())
 }
 
-/// One managed runtime's row under the sandbox on the host `kind`.
-/// `c_library`: this machine's, which names why no build is pinned when it
-/// is musl.
+/// `c_library` names why no build is pinned, when it is musl.
 fn runtime_row(
     kind: BackendKind,
     runtime: &darkmux_crew::managed_toolchain::Runtime,
@@ -264,10 +228,7 @@ fn runtime_row(
     }
 }
 
-/// (#3831) A runtime with no default (Python): supplied only to a lab run
-/// whose workload declares it, each pinned build named installed or
-/// fetched on first use; with none pinned here, who is refused. A pass
-/// either way: nothing but such a workload asks for it.
+/// A pass even with none pinned here: only a lab workload that declares the runtime asks for it: #3831.
 fn when_declared_message(display: &str, builds: &[(darkmux_crew::managed_toolchain::Pin, Option<darkmux_crew::managed_toolchain::Installed>)]) -> String {
     if builds.is_empty() {
         return format!(
@@ -289,14 +250,11 @@ fn when_declared_message(display: &str, builds: &[(darkmux_crew::managed_toolcha
     )
 }
 
-/// (#3112 review) The row naming user mission configs whose step messages
-/// say the container's `/workspace`, read from `darkmux`'s own mission-config
-/// directory.
+/// User mission configs whose step messages name `/workspace`, which only the container has: #3112.
 pub(crate) fn check_mission_config_workspace_paths() -> Check {
     check_mission_config_workspace_paths_in(&darkmux_crew::loader::mission_configs_dir())
 }
 
-/// [`check_mission_config_workspace_paths`] over the `*.json` files in `dir`.
 pub(crate) fn check_mission_config_workspace_paths_in(dir: &std::path::Path) -> Check {
     let name = "mission config workspace paths";
     let mut found: Vec<String> = std::fs::read_dir(dir)
@@ -330,7 +288,6 @@ pub(crate) fn check_mission_config_workspace_paths_in(dir: &std::path::Path) -> 
     }
 }
 
-/// Where the value came from, for a person.
 fn from(source: Source) -> &'static str {
     match source {
         Source::Env => "from DARKMUX_SANDBOX",
@@ -339,9 +296,7 @@ fn from(source: Source) -> &'static str {
     }
 }
 
-/// `probe`'s row when the sandbox is Docker; otherwise the row `name`, not
-/// applicable, saying why, with `probe` never run (a Docker probe can take
-/// seconds against a wedged daemon).
+/// `probe` never runs unless the sandbox is Docker: it can take seconds against a wedged daemon: #3112.
 pub(crate) fn docker_only(selected: &Result<BackendKind, String>, name: &str, probe: impl FnOnce() -> Check) -> Check {
     match selected {
         Ok(BackendKind::Docker) => probe(),
@@ -356,8 +311,6 @@ pub(crate) fn docker_only(selected: &Result<BackendKind, String>, name: &str, pr
 #[cfg(test)]
 mod tests {
 
-    /// (#3112) The resolved value, for a person, with the tier that
-    /// decided; a value no sandbox takes fails, naming where it was set.
     #[test]
     fn the_sandbox_memory_row_names_the_value_and_where_it_came_from() {
         let default = sandbox_memory_row("4g", Source::BuiltIn);
@@ -375,9 +328,7 @@ mod tests {
 
     use super::*;
 
-    /// (#3112 review) A user mission config whose step message names the
-    /// container's `/workspace` is named, with the placeholder to use; a
-    /// directory with none, or none at all, passes.
+    /// Why: #3112.
     #[test]
     fn a_user_mission_config_naming_workspace_is_named_with_the_placeholder() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -402,7 +353,6 @@ mod tests {
         Check { name: "docker runtime".into(), status, message: message.into(), hint: Some("Start Docker Desktop".into()) }
     }
 
-    /// Seatbelt that can run passes, and says Docker is not needed.
     #[test]
     fn seatbelt_passes_and_needs_no_docker() {
         let c = sandbox_row(&Ok(BackendKind::Seatbelt), Source::BuiltIn, None, MAC, Some(&Ok("/x/darkmux runtime".into())));
@@ -412,12 +362,7 @@ mod tests {
         }
     }
 
-    /// (#3112 review, regression) Seatbelt as this machine's default with
-    /// no runtime it can run fails, naming why and the way back: doctor
-    /// asks the same identity check a dispatch does, about THIS process's
-    /// executable: a green row means a darkmux started now can dispatch; a
-    /// long-running process whose binary was replaced is not seen (the row
-    /// says so); it refuses on its own.
+    /// Doctor asks a dispatch's own identity check, about this process's executable. Why: #3112.
     #[test]
     fn a_seatbelt_default_with_no_runnable_runtime_fails() {
         let why = "darkmux was replaced since this process started; Restart this darkmux process";
@@ -425,8 +370,7 @@ mod tests {
         assert_eq!(c.status, Status::Fail);
         assert!(c.message.contains(why) && c.message.contains("`seatbelt`"), "{}", c.message);
         assert!(c.hint.as_deref().unwrap_or("").contains("darkmux config set runtime.sandbox docker"), "{:?}", c.hint);
-        // (#3112 review) When the env var chose Seatbelt, the way back is
-        // the env var's own; a `config set` under it would change nothing.
+        // The way back is the env var's own: a `config set` under it would change nothing.
         let env = sandbox_row(&Ok(BackendKind::Seatbelt), Source::Env, None, MAC, Some(&Err(why.into())));
         assert!(env.hint.as_deref().unwrap_or("").contains("export DARKMUX_SANDBOX=docker"), "{:?}", env.hint);
         let ok = sandbox_row(&Ok(BackendKind::Seatbelt), Source::BuiltIn, None, MAC, Some(&Ok("/opt/homebrew/bin/darkmux runtime".into())));
@@ -434,8 +378,6 @@ mod tests {
         assert!(ok.message.contains("/opt/homebrew/bin/darkmux runtime"), "{}", ok.message);
     }
 
-    /// A sandbox that cannot run here (Seatbelt with no `sandbox-exec`, or a
-    /// value no entry point accepts) fails, naming why.
     #[test]
     fn a_sandbox_that_cannot_run_here_fails() {
         let why = "runtime.sandbox is `seatbelt`, but this host has no /usr/bin/sandbox-exec";
@@ -444,9 +386,6 @@ mod tests {
         assert!(c.message.contains(why), "{}", c.message);
     }
 
-    /// (#3112) Landlock that can run passes, names the kernel's ABI and
-    /// says Docker is not needed; a runtime it cannot run fails with the way
-    /// back to Docker from `landlock`.
     #[test]
     fn landlock_passes_naming_its_abi() {
         let here = Here { on_host: Some(BackendKind::Landlock), landlock_abi: Some(9) };
@@ -460,9 +399,6 @@ mod tests {
         assert!(failed.hint.as_deref().unwrap_or("").contains("`runtime.sandbox` is `landlock`"), "{:?}", failed.hint);
     }
 
-    /// Docker is as ready as its own row says; the Docker remedy appears
-    /// only under Docker, and the way to need no Docker only where Seatbelt
-    /// can run.
     #[test]
     fn docker_is_as_ready_as_its_own_row_says() {
         let up = sandbox_row(&Ok(BackendKind::Docker), Source::Config, Some(&row(Status::Pass, "ready")), MAC, None);
@@ -481,8 +417,6 @@ mod tests {
         assert!(landlock.hint.as_deref().unwrap_or("").contains("darkmux config set runtime.sandbox landlock"), "{:?}", landlock.hint);
     }
 
-    /// Under Seatbelt a Docker row is not asked: its probe never runs, and
-    /// the row says why. Under Docker it runs as before.
     #[test]
     fn a_docker_row_is_asked_only_under_docker() {
         let asked = std::cell::Cell::new(0);
@@ -505,11 +439,7 @@ mod tests {
         assert_eq!(ran.message, "probed");
     }
 
-    /// (#3561) A row per managed runtime: under a sandbox on the host, the
-    /// default build darkmux verified (version, path), or that it is
-    /// fetched on first use; a machine with no pinned build warns (only a declared runtime is refused there), naming
-    /// the way to a container; under Docker it is not applicable (the image
-    /// has its own runtimes) and the runtimes are never read.
+    /// Why: #3561.
     #[test]
     fn the_managed_runtime_rows_name_the_verified_install_or_the_first_use_fetch() {
         use darkmux_crew::managed_toolchain::{Installed, Status as Rt, NODE};
@@ -541,9 +471,7 @@ mod tests {
         assert!(managed_runtime_rows(&Err("no".into()), Vec::new, None)[0].message.contains("not applicable"));
     }
 
-    /// (#3831) A runtime with no default (Python) is a pass row saying it
-    /// is supplied only to a lab run whose workload declares it, naming each
-    /// pinned build installed (its path) or fetched on first use (its URL).
+    /// Why: #3831.
     #[test]
     fn a_declared_only_runtime_row_names_its_builds_and_when_it_is_supplied() {
         use darkmux_crew::managed_toolchain::{Installed, Status as Rt, PYTHON};
@@ -557,8 +485,7 @@ mod tests {
         let installed = Installed { pin, dir: std::path::PathBuf::from("/h/.darkmux/toolchains/python-3.13.18-darwin-arm64"), env: Vec::new() };
         let rows = managed_runtime_rows(&seatbelt, || vec![(&PYTHON, Rt::WhenDeclared(vec![(pin, Some(installed))]))], None);
         assert!(rows[0].message.contains("/h/.darkmux/toolchains/python-3.13.18-darwin-arm64") && !rows[0].message.contains("first use"), "{}", rows[0].message);
-        // A machine with no build pinned: a pass naming who is refused, never
-        // a standing warning about "a project", which cannot declare Python.
+        // Never a standing warning about "a project", which cannot declare Python.
         let rows = managed_runtime_rows(&seatbelt, || vec![(&PYTHON, Rt::WhenDeclared(Vec::new()))], None);
         assert_eq!(rows[0].status, Status::Pass);
         let m = &rows[0].message;
@@ -568,8 +495,6 @@ mod tests {
         assert_eq!(names, ["managed node", "managed python", "managed postgres"], "one row per runtime under Docker too");
     }
 
-    /// No undecided sandbox, no row; each one is named in a warning, its
-    /// remedy in the hint.
     #[test]
     fn undecided_sandboxes_warn_with_their_remedies() {
         use darkmux_sandbox::seatbelt::Undecided;

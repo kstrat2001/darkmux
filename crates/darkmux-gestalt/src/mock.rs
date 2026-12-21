@@ -1,19 +1,9 @@
-//! Always-compiled synthetic [`ModelHost`] / [`ResourceProbe`] doubles.
-//!
-//! Deliberately NOT gated behind a `test-support` feature (the darkmux-types
-//! #811 pattern gates config-tier isolation, a different concern): beyond
-//! the packet-3 executor tests — which assert `mock.ops == vec![…]` as one
-//! table row each — this mock is the synthetic host a future
-//! `darkmux gestalt plan --dry-run` verb runs against, an operator-facing
-//! surface rather than test plumbing. Keeping it in the shipped module tree
-//! is that decision made explicitly, not by drift.
+//! In-memory [`ModelHost`] and [`ResourceProbe`], always compiled so that a dry run can plan against them.
 
 use crate::facts::{Budget, CatalogFact, Facts, Pools, ResidentFact};
 use crate::plan::OwnedTarget;
 use crate::ports::{Deadline, HostError, LoadReport, ModelHost, ProbeError, ResourceProbe};
 
-/// Recorded host operation — `Eq`, so executor tests assert the full op
-/// sequence with one `assert_eq!`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostOp {
     ListResident,
@@ -22,27 +12,19 @@ pub enum HostOp {
     Unload { identifier: String },
 }
 
-/// Scriptable in-memory host. `load` INSERTS a resident and `unload` removes
-/// one, so multi-step executor tests see state evolve; unloading a
-/// non-resident identifier returns [`HostError::NotResident`] — the mock
-/// ENFORCES the #1279 invariant, so a plan that double-unloads fails a test,
-/// not a live run.
+/// Unloading what is not resident is an error, so a plan that unloads twice fails a test. Why: #1279.
 #[derive(Debug, Default)]
 pub struct MockHost {
     pub residents: Vec<ResidentFact>,
     pub catalog: Vec<CatalogFact>,
     /// Every call, in order.
     pub ops: Vec<HostOp>,
-    /// Script the next load/unload to fail (drained on use) — the #1279
-    /// second-unload shape and #1139 refusals in one line. The op is still
-    /// recorded (the attempt happened).
+    /// Taken by the next load. The attempt is still recorded in `ops`.
     pub fail_next_load: Option<HostError>,
     pub fail_next_unload: Option<HostError>,
-    /// The largest context each model takes, as a catalog states it
-    /// ([`ModelHost::context_limit`]); a model not listed states none.
+    /// A model not listed states no limit.
     pub context_limits: std::collections::BTreeMap<String, u64>,
-    /// Every load lands at this context, whatever was asked, as a host
-    /// that caps a load would; `None` loads at the asked context.
+    /// Every load lands here, whatever was asked, as on a host that caps one.
     pub loads_at: Option<u64>,
 }
 
@@ -51,12 +33,7 @@ impl MockHost {
         Self::default()
     }
 
-    /// Builder: seed one resident (host-reported order = call order).
-    /// `parallel` defaults to `0` ("unknown" — the same reading a real
-    /// `lms ps` row without the field gets, #2772); a test asserting the
-    /// per-instance dispatch cap sets `residents[i].parallel` directly
-    /// after building (the field is `pub`) rather than growing this
-    /// builder's already-long parameter list for one test's needs.
+    /// `parallel` is 0, unknown: a test of the per-instance cap sets the field afterward. Why: #2772.
     pub fn resident(
         mut self,
         identifier: &str,
@@ -74,7 +51,6 @@ impl MockHost {
         self
     }
 
-    /// Builder: seed one catalog entry.
     pub fn cataloged(mut self, model_key: &str, size_bytes: u64) -> Self {
         self.catalog.push(CatalogFact {
             model_key: model_key.to_string(),
@@ -83,15 +59,12 @@ impl MockHost {
         self
     }
 
-    /// Builder: the catalog states `model_key` takes at most `limit`.
     pub fn context_limited(mut self, model_key: &str, limit: u64) -> Self {
         self.context_limits.insert(model_key.to_string(), limit);
         self
     }
 
-    /// Facts snapshot straight off mock state — one line from mock to
-    /// planner input. The catalog is always `Some` here (this host can
-    /// enumerate it); build [`Facts`] by hand to model a catalog-less host.
+    /// The catalog is always `Some`: build [`Facts`] by hand for a host without one.
     pub fn facts(&self, pools: Pools, budget: Budget) -> Facts {
         Facts {
             residents: self.residents.clone(),
@@ -140,8 +113,7 @@ impl ModelHost for MockHost {
         Ok(LoadReport { resolved_ctx: Some(ctx), ..Default::default() })
     }
 
-    /// Read from [`MockHost::context_limits`]; recorded as no op, since it
-    /// mutates nothing.
+    /// Records no op: it changes nothing.
     fn context_limit(&mut self, model_key: &str) -> Option<u64> {
         self.context_limits.get(model_key).copied()
     }
@@ -160,7 +132,6 @@ impl ModelHost for MockHost {
     }
 }
 
-/// Trivial probe: fixed pools.
 #[derive(Debug, Clone, Default)]
 pub struct MockProbe(pub Pools);
 
@@ -210,8 +181,7 @@ mod tests {
 
     #[test]
     fn mockhost_double_unload_is_typed_error() {
-        // The mock enforces the #1279 invariant: a plan that unloads a
-        // non-resident identifier fails a test, not a live run.
+        // Why: #1279.
         let mut host = MockHost::new();
         let target = OwnedTarget::claim("darkmux:m", None).unwrap();
         let err = host.unload(&target, deadline()).unwrap_err();
@@ -228,9 +198,7 @@ mod tests {
         });
         let err = host.load("m2", "darkmux:m2", 8_000, deadline()).unwrap_err();
         assert!(matches!(err, HostError::Timeout { phase: "load", .. }));
-        // Drained: the next load succeeds.
         host.load("m2", "darkmux:m2", 8_000, deadline()).expect("scripted failure drained");
-        // Unload failure scripting mirrors it.
         host.fail_next_unload = Some(HostError::CommandFailed { detail: "boom".into() });
         let target = OwnedTarget::claim("darkmux:m", None).unwrap();
         assert!(host.unload(&target, deadline()).is_err());
