@@ -1,49 +1,5 @@
-//! Dependency-graph scheduler (#1230 Packet 2, revised #1341).
-//!
-//! **All real dependency/concurrency/data-flow lives at the Task level**
-//! (`Task::depends_on`) — see `types::Task`'s doc. Phase is strictly
-//! linear (ordered by `Mission::phase_ids` position, no dependency
-//! semantics of its own); Step is strictly linear within its Task
-//! (ordered by `Task::step_ids` position, no dependency semantics of its
-//! own either). `run_step_graph` is the actual DAG executor: compute every
-//! currently-ready Step (Task-aware — see `step_is_ready`), fan them out
-//! through Packet 1's `run_bounded` (one `run_bounded` call = one "wave"
-//! of concurrently-runnable work), flush results, recompute readiness,
-//! repeat until nothing is ready and nothing is left `Planned`.
-//!
-//! # Seat classes (#1230 Packet 3; made exhaustive in #2394)
-//!
-//! `run_bounded` wants to know, per job, what that job CONSUMES, because
-//! that is what decides which track it runs on and under which ceiling.
-//! Each ready step's registered kind is asked exactly that, through the
-//! required `StepKind::seat` hook (`step_kinds::types`), which returns one
-//! of four `SeatClaim`s:
-//!
-//! - `LocalModel(Placement)` — gestalt-wave-planned, residency-lease
-//!   protected.
-//! - `UnmanagedEndpoint` — a call to an endpoint darkmux does not manage,
-//!   bounded by that endpoint's `limits.concurrent_calls`.
-//! - `NoModel` — dispatch-free, bounded by `dispatch_free_cap`.
-//! - `LocalModelUnresolved { reason }` — a local seat whose placement would
-//!   not resolve. Still fails OPEN (it runs, one at a time, as it
-//!   always has), never a hard error — but LOUDLY, via an `eprintln!` and a
-//!   `Warn` flow record naming the step and the reason.
-//!
-//! Packet 2 shipped this hardcoded to "unmanaged" for every step (storage +
-//! scheduler only, no production caller wiring a real dispatch chain through
-//! the graph yet); Packet 3 resolved it for real; #2394 made it exhaustive
-//! and removed the default, after the two-valued shape swept every
-//! dispatch-free step onto the hosted-endpoint track.
-//! `DispatchInternalStepKind` implements it via `step_kinds::
-//! resolve_local_placement` (role→profile→`select_model`, mirroring the
-//! dispatch preflight's own resolution); `coder_phase`'s own
-//! `MissionCoderStepKind`/`MissionVerifyStepKind` do the same for the
-//! `mission.coder`/`mission.verify` kinds. `dispatch.single_shot`'s
-//! residency (the review's probe/judge seats) is left at the default
-//! (`None` → `Unmanaged`) — Packet 4's job, once real concurrent local
-//! seats exist to benefit from it; today's linear graphs (coder_phase's
-//! 3-step chain) never have more than one step ready per wave, so the
-//! classification is correctness/observability, not a measured speedup.
+//! Dependency-graph scheduler: Tasks carry every dependency, Steps run in `step_ids` order, and each
+//! ready set runs as one `run_bounded` wave on the track its kind's `seat` claims. Why: #1341, #2394.
 
 use crate::run_record::StepRecord;
 use crate::step_kinds::StepKindRegistry;
@@ -56,26 +12,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-// ─── Task dependency cycle detection (graph-load-time) (#1341) ────────
-//
-// (#1341 — reaches back into Packet 2) The generic `DependencyNode`/
-// `is_ready`/`reachable`/`PhaseNode` machinery this module used to define
-// is GONE: Phase is now strictly linear (ordered purely by
-// `Mission::phase_ids` position, no `depends_on` of its own — see
-// `types::Phase`'s doc) and Step has no `depends_on` either (ordered by
-// `Task::step_ids` position). The only real graph left is Task-level
-// (`Task::depends_on`), handled by the direct functions below — Phase's
-// "is this the next runnable one"/"is this unreachable" questions
-// (`coder_phase::select_phase`, `mission_status::unreachable_phase_drifts`)
-// are now simple linear scans over `Mission::phase_ids`, needing no
-// graph-walking trait at all.
 
-/// Rejects a `Task` graph containing a `Task.depends_on` cycle with a
-/// clear error naming the cycle, rather than letting `run_step_graph` hang
-/// forever waiting for a Task that can never become ready. Task-level now
-/// (#1341 moved ALL cross-Step dependency declaration up to
-/// `Task.depends_on` — Steps within one Task are ordered purely by
-/// `step_ids` position, which is structurally acyclic by construction).
+/// Rejects a `Task.depends_on` cycle up front, naming it, so `run_step_graph` cannot wait forever (#1341).
 pub fn detect_cycles(tasks: &BTreeMap<String, Task>) -> Result<()> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Color {
@@ -103,9 +41,7 @@ pub fn detect_cycles(tasks: &BTreeMap<String, Task>) -> Result<()> {
         colors.insert(id.to_string(), Color::Gray);
         path.push(id.to_string());
         if let Some(task) = tasks.get(id) {
-            // (#1619) `reads` is an ordering relation too — a reads loop is
-            // exactly as unschedulable as a depends_on loop, so the cycle
-            // walk covers the union.
+            // (#1619) `reads` orders like `depends_on`, so the cycle walk covers the union.
             for dep in task.depends_on.iter().chain(task.reads.iter()) {
                 visit(dep, tasks, colors, path)?;
             }
@@ -124,15 +60,9 @@ pub fn detect_cycles(tasks: &BTreeMap<String, Task>) -> Result<()> {
     Ok(())
 }
 
-// ─── Shared-workdir concurrency warning (#1341) ────────────────────────
 
-/// Warn (never reject — "concurrency with responsibility": the system
-/// informs, it doesn't block) when two Tasks share a non-empty `workdir`
-/// and are NOT dependency-related to each other (directly or transitively,
-/// in EITHER direction) — meaning they could run CONCURRENTLY against the
-/// same workspace (e.g. two coder dispatches both pointed at the same git
-/// worktree). Loud, named, surfaced in `SchedulerReport.warnings`; never
-/// blocks the run.
+/// Warns, never rejects, when two Tasks share a `workdir` and no dependency orders them, so they
+/// could run concurrently against one workspace (#1341).
 pub fn shared_workdir_warnings(tasks: &BTreeMap<String, Task>) -> Vec<String> {
     let mut warnings = Vec::new();
     let ids: Vec<&String> = tasks.keys().collect();
@@ -159,8 +89,6 @@ pub fn shared_workdir_warnings(tasks: &BTreeMap<String, Task>) -> Vec<String> {
     warnings
 }
 
-/// `true` iff `from` depends on `target`, directly or transitively, via
-/// `Task.depends_on` edges.
 fn task_depends_transitively(from: &Task, target: &str, tasks: &BTreeMap<String, Task>) -> bool {
     let mut stack: Vec<&str> =
         from.depends_on.iter().chain(from.reads.iter()).map(String::as_str).collect();
@@ -181,13 +109,8 @@ fn task_depends_transitively(from: &Task, target: &str, tasks: &BTreeMap<String,
     false
 }
 
-// ─── Task-derived status + Step readiness (#1341) ──────────────────────
 
-/// A Task's status is DERIVED from its steps, never a stored field:
-/// `Error` if any step errored, `Abandoned` if any step is abandoned (and
-/// none errored), `Complete` iff every step is `Complete` (and it has at
-/// least one), `Running` if any step is running, else `Planned`.
-/// Recomputed fresh every readiness pass — a Task never goes stale.
+/// A Task's status is derived from its steps, never stored, so it never goes stale.
 fn task_status(task: &Task, steps: &BTreeMap<String, Step>) -> NodeStatus {
     let statuses: Vec<NodeStatus> =
         task.step_ids.iter().filter_map(|id| steps.get(id)).map(|s| s.status).collect();
@@ -196,9 +119,7 @@ fn task_status(task: &Task, steps: &BTreeMap<String, Step>) -> NodeStatus {
     } else if statuses.contains(&NodeStatus::Abandoned) {
         NodeStatus::Abandoned
     } else if statuses.contains(&NodeStatus::Unknown) {
-        // (#3035) A step status this build does not know: the task is neither
-        // complete (the all-Complete test below is never reached) nor
-        // runnable, and no dependent counts it as satisfied.
+        // (#3035) An unknown step status: the task is neither complete nor runnable, and satisfies no dependent.
         NodeStatus::Unknown
     } else if !statuses.is_empty() && statuses.iter().all(|s| *s == NodeStatus::Complete) {
         NodeStatus::Complete
@@ -209,16 +130,8 @@ fn task_status(task: &Task, steps: &BTreeMap<String, Step>) -> NodeStatus {
     }
 }
 
-/// (#3073) Gate resolution blocks this thread for as long as the operator
-/// takes (a tty prompt, an ACP round trip), so a gated ready step waits one
-/// pass behind ungated ready siblings: it stays `Ready`, is recorded in
-/// `deferred`, and is asked on the next pass, where it joins the wave.
-///
-/// ONE pass, not until nothing ungated is left: held behind every ungated
-/// ready step, a gated step sitting beside a long independent chain would be
-/// asked only once the chain ended (gated a -> a2 beside b1 -> b2 -> b3 took
-/// five passes where three suffice). A pass with no ungated step asks every
-/// gated one at once, as before.
+/// (#3073) Gate prompts block this thread, so a gated ready step waits one pass behind ungated
+/// siblings; one pass only, so a long independent chain cannot starve it.
 fn ungated_first(ready_ids: Vec<String>, steps: &BTreeMap<String, Step>, deferred: &mut HashSet<String>) -> Vec<String> {
     let is_ungated = |id: &String| steps.get(id).is_some_and(|s| s.gate.is_none());
     if !ready_ids.iter().any(is_ungated) {
@@ -227,22 +140,8 @@ fn ungated_first(ready_ids: Vec<String>, steps: &BTreeMap<String, Step>, deferre
     ready_ids.into_iter().filter(|id| is_ungated(id) || !deferred.insert(id.clone())).collect()
 }
 
-/// `true` iff `step` is ready to run: itself `Planned`, AND —
-/// - if it's the FIRST step of `task` (or `task.step_ids` doesn't list it
-///   at all — defensive): every Task named in `task.depends_on` OR
-///   `task.reads` (#1619 — the ledger relation orders identically)
-///   satisfies `task.run_on` (#2310 P4, see [`dependency_satisfies_run_on`]
-///   — defaults to requiring `task_status(..) == Complete`, same as
-///   pre-#2310);
-/// - otherwise (a later step in a multi-step Task): the step immediately
-///   before it in `task.step_ids` is `Complete`.
-///
-/// A Task whose dependency chain includes a dead ancestor status its own
-/// `run_on` doesn't accept never satisfies the first branch — its steps
-/// simply never become ready, the same "stays `Planned` forever" terminal
-/// shape the pre-#1341 `reachable`-gated design had, now emerging
-/// naturally from this fixed-point check rather than a separate
-/// reachability pre-pass.
+/// A first step waits on every `depends_on`/`reads` Task satisfying `run_on` (#1619, #2310); a later
+/// step waits on its predecessor. A dead ancestor leaves the steps `Planned` forever.
 fn step_is_ready(
     step: &Step,
     task: &Task,
@@ -257,11 +156,7 @@ fn step_is_ready(
             .get(&task.step_ids[i - 1])
             .map(|s| s.status == NodeStatus::Complete)
             .unwrap_or(false),
-        // (#1619) `reads` joins `depends_on` in readiness: a task can no
-        // more start before an output it READS exists than before an
-        // explicit dependency completes. This is what lets the ledger
-        // relation carry data without a rendered edge and stay correct —
-        // ordering is enforced HERE, not by the graph drawing.
+        // (#1619) A task cannot start before an output it reads exists; ordering is enforced here.
         _ => task
             .depends_on
             .iter()
@@ -275,21 +170,8 @@ fn step_is_ready(
     }
 }
 
-/// (#2310 P4/P4a) Does a dependency's DERIVED `task_status` satisfy the
-/// DEPENDENT task's declared `run_on`? `run_on` names which of the
-/// dependency's TERMINAL statuses count as "done enough to proceed" —
-/// `"complete"` accepts `NodeStatus::Complete`; `"error"` additionally
-/// accepts EITHER `NodeStatus::Error` OR `NodeStatus::Abandoned`.
-/// `Abandoned` is folded into the `"error"` literal deliberately, never a
-/// separate `"abandoned"` literal a document could name on its own
-/// (`MissionConfig::validate` only recognizes `"complete"`/`"error"`):
-/// under `cascade_abandon`'s design (#2310 P4a), a task only ever reaches
-/// `Abandoned` as the TRANSITIVE consequence of some ancestor's `Error` —
-/// there is no scenario where an operator would want to accept the
-/// cascade's own shadow without also accepting the `Error` that caused
-/// it. `Planned`/`Running` (non-terminal) never satisfy any `run_on`
-/// value — neither is ever produced by this match, so the exhaustive
-/// `match` below has no catch-all default to silently paper over one.
+/// (#2310) `"error"` accepts `Error` and `Abandoned` alike: an abandon is always an ancestor's error
+/// cascading. Non-terminal statuses satisfy nothing.
 fn dependency_satisfies_run_on(dep_status: NodeStatus, run_on: &[String]) -> bool {
     match dep_status {
         NodeStatus::Complete => run_on.iter().any(|s| s == "complete"),
@@ -299,19 +181,8 @@ fn dependency_satisfies_run_on(dep_status: NodeStatus, run_on: &[String]) -> boo
     }
 }
 
-/// (#2310 fix-loop C3 / S4-3) The step of `task` whose own outcome MADE
-/// the task's derived status what it is — the step whose `output` is the
-/// honest thing to forward to a downstream dependent:
-/// - `Complete` → the LAST step (the task's final product; unchanged from
-///   the pre-fix `step_ids.last()` rule, which is why every default-
-///   `run_on` consumer sees byte-identical inputs).
-/// - `Error` → the FIRST errored step (`task_status` reads `Error` off
-///   ANY errored step, so that step IS the cause; the task's later steps
-///   are `Planned` forever by `step_is_ready`'s intra-task rule).
-/// - `Abandoned` → the first abandoned step carrying output, which
-///   `cascade_abandon` wrote as the ORIGIN's `"<step-id>: <reason>"` — so
-///   the true root cause travels one more hop without re-wrapping.
-/// - `Planned`/`Running` → `None` (nothing terminal to forward).
+/// (#2310, #2352) The step whose outcome made the task's status: the last for `Complete`, the first
+/// errored for `Error`, the first abandoned with output for `Abandoned`.
 fn terminal_source_step<'a>(
     task: &Task,
     status: NodeStatus,
@@ -335,81 +206,25 @@ fn terminal_source_step<'a>(
     }
 }
 
-// ─── Input gathering (#1341 — Task-aware) ──────────────────────────────
 
-/// The `input` map `step`'s job should receive:
-/// - One entry per `task.depends_on` OR `task.reads` (#1619 — deduped when
-///   both name the same task) Task id whose LAST step is `Complete` and has
-///   recorded `output`, keyed by that dependency TASK's id (#1341 — Task is
-///   the dependency-declaring unit; see `Task::depends_on`'s doc). **Every**
-///   step of `task` receives these entries, not just the first — a Task's
-///   declared `depends_on`/`reads` describe what the Task as a whole reads,
-///   and that's visible to whichever step is running (#2310 P2a; see this
-///   change's note below).
-/// - If `step` is NOT the first step of `task`: one MORE entry — the
-///   immediately-previous SAME-TASK step's `output` (if `Complete`), keyed
-///   by that step's id. This is ADDITIVE to the `depends_on`/`reads` entries
-///   above, never a replacement for them.
-///
-/// A dependency that's `Complete` but has no recorded `output` (a step
-/// kind that legitimately produces none) is omitted, not stubbed with an
-/// empty string.
-///
-/// (#2310 P2a) Before this change, a later step in a multi-step Task saw
-/// ONLY its same-task predecessor's output — the Task's own
-/// `depends_on`/`reads` reached exclusively the Task's FIRST step, so a
-/// second (or third) step had no way to see what the Task declares it
-/// reads. That forced awkward workarounds (carrying an upstream value
-/// forward through every same-task step's own `output` just so a later
-/// step could see it again). The rule now: a later step gets the SAME
-/// `depends_on`/`reads` entries the first step would, PLUS its own
-/// predecessor's output. First steps are unchanged (they had no
-/// predecessor to chain from). A consumer keyed on `input.len() == 1` to
-/// infer "there is exactly one predecessor" (e.g. `dispatch.map`'s
-/// implicit single-dependency collection fallback) must instead prefer a
-/// known predecessor-step key when present — see
-/// `step_kinds::builtins::resolve_map_collection`.
-/// The map is a `BTreeMap`, so consumers that iterate every input (the
-/// `dispatch.internal` prompt blocks, `procedural.shell` env vars) see them in
-/// KEY order — a later step's predecessor entry sorts among the task-id
-/// entries by its step id, not last.
+/// Every step gets its Task's `depends_on`/`reads` outputs keyed by task id (#1619, #2310); a later
+/// step also its predecessor's output keyed by step id. A dependency with no output is omitted.
 pub fn gather_inputs(
     step: &Step,
     task: &Task,
     tasks: &BTreeMap<String, Task>,
     steps: &BTreeMap<String, Step>,
 ) -> BTreeMap<String, String> {
-    // (#1619) `reads` entries deliver exactly like `depends_on` entries —
-    // the dependency task's LAST step output, keyed by that task's id. The
-    // BTreeMap collect dedups a task named in both relations (legal during
-    // config migration) to one entry. (#2310 P2a) This now feeds EVERY step
-    // of `task`, not just the first — see the fn doc.
-    // (#2310 P4a review fix M1) A dependency's output forwards when its
-    // TERMINAL status satisfies THIS task's own `run_on` — not only when
-    // it is literally `Complete`. Default `run_on` (`["complete"]`) keeps
-    // the pre-#2310 behavior byte-for-byte (only `Complete` ever
-    // satisfied it). A task declaring `"error"` also receives an `Error`
-    // or cascade-`Abandoned` dependency's `output` — which is exactly how
-    // the ORIGINATING failure's reason text (see `cascade_abandon`'s own
-    // doc) reaches a downstream report/summary task: without this, a
-    // task whose readiness `run_on` cascade-abandonment satisfies could
-    // still run with an EMPTY view of why, forced back to guessing from
-    // its own config wiring instead of the graph's own recorded reason.
+    // (#2310) A dependency's output forwards when its terminal status satisfies this task's `run_on`,
+    // so an `error` dependent receives the failure's reason.
     let mut inputs: BTreeMap<String, String> = task
         .depends_on
         .iter()
         .chain(task.reads.iter())
         .filter_map(|dep_task_id| {
             let dep_task = tasks.get(dep_task_id)?;
-            // (#2310 fix-loop C3 / S4-3 / #2352 item 2) Keyed on the
-            // dependency TASK's derived status and on the step that MADE it
-            // terminal — not on `step_ids.last()`. For a multi-step task
-            // whose FIRST step errored, the last step is still `Planned`
-            // (`step_is_ready`'s intra-task rule guarantees it can never
-            // run), so the old `last()` lookup forwarded nothing at all and
-            // a `run_on: ["error"]` dependent ran with an EMPTY view of why
-            // — the one thing the reason-forwarding contract above exists
-            // to prevent.
+            // (#2352) Keyed on the step that made the dependency terminal, not `step_ids.last()`, which stays
+            // `Planned` after a first-step error.
             let dep_status = task_status(dep_task, steps);
             if !dependency_satisfies_run_on(dep_status, &task.run_on) {
                 return None;
@@ -419,9 +234,6 @@ pub fn gather_inputs(
         })
         .collect();
 
-    // (#2310 P2a) A later step in a multi-step Task ALSO gets its
-    // immediately-previous same-task step's output, chained onto (never
-    // replacing) the `depends_on`/`reads` entries above.
     if let Some(i) = task.step_ids.iter().position(|id| id == &step.id) {
         if i > 0 {
             let prev_id = &task.step_ids[i - 1];
@@ -438,7 +250,6 @@ pub fn gather_inputs(
     inputs
 }
 
-// ─── The scheduler loop ─────────────────────────────────────────────────
 
 /// A step that completed but whose own work partly failed: see
 /// [`StepOutcome::degraded`].
@@ -448,110 +259,22 @@ pub struct DegradedStep {
     pub reason: String,
 }
 
-/// Summary of one `run_step_graph` call: which steps completed, which
-/// errored, and how many wave iterations it took. Steps left `Planned`
-/// at the end (possible only if their owning Task's dependency chain
-/// includes a dead — `Error`/`Abandoned` — Task) are NOT listed in either
-/// `completed` or `errored`; the caller can find them by scanning `steps`
-/// for lingering `NodeStatus::Planned` after the call returns. `warnings`
-/// carries non-fatal graph-shape findings computed up front (today: only
-/// `shared_workdir_warnings` — #1341) — "concurrency with responsibility":
-/// surfaced loud, never blocking.
+/// Summary of one `run_step_graph` call. Steps left `Planned` (a dead ancestor) appear in neither
+/// `completed` nor `errored`; `warnings` never block (#1341).
 #[derive(Debug, Default, Clone)]
 pub struct SchedulerReport {
     pub completed: Vec<String>,
-    /// Steps that completed with part of their own work failed
-    /// ([`StepOutcome::degraded`]): also in `completed`, since downstream
-    /// steps read their output, but a run's verdict must not read Clean over
-    /// them.
+    /// Steps that completed with part of their work failed: also in `completed`, but never read as Clean.
     pub degraded: Vec<DegradedStep>,
     pub errored: Vec<String>,
     pub iterations: usize,
     pub warnings: Vec<String>,
-    /// (#1877 item 3) One [`StepRecord`] per step that reached a terminal
-    /// transition through the LIVE `WaveSignal::StepTerminal` path, timed
-    /// with an `Instant` pair taken strictly around that step's own
-    /// `kind.run_streaming(...)` call on its own worker thread (see the
-    /// job closure below), so a sibling's duration in here is never
-    /// inflated by queueing or by a slower wave member. `items_in`/
-    /// `items_out` are always `None` — the scheduler observes that a step
-    /// ran and how long it took, never how many items it processed (that
-    /// is per-kind business semantics; see `run_record`'s module doc for
-    /// the full reconciliation-with-review argument).
-    ///
-    /// This field's `wall_ms` strictly CONTAINS a review step kind's own
-    /// reported `wall_ms` when both exist for the same step: the kind's
-    /// own record is computed and emitted BEFORE `run_streaming` returns;
-    /// this one is timed around that SAME call, from outside it, so it
-    /// can never be smaller. See `darkmux_lab::lab::review`'s "Timing: two
-    /// scopes, not one duplicated" module doc (#1877) for why that
-    /// containment is correct design, not duplication, and this file's own
-    /// `#1877` invariant test for where the `>=` relationship is pinned.
-    ///
-    /// This is NOT simply "every completed or errored step" — a step can
-    /// land in `errored` through THREE distinct no-live-terminal paths,
-    /// and only one of them streamed a real duration:
-    /// - A step whose `StepRunCtx` job PANICKED never streamed a
-    ///   terminal (it still lands in `errored`).
-    /// - A step whose LOCAL wave never even got to dispatch — either
-    ///   `plan_waves` refused its placement outright, or the wave's own
-    ///   `ensure_wave_loaded` failed to make it resident (see
-    ///   `concurrent_dispatch::run_local_waves`) — is pushed straight into
-    ///   the executor's results as an `Err` with no job closure ever
-    ///   having run, so it likewise never streamed a terminal.
-    ///
-    /// Both of the above reconcile through the SAME post-scope
-    /// `apply_step_terminal(..., None, ...)` call as the panic path (see
-    /// that function's own doc) — there is no honest per-step duration to
-    /// report for a step that never actually dispatched or never finished
-    /// its own `run_streaming` call, and this module never substitutes a
-    /// wave-clock number or a fabricated `0` in its place. So `errored`
-    /// can be, and in practice often is, larger than the set of steps
-    /// that have an entry here: a run where every dispatch step fails to
-    /// load its model (the machine cannot fit it) produces N `errored`
-    /// entries and an EMPTY `step_records` — nothing to render a timeline
-    /// from, and nothing in `errored` alone says why.
-    ///
-    /// Two more properties worth knowing before treating this as a
-    /// complete run log: (1) `run_step_graph` returns its `Result` via
-    /// `?` from a couple of points mid-loop (an unregistered step kind;
-    /// the wave-drain thread scope itself erroring) — either one discards
-    /// the WHOLE `SchedulerReport`, including the records of every step
-    /// that completed in EARLIER waves of the same call, and there is no
-    /// partial-report recovery on that path (see
-    /// `dispatch_as_crew_of_one::reconcile_on_error`, which cannot recover
-    /// them either). (2) The `Vec` is in COMPLETION order (arrival at the
-    /// live drain), not step-graph or wave order — concurrent siblings
-    /// finish in a genuinely nondeterministic sequence, so a consumer
-    /// rendering a timeline from this field should sort by whatever field
-    /// it actually needs ordered, not rely on `Vec` order.
-    ///
-    /// This is a NEW, additive field: no existing caller of
-    /// `run_step_graph` is required to read it, and none does yet (a
-    /// mission gets these BY CONSTRUCTION but is free to ignore the field
-    /// entirely, subject to the caveats above).
-    ///
-    /// **(#1877, final wiring step) This in-memory summary is no longer the
-    /// only surface.** `apply_step_terminal` also streams a `STEP_TIMING_
-    /// ACTION` (darkmux_flow::FlowAction::StepTiming) flow record for each entry, at the SAME
-    /// moment it is pushed here. See `step_timing_record`'s own doc for
-    /// the shape and `run_record.rs`'s module doc for why the flow stream,
-    /// not `MissionEnvelope`, is the destination. This closes the gap
-    /// point (1) above describes: a scheduler-level `Err` mid-run discards
-    /// the WHOLE in-memory `SchedulerReport` (including earlier waves'
-    /// completed records), but by then every one of those waves' records
-    /// has ALREADY reached the durable flow stream. The live emission
-    /// survives exactly the failure the in-memory summary cannot recover
-    /// from.
+    /// (#1877) One record per step that streamed a live terminal, timed around its own `run_streaming`; a
+    /// panicked or never-dispatched step has none. In completion order, and also streamed as flow records.
     pub step_records: Vec<StepRecord>,
 }
 
-/// The ids ready to run in the next wave. (#3074) Once a signal was observed
-/// only a kind that declares `runs_after_interrupt` (a record-only step that
-/// does no new work) is ready: the run ends without starting any other work, the
-/// steps still `Planned` stay `Planned` (the launcher's phase-exit sweep
-/// abandons them), and the launcher, which sees the same signal, closes the
-/// run as an error rather than a completed one.
+/// (#3074) After a signal only `runs_after_interrupt` kinds are ready; the launcher closes the run as an error.
 fn next_wave_ready_ids(
     steps: &BTreeMap<String, Step>,
     tasks: &BTreeMap<String, Task>,
@@ -569,52 +292,8 @@ fn next_wave_ready_ids(
         .collect()
 }
 
-/// Walk `steps` to completion: each iteration computes every currently-
-/// ready node, marks them `Running`, fans them out through Packet 1's
-/// `run_bounded` (one call = one wave — see the module doc's Residency
-/// section for why each job's track is the kind's own declaration), flushes each
-/// job's `StepOutcome` onto its Step (status + `output` + timestamps),
-/// emits step-lifecycle bookend records through `emit`, and recomputes
-/// readiness. Stops when nothing is ready (either the graph finished, or
-/// every remaining `Planned` step's owning Task depends, directly or
-/// transitively, on a dead Task — see `step_is_ready`).
-///
-/// `tasks` is the FULL Task map (#1341 — dependency/concurrency/data-flow
-/// all live at Task level now; see `Task`'s doc): readiness, cycle
-/// detection, and `input` gathering all resolve through it. A Step whose
-/// `task_id` has no entry in `tasks` (a caller that never registered one —
-/// e.g. a scheduler-level test exercising pure Step scheduling with no
-/// Task-assignment concerns) falls back to a synthetic single-step Task
-/// with no dependencies (always immediately ready) rather than erroring —
-/// a SCHEDULING CONVENIENCE for Task-agnostic callers, not license to skip
-/// building real Tasks in production; every production caller in this
-/// codebase always builds a real, persisted Task per Step.
-///
-/// Rejects a cyclic Task graph up front via `detect_cycles` rather than
-/// looping forever on a Task that can never become ready.
-///
-/// Argument count exceeds clippy's default threshold (9 vs 7) since #1360's
-/// `host_factory` addition and #1397's `persist` addition — mirrors the
-/// same accepted trade-off as `WorkloadProvider::run()`'s own
-/// `#[allow(clippy::too_many_arguments)]`: each parameter is inherent to
-/// the call (graph state, planning inputs, the emission sink, the
-/// injectable host, now the durable-persistence hook), not incidental
-/// bloat.
-///
-/// `persist` (#1397 — "persist step transitions at transition time") is
-/// called with the step's OWN post-flip state at each of the three status
-/// transitions this loop performs (`Planned` -> `Running` at dispatch,
-/// `Running` -> `Complete`/`Error` at completion) — immediately after the
-/// matching `emit(step_lifecycle_record(...))` call, so a durable step
-/// file and its flow-record announcement land together. This closes the
-/// mid-run blind window a page opened between transitions used to see: the
-/// pre-#1397 pattern (every caller bulk-`save_step`ing only AFTER
-/// `run_step_graph` returns) left `graph.json` truthfully `planned` for
-/// the ENTIRE run and only jumped to the final state all at once when the
-/// caller's post-run loop ran. A no-op closure (`&mut |_| {}`) is a valid
-/// `persist` for callers with no durable Step storage (most scheduler unit
-/// tests) — the bulk end-of-run save loops every production caller already
-/// runs stay in place as a cheap idempotent reconcile, not the only write.
+/// Walk `steps` to completion, one `run_bounded` wave per ready set, until nothing is ready. A step with
+/// no Task gets a synthetic one; `persist` is called at each transition, right after its emit (#1397).
 #[allow(clippy::too_many_arguments)]
 pub fn run_step_graph(
     // The run this graph is: every record the scheduler emits, and every
@@ -628,46 +307,12 @@ pub fn run_step_graph(
     host_factory: &(dyn Fn() -> Box<dyn ModelHost> + Sync),
     emit: &mut dyn FnMut(FlowRecord),
     persist: &mut dyn FnMut(&Step),
-    // (#1684 Packet 2) The operator sign-off gate handler — mirrors
-    // `persist`'s caller-supplied-seam shape immediately above. Invoked
-    // (via `gate::resolve_gate`) for every READY step whose `gate` field
-    // is `Some("operator")`, BEFORE that step ever flips `Planned` ->
-    // `Running` — the check happens synchronously on this (the main)
-    // thread, once per gated ready step, before this wave's jobs are
-    // built, so a blocking handler (a tty prompt, an ACP `session/
-    // request_permission` round-trip) can never race a sibling step's
-    // dispatch. A step whose gate DECLINES never runs at all: it goes
-    // straight from `Planned` to `Error` (see the wave loop below), and
-    // every downstream dependent skips it exactly like any other failed
-    // step. `None` is a valid, fail-CLOSED default (see `gate::
-    // resolve_gate`'s own doc) — production callers with no gated steps
-    // in their own graphs (the review driver, `dispatch_as_crew_of_one`,
-    // most scheduler unit tests) pass `None`.
-    //
-    // (#1684 QA CONSIDER) The gate pass runs SERIALLY over every ready
-    // step BEFORE any of this wave's jobs are built — a gated step ready
-    // alongside N ungated siblings in the SAME wave holds all N of them
-    // waiting behind the operator's decision, not just the gated one. This
-    // is a deliberate simplicity trade-off (no per-step concurrent gate
-    // resolution in Packet 2), not an oversight: answering the dialog is
-    // on the critical path of every sibling in that wave.
+    // (#1684) The operator sign-off handler, resolved serially on this thread before a wave's jobs are
+    // built, so a gated step holds its wave's siblings; `None` fails closed.
     mut gate: Option<&mut crate::gate::GateHandler<'_>>,
-    // (#1442 ship-2b) Optional dispatch interceptor threaded into every
-    // step's `StepRunCtx` — `None` on every production path; a test
-    // harness passes `Some` so `dispatch.map` items dispatch through the
-    // caller's mock ON THE WORKER THREAD (see `MapDispatchOverride`'s doc
-    // for why a thread-local seam structurally cannot serve here).
+    // (#1442) Test-only dispatch interceptor for `dispatch.map` items on the worker thread; `None` in production.
     dispatch_override: Option<crate::step_kinds::MapDispatchOverride>,
-    // (#1530 Packet 1) The CALLER-SEED path onto the run-scoped
-    // `ArtifactBus`: named values the caller already owns (a pre-stamped
-    // envelope, a run-level context) that no `Port::artifact` factory can
-    // produce, because a factory is a plain context-free `fn` (see
-    // `Port`'s doc). Applied AFTER the `provides()` pre-scan below
-    // materializes every declared `Artifact` port's default — a caller
-    // seed OVERWRITES that default for its name (`ArtifactBus::seed`),
-    // never the reverse, so a migrated `StepKind` still gets a valid
-    // (if unstamped) artifact even when a caller seeds nothing. Every
-    // pre-#1530-Packet-1 caller passes `&[]` here — zero behavior change.
+    // (#1530) Caller seeds onto the `ArtifactBus`, applied over the `provides()` defaults; a seed always wins.
     seed_artifacts: &[(&'static str, std::sync::Arc<dyn std::any::Any + Send + Sync>)],
 ) -> Result<SchedulerReport> {
     detect_cycles(tasks)?;
@@ -677,17 +322,7 @@ pub fn run_step_graph(
         ..Default::default()
     };
 
-    // (#1530 Packet 0) Materialize the run-scoped `ArtifactBus` ONCE, on
-    // this main thread, BEFORE the wave loop below ever spawns a worker —
-    // the same "build fully, then treat as read-only across the thread
-    // boundary" discipline, applied
-    // here up front since a `Port::Artifact` declaration is STATIC (a
-    // property of the `StepKind` impl, not of any one step's config), so
-    // every artifact this graph could ever need is knowable before the
-    // first step runs. Scans only the KINDS ACTUALLY USED by steps in
-    // THIS graph (not every kind in the registry) — a registry can hold
-    // kinds this particular graph never references, and those should
-    // never pay to materialize an artifact nothing here will read.
+    // (#1530) Built once on this thread before any worker spawns, from only the kinds this graph uses.
     let mut bus = crate::step_kinds::ArtifactBus::new();
     {
         let mut seen_kind_ids: HashSet<&str> = HashSet::new();
@@ -695,11 +330,7 @@ pub fn run_step_graph(
             if !seen_kind_ids.insert(step.kind.as_str()) {
                 continue;
             }
-            // A step whose `kind` isn't registered is a real error, but
-            // this pre-scan isn't the place to raise it — the ordinary
-            // `kinds.get(...)` lookup inside the wave loop below already
-            // does that with full step-id context (`with_context_step`).
-            // Here, an unresolvable kind simply contributes no ports.
+            // An unregistered kind contributes no ports; the wave loop raises it with the step id.
             if let Ok(kind) = kinds.get(&step.kind) {
                 for port in kind.provides() {
                     if let crate::step_kinds::PortKind::Artifact(factory) = port.kind {
@@ -709,28 +340,12 @@ pub fn run_step_graph(
             }
         }
     }
-    // (#1530 Packet 1) Merge the caller's seeds OVER the `provides()`
-    // defaults just materialized — see `seed_artifacts`'s own doc on this
-    // parameter for why a caller-seed always wins.
     for (name, value) in seed_artifacts {
         bus.seed(name, value.clone());
     }
 
-    // (#1530) COMPOSITION CHECK: every declared `requires()` Artifact port
-    // must actually be on the bus by now.
-    //
-    // Until this existed, `requires()` was declared by nine kinds and read
-    // by nothing — decorative. That is what made the kinds' own
-    // `.expect("… seeds this artifact before the graph runs")` calls
-    // load-bearing: a graph that composed a kind whose artifact nobody
-    // provides or seeds reached `run_streaming` and panicked mid-run, after
-    // the mission had minted and (for coder-phase) a worktree existed.
-    //
-    // Generalizing the graph is what made that reachable: an operator can
-    // now mix kinds across configs freely, so "this kind needs an artifact
-    // this graph never supplies" is an ordinary authoring mistake rather
-    // than an impossible one. Catch it HERE — before any step runs, naming
-    // the artifact, the kinds that need it, and how it gets supplied.
+    // (#1530) Every `requires()` Artifact port must be on the bus before any step runs, or a kind's
+    // `.expect` would panic mid-run.
     {
         let mut unmet: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
         let mut unregistered: Vec<String> = Vec::new();
@@ -749,14 +364,7 @@ pub fn run_step_graph(
                         }
                     }
                 }
-                // (#1530) An UNREGISTERED kind contributes no `provides()` to
-                // the pre-scan above, so it can make a sibling's requirement
-                // look unmet — e.g. a stale user-tier config still naming
-                // a Tier-3 kind loses that kind's ports and the operator gets a
-                // "nothing provides <port>"
-                // instead of "unknown step kind". Track them so the message can
-                // name the real cause rather than misdirecting — which is the
-                // whole point of this change.
+                // (#1530) Track unregistered kinds so the message names the real cause, not a missing port.
                 Err(_) => unregistered.push(step.kind.clone()),
             }
         }
@@ -797,21 +405,8 @@ pub fn run_step_graph(
             break;
         }
 
-        // (#1684 Packet 2) Evaluate every ready step's operator sign-off
-        // gate BEFORE it ever flips to `Running` — see this parameter's
-        // own doc above and `gate::resolve_gate`. A step whose gate
-        // Declines is removed from `ready_ids` here and never reaches the
-        // `Running` flip below, never dispatches, and never invokes
-        // `kinds.get(...)`/`run_streaming` — it fails exactly like a step
-        // that was invalid before it ever ran. `apply_step_terminal` is the
-        // SAME function the wave-drain path below uses for a real
-        // dispatch's `Err` outcome, so a declined step is byte-for-byte
-        // indistinguishable, downstream, from any other failed step: same
-        // `NodeStatus::Error`, same `report.errored` membership, same
-        // "step error" flow record, same durable `persist` call, same
-        // "downstream dependent never becomes ready" consequence via
-        // `step_is_ready`/`task_status`.
-        // (#3073) A gated step waits one pass behind an ungated ready sibling.
+        // (#1684) Gate every ready step before it flips `Running`; a decline ends it through `apply_step_terminal`
+        // like any failed step. (#3073) A gated step waits one pass behind an ungated ready sibling.
         let ready_ids = ungated_first(ready_ids, steps, &mut gate_deferred);
         let ready_ids: Vec<String> = {
             let mut approved: Vec<String> = Vec::with_capacity(ready_ids.len());
@@ -822,12 +417,7 @@ pub fn run_step_graph(
                     .cloned()
                     .unwrap_or_else(|| synthetic_task(&step_snapshot));
                 let facts = gather_inputs(&step_snapshot, &task_snapshot, tasks, steps);
-                // (#1684 QA CONSIDER) `resolve_gate` can block for an
-                // arbitrarily long time (a tty prompt, an ACP round trip)
-                // — the completion timestamp below is sampled AFTER it
-                // returns, never before the loop starts, so a step
-                // declined after a five-minute dialog doesn't carry a
-                // `completed_ts` from five minutes in the past.
+                // (#1684) Stamped after `resolve_gate` returns, which can block for minutes.
                 match crate::gate::resolve_gate(&step_snapshot, &facts, gate.as_deref_mut()) {
                     None | Some(crate::gate::GateDecision::Approved) => approved.push(id),
                     Some(crate::gate::GateDecision::Declined { reason }) => {
@@ -853,41 +443,8 @@ pub fn run_step_graph(
             approved
         };
 
-        // (#2614) The `--resume-from` checkpoint gate: for every
-        // gate-approved ready step, on this main thread, strictly BEFORE
-        // `jobs` is built below (the structure `plan_waves`/
-        // `ensure_wave_loaded` draw their placements from).
-        //
-        // `dispatch.internal`'s own in-body copy
-        // (`dispatch_internal::dispatch`'s `validate_resume_checkpoint`
-        // call) sits behind `run()`, which `ensure_wave_loaded` (inside
-        // `run_bounded`, further down) already runs BEFORE any step body
-        // executes. #2585 fixed this ONLY on `darkmux dispatch`'s own
-        // crew-of-one path, so a mission config or the panel staffing a
-        // `dispatch.internal` step with `resume_from` in its config still
-        // paid the full residency cost (evict + load tens of gigabytes)
-        // before being refused, and the error named a model load rather
-        // than the checkpoint that caused it. `kind.resume_precheck` is
-        // asked of the kind, never a parallel guess at what
-        // `dispatch.internal` reads off `step.config`; see that method's own
-        // doc for why it deliberately does NOT validate the working
-        // directory itself (only
-        // `dispatch_internal::validate_resume_checkpoint_content`, the
-        // workdir-independent half): a mission graph's workdir can
-        // legitimately be a path a still-earlier step in the same run
-        // materializes. Defaults to `Ok(())` for every kind that never reads
-        // `resume_from`, every kind except `dispatch.internal` today.
-        //
-        // Filtering here, before `jobs` is built, means a refused step's
-        // placement is never handed to `plan_waves` at all: the step is
-        // dropped from THIS wave exactly like a declined operator gate above
-        // (`apply_step_terminal`, identical terminal shape), and every OTHER
-        // ready step in the same wave is unaffected. Resume validity is a
-        // per-STEP decision, so failing only the offending step (loud, via
-        // its own terminal error) keeps an unrelated sibling from being held
-        // hostage, the same "fail the one step, not the batch" precedent the
-        // gate-decline filter above and `ensure_wave_loaded`'s own
-        // per-placement refusal both establish.
+        // (#2614) Refuse a bad `--resume-from` checkpoint before `jobs` is built, so its placement never loads
+        // and only the offending step fails.
         let ready_ids: Vec<String> = {
             let mut approved: Vec<String> = Vec::with_capacity(ready_ids.len());
             for id in ready_ids {
@@ -896,22 +453,13 @@ pub fn run_step_graph(
                     .get(&step_snapshot.task_id)
                     .cloned()
                     .unwrap_or_else(|| synthetic_task(&step_snapshot));
-                // An UNREGISTERED kind cannot be asked, and cannot
-                // dispatch either: the job-building loop below resolves the
-                // same id with `?`, which aborts the whole graph run before
-                // any placement reaches `plan_waves`. Nothing loads, so
-                // there is nothing to gate — let that loop own the error
-                // rather than duplicating its message here.
+                // An unregistered kind: the job-building loop below owns that error, and nothing loads before it.
                 let Ok(kind) = kinds.get(&step_snapshot.kind) else {
                     approved.push(id);
                     continue;
                 };
                 let input = gather_inputs(&step_snapshot, &task_snapshot, tasks, steps);
-                // The same run-scoped `ArtifactBus` `seat()` and
-                // `run_streaming` read below — `mission.coder` resolves its
-                // role from it, so the gate must see it too. No emitter
-                // (this filter emits through `apply_step_terminal`, not
-                // through a wave channel that does not exist yet).
+                // The run's `ArtifactBus`, since `mission.coder` resolves its role from it.
                 let ctx = crate::step_kinds::StepRunCtx::new(
                     run.clone(),
                     None,
@@ -943,12 +491,7 @@ pub fn run_step_graph(
         };
 
         if ready_ids.is_empty() {
-            // Every step ready this wave was gate-declined or refused its
-            // own `resume_precheck` (#2614) — nothing left to run THIS wave,
-            // but a later wave may still have work (a sibling task the
-            // decline/refusal didn't touch). Loop back to `step_is_ready`
-            // rather than falling through the empty-wave machinery below
-            // for no reason.
+            // Every ready step was declined or refused (#2614): loop back, a later wave may still have work.
             report.iterations += 1;
             continue;
         }
@@ -957,54 +500,12 @@ pub fn run_step_graph(
         for id in &ready_ids {
             let step = steps.get_mut(id).expect("id came from `steps` itself");
             step.status = NodeStatus::Running;
-            // (#2517) `started_ts` is deliberately NOT stamped here. This
-            // loop flips EVERY ready step in the wave to `Running` at once
-            // — that's still correct (see this field's own doc on `Step`
-            // for the status-vs-timestamp distinction #2517 draws) — but
-            // stamping a shared `now_unix()` here for every step is
-            // exactly the bug: a wave can hold more ready steps than the
-            // concurrency cap, so most of them don't actually dispatch
-            // until much later. `started_ts` is instead stamped from
-            // inside each step's own job closure, right before its
-            // `run_streaming` call (`WaveSignal::StepDispatching`, handled
-            // in this function's drain loop below) — the instant it
-            // genuinely starts, not the instant it was admitted.
-            //
-            // (#2394) The `step start` record + `persist` moved DOWN into the
-            // classification loop below, so the record can carry
-            // `payload.seat_class` — what this step actually consumes. It is
-            // still emitted before anything runs, still paired immediately
-            // with its `persist`, and still carries this same post-flip state
-            // (the loop below emits from its own owned snapshot of it).
+            // (#2517) `started_ts` is stamped when each job actually dispatches, not at wave admission.
+            // (#2394) The `step start` record and `persist` live in the classification loop, to carry `seat_class`.
         }
-        // (#1442 gate C3, streaming) One channel per wave: every job's
-        // `StepRunCtx` holds a `Sender` clone, and the main thread drains the
-        // `Receiver` LIVE while `run_bounded` executes on a sibling scoped
-        // thread — so a step's per-item records reach `emit` (the scheduler's
-        // own sink, lab/fleet boundary already chosen by the caller) as they
-        // are produced, not batched at wave-drain. The step never touches the
-        // global flow sink directly; it emits THROUGH this seam.
-        //
-        // (#1451 gate) The channel is UNBOUNDED on purpose. The main thread
-        // drains it continuously (`rx.iter()` below) for the entire time the
-        // wave runs, so records do not accumulate without bound in practice.
-        // A BOUNDED channel would instead risk a worker thread BLOCKING on a
-        // full queue — a deadlock hazard here, because the SAME outer
-        // `thread::scope` both drains the receiver and joins the worker, so a
-        // producer stalled on backpressure could wedge the drain that would
-        // relieve it. `emit` is best-effort observability, never load-bearing
-        // control flow, so unbounded-with-continuous-drain is the right trade.
-        // (#1483 Bug 3) One channel per wave carrying BOTH live per-item flow
-        // records AND each step's OWN terminal transition (see `WaveSignal`).
-        // The main thread drains it and applies each `StepTerminal` the moment
-        // that step's job finishes — so a fast seat's node freezes without
-        // waiting for the wave's slowest sibling.
+        // (#1442, #1483) One unbounded channel per wave, drained live here: per-item records and each step's
+        // terminal. Bounded, a stalled producer could deadlock the drain in the same scope (#1451).
         let (tx, rx) = std::sync::mpsc::channel::<crate::step_kinds::WaveSignal>();
-        // Re-borrow immutably now that every ready step's status flip is
-        // recorded — `gather_inputs` needs `&steps`/`&tasks` (completed
-        // sibling/upstream outputs), and the job closures below need owned
-        // snapshots ('static, per `run_bounded`'s `Send + 'static` job
-        // contract).
         for (idx, id) in ready_ids.iter().enumerate() {
             let step_snapshot = steps.get(id).expect("just set to Running above").clone();
             let task_snapshot = tasks
@@ -1021,23 +522,9 @@ pub fn run_step_graph(
                 dispatch_override.clone(),
                 bus.clone(),
             );
-            // (#1230 Packet 3, reshaped by #2394) Per-step seat
-            // classification — see the trait doc on `StepKind::seat` and the
-            // module doc above. Every kind DECLARES what it consumes; there
-            // is no default and no catch-all, so a dispatch-free step is
-            // never mistaken for a hosted-endpoint dispatch again.
-            // (#1530 Packet 3a) `ctx` is built ABOVE this call so `seat()`
-            // can read the same run-scoped `ArtifactBus` `run_streaming` uses
-            // below. The borrow here ends before `ctx` moves into the job
-            // closure past this point.
+            // (#2394) Every kind declares what it consumes, with no default. (#1530) `ctx` is built above for the bus.
             let seat = kind.seat(&step_snapshot, &task_snapshot, &input, &ctx);
-            // (#2394 / #1509) A local seat we could not place still runs —
-            // fail-open, unchanged — but never quietly. It has just lost its
-            // #1487 residency-lease protection, so a concurrent darkmux
-            // command's `Exclusive` reconcile can evict its model
-            // mid-generation with no other signal at all. Both channels: the
-            // operator's terminal AND the durable flow stream, each naming
-            // the step and the reason.
+            // (#2394, #1509) Fail-open, never quietly: no lease, so warn on stderr and in the flow stream.
             if let crate::step_kinds::SeatClaim::LocalModelUnresolved { reason } = &seat {
                 eprintln!(
                     "darkmux: step `{}` (kind `{}`) claims a LOCAL model seat but its placement \
@@ -1048,42 +535,19 @@ pub fn run_step_graph(
                 );
                 emit(seat_unresolved_record(run, &step_snapshot, reason));
             }
-            // (#2394) The step's own start bookend, stamped with what it
-            // consumes. Paired with `persist` exactly as it was when both
-            // lived in the status-flip loop above.
+            // (#2394) The start bookend, stamped with what the step consumes, paired with `persist`.
             emit(step_start_record(run, &step_snapshot, seat.class()));
             persist(&step_snapshot);
-            // (#1483 Bug 3) The job wrapper's OWN handle on the wave channel,
-            // used to stream this step's terminal transition the instant its
-            // dispatch finishes. Distinct from the `ctx` clone (which carries
-            // the step's per-item records); both drop when this closure ends,
-            // so the channel still closes at wave-end exactly as before.
+            // (#1483) The wrapper's own sender for this step's terminal; drops with the closure.
             let term_tx = tx.clone();
             let job: crate::concurrent_dispatch::DispatchJob<StepJobResult> =
                 Box::new(move || {
-                    // (#2517) `Step::started_ts` is stamped from HERE — the
-                    // instant this job's own worker thread is actually
-                    // about to dispatch, queueing behind its endpoint's concurrency
-                    // already resolved — never at wave admission on the
-                    // main thread (the old bug: every ready step in a wave
-                    // shared ONE `now_unix()` stamped before any of them
-                    // had dispatched). The main thread applies it on
-                    // receipt (see the drain loop's `StepDispatching` arm)
-                    // and persists, so a mid-run page load sees the real
-                    // dispatch instant, not an admission-time guess.
+                    // (#2517) `started_ts` from the worker, at the real dispatch instant, never at wave admission.
                     let _ = term_tx.send(crate::step_kinds::WaveSignal::StepDispatching {
                         index: idx,
                         at: now_unix(),
                     });
-                    // (#1877 item 3) This step's OWN dispatch duration —
-                    // timed strictly around its `run_streaming` call, on
-                    // THIS job's own worker thread. Never derived from
-                    // `step.started_ts` (a whole-second `now_unix()` stamp,
-                    // too coarse for a millisecond-accurate duration) and
-                    // never a wall-clock around the whole wave — each
-                    // sibling gets its own `Instant` pair, so a fast step
-                    // sharing a wave with a slow one reports its own real
-                    // duration, not the wave's.
+                    // (#1877) Per-step duration around `run_streaming` on this worker, never the wave's clock.
                     let step_t0 = Instant::now();
                     let result =
                         kind.run(&step_snapshot, &task_snapshot, &input, &ctx);
@@ -1094,10 +558,7 @@ pub fn run_step_graph(
                         Ok(outcome) => {
                             let output = outcome.output;
                             let degraded = outcome.degraded;
-                            // Stream the terminal transition LIVE. The main
-                            // thread applies it (status + `completed_ts` +
-                            // lifecycle record + persist) on receipt, freezing
-                            // this seat's node while slower siblings run on.
+                            // Stream the terminal live so this node freezes while slower siblings run on.
                             let _ = term_tx.send(crate::step_kinds::WaveSignal::StepTerminal {
                                 index: idx,
                                 at,
@@ -1106,11 +567,7 @@ pub fn run_step_graph(
                                 flow_records: outcome.flow_records,
                                 degraded,
                             });
-                            // The returned value is consumed by `run_bounded`
-                            // for index accounting + panic reconciliation only;
-                            // the main thread already applied the transition
-                            // from the streamed signal, so return empty records
-                            // (they went live above) to avoid a double emit.
+                            // Records already went live; `run_bounded` uses this only for index accounting.
                             Ok((StepJobResult { output }, Vec::new()))
                         }
                         Err(e) => {
@@ -1133,52 +590,25 @@ pub fn run_step_graph(
             });
         }
 
-        // (#1442 gate C3) The scheduler holds NO sender past job-building —
-        // only the jobs' `StepRunCtx`s and their job wrappers do. When
-        // `run_bounded` finishes every job (each ctx + `term_tx` clone
-        // dropped), the channel closes and the drain loop below ends naturally.
-        // (#3195) The executor's own word on which steps wait for a slot:
-        // each writes `step.queue.wait` when queued and `step.queue.resume`
-        // when its dispatch begins. The hook holds a sender; it moves into
-        // the worker and drops when `run_bounded` returns, so the channel
-        // still closes at wave-end.
+        // (#1442) Only the jobs hold senders, so the channel closes when `run_bounded` finishes.
+        // (#3195) The queue hook's sender moves into the worker and drops with it.
         let waited: Mutex<HashSet<usize>> = Mutex::default();
         let on_queued = queue_hook(run, ready_ids.iter().map(|id| steps[id].clone()).collect(), &waited, tx.clone());
         drop(tx);
-        // Run the wave on a sibling scoped thread and drain its live signals on
-        // this (main) thread. `emit`/`persist`/`steps` stay main-thread-only
-        // (no `Send` bound needed on the caller's closures); the `Sender`s
-        // crossing into worker threads carry only owned `WaveSignal`s.
-        //
-        // (#1483 Bug 3) `applied` tracks which steps were already flushed live
-        // from a `StepTerminal` signal, so the post-scope reconcile only has
-        // to handle a step that produced NO terminal signal — never a normal
-        // completion. That is not only a job that PANICKED mid-wave
-        // (`run_bounded` synthesizes a terminal `Err` for it, #1452): a step
-        // whose local wave was refused by `plan_waves` or failed
-        // `ensure_wave_loaded` (see `concurrent_dispatch::run_local_waves`)
-        // is pushed straight into `run_bounded`'s results with no job
-        // closure ever having run, so it lands here too (#1877 item 3).
+        // (#1483) `applied` marks steps already flushed live; the reconcile handles only steps that streamed
+        // no terminal: a panic (#1452) or a refused or failed wave load (#1877).
         let mut applied: HashSet<usize> = HashSet::new();
         let results = std::thread::scope(|scope| {
-            // (#2632) Named, not `scope.spawn` — see
-            // `concurrent_dispatch::spawn_scoped_named`'s doc: every hop a
-            // job's DARKMUX_* env reads cross needs to propagate the test
-            // thread's name for the #2632 audit to attribute them.
+            // (#2632) Named so the env-read audit attributes this thread's reads.
             let worker = crate::concurrent_dispatch::spawn_scoped_named(scope, move || {
                 crate::concurrent_dispatch::run_bounded(
                     jobs,
                     facts,
                     est,
-                    // (#2394) Dispatch-free steps get their OWN ceiling.
-                    // Resolved here (not inside `run_bounded`) so the executor
-                    // stays a pure function of its arguments, exactly like
-                    // the endpoints' own concurrency, resolved per seat.
+                    // (#2394) Dispatch-free steps get their own ceiling, resolved here to keep `run_bounded` pure.
                     darkmux_types::config_access::dispatch_free_concurrency() as usize,
                     host_factory,
-                    // (#3514) Planned against this machine only when its
-                    // host's loads take this machine's memory, the host
-                    // made only when a local step needs one.
+                    // (#3514) Planned against this machine only when the host's loads take its memory.
                     None,
                     &on_queued,
                 )
@@ -1186,19 +616,7 @@ pub fn run_step_graph(
             for sig in rx.iter() {
                 match sig {
                     crate::step_kinds::WaveSignal::Record(rec) => emit(rec),
-                    // (#2517) The step's own dispatch is beginning right
-                    // now, on its own worker thread — apply the real
-                    // instant to the main thread's copy and persist it
-                    // immediately, so a mid-run page load (or a
-                    // freshly-opened graph snapshot) reflects it without
-                    // waiting for this step's terminal transition. Not
-                    // terminal: `index` is deliberately not added to
-                    // `applied` — the post-scope reconcile below still
-                    // needs to see this index if it never streams a
-                    // `StepTerminal` at all (a queued job whose local wave
-                    // was refused before its closure ever ran never
-                    // reaches this arm either, so its `started_ts` stays
-                    // honestly `None`).
+                    // (#2517) Apply and persist the real start instant now; not terminal, so the index stays out of `applied`.
                     crate::step_kinds::WaveSignal::StepDispatching { index, at } => {
                         let step = steps
                             .get_mut(&ready_ids[index])
@@ -1230,17 +648,8 @@ pub fn run_step_graph(
             worker.join().expect("run_bounded worker thread panicked")
         })?;
 
-        // (#1483 Bug 3) Reconcile only the indices that never streamed a
-        // terminal. Every normally-completed job already flipped its step
-        // live above, so its index is in `applied` and is skipped here. A
-        // panicked job left its step `Running`; `run_bounded` handed back a
-        // terminal `Err` for it (#1452), applied here as an error so the run
-        // fails loud rather than stranding the step. A step whose local wave
-        // never dispatched at all (refused by `plan_waves`, or the wave's
-        // `ensure_wave_loaded` failed) arrives here the same way, also as an
-        // `Err` with no job ever having run (#1877 item 3) — see this
-        // function's own errored-vs-step_records distinction above and
-        // `apply_step_terminal`'s doc.
+        // (#1483) Reconcile only indices that never streamed a terminal: a panic (#1452) or a wave that
+        // never dispatched (#1877), each applied as an error.
         let finished_at = now_unix();
         for (idx, outcome) in results {
             if applied.contains(&idx) {
@@ -1263,12 +672,7 @@ pub fn run_step_graph(
                 &mut *persist,
                 &id,
                 finished_at,
-                // Neither a panicked job's closure nor a step whose local
-                // wave never dispatched (refused / load-failed, #1877 item
-                // 3) reached the point where a real `wall_ms` exists — no
-                // honest duration to report, so no `StepRecord` (see
-                // `apply_step_terminal`'s own doc). It still lands in
-                // `report.errored` above.
+                // No real `wall_ms` exists for these, so no `StepRecord` (#1877).
                 None,
                 result,
                 flow_records,
@@ -1282,39 +686,12 @@ pub fn run_step_graph(
     Ok(report)
 }
 
-/// (#1483 Bug 3) Apply one step's terminal transition — status flip,
-/// `completed_ts`, batched flow records, the `step complete`/`step error`
-/// lifecycle record, and a durable `persist` — to `steps`/`report`. Shared by
-/// three callers: the gate-declined path (a step that never ran at all), the
-/// live per-seat drain (a `WaveSignal::StepTerminal` the moment a job
-/// finishes), and the post-scope reconcile — so all three flip a step
-/// identically. `at` is the step's own completion epoch (seconds); `result`
-/// is `Ok(output)` / `Err(message)`.
-///
-/// (#1877 item 3) `wall_ms` is `Some(duration)` ONLY from the live drain,
-/// where a real per-step `Instant` pair exists (see the job closure above).
-/// It is `None` from the other two callers, honestly:
-/// - A gate-declined step never dispatched at all — nothing to time.
-/// - The post-scope reconcile covers every index that never streamed a
-///   live terminal, which is NOT only a panicked job's synthesized `Err`
-///   (#1452): it also catches a step whose local wave was refused by
-///   `plan_waves` or failed `ensure_wave_loaded` (see
-///   `concurrent_dispatch::run_local_waves`), pushed straight into the
-///   executor's results with no job closure ever having run. None of
-///   these three sub-cases has a real duration recoverable — this
-///   function does not substitute a wave-clock number or a `0` in its
-///   place for any of them.
-///
-/// A [`crate::run_record::StepRecord`] is pushed onto `report.step_records`
-/// only when `wall_ms` is `Some` — so every entry there carries a genuine,
-/// per-step-measured duration, never a fabricated one.
+/// (#1483) One step's terminal transition, shared by the gate-decline path, the live drain and the
+/// reconcile. (#1877) Only the live drain has a real `wall_ms`, and only then is a `StepRecord` pushed.
 #[allow(clippy::too_many_arguments)]
 fn apply_step_terminal(
     run: &RunId,
     steps: &mut BTreeMap<String, Step>,
-    // (#2310 P4a) Needed ONLY for the cascade-abandon check at the bottom
-    // of this function — every existing transition above it is unchanged
-    // and untouched by this parameter.
     tasks: &BTreeMap<String, Task>,
     report: &mut SchedulerReport,
     emit: &mut dyn FnMut(FlowRecord),
@@ -1335,29 +712,16 @@ fn apply_step_terminal(
         let rec = StepRecord {
             step_id: step.id.clone(),
             kind: step.kind.clone(),
-            // (#1877 item 3) The scheduler genuinely does not know how many
-            // items this step consumed/produced — that is per-kind business
-            // semantics. `None`, never a lying `Some(0)`.
+            // (#1877) The scheduler cannot know item counts: `None`, never `Some(0)`.
             items_in: None,
             items_out: None,
             wall_ms,
         };
-        // (#1877, final wiring step) Stream the companion "step timing"
-        // record NOW, alongside the in-memory push below, never batched to
-        // the end of `run_step_graph`. See `step_timing_record`'s own doc.
+        // (#1877) Stream the timing record now, alongside the in-memory push.
         emit(step_timing_record(run, step, &rec));
         report.step_records.push(rec);
     }
-    // (#2310 P4a review fix M1) Captured alongside `errored_task_id` so
-    // `cascade_abandon` can propagate the ORIGINATING step's own id and
-    // reason text — not just "some ancestor errored" — down through
-    // every task it makes unreachable. `id` here is a STEP id (this
-    // function's own parameter), matching the `"{step_id}: {reason}"`
-    // shape `errored_steps_degenerate_reason` (darkmux-lab) already uses
-    // when a caller with full graph visibility builds the same kind of
-    // reason from `report.errored` — a task with only its own gathered
-    // `input` (no `report`/`steps` access) can still recover an
-    // IDENTICALLY SHAPED reason once `gather_inputs` forwards this text.
+    // (#2310) The origin step's id and reason, which `cascade_abandon` forwards verbatim downstream.
     let mut errored: Option<(String, String)> = None;
     match result {
         Ok(output) => {
@@ -1385,16 +749,8 @@ fn apply_step_terminal(
             }
         }
     }
-    // (#2310 P4a) "At the moment the error lands, in the same scheduler
-    // pass" — this IS that moment: every caller of `apply_step_terminal`
-    // (the gate-declined path, the live per-seat drain, the post-scope
-    // reconcile) routes a step's `Error` transition through here, so
-    // hooking the cascade at this single chokepoint covers all three
-    // uniformly rather than needing a per-caller reminder. Only fires
-    // when this step's error also flips its OWNING TASK's derived status
-    // to `Error` (a task with other still-`Planned`/`Running` steps
-    // hasn't reached a terminal task status yet — nothing to cascade
-    // from until it does).
+    // (#2310) Every `Error` transition passes here, so the cascade hooks once; it fires only when the
+    // owning task's derived status is `Error`.
     if let Some((origin_step_id, origin_reason)) = errored {
         let task_id = steps.get(&origin_step_id).expect("just written above").task_id.clone();
         if let Some(task) = tasks.get(&task_id) {
@@ -1405,40 +761,8 @@ fn apply_step_terminal(
     }
 }
 
-/// (#2310 P4a) `errored_task_id` just reached `NodeStatus::Error`. Roll
-/// every TRANSITIVE dependent Task that does NOT accept `"error"` in its
-/// own `run_on` to `NodeStatus::Abandoned`, eagerly, right now — so a
-/// dependent that DOES accept `"error"` (and is therefore left alone,
-/// see below) sees a resolved, terminal dependency status THIS pass
-/// instead of waiting on an ancestor that will never reach `Complete`.
-///
-/// Mirrors `lifecycle::reconcile_phase_steps_terminal`'s existing
-/// convention for "superseded by something terminal closing around it":
-/// same `NodeStatus::Abandoned`, same discipline of naming why in
-/// `Step.output` (plain English, not a code), same choice to persist the
-/// new state without inventing a new LIVE flow-record action —
-/// `STEP_LIFECYCLE_ACTIONS`'s three-string contract (`"step start"` /
-/// `"step complete"` / `"step error"`, the vocabulary the mission-graph
-/// lens's SSE matcher is keyed on) stays closed; the abandonment is
-/// visible through persisted step state and `task_status`, not a fourth
-/// live action, exactly like `reconcile_phase_steps_terminal` never
-/// emits one either.
-///
-/// Walk shape: breadth-first over the `depends_on`/`reads` edges,
-/// STARTING from `errored_task_id`'s direct dependents. A dependent
-/// whose `run_on` accepts `"error"` is left untouched AND the walk does
-/// not recurse past it — that task still gets a real chance to become
-/// ready and run (its OTHER dependencies may already be `Complete`, or
-/// it may run and itself reach `Complete`); only if it too eventually
-/// reaches `Error` does the cascade continue from there, via this same
-/// function, from that task's own `apply_step_terminal` call. A
-/// dependent already at a terminal status (`Complete`/`Error`/
-/// `Abandoned`) is left untouched — it cannot still be `Planned` this
-/// far into the run — and a dependent still `Running` is left to finish
-/// on its own (it could not have started before `errored_task_id`
-/// reached a terminal status if it named `errored_task_id` as a
-/// dependency at all under the default `run_on`, so this branch is
-/// defensive, not load-bearing).
+/// (#2310) Roll every transitive dependent whose `run_on` refuses `"error"` to `Abandoned` now; one that
+/// accepts it is left to run, and the walk stops there. No new flow action: persisted state only.
 fn cascade_abandon(
     errored_task_id: &str,
     origin_step_id: &str,
@@ -1456,12 +780,8 @@ fn cascade_abandon(
     );
 }
 
-/// [`cascade_abandon`]'s body, taking the ALREADY-COMPOSED reason text
-/// rather than an `(origin step id, message)` pair — so a second entry
-/// point ([`cascade_dead_dependents`], #2310 fix-loop C1) can propagate a
-/// reason it recovered from an already-abandoned task's own `Step.output`
-/// without re-wrapping it into a second `"<id>: <id>: <text>"` prefix.
-/// One composition site, one shape.
+/// [`cascade_abandon`]'s body over an already-composed reason, so [`cascade_dead_dependents`] never
+/// double-prefixes it (#2310).
 fn cascade_abandon_with_reason(
     errored_task_id: &str,
     reason: &str,
@@ -1470,20 +790,7 @@ fn cascade_abandon_with_reason(
     persist: &mut dyn FnMut(&Step),
 ) {
     let at = now_unix();
-    // (#2310 P4a review fix M1) Every step this cascade abandons — no
-    // matter how many hops from `errored_task_id` — gets the SAME output
-    // text: `"{origin_step_id}: {origin_reason}"`, the ORIGINATING
-    // step's own id and failure message, verbatim. This is what "the
-    // reason travels down the graph" means concretely: a task several
-    // hops downstream that only ever sees ONE of its dependencies
-    // (`gather_inputs`, now `run_on`-aware) still reads the TRUE root
-    // cause, not a chain of "depends on X which depends on Y" links that
-    // lose the actual failure text after the first hop. The shape
-    // matches `errored_steps_degenerate_reason`'s own per-entry format
-    // (`darkmux-lab`, `run_review_graph`'s errored branch) on purpose —
-    // a caller with only a gathered `input` map (no `report`/`steps`
-    // access) can recover an IDENTICALLY SHAPED reason from this text
-    // alone.
+    // (#2310) Every abandoned step gets the origin's `{origin_step_id}: {origin_reason}`, however many hops away.
     let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     queue.push_back(errored_task_id.to_string());
     while let Some(tid) = queue.pop_front() {
@@ -1502,10 +809,7 @@ fn cascade_abandon_with_reason(
                 continue;
             }
             if dep_task.run_on.iter().any(|s| s == "error") {
-                // Accepts error/abandonment from its dependencies — gets a
-                // real chance to run; do not abandon it, do not recurse
-                // past it (its own fate cascades separately if/when IT
-                // reaches Error).
+                // Accepts error from its dependencies: left to run, and not recursed past.
                 continue;
             }
             for step_id in &dep_task.step_ids {
@@ -1523,45 +827,14 @@ fn cascade_abandon_with_reason(
     }
 }
 
-/// (#2310 fix-loop C1 / S4-2) Run [`cascade_abandon`]'s rule over the
-/// WHOLE minted graph handed in — every task that has already reached
-/// `Error` or `Abandoned` starts a walk over its dependents, right now.
-///
-/// **Why this exists as a separate entry point.** `cascade_abandon` fires
-/// from `apply_step_terminal`, i.e. INSIDE a `run_step_graph` call, over
-/// exactly the `tasks` map that call was given. Since #2300 the generic
-/// launcher calls `run_step_graph` ONCE PER PHASE with a cumulative map
-/// holding only the phases entered SO FAR — so a dependent living in a
-/// LATER phase is not in the map when its dependency dies, the walk cannot
-/// reach it, and it is left `Planned`. Two things then go wrong at once:
-/// the leftover step never reaches a terminal status (a Finalized mission
-/// persisting `Planned` steps — S4-1), and a task whose own `run_on`
-/// accepts `"error"` never becomes ready either, because
-/// [`dependency_satisfies_run_on`] correctly refuses a still-`Planned`
-/// dependency — so the ONE declaration a config author writes to keep a
-/// delivery/report task alive across a failure was inert for every edge
-/// that crosses a phase boundary, which in `review.json` and
-/// `crawl.json` is every edge there is.
-///
-/// The caller runs this at PHASE ENTRY, once the phase's tasks and steps
-/// have been merged into the cumulative maps and before that phase's
-/// `run_step_graph` — the moment the newly-visible dependents first
-/// exist. Idempotent: a task already terminal is skipped by the walk, so
-/// calling it every phase re-walks nothing.
-///
-/// The RULE itself stays here, in `scheduler.rs`, rather than being
-/// re-derived by the launcher: same `run_on` acceptance, same
-/// `"<origin-step-id>: <origin reason>"` output text, same persist hook,
-/// same no-new-flow-record contract (`STEP_LIFECYCLE_ACTIONS` stays three
-/// strings — see `cascade_abandon`'s doc).
+/// (#2310) [`cascade_abandon`]'s rule over the whole cumulative graph, run at phase entry: the launcher
+/// runs one graph per phase, so a later-phase dependent is absent when its dependency dies. Idempotent.
 pub fn cascade_dead_dependents(
     tasks: &BTreeMap<String, Task>,
     steps: &mut BTreeMap<String, Step>,
     persist: &mut dyn FnMut(&Step),
 ) {
-    // Snapshot the dead set BEFORE mutating, so a task this pass abandons
-    // is not itself re-walked with a reason it only just acquired — the
-    // walk already reaches everything downstream of it.
+    // Snapshot the dead set first, so a task abandoned this pass is not re-walked.
     let dead: Vec<(String, String)> = tasks
         .values()
         .filter_map(|task| {
@@ -1577,18 +850,8 @@ pub fn cascade_dead_dependents(
     }
 }
 
-/// (#2310 fix-loop C1/C3 / S4-2/S4-3) The reason text a TERMINAL task
-/// forwards to anything downstream of it — one composition site shared by
-/// [`cascade_dead_dependents`] and [`abandon_stranded_steps`], so a
-/// dependent reads the SAME sentence whichever of them reaches it first.
-///
-/// - `Abandoned` → the task's own `output` verbatim (`cascade_abandon`
-///   already wrote the ORIGIN's `"<step-id>: <reason>"` there, so
-///   forwarding it unchanged is what stops a second `"<id>: <id>: …"`
-///   wrapper accruing per hop).
-/// - anything else terminal → `"<step-id>: <reason>"` composed from the
-///   step that MADE the status (see [`terminal_source_step`]).
-/// - non-terminal, or no recoverable text → `None`.
+/// (#2310) The reason a terminal task forwards downstream, one site for both sweeps: `Abandoned`
+/// verbatim, else `<step-id>: <reason>` from [`terminal_source_step`].
 fn terminal_forward_reason(
     task: &Task,
     status: NodeStatus,
@@ -1601,41 +864,8 @@ fn terminal_forward_reason(
     })
 }
 
-/// (#2310 fix-loop C2 / C2-1) Is a `Planned` step of `task` genuinely
-/// STRANDED — i.e. can it never become ready — and if so, WHY?
-///
-/// `None` means "still reachable, leave it `Planned`". The rule is
-/// reachability, deliberately NOT "the phase's pass ended":
-///
-/// - the task has an ERRORED step → stranded (`step_is_ready`'s intra-task
-///   rule holds its later steps `Planned` forever); the reason is that
-///   step's own id and output.
-/// - every declared `depends_on`/`reads` is TERMINAL and at least one is
-///   REFUSED by this task's `run_on` → stranded; the reason is that
-///   DEPENDENCY's own origin text (#2310 C2-7 — downstream provenance
-///   names the cause, not the mechanism).
-/// - ANY dependency still `Planned`/`Running`, or not in `tasks` AT ALL →
-///   NOT stranded, `None`.
-///   This is the case the first cut of the phase-exit sweep got wrong: a
-///   task in phase 1 depending on a task in phase 2 (legal — `depends_on`
-///   ids are DOCUMENT-WIDE, see `TaskConfig::depends_on`) was abandoned
-///   "not started" at phase 1's exit, even though phase 2's own pass runs
-///   over the CUMULATIVE maps and would have run it. Declared work was
-///   dropped silently: the phase closed `Abandoned`, the run exited 0 and
-///   the summary said "0 errored".
-/// - everything terminal and ACCEPTED, yet the step never ran → stranded
-///   with the plain "never started" line `reconcile_phase_steps_terminal`
-///   uses for the same situation (a pass that ended early — nothing else
-///   in the graph explains it).
-///
-/// A dependency MISSING from `tasks` is read as "not minted yet", not as
-/// "dangling": the launcher sweeps with the CUMULATIVE map (the phases
-/// entered so far), so a forward edge's target is legitimately absent at
-/// the declaring phase's exit. A genuinely dangling id never reaches the
-/// scheduler — `MissionConfig::validate` refuses one as an Error at load
-/// time — and a step left `Planned` by this branch is terminalized by the
-/// whole-mission reconcile (`lifecycle::reconcile_terminal_steps`) rather
-/// than by a guess made here.
+/// (#2310) Why a `Planned` step can never become ready, or `None` while it is reachable. A dependency
+/// missing from `tasks` is not minted yet (a forward edge), never dangling.
 fn stranded_reason(
     task: &Task,
     tasks: &BTreeMap<String, Task>,
@@ -1646,22 +876,14 @@ fn stranded_reason(
     }
     let mut refused: Option<String> = None;
     for dep_id in task.depends_on.iter().chain(task.reads.iter()) {
-        // A dependency not in the map is NOT MINTED YET (a forward edge at
-        // the declaring phase's exit) — reachable, see this function's doc.
+        // Not minted yet: a forward edge at the declaring phase's exit.
         let dep = tasks.get(dep_id)?;
         let status = task_status(dep, steps);
         if matches!(status, NodeStatus::Planned | NodeStatus::Running) {
             return None;
         }
         if !dependency_satisfies_run_on(status, &task.run_on) {
-            // (#2310 fix-loop E2, from the C2 post-merge review) The
-            // dependency's own text is ALWAYS a quotation, never the
-            // sentence. Forwarded bare it was attributed to the abandoned
-            // step itself — and for a COMPLETE dependency refused by a
-            // `run_on: ["error"]` task, that text is a SUCCESS line, so the
-            // record said "ok: wrote 12 rows" as the reason a step never
-            // ran. Wrapping is what keeps the cause and the subject
-            // distinguishable no matter which status was refused.
+            // (#2310) The dependency's text is always quoted: bare, a refused success line read as the step's reason.
             let base = format!(
                 "dependency `{dep_id}` ended {status:?}, which this task's run_on does not accept"
             );
@@ -1677,20 +899,8 @@ fn stranded_reason(
     }))
 }
 
-/// (#2310 fix-loop C2 / S4-1) Roll every UNREACHABLE still-`Planned` step
-/// of the named tasks to `Abandoned` — the in-memory twin of
-/// `lifecycle::reconcile_phase_steps_terminal`, run by the launcher the
-/// moment a phase's `run_step_graph` returns.
-///
-/// Which steps those are, and the reason each carries, is
-/// [`stranded_reason`]'s call — see its doc for the reachability rule and
-/// for the regression that made "the pass ended" the wrong test. Leaving a
-/// genuinely unreachable step `Planned` is what let a Finalized mission
-/// persist non-terminal steps: the launcher's end-of-run bulk save wrote
-/// the stale `Planned` back over a phase record that had already closed
-/// around them.
-///
-/// Returns the ids it abandoned.
+/// (#2310) Roll every unreachable `Planned` step of the named tasks to `Abandoned` (see
+/// [`stranded_reason`]); returns the ids it abandoned.
 pub fn abandon_stranded_steps(
     task_ids: impl IntoIterator<Item = String>,
     tasks: &BTreeMap<String, Task>,
@@ -1717,17 +927,10 @@ pub fn abandon_stranded_steps(
     abandoned
 }
 
-/// The value a `dispatch.internal`/etc. job closure returns through
-/// `run_bounded` — the scheduler only needs the output text back
-/// (status/timestamps are updated on the main thread by `run_step_graph`
-/// itself from the `Ok`/`Err` outcome, not from this payload).
 struct StepJobResult {
     output: String,
 }
 
-/// Small `anyhow::Context`-shaped helper so the step-kind-lookup failure
-/// names the step id, mirroring every other `with_context` call in this
-/// module.
 trait WithContextStep<T> {
     fn with_context_step(self, step: &Step) -> Result<T>;
 }
@@ -1738,10 +941,7 @@ impl<T> WithContextStep<T> for Result<T> {
     }
 }
 
-/// The synthetic empty `Task` a Step resolves to when the caller's `tasks`
-/// map has no entry for `step.task_id` — see `run_step_graph`'s doc for why
-/// this falls back rather than erroring (a scheduling convenience for
-/// Task-assignment-agnostic callers, not a production shape).
+/// A synthetic empty `Task` for a Step with no entry in `tasks`; a convenience for Task-agnostic callers.
 fn synthetic_task(step: &Step) -> Task {
     Task {
         repo_root: None,
@@ -1768,47 +968,16 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// The complete, canonical step-lifecycle `FlowRecord.action` vocabulary
-/// (#1399 — contract 2 territory, "dispatch/lifecycle liveness must be
-/// uniform across producers"). `run_step_graph` is ONE producer; the graph
-/// lens's SSE matcher (`ui/src/lenses/mission/graph.ts`'s `STATUS_ACTIONS`,
-/// folded into the React port #1868 — the standalone
-/// `crates/darkmux-serve/assets/mission-graph.html` page this doc used to
-/// cite is retired) is the consumer every producer must stay aligned
-/// with. ANY execution path that runs a `Task`/`Step` graph — the generic
-/// scheduler here, or a Tier-3 driver with its own runner (e.g.
-/// `darkmux-lab`'s review pipeline) — emits ONLY these three strings for
-/// step transitions, never a competing vocabulary, so the graph lens
-/// animates identically regardless of which driver produced the run.
-/// Referenced directly by this module's own conformance test AND by
-/// `darkmux-lab::lab::review`'s cross-path conformance test, so the two
-/// test suites assert against the SAME source of truth and cannot drift
-/// apart silently.
-///
-/// (#3195) Between a step's start and its terminal, this scheduler may
-/// also write `step.queue.wait` (the step waits its turn: its endpoint's
-/// call slot, its model's parallel slots, the dispatch-free cap, or its
-/// wave's model) and `step.queue.resume` (its work starts). They are not
-/// transitions of their own: the step is open throughout, and a driver
-/// that never queues a step writes neither.
+/// (#1399) The step-lifecycle actions every Task/Step producer emits, pinned by this module's and `darkmux-lab`'s
+/// conformance tests. (#3195) `step.queue.wait` and `step.queue.resume` may come between, never as transitions.
 pub const STEP_LIFECYCLE_ACTIONS: [darkmux_flow::FlowAction; 3] = [
     darkmux_flow::FlowAction::StepStart,
     darkmux_flow::FlowAction::StepComplete,
     darkmux_flow::FlowAction::StepError,
 ];
 
-/// One `FlowRecord` for a step-lifecycle transition (`"step start"` /
-/// `"step complete"`; an error is [`step_error_record`]). Mirrors `lifecycle.rs`'s
-/// `emit_phase_transition_record` shape (`Category::Work`,
-/// `Tier::Darkmux` since these are scheduler-driven, not operator-explicit
-/// like a Phase transition; `Stage::Dispatch` since a Step is
-/// dispatch-shaped work).
-///
-/// The record is built through `FlowRecord::for_session` on the step's
-/// task session in THIS run (`SessionId::task(run, &step.task_id)`), so its
-/// `session_id` and `mission_id` come from one value: two launches of one
-/// config never share a session id, and the record names its mission
-/// without a launcher backfill.
+/// A step-lifecycle `FlowRecord` on the step's task session in this run, so `session_id` and
+/// `mission_id` come from one value.
 fn step_lifecycle_record(run: &RunId, step: &Step, action: darkmux_flow::FlowAction) -> FlowRecord {
     FlowRecord {
         source: Some(darkmux_flow::FlowSource::Scheduler),
@@ -1817,17 +986,8 @@ fn step_lifecycle_record(run: &RunId, step: &Step, action: darkmux_flow::FlowAct
 }
 
 
-/// (#2394 / #1509) The DURABLE half of the loud surface for a local seat
-/// whose placement could not be resolved — the `eprintln!` beside it reaches
-/// an attended operator, this reaches the flow stream, an unattended run's
-/// artifact, and the viewer.
-///
-/// `Warn`, because it names a real lost guarantee rather than a preference:
-/// this dispatch meant to run a local model, so it SHOULD have had a #1487
-/// residency lease, and it does not. The `reason` is the resolver's own
-/// (`role \`x\` not found`, `no profile resolves for role \`x\``, `model \`m\` has no declared
-/// n_ctx`) — carried verbatim so the operator fixes the actual cause rather
-/// than guessing from a category.
+/// (#2394, #1509) The durable `Warn` beside the `eprintln!` for an unresolved local seat, with the
+/// resolver's reason verbatim.
 fn seat_unresolved_record(run: &RunId, step: &Step, reason: &str) -> FlowRecord {
     FlowRecord {
         source: Some(darkmux_flow::FlowSource::Scheduler),
@@ -1848,13 +1008,7 @@ fn seat_unresolved_record(run: &RunId, step: &Step, reason: &str) -> FlowRecord 
     }
 }
 
-/// (F9) The `step.error` record: the lifecycle record plus the cause, so the
-/// stream says why a step failed (the full message stays in the step file).
-/// (#3514) A step whose wave was refused never ran, so its dispatch could
-/// not keep its refusal code for the run as a refused dispatch does
-/// (`dispatch_step_error`): kept here instead, for a step that asked for its
-/// result to be preserved (the crew-of-one, whose `--json` envelope names
-/// the code) and named its session.
+/// (#3514) A never-run step's refusal code, kept for a step that asked for its result preserved.
 fn stash_unrun_refusal(step: Option<&Step>, e: &anyhow::Error) {
     let Some(config) = step.map(|s| &s.config) else { return };
     let preserved = config.get("preserve_dispatch_result").and_then(|v| v.as_bool()) == Some(true);
@@ -1888,9 +1042,7 @@ fn later_step_planned(id: &str, tasks: &BTreeMap<String, Task>, steps: &BTreeMap
     task.step_ids[at + 1..].iter().any(|s| steps.get(s).is_some_and(|s| s.status == NodeStatus::Planned))
 }
 
-/// The `step.complete` record. It says so when a later step of the task is still planned, so
-/// the task's session is not read as over between the two steps (#3074); the task's last step
-/// carries no payload.
+/// The `step.complete` record; it marks a later planned step so the session is not read as over (#3074).
 fn step_complete_record(run: &RunId, step: &Step, later_step_planned: bool) -> FlowRecord {
     if !later_step_planned {
         return step_lifecycle_record(run, step, darkmux_flow::FlowAction::StepComplete);
@@ -1908,12 +1060,8 @@ fn step_complete_record(run: &RunId, step: &Step, later_step_planned: bool) -> F
     }
 }
 
-/// (#3195) The executor's `on_queued` for one wave: a step it queues behind
-/// the jobs ahead of it on its slot writes `step.queue.wait` (sent over the
-/// wave's channel, ahead of the step's own `StepDispatching`, since the
-/// executor tells before any job of that track runs) and is noted in
-/// `waited`, so [`queue_resume`] writes its `step.queue.resume`. `ready`
-/// holds the wave's steps by job index.
+/// (#3195) The executor's `on_queued` for one wave: writes `step.queue.wait` and notes the step in
+/// `waited` for [`queue_resume`].
 fn queue_hook<'a>(
     run: &'a RunId,
     ready: Vec<Step>,
@@ -1927,25 +1075,14 @@ fn queue_hook<'a>(
     }
 }
 
-/// (#3195) The `step.queue.resume` of a step whose dispatch is beginning,
-/// when it waited for its slot; `None` for a step that started at once, and
-/// for one whose run is being stopped (its job only ends it, abandoned or
-/// errored, without starting its work: the terminal closes the wait).
-///
-/// Known edge: the stop is read here, on the main thread, when the step's
-/// `StepDispatching` signal is handled, not when its job sent it. So a step
-/// whose dispatch began just before the stop but was handled after it, or a
-/// step kind that ignores the stop (a dispatch-free kind that runs to its
-/// end anyway), writes no resume and reads waiting until its terminal.
+/// (#3195) The `step.queue.resume` of a step that waited; `None` if it did not or is being stopped.
+/// Known gap: the stop is read when the signal is handled, so a racing step writes no resume.
 fn queue_resume(waited: &Mutex<HashSet<usize>>, index: usize, run: &RunId, step: &Step) -> Option<FlowRecord> {
     let was_queued = waited.lock().unwrap_or_else(|p| p.into_inner()).remove(&index);
     let starts_work = !darkmux_types::interrupt::is_set();
     (was_queued && starts_work).then(|| step_lifecycle_record(run, step, darkmux_flow::FlowAction::StepQueueResume))
 }
 
-/// The `step.start` record, stamped with what the step consumes: the same
-/// task session and source as [`step_lifecycle_record`], carrying the
-/// step's seat class.
 fn step_start_record(run: &RunId, step: &Step, seat: darkmux_flow::payload::SeatClass) -> FlowRecord {
     FlowRecord {
         source: Some(darkmux_flow::FlowSource::Scheduler),
@@ -1960,31 +1097,8 @@ fn step_start_record(run: &RunId, step: &Step, seat: darkmux_flow::payload::Seat
     }
 }
 
-/// One `FlowRecord` per scheduler-produced [`StepRecord`]: the durable,
-/// live-streamed counterpart of the in-memory summary
-/// `SchedulerReport::step_records` collects. #1877's final wiring step:
-/// before this, `StepRecord` existed and every step got one, but nothing
-/// outside a synchronous caller of `run_step_graph` could ever see it. A
-/// coder-phase run's own timing data was produced and immediately dropped
-/// (`src/mission_launch.rs` never read `SchedulerReport::step_records`).
-///
-/// Emitted from [`apply_step_terminal`] at the SAME moment the `StepRecord`
-/// is pushed onto the report: live, per step, never batched to the end of
-/// the run (CLAUDE.md's "No blind runs": "per-event records stream to
-/// durable... files as they happen, never end-of-run-only writes"). Every
-/// mission that runs through [`run_step_graph`] gets this BY CONSTRUCTION,
-/// with no opt-in and no cooperation required from the `StepKind` that ran.
-/// This is the same "free observability" property `step_lifecycle_record`
-/// already gives every step, extended to cover duration.
-///
-/// `payload` is `rec`'s own `serde_json::to_value`: the WIRE shape a
-/// consumer reads here is byte-identical to what a synchronous caller of
-/// `run_step_graph` gets off `SchedulerReport::step_records` directly.
-/// There is exactly one `StepRecord` JSON shape in the tree, never two.
-///
-/// Built on the same task session as [`step_lifecycle_record`]
-/// (`SessionId::task(run, &step.task_id)`), so a consumer can join "step start"/"step
-/// complete"/"step timing" for one step by `session_id` + `handle`.
+/// (#1877) The live flow record for each [`StepRecord`], emitted when it is pushed; its payload is the
+/// same `StepRecord` JSON, on the step's task session.
 fn step_timing_record(run: &RunId, step: &Step, rec: &StepRecord) -> FlowRecord {
     FlowRecord {
         source: Some(darkmux_flow::FlowSource::Scheduler),
@@ -2006,14 +1120,11 @@ mod tests {
     use darkmux_gestalt::{mock::MockHost, FixedEstimator};
     use serde_json::json;
 
-    /// Hermetic `host_factory` for `run_step_graph`'s own scheduling tests
-    /// — these fixtures never intend to touch a real LMStudio, matching
-    /// `concurrent_dispatch.rs`'s own test discipline (#1360 follow-up).
+    /// Hermetic `host_factory`: these tests never touch a real LM Studio (#1360).
     fn mock_host_factory() -> Box<dyn ModelHost> {
         Box::new(MockHost::new())
     }
 
-    // ─── (#1959) step_lifecycle_record_with_payload ────────────────────
 
     fn bare_step(id: &str) -> Step {
         Step {
@@ -2030,8 +1141,6 @@ mod tests {
         }
     }
 
-    /// The `step.start` record carries the step's seat class under the
-    /// canonical action, on the step's task session in its run.
     #[test]
     fn step_start_record_carries_the_seat_class_and_the_canonical_action() {
         let step = bare_step("s-0001");
@@ -2043,15 +1152,10 @@ mod tests {
         assert_eq!(rec.action, darkmux_flow::FlowAction::StepStart);
         assert!(STEP_LIFECYCLE_ACTIONS.contains(&rec.action));
         assert_eq!(rec.payload_json()["seat_class"], "unmanaged_endpoint");
-        // Under the step's task session in its run: the mission comes from
-        // that one session.
         assert_eq!(rec.session_id.as_deref(), Some("m-test.task.t-1"));
         assert_eq!(rec.mission_id.as_deref(), Some("m-test"));
     }
 
-    /// The 2-arg in-crate wrapper (every `run_step_graph` call site) must
-    /// still emit a record with no `payload` at all — no behavior change
-    /// from this packet.
     #[test]
     fn step_lifecycle_record_two_arg_wrapper_emits_no_payload() {
         let step = bare_step("s-0002");
@@ -2059,11 +1163,8 @@ mod tests {
         assert!(rec.payload.is_none());
     }
 
-    // ─── fixtures (#1341 Task-level model) ─────────────────────────────
 
-    /// A single-step Task: Task id `<id>`, its one Step id `<id>-step`,
-    /// `Task.depends_on` set from `deps` (other TASK ids). The overwhelming
-    /// majority of this codebase's real Tasks are exactly this shape.
+    /// A single-step Task `<id>` with Step `<id>-step` and `depends_on` from `deps`.
     fn task_and_step(id: &str, deps: &[&str]) -> (Task, Step) {
         let step_id = format!("{id}-step");
         let task = Task {
@@ -2113,7 +1214,6 @@ mod tests {
         (tasks, steps)
     }
 
-    // ─── task_status ────────────────────────────────────────────────
 
     #[test]
     fn task_status_planned_with_no_steps_run() {
@@ -2147,7 +1247,6 @@ mod tests {
     }
 
 
-    // ─── cross-phase reconcile (#2310 fix-loop C1/C2, S4-1/S4-2) ────────
 
     /// A two-step Task whose FIRST step errored — the `t-fail` shape:
     /// `s-fail` Error, `s-after` Planned forever.
@@ -2184,11 +1283,6 @@ mod tests {
         task
     }
 
-    /// (#2310 fix-loop C1 / S4-2) The rule `run_step_graph`'s own in-pass
-    /// cascade cannot apply across a phase boundary: a dependent that only
-    /// became visible in a LATER phase is abandoned now, with the
-    /// ORIGINATING step's id and reason, and a dependent that accepts
-    /// `"error"` is left alone so it can run.
     #[test]
     fn cascade_dead_dependents_reaches_a_dependent_minted_after_the_failure() {
         let (dead, dead_steps) = errored_two_step_task("t-fail", &[]);
@@ -2221,9 +1315,6 @@ mod tests {
         assert!(persisted.contains(&"t-dep-step".to_string()), "{persisted:?}");
     }
 
-    /// Idempotent: a second pass over an already-cascaded graph re-walks a
-    /// now-`Abandoned` task without re-wrapping its reason into
-    /// `"<id>: <id>: <text>"` — the launcher calls this at EVERY phase entry.
     #[test]
     fn cascade_dead_dependents_is_idempotent_and_never_double_wraps_the_reason() {
         let (dead, dead_steps) = errored_two_step_task("t-fail", &[]);
@@ -2243,8 +1334,6 @@ mod tests {
         );
     }
 
-    /// (#2310 fix-loop C2 / S4-1) The phase-exit sweep terminalizes a
-    /// stranded step and names the task's own failure as the reason.
     #[test]
     fn abandon_stranded_steps_terminalizes_the_errored_tasks_leftover_step() {
         let (dead, dead_steps) = errored_two_step_task("t-fail", &[]);
@@ -2271,12 +1360,6 @@ mod tests {
         assert_eq!(persisted, vec!["t-fail-step-2".to_string()]);
     }
 
-    /// (#2310 fix-loop C2 / C2-1) A `Planned` step whose dependency lives
-    /// in a LATER phase is NOT stranded — the phase-exit sweep must leave
-    /// it alone so the later phase's own scheduler pass (which runs over
-    /// the CUMULATIVE task/step maps) can still run it. Abandoning it here
-    /// is how declared work was silently dropped: the owning phase closed
-    /// `Abandoned`, the run exited 0, and the summary said "0 errored".
     #[test]
     fn abandon_stranded_steps_leaves_a_step_blocked_on_a_still_planned_dependency() {
         let (early, mut early_step) = task_and_step("t-early", &[]);
@@ -2304,8 +1387,6 @@ mod tests {
         assert!(persisted.is_empty(), "a reachable step must not be persisted as terminal");
     }
 
-    /// The same rule with the dependency RUNNING rather than `Planned` —
-    /// still reachable, still left alone.
     #[test]
     fn abandon_stranded_steps_leaves_a_step_blocked_on_a_running_dependency() {
         let (forward, forward_step) = task_and_step("t-forward", &["t-slow"]);
@@ -2320,10 +1401,6 @@ mod tests {
         assert_eq!(steps["t-forward-step"].status, NodeStatus::Planned);
     }
 
-    /// (#2310 fix-loop C2 / C2-7) When the sweep abandons because every
-    /// dependency is TERMINAL and refused by the task's `run_on`, the
-    /// reason carried is the DEPENDENCY's origin text — the cause — not
-    /// the generic "the phase's scheduler pass ended" mechanism line.
     #[test]
     fn abandon_stranded_steps_forwards_the_refused_dependencys_reason() {
         let (dead, dead_steps) = errored_two_step_task("t-fail", &[]);
@@ -2335,10 +1412,6 @@ mod tests {
             abandon_stranded_steps(["t-dep".to_string()], &tasks, &mut steps, &mut |_| {});
 
         assert_eq!(abandoned, vec!["t-dep-step".to_string()]);
-        // (#2310 fix-loop E2, from the C2 post-merge review) The cause is
-        // forwarded, but WRAPPED — the dependency's own text is a quotation,
-        // never the sentence. Unwrapped, this read as though the abandoned
-        // step itself had "exited with Some(3)".
         assert_eq!(
             steps["t-dep-step"].output.as_deref(),
             Some(
@@ -2349,14 +1422,6 @@ mod tests {
         );
     }
 
-    /// (#2310 fix-loop E2, from the C2 post-merge review) The same wrapping,
-    /// for the case that made it a bug rather than a wording nit: a
-    /// `run_on: ["error"]` task whose dependency COMPLETED is refused, and
-    /// `terminal_forward_reason` then hands back that dependency's SUCCESS
-    /// text. Forwarded bare, the abandoned step's own record said "ok:
-    /// wrote 12 rows" as the reason it never ran — a record that means the
-    /// opposite of what happened. The wrapper is what makes the quoted text
-    /// unmistakably the dependency's.
     #[test]
     fn abandon_stranded_steps_attributes_a_complete_dependencys_text_to_the_dependency() {
         let (mut done, mut done_step) = task_and_step("t-done", &[]);
@@ -2385,11 +1450,6 @@ mod tests {
         );
     }
 
-    /// A dependency the map does not hold is "not minted yet", not
-    /// "dangling": the launcher sweeps with the CUMULATIVE map, so a
-    /// forward edge's target is legitimately absent at the declaring
-    /// phase's exit. (A genuinely dangling id is refused by
-    /// `MissionConfig::validate` before the scheduler ever sees it.)
     #[test]
     fn abandon_stranded_steps_leaves_a_step_whose_dependency_is_not_minted_yet() {
         let (dep, dep_step) = task_and_step("t-dep", &["t-not-yet"]);
@@ -2402,9 +1462,6 @@ mod tests {
         assert_eq!(steps["t-dep-step"].status, NodeStatus::Planned);
     }
 
-    /// (#2310 fix-loop C3 / S4-3 / #2352 item 2) The reason reaches a
-    /// `run_on: ["error"]` dependent even though the errored task's LAST
-    /// step is the one that never ran.
     #[test]
     fn gather_inputs_forwards_the_errored_step_not_the_never_run_last_step() {
         let (dead, dead_steps) = errored_two_step_task("t-fail", &[]);
@@ -2420,11 +1477,6 @@ mod tests {
         );
     }
 
-    /// (#3236 review) A `dispatch.internal` step whose dispatch exited
-    /// non-zero fails with what the dispatch printed. That text reaches a
-    /// `run_on: ["error"]` dependent's input (and so its `dispatch.start`
-    /// prompt on the flow stream) with the workspace counts and without the
-    /// file list.
     #[test]
     fn an_errored_dispatch_reaches_an_error_dependent_without_its_file_list() {
         let envelope = serde_json::json!({
@@ -2445,8 +1497,6 @@ mod tests {
         assert!(forwarded.contains("dispatch exited 1") && forwarded.contains("\"files_changed\":1"), "{forwarded}");
     }
 
-    /// The default-`run_on` case is byte-identical to pre-fix behavior: a
-    /// dead dependency forwards nothing at all.
     #[test]
     fn gather_inputs_default_run_on_still_forwards_nothing_from_a_dead_dependency() {
         let (dead, dead_steps) = errored_two_step_task("t-fail", &[]);
@@ -2457,7 +1507,6 @@ mod tests {
         assert!(inputs.is_empty(), "got {inputs:?}");
     }
 
-    // ─── step_is_ready ──────────────────────────────────────────────
 
     #[test]
     fn step_is_ready_true_for_first_step_with_no_task_deps() {
@@ -2500,14 +1549,9 @@ mod tests {
         assert!(!step_is_ready(&step_b, &task_b, &tasks, &steps), "a dangling task dep must fail closed");
     }
 
-    // ─── step_is_ready — `Task.run_on` (#2310 P4) ──────────────────────
 
     #[test]
     fn step_is_ready_false_when_dependency_errored_by_default() {
-        // Default `run_on` (`["complete"]`, unset by `task_and_step`'s
-        // fixture) — an errored dependency must NOT satisfy readiness,
-        // same as pre-#2310 behavior. This is the "does NOT run it by
-        // default" half of the brief's two-task test.
         let (task_a, step_a) = step_with_status("a", &[], NodeStatus::Error);
         let (task_b, step_b) = task_and_step("b", &["a"]);
         let (tasks, steps) = graph(vec![(task_a, step_a), (task_b.clone(), step_b.clone())]);
@@ -2517,9 +1561,6 @@ mod tests {
         );
     }
 
-    /// (#3035) A step status this build does not know is neither runnable nor
-    /// a satisfied dependency, whatever the dependent's `run_on` accepts, and
-    /// it never makes its task read `Complete`.
     #[test]
     fn an_unknown_step_status_never_runs_and_never_satisfies_a_dependent() {
         let (task_a, step_a) = step_with_status("a", &[], NodeStatus::Unknown);
@@ -2539,11 +1580,6 @@ mod tests {
 
     #[test]
     fn step_is_ready_true_when_dependency_errored_and_run_on_declares_error() {
-        // A task that declares `run_on: ["complete", "error"]` becomes
-        // ready once its dependency reaches ANY terminal status —
-        // `Error` included — not only `Complete`. This is the "still runs
-        // the second when it declares run_on error" half of the brief's
-        // two-task test (the review config's delivery task's real-world shape).
         let (task_a, step_a) = step_with_status("a", &[], NodeStatus::Error);
         let (mut task_b, step_b) = task_and_step("b", &["a"]);
         task_b.run_on = vec!["complete".to_string(), "error".to_string()];
@@ -2556,9 +1592,6 @@ mod tests {
 
     #[test]
     fn step_is_ready_true_when_dependency_completes_and_run_on_declares_error() {
-        // The `error` opt-in is additive, never a narrowing: a task
-        // declaring `run_on: ["complete", "error"]` still runs on the
-        // ordinary happy path where the dependency actually completes.
         let (task_a, step_a) = step_with_status("a", &[], NodeStatus::Complete);
         let (mut task_b, step_b) = task_and_step("b", &["a"]);
         task_b.run_on = vec!["complete".to_string(), "error".to_string()];
@@ -2568,13 +1601,6 @@ mod tests {
 
     #[test]
     fn step_is_ready_true_when_dependency_abandoned_and_run_on_declares_error_only() {
-        // (#2310 P4a) `Abandoned` is the TRANSITIVE form of `Error` — a
-        // task only ever reaches `Abandoned` because `cascade_abandon`
-        // rolled it there when SOME ancestor of it errored. So a
-        // dependent task's `run_on: ["error"]` (no "complete" — legal but
-        // narrow) accepts an `Abandoned` dependency exactly like it
-        // accepts an `Error` one; there is no scenario where an operator
-        // wants "error" without also wanting the cascade's own shadow.
         let (task_a, step_a) = step_with_status("a", &[], NodeStatus::Abandoned);
         let (mut task_b, step_b) = task_and_step("b", &["a"]);
         task_b.run_on = vec!["error".to_string()];
@@ -2632,9 +1658,6 @@ mod tests {
         assert!(step_is_ready(&step1, &task, &tasks, &steps));
     }
 
-    /// (#3074) A task's session reads Complete between step N's `step.complete`
-    /// and step N+1's `step.start`, so a step that is NOT the task's last says
-    /// so on its record; the last step's record carries no such mark.
     #[test]
     fn step_complete_names_a_later_planned_step_of_its_task() {
         let (mut task, step0) = task_and_step("multi", &[]);
@@ -2663,9 +1686,6 @@ mod tests {
         }
     }
 
-    /// (#3074) "Later" means after `id` in its task, never `id` itself: a task's
-    /// last step has no later planned step even while its own status still reads
-    /// Planned, and a later step counts only while it is Planned.
     #[test]
     fn later_step_planned_looks_only_past_the_step_itself() {
         let (mut task, step0) = task_and_step("multi", &[]);
@@ -2683,7 +1703,6 @@ mod tests {
         assert!(!later_step_planned("multi-0", &tasks, &steps), "a finished later step is not planned");
     }
 
-    // ─── the output ledger (#1619 — `Task.reads`) ───────────────────
 
     /// `task_and_step` with `reads` instead of `depends_on`.
     fn task_and_step_reading(id: &str, reads: &[&str]) -> (Task, Step) {
@@ -2694,11 +1713,7 @@ mod tests {
 
     #[test]
     fn a_task_never_starts_before_the_output_it_reads_exists() {
-        // (#1619) The ledger relation carries data WITHOUT a rendered edge,
-        // which is only safe because ordering is enforced HERE: `reads`
-        // joins `depends_on` in readiness. If this chain link is dropped,
-        // the review config's judge — which now names dedup via `reads`
-        // alone — dispatches against an empty docket.
+        // (#1619) If `reads` stops ordering readiness, the review judge dispatches against an empty docket.
         let (task_a, step_a) = task_and_step("a", &[]); // still Planned
         let (task_b, step_b) = task_and_step_reading("b", &["a"]);
         let (tasks, steps) = graph(vec![(task_a, step_a), (task_b.clone(), step_b.clone())]);
@@ -2718,10 +1733,6 @@ mod tests {
 
     #[test]
     fn gather_inputs_delivers_read_outputs_keyed_by_task_id() {
-        // (#1619) A `reads` entry delivers exactly like a `depends_on`
-        // entry — the ledger is the same steps map, only the access rule
-        // widened. Asserted on the delivered VALUE, keyed by the read
-        // task's id.
         let (task_a, mut step_a) = task_and_step("a", &[]);
         step_a.status = NodeStatus::Complete;
         step_a.output = Some("dedup docket".to_string());
@@ -2752,8 +1763,6 @@ mod tests {
 
     #[test]
     fn a_reads_cycle_is_rejected_like_a_depends_on_cycle() {
-        // (#1619) `reads` orders execution, so a reads loop deadlocks the
-        // graph identically — it must fail at load, not hang at run.
         let (mut task_a, step_a) = task_and_step("a", &[]);
         task_a.reads = vec!["b".to_string()];
         let (task_b, step_b) = task_and_step_reading("b", &["a"]);
@@ -2775,7 +1784,6 @@ mod tests {
         detect_cycles(&tasks).expect_err("a mixed depends_on/reads loop must be detected");
     }
 
-    // ─── gather_inputs ──────────────────────────────────────────────
 
     #[test]
     fn gather_inputs_first_step_keys_by_dependency_task_id() {
@@ -2848,13 +1856,6 @@ mod tests {
 
     #[test]
     fn gather_inputs_later_step_also_sees_its_task_s_reads_output() {
-        // (#2310 P2a) Before this change, a later step in a multi-step Task
-        // received ONLY its same-task predecessor's output — the Task's own
-        // `reads` (or `depends_on`) reached exclusively the Task's FIRST
-        // step. This asserts the chain: `multi-1` (the SECOND step of a
-        // two-step task) must see BOTH its predecessor `multi-0`'s output
-        // AND the task-level `reads` target's output, keyed the same way
-        // each already is for a first step / a same-task successor.
         let (task_a, mut step_a) = task_and_step("a", &[]);
         step_a.status = NodeStatus::Complete;
         step_a.output = Some("a's output".to_string());
@@ -2924,7 +1925,6 @@ mod tests {
         assert_eq!(input.len(), 2, "exactly the predecessor entry plus the reads entry, nothing dropped");
     }
 
-    // ─── detect_cycles (Task-level, #1341) ──────────────────────────
 
     #[test]
     fn detect_cycles_ok_on_acyclic_task_graph() {
@@ -2968,7 +1968,6 @@ mod tests {
         assert!(detect_cycles(&tasks).is_err());
     }
 
-    // ─── shared_workdir_warnings (#1341) ────────────────────────────
 
     #[test]
     fn shared_workdir_warnings_flags_unrelated_tasks_sharing_a_workdir() {
@@ -3002,7 +2001,6 @@ mod tests {
         assert!(shared_workdir_warnings(&tasks).is_empty());
     }
 
-    // ─── run_step_graph (integration, via procedural.noop) ────────────
 
     fn run_test_graph(
         tasks: &BTreeMap<String, Task>,
@@ -3029,9 +2027,6 @@ mod tests {
         .unwrap()
     }
 
-    /// (#3074) Once a signal was observed no further wave starts: the graph
-    /// returns with the ready step still `Planned` and nothing completed. (The
-    /// launcher, which sees the same signal, closes the run as an error.)
     #[test]
     #[serial_test::serial]
     fn run_step_graph_starts_no_wave_after_a_signal() {
@@ -3047,13 +2042,6 @@ mod tests {
         assert_eq!(steps["a-step"].status, NodeStatus::Planned, "no step may start after the signal");
     }
 
-    /// A step an operator's signal cut off did not fail: a person stopped it.
-    /// Its node read "error" in `mission show`, its `--json`, the mission graph
-    /// and the debrief while the run's row read aborted. It now ends
-    /// `Abandoned` naming the stop (`Step::end_unfinished`, from
-    /// `interrupt::stop_reason`), its `step.error` names the stop, and it is
-    /// not counted errored. Under the run's own wall-clock bound, which is not
-    /// an operator's stop, the same ending stays an error.
     #[test]
     #[serial_test::serial]
     fn a_step_an_operator_stop_ends_is_abandoned_naming_the_stop() {
@@ -3100,19 +2088,6 @@ mod tests {
         assert_eq!(nothing, (NodeStatus::Error, None, Some(None), 1), "a failure of its own");
     }
 
-    // ─── run_step_graph gate wiring (#1684 Packet 2) ───────────────────
-    //
-    // `gate::resolve_gate` itself is unit-tested in `crate::gate`'s own
-    // test module (the handler CONTRACT: ungated never invokes, recognized
-    // invokes, unrecognized fails closed without invoking, the facts map
-    // passes through verbatim). These tests are the SCHEDULER-level
-    // integration proof: that `run_step_graph`'s wave loop actually wires
-    // the ready-step gate check correctly — a declined step never flips to
-    // `Running`, its downstream dependent is cascade-abandoned (#2310 P4a)
-    // exactly like any other failed-dependency case (see
-    // `cascade_abandon`), and a gate with no handler supplied still fails
-    // closed end to end (not just at the `gate` module's own unit-test
-    // level).
 
     #[test]
     fn run_step_graph_never_invokes_the_gate_handler_for_an_ungated_step() {
@@ -3176,9 +2151,6 @@ mod tests {
         assert!(steps["a-step"].started_ts.is_some(), "an approved step actually ran (started_ts set)");
     }
 
-    /// (#3073 P2) A gated sibling's operator dialog must not hold an ungated
-    /// step of the same wave: the ungated step finishes BEFORE the gate
-    /// handler is ever asked.
     #[test]
     fn an_ungated_ready_step_runs_before_a_gated_sibling_is_asked() {
         use std::cell::RefCell;
@@ -3221,10 +2193,6 @@ mod tests {
         assert_eq!(steps["a-step"].status, NodeStatus::Complete, "the gated step still runs once approved");
     }
 
-    /// (#3073, review) A gated step waits behind ungated siblings for ONE pass, not behind
-    /// every independent ungated chain: gated a -> a2 beside ungated b1 -> b2 -> b3 is three
-    /// passes, as without the deferral, so the gate is asked on the pass after b1 (before b2
-    /// ran), not after b3.
     #[test]
     fn a_gated_step_is_deferred_by_one_pass_not_behind_an_independent_chain() {
         use std::cell::RefCell;
@@ -3276,9 +2244,6 @@ mod tests {
         assert_eq!(steps["a2-step"].status, NodeStatus::Complete);
     }
 
-    /// (#3073) The deferral itself: a pass of only gated steps asks them all at once and
-    /// defers nothing; a mixed pass runs the ungated and defers each gated step once; the
-    /// next pass holds it no longer.
     #[test]
     fn ungated_first_defers_a_gated_step_once_and_only_beside_an_ungated_one() {
         let (_, mut gated) = task_and_step("g", &[]);
@@ -3302,8 +2267,6 @@ mod tests {
         );
     }
 
-    /// (F9) A step that errors says why on its `step.error` record: the cause
-    /// is single-line and bounded, never the raw multi-line message.
     #[test]
     fn a_step_error_record_carries_a_bounded_single_line_cause() {
         let (mut task_a, mut step_a) = task_and_step("a", &[]);
@@ -3374,9 +2337,6 @@ mod tests {
         )
         .unwrap();
 
-        // The declined step: terminal Error, byte-for-byte the same shape
-        // any other failed step gets — never `Running` first (started_ts
-        // stays unset — it never actually dispatched).
         assert_eq!(steps["a-step"].status, NodeStatus::Error);
         assert_eq!(steps["a-step"].output.as_deref(), Some("operator declined"));
         assert!(steps["a-step"].started_ts.is_none(), "a declined step never flips to Running");
@@ -3390,13 +2350,6 @@ mod tests {
             "a declined step never emits \"step start\" — it never started: {emitted:?}"
         );
 
-        // The downstream dependent: (#2310 P4a) cascade-abandoned in the
-        // SAME pass — exactly the "downstream of an errored task never
-        // runs" behavior any other failed step gets, now made an eager,
-        // observable terminal status instead of a silent permanent
-        // `Planned` wedge. `b`'s `run_on` is the default (`["complete"]`,
-        // `task_and_step`'s fixture) — it does not accept "error", so it
-        // is abandoned rather than left to run.
         assert_eq!(steps["b-step"].status, NodeStatus::Abandoned);
         assert!(!report.completed.contains(&"b-step".to_string()));
         assert!(!report.errored.contains(&"b-step".to_string()));
@@ -3515,12 +2468,6 @@ mod tests {
         assert!(b_done <= c_start, "c must not start before b completes");
     }
 
-    /// (#1230 Packet 2 acceptance, revised #1341 for Task-level deps)
-    /// Diamond shape: A→B, A→C, B and C both →D — now expressed as
-    /// `Task.depends_on` edges. B and C must both complete before D
-    /// becomes ready — and, since they're scheduled in the SAME wave
-    /// (both ready at once after A completes), they run concurrently via
-    /// Packet 1's `run_bounded`.
     #[test]
     fn run_step_graph_diamond_runs_b_and_c_concurrently_then_d() {
         let (task_a, step_a) = task_and_step("a", &[]);
@@ -3543,9 +2490,7 @@ mod tests {
         assert_eq!(report.iterations, 3, "A, then B+C together, then D");
     }
 
-    // (#2632) This test's `procedural.shell` step reads
-    // `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` on a worker thread — races
-    // `bounded_command`'s own two tests that mutate that key.
+    // (#2632) Its `procedural.shell` step reads `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` on a worker thread.
     #[test]
     #[serial_test::serial]
     fn run_step_graph_reports_errored_step_and_still_completes_independent_task() {
@@ -3563,13 +2508,6 @@ mod tests {
         assert!(report.completed.contains(&"independent-step".to_string()));
     }
 
-    /// (#1452) A step kind that PANICS in `run` must leave its Step terminal
-    /// (`Error`) and error the run — never stranded `Running` in a run the
-    /// scheduler reports as success. This is the scheduler-facing half of the
-    /// `run_bounded` panic-reconcile fix: `run_bounded` now returns the
-    /// panicked job as a terminal `Err`, which this loop flips to `Error` and
-    /// persists, so the panic surfaces as an errored step + an errored run.
-    /// A sibling step in the same wave still completes.
     #[test]
     fn run_step_graph_panicking_step_persists_terminal_error_never_running() {
         use crate::step_kinds::{StepKind, StepOutcome};
@@ -3641,19 +2579,10 @@ mod tests {
         );
     }
 
-    // (#2632) This test's `procedural.shell` step reads
-    // `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` on a worker thread — races
-    // `bounded_command`'s own two tests that mutate that key.
+    // (#2632) Its `procedural.shell` step reads `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` on a worker thread.
     #[test]
     #[serial_test::serial]
     fn run_step_graph_downstream_task_of_errored_task_is_cascade_abandoned() {
-        // (#2310 P4a) Pre-cascade, this task wedged permanently `Planned`
-        // (see this test's old name) — nobody watching the graph could
-        // distinguish "still running" from "will never run" without
-        // walking the whole dependency chain by hand. `run_on` defaults
-        // to `["complete"]` (`task_and_step`'s fixture), which does not
-        // accept "error", so `cascade_abandon` rolls it to `Abandoned`
-        // eagerly, in the SAME scheduler pass the upstream error lands in.
         let (task_fails, mut step_fails) = task_and_step("fails", &[]);
         step_fails.kind = "procedural.shell".to_string();
         step_fails.config = json!({"command": "exit 1"});
@@ -3668,21 +2597,12 @@ mod tests {
             NodeStatus::Abandoned,
             "a default-run_on downstream of an errored task dependency is cascade-abandoned, not left wedged Planned"
         );
-        // (#2310 P4a review fix M1) The abandoned step's output carries
-        // the ORIGINATING step's id + its own failure text VERBATIM —
-        // "the reason travels down the graph" — not a generic "depends
-        // on X" placeholder that would lose the actual reason a single
-        // hop downstream.
         let origin_reason = steps["fails-step"].output.clone().expect("fails-step recorded its own error");
         assert_eq!(steps["downstream-step"].output.as_deref(), Some(format!("fails-step: {origin_reason}").as_str()));
         assert!(!report.completed.contains(&"downstream-step".to_string()));
         assert!(!report.errored.contains(&"downstream-step".to_string()));
     }
-    // ─── cascade_abandon (#2310 P4a) ────────────────────────────────────
 
-    /// A→B→C→D straight-line chain (B depends on A, C depends on B, D
-    /// depends on C). `run_on` is set on B/C/D independently by the
-    /// caller so the same builder serves tests (a) and (b) below.
     fn chain_a_fails(d_run_on: Option<Vec<&str>>) -> (BTreeMap<String, Task>, BTreeMap<String, Step>) {
         let (task_a, mut step_a) = task_and_step("a", &[]);
         step_a.kind = "procedural.shell".to_string();
@@ -3696,16 +2616,10 @@ mod tests {
         graph(vec![(task_a, step_a), (task_b, step_b), (task_c, step_c), (task_d, step_d)])
     }
 
-    // (#2632) This test's `procedural.shell` step reads
-    // `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` (`bounded_command::
-    // configured_timeout`) on a worker thread — races `bounded_command`'s
-    // own two tests that mutate that key.
+    // (#2632) Its `procedural.shell` step reads `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` on a worker thread.
     #[test]
     #[serial_test::serial]
     fn cascade_abandon_test_a_chain_with_accepting_leaf_runs_the_leaf() {
-        // (a) A errors ⇒ B and C (both default run_on) are cascade-
-        // abandoned; D (run_on: ["complete", "error"]) sees its one
-        // dependency (C) reach a terminal status THIS pass and runs.
         let (tasks, mut steps) = chain_a_fails(Some(vec!["complete", "error"]));
         let report = run_test_graph(&tasks, &mut steps);
 
@@ -3721,14 +2635,10 @@ mod tests {
         assert!(report.completed.contains(&"d-step".to_string()));
     }
 
-    // (#2632) Same `procedural.shell` DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS
-    // race as the sibling cascade-abandon tests in this file.
+    // (#2632) Its `procedural.shell` step reads `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` on a worker thread.
     #[test]
     #[serial_test::serial]
     fn cascade_abandon_test_b_chain_without_accepting_leaf_abandons_everything() {
-        // (b) Same chain, D left at the default run_on (no "error") — the
-        // cascade does not stop at D either; nothing downstream of A ever
-        // runs.
         let (tasks, mut steps) = chain_a_fails(None);
         let report = run_test_graph(&tasks, &mut steps);
 
@@ -3745,10 +2655,6 @@ mod tests {
 
     #[test]
     fn cascade_abandon_test_c_two_deps_one_complete_one_abandoned_run_on_error_is_ready() {
-        // (c) A task with TWO dependencies — one Complete, one Abandoned
-        // (itself the transitive shadow of some earlier error) — and
-        // run_on: ["complete", "error"] is ready: EVERY dependency
-        // individually satisfies the declared run_on.
         let (task_p, step_p) = step_with_status("p", &[], NodeStatus::Complete);
         let (task_q, step_q) = step_with_status("q", &[], NodeStatus::Abandoned);
         let (mut task_x, step_x) = task_and_step("x", &["p", "q"]);
@@ -3758,15 +2664,10 @@ mod tests {
         assert!(step_is_ready(&step_x, &task_x, &tasks, &steps));
     }
 
-    // (#2632) Same `procedural.shell` DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS
-    // race as the sibling cascade-abandon tests in this file.
+    // (#2632) Its `procedural.shell` step reads `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` on a worker thread.
     #[test]
     #[serial_test::serial]
     fn cascade_abandon_test_d_does_not_touch_tasks_outside_the_errored_dependents() {
-        // (d) A sibling task with NO relation to the errored task (not a
-        // dependent, direct or transitive) must run to completion exactly
-        // as if the unrelated failure never happened — the cascade walk
-        // never reaches it.
         let (tasks_map, mut steps_map) = chain_a_fails(None);
         let mut tasks = tasks_map;
         let mut steps = steps_map.clone();
@@ -3787,20 +2688,10 @@ mod tests {
         assert!(report.completed.contains(&"unrelated-step".to_string()));
     }
 
-    // (#2632) Same `procedural.shell` DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS
-    // race as the sibling cascade-abandon tests in this file.
+    // (#2632) Its `procedural.shell` step reads `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` on a worker thread.
     #[test]
     #[serial_test::serial]
     fn cascade_abandon_test_e_accepting_intermediate_shields_its_default_dependents() {
-        // A errors. B (run_on: ["complete", "error"]) depends on A — B is
-        // NOT abandoned; the cascade stops there and B gets a real chance
-        // to run. C (default run_on) depends on B — since B actually
-        // RUNS and COMPLETES (procedural.noop, unconditional success),
-        // C's dependency is genuinely Complete, so C runs too — no
-        // cascade ever reaches C at all, it was never in danger. This is
-        // the branch no shipped config exercises today (review.json's
-        // report-task is a leaf, not an intermediate an ordinary task
-        // depends on).
         let (task_a, mut step_a) = task_and_step("a", &[]);
         step_a.kind = "procedural.shell".to_string();
         step_a.config = json!({"command": "exit 1"});
@@ -3887,21 +2778,11 @@ mod tests {
         let actions: Vec<&darkmux_flow::FlowAction> = emitted.iter().map(|r| &r.action).collect();
         assert!(actions.contains(&&darkmux_flow::FlowAction::StepStart));
         assert!(actions.contains(&&darkmux_flow::FlowAction::StepComplete));
-        // (#1877) The companion timing record fires for every step that
-        // streamed a real terminal, "step complete" here and "step error"
-        // on a step that ran and failed (see
-        // `errored_step_that_actually_ran_still_gets_a_record_with_real_duration`
-        // below for that case). See `step_timing_record`'s own doc.
         assert_eq!(
             actions.iter().filter(|a| ***a == darkmux_flow::FlowAction::StepTiming).count(),
             1,
             "expected exactly one \"step timing\" record for the one step that ran: {actions:?}"
         );
-        // (#1399/#1877) Every emitted step-scoped action must be drawn from
-        // the canonical lifecycle vocabulary OR the documented `step
-        // timing` companion, the SAME constant `darkmux-lab`'s review-path
-        // conformance test asserts against, so the producers cannot drift
-        // onto a competing vocabulary.
         for action in &actions {
             assert!(
                 STEP_LIFECYCLE_ACTIONS.contains(action) || **action == darkmux_flow::FlowAction::StepTiming,
@@ -3911,29 +2792,7 @@ mod tests {
         }
     }
 
-    /// (#1397, revised #2517) The scheduler persists each step's OWN
-    /// post-flip state at transition time — `Running` at wave admission,
-    /// `Running` again once its own dispatch actually begins (now carrying
-    /// `started_ts`, #2517), `Complete`/`Error` at completion — not just at
-    /// the end of the whole run. A `persist` closure that snapshots the
-    /// step it's handed (cloned, since the real step keeps mutating after
-    /// each call) proves this: by the time `run_step_graph` returns, the
-    /// FIRST recorded snapshot for this step must already show `Running`
-    /// (not `Planned`), matching what a mid-run page-open would have read
-    /// from disk before the run finished — and, per #2517, that FIRST
-    /// snapshot honestly carries no `started_ts` yet (admitted, not yet
-    /// dispatched); the SECOND snapshot is the one that gains it, taken
-    /// from inside the step's own job closure right before it actually
-    /// dispatches.
-    ///
-    /// **Revised for #2517**: this test used to assert exactly 2 persist
-    /// calls (`Running` with `started_ts` already set, then `Complete`) —
-    /// that pinned the very bug #2517 fixed: `started_ts` used to be
-    /// stamped in the SAME admission-time flip that produced this test's
-    /// first persisted snapshot, so a step's `started_ts` was set before
-    /// it had actually dispatched. Now there are 3: admission (`Running`,
-    /// no `started_ts`), dispatch (`Running`, `started_ts` set), then the
-    /// terminal transition.
+    /// (#1397, #2517) Three persists: admission (no `started_ts`), dispatch (`started_ts` set), terminal.
     #[test]
     fn run_step_graph_persists_running_before_the_step_completes() {
         let (task_a, step_a) = task_and_step("a", &[]);
@@ -3976,11 +2835,7 @@ mod tests {
         assert!(persisted[2].completed_ts.is_some());
     }
 
-    /// (#1397) An errored step is ALSO persisted at its transition — the
-    /// hook fires on every terminal status, not just the happy path.
-    // (#2632) This test's `procedural.shell` step reads
-    // `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` on a worker thread — races
-    // `bounded_command`'s own two tests that mutate that key.
+    // (#2632) Its `procedural.shell` step reads `DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS` on a worker thread.
     #[test]
     #[serial_test::serial]
     fn run_step_graph_persists_error_status_at_transition() {
@@ -4026,7 +2881,6 @@ mod tests {
         assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
     }
 
-    // ─── (#1442) StepRunCtx seam: live streaming ─────────
 
     use crate::step_kinds::{StepKind, StepOutcome, StepRunCtx};
     use std::sync::{Arc, Mutex};
@@ -4082,9 +2936,6 @@ mod tests {
         }
     }
 
-    /// A step that completes degraded stays `Complete` (downstream reads its
-    /// output) and is reported in `SchedulerReport::degraded`, so a caller
-    /// building a verdict cannot read the run as Clean.
     #[test]
     #[serial_test::serial]
     fn a_degraded_step_completes_and_is_reported_degraded() {
@@ -4133,8 +2984,6 @@ mod tests {
         }
     }
 
-    /// (#3074) After a signal only a kind that declares `runs_after_interrupt`
-    /// still runs; an ordinary step beside it stays `Planned`.
     #[test]
     #[serial_test::serial]
     fn a_record_only_kind_still_runs_after_a_signal_and_an_ordinary_one_does_not() {
@@ -4167,12 +3016,7 @@ mod tests {
         assert_eq!(steps["ord-step"].status, NodeStatus::Planned, "an ordinary step must not start");
     }
 
-    // ─── #1530 Packet 0: the run-scoped `ArtifactBus` ──────────────────
 
-    /// (#1530 Packet 0) Declares ONE `Artifact` port (`"test.shared-log"`,
-    /// a `Mutex<Vec<String>>`) and appends its own step id to it when run.
-    /// Proves the scheduler materializes the artifact from `provides()`
-    /// before the wave loop starts.
     struct ArtifactWriterKind;
     impl StepKind for ArtifactWriterKind {
         /// (#2394) This fixture runs no model.
@@ -4210,11 +3054,6 @@ mod tests {
         }
     }
 
-    /// (#1530 Packet 0) Reads the SAME `"test.shared-log"` artifact (it
-    /// declares no `provides` of its own — only the writer's declaration
-    /// materializes it) and returns its current contents as `StepOutcome
-    /// ::output`, so the test can assert on what step B saw via the
-    /// completed step's persisted output.
     struct ArtifactReaderKind;
     impl StepKind for ArtifactReaderKind {
         /// (#2394) This fixture runs no model.
@@ -4247,13 +3086,7 @@ mod tests {
 
     #[test]
     fn artifact_bus_shares_one_instance_across_steps_in_a_run() {
-        // Two CHAINED steps (B depends on A, so they land in distinct
-        // waves, exactly like the tests above) of DIFFERENT
-        // kinds: A writes its id into the shared artifact, B reads the
-        // artifact back. B seeing A's write proves the scheduler
-        // materialized ONE artifact instance (from A's `provides()`) and
-        // shared the SAME `Arc` into both steps' `StepRunCtx` — not a
-        // fresh instance per step.
+        // Chained steps of different kinds: B seeing A's write proves one shared artifact instance.
         let kinds = StepKindRegistry::new();
         kinds.register(Arc::new(ArtifactWriterKind)).unwrap();
         kinds.register(Arc::new(ArtifactReaderKind)).unwrap();
@@ -4287,19 +3120,10 @@ mod tests {
         );
     }
 
-    /// (#1483 Bug 3) A step kind that sleeps `config.sleep_ms` before
-    /// returning — a deterministic way to make one sibling in a wave finish
-    /// well after another so the ORDER terminal transitions land is
-    /// observable.
+    /// (#1483) Sleeps `config.sleep_ms`, so the order terminals land in is observable.
     struct SleepKind;
     impl StepKind for SleepKind {
-        /// (#2394) Declares an unmanaged-endpoint seat explicitly, so the
-        /// tests built on it keep exercising what they were written to
-        /// exercise: an endpoint with no `limits.concurrent_calls` running
-        /// its calls one at a time. Before #2394 this kind reached that track
-        /// by SAYING NOTHING, which is precisely the silence that also swept
-        /// every dispatch-free step onto it. A step may name its own endpoint
-        /// in `config.endpoint` (default: one shared `test-endpoint`).
+        /// (#2394) An explicit unmanaged-endpoint seat; `config.endpoint` names it (default `test-endpoint`).
         fn seat(
             &self,
             step: &Step,
@@ -4320,16 +3144,7 @@ mod tests {
         }
     }
 
-    /// (#1483 Bug 3) Per-seat live completion: within ONE wave, a fast seat's
-    /// terminal transition must be emitted the moment ITS OWN job finishes,
-    /// not batched at wave-drain behind the slowest sibling. The slow step
-    /// sorts FIRST in `ready_ids` (BTreeMap key order), so the OLD wave-drain
-    /// code — which flipped steps in `ready_ids` order after `run_bounded`
-    /// returned — emitted the slow step's `step complete` FIRST regardless of
-    /// actual finish time. With per-seat streaming the FAST sibling's terminal
-    /// lands first. This is exactly the live bug (a done seat's node stayed
-    /// `running` until the slow gpt-oss seat finished and the whole wave
-    /// flushed).
+    /// (#1483) The slow step sorts first in `ready_ids`, so a wave-drain flush would emit it first.
     #[test]
     fn per_seat_terminal_streams_at_each_job_finish_not_wave_drain() {
         let kind = Arc::new(SleepKind);
@@ -4354,24 +3169,13 @@ mod tests {
             "the fast seat's terminal must stream before the slow sibling's \
              (per-seat completion, not wave-drain) — got fast={fast} slow={slow}"
         );
-        // Both still reach a terminal Complete — per-seat streaming changes
-        // WHEN each flips, never WHETHER the wave completes.
         assert_eq!(steps["b-fast-step"].status, NodeStatus::Complete);
         assert_eq!(steps["a-slow-step"].status, NodeStatus::Complete);
     }
 
-    /// (#1483 Bug 3) Per-seat early completion must NOT relax the wave
-    /// scheduling barrier: a step that DEPENDS on a whole wave still waits for
-    /// EVERY sibling in that wave to finish. The fast probe flipping to
-    /// Complete live cannot let the dependent (dedup-shaped) step start before
-    /// the slow probe is also done. Proven by ordering: the dependent's `step
-    /// start` must come AFTER both probes' `step complete`.
     #[test]
     fn dependent_step_still_waits_for_the_whole_wave() {
         let kind = Arc::new(SleepKind);
-        // Two independent probe tasks (one slow, one fast) in wave 1; a third
-        // task depends on BOTH, so it can only run in wave 2 once the whole
-        // wave-1 barrier clears.
         let (ta, sa) = kinded_step("a-slow", "test.sleep", json!({ "sleep_ms": 200 }), &[]);
         let (tb, sb) = kinded_step("b-fast", "test.sleep", json!({ "sleep_ms": 0 }), &[]);
         let (tc, sc) = kinded_step("c-dep", "test.sleep", json!({ "sleep_ms": 0 }), &["a-slow", "b-fast"]);
@@ -4396,13 +3200,6 @@ mod tests {
         assert_eq!(steps["c-dep-step"].status, NodeStatus::Complete);
     }
 
-    /// (#3195) Steps admitted together behind one call slot (an endpoint
-    /// with no `limits.concurrent_calls`, so one call at a time): the first
-    /// starts at once and writes no wait; each later one writes
-    /// `step.queue.wait` on its task session when it is queued, and
-    /// `step.queue.resume` when it takes the slot, after the step ahead of
-    /// it ended. Without these a queued step read running from its
-    /// `step.start`, its timer counting the whole queue.
     #[test]
     fn steps_queued_behind_one_call_slot_record_their_wait() {
         let kind = Arc::new(SleepKind);
@@ -4439,10 +3236,6 @@ mod tests {
         (pos(&|a| *a == StepQueueWait), pos(&|a| *a == StepQueueResume), pos(&|a| matches!(a, StepComplete | StepError)))
     }
 
-    /// (#3195) Local steps whose models do not all fit at once run in two
-    /// waves: each waits for its wave's model (the later wave behind the
-    /// first, the first behind its own load), so each writes a wait when
-    /// admitted and a resume when its dispatch begins, before it ends.
     #[test]
     #[serial_test::serial]
     fn local_steps_waiting_for_their_wave_record_wait_and_resume() {
@@ -4466,9 +3259,7 @@ mod tests {
         assert!(steps.values().all(|s| s.status == NodeStatus::Complete));
     }
 
-    /// A step kind that ends at once when the run is being stopped, as a
-    /// real dispatch does before it sends anything. The first to run is
-    /// where the operator's stop lands (after every step was admitted).
+    /// Ends at once when the run is stopping, as a real dispatch does; the first to run takes the stop.
     struct StopAwareKind;
     impl StepKind for StopAwareKind {
         fn seat(&self, _s: &Step, _t: &Task, _i: &BTreeMap<String, String>, _ctx: &StepRunCtx) -> SeatClaim {
@@ -4486,10 +3277,6 @@ mod tests {
         }
     }
 
-    /// (#3195) A run stopped while its steps wait for their slot: each
-    /// queued step still runs its job to end itself, but it never starts
-    /// its work, so it writes no `step.queue.resume`; its terminal closes
-    /// the wait.
     #[test]
     #[serial_test::serial]
     fn a_queued_step_stopped_before_it_works_writes_no_resume() {
@@ -4508,18 +3295,7 @@ mod tests {
         assert!(steps.values().all(|s| s.status == NodeStatus::Abandoned), "an operator's stop ends them abandoned");
     }
 
-    // ─── #1877 item 3: the scheduler times and emits StepRecords itself ─
 
-    /// (#1877 item 3) `run_step_graph` produces a real `StepRecord` for a
-    /// step with NO cooperation from its `StepKind` — `procedural.noop` (a
-    /// builtin that knows nothing about `run_record`) reaches this through
-    /// the wave loop alone. **Proved failing first**: before this PR,
-    /// `SchedulerReport` had no `step_records` field at all, so
-    /// `report.step_records` failed to compile
-    /// (`no field \`step_records\` on type \`SchedulerReport\``); this test
-    /// then failed for real once the field existed but nothing populated it
-    /// (`report.step_records` was empty). Both observed directly while
-    /// writing this test, before `apply_step_terminal` grew its push.
     #[test]
     fn every_step_kind_gets_a_record_without_opting_in() {
         let (task_a, step_a) = task_and_step("a", &[]); // default kind: "procedural.noop"
@@ -4534,28 +3310,6 @@ mod tests {
         assert_eq!(rec.items_out, None, "same honesty contract on the output side");
     }
 
-    /// (#1877, final wiring step) `SchedulerReport::step_records` used to
-    /// be produced and immediately dropped by every real caller: nothing
-    /// outside a synchronous `run_step_graph` call could ever see it (the
-    /// exact gap #1877's own issue names against `src/mission_launch.rs`).
-    /// This asserts the fix at its root: the record reaches the durable,
-    /// operator-visible flow stream LIVE, as the step completes, not just
-    /// the in-memory summary a caller might or might not read.
-    ///
-    /// **Proved failing first**: before `apply_step_terminal` called
-    /// `emit(step_timing_record(...))`, `emitted` here carried only
-    /// `step.start`/`step.complete`; filtering for `step.timing` found
-    /// nothing, and this test failed on the `expect` below. Observed
-    /// directly while writing this test.
-    ///
-    /// Also pins the vocabulary decision itself: the flow record's action
-    /// is `step.timing`, never `step.result`. See
-    /// `step_timing_record`'s own doc for why reusing that action would be
-    /// genuinely ambiguous. Its payload is `StepRecord`'s own
-    /// `serde_json::to_value`, so the wire shape a flow-stream consumer
-    /// reads is byte-identical to what `SchedulerReport::step_records`
-    /// gives a synchronous caller directly. One shape, two surfaces, never
-    /// a lossy second translation.
     #[test]
     fn step_records_reach_the_flow_stream_live_under_their_own_vocabulary() {
         let (task_a, step_a) = task_and_step("a", &[]); // default kind: "procedural.noop"
@@ -4597,8 +3351,6 @@ mod tests {
             Some(serde_json::to_value(&report.step_records[0]).unwrap()),
             "the flow record's payload must be the exact same StepRecord shape the summary carries"
         );
-        // Never the business-result vocabulary. See `step_timing_record`'s
-        // own doc on why the two must stay distinct actions.
         assert!(
             !emitted.iter().any(|r| r.action == darkmux_flow::FlowAction::StepResult),
             "a procedural.noop step never emits its own \"step result\"; this pins that this \
@@ -4606,14 +3358,6 @@ mod tests {
         );
     }
 
-    /// (#1877, final wiring step) The vocabulary decision itself, pinned
-    /// directly: `step.timing` must never collapse onto EITHER of
-    /// the two vocabularies it has to coexist with: the lifecycle
-    /// transitions (`STEP_LIFECYCLE_ACTIONS`) or the business-result
-    /// companion (`"step result"`). A future edit that renamed the
-    /// constant to reuse one of those strings (accidentally "merging the
-    /// two keyings" the issue named as the hazard to avoid) would compile
-    /// fine; this is the test that catches it instead.
     #[test]
     fn step_timing_action_is_pinned_distinct_from_every_other_step_vocabulary() {
         assert_eq!(darkmux_flow::FlowAction::StepTiming, darkmux_flow::FlowAction::StepTiming);
@@ -4624,10 +3368,6 @@ mod tests {
         );
     }
 
-    /// (#1877 item 3) A step's own `StepRecord.wall_ms` is a real,
-    /// non-zero, measured duration for that step's own dispatch — not a
-    /// placeholder. **Proved failing first**: same compile/empty-field
-    /// failures as the test above, observed the same way.
     #[test]
     fn step_record_carries_a_real_duration_and_the_right_kind() {
         let kind = Arc::new(SleepKind);
@@ -4666,36 +3406,8 @@ mod tests {
         );
     }
 
-    /// (#1877 item 3) Concurrency correctness, the QUEUEING form — the
-    /// actual reason this has to be timed strictly around
-    /// `kind.run(...)` inside each job's own closure rather than
-    /// from `step.started_ts` (stamped on the main thread, for every ready
-    /// step, BEFORE that wave's jobs are even built — see the wave loop's
-    /// own comment on why an endpoint's concurrency can force a ready step to wait
-    /// behind a sibling before its closure ever starts). Two independent
-    /// siblings land in the SAME wave on one serial endpoint — only ONE can
-    /// run at a time. `a-slow` sorts first (`BTreeMap` key order) and
-    /// occupies the sole slot for ~250ms; `b-fast` cannot even START until
-    /// `a-slow` finishes, then completes near-instantly itself. A `wall_ms`
-    /// measured from `step.started_ts` (set for BOTH steps before either
-    /// job ran) would show `b-fast` at ~250ms too — its own near-zero
-    /// dispatch plus the ~250ms it spent queued behind its sibling.
-    ///
-    /// **Proved failing first**: temporarily hoisted `step_t0` out of the
-    /// job closure to a single `Instant::now()` shared by every job in the
-    /// wave (captured once, right before the `for (idx, id) in ready_ids...`
-    /// loop that builds them) instead of each closure taking its own,
-    /// leaving the rest of the timing logic untouched, and reran this exact
-    /// test. It failed:
-    /// ```text
-    /// the fast sibling slept 0ms and had to queue behind its sibling under
-    /// one serial endpoint — its record must reflect ITS OWN near-zero dispatch
-    /// duration, never the ~250ms it spent waiting for the shared slot —
-    /// got 256ms
-    /// ```
-    /// — `b-fast`'s `wall_ms` picked up `a-slow`'s ~250ms queue wait
-    /// exactly as the assertion warns against. Reverted to the real
-    /// per-closure `Instant` (this file's actual code) before committing.
+    /// (#1877) One serial endpoint: `b-fast` queues behind `a-slow`, so a duration from `started_ts` would
+    /// show the wait; each closure's own `Instant` does not.
     #[test]
     fn concurrent_sibling_steps_each_get_their_own_duration_not_the_waves() {
         let kind = Arc::new(SleepKind);
@@ -4750,22 +3462,7 @@ mod tests {
         );
     }
 
-    /// (#2517) Two steps admitted into the SAME wave (both ready at once,
-    /// both flipped to `Running` together) but forced to DISPATCH at
-    /// genuinely different wall-clock instants (queued behind
-    /// one serial endpoint) must not read the same `started_ts`. Before the
-    /// fix, `started_ts` was stamped ONCE for the whole wave at admission
-    /// (`scheduler.rs`'s wave loop, before either step's `run_streaming`
-    /// had even been called) — the shipped crawl config made this visible
-    /// as six/seven identical `started_ts` values while only one unit was
-    /// actually generating (#2517).
-    ///
-    /// `a-slow` sleeps 1.5s so its dispatch and `b-fast`'s dispatch (which
-    /// cannot begin until `a-slow` finishes, on one serial endpoint) are
-    /// guaranteed to fall in different whole-second buckets of
-    /// `now_unix()` — a gap over 1 second always changes `floor(now)` by
-    /// at least one, regardless of where in its own second the wave
-    /// happened to start.
+    /// (#2517) `a-slow` sleeps 1.5s so the two dispatches always land in different `now_unix()` seconds.
     #[test]
     fn wave_siblings_dispatched_at_different_times_get_different_started_ts() {
         let kind = Arc::new(SleepKind);
@@ -4803,26 +3500,8 @@ mod tests {
         );
     }
 
-    /// (#2394) A wave of DISPATCH-FREE siblings must run CONCURRENTLY —
-    /// An endpoint's concurrency limit protects that endpoint and has no business governing
-    /// a step that never speaks to a model. Four independent
-    /// `procedural.shell` steps, each sleeping 3s, land in ONE wave under
-    /// a one-at-a-time endpoint; the whole graph must finish in roughly one sleep,
-    /// not four.
-    ///
-    /// **Red before the fix**: `procedural.shell` had no seat class of its
-    /// own, so the pre-#2394 `residency() -> None` default classified it
-    /// as an unmanaged-endpoint seat and `run_bounded` ran the four in one-at-a-time
-    /// batches. Measured ~12.0s against the
-    /// ceiling of 8s below; ~3.0s after.
     #[test]
-    // (#2532) `#[serial_test::serial]`: these steps name no `cwd`/`workdir`,
-    // so each one READS the process cwd through
-    // `step_kinds::builtins::resolve_shell_cwd`'s ambient tier — and on
-    // scheduler worker THREADS, which share the same process global. A
-    // concurrent test that deletes the ambient directory (this crate has
-    // one — see `CwdGuard` in `step_kinds::builtins`'s test module) would
-    // make all four steps refuse, which reads as a scheduler bug.
+    // (#2532) Serial: these steps read the process cwd on worker threads, and a sibling test deletes it.
     #[serial_test::serial]
     fn dispatch_free_siblings_do_not_serialize_behind_a_serial_endpoint() {
         const N: usize = 4;
@@ -4869,10 +3548,6 @@ mod tests {
         );
     }
 
-    /// (#2394) A kind whose seat claim is fixed at construction — the
-    /// fixture behind the seat-class observability tests below. Runs nothing
-    /// but a no-op, so what is under test is the CLASSIFICATION, not any
-    /// dispatch behavior.
     struct DeclaredSeatKind(fn() -> SeatClaim);
     impl StepKind for DeclaredSeatKind {
         fn id(&self) -> &'static str {
@@ -4929,17 +3604,6 @@ mod tests {
             .unwrap_or_else(|| "<missing>".to_string())
     }
 
-    /// (#2394) Every seat class reaches the durable stream on the step's own
-    /// start bookend. Without this an operator reading a run's records can
-    /// see that a step ran and how long it took, but not WHY it was
-    /// scheduled the way it was — which was exactly the position #2394's
-    /// investigation started from (six identical `started_ts`, and nothing
-    /// in the artifact saying they shared one slot).
-    ///
-    /// **Proved failing first**: dropped the `payload` argument back to
-    /// `None` at the `step start` emission in `run_step_graph` (i.e. the
-    /// pre-#2394 `step_lifecycle_record(step, darkmux_flow::FlowAction::StepStart)` call). All four
-    /// legs failed with `<missing>`. Restored before committing.
     #[test]
     #[serial_test::serial]
     fn step_start_record_carries_the_seat_class_for_every_class() {
@@ -4962,21 +3626,6 @@ mod tests {
         );
     }
 
-    /// (#2394 / #1509) A local seat that could not be placed is LOUD. It
-    /// still runs — fail-open, unchanged — but it has silently lost its
-    /// #1487 residency lease, so a concurrent darkmux command's `Exclusive`
-    /// reconcile can evict its model mid-generation with no other signal.
-    /// The durable half of that warning is asserted here (the `eprintln!`
-    /// beside it reaches an attended operator; this reaches the artifact).
-    ///
-    /// **Proved failing first**: deleted the `emit(seat_unresolved_record(
-    /// ..))` line from `run_step_graph`'s classification block, leaving the
-    /// `eprintln!` in place, and reran this test. It failed:
-    /// ```text
-    /// an unresolvable local seat must emit a Warn record naming the step:
-    /// ["step start", darkmux_flow::FlowAction::StepComplete, "step timing"]
-    /// ```
-    /// Restored before committing.
     #[test]
     #[serial_test::serial]
     fn unresolvable_local_seat_emits_a_loud_warning_record() {
@@ -5003,9 +3652,6 @@ mod tests {
         );
     }
 
-    /// (#2394) The other side of the same coin: a seat that resolved cleanly
-    /// emits NO warning. Without this, the test above would still pass if
-    /// the scheduler warned on every step.
     #[test]
     #[serial_test::serial]
     fn a_resolved_seat_emits_no_warning() {
@@ -5022,11 +3668,6 @@ mod tests {
         }
     }
 
-    /// (#1877 item 3) A step that never dispatched at all (its operator-sign-
-    /// off gate declined it before `run_streaming` ever ran) gets NO
-    /// `StepRecord` — there is nothing real to time, and this module never
-    /// substitutes a fabricated duration. It still lands in
-    /// `report.errored`, exactly like any other failed step.
     #[test]
     fn gate_declined_step_gets_no_fabricated_record() {
         let (mut task_a, mut step_a) = task_and_step("a", &[]);
@@ -5063,35 +3704,11 @@ mod tests {
         );
     }
 
-    /// (#1877 item 3 QA) A step that genuinely RAN and then failed (its own
-    /// `run_streaming` call returned `Err`) still gets a real, non-zero
-    /// `StepRecord` — the interesting half of "a step that ran and failed
-    /// is still timed." This is the live per-seat drain path (the job
-    /// closure sends `WaveSignal::StepTerminal` with a real `wall_ms` on
-    /// BOTH the `Ok` and `Err` arms, see the job closure above), not the
-    /// gate-declined or local-wave-load-failure paths, which correctly get
-    /// no record because nothing real ran for them.
-    ///
-    /// **Proved failing first**: temporarily changed `apply_step_terminal`
-    /// to push a `StepRecord` only `if result.is_ok()` (leaving the error
-    /// path's `wall_ms` un-recorded) and reran this exact test. It failed:
-    /// ```text
-    /// assertion `left == right` failed: an errored step that actually
-    /// dispatched must still get a StepRecord
-    ///   left: 0
-    ///  right: 1
-    /// ```
-    /// — confirming the assertion actually distinguishes "ran and failed"
-    /// from "never ran." Reverted the mutation before committing.
     #[test]
     fn errored_step_that_actually_ran_still_gets_a_record_with_real_duration() {
         struct FailingSleepKind;
         impl StepKind for FailingSleepKind {
-            /// (#2394) Declares a HOSTED seat explicitly, so the tests built on it keep
-    /// exercising what they were written to exercise: an endpoint's concurrency
-    /// serializing genuinely unmanaged-endpoint dispatches. Before #2394 this kind
-    /// reached the unmanaged-endpoint track by SAYING NOTHING, which is precisely the
-    /// silence that also swept every dispatch-free step onto that track.
+            /// (#2394) An explicit hosted seat, so these tests keep exercising endpoint serialization.
             fn seat(
                 &self,
                 _step: &Step,
@@ -5151,11 +3768,6 @@ mod tests {
             rec.wall_ms
         );
 
-        // (#1877) The flow-stream companion fires on this path too, not
-        // just the in-memory summary above. This is the "step error" half
-        // of the pairing the sibling test
-        // `step_records_reach_the_flow_stream_live_under_their_own_vocabulary`
-        // (Ok/"step complete" case) exercises above.
         let timing: Vec<&FlowRecord> = emitted.iter().filter(|r| r.action == darkmux_flow::FlowAction::StepTiming).collect();
         assert_eq!(
             timing.len(),
@@ -5171,45 +3783,15 @@ mod tests {
         );
     }
 
-    /// (#1877 item 3 QA) The other half of the trichotomy: a step whose
-    /// LOCAL wave never even dispatched — `ensure_wave_loaded` fails to
-    /// make its placement resident — gets NO `StepRecord`, exactly like the
-    /// gate-declined and panic cases, even though it reaches `errored`
-    /// through a completely different code path (`run_local_waves`'s
-    /// error-push in `concurrent_dispatch.rs`, reconciled through the SAME
-    /// post-scope `apply_step_terminal(..., None, ...)` call the panic path
-    /// uses — see the scheduler's own field doc). Without this pinned, a
-    /// future refactor that moves the `Instant` outside the `Err` arm (or
-    /// substitutes a wave-clock duration for the reconcile path) could
-    /// silently fabricate a duration for a step that never actually ran,
-    /// and nothing would notice.
-    ///
-    /// **Proved failing first**: temporarily changed the post-scope
-    /// reconcile call's `wall_ms` argument from `None` to `Some(0)`
-    /// (exactly the fabrication this module's docs say never happens) and
-    /// reran this exact test. It failed:
-    /// ```text
-    /// a load-failed step never ran — it must not get a StepRecord:
-    /// [StepRecord { step_id: "needs-model-step", kind:
-    /// "test.local-model", items_in: None, items_out: None, wall_ms: 0 }]
-    /// ```
-    /// — a fabricated `wall_ms: 0` on a step whose `run` never printed.
-    /// Reverted the mutation before committing.
     #[test]
     #[serial_test::serial]
     fn local_wave_load_failure_gets_no_fabricated_record() {
-        /// A kind whose `seat()` always resolves a Local placement for
-        /// a model no test host will ever successfully load — reaches
-        /// `run_local_waves`'s `ensure_wave_loaded` failure path without
-        /// depending on `dispatch.map`'s own collection-shaped residency.
+        /// A kind whose seat is always a Local placement no test host loads, to reach the wave-load failure path.
         struct LocalModelKind;
         impl StepKind for LocalModelKind {
             fn id(&self) -> &'static str {
                 "test.local-model"
             }
-            /// (#2394) Explicitly a LOCAL model seat — that is the whole
-            /// point of this fixture: it must reach `run_local_waves`'s
-            /// `ensure_wave_loaded` failure path.
             fn seat(
                 &self,
                 _step: &Step,
@@ -5230,11 +3812,7 @@ mod tests {
             }
         }
 
-        /// A host whose `load` ALWAYS fails with an error `ensure_wave_loaded`
-        /// treats as non-transient (not `InsufficientResources`, so the
-        /// pinned-holder retry branch never applies) — fails the wave on the
-        /// first attempt, deterministically, with no real dispatch ever
-        /// starting.
+        /// A host whose `load` always fails with a non-transient error, so the wave fails on the first attempt.
         struct FailingLoadHost;
         impl ModelHost for FailingLoadHost {
             fn list_resident(&mut self) -> std::result::Result<Vec<darkmux_gestalt::ResidentFact>, darkmux_gestalt::HostError> {
@@ -5289,16 +3867,9 @@ mod tests {
         assert_eq!(steps["needs-model-step"].status, NodeStatus::Error);
     }
 
-    // ─── #2614: the resume-checkpoint gate runs before the loader ───
-    //
-    // What the fixtures below pin: the gate runs BEFORE `ensure_wave_loaded`
-    // for a generic mission-graph step, and a refusal drops only the
-    // offending step, never its siblings.
+    // #2614: the resume gate runs before `ensure_wave_loaded`, and a refusal drops only its own step.
 
-    /// A kind that takes a local model seat (the model comes from
-    /// `config.model_key`) and resolves a role from `config.seat_role`,
-    /// falling back to `task.role_id`, for `resume_precheck` to validate a
-    /// checkpoint against.
+    /// A local-model kind (`config.model_key`) whose role is `config.seat_role` or `task.role_id`.
     struct RoleLocalModelKind;
     impl RoleLocalModelKind {
         /// The role a resume is validated against.
@@ -5337,15 +3908,7 @@ mod tests {
         fn run(&self, _step: &Step, _task: &Task, _input: &BTreeMap<String, String>, _ctx: &StepRunCtx) -> Result<StepOutcome> {
             Ok(StepOutcome { output: "ok".to_string(), flow_records: vec![], degraded: None })
         }
-        /// (#2614 review, MUST FIX) Stands in for `dispatch.internal`'s
-        /// real `resume_precheck` — reads an optional `resume_from` string
-        /// off `step.config` and, when present, calls the SAME production
-        /// `validate_resume_checkpoint_content` the real kind calls. This
-        /// is what lets `resume_precheck_never_reaches_the_wave_loader_for_
-        /// a_generic_mission_graph_step` below prove the scheduler's new
-        /// filter loop generically — with NO crew-of-one wrapper anywhere
-        /// in the call path, the shape a `mission launch <config>` step
-        /// actually runs through.
+        /// (#2614) Stands in for `dispatch.internal`'s `resume_precheck`, calling the same production validator.
         fn resume_precheck(
             &self,
             step: &Step,
@@ -5365,12 +3928,7 @@ mod tests {
         }
     }
 
-    /// Wraps a real `MockHost` but PANICS if `load` is ever called for
-    /// `forbidden`. This is the mutation-provable half of every proof
-    /// below: not an assertion checked after the fact, a hard failure the
-    /// instant the pre-fix ordering (or a gate reading the wrong role)
-    /// would reach the loader. A test that only checked the refused step's
-    /// `Err` could pass even if the load happened first; this cannot.
+    /// Panics if `load` is called for `forbidden`, so a load before the refusal fails at once.
     struct PanicOnForbiddenLoadHost {
         forbidden: &'static str,
         inner: MockHost,
@@ -5433,18 +3991,6 @@ mod tests {
         (steps, report)
     }
 
-    /// (#2614 review, MUST FIX) `--resume-from` on a GENERIC mission-graph
-    /// step, with no crew-of-one wrapper anywhere in the call path: the
-    /// exact shape a `mission launch <config>` step or the panel runs
-    /// through, which #2585's wrapper-local hoist never reached at all. Two
-    /// ready steps land in the SAME wave (no deps): one carries a
-    /// `resume_from` pointing at a directory with NO `checkpoint.json` and
-    /// wants `forbidden-model`; the other carries no `resume_from` at all
-    /// and wants `normal-model`. Proves ORDER, not mere presence: the host
-    /// PANICS if ever asked to load `forbidden-model` (so the refusal must
-    /// fire before `ensure_wave_loaded`), and the sibling still loads its
-    /// own model and runs to completion (a bad resume on one step must not
-    /// hold an unrelated sibling's dispatch hostage).
     #[test]
     fn resume_precheck_never_reaches_the_wave_loader_for_a_generic_mission_graph_step() {
         let resume_from = tempfile::TempDir::new().unwrap(); // no checkpoint.json written
@@ -5478,50 +4024,19 @@ mod tests {
         assert!(report.completed.contains(&"ok-step".to_string()));
     }
 
-    /// (#1877 item 3) A mission that never reads `SchedulerReport::
-    /// step_records` is unaffected — the field is additive. This is really
-    /// two claims: (a) it compiles and passes unmodified for every one of
-    /// the scheduler's own many pre-existing `run_step_graph` callers in
-    /// this test module, none of which reference `step_records` (that's
-    /// the whole test suite around this test, not just this one function);
-    /// and (b) explicitly, a caller that discards the report entirely
-    /// (`run_graph_with_kind`, used throughout this file) still gets a
-    /// correct run — the records are computed regardless of whether
-    /// anyone looks.
     #[test]
     fn a_mission_that_never_reads_step_records_is_unaffected() {
         let kind = Arc::new(SleepKind);
         let (ta, sa) = kinded_step("a", "test.sleep", json!({ "sleep_ms": 0 }), &[]);
         let (tasks, mut steps) = graph(vec![(ta, sa)]);
-        // `run_graph_with_kind` returns only the emitted flow records,
-        // discarding the `SchedulerReport` (and its `step_records`)
-        // entirely — exactly the "mission ignores the field" shape.
         let emitted = run_graph_with_kind(kind, &tasks, &mut steps);
         assert!(emitted.iter().any(|r| r.action == darkmux_flow::FlowAction::StepComplete));
         assert_eq!(steps["a-step"].status, NodeStatus::Complete);
     }
 
-    // ─── #1877 (this issue): the outer/inner timing relationship ───────
-    //
-    // See `darkmux_lab::lab::review`'s "Timing: two scopes, not one
-    // duplicated" module doc for the full argument. In short: a graph step
-    // kind (review's `ReviewJudgeStepKind` etc.) times its OWN inner work
-    // and reports it before `run_streaming` returns; the scheduler wraps
-    // that same `run_streaming` call in its own `Instant` pair, strictly
-    // outside it, and that is what lands in `StepRecord::wall_ms` here.
-    // One strictly contains the other in wall-clock, so the scheduler's
-    // number can never be smaller than an honestly-reported inner number —
-    // that containment, not any specific duration, is what this test pins.
+    // #1877: the scheduler's wall strictly contains a kind's own inner wall; the test pins that containment.
 
-    /// A synthetic `StepKind` shaped like review's own step kinds: it takes
-    /// its own `Instant` at the top of `run_streaming`, does a small amount
-    /// of real work, and reports its OWN measured wall time back — via
-    /// `StepOutcome.output` (parsed as a plain `u64` millisecond count),
-    /// standing in for the `wall_ms` field review's kinds put in their
-    /// `emit_review_step_result` payload. `report_ms_override`, when set,
-    /// makes the kind report a DISHONEST wall (bigger than what it actually
-    /// did) — this is the knob used to red-prove the invariant test below
-    /// before trusting it (see that test's doc for what was observed).
+    /// Times itself like review's kinds and reports its wall as `output`; `report_ms_override` lies, to red-prove.
     struct SelfTimedKind {
         report_ms_override: Option<u64>,
     }
@@ -5554,25 +4069,7 @@ mod tests {
         }
     }
 
-    /// (#1877, correcting the earlier "kinds should stop re-measuring"
-    /// plan) The invariant the two timing scopes actually owe each other:
-    /// for the same step, the scheduler's `StepRecord::wall_ms` (measured
-    /// strictly around the kind's `run_streaming` call) must be `>=` the
-    /// kind's own honestly-reported inner wall (here, `SelfTimedKind`'s
-    /// `output`, standing in for review's `wall_ms` payload field). Never
-    /// assert a specific duration on either side — only the relationship,
-    /// which is what stays deterministic under CI load.
-    ///
-    /// **Proved failing first**, by construction rather than by deleting
-    /// scheduler code: run once with `report_ms_override: Some(60_000)` (a
-    /// kind that lies and claims an inner wall of one full minute for 15ms
-    /// of real work) — the assertion below fails exactly as expected,
-    /// `scheduler wall_ms (…) must be >= the kind's own reported wall
-    /// (60000)`, proving the assertion is capable of catching a real
-    /// violation and is not vacuously true. Then run with
-    /// `report_ms_override: None` (the version committed here) — the kind
-    /// reports its own honest elapsed time and the assertion passes. Both
-    /// runs were observed directly while writing this test.
+    /// (#1877) Only the `>=` relationship is asserted, never a duration, so it holds under CI load.
     #[test]
     fn scheduler_outer_wall_is_never_less_than_the_kinds_own_inner_wall() {
         let kind = Arc::new(SelfTimedKind { report_ms_override: None });
@@ -5616,16 +4113,7 @@ mod tests {
         );
     }
 
-    /// (#1442 ship-2b, the operator-recorded seam decision on PR #1455) The
-    /// `MapDispatchOverride` conformance test: an override handed to
-    /// `run_step_graph` reaches a REAL `dispatch.map` step's item loop on the
-    /// `run_bounded` WORKER THREAD and replaces the transport there. The
-    /// endpoint deliberately points at an unroutable address (port 1) — if
-    /// the override did NOT intercept, the item would come back `ok: false`
-    /// with a connection error instead of the canned reply asserted below.
-    /// This is exactly the coverage a thread-local seam cannot provide (the
-    /// worker thread never sees the test thread's thread-local), which is
-    /// why the seam rides `StepRunCtx`.
+    /// (#1442) The endpoint is unroutable (port 1), so only an intercepting override yields the canned reply.
     #[test]
     #[serial_test::serial]
     fn dispatch_override_intercepts_dispatch_map_items_on_the_worker_thread() {
@@ -5695,9 +4183,7 @@ mod tests {
         assert!(calls.iter().all(|c| c.0 == "override-model" && c.2), "hosted dialect surfaced to the override");
     }
 
-    /// (#1442 gate C3) Emits `n` per-item records LIVE through the ctx during
-    /// its run — the streaming-seam probe. If the seam batched at wave-drain
-    /// instead, these would land AFTER the step-complete bookend.
+    /// (#1442) Emits `n` per-item records live; batched, they would land after the step-complete bookend.
     struct StreamingKind {
         n: usize,
     }
@@ -5768,12 +4254,8 @@ mod tests {
         assert_eq!(item_indices, vec![0, 1, 2, 3, 4], "records visible in emission order");
     }
 
-    // ─── (#1442 gate) dispatch.map scheduler integration ────────────────
 
-    /// Hands its `config.output_json` back verbatim — a dependency-fed
-    /// collection SOURCE for the dispatch.map integration test, exercising
-    /// the real `gather_inputs` path (dispatch.map reads THIS step's output
-    /// as its single dependency input).
+    /// Returns `config.output_json` verbatim, a dependency-fed collection for `dispatch.map`.
     struct EmitCollectionKind;
     impl StepKind for EmitCollectionKind {
         /// (#2394) This fixture runs no model.
@@ -5800,9 +4282,7 @@ mod tests {
         }
     }
 
-    /// A `host_factory` that records every model_key it is asked to load into
-    /// a shared log — so a test can prove the wave loader loaded (or did not
-    /// load) a model for a dispatch.map step.
+    /// Records every model_key it is asked to load.
     #[derive(Default)]
     struct RecordingHost {
         loads: Arc<Mutex<Vec<String>>>,
@@ -5843,11 +4323,7 @@ mod tests {
 
     #[test]
     fn dispatch_map_empty_dependency_collection_loads_no_model_at_the_wave_loader() {
-        // Upstream produces an EMPTY collection; the downstream dispatch.map
-        // (a LOCAL model with an n_ctx residency hint) must load NOTHING —
-        // its `seat()` claims `NoModel` on the empty input, so the wave
-        // loader is never asked for the model. Proven at the ACTUAL loader via
-        // the recording host.
+        // An empty upstream collection: the map's `seat()` claims `NoModel`, so nothing loads.
         let loads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let loads_for_factory = loads.clone();
         let factory = move || -> Box<dyn ModelHost> {
@@ -5883,11 +4359,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn dispatch_map_nonempty_dependency_collection_wave_loads_the_right_model() {
-        // Upstream produces a NON-EMPTY collection; the dispatch.map step's
-        // `seat()` now resolves a Local placement, so the wave loader
-        // loads "map-model" before running it. The dispatch itself is pointed
-        // at an unroutable URL so no real model is contacted — per-item error
-        // isolation captures the connect failure; the LOAD is what we assert.
+        // A non-empty collection loads `map-model`; the dispatch URL is unroutable, so only the load is asserted.
         let url_key = "DARKMUX_LMSTUDIO_URL";
         let prev_url = std::env::var(url_key).ok();
         unsafe {
@@ -5929,10 +4401,7 @@ mod tests {
         let loaded = loads.lock().unwrap().clone();
         assert!(loaded.contains(&"map-model".to_string()), "the wave loader loaded the map's model: {loaded:?}");
     }
-    /// (#3514) The scheduler plans a test double's wave without reading this
-    /// machine: a model priced past any machine's memory still loads on a
-    /// host whose loads take none of it. (Planned against this machine, the
-    /// wave would be `wont_fit`; that is what failed on a small CI runner.)
+    /// (#3514) Planned against this machine, this wave would be `wont_fit` on a small CI runner.
     #[test]
     #[serial_test::serial]
     fn the_scheduler_never_plans_a_doubles_wave_against_this_machine() {
@@ -5966,9 +4435,6 @@ mod tests {
         assert!(loads.lock().unwrap().contains(&"map-model".to_string()), "{:?}", loads.lock().unwrap());
     }
 
-    /// (#3514) A map step whose wave is refused never runs and is never
-    /// silent: the step errors, its `step.error` names the refusal with its
-    /// code, and nothing is loaded. Here the AI budget cannot hold the model.
     #[test]
     #[serial_test::serial]
     fn a_map_step_whose_wave_is_refused_errors_with_its_code_and_loads_nothing() {
@@ -6005,15 +4471,7 @@ mod tests {
         let started = emitted.iter().any(|r| r.handle == "map-step" && r.action == darkmux_flow::FlowAction::StepStart);
         assert!(started, "the step's own bookends: started, then errored");
     }
-    /// (#1530) A kind that REQUIRES an artifact no step in the graph
-    /// provides, and no caller seeds, must fail BEFORE any step runs —
-    /// naming the artifact and who needs it.
-    ///
-    /// Until this check existed `requires()` was declared by nine kinds and
-    /// read by nothing, so this composition reached `run_streaming` and
-    /// panicked mid-run — after the mission had minted. Generalizing the
-    /// graph is what made it reachable: mixing kinds across configs is now
-    /// an ordinary thing an operator does.
+    /// (#1530) Requires an artifact no step provides and no caller seeds.
     struct NeedsArtifactKind;
     impl StepKind for NeedsArtifactKind {
         /// (#2394) This fixture runs no model.
@@ -6083,13 +4541,7 @@ mod tests {
         let facts = Facts::default();
         let est = FixedEstimator::default();
         let factory = || -> Box<dyn ModelHost> { Box::new(RecordingHost::default()) };
-        // (#1530) Seeded at a DIFFERENT concrete type than the port's factory
-        // produces (`u32`). That is deliberate: the check uses
-        // `ArtifactBus::has` (presence, type-agnostic), not `get::<T>()`
-        // (which returns `None` for a type mismatch too). Seeding `u32` here
-        // would pass under either implementation and prove nothing; a
-        // `String` passes ONLY under `has`, so this pins the distinction the
-        // check is built on.
+        // (#1530) Seeded as a `String`, not the factory's `u32`: only the type-agnostic `ArtifactBus::has` passes.
         let seed: Vec<(&'static str, std::sync::Arc<dyn std::any::Any + Send + Sync>)> =
             vec![("test.absent", std::sync::Arc::new(String::from("seeded")))];
 
