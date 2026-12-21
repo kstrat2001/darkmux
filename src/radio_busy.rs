@@ -1,77 +1,5 @@
-//! (#2917) Is the instance radio would send to busy? Answered from facts,
-//! BEFORE the request is sent, so radio answers at once instead of queueing
-//! inside LM Studio until the routing/answering call's 300s ceiling.
-//!
-//! One LM Studio instance serves one request at a time (measured on the
-//! issue at `--parallel 1` and `2`). darkmux caps concurrency only within
-//! one process (#2772, `config_access::local_dispatch_concurrency`), so a
-//! request from ANOTHER process — `darkmux radio` fired while a coder runs
-//! — queues inside LM Studio with no visibility. Live, 2026-09-26: the
-//! answering seat (`radio-host`) resolved to `default_profile`, the SAME
-//! 35B instance a coder was using, queued behind the coder's turn, and
-//! failed at 300s with `curl: (28)`. Five minutes of silence on an
-//! interactive surface.
-//!
-//! # Facts, never guesses
-//!
-//! Busy is claimed from exactly two sources, each a fact something else
-//! already holds. Nothing here is inferred from timing.
-//!
-//! 1. **LM Studio's own report.** `lms ps --json`'s row for the instance
-//!    radio would send to: `status` (`LoadedModel::status`) and `queued`
-//!    (`LoadedModel::queued`, the number of requests WAITING on it). LM
-//!    Studio's vocabulary, read off its CLI's own
-//!    `modelProcessingStateSchema = {status, queued}`: `idle`,
-//!    `processingPrompt`, `generating`, `computingEmbedding`. Only the three
-//!    non-idle words claim busy ([`LM_STUDIO_BUSY_STATUSES`]); an absent or
-//!    unrecognized status is NOT a busy claim.
-//! 2. **darkmux's own knowledge.** The residency-lease registry
-//!    (`darkmux_types::residency_lease`): another live darkmux process that
-//!    has CONFIRMED the identifier resident and in use is dispatching to it
-//!    — a role execution is many turns, and LM Studio reports the instance
-//!    idle between them, so this source catches the gaps the first misses.
-//!    Only a lease whose pid is verified to still be its writer counts
-//!    (`live_loaded_models_by_process`), so a crash-orphaned lease under a
-//!    reused pid never names the wrong process.
-//!
-//! When either says busy, the OCCUPANT is named from what darkmux knows: a
-//! live run on this machine's runs board whose model is that instance
-//! (`mission <id> (<role>)`), else the leasing darkmux process by pid, else
-//! nothing — the copy then says what was checked and found empty: no live
-//! run on it in the last day of darkmux's records, and no darkmux process
-//! darkmux can verify holds it. That is a fact about what was read, not a
-//! claim about whose work it is (a compaction, for one, is darkmux's work
-//! that no ledger records), nor that no darkmux run is using it: a run live
-//! longer than the window can have its model outside it.
-//!
-//! # Two seats, two policies
-//!
-//! - The **answering seat** never queues silently: [`BusyReport::answering_seat_message`]
-//!   is the answer, on both surfaces (`radio_cli.rs` prints it; `acp.rs`
-//!   sends it as the reply chunk). The check runs just before the send, so
-//!   work that starts in between still queues it (a check-then-send race,
-//!   stated in the guide).
-//! - The **router** waits, by the operator's decision on #2914 (option A:
-//!   a routing call behind a compaction on the one utility instance is
-//!   accepted). What this module adds there is the WORD: after
-//!   `radio::router_slow_notice_after()` the surfaces say what LM Studio
-//!   reports ([`router_wait_notice_live`]) and keep waiting to the ceiling.
-//!   The notice is read WHILE radio's own routing call is in flight, so a
-//!   non-idle utility instance is expected to include that call: it is not
-//!   by itself "something ahead of you". `queued > 0` (a request waiting on
-//!   the instance; `queued` excludes the one being served) says the call is
-//!   sharing the instance with other work. A verified foreign lease on it
-//!   says another darkmux process has it LOADED, not that a request of its
-//!   is in flight: it is named as context, and says "may be sharing" only
-//!   when LM Studio's queue count is not available.
-//!
-//! # Cost
-//!
-//! The idle path: one bounded `lms ps --json` plus a directory scan of
-//! `<darkmux-home>/residency/`. The runs board is read ONLY once the
-//! answering seat is established busy, and then narrowed to the most recent
-//! day files ([`LIVE_RUN_WINDOW_DAYS`]): a run that is live now has records
-//! from today. The router notice never reads it.
+//! Is the instance radio would send to busy? Answered before the send, from facts only (LM Studio's listing and
+//! verified darkmux leases), so radio answers at once instead of queueing to the 300s ceiling. Why: #2917.
 
 use crate::radio_answer::AnswererOverrides;
 use darkmux_profiles::engine;
@@ -80,21 +8,12 @@ use std::time::Duration;
 
 pub use crate::crew::dispatch::LocalTarget;
 
-/// LM Studio's non-idle processing statuses, verbatim from its CLI
-/// (`modelProcessingStateSchema`, minus `idle`). Matched case-insensitively
-/// in case a future `lms` changes the casing; anything else is not a claim.
+/// Verbatim from LM Studio's CLI schema, minus `idle`; matched case-insensitively. Anything else is not a claim.
 pub const LM_STUDIO_BUSY_STATUSES: [&str; 3] = ["processingPrompt", "generating", "computingEmbedding"];
 
-/// How many day files back the busy path reads the runs board: today and
-/// yesterday (UTC), so a run that crossed midnight is still seen. A run
-/// that is live NOW writes records now; an older window only costs time
-/// (the full 14-day board read measured seconds on a real archive). A run
-/// whose identifying records fell outside the window is not named, which
-/// says less, never something wrong.
+/// Today and yesterday (UTC), so a run that crossed midnight is seen; a wider window only costs time. Why: #2917.
 pub const LIVE_RUN_WINDOW_DAYS: i64 = 1;
 
-/// LM Studio's status word in plain English, or `None` for a word this
-/// reader does not know.
 pub fn plain_status(status: &str) -> Option<&'static str> {
     const WORDS: [(&str, &str); 4] = [
         ("idle", "idle"),
@@ -109,35 +28,23 @@ pub(crate) fn is_busy_status(status: &str) -> bool {
     LM_STUDIO_BUSY_STATUSES.iter().any(|busy| busy.eq_ignore_ascii_case(status))
 }
 
-/// Which fact says the instance is busy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BusySource {
-    /// `lms ps` reports the instance in this non-idle status (verbatim).
     LmStudioStatus(String),
-    /// A live darkmux process (`pid`) holds the instance loaded and in use;
-    /// LM Studio reported it idle at this instant (between turns).
+    /// LM Studio reports the instance idle between turns; the lease catches the gap.
     DarkmuxLease { pid: u32 },
 }
 
-/// What is occupying the instance, as far as darkmux knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Occupant {
-    /// A live run on this machine's runs board whose model is the instance.
     Run { kind: &'static str, id: String, role: Option<String> },
-    /// A darkmux process holds the instance but no live run names it (its
-    /// records may not have reached the flow file yet).
+    /// No live run names it yet: its records may not have reached the flow file.
     DarkmuxProcess { pid: u32 },
-    /// No live darkmux run in the last [`LIVE_RUN_WINDOW_DAYS`] of records
-    /// and no verified darkmux lease names the instance. A fact about what
-    /// was read only: it is NOT a claim that the work is not darkmux's (a
-    /// compaction is darkmux work that no ledger records), nor that no
-    /// darkmux run uses it (a run live longer than the window can have its
-    /// model outside it).
+    /// A fact about what was read only: not that the work is not darkmux's (a compaction is in no ledger), nor
+    /// that no darkmux run uses it. Why: #2917.
     NoneOnRecord,
 }
 
-/// The busy verdict for one instance: the instance, the fact that says
-/// busy, and who occupies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusyReport {
     pub identifier: String,
@@ -145,9 +52,7 @@ pub struct BusyReport {
     pub occupant: Occupant,
 }
 
-/// A live run as the busy check reads it — the four fields of
-/// `darkmux_serve::Run` it needs, so the pure core is buildable in a test
-/// without a flow file.
+/// The fields of `darkmux_serve::Run` the check needs, so the pure core builds in a test without a flow file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveRun {
     pub kind: &'static str,
@@ -156,10 +61,7 @@ pub struct LiveRun {
     pub model: Option<String>,
 }
 
-/// What LM Studio's listing says about ONE instance. Three different
-/// states that an earlier revision collapsed into "idle": the instance
-/// listed (with whatever status and queue it reports), not listed at all
-/// (unloaded, or still loading), and the listing itself unavailable.
+/// Listed, not listed (unloaded or still loading), and listing unavailable: three states, never one "idle". Why: #2917.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstanceReading {
     Listed { status: String, queued: Option<u64> },
@@ -167,8 +69,7 @@ pub enum InstanceReading {
     ReadFailed,
 }
 
-/// The listing's row for `target`, as an [`InstanceReading`]. `loaded` is
-/// `None` when `lms ps` could not be read.
+/// `loaded` is `None` when the listing could not be read.
 pub fn read_instance(target: &LocalTarget, loaded: Option<&[LoadedModel]>) -> InstanceReading {
     let Some(loaded) = loaded else {
         return InstanceReading::ReadFailed;
@@ -179,10 +80,7 @@ pub fn read_instance(target: &LocalTarget, loaded: Option<&[LoadedModel]>) -> In
     }
 }
 
-/// The pure core. `loaded` is `lms ps`; `leases` is
-/// `residency_lease::live_loaded_models_by_process` (other processes' pid +
-/// the identifiers each has confirmed in use); `live_runs` is called ONLY
-/// when busy is already established (it is the expensive read).
+/// `live_runs` is called only once busy is established: it is the expensive read.
 pub fn busy_report(
     target: &LocalTarget,
     loaded: &[LoadedModel],
@@ -209,14 +107,11 @@ pub fn busy_report(
     Some(BusyReport { identifier: target.identifier.clone(), source, occupant })
 }
 
-/// The first other process whose verified lease has `target` loaded.
 fn lease_holder(target: &LocalTarget, leases: &[(u32, Vec<String>)]) -> Option<u32> {
     leases.iter().find(|(_, models)| models.iter().any(|m| m == &target.identifier)).map(|(pid, _)| *pid)
 }
 
 impl BusyReport {
-    /// "LM Studio reports it generating a reply" / "darkmux process 123 is
-    /// dispatching to it".
     fn fact_clause(&self) -> String {
         match &self.source {
             BusySource::LmStudioStatus(status) => match plain_status(status) {
@@ -227,7 +122,6 @@ impl BusyReport {
         }
     }
 
-    /// Who, as a clause that follows [`Self::fact_clause`].
     fn occupant_clause(&self) -> String {
         match &self.occupant {
             Occupant::Run { kind, id, role } => match role {
@@ -239,19 +133,14 @@ impl BusyReport {
                 BusySource::DarkmuxLease { .. } => String::new(),
                 BusySource::LmStudioStatus(_) => format!(" for darkmux process {pid}"),
             },
-            // (#2917 re-review C-3) Say what was checked: the runs board is
-            // read over the last day only (`LIVE_RUN_WINDOW_DAYS`), so a run
-            // live longer than that can be missing its model there, and
-            // only a VERIFIED lease names a process.
+            // Say what was checked: one day of the runs board, and only verified leases. Why: #2917.
             Occupant::NoneOnRecord => "; darkmux found no live run on it in the last day of its records, and no \
                                        darkmux process it can verify holds it"
                 .to_string(),
         }
     }
 
-    /// The answering seat's reply — user-facing copy, the same on the CLI
-    /// and in the editor panel. States the instance, the fact, the
-    /// occupant, that radio did not queue, and the two ways out.
+    /// The same copy on the CLI and in the editor panel.
     pub fn answering_seat_message(&self) -> String {
         format!(
             "the model radio would answer with, `{}`, is busy: {}{}. Radio did not queue behind it. \
@@ -263,25 +152,15 @@ impl BusyReport {
     }
 }
 
-/// The facts the router notice speaks from, for the utility instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UtilityFacts {
     pub target: LocalTarget,
     pub reading: InstanceReading,
-    /// Another darkmux process whose VERIFIED lease has the utility
-    /// instance loaded and in use, if any.
     pub foreign_holder: Option<u32>,
 }
 
-/// The router's "still waiting" notice, after `waited` with no decision
-/// yet. Pure over its inputs; [`router_wait_notice_live`] gathers them.
-///
-/// Read while radio's OWN routing call is in flight on the utility
-/// instance, so a non-idle status there is expected to include that call.
-/// "Sharing it with other work" is said only from `queued > 0`, or "may be
-/// sharing" from a verified foreign lease when the queue count is unknown;
-/// every other case says exactly what LM Studio reported, and what that
-/// does and does not tell, with a foreign holder added as context.
+/// Read while radio's own routing call is in flight, so a busy status includes that call: "sharing" only from
+/// `queued > 0`, "may be sharing" from a foreign lease when the queue is unknown. Why: #2917.
 pub fn router_wait_notice(facts: Option<&UtilityFacts>, waited: Duration, ceiling: Duration) -> String {
     let waited = waited.as_secs();
     let ceiling = ceiling.as_secs();
@@ -290,9 +169,7 @@ pub fn router_wait_notice(facts: Option<&UtilityFacts>, waited: Duration, ceilin
         return format!("still routing after {waited}s (no utility model resolved to check). {tail}");
     };
     let id = &facts.target.identifier;
-    // What the queue says about other work: `Some(true)` requests are
-    // waiting, `Some(false)` none are (or the instance is idle), `None`
-    // darkmux cannot tell.
+    // `Some(true)` requests waiting, `Some(false)` none, `None` unknown.
     let (body, others_waiting): (String, Option<bool>) = match &facts.reading {
         InstanceReading::ReadFailed => (
             "darkmux could not read LM Studio's model list (`lms ps`), so it cannot say what is ahead of this call"
@@ -303,12 +180,8 @@ pub fn router_wait_notice(facts: Option<&UtilityFacts>, waited: Duration, ceilin
             format!("LM Studio does not list the utility model `{id}` as loaded, so darkmux cannot read what it is doing"),
             None,
         ),
-        // `queued > 0` is the rule for "sharing", and `queued` EXCLUDES the
-        // request being served: measured 2026-09-26 against a real LM Studio
-        // (operator-attended), one request in flight reads `queued: 0` and
-        // two read `queued: 1` while the second waits. So radio's own routing
-        // call, the one being served, never counts itself as waiting, and
-        // `queued: 0` with a busy status is that call alone.
+        // `queued` excludes the request being served (measured against a real LM Studio), so radio's own call never
+        // counts itself. Why: #2917.
         InstanceReading::Listed { status, queued } => match (plain_status(status), queued) {
             (Some(plain), Some(n)) if *n > 0 => (
                 format!(
@@ -357,10 +230,7 @@ pub fn router_wait_notice(facts: Option<&UtilityFacts>, waited: Duration, ceilin
             ),
         },
     };
-    // (#2917 re-review C-2) A verified foreign lease means that process has
-    // the model LOADED for a role execution, not that a request of its is
-    // in flight. It never overrides LM Studio's queue: it is context when
-    // the queue is known, and the only fact about other work when it is not.
+    // A foreign lease means the model is loaded, not that a request is in flight: context when the queue is known. Why: #2917.
     let body = match (facts.foreign_holder, others_waiting) {
         (None, _) => body,
         (Some(pid), Some(true)) => format!("{body}; darkmux process {pid} also has it in use"),
@@ -374,30 +244,20 @@ pub fn router_wait_notice(facts: Option<&UtilityFacts>, waited: Duration, ceilin
     format!("still routing after {waited}s: {body}. {tail}")
 }
 
-// ── Live gathering ────────────────────────────────────────────────────────
 
-/// The facts, gathered live, for `target`. `lms ps` failing is NOT a busy
-/// claim (the dispatch that follows surfaces that error itself); the lease
-/// registry is read the way every other reader reads it (lenient,
-/// crash-orphans swept) and only verified leases count.
+/// A failed listing is not a busy claim (the dispatch that follows surfaces it); only verified leases count.
 pub fn busy_report_live(target: &LocalTarget) -> Option<BusyReport> {
     let loaded = engine::lmstudio().loaded().unwrap_or_default();
     let leases = darkmux_types::residency_lease::live_loaded_models_by_process(std::process::id());
     busy_report(target, &loaded, &leases, &live_runs_from_local_records)
 }
 
-/// The answering seat's busy verdict under `overrides` — `None` when the
-/// seat targets no local instance (a hosted endpoint queues on the
-/// provider's side, not on this machine's one instance) or is free.
+/// `None` for a hosted seat (it queues on the provider's side) or a free one.
 pub fn answering_seat_busy(overrides: &AnswererOverrides) -> Option<BusyReport> {
     crate::radio_answer::answering_seat_target(overrides).and_then(|target| busy_report_live(&target))
 }
 
-/// The utility instance's facts, gathered live: `lms ps` (a failure is
-/// carried as [`InstanceReading::ReadFailed`], never read as idle) and the
-/// verified leases of OTHER processes (this process's own pid is excluded:
-/// radio's routing call is its own work). `None` when no utility model
-/// resolves.
+/// A failed listing is carried as `ReadFailed`, never idle; this process's own lease is excluded.
 pub fn utility_facts_live() -> Option<UtilityFacts> {
     let target = crate::crew::dispatch::utility_local_target(None)?;
     let loaded = engine::lmstudio().loaded().ok();
@@ -407,10 +267,7 @@ pub fn utility_facts_live() -> Option<UtilityFacts> {
     Some(UtilityFacts { target, reading, foreign_holder })
 }
 
-/// (#3207) The router's "still waiting" notice when the utility model is on
-/// an endpoint darkmux does not manage: there is no local instance and no
-/// `lms ps` to read, so it says where the call went and that darkmux cannot
-/// see what that server is doing. `label` is the endpoint's route label.
+/// No local instance to read, so it says where the call went. Why: #3207.
 pub fn router_wait_notice_unmanaged(id: &str, label: &str, waited: Duration, ceiling: Duration) -> String {
     format!(
         "still routing after {}s: the utility model `{id}` runs on {label}, an endpoint darkmux does not manage, \
@@ -420,9 +277,7 @@ pub fn router_wait_notice_unmanaged(id: &str, label: &str, waited: Duration, cei
     )
 }
 
-/// The router's notice with live facts about the utility instance. (#3207)
-/// A binding on an unmanaged endpoint gets [`router_wait_notice_unmanaged`]
-/// and reads no `lms ps` at all.
+/// Why: #3207.
 pub fn router_wait_notice_live(waited: Duration) -> String {
     let ceiling = Duration::from_secs(u64::from(crate::radio::ROUTER_CALL_CEILING_SECONDS));
     if let Ok(Some(target)) = crate::crew::dispatch::utility_target(None) {
@@ -433,11 +288,7 @@ pub fn router_wait_notice_live(waited: Duration) -> String {
     router_wait_notice(utility_facts_live().as_ref(), waited, ceiling)
 }
 
-/// This machine's live runs, from the SAME local records `darkmux run list`
-/// reads (`darkmux_serve::build_runs_within` over the flows + lab dirs),
-/// narrowed to [`LIVE_RUN_WINDOW_DAYS`] and local only — no fleet read,
-/// because the instance in question is on this machine. Called only once
-/// busy is established.
+/// The same local records `darkmux run list` reads, narrowed to the window; no fleet read, the instance is local.
 fn live_runs_from_local_records() -> Vec<LiveRun> {
     let flows_dir = darkmux_types::config_access::flows_dir();
     let lab_dir = darkmux_types::config_access::lab_dir();
@@ -511,9 +362,7 @@ mod tests {
 
     #[test]
     fn an_absent_or_unknown_status_is_not_a_busy_claim() {
-        // An older `lms` with no field, and a word this reader does not
-        // know (`loaded` is the shape one fixture in tests/cli.rs uses):
-        // neither says anything about the instance.
+        // An older CLI with no field, and words this reader does not know, say nothing.
         for status in ["", "loaded", "ready"] {
             let loaded = [resident("darkmux:qwen3.6-35b-a3b", status)];
             assert_eq!(busy_report(&target(), &loaded, &[], &no_runs), None, "status {status:?}");
@@ -523,8 +372,7 @@ mod tests {
     #[test]
     fn a_status_on_some_other_instance_says_nothing_about_this_one() {
         let loaded = [resident("darkmux:qwen3-4b", "generating"), resident("qwen3.6-35b-a3b", "generating")];
-        // The user-loaded copy of the SAME model key is a different
-        // instance (#2240): radio sends to the namespaced one.
+        // The user-loaded copy of the same key is a different instance. Why: #2240.
         assert_eq!(busy_report(&target(), &loaded, &[], &no_runs), None);
     }
 
@@ -538,8 +386,7 @@ mod tests {
         }
     }
 
-    /// (#2917 review C6) The user reads plain words, not LM Studio's
-    /// camelCase schema values.
+    /// Why: #2917.
     #[test]
     fn lm_studio_status_words_render_as_plain_english() {
         for (raw, plain) in [
@@ -587,8 +434,7 @@ mod tests {
 
     #[test]
     fn a_run_recorded_under_the_bare_model_key_still_matches_the_instance() {
-        // Older archives record the bare key (#2240 put the identifier on
-        // the wire); a bare key names the namespaced instance.
+        // Older archives record the bare key; it names the namespaced instance. Why: #2240.
         let loaded = [resident("darkmux:qwen3.6-35b-a3b", "generating")];
         let runs = || vec![LiveRun { kind: "dispatch", id: "d-1".to_string(), role: None, model: Some("qwen3.6-35b-a3b".to_string()) }];
         let report = busy_report(&target(), &loaded, &[], &runs).expect("busy");
@@ -596,9 +442,7 @@ mod tests {
         assert!(report.answering_seat_message().contains("for dispatch `d-1`."), "{}", report.answering_seat_message());
     }
 
-    /// (#2917 review C7) A seat whose profile sets a custom `identifier`
-    /// is a different instance from `darkmux:<key>`: a run recorded on the
-    /// namespaced copy must not be named as its occupant.
+    /// Why: #2917.
     #[test]
     fn a_run_on_the_namespaced_copy_is_not_named_for_a_custom_identifier_seat() {
         let aliased = LocalTarget { identifier: "my-alias".to_string(), model_key: "qwen3.6-35b-a3b".to_string() };
@@ -649,9 +493,7 @@ mod tests {
         );
     }
 
-    /// Nothing of darkmux's on record is a fact about darkmux's RECORDS:
-    /// the copy says exactly that, and never that the work is not
-    /// darkmux's (a compaction is darkmux work no ledger records).
+    /// Why: #2917.
     #[test]
     fn with_nothing_on_record_the_busy_message_says_so_without_claiming_whose_work_it_is() {
         let loaded = [resident("darkmux:qwen3.6-35b-a3b", "generating")];
@@ -667,7 +509,6 @@ mod tests {
         assert!(msg.contains("point `radio.answerer_profile` at a profile"), "names a way out, at a PROFILE: {msg}");
     }
 
-    // ── read_instance (#2917 review M2) ──────────────────────────────────
 
     #[test]
     fn read_instance_keeps_listed_not_listed_and_read_failed_apart() {
@@ -682,12 +523,8 @@ mod tests {
         assert_eq!(read_instance(&util(), None), InstanceReading::ReadFailed);
     }
 
-    // ── router_wait_notice (#2917 review M1, M2) ─────────────────────────
 
-    /// M1, cases A and G of the review: only radio's OWN routing call on
-    /// the utility instance (it reports `generating`, nothing queued) —
-    /// with or without a live lease on some OTHER model — must not read
-    /// as "something ahead of you", and never as work darkmux did not start.
+    /// Why: #2917.
     #[test]
     fn the_router_notice_does_not_call_its_own_routing_call_other_work() {
         let n = notice(listed("generating", Some(0)), None);
@@ -699,10 +536,7 @@ mod tests {
         assert!(!n.contains("did not start") && !n.contains("sharing"), "{n}");
     }
 
-    /// M1: a request WAITING on the utility instance (`queued > 0`) is the
-    /// fact that says the call shares it with other work — worded as
-    /// darkmux work it cannot attribute (a compaction), never as someone
-    /// else's.
+    /// Why: #2917.
     #[test]
     fn a_queue_on_the_utility_instance_says_the_call_is_sharing_it() {
         let n = notice(listed("generating", Some(1)), None);
@@ -723,10 +557,7 @@ mod tests {
         assert!(!n.contains("sharing") && !n.contains("no other request is ahead"), "{n}");
     }
 
-    /// (#2917 re-review C-2) A verified foreign lease means that process
-    /// has the model LOADED for a role execution, not that a request of
-    /// its is in flight. With LM Studio reporting nothing waiting, its
-    /// reading stands and the holder is context, never "sharing".
+    /// Why: #2917.
     #[test]
     fn a_foreign_holder_with_nothing_waiting_keeps_lm_studios_reading() {
         let n = notice(listed("generating", Some(0)), Some(4242));
@@ -743,7 +574,7 @@ mod tests {
         }
     }
 
-    /// C-2: `queued > 0` is what says sharing; the holder is named too.
+    /// Why: #2917.
     #[test]
     fn a_foreign_holder_with_requests_waiting_says_sharing_and_names_the_holder() {
         let n = notice(listed("generating", Some(2)), Some(4242));
@@ -751,10 +582,7 @@ mod tests {
         assert!(n.contains("darkmux process 4242 also has it in use"), "{n}");
     }
 
-    /// C-2: with the queue unknown (an older `lms`, the model not listed,
-    /// the listing unreadable, a status darkmux does not know), a foreign
-    /// holder is the only fact about other work, and it says the call may
-    /// be sharing the instance.
+    /// Why: #2917.
     #[test]
     fn a_foreign_holder_with_the_queue_unknown_says_the_call_may_be_sharing_it() {
         for reading in [
@@ -780,8 +608,7 @@ mod tests {
         }
     }
 
-    /// M2: not listed, unreadable listing, unknown or missing status each
-    /// get their own honest wording — never "reports idle".
+    /// Why: #2917.
     #[test]
     fn not_listed_read_failed_and_unknown_status_never_read_as_idle() {
         let cases = [
@@ -799,7 +626,6 @@ mod tests {
         assert!(none.contains("no utility model resolved to check"), "{none}");
     }
 
-    // ── live gathering: this process's own lease (#2917 review C3) ───────
 
     struct EnvGuard {
         key: &'static str,
@@ -827,10 +653,7 @@ mod tests {
         }
     }
 
-    /// (#3207) A utility binding on an UNMANAGED endpoint has no local
-    /// instance: the facts are `None` and the router's notice names the
-    /// endpoint, and neither reads `lms` (a fake that records every call
-    /// stays silent).
+    /// Why: #3207.
     #[test]
     #[serial_test::serial]
     fn an_unmanaged_utility_binding_reads_no_lms_and_says_where_the_call_went() {
@@ -861,12 +684,7 @@ mod tests {
         assert!(!lms_log.exists(), "`lms` ran: {:?}", std::fs::read_to_string(&lms_log));
     }
 
-    /// Radio's own work is never "something else": a lease THIS process
-    /// holds (the `darkmux acp` host dispatching on the same instance, or
-    /// the routing call's own residency) must not make either seat's
-    /// instance read as held by another darkmux process. `lms` is pointed
-    /// at a path that does not exist, so the listing is unreadable and the
-    /// lease is the only fact in play.
+    /// Why: #2917. The listing points at a path that does not exist, so the lease is the only fact in play.
     #[test]
     #[serial_test::serial]
     fn this_processs_own_lease_never_reads_as_a_foreign_holder() {
@@ -896,10 +714,7 @@ mod tests {
         assert_eq!(busy_report_live(&worker), None, "radio's own lease does not make its answering seat busy");
     }
 
-    /// (#316 stage 3.2) Both live gatherers read LM Studio's listing: a fake
-    /// `lms ps --json` reporting the utility instance generating with two
-    /// queued and the worker instance mid-prompt reaches the facts and the
-    /// busy verdict as reported, not as an empty or failed listing.
+    /// Why: #316.
     #[test]
     #[serial_test::serial]
     fn the_live_gatherers_read_what_lms_ps_reports() {
