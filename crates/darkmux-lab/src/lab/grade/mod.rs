@@ -600,6 +600,7 @@ fn run_suite_in(runner: &Runner, spec: &SuiteGrade, root: &Path, dir: &Path) -> 
         mounts: &[],
         user: runner.user.clone(),
         name_prefix: "darkmux-grade",
+        env: &[],
     };
     let ran = contained_command::run(&runner.placement, &run, Duration::from_secs(seconds));
     // (#3774) A signal that landed while the suite ran is a stop however the

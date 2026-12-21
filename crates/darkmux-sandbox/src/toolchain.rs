@@ -11,8 +11,14 @@
 //! `.volta/tools/image/<tool>/<v>`, fnm's `node-versions/<v>/installation`)
 //! or a Homebrew keg (`Cellar/<name>/<v>`). Never a folder the sandbox
 //! already reads, the home, a folder above it, a top-level dot-folder of the
-//! home (`~/.cargo`, `~/.lmstudio`) or a git repository's root: where the
-//! program's folder is one of those, only the program's file is granted.
+//! home (`~/.cargo`, `~/.lmstudio`) or a git repository's root, judged both
+//! as PATH spells the folder and where its links and `..` lead (a sandbox
+//! is granted where a mount resolves, so `~/bin -> ~` is the home): where
+//! the program's folder is one of those, only the program's file is granted,
+//! and the folder stays on PATH so the program still runs by name (a PATH
+//! search runs the file and lists nothing).
+//! A granted folder that is itself a link (`~/.local/bin -> ~/dotfiles/bin`)
+//! is reached through it: the sandbox may read the link, never beside it.
 //!
 //! **What is refused.** A program not on PATH (named, with where it was
 //! looked for). A version manager's shim (a `shims` folder, Volta's
@@ -321,7 +327,10 @@ fn version_folder(bin: &Path) -> Option<PathBuf> {
 /// What may be granted for program file `file`: its folder, a known
 /// layout's version folder, or the file alone where its folder is too wide
 /// (the root, the home or above it, a top-level dot-folder of the home, a
-/// git repository's root). A version manager's shim is refused.
+/// git repository's root), as it is spelled or where its links and `..`
+/// lead (#3847 review: a sandbox is granted where a mount resolves to, so
+/// `~/bin -> ~` or `~/bin/../.cargo` is the home or `~/.cargo`). A version
+/// manager's shim is refused.
 pub(crate) fn grant_for(file: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
     let dir = file.parent().unwrap_or(Path::new("/"));
     let named = |p: &Path, n: &str| p.file_name().is_some_and(|x| x == n);
@@ -333,10 +342,17 @@ pub(crate) fn grant_for(file: &Path, home: Option<&Path>) -> Result<PathBuf, Str
             file.display()
         ));
     }
-    if let Some(version) = version_folder(dir).filter(|v| !too_wide(v, home)) {
+    if let Some(version) = version_folder(dir).filter(|v| !too_wide_anywhere(v, home)) {
         return Ok(version);
     }
-    Ok(if too_wide(dir, home) { file.to_path_buf() } else { dir.to_path_buf() })
+    Ok(if too_wide_anywhere(dir, home) { file.to_path_buf() } else { dir.to_path_buf() })
+}
+
+/// (#3847 review) [`too_wide`] as `dir` is spelled, or where it resolves
+/// (its links and `..`, against the home's own resolved path).
+fn too_wide_anywhere(dir: &Path, home: Option<&Path>) -> bool {
+    let real_home = home.map(crate::seatbelt::canonical);
+    too_wide(dir, home) || too_wide(&crate::seatbelt::canonical(dir), real_home.as_deref())
 }
 
 /// A folder never granted as a whole.
@@ -503,12 +519,21 @@ pub fn resolve(ask: &Ask) -> Result<Toolchain, String> {
     let inside: Vec<String> = found
         .dirs
         .iter()
-        .filter(|d| (ask.reads)(d) || found.read_only.iter().any(|g| d.starts_with(g)))
+        .filter(|d| (ask.reads)(d) || found.read_only.iter().any(|g| on_path_through(d, g)))
         .map(|d| d.display().to_string())
         .collect();
     found.identity.sort();
     let env = ask.managed.iter().flat_map(|m| m.env.iter().cloned()).collect();
     Ok(Toolchain { path: Some(inside.join(":")), read_only: found.read_only, identity: found.identity.join(";"), env })
+}
+
+/// Whether PATH folder `dir` stays on the sandbox's PATH for grant `g`: it
+/// is in the grant, or (#3847 review) holds it, a program granted alone
+/// because its folder is too wide. A PATH search only runs the program's
+/// file, never lists the folder, so it still runs by name and nothing else
+/// there is read.
+fn on_path_through(dir: &Path, g: &Path) -> bool {
+    dir.starts_with(g) || g.parent() == Some(dir)
 }
 
 /// Why `name` (which `program` runs, or is) could not be found.

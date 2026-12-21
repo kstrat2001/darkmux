@@ -383,3 +383,222 @@ fn a_relative_recipe_word_with_no_file_behind_it_grants_nothing() {
         assert!(got.identity.is_empty(), "{}", got.identity);
     }
 }
+
+/// A home with a user tool linked into the system:
+/// `<home>/.local/bin/mytool -> /bin/echo`, and the PATH it is found on.
+fn a_user_link_into_the_system() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let bin = home.join(".local/bin");
+    link(Path::new("/bin/echo"), &bin.join("mytool"));
+    let path = format!("{}:/bin:/usr/bin", bin.display());
+    (dir, home, bin, path)
+}
+
+/// (#3847) Under Seatbelt, a user's tool linked into the system keeps its
+/// own folder: a sandbox reads a link only where the link itself is, so
+/// the folder is granted read-only and stays on PATH, in its place.
+#[test]
+fn a_user_link_into_the_system_keeps_its_own_folder_under_seatbelt() {
+    let (_dir, home, bin, path) = a_user_link_into_the_system();
+    use crate::SandboxBackend;
+    let reads = |p: &Path| crate::SeatbeltBackend.host_reads(p);
+    let ask = Ask { commands: vec!["mytool hi"], workdir: None, path_var: &path, home: Some(&home), reads: &reads, managed: Vec::new(), placed: "the `seatbelt` sandbox".into(), runs_with: "`darkmux client serve`" };
+    let got = resolve(&ask).unwrap();
+    assert_eq!(got.read_only, vec![bin.clone()], "the link's own folder, granted");
+    assert_eq!(got.path.as_deref(), Some(path.as_str()), "and on PATH, in its place");
+}
+
+/// `script` run by `/bin/sh` in a Seatbelt sandbox given `toolchain`'s
+/// grants (read-only mounts) and PATH, no network; `None` where
+/// `sandbox-exec` is missing.
+fn run_in_seatbelt(toolchain: &Toolchain, script: &str) -> Option<std::process::Output> {
+    use crate::{Access, Mount, Network, SandboxBackend, SandboxPolicy, SeatbeltBackend};
+    if !SeatbeltBackend::available() {
+        return None;
+    }
+    let state = tempfile::TempDir::new().unwrap();
+    let prev = std::env::var_os(crate::seatbelt::STATE_DIR_ENV);
+    unsafe { std::env::set_var(crate::seatbelt::STATE_DIR_ENV, state.path()) };
+    let policy = SandboxPolicy {
+        name: "darkmux-toolchain-test".into(),
+        image: "unused".into(),
+        network: Network::None,
+        limits: Default::default(),
+        labels: Vec::new(),
+        mounts: toolchain.read_only.iter().map(|p| Mount { host: p.clone(), at: p.display().to_string(), access: Access::ReadOnly }).collect(),
+        ports: Vec::new(),
+        stdin: false,
+        host_services: Vec::new(),
+        refused_ports: Vec::new(),
+        host_alias: None,
+        user: None,
+        env: vec![("PATH".into(), toolchain.path.clone().unwrap_or_default())],
+        workdir: None,
+        entrypoint: Some("/bin/sh".into()),
+        command: vec!["-c".into(), script.into()],
+    };
+    let out = SeatbeltBackend.run(&policy).0.output().unwrap();
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var(crate::seatbelt::STATE_DIR_ENV, v),
+            None => std::env::remove_var(crate::seatbelt::STATE_DIR_ENV),
+        }
+    }
+    Some(out)
+}
+
+/// The toolchain `commands` resolve to on `path` under Seatbelt's reads.
+fn seatbelt_toolchain(commands: Vec<&str>, path: &str, home: &Path) -> Toolchain {
+    use crate::SandboxBackend;
+    let reads = |p: &Path| crate::SeatbeltBackend.host_reads(p);
+    resolve(&Ask { commands, workdir: None, path_var: path, home: Some(home), reads: &reads, managed: Vec::new(), placed: "the `seatbelt` sandbox".into(), runs_with: "`darkmux client serve`" }).unwrap()
+}
+
+/// (#3847) The same toolchain, live: the linked tool runs in a Seatbelt
+/// sandbox given that toolchain's grants and PATH.
+#[test]
+#[serial_test::serial]
+fn a_user_link_into_the_system_runs_in_a_seatbelt_sandbox() {
+    let (_dir, home, _bin, path) = a_user_link_into_the_system();
+    let Some(out) = run_in_seatbelt(&seatbelt_toolchain(vec!["mytool hi"], &path, &home), "mytool hi") else { return };
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n", "{out:?}");
+}
+
+/// (#3847 review) A PATH folder that is a link to another folder of the
+/// home (`~/.local/bin -> ~/dotfiles/bin`) runs its tool: the sandbox is
+/// given the link itself, and nothing beside where it leads (the rest of
+/// `~/dotfiles` stays unread).
+#[test]
+#[serial_test::serial]
+fn a_linked_bin_folder_runs_its_tool_and_grants_nothing_beside_it() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let real_bin = home.join("dotfiles/bin");
+    link(Path::new("/bin/echo"), &real_bin.join("mytool"));
+    std::fs::write(home.join("dotfiles/secret"), "s3cret").unwrap();
+    link(&real_bin, &home.join(".local/bin"));
+    let path = format!("{}:/bin:/usr/bin", home.join(".local/bin").display());
+    let toolchain = seatbelt_toolchain(vec!["mytool hi"], &path, &home);
+    assert_eq!(toolchain.path.as_deref(), Some(path.as_str()), "the linked folder stays on PATH");
+    let script = format!("mytool hi; cat {} 2>/dev/null && echo LEAKED", home.join("dotfiles/secret").display());
+    let Some(out) = run_in_seatbelt(&toolchain, &script) else { return };
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n", "{out:?}");
+}
+
+/// (#3847 review) A PATH folder that is a link to the home itself
+/// (`~/bin -> ~`) is judged where it leads: the home is never granted, so a
+/// sandbox cannot read the home's files through it.
+#[test]
+#[serial_test::serial]
+fn a_bin_folder_linked_to_the_home_never_grants_the_home() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    link(Path::new("/bin/echo"), &home.join("mytool"));
+    std::fs::write(home.join("secret"), "s3cret").unwrap();
+    link(&home, &home.join("bin"));
+    let path = format!("{}:/bin:/usr/bin", home.join("bin").display());
+    let toolchain = seatbelt_toolchain(vec!["mytool hi"], &path, &home);
+    let granted: Vec<PathBuf> = toolchain.read_only.iter().map(|p| crate::seatbelt::canonical(p)).collect();
+    assert!(!granted.contains(&home), "the home is granted: {:?}", toolchain.read_only);
+    let script = format!("cat {} 2>/dev/null && echo LEAKED; true", home.join("secret").display());
+    let Some(out) = run_in_seatbelt(&toolchain, &script) else { return };
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("LEAKED"), "{out:?}");
+}
+
+/// (#3847 review) A PATH folder spelled through `..`
+/// (`~/bin/../.cargo`) is judged where it is: `~/.cargo`, a top-level
+/// dot-folder of the home, is never granted whole, so its credentials stay
+/// unread.
+#[test]
+#[serial_test::serial]
+fn a_dot_dot_path_folder_never_grants_a_top_level_dot_folder() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    link(Path::new("/bin/echo"), &home.join(".cargo/tool"));
+    std::fs::write(home.join(".cargo/credentials.toml"), "token = \"s3cret\"").unwrap();
+    let path = format!("{}:/bin:/usr/bin", home.join("bin/../.cargo").display());
+    let toolchain = seatbelt_toolchain(vec!["tool hi"], &path, &home);
+    let granted: Vec<PathBuf> = toolchain.read_only.iter().map(|p| crate::seatbelt::canonical(p)).collect();
+    assert!(!granted.contains(&home.join(".cargo")), "~/.cargo is granted: {:?}", toolchain.read_only);
+    let script = format!("cat {} 2>/dev/null && echo LEAKED; true", home.join(".cargo/credentials.toml").display());
+    let Some(out) = run_in_seatbelt(&toolchain, &script) else { return };
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("LEAKED"), "{out:?}");
+}
+
+/// (#3847) What a Landlock sandbox reads with no mount is its read-only
+/// system trees, judged where a path is and where its links lead: never a
+/// home, `/tmp`, `/etc`'s secrets or the root itself, nor a home's link
+/// into the system (the sandbox has no home to find it in).
+#[test]
+fn landlock_reads_its_system_trees_and_never_a_home() {
+    use crate::SandboxBackend;
+    let landlock = crate::LandlockBackend;
+    for yes in ["/usr/bin/env", "/usr/bin", "/bin/sh", "/opt/homebrew/bin"] {
+        assert!(landlock.host_reads(Path::new(yes)), "{yes}");
+    }
+    for no in ["/", "/home/someone/.local/bin", "/tmp", "/etc/shadow", "/var/lib", "/run"] {
+        assert!(!landlock.host_reads(Path::new(no)), "{no}");
+    }
+    let (_dir, _home, bin, _path) = a_user_link_into_the_system();
+    assert!(!landlock.host_reads(&bin.join("mytool")), "a home's link into the system");
+}
+
+/// (#3847) A path is read as given only when both where it is and where
+/// its links lead are readable: a readable folder's link out of it is not,
+/// nor an unreadable folder's link into it, but a readable folder's own
+/// link within it is.
+#[test]
+fn a_path_is_read_where_it_is_and_where_its_links_lead() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (system, home) = (root.join("system"), root.join("home"));
+    program(&system.join("tool"), "\x7fELF");
+    program(&home.join("own"), "\x7fELF");
+    link(&home.join("own"), &system.join("out"));
+    link(&system.join("tool"), &home.join("in"));
+    link(Path::new("tool"), &system.join("within"));
+    let readable = |p: &Path| p.starts_with(&system);
+    let reads = |p: &Path| crate::seatbelt::reads_as_given(p, readable);
+    assert!(reads(&system.join("tool")) && reads(&system.join("within")));
+    assert!(!reads(&system.join("out")), "a readable folder's link out of it");
+    assert!(!reads(&home.join("in")), "an unreadable folder's link into it");
+}
+
+/// (#3847 review) A version folder by its shape that is a link to the
+/// home (`~/.nvm/versions/node/v24 -> ~`) is judged where it leads, and the
+/// home is never granted through it.
+#[test]
+fn a_version_folder_linked_to_the_home_never_grants_the_home() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    program(&home.join("bin/node"), "\x7fELF");
+    link(&home, &home.join(".nvm/versions/node/v24"));
+    let path = home.join(".nvm/versions/node/v24/bin").display().to_string();
+    let toolchain = seatbelt_toolchain(vec!["node -v"], &path, &home);
+    let granted: Vec<PathBuf> = toolchain.read_only.iter().map(|p| crate::seatbelt::canonical(p)).collect();
+    assert!(!granted.contains(&home), "the home is granted: {:?}", toolchain.read_only);
+}
+
+/// (#3847 review) A program on PATH whose folder is too wide to grant (a
+/// git repository's root) is granted alone, and its folder stays on PATH,
+/// so it still runs by name, a later PATH folder's programs too, and
+/// nothing else in its folder is read.
+#[test]
+#[serial_test::serial]
+fn a_program_granted_alone_still_runs_by_name() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let repo = home.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    program(&repo.join("tool"), "#!/bin/sh\necho ran \"$@\"\n");
+    std::fs::write(repo.join("secret"), "s3cret").unwrap();
+    let path = format!("{}:/bin:/usr/bin", repo.display());
+    let toolchain = seatbelt_toolchain(vec!["tool hi"], &path, &home);
+    assert_eq!(toolchain.read_only, vec![repo.join("tool")], "the program alone");
+    assert_eq!(toolchain.path.as_deref(), Some(path.as_str()), "its folder stays on PATH");
+    let script = format!("tool hi && echo after; cat {} 2>/dev/null && echo LEAKED; ls {} 2>/dev/null && echo LISTED; true", repo.join("secret").display(), repo.display());
+    let Some(out) = run_in_seatbelt(&toolchain, &script) else { return };
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ran hi\nafter\n", "{out:?}");
+}

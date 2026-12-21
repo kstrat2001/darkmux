@@ -137,6 +137,13 @@ impl std::fmt::Debug for Runtime {
 /// Every runtime darkmux supplies to a sandbox on the host.
 pub const RUNTIMES: &[&Runtime] = &[&NODE, &PYTHON];
 
+/// (#3846 review) The variables a managed runtime adds to every sandbox that
+/// runs it ([`Extra::env`]: Node's `NODE_OPTIONS`, which carries its listen
+/// preload).
+pub fn env_names() -> impl Iterator<Item = &'static str> {
+    RUNTIMES.iter().flat_map(|r| r.extras.iter().filter_map(|x| x.env.map(|(var, _)| var)))
+}
+
 /// (#3429) The longest a sandbox on the host may wait, on first use, for
 /// every runtime it gets by default ([`Runtime::by_default`]) to be fetched
 /// and unpacked, one after another. A fleet sender's wait allows for it. A
