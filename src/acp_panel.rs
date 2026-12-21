@@ -1,45 +1,5 @@
-//! The generic `/mission` verbs of the ACP editor panel, plus the ephemeral
-//! runner for procedural-only configs.
-//!
-//! The panel advertises ONE slash command, `/mission`, with three verbs:
-//!
-//! - `/mission list` lists every config `darkmux mission launch` can start
-//!   (the `mission config list` derivation, [`crate::mission_config_cli::build_list`]).
-//! - `/mission launch <config> [name=value ...] [free text]` launches one.
-//! - `/mission show <id>` renders one mission, from the SAME derivation
-//!   `darkmux mission show <id>` prints ([`crate::mission_show`]).
-//!
-//! No config names itself into the panel. Every config in the merged
-//! registry (`~/.darkmux/mission-configs/` over the built-ins) is launchable
-//! from the panel exactly when it is launchable from the CLI.
-//!
-//! **One launch code path.** [`plan_launch`] resolves the config through
-//! [`crate::mission_launch::resolve_config`] (the CLI's own load and its
-//! refusal text) and maps the words after the config id onto the config's
-//! declared inputs: a `name=value` token whose name the config declares is
-//! a `--param`, exactly what `darkmux mission launch <id> --param name=value`
-//! takes ([`crate::mission_launch::collect_inputs`] parses them); any other
-//! text goes to the config's `__panel_args__` reader as `--param args=...`,
-//! and is refused when the config has none.
-//!
-//! - A config whose graph contains ZERO model-dispatching steps (every step
-//!   kind is `procedural.*`) runs EPHEMERAL: [`run_ephemeral`] interprets the
-//!   graph and drives it through `darkmux_crew::scheduler::run_step_graph`
-//!   in-process, with NO mission instance minted, so the ACP
-//!   `session/request_permission` handler can approve an operator-gated step.
-//!   It resolves inputs through [`crate::mission_launch::resolve_inputs`], the
-//!   function `mission launch` calls.
-//! - Anything else launches as a `darkmux mission launch <id>` subprocess
-//!   (`acp.rs`'s `run_launch_command`): the CLI's own launcher, not a copy.
-//!
-//! A panel invocation types no diff, so [`prepare_launch`] fills a required
-//! `diff_file` (plus `workspace` and `head_sha`) from the session's cwd when
-//! the operator did not pass one. The trigger is the config's declared
-//! inputs, never its name. `darkmux mission launch` itself does not
-//! synthesize: a terminal user names the diff.
-//!
-//! This module owns the panel's invocation grammar, its launch planning, and
-//! the ephemeral runner. `acp.rs` owns the ACP wire-protocol plumbing.
+//! The `/mission` verbs of the ACP panel, on the CLI's own launch path, plus the in-process runner for procedural-only configs.
+//! A panel invocation types no diff, so `prepare_launch` fills one from the cwd, keyed on declared inputs, never a name. Why: #2310.
 
 use crate::crew::mission_config::{self, LaunchParams, MissionConfig};
 use crate::crew::scheduler::SchedulerReport;
@@ -51,40 +11,25 @@ use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// The one slash command the panel advertises.
 pub const MISSION_COMMAND: &str = "mission";
 
-/// The input hint the editor shows after `/mission`.
 pub const MISSION_HINT: &str = "list | launch <config> [name=value ...] | show <id>";
 
-/// The command-palette description of `/mission`.
 pub const MISSION_DESCRIPTION: &str =
     "List the launchable mission configs, launch one, or show a mission's phases, runs and tokens";
 
-/// The usage line refusals end with.
 const MISSION_USAGE: &str = "Use `/mission list`, `/mission launch <config> [name=value ...]` or `/mission show <id>`.";
 
-/// One config `/mission list` offers and radio's router may choose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchableConfig {
-    /// The registry-resolvable id: what `mission_config::list_ids` returned
-    /// and `mission_config::load` resolves, never the document body's own
-    /// `id` field (those can differ on a hand-edited config).
+    /// The registry-resolvable id, never the document body's own `id` field: they can differ on a hand-edited config.
     pub id: String,
-    /// One line saying what the config does: the first sentence of its
-    /// `description`, else its `name`.
     pub summary: String,
-    /// Whether the config takes free text after its id
-    /// ([`mission_config::takes_panel_args`]).
     pub accepts_args: bool,
 }
 
-/// The longest summary line, in characters.
 const SUMMARY_CAP_CHARS: usize = 160;
 
-/// One line describing `config`: the first sentence of its `description`
-/// (capped), else its `name`. Long-form description prose stays in
-/// `mission config show`.
 pub fn config_summary(config: &MissionConfig) -> String {
     let description = config.description.as_deref().map(str::trim).unwrap_or("");
     if description.is_empty() {
@@ -93,17 +38,8 @@ pub fn config_summary(config: &MissionConfig) -> String {
     crate::mission_status::cap_note(crate::mission_status::first_sentence(description), SUMMARY_CAP_CHARS)
 }
 
-/// Every config `darkmux mission launch` can start, sorted by id: the
-/// `mission config list` rows that load AND whose id `mission launch` accepts
-/// ([`crate::fleet::validate_identifier`], which refuses an id with an
-/// uppercase letter). A config that cannot be launched is skipped with a
-/// stderr note, so it is never offered and one broken override never hides
-/// the rest.
-///
-/// `Err` is the refusal every launch runs first
-/// ([`crate::mission_launch::preflight_launch`], the SAME call): one stale
-/// user-tier file blocks every launch, so nothing is offered and the
-/// refusal text is the answer.
+/// Skips, with a stderr note, a config that cannot be launched, so one broken override never hides the rest.
+/// `Err` is the refusal every launch runs first: one stale user-tier file blocks every launch.
 pub fn list_launchable() -> Result<Vec<LaunchableConfig>> {
     crate::mission_launch::preflight_launch()?;
     let mut out = Vec::new();
@@ -128,28 +64,19 @@ pub fn list_launchable() -> Result<Vec<LaunchableConfig>> {
     Ok(out)
 }
 
-/// What the panel does with `/mission`'s verb word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MissionVerb {
-    /// `/mission list`.
     List,
-    /// `/mission launch <config> [rest]`: `rest` is the raw text after the id.
     Launch { config_id: String, rest: String },
-    /// `/mission show <id>`.
     Show { id: String },
 }
 
-/// A parsed slash invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelInvocation {
-    /// A well-formed `/mission ...`.
     Mission(MissionVerb),
-    /// Text starting with `/` that is not a well-formed `/mission ...`: the
-    /// reply to send back, naming what is available.
     Refused(String),
 }
 
-/// Split `text` into its first whitespace-delimited word and the trimmed rest.
 fn split_first_word(text: &str) -> (&str, &str) {
     let text = text.trim();
     match text.split_once(char::is_whitespace) {
@@ -158,8 +85,7 @@ fn split_first_word(text: &str) -> (&str, &str) {
     }
 }
 
-/// Parse the text after `/mission` into a verb. The verb word is matched
-/// case-insensitively; config and mission ids keep their case.
+/// The verb word is matched case-insensitively; config and mission ids keep their case.
 pub fn parse_mission_verb(args: &str) -> std::result::Result<MissionVerb, String> {
     let (verb, rest) = split_first_word(args);
     let (id, extra) = split_first_word(rest);
@@ -175,8 +101,6 @@ pub fn parse_mission_verb(args: &str) -> std::result::Result<MissionVerb, String
     }
 }
 
-/// Parse a prompt into an invocation. `None` unless the first non-whitespace
-/// character is a literal `/` (see [`parse_command`]).
 pub fn parse_invocation(text: &str) -> Option<PanelInvocation> {
     let (name, args) = parse_command(text)?;
     if name != MISSION_COMMAND {
@@ -188,20 +112,15 @@ pub fn parse_invocation(text: &str) -> Option<PanelInvocation> {
     })
 }
 
-/// The reply to a slash command the panel does not have.
 pub fn not_a_command_message() -> String {
     format!("darkmux acp doesn't recognize that as a command. {}", command_listing())
 }
 
-/// The bare "Available commands: ..." line, without the didn't-recognize
-/// preamble: the answering seat appends it after an answer that names a
-/// command, where the full refusal would contradict itself.
+/// No didn't-recognize preamble: it follows an answer that names a command, where the refusal would contradict itself.
 pub fn command_listing() -> String {
     format!("Available commands: `/{MISSION_COMMAND}`. {MISSION_USAGE}")
 }
 
-/// `/mission list`, rendered from [`list_launchable`]: the refusal text when
-/// launches are blocked, else one line per launchable config.
 pub fn mission_list_text() -> String {
     match list_launchable() {
         Ok(configs) => render_mission_list(&configs),
@@ -209,7 +128,6 @@ pub fn mission_list_text() -> String {
     }
 }
 
-/// One line per launchable config.
 pub fn render_mission_list(configs: &[LaunchableConfig]) -> String {
     if configs.is_empty() {
         return "No mission configs are launchable (built-ins and ~/.darkmux/mission-configs/ are both empty).".to_string();
@@ -218,15 +136,7 @@ pub fn render_mission_list(configs: &[LaunchableConfig]) -> String {
     format!("Launchable mission configs (`/mission launch <config>`):\n{}", lines.join("\n"))
 }
 
-/// Split a prompt into `(command name, raw args)`: **the mode bit** (issue
-/// #1698, "the slash becomes the mode bit"). Matches ONLY when the first
-/// non-whitespace character is a literal `/`; anything else, including
-/// empty text, is `None`. A slash-less prompt is never a command: it goes to
-/// the radio channel, which classifies it.
-///
-/// The first whitespace-delimited word after the slash, LOWERCASED, is the
-/// command name; everything after it (trimmed, case PRESERVED) is the raw
-/// args string.
+/// The mode bit: only a literal leading `/` is a command; slash-less text goes to the radio channel. Why: #1698.
 pub fn parse_command(text: &str) -> Option<(String, String)> {
     let trimmed = text.trim();
     let without_slash = trimmed.strip_prefix('/')?;
@@ -239,36 +149,24 @@ pub fn parse_command(text: &str) -> Option<(String, String)> {
     Some((name, args))
 }
 
-/// How a launch runs: see the module doc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchRoute {
-    /// The graph has no model-dispatching step: run in-process via
-    /// [`run_ephemeral`], no mission instance minted.
     Ephemeral,
-    /// The graph has at least one model-seated step: launch it as a
-    /// `darkmux mission launch <id>` subprocess.
     Launch,
 }
 
-/// A resolved `/mission launch`: the config, how it runs, and its `--param`
-/// values.
 pub struct LaunchPlan {
-    /// The registry-resolvable id the operator typed.
     pub config_id: String,
     pub config: MissionConfig,
     pub route: LaunchRoute,
-    /// `name=value` strings, the `--param` values `mission launch` takes.
     pub params: Vec<String>,
-    /// The raw text the operator typed after the config id, for the shelf.
     pub raw_args: String,
 }
 
-/// `true` iff the config declares an input `name`.
 fn is_declared_input(config: &MissionConfig, name: &str) -> bool {
     config.inputs.iter().any(|i| i.name == name)
 }
 
-/// The refusal for free text sent to a config with nowhere to put it.
 fn no_free_text_refusal(config: &MissionConfig, text: &str) -> String {
     let declared: Vec<&str> =
         config.inputs.iter().filter(|i| !i.is_launcher_supplied()).map(|i| i.name.as_str()).collect();
@@ -282,22 +180,14 @@ fn no_free_text_refusal(config: &MissionConfig, text: &str) -> String {
     )
 }
 
-/// One word of the text after a config id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Word {
-    /// `name=value` for a declared input, quotes around the value removed.
     Param(String),
-    /// Anything else, verbatim.
     Free(String),
 }
 
-/// Split `rest` on whitespace into [`Word`]s. A declared input's value may be
-/// quoted, `name="two words"` or `name='two words'`, so it can hold spaces;
-/// the quotes are removed and the closing quote ends the quoted part. Quotes
-/// anywhere else (an apostrophe in free text) are ordinary characters. There
-/// are no escapes, so a backslash right before the closing quote is refused
-/// rather than guessed at. `Err` names a declared input whose quote never
-/// closes or that ends in such a backslash.
+/// A declared input's value may be quoted to hold spaces; quotes elsewhere are ordinary characters.
+/// No escapes, so a backslash before the closing quote is refused rather than guessed at.
 fn split_words(config: &MissionConfig, rest: &str) -> Result<Vec<Word>> {
     let mut words = Vec::new();
     let mut tail = rest.trim_start();
@@ -333,8 +223,6 @@ fn split_words(config: &MissionConfig, rest: &str) -> Result<Vec<Word>> {
     Ok(words)
 }
 
-/// Map the words after a config id onto its declared inputs, the way
-/// `mission launch --param` receives them (see the module doc).
 pub fn map_launch_args(config: &MissionConfig, rest: &str) -> Result<Vec<String>> {
     let mut params = Vec::new();
     let mut free = Vec::new();
@@ -355,10 +243,7 @@ pub fn map_launch_args(config: &MissionConfig, rest: &str) -> Result<Vec<String>
     Ok(params)
 }
 
-/// Resolve `/mission launch <config_id> <rest>` into a [`LaunchPlan`]. `Err`
-/// carries the refusal text: the CLI's own for an unknown config
-/// ([`crate::mission_launch::resolve_config`]), or this module's for
-/// arguments the config cannot take.
+/// `Err` carries the refusal text: the CLI's own for an unknown config.
 pub fn plan_launch(config_id: &str, rest: &str) -> Result<LaunchPlan> {
     let loaded = crate::mission_launch::resolve_config(config_id)?;
     let params = map_launch_args(&loaded.config, rest)?;
@@ -367,10 +252,7 @@ pub fn plan_launch(config_id: &str, rest: &str) -> Result<LaunchPlan> {
     Ok(LaunchPlan { config_id: config_id.to_string(), config: loaded.config, route, params, raw_args: rest.to_string() })
 }
 
-/// Whether `c` is an invisible Unicode format character (category Cf), which
-/// `char::is_control` does not cover: bidi overrides and isolates, zero-width
-/// characters, the byte-order mark, and the like. Any of them can make a
-/// printed command read differently from what it holds.
+/// Unicode category Cf, which `char::is_control` misses: bidi controls, zero-width characters, the BOM.
 fn is_format_char(c: char) -> bool {
     matches!(
         c,
@@ -389,11 +271,7 @@ fn is_format_char(c: char) -> bool {
     )
 }
 
-/// Refuse a param whose value holds a control character or an invisible
-/// format character ([`is_format_char`]): an escape sequence from a router's
-/// output would otherwise reach the terminal or the dialog as one, and a
-/// bidi override would reorder the command the user is asked to confirm.
-/// `Err` names the input.
+/// A router's escape sequence would reach the terminal, and a bidi override would reorder the command to confirm. Why: #3923.
 fn refuse_control_chars(config_id: &str, params: &[String]) -> Result<()> {
     for param in params {
         let (name, value) = param.split_once('=').unwrap_or((param.as_str(), ""));
@@ -404,44 +282,32 @@ fn refuse_control_chars(config_id: &str, params: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// A launch's params after the panel filled in what it could, holding the
-/// tempdir of any synthesized input until it is dropped.
+/// Holds the tempdir of any synthesized input until dropped.
 pub struct PreparedLaunch {
     pub params: Vec<String>,
-    /// Non-empty when the working tree carries changes a synthesized diff
-    /// does not cover.
     pub note: Option<String>,
     synth: Option<SynthesizedInputs>,
 }
 
 impl PreparedLaunch {
-    /// The names of the inputs [`prepare_launch`] synthesized from the cwd,
-    /// empty when the operator supplied their own or none were needed.
     pub fn synthesized_keys(&self) -> Vec<&str> {
         let Some(synth) = &self.synth else { return Vec::new() };
         synth.params().iter().filter_map(|p| p.split_once('=').map(|(k, _)| k)).collect()
     }
 }
 
-/// What [`prepare_launch`] decided.
 pub enum Prepared {
     Ready(PreparedLaunch),
-    /// A git repo with nothing committed to review: the message to show
-    /// instead of launching.
     Nothing(String),
 }
 
-/// The inputs [`prepare_launch`] synthesizes from the cwd. The operator
-/// supplying any one of them means it synthesizes none.
+/// The operator supplying any one of them means none is synthesized.
 const SYNTHESIZED_INPUTS: [&str; 3] = ["diff_file", "workspace", "head_sha"];
 
-/// `true` iff the operator's params already name `key`.
 fn supplies(params: &[String], key: &str) -> bool {
     params.iter().any(|p| p.split_once('=').is_some_and(|(k, _)| k == key))
 }
 
-/// Add the inputs a panel invocation cannot type (see the module doc).
-/// `Err` only for genuine IO failures and a cwd that is not a git repo.
 pub fn prepare_launch(config: &MissionConfig, mut params: Vec<String>, cwd: &Path) -> Result<Prepared> {
     if SYNTHESIZED_INPUTS.iter().any(|key| supplies(&params, key)) {
         return Ok(Prepared::Ready(PreparedLaunch { params, note: None, synth: None }));
@@ -457,55 +323,23 @@ pub fn prepare_launch(config: &MissionConfig, mut params: Vec<String>, cwd: &Pat
     }
 }
 
-/// (#2310 P4d) The inputs a diff-scoped config needs that an invoked
-/// COMMAND surface (`/mission launch review` in the editor panel, `radio
-/// "review this"`) cannot type: the diff itself, and a workspace the
-/// planner can read the post-diff tree through.
-///
-/// **Why this exists.** `review.json` declares `diff_file` REQUIRED, so a
-/// panel invocation has to supply it or the launch bails on a missing
-/// input. Deciding that STRUCTURALLY, from the config's declared inputs
-/// (does it declare a required `diff_file`?), rather than by matching the
-/// id `"review"`, keeps a renamed or copied variant working.
-///
-/// **What it reviews, stated plainly.** The diff is the branch's COMMITTED
-/// work (`git diff <base>..HEAD`, base = the merge-base with the first of
-/// `origin/HEAD`/`origin/main`/`origin/master`/local `main`/local
-/// `master`/`init.defaultBranch` that resolves, else `HEAD~1` as a last
-/// resort — see [`synthesize_diff_launch_inputs`]'s own comment for the
-/// full order), NOT the uncommitted working tree the
-/// retired launcher used to pass. That is forced by the planner's own
-/// contract: `plan.sites`'s diff source reads the post-diff content through
-/// a MATERIALIZED tree ("the tree is the confirmation surface"), and a
-/// materialized checkout is a clone at a ref — it cannot contain
-/// uncommitted work. Reviewing the working tree would hand the rules a diff
-/// whose lines do not exist in the tree they are read against. Uncommitted
-/// changes are reported as excluded rather than silently reviewed.
+/// Keyed on a required `diff_file`, never the config id, so a renamed copy still works. Why: #2310.
+/// The diff is committed work only: the planner reads a materialized tree, which cannot hold uncommitted changes.
 pub enum DiffLaunchInputs {
-    /// The config declares no required `diff_file` — nothing to synthesize.
     NotNeeded,
-    /// A git repo with nothing committed to review against its base.
     Nothing(String),
-    /// The `--param key=value` values to append, plus the tempdir holding
-    /// the diff + workspace spec.
     Ready(SynthesizedInputs),
 }
 
-/// The synthesized `--param` values and the tempdir they live in. The
-/// tempdir is removed by [`Drop`] — every exit path, including a `?` out of
-/// the caller and a cancelled subprocess, since the guard is dropped with
-/// the caller's frame.
+/// The tempdir is removed on `Drop`, on every exit path, a cancelled subprocess included.
 pub struct SynthesizedInputs {
     params: Vec<String>,
     dir: std::path::PathBuf,
-    /// Non-empty when the working tree carries changes this review does NOT
-    /// cover — surfaced by the caller so the operator is never told a
-    /// review covered work it could not read.
+    /// Surfaced so the operator is never told a review covered work it could not read.
     pub excluded_note: Option<String>,
 }
 
 impl SynthesizedInputs {
-    /// The `key=value` strings to pass as `--param` arguments.
     pub fn params(&self) -> &[String] {
         &self.params
     }
@@ -517,26 +351,15 @@ impl Drop for SynthesizedInputs {
     }
 }
 
-/// The synthesized param that names the diff file.
 const DIFF_FILE_KEY: &str = "diff_file";
-/// The synthesized param that names the workspace spec file.
 const WORKSPACE_KEY: &str = "workspace";
-/// The synthesized params whose values name temporary files (the others,
-/// like `head_sha`, are plain values that outlive the process).
 pub const SYNTHESIZED_FILE_KEYS: [&str; 2] = [DIFF_FILE_KEY, WORKSPACE_KEY];
 
-/// Run `git` in `cwd`, returning trimmed stdout on success.
-///
-/// (#3457) Through the hardened host-git helper: `cwd` is the operator's
-/// project, but an earlier `dispatch --workdir` may have had it mounted
-/// read-write, so its `.git` may hold what a run wrote.
+/// Hardened host git: an earlier run may have written this checkout's `.git`. Why: #3457.
 fn git_out(cwd: &Path, args: &[&str]) -> Option<String> {
     darkmux_types::host_git::HostGit::trusted(cwd).stdout(args)
 }
 
-/// See [`DiffLaunchInputs`]. `Err` only for genuine IO failures (the repo
-/// itself missing, an unwritable temp dir) — an empty diff is a
-/// [`DiffLaunchInputs::Nothing`] outcome the caller renders, not an error.
 pub fn synthesize_diff_launch_inputs(config: &MissionConfig, cwd: &Path) -> Result<DiffLaunchInputs> {
     let needs_diff = config
         .inputs
@@ -552,18 +375,7 @@ pub fn synthesize_diff_launch_inputs(config: &MissionConfig, cwd: &Path) -> Resu
             cwd.display()
         )
     })?;
-    // The base to diff against, tried in order, first hit wins: the
-    // merge-base with the remote's default branch (`origin/HEAD` covers a
-    // clone whose remote HEAD symref is set; `origin/main`/`origin/master`
-    // cover the common case where it isn't); then a LOCAL `main`/`master`
-    // branch (a repo with no remote at all — the common shape for a
-    // freshly-initialized or fully-local project — still finds its own
-    // base branch instead of falling straight to "review only the last
-    // commit"); then whatever `git config init.defaultBranch` names, if
-    // that branch actually exists; and only then the previous commit, so
-    // a repo with genuinely no base branch anywhere still reviews
-    // something rather than refusing. `fallback_to_last_commit` records
-    // whether that last resort fired, so the caller can say so.
+    // Base candidates in order: the remote default, a local `main`/`master`, `init.defaultBranch`, then `HEAD~1`. Why: #2404.
     let mut fallback_to_last_commit = false;
     let default_branch_candidate = git_out(cwd, &["config", "init.defaultBranch"]);
     let mut candidates: Vec<String> =
@@ -576,14 +388,7 @@ pub fn synthesize_diff_launch_inputs(config: &MissionConfig, cwd: &Path) -> Resu
     let base = candidates
         .iter()
         .find_map(|r| git_out(cwd, &["merge-base", "HEAD", r]))
-        // Deliberate: when the checkout itself IS one of the base-branch
-        // candidates (e.g. running this panel command directly on `main`),
-        // `merge-base HEAD <candidate>` returns HEAD's own sha — a
-        // "diff against yourself" answer that would otherwise short-circuit
-        // to an empty diff below. Rejecting that case here (turning it back
-        // to `None`) falls through to the `HEAD~1` last resort instead, so
-        // the panel still reviews the most recent commit rather than
-        // silently reviewing nothing.
+        // Rejects a merge-base equal to HEAD (running on the base branch), so the panel reviews the last commit instead of nothing.
         .filter(|b| b != &head)
         .or_else(|| {
             let h1 = git_out(cwd, &["rev-parse", "HEAD~1"]);
@@ -616,17 +421,14 @@ pub fn synthesize_diff_launch_inputs(config: &MissionConfig, cwd: &Path) -> Resu
     ));
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("creating the synthesized-input dir {}", dir.display()))?;
-    // Constructed BEFORE the writes below so an error on either one still
-    // drops the guard and removes the directory.
+    // Built before the writes, so an error on either still drops the guard and removes the directory.
     let mut synthesized = SynthesizedInputs { params: Vec::new(), dir: dir.clone(), excluded_note: None };
 
     let diff_path = dir.join("review.diff");
     std::fs::write(&diff_path, &diff)
         .with_context(|| format!("writing the synthesized diff {}", diff_path.display()))?;
 
-    // One `path` source at THIS checkout, pinned to the diff's own head —
-    // the same `workspace_spec` shape an operator writes by hand, so the
-    // planner materializes it through exactly one mechanism.
+    // One `path` source at this checkout, pinned to the diff's head: the same shape an operator writes by hand.
     let name = cwd.file_name().and_then(|s| s.to_str()).unwrap_or("workspace").to_string();
     let spec_path = dir.join("workspace.json");
     let spec = serde_json::json!({
@@ -656,14 +458,7 @@ pub fn synthesize_diff_launch_inputs(config: &MissionConfig, cwd: &Path) -> Resu
     Ok(DiffLaunchInputs::Ready(synthesized))
 }
 
-/// The note for a tree whose working copy holds changes the review does not
-/// cover (it reads the committed tree at `head`), or `None` when it holds
-/// none. When the check cannot run, the note says so.
-///
-/// (#3457) Through the hardened helper, which passes every filter driver the
-/// checkout's own config defines empty, wherever attributes assign it
-/// (`.gitattributes`, `.git/info/attributes`, `core.attributesFile`): a run
-/// that had this checkout mounted read-write may have written that config.
+/// Hardened helper: every filter driver the checkout's own config defines runs empty, since a run may have written it. Why: #3457.
 fn uncommitted_note(cwd: &Path, head: &str) -> Option<String> {
     let Some(dirty) = darkmux_types::host_git::HostGit::trusted(cwd).stdout(&["status", "--porcelain"]) else {
         return Some("could not check this tree for uncommitted changes.".to_string());
@@ -681,21 +476,8 @@ fn uncommitted_note(cwd: &Path, head: &str) -> Option<String> {
     ))
 }
 
-/// `true` iff the config's graph declares at least one step AND every
-/// declared step kind's REGISTRY ID is prefixed `procedural.` — the
-/// ephemeral-vs-mission-launch routing test (rule D). This is a
-/// declared-KIND test, not a runtime guarantee that zero model work can
-/// possibly happen: a `procedural.shell` step could itself invoke
-/// `darkmux dispatch` (or any other model-touching command) from inside
-/// its shell command. The routing rule governs what this LAUNCHER
-/// declares/dispatches directly, matching every Tier 1 builtin's naming
-/// convention (`procedural.*` vs `dispatch.*`) and failing safe for any
-/// unrecognized Tier 2/3 kind (routes to `Launch`, a full instance, never
-/// silently ephemeral). A config with zero steps anywhere (a freeform
-/// document — every phase manual, nothing to dispatch) is NOT ephemeral:
-/// `mission launch` already handles the freeform mint-and-work-by-hand
-/// path correctly, and there is nothing for an in-process runner to
-/// execute.
+/// A declared-kind test, not a runtime guarantee: a shell step could still dispatch a model.
+/// An unknown kind routes to `Launch`; a config with zero steps is not ephemeral. Why: #1684.
 pub fn is_procedural_only(config: &MissionConfig) -> bool {
     let mut saw_step = false;
     for phase in &config.phases {
@@ -711,51 +493,15 @@ pub fn is_procedural_only(config: &MissionConfig) -> bool {
     saw_step
 }
 
-/// Run a procedural-only config's graph in-process — no mission instance
-/// minted, no lifecycle records (rule D: "instances for work you'd
-/// revisit, flow records for acts you'd audit"). Steps still emit their
-/// own flow records through the ordinary sink (`crate::flow::record`,
-/// the SAME sink `mission launch`/`dispatch` use); only the
-/// mission/phase/task/step INSTANCE persistence is skipped — the `persist`
-/// callback below is a deliberate no-op, a documented-valid `run_step_graph`
-/// caller shape (see that function's own doc on `persist`).
-///
-/// Returns the TERMINAL step's `output` (rule E) — the sink task (the one
-/// no other task's `depends_on`/`reads` names) in DOCUMENT order, its last
-/// step. `cwd` (rule C: "the subprocess/execution cwd is the session's cwd
-/// — always") is filled into every `procedural.shell` step's config that
-/// doesn't already declare its own `cwd`, never overriding a step-authored
-/// one.
-///
-/// Blocking — every call in here (`interpret`, `run_step_graph`,
-/// `procedural.shell`'s own `std::process::Command::output()`) is
-/// synchronous. `acp.rs`'s caller runs this on a `tokio::task::
-/// spawn_blocking` thread rather than the connection's own async task, so
-/// it never stalls the ACP event loop.
-///
-/// `gate` (#1684 Packet 2) is the operator sign-off gate handler for any
-/// step in `config`'s graph that declares `"gate": "operator"` (e.g. the
-/// `pr-merge`/`pr-approve` example verbs — see `mission_config::StepConfig::
-/// gate`). `acp.rs`'s `session/prompt` handler wires the ACP `session/
-/// request_permission` handler here (a channel round-trip back to the
-/// connection's async task — see `acp.rs`'s own doc on why that shape is
-/// required from a `spawn_blocking` thread); `None` (no handler at all)
-/// still fails CLOSED rather than silently ungated — a gated step with no
-/// handler wired refuses itself via `crew::gate::resolve_gate`'s own
-/// `None` fallback.
+/// No mission instance minted; steps still emit flow records. Blocking, so the caller runs it on `spawn_blocking`.
+/// A `None` gate still fails closed: a gated step with no handler refuses itself. Why: #1684.
 pub fn run_ephemeral(
     config: &MissionConfig,
     params: &[String],
     cwd: &Path,
     gate: Option<&mut crate::crew::gate::GateHandler<'_>>,
 ) -> Result<EphemeralOutcome> {
-    // (#1685) The command allowlist gate — checked FIRST, before
-    // validate()/interpret() ever run, so a blocked config never executes a
-    // single step (not even a read-only gather step). See
-    // `mission_config::check_cmd`'s own doc. Rendered the same way a
-    // declined operator sign-off gate renders (a command-failed message,
-    // never a hard `Err` across the ACP boundary), so the panel shows the
-    // operator exactly why nothing ran.
+    // The allowlist gate runs first, so a blocked config never executes a single step. Why: #1685.
     if let Some(reason) = mission_config::check_cmd(config) {
         return Ok(EphemeralOutcome { text: format!("darkmux: command failed:\n\n{reason}"), success: false });
     }
@@ -770,20 +516,7 @@ pub fn run_ephemeral(
     let mut config = config.clone();
     mission_config::inject_panel_args_task_if_referenced(&mut config, &args);
 
-    // (#1684 QA finding — CONSIDER 7) `mission launch` runs
-    // `MissionConfig::validate` at its consumption point before ever
-    // calling `interpret` (contract 7: semantic validation is a separate,
-    // explicit pass); the ephemeral path is a consumption point too and
-    // gets the SAME gate — a zero-step task, for instance, would otherwise
-    // either wedge (never reaches `Complete`, `task_status` never
-    // resolves) or surface as an unhelpful "terminal task has no steps"
-    // deep inside `render_ephemeral_result`, instead of a clear, named
-    // validate()-time error. `known_kinds` is Tier 1 builtins only —
-    // sufficient because ephemeral is procedural-only by construction
-    // (the routing decision in `is_procedural_only` already excludes
-    // anything else), and the reserved `PANEL_ARGS_TASK_ID` reads/depends_on
-    // carve-out in `validate` means the just-injected args task never
-    // trips a false dangling-reference finding here.
+    // The same `validate` pass `mission launch` runs: a zero-step task would otherwise wedge. Why: #1684.
     let errors: Vec<_> = config
         .validate_with(&crate::mission_launch::kind_catalog()?)
         .into_iter()
@@ -805,29 +538,16 @@ pub fn run_ephemeral(
     let facts = crate::crew::concurrent_dispatch::standing_facts(None);
     let est = FixedEstimator::default();
 
-    // (#1684 QA finding — MUST-FIX 4) A per-INVOCATION run, the one every
-    // record of this ephemeral run carries (the scheduler mints its sessions
-    // in it). Without it, two concurrent invocations of the SAME config
-    // would collide in the viewer with nothing to tell them apart. It is a
-    // FLOW-RECORD correlation run only — no mission instance is minted for
-    // it (rule D still holds: nothing under `<mission_id>/` is ever
-    // written).
+    // A per-invocation run, so two concurrent runs of one config stay apart in the viewer; no instance is minted. Why: #1684.
     let correlation = RunId::mission(mint_ephemeral_correlation_id(&config.id))?;
 
-    // (#1877 QA must-fix 1, contract 8) The run bookend, the same one
-    // `mission launch` opens and built by the same `run_bookend_record`: the
-    // cmd configs a panel runs here (`pr-merge`, `pr-approve`) are runs too,
-    // and one that hung would otherwise have no liveness signal. No mission
-    // instance is minted (rule D): every record's run is the per-invocation
-    // `correlation` id. Host samples are the machine-scoped sampler's job.
+    // The run bookend `mission launch` opens: a panel run that hung would otherwise have no liveness signal. Why: #1877.
     let mut run_sink = |record: crate::flow::FlowRecord| {
         let _ = crate::flow::record(record);
     };
     let config_id_for_abort = config.id.clone();
     let correlation_for_abort = correlation.clone();
-    // The guard's Drop writes `run.error` for any exit between `open` and a
-    // matching `close` that this function does not reach explicitly (a
-    // panic): the backstop, as in `launch`.
+    // Drop writes `run.error` for an exit this function does not close explicitly (a panic).
     let mut bookend = crate::flow::BookendGuard::new(&mut run_sink, move |_id, _kind| {
         crate::mission_launch::run_bookend_record(
             crate::flow::Edge::Error,
@@ -842,17 +562,7 @@ pub fn run_ephemeral(
         crate::mission_launch::run_bookend_record(crate::flow::Edge::Start, &config.id, &correlation, RunPayload::default()),
     );
 
-    // (#1685) Track whether an operator sign-off gate was actually
-    // CONFIRMED during this run, for the command-gate audit record emitted
-    // below. `Rc<Cell<..>>` (not a plain captured `&mut`) so this closure
-    // can wrap the caller's own handler while still letting the outer
-    // function read the result AFTER `run_step_graph` returns — the
-    // closure's last use is the call below, so the borrow checker is happy,
-    // but a Cell keeps the intent obvious. `None` stays `None` for the
-    // whole run when no gated step ever runs (a read-only verb like
-    // `pr-list`/`pr-info`, or a config with no gate at all) — the audit
-    // record then records "no gate" rather than fabricating a yes/no for a
-    // decision that never happened.
+    // `None` for the whole run when no gated step runs, so the audit records no gate rather than a made-up answer. Why: #1685.
     let gate_confirmed: std::rc::Rc<std::cell::Cell<Option<bool>>> =
         std::rc::Rc::new(std::cell::Cell::new(None));
     type BoxedGateHandler<'a> = Box<dyn FnMut(&Step, &BTreeMap<String, String>) -> crate::crew::gate::GateDecision + 'a>;
@@ -879,20 +589,14 @@ pub fn run_ephemeral(
             let _ = crate::flow::record(record);
         },
         &mut |_step: &Step| {
-            // Deliberately a no-op — ephemeral runs mint no mission
-            // instance, so there is no `<mission>/<phase>/steps/<id>.json`
-            // to persist a Step transition into (rule D).
+            // A no-op: ephemeral runs mint no mission instance to persist into.
         },
         instrumented_gate.as_deref_mut(),
         None,
         &[],
     );
 
-    // (#1877 QA must-fix 1) Explicit close on every KNOWN exit — a
-    // scheduler-level error, a `render_ephemeral_result` error, or the
-    // ordinary success finish — same discipline `launch`'s own three
-    // explicit-close sites use; the `BookendGuard` Drop backstop above is
-    // strictly the fallback for the unexpected case (a panic).
+    // Explicit close on every known exit; the guard's `Drop` covers only a panic. Why: #1877.
     let report = match scheduler_result {
         Ok(report) => report,
         Err(e) => {
@@ -935,13 +639,7 @@ pub fn run_ephemeral(
         ),
     );
 
-    // (#1685) Flow-record audit — ONE record per executed gated command,
-    // regardless of outcome: a blocked-by-gate or otherwise-failed attempt
-    // is still "the operator's session tried to act as them," an
-    // audit-worthy fact on its own (trail 6: "the audit trail of 'when I
-    // allowed the tool to act as me' is a compliance artifact in its own
-    // right"). Configs with no `cmd` (the ordinary case) never emit
-    // this record at all.
+    // One audit record per executed gated command, whatever the outcome; a config with no `cmd` emits none. Why: #1685.
     if let Some(verb) = config.cmd.as_deref() {
         emit_cmd_audit(verb, &args, cwd, gate_confirmed.get(), outcome.success, &correlation);
     }
@@ -949,26 +647,8 @@ pub fn run_ephemeral(
     Ok(outcome)
 }
 
-/// (#1685) Emit the flow-record audit-trail entry for one executed cmd-gate
-/// command — see `run_ephemeral`'s own doc for when THIS module fires it.
-/// Follows the SAME audit-trail convention `darkmux flow note --source
-/// adjudication` uses (`Category::Audit`, a distinguishing `source` string,
-/// structured detail in `payload`), never a parallel record channel.
-///
-/// `pub(crate)` (#1685 QA MUST-FIX 2): `src/mission_launch.rs::launch`'s
-/// own `darkmux mission launch <id>` entry point calls this SAME function
-/// (via `emit_launch_cmd_audit`'s thin wrapper — see its doc) rather
-/// than growing a second, drifting copy of the record shape. Before this,
-/// only the ACP ephemeral route emitted `gh.verb.executed` at all: a bare
-/// `darkmux mission launch pr-merge` from a terminal executed the merge
-/// with ZERO audit trail, contradicting this feature's own docs page
-/// ("Every EXECUTED gated command ... emits one flow record") and the
-/// PR body that shipped it.
-///
-/// `pr` is a BEST-EFFORT extraction — the first whitespace-delimited token
-/// of the raw args string, verbatim. darkmux core has no notion of what a
-/// PR number IS or whether the operator typed one; it only records what
-/// was typed after the slash command, exactly as `gh` itself received it.
+/// Shared with `mission launch`, so a terminal `pr-merge` is audited too. Why: #1685.
+/// `pr` is best-effort: the first token of the raw args, verbatim.
 pub(crate) fn emit_cmd_audit(verb: &str, args: &str, cwd: &Path, gate_confirmed: Option<bool>, success: bool, run: &RunId) {
     let pr = args.split_whitespace().next().map(str::to_string);
     let handle = match &pr {
@@ -996,13 +676,7 @@ pub(crate) fn emit_cmd_audit(verb: &str, args: &str, cwd: &Path, gate_confirmed:
     let _ = crate::flow::record(record);
 }
 
-/// Mint a per-invocation flow-record correlation id for an ephemeral
-/// panel-command run — see `run_ephemeral`'s own doc for why this exists.
-/// Shape mirrors `mission_launch::mint_run_id`'s spirit
-/// (`<config-id>-<unix-nanos>-<counter>`) without pulling in `blake3` here
-/// (`acp_panel.rs` has no other cryptographic need); a nanosecond
-/// timestamp plus an in-process atomic counter is already collision-free
-/// for concurrent ACP prompts within one process.
+/// A nanosecond timestamp plus an in-process counter: unique for concurrent prompts in one process.
 fn mint_ephemeral_correlation_id(config_id: &str) -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -1013,39 +687,14 @@ fn mint_ephemeral_correlation_id(config_id: &str) -> String {
     format!("acp-ephemeral-{config_id}-{nanos}-{n}")
 }
 
-/// Fill `cwd` into every `procedural.shell` step's config that doesn't
-/// already declare a working directory of its own — never overrides one
-/// the step's author wrote.
-///
-/// **(#2532) "A working directory of its own" is EITHER spelling.**
-/// `procedural.shell` reads three tiers (`step_kinds::builtins::
-/// resolve_shell_cwd`): its own `cwd` key, then `Task.workdir`, then a step
-/// config `workdir`. `cwd` is the highest of the three, so checking only
-/// `cwd` here meant a step authored with `workdir` got `cwd` INJECTED over
-/// it and the authored value lost — one document running in two different
-/// directories depending on whether it was launched from the panel or from
-/// `mission launch`. That is not a cosmetic difference on this path:
-/// `docs/guide/pr-flow.html` sells this injection as the safety property of
-/// the shipped pr-flow verbs ("Two concurrent darkmux sessions in two
-/// different worktrees never see each other's PRs by accident"), and those
-/// verbs are `procedural.shell` steps running `gh`, which resolves its
-/// repository from the working directory. An operator who spelled it
-/// `workdir` would have had `gh pr merge` target whatever repository the
-/// panel session happened to be sitting in.
-///
-/// A step naming EITHER key is left completely alone — including the
-/// `workdir` case, where the authored value then resolves through tier 3
-/// (the panel mints no `Task.workdir`, so nothing sits between them).
+/// Either `cwd` or `workdir` counts as the step's own directory: injecting over `workdir` pointed its tool at the panel's repository. Why: #2532.
 fn apply_default_cwd(steps: &mut BTreeMap<String, Step>, cwd: &Path) {
     let cwd_str = cwd.to_string_lossy().to_string();
     for step in steps.values_mut() {
         if step.kind != "procedural.shell" {
             continue;
         }
-        // An authored key is an authored key, empty string included: a
-        // `"cwd": ""` is a config defect the resolver names precisely
-        // ("step config `cwd` is set but empty"), and silently substituting
-        // the panel's directory for it would hide exactly that.
+        // An authored key counts even when empty: the resolver names that defect, and substituting would hide it.
         if darkmux_crew::step_config::shell_names_a_directory(&step.config) {
             continue;
         }
@@ -1063,59 +712,15 @@ fn apply_default_cwd(steps: &mut BTreeMap<String, Step>, cwd: &Path) {
     }
 }
 
-/// [`run_ephemeral`]'s result: the rendered TEXT (identical rendering to
-/// the pre-#1698-Packet-B `Ok(String)` contract — every caller that only
-/// ever displayed the string, `src/acp.rs`'s ACP panel path, keeps
-/// byte-identical output) PLUS a real typed success/failure signal.
-///
-/// **Retires the failure-prefix string-sniffing** (#1698 Packet B carry-
-/// list item 5) that used to be the only way a caller with a real exit
-/// code to decide (`src/radio_cli.rs`) could tell success from failure:
-/// `EPHEMERAL_FAILURE_PREFIX`/`EPHEMERAL_INCOMPLETE_PREFIX`/
-/// `ephemeral_output_is_failure` are gone — `success` is now computed
-/// directly from the scheduler's own typed state in
-/// [`render_ephemeral_result`], not re-derived by matching a literal
-/// prefix on rendered prose.
-///
-/// **Fixes the documented "Known gap" as a direct consequence, not a
-/// separate follow-up:** the terminal step can `Complete` cleanly while a
-/// SIDE branch elsewhere in the graph errored (`report.errored` non-empty)
-/// — the string-sniffing contract COULD NOT distinguish that case from a
-/// genuine clean success (the warning was appended to the SAME
-/// success-shaped text, no distinct prefix), so a caller with a real exit
-/// code silently exited 0 for a partially-failed run. With a real typed
-/// field, [`render_ephemeral_result`] now sets `success: false` for that
-/// case directly — see its own doc.
+/// `success` is typed from scheduler state, never sniffed from the rendered text. Why: #1698.
 #[derive(Debug)]
 pub struct EphemeralOutcome {
     pub text: String,
     pub success: bool,
 }
 
-/// The sink task in DOCUMENT order — a task no other task's `depends_on`
-/// OR `reads` names — and its last step's output, rendered as the final
-/// panel message. `ordered_tasks` MUST be the original `Vec<Task>`
-/// `interpret` returned (document order); a `BTreeMap`'s key order is
-/// lexicographic by id, not document order, so it cannot substitute here.
-///
-/// `interpret_warnings` (#1695 merge-gate finding 3) are `interpret`'s own
-/// non-fatal findings (e.g. an absent `expand.over` collection under a
-/// pre-2.0 document — see `InterpretedGraph`'s doc) — `run_ephemeral`
-/// previously bound and dropped them; every other production caller
-/// (`mission_launch.rs`) prints them, so silently discarding them here was
-/// the one place in the codebase where they went nowhere. These are
-/// informational only (never flip `success` to `false` on their own — an
-/// absent `expand.over` collection isn't a run failure) — same for the
-/// multi-sink notice below.
-///
-/// `success` (#1698 Packet B carry-list item 5): `false` for a terminal
-/// step that errored OR never completed, AND (the fixed "Known gap") for a
-/// terminal step that completed cleanly while `report.errored` names a
-/// SIDE branch that failed elsewhere in the graph — `report.errored` is
-/// scheduler-wide, not scoped to the chain that fed the terminal step, so
-/// a clean-looking terminal output over a partially-failed run is exactly
-/// the "silence reads as success" failure this project's own doctrine
-/// (CLAUDE.md's "no blind runs") warns against.
+/// `ordered_tasks` must be in document order: a map's key order cannot substitute.
+/// `success` is false when a side branch errored, even if the terminal step completed. Why: #1695, #1698.
 fn render_ephemeral_result(
     ordered_tasks: &[Task],
     steps: &BTreeMap<String, Step>,
@@ -1127,13 +732,7 @@ fn render_ephemeral_result(
         .flat_map(|t| t.depends_on.iter().chain(t.reads.iter()))
         .map(|s| s.as_str())
         .collect();
-    // (#1684 QA finding — CONSIDER 6) Every SINK task (no other task's
-    // `depends_on`/`reads` names it) in document order, not just the last
-    // one — a fan-out graph with more than one sink loses every branch but
-    // the last silently otherwise. The LAST sink in document order is
-    // still what becomes the "final message" (rule E is singular by
-    // design), but the others are named in a warning rather than dropped
-    // with no trace.
+    // Every sink is named; only the last in document order is the final message. Why: #1684.
     let sinks: Vec<&Task> = ordered_tasks.iter().filter(|t| !referenced.contains(t.id.as_str())).collect();
     let sink = sinks
         .last()
@@ -1154,10 +753,7 @@ fn render_ephemeral_result(
         });
     }
     if terminal.status != NodeStatus::Complete {
-        // The terminal task never completed — its dependency chain
-        // stranded on an earlier error (`step_is_ready` never schedules a
-        // task whose dependency didn't reach Complete). Name what errored
-        // rather than returning an empty/misleading message.
+        // The terminal task never completed: name what errored rather than return an empty message.
         return Ok(EphemeralOutcome {
             text: format!(
                 "darkmux: command did not reach its final step (status: {:?}) — step(s) errored: {}",
@@ -1168,15 +764,7 @@ fn render_ephemeral_result(
         });
     }
 
-    // (#1684 QA finding — CONSIDER 6, fixed by #1698 Packet B carry-list
-    // item 5) The terminal step can `Complete` cleanly while a SIDE branch
-    // (a non-terminal sink, or any other step off the terminal's own
-    // dependency chain) errored — `report.errored` is scheduler-wide, not
-    // scoped to the chain that fed the terminal step. A clean-looking
-    // final message over a partially-failed run is exactly the
-    // "silence reads as success" failure CLAUDE.md's "no blind runs"
-    // warns against; name it in the text AND flip `success` to `false` —
-    // no longer just a warning appended to a success-shaped string.
+    // `report.errored` is scheduler-wide: a failed side branch flips `success`, even with a clean terminal step. Why: #1698.
     let mut warnings: Vec<String> = interpret_warnings.to_vec();
     let mut success = true;
     if !report.errored.is_empty() {
@@ -1252,24 +840,8 @@ pub(crate) mod tests {
         }
     }
 
-    // ── apply_default_cwd ────────────────────────────────────────────
 
-    /// (#2532) **An authored `workdir` survives the panel path.**
-    /// `procedural.shell` reads `cwd`, then `Task.workdir`, then a step
-    /// config `workdir` — so a step that named `workdir` and got `cwd`
-    /// injected over it ran in the PANEL's directory, not its own, while
-    /// the same document launched through `mission launch` ran in the
-    /// authored one. `docs/guide/pr-flow.html` sells this injection as the
-    /// safety property of the pr-flow verbs ("two concurrent darkmux
-    /// sessions in two different worktrees never see each other's PRs by
-    /// accident"), and those verbs run `gh`, which reads its repository off
-    /// the working directory — so the pre-fix behavior pointed
-    /// `gh pr merge` at the panel session's repository.
-    ///
-    /// Runs the steps for real through the SAME registry the panel uses,
-    /// so this asserts the directory the command actually ran in, not just
-    /// the shape of the config. Red-proved by restoring the `cwd`-only
-    /// check: the authored step then prints the panel directory.
+    /// Why: #2532.
     #[test]
     fn apply_default_cwd_leaves_a_step_authored_workdir_alone() {
         let panel_dir = tempfile::tempdir().unwrap();
@@ -1300,8 +872,7 @@ pub(crate) mod tests {
             let out = kind.run(&steps[id], &task, &BTreeMap::new(), &crate::crew::step_kinds::StepRunCtx::solo(crate::test_run())).unwrap();
             std::fs::canonicalize(out.output.trim()).unwrap()
         };
-        // The behavioral claim first, so the mutation that reds this test
-        // reds it on WHERE THE COMMAND RAN, not on the shape of a config.
+        // The behavioral claim first, so the mutation reds on where the command ran.
         assert_eq!(
             ran_in("authored"),
             std::fs::canonicalize(authored_dir.path()).unwrap(),
@@ -1318,7 +889,6 @@ pub(crate) mod tests {
         );
     }
 
-    // ── parse_command ────────────────────────────────────────────────
 
     #[test]
     fn parse_command_strips_slash_and_splits_name_from_args() {
@@ -1328,15 +898,7 @@ pub(crate) mod tests {
         assert_eq!(parse_command(""), None);
     }
 
-    /// (#1698 Packet B — the mode bit) The retirement itself: a bare
-    /// command name with NO leading slash must never match, even when it
-    /// spells an advertised command id exactly, and even when it's the
-    /// first word of an otherwise ordinary sentence — the live-repro'd
-    /// ambiguity ("review this with me when you have a sec" routing as a
-    /// bare `review` invocation) this packet's own investigation confirmed
-    /// against the PRE-fix parser. Paired with the test above (a leading
-    /// slash still resolves) so the fix can't regress into "nothing
-    /// matches anymore" either.
+    /// Why: #1698.
     #[test]
     fn parse_command_retires_bare_word_invocation() {
         assert_eq!(parse_command("pr-view 42"), None);
@@ -1349,7 +911,6 @@ pub(crate) mod tests {
         );
     }
 
-    // ── is_procedural_only (rule D routing test) ────────────────────────
 
     #[test]
     fn a_config_with_only_procedural_steps_is_ephemeral() {
@@ -1365,9 +926,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_config_with_a_dispatch_step_is_not_ephemeral() {
-        // (Required test) A `dispatch.*` step must route AWAY from the
-        // ephemeral path — this only asserts the ROUTING decision, never
-        // actually dispatches a model.
+        // Asserts only the routing decision; never dispatches a model.
         let cfg = config(
             "coder-verb",
             vec![phase(
@@ -1383,13 +942,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_config_with_zero_steps_is_not_ephemeral() {
-        // A freeform config (every phase manual) — nothing for an
-        // in-process runner to execute; `mission launch` handles this path.
         let cfg = config("freeform", vec![phase("p1", vec![])]);
         assert!(!is_procedural_only(&cfg));
     }
 
-    // ── the /mission grammar ────────────────────────────────────────────
 
     #[test]
     fn parse_mission_verb_reads_each_verb_and_keeps_id_case() {
@@ -1424,7 +980,6 @@ pub(crate) mod tests {
         assert_eq!(parse_invocation("mission list"), None, "no slash is never a command");
     }
 
-    /// The retired per-config commands are refused, naming what replaces them.
     #[test]
     fn a_retired_per_config_command_is_refused_naming_mission_launch() {
         match parse_invocation("/review") {
@@ -1436,7 +991,6 @@ pub(crate) mod tests {
         }
     }
 
-    // ── argument mapping ────────────────────────────────────────────────
 
     fn input(name: &str) -> MissionInput {
         MissionInput { name: name.to_string(), description: None, required: Some(false), default: None, ignored: None, ignored_reason: None, whole_number: None, extras: Map::new() }
@@ -1511,8 +1065,6 @@ pub(crate) mod tests {
         assert!(plan_launch("review", "rules=caf\u{e9},\u{65e5}\u{672c}").is_ok());
     }
 
-    /// The inverse: quotes outside a declared value are ordinary characters,
-    /// so an apostrophe in free text neither errors nor vanishes.
     #[test]
     fn quotes_in_free_text_or_an_undeclared_value_are_left_alone() {
         let cfg = config_with(&["rules"], true);
@@ -1522,9 +1074,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_undeclared_name_value_token_is_free_text_not_a_param() {
-        // The inverse: a token that merely contains `=` is a param only when
-        // the config declares that input, or free text with an `=` in it
-        // would be swallowed into an undeclared `--param`.
+        // A token with `=` is a param only when the config declares that input.
         let cfg = config_with(&["rules"], true);
         assert_eq!(map_launch_args(&cfg, "title=x").unwrap(), vec!["args=title=x".to_string()]);
     }
@@ -1558,7 +1108,6 @@ pub(crate) mod tests {
         assert!(map_launch_args(&cfg, "").unwrap().is_empty());
     }
 
-    // ── launch planning over the registry ───────────────────────────────
 
     struct HomeGuard(Option<String>);
 
@@ -1589,11 +1138,6 @@ pub(crate) mod tests {
         std::fs::write(dir.join(format!("{file_stem}.json")), serde_json::to_string(&body).unwrap()).unwrap();
     }
 
-    /// THE PROMISE: the panel lists a config exactly when `mission launch`
-    /// accepts its id, and plans every one it lists, including a config whose
-    /// body id differs from its file stem. An id `mission launch` refuses
-    /// (an uppercase letter) is not offered, so `/mission list` never names a
-    /// config the CLI cannot start.
     #[test]
     #[serial_test::serial]
     fn the_panel_lists_exactly_the_configs_launch_accepts_and_plans_each() {
@@ -1637,7 +1181,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// An unknown config is refused with the words `mission launch` uses.
     #[test]
     #[serial_test::serial]
     fn an_unknown_config_is_refused_with_the_launch_refusal_text() {
@@ -1652,8 +1195,6 @@ pub(crate) mod tests {
         assert!(panel.contains("loading mission config \"no-such-config\""), "{panel}");
     }
 
-    /// The retired `panel` block is refused by the same gate `mission launch`
-    /// runs first, naming the replacement.
     #[test]
     #[serial_test::serial]
     fn a_config_still_carrying_a_panel_block_is_refused_naming_mission_launch() {
@@ -1668,10 +1209,6 @@ pub(crate) mod tests {
         assert!(err.contains("/mission launch <id>"), "{err}");
     }
 
-    /// THE PROMISE: `/mission list` and radio's catalog offer a config only
-    /// if a launch would get past its own first gate. One stale user-tier
-    /// file (a retired `panel` key) blocks every launch, so nothing is
-    /// offered and the refusal, word for word the launch's, is the answer.
     #[test]
     #[serial_test::serial]
     fn a_stale_user_config_empties_the_listing_and_the_catalog_with_the_launch_refusal() {
@@ -1694,7 +1231,6 @@ pub(crate) mod tests {
         assert!(crate::radio::compile_catalog().is_err(), "radio's catalog is empty for the same reason");
     }
 
-    /// The recovery case: delete the stale file and the listing returns.
     #[test]
     #[serial_test::serial]
     fn removing_the_stale_config_restores_the_listing() {
@@ -1706,7 +1242,6 @@ pub(crate) mod tests {
         assert!(list_launchable().unwrap().iter().any(|c| c.id == "review"));
     }
 
-    // ── /mission list ───────────────────────────────────────────────────
 
     #[test]
     fn render_mission_list_gives_one_line_per_config() {
@@ -1728,8 +1263,6 @@ pub(crate) mod tests {
         assert_eq!(config_summary(&cfg), "Says what it does.");
     }
 
-    /// The shipped configs lead with a plain sentence: it is what the router
-    /// reads and what `/mission list` prints.
     #[test]
     fn the_builtin_summaries_name_what_they_do_in_plain_words() {
         let review = config_summary(&embedded_review());
@@ -1740,9 +1273,7 @@ pub(crate) mod tests {
         assert!(!status.contains("#2918"), "{status}");
     }
 
-    /// (F13) The router matches a rule-shaped goal ("look for swallowed errors
-    /// in the ui code") to a config only if the summary line it reads names the
-    /// rules, in words a user would use. The cap must not clip the line.
+    /// The router matches a rule-shaped goal only if the summary names the rules; the cap must not clip it.
     #[test]
     fn crawl_and_review_summaries_name_their_rules_in_plain_words() {
         let crawl = config_summary(&mission_config::load("crawl").unwrap().config).to_ascii_lowercase();
@@ -1757,7 +1288,6 @@ pub(crate) mod tests {
         assert!(!review.ends_with("..."), "{review}");
     }
 
-    // ── prepare_launch: diff synthesis keyed on declared inputs ─────────
 
     fn ready(prepared: Prepared) -> PreparedLaunch {
         match prepared {
@@ -1778,9 +1308,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A launch refuses an input its config does not declare, so a copy that
-    /// declares `diff_file` but not `workspace` or `head_sha` is handed only
-    /// the diff, and its launch resolves.
     #[test]
     #[serial_test::serial]
     fn only_the_inputs_a_config_declares_are_synthesized() {
@@ -1802,7 +1329,6 @@ pub(crate) mod tests {
         assert!(own.synthesized_keys().is_empty());
     }
 
-    /// An operator-supplied `diff_file` is never overridden by the cwd's.
     #[test]
     #[serial_test::serial]
     fn a_supplied_diff_file_suppresses_synthesis() {
@@ -1812,10 +1338,6 @@ pub(crate) mod tests {
         assert_eq!(prepared.params, given, "no synthesis, so a non-repo cwd is not even consulted");
     }
 
-    /// The operator's own `workspace=` or `head_sha=` is never overridden by
-    /// the cwd's: supplying any one of the three synthesized inputs means
-    /// synthesizing none, and the launch's required-input refusal names what
-    /// is still missing.
     #[test]
     #[serial_test::serial]
     fn any_supplied_synthesized_input_suppresses_all_synthesis() {
@@ -1846,7 +1368,6 @@ pub(crate) mod tests {
         ));
     }
 
-    // ── run_ephemeral (required test: two-step procedural.shell chain) ──
 
     #[serial_test::serial]
 
@@ -1885,9 +1406,7 @@ pub(crate) mod tests {
     #[test]
     #[serial_test::serial]
     fn ephemeral_run_never_mints_a_mission_instance_directory() {
-        // (Required test) Assert NO mission instance directory was
-        // created — isolate DARKMUX_HOME so this test can inspect the
-        // (empty) missions dir without racing any other test's real state.
+        // Isolated `DARKMUX_HOME`, so the empty missions dir can be inspected without racing other tests.
         let tmp = tempfile::TempDir::new().unwrap();
         let prev = std::env::var("DARKMUX_HOME").ok();
         // SAFETY: this test is #[serial_test::serial].
@@ -1899,9 +1418,7 @@ pub(crate) mod tests {
         );
         let cwd = std::env::temp_dir();
         let out = run_ephemeral(&cfg, &[], &cwd, None).expect("ephemeral run succeeds");
-        // `procedural.noop` with no `output` override defaults to its own
-        // step id (see `ProceduralNoopStepKind::run`) — proves the run
-        // actually executed, not just that no directory appeared.
+        // `procedural.noop` defaults its output to the step id: proof the run executed.
         assert_eq!(out.text, "s1");
         assert!(out.success);
 
@@ -1918,13 +1435,6 @@ pub(crate) mod tests {
         }
     }
 
-    // ── #1877 QA must-fix 1 — `run_ephemeral` gets the same run bookend ──
-    // `mission_launch::launch` gives every other config.
-    //
-    // RED PROVED: against the pre-fix `run_ephemeral` (no bookend at all),
-    // `read_all_flow_records()` in both tests below returned only the
-    // step's own `step result` record, and both `assert_eq!(..., 1, ...)`
-    // calls failed on `0`.
 
     #[test]
     #[serial_test::serial]
@@ -1970,16 +1480,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// (#1918) Two ephemeral panel dispatches of the SAME document (e.g.
-    /// every `pr-view` invocation, which reuses the reserved task id
-    /// `__panel_args__`) must NOT share a scheduler-emitted step-lifecycle
-    /// `session_id` — the dominant real-world collision case named in
-    /// #1918's own report (49 missions folded into one `session_id`
-    /// bucket on the reporting machine). Sibling of
-    /// `mission_launch.rs`'s `two_launches_of_the_same_config_produce_
-    /// distinct_step_lifecycle_session_ids` — same fix, same assertions,
-    /// proving the run reaches this SEPARATE `run_step_graph` entry point
-    /// (`run_ephemeral`'s own), not just the generic `mission launch` path.
+    /// Why: #1918.
     #[test]
     #[serial_test::serial]
     fn two_ephemeral_runs_of_the_same_document_produce_distinct_step_lifecycle_session_ids() {
@@ -2031,9 +1532,6 @@ pub(crate) mod tests {
             "both ephemeral runs must be represented by distinct mission ids, got {mission_ids:?}"
         );
 
-        // Within each run, the step-lifecycle records still share ONE
-        // session_id (grouping intact); across the two runs, that id must
-        // now differ — the #1918 collision surface closed.
         let sessions_for = |mid: &str| -> std::collections::BTreeSet<&str> {
             step_records
                 .iter()
@@ -2104,10 +1602,7 @@ pub(crate) mod tests {
 
     #[test]
     fn ephemeral_run_seeds_args_when_a_task_reads_the_synthetic_args_task() {
-        // `procedural.shell`'s `sanitize_env_key` uppercases alnum bytes
-        // and maps everything else (including `_`) to `_`, so the reserved
-        // id `__panel_args__` becomes the env var name below verbatim
-        // (case-folded).
+        // `sanitize_env_key` uppercases and maps every other byte to `_`, so the reserved id becomes the env var below.
         let cfg = config(
             "args-echo",
             vec![phase(
@@ -2146,8 +1641,6 @@ pub(crate) mod tests {
         cfg
     }
 
-    /// A declared input reaches the step's `{{name}}` placeholder on the
-    /// ephemeral route, as it does under `mission launch --param`.
     #[serial_test::serial]
     #[test]
     fn ephemeral_run_substitutes_a_declared_input_into_its_step() {
@@ -2157,8 +1650,6 @@ pub(crate) mod tests {
         assert_eq!(out.text.trim(), "greeting: hi");
     }
 
-    /// The same run without the required input is refused, in the words
-    /// `mission launch` uses for a missing required input, and no step runs.
     #[serial_test::serial]
     #[test]
     fn ephemeral_run_refuses_a_missing_required_input_with_the_launch_text() {
@@ -2174,9 +1665,7 @@ pub(crate) mod tests {
 
     #[test]
     fn ephemeral_run_with_empty_args_still_resolves_a_task_that_reads_the_reserved_id() {
-        // (#1684 QA context) The reserved id is injected with an EMPTY
-        // string when the command was invoked with no arguments — the
-        // config must still interpret/run cleanly, not dangle.
+        // With no arguments the reserved id gets an empty string, and the config must still run. Why: #1684.
         let cfg = config(
             "args-echo-empty",
             vec![phase(
@@ -2198,17 +1687,12 @@ pub(crate) mod tests {
         assert_eq!(out.text.trim(), "arg:[]");
     }
 
-    // ── (#1695 merge-gate finding 1) reserved-id collision ──────────────
 
     #[serial_test::serial]
 
     #[test]
     fn ephemeral_run_skips_injection_when_the_document_already_declares_the_reserved_task_id() {
-        // The document itself owns a task literally named "__panel_args__"
-        // — injection must be skipped (never double-inject, which would
-        // collide at interpret()'s own duplicate-id check), and the
-        // reading task must receive the DOCUMENT's own task's real
-        // output, never the synthetic args string.
+        // The document owns a task named `__panel_args__`: injection is skipped, and the reader gets the document's output.
         let cfg = config(
             "reserved-collision",
             vec![phase(
@@ -2246,7 +1730,6 @@ pub(crate) mod tests {
         assert!(!refused.success && refused.text.contains("input `args` is not declared"), "{}", refused.text);
     }
 
-    // ── (#1684 QA finding — CONSIDER 7) validate() runs before interpret ──
 
     #[test]
     fn ephemeral_run_rejects_a_zero_step_task_at_validate_time_not_a_confusing_runtime_error() {
@@ -2264,16 +1747,10 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("failed validation"), "{err:#}");
     }
 
-    // ── (#1695 merge-gate finding 3) interpret() warnings surfaced ──────
 
     #[test]
     fn render_ephemeral_result_appends_interpret_warnings_to_the_output() {
-        // `run_ephemeral` used to bind and drop `interpret`'s own non-fatal
-        // warnings; `render_ephemeral_result` must surface them in the
-        // final message the same way it already surfaces scheduler-level
-        // findings (errored steps, multi-sink branches) — a direct unit
-        // test since `interpret()` itself has no live producer of a
-        // non-empty warnings Vec today (see `InterpretedGraph`'s doc).
+        // A direct unit test: `interpret()` has no live producer of a non-empty warnings list. Why: #1695.
         let t = Task {
             repo_root: None,
             branch: None,
@@ -2312,21 +1789,11 @@ pub(crate) mod tests {
         let out = render_ephemeral_result(&[t], &steps, &report, &interpret_warnings).expect("renders");
         assert!(out.text.contains("done"), "{}", out.text);
         assert!(out.text.contains("absent expand.over collection for task foo"), "{}", out.text);
-        // Informational only (an absent expand.over collection isn't a run
-        // failure) — `success` stays true (#1698 Packet B carry-list item 5).
+        // Informational only: `success` stays true. Why: #1698.
         assert!(out.success);
     }
 
-    /// (#1698 Packet B carry-list item 5 — the "Known gap" fix) A terminal
-    /// step that `Complete`s cleanly while `report.errored` names a SIDE
-    /// branch that failed elsewhere in the graph must report `success:
-    /// false`, not just append a warning to a success-shaped text. Before
-    /// the typed `EphemeralOutcome`, the string-sniffing contract
-    /// (`ephemeral_output_is_failure`) could not distinguish this case from
-    /// a genuine clean success — this is the direct regression test for
-    /// that fix, paired with the inverted case above (no errored steps ->
-    /// `success: true`) so a change that makes EVERY run `false` can't
-    /// silently pass either.
+    /// Why: #1698.
     #[test]
     fn render_ephemeral_result_flips_success_false_when_a_side_branch_errored() {
         let t = Task {
@@ -2375,16 +1842,8 @@ pub(crate) mod tests {
         assert!(out.text.contains("side-branch-step"), "{}", out.text);
     }
 
-    // ── (#1684 Packet 2) run_ephemeral + operator sign-off gate ────────
 
-    /// A two-step procedural config — a `gather` task feeding a gated
-    /// `executor` task — is the shape every documented gated panel verb
-    /// (`pr-merge`, `pr-approve`) actually has: a gather step assembles the
-    /// facts, the gated step is the consequential action. This test
-    /// exercises BOTH decisions through the real `run_ephemeral` path (not
-    /// just `gate::resolve_gate`'s own unit tests) and asserts the
-    /// handler's facts map is literally the gather task's output — the
-    /// dialog-body contract the #1685 spec depends on.
+    /// The shape every gated panel verb has: a gather step, then the gated action. Why: #1685.
     fn gather_then_gated_config() -> MissionConfig {
         config(
             "gather-then-gated",
@@ -2450,10 +1909,7 @@ pub(crate) mod tests {
         let mut decline = |_s: &Step, _f: &Map<String, String>| crate::crew::gate::GateDecision::Declined {
             reason: "operator declined".to_string(),
         };
-        // `run_ephemeral` still returns `Ok` — a declined gate is a command
-        // FAILURE (rendered as such, mirroring `render_ephemeral_result`'s
-        // existing Error-terminal handling), never a hard `Err` propagated
-        // across the ACP boundary.
+        // A declined gate is a rendered command failure, never an `Err` across the ACP boundary.
         let out = run_ephemeral(&cfg, &[], &tmp, Some(&mut decline))
             .expect("a declined gate still renders a command-failed message, not an Err");
         assert!(!out.success, "a declined gate must report success: false");
@@ -2461,7 +1917,6 @@ pub(crate) mod tests {
         assert!(out.text.contains("operator declined"), "{}", out.text);
     }
 
-    // ── (#1685) cmd-gate allowlist + audit record ────────────────────────
 
     fn gather_then_gated_config_with_verb(verb: &str) -> MissionConfig {
         let mut cfg = gather_then_gated_config();
@@ -2469,10 +1924,7 @@ pub(crate) mod tests {
         cfg
     }
 
-    /// Env isolation for the `DARKMUX_CMD_ENABLED`/`DARKMUX_CMD_ALLOWED` pair
-    /// — restores both on drop, mirroring the restore blocks the rest of
-    /// this file's tests hand-roll inline (kept as a tiny guard here since
-    /// this cluster of tests uses it four times).
+    /// Restores both cmd-gate env vars on drop.
     struct GhEnvGuard {
         prev_enabled: Option<String>,
         prev_allowed: Option<String>,
@@ -2516,10 +1968,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every flow record written to the isolated `DARKMUX_FLOWS_DIR` so far
-    /// — mirrors `mission_launch.rs`'s own `read_all_flow_records` test
-    /// helper (same on-disk shape, read raw off disk).
-    /// Whether a written record is a run bookend (`run.*`).
     fn is_run_bookend(r: &serde_json::Value) -> bool {
         darkmux_flow::reader::action_of(r).and_then(|a| a.bookend()).is_some_and(|b| b.grain == darkmux_flow::Grain::Run)
     }
@@ -2549,13 +1997,7 @@ pub(crate) mod tests {
         out
     }
 
-    /// The allowlist check happens BEFORE `validate()`/`interpret()` ever
-    /// run — with the gate off, NOT ONE step of the graph executes, gated
-    /// or not (proved two ways: the gate handler, which would only ever be
-    /// invoked for the GATED `executor` step, panics if called at all; and
-    /// zero flow records land on disk — the UNGATED `gather` step would
-    /// otherwise have emitted step-lifecycle records even though it needs
-    /// no sign-off).
+    /// Why: #1685. The gate handler panics if called, and no flow record may land.
     #[test]
     #[serial_test::serial]
     fn run_ephemeral_blocks_a_cmd_config_when_the_allowlist_gate_is_off() {
@@ -2587,9 +2029,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The inverted case (required by the #1685 spec): a verb that IS
-    /// allowlisted, with its gate approved, actually runs — proving the
-    /// allowlist gate is not fail-closed by accident (it also opens).
+    /// Why: #1685.
     #[test]
     #[serial_test::serial]
     fn run_ephemeral_runs_a_cmd_config_once_allowlisted_and_gate_approved() {
@@ -2602,12 +2042,7 @@ pub(crate) mod tests {
         assert!(out.success);
     }
 
-    /// The permission-dialog facts contract this whole feature depends on:
-    /// the gathered CI/verdict/adjudication text the operator sees in the
-    /// `session/request_permission` dialog IS the cmd-gate config's own
-    /// `gather` task output — exercised end to end through `run_ephemeral`
-    /// (the ACP wiring in `src/acp.rs::acp_gate_handler` renders this exact
-    /// map with `render_gate_facts`, one `key: value` line per fact).
+    /// Why: #1685.
     #[test]
     #[serial_test::serial]
     fn run_ephemeral_cmd_gate_handler_sees_the_gathered_ci_and_verdict_facts() {
@@ -2662,9 +2097,7 @@ pub(crate) mod tests {
         assert!(gathered.contains("123 -> main"), "PR/branch provenance: {gathered}");
     }
 
-    /// One flow-record audit entry per EXECUTED gated command — verb, PR
-    /// (best-effort from the raw args), worktree (the session cwd), and
-    /// whether the operator confirmed it.
+    /// Why: #1685.
     #[test]
     #[serial_test::serial]
     fn run_ephemeral_emits_one_audit_flow_record_per_executed_cmd() {
@@ -2700,8 +2133,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A config with NO `cmd` (the ordinary case — every panel command
-    /// that isn't a GitHub-CLI verb) never emits this audit record at all.
     #[test]
     #[serial_test::serial]
     fn run_ephemeral_emits_no_audit_record_for_a_non_cmd_config() {
@@ -2733,9 +2164,7 @@ pub(crate) mod tests {
         }
     }
 
-    // ── (#2310 P4d) diff synthesis for the panel/radio surfaces ────────
 
-    /// A git repo with `n` commits, each adding one line to `src/a.rs`.
     pub(crate) fn temp_repo(commits: usize) -> tempfile::TempDir {
         let dir = tempfile::TempDir::new().unwrap();
         let run = |args: &[&str]| {
@@ -2766,16 +2195,7 @@ pub(crate) mod tests {
         mission_config::load("review").expect("the embedded review config loads").config
     }
 
-    /// (#3457) The panel runs in the operator's project, which an earlier
-    /// `dispatch --workdir` may have mounted read-write: here a run replaced
-    /// a worktree's `.git` pointer with a directory whose config names an
-    /// fsmonitor, a clean filter and a textconv. The panel's diff and its
-    /// uncommitted-change check run none of them, and still report the change.
-    ///
-    /// The attributes that name the drivers are planted in each place git
-    /// reads them from: the work tree's `.gitattributes`, the git dir's
-    /// `info/attributes`, and a file the planted config names as
-    /// `core.attributesFile`.
+    /// Why: #3457. The attributes naming the drivers are planted in every place git reads them from.
     #[test]
     fn diff_synthesis_runs_nothing_a_run_planted_in_the_checkout() {
         use darkmux_types::host_git::fixture::{AttrPlace, PlantedWorktree, TreeChange};
@@ -2799,32 +2219,16 @@ pub(crate) mod tests {
         }
     }
 
-    /// (#2404 P4d round 3) A no-remote repo whose base branch is only
-    /// reachable LOCALLY (no `origin/*` refs at all) used to fall straight
-    /// to the `HEAD~1` last resort, which reviews only the single most
-    /// recent commit — silently under-reviewing every commit before it.
-    /// `main` gets 3 commits, then `feat` branches off and gets 3 more;
-    /// the merge-base chain's local `main` candidate must resolve the
-    /// base to where `feat` diverged, so the diff covers all 3 of
-    /// `feat`'s commits, not just its last one.
+    /// Why: #2404.
     #[test]
     #[serial_test::serial]
     fn no_remote_repo_finds_the_local_main_branch_and_reviews_every_commit() {
-        // Isolate from the operator's real ~/.gitconfig: if it happens to
-        // set `init.defaultBranch = main` globally, that candidate alone
-        // would mask a broken local-branch fallback and this test would
-        // stay green for the wrong reason. `GIT_CONFIG_GLOBAL`/`_SYSTEM`
-        // pointed at `/dev/null` makes `git config init.defaultBranch`
-        // resolve to nothing here, so only the LOCAL `main`/`master`
-        // candidates this test means to prove can make it pass.
+        // Isolated from the operator's global gitconfig: an `init.defaultBranch` there would mask a broken local fallback.
         let prev_global = std::env::var("GIT_CONFIG_GLOBAL").ok();
         let prev_nosystem = std::env::var("GIT_CONFIG_NOSYSTEM").ok();
         unsafe {
             std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
-            // Xcode's bundled git ships its OWN system gitconfig
-            // (`init.defaultbranch=main`) that `GIT_CONFIG_SYSTEM=/dev/null`
-            // does not suppress on this platform — `GIT_CONFIG_NOSYSTEM`
-            // is the flag that actually disables it.
+            // Xcode's git ships its own system config, which only `GIT_CONFIG_NOSYSTEM` disables.
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         }
         let repo = temp_repo(3);
@@ -2873,9 +2277,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// RED before this packet's synthesis existed: the panel typed no
-    /// params, `review.json` declares `diff_file` REQUIRED, and the launch
-    /// bailed on the missing input — `/review` in the editor was broken.
     #[test]
     #[serial_test::serial]
     fn a_diff_scoped_config_gets_its_diff_workspace_and_head_synthesized_from_the_cwd() {
@@ -2910,8 +2311,6 @@ pub(crate) mod tests {
         assert_eq!(sources[0]["ref"].as_str().unwrap(), head, "the source is pinned to the diff's head");
     }
 
-    /// The tempdir is removed when the guard drops — every exit path, since
-    /// the caller holds it for the whole spawn.
     #[test]
     #[serial_test::serial]
     fn dropping_the_synthesized_inputs_removes_their_tempdir() {
@@ -2930,9 +2329,6 @@ pub(crate) mod tests {
         assert!(!dir.exists(), "the synthesized-input dir must be gone once the guard drops");
     }
 
-    /// A repo whose HEAD has nothing to review against its base is a
-    /// rendered outcome, never an error or a launch that bails on a
-    /// missing input.
     #[test]
     #[serial_test::serial]
     fn a_repo_with_no_reviewable_commit_reports_nothing_rather_than_launching() {
@@ -2943,8 +2339,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A config that declares no required `diff_file` is untouched — the
-    /// decision is STRUCTURAL, never `id == "review"`.
     #[test]
     #[serial_test::serial]
     fn a_config_without_a_required_diff_file_gets_nothing_synthesized() {
@@ -2959,9 +2353,7 @@ pub(crate) mod tests {
         ));
     }
 
-    /// Sets one environment variable for a test's scope and restores the
-    /// previous value (or its absence) on drop. Callers are
-    /// `#[serial_test::serial]`.
+    /// Restores the previous value, or its absence, on drop; callers are `#[serial_test::serial]`.
     struct EnvVarGuard {
         key: &'static str,
         prev: Option<std::ffi::OsString>,
@@ -2988,23 +2380,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The end the operator actually cares about: the params the panel
-    /// synthesizes make `mission launch review --dry-run` resolve every
-    /// input to the value synthesized and plan the review's steps, minting
-    /// nothing.
-    ///
-    /// (#2513) In process, through the same `mission_launch::launch` call
-    /// the CLI makes (its `--dry-run` only appends `dry_run=true`), reading
-    /// the plan the dry run printed, so the outcome depends on the code
-    /// alone. Spawning the built binary from a unit test made it depend on
-    /// whether `target/debug/darkmux` happened to exist: cargo sets
-    /// `CARGO_BIN_EXE_darkmux` for integration targets only.
-    ///
-    /// Every state destination is pinned under a throwaway root. A launch
-    /// that ran past the dry-run short-circuit would reach for a model, so
-    /// `lms` is a stub that records each call and fails, and the LM Studio
-    /// URL is a closed loopback port: no path here reaches a real one, and
-    /// the test names the broken short-circuit when either is touched.
+    /// Why: #2513. In process through `mission_launch::launch`; the model tool is a failing stub and the server URL a closed port.
     #[test]
     #[serial_test::serial]
     fn the_panel_synthesized_params_dry_run_green() {
