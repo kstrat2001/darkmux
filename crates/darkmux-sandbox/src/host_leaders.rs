@@ -1,28 +1,15 @@
-//! The launchers of the sandboxes running on this host itself (Seatbelt,
-//! Landlock), read from each backend's own state directory: every sandbox
-//! there records its launcher's pid once it starts (`$d/pid`), and when it
-//! started (`$d/started`). A process in one of their sandboxes
-//! ([`darkmux_platform::Platform::in_sandbox_of`]) is sandboxed work,
-//! whatever address it connects from. A Docker sandbox has no launcher on
-//! the host; its connections arrive from the engine's forwarder
-//! ([`darkmux_platform::CONTAINER_FORWARDERS`]).
+//! The launchers of the sandboxes running on this host itself, from each backend's state directory: a process
+//! in one of their sandboxes is sandboxed work, whatever address it connects from (#3645).
 
 use std::path::{Path, PathBuf};
 
-/// Whether the process now at `pid` is positively not the one `recorded`
-/// (a sandbox directory's `started`) names: both starts read, in one form,
-/// and different. A record that cannot be compared (another form, an older
-/// launcher's) or a start that cannot be read is never a mismatch.
+/// Positively not the one `recorded` names; a record or start that cannot be compared is never a mismatch.
 pub(crate) type Reused = fn(u32, &str) -> bool;
 
-/// How long reading one start may take: as long as the socket lookups it
-/// sits beside (`lsof`, `netstat`: 5 s). One that does not answer is no
-/// reading, so no mismatch.
+/// As long as the socket lookups it sits beside (`lsof`, `netstat`).
 const STARTED_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Every host sandbox's launcher pid, from Seatbelt's and Landlock's state
-/// directories. `None` when a state directory exists but cannot be listed:
-/// never "none".
+/// `None` when a state directory exists but cannot be listed: never "none".
 pub fn host_sandbox_launchers() -> Option<Vec<u32>> {
     launchers_in(&[
         (crate::seatbelt::state_root(), "profile.sb", seatbelt_reused),
@@ -30,17 +17,13 @@ pub fn host_sandbox_launchers() -> Option<Vec<u32>> {
     ])
 }
 
-/// Seatbelt: a record in [`crate::seatbelt::STARTED_PREFIX`]'s form that
-/// differs from the start read now in that same form.
 fn seatbelt_reused(pid: u32, recorded: &str) -> bool {
     recorded.starts_with(crate::seatbelt::STARTED_PREFIX)
         && started_by(&crate::seatbelt::STARTED_READER, pid, STARTED_BOUND)
             .is_some_and(|now| now != recorded)
 }
 
-/// `pid`'s start as Seatbelt records it, read by `reader` (the command,
-/// then `-p <pid>`) within `bound`: `None` when it did not answer, or named
-/// no process.
+/// `None` when it did not answer, or named no process.
 fn started_by(reader: &[&str], pid: u32, bound: std::time::Duration) -> Option<String> {
     let (program, args) = reader.split_first()?;
     let mut cmd = std::process::Command::new(program);
@@ -51,9 +34,6 @@ fn started_by(reader: &[&str], pid: u32, bound: std::time::Duration) -> Option<S
         .then(|| format!("{}{text}", crate::seatbelt::STARTED_PREFIX))
 }
 
-/// Landlock: a record of start ticks (its launcher's `/proc/<pid>/stat`
-/// field) that differs from the ticks read now
-/// ([`darkmux_platform::Platform::process_start_stamp`]).
 fn landlock_reused(pid: u32, recorded: &str) -> bool {
     let now = darkmux_platform::current().process_start_stamp(pid);
     recorded
@@ -63,11 +43,7 @@ fn landlock_reused(pid: u32, recorded: &str) -> bool {
         .is_some_and(|(then, now)| then != now)
 }
 
-/// The pids recorded under each `(root, marker, reused)`: one per
-/// directory that holds the backend's `marker` file (only a directory the
-/// backend wrote is a sandbox) and a `pid` that reads as one
-/// ([`launcher_of`]), each once, ascending. A root that does not exist holds
-/// none; one that cannot be listed is `None`.
+/// Each once, ascending. A root that does not exist holds none; one that cannot be listed is `None`.
 pub(crate) fn launchers_in(roots: &[(PathBuf, &str, Reused)]) -> Option<Vec<u32>> {
     let mut pids = std::collections::BTreeSet::new();
     for (root, marker, reused) in roots {
@@ -76,7 +52,6 @@ pub(crate) fn launchers_in(roots: &[(PathBuf, &str, Reused)]) -> Option<Vec<u32>
     Some(pids.into_iter().collect())
 }
 
-/// [`launchers_in`] for one root.
 fn launchers_under(root: &Path, marker: &str, reused: Reused) -> Option<Vec<u32>> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -90,13 +65,8 @@ fn launchers_under(root: &Path, marker: &str, reused: Reused) -> Option<Vec<u32>
     Some(dirs.filter_map(|d| launcher_of(&d, reused)).collect())
 }
 
-/// The launcher pid sandbox directory `d` records, unless that pid now
-/// positively runs another process ([`Reused`]: a sandbox left by a crash
-/// whose pid was reused). Anything short of that keeps it: a launcher that
-/// has exited (what it left in its group or session is still its
-/// sandbox's), no start recorded yet, a record or a reading that cannot be
-/// compared. Keeping a launcher can only make a process look like
-/// sandboxed work, never the operator.
+/// Kept unless its pid now positively runs another process: keeping a launcher can only make a process look
+/// like sandboxed work, never the operator (#3645).
 fn launcher_of(d: &Path, reused: Reused) -> Option<u32> {
     let pid: u32 = std::fs::read_to_string(d.join("pid"))
         .ok()?
@@ -114,7 +84,6 @@ fn launcher_of(d: &Path, reused: Reused) -> Option<u32> {
 mod tests {
     use super::*;
 
-    /// A sandbox directory under `root` holding `files`.
     fn at(root: &Path, name: &str, files: &[(&str, &str)]) {
         let d = root.join(name);
         std::fs::create_dir_all(&d).unwrap();
@@ -123,15 +92,11 @@ mod tests {
         }
     }
 
-    /// Every pid but 4500 (no such process now) started `utc:then`; only a
-    /// record in that form compares.
+    /// Every pid but 4500 (no such process now) started `utc:then`; only a record in that form compares.
     fn fake_reused(pid: u32, recorded: &str) -> bool {
         pid != 4500 && recorded.starts_with("utc:") && recorded != "utc:then"
     }
 
-    /// Each backend's sandboxes are found by its own marker; a directory
-    /// without one, a sandbox not started yet (no pid), and a pid that does
-    /// not read are not launchers. A missing root holds none.
     #[test]
     fn a_launcher_is_a_pid_a_backend_recorded_beside_its_marker() {
         let root = tempfile::TempDir::new().unwrap();
@@ -160,9 +125,6 @@ mod tests {
         );
     }
 
-    /// Only a positive, comparable mismatch drops a launcher: one started
-    /// as recorded, one that has exited, one with no start recorded yet, and
-    /// one whose record is in another form are kept.
     #[test]
     fn only_a_comparable_mismatch_makes_a_launcher_pid_reused() {
         let root = tempfile::TempDir::new().unwrap();
@@ -210,11 +172,7 @@ mod tests {
         );
     }
 
-    /// Each backend's reading of this test process's start matches a record
-    /// of it and tells a record of another start apart; a record in another
-    /// form (Landlock's that is not ticks, Seatbelt's without its prefix,
-    /// as an older launcher wrote it in its own time zone) is never a
-    /// mismatch.
+    /// Why: #3645.
     #[cfg(unix)]
     #[test]
     fn each_backend_drops_only_a_start_it_can_compare() {
@@ -241,9 +199,7 @@ mod tests {
         );
     }
 
-    /// A record made in any time zone and locale reads as the same start:
-    /// the recorder and the reader both run [`crate::seatbelt::STARTED_READER`]
-    /// with no environment of their own.
+    /// Why: #3645.
     #[cfg(unix)]
     #[test]
     fn a_start_recorded_under_any_time_zone_or_locale_matches() {
@@ -269,7 +225,6 @@ mod tests {
         );
     }
 
-    /// A reading that hangs is no reading within its bound, so no mismatch.
     #[cfg(unix)]
     #[test]
     fn a_hung_start_reading_is_no_reading_within_its_bound() {
@@ -286,7 +241,6 @@ mod tests {
         );
     }
 
-    /// A state directory that exists but cannot be listed is no answer.
     #[cfg(unix)]
     #[test]
     fn an_unlistable_state_directory_is_no_answer() {

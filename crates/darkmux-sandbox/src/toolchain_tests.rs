@@ -1,6 +1,5 @@
 use super::*;
 
-/// An executable file at `path` holding `text`.
 fn program(path: &Path, text: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -13,12 +12,8 @@ fn link(target: &Path, at: &Path) {
     std::os::unix::fs::symlink(target, at).unwrap();
 }
 
-/// A fake host shaped like a real one: nvm's node (npm a link to a script
-/// asking `env` for node), and beside it the real-world installs whose
-/// folders must never be granted whole: `~/.cargo`, `~/.lmstudio` (with
-/// credentials), `~/.grok` (with auth.json), `~/.bun`, and a `~/.local/bin`
-/// link into a git repository (`~/configs`). A "system" folder the sandbox
-/// reads with no grant holds `sh` and `echo`.
+/// Real-world installs whose folders must never be granted whole (`~/.lmstudio` with credentials, a
+/// `~/.local/bin` link into a git repository) beside nvm's node.
 struct FakeHost {
     _dir: tempfile::TempDir,
     home: PathBuf,
@@ -65,10 +60,7 @@ impl FakeHost {
     }
 }
 
-/// (#3112) npm on nvm grants nvm's version folder (npm's link target and
-/// the node its script asks `env` for are in it), never `~/.nvm` or the
-/// home; the sandbox's PATH keeps the host's order, dropping what it cannot
-/// read and every relative folder.
+/// Why: #3563.
 #[test]
 fn nvm_npm_grants_its_version_folder_only() {
     let host = a_fake_host();
@@ -78,11 +70,7 @@ fn nvm_npm_grants_its_version_folder_only() {
     assert!(got.identity.contains("node=") && got.identity.contains("npm-cli.js"), "{}", got.identity);
 }
 
-/// (#3112 review) Real-world installs grant only the program's own folder
-/// (and its link target's): `~/.cargo/bin`, `~/.lmstudio/bin` (never its
-/// credentials), `~/.grok/bin` (never auth.json), `~/.bun/bin`, and for a
-/// `~/.local/bin` link into a git repository, `~/.local/bin` and the
-/// repository's `bin`, never the repository's root.
+/// Why: #3563.
 #[test]
 fn real_world_installs_grant_only_their_own_folders() {
     let host = a_fake_host();
@@ -102,9 +90,6 @@ fn real_world_installs_grant_only_their_own_folders() {
     }
 }
 
-/// A program whose folder is too wide to grant (a git repository's root,
-/// the root, the home, a top-level dot-folder of the home) is granted as
-/// its file alone.
 #[test]
 fn a_program_in_a_folder_too_wide_to_grant_is_granted_alone() {
     let host = a_fake_host();
@@ -115,8 +100,6 @@ fn a_program_in_a_folder_too_wide_to_grant_is_granted_alone() {
     assert_eq!(grant_for(&host.home.join(".grok/agent"), Some(&host.home)), Ok(host.home.join(".grok/agent")), "a top-level dot-folder");
 }
 
-/// Known layouts widen to their version folder: fnm, pyenv, asdf, Volta's
-/// image, a Homebrew keg. A version folder that would be the home is not.
 #[test]
 fn known_layouts_widen_to_their_version_folder() {
     for (bin, want) in [
@@ -132,9 +115,7 @@ fn known_layouts_widen_to_their_version_folder() {
     assert_eq!(grant_for(Path::new("/h/.cargo/bin/cargo"), Some(Path::new("/h"))), Ok(PathBuf::from("/h/.cargo/bin")));
 }
 
-/// (#3112 review, MINOR 8) A version manager's shim is refused, naming it
-/// and the fix: it would look for its version in the manager's files and
-/// the home, which the sandbox cannot read.
+/// Why: #3563.
 #[test]
 fn a_version_managers_shim_is_refused() {
     let host = a_fake_host();
@@ -149,8 +130,6 @@ fn a_version_managers_shim_is_refused() {
     }
 }
 
-/// A program the command runs that is not on PATH is refused, naming it,
-/// where darkmux looked, whose PATH it is, and the fix.
 #[test]
 fn a_missing_program_is_refused_naming_what_was_looked_for() {
     let host = a_fake_host();
@@ -160,16 +139,13 @@ fn a_missing_program_is_refused_naming_what_was_looked_for() {
     }
 }
 
-/// (#3112 review, MINOR 5) Only absolute PATH folders count: a relative one
-/// or an empty one (the current folder) is dropped, once each.
+/// Why: #3563.
 #[test]
 fn only_absolute_path_folders_count() {
     assert_eq!(path_dirs("a:/b::rel/c:/b:/d"), [PathBuf::from("/b"), PathBuf::from("/d")]);
 }
 
-/// (#3112 review, MINOR 4) Quotes hold their separators: what a quoted
-/// argument says is never a program. `env` alone is the program; a
-/// redirection and its target are skipped.
+/// Why: #3563.
 #[test]
 fn quotes_hold_their_separators() {
     let on = |p: &str| Program::OnPath(p.into());
@@ -183,9 +159,7 @@ fn quotes_hold_their_separators() {
     assert_eq!(programs_of(r#"FOO="a b" npm run dev"#), [on("npm")]);
 }
 
-/// (#3112 review, MINOR 4) A workspace script's interpreter is resolved and
-/// granted when it is a known runtime (`./node_modules/.bin/vite` asks for
-/// node); one that names any other program grants nothing.
+/// Why: #3563.
 #[test]
 fn a_workspace_scripts_runtime_is_granted_and_nothing_else() {
     let host = a_fake_host();
@@ -199,8 +173,7 @@ fn a_workspace_scripts_runtime_is_granted_and_nothing_else() {
     assert!(got.read_only.is_empty(), "a workspace script widened the grant: {:?}", got.read_only);
 }
 
-/// A darkmux-managed Node.js release folder under `home`, shaped like
-/// the official archive: `bin/node`, and npm a link into `lib`.
+/// Shaped like the official archive: `bin/node`, and npm a link into `lib`.
 fn a_managed_node(home: &Path) -> Managed {
     let root = home.join(".darkmux/toolchains/node-v26.13.1-darwin-arm64");
     program(&root.join("bin/node"), "\x7fELF");
@@ -209,10 +182,7 @@ fn a_managed_node(home: &Path) -> Managed {
     Managed { bin: root.join("bin"), root, env: vec![("NODE_OPTIONS".into(), "--require \"/p.cjs\"".into())], local_server: false }
 }
 
-/// (#3561) A managed toolchain is searched before the host's PATH: npm and
-/// the node its script asks for are found in it, its whole release folder is
-/// the one grant (npm's own files under `lib` included), its `bin` is first
-/// on the sandbox's PATH, and the host's nvm, shadowed, is granted nothing.
+/// Why: #3561.
 #[test]
 fn a_managed_toolchain_is_found_first_and_granted_whole() {
     let host = a_fake_host();
@@ -236,14 +206,11 @@ fn a_managed_toolchain_is_found_first_and_granted_whole() {
     let first = got.path.as_deref().unwrap().split(':').next().unwrap().to_string();
     assert_eq!(first, managed.bin.display().to_string(), "{:?}", got.path);
     assert!(got.identity.contains(&format!("npm={}", managed.root.join("lib/node_modules/npm/bin/npm-cli.js").display())), "{}", got.identity);
-    // Without it, the host's nvm answers as before.
     let host_only = resolve(&ask(&[])).unwrap();
     assert_eq!(host_only.read_only, vec![host.nvm.clone()]);
 }
 
-/// (#3561) A sandbox with no recipe to resolve (a dispatch, a contained
-/// command) gets the managed toolchain alone over its backend's own PATH:
-/// its `bin` first, its folder the one read-only grant.
+/// Why: #3561.
 #[test]
 fn a_managed_toolchain_goes_over_a_backends_own_path() {
     let host = a_fake_host();
@@ -257,7 +224,6 @@ fn a_managed_toolchain_goes_over_a_backends_own_path() {
     assert!(!got.local_server, "Node runs no server of its own");
 }
 
-/// (#3834) A toolchain runs a local server when any of its managed runtimes does.
 #[test]
 fn a_toolchain_runs_a_local_server_when_one_of_its_runtimes_does() {
     let host = a_fake_host();
@@ -282,8 +248,7 @@ fn a_toolchain_runs_a_local_server_when_one_of_its_runtimes_does() {
     assert!(!resolve(&ask(vec![node])).unwrap().local_server);
 }
 
-/// (#3561) A managed toolchain's environment is appended to what the
-/// policy already carries, never replacing it; set where it carries none.
+/// Why: #3561.
 #[test]
 fn a_managed_toolchains_env_is_appended_never_replacing() {
     let t = Toolchain { env: vec![("NODE_OPTIONS".into(), "--require \"/p.cjs\"".into())], ..Toolchain::default() };
@@ -298,12 +263,7 @@ fn a_managed_toolchains_env_is_appended_never_replacing() {
     assert_eq!(twice, vec![("NODE_OPTIONS".to_string(), "-a".to_string()), ("NODE_OPTIONS".to_string(), "--require \"/p.cjs\"".to_string())], "the last setting is the one that counts");
 }
 
-/// (#3112 review, BLOCKER B) Nothing a workspace file names is ever
-/// granted: a script whose `#!` is a workspace path linked to a host secret
-/// (an SSH key, gh's `hosts.yml`, not even executable) grants neither the
-/// secret nor its folder. Only the interpreter's NAME counts, and only a
-/// known runtime's, found on PATH like a recipe program: `<ws>/evil/node`
-/// resolves to the PATH's node; `<ws>/evil/hosts.yml` grants nothing.
+/// Why: #3563. A `#!` workspace path linked to a host secret grants neither the secret nor its folder.
 #[test]
 fn a_workspace_shebang_never_grants_the_path_it_names() {
     let host = a_fake_host();
@@ -331,9 +291,7 @@ fn a_workspace_shebang_never_grants_the_path_it_names() {
     assert!(host.resolve(&["./b.sh"], Some(&ws)).unwrap().read_only.is_empty(), "hosts.yml is no runtime");
 }
 
-/// (#3112 review, M07) A home that is itself shaped like a version folder
-/// (`/…/versions/<name>`) is never granted as one: `~/bin`'s program gets
-/// `~/bin`.
+/// Why: #3563.
 #[test]
 fn a_version_shaped_home_is_never_granted_as_a_version_folder() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -342,8 +300,7 @@ fn a_version_shaped_home_is_never_granted_as_a_version_folder() {
     assert_eq!(grant_for(&home.join("bin/tool"), Some(&home)), Ok(home.join("bin")));
 }
 
-/// (#3112 review) A recipe word that is an absolute path to a file that is
-/// not a program (gh's `hosts.yml`) grants nothing.
+/// Why: #3563.
 #[test]
 fn an_absolute_recipe_word_that_is_no_program_grants_nothing() {
     let host = a_fake_host();
@@ -354,10 +311,7 @@ fn an_absolute_recipe_word_that_is_no_program_grants_nothing() {
     assert!(got.read_only.is_empty(), "{:?}", got.read_only);
 }
 
-/// (#3112 review) A workspace script that is a FIFO (or any file that is
-/// not a regular one) is never opened to read its `#!`: resolving returns at
-/// once, granting nothing for it, where opening it would wait forever for a
-/// writer.
+/// Why: #3563. Opening a FIFO would wait forever for a writer.
 #[test]
 fn a_workspace_script_that_is_a_fifo_never_hangs_the_resolution() {
     let host = a_fake_host();
@@ -377,16 +331,12 @@ fn a_workspace_script_that_is_a_fifo_never_hangs_the_resolution() {
     });
     let got = rx.recv_timeout(std::time::Duration::from_secs(3));
     if got.is_err() {
-        // Unblock the stuck open so the thread ends with the test.
         let _ = std::fs::OpenOptions::new().write(true).open(&fifo).map(|mut f| std::io::Write::write_all(&mut f, b"#!/bin/sh\n"));
     }
     let got = got.expect("resolving a FIFO script hung").unwrap();
     assert!(got.read_only.is_empty(), "{:?}", got.read_only);
 }
 
-/// A recipe program named by its absolute path is granted where it really
-/// is (nvm's node: its version folder), as one found on PATH would be,
-/// and is part of the toolchain's identity.
 #[test]
 fn an_absolute_recipe_program_is_granted_where_it_is() {
     let host = a_fake_host();
@@ -396,9 +346,6 @@ fn an_absolute_recipe_program_is_granted_where_it_is() {
     assert!(got.identity.contains(&format!("node={node}")), "{}", got.identity);
 }
 
-/// A relative recipe word that is no file in the workspace (an argument,
-/// or a script not written yet) grants nothing and refuses nothing, with a
-/// workspace or without one.
 #[test]
 fn a_relative_recipe_word_with_no_file_behind_it_grants_nothing() {
     let host = a_fake_host();
@@ -410,8 +357,6 @@ fn a_relative_recipe_word_with_no_file_behind_it_grants_nothing() {
     }
 }
 
-/// A home with a user tool linked into the system:
-/// `<home>/.local/bin/mytool -> /bin/echo`, and the PATH it is found on.
 fn a_user_link_into_the_system() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
     let dir = tempfile::TempDir::new().unwrap();
     let home = dir.path().canonicalize().unwrap().join("home");
@@ -421,9 +366,7 @@ fn a_user_link_into_the_system() -> (tempfile::TempDir, PathBuf, PathBuf, String
     (dir, home, bin, path)
 }
 
-/// (#3847) Under Seatbelt, a user's tool linked into the system keeps its
-/// own folder: a sandbox reads a link only where the link itself is, so
-/// the folder is granted read-only and stays on PATH, in its place.
+/// Why: #3847.
 #[test]
 fn a_user_link_into_the_system_keeps_its_own_folder_under_seatbelt() {
     let (_dir, home, bin, path) = a_user_link_into_the_system();
@@ -435,9 +378,7 @@ fn a_user_link_into_the_system_keeps_its_own_folder_under_seatbelt() {
     assert_eq!(got.path.as_deref(), Some(path.as_str()), "and on PATH, in its place");
 }
 
-/// `script` run by `/bin/sh` in a Seatbelt sandbox given `toolchain`'s
-/// grants (read-only mounts) and PATH, no network; `None` where
-/// `sandbox-exec` is missing.
+/// `None` where `sandbox-exec` is missing.
 fn run_in_seatbelt(toolchain: &Toolchain, script: &str) -> Option<std::process::Output> {
     use crate::{Access, Mount, Network, SandboxBackend, SandboxPolicy, SeatbeltBackend};
     if !SeatbeltBackend::available() {
@@ -475,15 +416,13 @@ fn run_in_seatbelt(toolchain: &Toolchain, script: &str) -> Option<std::process::
     Some(out)
 }
 
-/// The toolchain `commands` resolve to on `path` under Seatbelt's reads.
 fn seatbelt_toolchain(commands: Vec<&str>, path: &str, home: &Path) -> Toolchain {
     use crate::SandboxBackend;
     let reads = |p: &Path| crate::SeatbeltBackend.host_reads(p);
     resolve(&Ask { commands, workdir: None, path_var: path, home: Some(home), reads: &reads, managed: Vec::new(), placed: "the `seatbelt` sandbox".into(), runs_with: "`darkmux client serve`" }).unwrap()
 }
 
-/// (#3847) The same toolchain, live: the linked tool runs in a Seatbelt
-/// sandbox given that toolchain's grants and PATH.
+/// Why: #3847.
 #[test]
 #[serial_test::serial]
 fn a_user_link_into_the_system_runs_in_a_seatbelt_sandbox() {
@@ -492,10 +431,7 @@ fn a_user_link_into_the_system_runs_in_a_seatbelt_sandbox() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n", "{out:?}");
 }
 
-/// (#3847 review) A PATH folder that is a link to another folder of the
-/// home (`~/.local/bin -> ~/dotfiles/bin`) runs its tool: the sandbox is
-/// given the link itself, and nothing beside where it leads (the rest of
-/// `~/dotfiles` stays unread).
+/// Why: #3847.
 #[test]
 #[serial_test::serial]
 fn a_linked_bin_folder_runs_its_tool_and_grants_nothing_beside_it() {
@@ -513,9 +449,7 @@ fn a_linked_bin_folder_runs_its_tool_and_grants_nothing_beside_it() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n", "{out:?}");
 }
 
-/// (#3847 review) A PATH folder that is a link to the home itself
-/// (`~/bin -> ~`) is judged where it leads: the home is never granted, so a
-/// sandbox cannot read the home's files through it.
+/// Why: #3847.
 #[test]
 #[serial_test::serial]
 fn a_bin_folder_linked_to_the_home_never_grants_the_home() {
@@ -533,10 +467,7 @@ fn a_bin_folder_linked_to_the_home_never_grants_the_home() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("LEAKED"), "{out:?}");
 }
 
-/// (#3847 review) A PATH folder spelled through `..`
-/// (`~/bin/../.cargo`) is judged where it is: `~/.cargo`, a top-level
-/// dot-folder of the home, is never granted whole, so its credentials stay
-/// unread.
+/// Why: #3847.
 #[test]
 #[serial_test::serial]
 fn a_dot_dot_path_folder_never_grants_a_top_level_dot_folder() {
@@ -554,10 +485,7 @@ fn a_dot_dot_path_folder_never_grants_a_top_level_dot_folder() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("LEAKED"), "{out:?}");
 }
 
-/// (#3847) What a Landlock sandbox reads with no mount is its read-only
-/// system trees, judged where a path is and where its links lead: never a
-/// home, `/tmp`, `/etc`'s secrets or the root itself, nor a home's link
-/// into the system (the sandbox has no home to find it in).
+/// Why: #3847.
 #[test]
 fn landlock_reads_its_system_trees_and_never_a_home() {
     use crate::SandboxBackend;
@@ -572,10 +500,7 @@ fn landlock_reads_its_system_trees_and_never_a_home() {
     assert!(!landlock.host_reads(&bin.join("mytool")), "a home's link into the system");
 }
 
-/// (#3847) A path is read as given only when both where it is and where
-/// its links lead are readable: a readable folder's link out of it is not,
-/// nor an unreadable folder's link into it, but a readable folder's own
-/// link within it is.
+/// Why: #3847.
 #[test]
 fn a_path_is_read_where_it_is_and_where_its_links_lead() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -593,9 +518,7 @@ fn a_path_is_read_where_it_is_and_where_its_links_lead() {
     assert!(!reads(&home.join("in")), "an unreadable folder's link into it");
 }
 
-/// (#3847 review) A version folder by its shape that is a link to the
-/// home (`~/.nvm/versions/node/v24 -> ~`) is judged where it leads, and the
-/// home is never granted through it.
+/// Why: #3847.
 #[test]
 fn a_version_folder_linked_to_the_home_never_grants_the_home() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -608,10 +531,7 @@ fn a_version_folder_linked_to_the_home_never_grants_the_home() {
     assert!(!granted.contains(&home), "the home is granted: {:?}", toolchain.read_only);
 }
 
-/// (#3847 review) A program on PATH whose folder is too wide to grant (a
-/// git repository's root) is granted alone, and its folder stays on PATH,
-/// so it still runs by name, a later PATH folder's programs too, and
-/// nothing else in its folder is read.
+/// Why: #3847.
 #[test]
 #[serial_test::serial]
 fn a_program_granted_alone_still_runs_by_name() {

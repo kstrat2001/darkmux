@@ -1,40 +1,28 @@
-//! The Docker backend: a policy as a `docker run` command line. This file
-//! is the one place outside the ratchet's list that may spell the `docker`
+//! The Docker backend: a policy as a `docker run` command line, and the one file that may spell the `docker`
 //! program (`docker-calls.allow`).
 
 use crate::{Access, BackendKind, Having, Listed, Mount, Network, Query, SandboxBackend, SandboxHandle, SandboxPolicy};
 use std::process::Command;
 
-/// The program every Docker command runs. Private: a caller outside this
-/// crate that could name it could build its own `docker run` past every
-/// policy invariant without the ratchet seeing a literal (#3552 review).
-/// Asking whether it is installed is [`DockerBackend::on_path`].
+/// Private, so no caller outside this crate builds its own `docker run` past the policy's invariants: #3552.
 const PROGRAM: &str = "docker";
 
 /// `--cap-drop`: every Linux capability. A sandbox's code needs none.
 pub const CAP_DROP: &str = "ALL";
 
-/// `--security-opt`: no setuid, setgid or file-capability escalation, even
-/// where a capability were granted.
+/// No setuid, setgid or file-capability escalation, even where a capability were granted.
 pub const SECURITY_OPT: &str = "no-new-privileges";
 
-/// Sandboxes as containers, through the `docker` CLI on `PATH`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DockerBackend;
 
 impl DockerBackend {
-    /// `docker run`'s arguments for `policy` (the program itself excluded),
-    /// in a fixed order: the sandbox's identity and invariants, its network
-    /// and limits, its labels, its mounts in the policy's order, its user
-    /// and environment, its working directory, then `--` and the image and
-    /// command.
+    /// In a fixed order, the program itself excluded.
     pub fn run_args(policy: &SandboxPolicy) -> Vec<String> {
         Self::args("run", policy)
     }
 
-    /// `docker <verb>` for `policy`, or a command that fails naming a
-    /// memory limit every backend refuses (`docker` itself reads `0` as no
-    /// limit).
+    /// Or a command that fails naming a memory limit every backend refuses (`docker` reads `0` as no limit).
     fn planned(verb: &str, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         if let Some(Err(why)) = policy.limits.memory.as_deref().map(crate::memory_bytes) {
             return (crate::failing(&why), Self::handle(&policy.name));
@@ -44,7 +32,6 @@ impl DockerBackend {
         (cmd, Self::handle(&policy.name))
     }
 
-    /// `run_args` under another verb (`create` takes the same line).
     fn args(verb: &str, policy: &SandboxPolicy) -> Vec<String> {
         let mut args = strings(&[verb, "--rm", "--init", "--name", &policy.name]);
         if policy.network == Network::None {
@@ -75,16 +62,12 @@ impl DockerBackend {
         if let Some(entrypoint) = &policy.entrypoint {
             args.extend(["--entrypoint".to_string(), entrypoint.clone()]);
         }
-        // (#907) `--` fences the image from the options, so an image ref
-        // starting with `-` is never read as one.
+        // Why: #907.
         args.extend(["--".to_string(), policy.image.clone()]);
         args.extend(policy.command.iter().cloned());
         args
     }
 
-    /// `docker ps`'s arguments for `query`: `-a` for stopped ones too, one
-    /// filter, and a format printing the name and each label read,
-    /// tab-separated.
     pub fn list_args(query: &Query) -> Vec<String> {
         let mut args = strings(&["ps"]);
         if query.stopped_too {
@@ -100,8 +83,6 @@ impl DockerBackend {
         args
     }
 
-    /// Whether `PATH` finds the `docker` program: an executable file of
-    /// that name in one of its directories.
     pub fn on_path() -> bool {
         Self::on_path_in(std::env::var_os("PATH").as_deref())
     }
@@ -110,74 +91,58 @@ impl DockerBackend {
         path.is_some_and(|p| std::env::split_paths(p).any(|dir| is_executable_file(&dir.join(PROGRAM))))
     }
 
-    /// `docker exec`: `argv` in the running container. Docker's alone (a
-    /// backend without containers has nothing to exec into), so not part of
-    /// [`SandboxBackend`].
+    /// Docker's alone (a backend without containers has nothing to exec into), so not in [`SandboxBackend`].
     pub fn exec(handle: &SandboxHandle, argv: &[&str]) -> Command {
         let mut cmd = Command::new(PROGRAM);
         cmd.args(["exec", &handle.id]).args(argv);
         cmd
     }
 
-    /// (#3112) Docker's image and engine commands. Docker's alone: a
-    /// backend without images has nothing to inspect, pull or copy out of,
-    /// so none of these is part of [`SandboxBackend`]. Each is the exact
-    /// line its caller ran before it moved here.
-    ///
-    /// `docker image inspect --format <format> -- <images…>`.
+    /// (#3112) Docker's image and engine commands, not in [`SandboxBackend`]: a backend without images has none.
     pub fn image_inspect(format: &str, images: &[&str]) -> Command {
         let mut cmd = Command::new(PROGRAM);
         cmd.args(["image", "inspect", "--format", format, "--"]).args(images);
         cmd
     }
 
-    /// `docker image inspect -f {{.Id}} -- <image>`: the image's
-    /// content-addressed id.
     pub fn image_id(image: &str) -> Command {
         let mut cmd = Command::new(PROGRAM);
         cmd.args(["image", "inspect", "-f", "{{.Id}}", "--", image]);
         cmd
     }
 
-    /// `docker pull <image>`.
     pub fn pull(image: &str) -> Command {
         let mut cmd = Command::new(PROGRAM);
         cmd.args(["pull", image]);
         cmd
     }
 
-    /// `docker context inspect`: the current context's engine endpoint.
     pub fn context_host() -> Command {
         let mut cmd = Command::new(PROGRAM);
         cmd.args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]);
         cmd
     }
 
-    /// `docker images <repo> --format <format>`.
     pub fn images(repo: &str, format: &str) -> Command {
         let mut cmd = Command::new(PROGRAM);
         cmd.args(["images", repo, "--format", format]);
         cmd
     }
 
-    /// `docker version`: whether the engine answers, and its version.
     pub fn version() -> Command {
         let mut cmd = Command::new(PROGRAM);
         cmd.args(["version", "--format", "{{.Server.Version}}"]);
         cmd
     }
 
-    /// `docker create -- <image>`: a stopped container to copy files out
-    /// of ([`DockerBackend::copy_out`]); it prints the container's id. It
-    /// is not a sandbox and carries none of a policy's invariants, so it
-    /// must never be started: remove it once the copy is done.
+    /// A stopped container to copy files out of. It carries none of a policy's invariants, so it must never be
+    /// started: remove it once the copy is done.
     pub fn create_stopped(image: &str) -> Command {
         let mut cmd = Command::new(PROGRAM);
         cmd.args(["create", "--", image]);
         cmd
     }
 
-    /// `docker cp <container>:<path> <dest>`.
     pub fn copy_out(container: &str, path: &str, dest: &str) -> Command {
         let mut cmd = Command::new(PROGRAM);
         cmd.args(["cp", &format!("{container}:{path}"), dest]);
@@ -189,14 +154,12 @@ impl DockerBackend {
     }
 }
 
-/// A listed label's value, `None` when it is empty or Docker's `<no value>`.
+/// `None` when it is empty or Docker's `<no value>`.
 fn present(field: Option<&str>) -> Option<String> {
     field.map(str::trim).filter(|v| !v.is_empty() && *v != "<no value>").map(str::to_string)
 }
 
-/// `name` as a regular expression matching only itself (Docker's `name`
-/// filter is one): every character but a letter, digit, `_` or `-` is
-/// escaped.
+/// Docker's `name` filter is a regular expression: every character but a letter, digit, `_` or `-` is escaped.
 fn regex_literal(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
@@ -208,7 +171,6 @@ fn regex_literal(name: &str) -> String {
     out
 }
 
-/// A regular file exec would run: on unix, one with an exec bit set.
 fn is_executable_file(path: &std::path::Path) -> bool {
     let Ok(md) = std::fs::metadata(path) else {
         return false;
@@ -228,7 +190,6 @@ fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| s.to_string()).collect()
 }
 
-/// `-v host:at`, with `:ro` for a read-only mount.
 fn volume(mount: &Mount) -> [String; 2] {
     let ro = match mount.access {
         Access::ReadOnly => ":ro",
@@ -242,7 +203,6 @@ impl SandboxBackend for DockerBackend {
         BackendKind::Docker
     }
 
-    /// A mount is seen at its `at`.
     fn place(&self, mount: &Mount) -> String {
         mount.at.clone()
     }
@@ -285,8 +245,7 @@ impl SandboxBackend for DockerBackend {
         cmd
     }
 
-    /// One `name<TAB>value…` line per container. An empty value, or
-    /// Docker's `<no value>`, is a label the container does not carry.
+    /// An empty value, or Docker's `<no value>`, is a label the container does not carry.
     fn parse_list(&self, query: &Query, listing: &str) -> Vec<Listed> {
         listing
             .lines()
@@ -336,8 +295,6 @@ mod tests {
         }
     }
 
-    /// A bare policy still gets every invariant: removed on exit, an init,
-    /// no capabilities, no new privileges. The default network adds no flag.
     #[test]
     fn a_bare_policy_carries_only_the_invariants() {
         assert_eq!(
@@ -346,8 +303,6 @@ mod tests {
         );
     }
 
-    /// Every field, in the fixed order, mounts and environment in the
-    /// policy's own order.
     #[test]
     fn a_full_policy_renders_every_field_in_order() {
         let policy = SandboxPolicy {
@@ -381,8 +336,6 @@ mod tests {
         );
     }
 
-    /// `run` spawns `docker` with `run_args`, named by the policy; the
-    /// handle is Docker's and the container's name.
     #[test]
     fn run_spawns_docker_and_names_the_handle_by_the_policy() {
         let (cmd, handle) = DockerBackend.run(&bare());
@@ -391,9 +344,6 @@ mod tests {
         assert_eq!(handle, SandboxHandle { backend: BackendKind::Docker, id: "s-1".into() });
     }
 
-    /// `create` is `run`'s line under `docker create`, so a created sandbox
-    /// has every invariant; `start` attaches to it by name; `stop` gives it
-    /// the grace in whole seconds before the kill.
     #[test]
     fn create_start_and_stop_are_docker_create_start_and_stop() {
         let policy = SandboxPolicy { ports: vec![4100], ..bare() };
@@ -412,8 +362,6 @@ mod tests {
         assert_eq!((cmd.get_program().to_str(), args_of(&cmd)), (Some("docker"), strings(&["exec", "s-1", "cat", "/proc/net/tcp"])));
     }
 
-    /// Docker's image and engine commands are the exact lines their callers
-    /// ran.
     #[test]
     fn image_and_engine_commands_are_the_lines_callers_ran() {
         let line = |cmd: Command| {
@@ -437,10 +385,6 @@ mod tests {
         assert_eq!(PROGRAM, "docker");
     }
 
-    /// Removal is by name and forced. A listing by label shows stopped
-    /// containers too and filters on the key; one by name prefix shows
-    /// running ones, anchored at the name's start; each prints the name
-    /// and every label read, tab-separated.
     #[test]
     fn remove_and_list_are_docker_rm_and_ps() {
         let cmd = DockerBackend.remove(&DockerBackend::handle("s-1"));
@@ -467,9 +411,6 @@ mod tests {
         assert_eq!(DockerBackend::list_args(&dotted_prefix)[2], r"name=^p\.");
     }
 
-    /// Docker's name filter is a regular expression, so a name is matched
-    /// literally only when every character but a letter, digit, `_` or `-`
-    /// is escaped: `a.b` must not match a neighbor `aXb`.
     #[test]
     fn a_name_is_escaped_into_its_regular_expression() {
         assert_eq!(regex_literal("darkmux-dispatch_a1"), "darkmux-dispatch_a1");
@@ -477,8 +418,6 @@ mod tests {
         assert_eq!(regex_literal("a+b*c?(d)[e]{f}|g^h$i\\j/k"), r"a\+b\*c\?\(d\)\[e\]\{f\}\|g\^h\$i\\j\/k");
     }
 
-    /// `on_path` finds an executable `docker` in a `PATH` directory, and
-    /// nothing in an empty, absent or non-executable one.
     #[cfg(unix)]
     #[test]
     fn on_path_finds_an_executable_docker_only() {
@@ -494,15 +433,10 @@ mod tests {
         assert!(DockerBackend::on_path_in(Some(&joined(&[empty.path(), dir.path()]))));
         assert!(!DockerBackend::on_path_in(Some(&joined(&[empty.path()]))));
         assert!(!DockerBackend::on_path_in(None));
-        // A directory named like the program, even an executable one, is
-        // not the program.
         std::fs::create_dir(empty.path().join("docker")).unwrap();
         assert!(!DockerBackend::on_path_in(Some(&joined(&[empty.path()]))));
     }
 
-    /// Each line is one container, with one value per label read, trimmed;
-    /// an empty field, `<no value>` or a missing one is `None`; a blank
-    /// line or an empty name is not a container.
     #[test]
     fn a_listing_parses_to_handles_and_values() {
         let query = Query { having: Having::NamePrefix("x".into()), stopped_too: false, read: strings(&["a", "b"]) };

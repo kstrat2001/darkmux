@@ -1,15 +1,9 @@
-//! (#3845) What a Seatbelt sandbox reaches of this host beyond its files and
-//! network: the Mach services it may look up, what of `/Library` it reads,
-//! and the POSIX named semaphores and shared memory it may open. Each live
-//! case runs the same probe outside the sandbox first (the control), so a
-//! probe that cannot succeed anywhere never passes as a refusal. Skipped
-//! where `sandbox-exec` is missing; a toolchain that is not installed is
-//! not run.
+//! What a Seatbelt sandbox reaches beyond its files and network (#3864); each live case runs its probe outside
+//! the sandbox first, so a probe that cannot succeed anywhere never passes as a refusal.
 
 use super::*;
 use std::process::Output;
 
-/// Sets [`STATE_DIR_ENV`] for the test's life, then puts it back.
 struct StateDir {
     _root: tempfile::TempDir,
     prev: Option<std::ffi::OsString>,
@@ -35,8 +29,7 @@ impl Drop for StateDir {
     }
 }
 
-/// A dispatch-shaped policy (no network needed: none of these rules depends
-/// on it) running `program` with `args`, its `mounts` read-only.
+/// No network needed: none of these rules depends on it.
 fn policy(name: &str, program: &str, args: &[&str], mounts: &[&Path]) -> SandboxPolicy {
     SandboxPolicy {
         name: name.into(),
@@ -59,9 +52,7 @@ fn policy(name: &str, program: &str, args: &[&str], mounts: &[&Path]) -> Sandbox
     }
 }
 
-/// `program` with `args` in a sandbox (its stdout piped, as every caller's
-/// is), each of `mounts` read-only, working in a workspace of its own, as a
-/// dispatch does.
+/// Its stdout piped, as every caller's is; working in a workspace of its own, as a dispatch does.
 fn sandboxed(program: &str, args: &[&str], mounts: &[&Path]) -> Output {
     let _state = StateDir::new();
     let workspace = tempfile::TempDir::new().unwrap();
@@ -73,7 +64,6 @@ fn sandboxed(program: &str, args: &[&str], mounts: &[&Path]) -> Output {
     cmd.output().unwrap()
 }
 
-/// The same program outside any sandbox: the control.
 fn control(program: &str, args: &[&str]) -> Output {
     Command::new(program).args(args).output().unwrap()
 }
@@ -82,26 +72,19 @@ fn text(out: &[u8]) -> String {
     String::from_utf8_lossy(out).into_owned()
 }
 
-/// The first of `paths` that exists.
 fn first_present(paths: &[&str]) -> Option<String> {
     paths.iter().find(|p| Path::new(p).is_file()).map(|p| p.to_string())
 }
 
-/// Whether the system's developer tools are installed, so the `xcrun`
-/// shims (`/usr/bin/git`, `/usr/bin/python3`) run rather than ask to
-/// install them (which opens a dialog).
+/// Otherwise the `xcrun` shims ask to install them, which opens a dialog.
 fn developer_tools() -> bool {
     Command::new("/usr/bin/xcode-select").arg("-p").output().is_ok_and(|o| o.status.success())
 }
 
-/// A Python 3 that runs in a sandbox with no grant: Homebrew's, else the
-/// system's shim when the developer tools are there.
 fn a_python() -> Option<String> {
     first_present(&["/opt/homebrew/bin/python3", "/usr/local/bin/python3"]).or_else(|| developer_tools().then(|| "/usr/bin/python3".to_string()))
 }
 
-/// Looks up each Mach service named in `argv` from the bootstrap port and
-/// prints the name and `bootstrap_look_up`'s result (0 when found).
 const LOOK_UP: &str = r#"import ctypes, sys
 lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 port = ctypes.c_uint.in_dll(lib, "bootstrap_port")
@@ -112,12 +95,7 @@ for name in sys.argv[1:]:
     print(name, look(port.value, name.encode(), ctypes.byref(found)))
 "#;
 
-/// User-session and system services a sandbox must not reach: Launch
-/// Services, the clipboard, the window server, privacy consent, Apple
-/// events, the keychain, the user's preferences agent, the per-user
-/// directory helper, notifications, the log daemon, and the system trust
-/// daemon (when it can be looked up, the Security framework's trust
-/// evaluation fails instead of falling back to the agent; measured).
+/// Why each: #3864.
 const REFUSED_SERVICES: &[&str] = &[
     "com.apple.coreservices.launchservicesd",
     "com.apple.pasteboard.1",
@@ -134,14 +112,11 @@ const REFUSED_SERVICES: &[&str] = &[
     "com.apple.trustd",
 ];
 
-/// Each service in `out`'s lines, with whether its lookup found it.
 fn found(out: &Output) -> Vec<(String, bool)> {
     text(&out.stdout).lines().filter_map(|l| l.rsplit_once(' ')).map(|(name, kr)| (name.to_string(), kr == "0")).collect()
 }
 
-/// The profile allows a Mach lookup only by name, and only these two (the
-/// names are spelled here, not read from [`ALLOWED_SERVICES`], so adding one
-/// there fails this test until it is measured and written here too).
+/// Spelled here, not read from [`ALLOWED_SERVICES`], so a new one fails until it is measured.
 #[test]
 fn mach_lookup_is_allowed_only_for_the_named_services() {
     let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/echo", &[], &[]), Path::new("/nonexistent-state/s"));
@@ -149,8 +124,6 @@ fn mach_lookup_is_allowed_only_for_the_named_services() {
     assert_eq!(lookups, ["(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.trustd.agent\"))"], "{p}");
 }
 
-/// Of `/Library`, a sandbox reads only what toolchains read: never its
-/// keychains, preferences, application support, logs or launch daemons.
 #[test]
 fn of_library_only_the_toolchains_paths_are_read() {
     let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/echo", &[], &[]), Path::new("/nonexistent-state/s"));
@@ -166,8 +139,6 @@ fn of_library_only_the_toolchains_paths_are_read() {
     }
 }
 
-/// POSIX named semaphores and shared memory open only under Python's own
-/// prefixes: never every name the user holds.
 #[test]
 fn posix_ipc_is_allowed_only_under_pythons_prefixes() {
     let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/echo", &[], &[]), Path::new("/nonexistent-state/s"));
@@ -175,8 +146,7 @@ fn posix_ipc_is_allowed_only_under_pythons_prefixes() {
     assert_eq!(ipc, ["(allow ipc-posix-sem (ipc-posix-name-prefix \"/mp-\"))", "(allow ipc-posix-shm (ipc-posix-name-prefix \"/psm_\"))"], "{p}");
 }
 
-/// A sandbox finds the services it is allowed and none of the others the
-/// control finds (a service this host does not run is not counted).
+/// A service this host does not run is not counted.
 #[test]
 #[serial_test::serial]
 fn a_sandbox_looks_up_only_the_mach_services_it_is_allowed() {
@@ -197,9 +167,6 @@ fn a_sandbox_looks_up_only_the_mach_services_it_is_allowed() {
     }
 }
 
-/// A sandbox cannot read `/Library`'s data (the system keychain, the
-/// host's preferences, application support, launch daemons), which the
-/// control can; it still reads what toolchains need there.
 #[test]
 #[serial_test::serial]
 fn a_sandbox_cannot_read_librarys_data() {
@@ -217,8 +184,6 @@ done
     assert_eq!(text(&out.stdout), "read /Library/Apple\n", "{}", text(&out.stderr));
 }
 
-/// Named semaphores and shared memory open under Python's prefixes and
-/// under no other name, which the control opens.
 #[test]
 #[serial_test::serial]
 fn a_sandbox_opens_only_pythons_named_semaphores_and_shared_memory() {
@@ -250,8 +215,6 @@ print(sem("/mp-dm{pid}"), sem("/dm-sem-{pid}"), shm("/psm_dm{pid}"), shm("/dm-sh
     assert_eq!(text(&out.stdout), "opened refused opened refused\n", "{}", text(&out.stderr));
 }
 
-/// What `program` with `args` prints in a sandbox and outside one, `grant`
-/// read-only (as a toolchain's folder is): the same.
 fn runs_the_same(program: &str, args: &[&str], grant: Option<&Path>) {
     let outside = control(program, args);
     assert!(outside.status.success(), "{program} fails outside a sandbox: {}", text(&outside.stderr));
@@ -260,8 +223,7 @@ fn runs_the_same(program: &str, args: &[&str], grant: Option<&Path>) {
     assert_eq!(text(&out.stdout), text(&outside.stdout), "{program} {args:?}");
 }
 
-/// darkmux's own Node (#3561) when one is installed: its release folder and
-/// its `node`.
+/// Why: #3561.
 fn managed_node() -> Option<(PathBuf, String)> {
     let dir = PathBuf::from(std::env::var_os("HOME")?).join(".darkmux/toolchains");
     std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|root| root.join("bin/node").is_file()).map(|root| {
@@ -270,9 +232,6 @@ fn managed_node() -> Option<(PathBuf, String)> {
     })
 }
 
-/// The toolchains still run: the shell's own programs and the user's name,
-/// Node, Python (its locks and pools too, which need the semaphores) and
-/// git, each that is installed.
 #[test]
 #[serial_test::serial]
 fn the_toolchains_still_run_in_a_sandbox() {
@@ -299,10 +258,7 @@ fn the_toolchains_still_run_in_a_sandbox() {
     }
 }
 
-/// A program that verifies TLS with the system's Security framework (Go's
-/// `crypto/x509` does) still can: a root of the system's bundle verifies
-/// against the system's trust settings, offline. It needs the user's trust
-/// agent ([`ALLOWED_SERVICES`]); without it, verification fails.
+/// Go's `crypto/x509` verifies this way; offline.
 #[test]
 #[serial_test::serial]
 fn a_sandbox_verifies_a_certificate_with_the_systems_trust() {
@@ -317,9 +273,7 @@ fn a_sandbox_verifies_a_certificate_with_the_systems_trust() {
     assert_eq!(text(&out.stdout), "trusted\n", "{}", text(&out.stderr));
 }
 
-/// The profile denies information about any process outside the sandbox,
-/// by an explicit rule (launchd reads it, where the default deny does not
-/// hold it back), and allows it within: the deny first, so the allow wins.
+/// Why: #3864.
 #[test]
 fn process_information_is_denied_but_within_the_sandbox() {
     let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/echo", &[], &[]), Path::new("/nonexistent-state/s"));
@@ -327,21 +281,14 @@ fn process_information_is_denied_but_within_the_sandbox() {
     assert_eq!(info, ["(deny process-info*)", "(allow process-info* (target same-sandbox))"], "{p}");
 }
 
-/// A label loaded in the user's launchd domain, read from the domain's
-/// listing outside the sandbox (a read, nothing started or changed).
+/// A read, nothing started or changed.
 fn a_loaded_label(domain: &str) -> Option<String> {
     let listing = text(&control("/bin/launchctl", &["print", domain]).stdout);
     let services = listing.split("\tservices = {").nth(1)?;
     services.lines().skip(1).take_while(|l| !l.trim_start().starts_with('}')).filter_map(|l| l.split_whitespace().nth(2)).next().map(str::to_string)
 }
 
-/// (#3845) launchd answers what is asked over the bootstrap port every
-/// process holds, which no Mach lookup rule sees, but it asks the sandbox
-/// whether the caller may have process information: so a sandbox cannot
-/// list the user's launchd domain, the system's, or one agent (whose
-/// `print` shows its environment variables, values included), nor dump
-/// launchd's state, its cache or its disabled services, which the control
-/// can. Nothing an agent holds is printed here: only exit codes.
+/// Why: #3864. Nothing an agent holds is printed here: only exit codes.
 #[test]
 #[serial_test::serial]
 fn a_sandbox_cannot_read_launchds_domains_or_an_agents_environment() {
@@ -365,8 +312,6 @@ fn a_sandbox_cannot_read_launchds_domains_or_an_agents_environment() {
     assert_eq!(text(&out.stdout), "", "a sandbox read launchd");
 }
 
-/// The profile reads every sysctl but the process table (`kern.proc*`,
-/// `kern.procargs2` among them), written after the allow.
 #[test]
 fn the_process_table_is_not_readable_by_sysctl() {
     let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/echo", &[], &[]), Path::new("/nonexistent-state/s"));
@@ -374,10 +319,7 @@ fn the_process_table_is_not_readable_by_sysctl() {
     assert_eq!(sysctl, ["(allow sysctl-read)", "(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))"], "{p}");
 }
 
-/// Reads, by `sysctl`, the arguments and environment (`KERN_PROCARGS2`) and
-/// the process entry (`KERN_PROC_PID`) of itself and of the process named
-/// in `argv[1]`, and the whole process table (`KERN_PROC_ALL`), printing
-/// only whether each was read: never what it holds.
+/// Prints only whether each was read: never what it holds.
 const PROCESS_TABLE: &str = r#"import ctypes, os, sys
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 def read(*mib):
@@ -391,9 +333,7 @@ me, other = os.getpid(), int(sys.argv[1])
 print(read(1, 49, me), read(1, 49, other), read(1, 14, 1, me), read(1, 14, 1, other), read(1, 14, 0, 0))
 "#;
 
-/// (#3845) A sandbox cannot read another process's arguments and
-/// environment (an agent's API tokens, a shell's), its process entry, or the
-/// process table, which the control can; it still reads its own.
+/// Why: #3864.
 #[test]
 #[serial_test::serial]
 fn a_sandbox_cannot_read_another_processs_arguments_and_environment() {
