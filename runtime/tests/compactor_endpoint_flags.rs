@@ -65,9 +65,8 @@ fn a_compactor_header_missing_from_stdin_exits_2_before_any_call() {
     assert!(stderr.contains("--compactor-auth-header-stdin"), "{stderr}");
 }
 
-/// Why: #3207.
-// A bare `MockServer`: an integration test cannot reach `GuardedMockServer`; the
-// mocks match disjoint `model` values, so #2599's shadowing cannot happen.
+/// Why: #3207. A bare `MockServer`, since an integration test cannot reach
+/// `GuardedMockServer`; the mocks match disjoint `model`s, so #2599 cannot happen.
 #[allow(clippy::disallowed_types)]
 #[test]
 fn a_forced_compaction_reaches_the_compactor_endpoint_with_its_stdin_header() {

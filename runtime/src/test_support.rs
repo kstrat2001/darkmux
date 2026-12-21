@@ -13,9 +13,8 @@ struct Registration {
     expect_zero: bool,
 }
 
-/// An `httpmock::MockServer` that fails at drop if a mock registered through it
-/// was never served, unless declared with `mock_expect_zero`: #2599.
-/// Why no `Deref` to the inner server, and why ids instead of `Mock`s: #3894.
+/// Fails at drop on a mock never served, unless `mock_expect_zero`: #2599.
+/// Why no `Deref` to the inner server, and why ids, not `Mock`s: #3894.
 pub struct GuardedMockServer {
     server: MockServer,
     registrations: std::cell::RefCell<Vec<Registration>>,
