@@ -361,7 +361,7 @@ impl TurnAccum {
         left == 0 || (s.repeated && left < crate::cut_turn::MIN_OVERLAP_CHARS)
     }
 
-    /// The only place the regions grow.
+    /// The only place the regions grow: #3894.
     fn absorb(&mut self, reasoning: &str, content: &str) {
         // After the close everything is answer, and the model may close the block
         // itself; the slice splits at the first close and keeps both halves: #1221.
@@ -551,7 +551,7 @@ impl TurnAccum {
         self.prefill_at.is_some()
     }
 
-    /// The two halves that must never be done separately.
+    /// The two halves that must never be done separately: #3894.
     fn remove_prefill(&mut self, messages: &mut Vec<Message>) {
         if let Some(i) = self.prefill_at.take() {
             if i < messages.len() {
@@ -782,7 +782,7 @@ pub fn run_resumable(
     // Why not `/workspace`: #2114.
     out_dir: &std::path::Path,
     // Stamped into each checkpoint; the host refuses a resume under another
-    // role. Never validated here.
+    // role: #3894.
     role_id: &str,
     // When `Some`, `initial_messages` is ignored: #2114.
     resume_from: Option<checkpoint::RunCheckpoint>,
@@ -861,8 +861,8 @@ fn run_with_sleeper(
         initial_messages,
         resume_from.as_ref(),
     );
-    // Detector state starts empty on a resume, on purpose; the runaway bounds
-    // (turns, cumulative tokens, compaction count) are restored.
+    // Detector state starts empty on a resume; the runaway bounds are
+    // restored: #3894.
     if let Some(outcome) = agent.resume_catch_up(resume_from.as_ref()) {
         return Ok(outcome);
     }
@@ -1116,8 +1116,8 @@ fn run_streaming_turn(
     Ok(StreamOutcome { response, cut, estimated_completion_tokens })
 }
 
-/// Tool calls present means "tool_calls" whatever the wire says: Google's
-/// OpenAI-compat layer ends tool-calling turns with "stop".
+/// Tool calls present means "tool_calls" whatever the wire says (Google's
+/// OpenAI-compat layer sends "stop"): #3894.
 fn resolve_finish_reason(
     finish_reason: &str,
     has_tool_calls: bool,
@@ -1166,7 +1166,7 @@ fn assistant_message_has_well_formed_tool_calls(msg: &Message) -> bool {
 fn retain_well_formed_tool_calls(msg: &mut Message) {
     if let Some(tcs) = msg.tool_calls.as_mut() {
         tcs.retain(tool_call_is_well_formed);
-        // `Some([])` would read as "has tool calls".
+        // `Some([])` would read as "has tool calls": #3894.
         if tcs.is_empty() {
             msg.tool_calls = None;
         }
@@ -1494,7 +1494,7 @@ fn detector_code_hash(canonical_args: &str) -> Option<String> {
         .get("path")?
         .as_str()?
         .to_owned();
-    // One open, never a named pipe or device, so the loop cannot block.
+    // One open, never a named pipe or device, so the loop cannot block: #3894.
     let path = crate::tools::workspace::root().join(path);
     let bytes = crate::tools::workspace::read_whole_regular_bytes(&path, MAX_HASH_BYTES).ok()?;
     Some(blake3::hash(&bytes).to_hex().to_string())
