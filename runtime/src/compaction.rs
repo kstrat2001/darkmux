@@ -1,119 +1,30 @@
-//! Compaction strategy.
-//!
-//! When the conversation's prompt-token count approaches the model's
-//! loaded context window, the loop pauses to compact the middle of the
-//! conversation — summarizing it via a small companion model and
-//! replacing the summarized turns with a single synthetic user message.
-//!
-//! ## Architectural choices
-//!
-//! - **Middle-replace, not sliding-window.** Article 2's empirical
-//!   finding: keeping the system prompt stable across compactions is
-//!   critical for KV cache reuse. Middle-replace preserves the system
-//!   prompt; sliding-window would drop earliest messages and break
-//!   the prefix.
-//! - **Keep last 4 messages uncompacted.** Preserves the active
-//!   tool-call/tool-result thread and the last assistant turn so the
-//!   model has immediate context for what's happening next.
-//! - **Companion compactor model.** Same approach openclaw uses — a
-//!   small 4B model summarizes via a separate chat-completion call
-//!   with no tools.
-//! - **Token-count-aware trigger, not heuristic percentage.** The
-//!   threshold compares the chat-completion API's reported
-//!   `usage.prompt_tokens` against an absolute number — no guessing
-//!   what the model's "believed" context window is, the way openclaw's
-//!   heuristic-percentage approach did per Article 2 findings.
-//! - **Config via host-passed CLI args, not env vars (#368).** All
-//!   tunables (threshold, compactor model, optional
-//!   threshold_ratio) arrive as explicit parameters from the host's
-//!   `dispatch_via_internal`, which derives them from
-//!   `profile.runtime.compaction.*` (the typed schema landed in #357).
-//!   No `std::env::var()` reads in this module — operator's tuning
-//!   surface is the profile JSON, not shell env. Env vars are a
-//!   hurdle, brittle, and ergonomically wrong for per-profile state.
-//!
-//! ## Deliberately NOT done in this phase
-//!
-//! - No tool-call elision (a cheaper alternative that drops
-//!   intermediate tool results but keeps tool calls + assistant
-//!   reasoning). Could be added later if measurements show summarize
-//!   is too expensive.
+//! Middle-replace compaction: a small companion model summarizes the middle of the thread.
+//! Why middle-replace, not a sliding window: #3894. Why CLI args, not env vars: #368.
 
 use anyhow::{anyhow, Result};
 
 use crate::lmstudio::{ChatRequest, ChatResponse, LmStudioClient, Message};
 
-/// Default ratio applied to a known `context_window` when the
-/// operator hasn't set an explicit `threshold_tokens` or
-/// `threshold_ratio`. Picks 50% so response headroom remains
-/// substantial across the full range of windows the runtime sees in
-/// practice (32K → 1M+). Replaces the pre-#482 behavior where the
-/// absolute 60K fallback fired at a wildly different utilization
-/// percentage depending on the window — broken at 32K, pathological
-/// at 1M.
+/// Why 50% of the window: #482.
 pub const DEFAULT_THRESHOLD_RATIO: f32 = 0.5;
 
-/// The compactor model this repo's fixtures and tests default to when they
-/// want a REAL configured compactor (the bake-off-hired utility agent,
-/// Beat 21: "the dependable utility agent"). Set via `profile.runtime.
-/// compaction` → the host resolves `internal.utility`, ensures it resident
-/// under this same namespaced form, and passes it as `--compactor-model
-/// <id>` (`crates/darkmux-crew/src/dispatch_internal.rs`,
-/// `compactor_wire_model_id`).
-///
-/// **Not a runtime-side fallback (#2571).** Before #2571 this constant was
-/// ALSO what `CompactionConfig::from_overrides_with_bail_and_custom`
-/// silently substituted when the host passed no `--compactor-model` flag
-/// at all — addressing a darkmux-namespaced identifier the host never
-/// loaded. `CompactionConfig.compactor_model` is `Option<String>` now:
-/// `None` means compaction is off for this dispatch, not "assume this
-/// model." The host and the runtime always agree on what got loaded.
-///
-/// `#[cfg(test)]`-scoped rather than `#[allow(dead_code)]`: with the
-/// fallback gone, nothing in production reads this constant any more —
-/// every real `--compactor-model` id comes from the host's CLI flag. If a
-/// future edit reintroduces a production reader, that's exactly the kind
-/// of change this fix means to make visible, not something to suppress.
+/// Why test-only, with no runtime fallback: #2571.
 #[cfg(test)]
 pub const DEFAULT_COMPACTOR_MODEL: &str = "darkmux:qwen3-4b-instruct-2507";
 
-/// Number of trailing messages to preserve uncompacted. Keeps the
-/// active tool-call / tool-result thread + the last assistant turn.
+/// Keeps the active tool-call thread and the last assistant turn: #3894.
 const PRESERVE_TAIL: usize = 4;
 
-/// Number of leading messages to preserve uncompacted. Keeps the
-/// system prompt + the initial user message (the task framing). Both
-/// are load-bearing for the agent to know what it's doing.
+/// Keeps the system prompt and the task framing: #3894.
 const PRESERVE_HEAD: usize = 2;
 
-// ─── #1389: compaction hardening (sanitize / floor / min-reduction) ──
-//
-// Three cheap, procedural, output-side guards for the compactor's
-// returned summary. Design convergence with xai-org/grok-build
-// (Apache-2.0), `crates/common/xai-grok-compaction`; independently
-// implemented here, no code copied. All three target failure modes small
-// local compactor models hit harder than frontier ones: echoing their own
-// structural delimiters, returning near-empty degenerate output, and
-// producing a "summary" that barely compresses.
+// Output-side hardening of the returned summary: #1389.
 
-/// (#1389 mechanism 1) Zero-width space (U+200B) inserted to neutralize a
-/// structural delimiter echoed inside a summary body. Invisible to a human
-/// reader; breaks the literal token so the artifact can't prime the NEXT
-/// model turn into emitting a fake structural block.
+/// Why a zero-width space: #1389.
 const NEUTRALIZE_ZWSP: char = '\u{200B}';
 
-/// (#1389 mechanism 1) Structural delimiter sequences that must not survive
-/// verbatim inside an INSTALLED summary body. grok-build's analog is the
-/// compactor echoing its own `</summary>` tag; ours is the summary echoing
-/// a code fence, the narrative compaction marker, or one of the plain-text
-/// tool-call open markers the promoter scans for — any of which, left
-/// verbatim in the rebuilt context, can prime the next turn into emitting a
-/// fake fence / compaction block / tool call.
-///
-/// KEEP IN SYNC with `plain_text_tool_calls.rs`'s recognized open markers
-/// (the XML / Harmony / bracket-terminator sentinels). A promoter format
-/// added there without a matching entry here would leave a smuggling path;
-/// `sanitize_neutralizes_every_promoter_open_marker` is the guard test.
+/// Keep in sync with `plain_text_tool_calls.rs`'s open markers; guarded by
+/// `sanitize_neutralizes_every_promoter_open_marker`: #1389.
 const SUMMARY_STRUCTURAL_DELIMITERS: &[&str] = &[
     "```",                // markdown code fence
     "[compacted:",        // narrative compaction marker prefix
@@ -125,45 +36,19 @@ const SUMMARY_STRUCTURAL_DELIMITERS: &[&str] = &[
     "[END_TOOL_REQUEST]", // bracket-format terminator
 ];
 
-/// (#1389 mechanism 2) Minimum char count for a summary to be accepted as a
-/// real compaction rather than degenerate output. A cleaned summary under
-/// this floor is treated as a transient compactor failure (retried within
-/// the path's budget, then escalated) instead of being installed and
-/// poisoning the rebuilt context. Deliberately MORE conservative than the
-/// grok-build prior art's 500 chars: darkmux only compacts a LARGE thread,
-/// but a legitimately terse summary of one should not be rejected, so the
-/// floor targets the clearly-degenerate near-empty case and leaves the
-/// barely-compressed case to the min-reduction guard below.
+/// Why 200, below the prior art's 500: #1389.
 pub const MIN_SUMMARY_CHARS: usize = 200;
 
-/// (#1389 mechanism 3) Minimum fractional reduction a compaction must
-/// achieve (summary vs. the middle it replaces) to be worth installing.
-/// A summary that shrinks the middle by less than this is all risk (lossy
-/// replacement) and almost no benefit (context barely freed), AND it leaves
-/// the thread near its pre-compaction size so `needs_compaction` re-fires
-/// immediately — a compaction loop. grok-build discards below a 20%
-/// reduction; we match that.
+/// Why 20%: #1389.
 pub const MIN_REDUCTION_RATIO: f32 = 0.20;
 
-/// (#2902 step 1b) One compactor model call that got a reply: what the
-/// runtime needs to write its `compaction.call` trajectory event, from which
-/// the host writes the call's one `telemetry.tokens` record
-/// (`call_kind: "compaction"`).
-///
-/// Captured the moment the reply returns, before any parsing that can fail,
-/// so a compaction that is later refused (a degenerate summary, an
-/// unparseable structured reply, an insufficient reduction) still accounts
-/// for every call it spent. A call that never got a reply (transport error)
-/// is not captured: there is no usage to account for and none is invented.
+/// Captured before any parsing that can fail, so a refused compaction still
+/// accounts for every call: #2902.
 #[derive(Debug, Clone)]
 pub struct CompactorCall {
-    /// The compaction generation the call served.
     pub generation: u32,
-    /// The model id sent on the wire (the host-resolved compactor id).
     pub requested_model: String,
-    /// The reply's own `model`, when the server named one.
     pub reported_model: Option<String>,
-    /// The reply's usage block, when it carried one.
     pub usage: Option<darkmux_trajectory::UsageCounts>,
 }
 
@@ -178,27 +63,7 @@ impl CompactorCall {
     }
 }
 
-/// (#1389 mechanism 1) Neutralize any structural delimiter the compactor
-/// echoed into its summary, by inserting a zero-width space after the
-/// delimiter's first byte. The text reads identically to a human; the
-/// literal token no longer matches a fence / marker / tool-call scan.
-///
-/// Idempotent: sanitized output contains no live delimiter, so a second
-/// pass is a no-op. UTF-8 safe: every delimiter starts with an ASCII byte,
-/// so the `[..1]` split is always on a char boundary, and `str::replace`
-/// preserves the (possibly multibyte) surrounding text. Handles unclosed /
-/// malformed / out-of-order tags — each open marker is neutralized
-/// independently, no balanced-tag assumption.
-///
-/// Each delimiter is replaced in a LOOP until no live occurrence remains.
-/// A single non-overlapping `str::replace` is not enough for the
-/// self-overlapping ``` case: in a 4-backtick run the first 3 are replaced,
-/// and the leftover 4th backtick joins the neutralized text's trailing 2 to
-/// reform a LIVE contiguous ``` — exactly the repeated-token degenerate
-/// output class #1389 targets. The loop terminates: each pass inserts a
-/// ZWSP into every remaining occurrence, strictly shortening the longest
-/// live run; the non-self-overlapping markers clear in one pass and the
-/// loop is harmless for them.
+/// Why a zero-width space, and why replace in a loop: #1389.
 pub fn sanitize_compactor_summary(summary: &str) -> String {
     let mut out = summary.to_string();
     for delim in SUMMARY_STRUCTURAL_DELIMITERS {
@@ -217,18 +82,12 @@ pub fn sanitize_compactor_summary(summary: &str) -> String {
     out
 }
 
-/// (#1389 mechanism 2) True when a cleaned summary is too short to be a
-/// real compaction. Measured in CHARS (not bytes) so a dense multibyte
-/// summary isn't falsely rejected. Whitespace-only counts as degenerate.
+/// Measured in chars, not bytes: #1389.
 pub fn is_degenerate_summary(summary: &str) -> bool {
     summary.trim().chars().count() < MIN_SUMMARY_CHARS
 }
 
-/// (#1389 mechanism 3) True when a compaction did not shrink its input by
-/// at least [`MIN_REDUCTION_RATIO`]. `original_len` is the byte length of
-/// the rendered middle being replaced; `replacement_len` is the byte length
-/// of the installed summary message. A replacement that GREW the content
-/// (ratio negative) or an empty original both count as insufficient.
+/// Lengths are bytes; growth and an empty original are insufficient: #1389.
 pub fn insufficient_reduction(original_len: usize, replacement_len: usize) -> bool {
     if original_len == 0 {
         return true;
@@ -237,35 +96,16 @@ pub fn insufficient_reduction(original_len: usize, replacement_len: usize) -> bo
     ratio < MIN_REDUCTION_RATIO
 }
 
-/// Operator-tunable compaction config. Constructed on the host from
-/// `profile.runtime.compaction.*` and passed into the runtime as
-/// explicit CLI args (#368) — replaces the pre-fix env-var read path
-/// that silently dropped operator overrides inside the docker
-/// container. Single source of truth for compaction parameters that
-/// the loop runner consults at trigger-check time.
-/// (#372 T2-C) Which compactor implementation runs when the trigger
-/// fires. Runtime-crate-local enum (mirrors the main-crate
-/// `types::CompactionStrategy`). Duplicated because runtime doesn't
-/// depend on main; host translates main-crate enum → CLI flag → this
-/// enum at parse time. Single source of truth for the values is the
-/// kebab-case spelling used on the wire (`narrative` /
-/// `structured-slot`).
+/// Why a runtime-local copy of the host's enum: #372.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompactionStrategy {
-    /// Today's default — narrative middle-replace via prose summary
-    /// (the `compact()` function). Article-2-era shape.
     #[default]
     Narrative,
-    /// Tier-2 (#352 Step 4) — structured-slot fact extraction via
-    /// `structured_compact()` with JSON-mode + typed schema +
-    /// SYSTEM-role markdown replacement message.
+    /// Why: #352.
     StructuredSlot,
 }
 
 impl CompactionStrategy {
-    /// Parse from the kebab-case CLI flag value.
-    /// `Err(s)` on unknown values so the runtime exits with a clear
-    /// message instead of silently falling back.
     pub fn from_cli_str(s: &str) -> std::result::Result<Self, String> {
         match s {
             "narrative" => Ok(Self::Narrative),
@@ -277,20 +117,7 @@ impl CompactionStrategy {
     }
 }
 
-/// (#2808) The two context windows compaction needs, as NAMED fields.
-///
-/// They are both `Option<u32>`, they sit next to each other, and they mean
-/// very different things: one is the model producing the conversation, the
-/// other is the small model asked to summarize it. Passing the primary's
-/// where the compactor's belongs is exactly the defect #2808 is about, and
-/// as two positional arguments nothing would have caught it.
-///
-/// NAMED FIELDS WERE NOT ENOUGH (round-2 merge gate). An earlier revision of
-/// this doc claimed the mistake "has to be written out loud" — it was written
-/// out loud, by swapping the two field values at the one production
-/// construction site, and the whole suite plus clippy stayed green. Legibility
-/// in review is not structure. The two windows are now DISTINCT TYPES, so the
-/// swap is a compile error rather than a claim.
+/// Why two distinct window types: #2808.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrimaryWindow(pub u32);
 
@@ -299,113 +126,31 @@ pub struct CompactorWindow(pub u32);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CompactionWindows {
-    /// The PRIMARY model's `n_ctx`. Consulted for the trigger only.
+    /// Consulted for the trigger only: #2808.
     pub primary: Option<PrimaryWindow>,
-    /// The COMPACTOR's own `n_ctx`. Bounds what compaction may SEND.
+    /// Bounds what compaction may send: #2808.
     pub compactor: Option<CompactorWindow>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CompactionConfig {
-    /// Absolute token threshold. When `latest_prompt_tokens` reaches
-    /// this, compaction fires. Set to the typed
-    /// `profile.runtime.compaction.threshold_tokens` or the default.
     pub threshold_tokens: u32,
-    /// Compactor model id (e.g. `darkmux:qwen3-4b-instruct-2507`) — the
-    /// identifier the HOST already ensured resident (`--compactor-model`).
-    /// `None` when the host passed no flag at all, which means the host's
-    /// `internal.utility` binding was unset and it therefore loaded and
-    /// namespaced NOTHING for this dispatch (#2571). Pre-#2571 this field
-    /// was a bare `String` that silently fell back to
-    /// [`DEFAULT_COMPACTOR_MODEL`] in that case, so the runtime addressed a
-    /// darkmux-namespaced identifier the host never loaded — a resident
-    /// instance from an EARLIER dispatch would silently answer at whatever
-    /// context IT was loaded at, or, absent one, LMStudio would return a
-    /// flat "model not found" (an identifier can't be JIT-loaded, unlike a
-    /// bare key). `needs_compaction` now treats `None` as "compaction is
-    /// off for this dispatch."
-    ///
-    /// **This is NOT the same degraded mode a failed compactor LOAD
-    /// produces.** `ensure_utility_resident`'s own doc (`dispatch_internal.
-    /// rs`) is explicit that since #2536 a failed load no longer degrades
-    /// gracefully: the wire carries the darkmux identifier regardless, so
-    /// the dispatch DIES at its first compaction, hours in, with a warning
-    /// that says exactly that. `compactor_model: None` is a DIFFERENT,
-    /// genuinely new degraded mode chosen here — compaction never attempts
-    /// at all, and the dispatch completes (or overflows) instead of dying
-    /// mid-run. Disclosed to the operator via
-    /// [`compactor_disclosure_message`] rather than argued as precedent
-    /// this codebase already established.
+    /// `None` means the host loaded no compactor, so compaction is off: #2571.
     pub compactor_model: Option<String>,
-    /// Which compactor implementation runs when the trigger fires.
-    /// Operator opts into tier-2 by setting
-    /// `profile.runtime.compaction.strategy: "structured-slot"` (host
-    /// plumbs via `--compact-strategy` CLI flag). Default Narrative
-    /// preserves pre-T2-C behavior.
     pub strategy: CompactionStrategy,
-    /// Optional fraction-of-context-window trigger (0.1-0.9 per
-    /// openclaw's range). When set AND `context_window` is also set,
-    /// compaction fires when `latest_prompt_tokens >= context_window *
-    /// threshold_ratio` — independent of `threshold_tokens`.
-    /// Either trigger fires first wins.
-    ///
-    /// Mirrors openclaw's `agents.defaults.compaction.maxHistoryShare`
-    /// (operator passthrough field in #357 `extras` map). The formula
-    /// trigger is the load-bearing answer to operator's #368 critique:
-    /// "absolute tokens is brittle — fractions adapt across loads."
+    /// Either trigger firing first wins: #368.
     pub threshold_ratio: Option<f32>,
-    /// Loaded model's context window in tokens (e.g. 101000 for the
-    /// `balanced` profile's D primary). Needed to compute the
-    /// `threshold_ratio` formula trigger. Host derives from the
-    /// active profile's primary model `n_ctx`. `None` disables the
-    /// formula trigger entirely (back-compat / absolute-only mode).
+    /// The primary's window; `None` disables the ratio trigger: #482.
     pub context_window: Option<u32>,
-    /// (#2808) The window the COMPACTOR loads at — its own declared `n_ctx`,
-    /// or the primary's as a named fallback. Distinct from `context_window`
-    /// above, which is the PRIMARY's and is consulted only for the trigger.
-    ///
-    /// This is the bound on what compaction may SEND. Without it the excerpt
-    /// is bounded by nothing at all: `compact()` renders the whole middle and
-    /// posts it, so a 32,000-token primary paired with a 16,000-token
-    /// compactor — the small-dedicated-compactor pairing this project's own
-    /// docs recommend — refuses every compaction with HTTP 400 once the
-    /// thread outgrows the compactor. Measured: 69 consecutive refusals, zero
-    /// successes, thread running away to 49,000 against a 32,000 window.
-    ///
-    /// `None` means the host did not resolve one; the excerpt is then
-    /// unbounded exactly as before, rather than guessing a window.
+    /// Bounds what compaction may send; `None` leaves the excerpt unbounded: #2808.
     pub compactor_context_window: Option<u32>,
-    /// (#377) Escalation bound: after this many compactions, the
-    /// runtime bails with `TerminalReason::EscalationTriggered`
-    /// (reason `CompactionLimitReached`) instead of continuing the
-    /// agent loop. The KISS-doubled answer from Beat 44 closure:
-    /// *bound the cost and escalate past the bound*. Past this
-    /// threshold, frontier-tier picks up the salvageable work via the
-    /// `darkmux-escalation-handler` skill — the operator-explicit
-    /// hand-off point for "local-tier has done what it can; time for
-    /// frontier." `None` disables (back-compat / no bound).
+    /// Why: #377.
     pub bail_after_compactions: Option<u32>,
-    /// (#383) Operator-tunable text appended to the compactor's
-    /// system prompt at compaction time. When `Some`, the runtime
-    /// appends it to the base structured-compactor system prompt so
-    /// the compactor model receives operator guidance for slot
-    /// population. When `None`, behavior is unchanged from pre-#383.
-    ///
-    /// Plumbed via `--compactor-custom-instructions` CLI flag from
-    /// the host's `profile.runtime.compaction.custom_instructions`
-    /// (typed field, schema-isolation doctrine: no extras fallback).
+    /// Why: #383.
     pub custom_instructions: Option<String>,
 }
 
 impl CompactionConfig {
-    /// Resolve a CompactionConfig from optional explicit overrides.
-    /// `None` for any field uses the corresponding default (or
-    /// disables the optional trigger). Production callers
-    /// (`runtime/src/lib.rs`) construct via
-    /// `from_overrides_with_bail_and_custom` directly so they can
-    /// thread the (#377) bail bound and (#383) custom instructions;
-    /// this shorter form is kept for test ergonomics where those
-    /// extra fields aren't relevant.
     #[cfg(test)]
     pub fn from_overrides(
         threshold_tokens: Option<u32>,
@@ -418,8 +163,7 @@ impl CompactionConfig {
             threshold_tokens,
             compactor_model,
             threshold_ratio,
-            // (#2808) The compactor's window is resolved at dispatch time by
-            // the host, not derivable from these overrides.
+            // Resolved by the host at dispatch time: #2808.
             CompactionWindows { primary: context_window.map(PrimaryWindow), compactor: None },
             strategy,
             None,
@@ -427,20 +171,7 @@ impl CompactionConfig {
         )
     }
 
-    /// Construct a config that disables compaction by configuration —
-    /// `threshold_tokens: u32::MAX`, no formula trigger, no
-    /// `context_window`, and (#2571) `compactor_model: None`, itself now
-    /// sufficient on its own to keep `needs_compaction` always false. The
-    /// threshold/window belt is kept alongside the identifier suspenders
-    /// deliberately: this helper's whole job is "any config; compaction
-    /// isn't the point of this test," so it stays disabled by every
-    /// mechanism `needs_compaction` has, not just the newest one.
-    /// Test-scoped today: replaces the pre-#482 `Default::default()`
-    /// for tests that want "any config; compaction isn't the point of
-    /// this test." Lift the `#[cfg(test)]` gate if a production
-    /// caller ever needs to disable compaction by explicit
-    /// declaration; until then, keeping it test-scoped avoids a
-    /// public API for a "we picked u32::MAX" semantic.
+    /// Why every disabling mechanism at once: #2571.
     #[cfg(test)]
     pub fn never_compact() -> Self {
         Self {
@@ -455,32 +186,14 @@ impl CompactionConfig {
         }
     }
 
-    /// (#2571) `never_compact()`'s exact shape, except `compactor_model` is
-    /// `Some(DEFAULT_COMPACTOR_MODEL)` instead of `None` — for tests that
-    /// call [`compact`] / [`structured_compact`] DIRECTLY against a mock
-    /// server, bypassing `needs_compaction()`'s own gate entirely. Those
-    /// tests need a real wire model (the request has to go SOMEWHERE for
-    /// the mock to answer); `never_compact()` itself now deliberately
-    /// can't supply one, since `None` is exactly the state #2571 fixed
-    /// `compact`/`structured_compact` to refuse. The disabled threshold/
-    /// window fields are irrelevant once a caller bypasses
-    /// `needs_compaction`, but kept for consistency with `never_compact()`.
+    /// For tests that call `compact`/`structured_compact` directly: #2571.
     #[cfg(test)]
     pub fn never_compact_with_model() -> Self {
         Self { compactor_model: Some(DEFAULT_COMPACTOR_MODEL.to_string()), ..Self::never_compact() }
     }
 
-    /// Full override constructor with custom_instructions. All fields
-    /// accept `Option` — `None` uses defaults (or disables optional
-    /// triggers), EXCEPT `compactor_model` (#2571): `None` there is not a
-    /// default to fill in, it is the host's own report that it loaded
-    /// nothing for this dispatch (`internal.utility` unset, so
-    /// `apply_utility_model` never touched `compactor_model` and the
-    /// residency block never ran — see `dispatch.rs`/`dispatch_internal.rs`).
-    /// Silently substituting [`DEFAULT_COMPACTOR_MODEL`] here would address
-    /// an identifier the host never ensured resident — the exact #1135
-    /// shape #2240/#2536 closed for the other two dispatch-wire sites, one
-    /// binding over. This is the host's choice point.
+    /// `compactor_model: None` is the host's report that it loaded nothing, not a
+    /// default to fill in: #2571.
     pub fn from_overrides_with_bail_and_custom(
         threshold_tokens: Option<u32>,
         compactor_model: Option<String>,
@@ -490,34 +203,13 @@ impl CompactionConfig {
         bail_after_compactions: Option<u32>,
         custom_instructions: Option<String>,
     ) -> Self {
-        // (#482) Resolve the absolute threshold. Precedence:
-        //   1. Explicit `threshold_tokens` from the operator — sovereign.
-        //   2. Explicit `threshold_ratio` + known `context_window` →
-        //      formula value (keeps absolute in sync with formula so
-        //      `needs_compaction`'s "either fires first" semantic
-        //      is unchanged).
-        //   3. Window known but neither explicit threshold set → apply
-        //      `DEFAULT_THRESHOLD_RATIO` against the window — the
-        //      standard host path post-#482; scales with the loaded
-        //      model instead of hardcoding a value regardless of
-        //      envelope.
-        //   4. Nothing known → panic. There is no principled default
-        //      for "compact at N tokens" when N is uncorrelated with
-        //      the model's actual envelope. The CLI-level
-        //      `validate_compaction_cli_inputs` is the public contract
-        //      that rejects this combination at startup; the panic
-        //      here is defense-in-depth for direct callers that
-        //      bypass the validator.
+        // Threshold precedence: #482.
         let context_window = windows.primary.map(|w| w.0);
         let compactor_context_window = windows.compactor.map(|w| w.0);
         let resolved_threshold_tokens = match (threshold_tokens, threshold_ratio, context_window) {
             (Some(t), _, _) => t,
             (None, Some(r), Some(w)) => ((w as f32) * r).floor() as u32,
             (None, None, Some(w)) => ((w as f32) * DEFAULT_THRESHOLD_RATIO).floor() as u32,
-            // `context_window` is None AND no explicit absolute — covers both
-            // (None, None, None) and (None, Some(_), None). The latter is also
-            // a misuse: ratio with no window can't fire the formula trigger
-            // either, so the runtime is left with no path to compact.
             (None, _, None) => panic!(
                 "CompactionConfig::from_overrides_with_bail_and_custom: no principled default \
                  — context_window is None AND no explicit threshold_tokens was supplied. \
@@ -527,10 +219,7 @@ impl CompactionConfig {
         };
         Self {
             threshold_tokens: resolved_threshold_tokens,
-            // (#2571) No fallback: `None` means the host loaded no
-            // compactor for this dispatch, and `needs_compaction` (below)
-            // now treats that as compaction being off, not as license to
-            // invent a model id to address.
+            // No fallback model id: #2571.
             compactor_model,
             compactor_context_window,
             threshold_ratio,
@@ -541,21 +230,7 @@ impl CompactionConfig {
         }
     }
 
-    /// Compute the formula-trigger threshold in tokens, if both
-    /// `threshold_ratio` and `context_window` are configured.
-    /// Returns `None` when the formula trigger is disabled (either
-    /// input absent). The result is the prompt-token level at which
-    /// the formula trigger would fire.
-    /// (#2793) The occupancy at which `needs_compaction` will fire — the
-    /// LOWER of the two independent triggers, since either one firing is
-    /// enough.
-    ///
-    /// Exposed so the loop can answer a question neither trigger can answer
-    /// alone: did the compaction that just ran get the thread BELOW the line
-    /// that summoned it? When it did not, the next turn compacts again on
-    /// the same thread, and the turn after that, with the compactor paid
-    /// every time. That is a distinct, nameable state rather than a slow
-    /// one, and the operator cannot see it from either number in isolation.
+    /// Why the loop needs the lower of the two triggers: #2793.
     pub fn effective_trigger_tokens(&self) -> u32 {
         match self.formula_trigger_tokens() {
             Some(formula) => formula.min(self.threshold_tokens),
@@ -574,31 +249,7 @@ impl CompactionConfig {
     }
 }
 
-/// (MUST FIX 1, #2571 follow-up) The operator-facing disclosure a dispatch
-/// owes at startup when it is about to run with NO compactor bound but a
-/// real compaction trigger configured — either a context window (the
-/// formula/window-derived trigger) or an absolute
-/// `--compact-threshold-tokens` (which needs no window at all; the
-/// original version of this function gated on `context_window` alone and
-/// left exactly that threshold-only mode silent — a dispatch configured
-/// that way is precisely the long dispatch that WOULD have compacted and
-/// now silently doesn't). Before this, an unset `internal.utility` binding
-/// produced no disclosure anywhere — no message, no trajectory event, no
-/// flow record, no envelope field — so a zero compaction count read
-/// identically to "never needed one." A long dispatch would run its
-/// transcript up against the primary model's context with only the
-/// last-resort pre-send bound (#2792) between it and overflow, silently: no
-/// soft trim since #3202, and nothing else in the runtime to catch it.
-///
-/// Pure so `lib.rs`'s actual `eprintln!` is testable without capturing
-/// stderr — call sites just print whatever this returns. `None` only when
-/// compaction IS configured (`compactor_model` is `Some`, nothing to warn
-/// about) — by the time production code reaches this function,
-/// `CompactionConfig::from_overrides_with_bail_and_custom` has already
-/// guaranteed a real trigger exists (either `context_window` or an
-/// explicit `threshold_tokens`; the constructor panics otherwise), so
-/// there is no "nothing was ever going to trigger" case left to stay
-/// silent for.
+/// Why threshold-only mode discloses too: #2571.
 pub fn compactor_disclosure_message(cfg: &CompactionConfig) -> Option<String> {
     if cfg.compactor_model.is_some() {
         return None;
@@ -624,47 +275,13 @@ pub fn compactor_disclosure_message(cfg: &CompactionConfig) -> Option<String> {
     ))
 }
 
-/// (#482) CLI-input validation called from the runtime's `run`
-/// entrypoint before constructing a `CompactionConfig`. The contract:
-/// the runtime needs ONE of
-///   - `--context-window N` (loaded model's `n_ctx`; the host derives
-///     this from the active profile's primary model), or
-///   - `--compact-threshold-tokens N` (operator's explicit absolute
-///     trigger).
-///
-/// Without at least one, there's no principled basis for a default —
-/// pre-#482 the runtime silently fell through to a hardcoded 60K,
-/// which broke on small models (never fires under a 32K window) and
-/// was pathological on large ones (fires at 6% of a 1M window).
-/// Loud-fail here surfaces the misconfiguration at startup rather than
-/// silently mistuning every compaction decision downstream.
-///
-/// On the standard host path (`darkmux dispatch`,
-/// `darkmux lab run`) the host always supplies `--context-window` from
-/// the primary model's `n_ctx`, so this check never fires. It catches
-/// the runtime being invoked without the host (direct `docker run`,
-/// non-darkmux harness) or against a profile that's missing a Primary
-/// model.
-///
-/// Additionally rejects `--compact-threshold-ratio` without
-/// `--context-window`: the formula trigger requires both, and the
-/// operator-supplied ratio is meaningless on its own. Catching it
-/// here gives a targeted operator-actionable message; the constructor
-/// would otherwise panic on the same combination with a less helpful
-/// stack-traced abort.
-///
-/// Returns `Err(msg)` with an operator-actionable message when the
-/// contract is violated; `Ok(())` otherwise.
+/// Why a missing window and threshold is refused: #482.
 pub fn validate_compaction_cli_inputs(
     threshold_tokens: Option<u32>,
     threshold_ratio: Option<f32>,
     context_window: Option<u32>,
 ) -> std::result::Result<(), String> {
-    // Ratio supplied without a window — the formula trigger needs both,
-    // and there's no principled fallback for "ratio-of-unknown".
-    // Checked first because the (None, Some(_), None) case would
-    // otherwise also fail the broader check below with a less
-    // targeted message.
+    // Checked first for a targeted message: #482.
     if threshold_tokens.is_none() && threshold_ratio.is_some() && context_window.is_none() {
         return Err(
             "--compact-threshold-ratio was supplied without --context-window. The \
@@ -698,29 +315,7 @@ pub fn validate_compaction_cli_inputs(
     Ok(())
 }
 
-/// Decide whether the conversation needs compaction before the next
-/// chat() call. True when:
-/// - A compactor is actually configured (#2571 — `cfg.compactor_model` is
-///   `Some`; see that field's doc), AND
-/// - `latest_prompt_tokens` crossed the configured threshold (the most
-///   recent request's input was big), AND
-/// - The conversation is long enough that middle-replace has
-///   something meaningful to replace (head + 1 middle + tail).
-///
-/// (#2571) The `compactor_model` gate is UNCONDITIONAL — checked
-/// regardless of either token trigger's own state — so a profile that
-/// happens to set an explicit `threshold_ratio`/`context_window` (which
-/// the host derives from the profile's default model regardless of
-/// whether a compactor is bound) can never trip the formula trigger into
-/// calling [`compact`] / [`structured_compact`] with nothing to address.
-/// `compact`/`structured_compact` both trust this gate: a caller invoking
-/// either directly without checking `needs_compaction` first gets a loud
-/// `Err` from them, never a silent default. (The gate is written FIRST in
-/// the function body below for readability, not because ordering is
-/// load-bearing — every branch below it already returns `false` on its
-/// own inputs and none of them returns `true` early, so nothing here is
-/// pinned by a test that would catch the gate moving later; only its
-/// unconditional presence is.)
+/// Why the compactor gate is unconditional: #2571.
 pub fn needs_compaction(
     latest_prompt_tokens: u32,
     message_count: usize,
@@ -732,7 +327,6 @@ pub fn needs_compaction(
     if !conversation_long_enough_to_compact(message_count) {
         return false;
     }
-    // Two independent triggers; either fires first wins.
     let absolute_tripped = latest_prompt_tokens >= cfg.threshold_tokens;
     let formula_tripped = cfg
         .formula_trigger_tokens()
@@ -740,62 +334,23 @@ pub fn needs_compaction(
     absolute_tripped || formula_tripped
 }
 
-/// Sanity-check: middle-replace needs `head + 1 middle + tail`
-/// messages to have something meaningful to replace. The compact()
-/// pre-flight uses this independently of any token threshold.
 fn conversation_long_enough_to_compact(message_count: usize) -> bool {
     message_count >= MIN_MESSAGES_TO_COMPACT
 }
 
-/// (#2792) The shortest conversation compaction can act on at all: the
-/// preserved head, at least one middle message to replace, and the preserved
-/// tail. DERIVED from the two `PRESERVE_*` constants rather than restated, so
-/// a change to either cannot leave this behind.
-///
-/// Private: the operator-facing consumer that justified making this public
-/// was the over-window diagnostic, cut from this PR (see the #2792 follow-up).
-/// Kept as a named derivation rather than inlined, because
-/// `conversation_long_enough_to_compact` reads better against a name.
+/// Why: #2792.
 const MIN_MESSAGES_TO_COMPACT: usize = PRESERVE_HEAD + 1 + PRESERVE_TAIL;
 
-/// Snap the middle-replace boundaries off any tool-call/tool-result group
-/// they would otherwise split, growing the summarized middle outward on
-/// either side as needed.
-///
-/// The default boundaries (`PRESERVE_HEAD` head, `PRESERVE_TAIL` tail) are
-/// raw indices with no knowledge of tool-call grouping. Two ways they can
-/// split a group and produce a sequence the chat API rejects with HTTP 400
-/// on the next request:
-///
-/// - **Tail begins on a tool-result** whose parent assistant is in the
-///   replaced middle: after the splice the preserved tail leads with a
-///   `role:"tool"` message that has no preceding assistant `tool_calls`
-///   (an orphaned tool-result). Absorb those leading tool-results into the
-///   middle so they get summarized alongside their parent.
-/// - **Head ends on an assistant carrying `tool_calls`** whose results are
-///   in the replaced middle: the preserved head then ends with a dangling
-///   tool-call and no following tool responses. Absorb that assistant into
-///   the middle too.
-///
-/// Both adjustments only ever GROW the middle (start can decrease, end can
-/// increase), so the middle stays non-empty given the length pre-flight.
-/// In the edge case where the recent tail is entirely tool-results (an
-/// assistant made >= PRESERVE_TAIL parallel calls sitting at the tail), the
-/// tail loop can extend `end` to `n`, folding the whole tail into the summary:
-/// graceful degradation (the summary preserves what tools returned) and the
-/// only correct alternative to the 400.
-/// A conversation with clean boundaries is unchanged (the loops are no-ops).
+/// Why snap the boundaries off tool groups: #1158.
 fn snap_boundaries_off_tool_groups(
     messages: &[Message],
     mut start: usize,
     mut end: usize,
 ) -> (usize, usize) {
     let n = messages.len();
-    // Tail side: pull leading tool-results into the summarized middle.
     while end < n && messages[end].role == "tool" {
         end += 1;
     }
-    // Head side: pull a trailing assistant-with-tool_calls into the middle.
     while start > 0
         && messages[start - 1]
             .tool_calls
@@ -807,14 +362,7 @@ fn snap_boundaries_off_tool_groups(
     (start, end)
 }
 
-/// Apply middle-replace compaction in-place on `messages`.
-///
-/// Sends `messages[PRESERVE_HEAD .. n - PRESERVE_TAIL]` to the
-/// compactor model with a "summarize this excerpt" prompt, then
-/// replaces that slice with a single synthetic user message
-/// containing the summary tagged `[compacted:<generation>]`. Returns the
-/// inserted summary message's char count (#885), so the caller reports the
-/// true length rather than guessing it from a fixed `messages` index.
+/// Returns the inserted summary's char count: #885.
 pub fn compact(
     client: &LmStudioClient,
     messages: &mut Vec<Message>,
@@ -822,11 +370,7 @@ pub fn compact(
     cfg: &CompactionConfig,
     calls: &mut Vec<CompactorCall>,
 ) -> Result<usize> {
-    // (#2571) `needs_compaction` is the ONLY gate every production caller
-    // checks before calling this, and it now refuses whenever
-    // `cfg.compactor_model` is `None`. This is defense-in-depth for any
-    // caller that skips that gate: a loud typed error, never a silent
-    // fallback to an identifier the host never loaded.
+    // Defense in depth behind `needs_compaction`: #2571.
     let compactor_model = cfg.compactor_model.clone().ok_or_else(|| {
         anyhow!(
             "compact() called with no compactor configured (CompactionConfig.compactor_model \
@@ -843,9 +387,6 @@ pub fn compact(
         ));
     }
 
-    // Snap the raw head/tail boundaries off any tool-call group they'd
-    // split, so the preserved tail never leads with an orphaned tool-result
-    // (which the next chat() request rejects with HTTP 400).
     let (middle_start, middle_end) =
         snap_boundaries_off_tool_groups(messages, PRESERVE_HEAD, n - PRESERVE_TAIL);
     let middle_count = middle_end - middle_start;
@@ -853,13 +394,10 @@ pub fn compact(
     let mut middle_messages: Vec<Message> = messages[middle_start..middle_end].to_vec();
 
     let compactor_system = Message::system(NARRATIVE_COMPACTOR_SYSTEM_PROMPT);
-    // (#2808, round 2) MEASURE the framing rather than reserving a constant
-    // for it: build the real user message with an EMPTY excerpt and add the
-    // system prompt. This cannot drift from what is actually sent.
+    // Why measure the framing: #2808.
     let framing_chars = NARRATIVE_COMPACTOR_SYSTEM_PROMPT.len() + narrative_user_message("").len();
 
-    // (#2808) Size the excerpt to the model that has to READ it, not to the
-    // primary's window — and not, as before, to nothing at all.
+    // Sized to the compactor's window: #2808.
     let fit = fit_excerpt_to_compactor(&mut middle_messages, cfg, framing_chars);
     if let Some(fit) = &fit {
         if fit.results_trimmed > 0 || fit.arguments_trimmed > 0 {
@@ -880,13 +418,7 @@ pub fn compact(
         }
     }
     let middle_rendered = render_messages_as_excerpt(&middle_messages);
-    // (#2808 round-2 merge gate) THE REDUCTION GUARD MEASURES AGAINST THE
-    // SPAN BEING REPLACED, not against the elided excerpt the compactor read.
-    // `middle_rendered` is now post-elision, so using it as #1389's
-    // denominator compares the summary to a fraction of what it replaces and
-    // refuses a compaction that would have succeeded. Measured: one 45 KB
-    // tool result, 16,000-token compactor — `None` installed 6,014 chars,
-    // `Some(16000)` refused with "shrank by less than 20% (612 -> 6014)".
+    // Why measured against the replaced span: #2808.
     let middle_span_chars = fit.as_ref().map_or(middle_rendered.len(), |f| f.before_chars);
 
     let compactor_user = Message::user(narrative_user_message(&middle_rendered));
@@ -906,14 +438,7 @@ pub fn compact(
          (preserving {PRESERVE_HEAD} head + {PRESERVE_TAIL} tail)"
     );
 
-    // (#1389 mechanism 2) Retry-within-budget on a degenerate summary. The
-    // narrative path was single-shot pre-#1389: whatever the compactor
-    // returned got installed. Now a summary that is empty / near-empty after
-    // sanitizing is retried ONCE (transient sampling noise), then escalated
-    // via Err rather than installed. This mirrors the structured path's
-    // retry-then-fail contract; the Err propagates through `run_loop`'s `?`
-    // to the dispatch's existing error envelope (no garbage summary is ever
-    // spliced in).
+    // Why one retry, then an error: #1389.
     const MAX_NARRATIVE_ATTEMPTS: u32 = 2;
     let mut attempt: u32 = 0;
     let summary = loop {
@@ -926,13 +451,7 @@ pub fn compact(
             .next()
             .and_then(|c| c.message.content)
             .ok_or_else(|| anyhow!("compactor model returned no content"))?;
-        // (#1389 mechanism 1) Sanitize BEFORE the floor check so the floor
-        // measures the exact text that would be installed, and so no code
-        // path can splice unsanitized text into the rebuilt context. Note
-        // the ordering is NOT a floor-strictness play: sanitizing ADDS ZWSP
-        // chars (which `trim` keeps), marginally inflating the char count
-        // TOWARD passing the floor — an accepted, negligible bias (a summary
-        // within a few ZWSPs of the floor is degenerate either way).
+        // Why sanitize before the floor check: #1389.
         let cleaned = sanitize_compactor_summary(&raw);
         if is_degenerate_summary(&cleaned) {
             if attempt < MAX_NARRATIVE_ATTEMPTS {
@@ -957,18 +476,9 @@ pub fn compact(
         summary.len()
     );
 
-    // (#885) Return the inserted summary message's char count directly so
-    // the caller's observability event reports its true length instead of
-    // guessing it from a fixed `messages` index (which silently misreports
-    // if PRESERVE_HEAD ever changes).
     let replacement_content = format!("[compacted:{generation}] {summary}");
 
-    // (#1389 mechanism 3) Min-reduction guard. If the summary barely shrank
-    // the middle it replaces, discard it and escalate rather than looping
-    // another pass on the same input (re-summarizing identical input yields a
-    // same-size result — a wasted call). `messages` is untouched at this
-    // point, so the Err leaves the conversation intact for the caller's
-    // error path.
+    // Why: #1389.
     if insufficient_reduction(middle_span_chars, replacement_content.len()) {
         return Err(anyhow!(
             "compaction #{generation} shrank the middle by less than {}% \
@@ -987,39 +497,7 @@ pub fn compact(
     Ok(summary_chars)
 }
 
-/// (#372 T2-B) Tier-2 compaction: structured-slot fact extraction.
-///
-/// Same input contract as [`compact`] (the narrative shape today's
-/// runtime uses by default) — `messages` is mutated in place, with
-/// the middle slice REPLACED by a single synthetic SYSTEM-role
-/// message carrying a labeled-markdown rendering of the parsed
-/// structured output. Returns `(StructuredCompactionOutput, summary_chars)`:
-/// the first is what T2-C persists to
-/// `<sandbox>/.darkmux-runtime/compaction-<gen>.json`, the second is the
-/// inserted summary's char count for the caller's observability event (#885).
-///
-/// Strategy:
-/// 1. JSON-mode chat request to `cfg.compactor_model` with system
-///    prompt describing the v0.1 schema.
-/// 2. Parse `choices[0].message.content` as `StructuredCompactionOutput`.
-/// 3. On parse failure: retry ONCE with the same request. Per #354 Q2
-///    (typed-output is the SLM strength regime), a single retry
-///    handles transient sampling noise; two failures means the
-///    compactor model isn't capable of the schema and the operator
-///    should know.
-/// 4. On second failure: return Err with the parse error. T2-C may
-///    later wrap this in a bail-and-reframe path (#352 Step 6); for
-///    now the caller in loop_runner sees the error and the dispatch
-///    fails — better than silent corruption.
-/// 5. Apply per-slot soft caps (defaults from
-///    `default_slot_caps_v0_1()`).
-/// 6. Render to markdown via `render_structured_output_as_markdown`.
-/// 7. Splice middle messages with the synthetic system message.
-///
-/// **Messages NOT mutated on error** — the splice happens AFTER the
-/// successful parse + render so a failed compaction leaves the
-/// conversation intact for the caller's error-handling path (e.g.,
-/// retry with narrative, surface to operator).
+/// Structured-slot fact extraction; `messages` is not mutated on error: #372.
 pub fn structured_compact(
     client: &LmStudioClient,
     messages: &mut Vec<Message>,
@@ -1028,10 +506,7 @@ pub fn structured_compact(
     budget: Option<BudgetSnapshot>,
     calls: &mut Vec<CompactorCall>,
 ) -> Result<(StructuredCompactionOutput, usize)> {
-    // (#2571) Same defense-in-depth gate `compact` applies — see its own
-    // comment. `needs_compaction` already refuses to call either compactor
-    // path when `cfg.compactor_model` is `None`; this is what a caller that
-    // skips that gate hits instead of a silent fallback.
+    // Defense in depth behind `needs_compaction`: #2571.
     let compactor_model = cfg.compactor_model.clone().ok_or_else(|| {
         anyhow!(
             "structured_compact() called with no compactor configured \
@@ -1049,25 +524,14 @@ pub fn structured_compact(
         ));
     }
 
-    // Snap the raw head/tail boundaries off any tool-call group they'd
-    // split, so the preserved tail never leads with an orphaned tool-result
-    // (which the next chat() request rejects with HTTP 400).
     let (middle_start, middle_end) =
         snap_boundaries_off_tool_groups(messages, PRESERVE_HEAD, n - PRESERVE_TAIL);
     let middle_count = middle_end - middle_start;
 
     let mut middle_messages: Vec<Message> = messages[middle_start..middle_end].to_vec();
-    // (#2808 round-2 merge gate) THE COST OF THE SPAN BEING REPLACED, taken
-    // BEFORE any elision. The must-shrink guard below compares the installed
-    // markdown against this. Reading it after the elision compares the
-    // replacement to a fraction of what it replaces, which refuses
-    // compactions that would have succeeded — the same denominator defect the
-    // narrative path had, one guard over.
+    // Measured before any elision: #2808.
     let middle_span_cost = occupancy_cost_of(&middle_messages);
-    // (#2808, round 2) MEASURE the framing rather than reserving a constant
-    // for it. Built from the REAL request builder with an EMPTY excerpt, so
-    // it accounts for the slot schema AND the operator's unbounded
-    // `custom_instructions`, and cannot drift from what is sent.
+    // Why measure the framing with the real request builder: #2808.
     let framing_chars = {
         let probe =
             build_structured_compaction_request(cfg, &compactor_model, generation, middle_count, "");
@@ -1077,8 +541,7 @@ pub fn structured_compact(
             .map(|m| m.content.as_deref().map(str::len).unwrap_or(0))
             .sum::<usize>()
     };
-    // (#2808) Size the excerpt to the model that has to READ it, not to the
-    // primary's window — and not, as before, to nothing at all.
+    // Sized to the compactor's window: #2808.
     if let Some(fit) = fit_excerpt_to_compactor(&mut middle_messages, cfg, framing_chars) {
         if fit.results_trimmed > 0 || fit.arguments_trimmed > 0 {
             eprintln!(
@@ -1112,15 +575,7 @@ pub fn structured_compact(
          summarizing {middle_count} middle messages (preserving {PRESERVE_HEAD} head + {PRESERVE_TAIL} tail)"
     );
 
-    // Attempt 1.
-    //
-    // (#401 layer 1+2 note) Each `call_and_parse` now bundles
-    // lexical-repair + schema-patch internally. So the retry below
-    // is empirically near-useless for the truncation-class failure —
-    // attempt 2 typically produces an identically-truncated output
-    // and the patcher inserts the same defaults. Kept for variance
-    // against transient HTTP / no-content failures (which the
-    // recovery layers can't catch) per the #354 Q2 commitment.
+    // Why keep a retry the repair layers mostly make redundant: #401, #354.
     let parse_result_1 = call_and_parse(client, &request, generation, calls);
     let parsed = match parse_result_1 {
         Ok(out) => out,
@@ -1128,15 +583,7 @@ pub fn structured_compact(
             eprintln!(
                 "darkmux-runtime: tier-2 compaction #{generation} attempt 1 failed: {e1} — retrying once"
             );
-            // Attempt 2 — same request. Per #354 Q2 commitment: one
-            // retry handles transient sampling noise; two failures
-            // means the model genuinely can't produce the schema.
-            // (#905) Acknowledged refinement: this retries on ANY attempt-1
-            // failure, so a deterministic truncation pays a doomed 2nd
-            // 4096-token call. Gating the retry on a transient-vs-deterministic
-            // error kind would need `call_and_parse` to return a typed error;
-            // deferred (the layer-1+2 repair above already salvages most
-            // truncations, so the wasted call is rare in practice).
+            // Retries on any failure, including a deterministic truncation: #905.
             call_and_parse(client, &request, generation, calls).map_err(|e2| {
                 anyhow!("tier-2 compaction failed twice (attempt 1: {e1}; attempt 2: {e2})")
             })?
@@ -1149,19 +596,12 @@ pub fn structured_compact(
         parsed.compaction_metadata.schema_version, parsed.compaction_metadata.generation
     );
 
-    // Per-slot caps (#354 v0.1 table) are already applied: `call_and_parse`
-    // caps before its content check (#3745). T2-C will plumb
-    // operator-overrides via profile config.
+    // Caps are already applied by `call_and_parse`: #3745.
     let mut capped = parsed;
 
-    // (#439) Inject the budget snapshot into compaction_metadata so
-    // the markdown render surfaces it to the model.
+    // Why: #439.
     if let Some(b) = budget {
         capped.compaction_metadata.turns_used = Some(b.turns_used);
-        // (#457) max_turns and max_cumulative_completion_tokens are
-        // now `Option<u32>` on the BudgetSnapshot — pass through
-        // directly so the renderer's `if let (Some, Some)` check
-        // correctly skips lines when the operator hasn't set a cap.
         capped.compaction_metadata.max_turns = b.max_turns;
         capped.compaction_metadata.cumulative_completion_tokens_used =
             Some(b.cumulative_completion_tokens_used);
@@ -1170,108 +610,13 @@ pub fn structured_compact(
         capped.compaction_metadata.max_tokens_per_call = Some(b.max_tokens_per_call);
     }
 
-    // (#1389 mechanism 1) Neutralize any structural delimiter a slot value
-    // echoed (a code fence, a tool-call open marker, the narrative marker),
-    // so the installed SYSTEM message can't prime the next turn into emitting
-    // a fake block. Applied to the fully-rendered markdown: our own template
-    // headers (`###`, `**`) aren't in the delimiter set, so only slot content
-    // is touched.
-    //
-    // (#2793) The FLOOR stays deliberately unapplied here, for the reason
-    // this comment has always given: a fixed char minimum would fight the
-    // #401 parse -> lexical-repair -> schema-patch -> retry chain's
-    // intentional partial-salvage, and would false-positive on the fixed
-    // markdown boilerplate this path always emits.
-    //
-    // The MIN-REDUCTION check is a different question and is now applied
-    // below. It was exempted alongside the floor, but the rationale above
-    // only ever argued the floor's case: a reduction check says nothing
-    // about whether output is degenerate, it says the replacement must be
-    // smaller than what it replaces. The #401 chain does not address that,
-    // and a partial salvage that is genuinely shorter passes it untouched —
-    // only a replacement that FAILS TO SHRINK is refused.
-    //
-    // Measured on a real run (profile strategy `structured-slot`, the one
-    // the shipped `balanced` / `deep` profiles use): 2 of 8 compactions grew
-    // the thread instead of shrinking it — 17,592 -> 18,570 and
-    // 25,410 -> 28,452 tokens. Each cost a compactor call, replaced real
-    // messages with a lossy summary, AND raised occupancy, which guarantees
-    // the next turn compacts too. That is the compaction loop
-    // `MIN_REDUCTION_RATIO`'s own doc warns about, reached by the one path
-    // the guard was not watching.
+    // Why sanitize the rendered markdown, apply no floor, and check reduction: #1389, #2793.
     let markdown = sanitize_compactor_summary(&render_structured_output_as_markdown(
         &capped,
         middle_count,
     ));
-    // Build the synthetic SYSTEM-role replacement message. Per #354
-    // Q3: system-message attention bias keeps the compacted state
-    // load-bearing across subsequent turns. The conversation holds it as
-    // `system`; it sits after the leading system run, so on the wire both
-    // dialects send it as a `user` message with the same text
-    // (`lmstudio::late_system_notes_as_user`, `messages_dialect::conversation`):
-    // Qwen3.5-family templates refuse a system message there.
-    // (#885) Capture the rendered summary's char count before `markdown`
-    // moves into the synthetic message, so the caller reports its true
-    // length rather than reading a fixed `messages` index.
-    // (#2793) Refuse a replacement that would GROW the thread.
-    //
-    // This deliberately does NOT reuse the narrative path's
-    // `insufficient_reduction` / `MIN_REDUCTION_RATIO`, and an earlier
-    // revision of this fix that did was wrong. The two paths' numerators are
-    // not the same kind of string: the narrative replacement carries 14
-    // chars of non-summary framing (`[compacted:N] `), while this path's
-    // rendered markdown carries ~661 — of which ~585 is the #439 BUDGET
-    // BLOCK, pacing text emitted for the model and not a summary of
-    // anything. Charging the compactor for it turned a nominal 20% bar into
-    // `20% + 661/M`: 53% at a 2,000-char middle, 42% at 3,000. Identical
-    // summary content was accepted on the narrative path (31.2% reduction)
-    // and refused here (9.3%) — so "the same threshold" was the opposite of
-    // what the code did.
-    //
-    // Worse, the budget block renders only when `max_turns` is set, so an
-    // unrelated operator knob silently moved the threshold: the same thread
-    // and the same compactor could pass or fail on whether a turn cap was
-    // configured. That fails "the operator never has to wonder where a
-    // decision came from".
-    //
-    // The rule that survives all of it: the installed artifact must cost
-    // LESS than what it replaces, measured on the SAME ruler the rest of the
-    // runtime uses (`occupancy_cost_of`, which mirrors
-    // `loop_runner::measure_request_context`). `markdown` IS the message
-    // spliced in, so if its cost is not lower the thread grows — never worth
-    // a compactor call, a lossy replacement, and higher occupancy.
-    //
-    // A second revision of this guard compared `markdown` against
-    // `middle_rendered`, the excerpt built for the compactor's PROMPT. That
-    // render carries role prefixes, tool-call lines and separators that never
-    // enter the thread, so it overstates the middle by 16-31% on tool-bearing
-    // threads — slack that let a replacement growing the thread by 669 chars
-    // through. Comparing a cost against a render is the same mistake as
-    // comparing two differently-framed strings, one revision on.
-    //
-    // WHAT THIS STILL DOES NOT DO, stated because the previous revision of
-    // this comment claimed otherwise and was wrong: it is NOT immune to the
-    // renderer. `render_structured_output_as_markdown` emits a fixed floor
-    // even with empty slots — measured 76 chars without a budget block and
-    // 656 with one — so a middle cheaper than that floor can never be
-    // replaced, and `runtime.max_turns` moves the floor by 8.6x because the
-    // #439 budget block renders only when a turn cap is set. That coupling is
-    // narrowed, not removed: the affected band is now middles below ~712
-    // chars rather than every middle. It is left in rather than papered over
-    // because the budget block is REAL installed cost — refusing to grow the
-    // thread for it is the correct call.
-    //
-    // and because a refusal here is a RECORDED SKIP rather than a dead
-    // dispatch: both call sites in `loop_runner.rs` match on the result and
-    // emit `compaction.skipped`, leaving the conversation untouched (#2792,
-    // merged). So a turn cap makes small-middle compactions less likely to
-    // HELP; it cannot make them fatal.
-    //
-    // That ordering was load-bearing and is recorded because an earlier
-    // revision of this comment asserted the skip behavior while the tree
-    // still propagated with `?` — before #2792 landed, this band was a
-    // dispatch-killing band, and merging this first would have shipped
-    // exactly that.
+    // Why a SYSTEM-role message: #354. Why compare occupancy costs, not
+    // `insufficient_reduction`, and what that still does not guard: #2793.
     let middle_cost = middle_span_cost;
     if markdown.len() >= middle_cost {
         return Err(anyhow!(
@@ -1297,10 +642,6 @@ pub fn structured_compact(
     Ok((capped, summary_chars))
 }
 
-/// (#381 Independence S1) Build the user message sent to the compactor
-/// model. Extracted from `structured_compact()` so snapshot tests can
-/// pin the template independently of the live LMStudio call path.
-/// Behavior unchanged from the prior inline construction.
 fn build_compactor_user_message(
     generation: u32,
     middle_count: usize,
@@ -1315,17 +656,7 @@ fn build_compactor_user_message(
     )
 }
 
-/// (#381 Independence S1) Build the full `ChatRequest` sent to the
-/// compactor model. Extracted so snapshot tests can pin the wire shape
-/// (model id, hyperparameters, response_format) independently of the
-/// live LMStudio call path. Behavior unchanged from the prior inline
-/// construction.
-///
-/// (#2571) `compactor_model` is now a separate, already-resolved `&str`
-/// parameter rather than read from `cfg.compactor_model` (which is
-/// `Option<String>`) — the caller (`structured_compact`) is the one place
-/// that already unwrapped it, loudly, after checking it against `None`.
-/// Everything else this function needs still comes from `cfg`.
+/// Why the model id is a separate, already-unwrapped parameter: #2571.
 fn build_structured_compaction_request(
     cfg: &CompactionConfig,
     compactor_model: &str,
@@ -1349,25 +680,12 @@ fn build_structured_compaction_request(
         tool_choice: None,
         temperature: 0.1,
         max_tokens: Some(COMPACTOR_OUTPUT_RESERVE_TOKENS),
-        // (#375) Schema-enforced JSON via LMStudio's `json_schema`
-        // response-format. LMStudio's API rejects `"type": "json_object"`
-        // (OpenAI's generic-JSON mode) with `'response_format.type'
-        // must be 'json_schema' or 'text'` — caught by Beat-40 tier-2
-        // smoke. Switching to `json_schema` is strictly BETTER: server
-        // enforces shape, not just validity. #354 Q4 v0.1 was based on
-        // an incorrect assumption about LMStudio's compat; this is the
-        // correct surface.
+        // Why `json_schema`, not `json_object`: #375.
         response_format: Some(structured_output_response_format_schema()),
     }
 }
 
-/// (#375) Build the `response_format` value for LMStudio's
-/// `json_schema` constraint. Mirrors `StructuredCompactionOutput`'s
-/// shape so the server enforces the schema at decode time — stricter
-/// than OpenAI's generic `json_object` mode. Top-level
-/// `additionalProperties: true` preserves the forward-compat
-/// tolerance for unknown fields (#354 Q5 — per-role extensions
-/// deferred to v0.2 may emit fields the schema doesn't yet name).
+/// Why `additionalProperties: true`: #354.
 fn structured_output_response_format_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "json_schema",
@@ -1410,9 +728,6 @@ fn structured_output_response_format_schema() -> serde_json::Value {
     })
 }
 
-/// (#372) System prompt the compactor sees in JSON-mode mode.
-/// Names the v0.1 schema slots + the dot-notation cap table so the
-/// model knows what shape + scale to produce.
 fn structured_compactor_system_prompt() -> &'static str {
     "You are a conversation compactor. You will be given a conversation excerpt \
      and you MUST return JSON conforming to this schema:\n\
@@ -1446,10 +761,6 @@ fn structured_compactor_system_prompt() -> &'static str {
      \"(none)\" or \"N/A\")."
 }
 
-/// (#383) Build the system prompt with operator-tunable custom
-/// instructions appended. When `custom_instructions` is `Some`,
-/// appends the operator's text after a section header. When `None`,
-/// returns the base prompt unchanged (V0 baseline).
 pub fn structured_compactor_system_prompt_with_custom(custom_instructions: Option<&str>) -> String {
     let mut prompt = structured_compactor_system_prompt().to_string();
     if let Some(custom) = custom_instructions {
@@ -1459,32 +770,8 @@ pub fn structured_compactor_system_prompt_with_custom(custom_instructions: Optio
     prompt
 }
 
-/// Helper: make the chat call, parse the assistant content as
-/// StructuredCompactionOutput. Returns Err on HTTP failure, missing
-/// content, JSON parse failure, or (#3745) a reply that parsed but carries
-/// no summary content ([`carries_summary_content`]). Each is retried once by
-/// `structured_compact` and then refused, which the loop records as
-/// `compaction.skipped` with the thread untouched.
-///
-/// (#401) Two-layer recovery:
-///
-/// 1. **Lexical**: [`crate::json_repair::parse_with_repair`] terminates
-///    unterminated strings + balances containers when the compactor
-///    truncated mid-string with runaway `\n` escapes. Lossy at the
-///    truncation point but produces a parseable Value.
-///
-/// 2. **Schema**: when the post-repair Value parses as JSON but is
-///    missing required schema fields (typically `objective` — the
-///    compactor empirically truncates mid-`active_files` before
-///    emitting `objective`), [`patch_missing_required_fields`]
-///    inserts safe defaults and re-deserializes. `truncation_patched`
-///    is set on the metadata so downstream consumers can flag these
-///    compactions for separate analysis.
-///
-/// Both layers preserve the structured-slot data shape — no narrative
-/// fallback, no per-call data-shape branching. Operator's call: keeps
-/// the persistence file (`compaction-N.json`), the replay surface,
-/// and the methodology-research aggregations uniform.
+/// Two recovery layers, lexical then schema, that keep the slot shape: #401.
+/// A reply with no summary content is refused: #3745.
 fn call_and_parse(
     client: &LmStudioClient,
     request: &ChatRequest,
@@ -1501,9 +788,7 @@ fn call_and_parse(
         .ok_or_else(|| anyhow!("compactor returned no choice"))?;
     let content = extract_compactor_content(message)?;
     let mut parsed = parse_compactor_response_content(&content)?;
-    // Per-slot caps (#354 v0.1 table) are applied HERE, before the content
-    // check, so the check reads each slot exactly as it will be installed: a
-    // slot whose text starts past its byte cap is blank once capped (#3745).
+    // Capped before the content check: #3745.
     apply_slot_caps(&mut parsed, &default_slot_caps_v0_1());
     if !carries_summary_content(&parsed) {
         return Err(anyhow!(
@@ -1515,22 +800,7 @@ fn call_and_parse(
     Ok(parsed)
 }
 
-/// (#3745) True when a parsed structured reply says something about the
-/// conversation: at least one slot that [`rendered_slots`] marks as working
-/// memory holds non-blank text the MODEL wrote. A reply that fails this is a
-/// failed compaction, not a small one.
-///
-/// The slots come from the same enumeration the renderer walks, so a slot
-/// added to the installed message is counted here unless it is declared not
-/// to be working memory. Not counted: `phase_id` (rendered, but a label, not
-/// a summary), `compaction_metadata` (provenance copied from the request, and
-/// not a rendered slot), unknown extra keys (serde drops them), and an
-/// `objective` equal to [`PATCHED_OBJECTIVE_SENTINEL`], which the #401 layer-2
-/// patcher wrote, not the model. So `{}`, `{"summary":"ok"}` and a reply cut
-/// right after `{"objective":"` all fail, while any partly filled reply (one
-/// real slot, even with the rest patched in) passes: the #401 partial salvage
-/// is kept, and no length floor is applied, for the reason `structured_compact`
-/// gives for leaving the floor off this path.
+/// What counts as model-written working memory: #3745.
 fn carries_summary_content(out: &StructuredCompactionOutput) -> bool {
     rendered_slots(out)
         .into_iter()
@@ -1540,7 +810,6 @@ fn carries_summary_content(out: &StructuredCompactionOutput) -> bool {
 }
 
 pub(crate) fn parse_compactor_response_content(content: &str) -> Result<StructuredCompactionOutput> {
-    // Layer 1: lexical repair via the generic json_repair module.
     let (value, repaired) = crate::json_repair::parse_with_repair::<serde_json::Value>(content)
         .map_err(|e| {
             anyhow!("parsing compactor JSON failed (even after repair): {e} — content: {content}")
@@ -1553,10 +822,6 @@ pub(crate) fn parse_compactor_response_content(content: &str) -> Result<Structur
         );
     }
 
-    // Layer 2: schema-level patch — fill in safe defaults for missing
-    // required top-level fields. Empirically, when the compactor
-    // truncates mid-`active_files`, only `objective` is missing; the
-    // patcher is general enough to cover other required fields too.
     let (patched_value, was_patched) = patch_missing_required_fields(value);
     if was_patched {
         eprintln!(
@@ -1566,8 +831,7 @@ pub(crate) fn parse_compactor_response_content(content: &str) -> Result<Structur
         );
     }
 
-    // (#3112) Sorted first: which invalid field the error names follows the
-    // object's order, which is the standalone build's in every build.
+    // Why sorted first: #3112.
     let patched_value = crate::key_order::sorted(patched_value);
     let mut out = serde_json::from_value::<StructuredCompactionOutput>(patched_value).map_err(|e| {
         anyhow!(
@@ -1575,11 +839,7 @@ pub(crate) fn parse_compactor_response_content(content: &str) -> Result<Structur
              — content: {content}"
         )
     })?;
-    // (#3074) Two distinct flags, one per repair layer: `lexically_repaired`
-    // (layer 1, a cut-off reply was balanced) and `truncation_patched`
-    // (layer 2, missing required fields got defaults). A summary with a
-    // defaulted `objective` and one with a cut optional slot are different
-    // losses, so they must not read the same.
+    // Why one flag per repair layer: #3074.
     if repaired {
         out.compaction_metadata.lexically_repaired = Some(true);
     }
@@ -1589,45 +849,15 @@ pub(crate) fn parse_compactor_response_content(content: &str) -> Result<Structur
     Ok(out)
 }
 
-/// (#401 layer 2) The `objective` the patcher inserts when the model emitted
-/// none. Model-facing: it is rendered into the installed summary, so its bytes
-/// are unchanged from the literal it replaced.
+/// Model-facing; its bytes are frozen: #401.
 const PATCHED_OBJECTIVE_SENTINEL: &str =
     "(compaction output truncated; objective slot not emitted by model)";
 
-/// (#401 layer 2) Procedural patch for missing required schema fields
-/// on a JSON Value that parses successfully but doesn't match
-/// [`StructuredCompactionOutput`]'s typed shape.
-///
-/// Returns `(patched_value, was_patched)`. `was_patched=true` when at
-/// least one field was inserted; the caller propagates this to the
-/// metadata + stderr observability.
-///
-/// **Defaults inserted:**
-/// - `objective` → sentinel string naming the truncation
-/// - `current_truth` → empty object (sub-fields are all `Option`)
-/// - `compaction_metadata` → minimal default (rarely missing —
-///   compactor emits it first — but defensive)
-/// - Sets `compaction_metadata.truncation_patched = true` when any
-///   patching fired
-///
-/// Optional fields (`completed_decisions`, `errors_to_preserve`, etc.)
-/// are not patched — absence is valid for those.
-///
-/// **Generation in defensive-metadata branch is 0**: when the
-/// compactor's output omitted `compaction_metadata` ENTIRELY (rare —
-/// model emits this slot first), the patcher inserts a default with
-/// `generation: 0`. The runtime knows the real generation at the call
-/// site but threading it through to the patcher would couple this
-/// generic helper to request-side context. The `truncation_patched`
-/// flag is the load-bearing signal for downstream consumers anyway;
-/// the spurious `generation: 0` on the rare path is acceptable noise.
+/// Why only required fields are patched, and why generation 0: #401.
 fn patch_missing_required_fields(mut value: serde_json::Value) -> (serde_json::Value, bool) {
     let mut was_patched = false;
 
     let Some(obj) = value.as_object_mut() else {
-        // Top-level isn't an object — we can't patch; let the caller's
-        // serde_json::from_value bubble the error.
         return (value, false);
     };
 
@@ -1656,7 +886,6 @@ fn patch_missing_required_fields(mut value: serde_json::Value) -> (serde_json::V
         was_patched = true;
     }
 
-    // Flag the metadata so downstream consumers see the marker.
     if was_patched {
         if let Some(meta) = obj
             .get_mut("compaction_metadata")
@@ -1672,15 +901,7 @@ fn patch_missing_required_fields(mut value: serde_json::Value) -> (serde_json::V
     (value, was_patched)
 }
 
-/// (#376) Pull the structured-output JSON string out of a chat-
-/// completion message, with a fallback to `reasoning_content` for
-/// thinking-mode models. Qwen 3.x line, deepseek-r1, and other
-/// thinking-mode utility candidates route their `<think>...</think>`
-/// output into `reasoning_content` rather than `content`. When asked
-/// for JSON-mode output via `response_format: json_schema`, those
-/// models put the JSON THERE, leaving `content` empty (or `None`).
-/// The narrative-compaction path doesn't hit this because it doesn't
-/// enable response_format; tier-2 does.
+/// Why fall back to `reasoning_content`: #376.
 fn extract_compactor_content(message: Message) -> Result<String> {
     let content = message.content.filter(|s| !s.is_empty());
     let reasoning = message.reasoning_content.filter(|s| !s.is_empty());
@@ -1689,10 +910,7 @@ fn extract_compactor_content(message: Message) -> Result<String> {
         .ok_or_else(|| anyhow!("compactor returned no content or reasoning_content"))
 }
 
-/// (#372 T2-B) v0.1 per-slot character caps. T2-C plumbs
-/// operator-overrides via CLI flag; until then this is the only
-/// source the runtime consults. Single source of truth for the v0.1
-/// commitments per #354.
+/// The v0.1 caps: #354.
 pub fn default_slot_caps_v0_1() -> std::collections::BTreeMap<String, u32> {
     let entries: &[(&str, u32)] = &[
         ("objective", 1024),
@@ -1708,28 +926,13 @@ pub fn default_slot_caps_v0_1() -> std::collections::BTreeMap<String, u32> {
     entries.iter().map(|(k, v)| (k.to_string(), *v)).collect()
 }
 
-/// (#372 T2-B) Apply per-slot soft character caps to a parsed
-/// `StructuredCompactionOutput`. Caps are keyed by dot-notation slot
-/// path (`objective`, `current_truth.active_files`, etc.); the
-/// default set is provided by `default_slot_caps_v0_1`.
-///
-/// Truncation is a byte-prefix soft cap (full char-aware cap semantics are
-/// tracked in #354). The cap is measured in bytes, but truncation is clamped
-/// DOWN to the nearest char boundary: `String::truncate` PANICS if the cut
-/// index splits a multibyte codepoint (#873), and slot content is the
-/// compactor model's output — routinely multibyte (CJK / emoji / accents). So
-/// the effective cut is `<= max` bytes, never mid-codepoint.
-///
-/// Slots without a defined cap are left untouched — operators who
-/// haven't tuned them get the compactor's full output.
+/// A byte cap clamped down to a char boundary: #354, #873.
 pub fn apply_slot_caps(
     out: &mut StructuredCompactionOutput,
     caps: &std::collections::BTreeMap<String, u32>,
 ) {
     fn cap(value: &mut String, max: usize) {
         if value.len() > max {
-            // (#873) Clamp the byte cap down to a char boundary — truncating
-            // mid-codepoint panics, and slot content can be multibyte.
             let mut b = max;
             while b > 0 && !value.is_char_boundary(b) {
                 b -= 1;
@@ -1771,17 +974,7 @@ pub fn apply_slot_caps(
     }
 }
 
-/// (#372 T2-B) Render a `StructuredCompactionOutput` as the
-/// labeled-markdown synthetic system message that REPLACES the
-/// compacted middle messages in the agent's conversation. Per #354
-/// Q3: system-message rendering plays to instruction-tuned models'
-/// attention bias — they treat system messages as load-bearing
-/// context, not as new user input requiring response.
-///
-/// Empty optional sections are SKIPPED entirely (no `(none)` noise);
-/// `objective` always renders since it's a required slot. The header
-/// names the count of compacted messages so the agent sees how much
-/// conversation was condensed.
+/// Why a SYSTEM-role render: #354. Empty optional slots are skipped.
 pub fn render_structured_output_as_markdown(
     out: &StructuredCompactionOutput,
     compacted_message_count: usize,
@@ -1791,17 +984,7 @@ pub fn render_structured_output_as_markdown(
         "### Working memory state (compacted from {compacted_message_count} earlier turns)\n\n"
     ));
 
-    // (#439) Dispatch budget — surfaced only when the metadata
-    // carries the snapshot. Pre-#439 metadata + budget-less callers
-    // omit this block entirely (graceful). Phrasing is intentionally
-    // neutral status ("X of N used") rather than urgency-laden to
-    // avoid inducing premature wrap-up.
-    //
-    // (#442) Trailing reminder mirrors the budget-prompt section in
-    // AUTONOMOUS_DISPATCH_PREAMBLE.md — the system-prompt explains
-    // *what* the numbers mean and *how* to reason with them; the
-    // in-compaction block is a compressed reminder so the framing is
-    // reinforced at every compaction.
+    // Why neutral budget wording, and the reminder's source: #439, #442.
     let m = &out.compaction_metadata;
     if let (Some(used), Some(max)) = (m.turns_used, m.max_turns) {
         let remaining = max.saturating_sub(used);
@@ -1840,31 +1023,19 @@ pub fn render_structured_output_as_markdown(
     md
 }
 
-/// (#3745) One slot of a structured summary as the installed message shows it.
 struct RenderedSlot<'a> {
-    /// The bold label the slot renders under.
     heading: &'static str,
-    /// The text follows the label on the same line (`**Label:** text`) rather
-    /// than on the next one.
     inline: bool,
-    /// Whether the slot carries working memory the model wrote. Only these
-    /// count toward [`carries_summary_content`].
+    /// Only these count toward [`carries_summary_content`]: #3745.
     working_memory: bool,
-    /// `None` for an optional slot the reply left out; such a slot is not
-    /// rendered.
     text: Option<&'a str>,
 }
 
-/// (#3745) Every slot the installed summary renders, in render order. The ONE
-/// list both [`render_structured_output_as_markdown`] and
-/// [`carries_summary_content`] read, so the guard cannot drift from what the
-/// model is shown. A new slot goes here, and states whether it is working
-/// memory.
+/// The one slot list the renderer and the content check share: #3745.
 fn rendered_slots(out: &StructuredCompactionOutput) -> [RenderedSlot<'_>; 9] {
     let truth = &out.current_truth;
     let slot = |heading, inline, working_memory, text| RenderedSlot { heading, inline, working_memory, text };
     [
-        // Required: always rendered, even when empty.
         slot("Objective", true, true, Some(out.objective.as_str())),
         slot("Current truth — active files", false, true, truth.active_files.as_deref()),
         slot("Current truth — test outcomes", false, true, truth.test_outcomes.as_deref()),
@@ -1873,36 +1044,12 @@ fn rendered_slots(out: &StructuredCompactionOutput) -> [RenderedSlot<'_>; 9] {
         slot("Errors to preserve", false, true, out.errors_to_preserve.as_deref()),
         slot("Next concrete actions", false, true, out.next_concrete_actions.as_deref()),
         slot("Verify criteria", true, true, out.verify_criteria.as_deref()),
-        // A label naming the phase, not a summary of what happened in it.
         slot("Phase", true, false, out.phase_id.as_deref()),
     ]
 }
 
-/// Render a slice of messages as a plaintext excerpt the compactor
-/// can read. Each message gets a `[role]:` prefix and tool_calls are
-/// serialized in a human-readable form. Tool results are tagged with
-/// the tool name.
-/// (#2793 merge-gate) The occupancy cost of a set of messages, measured the
-/// way the runtime measures it everywhere else.
-///
-/// This MUST stay identical to `loop_runner::measure_request_context`'s
-/// accounting — `content` plus each tool call's `name` + `arguments`, and
-/// nothing else. That function is the instrument behind `needs_compaction`'s
-/// estimate and behind `trajectory.append_compaction`'s `tokens_before` /
-/// `tokens_after`, so it is the ruler that produced the negative-reclaim rows
-/// this fix exists to eliminate.
-///
-/// The first revision of the guard compared against
-/// `render_messages_as_excerpt` instead. That render is built for the
-/// COMPACTOR'S PROMPT: it adds `[role]: ` prefixes, `tool_call:` lines,
-/// `(tool result for: ...)` markers and blank-line separators, none of which
-/// ever enter the thread. It is therefore strictly larger than the cost, and
-/// the difference was slack the guard silently allowed — measured at 16.7% on
-/// a 20-message tool-bearing middle and 31.0% on a 40-message one, enough to
-/// ACCEPT a replacement that grew the thread by 669 chars under
-/// `measure_request_context`. Comparing a cost against a render is the same
-/// class of mistake as comparing two differently-framed strings, which is
-/// what the 20% ratio bar got wrong one revision earlier.
+/// Must stay identical to `loop_runner::measure_request_context`'s accounting,
+/// not the excerpt render: #2793.
 fn occupancy_cost_of(messages: &[Message]) -> usize {
     messages
         .iter()
@@ -1920,64 +1067,23 @@ fn occupancy_cost_of(messages: &[Message]) -> usize {
         .sum()
 }
 
-// ─── (#2808) Bounding the excerpt by the COMPACTOR's own window ──────────
-//
-// `compact()` renders the middle of the thread and posts it to the compactor.
-// Nothing sized that against what the compactor can read, so the
-// small-dedicated-compactor pairing this project's docs recommend — a 4B
-// utility model beside a much larger primary — refused EVERY compaction with
-// HTTP 400 once the thread outgrew it. Measured on the dogfood profile
-// (32,000 primary / 16,000 compactor): 69 consecutive refusals, zero
-// successes, and with compaction dead the thread ran away to 49,000.
-//
-// The failure was silent by construction: each refusal is a
-// `compaction.skipped` record (non-fatal since #2797), so the dispatch keeps
-// running and degrades instead of stopping.
+// Bounding the excerpt by the compactor's own window: #2808.
 
-/// The summary the compactor is asked to GENERATE. Its window has to hold
-/// this alongside the excerpt.
-///
-/// Both compactor requests take their `max_tokens` FROM this constant rather
-/// than repeating the literal. A comment saying "these must move together"
-/// is not a mechanism; one definition is.
+/// Both compactor requests take their `max_tokens` from this: #2808.
 const COMPACTOR_OUTPUT_RESERVE_TOKENS: u32 = 4096;
 
-// (Round-2 merge gate) A FLAT 512-token framing reserve used to live here,
-// doc'd as "rounded generously upward". Measured: the structured path's system
-// prompt plus wrapper is 1,321 characters with NO custom instructions — 480
-// tokens on the ruler below, 94% of the reserve consumed before the operator
-// writes a character. And `custom_instructions` is unbounded free text
-// appended straight onto that system prompt, capped nowhere in the chain. A
-// short paragraph of slot guidance put the assembled request over a
-// 16,000-token window while this code reported `fits() == true` right up to
-// the send: the exact HTTP 400 this fix exists to eliminate, re-introduced by
-// the fix.
-//
-// So the framing is no longer estimated. Each call site builds its REAL
-// request with an EMPTY excerpt and measures it, which cannot drift from what
-// is actually sent, because it is the same builder.
 
-/// Chars-per-token ruler for the excerpt.
-///
-/// Deliberately below chars/4, and for the same measured reason as the
-/// pre-send bound's ruler: an agent transcript is tool results, tool-call
-/// arguments and JSON, which tokenize near 2.9 characters per token, not the
-/// ~3.9 of prose. Erring low here trims a little more than strictly needed;
-/// erring high sends a request the compactor refuses outright.
+/// Why below chars/4: #2808.
 const EXCERPT_CHARS_PER_TOKEN: f64 = 2.75;
 
-/// Floor an individual tool-result body is elided to when the excerpt has to
-/// shrink. Matches the pre-send bound's floor.
 const EXCERPT_MIN_BODY_BYTES: usize = 512;
 
-/// How many characters of rendered excerpt the compactor can actually read.
 fn excerpt_budget_chars(compactor_window: u32, framing_chars: usize) -> usize {
     let usable_tokens = compactor_window.saturating_sub(COMPACTOR_OUTPUT_RESERVE_TOKENS);
     let usable_chars = (usable_tokens as f64 * EXCERPT_CHARS_PER_TOKEN) as usize;
     usable_chars.saturating_sub(framing_chars)
 }
 
-/// Content bytes of a message slice, on the basis `hard_trim_to_fit` counts.
 fn raw_message_bytes(messages: &[Message]) -> usize {
     messages
         .iter()
@@ -1995,28 +1101,16 @@ fn raw_message_bytes(messages: &[Message]) -> usize {
         .sum()
 }
 
-/// What bounding the excerpt did, for the caller's message and records.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExcerptFit {
     pub(crate) window: u32,
     pub(crate) budget_chars: usize,
-    /// The middle as it stood BEFORE any elision. This is the span the summary
-    /// replaces in the thread, so it is the denominator the #1389
-    /// min-reduction guard must use — not the elided excerpt the compactor
-    /// happened to read. Measuring against the elided one turned a compaction
-    /// that succeeded before this fix into a refusal (round-2 merge gate).
+    /// The span the summary replaces, so the min-reduction denominator: #2808.
     pub(crate) before_chars: usize,
     pub(crate) after_chars: usize,
     pub(crate) results_trimmed: usize,
-    /// Tool-CALL arguments elided, counted separately: calling one a "tool
-    /// result" in the operator's message is simply wrong, and the combined
-    /// count did exactly that.
     pub(crate) arguments_trimmed: usize,
-    /// Tool-result bodies still above the floor after the elision. When this
-    /// is non-zero the weight IS in tool results, whatever else the message
-    /// might have been tempted to say.
     pub(crate) bodies_still_large: usize,
-    /// The MEASURED size of everything wrapped around the excerpt.
     pub(crate) framing_chars: usize,
 }
 
@@ -2026,14 +1120,8 @@ impl ExcerptFit {
     }
 }
 
-/// Shrink `middle` in place until the excerpt rendered from it fits the
-/// compactor's own window. `None` when the host resolved no compactor window,
-/// which leaves the excerpt unbounded exactly as before rather than guessing.
-///
-/// Only tool-result BODIES are elided — every message in the span stays, so
-/// the summary still covers the whole middle it is about to replace. Dropping
-/// messages instead would lose them outright: compaction replaces this span,
-/// so anything not summarized is simply gone.
+/// Only tool-result bodies are elided, so every message is still summarized;
+/// `None` leaves the excerpt unbounded: #2808.
 pub(crate) fn fit_excerpt_to_compactor(
     middle: &mut [Message],
     cfg: &CompactionConfig,
@@ -2054,14 +1142,8 @@ pub(crate) fn fit_excerpt_to_compactor(
             framing_chars,
         });
     }
-    // `hard_trim_to_fit` counts raw content bytes; the excerpt adds per-message
-    // framing on top. Subtract the framing so the target it is given is a
-    // target on the thing actually being measured. The framing is invariant
-    // under body trimming — same messages, same roles, same tool names — so
-    // one measurement is enough.
     let framing = before_chars.saturating_sub(raw_message_bytes(middle));
     let raw_target = budget_chars.saturating_sub(framing);
-    // Largest first: the excerpt is a one-off text no later request extends.
     let stats = crate::tool_result_prune::hard_trim_to_fit(
         middle,
         raw_target,
@@ -2069,21 +1151,7 @@ pub(crate) fn fit_excerpt_to_compactor(
         crate::tool_result_prune::TrimOrder::LargestFirst,
     );
 
-    // THE WEIGHT IS NOT ONLY IN TOOL RESULTS (measured on the live dogfood
-    // run). `hard_trim_to_fit` elides `role == "tool"` bodies and nothing
-    // else, so a coder thread whose middle carries a `write` or `edit` call
-    // with a 40 KB file body in its ARGUMENTS stayed far over budget after
-    // eliding everything it could: "excerpt is 48,962 characters after
-    // eliding 5 oversized tool result(s)" against a ~31,000 budget, and
-    // compaction refused every time. Honest refusal is better than an HTTP
-    // 400, but the thread still runs away, which is the outcome #2808 exists
-    // to prevent.
-    //
-    // Tool-call arguments are elided HERE and nowhere else. This is a copy of
-    // the middle that is only ever rendered into a prose excerpt for the
-    // compactor to read — it is never sent as structured `tool_calls`, and
-    // the splice back into the thread uses the ORIGINAL messages — so
-    // truncating an argument here cannot produce malformed JSON on any wire.
+    // Why tool-call arguments are elided here and nowhere else: #2808.
     let results_trimmed = stats.results_trimmed;
     let mut arguments_trimmed = 0usize;
     let mut after_chars = render_messages_as_excerpt(middle).len();
@@ -2126,21 +1194,8 @@ pub(crate) fn fit_excerpt_to_compactor(
     })
 }
 
-/// The error a compaction that still cannot fit returns, phrased so the
-/// operator can act on it.
-///
-/// Before this, the excerpt was posted anyway and the operator saw the
-/// endpoint's own words — "the number of tokens to keep from the initial
-/// prompt is greater than the context length" — naming neither the compactor
-/// nor its window, on a request they never knew was being built. Operator
-/// sovereignty (#44): darkmux knows which model it addressed and how large it
-/// is, so it says so.
+/// Names the compactor and its window: #44, #2808.
 fn excerpt_too_large_error(fit: &ExcerptFit, compactor_model: &str) -> anyhow::Error {
-    // SAY WHICH FACT IS TRUE (round-2 merge gate). When the reserves alone
-    // consume the window there is no excerpt budget at all, and telling the
-    // operator "the weight is not in tool-result bodies" is false — the weight
-    // is irrelevant; the compactor is simply too small to summarize anything.
-    // `budget_chars` is 0 for every window at or below roughly 4,600.
     if fit.budget_chars == 0 {
         return anyhow!(
             "the compactor `{compactor_model}` loads at {} tokens, which its own {}-token \
@@ -2152,12 +1207,7 @@ fn excerpt_too_large_error(fit: &ExcerptFit, compactor_model: &str) -> anyhow::E
             fit.framing_chars,
         );
     }
-    // SAY WHICH FACT IS TRUE. This used to end "The weight is not in
-    // tool-result bodies, so eliding them further will not help" on every
-    // refusal — false whenever a body over the floor was simply declined,
-    // which the review measured with 20 results at the floor against an
-    // 8,000-token window. It also reported elided tool-CALL ARGUMENTS as
-    // "tool result(s)", which they are not.
+    // Why say which fact is true: #2808.
     let why = if fit.bodies_still_large > 0 {
         "some tool-result bodies could not be reduced any further"
     } else {
@@ -2180,8 +1230,6 @@ fn excerpt_too_large_error(fit: &ExcerptFit, compactor_model: &str) -> anyhow::E
     )
 }
 
-/// The narrative compactor's system prompt, hoisted so its size can be
-/// measured against the compactor's window before the excerpt is built.
 const NARRATIVE_COMPACTOR_SYSTEM_PROMPT: &str =
     "You are a conversation compactor. Read the conversation excerpt below \
      and produce a concise summary that preserves: (1) what's been decided, \
@@ -2191,14 +1239,10 @@ const NARRATIVE_COMPACTOR_SYSTEM_PROMPT: &str =
      REPLACES the excerpt in the agent's working memory. Do not editorialize. \
      Do not add framing language. Just the summary.";
 
-/// The narrative compactor's user message. A function so the FRAMING alone
-/// can be measured by passing an empty excerpt.
 fn narrative_user_message(excerpt: &str) -> String {
     format!("Summarize the following conversation excerpt:\n\n---\n{excerpt}\n---\n\nSummary:")
 }
 
-/// The largest tool-call argument string in the span that is not already
-/// elided, as `(message index, call index, length)`.
 fn largest_tool_call_argument(messages: &[Message]) -> Option<(usize, usize, usize)> {
     let mut best: Option<(usize, usize, usize)> = None;
     for (mi, m) in messages.iter().enumerate() {
@@ -2207,15 +1251,7 @@ fn largest_tool_call_argument(messages: &[Message]) -> Option<(usize, usize, usi
         };
         for (ci, c) in calls.iter().enumerate() {
             let len = c.function.arguments.len();
-            // NO SENTINEL SKIP. An earlier revision skipped any argument
-            // containing the marker, which made an argument that merely
-            // MENTIONS it — a model writing back a file it read, or editing
-            // `tool_result_prune.rs` itself — permanently un-elidable.
-            //
-            // Termination does not depend on the skip: `trim_body_to` returns
-            // `Some` only when the result is strictly shorter, and the
-            // `len <= EXCERPT_MIN_BODY_BYTES` break below bounds the descent,
-            // so each iteration strictly reduces one argument toward a floor.
+            // Why no sentinel skip, and why the loop still terminates: #2808.
             if best.is_none() || best.is_some_and(|(_, _, b)| len > b) {
                 best = Some((mi, ci, len));
             }
@@ -2247,27 +1283,8 @@ fn render_messages_as_excerpt(messages: &[Message]) -> String {
     out
 }
 
-// ─── #372 T2-A: structured-slot output schema (#354 v0.1) ──────────
 
-/// Tier-2 compactor output shape. The compactor model returns JSON
-/// matching this struct (via LMStudio `response_format: {type:
-/// "json_object"}`); the runtime parses it, renders to labeled
-/// markdown for the synthetic system message, AND persists the raw
-/// JSON to `<sandbox>/.darkmux-runtime/compaction-<gen>.json` (#352
-/// Step 5 persistence — falls out for free).
-///
-/// Required slots per #354 v0.1 commitments: `objective`,
-/// `current_truth`, `compaction_metadata`. Other slots are optional —
-/// the compactor populates them when the conversation actually has
-/// content for that slot.
-///
-/// Unknown fields are tolerated for forward-compat (#354 Q5: per-role
-/// schema extensions deferred to v0.2; compactor may emit fields the
-/// schema doesn't yet name, runtime ignores them rather than fails).
-///
-/// T2-A ships the SHAPE only; T2-B implements `structured_compact()`
-/// which actually parses these from the compactor's JSON-mode response.
-/// Until then no production code path constructs these — only tests.
+/// Required slots and tolerated unknown fields: #354.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct StructuredCompactionOutput {
     pub objective: String,
@@ -2285,9 +1302,6 @@ pub struct StructuredCompactionOutput {
     pub phase_id: Option<String>,
 }
 
-/// Nested under `StructuredCompactionOutput.current_truth`. Sub-slots
-/// for the dimensions of "what's the agent's working-memory state
-/// right now." All optional — small workloads only have a subset.
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct CurrentTruth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2298,37 +1312,18 @@ pub struct CurrentTruth {
     pub external_state: Option<String>,
 }
 
-/// Provenance metadata the compactor MUST emit so the runtime + any
-/// downstream replayer can reason about which compaction produced
-/// which artifact. `generation` matches the runtime's compaction
-/// counter; `source_message_count` is how many messages the
-/// compactor was asked to summarize (the middle slice size).
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct CompactionMetadata {
     pub schema_version: String,
     pub generation: u32,
     pub source_message_count: u32,
-    /// (#401 layer 2) `Some(true)` when the runtime had to
-    /// procedurally patch missing required fields in the compactor
-    /// output (typically because the compactor truncated mid-string
-    /// after emitting `current_truth` but before `objective`).
-    /// Absent / `None` on clean compactions. Downstream replayers
-    /// and methodology research consumers can flag patched
-    /// compactions for separate analysis without changing the
-    /// data shape.
+    /// Why: #401.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncation_patched: Option<bool>,
-    /// (#3074) `Some(true)` when the compactor's reply was cut off and the
-    /// lexical repair (#401 layer 1) balanced it before it parsed. Distinct
-    /// from `truncation_patched`, which is layer 2 only. Absent otherwise.
+    /// Why distinct from `truncation_patched`: #3074.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lexically_repaired: Option<bool>,
-    /// (#439) Dispatch-budget snapshot at compaction time. Surfaced
-    /// to the model via the synthesized SYSTEM message's markdown
-    /// render so it can pace within bounds + escalate explicitly
-    /// before cap exhaustion. Skip-serialize when None so backwards-
-    /// compatible with pre-#439 compactor outputs in replay /
-    /// methodology archives.
+    /// Why: #439.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turns_used: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2341,22 +1336,14 @@ pub struct CompactionMetadata {
     pub max_tokens_per_call: Option<u32>,
 }
 
-/// (#439) Dispatch-budget snapshot passed from the agent loop into
-/// `structured_compact` so the model sees its remaining budget on
-/// the synthesized SYSTEM compaction message. Wall-clock budget is
-/// deliberately NOT included — empirically models have poor
-/// intuition for seconds-elapsed; token + turn budgets map to units
-/// the model operates in natively.
+/// Why no wall-clock budget: #439.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetSnapshot {
     pub turns_used: u32,
-    /// Operator-set turn cap; `None` = unlimited (no MAX_TURNS bound
-    /// applied). Renderer skips the "turns used / max" line when
-    /// `None` rather than displaying a misleading "0 / 0". (#457)
+    /// Why: #457.
     pub max_turns: Option<u32>,
     pub cumulative_completion_tokens_used: u32,
-    /// Operator-set cumulative-tokens cap; `None` = unlimited.
-    /// Renderer skips the corresponding line when `None`. (#457)
+    /// Why: #457.
     pub max_cumulative_completion_tokens: Option<u32>,
     pub max_tokens_per_call: u32,
 }
@@ -2366,15 +1353,10 @@ mod tests {
     use super::*;
     use crate::test_support::GuardedMockServer;
 
-    // ─── #372 T2-B: structured_compact() end-to-end (mocked LMStudio) ─
 
     use httpmock::prelude::*;
 
     fn chat_response_with_json_content(json_content: &str) -> serde_json::Value {
-        // LMStudio's chat-completion response wraps the assistant's
-        // content (which IS our JSON-mode output) in the standard
-        // OpenAI shape. We're not faking any tool_calls here — the
-        // compactor doesn't use tools.
         serde_json::json!({
             "id": "chatcmpl-compaction-test",
             "object": "chat.completion",
@@ -2396,8 +1378,7 @@ mod tests {
         })
     }
 
-    /// (#2808) Captures the compactor request body. httpmock's matcher is a
-    /// plain `fn` pointer and cannot close over local state.
+    /// httpmock's matcher is a plain `fn` pointer and cannot close over local state.
     static EXCERPT_WIRE: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
         std::sync::OnceLock::new();
 
@@ -2410,8 +1391,7 @@ mod tests {
         true
     }
 
-    /// A middle with tool results paired to their calls, so
-    /// `snap_boundaries_off_tool_groups` leaves the span where we put it.
+    /// Results paired to their calls, so the boundary snap leaves the span in place.
     fn messages_with_a_heavy_tool_middle(body_len: usize) -> Vec<Message> {
         let huge = "x".repeat(body_len);
         let mut v = vec![Message::system("you are an agent"), Message::user("do the thing")];
@@ -2426,18 +1406,7 @@ mod tests {
         v
     }
 
-    /// (#2808) The excerpt must be sized to the model that has to READ it.
-    ///
-    /// `compact()` rendered the whole middle and posted it, bounded by
-    /// nothing. On the dogfood profile — 32,000 primary beside a 16,000
-    /// compactor, which is the small-dedicated-compactor pairing this
-    /// project's docs recommend — that meant a ~30,000-token excerpt into a
-    /// 16,000-token window: HTTP 400, every time, 69 times in a row, zero
-    /// successful compactions. With compaction dead the thread ran away to
-    /// 49,000 against its own 32,000 window.
-    ///
-    /// Asserted on THE WIRE, not on a log line: an implementation that
-    /// measures a copy and posts the original passes any record-only check.
+    /// Asserted on the wire, not on a record: #2808.
     #[test]
     #[serial_test::serial]
     fn a_middle_larger_than_the_compactor_is_elided_before_it_is_sent() {
@@ -2452,7 +1421,6 @@ mod tests {
 
         let mut messages = messages_with_a_heavy_tool_middle(20_000);
         let cfg = CompactionConfig {
-            // Small enough that the 40,000-character middle cannot fit.
             compactor_context_window: Some(8_000),
             ..CompactionConfig::never_compact_with_model()
         };
@@ -2481,18 +1449,13 @@ mod tests {
         );
     }
 
-    /// (#2808) When the weight is NOT in tool-result bodies there is nothing
-    /// to elide, and the operator must be told which model refused and how
-    /// large it is — not handed the endpoint's own words about a request they
-    /// never knew was being built.
+    /// Why: #2808.
     #[test]
     #[serial_test::serial]
     fn an_excerpt_that_cannot_shrink_names_the_compactor_and_its_window() {
         let server = GuardedMockServer::start();
         let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
 
-        // Weight in ASSISTANT content: `hard_trim_to_fit` only elides tool
-        // results, so this span cannot be shrunk.
         let huge = "y".repeat(20_000);
         let mut messages = vec![Message::system("sys"), Message::user("go")];
         for _ in 0..3 {
@@ -2522,8 +1485,6 @@ mod tests {
         );
     }
 
-    /// Middle = one dominant tool result. Returns (messages, original render
-    /// length of the middle span).
     fn one_dominant_result_thread(body_len: usize) -> (Vec<Message>, usize) {
         let huge = "x".repeat(body_len);
         let mut v = vec![Message::system("you are an agent"), Message::user("do the thing")];
@@ -2536,18 +1497,7 @@ mod tests {
         (v, original)
     }
 
-    /// (#2808 round-2 merge gate, half 1 of 2) THE ELISION MUST SPEND THE
-    /// BUDGET IT WAS GIVEN.
-    ///
-    /// `hard_trim_to_fit` cuts largest-body-first and checks the target only
-    /// BETWEEN bodies, so a middle whose weight is ONE large tool result
-    /// overshot catastrophically: measured 45,121 characters against a
-    /// 31,328-character budget reduced to 612 — **2% of the budget used**,
-    /// 98% of the middle discarded where ~30% would have done. The compactor
-    /// was then asked to summarize a middle it had seen a fiftieth of.
-    ///
-    /// A single large tool result is not a corner: it is one `read` of a
-    /// 45 KB file, or one captured test run.
+    /// Why: #2808.
     #[test]
     #[serial_test::serial]
     fn the_elision_spends_the_budget_it_was_given() {
@@ -2575,28 +1525,8 @@ mod tests {
         );
     }
 
-    /// (#2808 round-2 merge gate, half 2 of 2) THE REDUCTION GUARD MUST
-    /// MEASURE THE SPAN BEING REPLACED, NOT THE ELIDED EXCERPT.
-    ///
-    /// Compaction splices the summary in place of the ORIGINAL middle, so
-    /// that is what #1389's min-reduction guard must compare against. Once
-    /// the excerpt is elided for the compactor's benefit, reading
-    /// `middle_rendered` as the denominator compares the summary to a
-    /// fraction of what it replaces and refuses a compaction that would have
-    /// succeeded. Measured on one identical thread and mock response: no
-    /// compactor window installed 6,014 chars; a 16,000-token window refused
-    /// with "shrank the middle by less than 20% (612 -> 6014)".
-    ///
-    /// The refusal is non-fatal (#2797) and does NOT increment
-    /// `consecutive_unproductive_compactions` — that counts only INSTALLED
-    /// compactions — so #2805's escalation never fires on it either. Repeated
-    /// refusals, zero successful compactions, thread runs away: #2808's own
-    /// pathology, reached through its fix, with no HTTP 400 required.
-    ///
-    /// The summary is deliberately sized into the band where the two
-    /// denominators DISAGREE — a big enough reduction against the real span,
-    /// too small against the elided excerpt — so reverting either fix alone
-    /// reds this.
+    /// The summary is sized where the two denominators disagree, so reverting
+    /// either fix alone reds this: #2808.
     #[test]
     #[serial_test::serial]
     fn the_reduction_guard_measures_the_span_being_replaced() {
@@ -2624,20 +1554,7 @@ mod tests {
         assert!(installed > 0, "a summary must actually be installed");
     }
 
-    /// (#2808 round-3) The STRUCTURED path's must-shrink denominator, which
-    /// was vacuous: swapping `middle_span_cost` (captured before elision) for
-    /// `occupancy_cost_of(&middle_messages)` (after it) left all 725 tests
-    /// green. That is the exact defect the round-2 review measured on the
-    /// NARRATIVE side, surviving one guard over because every structured test
-    /// set no compactor window, so the two denominators never diverged.
-    ///
-    /// The replacement is spliced in place of the ORIGINAL middle, so that is
-    /// what it must be cheaper than. Measured against the elided excerpt, a
-    /// real reduction reads as growth and is refused — repeatedly, without
-    /// incrementing the unproductive counter, so #2805 never escalates.
-    ///
-    /// The slot payload is sized into the band where the two denominators
-    /// DISAGREE: comfortably under the real middle, over the elided one.
+    /// The payload is sized where the two denominators disagree: #2808.
     #[test]
     #[serial_test::serial]
     fn the_structured_guard_measures_the_span_being_replaced() {
@@ -2654,16 +1571,7 @@ mod tests {
 
         let (mut messages, original) = one_dominant_result_thread(60_000);
         let cfg = CompactionConfig {
-            // MEASURED, not guessed. The renderer caps the installed markdown
-            // near 5,200 characters whatever the slots hold, so the fixture
-            // cannot make the replacement large — it has to make the ELIDED
-            // excerpt small. At this window the measured numbers are: real
-            // middle 60,012, elided excerpt ~3,900, replacement ~5,234. The
-            // replacement is a genuine reduction against the span it replaces
-            // and reads as growth against the excerpt, which is exactly the
-            // disagreement this pins. Two earlier windows (16,000 then 8,000)
-            // left the two denominators on the same side of the replacement,
-            // and the mutation survived both.
+            // Measured: real middle 60,012, elided excerpt ~3,900, replacement ~5,234.
             compactor_context_window: Some(6_000),
             strategy: CompactionStrategy::StructuredSlot,
             ..CompactionConfig::never_compact_with_model()
@@ -2680,21 +1588,7 @@ mod tests {
         assert!(summary_chars > 0, "a summary must be installed");
     }
 
-    /// (#2808 round-3) THE FRAMING PASSED AT THE CALL SITES MUST BE REAL.
-    ///
-    /// `the_excerpt_budget_shrinks_by_the_framing_it_is_actually_wrapped_in`
-    /// pins the ARITHMETIC — that the helper subtracts what it is handed. It
-    /// says nothing about what the call sites hand it, and setting
-    /// `framing_chars = 0` at EITHER site left all 104 compaction tests
-    /// green. Zero framing means the budget is oversized by the whole system
-    /// prompt, so the assembled request goes over the compactor's window
-    /// while `fits()` reports true — the HTTP 400 this fix exists to remove.
-    ///
-    /// This pins both sites against their own builders.
-    /// The call-site pin: what actually goes ON THE WIRE must fit the
-    /// compactor's window INCLUDING its framing. A call site passing zero
-    /// framing budgets an excerpt that is too big by exactly the system
-    /// prompt, and only a wire assertion can see that.
+    /// Pins both call sites' framing on the wire: #2808.
     #[test]
     #[serial_test::serial]
     fn the_narrative_call_site_budgets_for_its_own_framing() {
@@ -2726,8 +1620,6 @@ mod tests {
             .map(|m| m["content"].as_str().map(str::len).unwrap_or(0))
             .sum();
 
-        // Everything the compactor must read, against everything its window
-        // leaves once its own summary is reserved.
         let usable = ((window - COMPACTOR_OUTPUT_RESERVE_TOKENS) as f64
             * EXCERPT_CHARS_PER_TOKEN) as usize;
         assert!(
@@ -2752,7 +1644,6 @@ mod tests {
 
     #[test]
     fn both_call_sites_measure_their_real_framing() {
-        // Narrative: system prompt + the user wrapper around an empty excerpt.
         let narrative = NARRATIVE_COMPACTOR_SYSTEM_PROMPT.len() + narrative_user_message("").len();
         assert!(
             narrative > 500,
@@ -2763,9 +1654,6 @@ mod tests {
             "the wrapper must be measurable independently of the excerpt"
         );
 
-        // Structured: the REAL request builder with an empty excerpt, which is
-        // what makes the slot schema and the operator's custom instructions
-        // part of the measurement.
         let bare = CompactionConfig {
             strategy: CompactionStrategy::StructuredSlot,
             ..CompactionConfig::never_compact_with_model()
@@ -2783,8 +1671,6 @@ mod tests {
             "the structured framing is a slot schema plus a prompt, not zero: {structured}"
         );
 
-        // And the operator's unbounded custom instructions are INSIDE it —
-        // the specific thing a flat reserve could not account for.
         let guided = CompactionConfig {
             custom_instructions: Some("g".repeat(3_000)),
             ..bare.clone()
@@ -2796,14 +1682,7 @@ mod tests {
         );
     }
 
-    /// (#2808 round-3) The argument loop's FLOOR is a real behavior guard.
-    ///
-    /// Without it, `allowed = len - overshoot` underflows to 0 when one
-    /// argument cannot absorb the whole overshoot, `trim_body_to` declines a
-    /// floor under 200, the loop breaks, and a middle the floor would have
-    /// fit is refused instead. The existing argument test uses a single 40 KB
-    /// argument where `len - overshoot` sits far above the floor, so it
-    /// cannot see this.
+    /// Why: #2808.
     #[test]
     fn the_argument_floor_lets_several_small_arguments_share_the_overshoot() {
         let arg = |n: usize| {
@@ -2842,11 +1721,7 @@ mod tests {
         );
     }
 
-    /// (#2808 round-3) An argument that merely MENTIONS the elision marker
-    /// must still be elidable. A model writing back a file it read — or
-    /// editing `tool_result_prune.rs` itself — puts that string in a
-    /// tool-call argument, and skipping such arguments made them permanently
-    /// untouchable.
+    /// Why: #2808.
     #[test]
     fn an_argument_that_mentions_the_marker_is_still_elidable() {
         let sentinel = crate::tool_result_prune::TOOL_RESULT_TRIM_MARKER_SENTINEL;
@@ -2883,24 +1758,7 @@ mod tests {
         );
     }
 
-    /// (#2808 round-3) THE BOUND MUST WORK ON A MIDDLE WHOSE RESULTS WERE
-    /// ALREADY ELIDED ONCE.
-    ///
-    /// The soft trim (#1391, removed in #3202) stamped the elision sentinel on
-    /// every result over 4,000 bytes; the pre-send bound (#2792) still stamps
-    /// it on what it elides. `trim_body_to` once refused any sentinel-bearing
-    /// body outright, so by the time compaction ran, the entire middle was
-    /// untouchable to the hard bound.
-    ///
-    /// The result was the bound reporting "the weight is not in tool-result
-    /// bodies" about a middle that was ~100% tool-result bodies, and refusing
-    /// — non-fatally, without incrementing the unproductive counter, so #2805
-    /// never escalates and the thread runs away. That is #2808's own outcome,
-    /// reached through its fix, on the modal long-agentic shape.
-    ///
-    /// EVERY fixture in this arc built its middle fresh, so none of them ever
-    /// handed the bound a sentinel-bearing body. This one elides each result
-    /// once first.
+    /// Each result is elided once before the bound sees it: #2808.
     #[test]
     fn a_middle_already_elided_once_is_still_elided_to_fit() {
         let body = "q".repeat(6_000);
@@ -2942,20 +1800,13 @@ mod tests {
         );
     }
 
-    /// (#2808 round-3) The STRUCTURED path's refusal guard, which was
-    /// vacuous: deleting `if !fit.fits() { return Err(...) }` from
-    /// `structured_compact` left all 104 compaction tests green. The one
-    /// structured test in the arc drove a SHRINKABLE middle and discarded the
-    /// result. With the guard gone an unshrinkable excerpt is posted and the
-    /// compactor answers HTTP 400 — the original #2808 symptom, on the
-    /// strategy the shipped `balanced` and `deep` profiles select.
+    /// Why: #2808.
     #[test]
     #[serial_test::serial]
     fn the_structured_path_refuses_an_excerpt_it_cannot_shrink() {
         let server = GuardedMockServer::start();
         let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
 
-        // Weight in ASSISTANT content: nothing the elision can touch.
         let huge = "y".repeat(20_000);
         let mut messages = vec![Message::system("sys"), Message::user("go")];
         for _ in 0..3 {
@@ -2975,18 +1826,7 @@ mod tests {
         assert!(err.to_string().contains("8000"), "must name the window: {err}");
     }
 
-    /// (#2808, found by the live run) THE WEIGHT IS NOT ONLY IN TOOL RESULTS.
-    ///
-    /// `hard_trim_to_fit` elides `role == "tool"` bodies and nothing else. A
-    /// coder thread whose middle carries a `write` or `edit` call with a large
-    /// file body in its ARGUMENTS stayed far over budget after eliding
-    /// everything it could — measured on the dogfood run: "excerpt is 48,962
-    /// characters after eliding 5 oversized tool result(s)" against a ~31,000
-    /// budget, refused every time. An honest refusal beats an HTTP 400, but
-    /// the thread still runs away, which is the outcome #2808 exists to stop.
-    ///
-    /// Every unit test here used tool RESULTS, so all of them passed while
-    /// this shape was broken. It took a real dispatch to surface.
+    /// Why: #2808.
     #[test]
     fn a_middle_whose_weight_is_tool_call_arguments_is_elided_too() {
         let huge = "z".repeat(40_000);
@@ -3039,16 +1879,7 @@ mod tests {
         );
     }
 
-    /// (#2808 round-2 merge gate) The framing reserve must be MEASURED.
-    ///
-    /// A flat 512-token reserve was doc'd as "rounded generously upward".
-    /// Measured, the structured path's system prompt plus wrapper is 1,321
-    /// characters — 480 tokens on this ruler — with NO custom instructions.
-    /// And `custom_instructions` is unbounded operator free text appended to
-    /// that system prompt. With a short paragraph of slot guidance the
-    /// assembled request went OVER a 16,000-token window while
-    /// `fit_excerpt_to_compactor` reported `fits() == true` right up to the
-    /// send: the HTTP 400 this fix exists to eliminate, re-introduced by it.
+    /// Why: #2808.
     #[test]
     fn the_excerpt_budget_shrinks_by_the_framing_it_is_actually_wrapped_in() {
         let bare = excerpt_budget_chars(16_000, 0);
@@ -3066,8 +1897,6 @@ mod tests {
             "including the operator's unbounded custom instructions"
         );
 
-        // And the whole window can be consumed by the reserves alone, which
-        // must not be reported as a tool-result problem.
         assert_eq!(
             excerpt_budget_chars(4_096, 0),
             0,
@@ -3075,11 +1904,7 @@ mod tests {
         );
     }
 
-    /// (#2808 round-2 merge gate) THE STRUCTURED PATH'S COPY OF THE BOUND WAS
-    /// UNPINNED. Deleting it wholesale left all 714 tests green — every test
-    /// exercised `compact()`, none touched `structured_compact()`. It is also
-    /// the path whose framing is largest, so it is the half that most needed
-    /// a test.
+    /// Why: #2808.
     #[test]
     #[serial_test::serial]
     fn the_structured_path_elides_its_excerpt_before_it_is_sent() {
@@ -3129,9 +1954,7 @@ mod tests {
         true
     }
 
-    /// (#2808) No resolved compactor window ⇒ unbounded, exactly as before.
-    /// The bound is not allowed to invent a window and start refusing
-    /// compactions on hosts that never told the runtime one.
+    /// Why: #2808.
     #[test]
     fn with_no_compactor_window_the_excerpt_is_left_alone() {
         let mut middle = messages_with_a_heavy_tool_middle(20_000);
@@ -3150,15 +1973,7 @@ mod tests {
     }
 
     fn dummy_messages_long_enough_to_compact() -> Vec<Message> {
-        // PRESERVE_HEAD=2 + 1 middle + PRESERVE_TAIL=4 = 7 minimum.
-        // Use 10 to make middle = 4 messages (so we can confirm splice).
-        //
-        // (#1389) The middle-region messages carry LONG content so the
-        // narrative path's min-reduction guard (a real summary must shrink
-        // the middle by >= MIN_REDUCTION_RATIO) is satisfiable with a
-        // realistic summary. Content size is irrelevant to the structured
-        // tests' splice-count / rollback assertions, so enlarging it is safe
-        // across every consumer of this helper.
+        // Long middle content so the narrative min-reduction guard is satisfiable: #1389.
         let filler = "detailed step output ".repeat(30); // ~630 chars each
         vec![
             Message::system("you are an agent"),
@@ -3174,22 +1989,11 @@ mod tests {
         ]
     }
 
-    /// (#2793) A structured compaction whose rendered replacement is NOT
-    /// smaller than the middle it replaces must be refused, not installed.
-    ///
-    /// Measured on a real run using the `structured-slot` strategy — the one
-    /// the shipped `balanced` and `deep` profiles select — 2 of 8 compactions
-    /// GREW the thread (17,592 -> 18,570 and 25,410 -> 28,452 tokens). Each
-    /// paid a compactor call, replaced real messages with a lossy summary,
-    /// and raised occupancy, which guarantees the next turn compacts too.
-    /// The narrative path had guarded this since #1389; the structured path
-    /// was exempted alongside the (correctly exempted) length FLOOR.
+    /// Why: #2793.
     #[test]
     #[serial_test::serial]
     fn structured_compact_refuses_a_replacement_that_does_not_shrink_the_middle() {
         let server = GuardedMockServer::start();
-        // Slot values far larger than the middle they would replace — the
-        // shape that produced a negative reduction on the real run.
         let bloat = "verbose restatement of everything that happened ".repeat(200);
         let body = format!(
             r#"{{"objective":"{bloat}","current_truth":{{"active_files":"{bloat}"}},"compaction_metadata":{{"schema_version":"0.1","generation":9,"source_message_count":4}}}}"#
@@ -3215,7 +2019,6 @@ mod tests {
             "the refusal must name what it refused, got: {msg}"
         );
 
-        // The function's own contract: messages are NOT mutated on error.
         assert_eq!(
             messages.len(),
             before.len(),
@@ -3228,8 +2031,6 @@ mod tests {
         );
     }
 
-    /// A thread whose compactable middle costs `per_msg * 4` chars. Sized
-    /// deliberately: see `..._in_the_band_the_old_ratio_bar_would_have_refused`.
     fn messages_with_middle_cost(per_msg: usize) -> Vec<Message> {
         let filler = "m".repeat(per_msg);
         vec![
@@ -3246,19 +2047,7 @@ mod tests {
         ]
     }
 
-    /// (#2793 round-3) Distinguish the COST rule from the ROUND-2 RENDER
-    /// rule, which nothing else did — swapping `occupancy_cost_of(..)` back
-    /// to `middle_rendered.len()` left the whole suite green, caught only by
-    /// a dead-code lint that any revert keeping the function referenced
-    /// would evade.
-    ///
-    /// A tool-bearing middle is what separates them: `render_messages_as_excerpt`
-    /// adds `[role]: ` prefixes, a `tool_call:` line and a
-    /// `(tool result for: ...)` marker per message, none of which enter the
-    /// thread, so the render overstates the cost by 16-31% on this shape.
-    /// Sized so the replacement sits BETWEEN the two — above the true cost
-    /// (must refuse) and below the inflated render (the round-2 rule would
-    /// have installed it, growing the thread).
+    /// The replacement sits between the true cost and the inflated render: #2793.
     #[test]
     #[serial_test::serial]
     fn a_tool_bearing_middle_refuses_on_cost_where_the_render_rule_would_have_installed() {
@@ -3296,17 +2085,13 @@ mod tests {
         let cost = occupancy_cost_of(middle);
         let rendered = render_messages_as_excerpt(middle).len();
 
-        // The premise: the two rulers genuinely disagree on this shape.
-        // Measured for this fixture: cost 92, rendered 226 — the render is
-        // 2.5x the cost because tool-call framing dominates when message
-        // content is short.
+        // Measured for this fixture: cost 92, rendered 226.
         assert!(
             rendered > cost * 2,
             "the render must substantially overstate a tool-bearing middle for \
              this test to separate the rules: rendered={rendered} cost={cost}"
         );
 
-        // A compactor output that lands BETWEEN the two rulers.
         let server = GuardedMockServer::start();
         let body = format!(
             r#"{{"objective":"{}","current_truth":{{"active_files":"x.ts"}},"compaction_metadata":{{"schema_version":"0.1","generation":13,"source_message_count":2}}}}"#,
@@ -3340,16 +2125,7 @@ mod tests {
         assert_eq!(msgs.len(), messages.len(), "refusal must not mutate the thread");
     }
 
-    /// (#2793 round-3) The "MUST stay identical" invariant between
-    /// `occupancy_cost_of` and `loop_runner::measure_request_context` is a
-    /// claim in a doc comment and nothing enforced it. Both directions of
-    /// drift were shown to leave the whole suite green: dropping the
-    /// tool-call term here, and adding `reasoning_content` to the twin —
-    /// the likelier drift, given thinking models. `loop_runner.rs` is not in
-    /// this PR's diff, so the in-diff mutation job would not have caught it
-    /// either.
-    ///
-    /// The corpus exercises every field either function could disagree on.
+    /// Pins the "must stay identical" invariant in both directions: #2793.
     #[test]
     fn occupancy_cost_matches_the_runtime_ruler_field_for_field() {
         let msgs = vec![
@@ -3369,8 +2145,7 @@ mod tests {
                 }]),
                 tool_call_id: None,
                 name: None,
-                // Set deliberately: neither ruler counts it, and a drift that
-                // starts counting it is the realistic one.
+                // Counted by neither ruler; a drift that starts counting it is the realistic one.
                 reasoning_content: Some("a long private reasoning trace".into()),
             },
             Message::tool_result("call_1", "read", "the file contents"),
@@ -3394,35 +2169,12 @@ mod tests {
         );
     }
 
-    /// (#2793 merge-gate) The test that tells the NEW rule apart from the OLD
-    /// one. Without a fixture inside the band where the two disagree, the
-    /// whole change reverts with the suite green — which is exactly what the
-    /// first attempt at this test did (it sat at 56.5% reduction, accepted by
-    /// both rules).
-    ///
-    /// Sized so the two verdicts diverge, with the production render (budget
-    /// block present, ~656 chars of framing):
-    ///
-    /// ```text
-    ///   middle cost      = 1880   (what the thread actually pays)
-    ///   middle rendered  = 1920   (the compactor-prompt excerpt)
-    ///   markdown         = 1722   (slot caps bound it here)
-    ///
-    ///   OLD (ratio vs rendered): refuse when md > 0.8 * 1920 = 1536  -> REFUSES
-    ///   NEW (cost vs cost):      accept when md < 1880               -> ACCEPTS
-    /// ```
-    ///
-    /// The compaction genuinely shrinks the thread by 158 chars and the old
-    /// bar threw it away, because it charged the compactor for render framing
-    /// the thread never pays. Red-prove by restoring
-    /// `insufficient_reduction(middle_rendered.len(), markdown.len())` — NOT
-    /// by deleting the guard, which can never redden an accept-test.
+    /// Red-prove by restoring `insufficient_reduction(middle_rendered.len(),
+    /// markdown.len())`, not by deleting the guard: #2793.
     #[test]
     #[serial_test::serial]
     fn structured_compact_installs_a_shrink_in_the_band_the_old_ratio_bar_would_have_refused() {
         let server = GuardedMockServer::start();
-        // Enough slot content to hit the cap, so `markdown` lands at its
-        // ceiling rather than varying with wording.
         let body_text = "concise but not tiny restatement ".repeat(65);
         let body = format!(
             r#"{{"objective":"{body_text}","current_truth":{{"active_files":"a.ts"}},"compaction_metadata":{{"schema_version":"0.1","generation":11,"source_message_count":4}}}}"#
@@ -3455,8 +2207,6 @@ mod tests {
 
         assert!(messages.len() < original_len, "the middle must have been replaced");
 
-        // The fixture must actually sit in the disputed band, else this test
-        // pins nothing. Asserted rather than trusted to a comment.
         assert!(
             summary_chars < middle_cost,
             "must shrink on the COST ruler: {summary_chars} vs {middle_cost}"
@@ -3469,11 +2219,7 @@ mod tests {
         );
     }
 
-    /// (#2793 merge-gate) The production render path — with a budget block —
-    /// is the one that actually ships, and every existing structured test
-    /// passes `budget: None`, which renders ~76 chars of framing instead of
-    /// the ~661 production emits whenever `max_turns` is set. Exercise the
-    /// real shape so the guard is pinned against what operators run.
+    /// The production render, with a budget block: #2793.
     #[test]
     #[serial_test::serial]
     fn structured_compact_guard_holds_on_the_production_render_with_a_budget_block() {
@@ -3509,13 +2255,7 @@ mod tests {
             "a refused compaction must leave the conversation intact"
         );
 
-        // (#2793 merge-gate) Pin the PREMISE, not just the verdict. This test
-        // exists to exercise the production render — the one with the #439
-        // budget block, ~656 chars of framing rather than the ~76 that
-        // `budget: None` produces. Without this assertion the fixture could
-        // silently degrade to the no-budget shape (the block renders only
-        // when BOTH `turns_used` and `max_turns` are Some) and the test would
-        // stay green while testing the thing it was written to avoid.
+        // Pins the premise: the budget block rendered: #2793.
         let reported: usize = msg
             .split("-> a ")
             .nth(1)
@@ -3533,13 +2273,7 @@ mod tests {
     #[serial_test::serial]
     fn structured_compact_happy_path_splices_synthetic_system_message() {
         let server = GuardedMockServer::start();
-        // (#381 Independence S1) `body_contains` ties this integration
-        // path to the extracted `build_compactor_user_message` helper.
-        // Without it, a future refactor could leave the helper +
-        // snapshot tests intact while `structured_compact()` builds
-        // its request inline with different wording, and CI stays
-        // green. The match string is the helper's literal opening
-        // phrase — distinct enough that any drift fails this mock.
+        // Ties this path to `build_compactor_user_message`'s wording: #381.
         let mock = server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/chat/completions")
@@ -3559,19 +2293,12 @@ mod tests {
         let (out, summary_chars) = structured_compact(&client, &mut messages, 7, &cfg, None, &mut Vec::new())
             .expect("happy path returns parsed output");
 
-        // Confirms the mock actually matched — proving the wire body
-        // carried the helper's signature phrase.
         mock.assert_hits(1);
 
-        // Assert parsed output is what we expected.
         assert_eq!(out.objective, "audit refresh-token");
         assert_eq!(out.compaction_metadata.generation, 7);
 
-        // Assert messages were spliced: head + 1 synthetic system + tail
-        // = 2 + 1 + 4 = 7 messages (down from original 10).
         assert_eq!(messages.len(), original_len - (10 - 7));
-        // The synthetic message is at PRESERVE_HEAD position and is
-        // SYSTEM-role (per #354 Q3 attention-bias rationale).
         assert_eq!(messages[PRESERVE_HEAD].role, "system");
         let content = messages[PRESERVE_HEAD]
             .content
@@ -3579,29 +2306,14 @@ mod tests {
             .expect("content set");
         assert!(content.contains("Working memory state"));
         assert!(content.contains("audit refresh-token"));
-        // (#885) The returned summary_chars is the inserted summary's
-        // ACTUAL length, not a guess at a fixed index — it must equal the
-        // spliced message's content length.
         assert_eq!(summary_chars, content.len());
     }
 
-    /// Compaction must not orphan a tool-result at the preserved-tail
-    /// boundary. The head/tail slices are FIXED counts (PRESERVE_HEAD /
-    /// PRESERVE_TAIL); without boundary-snapping, a tail that begins on a
-    /// `role:"tool"` result whose parent assistant is in the replaced middle
-    /// leaves an orphaned tool message, and the next chat() request 400s.
-    /// `snap_boundaries_off_tool_groups` absorbs such leading tool-results
-    /// (and a trailing assistant-with-tool_calls on the head side) into the
-    /// summarized middle. This regression test drives the exact orphaning
-    /// layout and asserts the no-orphan invariant holds after compaction.
+    /// Why: #1158.
     #[test]
     #[serial_test::serial]
     fn compact_tail_boundary_orphans_tool_result() {
         let server = GuardedMockServer::start();
-        // (#1389) A realistic summary that clears the degenerate floor; the
-        // middle messages below carry long content so the min-reduction guard
-        // is satisfied (this test's subject is the orphan invariant, not the
-        // guards, so the fixtures are sized to pass them).
         let _mock = server.mock(|when, then| {
             when.method(POST).path("/v1/chat/completions");
             then.status(200).json_body(chat_response_with_json_content(
@@ -3614,10 +2326,7 @@ mod tests {
         let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
         let middle_filler = "inspected the tokenizer boundary handling ".repeat(15);
 
-        // n = 8. Raw middle = [2..4]; raw tail = [4,5,6,7].
-        // index 3: assistant WITH tool_calls id="call_A" (raw middle).
-        // index 4: tool-result for "call_A" (raw tail[0]) -> would be orphaned
-        // if the boundary weren't snapped outward to absorb it.
+        // Index 4 is the result for index 3's call and would be orphaned unsnapped.
         let assistant_with_call = Message {
             role: "assistant".into(),
             content: Some("calling read".into()),
@@ -3656,8 +2365,6 @@ mod tests {
         compact(&client, &mut messages, 1, &CompactionConfig::never_compact_with_model(), &mut Vec::new())
             .expect("compaction succeeds");
 
-        // Invariant: every tool-result is immediately preceded by an
-        // assistant whose tool_calls include its tool_call_id.
         let orphans: Vec<usize> = messages
             .iter()
             .enumerate()
@@ -3684,18 +2391,11 @@ mod tests {
         );
     }
 
-    /// (#885) The narrative `compact` path is the DEFAULT strategy, so its
-    /// summary_chars contract gets its own regression guard: the returned
-    /// count must equal the inserted `[compacted:N] …` message's actual
-    /// length (prefix included), not a guess at a fixed index.
+    /// Why: #885.
     #[test]
     #[serial_test::serial]
     fn compact_returns_inserted_summary_char_count() {
         let server = GuardedMockServer::start();
-        // (#1389) >= MIN_SUMMARY_CHARS and no structural delimiters, so it
-        // clears the degenerate-summary floor and passes through the
-        // sanitizer unchanged; the enlarged middle (see the helper) clears
-        // the min-reduction guard.
         let summary = "Decided to refactor the auth module into a dedicated crate. \
                        Ran cargo test and cargo clippy, both passed clean. Next: wire \
                        the new crate into the workspace manifest, update the two call \
@@ -3714,15 +2414,11 @@ mod tests {
             .expect("narrative compaction returns the summary char count");
         mock.assert_hits(1);
 
-        // The returned count is the inserted message's ACTUAL length, not a
-        // fixed-index guess — it must equal the spliced message's content.
         let inserted = messages[PRESERVE_HEAD]
             .content
             .as_ref()
             .expect("inserted summary has content");
         assert_eq!(summary_chars, inserted.len());
-        // And it includes the `[compacted:N] ` prefix (the full synthetic
-        // message, not the bare model summary).
         assert!(inserted.starts_with("[compacted:3] "));
         assert!(summary_chars > summary.len());
     }
@@ -3731,23 +2427,7 @@ mod tests {
     #[serial_test::serial]
     fn structured_compact_retries_once_on_parse_fail() {
         let server = GuardedMockServer::start();
-        // Use two mocks: first call returns malformed JSON, second
-        // returns valid. httpmock plays them in declaration order
-        // when paths match (assuming hits accumulate); to make
-        // ordering explicit we use a counter via body-contains or
-        // a single mock that returns different things by call count.
-        // Easier: simulate with a stateful mock would be complex;
-        // use two distinct mocks differentiated by body content
-        // matching for now.
-        //
-        // For T2-B simplicity: we test "compactor returned malformed
-        // JSON on first call, valid on retry, structured_compact
-        // succeeds" via a Mutex<u32> counter pattern would need more
-        // infra. For now, test the RETRY HAPPENS by mocking just
-        // ONE mock that returns malformed and asserting the function
-        // makes >1 calls (retry attempt). End-to-end success-with-
-        // retry is covered by the bail test (which proves both
-        // attempts ran when both failed).
+        // One mock that always fails, so the test proves the retry ran.
         let mock = server.mock(|when, then| {
             when.method(POST).path("/v1/chat/completions");
             then.status(200).json_body(chat_response_with_json_content(
@@ -3761,7 +2441,6 @@ mod tests {
 
         let result = structured_compact(&client, &mut messages, 1, &cfg, None, &mut Vec::new());
         assert!(result.is_err(), "both attempts return malformed → bail");
-        // Confirm the retry happened — 2 calls to the mock, not 1.
         assert_eq!(mock.hits(), 2, "expected 1 initial + 1 retry attempt");
     }
 
@@ -3789,7 +2468,6 @@ mod tests {
         );
     }
 
-    // ─── #372 T2-B: per-slot cap enforcement ──────────────────────
 
     fn test_caps() -> std::collections::BTreeMap<String, u32> {
         let mut m = std::collections::BTreeMap::new();
@@ -3845,10 +2523,7 @@ mod tests {
 
     #[test]
     fn apply_caps_truncates_multibyte_objective_at_char_boundary_without_panic() {
-        // (#873) A 10-byte cap landing mid-codepoint must clamp DOWN to a char
-        // boundary, never panic. "🎉" is 4 bytes; "🎉🎉🎉" = 12 bytes, so a cap
-        // of 10 lands inside the 3rd emoji — pre-#873 `String::truncate(10)`
-        // panicked. Post-fix it floors to byte 8 (after the 2nd emoji).
+        // Why: #873.
         let mut out = output_for_cap_tests("🎉🎉🎉 done", None, None);
         apply_slot_caps(&mut out, &test_caps());
         assert!(out.objective.len() <= 10, "must respect the byte cap");
@@ -3889,7 +2564,6 @@ mod tests {
 
     #[test]
     fn apply_caps_with_missing_cap_for_slot_leaves_field_untouched() {
-        // No cap defined for `objective` — leave the value as-is.
         let mut caps = std::collections::BTreeMap::new();
         caps.insert("current_truth.active_files".to_string(), 5);
         let mut out = output_for_cap_tests(
@@ -3905,7 +2579,6 @@ mod tests {
         assert_eq!(out.current_truth.active_files.as_ref().unwrap().len(), 5);
     }
 
-    // ─── #372 T2-B: markdown rendering for synthetic system message ─
 
     #[test]
     fn render_markdown_includes_compacted_header_with_message_count() {
@@ -4018,7 +2691,6 @@ mod tests {
         assert!(md.contains("npm test exits 0"));
     }
 
-    // ─── #372 T2-A: StructuredCompactionOutput parse/round-trip ─
 
     #[test]
     fn structured_output_parses_minimal_with_only_required_slots() {
@@ -4102,9 +2774,7 @@ mod tests {
 
     #[test]
     fn structured_output_tolerates_unknown_extra_fields() {
-        // Forward-compat for #354 Q5 (per-role schema extensions
-        // deferred to v0.2): compactor may emit slots the runtime
-        // doesn't yet name. Don't fail — quietly drop unknown fields.
+        // Unknown slots are dropped, not refused: #354.
         let json = r#"{
             "objective": "x",
             "current_truth": {},
@@ -4162,14 +2832,8 @@ mod tests {
         );
     }
 
-    // ─── #482: explicit-param CompactionConfig (post-#482 contract) ─
 
-    /// (#2571) Renamed from `from_overrides_threshold_only_uses_default_
-    /// model` — that name and its assertion described the exact bug this
-    /// issue closed. Pre-#2571 a `None` compactor_model silently became
-    /// `DEFAULT_COMPACTOR_MODEL`; post-#2571 `None` stays `None`, so
-    /// `needs_compaction` (which gates on this field first) correctly
-    /// treats "no binding" as "compaction is off," not "assume this model."
+    /// Why: #2571.
     #[test]
     fn from_overrides_with_no_compactor_model_stays_unset() {
         let cfg = CompactionConfig::from_overrides(Some(30_000), None, None, None, None);
@@ -4182,7 +2846,6 @@ mod tests {
         assert!(cfg.context_window.is_none());
     }
 
-    // ─── MUST FIX 1 (#2571 follow-up): the compactor-unset disclosure ────
 
     #[test]
     fn compactor_disclosure_fires_when_unset_with_a_context_window() {
@@ -4215,14 +2878,7 @@ mod tests {
         );
     }
 
-    /// (MUST FIX 1, second review round) Renamed from
-    /// `compactor_disclosure_silent_when_no_context_window` — that name and
-    /// assertion described the exact gap the second review found: a
-    /// dispatch configured threshold-only (an explicit
-    /// `--compact-threshold-tokens`, no `--context-window`) has a real,
-    /// reachable compaction trigger — the absolute threshold needs no
-    /// window at all — so silence here was hiding exactly the dispatch
-    /// that would have compacted and now doesn't.
+    /// Threshold-only mode has a real trigger, so it discloses too: #2571.
     #[test]
     fn compactor_disclosure_fires_when_unset_with_only_a_threshold() {
         let cfg = CompactionConfig::from_overrides(Some(30_000), None, None, None, None);
@@ -4238,11 +2894,7 @@ mod tests {
         );
     }
 
-    /// (#482) Replaces the pre-#482 silent-fallback test. With no
-    /// threshold and no window the constructor panics — there is no
-    /// principled default. `validate_compaction_cli_inputs` rejects
-    /// the same combination at CLI parse time; this guards the
-    /// constructor itself for any caller that bypasses the validator.
+    /// Why: #482.
     #[test]
     #[should_panic(expected = "no principled default")]
     fn from_overrides_panics_when_no_threshold_and_no_window() {
@@ -4272,10 +2924,7 @@ mod tests {
 
     #[test]
     fn needs_compaction_requires_both_size_and_length() {
-        // Test threshold picked to make the boundary intent obvious;
-        // not a system default. (#2571) A compactor model IS supplied —
-        // `needs_compaction`'s brand-new compactor_model gate would
-        // otherwise mask everything this test exists to pin.
+        // A compactor model is supplied, or the #2571 gate masks the boundary.
         let cfg = CompactionConfig::from_overrides(
             Some(60_000),
             Some(DEFAULT_COMPACTOR_MODEL.to_string()),
@@ -4283,20 +2932,15 @@ mod tests {
             None,
             None,
         );
-        // Tokens below threshold → no compaction even with many messages
         assert!(!needs_compaction(1000, 100, &cfg));
-        // Tokens above threshold but conversation too short
         assert!(!needs_compaction(100_000, 5, &cfg));
-        // Both conditions met
         assert!(needs_compaction(100_000, 10, &cfg));
     }
 
     #[test]
     fn needs_compaction_boundary() {
         const TEST_THRESHOLD: u32 = 60_000;
-        // (#2571) Same reason as the sibling test above — a real
-        // compactor_model, or the gate this fix added masks the boundary
-        // logic this test is actually about.
+        // A compactor model is supplied, or the #2571 gate masks the boundary.
         let cfg = CompactionConfig::from_overrides(
             Some(TEST_THRESHOLD),
             Some(DEFAULT_COMPACTOR_MODEL.to_string()),
@@ -4304,12 +2948,9 @@ mod tests {
             None,
             None,
         );
-        // Exactly at threshold + minimum length
         let min_len = PRESERVE_HEAD + 1 + PRESERVE_TAIL;
         assert!(needs_compaction(TEST_THRESHOLD, min_len, &cfg));
-        // One below threshold
         assert!(!needs_compaction(TEST_THRESHOLD - 1, min_len, &cfg));
-        // Length-1 below
         assert!(!needs_compaction(TEST_THRESHOLD, min_len - 1, &cfg));
     }
 
@@ -4335,23 +2976,12 @@ mod tests {
             bail_after_compactions: None,
             custom_instructions: None,
         };
-        // 10K crosses low (5K) but not high (100K) — assert per-cfg.
         let min_len = PRESERVE_HEAD + 1 + PRESERVE_TAIL;
         assert!(needs_compaction(10_000, min_len, &cfg_low));
         assert!(!needs_compaction(10_000, min_len, &cfg_high));
     }
 
-    /// (#2571) The core of the fix: a host that sends NO `--compactor-model`
-    /// flag (`internal.utility` unset) leaves `compactor_model: None`, and
-    /// `needs_compaction` must refuse regardless of how loudly the OTHER
-    /// triggers are crossed — both the absolute threshold (already at its
-    /// own boundary) AND the formula trigger (ratio * context_window, which
-    /// the host derives from the profile's default model independent of
-    /// whether a compactor is bound, so it can be `Some` even when
-    /// `compactor_model` is `None`). Pre-#2571 there was no such gate: this
-    /// config would have compacted against the runtime's silently-defaulted
-    /// `DEFAULT_COMPACTOR_MODEL` — an identifier the host never ensured
-    /// resident.
+    /// Why: #2571.
     #[test]
     fn needs_compaction_refuses_when_no_compactor_is_configured_even_past_every_threshold() {
         let cfg = CompactionConfig {
@@ -4372,11 +3002,7 @@ mod tests {
         );
     }
 
-    /// (#2571) Defense-in-depth: a caller that invokes [`compact`] /
-    /// [`structured_compact`] directly, skipping `needs_compaction`'s own
-    /// gate, must get a loud typed error naming the missing binding — never
-    /// a silent substitution of [`DEFAULT_COMPACTOR_MODEL`], which is
-    /// exactly the pre-#2571 bug (an identifier the host never loaded).
+    /// Why: #2571.
     #[test]
     fn compact_and_structured_compact_refuse_with_no_compactor_configured() {
         let client = LmStudioClient::with_base_url("http://127.0.0.1:1/v1".to_string());
@@ -4398,14 +3024,10 @@ mod tests {
         );
     }
 
-    // ─── #368: formula trigger (threshold_ratio * context_window) ─
 
     #[test]
     fn formula_trigger_disabled_when_either_input_missing() {
-        // Supply an explicit threshold_tokens so the constructor
-        // doesn't trip the no-window panic; the test's intent is to
-        // verify formula_trigger_tokens()'s gating, independent of
-        // the absolute trigger.
+        // An explicit threshold keeps the constructor from panicking on no window.
         let cfg = CompactionConfig::from_overrides(Some(60_000), None, Some(0.35), None, None);
         assert!(cfg.formula_trigger_tokens().is_none(), "missing window");
 
@@ -4416,14 +3038,11 @@ mod tests {
     #[test]
     fn formula_trigger_computes_correctly() {
         let cfg = CompactionConfig::from_overrides(None, None, Some(0.35), Some(101_000), None);
-        // 101000 * 0.35 = 35350
         assert_eq!(cfg.formula_trigger_tokens(), Some(35_350));
     }
 
     #[test]
     fn formula_trigger_fires_independently_of_absolute() {
-        // Absolute threshold deliberately high (won't trip); formula
-        // (0.35 of 100K = 35K) trips at 36K prompt tokens.
         let cfg = CompactionConfig {
             compactor_context_window: None,
             threshold_tokens: 60_000,
@@ -4435,73 +3054,46 @@ mod tests {
             custom_instructions: None,
         };
         let min_len = PRESERVE_HEAD + 1 + PRESERVE_TAIL;
-        // 36K > 35K formula trigger but < 60K absolute → still fires.
         assert!(needs_compaction(36_000, min_len, &cfg));
-        // 34K below formula trigger AND below absolute → does NOT fire.
         assert!(!needs_compaction(34_000, min_len, &cfg));
     }
 
-    // ─── #482: ratio-of-context default when only the window is known ─
 
-    /// When the host passes only `context_window` (the common case —
-    /// darkmux always derives `n_ctx` from the profile's primary
-    /// model) and the operator hasn't set an explicit
-    /// `threshold_tokens` or `threshold_ratio`, the runtime should pick
-    /// a default in proportion to the loaded window — not the
-    /// pre-#482 hardcoded 60K. 50% leaves comparable response
-    /// headroom across 32K / 64K / 101K / 262K / 1M windows.
+    /// Why: #482.
     #[test]
     fn threshold_defaults_to_ratio_of_context_when_only_window_supplied() {
-        // 32K window → 50% = 16K (60K would never fire — broken).
         let cfg = CompactionConfig::from_overrides(None, None, None, Some(32_000), None);
         assert_eq!(cfg.threshold_tokens, 16_000);
-        // 101K window (current bake-off hire) → 50% = 50_500.
         let cfg = CompactionConfig::from_overrides(None, None, None, Some(101_000), None);
         assert_eq!(cfg.threshold_tokens, 50_500);
-        // 262144 window (deep profile primary) → 50% = 131_072.
         let cfg = CompactionConfig::from_overrides(None, None, None, Some(262_144), None);
         assert_eq!(cfg.threshold_tokens, 131_072);
     }
 
-    /// Explicit `threshold_tokens` still wins — operator's absolute
-    /// override is sovereign and shouldn't be ratio-substituted just
-    /// because the window happens to be known.
     #[test]
     fn explicit_threshold_tokens_overrides_ratio_default() {
         let cfg = CompactionConfig::from_overrides(Some(45_000), None, None, Some(262_144), None);
         assert_eq!(cfg.threshold_tokens, 45_000);
     }
 
-    /// When `threshold_ratio` IS supplied (with window), the resolved
-    /// absolute matches the formula — they never disagree by default.
-    /// The "either trigger fires first" semantic is preserved because
-    /// both triggers compute to the same value.
     #[test]
     fn explicit_ratio_resolves_absolute_to_match() {
         let cfg = CompactionConfig::from_overrides(None, None, Some(0.35), Some(100_000), None);
-        // 100_000 * 0.35 = 35_000 — same value used by formula_trigger_tokens().
         assert_eq!(cfg.threshold_tokens, 35_000);
         assert_eq!(cfg.formula_trigger_tokens(), Some(35_000));
     }
 
-    /// (#482) The all-None construction path panics — there's no
-    /// principled default for "compact at N tokens" when N is
-    /// uncorrelated with any loaded model. CLI-level
-    /// `validate_compaction_cli_inputs` rejects this combination
-    /// before construction; the panic catches direct callers that
-    /// bypass the validator. Replaces the pre-#482 silent fallback.
+    /// Why: #482.
     #[test]
     #[should_panic(expected = "no principled default")]
     fn no_window_no_overrides_panics() {
         let _ = CompactionConfig::from_overrides(None, None, None, None, None);
     }
 
-    // ─── #482: CLI-input validation (loud-fail when no window known) ─
 
     #[test]
     fn validate_rejects_when_both_inputs_missing() {
         let err = validate_compaction_cli_inputs(None, None, None).unwrap_err();
-        // Operator-actionable: names both flags + suggests the host fix.
         assert!(
             err.contains("--context-window"),
             "msg names the flag: {err}"
@@ -4515,11 +3107,6 @@ mod tests {
 
     #[test]
     fn validate_rejects_ratio_without_window() {
-        // Operator passed --compact-threshold-ratio but forgot
-        // --context-window — the formula trigger needs both. The
-        // validator catches it CLI-side with a targeted message
-        // rather than letting it slide to the constructor panic
-        // (which would produce a less helpful stack-traced abort).
         let err = validate_compaction_cli_inputs(None, Some(0.35), None).unwrap_err();
         assert!(
             err.contains("--compact-threshold-ratio"),
@@ -4538,37 +3125,26 @@ mod tests {
 
     #[test]
     fn validate_accepts_when_only_context_window_supplied() {
-        // Standard host path: profile's primary n_ctx becomes
-        // --context-window N; the runtime derives the threshold via
-        // the ratio default. This is the post-#482 production path.
         assert!(validate_compaction_cli_inputs(None, None, Some(101_000)).is_ok());
     }
 
     #[test]
     fn validate_accepts_when_only_threshold_tokens_supplied() {
-        // Operator-explicit absolute: window is irrelevant — the
-        // explicit absolute is sovereign.
         assert!(validate_compaction_cli_inputs(Some(60_000), None, None).is_ok());
     }
 
     #[test]
     fn validate_accepts_when_both_inputs_supplied() {
-        // Either alone is enough; both together is also fine.
         assert!(validate_compaction_cli_inputs(Some(60_000), None, Some(101_000)).is_ok());
     }
 
     #[test]
     fn validate_accepts_ratio_with_window() {
-        // The valid formula-trigger configuration: ratio + window both
-        // supplied. The constructor will derive the absolute threshold
-        // from ratio*window.
         assert!(validate_compaction_cli_inputs(None, Some(0.35), Some(101_000)).is_ok());
     }
 
     #[test]
     fn absolute_trigger_fires_independently_of_formula() {
-        // Formula trigger high (60K of 100K = 60K, requires 60K
-        // prompt). Absolute lower at 40K — trips first.
         let cfg = CompactionConfig {
             compactor_context_window: None,
             threshold_tokens: 40_000,
@@ -4580,15 +3156,11 @@ mod tests {
             custom_instructions: None,
         };
         let min_len = PRESERVE_HEAD + 1 + PRESERVE_TAIL;
-        // 45K > 40K absolute (formula trigger is 60K, untouched).
         assert!(needs_compaction(45_000, min_len, &cfg));
     }
 
     #[test]
     fn either_trigger_fires_whichever_is_first() {
-        // Both triggers configured; whichever has the LOWER threshold
-        // fires first. With absolute=50K and formula=35K (0.35*100K),
-        // the formula's lower trigger should fire at 36K.
         let cfg = CompactionConfig {
             compactor_context_window: None,
             threshold_tokens: 50_000,
@@ -4661,16 +3233,13 @@ mod tests {
 
     #[test]
     fn extract_falls_back_to_reasoning_when_content_empty_string() {
-        // (#376) Thinking-mode models commonly return `content: ""`
-        // (Some, but empty) with the JSON in `reasoning_content`.
+        // Why: #376.
         let m = msg_with(Some(""), Some(r#"{"objective":"y"}"#));
         let got = extract_compactor_content(m).unwrap();
         assert_eq!(got, r#"{"objective":"y"}"#);
     }
 
-    /// (#3295) An unstreamed mlx reply carries its reasoning in
-    /// `message.reasoning`; a thinking utility model returning empty content
-    /// must not fail compaction with "no content or reasoning_content".
+    /// Why: #3295.
     #[test]
     fn extract_falls_back_to_mlx_reasoning_field() {
         let m: Message = serde_json::from_str(
@@ -4695,28 +3264,9 @@ mod tests {
         assert!(err.to_string().contains("no content or reasoning_content"));
     }
 
-    // ─── #381 Independence S1: snapshot tests pin compactor wire shape ──
-    //
-    // These tests catch silent mutations to what we send TO the
-    // compactor — system prompt body, user-message template,
-    // response_format JSON shape, request hyperparameters. The existing
-    // tests pin every downstream consequence (parsing, slot caps,
-    // markdown render, retry logic) but nothing pinned the wire input
-    // until now, leaving the surfaces about to be mutated by S2+ open
-    // to invisible regressions. See DESIGN.md "Schema isolation:
-    // darkmux owns its own config".
-    //
-    // When an intentional change to the wire shape lands (e.g. S2
-    // appending operator-tunable customInstructions to the system
-    // prompt), regenerate the affected fixture via:
-    //     cargo test -p darkmux-runtime --release dump_snapshot_fixtures -- --ignored
-    // and include the fixture diff in the same PR as the code change.
+    // Snapshots of the compactor wire shape (#381). Regenerate with
+    // `cargo test -p darkmux-runtime --release dump_snapshot_fixtures -- --ignored`.
 
-    /// Deterministic excerpt body used in the user-message template
-    /// snapshot. Kept short + structured so the fixture stays
-    /// human-readable and review-friendly. The actual production
-    /// excerpts are much longer (rendered from real middle messages),
-    /// but the template's substitution shape is independent of length.
     const FIXTURE_EXCERPT: &str =
         "[user]: please add tests for the rotation feature\n\n\
          [assistant]: \n  tool_call: read({\"path\":\"src/tokenRotation.js\",\"offset\":1,\"limit\":50})\n\n\
@@ -4725,18 +3275,10 @@ mod tests {
     const FIXTURE_GENERATION: u32 = 7;
     const FIXTURE_MIDDLE_COUNT: usize = 13;
 
-    /// (#383) Deterministic operator-tunable text used in the
-    /// augmented-system-prompt snapshot. Kept terse + concrete to
-    /// match the shape an operator would actually provide.
     const FIXTURE_CUSTOM_INSTRUCTIONS: &str =
         "In current_truth.active_files, list each file the agent has read or edited with one line per file naming what was learned about it.";
 
-    /// Manual regeneration entrypoint. Writes the three fixtures to
-    /// `runtime/tests/fixtures/` from the current production output of
-    /// the helpers below. Marked `#[ignore]` so it only runs on
-    /// explicit invocation, never on a normal `cargo test`. Idempotent:
-    /// running it without source changes produces byte-identical
-    /// fixtures.
+    /// Regenerates the fixtures; `#[ignore]`, run only on purpose.
     #[test]
     #[ignore = "fixture regeneration; run explicitly when wire shape intentionally changes"]
     fn dump_snapshot_fixtures() {
@@ -4766,12 +3308,6 @@ mod tests {
         )
         .expect("write compactor_response_format_v0.json");
 
-        // (#383) The augmented system prompt — V0 baseline plus
-        // operator-tunable custom instructions appended. The V0
-        // baseline (no augmentation) is pinned by the
-        // `compactor_system_v0.txt` fixture above; this fixture
-        // pins what the compactor sees when an operator sets
-        // `profile.runtime.compaction.custom_instructions`.
         std::fs::write(
             fixtures_dir.join("compactor_system_with_custom_v0.txt"),
             structured_compactor_system_prompt_with_custom(Some(FIXTURE_CUSTOM_INSTRUCTIONS)),
@@ -4818,13 +3354,7 @@ mod tests {
         );
     }
 
-    /// Hyperparameter snapshot. Kept as a separate test (rather than
-    /// part of the response_format fixture) because hyperparameters are
-    /// per-call concerns the compactor model sees, whereas
-    /// response_format is the structural contract on its output. A
-    /// silent regression like `temperature: 0.7` would break the
-    /// determinism Beat 41 baselines were measured against — pinned
-    /// here.
+    /// Pins the sampling hyperparameters the baselines were measured with: #381.
     #[test]
     fn request_hyperparameters_v0_pinned() {
         let cfg = CompactionConfig {
@@ -4872,10 +3402,7 @@ mod tests {
         );
     }
 
-    /// (#383) When `custom_instructions` is None, the augmented
-    /// helper returns the V0 baseline byte-for-byte. This is the
-    /// back-compat invariant — operators who haven't set the field
-    /// see no behavior change.
+    /// Why: #383.
     #[test]
     fn system_prompt_with_custom_none_equals_v0_baseline() {
         let with_none = structured_compactor_system_prompt_with_custom(None);
@@ -4886,10 +3413,7 @@ mod tests {
         );
     }
 
-    /// (#383) When `custom_instructions` is set, the system prompt
-    /// matches the augmented fixture. This is the operator-tunable
-    /// behavior this PR ships. Regeneration via the same
-    /// `dump_snapshot_fixtures` helper as the V0 baseline.
+    /// Why: #383.
     #[test]
     fn system_prompt_with_custom_v0_matches_fixture() {
         let actual =
@@ -4903,20 +3427,8 @@ mod tests {
         );
     }
 
-    /// (#383) Integration test: when `CompactionConfig.custom_instructions`
-    /// is Some, the wire body sent to LMStudio contains the operator's
-    /// text. Mirror of `structured_compact_happy_path_splices_synthetic_system_message`
-    /// but with custom_instructions set. `body_contains` proves the
-    /// operator's string actually reaches the wire.
-    ///
-    /// Note: `body_contains` matches anywhere in the request body, not
-    /// specifically the system message. Structural placement (custom
-    /// instructions land in the system prompt, NOT smuggled into the
-    /// user message or response_format schema) is pinned by the unit
-    /// tests `system_prompt_with_custom_v0_matches_fixture` and
-    /// `system_prompt_with_custom_none_equals_v0_baseline` above; this
-    /// integration test confirms the helper-level structure flows
-    /// end-to-end through `structured_compact` to the wire.
+    /// `body_contains` matches anywhere in the body; placement in the system
+    /// prompt is pinned by the fixture tests above: #383.
     #[test]
     #[serial_test::serial]
     fn structured_compact_with_custom_instructions_appends_to_system_prompt() {
@@ -4944,7 +3456,6 @@ mod tests {
         mock.assert_hits(1);
     }
 
-    // ─── #401 layer 2: procedural patch for missing required fields ─────
 
     #[test]
     fn patcher_passes_through_complete_payload_unchanged() {
@@ -4967,8 +3478,6 @@ mod tests {
 
     #[test]
     fn patcher_fills_missing_objective() {
-        // The empirical failure shape: model truncated mid-active_files
-        // before emitting `objective`. Patcher fills it with the sentinel.
         let truncated = serde_json::json!({
             "current_truth": {"active_files": "/x.ts"},
             "compaction_metadata": {
@@ -4985,17 +3494,12 @@ mod tests {
             objective.contains("truncated"),
             "sentinel must name the truncation"
         );
-        // Patched flag landed on metadata
         let meta = obj.get("compaction_metadata").unwrap();
         assert_eq!(meta["truncation_patched"], true);
     }
 
     #[test]
     fn patcher_fills_missing_current_truth_with_empty_object() {
-        // Hypothetical: model truncated EVEN earlier — only emitted
-        // compaction_metadata. Defensive: fill current_truth with {}
-        // so the deserialization into CurrentTruth (whose fields are
-        // all Option) succeeds.
         let very_truncated = serde_json::json!({
             "compaction_metadata": {
                 "schema_version": "0.1",
@@ -5011,7 +3515,6 @@ mod tests {
 
     #[test]
     fn patcher_fills_missing_compaction_metadata() {
-        // Edge case: model omitted compaction_metadata entirely.
         let no_meta = serde_json::json!({
             "objective": "x",
             "current_truth": {}
@@ -5027,8 +3530,6 @@ mod tests {
 
     #[test]
     fn patcher_does_not_touch_optional_fields() {
-        // Optional fields absent → patcher does nothing for them
-        // (their absence is valid per the Option<> in the struct).
         let minimal_complete = serde_json::json!({
             "objective": "x",
             "current_truth": {},
@@ -5054,20 +3555,13 @@ mod tests {
 
     #[test]
     fn patcher_handles_non_object_value() {
-        // Defensive: if the JSON parses as something other than an
-        // object (array, string, etc.), the patcher leaves it alone
-        // and the downstream serde_json::from_value bubbles the
-        // schema-shape error.
         let arr = serde_json::json!([1, 2, 3]);
         let (out, was_patched) = patch_missing_required_fields(arr.clone());
         assert!(!was_patched);
         assert_eq!(out, arr);
     }
 
-    /// (#3745) Which parsed replies carry a summary. Each row is a compactor
-    /// reply as `parse_compactor_response_content` would see it. A slot left
-    /// out of a reply is patched (`objective`) or `None` (the rest), so each
-    /// single-slot row tests that slot alone.
+    /// Each single-slot row tests that slot alone: #3745.
     #[test]
     fn a_reply_carries_a_summary_only_when_a_working_memory_slot_has_model_text() {
         let carries: &[(&str, &str)] = &[
@@ -5103,10 +3597,7 @@ mod tests {
         );
     }
 
-    /// (#3745) The guard reads the slots as they will be installed, after
-    /// `apply_slot_caps`: a slot whose text starts past its byte cap (a run of
-    /// whitespace longer than the cap, the #401 runaway-newline shape) is blank
-    /// once capped, and must not count as a summary.
+    /// Why: #3745.
     #[test]
     #[serial_test::serial]
     fn a_slot_capped_to_blank_does_not_count_as_a_summary() {
@@ -5128,9 +3619,7 @@ mod tests {
         assert!(err.to_string().contains("no summary content"), "{err}");
     }
 
-    /// (#3745) The guard sits inside `call_and_parse`, so an empty reply takes
-    /// the same retry-once-then-fail path as a malformed one, and the thread is
-    /// left as it was.
+    /// Why: #3745.
     #[test]
     #[serial_test::serial]
     fn structured_compact_retries_then_refuses_a_reply_with_no_summary() {
@@ -5158,8 +3647,6 @@ mod tests {
 
     #[test]
     fn patched_payload_deserializes_into_structured_compaction_output() {
-        // End-to-end: a truncated payload, patched, then deserialized
-        // into the typed struct. Verifies the contract holds.
         let truncated = serde_json::json!({
             "current_truth": {"active_files": "/x.ts:\n\nrefresh-token rotation"},
             "compaction_metadata": {
@@ -5232,10 +3719,6 @@ mod tests {
 
     #[test]
     fn clean_compaction_metadata_has_no_truncation_patched_flag() {
-        // The flag's Option<> + skip_serializing_if = "is_none" means
-        // a clean compaction emits no `truncation_patched` field at
-        // all in its JSON serialization — downstream consumers don't
-        // see the flag unless it's true.
         let meta = CompactionMetadata {
             schema_version: "0.1".to_string(),
             generation: 1,
@@ -5273,35 +3756,19 @@ mod tests {
         assert_eq!(serialized["truncation_patched"], true);
     }
 
-    // ─── Real-world fixture replays (#437 / E13) ─────────────────────────
 
-    /// (Fixture: Beat 48 — post-#435 pre-#436 production trace)
-    ///
-    /// The empirical case that motivated #436: lexical repair succeeded
-    /// (the JSON parses as a Value) but schema validation failed with
-    /// `missing field 'objective'` because the 4B compactor truncated
-    /// mid-`active_files` before emitting the required `objective`
-    /// slot.
-    ///
-    /// Post-#436: `patch_missing_required_fields` must insert the
-    /// sentinel `objective` + flag `truncation_patched: true`, then
-    /// `from_value::<StructuredCompactionOutput>` must succeed.
-    /// Regression guard against a future change dropping the
-    /// missing-field patcher.
+    /// Replays the Beat 48 production trace: #436, #437.
     #[test]
     fn fixture_beat48_truncated_missing_objective_patches_and_deserializes() {
         let raw = include_str!(
             "../tests/fixtures/compactor-malformed/beat48-truncated-missing-objective.json"
         );
-        // Layer 1: lexical repair (succeeds — JSON is balanceable).
         let (value, _repaired) = crate::json_repair::parse_with_repair::<serde_json::Value>(raw)
             .expect("fixture must parse-with-repair into a Value");
-        // Raw value lacks `objective` — direct deserialize FAILS.
         assert!(
             serde_json::from_value::<StructuredCompactionOutput>(value.clone()).is_err(),
             "fixture must reproduce the schema-deficient failure pre-patch"
         );
-        // Layer 2: schema patch (inserts sentinel objective + flag).
         let (patched, was_patched) = patch_missing_required_fields(value);
         assert!(was_patched, "fixture must trip the patcher");
         let out: StructuredCompactionOutput =
@@ -5310,7 +3777,6 @@ mod tests {
         assert_eq!(out.compaction_metadata.truncation_patched, Some(true));
     }
 
-    // ─── #439: budget-awareness in compaction metadata ──────────────────
 
     fn budget_snapshot_v1() -> BudgetSnapshot {
         BudgetSnapshot {
@@ -5363,10 +3829,7 @@ mod tests {
         assert!(md.contains("BLOCKED:"), "escalation hint surfaced");
     }
 
-    /// (#442) The budget block's trailing prompt-engineering text
-    /// frames the numbers as a *floor* (efficiency-first), not a
-    /// *ceiling* (which risks Parkinson's-law expansion). This test
-    /// pins the framing so a future edit doesn't silently revert it.
+    /// Why: #442.
     #[test]
     fn markdown_render_budget_block_uses_floor_not_ceiling_framing() {
         let out = make_output_with_metadata(make_metadata_with_budget(budget_snapshot_v1()));
@@ -5474,7 +3937,6 @@ mod tests {
         assert!(md.contains("Cumulative completion tokens: 300000 of 250000 used (0 remaining)"));
     }
 
-    // ─── #1389: compaction hardening (sanitize / floor / min-reduction) ─
 
     const ZWSP: char = '\u{200B}';
 
@@ -5483,9 +3945,7 @@ mod tests {
         let s = "here is code:\n```rust\nfn x() {}\n```\ndone";
         let out = sanitize_compactor_summary(s);
         assert!(!out.contains("```"), "raw triple-backtick fence must not survive");
-        // The backtick run is broken by a ZWSP, not deleted.
         assert!(out.contains('`') && out.contains(ZWSP));
-        // Human-readable text (fence stripped of the ZWSP) is unchanged.
         assert_eq!(out.replace(ZWSP, ""), s);
     }
 
@@ -5499,10 +3959,7 @@ mod tests {
 
     #[test]
     fn sanitize_neutralizes_every_promoter_open_marker() {
-        // Guard: every plain-text tool-call open marker the promoter scans for
-        // must be neutralized so a summary echoing one can't prime a fake tool
-        // call on the next turn. Keep this list aligned with
-        // plain_text_tool_calls.rs.
+        // Keep aligned with `plain_text_tool_calls.rs`'s open markers: #1389.
         let markers = [
             "<tool_call>",
             "<function=",
@@ -5529,11 +3986,7 @@ mod tests {
         let twice = sanitize_compactor_summary(&once);
         assert_eq!(once, twice, "second pass must be a no-op");
 
-        // Self-overlapping runs of 4+ backticks: a single non-overlapping
-        // replace leaves a LIVE contiguous ``` reassembled from the leftover
-        // backtick plus the neutralized text's trailing pair (gate-proven on
-        // the 4-run). The replacement loop must fully neutralize any run
-        // length AND stay idempotent.
+        // Why loop the replacement: #1389.
         for run in ["````", "``````", "text ```` mid `````` end"] {
             let cleaned = sanitize_compactor_summary(run);
             assert!(
@@ -5545,7 +3998,6 @@ mod tests {
                 cleaned,
                 "re-sanitizing the output of {run:?} must be a no-op"
             );
-            // Nothing is deleted — stripping the ZWSPs recovers the input.
             assert_eq!(cleaned.replace(ZWSP, ""), run);
         }
     }
@@ -5558,9 +4010,6 @@ mod tests {
 
     #[test]
     fn sanitize_handles_multibyte_content_around_delimiters() {
-        // Delimiters embedded in CJK / emoji text — the ZWSP insertion is at
-        // the ASCII delimiter boundary, and the multibyte surroundings must
-        // round-trip intact (no mid-codepoint corruption).
         let s = "実装した 🎉 ```py``` を確認 <tool_call> 完了 🚀";
         let out = sanitize_compactor_summary(s);
         assert!(!out.contains("```"));
@@ -5573,43 +4022,29 @@ mod tests {
         assert!(is_degenerate_summary(""), "empty is degenerate");
         assert!(is_degenerate_summary("   \n  "), "whitespace-only is degenerate");
         assert!(is_degenerate_summary("OK."), "one-liner is degenerate");
-        // Just under the floor.
         assert!(is_degenerate_summary(&"a".repeat(MIN_SUMMARY_CHARS - 1)));
-        // At the floor is accepted.
         assert!(!is_degenerate_summary(&"a".repeat(MIN_SUMMARY_CHARS)));
     }
 
     #[test]
     fn degenerate_summary_floor_counts_chars_not_bytes() {
-        // MIN_SUMMARY_CHARS multibyte chars = many bytes but exactly the floor
-        // count — must be accepted (the floor measures content, not encoding).
         let s = "あ".repeat(MIN_SUMMARY_CHARS);
         assert!(!is_degenerate_summary(&s), "char-count floor, not byte-count");
     }
 
     #[test]
     fn insufficient_reduction_flags_barely_and_grown_summaries() {
-        // 90% reduction — plenty, accepted.
         assert!(!insufficient_reduction(1000, 100));
-        // 30% reduction — comfortably above the floor, accepted. (The exact
-        // 20% boundary is intentionally not asserted: f32 rounding of 800/1000
-        // straddles it, and no real decision hinges on the exact edge.)
+        // The exact 20% edge is not asserted: f32 rounding of 800/1000 straddles it.
         assert!(!insufficient_reduction(1000, 700));
-        // 10% reduction — below floor, rejected.
         assert!(insufficient_reduction(1000, 900));
-        // grew — rejected.
         assert!(insufficient_reduction(1000, 1200));
-        // empty original — rejected (nothing to compact / div-by-zero guard).
         assert!(insufficient_reduction(0, 0));
     }
 
     #[test]
     #[serial_test::serial]
     fn compact_retries_then_errors_on_degenerate_summary() {
-        // Compactor returns a below-floor summary on BOTH attempts → the
-        // narrative path retries once, then escalates via Err WITHOUT
-        // installing the garbage. messages stay intact for the caller's
-        // error path.
         let server = GuardedMockServer::start();
         let mock = server.mock(|when, then| {
             when.method(POST).path("/v1/chat/completions");
@@ -5637,11 +4072,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn compact_errors_on_insufficient_reduction_without_looping() {
-        // A summary that clears the floor (>= MIN_SUMMARY_CHARS) but barely
-        // shrinks the middle → escalate via Err rather than looping another
-        // pass. Here the "summary" is LONGER than the small middle, so the
-        // reduction is negative. Exactly ONE compactor call (no re-summarize
-        // of identical input).
         let server = GuardedMockServer::start();
         let long_summary = "This summary is deliberately verbose and long enough to clear the \
                             degenerate-output floor, but the conversation middle it replaces is \
@@ -5654,7 +4084,6 @@ mod tests {
                 .json_body(chat_response_with_json_content(&long_summary));
         });
         let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
-        // SMALL middle: default short messages so the middle renders tiny.
         let mut messages = vec![
             Message::system("sys"),
             Message::user("task"),
@@ -5682,9 +4111,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn compact_installs_sanitized_summary_on_good_output() {
-        // A good summary (clears floor + reduction) that ALSO echoes a code
-        // fence gets installed with the fence neutralized (the happy path
-        // still applies the sanitizer).
         let server = GuardedMockServer::start();
         let good = "Refactored the auth module and verified the change. ```rust\nfn ok(){}\n``` \
                     Ran the full test suite plus clippy, both clean. Remaining work is to \
@@ -5707,11 +4133,8 @@ mod tests {
         assert_eq!(summary_chars, inserted.len());
     }
 
-    // ─── (#2902 step 1b) every compactor call is accounted for ────────
 
-    /// A successful narrative compaction makes one compactor call and reports
-    /// exactly one `CompactorCall`: the model it SENT, the model the server
-    /// says answered, and the reply's own usage.
+    /// Why: #2902.
     #[test]
     #[serial_test::serial]
     fn narrative_compaction_reports_its_one_compactor_call() {
@@ -5736,9 +4159,7 @@ mod tests {
         assert_eq!(c.usage.as_ref().and_then(|u| u.total), Some(580));
     }
 
-    /// A compaction that is REFUSED after its calls returned still spent
-    /// them: the degenerate-summary path retries once and then errs, and both
-    /// replied calls are reported. Nothing is installed; the calls happened.
+    /// Why: #2902.
     #[test]
     #[serial_test::serial]
     fn a_refused_narrative_compaction_still_reports_every_replied_call() {
@@ -5757,8 +4178,7 @@ mod tests {
         assert_eq!(calls.len(), 2, "{calls:?}");
     }
 
-    /// A call that never got a reply (the endpoint is unreachable) is not a
-    /// call with usage to account for: nothing is reported, nothing invented.
+    /// Why: #2902.
     #[test]
     fn an_unreachable_compactor_reports_no_call() {
         let client = LmStudioClient::with_base_url("http://127.0.0.1:1/v1".to_string());
@@ -5770,7 +4190,6 @@ mod tests {
         assert!(calls.is_empty(), "{calls:?}");
     }
 
-    /// The structured path reports its call the same way.
     #[test]
     #[serial_test::serial]
     fn structured_compaction_reports_its_one_compactor_call() {
@@ -5794,9 +4213,7 @@ mod tests {
         assert_eq!(calls[0].usage.as_ref().and_then(|u| u.prompt), Some(500));
     }
 
-    /// The structured path's retry: attempt 1 replies with nothing usable,
-    /// attempt 2 likewise; the compaction fails, and BOTH replies are
-    /// reported, because both were calls the compactor answered.
+    /// Why: #2902.
     #[test]
     #[serial_test::serial]
     fn a_failed_structured_compaction_still_reports_both_replied_calls() {
