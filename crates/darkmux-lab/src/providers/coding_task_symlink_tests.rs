@@ -1,8 +1,5 @@
-//! (#3394) A run's sandbox is a clone of a fixture, and the clone keeps the
-//! fixture's symlinks. Every host-side write `setup` makes into the sandbox
-//! (`setupContent`, and the `sandboxSeed` copy) must land inside it, whatever
-//! links the fixture holds: each shape below is refused before anything is
-//! written, with the error naming the path, and the link's target unchanged.
+//! Every host-side write `setup` makes into a cloned sandbox lands inside it, whatever links the fixture holds.
+//! Why: #3394.
 
 use super::*;
 use crate::workloads::types::{WorkloadManifest, WorkloadSource, WorkloadSpec};
@@ -38,8 +35,6 @@ fn spec_with(setup: &[(&str, &str)]) -> WorkloadSpec {
     }
 }
 
-/// A workload dir (`base`), a sandbox already cloned from a fixture
-/// (`sandbox`), and a folder outside both (`outside`) holding `target.txt`.
 struct Scene {
     _tmp: TempDir,
     base: PathBuf,
@@ -120,7 +115,6 @@ fn setup_content_refuses_a_leaf_symlink_to_a_file_outside() {
 
 #[test]
 fn setup_content_refuses_a_folder_symlink_to_a_dir_outside() {
-    // The issue's own example: `scratch -> ~` plus a `scratch/.zshrc` key.
     let s = scene();
     symlink(&s.outside, s.sandbox.join("scratch")).unwrap();
     let err = setup_err(&s, spec_with(&[("scratch/.zshrc", "evil")]));
@@ -139,7 +133,6 @@ fn setup_content_refuses_a_dangling_symlink() {
 
 #[test]
 fn setup_content_refuses_a_chain_of_symlinks() {
-    // `a -> b -> outside`, where `b` is itself a link inside the sandbox.
     let s = scene();
     symlink(&s.outside, s.sandbox.join("b")).unwrap();
     symlink("b", s.sandbox.join("a")).unwrap();
@@ -150,8 +143,7 @@ fn setup_content_refuses_a_chain_of_symlinks() {
 
 #[test]
 fn setup_content_refuses_a_symlink_as_an_intermediate_component() {
-    // A real folder, then a link, then folders `create_dir_all` would make
-    // on the far side of the link.
+    // A real folder, then a link, then folders `create_dir_all` would make on the link's far side.
     let s = scene();
     fs::create_dir_all(s.sandbox.join("deep")).unwrap();
     symlink(&s.outside, s.sandbox.join("deep/link")).unwrap();
@@ -162,8 +154,7 @@ fn setup_content_refuses_a_symlink_as_an_intermediate_component() {
 
 #[test]
 fn setup_content_refuses_a_relative_link_back_into_the_fixture_checkout() {
-    // A relative link out of the clone into the checkout it came from: a
-    // write there changes what the next `lab run` reads.
+    // A write into the checkout would change what the next `lab run` reads.
     let s = scene();
     let checkout = s.outside.clone();
     symlink("../outside", s.sandbox.join("up")).unwrap();
@@ -199,8 +190,6 @@ fn sandbox_seed_refuses_a_folder_symlink_in_the_sandbox() {
 
 #[test]
 fn setup_content_still_overwrites_a_real_file_and_keeps_its_mode() {
-    // The ordinary path: a fixture's regular file is replaced in place, and
-    // an executable stays executable.
     use std::os::unix::fs::PermissionsExt;
     let s = scene();
     fs::write(s.sandbox.join("run.sh"), "old").unwrap();

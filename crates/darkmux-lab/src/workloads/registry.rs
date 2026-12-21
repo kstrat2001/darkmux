@@ -1,6 +1,3 @@
-//! Provider registry. Providers register themselves at startup via a
-//! single explicit call from `main`. Storing `Box<dyn WorkloadProvider>`
-//! behind a `OnceLock<Mutex<...>>` keeps it simple and test-friendly.
 
 use crate::workloads::types::WorkloadProvider;
 use anyhow::{anyhow, Result};
@@ -15,8 +12,6 @@ fn registry() -> &'static Registry {
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Register a provider. Errors if a provider with the same id is already
-/// registered (calling-order programming bug).
 pub(crate) fn register(provider: Box<dyn WorkloadProvider>) -> Result<()> {
     let mut map = registry().lock().expect("registry poisoned");
     let id = provider.id().to_string();
@@ -27,10 +22,6 @@ pub(crate) fn register(provider: Box<dyn WorkloadProvider>) -> Result<()> {
     Ok(())
 }
 
-/// Look up a provider by id. Returns a clone of the trait-object's id+description
-/// plus a closure-style invoker that holds the registry lock long enough to call
-/// the provider's methods. For darkmux's single-threaded CLI use, just return
-/// the box's reference under the lock.
 pub(crate) fn with_provider<R>(id: &str, f: impl FnOnce(&dyn WorkloadProvider) -> R) -> Result<R> {
     let map = registry().lock().expect("registry poisoned");
     let p = map.get(id).ok_or_else(|| {
@@ -62,8 +53,7 @@ mod tests {
     use crate::workloads::types::{InspectionReport, LoadedWorkload, RunResult, VerifyOutcome};
     use std::path::Path;
 
-    /// A minimal stub provider for tests. We use a unique id per test so
-    /// the global registry doesn't collide across tests.
+    /// Give each test its own id: the registry is global.
     struct StubProvider(&'static str);
     impl WorkloadProvider for StubProvider {
         fn id(&self) -> &'static str {

@@ -1,33 +1,11 @@
-//! (#3394) Host-side writes into a run's sandbox that never follow a symlink.
-//!
-//! A run's sandbox is a clone of a fixture (`cow_clone`), and the clone keeps
-//! the fixture's symlinks. A fixture may come from someone else, so a plain
-//! `create_dir_all` + `fs::write` of `<sandbox>/<rel>` would follow a link at
-//! any component of `rel` and write wherever it points: `scratch -> ~` plus a
-//! `scratch/.zshrc` key replaces the operator's real `~/.zshrc`.
-//!
-//! [`write_file`] and [`copy_file`] walk `rel` from the sandbox root one
-//! component at a time with `symlink_metadata` (never following), refuse a
-//! symlink at any component (a link to a file, to a folder, a dangling one,
-//! the first link of a chain) with an error naming it, make each missing
-//! folder with `create_dir` (which refuses an entry already there, a dangling
-//! link included), and put the file in place by writing a fresh temp file
-//! beside it (`create_new`, which refuses any existing entry) and renaming it
-//! over the name. `rename` replaces the directory entry without following
-//! it, so the final step cannot write through a link either, nor into a file
-//! the fixture hard-linked from elsewhere.
-//!
-//! Scope: the walk is a check-then-act on paths, so it is sound against what
-//! the fixture holds when setup runs, which is when nothing else writes into
-//! the sandbox (the agent has not started). The lab's grader walks the same
-//! way before planting a bug (`grade::run_planted`).
+//! Setup writes into a run's sandbox that never follow a fixture's symlink. The walk is check-then-act: sound only
+//! while nothing else writes there, as during setup. Why: #3394, #3599.
 
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
-/// What sits at one path inside the sandbox, never followed.
 enum Entry {
     Missing,
     Link,
@@ -44,7 +22,6 @@ fn entry_at(path: &Path) -> io::Result<Entry> {
     }
 }
 
-/// What `m` (read without following) says the entry is.
 fn entry_of(m: &fs::Metadata) -> Entry {
     let kind = m.file_type();
     if kind.is_symlink() {
@@ -58,7 +35,6 @@ fn entry_of(m: &fs::Metadata) -> Entry {
     }
 }
 
-/// `rel`'s components, each a plain name; anything else is refused.
 fn plain_names(rel: &Path) -> Result<Vec<&std::ffi::OsStr>> {
     let names: Vec<_> = rel
         .components()
@@ -87,7 +63,6 @@ fn refuse_link(shown: &Path) -> anyhow::Error {
     )
 }
 
-/// Make sure `root/shown` is a real folder, creating it when missing.
 fn ensure_folder(root: &Path, shown: &Path) -> Result<()> {
     let at = root.join(shown);
     let in_sandbox = || format!("`{}` in the sandbox", shown.display());
@@ -101,9 +76,7 @@ fn ensure_folder(root: &Path, shown: &Path) -> Result<()> {
     }
 }
 
-/// Walk `rel`'s folders under `root` (creating missing ones) and check its
-/// last name. Returns the parent folder, the last name, and the mode of the
-/// regular file already there, if any.
+/// Returns the parent folder, the last name, and the mode of a regular file already there. Why: #3599.
 fn prepare(
     root: &Path,
     rel: &Path,
@@ -132,20 +105,15 @@ fn prepare(
     Ok((parent, last.to_os_string(), existing))
 }
 
-/// How many temp names [`create_temp`] tries before giving up. Each name
-/// already taken is an entry the fixture (or a concurrent setup) holds.
+/// A name already taken belongs to the fixture or a concurrent setup. Why: #3599.
 const TEMP_ATTEMPTS: u32 = 64;
 
-/// The `n`th temp name a setup write tries in a folder. Its length does not
-/// depend on the file's own name, so a name up to the filesystem's limit
-/// still has room for its temp file.
+/// Its length never depends on the target's name, which may already be at the filesystem's limit. Why: #3599.
 fn temp_name(n: u32) -> String {
     format!(".darkmux-setup-{}-{n}", std::process::id())
 }
 
-/// A fresh temp file in `parent` and its path. `create_new` refuses any
-/// entry already at the name (a link included, never followed), and such a
-/// name is skipped for the next one rather than touched.
+/// A taken name, a link included, is skipped and never opened. Why: #3599.
 fn create_temp(parent: &Path) -> io::Result<(fs::File, PathBuf)> {
     for n in 0..TEMP_ATTEMPTS {
         let tmp = parent.join(temp_name(n));
@@ -165,9 +133,7 @@ fn create_temp(parent: &Path) -> io::Result<(fs::File, PathBuf)> {
     ))
 }
 
-/// Fill a fresh temp file in `parent`, then rename it over `name`. On a
-/// failure after the temp file was made, that file (and only that one) is
-/// removed.
+/// A failure removes only the temp file this call made. Why: #3599.
 fn replace(
     parent: &Path,
     name: &std::ffi::OsStr,
@@ -189,16 +155,14 @@ fn replace(
     placed
 }
 
-/// Write `content` to `root/rel` without following a symlink anywhere on the
-/// way. A file already there keeps its mode. See the module doc.
+/// A file already there keeps its mode. Why: #3599.
 pub(crate) fn write_file(root: &Path, rel: &Path, content: &[u8]) -> Result<()> {
     let (parent, name, existing) = prepare(root, rel)?;
     replace(&parent, &name, existing, |f| f.write_all(content))
         .with_context(|| format!("writing `{}` in the sandbox", rel.display()))
 }
 
-/// Copy the regular file `src` to `root/rel` without following a symlink
-/// anywhere under `root`. The copy takes `src`'s mode, as `fs::copy` does.
+/// The copy takes `src`'s mode, as `fs::copy` does. Why: #3599.
 pub(crate) fn copy_file(src: &Path, root: &Path, rel: &Path) -> Result<()> {
     let (parent, name, _) = prepare(root, rel)?;
     let mut from = fs::File::open(src).with_context(|| format!("opening {}", src.display()))?;
@@ -215,8 +179,7 @@ pub(crate) fn copy_file(src: &Path, root: &Path, rel: &Path) -> Result<()> {
     })
 }
 
-/// Make `root/rel` a real folder, creating each missing one, without
-/// following a symlink anywhere on the way.
+/// Never follows a symlink. Why: #3394.
 pub(crate) fn make_folders(root: &Path, rel: &Path) -> Result<()> {
     let mut shown = PathBuf::new();
     for name in plain_names(rel)? {
@@ -296,8 +259,7 @@ mod tests {
 
     #[test]
     fn write_file_replaces_a_hard_link_instead_of_writing_into_it() {
-        // A fixture file hard-linked from elsewhere: writing through the
-        // shared inode would change the other name too.
+        // Writing through the shared inode would change the file's other name too. Why: #3599.
         let tmp = TempDir::new().unwrap();
         let outside = tmp.path().join("outside.txt");
         fs::write(&outside, "keep").unwrap();
@@ -328,8 +290,7 @@ mod tests {
 
     #[test]
     fn write_file_takes_a_name_as_long_as_the_filesystem_allows() {
-        // (#3599 review) The temp name must not grow with the key: a 250-byte
-        // name is legal (the limit is 255) and plain `fs::write` took it.
+        // A legal 250-byte name leaves no room for a temp name derived from it. Why: #3599.
         let tmp = TempDir::new().unwrap();
         let name = format!("{}.txt", "a".repeat(246));
         assert_eq!(name.len(), 250);
@@ -339,8 +300,7 @@ mod tests {
 
     #[test]
     fn a_link_planted_at_the_temp_name_is_never_written_through() {
-        // (#3599 review) The fixture holds a link at the name the temp file
-        // would take: the write must not open it, and the link stays.
+        // The write must not open the link it finds at its temp name. Why: #3599.
         let tmp = TempDir::new().unwrap();
         let outside = tmp.path().join("outside.txt");
         fs::write(&outside, "keep").unwrap();
@@ -358,8 +318,7 @@ mod tests {
 
     #[test]
     fn an_entry_the_fixture_holds_at_the_temp_name_survives() {
-        // (#3599 review) A name `create_new` refused belongs to the fixture,
-        // not to this write: the cleanup must not remove it.
+        // A name `create_new` refused is the fixture's, so the cleanup leaves it. Why: #3599.
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join(temp_name(0)), "the fixture's own").unwrap();
         write_file(tmp.path(), Path::new("notes.txt"), b"new").unwrap();

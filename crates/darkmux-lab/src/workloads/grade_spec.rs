@@ -1,20 +1,10 @@
-//! (#3353) `verify.grade`: a workload's grader, as data. Not tied to code:
-//! `run_finished`, `reply` and `scope` fit any task, and `suite` is any
-//! command that judges the result and writes a report. Only `behaviors`
-//! (planted bugs) is about code. Wired into the `coding-task` provider today.
-//!
-//! Each check names the prompt sentence(s) it grades (`asks`). The grader
-//! refuses to run a check whose sentence is not in the prompt word for word,
-//! so everything graded is something the prompt asks for. Nothing here names
-//! a fixture, a language or a test runner: the fixture-specific parts (globs,
-//! commands, planted bugs) are this data, and the runner's results are read
-//! from a standard report format (`report`).
+//! A workload's grader, as data. Each check names the prompt sentences it grades, and one that is not in
+//! the prompt word for word is refused. Why: #3353.
 
 use serde::{Deserialize, Serialize};
 
-/// The grader for one workload. `run_finished` always runs; every other check
-/// runs only when declared. `portable` and `behaviors` rerun the `suite`, so
-/// they need one.
+/// `run_finished` always runs; the rest run only when declared. `portable` and `behaviors` need a `suite`.
+/// Why: #3353.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct GradeSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,18 +20,12 @@ pub(crate) struct GradeSpec {
     pub behaviors: Option<BehaviorsGrade>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<ReplyGrade>,
-    /// (#3386) What the eval grades, named: each criterion met or missed is
-    /// recorded with the run, and the evals site shows which a run missed.
+    /// Each criterion is recorded with the run as met or missed. Why: #3386.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub criteria: Option<Vec<Criterion>>,
 }
 
-/// (#3386) One thing the eval grades, as readers see it. It is graded by the
-/// planted bugs that name it (`Mutant::criterion`: met when every one turns
-/// the suite red) and by the tests it names (`tests`: met when every one
-/// passes in the grader's run of the suite), both when it has both. The
-/// evals site reads `id`, `name`, `description` and `source` from the
-/// workload at the eval's commit and links each to `source`.
+/// Met when every mutant that names it turns the suite red and every test in `tests` passes. Why: #3386.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct Criterion {
     /// A slug: lowercase letters, digits and `-`, at most 48 characters.
@@ -50,16 +34,13 @@ pub(crate) struct Criterion {
     pub name: String,
     /// What a run must do to meet it, at most 280 characters.
     pub description: String,
-    /// Where it is defined in the eval's repo.
     pub source: CriterionSource,
     /// Test names, as the suite's report names them, that must all pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<String>,
 }
 
-/// A file in the eval's repo and a piece of its text that occurs there
-/// exactly once (a test's name, a planted bug's `find`): the site links to
-/// the lines it spans at the eval's commit.
+/// `anchor` occurs exactly once in the file: the evals site links to the lines it spans. Why: #3386.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct CriterionSource {
     /// Relative to the repo root, plain names joined by `/`.
@@ -68,7 +49,7 @@ pub(crate) struct CriterionSource {
     pub anchor: String,
 }
 
-/// The test results format a suite command writes to `${REPORT}`.
+/// Written by the suite command to `${REPORT}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum TestReport {
@@ -76,8 +57,7 @@ pub(crate) enum TestReport {
     Junit,
 }
 
-/// Run the tests on a copy of the result. Green means exit 0, a readable
-/// report, and no failing test.
+/// Runs on a copy of the result. Green means exit 0, a readable report and no failing test. Why: #3353.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct SuiteGrade {
     pub asks: Vec<String>,
@@ -94,10 +74,8 @@ pub(crate) struct SuiteGrade {
     pub timeout_seconds: Option<u64>,
 }
 
-/// Which files the result may touch, against the pristine fixture. A new
-/// file must match `may_add`; an existing file matching `append_only` may
-/// only gain lines (every original line kept, in order); every other file
-/// must be unchanged, and none may be deleted.
+/// A new file must match `may_add`, an `append_only` file may only gain lines, and any other change or
+/// deletion fails. Why: #3353.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct ScopeGrade {
     pub asks: Vec<String>,
@@ -105,14 +83,12 @@ pub(crate) struct ScopeGrade {
     pub may_add: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub append_only: Vec<String>,
-    /// In an `append_only` file, an original line that is blank or starts
-    /// (after its indentation) with one of these may go: a comment is not a
-    /// test, and a `TODO` comment often invites the very test that replaces it.
+    /// An original line that is blank or starts with one of these may go from an `append_only` file: a comment
+    /// is not a test. Why: #3353.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comment_prefixes: Vec<String>,
 }
 
-/// A check that needs nothing but the prompt sentence it grades.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct AsksOnly {
     pub asks: Vec<String>,
@@ -126,9 +102,8 @@ pub(crate) struct StyleGrade {
     pub must_contain: Vec<String>,
 }
 
-/// Planted bugs: each mutant is applied to the fixture's own copy of `file`
-/// inside a copy of the result, and the suite must go red. One pass/fail for
-/// the whole set; the evidence names the behaviors whose bugs survived.
+/// Each mutant is applied to a copy, where the suite must go red. One pass or fail for the whole set.
+/// Why: #3353.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct BehaviorsGrade {
     pub asks: Vec<String>,
@@ -137,21 +112,18 @@ pub(crate) struct BehaviorsGrade {
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct Mutant {
-    /// The behavior this bug breaks, as the evidence names it.
     pub behavior: String,
     /// Path relative to the fixture root.
     pub file: String,
     /// Text that occurs exactly once in the fixture's file.
     pub find: String,
     pub replace: String,
-    /// (#3386) The criterion (`verify.grade.criteria[].id`) this bug tests.
+    /// The `criteria` id this bug tests. Why: #3386.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub criterion: Option<String>,
 }
 
-/// `required: true`: the run must end with a final reply. Its content is
-/// never graded here; a reply is graded on content only when the prompt asks
-/// for structured output (`verify.expect`).
+/// `required`: the run must end with a final reply, whose content is not graded here. Why: #3353.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct ReplyGrade {
     pub asks: Vec<String>,

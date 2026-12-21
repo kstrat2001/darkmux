@@ -1,7 +1,3 @@
-//! The unknown-key gate over the lab's user files: a workload document or a
-//! registered fixture's manifest with an unknown key is refused by the
-//! lab-run preflight (and `lab run` itself, before it mints anything),
-//! naming the file, the key and the closest valid key.
 
 use super::*;
 use darkmux_types::test_isolation::IsolatedState;
@@ -33,8 +29,6 @@ fn write_workload(state: &IsolatedState, doc: &Value) -> std::path::PathBuf {
     path
 }
 
-/// Registers one fixture (its manifest `doc`) in the isolated home-tier
-/// registry, returning the manifest's path.
 fn register_fixture(state: &IsolatedState, doc: &Value) -> std::path::PathBuf {
     let dir = state.join("fixtures/probe");
     std::fs::create_dir_all(&dir).unwrap();
@@ -48,8 +42,6 @@ fn register_fixture(state: &IsolatedState, doc: &Value) -> std::path::PathBuf {
     manifest
 }
 
-/// The requirement the probe fixture satisfies, which a workload names to
-/// bind it.
 const PROBE_FIXTURE: &str = "probe-suite@1.0";
 
 fn assert_refused(msg: &str, path: &std::path::Path, key: &str, closest: &str) {
@@ -85,10 +77,7 @@ fn a_workload_with_an_unknown_key_is_refused_by_the_lab_preflight() {
     }
 }
 
-/// A key written twice in a workload, top level or nested, is refused by
-/// the lab preflight and doctor, naming its path, and by no other scope. A
-/// `serde_json::Value` keeps only the last copy, so the gate never saw it,
-/// while the workload's typed load refuses the whole file over it.
+/// A parsed value keeps only a repeated key's last copy, while the typed load refuses the file. Why: #3642.
 #[test]
 #[serial_test::serial]
 fn a_workload_with_a_duplicate_key_is_refused_by_the_lab_preflight() {
@@ -110,7 +99,6 @@ fn a_workload_with_a_duplicate_key_is_refused_by_the_lab_preflight() {
     }
 }
 
-/// A fixture manifest the run binds is refused the same way.
 #[test]
 #[serial_test::serial]
 fn a_fixture_manifest_with_a_duplicate_key_is_refused_by_the_lab_preflight() {
@@ -125,8 +113,7 @@ fn a_fixture_manifest_with_a_duplicate_key_is_refused_by_the_lab_preflight() {
 #[test]
 #[serial_test::serial]
 fn a_fixture_manifest_with_an_unknown_key_is_refused_by_the_lab_preflight() {
-    // A fixture manifest has no nested typed object (`baseline` is free-form
-    // JSON), so its probes are an unknown key and two near-misses.
+    // A fixture manifest has no nested typed object, so its probes are an unknown key and two near-misses.
     let probes = [
         (with_key(tiny_fixture(), "", "zzz_bogus"), "zzz_bogus", ""),
         (with_key(tiny_fixture(), "", "verify_comand"), "verify_comand", "verify_command"),
@@ -155,8 +142,6 @@ fn a_retired_key_names_its_removal() {
     assert!(refusal.contains("unknown key `hash_exclude`: removed in #610"), "{refusal}");
 }
 
-/// `lab run` refuses a workload with an unknown key before it writes
-/// anything, under its own label.
 #[test]
 #[serial_test::serial]
 fn lab_run_refuses_an_unknown_key_before_minting() {
@@ -187,8 +172,6 @@ fn clean_files_pass() {
     assert_eq!(preflight_with(Scope::LabRun, None, Some(PROBE_FIXTURE)), Ok(()));
 }
 
-/// What darkmux ships must never be refused: every embedded workload and
-/// the built-in fixture manifest.
 #[test]
 fn every_shipped_document_has_no_unknown_keys() {
     for (id, text) in crate::workloads::load::EMBEDDED_WORKLOADS {
@@ -206,10 +189,6 @@ fn no_lab_file_object_accepts_keys_it_does_not_name() {
     assert_eq!(open_objects::<FixtureManifest>(), Vec::<String>::new());
 }
 
-/// Every document under `templates/builtin/` (an operator's on-disk template
-/// tier and the starting point for a user copy) passes the gate, and so do
-/// the committed `config.example.json` and `profiles.example.json` that
-/// `darkmux init` writes.
 #[test]
 fn every_shipped_template_file_has_no_unknown_keys() {
     use darkmux_crew::mission_config::MissionConfig;
@@ -228,7 +207,7 @@ fn every_shipped_template_file_has_no_unknown_keys() {
     found.extend(workloads.iter().filter_map(|p| check_path::<WorkloadManifest>(UserFileKind::Workload, p, &no_retired)));
     for fixture in std::fs::read_dir(t.join("lab-fixtures")).unwrap().flatten() {
         found.extend(check_path::<FixtureManifest>(UserFileKind::LabFixture, &fixture.path().join(".fixture.json"), &no_retired));
-        // (#3363) The roles an eval carries are role manifests too.
+        // Why: #3363.
         found.extend(check_dir::<Role>(UserFileKind::Role, &fixture.path().join("roles"), &no_retired));
     }
     found.extend(check_path::<darkmux_types::config::DarkmuxConfig>(
@@ -245,12 +224,8 @@ fn every_shipped_template_file_has_no_unknown_keys() {
     assert!(lines.is_empty(), "{lines:#?}");
 }
 
-/// (#3363) An eval owns its roles, darkmux's own included: a built-in
-/// workload bound to a built-in fixture runs on the role that fixture's
-/// schema says it carries, so every such pair must load (`lab run
-/// demo-quickstart` would otherwise be refused). A built-in workload bound to
-/// a fixture darkmux does not ship can only be checked for the legacy case:
-/// its role must be built in, so a fixture at schema 1.1 with no roles runs.
+/// A workload bound to a fixture darkmux does not ship is checked only for the legacy case, a built-in role.
+/// Why: #3363, #3396.
 #[test]
 fn every_builtin_workload_bound_to_a_builtin_fixture_finds_its_role_there() {
     let t = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/builtin");
@@ -280,8 +255,6 @@ fn every_builtin_workload_bound_to_a_builtin_fixture_finds_its_role_there() {
     assert_eq!(user_fixture, ["crawl-error-discard"], "crawl-error-discard binds rust-crawl-scope@1.0, a user fixture");
 }
 
-/// A mistyped value in a workload is refused by the lab preflight, naming
-/// the path, the expected type and what it got.
 #[test]
 #[serial_test::serial]
 fn a_mistyped_workload_value_is_refused() {
@@ -293,8 +266,7 @@ fn a_mistyped_workload_value_is_refused() {
     assert!(refusal.contains("`workload.verify.must_contain` must be a list, got a string"), "{refusal}");
 }
 
-/// (`verify.expect`, `replyRoom`) The answer a workload expects is data, so
-/// its own keys are never gated; an unregistered `replyRoom` is refused.
+/// The answer a workload expects is data, so its own keys are never gated. Why: #3350.
 #[test]
 #[serial_test::serial]
 fn a_structured_output_workload_passes_and_a_bad_reply_room_is_refused() {
@@ -310,8 +282,7 @@ fn a_structured_output_workload_passes_and_a_bad_reply_room_is_refused() {
     assert!(refusal.contains("workload.replyRoom"), "{refusal}");
 }
 
-/// (#3353) A grader's keys are checked like every other key, nested ones
-/// included, and an unregistered report format is refused.
+/// Why: #3353.
 #[test]
 #[serial_test::serial]
 fn a_grader_with_a_mistyped_key_or_an_unknown_report_is_refused() {
@@ -332,9 +303,7 @@ fn a_grader_with_a_mistyped_key_or_an_unknown_report_is_refused() {
     assert!(refusal.contains("workload.verify.grade.suite.report"), "{refusal}");
 }
 
-// ── (review C1) the gate and the loader never disagree ──
 
-/// Every JSON pointer into `v` (the root is `""`).
 fn pointers(v: &Value, at: String, out: &mut Vec<String>) {
     match v {
         Value::Object(m) => m.iter().for_each(|(k, c)| pointers(c, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), out)),
@@ -344,9 +313,6 @@ fn pointers(v: &Value, at: String, out: &mut Vec<String>) {
     out.push(at);
 }
 
-/// `base` and its variants: `_comment` and an unknown key inserted into
-/// every object, every key removed (a required one included, root level
-/// too), and every value replaced by each sample of every JSON type.
 fn variants(base: &Value) -> Vec<Value> {
     let samples = [json!("x"), json!(1), json!(-1), json!(1.5), json!(300), json!(70000), json!(true), json!(null), json!([]), json!({}), json!(["x"]), json!({"_comment": "c"})];
     let mut ptrs = Vec::new();
@@ -379,16 +345,12 @@ fn variants(base: &Value) -> Vec<Value> {
     out
 }
 
-/// Every variant the gate passes, the typed load must accept: if the two
-/// ever disagree in that direction, a file the gate calls clean is dropped
-/// or reset to defaults at load time, silently.
+/// A disagreement this way means a file the gate calls clean is dropped or reset at load, silently. Why: #2993.
 fn gate_agrees_with_loader<T>(name: &str, base: &Value, failures: &mut Vec<String>)
 where
     T: schemars::JsonSchema + serde::de::DeserializeOwned + 'static,
 {
-    // The base must be clean: a refused base leaves only the variants that
-    // happen to repair it (a removed key), so most of the input tests
-    // nothing, silently.
+    // A refused base would leave only the variants that happen to repair it, so most inputs would test nothing.
     let base_issues = key_issues::<T>(base, &no_retired);
     if !base_issues.is_empty() {
         failures.push(format!("{name}: the gate refuses the base itself, nothing exercised: {base_issues:?}"));
@@ -408,15 +370,10 @@ where
     gate_agrees_with_loader_on_text::<T>(name, base, failures);
 }
 
-/// How many repeats the text guard saw named as failing the load, and as
-/// keeping the last copy, so a guard that exercised only one kind fails.
+/// Counted so that a guard which exercised only one kind of repeat fails.
 static REPEATS_SEEN: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
 
-/// The same promise for what a `Value` cannot hold: `base` with a key
-/// written twice in each of its objects, read the way a typed loader reads
-/// a file. What the gate says a repeat costs must be what serde does: a
-/// repeat named as failing the load fails it, and one named as keeping the
-/// last copy (or not refused at all, a note) loads.
+/// What the gate says a repeated key costs must be what serde does with it. Why: #3642.
 fn gate_agrees_with_loader_on_text<T>(name: &str, base: &Value, failures: &mut Vec<String>)
 where
     T: schemars::JsonSchema + serde::de::DeserializeOwned + 'static,
@@ -490,8 +447,7 @@ fn whatever_the_gate_passes_the_typed_load_accepts() {
     assert!(fields > 0 && entries > 0, "the text guard saw {fields} repeated field(s) and {entries} repeated entr(ies); both must be exercised");
 }
 
-/// (review C3) Every workload and fixture key a released darkmux had and
-/// this one does not, from `git log`, is named as retired.
+/// Why: #2993.
 #[test]
 #[serial_test::serial]
 fn every_historical_workload_and_fixture_key_is_named_as_retired() {
@@ -507,9 +463,7 @@ fn every_historical_workload_and_fixture_key_is_named_as_retired() {
     assert!(refusal.contains("unknown key `hash_include`: removed in #610"), "{refusal}");
 }
 
-/// (review C4) One bad registered fixture must not block every lab run:
-/// only the fixture the run binds is checked. Doctor still names it, and
-/// says no workload being run needs it.
+/// Why: #2993.
 #[test]
 #[serial_test::serial]
 fn a_bad_fixture_blocks_only_the_run_that_binds_it() {
@@ -525,11 +479,7 @@ fn a_bad_fixture_blocks_only_the_run_that_binds_it() {
     assert!(every[0].to_string().contains("only a run that binds"), "{}", every[0]);
 }
 
-/// (#3396 review) A fixture `schema_version` darkmux cannot parse is refused
-/// by every entry point that consumes the manifest: the lab-run preflight and
-/// `darkmux doctor` (both through the gate), and `lab fixture register` and
-/// `lab doctor` (both through the manifest's load). Each names the file or
-/// the value.
+/// Why: #3396.
 #[test]
 #[serial_test::serial]
 fn an_unparseable_fixture_schema_version_is_refused_by_every_consuming_entry_point() {
@@ -551,7 +501,6 @@ fn an_unparseable_fixture_schema_version_is_refused_by_every_consuming_entry_poi
     }
 }
 
-/// (review C4) A workload copy another tier shadows is never loaded.
 #[test]
 #[serial_test::serial]
 fn a_shadowed_workload_does_not_block_a_run() {
@@ -574,7 +523,6 @@ fn write_workload_named(state: &IsolatedState, id: &str, doc: &Value) {
     std::fs::write(state.join(format!("workloads/{id}.json")), doc.to_string()).unwrap();
 }
 
-/// `lab run` checks the fixture its workload binds, before minting.
 #[test]
 #[serial_test::serial]
 fn lab_run_refuses_the_bad_fixture_its_workload_binds() {

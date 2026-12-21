@@ -1,17 +1,4 @@
-//! Unified-diff parsing — re-exports the canonical parser (#2310 P4b move).
-//!
-//! **Moved to `darkmux-crew`'s `diff` module.** `deliver_github_review`
-//! (a darkmux-crew step kind) needed the SAME parser this bundler already
-//! had, and darkmux-lab depends on darkmux-crew (never the reverse) — so
-//! the parser lives there now and this module re-exports it, keeping every
-//! existing call site in this crate (`bundle::source`, `bundle::mod`)
-//! untouched. See `darkmux_crew::diff`'s own module doc for the full
-//! reasoning and the incident that prompted the move.
-//!
-//! The tests below stay here deliberately (not deleted, not moved) — they
-//! exercise THIS re-export, i.e. that `darkmux-lab`'s own import path still
-//! resolves to working behavior. `darkmux_crew::diff`'s own module carries
-//! its own copy of this coverage beside the real implementation.
+//! Re-exports the unified-diff parser from `darkmux-crew`; the tests here cover this import path. Why: #2310.
 
 pub use darkmux_crew::diff::{header_path, parse_diff, Hunk};
 
@@ -22,10 +9,7 @@ mod tests {
 
     #[test]
     fn parses_single_file_single_hunk() {
-        // Built via an explicit line array (not a backslash-continued
-        // string literal) — a `\` line continuation strips ALL leading
-        // whitespace off the next line, which would silently eat the
-        // significant leading space on unified-diff context lines below.
+        // A line array: a `\` continuation would strip the leading space of a context line.
         let diff = [
             "diff --git a/x.ts b/x.ts",
             "--- a/x.ts",
@@ -48,14 +32,10 @@ mod tests {
         assert_eq!(h.new_start, 1);
         assert_eq!(h.added, vec!["new line", "added line"]);
         assert_eq!(h.removed, vec!["old line"]);
-        // new_lines: line one(1), new line(2), added line(3), line four(4)
         assert_eq!(
             h.new_lines,
             [1, 2, 3, 4].into_iter().collect::<BTreeSet<u32>>()
         );
-        // (#1605 follow-up) `added_line_numbers` is the STRICT subset of
-        // `new_lines` that was actually added — lines 1 and 4 are context
-        // (unchanged), only 2 and 3 ("new line"/"added line") carry a `+`.
         assert_eq!(
             h.added_line_numbers,
             [2, 3].into_iter().collect::<BTreeSet<u32>>()

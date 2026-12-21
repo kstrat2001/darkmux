@@ -1,32 +1,4 @@
-//! `darkmux lab loop` report aggregator (#986).
-//!
-//! The loop lab is a **loop-engineering bench**: run one dispatch against a
-//! fixed model + fixture under a chosen *harness* configuration (turn/token
-//! caps, compaction knobs), then classify what the loop actually did. Where
-//! `lab run` answers "did the dispatch succeed?", the loop lab answers the
-//! loop-engineering question: **how did the loop behave — did it push through
-//! cleanly, struggle (and get caught by the detectors), or go inert and
-//! falsely report success?**
-//!
-//! This module is the analysis half. It reads a completed run's artifacts
-//! (its trajectory, through the one fold: detector firings, tool calls,
-//! turns, compactions; `manifest.json` sandbox hashes) plus the dispatch +
-//! verify outcome, and produces a single [`Verdict`] over a small, explicit
-//! axis. The classification rule lives in [`classify`] — pure, so it is the
-//! unit-tested heart of the bench.
-//!
-//! The four verdicts map to the failure modes the loop-engineering research
-//! and darkmux's own dogfood surfaced:
-//!   - `Productive` — engaged, achieved the task, no pathological loop signals.
-//!   - `Struggled`  — achieved the task, but a loop detector fired (cycle /
-//!     reasoning-loop / repeated-failure / per-turn-cap / intra-turn-stall).
-//!     The harness caught + bounded the struggle; the *config* survived it.
-//!   - `InertFalsePass` — the model made zero tool calls (did not engage) yet
-//!     verify reports pass. The dangerous false positive: a baseline that
-//!     passes regardless makes "did nothing" look like success. (The phi-4
-//!     probe case, 2026-06-21.)
-//!   - `Failed` — the dispatch errored, the model did nothing and could not be
-//!     confirmed to have passed, or it engaged but verify contradicts it.
+//! `darkmux lab loop`: classifies how a run's loop behaved, not only whether it succeeded. Why: #986.
 
 use crate::lab::dispatch_end::DispatchEnd;
 use anyhow::Result;
@@ -34,12 +6,7 @@ use darkmux_trajectory::DetectorCounts;
 use serde::Serialize;
 use std::path::Path;
 
-/// Per-run-overridable compaction knobs (the loop-variation axis the trait
-/// threads into the provider). Each `Some` overrides the value
-/// `CompactionDispatchArgs::from_profile` derived; each `None` leaves the
-/// profile's value in place. Caps (max-turns / max-tokens / inactivity
-/// timeout) are NOT here — they resolve through `config_access`'s live env
-/// tier, which `darkmux lab loop` sets directly for the dispatch.
+/// Caps are not here: they resolve through `config_access`, which `darkmux lab loop` sets for the dispatch (#986).
 #[derive(Debug, Clone, Default)]
 pub struct LoopCompactionOverride {
     pub threshold_tokens: Option<u32>,
@@ -50,8 +17,6 @@ pub struct LoopCompactionOverride {
 }
 
 impl LoopCompactionOverride {
-    /// True when no field is set — lets the provider skip the overlay
-    /// entirely (and report "profile defaults" in the loop-config summary).
     pub fn is_empty(&self) -> bool {
         self.threshold_tokens.is_none()
             && self.threshold_ratio.is_none()
@@ -60,8 +25,6 @@ impl LoopCompactionOverride {
             && self.bail_after_compactions.is_none()
     }
 
-    /// Apply the set fields onto an already-`from_profile`-derived args
-    /// struct. Only `Some` fields override; the rest pass through unchanged.
     pub fn apply(&self, args: &mut darkmux_crew::dispatch::CompactionDispatchArgs) {
         if let Some(v) = self.threshold_tokens {
             args.threshold_tokens = Some(v);
@@ -81,12 +44,7 @@ impl LoopCompactionOverride {
     }
 }
 
-/// Counts of each loop-detector firing in a run's trajectory. All are
-/// "the harness noticed the model struggling" signals; `feedback_injected`
-/// is reported for context but is NOT counted toward the struggle signal
-/// (feedback is injected on normal nudges too, not only on pathology).
-/// The detector firings that signal a STRUGGLE: every loop detector,
-/// never the feedback injection that merely delivered one.
+/// Feedback injection is not counted: it also happens on ordinary nudges (#986).
 pub fn struggle_signal(d: &DetectorCounts) -> u32 {
     d.cycle
         .saturating_add(d.reasoning_loop)
@@ -95,7 +53,6 @@ pub fn struggle_signal(d: &DetectorCounts) -> u32 {
         .saturating_add(d.per_turn_cap)
 }
 
-/// The struggle detectors that fired, as `name×count`.
 pub fn fired_summary(d: &DetectorCounts) -> Vec<String> {
     [
         ("cycle", d.cycle),
@@ -117,8 +74,7 @@ pub enum Verdict {
     Struggled,
     InertFalsePass,
     Failed,
-    /// (F2) The dispatch stopped on purpose and handed the work to a higher
-    /// tier: unfinished by design, so neither a failure nor an achievement.
+    /// Stopped on purpose for a higher tier: neither a failure nor an achievement. Why: #3039.
     Escalated,
 }
 
@@ -133,7 +89,6 @@ impl Verdict {
         }
     }
 
-    /// A short glyph for the human table.
     pub fn glyph(&self) -> &'static str {
         match self {
             Verdict::Productive => "✅",
@@ -151,27 +106,8 @@ impl std::fmt::Display for Verdict {
     }
 }
 
-/// Pure verdict rule — the heart of the bench, factored out so the
-/// classification logic is unit-tested independently of artifact parsing.
-///
-/// Inputs:
-///   - `dispatch_ok`: did the runtime exit cleanly (0) with a reply payload?
-///   - `verify`: the workload's verify outcome (`None` when the workload
-///     defines no verify command).
-///   - `tool_calls`: count of `tool.completed` events. `0` means the model
-///     made no tool calls at all — and since every edit goes through a tool,
-///     zero tool calls means the sandbox is necessarily unchanged. This is
-///     the primary "did the model engage?" signal.
-///   - `struggle`: [`struggle_signal`].
-///
-/// Order matters — earlier branches dominate:
-///   1. `!dispatch_ok` → `Failed` (nothing else is trustworthy).
-///   2. `tool_calls == 0` (inert): `verify == Some(true)` → `InertFalsePass`
-///      (verify passed on a baseline that passes regardless — the dangerous
-///      false positive); otherwise `Failed` (did nothing, unconfirmed).
-///   3. `verify == Some(false)` → `Failed` (engaged, but verify contradicts).
-///   4. `struggle > 0` → `Struggled` (achieved it, but a detector fired).
-///   5. otherwise → `Productive`.
+/// Branch order matters: a failed dispatch makes every other signal untrustworthy. Zero tool calls means an untouched
+/// sandbox, so a pass there is the baseline's own. Why: #986.
 pub fn classify(
     dispatch_ok: bool,
     verify: Option<bool>,
@@ -196,45 +132,29 @@ pub fn classify(
     Verdict::Productive
 }
 
-/// The full loop-lab report for a single run.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct LoopReport {
     pub run_id: String,
     pub verdict: Verdict,
-    /// Did the runtime exit cleanly with a reply payload?
     pub dispatch_ok: bool,
-    /// (F2) The runtime's `escalation_*` reason when the dispatch escalated;
-    /// absent otherwise. `dispatch_ok` is false then, but it is not an error.
+    /// The runtime's `escalation_*` reason. `dispatch_ok` is false then, but it is not an error. Why: #3039.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub escalation: Option<String>,
-    /// Verify outcome (`None` when the workload defines no verify command).
+    /// `None` when the workload declares no verify command.
     pub verify_passed: Option<bool>,
-    /// `final_hash != baseline_hash` — whether the agent left the sandbox in
-    /// a different state. `None` when one of the hashes is unrecorded (e.g. a
-    /// self-contained workload with no baseline).
+    /// `None` when either hash is unrecorded.
     pub sandbox_changed: Option<bool>,
     pub tool_calls: u32,
     pub turns: u32,
     pub compactions: u32,
     pub detectors: DetectorCounts,
     pub duration_ms: u128,
-    /// Self-describing tag of the harness config this run used, so a report
-    /// is interpretable on its own (e.g. `["profile=loop-phi4",
-    /// "max-turns=20", "compact-threshold-tokens=8000"]`).
+    /// The harness settings this run used, e.g. `max-turns=20`.
     pub loop_config: Vec<String>,
-    /// Operator-facing explanation of *why* this verdict — the signals that
-    /// drove the classification.
     pub notes: Vec<String>,
 }
 
-/// Analyze a completed run directory into a [`LoopReport`].
-///
-/// `dispatch_ok`, `verify_passed`, and `duration_ms` come from the run's
-/// [`crate::lab::run::RunOutcome`] (the caller already has them); the rest is
-/// read from the run dir's artifacts. Missing/partial artifacts degrade
-/// gracefully — a run that hard-errored before writing a trajectory still
-/// classifies (as `Failed`, via `dispatch_ok`), it just reports zero
-/// detector counts.
+/// Missing artifacts degrade: a run that died before writing a trajectory still classifies, with zero counts (#986).
 pub fn analyze_run(
     run_dir: &Path,
     run_id: &str,
@@ -249,8 +169,7 @@ pub fn analyze_run(
     let (turns, compactions) = (fold.turns(), fold.compactions());
     let sandbox_changed = read_sandbox_changed(run_dir);
 
-    // An escalation exits non-zero but is not a failure: it gets its own
-    // verdict before the exit-code-shaped `classify` could call it `Failed`.
+    // An escalation exits non-zero but is not a failure. Why: #3039.
     let verdict = if end.escalation().is_some() {
         Verdict::Escalated
     } else {
@@ -283,7 +202,6 @@ pub fn analyze_run(
     })
 }
 
-/// Why a `Failed` verdict failed, most fundamental cause first.
 fn failed_note(dispatch_ok: bool, verify: Option<bool>, tool_calls: u32) -> String {
     match (dispatch_ok, tool_calls, verify) {
         (false, _, _) => "dispatch did not exit cleanly: runtime error or non-zero exit".into(),
@@ -295,7 +213,6 @@ fn failed_note(dispatch_ok: bool, verify: Option<bool>, tool_calls: u32) -> Stri
     }
 }
 
-/// Build the operator-facing "why this verdict" notes.
 fn build_notes(
     verdict: Verdict,
     dispatch_ok: bool,
@@ -350,16 +267,11 @@ fn build_notes(
     notes
 }
 
-/// Compare `final_hash` (top-level) against `fixture.baseline_hash` (added by
-/// the lab's manifest enrichment) to decide whether the sandbox changed.
-/// `None` when either hash is absent (e.g. a self-contained workload with no
-/// baseline, or a run whose final hash failed to compute).
 fn read_sandbox_changed(run_dir: &Path) -> Option<bool> {
     let manifest = crate::lab::manifest::RunManifest::read_lenient(run_dir)?;
     Some(manifest.final_hash_value()? != manifest.baseline_hash()?)
 }
 
-/// Render a human-readable report to stdout.
 pub fn print_report(report: &LoopReport) {
     println!();
     println!(
@@ -422,9 +334,7 @@ mod tests {
     use std::io::Write;
     use tempfile::TempDir;
 
-    /// (review of #2986) An inert run whose workload declares no verify is
-    /// failed for being inert, and the note says no verify was declared,
-    /// not that verify "did not confirm" something it never checked.
+    /// Why: #2986.
     #[test]
     fn an_inert_run_names_whether_verify_was_declared() {
         let d = DetectorCounts::default();
@@ -434,10 +344,8 @@ mod tests {
         assert_eq!(fail[0], "model made 0 tool calls (inert) and verify did not confirm success");
     }
 
-    // ─── classify: the four verdicts ────────────────────────────────
 
-    /// (F2) An escalated dispatch exits non-zero but is its own verdict: not
-    /// `Failed`, not "runtime error" in the notes, and the reason is carried.
+    /// Why: #3039.
     #[test]
     fn an_escalated_dispatch_is_its_own_verdict_not_failed() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -454,63 +362,50 @@ mod tests {
 
     #[test]
     fn classify_productive_clean_run() {
-        // Engaged (tool calls), verify pass, no struggle.
         assert_eq!(classify(true, Some(true), 12, 0), Verdict::Productive);
     }
 
     #[test]
     fn classify_productive_no_verify_defined() {
-        // No verify command → None. Engaged, no struggle → still productive.
         assert_eq!(classify(true, None, 5, 0), Verdict::Productive);
     }
 
     #[test]
     fn classify_struggled_when_detector_fired_but_succeeded() {
-        // Achieved the task, but a loop detector fired along the way.
         assert_eq!(classify(true, Some(true), 30, 2), Verdict::Struggled);
     }
 
     #[test]
     fn classify_inert_false_pass_is_the_phi4_case() {
-        // 0 tool calls (model didn't engage) yet verify passes because the
-        // baseline passes regardless. The dangerous false positive.
+        // Why: #986.
         assert_eq!(classify(true, Some(true), 0, 0), Verdict::InertFalsePass);
     }
 
     #[test]
     fn classify_inert_with_no_verify_is_failed_not_false_pass() {
-        // Did nothing, and verify can't confirm success → honest failure,
-        // NOT a false pass (nothing falsely claimed to pass).
         assert_eq!(classify(true, None, 0, 0), Verdict::Failed);
     }
 
     #[test]
     fn classify_inert_with_failing_verify_is_failed() {
-        // Did nothing and verify fails → failed.
         assert_eq!(classify(true, Some(false), 0, 0), Verdict::Failed);
     }
 
     #[test]
     fn classify_failed_when_dispatch_errored() {
-        // Dispatch error dominates everything — even if a stale verify or
-        // tool count looked OK, the run isn't trustworthy.
         assert_eq!(classify(false, Some(true), 10, 0), Verdict::Failed);
     }
 
     #[test]
     fn classify_failed_when_engaged_but_verify_fails() {
-        // Made edits, but verify contradicts the result.
         assert_eq!(classify(true, Some(false), 8, 0), Verdict::Failed);
     }
 
     #[test]
     fn classify_dispatch_error_beats_struggle() {
-        // Detectors fired AND dispatch errored → Failed wins (the bottom
-        // line is the run can't be trusted), struggle is reported separately.
         assert_eq!(classify(false, Some(false), 4, 3), Verdict::Failed);
     }
 
-    // ─── DetectorCounts ─────────────────────────────────────────────
 
     #[test]
     fn struggle_signal_excludes_feedback_injection() {
@@ -540,7 +435,6 @@ mod tests {
         assert_eq!(fired_summary(&d), vec!["cycle×2", "intra-turn-stall×1"]);
     }
 
-    // ─── LoopCompactionOverride ─────────────────────────────────────
 
     #[test]
     fn override_apply_only_touches_set_fields() {
@@ -564,10 +458,8 @@ mod tests {
         };
         assert!(!ov.is_empty());
         ov.apply(&mut args);
-        // Overridden:
         assert_eq!(args.threshold_tokens, Some(8_000));
         assert_eq!(args.strategy, Some(darkmux_types::CompactionStrategy::StructuredSlot));
-        // Left alone (override field was None):
         assert_eq!(args.threshold_ratio, Some(0.7));
         assert_eq!(args.context_window, Some(100_000));
         assert_eq!(args.bail_after_compactions, Some(8));
@@ -578,7 +470,6 @@ mod tests {
         assert!(LoopCompactionOverride::default().is_empty());
     }
 
-    // ─── analyze_run over synthetic artifacts ───────────────────────
 
     fn write_trajectory(dir: &Path, lines: &[&str]) {
         let mut f = fs::File::create(dir.join("trajectory.jsonl")).unwrap();
@@ -589,9 +480,7 @@ mod tests {
 
     #[test]
     fn analyze_run_inert_false_pass_end_to_end() {
-        // The phi-4 case: a trajectory with NO tool.completed events, a
-        // manifest whose final_hash == baseline_hash (unchanged), and a
-        // passing verify → InertFalsePass.
+        // Why: #986.
         let tmp = TempDir::new().unwrap();
         let run = tmp.path();
         write_trajectory(
@@ -619,8 +508,6 @@ mod tests {
 
     #[test]
     fn analyze_run_struggled_counts_detectors() {
-        // Engaged (two tool.completed), a cycle + a reasoning-loop fired,
-        // verify passes → Struggled, with detector counts surfaced.
         let tmp = TempDir::new().unwrap();
         let run = tmp.path();
         write_trajectory(
@@ -643,7 +530,7 @@ mod tests {
             r#"{"final_hash":"blake3:after","fixture":{"baseline_hash":"blake3:before"}}"#,
         )
         .unwrap();
-        // A stale metrics.json with other numbers: never read.
+        // Stale numbers that must never be read.
         fs::write(run.join("metrics.json"), r#"{"turns":18,"compactions":9}"#).unwrap();
 
         let report = analyze_run(run, "struggle-run", &DispatchEnd::Completed, Some(true), 240_000, vec![]).unwrap();
@@ -683,9 +570,6 @@ mod tests {
 
     #[test]
     fn analyze_run_missing_trajectory_degrades_to_failed() {
-        // A dispatch that hard-errored before writing a trajectory: no
-        // trajectory file, no metrics, dispatch_ok=false → Failed, with
-        // zeroed counts rather than an error.
         let tmp = TempDir::new().unwrap();
         let run = tmp.path();
         let report = analyze_run(run, "dead-run", &DispatchEnd::Failed, None, 1_000, vec![]).unwrap();
@@ -697,8 +581,7 @@ mod tests {
 
     #[test]
     fn analyze_run_tolerates_malformed_trajectory_line() {
-        // A truncated tail line (partial write / kill mid-flush) must not
-        // sink the whole report — it's skipped, the rest is counted.
+        // A partial write, or a kill mid-flush.
         let tmp = TempDir::new().unwrap();
         let run = tmp.path();
         write_trajectory(

@@ -1,16 +1,11 @@
-//! Test counts from a JUnit XML report: the one test-results format the
-//! grader reads, so a fixture's runner needs no code here, only a reporter
-//! that writes it. Counted, not fully parsed: one `<testcase>` per test, and
-//! a `<failure>`, `<error>` or `<skipped>` inside it says how it ended.
-//! Comments and CDATA are dropped first, so a test's own output or a
-//! summary comment can never add a testcase.
+//! Reads JUnit XML, the one report format, so a fixture's runner needs no code here. Comments and CDATA are
+//! dropped first, so a test's own output never adds a testcase. Why: #3353, #3354.
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Counts {
     pub tests: u64,
     pub failed: u64,
     pub skipped: u64,
-    /// Each passing testcase's `name`, as the report spells it.
     pub passing: Vec<String>,
 }
 
@@ -20,8 +15,7 @@ impl Counts {
     }
 }
 
-/// Count the report's testcases. `None` when the text holds no
-/// `<testsuites>`/`<testsuite>` element, so it is not a JUnit report.
+/// `None` when it is not a JUnit report.
 pub(crate) fn parse(xml: &str) -> Option<Counts> {
     let xml = strip_unparsed(xml);
     if !(has_tag(&xml, "testsuites") || has_tag(&xml, "testsuite")) {
@@ -60,7 +54,6 @@ pub(crate) fn parse(xml: &str) -> Option<Counts> {
     Some(counts)
 }
 
-/// A quoted attribute's raw value in one tag.
 fn attribute(tag: &str, name: &str) -> Option<String> {
     let mut from = 0;
     while let Some(i) = tag[from..].find(name) {
@@ -82,9 +75,7 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
     None
 }
 
-/// Remove every comment and CDATA section in one left-to-right pass, so a
-/// `<!--` inside CDATA (or `]]>` inside a comment) is just text. An unclosed
-/// one runs to the end.
+/// One left-to-right pass, so a `<!--` inside CDATA is just text; an unclosed section runs to the end.
 fn strip_unparsed(text: &str) -> String {
     const SPANS: [(&str, &str); 2] = [("<!--", "-->"), ("<![CDATA[", "]]>")];
     let mut out = String::with_capacity(text.len());
@@ -106,8 +97,7 @@ fn strip_unparsed(text: &str) -> String {
     }
 }
 
-/// The byte offset of the next `<name` opening tag (followed by whitespace,
-/// `/` or `>`, so `<testcases` is not `<testcase`).
+/// `<testcases` is not `<testcase`.
 fn find_tag(text: &str, name: &str) -> Option<usize> {
     let needle = format!("<{name}");
     let mut from = 0;
@@ -126,8 +116,7 @@ fn has_tag(text: &str, name: &str) -> bool {
     find_tag(text, name).is_some()
 }
 
-/// The offset just past the `>` that closes the tag starting at 0, skipping
-/// any `>` inside a quoted attribute value.
+/// Skips any `>` inside a quoted attribute value.
 fn tag_end(text: &str) -> Option<usize> {
     let mut quote = None;
     for (i, c) in text.char_indices() {

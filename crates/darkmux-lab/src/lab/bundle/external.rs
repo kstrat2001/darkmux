@@ -1,39 +1,19 @@
-//! The `--bundler` external-command contract: any executable that
-//! implements `<cmd> --worktree <dir> --diff <file>` and emits a
-//! [`super::BundleSet`] (the frozen JSON shape) on stdout can stand in
-//! for the built-in Rust bundler. This is the escape hatch named in the
-//! packet brief — a TypeScript-AST-based bundler, or a language-specific
-//! one for a non-TS repo, plugs in here without touching the built-in
-//! path.
+//! The `--bundler <cmd>` escape hatch: any executable that emits a [`super::BundleSet`] on stdout. Why: #1236.
 
 use super::{Bundle, BundleSet, BundleSkipReport};
 use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 use std::process::Command;
 
-/// (#2119) The exact phrase the `darkmux-bundler-rust` reference plugin
-/// writes to stderr when a diff has no `.rs` hunks to bundle
-/// (`plugins/darkmux-bundler-rust/src/main.rs`) — not a crash, not
-/// malformed output, just "not my language." Any `--bundler` plugin whose
-/// stderr contains this substring on a non-zero exit is read the same way
-/// by [`is_plugin_decline`]: a decline, never a genuine bundler failure.
+/// What the `darkmux-bundler-rust` plugin prints to stderr for a diff with no `.rs` hunks. Why: #2119.
 pub const PLUGIN_DECLINE_MARKER: &str = "nothing to bundle";
 
-/// True when an [`external_bundles`] error is a plugin declaring it has
-/// nothing to bundle for this diff (see [`PLUGIN_DECLINE_MARKER`]) rather
-/// than a genuine failure (a crash, malformed output, an unreadable diff
-/// file). `ReviewBundleStepKind::run_streaming` falls back to the
-/// built-in bundler on `true`; propagates the error unchanged on `false`.
+/// A decline makes the caller fall back to the built-in bundler; any other error propagates. Why: #2119.
 pub fn is_plugin_decline(err: &anyhow::Error) -> bool {
     err.to_string().contains(PLUGIN_DECLINE_MARKER)
 }
 
-/// Run `<cmd> --worktree <dir> --diff <file>` (worktree omitted when
-/// `None`, for a `GithubApi`-sourced external bundler that has no local
-/// checkout) and parse its stdout as a [`BundleSet`]. Validates LOUDLY —
-/// non-JSON output, a missing required field, or an empty bundle set all
-/// produce a named error rather than a silent empty result or a bare
-/// serde parse failure.
+/// `worktree` is `None` for a source with no local checkout. Why: #1236.
 pub fn external_bundles(cmd: &str, worktree: Option<&Path>, diff_path: &Path) -> Result<BundleSet> {
     let mut c = Command::new(cmd);
     if let Some(wt) = worktree {
@@ -55,11 +35,7 @@ pub fn external_bundles(cmd: &str, worktree: Option<&Path>, diff_path: &Path) ->
     parse_bundle_set(&stdout).with_context(|| format!("parsing output of external bundler `{cmd}`"))
 }
 
-/// Parse + validate a `BundleSet` JSON document. Named errors for the
-/// failure classes an external `--bundler` implementation is likely to
-/// hit: non-JSON output, a bundle missing a required field, or an empty
-/// bundle set (a bundler that silently produced nothing is a bug the
-/// operator needs surfaced, not a quiet no-op).
+/// An empty bundle set is an error: a bundler that silently produced nothing must surface. Why: #1236.
 fn parse_bundle_set(text: &str) -> Result<BundleSet> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -91,9 +67,7 @@ fn parse_bundle_set(text: &str) -> Result<BundleSet> {
         }
         bundles.push(bundle);
     }
-    // (#1605) An external bundler has no notion of this crate's internal
-    // decline bookkeeping — `skip` stays the honest empty default rather
-    // than fabricating file-level accounting the plugin never reported.
+    // Empty, never fabricated: a plugin does not report per-file declines. Why: #1605.
     Ok(BundleSet { bundles, skip: BundleSkipReport::default() })
 }
 
@@ -178,10 +152,7 @@ EOF
         );
     }
 
-    // (#2119) `is_plugin_decline` is the classification `ReviewBundleStepKind::
-    // run_streaming` uses to tell "not my language" from a real plugin
-    // failure — proven at both ends: the exact reference-plugin phrasing
-    // reads as a decline, and an unrelated exit-1 message does not.
+    // Why: #2119.
     #[cfg(unix)]
     #[test]
     fn a_decline_phrased_like_the_reference_rust_plugin_is_recognized() {

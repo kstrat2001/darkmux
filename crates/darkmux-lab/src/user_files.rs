@@ -1,7 +1,4 @@
-//! The lab's user files (workload documents, lab fixture manifests) through
-//! the unknown-key gate (`darkmux_types::user_files`), and the lab-run
-//! preflight: the crew preflight (`darkmux_crew::user_files::preflight_with`)
-//! plus these kinds.
+//! The lab's user files through the unknown-key gate, and the lab-run preflight. Why: #2993.
 
 use darkmux_types::config_enum::{PreflightRefusal, Scope};
 use darkmux_types::paths::{self, ResolveScope};
@@ -11,9 +8,7 @@ use crate::lab::fixture::FixtureManifest;
 use crate::lab::registry::{default_registry_path, LabRegistry};
 use crate::workloads::types::WorkloadManifest;
 
-/// A workload document's retired keys, named instead of guessed at.
-/// Every key a past workload schema had and this one does not, from
-/// `git log` (`every_historical_workload_and_fixture_key_is_named_as_retired`).
+/// Every key a past workload schema had and this one does not, taken from `git log`. Why: #2993.
 fn workload_retired(path: &str) -> Option<String> {
     let line = match path {
         "workload.expected.test_count_baseline" => {
@@ -26,7 +21,6 @@ fn workload_retired(path: &str) -> Option<String> {
     Some(line.to_string())
 }
 
-/// A fixture manifest's retired keys, named instead of guessed at.
 fn fixture_retired(path: &str) -> Option<String> {
     matches!(path, "hash_exclude" | "hash_include").then(|| {
         "removed in #610: nothing read it (the hash excludes are built in). Delete it; a built-in fixture \
@@ -35,12 +29,7 @@ fn fixture_retired(path: &str) -> Option<String> {
     })
 }
 
-/// Every problem in the on-disk files of `kind` this crate owns, at `reach`.
-/// Workloads are tiered: a shadowed copy is only in [`Reach::Every`]. A
-/// fixture is read only by a run that binds it, so [`Reach::Effective`] has
-/// no fixture here ([`preflight_with`] checks the bound one); at
-/// [`Reach::Every`] each registered fixture is checked, noted as such. A
-/// kind another crate owns has nothing here.
+/// A fixture is read only by the run that binds it, so [`Reach::Effective`] has none here. Why: #2993.
 pub fn problems(kind: UserFileKind, reach: Reach) -> Vec<FileProblem> {
     match (kind, reach) {
         (UserFileKind::Workload, _) => {
@@ -73,9 +62,8 @@ pub fn problems(kind: UserFileKind, reach: Reach) -> Vec<FileProblem> {
     }
 }
 
-/// Every workload document on disk as `(id, path)`, in the order
-/// `workloads::load` resolves them: user tier first, then each on-disk
-/// template dir; within a dir `<id>.json` before `<id>/workload.json`.
+/// In the order `workloads::load` resolves them: user tier first, and `<id>.json` before `<id>/workload.json`.
+/// Why: #2993.
 fn workload_docs() -> Vec<(String, std::path::PathBuf)> {
     let user_root = paths::resolve(ResolveScope::ForceUser).root;
     let mut out = Vec::new();
@@ -95,9 +83,7 @@ fn workload_docs() -> Vec<(String, std::path::PathBuf)> {
     out
 }
 
-/// `(satisfies, .fixture.json path)` of every fixture in the home-tier lab
-/// registry. A registry that cannot be read names no fixtures here;
-/// `darkmux lab doctor` reports it.
+/// An unreadable registry names no fixtures here; `darkmux lab doctor` reports it. Why: #2993.
 fn registered_fixtures() -> Vec<(Option<String>, std::path::PathBuf)> {
     let reg_path = default_registry_path(&paths::resolve(ResolveScope::ForceUser));
     if darkmux_types::user_files::is_operator_state(&reg_path) {
@@ -107,18 +93,13 @@ fn registered_fixtures() -> Vec<(Option<String>, std::path::PathBuf)> {
     registry.fixtures.values().map(|f| (f.satisfies.clone(), f.path.join(".fixture.json"))).collect()
 }
 
-/// The preflight of every lab verb: the crew preflight for `scope`, the
-/// effective copy of every workload, and the manifest of the one fixture
-/// this run binds (`fixture`: the workload's `requires_fixture`), never a
-/// fixture this run does not read.
+/// `fixture` is the one this run binds: a bad fixture must not block a run that never reads it. Why: #2993.
 pub fn preflight_with(scope: Scope, profiles_file: Option<&str>, fixture: Option<&str>) -> Result<(), PreflightRefusal> {
     preflight_bound(scope, profiles_file, fixture, None)
 }
 
-/// [`preflight_with`] for a loaded workload: the fixture it binds is the one
-/// a run of it reads. A workload its eval defines runs on that eval's
-/// fixture (#3361), so that fixture's manifest is the one checked, not the
-/// first registered one satisfying the same requirement.
+/// A workload its eval defines runs on that eval's fixture, not the first one that satisfies the requirement.
+/// Why: #3361.
 pub(crate) fn preflight_workload(
     scope: Scope,
     profiles_file: Option<&str>,

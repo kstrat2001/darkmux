@@ -1,41 +1,20 @@
-//! (#2855) The text `darkmux run stats` prints, as pure functions.
-//!
-//! Rendering lives here, not in the CLI, so what an operator actually READS
-//! is tested: CI's mutation job showed the whole renderer could be deleted
-//! with every test still green, which left claims like "the caveats always
-//! print beneath the figures" unchecked. The CLI prints what these return
-//! and nothing else.
+//! (#2855) The text `darkmux run stats` prints, as pure functions so what an operator reads is tested.
 
 use serde::Serialize;
 
-/// Strip terminal control characters (`char::is_control`: C0 incl. ESC, and
-/// C1) from a string before it is printed to a terminal. `model`, `result`,
-/// `verify` and the checkpoint `policy` all ride the trajectory, and the
-/// sandbox's `/darkmux-out` is model-writable — an untrusted string can
-/// carry an escape sequence that repaints the terminal. JSON output needs no
-/// such pass: `serde_json` already escapes control characters on write.
+/// These strings ride the trajectory, which the model can write, so an escape sequence could repaint the terminal.
+/// JSON output needs no such pass. Why: #2870.
 fn sanitize_for_terminal(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// The same pass, applied to a model list (`SetSummary::models`, sourced
-/// from every run's own `model` field) and joined the way every set-view
-/// print site displays it. One function so the column-width calculation and
-/// the actual print always sanitize identically — a length computed from
-/// the RAW string and a value printed from the SANITIZED one can disagree
-/// by exactly however many control bytes got stripped.
+/// One function, so a column's width and its printed value are measured on the same string (#2870).
 fn sanitized_models(models: &[String]) -> String {
     models.iter().map(|m| sanitize_for_terminal(m)).collect::<Vec<_>>().join(", ")
 }
 
-/// (#2855) The human read of a run's derived metrics.
-///
-/// Two rules the layout exists to enforce. **Rest is printed beside wall and
-/// active, never alone**, so a rested run's wall clock cannot be misread as a
-/// slow model. And **the caveats print last and unconditionally** — a figure
-/// whose reconciliation check failed is still shown, because hiding it would
-/// lose the evidence, but no run's numbers can be copied out of here without
-/// the reasons they may not be quoted appearing in the same block.
+/// Rest prints beside wall and active, and failed checks print last: a figure is neither hidden nor shown without
+/// its caveat. Why: #2859.
 pub fn run_text(s: &crate::lab::stats::RunStats) -> String {
     let mut out = String::new();
     let secs = |ms: u64| ms as f64 / 1000.0;
@@ -57,8 +36,7 @@ pub fn run_text(s: &crate::lab::stats::RunStats) -> String {
         secs(s.active_ms)
     );
     if s.rest_events > 0 {
-        // The distinct delays, not a mean: more than one value means the
-        // thermal ratchet doubled the delay mid-run.
+        // Never a mean, which would hide the ratchet (#2870).
         p!(out, 
             "             {} rests, delays {:?}ms{}",
             s.rest_events,
@@ -85,9 +63,7 @@ pub fn run_text(s: &crate::lab::stats::RunStats) -> String {
         _ => p!(out, "throughput   (no billed generation recorded)"),
     }
 
-    // Both gates, always both, on their own lines. One line for "detection"
-    // is what let a reader take the checkpoint gate's silence for the whole
-    // answer.
+    // Always both gates: one line let a reader take the checkpoint's silence for the whole answer. Why: #2859.
     let g = &s.gates;
     let dp = crate::lab::stats::TAIL_RATIO_DISPLAY_DP;
     let ratio = |r: Option<f64>| {
@@ -123,8 +99,6 @@ pub fn run_text(s: &crate::lab::stats::RunStats) -> String {
 }
 
 
-/// (#3236) The workspace line: what the run's dispatch changed, as its
-/// terminal record says.
 pub(crate) fn workspace_line(w: Option<&darkmux_flow::payload::WorkspaceChanges>) -> String {
     let said = match w {
         None => "not recorded".to_string(),
@@ -137,7 +111,7 @@ pub(crate) fn workspace_line(w: Option<&darkmux_flow::payload::WorkspaceChanges>
     format!("workspace    {said}")
 }
 
-/// " outside dist/, target/": what a "no changes" did not look at.
+/// What a "no changes" did not look at (#3236).
 fn outside(excluded: &[String]) -> String {
     if excluded.is_empty() {
         return String::new();
@@ -162,10 +136,6 @@ fn lines_said(w: &darkmux_flow::payload::WorkspaceChanges) -> String {
     }
 }
 
-/// The host telemetry lines: power, energy and thermal state where package
-/// power was read, and the board sensors wherever they were; for a run
-/// this machine is not known to have served, one line saying why they were
-/// not measured.
 fn host_text(s: &crate::lab::stats::RunStats, out: &mut String) {
     match s.hardware {
         Some(darkmux_types::Hardware::Unknown) => {
@@ -181,7 +151,7 @@ fn host_text(s: &crate::lab::stats::RunStats, out: &mut String) {
     if let Some(pkg) = s.pkg_w_busy {
         power_text(s, pkg, out);
     }
-    // Board sensors are read independently of power, so they print on their own.
+    // Board sensors are read independently of power (#3331).
     if let Some(t) = s.board_temp_c_max_busy {
         p!(out, 
             "board        hottest sensor {t} °C{}",
@@ -191,9 +161,7 @@ fn host_text(s: &crate::lab::stats::RunStats, out: &mut String) {
 }
 
 fn power_text(s: &crate::lab::stats::RunStats, pkg: f64, out: &mut String) {
-    // (#3331) A host with no per-rail split (Omarchy) prints the package
-    // alone, and its busy share comes from the model streams, so the
-    // line says which.
+    // (#3331) With no per-rail split the busy share comes from the model streams, so the line says which.
     let rails = match (s.gpu_w_busy, s.cpu_w_busy) {
         (Some(gpu), Some(cpu)) => format!("gpu {gpu} W   cpu {cpu} W   "),
         _ => String::new(),
@@ -226,22 +194,18 @@ fn power_text(s: &crate::lab::stats::RunStats, pkg: f64, out: &mut String) {
     }
 }
 
-/// A run a set view was asked for and could not read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct SetError {
     pub run: String,
     pub error: String,
 }
 
-/// Runs loaded for a set view, and the ones that could not be.
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct StatsSet {
     pub runs: Vec<crate::lab::stats::RunStats>,
-    /// Never silently dropped: a set missing a run it was asked for reads as a
-    /// different arm.
+    /// Never dropped: a set short by one run reads as a different arm (#2859).
     pub errors: Vec<SetError>,
-    /// Runs named more than once (by id or by path): counted once. A notice,
-    /// not an error, so it does not change the exit code.
+    /// Counted once. A notice, so the exit code does not change.
     pub duplicates: Vec<String>,
 }
 
@@ -250,9 +214,7 @@ pub fn load_set(ids: &[String]) -> StatsSet {
     let mut seen = std::collections::BTreeSet::new();
     for id in ids {
         match crate::lab::stats::run_stats(id) {
-            // Deduplicated on the run it RESOLVED to, not the argument text:
-            // `run-a` and `~/.darkmux/lab/run-a` are the same run, and a run
-            // counted twice skews every range and total in the set.
+            // By the run it resolved to, not the argument text: a run counted twice skews every total.
             Ok(s) => {
                 if seen.insert(s.run.clone()) {
                     set.runs.push(s);
@@ -274,9 +236,7 @@ fn fmt_opt(v: Option<f64>, dp: usize) -> String {
     v.map(|v| format!("{v:.dp$}")).unwrap_or_else(|| "-".into())
 }
 
-/// (#2855) One row per run. Every row prints whatever its checks say, with
-/// the failed ones as flags on the same line: dropping a row that did not
-/// reconcile would be choosing the answer.
+/// Every row prints: dropping one that did not reconcile would be choosing the answer. Why: #2859.
 fn table_text(out: &mut String, set: &StatsSet) {
     use crate::lab::stats_set::{flags, overlapping};
     let overlap = overlapping(&set.runs);
@@ -312,16 +272,12 @@ fn table_text(out: &mut String, set: &StatsSet) {
     }
 }
 
-/// Run ids present in both arms of a comparison — `stats X --baseline X`
-/// being the degenerate case, but any run named on both sides has the same
-/// shape: every ratio touching it reads 1.00x because the two arms are
-/// literally the same data, not because the change had no effect.
+/// A run in both arms makes every ratio that touches it 1.00x. Why: #2870.
 fn cross_arm_overlap(cand: &StatsSet, base: &StatsSet) -> Vec<String> {
     let base_ids: std::collections::BTreeSet<&str> = base.runs.iter().map(|s| s.run.as_str()).collect();
     cand.runs.iter().map(|s| s.run.as_str()).filter(|r| base_ids.contains(r)).map(str::to_string).collect()
 }
 
-/// (#2855) The set view, and with a baseline, the comparison.
 pub fn sets_text(cand: &StatsSet, base: Option<&StatsSet>) -> String {
     let mut out = String::new();
     use crate::lab::stats_set::{fmt_range, ratio, summarize, SetSummary};
@@ -411,7 +367,6 @@ pub fn sets_text(cand: &StatsSet, base: Option<&StatsSet>) -> String {
         }
     }
 
-    // Caveats last and unconditionally, as in the single-run view.
     let mut notes: Vec<String> = Vec::new();
     for (label, s) in b.iter().map(|s| ("baseline", s)).chain(std::iter::once(("candidate", &c))) {
         let label = if b.is_some() { format!("{label}: ") } else { String::new() };
@@ -458,8 +413,6 @@ pub fn sets_text(cand: &StatsSet, base: Option<&StatsSet>) -> String {
     out
 }
 
-/// One arm of a set view, as `--json` prints it: each run, the arm's summary,
-/// and what could not be counted.
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct SetView<'a> {
     pub runs: &'a [crate::lab::stats::RunStats],
@@ -468,14 +421,12 @@ pub struct SetView<'a> {
     pub duplicates: &'a [String],
 }
 
-/// `run stats --json` for a set of runs, or a run against a baseline.
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct RunSetStats<'a> {
     #[serde(flatten)]
     pub candidate: SetView<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline: Option<SetView<'a>>,
-    /// Runs named on both sides, present only with a baseline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cross_arm_overlap: Option<Vec<String>>,
 }
@@ -489,7 +440,6 @@ fn set_view(set: &StatsSet) -> SetView<'_> {
     }
 }
 
-/// The document `--json` prints for a set view.
 pub fn sets_json<'a>(cand: &'a StatsSet, base: Option<&'a StatsSet>) -> RunSetStats<'a> {
     RunSetStats {
         candidate: set_view(cand),
@@ -498,9 +448,7 @@ pub fn sets_json<'a>(cand: &'a StatsSet, base: Option<&'a StatsSet>) -> RunSetSt
     }
 }
 
-/// A run that could not be read makes the exit code non-zero, so a script
-/// cannot mistake a partial set for a whole one. A run listed twice is a
-/// notice, not a failure.
+/// An unread run fails the command, so a script cannot take a partial set for a whole one; a duplicate does not.
 pub fn exit_code(cand: &StatsSet, base: Option<&StatsSet>) -> i32 {
     let errored = !cand.errors.is_empty() || base.is_some_and(|b| !b.errors.is_empty());
     if errored { 1 } else { 0 }

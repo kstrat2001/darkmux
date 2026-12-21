@@ -1,48 +1,5 @@
-//! The write-the-tests work gate (#2833).
-//!
-//! `run_verify_command`'s raw signal ("did the verify command exit 0?") is
-//! vacuous for a fixture whose suite is green on an untouched sandbox: a
-//! dispatch that did nothing — or even one whose runtime errored out after
-//! zero turns — passes it. Measured directly on the pepper-grinder fixture
-//! (#2833's issue body): a no-op run's `final_hash == baseline_hash` and its
-//! `verify: passed` were BOTH true at once.
-//!
-//! This module is the stricter gate, applied ONLY when a run's fixture
-//! declares `baseline.test_count` (`FixtureManifest::baseline`, the single
-//! source of truth for "how many tests did the untouched fixture have" — see
-//! the removal note on `ExpectedSpec` in `crate::workloads::types`). A
-//! workload/fixture that declares no baseline keeps today's behavior
-//! (`run_verify_command`'s raw exit-0 result stands unmodified) — this is
-//! deliberately NOT a global stricter-verify policy; a read-only review
-//! workload's "the suite still passes" IS a meaningful signal, just not a
-//! write-the-tests one.
-//!
-//! The operator's pass rule (decided, #2833; sharpened by the follow-up
-//! frontier review that found three holes in the first cut): a pass
-//! requires ALL of —
-//!   1. **Work done** — `final_hash != baseline_hash` AND the suite now has
-//!      MORE PASSING tests than the fixture's declared baseline. Measured
-//!      from `pass`, never `tests` — `tests` counts skipped/todo entries
-//!      too, so a model that neuters its own failing test with `.skip`/
-//!      `.todo` instead of fixing it must not read as "added".
-//!   2. **No errors** — the dispatch itself succeeded (not a runtime/
-//!      transport error), the verify command's OWN test script wasn't
-//!      edited by the agent, and the verify command exited 0.
-//!   3. **Coverage, only when the workload directs it** — if (and only if)
-//!      `VerifySpec::coverage_min_pct` is set, the run's line coverage must
-//!      meet it.
-//!
-//! [`evaluate`] is the pure decision function (no I/O, exhaustively unit
-//! tested); [`apply`] is the thin I/O wrapper `lab::run::lab_run` calls
-//! after the provider has run and the manifest has been enriched with
-//! fixture provenance (`final_hash` + `fixture.baseline_hash` both present).
-//! `apply` is fail-CLOSED: a malformed baseline (a mistyped
-//! `baseline.test_count`) forces an explicit FAIL via
-//! `gate_with_forced_failure` rather than silently disabling the gate; a
-//! valid baseline whose gate application hits a genuine internal error
-//! bubbles `Err` rather than reporting an unexamined pass, and
-//! `lab::run::lab_run`'s caller-side handling fails the in-memory verdict
-//! closed for that case too.
+//! The write-the-tests work gate: a no-op run passes the raw verify command, so a fixture that declares
+//! `baseline.test_count` is held to more. Fails closed; a fixture with no baseline is left alone. Why: #2833.
 
 use crate::lab::fixture::FixtureManifest;
 use anyhow::{anyhow, Result};
@@ -52,62 +9,35 @@ use crate::workloads::types::WorkloadProvider;
 use std::fs;
 use std::path::Path;
 
-/// Inputs to the pure gate decision. Everything here is already resolved —
-/// no path or file-format knowledge lives in [`evaluate`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkGateInput {
-    /// How the dispatch itself ended (F2): completed, escalated on purpose,
-    /// or failed with a runtime/transport error. `Completed` is the flag the
-    /// #2833 issue's headline example recorded as `ok: false` when it failed.
     pub dispatch: DispatchEnd,
-    /// `final_hash != baseline_hash`. `None` when either hash is
-    /// unavailable — treated as "cannot confirm", which fails the gate
-    /// rather than assuming either direction.
+    /// `None` when either hash is unavailable, which fails the gate.
     pub sandbox_changed: Option<bool>,
-    /// The fixture's declared `baseline.test_count` — why this gate is
-    /// active at all.
     pub baseline_test_count: u64,
-    /// PASSING tests the verify output reports NOW — the metric "added" is
-    /// measured from (#2833 review finding 1). `None` when the output
-    /// couldn't be parsed by any reporter format this module understands.
+    /// What "added" is measured from. `None` when no known reporter format parsed. Why: #2833.
     pub tests_passed: Option<u64>,
-    /// Total tests (pass + fail + skip + todo + cancelled) the verify
-    /// output reports NOW. Evidence only — NOT what "added" is measured
-    /// from, since it counts tests a model neutered rather than fixed.
+    /// Evidence only: it counts tests a model neutered rather than fixed. Why: #2833.
     pub tests_total: Option<u64>,
-    /// Failing tests the verify output reports NOW, when readable.
     pub tests_failed: Option<u64>,
-    /// Skipped tests, when readable. Evidence only.
+    /// Evidence only.
     pub tests_skipped: Option<u64>,
-    /// Todo (stubbed) tests, when readable. Evidence only.
+    /// Evidence only.
     pub tests_todo: Option<u64>,
-    /// The raw "did the verify command exit 0" signal
-    /// (`VerifyOutcome::passed`, unchanged from `run_verify_command`).
     pub verify_command_passed: bool,
-    /// `Some(reason)` when the sandbox's own verify-command definition
-    /// (today: `package.json`'s `scripts.test`) was found to differ from
-    /// the pristine fixture's — the agent edited what "pass" means instead
-    /// of making the suite pass (#2833 review finding 5). `None` when no
-    /// tampering was detected, or the check doesn't apply (no
-    /// `package.json` on the fixture side to compare against).
+    /// Why the verify command itself reads as edited; `None` also when the fixture has none to compare. Why: #2833.
     pub command_tampered: Option<String>,
-    /// `VerifySpec::coverage_min_pct`, when the workload declares one.
     pub coverage_min_pct: Option<f64>,
-    /// Line coverage percentage the verify output reports, when readable.
-    /// Only consulted when `coverage_min_pct` is `Some`.
+    /// Consulted only when `coverage_min_pct` is `Some`.
     pub coverage_pct: Option<f64>,
 }
 
-/// The gate's verdict, plus the evidence that produced it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkGateResult {
     pub passed: bool,
-    /// Names which rule failed (or, on a pass, what was confirmed). Never
-    /// empty — "no silent wrong key": a gated run always says why.
+    /// Never empty: a gated run always says why.
     pub details: String,
-    /// `tests_passed - baseline_test_count`, when `tests_passed` was
-    /// readable. Signed so a shrinking suite is visible rather than
-    /// saturating at 0.
+    /// Signed, so a shrinking suite is visible.
     pub tests_added: Option<i64>,
 }
 
@@ -119,14 +49,10 @@ fn fail(details: impl Into<String>) -> WorkGateResult {
     }
 }
 
-/// Why the gate fails before any test count is read, or `None` when every
-/// precondition holds: how the dispatch ended (an escalation is named, never
-/// a transport error), a tampered verify command, and whether the sandbox
-/// changed at all.
+/// An escalation is named, never called a transport error.
 fn precondition_failure(input: &WorkGateInput) -> Option<String> {
     let reason = match (&input.dispatch, &input.command_tampered, input.sandbox_changed) {
-        // (F2) A deliberate hand-off, not a transport error: the work is
-        // unfinished, so the gate does not credit it, but it says why.
+        // Work handed off on purpose is unfinished, so the gate does not credit it.
         (DispatchEnd::Escalated { reason }, _, _) => format!(
             "dispatch escalated ({reason}) before finishing the work: the work gate does \
              not credit unfinished work"
@@ -146,20 +72,7 @@ fn precondition_failure(input: &WorkGateInput) -> Option<String> {
     Some(reason)
 }
 
-/// The pure decision. Order matters — earlier branches dominate, same
-/// discipline as `crate::lab::loop_report::classify`:
-///   1. the dispatch did not complete -> fail (nothing else is trustworthy);
-///      an escalation says so rather than claiming a transport error.
-///   2. `command_tampered.is_some()` -> fail (the verify command itself was
-///      edited; every downstream signal is now untrustworthy).
-///   3. `sandbox_changed != Some(true)` -> fail ("no work" — covers both the
-///      no-op case and "hash unavailable, can't confirm").
-///   4. `tests_passed` unreadable -> fail ("count unreadable").
-///   5. `tests_added <= 0` (measured from PASSING tests) -> fail ("no tests
-///      added").
-///   6. `!verify_command_passed` -> fail ("suite red").
-///   7. a declared coverage threshold not met (or unmeasurable) -> fail.
-///   8. otherwise -> pass.
+/// Branch order matters: each failure makes every later signal untrustworthy. Why: #2833.
 pub fn evaluate(input: &WorkGateInput) -> WorkGateResult {
     if let Some(reason) = precondition_failure(input) {
         return fail(reason);
@@ -241,12 +154,7 @@ pub fn evaluate(input: &WorkGateInput) -> WorkGateResult {
     }
 }
 
-/// One reporter's fixed-order summary block, exactly as `node --test`
-/// prints it — measured directly (node v24.16.0, scratch copy of
-/// pepper-grinder) against BOTH the default "spec" reporter (`ℹ`-prefixed)
-/// and the `--test-reporter=tap` reporter (`#`-prefixed): both emit the
-/// SAME eight keys in the SAME fixed order —
-/// `tests, suites, pass, fail, cancelled, skipped, todo, duration_ms`.
+/// The spec (`ℹ`) and tap (`#`) reporters print the same eight keys in the same order (node v24.16.0).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct NodeTestSummary {
     pub tests: u64,
@@ -267,14 +175,7 @@ const SUMMARY_INT_KEYS: [&str; 7] = [
     "todo",
 ];
 
-/// Parse ONE `<prefix> <key> <value>` line, requiring the value to be the
-/// ENTIRE remainder of the line (exactly one whitespace-delimited token).
-/// Rejecting a trailing extra token is what stops a forged line like
-/// `ℹ tests 99 (fake)` from being counted as a real 2-token summary line —
-/// PROVEN as a real forgery vector, not dead code: without this check that
-/// exact line parses (key="tests", value="99") and a smuggled reason string
-/// after it is silently dropped by a `.next().next()` scan (see
-/// `rejects_a_smuggled_trailing_token_on_an_otherwise_valid_line` below).
+/// The value must be the whole rest of the line, or `ℹ tests 99 (fake)` would count. Why: #2833.
 fn parse_kv_line(line: &str, prefix: char) -> Option<(&str, &str)> {
     let rest = line.trim_start().strip_prefix(prefix)?.trim_start();
     let mut it = rest.splitn(2, char::is_whitespace);
@@ -286,11 +187,7 @@ fn parse_kv_line(line: &str, prefix: char) -> Option<(&str, &str)> {
     Some((key, value))
 }
 
-/// Match `lines[0..7]` against the 7 fixed integer keys (`tests` ..
-/// `todo`), then require `lines[7]` to be a `duration_ms` line parsing as a
-/// plain number (node emits it as a float, e.g. `34.671` — NOT stored, just
-/// validated, since its presence is what marks this as node's OWN real
-/// summary block rather than 7 coincidentally-numbered lines).
+/// `duration_ms` marks this as node's own block, not seven numbered lines that happen to match.
 fn try_match_summary_block(lines: &[&str], prefix: char) -> Option<NodeTestSummary> {
     if lines.len() < 8 {
         return None;
@@ -318,20 +215,8 @@ fn try_match_summary_block(lines: &[&str], prefix: char) -> Option<NodeTestSumma
     })
 }
 
-/// Parse `node --test`'s own summary block out of a verify command's
-/// captured output, ANCHORED to the exact fixed-order 8-line sequence node
-/// itself always emits (#2833 review finding 2 — a free-form per-line scan
-/// let a single forged `ℹ tests 99` line anywhere in the output win).
-/// Scans for every complete, contiguous, same-prefix match and returns the
-/// LAST one — a verify command that reruns the suite internally reports the
-/// final state, matching this module's existing "last occurrence wins"
-/// discipline, while still requiring each candidate to be a real,
-/// structurally-complete node summary rather than any lone matching line.
-///
-/// Deliberately narrow: this is the ONLY reporter shape this module
-/// understands (node's default "spec" reporter and its "tap" reporter — the
-/// two verified live). An unrecognized format yields `None`, which the gate
-/// turns into an explicit "count unreadable" failure — never a silent pass.
+/// Only a complete, contiguous block counts, so a lone forged line never wins; the last block is the final state.
+/// An unknown format is `None`, which fails the gate. Why: #2833.
 pub fn parse_node_test_summary(output: &str) -> Option<NodeTestSummary> {
     let lines: Vec<&str> = output.lines().collect();
     let mut found = None;
@@ -345,21 +230,8 @@ pub fn parse_node_test_summary(output: &str) -> Option<NodeTestSummary> {
     found
 }
 
-/// Parse the LINE-coverage percentage from node's `--experimental-test-
-/// coverage` summary table, ANCHORED to node's own `start of coverage
-/// report` / `end of coverage report` markers (#2833 review finding 2 — an
-/// unanchored scan for any `all files | ...` row let a forged row printed
-/// BEFORE the real table win, since the free scan returned the FIRST
-/// match). Only a row seen strictly between a matching start/end pair, with
-/// the SAME reporter prefix as the markers, counts; the LAST complete
-/// block's row wins if the output contains more than one (a verify command
-/// that reruns the suite). A row outside any such block — including one
-/// printed by a test's own `console.log` before real coverage output —
-/// never reaches the `all files` check at all.
-///
-/// Returns `None` when no complete coverage block appears — including when
-/// coverage wasn't measured, which the gate (when a threshold is declared)
-/// turns into an explicit failure rather than skipping the check.
+/// Only a row between node's own start and end markers counts, so a forged row never wins; the last block is
+/// used. `None` fails a declared threshold. Why: #2833.
 pub fn parse_node_line_coverage_pct(output: &str) -> Option<f64> {
     let mut result = None;
     for prefix in ['ℹ', '#'] {
@@ -398,20 +270,12 @@ pub fn parse_node_line_coverage_pct(output: &str) -> Option<f64> {
     result
 }
 
-/// How a fixture's `.fixture.json` relates to the baseline-test-count gate.
 #[derive(Debug, Clone, PartialEq)]
 enum BaselineDeclaration {
-    /// No `.fixture.json`, or one with no `baseline.test_count` key at all
-    /// — "this workload doesn't use the gate", not "something is wrong".
+    /// The workload does not use the gate; nothing is wrong.
     NotDeclared,
-    /// A `.fixture.json` exists and has a `baseline.test_count` key, but it
-    /// isn't a non-negative integer (a string, a float, negative) — or the
-    /// file itself failed to load/parse. #2833 review finding 3: this used
-    /// to collapse into `NotDeclared` via `.ok()?`, silently letting a
-    /// mistyped baseline disable the gate and leave the raw exit-0 verdict
-    /// standing.
+    /// Never read as `NotDeclared`: a typo must not disable the gate. Why: #2833.
     Malformed(String),
-    /// A valid non-negative integer baseline — the gate is fully active.
     Declared(u64),
 }
 
@@ -419,11 +283,7 @@ fn fixture_baseline_declaration(source_sandbox_dir: &Path) -> BaselineDeclaratio
     let manifest = match FixtureManifest::load_from_dir(source_sandbox_dir) {
         Ok(m) => m,
         Err(e) => {
-            // The overwhelmingly common reason this fails is "no
-            // .fixture.json at all" (a self-contained workload with no
-            // requires_fixture) — NOT malformed. Only escalate when the
-            // file genuinely exists but is bad (unparseable JSON, fails
-            // FixtureManifest's own validation).
+            // No `.fixture.json` at all is a self-contained workload, not a malformed one.
             return if source_sandbox_dir.join(".fixture.json").exists() {
                 BaselineDeclaration::Malformed(format!("{e:#}"))
             } else {
@@ -442,21 +302,14 @@ fn fixture_baseline_declaration(source_sandbox_dir: &Path) -> BaselineDeclaratio
     }
 }
 
-/// Read a directory's `package.json` `scripts.test` string, if present.
 fn read_package_test_script(dir: &Path) -> Option<String> {
     let raw = fs::read_to_string(dir.join("package.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     v.get("scripts")?.get("test")?.as_str().map(str::to_string)
 }
 
-/// Detect whether the sandbox's OWN definition of "the verify command" was
-/// edited relative to the pristine fixture (#2833 review finding 5 — the
-/// verify command runs the sandbox's `package.json` "test" script, which is
-/// agent-editable; `"test": "echo tests-pass"` would otherwise sail
-/// through). Deliberately narrow to this ONE field, npm-fixture-specific:
-/// `None` (not tampered / check doesn't apply) whenever the FIXTURE itself
-/// has no `package.json` `scripts.test` to compare against — a non-npm
-/// fixture is simply out of scope for this specific check, not flagged.
+/// The agent can edit the "test" script the verify command runs. A fixture without one is out of scope.
+/// Why: #2833.
 fn detect_command_tampering(fixture_dir: &Path, sandbox_dir: &Path) -> Option<String> {
     let fixture_script = read_package_test_script(fixture_dir)?;
     match read_package_test_script(sandbox_dir) {
@@ -471,9 +324,7 @@ fn detect_command_tampering(fixture_dir: &Path, sandbox_dir: &Path) -> Option<St
     }
 }
 
-/// The report a gate rewrites, or `None` when the run's `verify` is null or absent (the
-/// workload declares none: there is no verdict to gate). A `verify` that is present but is
-/// not the `{passed, details}` object is an error: nothing here can write a verdict into it.
+/// `None` when the workload declares no verify; a `verify` of any other shape is an error, never overwritten.
 fn verify_to_gate(manifest: &mut RunManifest) -> Result<Option<&mut ManifestVerifyReport>> {
     match manifest.verify.as_mut() {
         Some(Some(ManifestVerify::Report(report))) => Ok(Some(report.as_mut())),
@@ -482,12 +333,7 @@ fn verify_to_gate(manifest: &mut RunManifest) -> Result<Option<&mut ManifestVeri
     }
 }
 
-/// Force `verify.passed = false` with `reason` into the manifest's `verify`
-/// object, when one exists (`Ok(None)` when `verify` is null/absent — there
-/// is no raw verdict to override in the first place). This is the fail-
-/// CLOSED path: `apply` routes here whenever a baseline is known to be
-/// declared (valid or malformed) but something else about applying the gate
-/// went wrong, so the raw exit-0 verdict can never stand unexamined.
+/// The fail-closed path: the raw exit-0 verdict never stands unexamined. Why: #2833.
 fn gate_with_forced_failure(run_dir: &Path, reason: &str) -> Result<Option<WorkGateResult>> {
     let mut manifest = RunManifest::read(run_dir)?;
     let Some(report) = verify_to_gate(&mut manifest)? else {
@@ -505,13 +351,8 @@ fn gate_with_forced_failure(run_dir: &Path, reason: &str) -> Result<Option<WorkG
     }))
 }
 
-/// A workload declares `coverage_min_pct` against a fixture with NO
-/// baseline declared (#2833 review finding 6). The gate itself does not
-/// apply — there's no baseline to measure "added" against — but silently
-/// ignoring the threshold hides a real misconfiguration. Warns (console,
-/// same `[lab] warn:` convention as every other best-effort step in this
-/// area of the codebase) and records a note in the manifest's
-/// `verify.details`, WITHOUT changing `verify.passed`.
+/// With no baseline the threshold cannot apply; ignoring it silently would hide a misconfiguration.
+/// `verify.passed` is unchanged. Why: #2833.
 fn warn_coverage_declared_without_baseline(
     run_dir: &Path,
     coverage_min_pct: Option<f32>,
@@ -545,10 +386,6 @@ fn warn_coverage_declared_without_baseline(
     }))
 }
 
-/// The full gate, run only once `baseline_test_count` is known valid.
-/// Mirrors the pre-review `apply`'s body, plus: `tests_passed` (not
-/// `tests_total`) drives the decision, the tamper check runs, and the
-/// richer evidence block (skipped/todo/cancelled/tampering) is recorded.
 fn run_full_gate(
     run_dir: &Path,
     source_sandbox_dir: &Path,
@@ -559,15 +396,11 @@ fn run_full_gate(
 ) -> Result<Option<WorkGateResult>> {
     let mut manifest = RunManifest::read(run_dir)?;
 
-    // A workload whose fixture HAS a baseline but which itself declares no
-    // verify command at all is an odd combination, but not this module's to
-    // adjudicate — leave `verify: null` exactly as the provider wrote it.
+    // A baseline without a verify command is not this gate's to judge: `verify` stays null.
     let Some(report) = verify_to_gate(&mut manifest)? else {
         return Ok(None);
     };
-    // #2833 review finding 7a: a missing/non-bool `passed` reads as FAILED, never
-    // passed (`ManifestVerifyReport::passed` is false unless it is a JSON `true`;
-    // see `apply_treats_missing_command_passed_as_failed`).
+    // A missing or non-bool `passed` reads as failed. Why: #2833.
     let verify_command_passed = report.passed;
 
     let final_hash = manifest.final_hash_value().map(str::to_string);
@@ -620,54 +453,24 @@ fn run_full_gate(
         coverage_min_pct: Some(coverage_min_pct.and_then(|v| v.to_string().parse::<f64>().ok())),
         coverage_pct: Some(coverage_pct),
         command_tampered: Some(command_tampered),
-        // The raw "did the verify command exit 0" signal, preserved
-        // distinctly from the gated `passed` above it — #2833's finding
-        // was precisely that this signal alone is vacuous for a
-        // write-the-tests workload, not that it's wrong to record.
+        // The raw exit-0 signal, kept apart from the gated `passed`. Why: #2833.
         command_passed: Some(Some(verify_command_passed)),
         extras: Default::default(),
     })));
 
-    // RAISE-never-lower, same discipline as `enrich_manifest_with_fixture_info`
-    // two callers up the same file.
     manifest.raise_schema_version(6);
 
     manifest.write(run_dir)?;
     Ok(Some(gate_result))
 }
 
-/// Whether this run's manifest names the prompt provider. `false` when the
-/// manifest is missing or unreadable, so a gate that cannot tell still runs.
+/// `false` when the manifest is missing or unreadable, so a gate that cannot tell still runs.
 fn prompt_provider(run_dir: &Path) -> bool {
     RunManifest::read(run_dir).ok().and_then(|m| m.provider).as_deref() == Some(crate::providers::prompt::PromptProvider.id())
 }
 
-/// The I/O wrapper `lab::run::lab_run` calls once per run, right after
-/// `enrich_manifest_with_fixture_info` has written `final_hash` (top-level,
-/// from the provider) and `fixture.baseline_hash` (from the enricher) into
-/// `<run_dir>/manifest.json`.
-///
-/// Returns `Ok(None)` (manifest untouched) whenever the fixture declares no
-/// `baseline.test_count` and the workload declares no coverage threshold
-/// either — "Rules 1-2 apply when the run's fixture declares a baseline
-/// test count; a workload/fixture that declares none keeps today's
-/// behavior" (#2833). Otherwise returns `Ok(Some(result))` so the caller can
-/// sync the SAME gated verdict into the in-memory `RunResult` it already
-/// holds (the CLI's printed notes and `RunOutcome::verify_passed` must not
-/// disagree with what just got written to `manifest.json`).
-///
-/// FAIL-CLOSED (#2833 review finding 4): a **malformed** baseline (a
-/// `.fixture.json` with a `baseline.test_count` that isn't a non-negative
-/// integer) NEVER leaves the raw, ungated verdict standing — it is
-/// converted into an explicit FAIL via [`gate_with_forced_failure`], since
-/// silently falling back to "not declared" is exactly what let a typo
-/// disable the gate. A **valid, declared** baseline whose gate application
-/// hits an internal error (in practice: `manifest.verify` present but not
-/// the `{passed, details}` object shape — a shape nothing here can write a
-/// verdict into either) bubbles `Err` to the caller rather than pretending
-/// to recover; `lab::run::lab_run`'s own `Err` arm is what fails the
-/// in-memory `RunResult::verify` closed in that residual case, regardless
-/// of what could be persisted to `manifest.json`.
+/// `Ok(None)` leaves the manifest untouched. A result must also reach the in-memory verdict, so the two agree;
+/// an `Err` is the caller's to fail closed. Why: #2833.
 pub fn apply(
     run_dir: &Path,
     source_sandbox_dir: &Path,
@@ -675,11 +478,7 @@ pub fn apply(
     dispatch: DispatchEnd,
     coverage_min_pct: Option<f32>,
 ) -> Result<Option<WorkGateResult>> {
-    // A prompt run writes no test output (no `verify-output.txt`). Running
-    // the gate would replace its keyword or structured verdict with
-    // "passing-test count is unreadable". A missing or unreadable manifest
-    // is not treated as a prompt run: the declaration match below still
-    // decides, including its fail-closed arm.
+    // A prompt run writes no test output, so the gate would replace its real verdict with "unreadable". Why: #3351.
     if prompt_provider(run_dir) {
         return Ok(None);
     }
@@ -691,16 +490,8 @@ pub fn apply(
             run_dir,
             &format!("fixture's baseline.test_count is malformed: {reason}"),
         ),
-        // A baseline is known declared (valid). `run_full_gate`'s only
-        // realistic internal failure mode is `manifest.verify` being
-        // present-but-not-an-object — a shape neither it NOR
-        // `gate_with_forced_failure` (which needs the same object to write
-        // a forced verdict into) can do anything with, so retrying via the
-        // forced-failure path here would be dead code that can never
-        // recover differently. This `Err` therefore bubbles to the caller
-        // as-is — `lab::run::lab_run` is what actually fails closed on it,
-        // by forcing its own in-memory `RunResult::verify` regardless of
-        // what could or couldn't be written to `manifest.json`.
+        // An error here means `verify` has a shape no verdict can be written into, so a forced failure could not either:
+        // the caller fails closed. Why: #2833.
         BaselineDeclaration::Declared(baseline_test_count) => run_full_gate(
             run_dir,
             source_sandbox_dir,
@@ -734,7 +525,6 @@ mod tests {
         }
     }
 
-    // ─── evaluate: the operator's pass rule ─────────────────────────
 
     #[test]
     fn no_op_run_fails_no_work() {
@@ -770,11 +560,7 @@ mod tests {
         assert_eq!(r.tests_added, Some(8));
     }
 
-    /// #2833 review finding 1, PROVEN at the `evaluate` layer: `tests_total`
-    /// grew by 2 (16 total vs baseline 14) but NEITHER new test actually
-    /// passed — one is `.skip`, one is `.todo`. Measuring "added" from
-    /// `tests_total` (the pre-fix behavior) would pass this. Measuring from
-    /// `tests_passed` fails it, since `tests_passed` is still 14.
+    /// Why: #2833.
     #[test]
     fn skipped_and_todo_tests_do_not_count_as_added() {
         let input = WorkGateInput {
@@ -813,8 +599,7 @@ mod tests {
 
     #[test]
     fn dispatch_runtime_error_with_green_untouched_suite_fails() {
-        // The #2833 issue's own headline example: `ok: false`, hashes
-        // identical, verify's raw exit code still 0.
+        // The run that prompted the gate. Why: #2833.
         let input = WorkGateInput {
             dispatch: DispatchEnd::Failed,
             sandbox_changed: Some(false),
@@ -832,9 +617,6 @@ mod tests {
         );
     }
 
-    /// (F2, 5.0 dogfood) An escalation exits non-zero, which this gate used to
-    /// call a runtime/transport error. It fails (the work is unfinished) but
-    /// names the escalation and its reason.
     #[test]
     fn an_escalated_dispatch_fails_as_an_escalation_never_a_transport_error() {
         let input = WorkGateInput {
@@ -870,10 +652,7 @@ mod tests {
         assert!(r.details.contains("cannot confirm"), "got: {}", r.details);
     }
 
-    /// #2833 review finding 5, at the `evaluate` layer: even with the
-    /// sandbox changed and tests apparently added, a tampered verify
-    /// command must fail regardless — everything downstream of it is
-    /// untrustworthy.
+    /// Why: #2833.
     #[test]
     fn command_tampering_fails_even_with_apparent_work() {
         let input = WorkGateInput {
@@ -935,8 +714,6 @@ mod tests {
 
     #[test]
     fn no_coverage_threshold_declared_ignores_coverage_entirely() {
-        // pepper-grinder's actual shipped workload: no threshold set, even
-        // though coverage IS measurable in principle. Must not be graded.
         let input = WorkGateInput {
             coverage_min_pct: None,
             coverage_pct: Some(1.0),
@@ -946,7 +723,6 @@ mod tests {
         assert!(r.passed, "got: {}", r.details);
     }
 
-    // ─── parse_node_test_summary: real node --test output, block-anchored ──
 
     const SPEC_REPORTER_OUTPUT: &str = "\
 ▶ suite portability
@@ -975,18 +751,14 @@ mod tests {
 
     #[test]
     fn parses_spec_reporter_summary() {
-        // Measured directly: `npm test` in a scratch copy of pepper-grinder
-        // under node v24.16.0 — the default ("spec") reporter uses the `ℹ`
-        // prefix, NOT `#` (which only the `tap` reporter emits).
+        // Measured: `npm test` in pepper-grinder on node v24.16.0.
         let s = parse_node_test_summary(SPEC_REPORTER_OUTPUT).unwrap();
         assert_eq!((s.tests, s.pass, s.fail), (22, 22, 0));
     }
 
     #[test]
     fn parses_tap_reporter_summary() {
-        // Measured directly: `node --test --test-reporter=tap` in the same
-        // scratch copy — same 8-key fixed order as the spec reporter, `#`
-        // prefix instead of `ℹ`.
+        // Measured: the tap reporter in the same scratch copy.
         let s = parse_node_test_summary(TAP_REPORTER_OUTPUT).unwrap();
         assert_eq!((s.tests, s.pass, s.fail), (22, 19, 3));
     }
@@ -1004,12 +776,7 @@ mod tests {
         assert!(parse_node_test_summary("").is_none());
     }
 
-    /// #2833 review finding 2, PROVEN: without block-anchoring, a single
-    /// forged `ℹ tests 99` line placed ANYWHERE (here: before the real
-    /// summary, as a test's own `console.log` would print it) would have
-    /// been counted directly. Anchored to the fixed 8-line block, an
-    /// isolated line — real key, real-looking value, no siblings in the
-    /// right order right after it — never matches.
+    /// Why: #2833.
     #[test]
     fn a_lone_forged_summary_line_before_the_real_block_does_not_win() {
         let output =
@@ -1018,15 +785,7 @@ mod tests {
         assert_eq!(s.pass, 22, "the forged 99 must not have been picked up");
     }
 
-    /// The vulnerability actually latent in the PRE-review parser: it took
-    /// the LAST occurrence of each `key` line independently, so a lone
-    /// forged `ℹ pass 99` printed AFTER the real summary (e.g. by a global
-    /// `after()` hook, which runs once all tests finish) would have
-    /// overwritten the real `pass` value even though `tests`/`fail` still
-    /// came from the real block. Block-anchoring closes this: the forged
-    /// line has no siblings in the right position right after it, so it
-    /// never forms a complete match and the real (earlier, complete) block
-    /// wins instead.
+    /// A global `after()` hook can print this after the real summary. Why: #2833.
     #[test]
     fn a_lone_forged_summary_line_after_the_real_block_does_not_win() {
         let output = format!("{SPEC_REPORTER_OUTPUT}\nℹ pass 999\n");
@@ -1052,7 +811,6 @@ mod tests {
         assert!(parse_node_test_summary(output).is_none());
     }
 
-    // ─── parse_node_line_coverage_pct: anchored to node's real block ──
 
     const COVERAGE_OUTPUT: &str = "\
 ℹ tests 14
@@ -1074,8 +832,7 @@ mod tests {
 
     #[test]
     fn parses_line_coverage_from_real_node_coverage_table() {
-        // Measured directly: `node --test --experimental-test-coverage
-        // test/*.test.js` in a scratch copy of pepper-grinder, node v24.16.0.
+        // Measured with `--experimental-test-coverage` in pepper-grinder on node v24.16.0.
         assert_eq!(parse_node_line_coverage_pct(COVERAGE_OUTPUT), Some(91.82));
     }
 
@@ -1084,12 +841,7 @@ mod tests {
         assert_eq!(parse_node_line_coverage_pct(SPEC_REPORTER_OUTPUT), None);
     }
 
-    /// #2833 review finding 2, PROVEN: a test's own `console.log` prints a
-    /// forged `all files | 100.00 | ...` row (unprefixed — a real
-    /// `console.log` from test code isn't reporter-prefixed) BEFORE node's
-    /// real coverage table. An unanchored first-match scan takes the fake
-    /// 100%; anchored to inside a real `start`/`end of coverage report`
-    /// block, the unprefixed forged row is skipped entirely.
+    /// Why: #2833.
     #[test]
     fn a_forged_coverage_row_before_the_real_table_does_not_win() {
         let forged = format!("all files | 100.00 | 100.00 | 100.00 |\n{COVERAGE_OUTPUT}");
@@ -1102,13 +854,10 @@ mod tests {
 
     #[test]
     fn a_forged_coverage_row_after_a_real_table_but_outside_any_block_does_not_win() {
-        // Same forgery, but placed AFTER the real (properly closed) block —
-        // still outside start/end markers, so still rejected.
         let forged = format!("{COVERAGE_OUTPUT}\nall files | 100.00 | 100.00 | 100.00 |\n");
         assert_eq!(parse_node_line_coverage_pct(&forged), Some(91.82));
     }
 
-    // ─── fixture_baseline_declaration ────────────────────────────────
 
     fn write_fixture_json(dir: &Path, json: &str) {
         fs::write(dir.join(".fixture.json"), json).unwrap();
@@ -1146,9 +895,7 @@ mod tests {
         );
     }
 
-    /// #2833 review finding 3, PROVEN: a string baseline must not silently
-    /// collapse into "not declared" (which would leave the raw exit-0
-    /// verdict standing).
+    /// Why: #2833.
     #[test]
     fn string_baseline_is_malformed_not_not_declared() {
         let tmp = TempDir::new().unwrap();
@@ -1198,7 +945,6 @@ mod tests {
         ));
     }
 
-    // ─── detect_command_tampering ────────────────────────────────────
 
     fn write_package_json(dir: &Path, test_script: &str) {
         fs::write(
@@ -1232,7 +978,6 @@ mod tests {
 
     #[test]
     fn no_fixture_package_json_skips_the_check() {
-        // Non-npm fixture — out of scope for this specific field-check.
         let fixture = TempDir::new().unwrap();
         let sandbox = TempDir::new().unwrap();
         assert_eq!(
@@ -1241,7 +986,6 @@ mod tests {
         );
     }
 
-    // ─── apply: end-to-end over synthetic run artifacts ─────────────
 
     fn write_fixture(dir: &Path, test_count: u64) {
         fs::write(
@@ -1260,7 +1004,6 @@ mod tests {
         let run = TempDir::new().unwrap();
         let fixture = TempDir::new().unwrap();
         let sandbox = TempDir::new().unwrap();
-        // No .fixture.json at all.
         write_manifest(
             run.path(),
             r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
@@ -1268,12 +1011,11 @@ mod tests {
         apply(run.path(), fixture.path(), sandbox.path(), DispatchEnd::Completed, None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        // Untouched: still the raw provider-written shape, no work_gate.
         assert_eq!(v["verify"]["passed"], true);
         assert!(v["verify"].get("work_gate").is_none());
     }
 
-    /// #2833 review finding 6.
+    /// Why: #2833.
     #[test]
     fn apply_warns_but_does_not_gate_coverage_without_a_baseline() {
         let run = TempDir::new().unwrap();
@@ -1286,9 +1028,7 @@ mod tests {
         apply(run.path(), fixture.path(), sandbox.path(), DispatchEnd::Completed, Some(90.0)).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        // `passed` unchanged (not gated)...
         assert_eq!(v["verify"]["passed"], true);
-        // ...but the operator is told, in the manifest itself.
         assert!(
             v["verify"]["details"]
                 .as_str()
@@ -1301,7 +1041,7 @@ mod tests {
 
     #[test]
     fn apply_gates_the_noop_run_to_fail() {
-        // The exact #2833 shape: hashes identical, raw verify passed.
+        // The shape that prompted the gate. Why: #2833.
         let run = TempDir::new().unwrap();
         let fixture = TempDir::new().unwrap();
         write_fixture(fixture.path(), 14);
@@ -1345,10 +1085,7 @@ mod tests {
         assert_eq!(v["verify"]["work_gate"]["command_passed"], true);
     }
 
-    /// #2833 review finding 1, end-to-end through `apply` (not just the pure
-    /// `evaluate` layer): 16 total tests vs baseline 14 LOOKS like "2
-    /// added", but 1 is `.skip` and 1 is `.todo` — only 14 actually pass.
-    /// Proves the WIRING in `run_full_gate` reads `pass`, not `tests`.
+    /// Why: #2833.
     #[test]
     fn apply_end_to_end_ignores_skipped_and_todo_when_counting_added() {
         let run = TempDir::new().unwrap();
@@ -1381,9 +1118,7 @@ mod tests {
             .contains("no tests added"));
     }
 
-    /// A prompt run never writes `verify-output.txt`. A fixture that declares
-    /// `baseline.test_count` must not replace its verdict — keyword or
-    /// structured — with "passing-test count is unreadable".
+    /// Why: #3351.
     #[test]
     fn apply_leaves_a_prompt_runs_verdict_alone() {
         let run = TempDir::new().unwrap();
@@ -1416,8 +1151,7 @@ mod tests {
         assert!(v["verify"].is_null());
     }
 
-    /// #2833 review finding 3, end-to-end: a mistyped baseline must FAIL
-    /// the run, not silently leave the raw (passing) verdict standing.
+    /// Why: #2833.
     #[test]
     fn apply_fails_closed_on_a_malformed_baseline() {
         let run = TempDir::new().unwrap();
@@ -1444,7 +1178,7 @@ mod tests {
         );
     }
 
-    /// #2833 review finding 5, end-to-end.
+    /// Why: #2833.
     #[test]
     fn apply_fails_a_run_whose_test_script_was_edited() {
         let run = TempDir::new().unwrap();
@@ -1470,9 +1204,7 @@ mod tests {
             .contains("verify command altered"));
     }
 
-    /// #2833 review finding 7a, end-to-end: a manifest whose `verify`
-    /// object exists but has no `passed` KEY (malformed provider write, or
-    /// a future format drift) must read as FAILED, never passed.
+    /// Why: #2833.
     #[test]
     fn apply_treats_missing_command_passed_as_failed() {
         let run = TempDir::new().unwrap();
@@ -1491,26 +1223,10 @@ mod tests {
         assert_eq!(v["verify"]["passed"], false);
     }
 
-    /// #2833 review finding 4, end-to-end (fail-closed on an internal
-    /// error): `verify` is present (non-null — a bare string, not the
-    /// `{passed, details}` shape) once a baseline IS known declared. That
-    /// makes `run_full_gate`'s `.as_object_mut()` fail internally — the
-    /// whole point of this test is that `apply` must still turn this into
-    /// an explicit recorded FAILURE (via `gate_with_forced_failure`)
-    /// instead of bubbling the raw internal `Err` and leaving whatever was
-    /// on disk unexamined.
+    /// Why: #2833.
     #[test]
     fn apply_fails_closed_on_an_internal_gate_error_once_baseline_is_known() {
-        // `verify` is present (not null, so the gate is genuinely active)
-        // once a baseline is known, but isn't the `{passed, details}`
-        // OBJECT shape at all — a bare string. There is nowhere in this
-        // shape for EITHER the real gate or a forced-failure fallback to
-        // write a verdict, so `apply` correctly bubbles the error rather
-        // than silently discarding it or reporting a manufactured pass.
-        // `lab::run::lab_run`'s own `Err` arm (see its comment) is what
-        // fails the in-memory `RunResult::verify` closed in this residual
-        // case — proven directly in this module by the fact that NOTHING
-        // in `manifest.json` gets left claiming `passed: true` here either.
+        // A bare string: neither the gate nor a forced failure can write a verdict here, so `apply` must return the error.
         let run = TempDir::new().unwrap();
         let fixture = TempDir::new().unwrap();
         write_fixture(fixture.path(), 14);
@@ -1520,8 +1236,6 @@ mod tests {
         );
         let err = apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap_err();
         assert!(err.to_string().contains("not a JSON object"), "got: {err}");
-        // The manifest itself is untouched — critically, NOT left saying
-        // `"verify": "not-an-object"` was somehow a pass.
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         assert!(raw.contains(r#""verify":"not-an-object""#));
     }

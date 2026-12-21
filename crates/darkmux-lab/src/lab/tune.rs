@@ -1,15 +1,5 @@
-//! `darkmux lab tune <workload> --repeat N` — multi-run distribution
-//! characterization with bimodal cluster detection.
-//!
-//! Wraps `lab_run` with multiple iterations, then computes:
-//!   - mean wall clock + range (min/max)
-//!   - fast cluster (mean + count) and slow cluster (mean + count)
-//!   - slow rate (% of runs in the slow cluster)
-//!
-//! The bimodal split is what makes Article 2's claims interesting — naive
-//! `mean ± stdev` collapses the fast/slow modes that are the real story.
-//! See `~/.openclaw/PERFORMANCE.md` §1.4.3 (or LAB_NOTEBOOK.md §1960) for
-//! the empirical motivation behind the bimodal model.
+//! `darkmux lab tune`: one workload repeated, split into fast and slow clusters, because a mean hides the two modes
+//! (#3953).
 
 use crate::lab::dispatch_end::DispatchEnd;
 use crate::lab::run::{lab_run, RunOpts, RunOutcome};
@@ -37,15 +27,7 @@ pub struct DistributionStats {
     pub min_seconds: u128,
     pub max_seconds: u128,
     pub mean_seconds: u128,
-    /// (#2848) Wall clock SUMMED across the N runs -- the execution time
-    /// spent on the tasks. The campaign question a blocked run asks is "how
-    /// long did the whole set take", and no other field answers it:
-    /// reconstructing it as `mean * n` loses the integer-division
-    /// remainder.
-    ///
-    /// Each run's own clock, so in-run rest (thermal duty-cycle pauses,
-    /// turn delay) is INSIDE this figure deliberately. A throttled engine
-    /// taking longer on run 5 is the signal, not noise to be subtracted.
+    /// (#2848) The sum itself, since `mean * n` loses the division remainder. Rest inside a run counts, on purpose.
     pub total_seconds: u128,
     pub fast_cluster: ClusterStats,
     pub slow_cluster: ClusterStats,
@@ -68,9 +50,7 @@ pub fn tune(opts: &TuneOpts) -> Result<TuneReport> {
         runs,
         config_path: opts.config.clone(),
         quiet: false,
-        // tune() runs the workload through the default runtime
-        // (internal, post-Phase-D).
-        // tune() varies model behavior across N runs, not loop config (#986).
+        // This varies the model's behavior across runs, not the loop config (#986).
         loop_override: None,
         inject_context: None, // tune() never injects engagement-context (#1004)
     })?;
@@ -83,15 +63,8 @@ pub fn tune(opts: &TuneOpts) -> Result<TuneReport> {
     })
 }
 
-/// Distribution stats over the runs that COMPLETED (#2986): an errored run
-/// has no wall clock worth measuring, and is named in the report instead.
-///
-/// Bimodal cluster detection. We call the boundary the **midpoint between
-/// min and max** wall clock — runs at or below midpoint are "fast cluster",
-/// above are "slow cluster". This is intentionally simple — it catches the
-/// 200s/700s split without needing k-means or stats deps. Edge case: if all
-/// runs are within 1.5× of each other, treat as a single cluster (no
-/// meaningful bimodal signal).
+/// Over the runs that completed (#2986). Clusters split at the midpoint of min and max wall clock, enough for a
+/// 200 s against 700 s split (#3953).
 pub(crate) fn compute_stats(outcomes: &[RunOutcome]) -> DistributionStats {
     let secs: Vec<u128> = outcomes.iter().filter(|o| o.completed()).map(|o| o.duration_ms / 1000).collect();
     let n = secs.len();
@@ -123,8 +96,7 @@ pub(crate) fn compute_stats(outcomes: &[RunOutcome]) -> DistributionStats {
     let sum: u128 = secs.iter().sum();
     let mean = sum / n as u128;
 
-    // Decide whether bimodal split is meaningful: only if max is at least
-    // 1.5× min AND we have ≥3 runs. Otherwise everything goes in fast.
+    // Under 3 runs, or with a spread under 1.5x, a split means nothing (#3953).
     let bimodal = n >= 3 && max as f32 >= 1.5 * (min.max(1) as f32);
 
     let midpoint = if bimodal { (min + max) / 2 } else { u128::MAX };
@@ -178,7 +150,6 @@ pub fn print_report(r: &TuneReport) {
     print!("{}", render_report(r));
 }
 
-/// The text `lab tune` prints.
 pub(crate) fn render_report(r: &TuneReport) -> String {
     let mut out = String::new();
     p!(
@@ -238,23 +209,20 @@ fn cluster_line(c: &ClusterStats) -> String {
     )
 }
 
-/// (#2986) Each run whose provider errored before completing, by name.
 fn render_errored(out: &mut String, outcomes: &[RunOutcome]) {
     for o in outcomes {
         if let Some(e) = &o.provider_error {
-            // A provider error can quote an endpoint's reply: shown, not acted on.
+            // A provider error can quote an endpoint's reply: shown, not acted on (#3641).
             p!(out, "✗ {} errored before completing: {}", o.run_id, darkmux_types::user_files::escape_text(e));
         }
     }
 }
 
-/// Failures among the `n` runs that completed.
 fn render_failures(out: &mut String, outcomes: &[RunOutcome], n: usize) {
     let dispatch_failures =
         outcomes.iter().filter(|o| o.completed() && o.end() == DispatchEnd::Failed).count();
     let escalations = outcomes.iter().filter(|o| o.escalation.is_some()).count();
-    // An escalated run's verify fails because the work never finished, not
-    // because the output missed: the escalation line below names it.
+    // An escalated run's verify fails because the work never finished (#3039).
     let verify_failures = outcomes.iter().filter(|o| o.verify_failed() && o.escalation.is_none()).count();
     if dispatch_failures > 0 {
         p!(
@@ -298,8 +266,7 @@ mod tests {
         TuneReport { workload: "w".into(), profile: None, outcomes, stats }
     }
 
-    /// (F2) An escalated dispatch is not "runtime non-zero exit": it is counted
-    /// on its own line as an escalation, and only a real failure reads failed.
+    /// Why: #3039.
     #[test]
     fn an_escalated_run_is_not_counted_as_a_failed_dispatch() {
         let mut esc = outcome(8);
@@ -318,7 +285,6 @@ mod tests {
         assert!(both.contains("1 of 2 dispatches escalated"), "{both}");
     }
 
-    /// The whole report for a tight two-run set, byte for byte.
     #[test]
     fn a_single_cluster_set_renders_the_full_report() {
         let text = render_report(&tune_report(vec![outcome(8), outcome(9)]));
@@ -332,9 +298,6 @@ mod tests {
         );
     }
 
-    /// A bimodal set prints both clusters and the slow-cluster hint; failed
-    /// dispatches and failed verifies are each counted; a verify nothing
-    /// declared is not.
     #[test]
     fn a_bimodal_set_with_failures_renders_clusters_and_counts() {
         let mut runs = vec![outcome(200), outcome(220), outcome(230), outcome(900)];
@@ -351,7 +314,6 @@ mod tests {
         assert!(text.contains("Slow cluster present"), "{text}");
     }
 
-    /// No runs: the header and the empty marker only; one run: no compare hint.
     #[test]
     fn empty_and_single_run_reports() {
         let empty = render_report(&tune_report(vec![]));
@@ -361,7 +323,6 @@ mod tests {
         assert!(!one.contains("⚠"), "{one}");
     }
 
-    /// `tune` runs the workload N times through `lab_run`.
     #[test]
     #[serial_test::serial]
     fn tune_runs_the_workload_n_times() {
@@ -375,10 +336,7 @@ mod tests {
         assert_eq!(crate::lab::run::exit_code(&r.outcomes), 0);
     }
 
-    /// (#2986) A provider error on run 2 of 4 fails that run only: the
-    /// batch keeps going, all four outcomes come back, the errored run is
-    /// named, the stats cover the three that completed, and the verb still
-    /// exits 1.
+    /// Why: #2986.
     #[test]
     #[serial_test::serial]
     fn a_failed_run_mid_batch_keeps_every_other_outcome() {
@@ -404,8 +362,7 @@ mod tests {
         assert!(!text.contains("dispatches failed"), "an errored run is not a completed failed dispatch: {text}");
     }
 
-    /// (#2986) When every run errored there are no stats, and each errored
-    /// run is still named.
+    /// Why: #2986.
     #[test]
     fn a_batch_where_every_run_errored_names_each_one() {
         let mut o = outcome(0);
@@ -419,8 +376,7 @@ mod tests {
         );
     }
 
-    /// A provider error holding an OSC 0 title, a screen clear and an OSC 52
-    /// clipboard write prints as text.
+    /// Holds an OSC 0 title, a screen clear and an OSC 52 clipboard write. Why: #3641.
     #[test]
     fn a_hostile_provider_error_prints_inert() {
         let mut o = outcome(0);
@@ -452,7 +408,6 @@ mod tests {
     #[test]
     fn tight_distribution_no_bimodal_split() {
         let s = compute_stats(&[outcome(6), outcome(7), outcome(8), outcome(7)]);
-        // Variance under 1.5× → no slow cluster
         assert_eq!(s.fast_cluster.count, 4);
         assert_eq!(s.slow_cluster.count, 0);
         assert_eq!(s.slow_rate, 0.0);
@@ -460,7 +415,6 @@ mod tests {
 
     #[test]
     fn bimodal_distribution_splits_correctly() {
-        // Article 2 reference shape: fast cluster ~220s, slow ~770s.
         let s = compute_stats(&[
             outcome(197),
             outcome(218),
@@ -471,18 +425,12 @@ mod tests {
         assert!(s.fast_cluster.count >= 2);
         assert!(s.slow_cluster.count >= 1);
         assert_eq!(s.fast_cluster.count + s.slow_cluster.count, 5);
-        // The fast cluster mean should be much smaller than slow
         let fc = s.fast_cluster.mean_seconds.unwrap();
         let sc = s.slow_cluster.mean_seconds.unwrap();
         assert!(sc > fc * 2);
     }
 
-    /// (#2848) The block total is the SUM, and it is not reconstructible
-    /// from the other reported fields. These five values were chosen so
-    /// `mean * n` DISAGREES with the true total: 2396/5 = 479 by integer
-    /// division, and 479 * 5 = 2395, one second short. A campaign total
-    /// that silently drifts from the runs it summarizes is worse than no
-    /// total, so this pins the sum itself rather than a derivation of it.
+    /// (#2848) Chosen so `mean * n` is one second short of the true total.
     #[test]
     fn total_seconds_is_the_sum_not_mean_times_n() {
         let s = compute_stats(&[outcome(490), outcome(793), outcome(375), outcome(674), outcome(64)]);
@@ -496,9 +444,7 @@ mod tests {
         );
     }
 
-    /// (#2848) In-run rest is INSIDE the figure by design: the total is each
-    /// run's own wall clock, so an engine that throttles on later runs shows
-    /// up as a larger total rather than having the pause subtracted away.
+    /// Why: #2848.
     #[test]
     fn total_seconds_counts_a_throttled_run_at_full_length() {
         let steady =
@@ -520,9 +466,7 @@ mod tests {
 
     #[test]
     fn n2_does_not_force_bimodal_split() {
-        // With n=2 we don't have enough samples to claim bimodality.
         let s = compute_stats(&[outcome(200), outcome(800)]);
-        // Should treat as single cluster (n<3 condition)
         assert_eq!(s.fast_cluster.count, 2);
         assert_eq!(s.slow_cluster.count, 0);
     }

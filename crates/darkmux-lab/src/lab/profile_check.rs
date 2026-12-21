@@ -1,56 +1,30 @@
-//! (#365) Profile-vs-loaded envelope check.
-//!
-//! `darkmux lab run` stamps each run's `manifest.json` with the
-//! *requested* profile name (either `--profile` or the registry's
-//! `default_profile`). The dispatch itself loads darkmux's own instance of
-//! the selected model at the profile's declared `n_ctx` (#1135) and
-//! addresses that `darkmux:` identifier on the wire (#2240), so the model
-//! and window the run measures are the profile's, whatever else is
-//! resident.
-//!
-//! What this check reports is what the dispatch's residency preflight
-//! (`darkmux_crew::dispatch_internal::decide_preflight`, the one owner of the
-//! rule) will do: load a new instance (the run's wall-clock includes a model load and is not
-//! comparable to a warm run), or reuse a larger darkmux-owned resident (no
-//! load, but the run measures that larger window). That matters to reproducibility (a notebook
-//! comparing two runs should know one of them paid for a load).
-//!
-//! Per the operator-sovereignty doctrine: **warn, don't block**. We compare
-//! the requested profile's declared model envelope against `lms ps` before
-//! the dispatch and emit operator-facing notes; the dispatch proceeds
-//! either way.
+//! (#365) Says what the dispatch's residency preflight will do (load a model inside the measured run, or reuse a
+//! larger resident), so two runs can be compared. Warns, never blocks.
 
 use darkmux_crew::dispatch_internal::{decide_preflight, PreflightDecision};
 use darkmux_profiles::engine::server::EngineServer;
 use darkmux_profiles::envelope::ctx_diverges;
 use darkmux_types::{EndpointKind, LoadedModel, ManagedBackend, Profile, ProfileModel};
 
-/// (#3678) What one lab run's dispatch makes resident, resolved before the
-/// run by the resolution the dispatch itself runs ([`dispatch_plan`]).
+/// Resolved as the dispatch itself resolves it. Why: #3678.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DispatchPlan {
-    /// The model the dispatch runs on, and the role that selects it. `None`
-    /// when no role or no selection resolved (a provider that names no single
-    /// role, or a profile that selects nothing, which fails the dispatch
-    /// itself): the profile's default model stands in, as before #3678.
+    /// The model and the role that selects it. `None` when neither resolved: the profile's default stands in.
+    /// Why: #3678.
     pub work: Option<(ProfileModel, String)>,
-    /// The `internal.utility` binding, when the dispatch loads it on LM Studio.
+    /// `None` when the dispatch does not load it on LM Studio.
     pub utility: Option<UtilityPlan>,
 }
 
-/// (#3678) The `internal.utility` binding: its id as written and its
-/// declared window.
+/// The id as written in `internal.utility`. Why: #3678.
 #[derive(Debug, Clone)]
 pub(crate) struct UtilityPlan {
     pub id: String,
     pub n_ctx: Option<u32>,
 }
 
-/// (#3678) The plan for a lab dispatch of `role` on `profile_name`, from
-/// crew's own resolvers: `resolve_in` with `--profile` given (so
-/// `role_profiles` is never consulted and `mapped` is `None`) and the lab's
-/// utility opt-in (`allow_utility_model: true`, as every lab provider sets
-/// it), and `utility_target_in` for the binding.
+/// From crew's own resolvers, with the lab's settings: `role_profiles` is never consulted, and the utility model
+/// may be the work model. Why: #3678.
 pub(crate) fn dispatch_plan(
     registry: &darkmux_types::ProfileRegistry,
     role: Option<&darkmux_crew::types::Role>,
@@ -60,11 +34,8 @@ pub(crate) fn dispatch_plan(
         let t = darkmux_crew::target::resolve_in(registry, r, Some(profile_name), None, true).ok()?.target()?;
         Some((t.model, r.id.clone()))
     });
-    // A binding whose endpoint does not resolve fails the dispatch, so
-    // nothing loads for it, and (#3698) so does one on a server darkmux
-    // starts (Flint, Tensorfold): the resolver refuses both. One on an
-    // unmanaged endpoint is no LM Studio load. Only an LM Studio binding is
-    // planned.
+    // The resolver refuses a binding on an unresolved endpoint or one darkmux starts a server for, so nothing loads.
+    // Why: #3698.
     let utility = darkmux_crew::target::utility_target_in(registry)
         .ok()
         .flatten()
@@ -73,29 +44,23 @@ pub(crate) fn dispatch_plan(
     DispatchPlan { work, utility }
 }
 
-/// (#3678) One model the dispatch makes resident, at the window it ends
-/// resident at, and the part it plays.
+/// `model`'s window is the one it ends resident at. Why: #3678.
 #[derive(Debug, Clone)]
 pub(crate) struct Planned {
     pub model: ProfileModel,
     pub part: Part,
 }
 
-/// The part a planned model plays in the dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Part {
-    /// The work model, the profile's default.
     Default,
-    /// The work model, a non-default one the role (named) selects.
     Selected(String),
-    /// The utility model, in an instance of its own.
     Utility,
-    /// The work model is the utility model: one instance serves both.
+    /// One instance serves both.
     Shared,
 }
 
 impl Part {
-    /// The note's subject, ahead of its window.
     fn who(&self, id: &str) -> String {
         match self {
             Part::Default => format!("declares default model `{id}`"),
@@ -106,19 +71,8 @@ impl Part {
     }
 }
 
-/// (#3678) The models `plan`'s dispatch makes resident from `profile`: the
-/// work model, then the utility model at the window the dispatch loads it
-/// at, which is the binding's, else the work model's
-/// (`resolve_compactor_load_window`). With neither, compaction is refused
-/// and the utility model is not loaded.
-///
-/// When the two are one LM Studio instance, the dispatch's work preflight
-/// leaves it resident at no less than the work model's window, and its
-/// compactor preflight then reuses it when that is at least the binding's,
-/// else reloads it there (`decide_preflight`, sufficient means `>=`). So it
-/// ends resident at no less than the larger window, and a load happens
-/// exactly when the instance before the run is below that larger window:
-/// one judgment at the larger window is the two preflights' answer.
+/// When both are one instance it ends at no less than the larger window, so judging it there gives the answer
+/// of both preflights. Why: #3678.
 pub(crate) fn planned_models(profile: &Profile, plan: &DispatchPlan) -> Vec<Planned> {
     let work = work_model(profile, plan);
     let Some(u) = &plan.utility else { return work.into_iter().collect() };
@@ -132,7 +86,6 @@ pub(crate) fn planned_models(profile: &Profile, plan: &DispatchPlan) -> Vec<Plan
     }
 }
 
-/// The work model: the plan's selection, else the profile's default.
 fn work_model(profile: &Profile, plan: &DispatchPlan) -> Option<Planned> {
     let default_id = profile.default_model_id();
     let Some((model, role)) = &plan.work else {
@@ -143,16 +96,13 @@ fn work_model(profile: &Profile, plan: &DispatchPlan) -> Option<Planned> {
     Some(Planned { model: model.clone(), part })
 }
 
-/// The utility model as the dispatch loads it: its id at `n_ctx`, no
-/// identifier opt-out (crew's `utility_residency_pm`).
+/// No identifier opt-out, as crew loads it.
 fn utility_model(id: &str, n_ctx: u32) -> Planned {
     let model = ProfileModel { id: id.to_string(), n_ctx: Some(n_ctx), ..Default::default() };
     Planned { model, part: Part::Utility }
 }
 
-/// Whether the work model's LM Studio instance is the utility model's: the
-/// same bare key (`names_utility_model`) addressed by the same identifier
-/// (the compactor's is always `darkmux:<key>`, `compactor_wire_model_id`).
+/// The compactor is always addressed as `darkmux:<key>`, so an opt-out identifier is another instance. Why: #3678.
 fn shares_instance(work: &ProfileModel, utility_id: &str) -> bool {
     let bare = darkmux_gestalt::bare_model_key;
     let identifier = |key, explicit| darkmux_gestalt::namespaced_identifier(bare(key), explicit);
@@ -161,21 +111,12 @@ fn shares_instance(work: &ProfileModel, utility_id: &str) -> bool {
         && identifier(&work.id, work.identifier.as_deref()) == identifier(utility_id, None)
 }
 
-/// Whether darkmux loads `pm` on LM Studio (managed, and not on an engine
-/// darkmux starts servers for).
+/// False for an engine darkmux starts servers for.
 pub(crate) fn on_lm_studio(pm: &ProfileModel) -> bool {
     pm.is_managed() && !pm.endpoint_kind().is_ok_and(|k| k.starts_servers())
 }
 
-/// Compare the models the run's dispatch makes resident ([`planned_models`])
-/// against what is resident now, returning operator-facing warning lines
-/// (empty when everything lines up — or when `loaded` is empty and we
-/// can't tell). Pure: the caller owns the best-effort `lms ps` query and
-/// the printing.
-///
-/// One line per preflight outcome worth knowing: a load inside the run (work
-/// model absent, resident undersized, or only a foreign copy resident), or a
-/// reuse of a materially larger darkmux-owned resident.
+/// Empty also when `loaded` is empty: that may mean the query failed. Pure; the caller queries and prints.
 pub(crate) fn envelope_warnings(
     planned: &[Planned],
     profile_name: &str,
@@ -185,13 +126,10 @@ pub(crate) fn envelope_warnings(
 ) -> Vec<String> {
     planned
         .iter()
-        // (#1282, #2902) Only a model darkmux manages has a loaded LM Studio
-        // envelope to validate.
+        // Only a model darkmux manages has a loaded envelope to check. Why: #1282, #2902.
         .filter(|p| p.model.is_managed())
         .filter_map(|p| {
-            // (#3450) A model on an endpoint darkmux starts servers for is
-            // resident as darkmux's server there, never as an LM Studio load.
-            // Only the work model can be one ([`dispatch_plan`]).
+            // Resident as darkmux's server there, never as an LM Studio load. Why: #3450.
             if !on_lm_studio(&p.model) {
                 return server_note(&p.model, &p.part.who(&p.model.id), servers, recs_own);
             }
@@ -201,23 +139,16 @@ pub(crate) fn envelope_warnings(
         .collect()
 }
 
-/// The note for an LM Studio model, from what the dispatch's residency
-/// preflight will do with `loaded`.
 fn lms_note(pm: &ProfileModel, part: &Part, loaded: &[LoadedModel]) -> Option<String> {
-    // Empty means either nothing is loaded or `lms ps` couldn't be
-    // queried — in both cases we can't validate, so stay quiet rather
-    // than crying "primary not loaded" against a set we don't trust.
+    // Empty may mean the query failed, so stay quiet rather than warn against a set we don't trust.
     if loaded.is_empty() {
         return None;
     }
-    // (F1, 5.0 dogfood) The dispatch preflight's own decision function
-    // owns the reuse/reload/load rule; this check reports it (#2985).
+    // The preflight's own function owns the rule; this check only reports it. Why: #2985.
     let declared = pm.n_ctx.map(u64::from);
     let who = part.who(&pm.id);
     match decide_preflight(&pm.id, pm.identifier.as_deref(), pm.n_ctx.unwrap_or(0), loaded) {
-        // Every planned model is loaded before the run's timed section ends,
-        // the utility model included (`prepare_compactor`), so an absent one
-        // is a load inside the measurement.
+        // The utility model loads inside the timed section too. Why: #3678.
         PreflightDecision::LoadFresh { foreign_identifier: None } => Some(format!(
             "{who} (ctx {}) but it is not among the currently loaded models: the dispatch loads a \
              new instance, so this run's wall-clock includes a model load and is not comparable \
@@ -231,8 +162,7 @@ fn lms_note(pm: &ProfileModel, part: &Part, loaded: &[LoadedModel]) -> Option<St
                  no model load.",
             )
         }),
-        // Without a declared window there is nothing to compare; an
-        // unreported resident ctx (0) is insufficient, so it reloads.
+        // A resident that reports no context (0) is insufficient, so it reloads. Why: #2985.
         PreflightDecision::Reload { stale_ctx, .. } => declared.map(|d| {
             format!(
                 "{who} at {d} ctx but the resident instance is at {stale_ctx}: the dispatch \
@@ -249,11 +179,8 @@ fn lms_note(pm: &ProfileModel, part: &Part, loaded: &[LoadedModel]) -> Option<St
     }
 }
 
-/// (#3450) The note for a work model on an engine server: none when
-/// darkmux's server on its endpoint runs it at its declared window. `who`
-/// is the note's subject ([`Part::who`]).
-/// (#3574) With rec's own server up (at `recs_own`, from `rec status`), a
-/// Flint model's dispatch in a lab run is refused, which is the note.
+/// `None` when darkmux's server already runs the model at its window. With rec's own server up, a lab run is
+/// refused, and that is the note. Why: #3450, #3574.
 fn server_note(pm: &ProfileModel, who: &str, servers: &[EngineServer], recs_own: Option<&str>) -> Option<String> {
     let endpoint = pm.endpoint.as_ref().and_then(|e| e.named_id()).unwrap_or_default();
     if let Some(address) = recs_own_up(pm, servers, recs_own) {
@@ -281,9 +208,7 @@ fn server_note(pm: &ProfileModel, who: &str, servers: &[EngineServer], recs_own:
     }
 }
 
-/// The address of rec's own server when it is up beside a Flint model:
-/// `None` for any other model, or when `rec status` names darkmux's own
-/// server's port.
+/// `None` when `rec status` names darkmux's own server's port. Why: #3574.
 fn recs_own_up<'a>(pm: &ProfileModel, servers: &[EngineServer], recs_own: Option<&'a str>) -> Option<&'a str> {
     let flint = pm.endpoint_kind().is_ok_and(|k| k == EndpointKind::Managed(ManagedBackend::Flint));
     let address = recs_own.filter(|_| flint)?;
@@ -296,7 +221,6 @@ mod tests {
     use super::*;
     use darkmux_types::ProfileModel;
 
-    /// The warnings for `plan`'s dispatch on `profile`.
     fn planned_envelope_warnings(
         profile: &Profile,
         profile_name: &str,
@@ -308,8 +232,7 @@ mod tests {
         super::envelope_warnings(&planned_models(profile, plan), profile_name, loaded, servers, recs_own)
     }
 
-    /// The warnings with no role resolved and no utility binding: the
-    /// profile's default model alone.
+    /// No role resolved and no utility binding: the default model alone.
     fn envelope_warnings(
         profile: &Profile,
         profile_name: &str,
@@ -353,9 +276,6 @@ mod tests {
         }
     }
 
-    // matches_on_* unit tests moved to darkmux-profiles::envelope (the
-    // matcher's new home, #544). The envelope_warnings tests below
-    // exercise the shared matcher transitively.
 
     #[test]
     fn no_warning_when_envelope_aligns() {
@@ -366,7 +286,6 @@ mod tests {
 
     #[test]
     fn warns_on_context_envelope_mismatch() {
-        // The Beat-39 case: profile=deep declares 262K, balanced is loaded @101K.
         let p = profile(vec![pm("qwen-35b", 262000)]);
         let loaded = vec![lm("darkmux:qwen-35b", "qwen-35b", 101000)];
         let w = envelope_warnings(&p, "deep", &loaded, &[], None);
@@ -375,9 +294,7 @@ mod tests {
         assert!(w[0].contains("deep"));
     }
 
-    /// (F1, 5.0 dogfood) A darkmux-owned resident LARGER than the declared
-    /// window is reused by the residency planner, not reloaded: the warning
-    /// must say so instead of claiming a model load.
+    /// Why: #2985.
     #[test]
     fn larger_resident_is_reported_as_reuse_not_a_load() {
         let p = profile(vec![pm("qwen-35b", 32768)]);
@@ -389,8 +306,6 @@ mod tests {
         assert!(!w[0].contains("includes a model load"), "{}", w[0]);
     }
 
-    /// An undersized darkmux-owned resident is reloaded (the planner's
-    /// Reconcile arm), and the message says a new instance loads.
     #[test]
     fn undersized_resident_is_reported_as_a_load() {
         let p = profile(vec![pm("qwen-35b", 262000)]);
@@ -399,8 +314,7 @@ mod tests {
         assert!(w[0].contains("loads a new instance"), "{}", w[0]);
     }
 
-    /// A user-loaded copy is never reused (#1274), so darkmux loads its own
-    /// beside it, and that is a load inside the run.
+    /// Why: #1274.
     #[test]
     fn foreign_resident_is_never_reused() {
         let p = profile(vec![pm("qwen-35b", 32768)]);
@@ -413,15 +327,13 @@ mod tests {
     #[test]
     fn warns_when_primary_not_loaded() {
         let p = profile(vec![pm("qwen-35b", 262000)]);
-        // A wholly different model is loaded.
         let loaded = vec![lm("darkmux:other-model", "other-model", 32000)];
         let w = envelope_warnings(&p, "deep", &loaded, &[], None);
         assert_eq!(w.len(), 1, "expected not-loaded warning, got: {w:?}");
         assert!(w[0].contains("not among the currently loaded"));
     }
 
-    /// (#3678) A plan whose work model is `work` (selected for role `coder`)
-    /// and whose utility binding is `utility` at its declared window.
+    /// `work` is selected for role `coder`; `utility` is the binding at its declared window.
     fn plan(work: &ProfileModel, utility: Option<(&str, Option<u32>)>) -> DispatchPlan {
         DispatchPlan {
             work: Some((work.clone(), "coder".to_string())),
@@ -429,10 +341,7 @@ mod tests {
         }
     }
 
-    /// (#3678) The 5.12.0 dogfood case: the utility model is listed in the
-    /// profile at 120000 but bound at 68000 and resident at 68000, and the
-    /// default model is resident at its window. Nothing loads, so no note.
-    /// A binding above the resident's window does reload it.
+    /// Why: #3678.
     #[test]
     fn dogfood_utility_resident_at_its_bindings_window_is_quiet() {
         let p = profile(vec![pm("qwen-35b", 262000), pm("qwen-4b", 120000)]);
@@ -446,10 +355,7 @@ mod tests {
         assert!(w[0].contains("at 120000 ctx but the resident instance is at 68000"), "{}", w[0]);
     }
 
-    /// (#3678 R1) When the utility model is also the work model (the lab's
-    /// `allow_utility_model`), the dispatch makes it resident at the work
-    /// model's window AND at the binding's, so it ends at least the larger:
-    /// a resident at the binding's smaller window is reloaded.
+    /// Why: #3678.
     #[test]
     fn a_utility_model_that_is_the_work_model_is_judged_at_the_larger_window() {
         let p = profile(vec![pm("qwen-4b", 120000)]);
@@ -458,14 +364,12 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].contains("as both work and utility model"), "{}", w[0]);
         assert!(w[0].contains("at 120000 ctx but the resident instance is at 68000"), "{}", w[0]);
-        // Resident at the larger window: both preflights reuse it.
         let large = [lm("darkmux:qwen-4b", "qwen-4b", 120000)];
         let w = planned_envelope_warnings(&p, "util", &plan(&p.models[0], Some(("qwen-4b", Some(68000)))), &large, &[], None);
         assert!(w.is_empty(), "{w:?}");
     }
 
-    /// (#3678 R2) `internal.utility` may be written `darkmux:<key>`; the
-    /// dispatch compares bare keys, and so does the check.
+    /// Why: #3678.
     #[test]
     fn a_namespaced_utility_binding_names_its_bare_model() {
         let p = profile(vec![pm("qwen-35b", 262000), pm("qwen-4b", 120000)]);
@@ -483,10 +387,7 @@ mod tests {
         assert!(w[0].contains("at 120000 ctx but the resident instance is at 68000"), "{}", w[0]);
     }
 
-    /// (#3678) A work model with its own `identifier` opt-out is an instance
-    /// apart from the utility model's `darkmux:<key>`, even on the same key:
-    /// each is judged on its own, so the utility instance's reload is noted
-    /// although the work instance is large enough for both windows.
+    /// Why: #3678.
     #[test]
     fn an_identifier_opt_out_work_model_is_not_the_utility_instance() {
         let mut work = pm("qwen-4b", 120000);
@@ -501,8 +402,7 @@ mod tests {
         assert!(planned_envelope_warnings(&p, "util", &bound, &loaded, &[], None).is_empty());
     }
 
-    /// (#3678) Only a binding the dispatch loads on LM Studio is planned: one
-    /// on an unmanaged endpoint loads nothing.
+    /// Why: #3678.
     #[test]
     fn a_utility_binding_on_an_unmanaged_endpoint_is_not_planned() {
         let registry = |endpoint: serde_json::Value| -> darkmux_types::ProfileRegistry {
@@ -522,9 +422,7 @@ mod tests {
         assert_eq!(local.utility.map(|u| (u.id, u.n_ctx)), Some(("qwen-4b".to_string(), Some(68000))));
     }
 
-    /// (#3698) A binding on a managed endpoint darkmux starts a server for
-    /// (Flint here) is refused by the crew's resolver, so the dispatch loads
-    /// nothing for it and nothing is planned (the run's preflight names it).
+    /// Why: #3698.
     #[test]
     fn a_utility_binding_on_a_server_endpoint_is_not_planned() {
         let mut r: darkmux_types::ProfileRegistry = serde_json::from_value(serde_json::json!({
@@ -539,8 +437,7 @@ mod tests {
         assert!(plan.utility.is_none(), "{plan:?}");
     }
 
-    /// (#3678 R3) A binding with no declared window is loaded at the
-    /// SELECTED model's window, not the default model's.
+    /// Why: #3678.
     #[test]
     fn a_windowless_binding_takes_the_selected_models_window() {
         let p = profile(vec![pm("qwen-35b", 262000), pm("coder-30b", 120000), pm("qwen-4b", 68000)]);
@@ -558,9 +455,7 @@ mod tests {
         assert!(w[0].contains("`qwen-4b`") && w[0].contains("at 120000 ctx but the resident instance is at 68000"), "{}", w[0]);
     }
 
-    /// (#3678) The utility model is loaded whether or not the profile lists
-    /// it, so an undersized resident is a reload and a missing one is a load,
-    /// both inside the run's measurement (#3678 review T1).
+    /// Why: #3678.
     #[test]
     fn an_unlisted_utility_model_is_judged_too() {
         let p = profile(vec![pm("qwen-35b", 262000)]);
@@ -575,11 +470,7 @@ mod tests {
         assert!(w[0].contains("utility model `qwen-4b`") && w[0].contains("not among the currently loaded"), "{}", w[0]);
     }
 
-    /// (#3678) Capability scoring can select a non-default model. The check
-    /// asks the dispatch's own resolution (`resolve_in`, through
-    /// [`dispatch_plan`]), so the selected model's load is noted and the
-    /// unselected default's undersized resident, which the dispatch never
-    /// touches, is not.
+    /// Why: #3678.
     #[test]
     #[serial_test::serial]
     fn a_capability_selected_model_is_the_one_judged() {
@@ -604,7 +495,7 @@ mod tests {
         assert!(w[0].contains("`coder-30b` for role `coder`") && w[0].contains("not among the currently loaded"), "{}", w[0]);
     }
 
-    /// (#3678) No stray " : " in a note.
+    /// Why: #3678.
     #[test]
     fn notes_join_their_clauses_with_a_plain_colon() {
         let p = profile(vec![pm("qwen-35b", 262000)]);
@@ -617,10 +508,7 @@ mod tests {
 
     #[test]
     fn missing_non_default_model_does_not_warn() {
-        // (#3678) A missing second model the run's dispatch does not select
-        // is not in the plan, so it gets no note. (The compactor moved to the
-        // registry's internal.utility binding and can no longer live in
-        // `models[]`.)
+        // Not selected by the dispatch, so not in the plan. Why: #3678.
         let p = profile(vec![pm("qwen-35b", 262000), pm("qwen-4b", 68000)]);
         let loaded = vec![lm("darkmux:qwen-35b", "qwen-35b", 262000)];
         assert!(envelope_warnings(&p, "deep", &loaded, &[], None).is_empty());
@@ -628,14 +516,13 @@ mod tests {
 
     #[test]
     fn tolerates_rounding_within_5_percent() {
-        // 262000 declared vs 262144 loaded (power-of-two) — benign.
+        // 262000 declared, 262144 loaded: power-of-two rounding is benign.
         let p = profile(vec![pm("qwen-35b", 262000)]);
         let loaded = vec![lm("darkmux:qwen-35b", "qwen-35b", 262144)];
         assert!(envelope_warnings(&p, "deep", &loaded, &[], None).is_empty());
     }
 
-    /// (#2985) A resident that reports no context (0) is insufficient to the
-    /// dispatch preflight, which reloads it, so the warning says a load happens.
+    /// Why: #2985.
     #[test]
     fn unreported_loaded_context_is_reported_as_a_reload() {
         let p = profile(vec![pm("qwen-35b", 262000)]);
@@ -645,8 +532,7 @@ mod tests {
         assert!(w[0].contains("loads a new instance"), "{}", w[0]);
     }
 
-    /// (#2985) The warning is the preflight's decision, not a second rule: an
-    /// operator `identifier` opt-out is reused only under that exact string.
+    /// Why: #2985.
     #[test]
     fn identifier_opt_out_with_default_namespaced_resident_is_a_load() {
         let mut m = pm("qwen-35b", 32768);
@@ -658,8 +544,7 @@ mod tests {
         assert!(w[0].contains("loads a new instance"), "{}", w[0]);
     }
 
-    /// (#2985) A different `darkmux:*` instance of the same weights cannot
-    /// answer the wire `model` (#2240), so the preflight loads its own.
+    /// Why: #2985, #2240.
     #[test]
     fn differently_named_darkmux_instance_is_a_load() {
         let p = profile(vec![pm("qwen-35b", 32768)]);
@@ -669,8 +554,7 @@ mod tests {
         assert!(w[0].contains("loads a new instance"), "{}", w[0]);
     }
 
-    /// (#2985) A profile model id spelled with the namespace prefix is
-    /// normalized to its bare key by the preflight, so the resident is found.
+    /// Why: #2985.
     #[test]
     fn namespaced_profile_id_finds_its_resident() {
         let p = profile(vec![pm("darkmux:qwen-35b", 262000)]);
@@ -684,9 +568,7 @@ mod tests {
         assert!(envelope_warnings(&p, "deep", &[], &[], None).is_empty());
     }
 
-    /// (#1282) An endpoint-bearing model (no `n_ctx`, served remotely) has no
-    /// local envelope to validate — no warning even though it will never be
-    /// among the loaded models.
+    /// Why: #1282.
     #[test]
     fn remote_endpoint_model_is_skipped() {
         let mut remote = pm("gpt-4o", 0);
@@ -726,11 +608,7 @@ mod tests {
         }
     }
 
-    /// (#3450) A Tensorfold model's residency is darkmux's server on its
-    /// endpoint, read from its record, never from LM Studio: a run whose
-    /// default model's server is not running it (or runs it at another
-    /// context) starts it inside the run and says so; one already served
-    /// at its context says nothing, even when LM Studio lists nothing.
+    /// Why: #3450.
     #[test]
     fn a_tensorfold_default_model_is_checked_against_its_server() {
         let p = profile(vec![on_tensorfold("tf", "TensorFold/q38", 262_144)]);
@@ -746,7 +624,6 @@ mod tests {
         assert_eq!(envelope_warnings(&p, "tf", &lms, &[], None).len(), 1);
     }
 
-    /// A Flint model on endpoint `fl`.
     fn on_flint(id: &str, n_ctx: u32) -> ProfileModel {
         let mut reg: darkmux_types::ProfileRegistry = serde_json::from_value(serde_json::json!({
             "profiles": {"p": {"models": [{"id": id, "n_ctx": n_ctx, "endpoint": "fl"}]}},
@@ -757,11 +634,7 @@ mod tests {
         reg.profiles["p"].models[0].clone()
     }
 
-    /// (#3574) With rec's own server up, a lab run on a Flint default model
-    /// is refused (a lab run never uses a server darkmux did not start, and
-    /// darkmux starts none beside rec's): the note says so and names
-    /// `rec stop`, never a model start. A `rec status` naming darkmux's own
-    /// server's port is darkmux's server, and the usual note stands.
+    /// Why: #3574.
     #[test]
     fn a_flint_default_model_with_recs_own_server_up_is_refused_not_started() {
         let p = profile(vec![on_flint("flint-int4", 8192)]);
@@ -773,7 +646,7 @@ mod tests {
         ours.port = 11500;
         let darkmuxs = envelope_warnings(&p, "fl", &[], &[ours], Some("http://127.0.0.1:11500/v1"));
         assert!(darkmuxs.is_empty(), "{darkmuxs:?}");
-        // A Tensorfold model is not Flint: rec's server has no bearing.
+        // rec's server has no bearing on a Tensorfold model.
         let tf = profile(vec![on_tensorfold("tf", "TensorFold/q38", 262_144)]);
         let cold = envelope_warnings(&tf, "tf", &[], &[], Some("http://127.0.0.1:11500/v1"));
         assert!(cold[0].contains("starts its server"), "{cold:?}");

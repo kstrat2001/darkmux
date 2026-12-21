@@ -1,31 +1,18 @@
-//! How a lab run's dispatch ended, typed (F2, 5.0 dogfood).
-//!
-//! A lab run used to carry only `ok: bool` (runtime exit 0). A deliberate
-//! escalation exits non-zero, so it was labeled a runtime/transport error by
-//! the lab summary, the verify line and `run list`, while `run stats` and the
-//! trajectory said it escalated. This is the one reading of the dispatch's
-//! own envelope that every lab surface shares.
+//! The one reading of how a lab run's dispatch ended, shared by every lab surface. Why: #3039.
 
 use darkmux_trajectory::TerminalResult;
 
-/// The three ways a dispatch the lab ran can end.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum DispatchEnd {
-    /// Runtime exit 0.
     Completed,
-    /// The runtime stopped on purpose and handed the work to a higher tier.
-    /// `reason` is the runtime's own `escalation_*` result.
+    /// The runtime handed the work to a higher tier; `reason` is its own `escalation_*` result. Why: #3039.
     Escalated { reason: String },
-    /// A non-zero exit that was not an escalation: a runtime or transport
-    /// error.
     #[default]
     Failed,
 }
 
 impl DispatchEnd {
-    /// Classify a finished dispatch. An escalation is read from the
-    /// envelope's own `result` whatever the exit code, because the runtime
-    /// exits non-zero after one.
+    /// The envelope's `result` wins over the exit code: the runtime exits non-zero after an escalation. Why: #3039.
     pub fn from_dispatch(exit_code: i32, stdout: &str) -> Self {
         let result = crate::lab::scores::envelope_result(stdout);
         match result {
@@ -35,31 +22,23 @@ impl DispatchEnd {
         }
     }
 
-    /// Did the runtime exit cleanly. An escalation did not finish its work,
-    /// so it is not `ok`; it is also not an error.
+    /// An escalation is not `ok`, and it is not an error either. Why: #3039.
     pub fn ok(&self) -> bool {
         matches!(self, Self::Completed)
     }
 
-    /// Stamp this ending onto a run manifest: an `escalation` key naming the
-    /// runtime's reason, written ONLY when the dispatch escalated, so a
-    /// manifest without the key never escalated. The one writer of the key;
-    /// `serve`'s lab summary is its one reader.
+    /// The one writer of the `escalation` key: a manifest without it never escalated. Why: #3039.
     pub(crate) fn record_in(&self, manifest: &mut crate::lab::manifest::RunManifest) {
         if let Some(reason) = self.escalation() {
             manifest.escalation = Some(reason.to_string());
         }
     }
 
-    /// The `run inspect` note for a manifest that recorded an escalation, read
-    /// back through the key [`Self::record_in`] writes. `None` for a run that
-    /// never escalated.
     pub(crate) fn inspect_note(manifest: &crate::lab::manifest::RunManifest) -> Option<String> {
         let reason = manifest.escalation.as_deref()?;
         Some(format!("outcome=escalated ({reason})"))
     }
 
-    /// The escalation reason, when the dispatch escalated.
     pub fn escalation(&self) -> Option<&str> {
         match self {
             Self::Escalated { reason } => Some(reason),
@@ -68,9 +47,7 @@ impl DispatchEnd {
     }
 }
 
-/// The raw facts a finished lab dispatch hands its provider. A provider
-/// derives how the dispatch ended from these (never from a value passed
-/// beside them), so what it records can only be what the dispatch reported.
+/// A provider derives the ending from these facts, never from a value passed beside them. Why: #3039.
 pub(crate) struct Dispatched {
     pub exit_code: i32,
     pub stdout: String,
@@ -78,13 +55,11 @@ pub(crate) struct Dispatched {
 }
 
 impl Dispatched {
-    /// How this dispatch ended.
     pub(crate) fn end(&self) -> DispatchEnd {
         DispatchEnd::from_dispatch(self.exit_code, &self.stdout)
     }
 
-    /// The `RunResult.error` for this dispatch: set only for a real failure.
-    /// An escalation is not an error (F2).
+    /// An escalation is not an error. Why: #3039.
     pub(crate) fn error(&self) -> Option<String> {
         (self.end() == DispatchEnd::Failed).then(|| format!("runtime exit: {}", self.stderr))
     }
