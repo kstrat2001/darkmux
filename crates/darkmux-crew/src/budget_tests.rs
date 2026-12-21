@@ -1,6 +1,4 @@
-//! (#2902 step 5) Tests for `crate::budget`. Every clock here is injected
-//! and frozen ([`FakeEnv::now`]); a "sleep" advances it. No test mixes a
-//! fixed timestamp with the real clock.
+//! Every clock here is injected and frozen ([`FakeEnv::now`]); a "sleep" advances it.
 
 use super::*;
 use darkmux_types::{BudgetPolicy, EndpointSource, ModelEndpoint, UsageLimits, UsageWindow};
@@ -12,12 +10,11 @@ pub(crate) fn solo_caller() -> BudgetCaller<'static> {
     caller_in(SessionId::adhoc(RunId::standalone("budget-test").unwrap(), "coder", "1"))
 }
 
-/// A task-seat caller in mission `mid`.
 pub(crate) fn mission_caller(mid: &str) -> BudgetCaller<'static> {
     caller_in(SessionId::task(RunId::mission(mid).unwrap(), "probe"))
 }
 
-/// A caller under `session` (leaked: a test's caller lives for the test).
+/// Leaked: a test's caller lives for the test.
 fn caller_in(session: SessionId) -> BudgetCaller<'static> {
     BudgetCaller { session: Box::leak(Box::new(session)), execution: Box::leak(Box::new(ExecutionId::mint())), role_id: None, model: None, phase_id: None, profiles_file: None }
 }
@@ -36,12 +33,10 @@ pub(crate) fn budget(policy: BudgetPolicy, tokens: Option<u64>, calls: Option<u6
     }
 }
 
-/// [`budget`] under `wait` with a `max_wait` of `secs`.
 fn waiting_at_most(secs: u64) -> EndpointBudget {
     EndpointBudget { max_wait: Some((secs, format!("{}m", secs / 60))), ..budget(BudgetPolicy::Wait, Some(1_000), None, None) }
 }
 
-/// A named endpoint carrying `limits`.
 fn named(limits: serde_json::Value) -> ModelEndpoint {
     let mut ep: ModelEndpoint =
         serde_json::from_value(serde_json::json!({ "url": "https://h.example/v1", "limits": limits })).unwrap();
@@ -49,22 +44,18 @@ fn named(limits: serde_json::Value) -> ModelEndpoint {
     ep
 }
 
-/// The frozen-clock environment every budget test drives. `pub(crate)` so a
-/// step kind's own test can stand it in for the live one
-/// (`budget::with_test_env`) and see the gate fire on its path.
+/// `pub(crate)` so a step kind's test can stand it in via `budget::with_test_env`.
 pub(crate) struct FakeEnv {
     now: Cell<i64>,
     records: RefCell<Vec<(i64, Spend)>>,
     slept_ms: Cell<u64>,
     paused_ms: Cell<u64>,
-    /// Why the run was stopped, from this many ms slept on (a test's
-    /// stand-in for an interrupt or a `mission abort`).
+    /// Stopped once this many ms were slept: a stand-in for an interrupt or a `mission abort`.
     stop: RefCell<Option<(u64, String)>>,
     /// Read stops from disk the way `LiveEnv` does (`run_stop_reason`).
     disk_stops: bool,
     /// What `reload` returns (`None` = keep the budget in hand).
     reload_to: RefCell<Option<Option<EndpointBudget>>>,
-    /// The registry path each `reload` was asked for.
     reloaded_from: RefCell<Vec<Option<String>>>,
     emitted: RefCell<Vec<darkmux_flow::FlowRecord>>,
     said: RefCell<Vec<String>>,
@@ -87,7 +78,6 @@ impl FakeEnv {
             levels: RefCell::new(HashMap::new()),
         }
     }
-    /// Move the frozen clock to `t` (epoch seconds), so a record ages out.
     pub(crate) fn at(&self, t: i64) {
         self.now.set(t);
     }
@@ -95,7 +85,6 @@ impl FakeEnv {
     pub(crate) fn full_window() -> Self {
         Self::new(vec![(T0 - 10, 1_000_000)])
     }
-    /// Stopped from the start, for `reason`.
     pub(crate) fn stopped(self, reason: &str) -> Self {
         *self.stop.borrow_mut() = Some((0, reason.to_string()));
         self
@@ -115,15 +104,12 @@ impl FakeEnv {
     pub(crate) fn payload(&self, action: darkmux_flow::FlowAction) -> serde_json::Value {
         self.emitted.borrow().iter().find(|r| r.action == action).map(|r| r.payload_json()).unwrap()
     }
-    /// Every operator line said, in order.
     pub(crate) fn said(&self) -> Vec<String> {
         self.said.borrow().clone()
     }
-    /// The pause recorded so far, ms ([`BudgetEnv::paused`]).
     pub(crate) fn paused_total(&self) -> u64 {
         self.paused_ms.get()
     }
-    /// The first record emitted with `action`.
     pub(crate) fn record(&self, action: darkmux_flow::FlowAction) -> Option<darkmux_flow::FlowRecord> {
         self.emitted.borrow().iter().find(|r| r.action == action).cloned()
     }
@@ -181,10 +167,7 @@ impl BudgetEnv for FakeEnv {
     }
 }
 
-// ── What counts: nothing unless the operator sets it ─────────────────────
 
-/// No limits, an inline endpoint (no id to sum by), `off`, or no window:
-/// nothing to enforce, so the gate returns before reading anything.
 #[test]
 fn nothing_is_enforced_unless_a_window_budget_is_set_and_not_off() {
     assert_eq!(EndpointBudget::of(&ModelEndpoint::reference("x")), Ok(None), "no limits");
@@ -201,8 +184,7 @@ fn nothing_is_enforced_unless_a_window_budget_is_set_and_not_off() {
     assert_eq!(crate::dispatch_budget::DispatchBudget::for_endpoint(&inline_cap).unwrap().budget(), Some(10));
     let off = named(serde_json::json!({"policy": "off", "window": {"period": "1d", "tokens": 10}}));
     assert_eq!(EndpointBudget::of(&off), Ok(None), "policy off counts nothing");
-    // (5th review MF2) `off` with a 0 is still off: the gate admits, never
-    // refusing every hosted call over an inert number.
+    // `off` with a 0 is still off: never refuse every call over an inert number.
     let off_zero = named(serde_json::json!({"policy": "off", "window": {"period": "1d", "tokens": 0, "calls": 0}}));
     assert_eq!(EndpointBudget::of(&off_zero), Ok(None), "policy off + 0 counts nothing and refuses nothing");
     let warn_zero = named(serde_json::json!({"policy": "warn", "window": {"period": "1d", "tokens": 0}}));
@@ -218,9 +200,6 @@ fn nothing_is_enforced_unless_a_window_budget_is_set_and_not_off() {
     assert_eq!(EndpointBudget::of(&per_dispatch_only), Ok(None), "the per-dispatch cap is the dispatch bucket's, not the window gate's");
 }
 
-/// (#3035) `concurrent_calls` on a managed endpoint is an error at the gate
-/// and at preflight's registry pass, naming the scheduler; on an unmanaged
-/// one it is fine.
 #[test]
 fn concurrent_calls_on_a_managed_endpoint_is_refused_at_the_gate_and_at_preflight() {
     let mut managed = named(serde_json::json!({"concurrent_calls": 2, "window": {"period": "1d", "tokens": 10}}));
@@ -243,8 +222,6 @@ fn concurrent_calls_on_a_managed_endpoint_is_refused_at_the_gate_and_at_prefligh
     assert!(line.contains("endpoints.lms.limits") && line.contains("scheduler"), "{line}");
 }
 
-/// A budget written without a policy is `warn`; an unregistered policy is
-/// an error naming the raw value, never a fallback.
 #[test]
 fn an_absent_policy_is_warn_and_an_unknown_one_is_refused() {
     let set = named(serde_json::json!({"window": {"period": "1d", "tokens": 10}}));
@@ -259,10 +236,6 @@ fn an_absent_policy_is_warn_and_an_unknown_one_is_refused() {
     }
 }
 
-/// (review M2) The reviewer's five probes, committed. Each typo used to
-/// make `limits` unreadable (or leave an unparseable period), which read as
-/// NO budget: it passed preflight and ran unmetered. Now each is an error
-/// at the gate (and refused at preflight: `invalid_endpoint_limits`).
 #[test]
 fn a_typo_in_limits_is_an_error_never_no_budget() {
     let probes = [
@@ -289,11 +262,6 @@ fn a_typo_in_limits_is_an_error_never_no_budget() {
     }
 }
 
-/// (review MF2) The reviewer's four misspelled-KEY probes, committed. Each
-/// used to disarm the budget silently (no window, the default policy, a
-/// dropped token budget). Each is now an unknown key in `profiles.json`,
-/// which every dispatching preflight refuses (`darkmux_types::user_files`),
-/// naming the key and the nearest valid one.
 #[test]
 fn a_misspelled_key_in_limits_is_an_unknown_key_naming_the_nearest() {
     let probes = [
@@ -321,7 +289,6 @@ fn a_misspelled_key_in_limits_is_an_unknown_key_naming_the_nearest() {
     assert!(EndpointBudget::of(&named(serde_json::json!({"policy": "off"}))).unwrap().is_none(), "`off` with no window is fine");
 }
 
-/// The shape checks `darkmux doctor` and the registry validation report.
 #[test]
 fn limits_validate_warn_at_and_policy() {
     let ok: UsageLimits = serde_json::from_value(serde_json::json!({"policy": "wait", "warn_at": 0.5, "window": {"period": "1d", "tokens": 1}})).unwrap();
@@ -338,18 +305,12 @@ fn limits_validate_warn_at_and_policy() {
     assert!(no_number.validate().is_err(), "a period with no budget is still named");
 }
 
-// ── The pure decision ────────────────────────────────────────────────────
 
-/// Every entry's spend known: the shape all but the unmetered tests use.
 fn evaluate_known(b: &EndpointBudget, entries: &[(i64, u64)], now: i64) -> Verdict {
     let known: Vec<(i64, Spend)> = entries.iter().map(|(t, n)| (*t, Spend::full(*n))).collect();
     evaluate(b, &known, now)
 }
 
-/// A call whose full spend is unknown (no prompt count, or no usage at
-/// all) is never read as small: its known halves still count toward the
-/// budget (a lower bound), and the window is flagged as not fully metered.
-/// The flag rides on the same warning; it never replaces the level.
 #[test]
 fn an_unmetered_call_counts_its_known_halves_and_is_flagged() {
     let entries = [(T0 - 10, Spend::full(100)), (T0 - 5, Spend::partial(0))];
@@ -362,10 +323,6 @@ fn an_unmetered_call_counts_its_known_halves_and_is_flagged() {
     assert_eq!(evaluate(&calls_only, &entries, T0), Verdict::Proceed, "a calls budget counts the call either way");
 }
 
-/// (re-review N1, the probe) Five completion-only records of 400,000
-/// tokens against a 100,000-token `wait` budget: the known halves alone
-/// are 2,000,000, so the call WAITS. Throwing the halves away read the
-/// window as 0 spent and let the call through.
 #[test]
 fn completion_only_spend_still_fills_a_wait_budget() {
     let entries: Vec<(i64, Spend)> = (1..=5).map(|i| (T0 - 100 + i, Spend::partial(400_000))).collect();
@@ -374,8 +331,6 @@ fn completion_only_spend_still_fills_a_wait_budget() {
     assert_eq!((breach.level, breach.spent, breach.unmetered), (Some(BreachLevel::AtLimit), 2_000_000, 5));
 }
 
-/// The wait a partial window causes says its spend is a floor, and how many
-/// calls it could not fully count.
 #[test]
 fn a_wait_on_a_partial_window_names_its_floor() {
     let env = FakeEnv::new(vec![]);
@@ -388,10 +343,6 @@ fn a_wait_on_a_partial_window_names_its_floor() {
     assert!(w["message"].as_str().unwrap().contains("at least 2000000 of 100000"), "{w}");
 }
 
-/// A call count is always exact, so "not fully metered" applies only to a
-/// token metric: a calls-only budget's early warning never says "at
-/// least", carries no unmetered count, and is not repeated when an
-/// unmetered call enters the window.
 #[test]
 fn a_calls_budget_is_never_unmetered() {
     let env = FakeEnv::new(vec![(T0 - 60, 10), (T0 - 50, 10)]);
@@ -408,10 +359,6 @@ fn a_calls_budget_is_never_unmetered() {
     assert_eq!(env.actions().len(), 1, "another unmetered call is no news to a calls budget");
 }
 
-/// (re-review N4) The level (over the known spend) and the unmetered flag
-/// are independent: an early warning that arrives after an unmetered-only
-/// one is news and is said, and a newly unmetered window at the same level
-/// is said too.
 #[test]
 fn an_early_warning_after_an_unmetered_one_is_still_said() {
     let env = FakeEnv::new(vec![]);
@@ -435,8 +382,6 @@ fn an_early_warning_after_an_unmetered_one_is_still_said() {
     assert_eq!(env.actions().len(), 2, "a window that became unmetered is news at the same level");
 }
 
-/// The window's reading of a usage record: a completion-only record's
-/// spend is unknown, not its completion count.
 #[test]
 fn a_usage_record_without_a_prompt_count_has_an_unknown_spend() {
     let rec = |payload: serde_json::Value| {
@@ -469,8 +414,6 @@ fn under_budget_proceeds_at_budget_warns_or_waits() {
     );
 }
 
-/// Rolling, no calendar reset: a record leaves the window at exactly
-/// `t + period`, whatever day it is.
 #[test]
 fn the_window_rolls_over_the_last_period_from_now() {
     let b = budget(BudgetPolicy::Warn, Some(100), None, None);
@@ -492,7 +435,6 @@ fn a_calls_budget_and_the_resume_time_for_calls() {
     assert_eq!(evaluate_known(&b, &entries[..2], T0), Verdict::Proceed);
 }
 
-/// Both budgets breached: room returns when BOTH are back under.
 #[test]
 fn two_breached_budgets_resume_at_the_later_time() {
     let b = budget(BudgetPolicy::Wait, Some(100), Some(2), None);
@@ -503,15 +445,13 @@ fn two_breached_budgets_resume_at_the_later_time() {
     assert_eq!(resume_at, Some(T0 - 400 + DAY));
 }
 
-/// (Defensive: `limits.validate` refuses a zero window, so only a budget
-/// built directly reaches this.) No resume time exists for 0.
+/// `limits.validate` refuses a zero window, so only a budget built directly reaches this.
 #[test]
 fn a_zero_budget_waits_with_no_resume_time() {
     let b = budget(BudgetPolicy::Wait, Some(0), None, None);
     assert!(matches!(evaluate_known(&b, &[], T0), Verdict::Wait { resume_at: None, .. }));
 }
 
-/// `warn_at` warns once earlier; unset, only the at-limit warning fires.
 #[test]
 fn warn_at_warns_early_and_is_never_guessed() {
     let with = budget(BudgetPolicy::Warn, Some(1_000), None, Some(0.8));
@@ -524,9 +464,6 @@ fn warn_at_warns_early_and_is_never_guessed() {
     assert!(matches!(evaluate_known(&wait_early, &[(T0 - 1, 900)], T0), Verdict::Warn(_)), "wait warns early, waits only at the limit");
 }
 
-/// (3rd review #2) The warning names the policy it runs under: an early
-/// warning under `wait` says the calls will wait at the limit, never
-/// "policy warn".
 #[test]
 fn the_warning_names_the_policy_it_runs_under() {
     let env = FakeEnv::new(vec![(T0 - 60, 900)]);
@@ -546,10 +483,7 @@ fn off_never_acts_even_if_evaluated() {
     assert_eq!(evaluate_known(&b, &[(T0, 99)], T0), Verdict::Proceed);
 }
 
-// ── The gate ─────────────────────────────────────────────────────────────
 
-/// `warn` never stops and never sleeps; the breach is surfaced once, and
-/// again only after the spend dropped back below and rose again.
 #[test]
 fn warn_surfaces_the_breach_once_and_never_holds_the_call() {
     let env = FakeEnv::new(vec![(T0 - 60, 2_000)]);
@@ -572,9 +506,6 @@ fn warn_surfaces_the_breach_once_and_never_holds_the_call() {
     assert_eq!(env.actions().len(), 2);
 }
 
-/// A budget record lands on its caller's session, and so on its run: the
-/// wait and the stop a run's abort ends carry that run's session and
-/// mission; a caller in a standalone run carries no mission.
 #[test]
 fn budget_records_land_on_the_callers_run() {
     let env = FakeEnv::full_window().stopped_after(1, "mission `m-a` is aborted");
@@ -593,9 +524,6 @@ fn budget_records_land_on_the_callers_run() {
     );
 }
 
-/// Every budget record is about the ONE execution whose call was gated:
-/// the wait and the stop its run's abort ends both name the caller's
-/// execution, and no other.
 #[test]
 fn budget_records_name_the_gated_calls_execution() {
     let env = FakeEnv::full_window().stopped_after(1, "mission `m-a` is aborted");
@@ -605,8 +533,6 @@ fn budget_records_name_the_gated_calls_execution() {
     assert_eq!(got, vec![Some(caller.execution.clone()), Some(caller.execution.clone())], "wait and stop, both of the caller's execution");
 }
 
-/// `wait` holds the call until the rolling window has room, says how
-/// long, records the pause (the run's time limits skip it), and resumes.
 #[test]
 fn wait_holds_until_the_window_has_room_then_resumes() {
     // 1000 of 1000 spent; the only record leaves at T0 - 60 + DAY + 1.
@@ -625,8 +551,6 @@ fn wait_holds_until_the_window_has_room_then_resumes() {
     assert!(env.payload(darkmux_flow::FlowAction::BudgetResume)["waited_ms"].as_u64().unwrap() >= 90_000);
 }
 
-/// A stopped run (an interrupt, or a `mission abort`) ends a wait before
-/// anything is sent; the gate says why.
 #[test]
 fn a_stopped_run_ends_a_wait_and_nothing_is_sent() {
     let env = FakeEnv::new(vec![(T0 - 10, 1_000)]).stopped_after(2_000, "mission `m` is aborted");
@@ -639,9 +563,6 @@ fn a_stopped_run_ends_a_wait_and_nothing_is_sent() {
     assert_eq!((stop["endpoint_id"].as_str(), stop["reason"].as_str()), (Some("azure"), Some("mission `m` is aborted")));
 }
 
-/// (review M1) The stop is read from DISK, where `darkmux mission abort`
-/// (another process) writes it: an aborted or finalized mission, or an
-/// abandoned phase, stops the wait; an active one does not.
 #[test]
 #[serial_test::serial]
 fn an_aborted_mission_on_disk_stops_its_waiter_without_sending() {
@@ -680,8 +601,7 @@ fn an_aborted_mission_on_disk_stops_its_waiter_without_sending() {
     assert_eq!(live.as_deref(), Some("mission `m1` is aborted"), "LiveEnv reads the same disk");
 }
 
-/// (review C-b, the reviewer's probe) The window frees at +12 s and the run
-/// is stopped at +11.8 s, in the wait's last slice: the call is NOT sent.
+/// The window frees at +12 s and the run is stopped at +11.8 s, in the wait's last slice.
 #[test]
 fn an_abort_in_the_last_slice_of_a_wait_still_sends_nothing() {
     let env = FakeEnv::new(vec![(T0 - DAY + 12, 1_000)]).stopped_after(11_800, "mission `m` is aborted");
@@ -692,8 +612,6 @@ fn an_abort_in_the_last_slice_of_a_wait_still_sends_nothing() {
     assert!(!env.actions().contains(&darkmux_flow::FlowAction::BudgetResume), "{:?}", env.actions());
 }
 
-/// (review C-i) An endpoint removed from the registry while a call waits
-/// releases the wait (the operator took the budget away).
 #[test]
 fn an_endpoint_removed_while_waiting_releases_it() {
     let env = FakeEnv::new(vec![(T0 - 10, 1_000)]);
@@ -702,9 +620,6 @@ fn an_endpoint_removed_while_waiting_releases_it() {
     assert_eq!(env.actions(), vec![darkmux_flow::FlowAction::BudgetWait, darkmux_flow::FlowAction::BudgetResume]);
 }
 
-/// (3rd review #3) The reload release point re-checks the stop: an abort
-/// and a budget removal landing in the same slice send nothing, and the
-/// ended wait is recorded as `budget.stop`, never `budget.resume`.
 #[test]
 fn an_abort_and_a_removal_in_one_slice_still_send_nothing() {
     let env = FakeEnv::full_window().stopped_after(1, "mission `m` is aborted");
@@ -717,9 +632,6 @@ fn an_abort_and_a_removal_in_one_slice_still_send_nothing() {
     assert_eq!(env.payload(darkmux_flow::FlowAction::BudgetStop)["reason"], "mission `m` is aborted");
 }
 
-/// (review C-i, C4) `LiveEnv::reload` reads the command's own registry: an
-/// endpoint removed from it releases (`Some(None)`), a present one reloads,
-/// and a registry that cannot be read keeps the budget in hand (`None`).
 #[test]
 fn live_reload_releases_a_removed_endpoint_and_keeps_on_an_unreadable_registry() {
     let dir = tempfile::tempdir().unwrap();
@@ -737,9 +649,6 @@ fn live_reload_releases_a_removed_endpoint_and_keeps_on_an_unreadable_registry()
     assert_eq!(LiveEnv.reload("azure", Some("/no/such/profiles.json")), None, "unreadable: kept");
 }
 
-/// (5th review C5) An edit the budget cannot take (a 0 written in while a
-/// call waits) keeps the budget in hand, and says so ONCE, naming the
-/// reason, instead of being dropped without a word.
 #[test]
 fn a_refused_edit_during_a_wait_keeps_the_budget_and_says_why_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -763,7 +672,6 @@ fn a_refused_edit_during_a_wait_keeps_the_budget_and_says_why_once() {
     assert_eq!(LiveEnv.reload("refused-edit", Some(pf.to_str().unwrap())), None, "kept, not released");
 }
 
-/// A budget switched off (or raised) while waiting releases the wait.
 #[test]
 fn a_budget_switched_off_while_waiting_releases_it() {
     let env = FakeEnv::new(vec![(T0 - 10, 1_000)]);
@@ -774,9 +682,7 @@ fn a_budget_switched_off_while_waiting_releases_it() {
     assert_eq!(env.actions(), vec![darkmux_flow::FlowAction::BudgetWait, darkmux_flow::FlowAction::BudgetResume]);
 }
 
-/// A zero budget cannot come from a registry (`limits.validate` refuses
-/// it: 0 is not a budget); built directly, the gate still stays sound: it
-/// waits with no resume time and polls until the budget is raised.
+/// `limits.validate` refuses a zero budget, so only one built directly reaches this.
 #[test]
 fn a_zero_budget_built_directly_waits_until_raised() {
     let env = FakeEnv::new(vec![]);
@@ -787,10 +693,7 @@ fn a_zero_budget_built_directly_waits_until_raised() {
     assert!(said.contains("until its window has room") && !said.contains("budget is 0"), "{said}");
 }
 
-// ── The per-dispatch cap ─────────────────────────────────────────────────
 
-/// (#3035) Under `warn` the cap never holds a call and warns once on the
-/// crossing; the record's `step` field names the dispatch.
 #[test]
 fn a_dispatch_under_warn_never_holds_and_warns_once_on_crossing() {
     let env = FakeEnv::new(vec![]);
@@ -806,8 +709,6 @@ fn a_dispatch_under_warn_never_holds_and_warns_once_on_crossing() {
     assert!(said.contains("limits.tokens_per_dispatch") && said.contains("1200 of 1000"), "{said}");
 }
 
-/// (#3035) A `wait` policy applies to the window, so the per-dispatch cap
-/// beside it warns and never holds.
 #[test]
 fn a_dispatch_cap_under_wait_warns_and_never_holds() {
     let env = FakeEnv::new(vec![]);
@@ -817,15 +718,11 @@ fn a_dispatch_cap_under_wait_warns_and_never_holds() {
     assert_eq!(env.actions(), vec![darkmux_flow::FlowAction::BudgetWarn]);
 }
 
-// ── The in-run pacer ─────────────────────────────────────────────────────
 
 fn pace(dir: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(crate::pace_file::path(dir)).unwrap()).unwrap()
 }
 
-/// A full window pauses the runtime through the pace file (reason
-/// `budget`), the pause is recorded, and it releases once the window has
-/// room; another governor's pause is never overwritten.
 #[test]
 fn the_pacer_pauses_through_the_pace_file_and_releases() {
     let dir = tempfile::tempdir().unwrap();
@@ -855,9 +752,6 @@ fn the_pacer_pauses_through_the_pace_file_and_releases() {
     assert_eq!(env.actions(), vec![darkmux_flow::FlowAction::BudgetWait, darkmux_flow::FlowAction::BudgetResume]);
 }
 
-/// (review C6) Releasing during a thermal duty cycle writes the duty
-/// cycle's instruction back (its `turn_delay_ms`), never a bare
-/// `pause: false` that would drop it.
 #[test]
 fn the_pacer_release_keeps_a_thermal_duty_cycle() {
     let dir = tempfile::tempdir().unwrap();
@@ -873,9 +767,6 @@ fn the_pacer_release_keeps_a_thermal_duty_cycle() {
     assert_eq!(v["reason"], "thermal-duty-cycle");
 }
 
-/// (review MF1, the reviewer's probe) A run stopped while the pacer holds
-/// it is never released: no `pause: false`, no `budget.resume`; one
-/// `Stopped` and a `budget.stop` record, and it keeps holding after.
 #[test]
 fn the_pacer_never_releases_a_stopped_run() {
     let dir = tempfile::tempdir().unwrap();
@@ -895,8 +786,6 @@ fn the_pacer_never_releases_a_stopped_run() {
     assert_eq!(env.actions(), vec![darkmux_flow::FlowAction::BudgetWait, darkmux_flow::FlowAction::BudgetStop]);
 }
 
-/// (review MF1) A stopped run whose window is full is never paused into a
-/// wait that could later release: it is held and stopped at once.
 #[test]
 fn a_stopped_run_with_a_full_window_is_held_and_stopped() {
     let dir = tempfile::tempdir().unwrap();
@@ -905,14 +794,11 @@ fn a_stopped_run_with_a_full_window_is_held_and_stopped() {
     let ev = p.on_tick(0, dir.path(), &OtherPacing::default(), &solo_caller(), &env);
     assert!(matches!(ev, Some(PacerEvent::Stopped { .. })), "{ev:?}");
     assert_eq!(pace(dir.path())["pause"], true);
-    // (5th review C6) No wait was announced, so no `budget.stop` either
-    // (the gate's rule): a stop record always follows its wait. The CLI
-    // still says why the run ended.
+    // No wait was announced, so no `budget.stop` either: a stop record always follows its wait.
     assert!(env.actions().is_empty(), "{:?}", env.actions());
     assert!(env.said.borrow().iter().any(|l| l.contains("the run was interrupted")), "{:?}", env.said.borrow());
 }
 
-/// Under `warn` the pacer never touches the pace file.
 #[test]
 fn the_pacer_under_warn_never_pauses() {
     let dir = tempfile::tempdir().unwrap();
@@ -923,8 +809,6 @@ fn the_pacer_under_warn_never_pauses() {
     assert_eq!(env.actions(), vec![darkmux_flow::FlowAction::BudgetWarn]);
 }
 
-/// (review C4) A waiting pacer re-reads the endpoint from the command's own
-/// registry file, not the default search.
 #[test]
 fn the_pacer_reloads_from_the_commands_registry() {
     let dir = tempfile::tempdir().unwrap();
@@ -936,8 +820,6 @@ fn the_pacer_reloads_from_the_commands_registry() {
     assert_eq!(*env.reloaded_from.borrow(), vec![Some("/x/profiles.json".to_string())]);
 }
 
-/// A holding pacer that reloads a raised budget judges the window by it at
-/// once: the window now has room, so the hold is released on that tick.
 #[test]
 fn the_pacer_judges_the_window_by_a_reloaded_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -952,8 +834,6 @@ fn the_pacer_judges_the_window_by_a_reloaded_budget() {
     assert_eq!(pace(dir.path())["pause"], false);
 }
 
-/// A holding pacer whose endpoint's budget was removed from the registry
-/// releases the hold on the reload, without judging the window again.
 #[test]
 fn the_pacer_releases_when_a_reload_finds_no_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -969,9 +849,6 @@ fn the_pacer_releases_when_a_reload_finds_no_budget() {
     assert_eq!(env.actions(), vec![darkmux_flow::FlowAction::BudgetWait, darkmux_flow::FlowAction::BudgetResume]);
 }
 
-/// A pacer that is not holding re-reads the window only every
-/// [`PACER_CHECK_MS`]: a window that fills between checks is noticed at
-/// the next check, not on the next tick.
 #[test]
 fn a_pacer_not_holding_rereads_the_window_only_every_check_interval() {
     let dir = tempfile::tempdir().unwrap();
@@ -986,9 +863,6 @@ fn a_pacer_not_holding_rereads_the_window_only_every_check_interval() {
     assert!(matches!(ev, Some(PacerEvent::Paused { .. })), "due at PACER_CHECK_MS: {ev:?}");
 }
 
-/// A stopped run the pacer holds stays held, but never over another
-/// governor's pause: the pacer writes nothing while thermal or battery
-/// pauses.
 #[test]
 fn a_stopped_hold_never_writes_over_another_governors_pause() {
     let dir = tempfile::tempdir().unwrap();
@@ -1004,8 +878,6 @@ fn a_stopped_hold_never_writes_over_another_governors_pause() {
     assert_eq!(pace(dir.path())["reason"], "thermal", "the stopped hold wrote over thermal");
 }
 
-/// A stopped run whose window is full while another governor pauses is
-/// stopped without writing over that pause.
 #[test]
 fn a_stop_on_a_full_window_never_writes_over_another_governors_pause() {
     let dir = tempfile::tempdir().unwrap();
@@ -1019,8 +891,6 @@ fn a_stop_on_a_full_window_never_writes_over_another_governors_pause() {
     assert_eq!(pace(dir.path())["reason"], "thermal", "the stop wrote over thermal");
 }
 
-/// Under `warn` a breach the pacer has already surfaced is not surfaced
-/// again on the next check.
 #[test]
 fn the_pacer_under_warn_surfaces_a_breach_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -1032,7 +902,6 @@ fn the_pacer_under_warn_surfaces_a_breach_once() {
     assert_eq!(env.actions(), vec![darkmux_flow::FlowAction::BudgetWarn], "warned once");
 }
 
-// ── The ledger ───────────────────────────────────────────────────────────
 
 fn usage_line(ts: i64, endpoint_id: Option<&str>, total: u64) -> String {
     let mut payload = serde_json::json!({ "call_kind": "single_shot", "purpose": "work", "total_tokens": total });
@@ -1053,9 +922,6 @@ fn append(dir: &Path, day_of: i64, text: &str) {
     std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
 }
 
-/// The window sums only this endpoint's usage records inside the rolling
-/// window, across the day files it touches, both purposes included, and
-/// never a record with no `endpoint_id`.
 #[test]
 fn the_ledger_sums_this_endpoints_records_in_the_window() {
     let dir = tempfile::tempdir().unwrap();
@@ -1073,7 +939,6 @@ fn the_ledger_sums_this_endpoints_records_in_the_window() {
     assert_eq!(w, vec![(T0 - DAY + 100, Spend::full(10)), (T0 - 50, Spend::full(20)), (T0 - 20, Spend::full(3))]);
 }
 
-/// A half-written last line is read on a later call, from its start.
 #[test]
 fn a_partial_last_line_is_read_once_complete() {
     let dir = tempfile::tempdir().unwrap();
@@ -1086,9 +951,7 @@ fn a_partial_last_line_is_read_once_complete() {
     assert_eq!(l.window("azure", T0, DAY as u64), vec![(T0 - 5, Spend::full(42))]);
 }
 
-/// (review C7) A day file rewritten in place, larger than before, is read
-/// again from the start: the old entries go and every new one is counted.
-/// (The probe: `[1000]` then five `1`s read back as `[1000, 1, 1, 1]`.)
+/// The probe: `[1000]` then five `1`s read back as `[1000, 1, 1, 1]`.
 #[test]
 fn a_day_file_rewritten_larger_is_read_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -1108,8 +971,7 @@ fn a_day_file_rewritten_larger_is_read_again() {
     assert_eq!(l.bytes_read() - before, one.len() as u64);
 }
 
-/// (review C8) No operator-facing budget message carries a run of spaces
-/// (a lost line continuation in the source).
+/// A run of spaces is a lost line continuation in the source.
 #[test]
 fn budget_messages_have_no_double_spaces() {
     let env = FakeEnv::new(vec![(T0 - DAY + 90, 1_000)]);
@@ -1141,10 +1003,7 @@ fn budget_messages_have_no_double_spaces() {
     }
 }
 
-/// (Cost check) The first read of a window pays for the day files it
-/// touches; every later read pays only for the bytes appended since. The
-/// timings printed here are the "before/after" numbers in the #2902 step 5
-/// report (`cargo nextest run -p darkmux-crew ledger_cost --no-capture`).
+/// Prints the timings: `cargo nextest run -p darkmux-crew ledger_cost --no-capture`.
 #[test]
 fn ledger_cost_is_incremental_after_the_first_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -1182,7 +1041,6 @@ fn ledger_cost_is_incremental_after_the_first_read() {
     );
 }
 
-// ── Reading waits back ───────────────────────────────────────────────────
 
 #[test]
 fn active_waits_lists_open_waits_from_live_processes_only() {
@@ -1212,9 +1070,6 @@ fn active_waits_lists_open_waits_from_live_processes_only() {
     assert_eq!(open.mission_id.as_deref(), Some("m-1"));
 }
 
-/// (3rd review #3) A wait whose run was stopped (its mission aborted on
-/// disk) is not listed, even while its process lives; an active mission's
-/// wait is.
 #[test]
 #[serial_test::serial]
 fn active_waits_skip_a_stopped_runs_wait() {
@@ -1248,9 +1103,6 @@ fn active_waits_skip_a_stopped_runs_wait() {
     assert_eq!(sessions, vec!["s-live"]);
 }
 
-/// (review C2) A long window's wait was announced up to a window ago: it
-/// stays listed while the lookback reaches its announcement, and the
-/// lookback is the widest configured period (never under a day).
 #[test]
 fn active_waits_reach_back_to_the_widest_window() {
     let dir = tempfile::tempdir().unwrap();
@@ -1296,10 +1148,7 @@ pub(crate) fn status_http_mock(status_line: &'static str, body: &'static str) ->
     format!("http://127.0.0.1:{port}/v1/chat/completions")
 }
 
-/// (#3067) A provider total of 0 is unreported. Beside both halves a step budget
-/// settles their sum (what the display shows); beside one half there is no
-/// total, so it is charged conservatively like a missing one, while the display
-/// still floors on the half.
+/// (#3067) A provider total of 0 is unreported: one half alone is charged conservatively.
 #[test]
 fn a_step_budget_settles_a_zero_total_like_a_missing_one() {
     let both = darkmux_trajectory::UsageCounts { prompt: Some(900), completion: Some(40), total: Some(0), ..Default::default() };
@@ -1313,10 +1162,7 @@ fn a_step_budget_settles_a_zero_total_like_a_missing_one() {
 }
 
 
-/// (#3160) A wait that cannot end within the endpoint's `max_wait` fails at
-/// once, sends nothing, and says when the window would have room. The
-/// failure this pins: a CI review waited on a 30-day window that would free
-/// in 714 hours, inside a 90-minute job, until the job was cancelled.
+/// (#3160) A CI review waited on a 30-day window freeing in 714 hours, inside a 90-minute job.
 #[test]
 fn a_wait_longer_than_max_wait_fails_at_once_without_sleeping() {
     let env = FakeEnv::new(vec![(T0 - 10, 1_000)]);
@@ -1331,7 +1177,6 @@ fn a_wait_longer_than_max_wait_fails_at_once_without_sleeping() {
     assert_eq!(stop["resume_at_ms"].as_i64(), Some((T0 - 10 + DAY) * 1_000), "{stop}");
 }
 
-/// A wait that fits inside `max_wait` waits exactly as before.
 #[test]
 fn a_wait_within_max_wait_still_waits_and_resumes() {
     let env = FakeEnv::new(vec![(T0 - DAY + 90, 1_000)]);
@@ -1339,8 +1184,6 @@ fn a_wait_within_max_wait_still_waits_and_resumes() {
     assert_eq!(env.actions(), vec![darkmux_flow::FlowAction::BudgetWait, darkmux_flow::FlowAction::BudgetResume]);
 }
 
-/// A wait with no known resume time (a zero budget) is held at most
-/// `max_wait`, then fails.
 #[test]
 fn a_wait_with_no_resume_time_gives_up_at_max_wait() {
     let env = FakeEnv::new(vec![]);

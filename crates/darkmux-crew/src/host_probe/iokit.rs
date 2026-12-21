@@ -1,23 +1,5 @@
-//! (#2108) The thin CoreFoundation + IOKit layer the other `host_probe`
-//! modules read through.
-//!
-//! **Why this exists as its own module** (a small, named divergence from the
-//! mod.rs/mach_cpu/ioreport/thermal layout): three of the four probe sources
-//! need the same handful of CF accessors and the same IORegistry walk —
-//! `ioreport.rs` reads the SoC's DVFS frequency tables out of the `pmgr`
-//! node, the GPU utilization read walks `IOAccelerator`, and both need
-//! type-checked CFNumber/CFData/CFString extraction. Duplicating that into
-//! two modules is how the two copies drift.
-//!
-//! CoreFoundation and IOKit are PUBLIC system frameworks present on every
-//! macOS install, so they are linked normally (cfg-gated to macOS/aarch64,
-//! so no other target sees the link). Only the PRIVATE IOReport framework is
-//! dlopen'd — see `ioreport.rs`.
-//!
-//! Every accessor here is type-checked before it dereferences: a property
-//! that is the wrong CF type yields `None` rather than a reinterpreted
-//! pointer. IOKit's schema is not a contract we control, so "this key exists
-//! and is a CFData" is a runtime question on every macOS version.
+//! (#2108) The CoreFoundation + IOKit layer the probe modules share. IOKit's schema is not a contract,
+//! so every accessor type-checks before it dereferences and a wrong-typed key reads as `None`.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use std::ffi::{c_char, c_void, CString};
@@ -36,11 +18,7 @@ extern "C" {
     fn CFStringGetTypeID() -> usize;
     fn CFNumberGetTypeID() -> usize;
     fn CFDataGetTypeID() -> usize;
-    /// (#2705) `ExternalConnected`/`IsCharging`/`BatteryInstalled` on the
-    /// `AppleSmartBattery` node are CFBooleans, NOT CFNumbers — reading one
-    /// through [`dict_i64`] yields `None` (the type check rejects it), which
-    /// is why [`dict_bool`] exists rather than the battery probe coercing a
-    /// number.
+    /// (#2705) The battery node's flags are CFBooleans, not CFNumbers: [`dict_i64`] rejects them.
     fn CFBooleanGetTypeID() -> usize;
     fn CFBooleanGetValue(b: *const c_void) -> bool;
     fn CFDictionaryGetValue(d: CFDictionaryRef, key: *const c_void) -> *const c_void;
@@ -63,12 +41,8 @@ extern "C" {
     fn CFDataGetLength(d: *const c_void) -> isize;
     fn CFDataGetBytePtr(d: *const c_void) -> *const u8;
 
-    /// The retain/release callback set every CF-object-holding array needs.
-    /// **Load-bearing, not boilerplate**: an array created with NULL
-    /// callbacks stores raw pointers WITHOUT retaining them, so the channel
-    /// dictionaries in `ioreport.rs`'s filtered set die with the source
-    /// dictionary and `IOReportCreateSubscription` then reads freed memory
-    /// (SIGTRAP inside `CFGetTypeID`, observed 2026-08-29).
+    /// Load-bearing: NULL callbacks store unretained pointers, and `IOReportCreateSubscription` then
+    /// reads freed memory. Why: #3914.
     static kCFTypeArrayCallBacks: c_void;
 }
 
@@ -87,12 +61,9 @@ extern "C" {
 }
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-/// `kCFNumberSInt64Type` — CFNumber coerces to the requested width, so this
-/// is safe for the SInt32-backed IOKit counters too.
+/// CFNumber coerces to the requested width, so SInt32-backed counters read safely too.
 const K_CF_NUMBER_SINT64: i32 = 4;
 
-/// An owned CFString, released on drop. Every key lookup below needs one and
-/// forgetting the release is a per-sample leak.
 pub struct CfString(CFStringRef);
 
 impl CfString {
@@ -116,9 +87,6 @@ impl Drop for CfString {
     }
 }
 
-/// Read a borrowed CFString as a Rust `String`. Returns `None` for a null or
-/// non-CFString pointer, so a schema change surfaces as an absent field.
-///
 /// # Safety
 /// `s` must be null or a valid CF object pointer.
 pub unsafe fn cfstring_to_string(s: CFStringRef) -> Option<String> {
@@ -139,8 +107,6 @@ pub unsafe fn cfstring_to_string(s: CFStringRef) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Borrowed value for `key`, or `None` when the key is absent.
-///
 /// # Safety
 /// `d` must be null or a valid CFDictionary.
 pub unsafe fn dict_get(d: CFDictionaryRef, key: &str) -> Option<*const c_void> {
@@ -152,8 +118,6 @@ pub unsafe fn dict_get(d: CFDictionaryRef, key: &str) -> Option<*const c_void> {
     (!v.is_null()).then_some(v)
 }
 
-/// `key` as an i64, when it is present AND actually a CFNumber.
-///
 /// # Safety
 /// `d` must be null or a valid CFDictionary.
 pub unsafe fn dict_i64(d: CFDictionaryRef, key: &str) -> Option<i64> {
@@ -166,12 +130,6 @@ pub unsafe fn dict_i64(d: CFDictionaryRef, key: &str) -> Option<i64> {
         .then_some(out)
 }
 
-/// (#2705) `key` as a bool, when it is present AND actually a CFBoolean.
-///
-/// Deliberately does NOT fall back to [`dict_i64`]'s `!= 0` reading: a key
-/// that changed type across a macOS release should surface as an absent
-/// field (the module doc's rule), not as a silently coerced `false`.
-///
 /// # Safety
 /// `d` must be null or a valid CFDictionary.
 pub unsafe fn dict_bool(d: CFDictionaryRef, key: &str) -> Option<bool> {
@@ -182,16 +140,12 @@ pub unsafe fn dict_bool(d: CFDictionaryRef, key: &str) -> Option<bool> {
     Some(CFBooleanGetValue(v))
 }
 
-/// (#2705) `key` as a `String`, when it is present AND actually a CFString.
-///
 /// # Safety
 /// `d` must be null or a valid CFDictionary.
 pub unsafe fn dict_string(d: CFDictionaryRef, key: &str) -> Option<String> {
     cfstring_to_string(dict_get(d, key)?)
 }
 
-/// `key` as a nested CFDictionary (borrowed).
-///
 /// # Safety
 /// `d` must be null or a valid CFDictionary.
 pub unsafe fn dict_dict(d: CFDictionaryRef, key: &str) -> Option<CFDictionaryRef> {
@@ -199,8 +153,6 @@ pub unsafe fn dict_dict(d: CFDictionaryRef, key: &str) -> Option<CFDictionaryRef
     (CFGetTypeID(v) == CFDictionaryGetTypeID()).then_some(v)
 }
 
-/// `key`'s CFData bytes, copied out.
-///
 /// # Safety
 /// `d` must be null or a valid CFDictionary.
 pub unsafe fn dict_bytes(d: CFDictionaryRef, key: &str) -> Option<Vec<u8>> {
@@ -216,12 +168,8 @@ pub unsafe fn dict_bytes(d: CFDictionaryRef, key: &str) -> Option<Vec<u8>> {
     Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
 }
 
-/// Every `(key, value)` pair of a CFDictionary whose keys are CFStrings.
-/// Values stay borrowed pointers into `d`.
-///
 /// # Safety
-/// `d` must be null or a valid CFDictionary, and must outlive the returned
-/// borrowed value pointers.
+/// `d` must be null or a valid CFDictionary that outlives the returned value pointers.
 pub unsafe fn dict_pairs(d: CFDictionaryRef) -> Vec<(String, *const c_void)> {
     if d.is_null() || CFGetTypeID(d) != CFDictionaryGetTypeID() {
         return Vec::new();
@@ -239,8 +187,6 @@ pub unsafe fn dict_pairs(d: CFDictionaryRef) -> Vec<(String, *const c_void)> {
         .collect()
 }
 
-/// A borrowed value known to be CFData, copied out.
-///
 /// # Safety
 /// `v` must be null or a valid CF object pointer.
 pub unsafe fn value_bytes(v: *const c_void) -> Option<Vec<u8>> {
@@ -255,13 +201,7 @@ pub unsafe fn value_bytes(v: *const c_void) -> Option<Vec<u8>> {
     Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
 }
 
-/// Walk every IOService matching `class_name`, handing each entry's property
-/// dictionary to `f`. The dictionary is released after `f` returns, so `f`
-/// must copy anything it keeps.
-///
-/// Measured on this machine: `IOAccelerator` ≈ 1.0 ms, `AppleARMIODevice`
-/// ≈ 7 ms. The `ioreg -r -d 1 -c IOAccelerator` shell-out this replaces cost
-/// ≈ 21 ms.
+/// The dictionary is released after `f` returns, so `f` must copy anything it keeps.
 pub fn for_each_service<F: FnMut(CFDictionaryRef)>(class_name: &str, mut f: F) {
     let Ok(cname) = CString::new(class_name) else {
         return;
@@ -295,9 +235,7 @@ pub fn for_each_service<F: FnMut(CFDictionaryRef)>(class_name: &str, mut f: F) {
     }
 }
 
-// ── CF plumbing the IOReport subscription builder needs ────────────────────
-// Re-exported rather than duplicated so `ioreport.rs` never declares its own
-// CoreFoundation externs (two declarations of one ABI is one too many).
+// Re-exported so `ioreport.rs` never declares its own CoreFoundation externs.
 
 /// # Safety
 /// `d` must be a valid CFDictionary; the caller owns the returned copy.
@@ -309,12 +247,8 @@ pub unsafe fn dict_mutable_copy(d: CFDictionaryRef) -> *mut c_void {
 pub unsafe fn dict_set(d: *mut c_void, key: CFStringRef, value: *const c_void) {
     CFDictionarySetValue(d, key, value)
 }
-/// A mutable CFArray that RETAINS what is appended to it
-/// (`kCFTypeArrayCallBacks`) — see that symbol's own doc for why the
-/// alternative is a use-after-free rather than a leak.
-///
 /// # Safety
-/// The caller owns the returned array.
+/// The caller owns the returned array, which retains what is appended (`kCFTypeArrayCallBacks`).
 pub unsafe fn array_mutable(capacity: isize) -> *mut c_void {
     CFArrayCreateMutable(
         std::ptr::null(),

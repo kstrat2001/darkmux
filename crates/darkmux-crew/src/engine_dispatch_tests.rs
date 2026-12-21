@@ -12,10 +12,7 @@ use std::time::Duration;
 const FAKE_CAPS: &str = r#"{"schema":1,"serve":{"flags":{"--drafter":{},"--host":{},"--port":{},"--name":{},"--context":{},"--allowed-host":{},"--no-update-check":{},"--keep-warm":{},"--slide":{}}}}"#;
 const FAKE_USAGE: &str = "usage: tensorfold serve [-h] [--drafter DRAFTER] [--host HOST] [--port PORT] [--name NAME] [--allowed-host NAME] [--context CONTEXT] [--keep-warm SECONDS] [--slide] [--no-update-check] model";
 
-/// A stand-in `tensorfold-native`: `--version`, `info` (with the memory
-/// floor the test asks for), `capabilities --json` and `serve --help`
-/// ([`FAKE_CAPS`], [`FAKE_USAGE`]), and `serve`, which runs a tiny server
-/// answering `GET /v1/models` with its `--name`.
+/// A stand-in `tensorfold-native` whose `serve` runs a tiny server answering `GET /v1/models` with its `--name`.
 fn fake_tensorfold(dir: &std::path::Path, version: &str, floor_gib: f64) -> PathBuf {
     fake_tensorfold_of(dir, version, GIB, floor_gib)
 }
@@ -60,16 +57,12 @@ S(("127.0.0.1", port), H).serve_forever()
     bin
 }
 
-/// A port for a fake engine server to bind: a fixture port, reserved for
-/// this process's life and below every OS ephemeral range, never a dropped
-/// `bind(0)`. An ephemeral port is the kind the next `bind(0)` anywhere on the
-/// machine can be given, so another test's server could answer on it first
-/// (`port_in_use`: "something darkmux did not start already answers").
+/// A fixture port reserved for this process's life, below every ephemeral range: a dropped `bind(0)`
+/// could be handed to another test's server first.
 fn free_port() -> u16 {
     darkmux_types::test_ports::fixture_port()
 }
 
-/// The fake engines' port is one no other test process can be handed.
 #[test]
 fn a_fake_engines_port_cannot_be_handed_to_another_listener() {
     let port = free_port();
@@ -248,8 +241,6 @@ fn quick() -> server::Bounds {
 
 const GIB: u64 = 1 << 30;
 
-/// The first dispatch starts the server and says so (start, then ready);
-/// the next one finds it running and writes no model record at all.
 #[test]
 #[serial_test::serial]
 fn a_dispatch_starts_the_server_once_and_reuses_it_after() {
@@ -274,8 +265,6 @@ fn a_dispatch_starts_the_server_once_and_reuses_it_after() {
     assert!(again.is_empty(), "a resident model writes no model record: {again:?}");
 }
 
-/// An unverified engine release fails `engine_unavailable` before anything
-/// starts.
 #[test]
 #[serial_test::serial]
 fn an_unverified_release_is_engine_unavailable() {
@@ -290,9 +279,6 @@ fn an_unverified_release_is_engine_unavailable() {
     assert_eq!(engine_record::list_in(&r.dirs.records).0.len(), 0);
 }
 
-/// Short of memory, darkmux unloads its own idle LM Studio loads until the
-/// model fits, never one a running dispatch holds, and names what it
-/// evicted on the start record.
 #[test]
 #[serial_test::serial]
 fn room_is_made_from_darkmuxs_idle_residents_only() {
@@ -316,8 +302,6 @@ fn room_is_made_from_darkmuxs_idle_residents_only() {
     assert_eq!(start.evicted.len(), 2, "{start:?}");
 }
 
-/// With nothing idle left to free: `busy` when a running dispatch holds
-/// memory that would free later, `wont_fit` when nothing would.
 #[test]
 #[serial_test::serial]
 fn nothing_left_to_free_is_busy_or_memory_in_use_and_only_a_model_larger_than_the_machine_wont_fit() {
@@ -352,9 +336,6 @@ fn nothing_left_to_free_is_busy_or_memory_in_use_and_only_a_model_larger_than_th
     assert!(err.message.contains("64.0 GiB in all"), "{err}");
 }
 
-/// (#3510) A figure darkmux cannot read never lets a start through: no free
-/// reading (on a machine the model fits) and no need figure both refuse,
-/// naming what is missing, and nothing is started.
 #[test]
 #[serial_test::serial]
 fn a_missing_memory_figure_refuses_rather_than_starting_blind() {
@@ -379,7 +360,6 @@ fn a_missing_memory_figure_refuses_rather_than_starting_blind() {
     assert!(engine_record::list_in(&r.dirs.records).0.is_empty(), "nothing started");
 }
 
-/// A refusal's code is readable back off the dispatch's error.
 #[test]
 #[serial_test::serial]
 fn a_refusal_code_survives_the_error_chain() {
@@ -389,9 +369,6 @@ fn a_refusal_code_survives_the_error_chain() {
     assert_eq!(refusal_code(&anyhow::anyhow!("other")), None);
 }
 
-/// A model already resident under the same command is reused without any
-/// memory planning: even with memory short and an idle darkmux load to take,
-/// nothing is evicted for a server that is already up.
 #[test]
 #[serial_test::serial]
 fn a_resident_model_evicts_nothing_even_when_memory_is_short() {
@@ -412,9 +389,6 @@ fn a_resident_model_evicts_nothing_even_when_memory_is_short() {
 }
 
 
-/// (#3448 PR 4 review) A server another dispatch is using on this
-/// dispatch's own endpoint is never replaced under it: the dispatch is
-/// `busy`, and the running server is untouched.
 #[test]
 #[serial_test::serial]
 fn a_held_server_on_the_same_endpoint_is_busy_never_replaced() {
@@ -436,9 +410,6 @@ fn a_held_server_on_the_same_endpoint_is_busy_never_replaced() {
     assert!(server::alive(&a.record), "the held server is untouched");
 }
 
-/// (#3448 PR 4 review) An idle engine server on another endpoint is evicted
-/// to make room; one a running dispatch holds is not, and the dispatch is
-/// `busy` instead.
 #[test]
 #[serial_test::serial]
 fn an_idle_server_elsewhere_is_evicted_and_a_held_one_is_not() {
@@ -495,9 +466,6 @@ fn an_idle_server_elsewhere_is_evicted_and_a_held_one_is_not() {
     assert_eq!(start.evicted, ["TensorFold/o (other)"]);
 }
 
-/// (#3448 PR 4 review) A model larger than the whole machine is `wont_fit`
-/// even while something is held (retrying could never help), and nothing is
-/// evicted for it.
 #[test]
 #[serial_test::serial]
 fn a_model_larger_than_the_machine_is_wont_fit_and_evicts_nothing() {
@@ -517,8 +485,6 @@ fn a_model_larger_than_the_machine_is_wont_fit_and_evicts_nothing() {
     assert!(machine.unloaded.borrow().is_empty(), "nothing evicted for a model that cannot fit");
 }
 
-/// (#3448 PR 4 review) The dispatch holds a lease on its served model for as
-/// long as it runs, visible to every other dispatch in this process.
 #[test]
 #[serial_test::serial]
 fn the_dispatch_holds_a_lease_on_its_model_while_it_runs() {
@@ -543,8 +509,6 @@ fn the_dispatch_holds_a_lease_on_its_model_while_it_runs() {
     assert!(!seen_after.contains(&"darkmux:TensorFold/m".to_string()), "released when the dispatch ends");
 }
 
-/// (#3448 PR 4 review) On this machine, a sibling dispatch in the SAME
-/// process is counted as holding its model (the LM Studio path's #2663 rule).
 #[test]
 #[serial_test::serial]
 fn this_machine_counts_a_sibling_dispatch_in_the_same_process() {
@@ -565,13 +529,9 @@ fn this_machine_counts_a_sibling_dispatch_in_the_same_process() {
     assert!(leased.contains(&"darkmux:sibling".to_string()), "{leased:?}");
 }
 
-// ─── (#3453) rec's Flint ────────────────────────────────────────────────────
 
-/// A script at a stable path, written once per content: `exec` of a freshly
-/// written file is assessed by macOS one file at a time (about 0.1 s each,
-/// machine-wide), so a parallel run of tests that each write their own
-/// stand-ins can push a 5 s probe past its bound. Each test links to these
-/// instead, and the link's own path (`$0`) says where its state is.
+/// Written once per content: macOS assesses each freshly written executable (~0.1 s, machine-wide),
+/// so tests link here and the link's `$0` says where its state is.
 pub(crate) fn stable_script(name: &str, content: &str) -> PathBuf {
     use std::hash::{Hash, Hasher};
     use std::os::unix::fs::PermissionsExt;
@@ -589,11 +549,8 @@ pub(crate) fn stable_script(name: &str, content: &str) -> PathBuf {
     path
 }
 
-/// The stand-in `rec-mlx serve flint ... --port P`: answers `GET /v1/models`
-/// with `flint` (as rec's server does; it has no `--name`) and records each
-/// `POST` body in `$REQUESTS` beside the wrapper's link when that file's
-/// directory exists. Its wrapper `exec`s Python, as rec's does, so the
-/// spawned pid is the server.
+/// Answers `GET /v1/models` with `flint` and records each `POST` body in `$REQUESTS`; its wrapper `exec`s
+/// Python, as rec's does, so the spawned pid is the server.
 pub(crate) const REC_MLX_PY: &str = r#"
 import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -624,12 +581,7 @@ class S(HTTPServer):
 S(("127.0.0.1", port), H).serve_forever()
 "#;
 
-/// A stand-in rec 0.1.0 install under `dir`: `share/rec/runtimes/<sha>/rec-mlx`
-/// (a link to a wrapper that `exec`s [`REC_MLX_PY`], recording requests in
-/// `dir/requests.jsonl`), `share/rec/models/<hash>/flint-int4.json` beside
-/// one small weights file, and a `rec` (a link) whose `--version` prints
-/// `rec <dir/version>` and whose `status` prints `dir/status.json` (absent
-/// prints nothing). Writing those two files changes what `rec` says.
+/// A stand-in rec 0.1.0 install under `dir`; writing `dir/version` or `dir/status.json` changes what `rec` says.
 pub(crate) fn fake_rec(dir: &std::path::Path, version: &str) -> darkmux_profiles::engine::flint::Rec {
     let data = dir.join("share").join("rec");
     let runtime = data.join("runtimes").join("0906aa");
@@ -672,9 +624,6 @@ fn flint_target(id: &str, port: u16) -> crate::target::Target {
     crate::target::target_for("p".into(), profile, m).unwrap()
 }
 
-/// (#1135 class) A profile asking more context than the revision's manifest
-/// states (`max_context`) is refused `model_start_failed` before any server
-/// starts, naming both and the profile's `n_ctx`; at or under it, it plans.
 #[test]
 fn a_flint_model_asking_more_context_than_its_manifest_states_is_refused_before_a_start() {
     let dir = tempfile::tempdir().unwrap();
@@ -694,9 +643,6 @@ fn a_flint_model_asking_more_context_than_its_manifest_states_is_refused_before_
     assert_eq!(spec.n_ctx, 8_192);
 }
 
-/// A Flint dispatch starts rec's own `rec-mlx serve flint` (never `rec
-/// _supervise`) for the profile's revision, waits until it lists `flint`,
-/// and holds a lease on `flint`; the next dispatch reuses it.
 #[test]
 #[serial_test::serial]
 fn a_flint_dispatch_starts_recs_server_once_and_reuses_it() {
@@ -718,9 +664,6 @@ fn a_flint_dispatch_starts_recs_server_once_and_reuses_it() {
     assert!(!again.started, "the same command is reused");
 }
 
-/// rec's own server running (`rec status` says `ready: true`) refuses the
-/// dispatch with `engine_in_use`, naming `rec stop`, and darkmux starts,
-/// stops and records nothing.
 #[test]
 #[serial_test::serial]
 fn recs_own_server_running_refuses_the_dispatch_naming_rec_stop() {
@@ -745,10 +688,6 @@ fn recs_status(dir: &std::path::Path, revision: &str, context: u32) {
     .unwrap();
 }
 
-/// (#3574, contract 4) rec's own server, ready and serving the profile's
-/// revision at its `n_ctx` or more, is decided a reuse before the
-/// dispatch's `dispatch.start`: its chat URL and rec's key; `prepare` then
-/// starts nothing, records nothing, notes nothing and leases nothing.
 #[test]
 #[serial_test::serial]
 fn recs_own_server_serving_the_model_is_reused_starting_and_leasing_nothing() {
@@ -779,11 +718,6 @@ fn recs_own_server_serving_the_model_is_reused_starting_and_leasing_nothing() {
     assert!(!sibling.all_live_leased_models().contains(&"flint".to_string()), "no lease on rec's server");
 }
 
-/// (#3574, contract 4) rec's own server serving another revision, the
-/// profile's at a smaller context, or the profile's model with
-/// `engine_args` darkmux cannot confirm, is refused `engine_in_use` naming
-/// what does not match and `rec stop`; a lab run is refused even when it
-/// serves the model, naming why. Each refusal is what `prepare` returns.
 #[test]
 #[serial_test::serial]
 fn recs_own_server_that_does_not_serve_the_model_or_a_lab_run_is_refused() {
@@ -809,10 +743,6 @@ fn recs_own_server_that_does_not_serve_the_model_or_a_lab_run_is_refused() {
     assert!(engine_record::list_in(&r.dirs.records).0.is_empty(), "nothing started");
 }
 
-/// (#3574) `decide_own` asks rec's install for a Flint model only, and a
-/// lab session (`darkmux_flow::is_lab_session`) never reuses: the same
-/// rec's own server is reused for a mission dispatch and refused for a lab
-/// one, naming why.
 #[test]
 #[serial_test::serial]
 fn decide_own_reuses_for_a_dispatch_and_refuses_for_a_lab_run() {
@@ -847,9 +777,6 @@ fn decide_own_reuses_for_a_dispatch_and_refuses_for_a_lab_run() {
     assert!(matches!(tensorfold, OwnRoute::Free), "{tensorfold:?}");
 }
 
-/// (#3574) rec's own server serving the model while `rec auth token` gives
-/// no key is refused `engine_unavailable`, as the listing reads it, and the
-/// message never carries what rec printed.
 #[test]
 #[serial_test::serial]
 fn decide_own_refuses_when_recs_key_cannot_be_read() {
@@ -875,10 +802,6 @@ fn decide_own_refuses_when_recs_key_cannot_be_read() {
     }
 }
 
-/// (#3574) A dispatch that decided darkmux's own server serves, and then
-/// finds rec's own server serving the model (it came up meanwhile), is
-/// refused to dispatch again, never sent to a server its records do not
-/// name.
 #[test]
 #[serial_test::serial]
 fn recs_own_server_coming_up_after_the_decision_is_refused_to_dispatch_again() {
@@ -893,8 +816,6 @@ fn recs_own_server_coming_up_after_the_decision_is_refused_to_dispatch_again() {
     assert!(err.message.contains("Dispatch again"), "{err}");
 }
 
-/// (#3574) A reused dispatch's target dials rec's own server, and every
-/// route label names it; darkmux's own route leaves the target as it was.
 #[test]
 fn a_reused_recs_server_is_where_the_request_and_its_label_go() {
     let own = OwnRoute::Reuse(RecsOwnServer::new("http://127.0.0.1:11500/v1/chat/completions".into(), "k".into()));
@@ -910,8 +831,6 @@ fn a_reused_recs_server_is_where_the_request_and_its_label_go() {
     assert_eq!(OwnRoute::Free.auth(theirs.clone()), theirs);
 }
 
-/// When `rec status` reports the server darkmux itself started (same port),
-/// that is darkmux's own, not rec's: the dispatch reuses it.
 #[test]
 #[serial_test::serial]
 fn rec_status_naming_darkmuxs_own_server_is_not_a_refusal() {
@@ -925,8 +844,6 @@ fn rec_status_naming_darkmuxs_own_server_is_not_a_refusal() {
     assert!(!again.started);
 }
 
-/// An unverified rec, or a revision rec's install does not hold, is
-/// `engine_unavailable` before anything starts; the latter says `rec pull`.
 #[test]
 #[serial_test::serial]
 fn an_unverified_rec_or_a_missing_revision_is_engine_unavailable() {
@@ -947,8 +864,6 @@ fn an_unverified_rec_or_a_missing_revision_is_engine_unavailable() {
     assert!(engine_record::list_in(&r.dirs.records).0.is_empty(), "nothing started");
 }
 
-/// A Flint server a running dispatch is using (its lease names `flint`) is
-/// never replaced under it: another revision on the endpoint is `busy`.
 #[test]
 #[serial_test::serial]
 fn a_held_flint_server_is_busy_never_replaced() {
@@ -968,9 +883,6 @@ fn a_held_flint_server_is_busy_never_replaced() {
     assert!(server::alive(&a.record), "the held server is untouched");
 }
 
-/// (#3453 review) The own-server exemption is for the port darkmux's own
-/// server serves: with darkmux's server up on one port and `rec status`
-/// naming another, rec's own server is up too, and the dispatch is refused.
 #[test]
 #[serial_test::serial]
 fn rec_status_naming_another_port_than_darkmuxs_server_is_refused() {
@@ -986,9 +898,6 @@ fn rec_status_naming_another_port_than_darkmuxs_server_is_refused() {
     assert_eq!(err.code, "engine_in_use", "{err}");
 }
 
-/// (#3453 review) A live darkmux record on the port `rec status` names does
-/// not exempt the answer when something else is the listener there: the
-/// exemption is gated on darkmux's server being the listener.
 #[test]
 #[serial_test::serial]
 fn rec_status_naming_darkmuxs_port_held_by_a_foreign_listener_is_refused() {
@@ -1032,10 +941,6 @@ fn rec_status_naming_darkmuxs_port_held_by_a_foreign_listener_is_refused() {
     assert_eq!(result.err().map(|e| e.code), Some("engine_in_use"));
 }
 
-/// (#3453 re-review) `rec status` saying `ready: false`: rec's own server is
-/// still starting when something listens on the endpoint it names (refused,
-/// nothing started), and stopped when nothing does (the dispatch starts
-/// darkmux's server).
 #[test]
 #[serial_test::serial]
 fn rec_status_ready_false_is_recs_server_only_while_its_port_is_bound() {
@@ -1056,9 +961,6 @@ fn rec_status_ready_false_is_recs_server_only_while_its_port_is_bound() {
     assert!(ready.started, "a stopped rec (`ready: false`, nothing on its port) leaves the engine free");
 }
 
-/// (#3453 review) Tensorfold's `serve_spec` failing (here a model with no
-/// `n_ctx`) is `model_start_failed`, never `engine_unavailable`: the engine
-/// is there, the model's start is what cannot be built.
 #[test]
 #[serial_test::serial]
 fn a_tensorfold_serve_spec_failure_is_model_start_failed() {
@@ -1070,13 +972,6 @@ fn a_tensorfold_serve_spec_failure_is_model_start_failed() {
     assert_eq!(err.code, "model_start_failed", "{err}");
 }
 
-/// (#3468, #3574) Every code a dispatch can write to `dispatch.error` is a
-/// client code an app can branch on, by construction: [`refuse`] and
-/// `wave_error` take a `ClientCode`, and `ServerError::code` is
-/// `ClientCode::as_str`, so a dispatch and a listing's `availability` spell
-/// a code one way and a renamed variant breaks the build. This pins that no
-/// producer goes back to a hand-written string, and that each spelling is
-/// read back as itself.
 #[test]
 fn every_dispatch_refusal_code_is_a_client_code() {
     use darkmux_types::client_code::ClientCode;
@@ -1108,7 +1003,6 @@ fn every_dispatch_refusal_code_is_a_client_code() {
     }
 }
 
-// ─── Concurrent dispatches on one endpoint ──────────────────────────────────
 
 /// Start `target`'s server on `engine` with no lease and no residency lock.
 fn start_unlocked(engine: &dyn ServerEngine, target: &crate::target::Target, dirs: &Dirs) -> EngineRecord {
@@ -1117,11 +1011,8 @@ fn start_unlocked(engine: &dyn ServerEngine, target: &crate::target::Target, dir
     server::ensure(&spec, dirs, quick(), &|_| false, &mut |_| {}).unwrap().record().clone()
 }
 
-/// Run `b` on its own thread once it has taken its first look at the
-/// endpoint (cold) and is waiting for the residency lock, while `a` starts
-/// another server there in between, as a starter that takes no residency
-/// lock would (another darkmux's LM Studio path, an older darkmux). Returns
-/// what `a` started and `b`'s outcome.
+/// Run `b` once it has looked at the endpoint cold and waits for the residency lock, while `a` starts
+/// another server there as a starter taking no residency lock would. Returns `a`'s record and `b`'s outcome.
 fn interleave<T: Send + 'static>(a: impl FnOnce() -> EngineRecord, b: impl FnOnce() -> T + Send + 'static) -> (EngineRecord, T) {
     let lock = darkmux_types::residency_lock::acquire().unwrap();
     let b = std::thread::spawn(b);
@@ -1131,10 +1022,6 @@ fn interleave<T: Send + 'static>(a: impl FnOnce() -> EngineRecord, b: impl FnOnc
     (started, b.join().unwrap())
 }
 
-/// Two dispatches on one Tensorfold endpoint, another model each: A starts
-/// its server while B is between its first look (nothing there) and its own
-/// start. B decides again under its locks, finds A's server held, and is
-/// `busy`; A's server is never stopped or replaced under it.
 #[test]
 #[serial_test::serial]
 fn a_dispatch_racing_another_on_its_endpoint_never_replaces_the_server_the_other_holds() {
@@ -1154,10 +1041,6 @@ fn a_dispatch_racing_another_on_its_endpoint_never_replaces_the_server_the_other
     assert_eq!(b, Err("busy"));
 }
 
-/// The same race on rec's Flint, where every server answers `flint`: had B
-/// replaced A's server, A's next request would have been answered by B's
-/// revision with nothing to tell them apart. B is `busy` instead, and the
-/// endpoint still serves A's revision.
 #[test]
 #[serial_test::serial]
 fn a_flint_dispatch_racing_another_never_gets_the_other_answered_by_its_model() {
@@ -1186,10 +1069,6 @@ fn signal(pid: u32, sig: &str) {
     let _ = std::process::Command::new("kill").args([&format!("-{sig}"), &pid.to_string()]).status();
 }
 
-/// A server a running dispatch holds, busy enough that it does not answer
-/// `GET /v1/models` in time (stopped here, still listening), is reused by a
-/// second dispatch of the same model, never killed and restarted under the
-/// first.
 #[test]
 #[serial_test::serial]
 fn a_held_server_that_answers_slowly_is_reused_never_killed() {
@@ -1212,9 +1091,7 @@ fn a_held_server_that_answers_slowly_is_reused_never_killed() {
     assert_eq!(b.record.pid, a.record.pid);
 }
 
-/// A machine whose leases change once eviction has begun: the first read
-/// answers `first`, every later read `then`. Memory and LM Studio are
-/// `inner`'s, unless `reclaim` says otherwise.
+/// Leases answer `first` on the first read, `then` after; memory and LM Studio are `inner`'s unless `reclaim` says otherwise.
 struct LeasedLater<'a> {
     inner: FakeMachine,
     reclaim: Option<&'a dyn Fn() -> Option<u64>>,
@@ -1245,10 +1122,6 @@ impl Machine for LeasedLater<'_> {
     }
 }
 
-/// An idle LM Studio load that a dispatch takes up while room is being made
-/// (after the eviction list was read) is never unloaded: what is held is read
-/// again before each eviction, and with nothing idle left the dispatch is
-/// `busy`.
 #[test]
 #[serial_test::serial]
 fn a_load_that_becomes_held_mid_eviction_is_never_unloaded() {
@@ -1273,9 +1146,6 @@ fn a_load_that_becomes_held_mid_eviction_is_never_unloaded() {
     assert!(err.message.contains("darkmux:a"), "{err}");
 }
 
-/// An idle engine server elsewhere that a dispatch takes up after the
-/// eviction list was read is never stopped: the lease is checked under that
-/// endpoint's lock, where the stop happens.
 #[test]
 #[serial_test::serial]
 fn an_idle_server_that_becomes_held_before_its_eviction_is_never_stopped() {
@@ -1301,10 +1171,6 @@ fn an_idle_server_that_becomes_held_before_its_eviction_is_never_stopped() {
     assert_eq!(err.code, "busy", "{err}");
 }
 
-/// The dispatch checks `engine_args` against the installed engine's own
-/// flags before it starts anything, as doctor and the listing do: a flag the
-/// engine does not take, an abbreviation, or a flag missing its value is
-/// refused, and no server is started or recorded.
 #[test]
 #[serial_test::serial]
 fn a_dispatch_refuses_engine_args_the_engine_does_not_take_before_starting() {
@@ -1328,9 +1194,6 @@ fn a_dispatch_refuses_engine_args_the_engine_does_not_take_before_starting() {
     assert!(ok.is_ok_and(|ready| ready.started), "flags the engine takes start the server");
 }
 
-/// A lease that cannot be written refuses the dispatch before anything
-/// starts: without it, another darkmux process would read the server as
-/// idle and could stop it under the dispatch.
 #[test]
 #[serial_test::serial]
 fn a_lease_that_cannot_be_written_refuses_the_dispatch() {
@@ -1348,9 +1211,6 @@ fn a_lease_that_cannot_be_written_refuses_the_dispatch() {
     assert!(engine_record::list_in(&r.dirs.records).0.is_empty(), "nothing started");
 }
 
-/// A reservation that cannot be written refuses the dispatch before
-/// anything starts: a start no other decision counts would be admitted
-/// beside one it does not fit with.
 #[test]
 #[serial_test::serial]
 fn a_reservation_that_cannot_be_written_refuses_the_dispatch() {
@@ -1370,7 +1230,6 @@ fn a_reservation_that_cannot_be_written_refuses_the_dispatch() {
 }
 
 
-// ─── A busy dispatch follows fleet.busy_policy (#3504) ──────────────────────
 
 use crate::budget::tests::{solo_caller, FakeEnv};
 
@@ -1395,8 +1254,6 @@ fn busy_for(n: u32, tries: &std::cell::Cell<u32>) -> impl FnMut(&Patience<'_>, &
     }
 }
 
-/// Under `refuse` (the default) a busy dispatch is answered at once, exactly
-/// as before: one try, no sleep, no line, no record.
 #[test]
 fn under_refuse_a_busy_dispatch_is_answered_at_once() {
     let env = FakeEnv::new(Vec::new());
@@ -1410,10 +1267,6 @@ fn under_refuse_a_busy_dispatch_is_answered_at_once() {
     assert!(notes.is_empty() && env.said().is_empty() && env.paused_total() == 0, "{notes:?} {:?}", env.said());
 }
 
-/// Under `queue` a busy dispatch waits, tries again, and goes on once it is
-/// no longer busy: one `queued` line and `dispatch.queue.wait` record when the
-/// wait starts, a `dispatch.queue.resume` when it ends, and the pause
-/// recorded so the run's wall-clock bound extends.
 #[test]
 fn under_queue_a_busy_dispatch_waits_then_goes_on() {
     let env = FakeEnv::new(Vec::new());
@@ -1433,8 +1286,6 @@ fn under_queue_a_busy_dispatch_waits_then_goes_on() {
     assert!(said[0].contains("queued: endpoint `tf` is serving `TensorFold/a`") && said[0].contains("Ctrl-C"), "{said:?}");
 }
 
-/// The wait is bounded by the dispatch's timeout and ends `busy`, saying so;
-/// while it lasts it says it still waits every 20 s, no oftener.
 #[test]
 fn a_queued_wait_ends_busy_at_the_dispatchs_timeout_saying_so_every_20s() {
     let env = FakeEnv::new(Vec::new());
@@ -1452,9 +1303,6 @@ fn a_queued_wait_ends_busy_at_the_dispatchs_timeout_saying_so_every_20s() {
     assert_eq!(tries.get(), 13, "a last try at the bound, then no more");
 }
 
-/// A stop (Ctrl-C, a client's cancel, `mission abort`) ends the wait without
-/// trying again: nothing is started or evicted after it, and no code is
-/// written for it.
 #[test]
 fn a_stop_ends_the_wait_without_trying_again() {
     let env = FakeEnv::new(Vec::new()).stopped_after(7_000, "the run was interrupted");
@@ -1466,8 +1314,6 @@ fn a_stop_ends_the_wait_without_trying_again() {
     assert_eq!(tries.get(), 2, "the try that would have started (the third) never ran");
 }
 
-/// `wont_fit` never waits (no wait can make it fit), nor does any other
-/// refusal: one try, answered at once.
 #[test]
 fn only_busy_waits() {
     use darkmux_types::client_code::ClientCode;
@@ -1489,10 +1335,8 @@ fn only_busy_waits() {
     }
 }
 
-/// A machine on which `held` is leased by another dispatch for the first
-/// `until` lease reads, and free after. While it is held, it records
-/// whether `holder` was still alive, and every lease this process counts as
-/// held (a waiter's own must never be among them).
+/// `held` is leased for the first `until` reads, then free; it records every lease counted while held
+/// (a waiter's own must never be among them).
 struct HeldUntil<'a> {
     held: String,
     until: u32,
@@ -1531,10 +1375,6 @@ impl Machine for HeldUntil<'_> {
     }
 }
 
-/// End to end on the stand-in engine: under `queue`, a dispatch whose
-/// endpoint serves another model for a running dispatch waits (deciding
-/// again on every try, holding no lease another dispatch would count), never
-/// touches the held server, and starts its own once the holder's lease goes.
 #[test]
 #[serial_test::serial]
 fn a_queued_dispatch_starts_once_the_holders_lease_goes_never_evicting_it_while_held() {
@@ -1575,10 +1415,7 @@ fn a_queued_dispatch_starts_once_the_holders_lease_goes_never_evicting_it_while_
     );
 }
 
-/// A machine whose leases are this process's real ones, with room to spare
-/// and no pressure: what an end-to-end dispatch test stands in for the host
-/// ([`super::with_test_machine`]), so it never depends on the runner's
-/// memory.
+/// This process's real leases, room to spare and no pressure, so an end-to-end test never depends on the runner's memory.
 pub(crate) struct RealLeases;
 
 impl Machine for RealLeases {
@@ -1602,9 +1439,6 @@ impl Machine for RealLeases {
     }
 }
 
-/// Four dispatches queued behind one holder on one endpoint, each for
-/// another model: when the holder ends they run one at a time, never two at
-/// once, and every one of them runs (none is starved or lost).
 #[test]
 #[serial_test::serial]
 fn four_queued_dispatches_behind_one_holder_start_one_at_a_time() {
@@ -1648,12 +1482,7 @@ fn four_queued_dispatches_behind_one_holder_start_one_at_a_time() {
     }
 }
 
-// ─── The machine-wide residency lock and reservations (#3509) ──────────────
 
-/// A start still in flight counts against free memory though its memory has
-/// not paged in: with 40 GiB free and another start reserving 30 GiB, a
-/// 30 GiB start is `busy` (it frees when that start's dispatch ends), never
-/// admitted beside it.
 #[test]
 #[serial_test::serial]
 fn a_start_in_flight_reservation_counts_against_free_memory() {
@@ -1672,8 +1501,6 @@ fn a_start_in_flight_reservation_counts_against_free_memory() {
     assert!(ready.started, "with no start in flight it fits");
 }
 
-/// A start decides and spawns under the machine-wide residency lock: while
-/// another holder has it, nothing is started.
 #[test]
 #[serial_test::serial]
 fn a_start_waits_for_the_residency_lock() {
@@ -1691,9 +1518,6 @@ fn a_start_waits_for_the_residency_lock() {
     assert_eq!(start.join().unwrap(), Ok(true), "it starts once the lock is free");
 }
 
-/// (#3507) The standing utility binding is never evicted to make room,
-/// though no lease names it: a running dispatch loads it on demand to
-/// compact. The idle load beside it is evicted instead.
 #[test]
 #[serial_test::serial]
 fn the_utility_binding_is_never_evicted_to_make_room() {
@@ -1711,11 +1535,6 @@ fn the_utility_binding_is_never_evicted_to_make_room() {
     assert_eq!(*machine.unloaded.borrow(), ["darkmux:idle"], "only the idle load was evicted");
 }
 
-/// (#3511) A server judged reusable that is gone by the time the reuse is
-/// decided under its endpoint's lock (here: it no longer answers, and
-/// nothing holds it) is started through the memory decision, never restarted
-/// blind: on a machine with no room, the dispatch is refused and nothing
-/// new is started.
 #[test]
 #[serial_test::serial]
 fn a_reusable_server_lost_before_its_reuse_is_restarted_only_through_the_memory_decision() {
@@ -1735,7 +1554,6 @@ fn a_reusable_server_lost_before_its_reuse_is_restarted_only_through_the_memory_
     assert!(server::running(&r.dirs, "tf").is_none(), "nothing was started blind");
 }
 
-// ─── A start in flight on the endpoint (#3509 review) ───────────────────────
 
 /// A start that answers 1.5 s after its spawn (the stand-in's `--slide`).
 fn slow(model: &str, port: u16) -> crate::target::Target {
@@ -1752,9 +1570,6 @@ fn race<T: Send + 'static>(racers: Vec<Box<dyn FnOnce() -> T + Send>>) -> Vec<T>
     handles.into_iter().map(|h| h.join().unwrap()).collect()
 }
 
-/// Two dispatches for one cold 30 GiB model with 40 GiB free: one starts it,
-/// the other waits for that start (off the machine lock) and reuses the
-/// server. It is never `busy` against its own model's reservation.
 #[test]
 #[serial_test::serial]
 fn two_dispatches_for_one_cold_model_start_it_once_and_both_run() {
@@ -1774,10 +1589,6 @@ fn two_dispatches_for_one_cold_model_start_it_once_and_both_run() {
     assert_eq!(outcomes, [Ok(false), Ok(true)], "one started it, the other reused it");
 }
 
-/// While a start is in flight on an endpoint, a dispatch for another model
-/// there never holds the machine-wide lock waiting on that endpoint: a third
-/// party takes the lock at once, not once the start answers. The other
-/// model's dispatch is `busy` (the endpoint serves a running dispatch).
 #[test]
 #[serial_test::serial]
 fn a_start_in_flight_never_keeps_the_machine_lock_from_a_third_party() {
@@ -1810,10 +1621,6 @@ fn a_start_in_flight_never_keeps_the_machine_lock_from_a_third_party() {
     assert!(waited < Duration::from_millis(500), "the third party waited {waited:?} for the machine lock");
 }
 
-/// The reservation outlives the start's answer until the server's memory
-/// pages in: right after a start, another start still sees it reserved. It
-/// is the server's, not the dispatch's: it outlives the dispatch, shrinks as
-/// the server's footprint grows, and ends with the server.
 #[test]
 #[serial_test::serial]
 fn a_started_servers_reservation_outlives_its_answer_and_its_dispatch() {
@@ -1834,7 +1641,6 @@ fn a_started_servers_reservation_outlives_its_answer_and_its_dispatch() {
     assert_eq!(reserved_now(), 0, "a stopped server reserves nothing");
 }
 
-/// A server reused, not started, reserves nothing more.
 #[test]
 #[serial_test::serial]
 fn a_reused_server_reserves_nothing_more() {
@@ -1848,7 +1654,6 @@ fn a_reused_server_reserves_nothing_more() {
     assert_eq!(reserved_now(), 30 * GIB, "only its start's");
 }
 
-/// A start that fails ends its reservation.
 #[test]
 #[serial_test::serial]
 fn a_start_that_fails_reserves_nothing_after() {
@@ -1864,8 +1669,6 @@ fn a_start_that_fails_reserves_nothing_after() {
     assert_eq!(reserved_now(), 0);
 }
 
-/// A start that replaces darkmux's server on its endpoint leaves out what
-/// that server still reserves: what it has not paged in, it never will.
 #[test]
 #[serial_test::serial]
 fn replacing_a_server_still_paging_in_leaves_out_its_reservation() {
@@ -1880,8 +1683,6 @@ fn replacing_a_server_still_paging_in_leaves_out_its_reservation() {
     assert_eq!(reserved_now(), 30 * GIB, "b's own start, and no more");
 }
 
-/// An idle server evicted to make room reserves nothing once it is stopped:
-/// the reservations are read again after each eviction.
 #[test]
 #[serial_test::serial]
 fn evicting_a_server_still_paging_in_ends_what_it_reserved() {
@@ -1898,9 +1699,6 @@ fn evicting_a_server_still_paging_in_ends_what_it_reserved() {
     assert!(ready.started && !server::alive(&o_rec), "evicted, and its 30 GiB no longer reserved against the 50 GiB free");
 }
 
-/// A dispatch interrupted mid-start (Ctrl-C) is gone, and its server keeps
-/// loading: the start's reservation is the server's from the spawn on, so
-/// it still counts, read as if the dispatch's process no longer existed.
 #[test]
 #[serial_test::serial]
 fn a_start_interrupted_mid_start_still_reserves_while_its_server_loads() {
@@ -1925,9 +1723,6 @@ fn a_start_interrupted_mid_start_still_reserves_while_its_server_loads() {
     assert_eq!(reserved, 30 * GIB, "counted mid-start with its dispatch gone");
 }
 
-/// An evictor holding the machine lock never waits on another endpoint's
-/// lock: an idle server whose endpoint is taken (a reuse being decided
-/// there) is left running, and the start is answered at once instead.
 #[test]
 #[serial_test::serial]
 fn an_evictor_never_waits_on_a_taken_endpoint_under_the_machine_lock() {
@@ -1951,8 +1746,6 @@ fn an_evictor_never_waits_on_a_taken_endpoint_under_the_machine_lock() {
     assert!(server::alive(&o_rec), "left running");
 }
 
-/// A server lifecycle failure keeps its code; `busy` names what holds the
-/// endpoint, without the advice, as the thing a queued dispatch waits on.
 #[test]
 fn a_server_failure_is_the_refusal_its_code_names() {
     let held = server_refusal(server::ServerError::Busy { endpoint: "tf".into(), model: "TensorFold/a".into() });
@@ -1968,7 +1761,6 @@ fn a_server_failure_is_the_refusal_its_code_names() {
 }
 
 
-// ─── No dispatch waits blind on an endpoint's lock ─────────────────────────
 
 /// A slow start (1.5 s) of `model` in flight on `port`, begun on a thread:
 /// returns once its server is spawned and recorded.
@@ -1989,9 +1781,7 @@ fn start_in_flight(r: &Rig, tf: &Tensorfold, model: &'static str, port: u16) -> 
     InFlight { handle, ready }
 }
 
-/// A start running on another thread, and whether its server has answered
-/// yet: a wait that ends while it has not ended without waiting the start
-/// out, whatever the runner's speed.
+/// Whether the start has answered yet, so a wait that should end early is checked whatever the runner's speed.
 struct InFlight {
     handle: std::thread::JoinHandle<Result<bool, String>>,
     ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2007,10 +1797,6 @@ impl InFlight {
     }
 }
 
-/// While a start is in flight on an endpoint, a dispatch for another model
-/// there is `busy` at once, not once that start answers (it holds the
-/// endpoint's lock until then: up to the start bound, minutes for a large
-/// model).
 #[test]
 #[serial_test::serial]
 fn busy_for_another_model_is_answered_at_once_while_a_start_is_in_flight() {
@@ -2028,9 +1814,6 @@ fn busy_for_another_model_is_answered_at_once_while_a_start_is_in_flight() {
     assert!(still_starting, "busy was answered only after the other model's start ended ({waited:?})");
 }
 
-/// `busy` for another model is read before any lock is asked for: while
-/// some other decision holds the machine-wide residency lock (it may be
-/// waiting on a slow stop or unload), the dispatch is still answered at once.
 #[test]
 #[serial_test::serial]
 fn busy_for_another_model_never_waits_on_the_residency_lock() {
@@ -2048,10 +1831,6 @@ fn busy_for_another_model_never_waits_on_the_residency_lock() {
     assert_eq!(answered, Err("busy"));
 }
 
-/// A dispatch that finds the endpoint's lock taken with nothing there yet
-/// (another dispatch is deciding) waits, and is `busy` the moment the
-/// endpoint turns out to serve another model for a running dispatch: while
-/// that lock is still taken, not once the start that holds it answers.
 #[test]
 #[serial_test::serial]
 fn a_waiter_is_busy_as_soon_as_the_endpoint_turns_out_to_serve_another_held_model() {
@@ -2074,8 +1853,6 @@ fn a_waiter_is_busy_as_soon_as_the_endpoint_turns_out_to_serve_another_held_mode
     assert_eq!(answered, Err("busy"));
 }
 
-/// A dispatch for the model a start in flight is loading waits for it,
-/// saying `dispatch.model.loading`, and reuses the server.
 #[test]
 #[serial_test::serial]
 fn a_dispatch_for_the_model_being_started_waits_saying_loading_and_reuses_it() {
@@ -2094,9 +1871,6 @@ fn a_dispatch_for_the_model_being_started_waits_saying_loading_and_reuses_it() {
     assert!(p.elapsed_ms.is_some_and(|ms| ms > 0), "{p:?}");
 }
 
-/// That wait ends at once when the dispatch's run is stopped (Ctrl-C, a
-/// client's cancel, `mission abort`), long before the start answers, and
-/// nothing is started or stopped.
 #[test]
 #[serial_test::serial]
 fn a_stop_ends_the_wait_for_a_start_in_flight() {
@@ -2116,7 +1890,6 @@ fn a_stop_ends_the_wait_for_a_start_in_flight() {
     assert_eq!(a.join().unwrap(), Ok(true), "the start in flight went on");
 }
 
-/// And it ends `busy` at the dispatch's timeout, saying what it waited on.
 #[test]
 #[serial_test::serial]
 fn the_wait_for_a_start_in_flight_ends_busy_at_the_dispatchs_timeout() {
@@ -2137,9 +1910,6 @@ fn the_wait_for_a_start_in_flight_ends_busy_at_the_dispatchs_timeout() {
     assert_eq!(a.join().unwrap(), Ok(true), "the start in flight went on");
 }
 
-/// A dispatch's waits share one bound: time a try spent waiting for an
-/// endpoint counts toward the queue's, so together they never outlast the
-/// dispatch's timeout.
 #[test]
 fn a_dispatchs_waits_share_its_one_timeout() {
     let env = FakeEnv::new(Vec::new());
@@ -2163,10 +1933,6 @@ fn a_dispatchs_waits_share_its_one_timeout() {
     assert_eq!(env.paused_total(), 10_000, "the queue slept the 10 s the tries left of the 60 s");
 }
 
-/// (#3450) The room a dispatch frees by replacing its endpoint's server is
-/// the server's whole group's footprint, the figure the ledger shows, not
-/// the leader's alone (a server's leader can be tiny while a worker holds
-/// the weights).
 #[test]
 fn the_machine_measures_a_server_as_its_whole_group() {
     let mut cmd = std::process::Command::new("sh");
@@ -2185,16 +1951,13 @@ fn the_machine_measures_a_server_as_its_whole_group() {
     }
 }
 
-// ── #3538: a start is priced at what it commits, refused under memory
-// pressure, and stopped if pressure turns critical while it starts ───────
+// (#3538) A start is priced at what it commits, refused under pressure, stopped if pressure turns critical.
 
 /// The measured model's `info`: 16.08 GB of weights, a 16.98 GiB floor.
 const MEASURED_WEIGHTS: u64 = 16_081_519_429;
 
-/// The start that panicked a 128 GB machine: a 262,144 context with a
-/// drafter, priced at its 18.2 GB floor, went ahead beside an idle 30 GiB
-/// resident and committed 67 GB. Priced near what it commits, it evicts
-/// the idle resident first, and reserves that price.
+/// (#3538) The start that panicked a 128 GB machine: 262,144 context with a drafter, priced at its 18.2 GB
+/// floor, committed 67 GB beside an idle 30 GiB resident.
 #[test]
 #[serial_test::serial]
 fn a_long_context_start_is_priced_near_what_it_commits_and_evicts_for_it() {
@@ -2216,8 +1979,6 @@ fn a_long_context_start_is_priced_near_what_it_commits_and_evicts_for_it() {
     assert!((67.3..72.0).contains(&reserved), "the start reserves about 67 GB, not its 18.2 GB floor: {reserved:.1} GB");
 }
 
-/// With nothing of darkmux's to evict, the same start is refused: it never
-/// goes ahead on its weights floor.
 #[test]
 #[serial_test::serial]
 fn a_long_context_start_that_does_not_fit_is_refused_not_started_on_its_floor() {
@@ -2232,9 +1993,6 @@ fn a_long_context_start_that_does_not_fit_is_refused_not_started_on_its_floor() 
     assert_eq!(engine_record::list_in(&r.dirs.records).0.len(), 0, "nothing was started");
 }
 
-/// A start that fits by the arithmetic is refused while the machine is
-/// already under memory pressure, naming the reading; nothing starts and
-/// nothing stays reserved.
 #[test]
 #[serial_test::serial]
 fn high_memory_pressure_refuses_a_start_that_fits() {
@@ -2258,10 +2016,6 @@ fn high_memory_pressure_refuses_a_start_that_fits() {
     assert_eq!(reserved_now(), 0, "nothing stays reserved");
 }
 
-/// The gate is asked before anything is evicted: a start refused under
-/// pressure leaves darkmux's idle residents loaded, whether the kernel's
-/// level says warning or only the compressor's segments do. Evicting first
-/// and refusing after freed memory for nothing and said nothing of it.
 #[test]
 #[serial_test::serial]
 fn a_start_refused_under_pressure_evicts_nothing() {
@@ -2286,8 +2040,6 @@ fn a_start_refused_under_pressure_evicts_nothing() {
     }
 }
 
-/// The gate is the operator's: `critical` lets a start through at warning,
-/// and `off` lets it through at critical.
 #[test]
 #[serial_test::serial]
 fn the_pressure_gate_setting_decides_what_refuses() {
@@ -2307,9 +2059,6 @@ fn the_pressure_gate_setting_decides_what_refuses() {
     }
 }
 
-/// Pressure that turns critical while darkmux's own server is starting
-/// stops that server at once and refuses the dispatch: the record is gone,
-/// its process is gone, and its reservation and lease with it.
 #[test]
 #[serial_test::serial]
 fn pressure_turning_critical_mid_start_stops_the_server_and_refuses() {
@@ -2382,8 +2131,6 @@ impl Machine for WatchingMachine<'_> {
     }
 }
 
-/// A start that is never pressed is watched and goes ahead: the pressure
-/// is read while it starts, and a warning mid-start stops nothing.
 #[test]
 #[serial_test::serial]
 fn a_start_under_no_critical_pressure_is_watched_and_goes_ahead() {
@@ -2401,8 +2148,6 @@ fn a_start_under_no_critical_pressure_is_watched_and_goes_ahead() {
     assert!(*machine.pressure_reads.borrow() > 5, "read at every poll of a 1.5 s start: {}", machine.pressure_reads.borrow());
 }
 
-/// A Flint start is priced over its weights: a margin, and the cache its
-/// context can grow to. Before, it was priced at its weights alone.
 #[test]
 #[serial_test::serial]
 fn a_flint_start_reserves_its_weights_a_margin_and_its_contexts_cache() {
@@ -2415,8 +2160,6 @@ fn a_flint_start_reserves_its_weights_a_margin_and_its_contexts_cache() {
     assert_eq!(reserved_now(), 1024 + 2_000_000_000 + 42_000 * 8192);
 }
 
-/// A start stopped for memory pressure is `memory_in_use`, and its refusal
-/// says whether the server was stopped or is still to be stopped.
 #[test]
 fn a_start_stopped_for_pressure_says_what_became_of_its_server() {
     let stopped = server::ServerError::MemoryPressure {
