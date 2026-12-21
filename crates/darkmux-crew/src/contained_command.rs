@@ -87,7 +87,8 @@ pub struct Run<'a> {
     /// host's shell, or the sandbox's environment): how a caller names a
     /// path to the command (a lab verify's `${SANDBOX_DIR}`) without
     /// putting its text into the script, where a host path's quote or
-    /// `$(` would be shell syntax.
+    /// `$(` would be shell syntax. Never one darkmux sets itself
+    /// ([`darkmux_sets`]): such a run is refused.
     pub env: &'a [(String, String)],
 }
 
@@ -123,16 +124,17 @@ pub fn policy_with(
     }
     mounts.extend(run.mounts.iter().map(|(host, at)| read_write(host, at)));
     mounts.extend(toolchain_mounts(toolchain));
-    let mut env: Vec<(String, String)> = toolchain
-        .path
+    // (#3846 review) The caller's own variables first, so darkmux's, set
+    // after, win (a run naming one of darkmux's is refused before this).
+    let mut env: Vec<(String, String)> = run
+        .env
         .iter()
-        .map(|p| ("PATH".to_string(), p.clone()))
+        .cloned()
+        .chain(toolchain.path.iter().map(|p| ("PATH".to_string(), p.clone())))
         .chain(run.user.iter().map(|_| ("HOME".to_string(), "/tmp".to_string())))
         .collect();
     // (#3561) A managed runtime's additions (Node's listen preload).
     toolchain.append_env(&mut env);
-    // (#3846 review) The caller's own variables, last.
-    env.extend(run.env.iter().cloned());
     let workdir = match run.workdir.trim_matches('/') {
         "" => tree_at,
         rel => format!("{tree_at}/{rel}"),
@@ -237,6 +239,7 @@ pub fn container_args(image: &str, name: &str, run: &Run) -> Vec<String> {
 /// rather than by every read in one process happening to return the same
 /// value.
 pub fn command(placement: &Placement, run: &Run) -> Result<(Command, Option<SandboxHandle>), NotRun> {
+    refuse_darkmux_names(run.env)?;
     match placement {
         Placement::Host => {
             let mut cmd = Command::new("sh");
@@ -256,6 +259,25 @@ pub fn command(placement: &Placement, run: &Run) -> Result<(Command, Option<Sand
             let (cmd, handle) = backend.run(&policy_with(image, &name, run, backend, &toolchain));
             Ok((cmd, Some(handle)))
         }
+    }
+}
+
+/// (#3846 review) Whether darkmux sets variable `name` itself for a
+/// contained command, in some placement: what a sandbox on the host
+/// defaults ([`darkmux_sandbox::DEFAULTED_ENV`]; `PATH` and `HOME` are also
+/// the container's, and `PATH` the host's with declared runtimes), what a
+/// managed runtime adds ([`crate::managed_toolchain::env_names`]), and any
+/// `DARKMUX_*`.
+pub fn darkmux_sets(name: &str) -> bool {
+    name.starts_with("DARKMUX_") || darkmux_sandbox::DEFAULTED_ENV.contains(&name) || crate::managed_toolchain::env_names().any(|n| n == name)
+}
+
+/// (#3846 review) A run's variables, refused when one is a name darkmux
+/// sets itself ([`darkmux_sets`]), so darkmux's value holds everywhere.
+fn refuse_darkmux_names(env: &[(String, String)]) -> Result<(), NotRun> {
+    match env.iter().find(|(k, _)| darkmux_sets(k)) {
+        Some((name, _)) => Err(NotRun(format!("the command's variable `{name}` is one darkmux sets itself; give it another name"))),
+        None => Ok(()),
     }
 }
 
@@ -1020,6 +1042,43 @@ mod tests {
             );
             assert!(why.ends_with("; to run them on this machine as your user instead, `darkmux config set runtime.tests_on_host true`"), "{sandbox}: {why}");
         }
+    }
+
+    /// (#3846 review) A run may not name a variable darkmux sets itself
+    /// (`PATH`, `HOME`, `TMPDIR`, a managed runtime's `NODE_OPTIONS`, any
+    /// `DARKMUX_*`): the run is refused on the host and in a container
+    /// alike, naming it, so darkmux's own value always holds. A caller's own
+    /// name passes.
+    #[test]
+    fn a_variable_darkmux_sets_is_refused_in_every_placement() {
+        let tree = tempfile::TempDir::new().unwrap();
+        let placements = [Placement::Host, Placement::Container("node:22".into(), darkmux_sandbox::BackendKind::Docker)];
+        for name in ["PATH", "HOME", "TMPDIR", "NODE_OPTIONS", "DARKMUX_SANDBOX"] {
+            let env = [(name.to_string(), "/mine".to_string())];
+            let run = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "true", tree: tree.path(), workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test", env: &env };
+            for placement in &placements {
+                let why = command(placement, &run).err().map(|e| e.0).unwrap_or_default();
+                assert!(why.contains(&format!("`{name}`")) && why.contains("darkmux sets"), "{name} under {placement:?}: {why:?}");
+            }
+        }
+        let env = [("SANDBOX_DIR".to_string(), "/s".to_string())];
+        let run = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "true", tree: tree.path(), workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test", env: &env };
+        assert!(placements.iter().all(|p| command(p, &run).is_ok()), "a caller's own name passes");
+    }
+
+    /// (#3846 review) Below the refusal too, a policy's own variables come
+    /// after the run's, so darkmux's `PATH` is the one a sandbox keeps and a
+    /// managed runtime's preload is still in `NODE_OPTIONS`.
+    #[test]
+    fn darkmuxs_variables_follow_the_runs_in_a_policy() {
+        let tree = tempfile::TempDir::new().unwrap();
+        let env = [("PATH".to_string(), "/mine".to_string()), ("NODE_OPTIONS".to_string(), "--mine".to_string())];
+        let run = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "true", tree: tree.path(), workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test", env: &env };
+        let toolchain = darkmux_sandbox::toolchain::Toolchain { path: Some("/darkmux".into()), env: vec![("NODE_OPTIONS".into(), "--require \"/p.cjs\"".into())], ..Default::default() };
+        let p = policy_with("unused", "darkmux-test-1", &run, &darkmux_sandbox::SeatbeltBackend, &toolchain);
+        let last = |k: &str| p.env.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(last("PATH").as_deref(), Some("/darkmux"), "{:?}", p.env);
+        assert!(last("NODE_OPTIONS").is_some_and(|v| v.ends_with("--require \"/p.cjs\"")), "{:?}", p.env);
     }
 
     /// (#3846 review) A run's own variables reach its command wherever it

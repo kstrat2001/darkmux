@@ -28,6 +28,12 @@ pub mod toolchain;
 pub mod host_leaders;
 pub use host_leaders::host_sandbox_launchers;
 
+/// (#3846 review) The variables a sandbox on the host sets itself when its
+/// policy names none: `PATH`, then `HOME` and `TMPDIR` in its own `tmp`, in
+/// that order (Seatbelt's and Landlock's `environment`). A caller that
+/// passes variables of its own refuses these names, so darkmux's hold.
+pub const DEFAULTED_ENV: [&str; 3] = ["PATH", "HOME", "TMPDIR"];
+
 #[cfg(test)]
 mod docker_calls;
 

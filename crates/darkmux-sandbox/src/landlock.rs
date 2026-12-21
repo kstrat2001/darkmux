@@ -270,7 +270,7 @@ impl LandlockBackend {
     fn environment(policy: &SandboxPolicy, dir: &Path) -> Vec<(String, String)> {
         let mut env = policy.env.clone();
         let tmp = canonical(&dir.join("tmp")).to_string_lossy().into_owned();
-        for (key, value) in [("PATH", DEFAULT_PATH.to_string()), ("HOME", tmp.clone()), ("TMPDIR", tmp)] {
+        for (key, value) in crate::DEFAULTED_ENV.into_iter().zip([DEFAULT_PATH.to_string(), tmp.clone(), tmp]) {
             if !env.iter().any(|(k, _)| k == key) {
                 env.push((key.to_string(), value));
             }
