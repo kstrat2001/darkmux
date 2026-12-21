@@ -83,7 +83,6 @@ impl HostIpc {
         }
     }
 
-    /// `policy` with the objects handed in.
     fn handed(&self, mut policy: SandboxPolicy) -> SandboxPolicy {
         policy.env.push(("HOST_SHM".into(), self.shm.clone()));
         policy.env.push(("HOST_SEM".into(), self.sem.clone()));
@@ -131,7 +130,6 @@ fn ran(policy: &SandboxPolicy) -> String {
     )
 }
 
-/// The sandbox's `TMPDIR` in what [`SERVER`] printed.
 fn tmpdir_in(said: &str) -> String {
     said.lines()
         .find_map(|l| l.strip_prefix("tmpdir="))
@@ -483,7 +481,6 @@ fn a_local_server_with_a_tmpdir_too_long_for_its_socket_is_refused() {
 /// postmaster's pid, as the free step attributes objects.
 type Fixture = (u64, u32);
 
-/// Every fixture the cases made, for [`LeakGuard`].
 static FIXTURES: std::sync::Mutex<Vec<Fixture>> = std::sync::Mutex::new(Vec::new());
 
 /// (#3834) Perl listing (and with `free`, freeing) a fixture's objects: its segment and sets
@@ -584,7 +581,6 @@ for (@keys) { my $e = semget($_, 17, IPC_CREAT | IPC_EXCL | 0600); semctl($e, 16
         }
     }
 
-    /// Whether every object it made is still in the kernel.
     fn all_left(&self) -> bool {
         let left = host_ipc();
         self.shm.iter().all(|m| left.contains(&format!("m{m}")))

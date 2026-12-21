@@ -1,25 +1,11 @@
-//! (#3112) The ratchet that moves Docker behind the sandbox seam.
-//!
-//! In production code outside the Docker backend (`src/docker.rs` here), a
-//! line spelling the `docker` program as a string literal (a
-//! `Command::new`, an argv's first word, a `PATH` probe) is allowed only
-//! where one already was when the seam arrived: `docker-calls.allow` names
-//! each file and its count. A file that gains one fails here; the fix is to
-//! go through `SandboxBackend`. A file that loses one fails too, until its
-//! count is lowered, so the list records the migration and only shrinks.
-//!
-//! Test code is not counted: `tests/` directories, `tests.rs` and
-//! `*_tests.rs` files, and every `#[cfg(test)]` item. Nor is a
-//! `config_enum!` row, which names a setting's value (`runtime.sandbox`'s
-//! `docker`, #3112), not the program. It reads text, so a
-//! comment spelling the literal counts too.
+//! (#3112) The ratchet that moves Docker behind the seam: outside `src/docker.rs`, a production line spelling the
+//! `docker` program only where `docker-calls.allow` says. What it skips: this crate's `CLAUDE.md`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const LITERAL: &str = "\"docker\"";
 
-/// The backend itself, the one file that may spell the program.
 const BACKEND: &str = "crates/darkmux-sandbox/src/docker.rs";
 
 fn workspace_root() -> PathBuf {
@@ -47,11 +33,8 @@ fn production_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `text`'s lines outside `#[cfg(test)]` items. An item is the next line
-/// ending in `;`, `}` or `{` after the attribute (other attributes and a
-/// multi-line signature between), or the item's own line when it ends in
-/// `,` (a match arm, a field); a block item runs to the line at its own
-/// indent that is `}` followed only by `)`, `;` or `,` (`}`, `};`, `});`).
+/// An item runs to the next line ending in `;`, `}` or `{`, or is its own line when it ends in `,`; a block item
+/// runs to the line at its own indent that is `}` followed only by `)`, `;` or `,`.
 fn production_lines(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut lines = text.lines();
@@ -75,8 +58,6 @@ fn skip_test_item<'a>(lines: &mut impl Iterator<Item = &'a str>) {
                 return;
             }
         }
-        // A declaration, or a one-line item (`fn f() {}`) closed on its own
-        // line.
         if trimmed.ends_with(';') || trimmed.ends_with('}') {
             return;
         }
@@ -88,16 +69,14 @@ fn skip_test_item<'a>(lines: &mut impl Iterator<Item = &'a str>) {
     }
 }
 
-/// Whether `line` closes a block opened at `indent`: that indent, then `}`
-/// and nothing but `)`, `;` or `,` (not a raw string's `}"#;`).
+/// Not a raw string's `}"#;`.
 fn closes_at(line: &str, indent: &str) -> bool {
     line.strip_prefix(indent)
         .and_then(|rest| rest.trim_end().strip_prefix('}'))
         .is_some_and(|tail| tail.chars().all(|c| matches!(c, ')' | ';' | ',')))
 }
 
-/// Every Rust package the repo builds: the root, each one under `crates/`,
-/// `plugins/` and `tools/`, and `runtime/` (outside the workspace).
+/// The root, each one under `crates/`, `plugins/` and `tools/`, and `runtime/` (outside the workspace).
 fn packages(root: &Path) -> Vec<PathBuf> {
     let mut out = vec![root.to_path_buf(), root.join("runtime")];
     for group in ["crates", "plugins", "tools"] {
@@ -109,8 +88,6 @@ fn packages(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Production lines spelling the program, per workspace-relative file,
-/// outside the backend.
 fn docker_calls(root: &Path) -> BTreeMap<String, usize> {
     let mut files = Vec::new();
     for package in packages(root) {
@@ -135,13 +112,10 @@ fn docker_calls(root: &Path) -> BTreeMap<String, usize> {
     calls
 }
 
-/// The one file whose `config_enum!` rows may name a setting's value that
-/// happens to spell the program (`runtime.sandbox`'s `docker`).
+/// The one file whose `config_enum!` rows may name a setting's value that spells the program.
 const SETTINGS_FILE: &str = "crates/darkmux-types/src/config.rs";
 
-/// Production lines of `text` (the file at workspace path `rel`) spelling
-/// the program. A token row is exempt only inside a `config_enum!`
-/// invocation in [`SETTINGS_FILE`].
+/// A token row is exempt only inside a `config_enum!` invocation in [`SETTINGS_FILE`].
 fn count_in(rel: &str, text: &str) -> usize {
     let mut in_enum = false;
     let mut n = 0;
@@ -158,16 +132,13 @@ fn opens_config_enum(line: &str) -> bool {
     line.trim_start().starts_with("crate::config_enum!(")
 }
 
-/// The invocation's last line: `]);`, or a `], retired: [...]);` tail.
+/// `]);`, or a `], retired: [...]);` tail.
 fn closes_config_enum(line: &str) -> bool {
     let t = line.trim_start();
     t.starts_with("]);") || (t.starts_with("], retired:") && t.ends_with(");"))
 }
 
-/// Whether `line` spells the program: it holds the literal, and is not a
-/// `config_enum!` row (`Variant = <the literal> => "<meaning>",`), which
-/// declares a setting's value (#3112: `runtime.sandbox`), with the literal
-/// once.
+/// A `config_enum!` row (`Variant = <the literal> => "<meaning>",`) declares a setting's value, not the program.
 fn spells_the_program(line: &str) -> bool {
     if !line.contains(LITERAL) {
         return false;
@@ -189,8 +160,6 @@ fn allowed() -> BTreeMap<String, usize> {
         .collect()
 }
 
-/// Every difference between the found calls and the allowed ones, worded as
-/// the fix.
 fn ratchet_violations(found: &BTreeMap<String, usize>, allowed: &BTreeMap<String, usize>) -> Vec<String> {
     let mut out = Vec::new();
     for (path, &n) in found {
@@ -232,9 +201,6 @@ fn the_ratchet_refuses_a_new_call_and_a_stale_count() {
     assert!(ratchet_violations(&shrank, &allowed)[0].contains("Lower its line"));
 }
 
-/// Test items are not production: a `#[cfg(test)]` module, function,
-/// one-line item or `mod x;` declaration is skipped through its end, and
-/// the lines after it count again.
 #[test]
 fn test_items_are_skipped_and_production_around_them_counts() {
     let text = [
@@ -262,8 +228,7 @@ fn test_items_are_skipped_and_production_around_them_counts() {
         "#[cfg(test)]",
         "fn one_line_with_body() -> u8 { 1 }",
         "e \"docker\"",
-        // A struct-literal item closes with `};`, not a bare `}` (#3552
-        // review): the item ends there, not at the end of the file.
+        // Why: #3552.
         "#[cfg(test)]",
         "const R: std::ops::Range<u8> = std::ops::Range {",
         "    start: 0,",
@@ -275,8 +240,7 @@ fn test_items_are_skipped_and_production_around_them_counts() {
         "        x: \"docker\",",
         "    });",
         "g \"docker\"",
-        // A raw string's line at the module's indent that starts with `}`
-        // is not the module's close (#3552 re-review).
+        // Why: #3552.
         "#[cfg(test)]",
         "mod fixtures {",
         "    const J: &str = r#\"{",
@@ -284,8 +248,7 @@ fn test_items_are_skipped_and_production_around_them_counts() {
         "    \"docker\"",
         "}",
         "h \"docker\"",
-        // A `#[cfg(test)]` match arm or field is its own line: the sibling
-        // after it is production (#3552 re-review).
+        // Why: #3552.
         "    #[cfg(test)]",
         "    0 => Command::new(\"true\"),",
         "    _ => Command::new(\"docker\"),",
@@ -308,9 +271,7 @@ fn test_items_are_skipped_and_production_around_them_counts() {
     );
 }
 
-/// (#3112) A `config_enum!` row is a setting's value (`runtime.sandbox`'s
-/// `docker`), not the program: it does not count. Anything else on such a
-/// line, or the literal anywhere else, still does.
+/// Why: #3112.
 #[test]
 fn a_settings_token_row_is_not_a_program_spelling() {
     assert!(!spells_the_program("    Docker = \"docker\" => \"a Docker container\","));
@@ -320,10 +281,7 @@ fn a_settings_token_row_is_not_a_program_spelling() {
     assert!(spells_the_program("    X = \"docker\" => Command::new(\"docker\"),"));
 }
 
-/// (#3112 review) The token-row exemption holds only inside a
-/// `config_enum!` invocation in the file that registers settings: the same
-/// row shape anywhere else (a `macro_rules!` arm, another file) still
-/// counts, so it cannot carry a real program spelling.
+/// Why: #3112. The same row shape anywhere else cannot carry a real program spelling.
 #[test]
 fn the_token_row_exemption_holds_only_in_a_config_enum_in_the_settings_file() {
     let row = "    Docker = \"docker\" => \"a Docker container\",";
@@ -339,10 +297,7 @@ fn the_token_row_exemption_holds_only_in_a_config_enum_in_the_settings_file() {
     assert_eq!(count_in(SETTINGS_FILE, &row_after), 1, "a token row after the invocation counts");
 }
 
-/// The walk sees production files only, in every Rust tree the repo builds
-/// (the workspace, `runtime/`, `plugins/`, `tools/`, and build scripts),
-/// and finds a literal the way the ratchet counts it, so a pass is not an
-/// empty scan.
+/// The walk finds a literal the way the ratchet counts it, so a pass is not an empty scan.
 #[test]
 fn the_scan_counts_production_files_and_skips_test_files() {
     let dir = tempfile::TempDir::new().unwrap();

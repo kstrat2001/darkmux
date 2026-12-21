@@ -1,13 +1,9 @@
-//! A Seatbelt sandbox's process and memory ceilings, proven with small
-//! numbers only: a process limit of 8 against 30 forks, and a 64 MiB memory
-//! limit against one process holding 128 MiB. Each has its inverse (no limit,
-//! or one above what the program uses), so a backend that refuses every fork
-//! or stops every sandbox fails too. Skipped where `sandbox-exec` is missing.
+//! A Seatbelt sandbox's process and memory ceilings with small numbers, each with its inverse (#3643).
+//! Skipped where `sandbox-exec` is missing.
 
 use super::*;
 use std::time::{Duration, Instant};
 
-/// Sets [`STATE_DIR_ENV`] for the test's life, then puts it back.
 struct StateDir {
     _root: tempfile::TempDir,
     prev: Option<std::ffi::OsString>,
@@ -33,7 +29,6 @@ impl Drop for StateDir {
     }
 }
 
-/// The system's perl running `script` under `limits`, no network, no mount.
 fn perl(name: &str, limits: Limits, script: &str) -> SandboxPolicy {
     SandboxPolicy {
         name: name.into(),
@@ -56,12 +51,9 @@ fn perl(name: &str, limits: Limits, script: &str) -> SandboxPolicy {
     }
 }
 
-/// Forks up to 30 children that each sleep 3 s, stopping at the first fork
-/// the kernel refuses (perl's `fork` fails at once, where a shell retries
-/// for seconds), and prints how many it started.
+/// Perl's `fork` fails at once where a shell retries for seconds.
 const FORK_30: &str = "my $n = 0; for (1 .. 30) { my $p = fork(); last unless defined $p; if ($p == 0) { sleep 3; exit 0 } $n++ } print \"$n\\n\"; 1 while wait() > 0;";
 
-/// Holds 128 MiB, every page touched, for 3 s, then says it survived.
 const HOLD_128_MIB: &str = "my $x = \"a\" x (128 * 1024 * 1024); sleep 3; print \"survived\\n\";";
 
 fn started(limits: Limits) -> (usize, String) {
@@ -72,10 +64,7 @@ fn started(limits: Limits) -> (usize, String) {
     (stdout.parse().unwrap_or(usize::MAX), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
-/// The kernel refuses a fork past the limit. RLIMIT_NPROC counts every
-/// process of the user, so the limit is what the user ran at launch plus
-/// `pids`: other processes starting or ending meanwhile move it a little,
-/// never to 30 more.
+/// RLIMIT_NPROC counts every process of the user, so others starting meanwhile move the limit a little (#3643).
 #[test]
 #[serial_test::serial]
 fn a_sandbox_cannot_fork_past_its_process_limit() {
@@ -97,8 +86,6 @@ fn held(memory: &str) -> (std::process::Output, Duration) {
     (out, began.elapsed())
 }
 
-/// A sandbox whose processes hold more than its memory limit is stopped,
-/// and says why; one under its limit runs to the end.
 #[test]
 #[serial_test::serial]
 fn a_sandbox_over_its_memory_limit_is_stopped() {
@@ -109,8 +96,7 @@ fn a_sandbox_over_its_memory_limit_is_stopped() {
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(!stdout.contains("survived"), "128 MiB held under a 64 MiB limit; stderr: {stderr}");
     assert!(!out.status.success(), "{out:?}");
-    // The reason is the last line, the one a dispatch error's stderr tail
-    // shows, and the shell's own "Killed: 9" notice is not printed.
+    // The reason is the last line, the one a dispatch error's stderr tail shows.
     let last = stderr.lines().last().unwrap_or_default();
     assert!(last.starts_with("seatbelt: the job was stopped: its processes used "), "{stderr}");
     assert!(last.contains("over the 64 MiB sandbox memory limit (sandbox.memory)"), "{stderr}");
@@ -121,7 +107,6 @@ fn a_sandbox_over_its_memory_limit_is_stopped() {
     assert!(String::from_utf8_lossy(&ok.stdout).contains("survived"), "under its limit it runs: {ok:?}");
 }
 
-/// A created sandbox started later carries the same ceilings.
 #[test]
 #[serial_test::serial]
 fn a_started_sandbox_is_held_to_its_memory_limit() {
@@ -138,7 +123,6 @@ fn a_started_sandbox_is_held_to_its_memory_limit() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("over the 64 MiB sandbox memory limit"), "{out:?}");
 }
 
-/// A memory limit that is not a size is refused before anything runs.
 #[test]
 #[serial_test::serial]
 fn a_memory_limit_that_is_not_a_size_is_refused() {
@@ -151,8 +135,6 @@ fn a_memory_limit_that_is_not_a_size_is_refused() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("`four gigs` is not a size"), "{out:?}");
 }
 
-/// A program that dies by a signal the memory watch did not send keeps the
-/// shell's own notice of it, as it did before the watch.
 #[test]
 #[serial_test::serial]
 fn a_program_killed_by_its_own_signal_keeps_the_shells_notice() {
@@ -169,10 +151,7 @@ fn a_program_killed_by_its_own_signal_keeps_the_shells_notice() {
     }
 }
 
-/// (#3112) What `run` and `create` decide before planning, on every OS: a
-/// name that could leave the state root and a memory limit that is not one
-/// are refused; otherwise the directory and the launcher's limit arguments
-/// (pids, bytes, the limit as a person reads it; empty for none).
+/// Why: #3112.
 #[test]
 #[serial_test::serial]
 fn a_plan_refuses_a_bad_name_or_memory_and_otherwise_carries_the_limits() {
@@ -192,9 +171,7 @@ fn a_plan_refuses_a_bad_name_or_memory_and_otherwise_carries_the_limits() {
     assert_eq!(stderr(bad_name), "../escape");
 }
 
-/// (#3112) `create`'s command, on every OS: built, never run. A refused
-/// policy gets the refusal naming why; any other gets the script that
-/// writes the sandbox's directory, its profile, labels and start script.
+/// Why: #3112.
 #[test]
 #[serial_test::serial]
 fn a_create_command_is_the_refusal_or_the_script_that_writes_the_sandbox() {
@@ -214,11 +191,7 @@ fn a_create_command_is_the_refusal_or_the_script_that_writes_the_sandbox() {
     assert!(a[6].contains("'8' '67108864' '64 MiB' '/usr/bin/perl'"), "the start script carries the limits: {}", a[6]);
 }
 
-/// (#3112) A created sandbox's start script loads the launcher's
-/// environment (`PATH` and the sandbox's, carried for its program) from
-/// its environment file (#3848), then runs the launcher with its directory,
-/// working directory, the three limit arguments in order and the program,
-/// each one quoted.
+/// Why: #3112, #3848.
 #[test]
 fn a_start_script_carries_the_limits_between_the_workdir_and_the_program() {
     let mut p = perl("darkmux-start-1", Limits::default(), "print 1;");
@@ -235,9 +208,7 @@ fn a_start_script_carries_the_limits_between_the_workdir_and_the_program() {
     assert!(!env.contains("export TMPDIR="), "never the launcher's own: {env}");
 }
 
-/// A memory limit Docker would read as no limit (`0`) is refused by every
-/// backend before anything runs, Docker's without calling `docker`, and
-/// (#3852) Landlock's though it holds no limit.
+/// Why: #3852.
 #[test]
 #[serial_test::serial]
 fn a_zero_memory_limit_is_refused_by_every_backend() {
@@ -259,11 +230,7 @@ fn a_zero_memory_limit_is_refused_by_every_backend() {
     }
 }
 
-/// (#3848) A policy's environment is on no argv a created sandbox's
-/// commands run with: not `create`'s (its start script, `$4`, included),
-/// not `start`'s, so not the start script's own `exec` line either. `create`
-/// carries it in its own environment, as `run` does, into an owner-only
-/// file in the sandbox's directory that the start script loads.
+/// Why: #3848.
 #[test]
 #[serial_test::serial]
 fn a_created_sandboxs_environment_is_on_no_argv() {
@@ -280,10 +247,7 @@ fn a_created_sandboxs_environment_is_on_no_argv() {
     assert!(carried.iter().any(|v| v.contains(&format!("{CARRIED}0='API_KEY=sk-live-s3cr3t'"))), "create carries it in its environment: {carried:?}");
 }
 
-/// (#3848) The program a started sandbox runs sees the policy's
-/// environment, values with quotes, `$` and newlines intact, loaded from an
-/// owner-only file that is gone once loaded (looked at from outside while
-/// the program runs: the launcher removes the whole directory at its end).
+/// Why: #3848. The launcher removes the whole directory at its end, so the file is looked at from outside.
 #[test]
 #[serial_test::serial]
 fn a_started_sandboxs_program_sees_the_policys_environment() {
@@ -291,12 +255,10 @@ fn a_started_sandboxs_program_sees_the_policys_environment() {
         return;
     }
     let _state = StateDir::new();
-    // Made here, so no command line on this host (a shell that ran this
-    // test included) can hold it by chance.
+    // Made here, so no command line on this host can hold it by chance.
     let token = format!("tok{}x{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let secret = format!("{token} 'q' $HOME `x`\nline two");
-    // This sandbox's own program, told apart in the listing by a marker on
-    // its argv (never the value).
+    // Never the value on its argv.
     let marker = format!("mark{}x{}", std::process::id(), token.len() * 7919);
     let mut p = perl("darkmux-env-2", Limits::default(), &format!("sleep 1; print $ENV{{API_KEY}}; # {marker}"));
     p.env = vec![("API_KEY".into(), secret.clone())];
@@ -311,8 +273,6 @@ fn a_started_sandboxs_program_sees_the_policys_environment() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let left = dir.join("env").exists();
-    // Every process's argv on this host while the program runs: the value
-    // is on none of them (the launcher's, perl's, `sandbox-exec`'s).
     std::thread::sleep(Duration::from_millis(300));
     let ps = Command::new("/bin/ps").args(["-A", "-ww", "-o", "args="]).output().unwrap();
     let listing = String::from_utf8_lossy(&ps.stdout).into_owned();
@@ -325,9 +285,7 @@ fn a_started_sandboxs_program_sees_the_policys_environment() {
     assert!(!left, "the environment file outlived its loading");
 }
 
-/// (#3848 review) A created sandbox whose environment file is gone is
-/// refused with Docker's "could not make it" (125), naming the file, before
-/// anything runs. (A failed `.` alone ends `sh` with 1.)
+/// Why: #3848. A failed `.` alone ends `sh` with 1.
 #[test]
 #[serial_test::serial]
 fn a_created_sandbox_with_no_environment_file_is_refused() {
@@ -343,8 +301,7 @@ fn a_created_sandbox_with_no_environment_file_is_refused() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("no environment file"), "{out:?}");
 }
 
-/// (#3848 review) A `create` that writes the environment file and then
-/// cannot write the start script leaves no environment file behind.
+/// Why: #3848.
 #[test]
 fn a_create_that_fails_after_the_environment_file_removes_it() {
     let d = tempfile::TempDir::new().unwrap();
@@ -360,9 +317,7 @@ fn a_create_that_fails_after_the_environment_file_removes_it() {
     assert!(!d.path().join("env").exists(), "the environment file outlived the failed create");
 }
 
-/// (#3847 review) A mount spelled through links is given each link on the
-/// way, where it is, following a link to a link (and stopping on a loop);
-/// a mount with no link on the way adds no rule.
+/// Why: #3847.
 #[test]
 fn a_mount_through_links_is_given_each_link_and_nothing_else() {
     let d = tempfile::TempDir::new().unwrap();
