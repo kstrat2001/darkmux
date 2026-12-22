@@ -1,16 +1,16 @@
 # Configuration and environment variables
 
-Claude Code loads this file when it works in this directory. It holds the rules for the code here, moved verbatim from the root `CLAUDE.md` (#3133), which keeps a one-line pointer to it.
+Claude Code loads this file when it works in this directory. The root `CLAUDE.md` keeps a one-line pointer to it.
 
 ## Configuration (`config.json`)
 
 darkmux's canonical config surface is **`~/.darkmux/config.json`** (#661), written by `darkmux init`. Every setting resolves with one precedence — **`env(DARKMUX_*) > config.json > built-in default`** — and that precedence lives in exactly ONE place: `darkmux_types::config_access` (the env tier is read **live per-access**, so a `set_var` in a test or a power-user export still wins). A reader never has to wonder where a setting came from; `darkmux doctor` surfaces the resolved value + source.
 
-**The file is self-documenting by design.** `init` writes the common knobs *visible* (not hidden as code-defaults), so the operator tunes the file, not the source. Off-by-default integrations are **feature blocks gated by an `enabled` field, not by field-presence** — `init` writes the whole block with `enabled: false` and the sub-defaults populated, so the surface is discoverable and one flip from on:
+**The file is self-documenting by design.** `init` writes the common knobs *visible* (not hidden as code-defaults), so the operator tunes the file, not the source. Off-by-default integrations are **feature blocks gated by an `enabled` field, not by field-presence** — `init` writes the whole block with `enabled: false` and the sub-defaults populated, so the surface is discoverable and one flip from on (an excerpt; the whole file is `config.example.json`):
 
 ```json
 {
-  "schema_version": "2.0",
+  "schema_version": "<CONFIG_SCHEMA_VERSION>",
   "machine_id": "studio",
   "lms_bin": "lms",
   "lmstudio_url": "http://localhost:1234",
@@ -32,7 +32,7 @@ When proposing a config change to an operator, write the visible field; don't re
 
 **Loading never bricks, consuming refuses** (CONFIG 2.0, contract 7): all-`Option` + `#[serde(flatten)] extras` overflow means a partial, hand-edited or malformed config never bricks the CLI and `darkmux doctor` always runs, but a key the schema does not know is refused at every entry point's preflight and failed by doctor, naming the closest valid key (so is a wrong-typed value, named by its JSON type and never quoted, and a key written twice in one object). So an older binary refuses a newer config's new key: add fields as a minor bump, and upgrade the binary before writing them. The env tier of a numeric setting matches: a numeric `DARKMUX_*` var set to a value that does not read is refused at every preflight and failed by doctor (`numeric_env.rs`; a new numeric accessor's var goes in `NUMERIC_ENV_VARS`, which a test checks against `config_access`). `CONFIG_SCHEMA_VERSION` lives in `darkmux-types/src/config.rs`.
 
-**Don't confuse `config.json` with the profiles registry.** `~/.darkmux/profiles.json` (the model profiles) is a SEPARATE file, overridden by `--profiles-file` / `DARKMUX_PROFILES` — **renamed in #661 from the misleading `--config` / `DARKMUX_CONFIG`** (those names are retired, not reused, because a real `config.json` now exists).
+**Don't confuse `config.json` with the profiles registry.** `~/.darkmux/profiles.json` (the model profiles) is a SEPARATE file, overridden by `--profiles-file` / `DARKMUX_PROFILES`. Don't reuse the retired names `--config` / `DARKMUX_CONFIG` for either file (#661).
 
 ## Environment variables
 
@@ -47,7 +47,7 @@ resolves to *right now*, run `darkmux doctor`, which prints the resolved value
 with its provenance — that is the better answer to that question, and it cannot
 go stale.
 
-Two rules worth carrying without looking anything up:
+Rules worth carrying without looking anything up:
 
 - **Secrets are never `config.json`.** The Redis password and the serve token
   live in the macOS Keychain, read at runtime, wrapped so `Debug`/`Display`
@@ -89,9 +89,6 @@ Two rules worth carrying without looking anything up:
   `DARKMUX_DISPATCH_FREE_CONCURRENCY` → `runtime.dispatch_free_concurrency`
   (default `8`) bounds steps that speak to no model at all
   (`procedural.shell`, `mods.gate`, `records.gather`,
-  `deliver.github_review`). They were one cap only because a dispatch-free step
-  had no way to say what it consumed, so at the old machine-wide hosted cap
-  of 1 six independent shell waits ran strictly one at a time. The
-  `remote.*` settings are retired (#3035): `tokens_per_dispatch`, `policy`
-  and `concurrent_calls` live on the endpoint. See "Seat classes" in
+  `deliver.github_review`). The `remote.*` settings are retired (#3035):
+  `tokens_per_dispatch`, `policy` and `concurrent_calls` live on the endpoint. See "Seat classes" in
   `DESIGN.md`.

@@ -19,13 +19,21 @@ Output shape:
 
 ```
 registry: /Users/<you>/.darkmux/profiles.json
-loaded models (N):
-  <identifier>     ctx=<num>     <status>
+
+darkmux-managed (N):
+  <identifier>   ctx=<num>   <size>   <status>
   ...
+
+user state (N):
+  <identifier>   ctx=<num>   <size>   <status>
+  ...
+
 matches profile(s): <name1>, <name2>
 ```
 
-Or `matches no registered profile` if the loaded state doesn't match any defined profile.
+`darkmux-managed` is what darkmux loaded; `user state` is what the user loaded, which darkmux never unloads. When darkmux runs an engine server (Tensorfold or Flint), a `darkmux engine servers (N):` section lists it between the two.
+
+The last line reads `matches no registered profile` if the loaded state doesn't match any defined profile.
 
 ## Step 3 — Report
 

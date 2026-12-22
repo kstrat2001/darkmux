@@ -24,7 +24,7 @@ If the user wants to know what stack will be exercised, run `darkmux machine sta
 ## Step 3 — Dispatch
 
 ```bash
-darkmux lab run "$ARGUMENTS"
+darkmux lab run $ARGUMENTS
 ```
 
 `$ARGUMENTS` is the literal command tail: `<workload-id>`, optionally followed by `--profile <p>` and/or `--repeat N`. Example: `quick-q --profile deep --repeat 3`.

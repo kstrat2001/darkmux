@@ -7,7 +7,7 @@ description: Generate a darkmux profile from a description of how the user's age
 
 ## When to use this skill
 
-The user is describing an agent (or use case) that needs its own profile entry — for example: *"I want a code-review agent that does single-turn audits on small PRs"* or *"I'm building a multi-file refactor assistant that needs a lot of context."* They don't necessarily know the right n_ctx, whether to pair a compactor, or what compaction knobs matter.
+The user is describing an agent (or use case) that needs its own profile entry — for example: *"I want a code-review agent that does single-turn audits on small PRs"* or *"I'm building a multi-file refactor assistant that needs a lot of context."* They don't necessarily know the right n_ctx, whether compaction will matter, or how to tune it.
 
 This skill turns that description into a working profile JSON.
 
@@ -26,8 +26,8 @@ If they've already given enough information to infer all three, skip the prompt.
 From their description, pick ONE task class:
 
 - **`fast`** — single-turn audits, classification, short Q&A, code review of 1-2 files, anything that completes in a single dispatch. No compactor. Slim ctx (~32K).
-- **`mid`** — TODO fills, focused refactors of 3-10 files, mixed-shape agentic work that *might* go multi-turn but rarely needs >100K context. Companion 4B compactor. Tuned compaction knobs.
-- **`long`** — open-ended audit, multi-file refactor, exploratory test authoring, anything where the agent might fire compaction multiple times in a single dispatch. Maximum primary ctx + companion compactor at 120K.
+- **`mid`** — TODO fills, focused refactors of 3-10 files, mixed-shape agentic work that *might* go multi-turn but rarely needs >100K context. Larger models get compaction instructions to tune.
+- **`long`** — open-ended audit, multi-file refactor, exploratory test authoring, anything where the agent might fire compaction multiple times in a single dispatch. Maximum primary ctx, plus compaction instructions on larger models.
 
 Default if you're unsure: **`mid`**. It's the most general-purpose; the user can re-draft as `fast` or `long` later if it doesn't fit.
 
@@ -40,9 +40,9 @@ darkmux profile draft <name> --model <model-id> --task-class <fast|mid|long>
 ```
 
 This emits a profile JSON to stdout with:
-- Inline `_notes` explaining the heuristic choices made
+- An inline `_comment` explaining the heuristic choices made
 - Sensible n_ctx capped at the model's claimed maxContextLength
-- Compaction knobs (only when a compactor is paired): a `custom_instructions` field (snake_case) carrying a default summary-preservation prompt the user can tune, plus the `runtime.compaction` threshold/strategy fields. (Pre-#385 drafts emitted openclaw-shaped `maxHistoryShare`/`recentTurnsPreserve`/`customInstructions` camelCase fields — those are no longer generated.)
+- When the size and task class call for compaction, `runtime.compaction.custom_instructions`: a default summary-preservation prompt the user can tune. Compaction runs on the machine's one utility model, not a model in the profile; the `_comment` then gives the top-level `internal.utility` entry to set.
 
 ## Step 4 — Show + offer to install
 
@@ -60,7 +60,7 @@ If the user describes a workload that doesn't fit the heuristics — for example
 
 - *"I want long-agentic on a 1.7B model"* — note that tiny models don't benefit from compaction overhead; suggest `mid` or `fast` instead.
 - *"I want fast on a 122B model"* — note that XL models barely fit even short ctx; suggest the user verify RAM via `darkmux doctor` first.
-- *"I have a model that's not in `lms ls`"* — `darkmux profile draft` will still work with conservative defaults, but warn the user that the heuristics are weaker without metadata.
+- *"I have a model that's not in `lms ls`"* — `darkmux profile draft` refuses it unless you pass its size, `--params <NB>` (e.g. `--params 70B`, with `--max-ctx` if known). Warn the user that the heuristics are weaker without the model's metadata.
 
 The goal is a profile the user trusts. If the heuristics produce something dubious, say so before they paste.
 

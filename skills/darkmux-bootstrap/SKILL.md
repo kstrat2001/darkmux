@@ -9,20 +9,20 @@ allowed-tools: "Bash(darkmux:*),Bash(lms:*),Read"
 
 This skill walks an operator through getting a fresh darkmux installation to a clean state on their machine. It works alongside the operator's frontier session: the skill reads state, names what's missing, and asks the operator before they run any mutating command. **Operator-sovereignty:** every change runs at the operator's hand, not the skill's.
 
-The skill assumes darkmux is installed (`darkmux --version` works). If not, point the operator at the Quick Start in the README.
+The skill assumes darkmux is installed (`darkmux --version` works). If not, point the operator at "Install" in the README.
 
-## Step 0 — Confirm darkmux + LMStudio are alive
+## Step 0 — Confirm darkmux and its engine are alive
 
 ```bash
 darkmux --version
-lms --version
+lms --version              # only if LM Studio is this machine's engine
 darkmux doctor | head -40
 ```
 
 If any of the three errors:
 
-- `darkmux --version`: stop the skill. Re-run after installing via `cargo install --path .` from the source tree (see README Quick Start).
-- `lms --version`: LMStudio CLI isn't on PATH. Tell the operator to install LMStudio (https://lmstudio.ai/) and verify `lms ls` works before re-running this skill.
+- `darkmux --version`: stop the skill. Re-run after `brew tap kstrat2001/tap && brew install darkmux` (or `cargo install --path .` from a source checkout).
+- `lms --version`: LM Studio's CLI isn't on PATH. This matters only when LM Studio is the machine's engine: tell the operator to install it (https://lmstudio.ai/) and verify `lms ls` works. Tensorfold, Flint, a server the operator runs, or a hosted endpoint also work; `darkmux init` lists the engines it finds.
 - `darkmux doctor` errors before producing any output: the binary built but env is misconfigured. Ask the operator to share the error and pause the skill.
 
 **Report to operator**: which of the three are alive, which are missing. Don't continue past this step unless `darkmux doctor` returns at least a partial report.
@@ -30,8 +30,10 @@ If any of the three errors:
 ## Step 1 — Detect hardware tier
 
 ```bash
-darkmux doctor 2>&1 | grep -E "platform|machine_id"
+darkmux doctor -v 2>&1 | grep -E "platform|machine_id"
 ```
+
+`-v` prints every check; without it, passing checks collapse to a count.
 
 Look for:
 - `platform` line names the operator's hardware tier (`m-series-128`, `m-series-64`, `m-series-32`, `generic`)
@@ -67,7 +69,7 @@ Outcomes:
 **A. Profiles already exist.** Confirm with the operator that a profile suited to their tier is present, then move on.
 
 **B. No profiles file.** The operator hasn't run `darkmux init` yet. Propose:
-> Your profile registry is empty. The default `darkmux init` would create a starter `~/.darkmux/profiles.json` with placeholder profiles. Want to run it?
+> Your profile registry is empty. The default `darkmux init` would create a starter `~/.darkmux/profiles.json` and fill it with a model you have downloaded. Want to run it?
 >
 > ```bash
 > darkmux init
@@ -83,7 +85,7 @@ Once profiles + models are in place, confirm a dispatch can load them and run. A
 darkmux lab run quick-q
 ```
 
-This runs a single-turn smoke prompt through the internal runtime, loading the active profile's models on the way. It runs in the sandbox `runtime.sandbox` names: on a Mac, macOS's own Seatbelt by default; on a Linux whose kernel can confine a process (Landlock ABI 6, Linux 6.12, and unprivileged user namespaces), Landlock by default. Neither needs Docker installed or started. Where neither runs, Docker is the default. Before running it, read doctor's `sandbox` row: it names the sandbox in effect and whether it can run here. Docker is the opt-in on a Mac or such a Linux (`darkmux config set runtime.sandbox docker`); propose it only if the operator asks for container isolation, and then doctor's `docker runtime` row says what Docker still needs.
+This runs a single-turn smoke prompt through the internal runtime, loading the active profile's models on the way. It runs in the sandbox `runtime.sandbox` names: on a Mac, macOS's own Seatbelt by default; on a Linux whose kernel can confine a process (Landlock ABI 6, Linux 6.12, and unprivileged user namespaces), Landlock by default. Neither needs Docker installed or started. Where neither runs, Docker is the default. Before running it, read the `sandbox` row of `darkmux doctor -v`: it names the sandbox in effect and whether it can run here. Docker is the opt-in on a Mac or such a Linux (`darkmux config set runtime.sandbox docker`); propose it only if the operator asks for container isolation, and then doctor's `docker runtime` row says what Docker still needs.
 
 Four outcomes:
 
@@ -101,17 +103,17 @@ Four outcomes:
 
 ## Step 5 — Optional: enable the audit and coordination substrates
 
-Two opt-in environment variables enable the heavier substrates:
+Two opt-in integrations, both off by default in `~/.darkmux/config.json`:
 
-- `DARKMUX_AUDIT_DIR` → enables AuditFileSink (hash-chained detection log; #163)
-- `DARKMUX_REDIS_URL` → enables RedisSink (coordination substrate for cross-machine work; #162 Phase 3)
+- `audit.enabled`: AuditFileSink, a hash-chained detection log
+- `redis.enabled`: RedisSink, the shared flow stream for a fleet of machines
 
 These are out of scope for first-time bootstrap. **Sibling skills:**
 
-- `/darkmux-enable-audit` (shipped, #177): walks through the audit posture. The operator can invoke it directly after bootstrap.
-- `/darkmux-enable-redis`: tracked in #178; not yet implemented.
+- `/darkmux-enable-audit`: walks through the audit posture.
+- `/darkmux-add-machine`: joins a machine to a fleet, including its Redis settings.
 
-After bootstrap, point the operator at `/darkmux-enable-audit` for the audit substrate, and at the README's environment-variables table plus #178 for Redis coordination. Don't suggest invoking `/darkmux-enable-redis` yet; it isn't installed and won't be found.
+After bootstrap, point the operator at whichever they want.
 
 ## Step 6 — Final validation
 

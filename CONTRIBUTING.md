@@ -39,7 +39,6 @@ cargo build              # debug build (faster compile)
 cargo t-review           # test ONE area (see the alias table below)
 cargo nextest run <name> # run a specific test by name
 cargo clippy             # lint
-cargo fmt                # format
 ```
 
 **Test the area you touched, not the whole workspace.** Committed cargo aliases
@@ -85,7 +84,7 @@ build`, verify by reloading the page rather than by running `cargo test`.
 ## Code style
 
 - Rust 2021 edition, MSRV 1.89 for the `darkmux` binary and for the member crates that use SQLite (`darkmux-crew`, and through it `darkmux-doctor`, `-fleet`, `-lab` and `-serve`), raised by `rusqlite` 0.41 for RUSTSEC-2026-0459 (the binary went 1.80 -> 1.88 for `agent-client-protocol` 2.0.0 before that; see the root `Cargo.toml`'s `rust-version` comment), and 1.86 for the other member crates and `runtime/`. CI's `msrv` job checks each package on the version it declares (`scripts/ci-msrv-check.sh`), so a `rust-version` edit changes the check with it
-- `cargo fmt` before every commit
+- No `cargo fmt`: the tree is not rustfmt-clean, so it rewrites unrelated files. Match the surrounding style
 - `cargo clippy` clean (warnings tolerated in legacy dead-code paths; new warnings in changed files must be fixed)
 - Single-purpose PRs
 - Conventional commit messages (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`)
@@ -148,4 +147,4 @@ git push origin vX.Y.Z
 gh release create vX.Y.Z          # the release event publishes the GHCR runtime image
 ```
 
-Publishing the GitHub release (not just the tag push) is what triggers the GHCR runtime-image publish workflow. A formula `url`/`sha256` bump, once merged, syncs the Homebrew tap. The maintainer automates this whole ceremony with the maintainer-only `/darkmux-point-release` skill, which also handles the per-crate version bump, the lockfile, and the formula update.
+Publishing the GitHub release (not just the tag push) is what triggers the GHCR runtime-image publish workflow. A formula `url`/`sha256` bump, once merged, syncs the Homebrew tap. The maintainer automates this whole ceremony with a `/darkmux-point-release` skill kept outside this repo, which also handles the per-crate version bump, the lockfile, and the formula update.
