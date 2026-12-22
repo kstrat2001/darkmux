@@ -29,6 +29,7 @@ pub use darkmux_hardware as hardware;
 pub use darkmux_heuristics as heuristics;
 mod init;
 mod init_engine;
+mod init_registry_text;
 mod init_detect;
 pub use darkmux_lab::lab;
 mod lab_cli;
@@ -1697,7 +1698,8 @@ fn print_init_registry(report: &init::InitReport) {
     init::registry_lines(p, report).iter().for_each(|l| println!("{l}"));
     let has_it = report.models_engine.as_deref().map_or("LM Studio has it".to_string(), |n| format!("`{n}` lists it"));
     if let Some(id) = report.worker_model_filled.as_deref() {
-        println!("worker model: `{id}` ({has_it}; every worker profile now names it, edit {} to change)", p.display());
+        let profiles = init::named_profiles(&report.worker_profiles_filled);
+        println!("worker model: `{id}` ({has_it}; now set in {profiles}, edit {} to change)", p.display());
     } else if let Some(reason) = report.worker_model_unfilled_reason.as_deref() {
         println!("worker model: not set. {reason}");
     }

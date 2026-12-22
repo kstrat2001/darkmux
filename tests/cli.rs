@@ -12304,7 +12304,7 @@ fn init_first_run_reports_what_it_created_and_the_models_it_chose() {
     let reg = dm.join("profiles.json");
     for want in [
         format!("profile registry: created at {}\n", reg.display()),
-        format!("worker model: `only-llm` (LM Studio has it; every worker profile now names it, edit {} to change)\n", reg.display()),
+        format!("worker model: `only-llm` (LM Studio has it; now set in profiles `fast`, `balanced` and `deep`, edit {} to change)\n", reg.display()),
         format!("utility model: `only-llm` (the registry named one LM Studio does not have; this is the closest downloaded match, edit {} to change)\n", reg.display()),
         format!("config: created at {} (machine_id seeded", dm.join("config.json").display()),
         format!("skills targets: {}\n", home.join(".claude").join("skills").display()),
@@ -12718,6 +12718,44 @@ fn init_takes_a_menu_pick_as_the_yes_for_an_existing_registry_beside_a_new_confi
     assert!(out.contains("more than one engine answers") && !out.contains("[y/N]"), "{out}");
     assert!(at.engine().as_str().is_some_and(|e| e.starts_with("local-")), "{out}");
     assert!(fs::read_to_string(at.dm.join("profiles.json")).unwrap().contains(&url), "{out}");
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_promises_no_write_on_a_menu_line_whose_pick_is_refused() {
+    let url = serve_one_model();
+    let at = PartialInstall::new();
+    let example = include_str!("../profiles.example.json");
+    let elsewhere = at.home.join("other.json");
+    for registry in [&at.dm.join("profiles.json"), &elsewhere] {
+        fs::write(registry, example).unwrap();
+    }
+    let mut cmd = at.cmd(&[], &url);
+    cmd.env("DARKMUX_PROFILES", &elsewhere);
+    let out = on_a_terminal(cmd, b"n\n2\nn\n", |cmd, terminal| {
+        cmd.stdin(terminal()).stdout(terminal()).stderr(terminal());
+    });
+    let line = out.lines().find(|l| l.contains(&format!("2) {url}"))).unwrap_or_else(|| panic!("{out}"));
+    assert!(!line.contains("picking it will"), "{line}");
+    assert!(out.contains("not recorded: DARKMUX_PROFILES points dispatch at"), "{out}");
+    assert_eq!(at.config(), PARTIAL_CONFIG, "{out}");
+    for registry in [&at.dm.join("profiles.json"), &elsewhere] {
+        assert_eq!(fs::read_to_string(registry).unwrap(), example, "{out}");
+    }
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_dry_run_with_engine_url_prints_what_the_run_changes_and_promises_no_question() {
+    let url = serve_one_model();
+    let at = PartialInstall::new();
+    let example = include_str!("../profiles.example.json");
+    fs::write(at.dm.join("profiles.json"), example.replace("<your-worker-model-id>", "m/one")).unwrap();
+    let out = stdout_of(&at.cmd(&["--engine-url", &url, "--dry-run"], &url).output().unwrap());
+    assert!(out.contains("a run would change its models without asking\n  it would remove the utility model binding (`"), "{out}");
+    assert!(!out.contains("would ask before any change to its models"), "{out}");
 }
 
 /// Why: #3962.

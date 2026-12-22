@@ -100,6 +100,12 @@ darkmux release.
   creates the config and still asks before it adds an engine or models to `profiles.json`.
   `--dry-run` also says a real run would ask before any change to the models when only the shipped
   utility model binding is left for `init` to change.
+- **`darkmux init` says exactly what it writes to `profiles.json` (#3962).** `--dry-run --engine-url`
+  names the model changes the run makes without a question, instead of saying it would ask. A question
+  names the profiles that still hold `<your-worker-model-id>`, and only those are filled; the file's
+  `_comment` stays as it is. A profile named `utility` is no longer taken for the utility model binding,
+  which could leave the file invalid. An edit that would not parse, or would change anything else, is
+  refused. The engine menu promises no write that `init` would then refuse.
 - **A server that ends a stream over a malformed tool call ends the turn, not the dispatch
   (#3839).** Genie 0.4.0 parses tool calls itself and, on a malformed one, sends an error
   event and ends the stream ("The model called 'read_file' which is not among the offered
