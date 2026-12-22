@@ -38,6 +38,17 @@ darkmux release.
   A run from before run manifest 1.4 carries `isolation: null`. The bundle is format 8 when any
   run recorded its isolation; a bundle of older runs only is the format it was, byte for byte. A
   site that reads up to 7 refuses an 8.
+- **A lab run records the Node darkmux picked for it (#3861).** Under Seatbelt or Landlock a workload
+  that declares no Node still runs darkmux's default managed Node, chosen from the project's own
+  `.nvmrc`, `.node-version` or `engines.node`. The run's manifest now records the exact build each
+  part got, as `isolation.default_runtimes` (`model` for the dispatch, `tests` for the verify command
+  and the grader's suite, a recorded regrade included), and `lab submit` shares it in `runtimes`, so
+  a Node 22 run and a Node 24 run no longer land in the same unknown bucket. A run that got two
+  builds of it shares neither, and `lab submit` says so. A build is named for the model or the tests
+  only when a process that got it started: a run in which no test command and no suite started is
+  marked `isolation.tests_never_started`, and `lab submit` shares no `tests` use for it. `lab grade
+  --record` refuses, before grading, a workload whose declared runtimes are no longer the run's,
+  naming the difference.
 - **A Docker lab run measures its declared runtimes in its image (#3832).** At `lab run`'s
   preflight, before any model loads, each runtime the workload declares is read in the image the
   run's work runs in (`node --version`, `python3 --version`, in a contained run). A version the
@@ -84,6 +95,14 @@ darkmux release.
 
 ### Fixed
 
+- **A sandbox that fails while it is being made leaves nothing behind (#3854).** Under Seatbelt and
+  Landlock, a write that failed partway (a full disk, a quota) could leave a state directory that
+  darkmux neither listed nor removed, and the name was refused as "exists" until it was deleted by
+  hand. The directory is now removed on such a failure, and under Landlock also when the sandbox
+  cannot record its start, as under Seatbelt.
+- **Sandbox messages name the sandbox and machine they are about (#3849).** The note that a workload's
+  pinned image is not used named Seatbelt under Landlock too, and a preview stopped for listening
+  beyond the loopback said "this Mac" on every machine.
 - **`darkmux init` asks before it changes an existing `config.json` (#3962).** Since 5.12 a re-run
   added every default setting the file lacked and said so afterwards. It now names them and asks on
   the terminal; a no, or an empty answer, leaves the file byte-identical. With no terminal to ask on

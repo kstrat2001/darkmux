@@ -64,9 +64,10 @@ const IPC_SEMAPHORE_PREFIXES: &[&str] = &["/mp-"];
 const IPC_SHARED_MEMORY_PREFIXES: &[&str] = &["/psm_"];
 
 /// `$1` the directory, `$2` the profile, `$3` the labels; 125 (Docker's "could not make it") when the name is taken.
+/// The profile first, so `remove` knows a directory whose prepare was killed: #3854.
 const PREPARE: &str = r#"d=$1
 mkdir -m 700 "$d" 2>/dev/null || { echo "seatbelt: sandbox $d exists" >&2; exit 125; }
-mkdir -m 700 "$d/tmp" && printf '%s' "$2" > "$d/profile.sb" && printf '%s' "$3" > "$d/labels" || exit 125
+printf '%s' "$2" > "$d/profile.sb" && mkdir -m 700 "$d/tmp" && printf '%s' "$3" > "$d/labels" || { rm -rf "$d"; exit 125; }
 "#;
 
 /// The attached launcher: records its pid, outlives the group's SIGTERM; its guard drains the group, then the session.
@@ -723,7 +724,7 @@ fi
         let args = vec![dir.to_string_lossy().into_owned(), Self::profile(policy, &dir), Self::labels(policy), start];
         let env = [("PATH".into(), DEFAULT_PATH.into()), (CREATED_ENV.into(), Self::env_file(policy, &dir))];
         let link = Self::link_step(policy, &dir);
-        let cmd = Self::script(&format!("{PREPARE}{link}{WRITE_CREATED}"), &args, &env);
+        let cmd = Self::script(&format!("{PREPARE}{link}{}", write_created(RM_DIR)), &args, &env);
         (cmd, handle)
     }
 
@@ -751,9 +752,14 @@ fi
 /// (#3848) Carries a created sandbox's environment file off every argv; not a [`CARRIED`] name.
 pub(crate) const CREATED_ENV: &str = "DARKMUX_SANDBOX_CREATED_ENV";
 
-/// (#3848) Owner-only `$d/env`, and `$4` to `$d/start.sh`; no environment file is left on a failure.
-pub(crate) const WRITE_CREATED: &str = r#"( umask 077 && printf '%s' "$DARKMUX_SANDBOX_CREATED_ENV" > "$d/env" ) && printf '%s' "$4" > "$d/start.sh" || { rm -f "$d/env"; exit 125; }
+/// (#3848) Owner-only `$d/env`, and `$4` to `$d/start.sh`; `{RM}` on a failure (#3854).
+const WRITE_CREATED: &str = r#"( umask 077 && printf '%s' "$DARKMUX_SANDBOX_CREATED_ENV" > "$d/env" ) && printf '%s' "$4" > "$d/start.sh" || { {RM}; exit 125; }
 "#;
+
+/// [`WRITE_CREATED`], with `rm` removing the backend's directory.
+pub(crate) fn write_created(rm: &str) -> String {
+    WRITE_CREATED.replace("{RM}", rm)
+}
 
 /// (#3848) Loads and removes `dir`'s environment file; a missing one is refused (125), since a failed `.` ends with 1.
 fn load_created(dir: &Path) -> String {

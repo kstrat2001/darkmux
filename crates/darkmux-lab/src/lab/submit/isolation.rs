@@ -2,6 +2,7 @@
 //! Its shape is in `docs/guide/lab.html`; what each key may claim is in #3860.
 
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const ISOLATION_SINCE: u64 = 8;
 pub const FROM_DARKMUX: &str = "darkmux";
@@ -30,12 +31,18 @@ pub fn isolation_from(manifest: &Value, workload: Option<&Value>, why: &mut Vec<
     let sandbox = sandbox_of(iso.get("sandbox").and_then(Value::as_str));
     let tests = tests_of(iso.get("tests").and_then(Value::as_str));
     let docker = sandbox == Some(docker());
+    let tested = tests.filter(|_| !tests_never_started(iso));
     json!({
         "sandbox": sandbox,
         "tests": tests,
         "image": if docker { image_of(iso, workload, why) } else { None },
-        "runtimes": runtimes_of(iso, sandbox, tests),
+        "runtimes": runtimes_of(iso, sandbox, tested, why),
     })
+}
+
+/// Absent on an older run, whose tests are taken to have run where it placed them. Why: #3861.
+fn tests_never_started(iso: &Value) -> bool {
+    iso.get("tests_never_started").and_then(Value::as_bool) == Some(true)
 }
 
 fn sandbox_of(value: Option<&str>) -> Option<&'static str> {
@@ -86,9 +93,9 @@ fn used_by(from: &str, sandbox: Option<&str>, tests: Option<&str>) -> Vec<&'stat
     parts
 }
 
-/// Only runtimes the workload declares are recorded, so an empty list means none recorded, never none used.
-/// Why: #3860, #3861.
-fn runtimes_of(iso: &Value, sandbox: Option<&str>, tests: Option<&str>) -> Vec<Value> {
+/// An empty list means none recorded, never none used: an image's undeclared runtimes and the host's own tools are
+/// not recorded. Why: #3860, #3861.
+fn runtimes_of(iso: &Value, sandbox: Option<&str>, tests: Option<&str>, why: &mut Vec<String>) -> Vec<Value> {
     let mut out = Vec::new();
     for (key, from) in [("runtimes", FROM_DARKMUX), ("image_runtimes", FROM_IMAGE)] {
         let parts = used_by(from, sandbox, tests);
@@ -103,7 +110,44 @@ fn runtimes_of(iso: &Value, sandbox: Option<&str>, tests: Option<&str>) -> Vec<V
                 .filter_map(|(name, v)| Some(entry(name, v.as_str()?, from, &parts))),
         );
     }
+    out.extend(default_runtimes_of(iso, &used_by(FROM_DARKMUX, sandbox, tests), why));
     out
+}
+
+#[derive(Default)]
+struct Got<'a> {
+    versions: BTreeSet<&'a str>,
+    parts: Vec<&'static str>,
+}
+
+/// Each names only the parts that got it. Why: #3861.
+fn default_runtimes_of(iso: &Value, served: &[&'static str], why: &mut Vec<String>) -> Vec<Value> {
+    let mut found: BTreeMap<&str, Got> = BTreeMap::new();
+    for &part in served {
+        let builds = iso.get("default_runtimes").and_then(|d| d.get(part)).and_then(Value::as_object);
+        for (name, versions) in builds.into_iter().flatten() {
+            let got = found.entry(name).or_default();
+            got.versions.extend(versions.as_array().into_iter().flatten().filter_map(Value::as_str));
+            got.parts.push(part);
+        }
+    }
+    found.iter().filter_map(|(name, got)| one_build(name, got, why)).collect()
+}
+
+/// The site takes one build of a runtime from one source, so a run that got two names neither. Why: #3861.
+fn one_build(name: &str, got: &Got, why: &mut Vec<String>) -> Option<Value> {
+    let versions: Vec<&str> = got.versions.iter().copied().collect();
+    match versions[..] {
+        [] => None,
+        [version] => Some(entry(name, version, FROM_DARKMUX, &got.parts)),
+        _ => {
+            why.push(format!(
+                "isolation.runtimes leaves out {name}: the run got more than one build of it ({}), and a bundle names one",
+                versions.join(", ")
+            ));
+            None
+        }
+    }
 }
 
 fn entry(name: &str, version: &str, from: &str, used_by: &[&str]) -> Value {

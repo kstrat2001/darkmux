@@ -43,14 +43,15 @@ const DEVICES: &[&str] = &["/dev/null", "/dev/zero", "/dev/full", "/dev/random",
 pub use crate::seatbelt::STATE_DIR_ENV;
 
 /// `$1` the directory, `$2` the rules, `$3` the labels; 125 (Docker's "could not make it") when the name is taken.
+/// The rules first, so `remove` knows a directory whose prepare was killed: #3854.
 const PREPARE: &str = r#"d=$1
 mkdir -m 700 "$d" 2>/dev/null || { echo "landlock: sandbox $d exists" >&2; exit 125; }
-mkdir -m 700 "$d/tmp" "$d/root" && printf '%s' "$2" > "$d/rules" && printf '%s' "$3" > "$d/labels" || exit 125
+printf '%s' "$2" > "$d/rules" && mkdir -m 700 "$d/tmp" "$d/root" && printf '%s' "$3" > "$d/labels" || { rm -rf "$d"; exit 125; }
 "#;
 
-/// The attached launcher; one that cannot record its start removes a created sandbox's environment file: #3848.
+/// The attached launcher; one that cannot record its start removes the sandbox's directory: #3848, #3854.
 const LAUNCH: &str = r#"helper=$1; shift
-echo $$ > "$d/pid" && sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > "$d/started" || { rm -f "$d/env"; exit 125; }
+echo $$ > "$d/pid" && sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > "$d/started" || { rm -rf "$d"; exit 125; }
 trap : TERM INT HUP
 [ -n "$1" ] || { echo "landlock: no program to run (a policy needs an entrypoint)" >&2; rm -rf "$d"; exit 125; }
 "$helper" __darkmux-landlock "$d" "$@"
@@ -400,7 +401,7 @@ impl SandboxBackend for LandlockBackend {
         let start = format!("exec {SH} -c {} sh {}\n", sh_quote(&format!("d=$1; shift\n{LAUNCH}")), join(launch_args.iter().map(|a| sh_quote(a))));
         let args = vec![dir.to_string_lossy().into_owned(), rules, Self::labels(policy), start];
         let vars = [("PATH".into(), DEFAULT_PATH.into()), (crate::seatbelt::CREATED_ENV.into(), env)];
-        let cmd = Self::script(&format!("{PREPARE}{}", crate::seatbelt::WRITE_CREATED), &args, &vars);
+        let cmd = Self::script(&format!("{PREPARE}{}", crate::seatbelt::write_created(r#"rm -rf "$d""#)), &args, &vars);
         (cmd, handle)
     }
 
@@ -659,15 +660,19 @@ mod tests {
         assert_eq!(after, [("K".to_string(), "a\nb".to_string())]);
     }
 
-    /// Why: #3848.
+    /// Why: #3848, #3854.
     #[test]
-    fn a_launcher_that_cannot_start_leaves_no_environment_file() {
-        let d = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir(d.path().join("pid")).unwrap();
-        std::fs::write(d.path().join("env"), "K=v\n").unwrap();
-        let out = Command::new(SH).arg("-c").arg(format!("d=$1; shift\n{LAUNCH}")).args(["sh", &d.path().to_string_lossy(), "/nonexistent-helper", "/bin/echo"]).output().unwrap();
-        assert_eq!(out.status.code(), Some(125), "{out:?}");
-        assert!(!d.path().join("env").exists(), "the environment file outlived the launcher");
+    fn a_created_sandbox_that_cannot_record_its_start_leaves_no_directory() {
+        for blocked in ["pid", "started"] {
+            let root = tempfile::TempDir::new().unwrap();
+            let d = root.path().join("darkmux-created");
+            std::fs::create_dir_all(d.join(blocked)).unwrap();
+            std::fs::write(d.join("rules"), "net none\n").unwrap();
+            std::fs::write(d.join("env"), "K=v\n").unwrap();
+            let out = Command::new(SH).arg("-c").arg(format!("d=$1; shift\n{LAUNCH}")).args(["sh", &d.to_string_lossy(), "/nonexistent-helper", "/bin/echo"]).output().unwrap();
+            assert_eq!(out.status.code(), Some(125), "{blocked}: {out:?}");
+            assert!(!d.exists(), "{blocked} blocked: the directory outlived the launcher");
+        }
     }
 
     #[test]
@@ -877,6 +882,58 @@ mod tests {
         assert!(theirs.join("src").is_dir(), "a remove deleted a directory it did not write");
         sh(format!("d=$1\n{}", remove_script()), &ours);
         assert!(!ours.exists(), "a remove left its own sandbox");
+    }
+
+    /// Why: #3854.
+    #[test]
+    #[serial_test::serial]
+    fn a_sandbox_that_fails_before_its_program_starts_leaves_no_directory() {
+        let _state = StateDir::new();
+        let bin = tempfile::TempDir::new().unwrap();
+        let mut wrong = Vec::new();
+        for (verb, blocked) in [("run", "rules"), ("run", "tmp"), ("run", "labels"), ("run", "pid"), ("run", "started"), ("create", "rules"), ("create", "tmp"), ("create", "labels"), ("create", "env"), ("create", "start.sh")] {
+            let p = policy(Vec::new(), Network::None);
+            let (mut cmd, _) = if verb == "run" { LandlockBackend.run(&p) } else { LandlockBackend.create(&p) };
+            cmd.env("PATH", crate::shells::path_with_mkdir(bin.path(), &format!("/bin/mkdir \"$3/{blocked}\""), ":"));
+            let out = cmd.output().unwrap();
+            let d = dir_of(&p.name).unwrap();
+            if out.status.code() != Some(125) || d.exists() {
+                wrong.push(format!("{verb} with {blocked} blocked: {:?}, directory left: {}", out.status.code(), d.exists()));
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Why: #3854. SIGKILL runs no cleanup, so the directory must already be one `remove` knows.
+    #[test]
+    #[serial_test::serial]
+    fn a_prepare_that_is_killed_leaves_a_directory_remove_clears() {
+        let _state = StateDir::new();
+        let bin = tempfile::TempDir::new().unwrap();
+        let p = policy(Vec::new(), Network::None);
+        let d = dir_of(&p.name).unwrap();
+        let (mut cmd, handle) = LandlockBackend.create(&p);
+        let out = cmd.env("PATH", crate::shells::path_with_mkdir(bin.path(), ":", "kill -KILL $PPID; exit 1")).output().unwrap();
+        assert!(out.status.code().is_none() && d.is_dir(), "the probe did not cut the prepare short: {out:?}");
+        assert!(LandlockBackend.remove(&handle).status().unwrap().success());
+        assert!(!d.exists(), "remove left the directory");
+    }
+
+    /// Why: #3854.
+    #[test]
+    #[serial_test::serial]
+    fn a_taken_name_is_refused_with_its_directory_kept() {
+        let _state = StateDir::new();
+        let p = policy(Vec::new(), Network::None);
+        let d = dir_of(&p.name).unwrap();
+        std::fs::create_dir_all(d.join("tmp/work")).unwrap();
+        for (mut cmd, _) in [LandlockBackend.run(&p), LandlockBackend.create(&p)] {
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(125), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("exists"), "{out:?}");
+            assert!(d.join("tmp/work").is_dir(), "deleted another sandbox's directory");
+        }
     }
 
     #[test]

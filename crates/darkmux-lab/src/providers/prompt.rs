@@ -67,7 +67,7 @@ impl WorkloadProvider for PromptProvider {
         if one_call {
             write_one_call_trajectory(&dispatched.stdout, route.system_chars, prompt.chars().count(), run_dir, now_ms());
         }
-        let rec = recorded(loaded, one_call, sandbox.map(|s| s.kind), &dispatched.stdout, &route);
+        let rec = recorded(loaded, one_call, sandbox.map(|s| s.kind), &dispatched, &route);
         let inputs = FinishInputs {
             loaded,
             run_dir,
@@ -276,11 +276,12 @@ fn prompt_isolation(
 }
 
 /// Silent for a one-call dispatch: it ran in no sandbox, so the note would be false. Why: #3825.
-fn image_note(isolation: &crate::lab::manifest::RunIsolation, one_call: bool) -> Option<String> {
+fn image_note(isolation: &crate::lab::manifest::RunIsolation, one_call: bool, sandbox: Option<darkmux_sandbox::BackendKind>) -> Option<String> {
     if one_call {
         return None;
     }
-    isolation.image_not_used.as_deref().map(darkmux_crew::contained_command::image_not_used_note)
+    let (image, kind) = isolation.image_not_used.as_deref().zip(sandbox)?;
+    Some(darkmux_crew::contained_command::image_not_used_note(image, kind))
 }
 
 struct Recorded {
@@ -298,19 +299,21 @@ fn recorded(
     loaded: &LoadedWorkload,
     one_call: bool,
     kind: std::result::Result<darkmux_sandbox::BackendKind, String>,
-    stdout: &str,
+    d: &Dispatched,
     route: &OneCallFacts,
 ) -> Recorded {
+    let sandbox = kind.as_ref().ok().copied();
     let on_host = !one_call && kind.as_ref().is_ok_and(|k| k.on_host());
     let isolation = crate::lab::manifest::RunIsolation {
         runtimes: crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, on_host),
         image_runtimes: crate::lab::runtimes::measured(loaded, ran_in_an_image(one_call, &kind)),
+        default_runtimes: crate::lab::runtimes::undeclared_by_model(&loaded.manifest.workload.runtimes, &d.runtimes),
         ..prompt_isolation(loaded.manifest.workload.image.as_deref(), one_call, kind)
     };
     Recorded {
-        image_note: image_note(&isolation, one_call),
+        image_note: image_note(&isolation, one_call, sandbox),
         isolation,
-        effort: effort_of(stdout).filter(|_| one_call),
+        effort: effort_of(&d.stdout).filter(|_| one_call),
         reply_cap: route.reply_cap.filter(|_| one_call),
         n_ctx: route.n_ctx.filter(|_| one_call),
         prompt_tokens_counted: route.prompt_tokens_counted.filter(|_| one_call),
@@ -409,7 +412,7 @@ fn dispatch_via_internal(
     opts: darkmux_crew::dispatch::DispatchOpts,
 ) -> Result<(Dispatched, Option<std::path::PathBuf>)> {
     let result = darkmux_crew::dispatch::dispatch(opts).context("internal-runtime dispatch via lab harness")?;
-    Ok((Dispatched { exit_code: result.exit_code, stdout: result.stdout, stderr: result.stderr }, result.out_dir))
+    Ok(Dispatched::of(result))
 }
 
 /// The dispatch's out dir is a temp dir; the run's numbers are read from this copy. Why: #364.
@@ -882,7 +885,7 @@ mod tests {
         for (i, (exit_code, stdout, ok, escalation, errored)) in cases.into_iter().enumerate() {
             let run_dir = tmp.path().join(format!("run{i}"));
             fs::create_dir_all(&run_dir).unwrap();
-            let d = Dispatched { exit_code, stdout: stdout.into(), stderr: "boom".into() };
+            let d = Dispatched { exit_code, stdout: stdout.into(), stderr: "boom".into(), runtimes: Default::default() };
             let r = finish_run(&FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None }, &d).unwrap();
             assert_eq!(r.ok, ok, "case {i}");
             assert_eq!(r.escalation.as_deref(), escalation, "case {i}");
@@ -981,7 +984,7 @@ mod tests {
         let loaded = make_loaded(spec_expecting(serde_json::json!({"a": "1", "b": "2", "c": "3"})), tmp.path().to_path_buf());
         let run_dir = tmp.path().join("structured");
         fs::create_dir_all(&run_dir).unwrap();
-        let d = Dispatched { exit_code: 0, stdout: envelope(r#"{"a": "1", "b": "x", "c": "3"}"#), stderr: String::new() };
+        let d = Dispatched { exit_code: 0, stdout: envelope(r#"{"a": "1", "b": "x", "c": "3"}"#), stderr: String::new(), runtimes: Default::default() };
         let inputs = FinishInputs {
             loaded: &loaded,
             run_dir: &run_dir,
@@ -1009,7 +1012,7 @@ mod tests {
         let plain = make_loaded(spec_with_prompt("x"), tmp.path().to_path_buf());
         let run_dir = tmp.path().join("plain");
         fs::create_dir_all(&run_dir).unwrap();
-        let d = Dispatched { exit_code: 0, stdout: envelope("hi"), stderr: String::new() };
+        let d = Dispatched { exit_code: 0, stdout: envelope("hi"), stderr: String::new(), runtimes: Default::default() };
         let inputs = FinishInputs { loaded: &plain, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None };
         finish_run(&inputs, &d).unwrap();
         let m = manifest_of(&run_dir);
@@ -1038,7 +1041,7 @@ mod tests {
                 format!("{{\"type\":\"model.completed\",\"seq\":1,\"ts\":1,\"finish_reason\":\"{finish}\"}}\n"),
             )
             .unwrap();
-            let d = Dispatched { exit_code: 0, stdout: stdout.clone(), stderr: String::new() };
+            let d = Dispatched { exit_code: 0, stdout: stdout.clone(), stderr: String::new(), runtimes: Default::default() };
             let inputs = FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None };
             let r = finish_run(&inputs, &d).unwrap();
             assert_eq!(r.verify.unwrap().details, want, "finish_reason {finish:?}");
@@ -1301,7 +1304,7 @@ mod tests {
 
         let loaded = make_loaded(spec_with_prompt("x"), tmp.path().to_path_buf());
         let profile = darkmux_types::Profile::default();
-        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new() };
+        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new(), runtimes: Default::default() };
         finish_run(
             &FinishInputs {
                 loaded: &loaded,
@@ -1410,6 +1413,8 @@ mod tests {
             extras: Default::default(),
             runtimes: Default::default(),
             image_runtimes: Default::default(),
+            default_runtimes: Default::default(),
+            tests_never_started: false,
             sandbox: sandbox.map(str::to_string),
             tests: None,
             image_not_used: image_not_used.map(str::to_string),
@@ -1426,7 +1431,7 @@ mod tests {
         let loaded = make_loaded(spec_with_prompt("x"), tmp.path().to_path_buf());
         let profile = darkmux_types::Profile::default();
         let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
-        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new() };
+        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new(), runtimes: Default::default() };
         let inputs = FinishInputs {
             loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1,
             reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[],
@@ -1441,13 +1446,14 @@ mod tests {
     #[test]
     fn only_a_sandboxed_prompt_dispatch_announces_an_unused_image() {
         use darkmux_sandbox::BackendKind;
-        let note = darkmux_crew::contained_command::image_not_used_note("node:22");
-        let seatbelt = prompt_isolation(Some("node:22"), false, Ok(BackendKind::Seatbelt));
-        assert_eq!(image_note(&seatbelt, false), Some(note));
+        for kind in [BackendKind::Seatbelt, BackendKind::Landlock] {
+            let note = darkmux_crew::contained_command::image_not_used_note("node:22", kind);
+            assert_eq!(image_note(&prompt_isolation(Some("node:22"), false, Ok(kind)), false, Some(kind)), Some(note));
+        }
         let one_call = prompt_isolation(Some("node:22"), true, Ok(BackendKind::Seatbelt));
-        assert_eq!(image_note(&one_call, true), None, "one call: no sandbox to speak of");
+        assert_eq!(image_note(&one_call, true, Some(BackendKind::Seatbelt)), None, "one call: no sandbox to speak of");
         let docker = prompt_isolation(Some("node:22"), false, Ok(BackendKind::Docker));
-        assert_eq!(image_note(&docker, false), None, "Docker used the image");
+        assert_eq!(image_note(&docker, false, Some(BackendKind::Docker)), None, "Docker used the image");
     }
 
     /// Why: #3397, #3825, #3832.
@@ -1462,31 +1468,39 @@ mod tests {
         loaded.image_runtimes = [("node".to_string(), "24.1.0".to_string())].into();
         let route = OneCallFacts { reply_cap: Some(700), system_chars: 9, n_ctx: Some(4096), prompt_tokens_counted: Some(600) };
         let stdout = serde_json::json!({"result": "stop", "metrics": {"reasoning_effort": "high"}}).to_string();
+        let mut d = Dispatched { exit_code: 0, stdout, stderr: String::new(), runtimes: Default::default() };
         let here = crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, true);
         let platform = darkmux_platform::current().node_release_platform();
         assert_eq!(here.is_empty(), platform.is_none(), "darkmux supplies Node 24 on {platform:?}");
 
-        let one = recorded(&loaded, true, Ok(BackendKind::Seatbelt), &stdout, &route);
+        let one = recorded(&loaded, true, Ok(BackendKind::Seatbelt), &d, &route);
         assert_eq!(one.effort.as_deref(), Some("high"));
         assert_eq!((one.reply_cap, one.n_ctx, one.prompt_tokens_counted), (Some(700), Some(4096), Some(600)));
         assert_eq!(one.isolation, prompt_isolation(Some("node:22"), true, Ok(BackendKind::Seatbelt)), "no runtimes either");
         assert_eq!(one.image_note, None);
 
-        let seatbelt = recorded(&loaded, false, Ok(BackendKind::Seatbelt), &stdout, &route);
+        let seatbelt = recorded(&loaded, false, Ok(BackendKind::Seatbelt), &d, &route);
         assert_eq!(seatbelt.effort, None, "a container's runtime sends no effort");
         assert_eq!((seatbelt.reply_cap, seatbelt.n_ctx, seatbelt.prompt_tokens_counted), (None, None, None));
         assert_eq!(seatbelt.isolation.runtimes, here, "darkmux supplied them on the host");
         assert!(seatbelt.isolation.image_runtimes.is_empty(), "no image ran");
         assert_eq!(seatbelt.isolation.sandbox.as_deref(), Some("seatbelt"));
-        assert_eq!(seatbelt.image_note, Some(darkmux_crew::contained_command::image_not_used_note("node:22")));
+        assert_eq!(seatbelt.image_note, Some(darkmux_crew::contained_command::image_not_used_note("node:22", BackendKind::Seatbelt)));
 
-        let docker = recorded(&loaded, false, Ok(BackendKind::Docker), &stdout, &route);
+        let docker = recorded(&loaded, false, Ok(BackendKind::Docker), &d, &route);
         assert!(docker.isolation.runtimes.is_empty(), "the image supplied them");
         assert_eq!(docker.isolation.image_runtimes, loaded.image_runtimes);
         assert_eq!(docker.image_note, None);
 
-        let refused = recorded(&loaded, false, Err("refused".into()), &stdout, &route);
+        let refused = recorded(&loaded, false, Err("refused".into()), &d, &route);
         assert!(refused.isolation.runtimes.is_empty() && refused.isolation.image_runtimes.is_empty());
+
+        d.runtimes = [("node".to_string(), "26.13.1".to_string())].into();
+        let declared = recorded(&loaded, false, Ok(BackendKind::Seatbelt), &d, &route);
+        assert!(declared.isolation.default_runtimes.is_empty(), "a declared runtime is in `runtimes`");
+        loaded.manifest.workload.runtimes.clear();
+        let undeclared = recorded(&loaded, false, Ok(BackendKind::Seatbelt), &d, &route);
+        assert_eq!(serde_json::json!(undeclared.isolation.default_runtimes), serde_json::json!({"model": {"node": ["26.13.1"]}}));
     }
 
     #[test]
@@ -1497,7 +1511,7 @@ mod tests {
         let loaded = make_loaded(spec_with_prompt("x"), tmp.path().to_path_buf());
         let profile = darkmux_types::Profile::default();
         let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
-        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new() };
+        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new(), runtimes: Default::default() };
         let inputs = FinishInputs {
             loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1,
             reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None,

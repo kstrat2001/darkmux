@@ -120,6 +120,7 @@ pub(crate) fn dispatch_as_crew_of_one_with(
                 stdout: raw.stdout,
                 stderr: raw.stderr,
                 session_id: raw.session_id,
+                runtimes: Default::default(),
                 execution: raw.execution_id,
                 out_dir: raw.out_dir,
                 // The packed step output carries the envelope, not the fold.

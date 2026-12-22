@@ -446,6 +446,16 @@ pub(crate) mod shells {
         cmd
     }
 
+    /// A `PATH` whose `mkdir` runs `then` after making a sandbox's directory `$3`, and `at_tmp` before its `tmp`. Why: #3854.
+    pub(crate) fn path_with_mkdir(bin: &Path, then: &str, at_tmp: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = bin.join("mkdir");
+        let body = format!("#!/bin/sh\ncase $3 in */tmp) {at_tmp};; esac\n/bin/mkdir \"$@\" || exit 1\ncase $3 in */tmp) ;; *) {then};; esac\n");
+        std::fs::write(&stub, body).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        format!("{}:/usr/bin:/bin", bin.display())
+    }
+
     /// Why: #3946.
     pub(crate) struct Reaped {
         pub(crate) pid: u32,

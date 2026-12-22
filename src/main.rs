@@ -2018,6 +2018,7 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             session_id: test_session("s"),
+            runtimes: Default::default(),
             execution: Some(execution.clone()),
             out_dir: None,
             trajectory: None,

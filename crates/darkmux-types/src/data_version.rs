@@ -33,7 +33,7 @@ pub const STEP_SCHEMA_VERSION: &str = "1.0";
 /// The `resume_origin` sidecar a resumed run writes. Why: #3112.
 pub const RESUME_ORIGIN_SCHEMA_VERSION: &str = "1.1";
 /// A lab run's `manifest.json`, beside each provider's own `schema_version`.
-/// Why: #3112, #3397, #3831, #3832.
+/// Why: #3112, #3397, #3831, #3832, #3861.
 pub const RUN_MANIFEST_SCHEMA_VERSION: &str = "1.5";
 /// The key the lab run manifest's shared marker lives under.
 pub const RUN_MANIFEST_KEY: &str = "manifest_schema_version";
