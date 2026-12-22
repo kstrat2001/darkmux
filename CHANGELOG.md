@@ -165,6 +165,12 @@ darkmux release.
 
 ### Security
 
+- **A hosted call never sends its API key through a proxy in clear (#3963).** With `http_proxy` or
+  `ALL_PROXY` set, a call to an `http://` endpoint with `auth` (or with a user and password in its
+  URL) went through that proxy, which could read the key. Such a call now goes straight to the
+  endpoint. https calls and calls with no key still use the proxy. If the endpoint is reachable only
+  through the proxy, the call now fails to connect, and the error says why no proxy was used and
+  that an `https://` URL uses it. Errors for a failed call no longer show a user and password from the URL.
 - **Behavior change: mission ids are held to `[a-z0-9_-]`, at most 128 characters (#3741).** A grown
   task's id comes from a step's output, and one holding `/` and `..` wrote its records outside the
   mission directory. A mission config's own id and its phase, task and step ids, the ids a `grow`

@@ -2747,7 +2747,8 @@ pub(crate) fn remote_chat_completion(
             darkmux_types::interrupt::sleep(std::time::Duration::from_secs(delay));
         }
         if darkmux_types::interrupt::is_set() {
-            anyhow::bail!("{}: the request to {url} was not sent", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL);
+            let shown = crate::hosted_proxy::shown_url(url);
+            anyhow::bail!("{}: the request to {shown} was not sent", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL);
         }
         let attempt = remote_chat_attempt(url, auth_header, body, timeout_seconds, progress.as_deref_mut());
         match attempt.map_err(|e| without_key(e, &key)) {
@@ -2889,6 +2890,8 @@ fn remote_chat_attempt(
         std::env::temp_dir().join(format!("darkmux-remote-{}-{}.curl", std::process::id(), n));
     let mut cfg = String::new();
     cfg.push_str(&format!("url = \"{}\"\n", esc(url)));
+    let key_in_clear = crate::hosted_proxy::sends_key_in_clear(url, auth_header.is_some());
+    cfg.push_str(crate::hosted_proxy::noproxy_line(key_in_clear));
     cfg.push_str("request = \"POST\"\n");
     cfg.push_str("header = \"Content-Type: application/json\"\n");
     if let Some((h, v)) = auth_header {
@@ -2963,7 +2966,7 @@ fn remote_chat_attempt(
     let response = std::fs::read(&body_path).unwrap_or_default();
     let _ = std::fs::remove_file(&body_path);
     let out = result.map_err(HostedCallError::Other)?;
-    if let Some(e) = failed_curl_exit(url, &out, silenced) {
+    if let Some(e) = failed_curl_exit(url, &out, silenced, key_in_clear) {
         return Err(e);
     }
     let status = String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().ok();
@@ -3002,13 +3005,19 @@ fn finish_keyed_reply(
     })
 }
 
-fn failed_curl_exit(url: &str, out: &std::process::Output, silenced: Option<Duration>) -> Option<HostedCallError> {
+fn failed_curl_exit(
+    url: &str,
+    out: &std::process::Output,
+    silenced: Option<Duration>,
+    key_in_clear: bool,
+) -> Option<HostedCallError> {
+    let shown = crate::hosted_proxy::shown_url(url);
     // (#2462) Only on a failed exit: a child killed by darkmux's own reap watchdog must not read as the endpoint
     // breaking. A successful reply is never reclassified.
     if darkmux_types::interrupt::is_set() && !out.status.success() {
         return Some(HostedCallError::Other(anyhow!(
             "hosted dispatch {} (SIGINT/SIGTERM/SIGHUP): \
-             the request to {url} was killed mid-flight",
+             the request to {shown} was killed mid-flight",
             darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL
         )));
     }
@@ -3017,12 +3026,15 @@ fn failed_curl_exit(url: &str, out: &std::process::Output, silenced: Option<Dura
     }
     // (#3296) darkmux ended a silent stream itself: say so. A curl that finished cleanly first keeps its reply.
     if let Some(limit) = silenced {
-        return Some(silent_stream_error(url, limit));
+        return Some(silent_stream_error(&shown, limit));
     }
     let exit = out.status.code().unwrap_or(-1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let env = |name: &str| std::env::var(name).ok();
+    let note = crate::hosted_proxy::skipped_note(key_in_clear, exit, &stderr, &env);
     Some(HostedCallError::Other(failure(
         curl_failure_kind(exit),
-        describe_curl_failure(url, exit, &String::from_utf8_lossy(&out.stderr)),
+        format!("{}{note}", describe_curl_failure(&shown, exit, &stderr)),
     )))
 }
 
