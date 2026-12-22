@@ -1069,10 +1069,10 @@ impl Drop for LeakGuard {
 }
 
 /// (#3834) One System V test at a time across processes: a `mkdir` lock, stale after 5 minutes.
-struct SystemVLock(std::path::PathBuf);
+pub(super) struct SystemVLock(std::path::PathBuf);
 
 impl SystemVLock {
-    fn take() -> Self {
+    pub(super) fn take() -> Self {
         let dir = std::env::temp_dir().join("darkmux-sandbox-system-v-tests.lock");
         loop {
             if std::fs::create_dir(&dir).is_ok() {
