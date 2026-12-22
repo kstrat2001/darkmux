@@ -239,13 +239,20 @@ impl SeatbeltBackend {
     /// (only for a policy that needs them).
     fn profile_with(policy: &SandboxPolicy, dir: &Path, listening: impl FnOnce() -> Option<Vec<u16>>) -> String {
         let mut p = String::from("(version 1)\n(deny default)\n");
-        p.push_str("(allow process-fork)\n(allow process-exec)\n");
+        // Why: #3870.
+        p.push_str("(allow process-fork)\n(allow process-exec)\n(deny process-exec (literal \"/bin/launchctl\"))\n");
         // Denied so launchd refuses `print`, `blame` and `dumpstate` (the default deny does not hold it): #3864.
         // First, so the same-sandbox allow wins.
         p.push_str("(allow signal (target same-sandbox))\n(deny process-info*)\n(allow process-info* (target same-sandbox))\n");
         // Every sysctl but `kern.proc*` (another process's arguments and environment, the process table): #3864.
         p.push_str("(allow sysctl-read)\n(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))\n(allow pseudo-tty)\n(allow file-ioctl)\n");
         p.push_str(&Self::ipc_and_mach_rules());
+        // Why: #3867.
+        p.push_str("(deny syscall-unix (syscall-number SYS_msgget SYS_msgsys))\n");
+        if !policy.local_server {
+            // Why: #3867.
+            p.push_str("(deny syscall-unix (syscall-number SYS_shmget SYS_semget SYS_shmsys SYS_semsys))\n");
+        }
         p.push_str(&format!("(allow file-read-metadata {})\n", join(Self::ancestors(policy, dir).iter().map(|a| format!("(literal {})", quote(&a.to_string_lossy()))))));
         let system = std::iter::once("(literal \"/\")".to_string()).chain(SYSTEM_READ.iter().map(|s| subpath(Path::new(s))));
         p.push_str(&format!("(allow file-read* {})\n", join(system)));
@@ -260,6 +267,9 @@ impl SeatbeltBackend {
                 p.push_str(&format!("(allow file-read* (literal {}))\n", quote(&canonical(Path::new(program)).to_string_lossy())));
             }
         }
+        // After system reads, mounts and entrypoint so a sandbox cannot copy `/bin/launchctl` to a writable
+        // path and exec the copy (macOS 15 runs a copied binary with its signature intact): #3870.
+        p.push_str("(deny file-read-data (literal \"/bin/launchctl\"))\n");
         match policy.network {
             // `localhost` binds match every local address, so no bind is held to the loopback: #3559.
             // No unix socket but the resolver's, never the Docker daemon's: #3553.
