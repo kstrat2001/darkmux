@@ -5529,151 +5529,103 @@ fn read_full_http_response(stream: &mut std::net::TcpStream) -> Vec<u8> {
     data
 }
 
-/// Core implementation that takes host/port so tests can inject mock servers.
 fn check_daemon_reachable_impl(host: &str, port: u16) -> Check {
-    let addr = format!("{}:{}", host, port);
+    fetch_health(&format!("{host}:{port}"))
+        .map_or_else(|unanswered| unanswered, |response| health_answer_row(host, port, &response))
+}
 
-    // Use a short timeout since this is local loopback.
-    //
-    // (#2765) A literal IP parses directly; a NAME (`localhost`, a
-    // `.tailnet.ts.net` host) needs resolution. Before the bind address
-    // became configurable every caller passed `127.0.0.1`, so the parse
-    // could not fail; now an operator may legitimately write
-    // `serve.bind: "localhost"`, and reporting their own config back as
-    // "invalid address" would be a false Warn about a working daemon.
-    let addr_parsed = match addr.parse() {
-        Ok(a) => a,
-        Err(_) => {
-            use std::net::ToSocketAddrs;
-            match addr.to_socket_addrs().ok().and_then(|mut it| it.next()) {
-                Some(a) => a,
-                None => {
-                    return Check {
-                        name: DAEMON_CHECK_NAME.into(),
-                        status: Status::Warn,
-                        message: format!("invalid address {}", addr),
-                        hint: None,
-                    };
-                }
-            }
-        }
-    };
+fn daemon_reachable_warning(message: String, hint: Option<String>) -> Check {
+    Check { name: DAEMON_CHECK_NAME.into(), status: Status::Warn, message, hint }
+}
 
-    let mut stream = match std::net::TcpStream::connect_timeout(
-        &addr_parsed,
-        std::time::Duration::from_millis(500),
-    ) {
-        Ok(s) => s,
-        Err(_e) => {
-            return Check {
-                name: DAEMON_CHECK_NAME.into(),
-                status: Status::Warn,
-                message: format!("daemon not reachable at {} (connection refused)", addr),
-                hint: Some(
-                    "run `darkmux serve` to start the daemon for live viewing features".into(),
-                ),
-            };
-        }
-    };
+fn start_daemon_hint() -> Option<String> {
+    Some("run `darkmux serve` to start the daemon for live viewing features".into())
+}
 
-    // Set read/write timeouts for the HTTP exchange. If the OS won't
-    // honor them (rare on macOS/Linux but possible on stripped builds
-    // or unusual sockets), bail with Warn rather than risk a hang in
-    // the subsequent stream.read() — this is the surface area #104
-    // review flagged ("silent error on stream timeout configuration").
-    let to = std::time::Duration::from_millis(1000);
-    if stream.set_read_timeout(Some(to)).is_err() || stream.set_write_timeout(Some(to)).is_err() {
-        return Check {
-            name: DAEMON_CHECK_NAME.into(),
-            status: Status::Warn,
-            message: format!(
-                "daemon at {} answered TCP but the probe couldn't set socket timeouts — skipping read to avoid hang",
-                addr
-            ),
-            hint: Some(
-                "system may not support socket timeouts on this socket type; probe will work after daemon restart or OS update"
-                    .into(),
-            ),
-        };
-    }
-
-    // Send minimal HTTP/1.1 request.
-    let request = format!(
-        "GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        addr
-    );
+/// The whole `/health` response, or the row saying why there is none.
+fn fetch_health(addr: &str) -> std::result::Result<String, Check> {
+    let mut stream = connect_to_daemon(addr)?;
+    let request = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).ok();
-    stream.flush().ok(); // Ensure the request is sent
+    stream.flush().ok();
 
-    // (#1665 review CONSIDER 3) Read the FULL response, not just whatever
-    // fit in one TCP segment — see `read_full_http_response`'s doc for the
-    // headers-then-body-later gap this closes.
     let data = read_full_http_response(&mut stream);
-    let n = data.len();
-    let response = String::from_utf8_lossy(&data);
-    if n == 0 {
-        return Check {
-            name: DAEMON_CHECK_NAME.into(),
-            status: Status::Warn,
-            message: format!("daemon at {} not responding to HTTP", addr),
-            hint: Some("run `darkmux serve` to start the daemon for live viewing features".into()),
-        };
+    if data.is_empty() {
+        return Err(daemon_reachable_warning(
+            format!("daemon at {addr} not responding to HTTP"),
+            start_daemon_hint(),
+        ));
     }
+    Ok(String::from_utf8_lossy(&data).into_owned())
+}
 
-    if response.starts_with("HTTP/1.1 200") && response_names_darkmux(&response) {
-        // Surface WHERE to open the viewer, not just that the daemon answers:
-        // the loopback URL (this machine) + the tailnet URL (phone / other
-        // tailnet device) when `tailscale serve` is proxying to this daemon.
-        let mut message = format!("reachable · viewer http://{addr}/");
-        if let Some(tn) = tailnet_viewer_url(host, port) {
-            message.push_str(&format!(" · phone {tn}"));
-        }
-        Check {
-            name: DAEMON_CHECK_NAME.into(),
-            status: Status::Pass,
-            message,
-            hint: None,
-        }
-    } else if response.starts_with("HTTP/1.1 200") {
-        // (#1665) A 200 alone is not identity: anything answering on this
-        // port with a 200 — a dev server, a stray `python -m http.server`,
-        // another operator's process that happened to grab 8765 — used to
-        // read as "the viewer is reachable" with zero verification that it
-        // was actually darkmux on the other end. `/health`'s body always
-        // carries `darkmux_version` (`darkmux_serve::health`); its absence
-        // means this is a port squatter, not the daemon. Describes what was
-        // observed, not a verdict about what's actually listening there.
-        Check {
-            name: DAEMON_CHECK_NAME.into(),
-            status: Status::Warn,
-            message: format!(
+fn connect_to_daemon(addr: &str) -> std::result::Result<std::net::TcpStream, Check> {
+    // `serve.bind` may be a name, so this resolves. Why: #2765.
+    let resolved = std::net::ToSocketAddrs::to_socket_addrs(addr).ok().and_then(|mut it| it.next());
+    let Some(resolved) = resolved else {
+        return Err(daemon_reachable_warning(format!("invalid address {addr}"), None));
+    };
+    let stream = std::net::TcpStream::connect_timeout(&resolved, std::time::Duration::from_millis(500))
+        .map_err(|_| {
+            daemon_reachable_warning(
+                format!("daemon not reachable at {addr} (connection refused)"),
+                start_daemon_hint(),
+            )
+        })?;
+    bound_exchange(&stream).map_err(|_| socket_timeouts_refused_row(addr))?;
+    Ok(stream)
+}
+
+/// Without these a read could hang. Why: #104.
+fn bound_exchange(stream: &std::net::TcpStream) -> std::io::Result<()> {
+    let to = Some(std::time::Duration::from_millis(1000));
+    stream.set_read_timeout(to)?;
+    stream.set_write_timeout(to)
+}
+
+fn socket_timeouts_refused_row(addr: &str) -> Check {
+    daemon_reachable_warning(
+        format!(
+            "daemon at {addr} answered TCP but the probe couldn't set socket timeouts — skipping read to avoid hang"
+        ),
+        Some(
+            "system may not support socket timeouts on this socket type; probe will work after daemon restart or OS update"
+                .into(),
+        ),
+    )
+}
+
+fn health_answer_row(host: &str, port: u16, response: &str) -> Check {
+    let addr = format!("{host}:{port}");
+    if !response.starts_with("HTTP/1.1 200") {
+        let first_line = response.lines().next().unwrap_or("");
+        return daemon_reachable_warning(
+            format!("daemon not responding correctly at {addr}: {first_line}"),
+            Some(format!(
+                "ensure `darkmux serve` is running (port {port} may be held by another process)"
+            )),
+        );
+    }
+    // A 200 alone is not identity: any server can hold the port. Why: #1665.
+    if !response_names_darkmux(response) {
+        return daemon_reachable_warning(
+            format!(
                 "something answered 200 at {addr}/health but the body doesn't look like \
                  darkmux's — no `darkmux_version` field. Possibly another process holding \
                  this port."
             ),
-            // (#2765) Name the port that was ACTUALLY probed. A hint telling
-            // the operator to `lsof -i :8765` when the probe went to the port
-            // their config names sends them to look at the wrong port —
-            // the same mismatch this issue is about, one layer down.
-            hint: Some(format!(
+            Some(format!(
                 "run `darkmux serve` on a free port, or check what's already listening on \
                  {port} (`lsof -i :{port}`)"
             )),
-        }
-    } else {
-        // Port is open but not darkmux (or wrong endpoint).
-        let first_line = response.lines().next().unwrap_or("");
-        Check {
-            name: DAEMON_CHECK_NAME.into(),
-            status: Status::Warn,
-            message: format!(
-                "daemon not responding correctly at {}: {}",
-                addr, first_line
-            ),
-            hint: Some(format!(
-                "ensure `darkmux serve` is running (port {port} may be held by another process)"
-            )),
-        }
+        );
+    }
+    let phone = tailnet_viewer_url(host, port).map(|tn| format!(" · phone {tn}")).unwrap_or_default();
+    Check {
+        name: DAEMON_CHECK_NAME.into(),
+        status: Status::Pass,
+        message: format!("reachable · viewer http://{addr}/{phone}"),
+        hint: None,
     }
 }
 
@@ -15895,6 +15847,58 @@ mod tests {
         );
 
         drop(server_handle);
+    }
+
+    /// Answers one connection on 127.0.0.1 with `reply`, then closes it.
+    fn one_reply_server(reply: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn daemon_reachable_check_warns_on_an_address_that_does_not_resolve() {
+        let check = check_daemon_reachable_impl("not a host", 8765);
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(check.message, "invalid address not a host:8765");
+        assert_eq!(check.hint, None);
+    }
+
+    #[test]
+    fn daemon_reachable_check_warns_on_a_connection_closed_with_no_answer() {
+        let port = one_reply_server("");
+        let check = check_daemon_reachable_impl("127.0.0.1", port);
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(check.message, format!("daemon at 127.0.0.1:{port} not responding to HTTP"));
+        assert!(check.hint.unwrap().contains("run `darkmux serve`"));
+    }
+
+    #[test]
+    fn a_socket_that_refuses_timeouts_warns_instead_of_reading() {
+        let check = socket_timeouts_refused_row("127.0.0.1:8765");
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.message.starts_with("daemon at 127.0.0.1:8765 answered TCP but"), "{}", check.message);
+        assert!(check.hint.is_some());
+    }
+
+    #[test]
+    fn daemon_reachable_check_quotes_the_status_line_of_a_failing_answer() {
+        let port = one_reply_server("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        let check = check_daemon_reachable_impl("127.0.0.1", port);
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.message,
+            format!("daemon not responding correctly at 127.0.0.1:{port}: HTTP/1.1 503 Service Unavailable")
+        );
+        assert!(check.hint.unwrap().contains(&format!("port {port} may be held by another process")));
     }
 
     #[test]
